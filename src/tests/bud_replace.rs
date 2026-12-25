@@ -117,6 +117,7 @@ fn register_placed(r: &mut BudRegistry, owner: u8, record: &ObjectRecord) {
                 lifetime_epochs: 100,
                 gateway: None,
                 max_fee: None,
+                ticket: None,
             },
             0,
         ),
@@ -527,6 +528,7 @@ fn bud_object_replacement_refuses_a_target_that_is_already_live() {
             lifetime_epochs: 100,
             gateway: None,
             max_fee: None,
+            ticket: None,
         },
         0,
     )
@@ -634,6 +636,7 @@ fn bud_object_replacement_is_the_signed_door_path() {
                 lifetime_epochs: 100,
                 gateway: None,
                 max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -742,6 +745,7 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
                 lifetime_epochs: 100,
                 gateway: None,
                 max_fee: None,
+                ticket: None,
             },
         ),
     )

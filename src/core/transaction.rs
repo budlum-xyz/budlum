@@ -4271,6 +4271,25 @@ fn encode_bud_placement(
     put_option_u64(out, max_fee);
 }
 
+fn encode_member_set(set: &crate::bud::volume::MemberSet, out: &mut Vec<u8>) {
+    put_fixed(out, &set.root);
+    put_u32(out, set.count);
+    put_u64(out, set.bytes);
+    put_u8(out, u8::from(set.own));
+}
+
+fn encode_member_proof(member: &crate::bud::volume::MemberProof, out: &mut Vec<u8>) {
+    put_u32(out, member.index);
+    put_fixed(out, &member.row.owner);
+    put_u32(out, member.row.len);
+    put_u8(out, member.row.flags);
+    put_fixed(out, &member.content);
+    put_u64(out, member.path.len() as u64);
+    for step in &member.path {
+        put_option_fixed32(out, *step);
+    }
+}
+
 fn encode_bud_proof(proof: &crate::bud::custody::CustodyProof, out: &mut Vec<u8>) {
     put_u64(out, proof.segment);
     put_u32(out, proof.esi);
@@ -4421,8 +4440,13 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             lifetime_epochs,
             gateway,
             max_fee,
+            ticket,
         } => {
-            if record.placement_fields().is_some() || max_fee.is_some() {
+            if let Some(ticket) = ticket {
+                put_u8(out, 48);
+                encode_bud_placement(record, *max_fee, out);
+                put_fixed(out, ticket);
+            } else if record.placement_fields().is_some() || max_fee.is_some() {
                 put_u8(out, 40);
                 encode_bud_placement(record, *max_fee, out);
             } else {
@@ -4715,8 +4739,13 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             lifetime_epochs,
             gateway,
             max_fee,
+            ticket,
         } => {
-            if record.placement_fields().is_some() || max_fee.is_some() {
+            if let Some(ticket) = ticket {
+                put_u8(out, 49);
+                encode_bud_placement(record, *max_fee, out);
+                put_fixed(out, ticket);
+            } else if record.placement_fields().is_some() || max_fee.is_some() {
                 put_u8(out, 41);
                 encode_bud_placement(record, *max_fee, out);
             } else {
@@ -4812,6 +4841,101 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_fixed(out, object);
             put_u64(out, *segment);
             put_u64(out, *max_fee);
+        }
+        BudTx::RegisterVolume {
+            record,
+            members,
+            lifetime_epochs,
+            gateway,
+            max_fee,
+        } => {
+            put_u8(out, 50);
+            encode_bud_placement(record, *max_fee, out);
+            encode_bud_record(record, out);
+            encode_member_set(members, out);
+            put_u64(out, *lifetime_epochs);
+            put_option_fixed32(out, *gateway);
+        }
+        BudTx::DeleteMember { volume, member } => {
+            put_u8(out, 51);
+            put_fixed(out, volume);
+            encode_member_proof(member, out);
+        }
+        BudTx::MintMemberNft {
+            volume,
+            member,
+            meta,
+        } => {
+            put_u8(out, 52);
+            put_fixed(out, volume);
+            encode_member_proof(member, out);
+            put_bytes(out, meta);
+        }
+        BudTx::BindMemberNft {
+            nft,
+            volume,
+            member,
+        } => {
+            put_u8(out, 53);
+            put_fixed(out, nft);
+            put_fixed(out, volume);
+            encode_member_proof(member, out);
+        }
+        BudTx::CompactVolume {
+            old,
+            record,
+            members,
+            leaves,
+            max_fee,
+        } => {
+            put_u8(out, 54);
+            put_fixed(out, old);
+            encode_bud_placement(record, *max_fee, out);
+            encode_bud_record(record, out);
+            encode_member_set(members, out);
+            put_u64(out, leaves.len() as u64);
+            for leaf in leaves {
+                put_fixed(out, leaf);
+            }
+        }
+        BudTx::ContinueCompaction { old, leaves } => {
+            put_u8(out, 55);
+            put_fixed(out, old);
+            put_u64(out, leaves.len() as u64);
+            for leaf in leaves {
+                put_fixed(out, leaf);
+            }
+        }
+        BudTx::OpenUploadTicket { terms, nonce } => {
+            put_u8(out, 56);
+            put_u64(out, terms.max_bytes);
+            put_u64(out, terms.lifetime_epochs);
+            put_u8(out, terms.class.tag());
+            put_fixed(out, &terms.gateway);
+            put_u64(out, terms.max_fee);
+            put_u64(out, *nonce);
+        }
+        BudTx::CloseUploadTicket {
+            ticket,
+            claim,
+            keys,
+            signature,
+        } => {
+            use crate::bud::registry::TicketClaim;
+            put_u8(out, 57);
+            put_fixed(out, ticket);
+            match claim {
+                TicketClaim::Members(atoms) => {
+                    put_u8(out, 0);
+                    put_u64(out, *atoms);
+                }
+                TicketClaim::Bytes(bytes) => {
+                    put_u8(out, 1);
+                    put_u64(out, *bytes);
+                }
+            }
+            put_bytes(out, keys);
+            put_bytes(out, signature);
         }
     }
 }

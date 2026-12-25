@@ -1421,6 +1421,11 @@ impl BudRegistry {
         CustodyBook::put(&mut self.book.payable, holder, amount);
     }
 
+    /// `amount` an owner paid ahead goes back to it with the epoch step.
+    pub(super) fn give_back(&mut self, owner: Address, amount: u64) {
+        CustodyBook::put(&mut self.book.payable, owner, amount);
+    }
+
     pub(super) fn to_pool(&mut self, amount: u64) {
         self.forfeited_pool_total = self.forfeited_pool_total.saturating_add(amount);
         self.book.pool_due = self.book.pool_due.saturating_add(amount);

@@ -251,6 +251,27 @@ pub struct FinishedUploadSession {
     pub peak_working_bytes: usize,
 }
 
+impl FinishedUploadSession {
+    /// A coded volume, for the delivery queue: the desk registers it itself.
+    #[must_use]
+    pub(crate) fn volume(upload: super::pipeline::PreparedUpload) -> Self {
+        Self {
+            deduplicated_existing: None,
+            unsigned_tx: BudTx::RegisterObject {
+                record: upload.record.clone(),
+                lifetime_epochs: 0,
+                gateway: None,
+                max_fee: None,
+                ticket: None,
+            },
+            record: upload.record,
+            segments: upload.segments,
+            segment_roots: upload.segment_roots,
+            peak_working_bytes: 0,
+        }
+    }
+}
+
 fn zeroize_and_release(buffer: &mut Vec<u8>) {
     let mut owned = std::mem::take(buffer);
     owned.zeroize();
@@ -623,6 +644,7 @@ impl UploadSessionManager {
                             lifetime_epochs: session.lifetime_epochs,
                             gateway: None,
                             max_fee: None,
+                            ticket: None,
                         },
                         record,
                         segments: Vec::new(),
@@ -705,6 +727,7 @@ impl UploadSessionManager {
                 .registration_fee(&record, session.lifetime_epochs)
                 .ok()
                 .map(super::fees::fee_bound),
+            ticket: None,
         };
         Ok(FinishedUploadSession {
             deduplicated_existing,

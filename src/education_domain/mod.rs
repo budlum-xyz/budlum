@@ -173,6 +173,7 @@ impl EducationDomainRegistry {
             lifetime_epochs,
             gateway: None,
             max_fee: None,
+            ticket: None,
         }
     }
 

@@ -123,6 +123,16 @@ pub struct NodeConfig {
     #[arg(long)]
     pub custody_duty_password_file: Option<String>,
 
+    /// The wallet key file this gateway registers volumes and redeems
+    /// upload tickets with. Without it the node takes no volume members.
+    #[arg(long)]
+    pub gateway_key_file: Option<String>,
+
+    /// The owner-only file holding the gateway key's password; else
+    /// `BUD_WALLET_PASSWORD`.
+    #[arg(long)]
+    pub gateway_password_file: Option<String>,
+
     /// Turn the custody duty worker off even with a duty key.
     #[arg(long)]
     pub custody_enabled: Option<bool>,
@@ -433,6 +443,8 @@ impl Default for NodeConfig {
             custody_duty_key_file: None,
             custody_duty_password_file: None,
             custody_enabled: None,
+            gateway_key_file: None,
+            gateway_password_file: None,
             party: crate::network::party::PartyConfig::default(),
             gen_key: None,
             rpc_host: "127.0.0.1".to_string(),
@@ -533,6 +545,7 @@ pub struct FileConfig {
     pub consensus: Option<ConsensusSection>, // for integration of other sections
     pub compat: Option<CompatSection>,
     pub custody: Option<CustodySection>,
+    pub gateway: Option<GatewaySection>,
     pub party: Option<crate::network::party::PartyConfig>,
 }
 
@@ -548,6 +561,18 @@ pub struct CustodySection {
     pub duty_password_file: Option<String>,
     /// Whether the worker runs; on when a key file is set.
     pub enabled: Option<bool>,
+}
+
+/// `[gateway]`: the key this node shares volumes with.
+///
+/// Convenience: the `[gateway]` table of the node config file, read into `FileConfig::gateway`.
+#[derive(Debug, serde::Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySection {
+    /// The gateway account's wallet key file.
+    pub key_file: Option<String>,
+    /// The file holding its password; else `BUD_WALLET_PASSWORD`.
+    pub password_file: Option<String>,
 }
 
 /// Ecosystem compatibility RPC gateway sections (`[compat.*]`).
@@ -1104,6 +1129,15 @@ impl NodeConfig {
             }
             if self.custody_enabled.is_none() {
                 self.custody_enabled = custody.enabled;
+            }
+        }
+
+        if let Some(gateway) = fc.gateway {
+            if self.gateway_key_file.is_none() {
+                self.gateway_key_file = gateway.key_file;
+            }
+            if self.gateway_password_file.is_none() {
+                self.gateway_password_file = gateway.password_file;
             }
         }
 

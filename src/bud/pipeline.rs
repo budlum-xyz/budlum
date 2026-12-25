@@ -27,11 +27,6 @@ use super::limits::{BudLimits, LimitError, Profile};
 use super::meter::Meter;
 use super::placement::{segment_space, Durability, RULE_1, RULE_2};
 use super::segment::{commit_object, Segmentation, Spaces};
-#[cfg(test)]
-use super::volume;
-use super::volume::VolumeError;
-#[cfg(test)]
-use super::volume::{AggregationVolume, Visibility, VolumeMember};
 
 /// What the chain records for one object.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -262,56 +257,6 @@ pub(crate) fn code_committed(
     Ok((symbols, root))
 }
 
-/// One object small enough to share a placed segment with other objects.
-#[derive(Debug, Clone)]
-#[cfg(test)]
-struct SmallObject {
-    /// Registry-verified owner: `None` for public content, `Some(owner)` for
-    /// sealed content. The aggregation volume checks this isolation boundary.
-    pub owner: Option<super::registry::Address>,
-    /// The content id.
-    pub content_id: ContentId,
-    /// The object commitment. It does not change when the object joins a
-    /// volume.
-    pub commitment: [u8; 32],
-    /// The object bytes.
-    pub bytes: Vec<u8>,
-}
-
-/// What the chain records for one aggregation volume.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(test)]
-struct VolumeRecord {
-    /// The id of the volume bytes.
-    pub volume_id: [u8; 32],
-    /// The member root.
-    pub root: [u8; 32],
-    /// Volume length in bytes.
-    pub bytes_len: u64,
-    /// The profile the volume is coded with.
-    pub profile: Profile,
-    /// Symbols in the placement of the volume.
-    pub symbols_per_segment: u32,
-    /// The symbol root of the volume.
-    pub symbol_root: [u8; 32],
-    /// What the volume carries.
-    pub visibility: Visibility,
-    /// The member table.
-    pub members: Vec<VolumeMember>,
-}
-
-/// A volume ready for placement: the record, its symbols and the volume.
-#[derive(Debug, Clone)]
-#[cfg(test)]
-struct PreparedVolume {
-    /// The record.
-    pub record: VolumeRecord,
-    /// Symbols of the volume, in ESI order.
-    pub symbols: Vec<Symbol>,
-    /// The volume itself.
-    pub volume: AggregationVolume,
-}
-
 /// An upload ready for placement: the record and every coded symbol, by
 /// segment.
 #[derive(Debug, Clone)]
@@ -393,12 +338,12 @@ pub enum PipelineError {
     Seal(super::seal::SealBudError),
     /// The object does not fit this platform.
     TooLarge,
-    /// The aggregation volume refused a member or a view.
-    Volume(VolumeError),
+    /// A volume refused a member or a view.
+    Volume(super::volume::VolumeError),
 }
 
-impl From<VolumeError> for PipelineError {
-    fn from(e: VolumeError) -> Self {
+impl From<super::volume::VolumeError> for PipelineError {
+    fn from(e: super::volume::VolumeError) -> Self {
         Self::Volume(e)
     }
 }
@@ -542,6 +487,22 @@ pub fn prepare_derived_upload(
     .map(Some)
 }
 
+/// Code a volume's content for upload: a raw public object that stands
+/// alone. Its blocks are coded already.
+///
+/// # Errors
+///
+/// As `prepare_public_upload` for the coding.
+pub fn prepare_volume(content: &[u8], plan: SpacePlan) -> Result<PreparedUpload, PipelineError> {
+    code_public_object(
+        &Object::raw(content),
+        ContentId::public(content),
+        &Profile::P0,
+        plan,
+        super::reference::ReferenceFields::default(),
+    )
+}
+
 /// Code a public object's bytes into segments and symbols, and build its
 /// record.
 fn code_public_object(
@@ -648,83 +609,6 @@ pub fn prepare_sealed_map(
     )?;
     prepared.record.reference.map = Some(map);
     Ok(prepared)
-}
-
-/// Prepare small objects for one aggregation volume.
-///
-/// Every object must be smaller than one symbol, so it is not placed on its
-/// own. The volume is coded and placed exactly like one segment. The capacity
-/// is the smaller of the genesis volume length and one segment of the profile.
-///
-/// # Errors
-///
-/// [`PipelineError`] for an empty batch, an object the limits or the volume
-/// refuse, a too-small placement or a coding error.
-///
-#[cfg(test)]
-fn prepare_volume_upload(
-    objects: &[SmallObject],
-    visibility: Visibility,
-    profile: &Profile,
-    limits: &BudLimits,
-    symbols_per_segment: u32,
-) -> Result<PreparedVolume, PipelineError> {
-    if objects.is_empty() {
-        return Err(PipelineError::Volume(VolumeError::EmptyVolume));
-    }
-    let capacity = limits.volume_bytes.min(profile.segment_bytes());
-    let mut volume = AggregationVolume::new(visibility, capacity)?;
-    for object in objects {
-        limits
-            .admit_object(object.bytes.len() as u64)
-            .map_err(PipelineError::Limit)?;
-        if commit_object(&object.bytes, profile) != Some(object.commitment) {
-            return Err(PipelineError::CommitmentMismatch);
-        }
-        volume.push_owned(
-            &object.content_id,
-            object.owner,
-            object.commitment,
-            &object.bytes,
-            u32::from(profile.symbol_size),
-        )?;
-    }
-    let bytes = volume.bytes().to_vec();
-    let encoder = SegmentEncoder::new(0, &bytes, profile)?;
-    let k = encoder.k();
-    if symbols_per_segment < k.saturating_add(2) {
-        return Err(PipelineError::TooFewSymbols {
-            want: symbols_per_segment,
-            k,
-        });
-    }
-    if symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
-        return Err(PipelineError::TooManySymbols {
-            want: symbols_per_segment,
-            max: MAX_SYMBOLS_PER_SEGMENT,
-        });
-    }
-    let mut symbols = encoder.source_symbols();
-    symbols.extend(encoder.repair_symbols(0, symbols_per_segment - k)?);
-    let leaves: Vec<(u32, [u8; 32])> = symbols
-        .iter()
-        .map(|s| (s.esi, symbol_leaf(&s.data)))
-        .collect();
-    let record = VolumeRecord {
-        volume_id: volume.volume_id(),
-        root: volume.root(),
-        bytes_len: bytes.len() as u64,
-        profile: *profile,
-        symbols_per_segment,
-        symbol_root: symbol_root(&leaves),
-        visibility,
-        members: volume.members().to_vec(),
-    };
-    Ok(PreparedVolume {
-        record,
-        symbols,
-        volume,
-    })
 }
 
 /// Check symbols collected for `record` before any decoder sees them: every
@@ -995,250 +879,6 @@ fn derived_content_at(
     Ok(content)
 }
 
-/// Check symbols collected for a placed volume: the volume is recovered from
-/// its candidates and passes only when its committed symbol space codes to
-/// the record's symbol root. Returns the candidates equal to what the
-/// recovered bytes code at their ESI.
-///
-/// # Errors
-///
-/// [`PipelineError::TooManySymbols`] for an overstated record, and
-/// [`PipelineError::Unverified`] when the candidates do not recover the
-/// volume the record commits to.
-#[cfg(test)]
-fn verify_volume_symbols<I>(
-    record: &VolumeRecord,
-    symbols: I,
-) -> Result<Vec<VerifiedSymbol>, PipelineError>
-where
-    I: IntoIterator<Item = Symbol>,
-{
-    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
-        return Err(PipelineError::TooManySymbols {
-            want: record.symbols_per_segment,
-            max: MAX_SYMBOLS_PER_SEGMENT,
-        });
-    }
-    let cap = usize::try_from(
-        record
-            .symbols_per_segment
-            .saturating_add(super::fountain::MAX_EXTRA_SYMBOLS),
-    )
-    .map_err(|_| PipelineError::TooLarge)?;
-    let candidates: Vec<Symbol> = symbols
-        .into_iter()
-        .filter(|s| s.segment == 0)
-        .take(cap)
-        .collect();
-    let expected = record.symbol_root;
-    let segment = verify::verify_segment(
-        0,
-        record.bytes_len,
-        &record.profile,
-        record.symbols_per_segment,
-        &|root| *root == expected,
-        &candidates,
-    )
-    .ok_or(PipelineError::Unverified)?;
-    Ok(segment.confirm(&candidates))
-}
-
-/// Rebuild the bytes of a placed volume from symbols and check them against
-/// the record: the length, the volume id, the member table layout and the
-/// member root.
-///
-/// # Errors
-///
-/// [`PipelineError`] when the symbols do not decode, the length differs, the
-/// bytes are not the recorded bytes, or the member table does not tile them.
-///
-#[cfg(test)]
-fn view_volume_bytes<I>(record: &VolumeRecord, symbols: I) -> Result<Vec<u8>, PipelineError>
-where
-    I: IntoIterator<Item = VerifiedSymbol>,
-{
-    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
-        return Err(PipelineError::TooManySymbols {
-            want: record.symbols_per_segment,
-            max: MAX_SYMBOLS_PER_SEGMENT,
-        });
-    }
-    // Every placed volume commits to its symbols; a record without a symbol
-    // root would skip the last binding between the bytes and the placement.
-    if record.symbol_root == [0u8; 32] {
-        return Err(PipelineError::CommitmentMismatch);
-    }
-    if record.members.is_empty() || record.bytes_len == 0 {
-        return Err(PipelineError::Volume(VolumeError::EmptyVolume));
-    }
-    if record.members.len() > volume::MAX_MEMBERS {
-        return Err(PipelineError::Volume(VolumeError::TooManyMembers {
-            count: record.members.len(),
-            max: volume::MAX_MEMBERS,
-        }));
-    }
-    let capacity = record.profile.segment_bytes();
-    if record.bytes_len > capacity {
-        return Err(PipelineError::Volume(VolumeError::Capacity {
-            len: record.bytes_len,
-            free: 0,
-            capacity,
-        }));
-    }
-    let mut decoder = SegmentDecoder::new(0, record.bytes_len, &record.profile)?;
-    let mut meter = Meter::new(
-        record.bytes_len.saturating_mul(4).saturating_add(1 << 20),
-        u64::from(record.symbols_per_segment),
-    );
-    for symbol in symbols {
-        if symbol.segment() != 0 || decoder.is_done() {
-            continue;
-        }
-        decoder.push(symbol, &mut meter)?;
-    }
-    let bytes = decoder
-        .into_bytes()
-        .ok_or(PipelineError::SegmentMissing(0))?;
-    let got = bytes.len() as u64;
-    if got != record.bytes_len {
-        return Err(PipelineError::Volume(VolumeError::LengthMismatch {
-            want: record.bytes_len,
-            got,
-        }));
-    }
-    if volume::volume_id_of(&record.visibility, &bytes) != record.volume_id {
-        return Err(PipelineError::Volume(VolumeError::IdMismatch));
-    }
-    check_volume_layout(
-        &record.visibility,
-        u64::from(record.profile.symbol_size),
-        &record.members,
-        &bytes,
-    )?;
-    if volume::root_of(&record.members) != record.root {
-        return Err(PipelineError::Volume(VolumeError::RootMismatch));
-    }
-    let enc = SegmentEncoder::new(0, &bytes, &record.profile)?;
-    let repair_count =
-        record
-            .symbols_per_segment
-            .checked_sub(enc.k())
-            .ok_or(PipelineError::TooFewSymbols {
-                want: record.symbols_per_segment,
-                k: enc.k(),
-            })?;
-    let mut syms = enc.source_symbols();
-    syms.extend(enc.repair_symbols(0, repair_count)?);
-    let leaves: Vec<(u32, [u8; 32])> = syms.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
-    if symbol_root(&leaves) != record.symbol_root {
-        return Err(PipelineError::CommitmentMismatch);
-    }
-    Ok(bytes)
-}
-
-/// One member from a placed volume, checked against its position, its proof
-/// and its own object commitment.
-///
-/// # Errors
-///
-/// [`PipelineError`] when the volume does not verify, the content id is not a
-/// member, the proof fails, or the member bytes do not match the recorded
-/// commitment.
-///
-#[cfg(test)]
-fn view_volume_member<I>(
-    record: &VolumeRecord,
-    symbols: I,
-    content_id: &ContentId,
-) -> Result<Vec<u8>, PipelineError>
-where
-    I: IntoIterator<Item = VerifiedSymbol>,
-{
-    let bytes = view_volume_bytes(record, symbols)?;
-    let index = record
-        .members
-        .iter()
-        .position(|m| m.content_id == *content_id)
-        .ok_or(PipelineError::Volume(VolumeError::UnknownMember))?;
-    let member = *record
-        .members
-        .get(index)
-        .ok_or(PipelineError::Volume(VolumeError::UnknownMember))?;
-    let proof = volume::proof_for(&record.members, index);
-    if !volume::verify_member(
-        &record.root,
-        record.members.len() as u64,
-        index as u64,
-        &member,
-        &proof,
-    ) {
-        return Err(PipelineError::Volume(VolumeError::ProofMismatch));
-    }
-    let offset = usize::try_from(member.offset).map_err(|_| PipelineError::TooLarge)?;
-    let len = usize::try_from(member.len).map_err(|_| PipelineError::TooLarge)?;
-    let end = offset.checked_add(len).ok_or(PipelineError::TooLarge)?;
-    let out = bytes.get(offset..end).ok_or(PipelineError::TooLarge)?;
-    if commit_object(out, &record.profile) != Some(member.commitment) {
-        return Err(PipelineError::CommitmentMismatch);
-    }
-    Ok(out.to_vec())
-}
-
-/// The member table must tile the volume bytes, match the volume visibility,
-/// name each content id once and hold only non-empty members smaller than a
-/// symbol. A slot freed by a deletion is zeroed, so a hole is all zero bytes.
-#[cfg(test)]
-fn check_volume_layout(
-    visibility: &Visibility,
-    symbol_size: u64,
-    members: &[VolumeMember],
-    bytes: &[u8],
-) -> Result<(), PipelineError> {
-    let expected_kind = match visibility {
-        Visibility::Public => super::content_id::ContentIdKind::Public,
-        Visibility::Sealed(_) => super::content_id::ContentIdKind::Sealed,
-    };
-    let mut seen_ids = std::collections::BTreeSet::new();
-    let mut expect = 0usize;
-    for member in members {
-        if member.content_id.kind != expected_kind {
-            return Err(PipelineError::Volume(VolumeError::MixedVisibility));
-        }
-        if !seen_ids.insert(member.content_id) {
-            return Err(PipelineError::Volume(VolumeError::DuplicateMember));
-        }
-        if member.len == 0 {
-            return Err(PipelineError::Volume(VolumeError::LayoutMismatch));
-        }
-        if symbol_size == 0 || member.len >= symbol_size {
-            return Err(PipelineError::Volume(VolumeError::NotSmall {
-                len: member.len,
-                symbol_size,
-            }));
-        }
-        let offset = usize::try_from(member.offset).map_err(|_| PipelineError::TooLarge)?;
-        let len = usize::try_from(member.len).map_err(|_| PipelineError::TooLarge)?;
-        let end = offset.checked_add(len).ok_or(PipelineError::TooLarge)?;
-        if offset < expect || end > bytes.len() {
-            return Err(PipelineError::Volume(VolumeError::LayoutMismatch));
-        }
-        bytes
-            .get(offset..end)
-            .ok_or(PipelineError::Volume(VolumeError::LayoutMismatch))?;
-        let hole = bytes
-            .get(expect..offset)
-            .ok_or(PipelineError::Volume(VolumeError::LayoutMismatch))?;
-        if !hole.iter().all(|byte| *byte == 0) {
-            return Err(PipelineError::Volume(VolumeError::LayoutMismatch));
-        }
-        expect = end;
-    }
-    if expect != bytes.len() {
-        return Err(PipelineError::Volume(VolumeError::LayoutMismatch));
-    }
-    Ok(())
-}
-
 /// Prepare public content through the full optical two-path and
 /// round-trip gates (Y10, Y11, Y12), ensuring the registered `ObjectRecord`
 /// comes from the QR-extracted object bytes.
@@ -1478,14 +1118,6 @@ mod tests {
         symbols: I,
     ) -> Vec<VerifiedSymbol> {
         verify_object_symbols(record, symbols).unwrap()
-    }
-
-    /// Check collected volume symbols against the volume record.
-    fn checked_volume<I: IntoIterator<Item = Symbol>>(
-        record: &VolumeRecord,
-        symbols: I,
-    ) -> Vec<VerifiedSymbol> {
-        verify_volume_symbols(record, symbols).unwrap()
     }
 
     const SMALL: Profile = Profile {
@@ -1784,143 +1416,6 @@ mod tests {
         assert!(view_derived(&derived.record, symbols(), &other).is_err());
     }
 
-    use super::super::volume::{Visibility, VolumeError};
-
-    fn small_object(bytes: &[u8]) -> SmallObject {
-        SmallObject {
-            owner: None,
-            content_id: ContentId::public(bytes),
-            commitment: commit_object(bytes, &SMALL).unwrap(),
-            bytes: bytes.to_vec(),
-        }
-    }
-
-    #[test]
-    fn bud_aggregation_volume() {
-        let limits = BudLimits::default();
-        // Two members below one symbol each, together above one symbol, so the
-        // volume needs two source symbols and losing symbols costs nothing.
-        let first: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(7)).collect();
-        let second: Vec<u8> = (0..96u8).map(|i| i.wrapping_mul(11)).collect();
-        let objects = vec![small_object(&first), small_object(&second)];
-        let prepared =
-            prepare_volume_upload(&objects, Visibility::Public, &SMALL, &limits, 12).unwrap();
-        assert_eq!(prepared.volume.members().len(), 2);
-        assert_eq!(prepared.record.members, prepared.volume.members());
-        assert_eq!(
-            prepared.record.bytes_len,
-            (first.len() + second.len()) as u64
-        );
-        // The volume is coded as one segment. Lose a third of its symbols and
-        // every member still comes back byte for byte, found by its position
-        // and its proof.
-        let kept: Vec<Symbol> = prepared
-            .symbols
-            .iter()
-            .filter(|symbol| symbol.esi % 3 != 0)
-            .cloned()
-            .collect();
-        let found = view_volume_member(
-            &prepared.record,
-            checked_volume(&prepared.record, kept.clone()),
-            &objects[0].content_id,
-        );
-        assert_eq!(found.unwrap(), first);
-        let found = view_volume_member(
-            &prepared.record,
-            checked_volume(&prepared.record, kept),
-            &objects[1].content_id,
-        );
-        assert_eq!(found.unwrap(), second);
-        let rebuilt = view_volume_bytes(
-            &prepared.record,
-            checked_volume(&prepared.record, prepared.symbols.clone()),
-        );
-        assert_eq!(rebuilt.unwrap(), prepared.volume.bytes());
-        // The member table is the only door: a content id outside it is
-        // refused even when the volume itself verifies.
-        let absent = ContentId::public(b"absent");
-        let refused = view_volume_member(
-            &prepared.record,
-            checked_volume(&prepared.record, prepared.symbols.clone()),
-            &absent,
-        );
-        assert_eq!(
-            refused,
-            Err(PipelineError::Volume(VolumeError::UnknownMember))
-        );
-    }
-
-    #[test]
-    fn bud_volume_refuses_a_member_that_is_not_small() {
-        let limits = BudLimits::default();
-        let big = vec![7u8; usize::from(SMALL.symbol_size)];
-        let objects = vec![small_object(&big)];
-        let large = prepare_volume_upload(&objects, Visibility::Public, &SMALL, &limits, 12);
-        assert!(matches!(
-            large,
-            Err(PipelineError::Volume(VolumeError::NotSmall { .. }))
-        ));
-        let empty = prepare_volume_upload(&[], Visibility::Public, &SMALL, &limits, 12);
-        assert!(matches!(
-            empty,
-            Err(PipelineError::Volume(VolumeError::EmptyVolume))
-        ));
-        // The volume is one segment, so the placement must still cover the
-        // coder.
-        let objects = vec![small_object(b"a"), small_object(b"b")];
-        assert!(matches!(
-            prepare_volume_upload(&objects, Visibility::Public, &SMALL, &limits, 2),
-            Err(PipelineError::TooFewSymbols { .. })
-        ));
-    }
-
-    #[test]
-    fn bud_volume_view_refuses_tampered_bytes() {
-        let limits = BudLimits::default();
-        let objects = vec![small_object(b"only member")];
-        let prepared =
-            prepare_volume_upload(&objects, Visibility::Public, &SMALL, &limits, 4).unwrap();
-
-        // Bytes that are not the recorded bytes never pass the volume id.
-        let mut record = prepared.record.clone();
-        record.volume_id[0] ^= 1;
-        let seen = view_volume_bytes(&record, checked_volume(&record, prepared.symbols.clone()));
-        assert_eq!(seen, Err(PipelineError::Volume(VolumeError::IdMismatch)));
-
-        // The member table must tile the bytes.
-        let mut record = prepared.record.clone();
-        record.members[0].offset = 1;
-        let seen = view_volume_bytes(&record, checked_volume(&record, prepared.symbols.clone()));
-        assert_eq!(
-            seen,
-            Err(PipelineError::Volume(VolumeError::LayoutMismatch))
-        );
-
-        // The member root binds the table.
-        let mut record = prepared.record.clone();
-        record.root[0] ^= 1;
-        let seen = view_volume_bytes(&record, checked_volume(&record, prepared.symbols.clone()));
-        assert_eq!(seen, Err(PipelineError::Volume(VolumeError::RootMismatch)));
-
-        let mut record = prepared.record.clone();
-        record.members.clear();
-        assert_eq!(
-            view_volume_bytes(&record, checked_volume(&record, prepared.symbols.clone())),
-            Err(PipelineError::Volume(VolumeError::EmptyVolume))
-        );
-
-        let mut record = prepared.record.clone();
-        record.bytes_len = SMALL.segment_bytes() + 1;
-        assert!(matches!(
-            view_volume_bytes(
-                &record,
-                checked_volume(&prepared.record, prepared.symbols.clone())
-            ),
-            Err(PipelineError::Volume(VolumeError::Capacity { .. }))
-        ));
-    }
-
     #[test]
     fn bud_sealed_needs_grant() {
         let owner_key = super::super::keys::derive_object_content_key(&[0x55; 32], 1);
@@ -2025,94 +1520,6 @@ mod tests {
         assert_eq!(
             view_public_optical(&bad_codec, &seconds),
             Err(PipelineError::ContentMismatch)
-        );
-    }
-
-    #[test]
-    fn view_volume_bytes_rejects_tampered_symbol_root() {
-        let objects = vec![small_object(b"volume symbol root bind")];
-        let prepared = prepare_volume_upload(
-            &objects,
-            Visibility::Public,
-            &SMALL,
-            &BudLimits::default(),
-            4,
-        )
-        .unwrap();
-        // The symbols are checked against the record's symbol root before
-        // any byte is decoded, so a tampered root refuses them there.
-        let mut tampered = prepared.record;
-        tampered.symbol_root[0] ^= 0xAA;
-        assert_eq!(
-            verify_volume_symbols(&tampered, prepared.symbols),
-            Err(PipelineError::Unverified)
-        );
-    }
-
-    #[test]
-    fn volume_views_need_a_symbol_root_and_a_clean_member_table() {
-        use super::super::content_id::ContentKey;
-        use super::super::volume::VolumeMember;
-
-        let limits = BudLimits::default();
-        let prepared = prepare_volume_upload(
-            &[small_object(b"member-one"), small_object(b"member-two")],
-            Visibility::Public,
-            &SMALL,
-            &limits,
-            8,
-        )
-        .unwrap();
-        let symbols = checked_volume(&prepared.record, prepared.symbols.clone());
-
-        let mut zero_root = prepared.record.clone();
-        zero_root.symbol_root = [0u8; 32];
-        assert_eq!(
-            view_volume_bytes(&zero_root, symbols.clone()),
-            Err(PipelineError::CommitmentMismatch)
-        );
-
-        let mut mixed = prepared.record.clone();
-        mixed.members[0].content_id = ContentId::sealed(&ContentKey([0x42; 32]), b"member-one");
-        mixed.root = volume::root_of(&mixed.members);
-        assert_eq!(
-            view_volume_bytes(&mixed, symbols.clone()),
-            Err(PipelineError::Volume(VolumeError::MixedVisibility))
-        );
-
-        let mut dup = prepared.record.clone();
-        dup.members[1].content_id = dup.members[0].content_id;
-        dup.root = volume::root_of(&dup.members);
-        assert_eq!(
-            view_volume_bytes(&dup, symbols.clone()),
-            Err(PipelineError::Volume(VolumeError::DuplicateMember))
-        );
-
-        let mut phantom = prepared.record.clone();
-        phantom.members.insert(
-            0,
-            VolumeMember {
-                content_id: ContentId::public(b"phantom"),
-                offset: 0,
-                len: 0,
-                commitment: [0x11; 32],
-            },
-        );
-        phantom.root = volume::root_of(&phantom.members);
-        assert_eq!(
-            view_volume_bytes(&phantom, symbols),
-            Err(PipelineError::Volume(VolumeError::LayoutMismatch))
-        );
-    }
-
-    #[test]
-    fn a_volume_upload_refuses_a_member_whose_commitment_does_not_match() {
-        let mut bad = small_object(b"mismatched commitment");
-        bad.commitment[0] ^= 0xFF;
-        assert_eq!(
-            prepare_volume_upload(&[bad], Visibility::Public, &SMALL, &BudLimits::default(), 4)
-                .map(|_| ()),
-            Err(PipelineError::CommitmentMismatch)
         );
     }
 }

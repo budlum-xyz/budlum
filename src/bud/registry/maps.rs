@@ -171,6 +171,9 @@ impl BudRegistry {
                 return Err(RegistryError::CrossOwnerDependency);
             }
             let is_map = self.maps.get(base);
+            if self.volume(base).is_some() {
+                return Err(RegistryError::BadBase("a volume is not a base"));
+            }
             if entry.record.reference.base.is_some() {
                 return Err(RegistryError::BadBase("a derivative is never a map's base"));
             }

@@ -1860,6 +1860,7 @@ impl Session {
             lifetime_epochs: plan.lifetime_epochs,
             gateway: None,
             max_fee: Some(fee_bound(plan.fee_atoms)),
+            ticket: None,
         })?);
         pending.push(self.send_bud(BudTx::SetCatalog {
             tag: self.root.catalog_tag(),
@@ -2491,6 +2492,7 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
         lifetime_epochs: plan.lifetime_epochs,
         gateway: None,
         max_fee: Some(fee_bound(plan.fee_atoms)),
+        ticket: None,
     })?;
     s.wait_included(&[hash])?;
     let nft = if mint {
@@ -3100,6 +3102,7 @@ fn change_visibility(
         lifetime_epochs: plan.lifetime_epochs,
         gateway: None,
         max_fee: Some(fee_bound(plan.fee_atoms)),
+        ticket: None,
     })?];
     if let Some(id) = entry.nft {
         pending.push(

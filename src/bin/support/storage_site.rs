@@ -471,6 +471,7 @@ impl SiteBackend for SessionSite<'_> {
                 lifetime_epochs: plan.lifetime_epochs,
                 gateway: None,
                 max_fee: Some(fee_bound(plan.fee_atoms)),
+                ticket: None,
             });
         }
         if txs.is_empty() {

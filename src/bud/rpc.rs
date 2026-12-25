@@ -79,6 +79,10 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageUploadAppend",
     "bud_storageUploadFinish",
     "bud_storageUploadStatus",
+    "bud_storageGetTicket",
+    "bud_storagePutMember",
+    "bud_storageGetMember",
+    "bud_storageFindMember",
 ];
 
 /// Node-local methods of the same service, for the custody streams; the
@@ -98,6 +102,9 @@ pub struct BudRpcView<'a> {
     pub nfts: Option<&'a crate::socialfi::NftRegistry>,
     /// The chain's current epoch.
     pub epoch: u64,
+    /// The accounts and the chain id, for a ticket's signature; absent in a
+    /// store-only context.
+    pub accounts: Option<(&'a crate::core::account::AccountState, u64)>,
 }
 
 fn parse_hex32(val: Option<&Value>, field: &str) -> Result<[u8; 32], String> {
@@ -156,6 +163,7 @@ fn upload_client_bucket(params: &Value, account: &Address) -> Result<[u8; 16], S
 pub struct BudRpcService {
     uploads: UploadSessionManager,
     delivery: DeliveryQueue,
+    desk: super::volume_desk::VolumeDesk,
     tiers: AccessTierTracker,
     limiter: SymbolPeerLimiter,
     metrics: BudStorageMetrics,
@@ -167,6 +175,7 @@ impl Default for BudRpcService {
         Self {
             uploads: UploadSessionManager::new(BudLimits::default()),
             delivery: DeliveryQueue::default(),
+            desk: super::volume_desk::VolumeDesk::default(),
             tiers: AccessTierTracker::default(),
             limiter: SymbolPeerLimiter::default(),
             metrics: BudStorageMetrics::default(),
@@ -185,6 +194,173 @@ impl BudRpcService {
     /// The outcome of one push ([`DeliveryQueue::report`]).
     pub fn report_delivery(&mut self, push: &Push, outcome: Result<usize, String>, now_sec: u64) {
         self.delivery.report(push, outcome, now_sec);
+    }
+
+    /// One round of the volume worker ([`super::volume_desk::VolumeDesk::work`]);
+    /// a coded volume enters the delivery queue.
+    pub fn volume_work<N: NetworkSymbolSource>(
+        &mut self,
+        accounts: &crate::core::account::AccountState,
+        gateway: Address,
+        done: (Option<super::volume_desk::VolumeDone>, bool),
+        network: &N,
+        now_sec: u64,
+    ) -> super::volume_desk::VolumeWork {
+        let delivery = &mut self.delivery;
+        self.desk.work(accounts, gateway, done, network, |upload| {
+            let key = upload.record.commitment;
+            if delivery
+                .enqueue(
+                    super::upload::FinishedUploadSession::volume(upload),
+                    now_sec,
+                )
+                .is_err()
+            {
+                tracing::error!(
+                    "the delivery queue is full: volume {} is not delivered",
+                    hex::encode(key)
+                );
+            }
+        })
+    }
+
+    /// `bud_storageGetTicket`, `bud_storagePutMember`,
+    /// `bud_storageGetMember` and `bud_storageFindMember`.
+    fn handle_members<N: NetworkSymbolSource>(
+        &mut self,
+        method: &str,
+        params: &Value,
+        view: BudRpcView<'_>,
+        network: &N,
+        now_sec: u64,
+    ) -> Result<Value, String> {
+        let registry = view.registry;
+        let number = |name: &str| params.get(name).and_then(Value::as_u64);
+        match method {
+            "bud_storageGetTicket" => {
+                let id = parse_hex32(params.get("ticket"), "ticket")?;
+                let Some(ticket) = registry.ticket(&id) else {
+                    return Ok(Value::Null);
+                };
+                // With `len` and `lifetime_epochs`, the next member's price
+                // and the total its uploader has to sign for it.
+                let price = match (number("len"), number("lifetime_epochs")) {
+                    (Some(len), Some(epochs)) => Some(super::volume_desk::member_price(
+                        registry,
+                        ticket.terms.class,
+                        len,
+                        view.epoch,
+                        epochs,
+                    )?),
+                    _ => None,
+                };
+                let signed = self.desk.signed_total(&id);
+                Ok(json!({
+                    "ticket": hex::encode(id),
+                    "owner": hex::encode(ticket.owner),
+                    "gateway": hex::encode(ticket.terms.gateway),
+                    "class": ticket.terms.class.name(),
+                    "max_bytes": ticket.terms.max_bytes,
+                    "lifetime_epochs": ticket.terms.lifetime_epochs,
+                    "atoms_left": ticket.left,
+                    "bytes_registered": ticket.registered,
+                    "ends_epoch": ticket.ends,
+                    "signed_total": signed,
+                    "price": price,
+                    "next_total": price.map(|p| signed.saturating_add(p)),
+                }))
+            }
+            "bud_storagePutMember" => {
+                let (accounts, chain_id) = view
+                    .accounts
+                    .ok_or_else(|| String::from("this node takes no volume members"))?;
+                let ticket = parse_hex32(params.get("ticket"), "ticket")?;
+                let owner = match params.get("owner") {
+                    None | Some(Value::Null) => {
+                        registry
+                            .ticket(&ticket)
+                            .ok_or_else(|| String::from("no such ticket"))?
+                            .owner
+                    }
+                    some => parse_hex32(some, "owner")?,
+                };
+                let content = parse_hex_bytes(params.get("content_hex"), "content_hex")?;
+                let taken = self.desk.put(
+                    accounts,
+                    chain_id,
+                    super::volume_desk::MemberOffer {
+                        ticket,
+                        owner,
+                        content: &content,
+                        lifetime_epochs: number("lifetime_epochs")
+                            .ok_or_else(|| String::from("missing `lifetime_epochs`"))?,
+                        total: number("signed_total")
+                            .ok_or_else(|| String::from("missing `signed_total`"))?,
+                        keys: parse_hex_bytes(params.get("keys_hex"), "keys_hex")?,
+                        signature: parse_hex_bytes(params.get("signature_hex"), "signature_hex")?,
+                    },
+                )?;
+                Ok(json!({
+                    "content_digest": hex::encode(taken.content),
+                    "price": taken.price,
+                    "signed_total": taken.total,
+                    "ends_epoch": taken.ends,
+                }))
+            }
+            "bud_storageGetMember" => {
+                let volume: ObjectKey = parse_hex32(params.get("volume"), "volume")?;
+                let index = number("index")
+                    .and_then(|i| u32::try_from(i).ok())
+                    .ok_or_else(|| String::from("missing `index`"))?;
+                self.member_answer(registry, &volume, index, network, now_sec)
+            }
+            _ => {
+                let content = parse_hex32(params.get("content_id"), "content_id")?;
+                // An NFT names its member's place on the chain itself.
+                let place = self.desk.find(&content).or_else(|| {
+                    registry
+                        .bound_members()
+                        .find(|(_, b)| b.content == content)
+                        .map(|(_, b)| (b.volume, b.index))
+                });
+                let Some((volume, index)) = place else {
+                    return Ok(Value::Null);
+                };
+                if self.desk.is_waiting(&volume) {
+                    return Ok(json!({
+                        "volume": hex::encode(volume),
+                        "index": index,
+                        "status": "registering",
+                    }));
+                }
+                self.member_answer(registry, &volume, index, network, now_sec)
+            }
+        }
+    }
+
+    fn member_answer<N: NetworkSymbolSource>(
+        &mut self,
+        registry: &BudRegistry,
+        volume: &ObjectKey,
+        index: u32,
+        network: &N,
+        now_sec: u64,
+    ) -> Result<Value, String> {
+        // One bucket a volume, as symbol reads have one a holder.
+        self.limiter
+            .check_symbol_request(
+                volume,
+                &super::symbol_protocol::SymbolRangeRequest {
+                    object: *volume,
+                    segment: 0,
+                    first_esi: 0,
+                    count: 1,
+                },
+                now_sec,
+            )
+            .map_err(|e| format!("symbol request rate limit: {e:?}"))?;
+        let answer = self.desk.member(registry, volume, index, network)?;
+        serde_json::to_value(answer).map_err(|e| e.to_string())
     }
 
     /// [`Self::handle_in`] against `registry` alone, at the paid-view epoch
@@ -206,6 +382,7 @@ impl BudRpcService {
             registry,
             nfts: None,
             epoch: registry.observed_paid_view_epoch(),
+            accounts: None,
         };
         self.handle_in(method, params, view, network, now_sec)
     }
@@ -840,6 +1017,12 @@ impl BudRpcService {
             | "bud_storageAuditRepairSymbol" => {
                 self.handle_builders_and_local(method, params, view, network)
             }
+            "bud_storageGetTicket"
+            | "bud_storagePutMember"
+            | "bud_storageGetMember"
+            | "bud_storageFindMember" => {
+                self.handle_members(method, params, view, network, now_sec)
+            }
             other => Err(format!("unknown B.U.D. RPC method `{other}`")),
         }
     }
@@ -1130,7 +1313,6 @@ impl BudRpcService {
     }
 }
 
-/// The fields a plan request may name its lifetime in, exactly one of them.
 /// The durability class a request names, the strongest when it names none.
 /// Another class before custody rule 2 opens is refused, not ignored.
 fn requested_class(
@@ -1151,6 +1333,7 @@ fn requested_class(
     Ok(class)
 }
 
+/// The fields a plan request may name its lifetime in, exactly one of them.
 const LIFETIME_FIELDS: [&str; 3] = ["lifetime_epochs", "lifetime_days", "lifetime_secs"];
 
 /// The lifetime a plan request names, in epochs. The request names exactly

@@ -238,6 +238,42 @@ fn codec_ratios(files: &[PathBuf]) {
     println!();
 }
 
+/// What coding costs: the time a file of at most 16 KiB takes from bytes to
+/// payload, and the time the trial that keeps a block raw takes on a block.
+fn coding_time(files: &[PathBuf]) {
+    let contents: Vec<Vec<u8>> = files.iter().filter_map(|p| std::fs::read(p).ok()).collect();
+    let small: Vec<&Vec<u8>> = contents.iter().filter(|c| c.len() <= 16 << 10).collect();
+    let started = Instant::now();
+    let coded: u64 = small
+        .iter()
+        .map(|c| len64(bud_codec::select(c).payload.len()))
+        .sum();
+    let select_time = started.elapsed();
+    let block = usize::try_from(bud_codec::MAX_BLOCK_BYTES).unwrap_or(usize::MAX);
+    let blocks: Vec<&[u8]> = contents.iter().flat_map(|c| c.chunks(block)).collect();
+    let started = Instant::now();
+    let raw = blocks
+        .iter()
+        .filter(|b| bud_codec::incompressible(b))
+        .count();
+    let trial_time = started.elapsed();
+    println!("## Coding time");
+    println!();
+    println!("| Row | Count | Time each |");
+    println!("| --- | --- | --- |");
+    println!(
+        "| Files up to 16 KiB, coded to {coded} bytes | {} | {} us |",
+        small.len(),
+        select_time.as_micros() / (small.len().max(1) as u128)
+    );
+    println!(
+        "| Trial of a block, {raw} kept raw | {} | {} us |",
+        blocks.len(),
+        trial_time.as_micros() / (blocks.len().max(1) as u128)
+    );
+    println!();
+}
+
 fn upload_cost() {
     let mb: u64 = std::env::var("BUD_MEASURE_UPLOAD_MB")
         .ok()
@@ -721,6 +757,7 @@ fn main() {
     println!("Corpus: {} files under {}.", files.len(), names.join(", "));
     println!();
     codec_ratios(&files);
+    coding_time(&files);
     upload_cost();
     embedded_link();
     state_per_object();

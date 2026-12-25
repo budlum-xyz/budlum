@@ -358,7 +358,7 @@ impl Object {
     }
 
     /// A public object with the raw codec: the payload is the content.
-    fn raw(content: &[u8]) -> Self {
+    pub(super) fn raw(content: &[u8]) -> Self {
         let id = ContentId::public(content);
         Self {
             header: Header {

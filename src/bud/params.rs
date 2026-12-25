@@ -359,11 +359,13 @@ pub struct AuditEpochs {
 /// The governance keys of the B.U.D. parameters, each `bud.<group>.<field>`.
 pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.limits.max_object_bytes",
+    "bud.limits.volume_member_max_bytes",
     "bud.limits.mobile_quota_min_bytes",
     "bud.limits.mobile_quota_max_bytes",
     "bud.fees.price_per_gib_year",
     "bud.fees.min_fee",
     "bud.fees.reference_share_ppm",
+    "bud.fees.volume_member_min_fee",
     "bud.audit.full_window_secs",
     "bud.audit.mobile_window_secs",
     "bud.audit.full_loss_secs",
@@ -511,6 +513,7 @@ impl BudParams {
             min_fee: self.fees.min_fee,
             epochs_per_day: self.epochs_per_day(),
             reference_share_ppm: self.fees.reference_share_ppm,
+            volume_member_min_fee: self.fees.volume_member_min_fee,
         }
     }
 
@@ -708,6 +711,9 @@ impl BudParams {
         };
         match key {
             "bud.limits.max_object_bytes" => next.limits.max_object_bytes = int(value)?,
+            "bud.limits.volume_member_max_bytes" => {
+                next.limits.volume_member_max_bytes = int(value)?;
+            }
             "bud.limits.mobile_quota_min_bytes" => {
                 next.limits.mobile_quota_min_bytes = int(value)?;
             }
@@ -717,6 +723,7 @@ impl BudParams {
             "bud.fees.price_per_gib_year" => next.fees.price_per_gib_year = int(value)?,
             "bud.fees.min_fee" => next.fees.min_fee = int(value)?,
             "bud.fees.reference_share_ppm" => next.fees.reference_share_ppm = small(value)?,
+            "bud.fees.volume_member_min_fee" => next.fees.volume_member_min_fee = int(value)?,
             "bud.audit.full_window_secs" => next.audit.full_window_secs = int(value)?,
             "bud.audit.mobile_window_secs" => next.audit.mobile_window_secs = int(value)?,
             "bud.audit.full_loss_secs" => next.audit.full_loss_secs = int(value)?,

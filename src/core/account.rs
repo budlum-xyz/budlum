@@ -4101,6 +4101,19 @@ impl AccountState {
         registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);
         let (rewards, pool) = registry.take_payouts();
         self.pay_custody_rewards(rewards, pool);
+        // A ticket whose time ran out gives back what is left.
+        for refund in self.bud.take_ticket_refunds() {
+            let escrow = Address::from(crate::bud::registry::ticket_account(&refund.ticket));
+            let atoms = refund.atoms.min(self.get_balance(&escrow));
+            if atoms > 0
+                && self
+                    .try_add_balance(&Address::from(refund.owner), atoms)
+                    .is_ok()
+            {
+                let account = self.get_or_create(&escrow);
+                account.balance = account.balance.saturating_sub(atoms);
+            }
+        }
         // A handover drawn at this boundary burned the former owner's NFT:
         // it leaves the NFT registry in the same step.
         for (nft, holder) in self.bud.take_nft_burns() {

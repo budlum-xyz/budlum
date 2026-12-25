@@ -6958,6 +6958,7 @@ mod rpc_auth_tests {
                 lifetime_epochs: 100,
                 gateway: None,
                 max_fee: None,
+                ticket: None,
             };
             let mut tx = Transaction::new_with_chain_id(
                 alice,

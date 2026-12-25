@@ -2277,6 +2277,25 @@ async fn async_main() {
         network_params.slot_ms,
     ));
 
+    // The volume loop: small objects share a segment, registered and paid
+    // for by this gateway, which collects by upload ticket.
+    match budlum_core::network::volume_duty::gateway_key(
+        config.network,
+        config.gateway_key_file.as_deref(),
+        config.gateway_password_file.as_deref(),
+    ) {
+        Ok(Some(key)) => {
+            tokio::spawn(budlum_core::network::volume_duty::run(
+                chain.clone(),
+                client.clone(),
+                key,
+                network_params.slot_ms,
+            ));
+        }
+        Ok(None) => {}
+        Err(reason) => tracing::warn!("{reason}"),
+    }
+
     // The custody duty worker: acknowledgements, audit answers and repairs,
     // one duty transaction per block, signed with the validator's account
     // key, or with the wallet key `[custody] duty_key_file` names. Without

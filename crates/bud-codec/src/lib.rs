@@ -19,9 +19,9 @@
 //!
 //! Selection: deterministic. The content's magic bytes route it to its
 //! candidates (JPEG to the JPEG codec, small text to the dictionary codec,
-//! JSON lines to the line-columnar codec, everything to zstd). Three 64 KiB
-//! samples (start, middle, end) are tried with fast zstd first: above a 0.97
-//! ratio, with no format-specific candidate, the content stays raw. Every
+//! JSON lines to the line-columnar codec, everything to zstd). The whole block
+//! is tried with the fastest zstd first: above a 0.97 ratio, with no
+//! format-specific candidate, the content stays raw. Every
 //! candidate is decoded and compared with the content before it counts; the
 //! smallest verified candidate wins and a tie goes to the smaller id.
 //!
@@ -67,11 +67,9 @@ pub const MAX_BLOCK_BYTES: u64 = 8 << 20;
 const PROBE_LEVEL: i32 = 3;
 /// The level of the stored candidate.
 pub const STORE_LEVEL: i32 = 19;
-/// The level of the sampled trial.
+/// The level of the trial that decides whether to compress at all.
 const SAMPLE_LEVEL: i32 = 1;
-/// The size of one sample of the sampled trial.
-const SAMPLE_BYTES: usize = 64 << 10;
-/// The sampled trial keeps content raw above this ratio, in percent.
+/// The trial keeps content raw above this ratio, in percent.
 const SAMPLE_RAW_PERCENT: u64 = 97;
 
 /// The version byte of the block frame.
@@ -310,57 +308,66 @@ pub fn decode(codec: CodecId, payload: &[u8], content_len: u64) -> Result<Vec<u8
     exact_len(out, content_len)
 }
 
+/// The input length up to which the stored candidate looks for matches in
+/// the input alone: long distance matching costs more than the input holds.
+const SMALL_INPUT_BYTES: usize = 128 * 1024;
+
+/// The smallest window zstd takes.
+const MIN_WINDOW_LOG: u32 = 10;
+
+/// The window an encoder of `len` bytes opens: `ceiling`, or the input
+/// itself when it is small. A larger one only costs tables to clear.
+fn window_for(len: usize, ceiling: u32) -> u32 {
+    if len > SMALL_INPUT_BYTES {
+        return ceiling;
+    }
+    len.next_power_of_two()
+        .trailing_zeros()
+        .clamp(MIN_WINDOW_LOG, ceiling)
+}
+
 /// Encode with zstd. `long_range` turns on long distance matching and the
-/// fixed window: the stored candidate uses it, the quick probe does not.
+/// fixed window: the stored candidate uses it, the quick probe does not. The
+/// encoder is told the source length, so it sizes its tables by the input.
 pub(crate) fn zstd_encode(
     content: &[u8],
     level: i32,
     long_range: bool,
 ) -> Result<Vec<u8>, CodecError> {
-    let mut enc = zstd::stream::Encoder::new(Vec::new(), level)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    if long_range {
-        enc.long_distance_matching(true)
-            .map_err(|e| CodecError::Encode(e.to_string()))?;
-        enc.window_log(ZSTD_WINDOW_LOG)
-            .map_err(|e| CodecError::Encode(e.to_string()))?;
-    } else {
-        enc.window_log(19)
-            .map_err(|e| CodecError::Encode(e.to_string()))?;
+    let failed = |e: std::io::Error| CodecError::Encode(e.to_string());
+    let mut enc = zstd::stream::Encoder::new(Vec::new(), level).map_err(failed)?;
+    enc.set_pledged_src_size(Some(content.len() as u64))
+        .map_err(failed)?;
+    let ceiling = if long_range { ZSTD_WINDOW_LOG } else { 19 };
+    if long_range && content.len() > SMALL_INPUT_BYTES {
+        enc.long_distance_matching(true).map_err(failed)?;
     }
-    enc.include_checksum(false)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    std::io::Write::write_all(&mut enc, content).map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.finish().map_err(|e| CodecError::Encode(e.to_string()))
+    enc.window_log(window_for(content.len(), ceiling))
+        .map_err(failed)?;
+    enc.include_checksum(false).map_err(failed)?;
+    std::io::Write::write_all(&mut enc, content).map_err(failed)?;
+    enc.finish().map_err(failed)
 }
 
-/// The sampled trial: three samples of [`SAMPLE_BYTES`] (start, middle,
-/// end; the whole content when it is smaller than three) under fast zstd.
-/// `true` when they compress to more than [`SAMPLE_RAW_PERCENT`] percent:
-/// the general compressors are not worth running.
+/// Encode one short block on its own with zstd (codec 1), the way a small
+/// object volume stores its blocks. None when the block does not get
+/// smaller or the encoder fails: it is stored as it is.
 #[must_use]
-fn sampled_incompressible(content: &[u8]) -> bool {
-    if content.is_empty() {
-        return true;
-    }
-    let samples: Vec<&[u8]> = if content.len() <= 3 * SAMPLE_BYTES {
-        vec![content]
-    } else {
-        let mid = content.len() / 2 - SAMPLE_BYTES / 2;
-        vec![
-            &content[..SAMPLE_BYTES],
-            &content[mid..mid + SAMPLE_BYTES],
-            &content[content.len() - SAMPLE_BYTES..],
-        ]
-    };
-    let mut total = 0u64;
-    let mut packed = 0u64;
-    for sample in samples {
-        total += sample.len() as u64;
-        packed += zstd_encode(sample, SAMPLE_LEVEL, false)
-            .map_or(sample.len() as u64, |p| p.len() as u64);
-    }
-    packed * 100 > total * SAMPLE_RAW_PERCENT
+pub fn encode_small_block(block: &[u8]) -> Option<Vec<u8>> {
+    let coded = zstd_encode(block, STORE_LEVEL, false).ok()?;
+    (coded.len() < block.len()
+        && decode(ZSTD, &coded, block.len() as u64).is_ok_and(|b| b == block))
+    .then_some(coded)
+}
+
+/// Whether the general compressors are not worth running on a block: the
+/// whole block under the fastest zstd stays above [`SAMPLE_RAW_PERCENT`]
+/// percent. Samples of the block missed a body that compresses between two
+/// ends that do not.
+#[must_use]
+pub fn incompressible(content: &[u8]) -> bool {
+    zstd_encode(content, SAMPLE_LEVEL, false)
+        .map_or(true, |p| p.len() as u64 * 100 > content.len() as u64 * SAMPLE_RAW_PERCENT)
 }
 
 /// Whether the start of `content` reads as text: no NUL, and at most one byte
@@ -453,7 +460,7 @@ fn select_block(content: &[u8]) -> Selected {
     }
     let candidates = route(content);
     let format_specific = candidates.first() != Some(&ZSTD);
-    if !format_specific && sampled_incompressible(content) {
+    if !format_specific && incompressible(content) {
         return raw;
     }
     let len = content.len() as u64;
@@ -611,23 +618,23 @@ mod tests {
     #[test]
     fn random_bytes_stay_raw() {
         let c = noise(50_000);
-        assert!(sampled_incompressible(&c));
+        assert!(incompressible(&c));
         assert_eq!(select(&c).codec, RAW);
         assert_eq!(select(b"").codec, RAW);
         let big = noise(400_000);
         assert!(
-            sampled_incompressible(&big),
-            "three samples of noise stay raw"
+            incompressible(&big),
+            "a block of noise stays raw"
         );
         assert_eq!(select(&big).codec, RAW);
     }
 
     /// A byte counter has the highest byte entropy there is and almost no
-    /// information: the old entropy gate kept it raw, the sampled trial does not.
+    /// information: the old entropy gate kept it raw, the trial does not.
     #[test]
     fn a_counter_is_compressed_though_its_byte_entropy_is_eight_bits() {
         let counter: Vec<u8> = (0..=255u8).cycle().take(1 << 20).collect();
-        assert!(!sampled_incompressible(&counter));
+        assert!(!incompressible(&counter));
         let s = select(&counter);
         assert_ne!(s.codec, RAW);
         assert!(s.payload.len() * 100 < counter.len(), "{}", s.payload.len());
@@ -635,6 +642,48 @@ mod tests {
             decode(s.codec, &s.payload, counter.len() as u64).unwrap(),
             counter
         );
+    }
+
+    /// Three samples saw the two ends and the middle; the whole block sees
+    /// everything.
+    #[test]
+    fn a_block_with_incompressible_edges_and_a_compressible_body_is_compressed() {
+        let edge = noise(80 << 10);
+        let mut content = edge.clone();
+        content.extend_from_slice(&text(1 << 20));
+        content.extend_from_slice(&noise(80 << 10));
+        content.extend_from_slice(&text(1 << 20));
+        content.extend_from_slice(&edge);
+        let s = select(&content);
+        assert_ne!(s.codec, RAW);
+        assert!(s.payload.len() * 4 < content.len(), "{}", s.payload.len());
+        assert_eq!(
+            decode(s.codec, &s.payload, content.len() as u64).unwrap(),
+            content
+        );
+    }
+
+    /// The frame header names the content size, which only an encoder that
+    /// was told it can write, and a small input opens no window beyond itself.
+    #[test]
+    fn the_stored_candidate_is_given_its_source_length() {
+        for len in [1usize, 300, 5_000, 128 << 10, 300 << 10] {
+            let content = text(len);
+            for long_range in [false, true] {
+                let frame = zstd_encode(&content, STORE_LEVEL, long_range).unwrap();
+                let descriptor = frame[4];
+                let single_segment = descriptor & 0x20 != 0;
+                assert!(
+                    single_segment || descriptor >> 6 != 0,
+                    "{len} bytes: the frame does not name its content size"
+                );
+                assert_eq!(decode(ZSTD, &frame, len as u64).unwrap(), content);
+            }
+        }
+        assert_eq!(window_for(1, 23), 10);
+        assert_eq!(window_for(5_000, 23), 13);
+        assert_eq!(window_for(128 << 10, 23), 17);
+        assert_eq!(window_for((128 << 10) + 1, 23), 23);
     }
 
     /// Raw content is the payload: it has no size limit, sealed or public.

@@ -75,6 +75,14 @@ pub struct FeeParams {
     /// bytes it borrows from foreign bases, in ppm.
     #[serde(default = "default_reference_share_ppm")]
     pub reference_share_ppm: u32,
+    /// The least a volume pays for each of its members, in base units: what
+    /// the bit a member keeps in the state costs.
+    #[serde(default = "default_member_min_fee")]
+    pub volume_member_min_fee: u64,
+}
+
+const fn default_member_min_fee() -> u64 {
+    BUD_UNIT / 100_000
 }
 
 const fn default_reference_share_ppm() -> u32 {
@@ -89,6 +97,7 @@ impl FeeParams {
         min_fee: MIN_STORAGE_FEE_BUD,
         epochs_per_day: 86_400u64.div_ceil(super::params::TESTNET_EPOCH_SECS),
         reference_share_ppm: 100_000,
+        volume_member_min_fee: default_member_min_fee(),
     };
 }
 

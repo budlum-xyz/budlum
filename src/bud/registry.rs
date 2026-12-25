@@ -818,6 +818,8 @@ pub enum RegistryError {
     SaleLocked(u64),
     /// The storage fee does not fit the fee arithmetic.
     FeeOverflow,
+    /// An upload ticket does not take this.
+    BadTicket(&'static str),
     /// `epoch + lifetime` does not fit an epoch number.
     LifetimeOverflow,
     /// The lifetime is shorter than the chain's floor
@@ -857,9 +859,15 @@ impl From<GrantBudError> for RegistryError {
 
 mod book;
 mod maps;
+mod tickets;
+mod volumes;
 use book::BookPlaces;
 pub use book::{CustodyBook, MAX_ACK_EXCEPTIONS};
 pub use maps::{MapEntry, MapFees};
+pub use tickets::{
+    ticket_account, ticket_id, TicketClaim, TicketPayout, TicketRefund, TicketTerms, UploadTicket,
+};
+pub use volumes::{BoundMember, Compaction, VolumeBook, VolumeEntry};
 
 mod party_records;
 pub use party_records::{party_record_key, PartyClaim, PartyRecord};
@@ -999,6 +1007,8 @@ pub struct BudRegistry {
     sales: SaleBook,
     /// What custody rule 2 keeps by holder instead of by object.
     book: CustodyBook,
+    /// Volumes, the members NFTs are bound to, and upload tickets.
+    shelf: VolumeBook,
     /// Objects removed since the block-end step last drained them
     /// ([`BudRegistry::take_deletions`]).
     deletions: PendingDeletions,
@@ -1200,6 +1210,8 @@ struct FlatRegistry {
     sales: SaleBook,
     #[serde(default)]
     book: CustodyBook,
+    #[serde(default)]
+    shelf: VolumeBook,
 }
 
 impl From<BudRegistry> for FlatRegistry {
@@ -1245,6 +1257,7 @@ impl From<BudRegistry> for FlatRegistry {
             selection_seed: r.selection_seed,
             sales: r.sales,
             book: r.book,
+            shelf: r.shelf,
         }
     }
 }
@@ -1295,6 +1308,7 @@ impl From<FlatRegistry> for BudRegistry {
             selection_seed: f.selection_seed,
             sales: f.sales,
             book: f.book,
+            shelf: f.shelf,
             deletions: PendingDeletions::default(),
             nft_burns: PendingBurns::default(),
             local: LocalIndexes::default(),
@@ -1781,8 +1795,7 @@ impl BudRegistry {
 
     /// Whether governance took the public content `digest` down.
     #[must_use]
-    #[cfg(test)]
-    pub(crate) fn is_taken_down(&self, digest: &[u8; 32]) -> bool {
+    pub fn is_taken_down(&self, digest: &[u8; 32]) -> bool {
         self.takedowns.contains(digest)
     }
 
@@ -2247,6 +2260,9 @@ impl BudRegistry {
         }
         if self.maps.contains_key(base) {
             return Err(RegistryError::BadBase("a map is not a delta base"));
+        }
+        if self.shelf.volumes.contains_key(base) {
+            return Err(RegistryError::BadBase("a volume is not a base"));
         }
         if self.base_deps.get(base).map_or(0, BTreeSet::len) >= self.dependents_cap() {
             return Err(RegistryError::BadBase("the base has its most dependents"));
@@ -3076,6 +3092,14 @@ impl BudRegistry {
                 "object has pending replacement; bind successor commitment",
             ));
         }
+        if self.shelf.volumes.contains_key(key) {
+            return Err(RegistryError::BadRecord(
+                "a volume is bound member by member",
+            ));
+        }
+        if self.shelf.bound.contains_key(&nft) {
+            return Err(RegistryError::NftAlreadyBound);
+        }
         let obj = self.objects.get(key).ok_or(RegistryError::UnknownObject)?;
         if obj.record.content_id.kind == ContentIdKind::Sealed && obj.owner != holder {
             return Err(RegistryError::NotAuthorized);
@@ -3309,6 +3333,7 @@ impl BudRegistry {
         self.sketch_index.remove(key);
         if let Some(obj) = self.take_object(key) {
             self.unlink_map(key, obj.owner);
+            self.forget_volume(key);
             // Early burn or replacement never refunds prior storage fees; any
             // undistributed balance enters the Network Security Pool.
             self.to_pool(obj.endowment.remaining_balance);
@@ -3637,6 +3662,7 @@ impl BudRegistry {
             return Err(RegistryError::NotAuthorized);
         }
         self.refuse_if_sale_locked(key, epoch)?;
+        self.refuse_shared_volume(key)?;
         let live_leaf = self.pending_replacement_leaf(key);
         let lineage = self.pending_replacement_sources(&live_leaf);
         if lineage
@@ -4624,6 +4650,11 @@ impl BudRegistry {
             return Err(RegistryError::Tombstoned);
         }
         self.refuse_if_sale_locked(old_key, epoch)?;
+        if self.volume(old_key).is_some() {
+            return Err(RegistryError::BadRecord(
+                "a volume is compacted, not replaced",
+            ));
+        }
         let old_entry = self
             .objects
             .get(old_key)
@@ -5513,6 +5544,8 @@ impl BudRegistry {
         self.advance_retirements(epoch, opening_root);
         self.drain_cascade(epoch);
         self.expire_party_records(epoch);
+        self.step_volumes(epoch);
+        self.expire_tickets(epoch);
         self.prune_snapshots();
     }
 
@@ -7084,6 +7117,7 @@ impl BudRegistry {
             && self.epoch_seed == [0u8; 32]
             && self.selection_seed == [0u8; 32]
             && self.book == CustodyBook::default()
+            && self.shelf == VolumeBook::default()
     }
 
     /// The registry state root over every serialized field, in deterministic order.
@@ -7299,6 +7333,9 @@ impl BudRegistry {
         }
         if self.book != CustodyBook::default() {
             fold(&[b"custody_book", &self.book.digest()]);
+        }
+        if self.shelf != VolumeBook::default() {
+            fold(&[b"volume_book", &self.shelf.digest()]);
         }
         // Parameters and the custody directory are consensus state. Each
         // folds only when it differs from the empty registry, so a registry
@@ -9807,6 +9844,7 @@ mod tests {
             lifetime_epochs: 1 << 20,
             gateway: Some([3; 32]),
             max_fee: None,
+            ticket: None,
         };
         let bytes = bincode::serialize(&tx).unwrap().len();
         assert!(bytes < 1024, "the registration is {bytes} bytes");

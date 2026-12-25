@@ -106,6 +106,7 @@ pub mod video;
 pub mod view;
 pub mod visibility;
 pub mod volume;
+pub mod volume_desk;
 pub mod wallet_data;
 
 pub use access_tiering::AccessTierTracker;
@@ -173,6 +174,6 @@ pub use view::{
     ViewBudError, MIN_PAID_VIEW_FEE_ATOMS,
 };
 pub use volume::{
-    proof_for, root_of, AggregationVolume, PathStep, Visibility, VolumeError, VolumeMember,
-    DEFAULT_VOLUME_BYTES,
+    member_path, verify_member, BuiltVolume, MemberProof, MemberRow, MemberSet, OpenVolume,
+    VolumeBuilder, VolumeError, DEFAULT_MEMBER_MAX_BYTES, DEFAULT_VOLUME_BYTES,
 };

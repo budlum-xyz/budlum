@@ -2127,6 +2127,7 @@ impl Executor {
                     .nft_registry
                     .transfer(id, &tx.from, to)
                     .map_err(|e| BudlumError::validation("nft_transfer_failed", e.to_string()))?;
+                state.bud.move_member_nft(&bud_nft_id, to.0);
 
                 if has_bud_ref {
                     state
@@ -2202,6 +2203,7 @@ impl Executor {
                         .nft_registry
                         .burn(id, &tx.from)
                         .map_err(|e| BudlumError::validation("nft_burn_failed", e.to_string()))?;
+                    state.bud.burn_member_nft(&bud_nft_id);
                     // An empty folder token that is burned must not stay registered.
                     if state.vault.is_folder(id) {
                         state.vault.close_folder(id).map_err(|e| {
@@ -4474,6 +4476,47 @@ impl Executor {
                                 })?
                         }
                     }
+                    // A volume pays its placed bytes until its bucket ends,
+                    // and never less than the floor of its members. What the
+                    // registry would refuse is refused before any fee.
+                    BudTx::RegisterVolume {
+                        record,
+                        members,
+                        lifetime_epochs,
+                        ..
+                    } => {
+                        let refuse =
+                            |e| BudlumError::validation("bud_refused", format!("{e:?}"));
+                        let bud = &state.bud;
+                        if public_network {
+                            bud.check_public_registration(record, *lifetime_epochs)
+                                .map_err(refuse)?;
+                        }
+                        let epoch = state.epoch_index;
+                        bud.check_volume(record, members, epoch).map_err(refuse)?;
+                        bud.volume_fee(record, members.count, epoch, *lifetime_epochs)
+                            .map_err(refuse)?
+                    }
+                    BudTx::CompactVolume {
+                        old,
+                        record,
+                        members,
+                        ..
+                    } => {
+                        let refuse =
+                            |e| BudlumError::validation("bud_refused", format!("{e:?}"));
+                        let epoch = state.epoch_index;
+                        state
+                            .bud
+                            .check_volume(record, members, epoch)
+                            .map_err(refuse)?;
+                        state
+                            .bud
+                            .compaction_fee(tx.from.as_bytes(), old, record, members, epoch)
+                            .map_err(refuse)?
+                    }
+                    // The ticket's atoms are locked in its own account.
+                    BudTx::OpenUploadTicket { terms, .. } => terms.max_fee,
                     // A map pays its storage, the extension of its bases
                     // to its end and, when public, the reference share into
                     // the foreign bases' endowments; a map already standing
@@ -4648,6 +4691,12 @@ impl Executor {
                 | BudTx::RegisterMap {
                     max_fee: Some(max), ..
                 }
+                | BudTx::RegisterVolume {
+                    max_fee: Some(max), ..
+                }
+                | BudTx::CompactVolume {
+                    max_fee: Some(max), ..
+                }
                 | BudTx::RenewObject {
                     max_fee: Some(max), ..
                 } = storage_tx.as_ref()
@@ -4660,7 +4709,42 @@ impl Executor {
                     }
                 }
 
-                let required_total = total_cost.checked_add(pre_storage_fee).ok_or_else(|| {
+                // A registration a ticket pays for costs its signer the
+                // transaction fee alone.
+                let from_ticket = match storage_tx.as_ref() {
+                    BudTx::RegisterObject {
+                        ticket: Some(ticket),
+                        record,
+                        gateway,
+                        lifetime_epochs,
+                        ..
+                    } => Some((*ticket, record, *gateway, *lifetime_epochs, record.content_id.len)),
+                    // Its parts brought their own content: a map is counted
+                    // by its own bytes.
+                    BudTx::RegisterMap {
+                        ticket: Some(ticket),
+                        record,
+                        gateway,
+                        lifetime_epochs,
+                        ..
+                    } => Some((*ticket, record, *gateway, *lifetime_epochs, record.object_len)),
+                    _ => None,
+                };
+                if let Some((ticket, record, gateway, lifetime, bytes)) = &from_ticket {
+                    state
+                        .bud
+                        .check_ticket(
+                            ticket,
+                            tx.from.as_bytes(),
+                            *gateway,
+                            (record.class, *bytes),
+                            *lifetime,
+                            pre_storage_fee,
+                        )
+                        .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?;
+                }
+                let signer_pays = if from_ticket.is_some() { 0 } else { pre_storage_fee };
+                let required_total = total_cost.checked_add(signer_pays).ok_or_else(|| {
                     BudlumError::validation("bud_fee_overflow", "storage fee overflow")
                 })?;
                 if state.spendable_balance(&tx.from) < required_total {
@@ -4681,6 +4765,10 @@ impl Executor {
                         ..
                     }
                     | BudTx::RegisterMap {
+                        gateway: Some(gateway),
+                        ..
+                    }
+                    | BudTx::RegisterVolume {
                         gateway: Some(gateway),
                         ..
                     } if *gateway != [0u8; 32] && gateway != tx.from.as_bytes() => {
@@ -4712,7 +4800,10 @@ impl Executor {
 
                 let mut validator_keys = std::collections::BTreeMap::new();
                 match storage_tx.as_ref() {
-                    BudTx::RegisterObject { record, .. } | BudTx::RegisterMap { record, .. } => {
+                    BudTx::RegisterObject { record, .. }
+                    | BudTx::RegisterMap { record, .. }
+                    | BudTx::RegisterVolume { record, .. }
+                    | BudTx::CompactVolume { record, .. } => {
                         // Content bound to a Pollen asset is sold, so it must
                         // never enter the public class where anyone holding
                         // its digest could confirm it or fetch it unpaid.
@@ -4829,10 +4920,42 @@ impl Executor {
                         // this block, so the height is the chain's own.
                         *height = state.current_block_height;
                     }
+                    BudTx::OpenUploadTicket { nonce, .. } => *nonce = tx.nonce,
+                    BudTx::CloseUploadTicket {
+                        ticket,
+                        claim,
+                        keys,
+                        signature,
+                    } => check_ticket_claim(
+                        state,
+                        tx.chain_id,
+                        tx.from.as_bytes(),
+                        ticket,
+                        *claim,
+                        keys,
+                        signature,
+                    )?,
                     _ => {}
                 }
+                // Minting over a member binds in the same step: everything
+                // the binding asks is checked before the NFT exists.
+                if let BudTx::MintMemberNft {
+                    volume,
+                    member,
+                    meta,
+                } = storage_tx.as_ref()
+                {
+                    let nft = mint_member_nft(state, &tx.from, volume, member, meta)?;
+                    verified_storage_tx = BudTx::BindMemberNft {
+                        nft,
+                        volume: *volume,
+                        member: member.clone(),
+                    };
+                }
                 let verified_nft_owner = match &verified_storage_tx {
-                    BudTx::BindNft { nft, .. } | BudTx::MoveNft { nft, .. } => state
+                    BudTx::BindNft { nft, .. }
+                    | BudTx::BindMemberNft { nft, .. }
+                    | BudTx::MoveNft { nft, .. } => state
                         .nft_registry
                         .signer_owns_bud_nft_id(&tx.from, nft)
                         .then_some(*tx.from.as_bytes()),
@@ -4896,6 +5019,11 @@ impl Executor {
                     // An NFT minted over a party record moves with the
                     // record's promotion: bound to the sealed object that
                     // holds the session's archive, its lineage names it.
+                    BudTx::BindMemberNft {
+                        nft,
+                        volume,
+                        member,
+                    } => plan_member_move(state, &tx.from, nft, volume, member, epoch)?,
                     BudTx::BindNft { nft, object } => plan_party_promotion(state, &tx.from, nft, object, epoch)?,
                     _ => None,
                 };
@@ -4970,8 +5098,30 @@ impl Executor {
                     Applied::SaleMoved(flow) => flow,
                     _ => crate::data_market::sale::SaleFlow::default(),
                 };
+                let signer_fee = match &from_ticket {
+                    Some((ticket, _, _, _, bytes)) if !matches!(
+                        applied,
+                        Applied::Registered(Registered::Deduplicated(_))
+                    ) => {
+                        state.bud.spend_ticket(ticket, *bytes, charged_storage_fee);
+                        move_atoms(
+                            state,
+                            &Address::from(crate::bud::registry::ticket_account(ticket)),
+                            None,
+                            charged_storage_fee,
+                        )?;
+                        0
+                    }
+                    Some(_) => 0,
+                    None => charged_storage_fee,
+                };
+                let ticket_lock = match applied {
+                    Applied::TicketOpened(_, atoms) => atoms,
+                    _ => 0,
+                };
                 let final_debit = total_cost
-                    .checked_add(charged_storage_fee)
+                    .checked_add(signer_fee)
+                    .and_then(|d| d.checked_add(ticket_lock))
                     .and_then(|d| d.checked_add(escrow_deposit))
                     .and_then(|d| d.checked_add(sale_flow.deposit))
                     .ok_or_else(|| {
@@ -4983,6 +5133,25 @@ impl Executor {
                     BudlumError::validation("balance_underflow", "balance underflow")
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+
+                match applied {
+                    Applied::TicketOpened(id, atoms) => {
+                        let account = state.get_or_create(&Address::from(
+                            crate::bud::registry::ticket_account(&id),
+                        ));
+                        account.balance = account.balance.checked_add(atoms).ok_or_else(|| {
+                            BudlumError::validation("balance_overflow", "ticket balance overflow")
+                        })?;
+                    }
+                    Applied::TicketClosed(pay) => {
+                        let from =
+                            Address::from(crate::bud::registry::ticket_account(&pay.ticket));
+                        move_atoms(state, &from, Some(&tx.from), pay.to_gateway)?;
+                        let owner = Address::from(pay.owner);
+                        move_atoms(state, &from, Some(&owner), pay.to_owner)?;
+                    }
+                    _ => {}
+                }
 
                 let sale_escrow = Address::from(crate::data_market::sale::escrow_account());
                 if sale_flow.deposit > 0 {
@@ -6135,6 +6304,161 @@ fn plan_party_promotion(
             TransitionKind::Promote,
             key,
             entry.record.content_id,
+            epoch,
+            None,
+        )
+        .map(Some)
+        .map_err(|e| refuse(&e.to_string()))
+}
+
+/// Move `atoms` out of `from`: to `to`, or to whoever the caller credits
+/// next.
+fn move_atoms(
+    state: &mut AccountState,
+    from: &Address,
+    to: Option<&Address>,
+    atoms: u64,
+) -> BudlumResult<()> {
+    if atoms == 0 {
+        return Ok(());
+    }
+    let account = state.get_or_create(from);
+    account.balance = account.balance.checked_sub(atoms).ok_or_else(|| {
+        BudlumError::validation("balance_underflow", "the account holds less than it owes")
+    })?;
+    if let Some(to) = to {
+        let account = state.get_or_create(to);
+        account.balance = account
+            .balance
+            .checked_add(atoms)
+            .ok_or_else(|| BudlumError::validation("balance_overflow", "balance overflow"))?;
+    }
+    Ok(())
+}
+
+/// Hold a ticket's claim to its uploader's account policy: the gateway
+/// redeems only what the uploader signed for this ticket, this gateway and
+/// this chain.
+pub(crate) fn check_ticket_claim(
+    state: &AccountState,
+    chain_id: u64,
+    gateway: &[u8; 32],
+    ticket: &[u8; 32],
+    claim: crate::bud::registry::TicketClaim,
+    keys: &[u8],
+    signature: &[u8],
+) -> BudlumResult<()> {
+    use crate::crypto::auth_policy::{verify_in, PolicyKeys, PolicySignature};
+    let refuse = |why: String| BudlumError::validation("bud_ticket_refused", why);
+    let owner = state
+        .bud
+        .ticket(ticket)
+        .map(|t| Address::from(t.owner))
+        .ok_or_else(|| refuse("no such ticket".into()))?;
+    let keys = PolicyKeys::decode(keys).map_err(|e| refuse(e.to_string()))?;
+    let signature = PolicySignature::decode(signature).map_err(|e| refuse(e.to_string()))?;
+    state
+        .auth_policies
+        .check_keys(&owner, &keys, chain_id)
+        .map_err(|e| refuse(e.to_string()))?;
+    verify_in(
+        &state.scheme_registry,
+        &keys,
+        crate::crypto::ctx::UPLOAD_TICKET_V1,
+        &claim.digest(chain_id, ticket, gateway),
+        &signature,
+    )
+    .map_err(|e| refuse(e.to_string()))
+}
+
+/// The content id an NFT over `member` holds: a public one names the
+/// content, a sealed one says nothing but its digest.
+const fn member_content_id(
+    member: &crate::bud::volume::MemberProof,
+) -> crate::bud::content_id::ContentId {
+    use crate::bud::content_id::{ContentId, ContentIdKind};
+    if member.row.is_sealed() {
+        ContentId {
+            kind: ContentIdKind::Sealed,
+            digest: member.content,
+            len: 0,
+        }
+    } else {
+        ContentId::from_public_digest(member.content, member.row.len as u64)
+    }
+}
+
+/// Mint an NFT over a volume's member for its owner. The binding is checked
+/// first, so a refused mint leaves nothing behind.
+fn mint_member_nft(
+    state: &mut AccountState,
+    owner: &Address,
+    volume: &crate::bud::registry::ObjectKey,
+    member: &crate::bud::volume::MemberProof,
+    meta: &[u8],
+) -> BudlumResult<crate::bud::registry::NftId> {
+    let meta: crate::socialfi::NftMeta = crate::network::bounded_bincode::decode_bounded_bincode(
+        meta,
+        crate::network::protocol::MAX_TX_SIZE,
+    )
+    .map_err(|e| BudlumError::validation("nft_invalid_data", e))?;
+    let nft = crate::socialfi::nft_folders::derive_bud_nft_id(state.nft_registry.next_id);
+    state
+        .bud
+        .check_member_bind(nft, *owner.as_bytes(), volume, member)
+        .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?;
+    let content_id = member_content_id(member);
+    if content_id.kind == crate::bud::content_id::ContentIdKind::Public {
+        state
+            .marketplace
+            .check_content_may_be_public(&content_id)
+            .map_err(|e| BudlumError::validation("bud_refused", e))?;
+    }
+    let request = crate::socialfi::NftMint {
+        object: *volume,
+        content_id,
+        meta,
+    };
+    let id = state
+        .nft_registry
+        .mint(*owner, request, state.epoch_index)
+        .map_err(|e| BudlumError::validation("nft_mint_refused", e.to_string()))?;
+    Ok(crate::socialfi::nft_folders::derive_bud_nft_id(id))
+}
+
+/// An NFT bound to a member of another volume names that volume from now
+/// on; the content stays what it was. None for one that names it already.
+fn plan_member_move(
+    state: &AccountState,
+    signer: &Address,
+    nft: &crate::bud::registry::NftId,
+    volume: &crate::bud::registry::ObjectKey,
+    member: &crate::bud::volume::MemberProof,
+    epoch: u64,
+) -> BudlumResult<Option<crate::socialfi::RebindPlan>> {
+    let refuse = |why: &str| BudlumError::validation("nft_move_refused", why.to_string());
+    let id = state
+        .nft_registry
+        .owned_id_for_bud_nft(signer, nft)
+        .ok_or_else(|| refuse("the signer owns no NFT under this id"))?;
+    let held = state
+        .nft_registry
+        .get_nft(id)
+        .ok_or_else(|| refuse("unknown NFT"))?;
+    let content_id = member_content_id(member);
+    if held.content_id != content_id {
+        return Err(refuse("the member holds different content"));
+    }
+    if held.object == *volume {
+        return Ok(None);
+    }
+    state
+        .nft_registry
+        .plan_rebind(
+            id,
+            crate::bud::lineage::TransitionKind::Rebind,
+            *volume,
+            content_id,
             epoch,
             None,
         )
@@ -7825,6 +8149,7 @@ mod tests {
                 lifetime_epochs: 10,
                 gateway: None,
                 max_fee: None,
+                ticket: None,
             })),
         );
         Executor::apply_transaction_checked(&mut state, &reg_tx).unwrap();

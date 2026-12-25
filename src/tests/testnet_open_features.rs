@@ -207,6 +207,7 @@ fn reference_map_is_open_on_testnet() {
         lifetime_epochs: 50,
         gateway: None,
         max_fee: None,
+        ticket: None,
     };
     admitted(vec![tx]);
     let epoch = registry.epoch();
@@ -406,6 +407,7 @@ fn gateway_upload_is_open_on_testnet() {
         lifetime_epochs: 100,
         gateway: Some([7; 32]),
         max_fee: None,
+        ticket: None,
     }]);
 }
 

@@ -118,6 +118,10 @@ impl OpticalProfile {
     }
 }
 
+const fn default_member_max() -> u64 {
+    super::volume::DEFAULT_MEMBER_MAX_BYTES
+}
+
 /// The B.U.D. limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudLimits {
@@ -131,6 +135,10 @@ pub struct BudLimits {
     /// and the volume is coded as one segment, so the
     /// effective capacity is the smaller of this and the segment.
     pub volume_bytes: u64,
+    /// Largest member of a volume in bytes; a longer object is placed on its
+    /// own.
+    #[serde(default = "default_member_max")]
+    pub volume_member_max_bytes: u64,
     /// Lifetime of an upload session, in seconds.
     pub upload_session_secs: u64,
     /// Open upload sessions per account.
@@ -161,6 +169,7 @@ impl BudLimits {
     pub const TESTNET: Self = Self {
         max_object_bytes: 16 * GIB,
         volume_bytes: super::volume::DEFAULT_VOLUME_BYTES,
+        volume_member_max_bytes: super::volume::DEFAULT_MEMBER_MAX_BYTES,
         upload_session_secs: 6 * 3600,
         sessions_per_account: 4,
         daily_upload_bytes_per_account: 64 * GIB,
@@ -181,6 +190,11 @@ impl BudLimits {
         }
         if self.volume_bytes == 0 {
             return Err(LimitError::Inconsistent("volume_bytes is zero"));
+        }
+        if self.volume_member_max_bytes == 0 || self.volume_member_max_bytes >= self.volume_bytes {
+            return Err(LimitError::Inconsistent(
+                "volume_member_max_bytes is zero or does not fit a volume",
+            ));
         }
         if self.upload_session_secs == 0 {
             return Err(LimitError::Inconsistent("upload_session_secs is zero"));

@@ -154,6 +154,7 @@ mod tests {
                     lifetime_epochs: 100,
                     gateway: None,
                     max_fee: None,
+                    ticket: None,
                 })),
             );
             register_tx.sign(&alice_keypair);

@@ -521,6 +521,7 @@ fn register_and_deliver(
             lifetime_epochs: job.lifetime_epochs,
             gateway: None,
             max_fee: Some(fee_bound(fee)),
+            ticket: None,
         })?;
         s.wait_included(&[hash])?;
     }
@@ -531,6 +532,7 @@ fn register_and_deliver(
         lifetime_epochs: job.lifetime_epochs,
         gateway: None,
         max_fee: None,
+        ticket: None,
     })?;
     s.wait_included(&[hash])?;
     let object = laid.prepared.record.commitment;

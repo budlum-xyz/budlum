@@ -14,6 +14,7 @@ pub mod protocol;
 pub mod sentry;
 pub mod sentry_gate;
 pub mod sync_codec;
+pub mod volume_duty;
 pub mod witness_protocol;
 
 pub use mobile::{MobileNodeProfile, PowerMode};

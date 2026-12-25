@@ -45,6 +45,21 @@ pub type AccountProofReply = (
     u64,
 );
 
+/// What the volume worker is told in one round.
+#[derive(Debug)]
+pub struct VolumeRound {
+    /// The next job and the next transaction.
+    pub work: crate::bud::volume_desk::VolumeWork,
+    /// The chain.
+    pub chain_id: u64,
+    /// The gateway account's nonce at the head.
+    pub nonce: u64,
+    /// The head's height.
+    pub height: u64,
+    /// The fee a transaction pays now.
+    pub base_fee: u64,
+}
+
 #[derive(Debug)]
 pub enum ChainCommand {
     GetHeight(oneshot::Sender<u64>),
@@ -244,6 +259,12 @@ pub enum ChainCommand {
         reply: oneshot::Sender<Result<BudSymbolPage, String>>,
     },
     /// The custody duties of one account at the head.
+    BudVolumeWork {
+        gateway: Address,
+        done: Option<Box<crate::bud::volume_desk::VolumeDone>>,
+        free: bool,
+        reply: oneshot::Sender<VolumeRound>,
+    },
     BudDutyView {
         node: Address,
         reply: oneshot::Sender<crate::chain::blockchain::DutyView>,
@@ -1433,6 +1454,28 @@ impl ChainHandle {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
+    }
+
+    /// One round of the gateway's volume worker: hand back a finished job,
+    /// take the next one and the next transaction to sign. `None` when the
+    /// actor is gone.
+    pub async fn bud_volume_work(
+        &self,
+        gateway: Address,
+        done: Option<Box<crate::bud::volume_desk::VolumeDone>>,
+        free: bool,
+    ) -> Option<VolumeRound> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudVolumeWork {
+                gateway,
+                done,
+                free,
+                reply,
+            })
+            .await
+            .ok()?;
+        rx.await.ok()
     }
 
     /// Report the outcome of one gateway push to the delivery queue.
@@ -3370,6 +3413,7 @@ impl ChainActor {
                         registry: &self.blockchain.state.bud,
                         nfts: Some(&self.blockchain.state.nft_registry),
                         epoch: self.blockchain.state.epoch_index,
+                        accounts: Some((&self.blockchain.state, self.blockchain.chain_id)),
                     };
                     // The handle is the RPC server's door: only the methods
                     // the public RPC serves pass. The upload sessions and the
@@ -3405,6 +3449,31 @@ impl ChainActor {
                         .bud_rpc
                         .take_deliveries(&self.blockchain.state.bud, now_sec);
                     let _ = reply.send(due);
+                }
+                ChainCommand::BudVolumeWork {
+                    gateway,
+                    done,
+                    free,
+                    reply,
+                } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let source = self.blockchain.bud_symbol_source();
+                    let work = self.bud_rpc.volume_work(
+                        &self.blockchain.state,
+                        *gateway.as_bytes(),
+                        (done.map(|d| *d), free),
+                        &source,
+                        now_sec,
+                    );
+                    let _ = reply.send(VolumeRound {
+                        work,
+                        chain_id: self.blockchain.chain_id,
+                        nonce: self.blockchain.state.get_nonce(&gateway),
+                        height: self.blockchain.chain.len().saturating_sub(1) as u64,
+                        base_fee: self.blockchain.state.base_fee,
+                    });
                 }
                 ChainCommand::BudReportDelivery { push, outcome } => {
                     let now_sec = std::time::SystemTime::now()

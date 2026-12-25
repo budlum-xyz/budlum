@@ -501,6 +501,7 @@ fn lay_parts(
                     lifetime_epochs: ctx.plan.lifetime_epochs,
                     gateway: None,
                     max_fee: Some(fee_bound(fee)),
+                    ticket: None,
                 })?;
                 journal.record(i, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
                 write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;
@@ -614,6 +615,7 @@ fn lay_map(
             lifetime_epochs: lifetime,
             gateway: None,
             max_fee: None,
+            ticket: None,
         })?;
         journal.record_map(depth, g, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
         write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;

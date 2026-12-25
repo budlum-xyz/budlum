@@ -1074,6 +1074,39 @@ impl RpcServer {
         answer.map_err(bud_refusal)
     }
 
+    /// Forward a volume member's read. A volume this node holds too few
+    /// symbols of is pulled from its holders and the request answered once
+    /// more; content listed on the market is sold through a grant and never
+    /// leaves here.
+    async fn forward_bud_member(
+        &self,
+        method: &str,
+        request: serde_json::Value,
+        volume: Option<[u8; 32]>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let mut answer = self.forward_bud(method, request.clone()).await;
+        if let (Err(e), Some(volume)) = (&answer, volume) {
+            let short = e.message().contains("InsufficientNetworkSymbols")
+                || e.message().contains("SegmentMissing");
+            if short {
+                self.hydrate_bud_object_from_peers(volume).await;
+                answer = self.forward_bud(method, request).await;
+            }
+        }
+        let answer = answer?;
+        let named = serde_json::from_value::<crate::bud::volume_desk::MemberAnswer>(answer.clone());
+        if let Ok(member) = named {
+            let content = crate::bud::ContentId::from_public_digest(
+                member.member.content,
+                u64::from(member.member.row.len),
+            );
+            if self.content_is_listed(content).await {
+                return Err(listed_content_grant_required());
+            }
+        }
+        Ok(answer)
+    }
+
     #[must_use]
     pub fn new(chain: ChainHandle, node: NodeClient) -> Self {
         Self {
@@ -9372,6 +9405,43 @@ impl BudlumApiServer for RpcServer {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         self.forward_bud("bud_storageUploadStatus", request).await
+    }
+
+    async fn storage_get_ticket(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetTicket", request).await
+    }
+
+    async fn storage_put_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storagePutMember", request).await
+    }
+
+    async fn storage_get_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let volume = parse_hex32_field(
+            request
+                .get("volume")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            "volume",
+        )?;
+        self.forward_bud_member("bud_storageGetMember", request, Some(volume))
+            .await
+    }
+
+    async fn storage_find_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud_member("bud_storageFindMember", request, None)
+            .await
     }
 
     async fn storage_put_symbols(

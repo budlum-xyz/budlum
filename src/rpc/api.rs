@@ -1737,6 +1737,41 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// An open upload ticket: `{"ticket"}`, and with `len` and
+    /// `lifetime_epochs` the price of the next volume member and the total
+    /// its uploader has to sign for it.
+    #[method(name = "bud_storageGetTicket")]
+    async fn storage_get_ticket(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Hand this gateway one small open object for its next volume:
+    /// `{"ticket", "content_hex", "lifetime_epochs", "signed_total",
+    /// "keys_hex", "signature_hex"}` and optionally `owner`. It is on chain
+    /// within an epoch and found by its content digest.
+    #[method(name = "bud_storagePutMember")]
+    async fn storage_put_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The member at `{"volume", "index"}`: its row, its path to the root
+    /// the chain keeps and the source symbols that cover it.
+    #[method(name = "bud_storageGetMember")]
+    async fn storage_get_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// [`BudlumApi::storage_get_member`] by `{"content_id"}`, from this
+    /// gateway's own index; null when it does not know the member.
+    #[method(name = "bud_storageFindMember")]
+    async fn storage_find_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// Validators that offer a relay.
     #[method(name = "bud_listRelays")]
     async fn list_relays(&self) -> Result<serde_json::Value, ErrorObjectOwned>;

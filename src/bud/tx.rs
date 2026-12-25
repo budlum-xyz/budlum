@@ -12,7 +12,9 @@ use super::grants::GrantRow;
 use super::pipeline::ObjectRecord;
 use super::registry::{
     Address, BudRegistry, LineageEvidence, NftId, ObjectKey, Registered, RegistryError,
+    TicketClaim, TicketPayout, TicketTerms,
 };
+use super::volume::{MemberProof, MemberSet};
 
 /// The `BudTx` transactions.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -35,6 +37,10 @@ pub enum BudTx {
         /// transaction. None: whatever the chain's price is.
         #[serde(default)]
         max_fee: Option<u64>,
+        /// The upload ticket that pays instead of the signer, who opened it
+        /// at this gateway.
+        #[serde(default)]
+        ticket: Option<[u8; 32]>,
     },
     /// Confirm the signer's shares of an object. Signed by the holder.
     CustodyAck {
@@ -297,6 +303,10 @@ pub enum BudTx {
         /// transaction. None: whatever the chain's price is.
         #[serde(default)]
         max_fee: Option<u64>,
+        /// The upload ticket that pays instead of the signer, who opened it
+        /// at this gateway.
+        #[serde(default)]
+        ticket: Option<[u8; 32]>,
     },
     /// Record the heads a party session's parties agreed on. Signed by one
     /// of the parties, who pays the minimum fee for every started year of
@@ -381,6 +391,93 @@ pub enum BudTx {
         /// The most the signer pays, in atoms.
         max_fee: u64,
     },
+    /// Register a volume: a public object that carries many small ones. The
+    /// chain keeps its member root, count and bytes; rows and signatures
+    /// stay off it. Signed and paid by who closes the volume: a gateway,
+    /// which collects from its uploaders by ticket, or a wallet.
+    RegisterVolume {
+        /// The volume's object record.
+        record: ObjectRecord,
+        /// Its members, all together.
+        members: MemberSet,
+        /// Paid lifetime in epochs; it is rounded up to the end of its
+        /// thirty-day bucket.
+        lifetime_epochs: u64,
+        /// The gateway that served the upload, as its receipt names it.
+        gateway: Option<Address>,
+        /// The most the signer pays for storage, in atoms.
+        max_fee: Option<u64>,
+    },
+    /// Delete one member: its bit burns and it is served no more. Signed by
+    /// the owner its row names, or by the holder of the NFT bound to it.
+    DeleteMember {
+        /// The volume.
+        volume: ObjectKey,
+        /// The member and its path to the volume's root.
+        member: MemberProof,
+    },
+    /// Mint an NFT over a member and bind it. Signed by the member's owner.
+    MintMemberNft {
+        /// The volume.
+        volume: ObjectKey,
+        /// The member and its path to the volume's root.
+        member: MemberProof,
+        /// `NftMeta`, as an `NftMint` carries it.
+        meta: Vec<u8>,
+    },
+    /// Bind an NFT to a member that holds the content the NFT names. Signed
+    /// by the NFT's owner, who is the member's owner as well.
+    BindMemberNft {
+        /// The NFT.
+        nft: NftId,
+        /// The volume.
+        volume: ObjectKey,
+        /// The member and its path to the volume's root.
+        member: MemberProof,
+    },
+    /// Move the live members of a volume to a new one once less than half
+    /// of its bytes are live. Signed and paid by the volume's owner; what
+    /// the old volume did not spend comes back when it goes.
+    CompactVolume {
+        /// The volume.
+        old: ObjectKey,
+        /// The new volume's object record.
+        record: ObjectRecord,
+        /// The new volume's members, all together.
+        members: MemberSet,
+        /// The first leaves of the old volume, in table order.
+        leaves: Vec<[u8; 32]>,
+        /// The most the signer pays for storage, in atoms.
+        max_fee: Option<u64>,
+    },
+    /// Show the next leaves of a volume being compacted. Signed by its
+    /// owner.
+    ContinueCompaction {
+        /// The old volume.
+        old: ObjectKey,
+        /// The next leaves, in table order.
+        leaves: Vec<[u8; 32]>,
+    },
+    /// Open an upload ticket: its atoms are locked for one gateway.
+    OpenUploadTicket {
+        /// Its terms.
+        terms: TicketTerms,
+        /// The signer's nonce, filled by the executor: the ticket's id
+        /// binds it.
+        nonce: u64,
+    },
+    /// Close a ticket with the last total its uploader signed; the rest
+    /// goes back. Signed by the gateway.
+    CloseUploadTicket {
+        /// The ticket.
+        ticket: [u8; 32],
+        /// The total.
+        claim: TicketClaim,
+        /// The uploader's account policy keys.
+        keys: Vec<u8>,
+        /// The uploader's signature over [`TicketClaim::digest`].
+        signature: Vec<u8>,
+    },
 }
 
 /// What an applied transaction did.
@@ -454,6 +551,12 @@ pub enum Applied {
     /// A segment's audit was asked for; the fee it pays into the Custody
     /// Endowment.
     AuditRequested(u64),
+    /// A member was deleted or an NFT bound to one, or leaves were shown.
+    MemberMoved,
+    /// A ticket was opened: its id and the atoms it locks.
+    TicketOpened([u8; 32], u64),
+    /// A ticket was closed; what it pays.
+    TicketClosed(TicketPayout),
 }
 
 /// Apply a transaction governance decided: a passed two-lane vote with LDF
@@ -815,6 +918,44 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::LeavePartyRecord { record } => registry
             .leave_party_record(&signer, &record)
             .map(|()| Applied::PartyMoved),
+        BudTx::RegisterVolume {
+            record,
+            members,
+            lifetime_epochs,
+            ..
+        } => registry
+            .register_volume(signer, record, members, epoch, lifetime_epochs)
+            .map(Applied::Registered),
+        BudTx::DeleteMember { volume, member } => registry
+            .delete_member(&volume, &signer, &member)
+            .map(|()| Applied::MemberMoved),
+        BudTx::BindMemberNft {
+            nft,
+            volume,
+            member,
+        } => registry
+            .bind_member_nft(nft, signer, verified_nft_owner, &volume, &member)
+            .map(|()| Applied::MemberMoved),
+        // The NFT is minted first, so the executor runs it as a bind.
+        BudTx::MintMemberNft { .. } => Err(RegistryError::NotAuthorized),
+        BudTx::CompactVolume {
+            old,
+            record,
+            members,
+            leaves,
+            ..
+        } => registry
+            .compact_volume(signer, &old, record, members, &leaves, epoch)
+            .map(Applied::Registered),
+        BudTx::ContinueCompaction { old, leaves } => registry
+            .continue_compaction(&signer, &old, &leaves)
+            .map(|()| Applied::MemberMoved),
+        BudTx::OpenUploadTicket { terms, nonce } => registry
+            .open_ticket(signer, nonce, terms, epoch)
+            .map(|id| Applied::TicketOpened(id, terms.max_fee)),
+        BudTx::CloseUploadTicket { ticket, claim, .. } => registry
+            .close_ticket(&signer, &ticket, claim)
+            .map(Applied::TicketClosed),
     }
 }
 
@@ -846,6 +987,7 @@ mod tests {
                 lifetime_epochs: 50,
                 gateway: None,
                 max_fee: None,
+                ticket: None,
             },
             key,
         )
