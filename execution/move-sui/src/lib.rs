@@ -62,6 +62,11 @@ pub const SUI_OBJECT_WRITE_PER_BYTE_BGU: u64 = 25;
 /// Gas charged per byte of the package a `MoveCall` decodes, in BGU.
 pub const SUI_PACKAGE_LOAD_PER_BYTE_BGU: u64 = 1;
 
+/// The account that holds the BUD behind every BUD coin object. The host lets a
+/// frame pay only from the account it runs, so a PTB that redeems a coin is sent
+/// to this one.
+pub const SUI_COIN_VAULT: [u8; 32] = [0x02; 32];
+
 /// `1 MIST = 10^9 attoBUD` (`9` decimals).
 pub const ATTO_PER_MIST: u128 = 1_000_000_000;
 
@@ -132,6 +137,9 @@ pub enum SuiPtbCommand {
     },
     /// Mint a new `0x2::coin::Coin<BUD>` object backed by debiting caller BUD.
     MintGasCoin { amount_mist: u64 },
+    /// Destroy an owned BUD coin object and pay its owner the BUD behind it.
+    /// The PTB must be sent to [`SUI_COIN_VAULT`].
+    RedeemGasCoin { coin_id: [u8; 32] },
     /// Split a `0x2::coin::Coin<BUD>` object into new owned coins (`0x2::coin::split`).
     SplitCoins {
         coin_id: [u8; 32],
@@ -510,7 +518,7 @@ impl ExecutionEnvironment for MoveSuiWorker {
                             };
                             let vault = EeIdentity {
                                 ee: EeId::MOVE_SUI,
-                                id: [0x02u8; 32].to_vec(),
+                                id: SUI_COIN_VAULT.to_vec(),
                             };
                             if host.bud_transfer(&call.caller, &vault, attos).is_err() {
                                 return Err(ee_reverted(
@@ -548,7 +556,7 @@ impl ExecutionEnvironment for MoveSuiWorker {
                         };
                         let vault = EeIdentity {
                             ee: EeId::MOVE_SUI,
-                            id: [0x02u8; 32].to_vec(),
+                            id: SUI_COIN_VAULT.to_vec(),
                         };
                         if attos > 0 && host.bud_transfer(&call.caller, &vault, attos).is_err() {
                             return Err(ee_reverted(
@@ -577,6 +585,41 @@ impl ExecutionEnvironment for MoveSuiWorker {
                             return Err(ee_reverted(b"mint write err".to_vec(), gas_used));
                         }
                         created_ids.push(coin_id);
+                    }
+                    SuiPtbCommand::RedeemGasCoin { coin_id } => {
+                        if call.target.ee != EeId::MOVE_SUI || call.target.id != SUI_COIN_VAULT {
+                            return Err(ee_reverted(
+                                b"a coin is redeemed at the coin vault".to_vec(),
+                                gas_used,
+                            ));
+                        }
+                        let Ok(Some(coin)) = read_sui_object(host, coin_id) else {
+                            return Err(ee_reverted(b"coin not found".to_vec(), gas_used));
+                        };
+                        if coin.owner != SuiOwner::AddressOwner(sender32) {
+                            return Err(ee_reverted(b"not coin owner".to_vec(), gas_used));
+                        }
+                        if coin.type_tag != BUD_COIN_TAG {
+                            return Err(ee_reverted(b"not a BUD coin object".to_vec(), gas_used));
+                        }
+                        let Ok(mist) = <[u8; 8]>::try_from(coin.contents.as_slice()) else {
+                            return Err(ee_reverted(b"corrupt coin".to_vec(), gas_used));
+                        };
+                        let Some(attos) =
+                            u128::from(u64::from_le_bytes(mist)).checked_mul(ATTO_PER_MIST)
+                        else {
+                            return Err(ee_reverted(b"coin amount overflow".to_vec(), gas_used));
+                        };
+                        if delete_sui_object(host, coin_id).is_err() {
+                            return Err(ee_reverted(b"redeem del err".to_vec(), gas_used));
+                        }
+                        if attos > 0
+                            && host
+                                .bud_transfer(&call.target, &call.caller, attos)
+                                .is_err()
+                        {
+                            return Err(ee_reverted(b"vault payment refused".to_vec(), gas_used));
+                        }
                     }
                     SuiPtbCommand::SplitCoins {
                         coin_id,
@@ -1304,6 +1347,18 @@ mod tests {
         commands: Vec<SuiPtbCommand>,
         tx: u8,
     ) -> EeOutcome {
+        run_at(worker, host, caller, caller, commands, tx)
+    }
+
+    /// [`run`], sent to `target`.
+    fn run_at(
+        worker: &mut MoveSuiWorker,
+        host: &mut MemoryHost,
+        caller: &EeIdentity,
+        target: &EeIdentity,
+        commands: Vec<SuiPtbCommand>,
+        tx: u8,
+    ) -> EeOutcome {
         let Ok(input) = serde_json::to_vec(&SuiPtb { commands }) else {
             panic!("ptb");
         };
@@ -1312,7 +1367,7 @@ mod tests {
             &EeCall {
                 kind: EeCallKind::Call,
                 caller: caller.clone(),
-                target: caller.clone(),
+                target: target.clone(),
                 value: BudAmount(0),
                 input,
                 gas_limit: 8_000_000,
@@ -1981,5 +2036,58 @@ mod tests {
             decode_sui_package_bundle(&dup_fn).is_err(),
             "duplicate exported function names in Sui module must be refused"
         );
+    }
+
+    /// A coin is BUD its owner paid into the vault. There used to be no way to
+    /// take it out again.
+    #[test]
+    fn a_coin_is_redeemed_once_by_its_owner_for_the_bud_behind_it() {
+        let mut worker = MoveSuiWorker::with_activation_height(Some(0));
+        let mut host = MemoryHost::new(50_000_000);
+        let who = publisher();
+        let mallory = EeIdentity {
+            ee: EeId::MOVE_SUI,
+            id: vec![0x66; 32],
+        };
+        let vault = EeIdentity {
+            ee: EeId::MOVE_SUI,
+            id: SUI_COIN_VAULT.to_vec(),
+        };
+        let (package, coin) = publish(&mut worker, &mut host, &who, "counter", 0xA0);
+        let paid = 250 * ATTO_PER_MIST;
+        assert_eq!(host.balances.get(&vault).copied(), Some(paid));
+        assert_eq!(host.balances.get(&who).copied(), Some(0));
+
+        let redeem = |coin_id| vec![SuiPtbCommand::RedeemGasCoin { coin_id }];
+        for (caller, target, coin_id, why) in [
+            (&mallory, &vault, coin, &b"not coin owner"[..]),
+            (&who, &who, coin, b"a coin is redeemed at the coin vault"),
+            (&who, &vault, package, b"not coin owner"),
+        ] {
+            let out = run_at(
+                &mut worker,
+                &mut host,
+                caller,
+                target,
+                redeem(coin_id),
+                0xA1,
+            );
+            assert_eq!((out.status, &out.output[..]), (OutcomeStatus::Revert, why));
+        }
+        assert_eq!(host.balances.get(&vault).copied(), Some(paid));
+
+        // Twice in one block of commands: the second finds no coin, and both
+        // are taken back.
+        let twice = [redeem(coin), redeem(coin)].concat();
+        let out = run_at(&mut worker, &mut host, &who, &vault, twice, 0xA2);
+        assert_eq!(out.output, b"coin not found");
+        assert_eq!(host.balances.get(&vault).copied(), Some(paid));
+
+        let out = run_at(&mut worker, &mut host, &who, &vault, redeem(coin), 0xA3);
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!(host.balances.get(&vault).copied(), Some(0));
+        assert_eq!(host.balances.get(&who).copied(), Some(paid));
+        let out = run_at(&mut worker, &mut host, &who, &vault, redeem(coin), 0xA4);
+        assert_eq!(out.output, b"coin not found");
     }
 }
