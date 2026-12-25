@@ -1462,8 +1462,13 @@ fn the_duty_worker_pays_the_floor_its_lane_admits() {
     assert!(view.duty_signer);
     assert_eq!(view.fee, chain.state.base_fee);
 
-    let duty = Box::new(BudTx::CustodyAck { object: [9u8; 32] });
-    let mut unpaid = view.transaction(owner, duty.clone(), view.nonce);
+    let duty = crate::bud::duty::DutySend {
+        tx: BudTx::CustodyAck { object: [9u8; 32] },
+        proofs: Vec::new(),
+        acks: 1,
+        answers: 0,
+    };
+    let mut unpaid = view.transaction(owner, &duty, view.nonce);
     unpaid.fee = 0;
     unpaid.max_fee = 0;
     unpaid.hash = unpaid.calculate_hash();
@@ -1471,7 +1476,7 @@ fn the_duty_worker_pays_the_floor_its_lane_admits() {
     let refusal = chain.add_transaction(unpaid).unwrap_err();
     assert!(refusal.contains("Fee too low"), "{refusal}");
 
-    let mut tx = view.transaction(owner, duty, view.nonce);
+    let mut tx = view.transaction(owner, &duty, view.nonce);
     tx.hash = tx.calculate_hash();
     tx.sign(&key);
     chain

@@ -46,6 +46,7 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
         &[
             "max_object_bytes",
             "volume_bytes",
+            "volume_member_max_bytes",
             "upload_session_secs",
             "sessions_per_account",
             "daily_upload_bytes_per_account",
@@ -61,6 +62,7 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
             "min_fee",
             "epochs_per_day",
             "reference_share_ppm",
+            "volume_member_min_fee",
         ],
     ),
     (
@@ -124,6 +126,7 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
 const BUD_POSITIVE: &[&str] = &[
     "max_object_bytes",
     "volume_bytes",
+    "volume_member_max_bytes",
     "upload_session_secs",
     "min_full_holders",
     "max_full_holders",

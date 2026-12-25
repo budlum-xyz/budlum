@@ -6829,6 +6829,9 @@ impl BudRegistry {
                         "codec_name": bud_codec::registry::entry(o.record.codec).map_or("unknown", |row| row.name),
                         "symbols_per_segment": o.record.symbols_per_segment,
                         "class": o.record.class.name(),
+                        // A volume: what the chain keeps of its members.
+                        "members": self.volume(key).map(|v| v.set),
+                        "members_live": self.volume(key).map(super::registry::VolumeEntry::live_members),
                         "placement_rule": o.record.placement_rule,
                         "segments": Segmentation::new(o.record.object_len, &o.record.profile).map_or(0, |s| s.count()),
                         "segments_root": hex::encode(o.record.segments_root),

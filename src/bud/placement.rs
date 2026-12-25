@@ -803,7 +803,7 @@ mod tests {
         // largest f shares are at least ceil((k + 2) / (n - f)) each.
         for n in 4..=160u32 {
             for f in 1..=(n - 1) / 3 {
-                for k in [1, 2, 3, 17, 90, 361, 1000, 4095, 4096] {
+                for k in [1u32, 2, 3, 17, 90, 361, 1000, 4095, 4096] {
                     let least =
                         u64::from(k + 2) + u64::from(f) * u64::from((k + 2).div_ceil(n - f));
                     assert_eq!(uneven_shares(n, k, f).total, least, "{n} {k} {f}");
@@ -1050,14 +1050,28 @@ mod tests {
         holders.push(holder(9, Class::Mobile, 0));
         let dir = Directory::new(holders);
         let exclude: Vec<[u8; 32]> = (1..=4u8).map(|b| [b; 32]).collect();
-        let h = renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Full, &exclude).unwrap();
+        let h = renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Full, &exclude, &|_| {
+            true
+        })
+        .unwrap();
         assert_eq!(h.address, [5; 32]);
-        let m = renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Mobile, &exclude).unwrap();
+        let m = renewal_holder(
+            &[1; 32],
+            &[2; 32],
+            0,
+            &dir,
+            Class::Mobile,
+            &exclude,
+            &|_| true,
+        )
+        .unwrap();
         assert_eq!(m.address, [9; 32]);
         let mut all = exclude.clone();
         all.push([5; 32]);
         all.push([9; 32]);
-        assert!(renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Mobile, &all).is_none());
+        assert!(
+            renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Mobile, &all, &|_| true).is_none()
+        );
         assert_eq!(
             dir.get_custodian(&[9; 32]).map(|h| h.class),
             Some(Class::Mobile)

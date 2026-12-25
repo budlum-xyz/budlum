@@ -105,7 +105,8 @@
   "bud": {
     "limits": {
       "max_object_bytes": 17179869184,
-      "volume_bytes": 4194304,
+      "volume_bytes": 11923456,
+      "volume_member_max_bytes": 1048576,
       "upload_session_secs": 21600,
       "sessions_per_account": 4,
       "daily_upload_bytes_per_account": 68719476736,
@@ -117,7 +118,8 @@
       "price_per_gib_year": 1000000,
       "min_fee": 1000,
       "epochs_per_day": 8640,
-      "reference_share_ppm": 100000
+      "reference_share_ppm": 100000,
+      "volume_member_min_fee": 10
     },
     "audit": {
       "full_window_secs": 1200,

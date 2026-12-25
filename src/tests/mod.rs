@@ -206,6 +206,8 @@ pub mod validator_classes;
 // The B.U.D. storage door end to end.
 #[cfg(test)]
 pub mod bud_door;
+#[cfg(test)]
+pub mod bud_volumes;
 
 // B.U.D. content facts, mirrors and deletion notices.
 #[cfg(test)]

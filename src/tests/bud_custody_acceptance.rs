@@ -612,6 +612,7 @@ mod repair_duty {
             height,
             blocks_per_epoch: BLOCKS_PER_EPOCH,
             lane_bytes: crate::mempool::pool::DEFAULT_DUTY_BLOCK_BYTES,
+            batches: 1,
         }
     }
 

@@ -503,5 +503,5 @@ evidence = "storage_mirror_is_closed_on_testnet"
 
 [[feature]]
 id = "small_object_volumes"
-state = "closed"
-evidence = "small_object_volumes_is_closed_on_testnet"
+state = "open"
+evidence = "small_object_volumes_is_open_on_testnet"

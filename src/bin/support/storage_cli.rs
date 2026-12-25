@@ -54,6 +54,8 @@ use std::time::{Duration, Instant};
 
 #[path = "storage_composite.rs"]
 mod composite_put;
+#[path = "storage_members.rs"]
+mod members;
 #[path = "storage_qr.rs"]
 mod qr;
 #[path = "storage_refs.rs"]
@@ -123,6 +125,12 @@ pub(super) enum StorageAction {
         /// most, for a public upload longer than one codec block (0: none).
         #[arg(long, default_value_t = 256 << 20)]
         ref_budget: u64,
+    },
+    /// Small files that share one placed segment, through a gateway's ticket
+    /// or in this wallet's own volumes.
+    Volume {
+        #[command(subcommand)]
+        action: members::VolumeAction,
     },
     /// Train a shared dictionary for one class of small public objects from
     /// sample files, and write it out to publish with `put --public`.
@@ -543,6 +551,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             }
             put(&mut s, file, &how, &name, kind)
         }
+        StorageAction::Volume { action } => members::run(rpc_url, action),
         StorageAction::Dictionary {
             class,
             out,
@@ -1717,20 +1726,23 @@ impl Session {
         hex::encode(self.key.address().0)
     }
 
+    /// The nonce the next transaction of this run is sent with.
+    fn nonce(&self) -> Result<u64, String> {
+        if let Some(n) = self.next_nonce {
+            return Ok(n);
+        }
+        let value = rpc_call(
+            &self.rpc,
+            "bud_getNonce",
+            json!([self.key.address().to_hex()]),
+        )?;
+        parse_rpc_u64(&value, "bud_getNonce")
+    }
+
     /// Sign and send a transaction of `tx_type` carrying `data`, at the next
     /// nonce of this run.
     fn send(&mut self, tx_type: TransactionType, data: Vec<u8>) -> Result<String, String> {
-        let nonce = match self.next_nonce {
-            Some(n) => n,
-            None => {
-                let value = rpc_call(
-                    &self.rpc,
-                    "bud_getNonce",
-                    json!([self.key.address().to_hex()]),
-                )?;
-                parse_rpc_u64(&value, "bud_getNonce")?
-            }
-        };
+        let nonce = self.nonce()?;
         let mut tx = v5_template(tx_type, 0, self.fee);
         tx.data = data;
         let hash = send_v5_hash(&self.rpc, &self.key, tx, Some(nonce))?;

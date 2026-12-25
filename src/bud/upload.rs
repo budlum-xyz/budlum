@@ -750,7 +750,7 @@ const fn max_two_segment_memory_bytes(profile: &Profile) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::super::params::BudParams;
-    use super::super::pipeline::prepare_public_upload;
+    use super::super::pipeline::{committed_symbols, prepare_public_upload};
     use super::super::registry::Registered;
     use super::*;
 

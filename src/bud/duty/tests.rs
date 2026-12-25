@@ -100,6 +100,7 @@ fn at(height: u64) -> DutyAt {
         height,
         blocks_per_epoch: 50,
         lane_bytes: crate::mempool::pool::DEFAULT_DUTY_BLOCK_BYTES,
+        batches: 1,
     }
 }
 
@@ -174,49 +175,35 @@ fn an_open_audit_is_answered_from_the_store_and_the_chain_takes_it() {
 
 #[test]
 fn the_duty_loop_sends_one_duty_transaction_and_waits_for_it() {
-    let tx = |n: u8| BudTx::CustodyAckBatch {
-        objects: vec![[n; 32]],
+    let sent = |n: u8, nonce: u64| DutyStep::Send {
+        txs: DutyTask::Ack(vec![[n; 32]]).send().into_iter().collect(),
+        nonce,
     };
     let plan_of = |n: u8| DutyPlan {
         tasks: vec![DutyTask::Ack(vec![[n; 32]])],
         ..DutyPlan::default()
     };
     let mut w = DutyWorker::new();
-    assert_eq!(
-        w.step(10, 7, &plan_of(1)),
-        DutyStep::Send {
-            tx: Box::new(tx(1)),
-            nonce: 7
-        }
-    );
+    assert_eq!(w.step(10, 7, &plan_of(1), 1), sent(1, 7));
     w.sent(7, 10);
     // The same block again does nothing.
-    assert_eq!(w.step(10, 7, &plan_of(1)), DutyStep::Idle);
+    assert_eq!(w.step(10, 7, &plan_of(1), 1), DutyStep::Idle);
     // Blocks pass without it: the worker waits, sending nothing else.
     for h in 11..10 + PENDING_TIMEOUT_BLOCKS {
-        assert_eq!(w.step(h, 7, &plan_of(2)), DutyStep::Wait, "height {h}");
+        assert_eq!(w.step(h, 7, &plan_of(2), 1), DutyStep::Wait, "height {h}");
     }
     // It lands: the chain's nonce moves past it, and the next duty goes.
-    assert_eq!(
-        w.step(30, 8, &plan_of(2)),
-        DutyStep::Send {
-            tx: Box::new(tx(2)),
-            nonce: 8
-        }
-    );
+    assert_eq!(w.step(30, 8, &plan_of(2), 1), sent(2, 8));
     w.sent(8, 30);
     // A duty transaction the pool dropped stops being waited for.
-    assert_eq!(w.step(31, 8, &plan_of(3)), DutyStep::Wait);
+    assert_eq!(w.step(31, 8, &plan_of(3), 1), DutyStep::Wait);
     assert_eq!(
-        w.step(30 + PENDING_TIMEOUT_BLOCKS, 8, &plan_of(3)),
-        DutyStep::Send {
-            tx: Box::new(tx(3)),
-            nonce: 8
-        }
+        w.step(30 + PENDING_TIMEOUT_BLOCKS, 8, &plan_of(3), 1),
+        sent(3, 8)
     );
     // No duty, no transaction.
     let mut idle = DutyWorker::new();
-    assert_eq!(idle.step(1, 0, &DutyPlan::default()), DutyStep::Idle);
+    assert_eq!(idle.step(1, 0, &DutyPlan::default(), 1), DutyStep::Idle);
     assert!(idle.pending().is_none());
 }
 

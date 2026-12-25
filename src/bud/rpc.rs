@@ -742,7 +742,24 @@ impl BudRpcService {
                             .map_err(|e| format!("{e:?}"))?,
                     );
                 }
-                serde_json::to_value(plan).map_err(|e| e.to_string())
+                let mut answer = serde_json::to_value(plan).map_err(|e| e.to_string())?;
+                // The same bytes as a volume of `members`.
+                if let Some(members) = params.get("members").and_then(Value::as_u64) {
+                    let members = u32::try_from(members)
+                        .map_err(|_| String::from("invalid `members`: too many"))?;
+                    let fee = registry
+                        .planned_volume_fee(
+                            (object_len, members),
+                            class,
+                            view.epoch,
+                            lifetime_epochs,
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                    if let Some(map) = answer.as_object_mut() {
+                        map.insert("volume_fee_atoms".to_owned(), json!(fee));
+                    }
+                }
+                Ok(answer)
             }
             "bud_storageGetLineage" => {
                 let nfts = view

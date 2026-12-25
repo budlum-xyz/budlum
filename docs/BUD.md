@@ -83,7 +83,8 @@ whole of it.
  a proven symbol root, or a segment recovered from candidates whose committed
  symbol space codes again to a segment root under the record's segments root.
  A viewer calls `pipeline::verify_object_symbols` on what it collected, and
- `view_public`, `view_sealed` and the volume viewers decode only what passed.
+ `view_public` and `view_sealed` decode only what passed. A volume member is
+ checked against its volume's member root (see "Shared volumes").
  The optical path recovers candidate segments and keeps them only when the
  joined object is the record's commitment. Encoding refuses an object whose
  flags and optional fields disagree.
@@ -1115,7 +1116,7 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageGetPartyRecords` | a party record (`record`) or every record an address is a party to (`address`): its session, parties, heads, confirmations, registration, confirmation window and end epochs, and the NFTs bound to it |
 | `bud_storageGetCatalog` | where a wallet catalog stands: the owner and the latest catalog object of a catalog tag |
 | `bud_storageGetBoard` | the Key Release Board for one grant tag: the members a board capsule must name under the current epoch seed, their receive keys, and the consumption once claimed |
-| `bud_storagePlan` | for a length and one lifetime (`lifetime_epochs`, `lifetime_days` or `lifetime_secs`, rounded up to whole epochs): the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta, with the chain's limits, lifetime floor, epoch length and capacity left; clients code within the limits it names |
+| `bud_storagePlan` | for a length and one lifetime (`lifetime_epochs`, `lifetime_days` or `lifetime_secs`, rounded up to whole epochs): the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta, with the chain's limits, lifetime floor, epoch length and capacity left; with `members`, the fee of the same bytes as a volume; clients code within the limits it names |
 | `bud_storageFindBase` | for a 24-byte sketch: the bases that share a super-feature with it, most shared first, with their lengths, end of life and dependents |
 | `bud_storageGetRetirement` | a retiring base: its kind, start, burning NFT, successor, whether it is overdue, the dependents still to move with the worker each has after `elapsed_blocks`, the rebases so far, the moves `CompleteRetire` must prove and the checkpoint epochs |
 | `bud_storageResolveLink` | an Embedded Link (32 hex digits or its 24-character Base45 text): the live public object it names, its content digest and lengths, and whether it fits a Single Frame |
@@ -1123,6 +1124,9 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageGetSymbols` | proven symbols of one segment, each with its custody proof |
 | `bud_storageGetContent` | a paid public decode, refused for sealed objects |
 | `bud_storageGetText` | a line range of public text, at most 10 000 lines |
+| `bud_storageGetTicket` | an open upload ticket: owner, gateway, class, terms, atoms left, end epoch and the total signed so far; with `len` and `lifetime_epochs`, the next member's price and the total to sign for it |
+| `bud_storagePutMember` | takes one small open object into the gateway's next volume, paid by a ticket and a signed total |
+| `bud_storageGetMember`, `bud_storageFindMember` | a volume member by `volume` and `index`, or by `content_id` from the node's own index: its row, content digest, path to the member root and the source symbols that cover it |
 | `bud_storagePrepareBurn`, `bud_storagePrepareRenew` | unsigned transaction bodies for the wallet to sign |
 
 Writes are ordinary signed transactions (`BudTx`). Shares reach their holders
@@ -1239,6 +1243,53 @@ one an hour after its delivery. The tests: `a_gateway_upload_reaches_every_first
 `a_full_delivery_queue_refuses_new_sessions`, `a_failed_push_is_sent_again`
 and `gateway_upload_is_open_on_testnet`.
 
+### Shared volumes
+
+An object of at most one mebibyte need not be placed on its own. It can be a
+member of a volume (`src/bud/volume.rs`): a public object of one segment that
+starts with a member table and holds the joined members in blocks of 64 KiB,
+each coded alone. The chain keeps the volume's record, the Merkle root of its
+members and, once a member is deleted, one bit a member
+(`src/bud/registry/volumes.rs`). The table holds no content digest; the leaf
+of a member binds its owner, length, flags and content digest, so a reader
+checks one member with one path.
+
+A wallet has two ways in. With an upload ticket
+(`src/bud/registry/tickets.rs`) it prepays a gateway and signs a running total
+for each small file; the gateway sends no transaction per file and redeems the
+ticket once, with the last total. What is not collected comes back, also when
+the ticket's seven days run out. Or the wallet packs its own files into a
+volume it registers itself; only there may members be sealed.
+
+A gateway runs with `[gateway] key_file` (`--gateway-key-file`). Its desk
+(`src/bud/volume_desk.rs`) sorts members by class and by the thirty-day bucket
+their lifetime ends in, closes a volume when it is full or its epoch ends, and
+registers, delivers and compacts it (`src/network/volume_duty.rs`). Members
+that wait for their registration live in the gateway's memory: if it stops
+before that, they are lost and must be sent again. The mainnet refuses the key
+on disk, so the desk does not run there.
+
+The volume pays for its placed bytes until its bucket ends, and at least
+`fees.volume_member_min_fee` a member. A gateway charges each member its part
+of a full volume, so a volume that closes half empty costs the gateway the
+difference.
+
+A member is deleted by the owner its row names or by the holder of the NFT
+bound to it. When less than half of a volume's bytes are live, its owner moves
+the live members to a new volume: the chain rebuilds the new root from the old
+leaves, content digests stay, and bound NFTs follow.
+
+```bash
+bud storage volume ticket --key-file me.json --gateway <address> --max-fee 500000
+bud storage volume put    --key-file me.json --ticket <ticket> post.json photo.webp
+bud storage volume get    --key-file me.json --content <digest> --out post.json
+bud storage volume batch  --key-file me.json --name notes a.txt b.txt
+bud storage volume get    --key-file me.json --volume notes --file a.txt --out a.txt
+```
+
+The tests: `src/bud/volume_tests.rs`, `src/tests/bud_volumes.rs` and
+`small_object_volumes_is_open_on_testnet`.
+
 ### Sites
 
 `bud bns publish-site --name <label>.bud --path <dir>` uploads every file of
@@ -1348,12 +1399,9 @@ One-to-many open broadcast is closed. `src/bud/live_broadcast.rs` holds a
 broadcast driver and a gateway door, and no RPC method, network protocol or
 command serves them (`live_stream_is_closed_on_testnet`).
 
-Two more rows are closed for the same reason: the storage mirror attestation
+One more row is closed for the same reason: the storage mirror attestation
 of `src/bud/app_bundle.rs` is accepted by no door
-(`storage_mirror_is_closed_on_testnet`), and the aggregation volumes of
-`src/bud/volume.rs`, which would share one placed segment among small
-objects, are built by no upload path or transaction; a small object is
-placed on its own (`small_object_volumes_is_closed_on_testnet`).
+(`storage_mirror_is_closed_on_testnet`).
 
 ### Party custody: messages and calls between validators
 

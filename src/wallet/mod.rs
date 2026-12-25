@@ -276,6 +276,38 @@ impl PolicyKey {
     /// A key file that cannot be written, a spent tree, or a component that
     /// cannot sign.
     pub fn sign(&self, tx: &mut crate::core::transaction::Transaction) -> Result<(), String> {
+        self.spend(|signer, leaf, rnd| {
+            tx.from = self.address;
+            tx.sign_v9(signer, leaf, rnd)
+        })
+    }
+
+    /// Sign the digest of an upload ticket's total
+    /// (`crate::bud::registry::TicketClaim::digest`): the policy keys and
+    /// the signature, encoded as `CloseUploadTicket` carries them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sign`].
+    pub fn sign_ticket(&self, digest: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        self.spend(|signer, leaf, rnd| {
+            let signature = signer
+                .sign(crate::crypto::ctx::UPLOAD_TICKET_V1, digest, leaf, rnd)
+                .map_err(|e| e.to_string())?;
+            Ok((signer.keys().encode(), signature.encode()))
+        })
+    }
+
+    /// Run `sign` with the next leaf, after the key file has recorded it
+    /// spent.
+    fn spend<T>(
+        &self,
+        sign: impl FnOnce(
+            &mut crate::crypto::auth_policy::PolicySigner,
+            u32,
+            &[u8; 32],
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut state = self
             .state
             .lock()
@@ -297,8 +329,7 @@ impl PolicyKey {
             use rand::Rng;
             rand::rng().fill_bytes(&mut rnd);
         }
-        tx.from = self.address;
-        tx.sign_v9(&mut state.signer, leaf, &rnd)
+        sign(&mut state.signer, leaf, &rnd)
     }
 }
 
@@ -478,6 +509,18 @@ impl SigningKey {
         }
         match self {
             Self::Policy(key) => key.sign(tx),
+        }
+    }
+
+    /// Sign the digest of an upload ticket's total: see
+    /// [`PolicyKey::sign_ticket`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sign`].
+    pub fn sign_ticket(&self, digest: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        match self {
+            Self::Policy(key) => key.sign_ticket(digest),
         }
     }
 }

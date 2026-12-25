@@ -95,32 +95,6 @@ fn storage_mirror_is_closed_on_testnet() {
     }
 }
 
-/// Small objects are placed as objects of their own: the aggregation
-/// volume and its upload and view helpers exist, and no transaction, upload
-/// path or command builds a volume.
-#[test]
-fn small_object_volumes_is_closed_on_testnet() {
-    let roots = ["src", "crates"];
-    for needle in [
-        "prepare_volume_upload",
-        "verify_volume_symbols",
-        "AggregationVolume",
-    ] {
-        let users: Vec<String> = files_naming(&roots, needle)
-            .into_iter()
-            .filter(|f| {
-                !matches!(
-                    f.as_str(),
-                    "src/bud/pipeline.rs" | "src/bud/volume.rs" | "src/bud/mod.rs"
-                )
-            })
-            .collect();
-        assert!(users.is_empty(), "{needle} is used by {users:?}");
-    }
-    let tx = include_str!("../bud/tx.rs");
-    assert!(!tx.contains("Volume"), "a transaction registers a volume");
-}
-
 /// Parties behind NAT cannot meet: the network layer carries no relay,
 /// hole punching or reachability probe, so a session needs both nodes
 /// directly reachable.

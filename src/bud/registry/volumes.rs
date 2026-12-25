@@ -220,8 +220,42 @@ impl BudRegistry {
     ///
     /// [`RegistryError::FeeOverflow`].
     pub fn full_volume_fee(&self, class: Durability, epochs: u64) -> Result<u64, RegistryError> {
+        self.placed_fee(self.params.limits.volume_bytes, class, epochs)
+    }
+
+    /// What a volume of `object_len` bytes and `members` costs when it is
+    /// registered at `epoch` for `lifetime_epochs`: [`Self::volume_fee`]
+    /// before there is a record.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::volume_fee`].
+    pub fn planned_volume_fee(
+        &self,
+        (object_len, members): (u64, u32),
+        class: Durability,
+        epoch: u64,
+        lifetime_epochs: u64,
+    ) -> Result<u64, RegistryError> {
+        let end = self.volume_end(epoch, lifetime_epochs)?;
+        let placed = self.placed_fee(object_len, class, end.saturating_sub(epoch))?;
+        Ok(placed.max(self.member_floor(members)?))
+    }
+
+    fn member_floor(&self, members: u32) -> Result<u64, RegistryError> {
+        u64::from(members)
+            .checked_mul(self.params.fees.volume_member_min_fee)
+            .ok_or(RegistryError::FeeOverflow)
+    }
+
+    fn placed_fee(
+        &self,
+        object_len: u64,
+        class: Durability,
+        epochs: u64,
+    ) -> Result<u64, RegistryError> {
         let placed = FeeRecord::from_layout(
-            self.params.limits.volume_bytes,
+            object_len,
             &super::super::limits::Profile::P0,
             Some(&self.uneven_for(class)),
         );
@@ -245,10 +279,7 @@ impl BudRegistry {
             &self.params.fee_schedule(),
         )
         .map_err(fee_error)?;
-        let floor = u64::from(members)
-            .checked_mul(self.params.fees.volume_member_min_fee)
-            .ok_or(RegistryError::FeeOverflow)?;
-        Ok(placed.max(floor))
+        Ok(placed.max(self.member_floor(members)?))
     }
 
     /// Refuse a record or a member set no volume can have.

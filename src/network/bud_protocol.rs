@@ -512,6 +512,7 @@ mod tests {
             segments_root: segments_root(&[symbol_root(&leaves)]),
             segments: 1,
             symbols_per_segment: 4,
+            tail_symbols: 0,
             spaces: Vec::new(),
         };
         (syms, leaves, roots)
@@ -679,6 +680,7 @@ mod tests {
             segments_root: [0xAB; 32],
             segments: 1,
             symbols_per_segment: 10,
+            tail_symbols: 0,
             spaces: vec![SegmentSpace {
                 segment: 0,
                 root: symbol_root(&leaves),

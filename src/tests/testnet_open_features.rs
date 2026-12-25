@@ -412,6 +412,73 @@ fn gateway_upload_is_open_on_testnet() {
 }
 
 #[test]
+fn small_object_volumes_is_open_on_testnet() {
+    use crate::bud::limits::BudLimits;
+    use crate::bud::placement::Durability;
+    use crate::bud::registry::{TicketClaim, TicketTerms};
+    use crate::bud::rpc::BUD_RPC_METHODS;
+    use crate::bud::volume::{OpenVolume, VolumeBuilder, ZstdBlocks};
+    for method in [
+        "bud_storageGetTicket",
+        "bud_storagePutMember",
+        "bud_storageGetMember",
+        "bud_storageFindMember",
+    ] {
+        assert!(BUD_RPC_METHODS.contains(&method), "{method} is served");
+    }
+    let params = crate::bud::params::BudParams::TESTNET;
+    assert!(
+        params.custody_rule_2_at(0),
+        "volumes open with custody rule 2, and the testnet is born with it"
+    );
+    let me = [5u8; 32];
+    let mut builder = VolumeBuilder::new(me, true, &BudLimits::TESTNET, Box::new(ZstdBlocks));
+    builder.push(me, false, b"a small post").unwrap();
+    let built = builder.finish().unwrap();
+    let plan = crate::bud::pipeline::SpacePlan::of(
+        &crate::bud::limits::Profile::P0,
+        &params,
+        0,
+        Durability::Kale,
+    )
+    .unwrap();
+    let record = crate::bud::pipeline::prepare_volume(&built.content, plan)
+        .unwrap()
+        .record;
+    let volume = record.commitment;
+    let member = OpenVolume::open(&built.content, &ZstdBlocks)
+        .unwrap()
+        .proof(0)
+        .unwrap();
+    admitted(vec![
+        BudTx::OpenUploadTicket {
+            terms: TicketTerms {
+                max_bytes: 1 << 20,
+                lifetime_epochs: 100,
+                class: Durability::Kale,
+                gateway: [7; 32],
+                max_fee: 1_000,
+            },
+            nonce: 0,
+        },
+        BudTx::RegisterVolume {
+            record,
+            members: built.set,
+            lifetime_epochs: 100,
+            gateway: None,
+            max_fee: None,
+        },
+        BudTx::DeleteMember { volume, member },
+        BudTx::CloseUploadTicket {
+            ticket: [1; 32],
+            claim: TicketClaim::Members(1),
+            keys: vec![1],
+            signature: vec![1],
+        },
+    ]);
+}
+
+#[test]
 fn site_publishing_is_open_on_testnet() {
     use crate::bud::content_id::ContentId;
     use crate::bud::content_ref::ContentRef;

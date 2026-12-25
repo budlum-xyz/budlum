@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
 use crate::bud::custody::{segments_root, symbol_leaves, symbol_root};
 #[cfg(test)]
-use crate::bud::custody::{verify_symbol_root_path, PathStep};
+use crate::bud::custody::{symbol_leaf, verify_symbol_root_path, PathStep};
 use crate::bud::limits::Profile;
 use crate::bud::meter::Meter;
 #[cfg(test)]
