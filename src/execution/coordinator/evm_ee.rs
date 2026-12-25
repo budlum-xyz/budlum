@@ -198,6 +198,16 @@ fn target_collides_with_native_alias(host: &dyn HostRead, addr20: &[u8; 20]) -> 
     host.read(&alias_ns, &probe).ok().flatten().is_some()
 }
 
+/// Whether `addr20` is one of Ethereum's own precompiles, `0x01` to `0x11`.
+///
+/// This environment has none of them. As plain empty accounts they answered
+/// every call with success and no data: a contract that hashes through `0x02`
+/// or checks a signature through `0x01` went on with whatever its memory held.
+fn is_ethereum_precompile(addr20: &[u8; 20]) -> bool {
+    let [zeros @ .., last] = addr20;
+    zeros.iter().all(|b| *b == 0) && (0x01..=0x11).contains(last)
+}
+
 fn storage_key(addr: &[u8; 20], slot: &[u8; 32]) -> [u8; 52] {
     let mut k = [0u8; 52];
     if let Some(a) = k.get_mut(..20) {
@@ -2559,6 +2569,10 @@ fn step_evm_frame(
                         return Err(());
                     }
                     if val_u128 > 0 {
+                        // As in a deploy: a token has no way to pay value out.
+                        if decode_std_evm_token_code(&init).is_some() {
+                            return Err(());
+                        }
                         let from_id = EeIdentity {
                             ee: EeId::EVM,
                             id: self_addr.to_vec(),
@@ -2920,6 +2934,12 @@ fn prepare_evm_target(
         }
         let (st, out) = invoke_uol_precompile(ctx.height, caller20, input, is_static, host)?;
         return Ok(PreparedTarget::Finished(st, out));
+    }
+    if is_ethereum_precompile(code_addr) {
+        return Ok(PreparedTarget::Finished(
+            OutcomeStatus::Revert,
+            b"Ethereum precompile not available".to_vec(),
+        ));
     }
     let code = load_contract_code(host, code_addr)?;
     if code.is_empty() {
@@ -4373,6 +4393,75 @@ mod tests {
             run(EeCallKind::Deploy, [0x68; 20], 0, &token_code),
             OutcomeStatus::Success
         );
+    }
+
+    /// A deploy refused value for a token and `CREATE` did not: the BUD went to
+    /// a contract that can never pay it out.
+    #[test]
+    fn a_token_made_with_create_refuses_value() {
+        let creator = [0x71; 20];
+        let token_code = encode_std_evm_token_code(&StdEvmTokenSpec {
+            standard: AssetStandard::Fungible,
+            name: String::from("T"),
+            symbol: String::from("T"),
+            decimals: 6,
+            initial_holder: [0x01; 20],
+            initial_supply_or_token_id: 1_000,
+            base_uri: String::new(),
+        })
+        .unwrap();
+        // Creates a contract from the calldata and returns its address.
+        let create_with = |value: u8, init: &[u8]| {
+            let mut host = MemoryHost::new(50_000_000);
+            host.balances.insert(
+                EeIdentity {
+                    ee: EeId::EVM,
+                    id: creator.to_vec(),
+                },
+                777,
+            );
+            let mut code = vec![0x36, 0x5f, 0x5f, 0x37, 0x36, 0x5f];
+            push1(&mut code, value);
+            code.extend_from_slice(&[0xf0, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]);
+            deploy(&mut host, creator, code);
+            let out = call(&mut host, creator, init.to_vec());
+            assert_eq!(out.status, OutcomeStatus::Success);
+            !out.output.iter().all(|b| *b == 0)
+        };
+        assert!(!create_with(5, &token_code));
+        assert!(create_with(0, &token_code));
+        assert!(create_with(5, &[0x00]));
+    }
+
+    /// Ethereum's precompiles are not here, and a call to one used to succeed
+    /// with no data.
+    #[test]
+    fn a_call_to_an_absent_ethereum_precompile_fails() {
+        for (last, status) in [
+            (0x01, OutcomeStatus::Revert),
+            (0x02, OutcomeStatus::Revert),
+            (0x11, OutcomeStatus::Revert),
+            (0x12, OutcomeStatus::Success),
+        ] {
+            let mut host = MemoryHost::new(1_000_000);
+            let mut target = [0u8; 20];
+            target[19] = last;
+            let out = call(&mut host, target, vec![0xAB; 32]);
+            assert_eq!(out.status, status, "0x{last:02x}");
+            // A contract that asks sees the call fail.
+            let asker = [0x72; 20];
+            let mut code = vec![0x5f, 0x5f, 0x5f, 0x5f];
+            push20(&mut code, target);
+            code.extend_from_slice(&[0x61, 0xff, 0xff, 0xfa, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]);
+            deploy(&mut host, asker, code);
+            let seen = call(&mut host, asker, Vec::new());
+            assert_eq!(
+                seen.output,
+                U256Word::from_u64(u64::from(status == OutcomeStatus::Success))
+                    .0
+                    .to_vec()
+            );
+        }
     }
 
     /// The holder of a UOL row is as long as the sender writes it, and every
