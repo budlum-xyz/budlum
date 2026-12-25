@@ -277,6 +277,13 @@ fn map_host_err(err: HostError) -> StepErr {
     }
 }
 
+/// Whether `addr` is one of the framework's own, `0x0` to `0xf`: nobody signs
+/// for them, so BUD sent there is lost.
+fn is_framework_address(addr: &[u8; 32]) -> bool {
+    let [zeros @ .., last] = addr;
+    zeros.iter().all(|b| *b == 0) && *last < 0x10
+}
+
 impl MoveWorker {
     #[allow(clippy::too_many_arguments)]
     fn execute_framework_entry(
@@ -312,6 +319,11 @@ impl MoveWorker {
                     .ok_or_else(|| StepErr::Revert("missing octas amount argument".to_string()))
                     .and_then(|b| decode_u64_le(b, "octas").map_err(StepErr::Revert))?;
                 if octas > 0 {
+                    if is_framework_address(&recipient) {
+                        return Err(StepErr::Revert(
+                            "Move transfer recipient cannot be a framework address".into(),
+                        ));
+                    }
                     let attos = u128::from(octas).saturating_mul(ATTO_PER_OCTA);
                     host.bud_transfer(&move_identity(signer), &move_identity(recipient), attos)
                         .map_err(map_host_err)?;
@@ -519,9 +531,9 @@ impl MoveWorker {
                         .unwrap_or_default();
                 }
                 MoveOp::TransferOctas { recipient, octas } => {
-                    if *recipient == [0u8; 32] {
+                    if is_framework_address(recipient) {
                         return Err(StepErr::Revert(
-                            "Move transfer recipient cannot be zero".into(),
+                            "Move transfer recipient cannot be a framework address".into(),
                         ));
                     }
                     if *octas > 0 {
@@ -617,6 +629,20 @@ impl MoveWorker {
                 };
             }
         };
+
+        // A module is published under its signer, so the target of a deployment
+        // is nobody's account, and neither is an address of the framework: the
+        // value the host moved there could never leave. A revert gives it back.
+        if call.value.0 > 0
+            && (call.kind == EeCallKind::Deploy
+                || caller_address32(&call.target).is_ok_and(|addr| is_framework_address(&addr)))
+        {
+            return EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"VALUE_NOT_ACCEPTED".to_vec(),
+                gas_used: 0,
+            };
+        }
 
         let mut journal = MoveJournal::default();
         let mut logs = Vec::new();
@@ -1085,6 +1111,16 @@ mod tests {
         .unwrap();
         let mut call = make_call(sender, FRAMEWORK_ADDRESS, input);
         call.value = BudAmount(20 * ATTO_PER_OCTA);
+        // Value to the framework itself, or with a deployment, would be lost.
+        for kind in [EeCallKind::Call, EeCallKind::Deploy] {
+            call.kind = kind;
+            let out = MoveWorker::new()
+                .execute(&sample_ctx(), &call, &mut host)
+                .unwrap();
+            assert_eq!(out.output, b"VALUE_NOT_ACCEPTED");
+        }
+        call.kind = EeCallKind::Call;
+        call.target = move_identity([0x77; 32]);
         let out = MoveWorker::new()
             .execute(&sample_ctx(), &call, &mut host)
             .unwrap();

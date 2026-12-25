@@ -164,6 +164,31 @@ fn svm_account_exists(host: &dyn HostRead, pubkey: &[u8; 32]) -> Result<bool, Ho
     Ok(host.read(&ns, pubkey)?.is_some())
 }
 
+/// Whether BUD held by `pubkey` could ever leave it again. Only the account a
+/// call comes from pays here, and a program, a mint or a token account makes
+/// no calls.
+fn can_spend(host: &dyn HostRead, pubkey: &[u8; 32]) -> Result<bool, HostError> {
+    let built_in = [
+        SYSTEM_PROGRAM_ID,
+        SPL_TOKEN_PROGRAM_ID,
+        SPL_TOKEN_2022_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID,
+        MEMO_PROGRAM_ID,
+        BPF_LOADER_UPGRADEABLE_ID,
+        UNIVERSAL_CALL_PROGRAM_ID,
+        VOTE_PROGRAM_ID,
+        STAKE_PROGRAM_ID,
+    ];
+    if built_in.contains(pubkey) {
+        return Ok(false);
+    }
+    Ok(read_svm_account_checked(host, pubkey)?.is_none_or(|acct| {
+        !acct.executable
+            && acct.owner != SPL_TOKEN_PROGRAM_ID
+            && acct.owner != SPL_TOKEN_2022_PROGRAM_ID
+    }))
+}
+
 fn write_svm_account(
     host: &mut dyn HostApi,
     pubkey: &[u8; 32],
@@ -396,6 +421,12 @@ fn handle_system_program(
                     .unwrap_or([0; 8]),
             );
             let to_pk = to.pubkey;
+            if lamports > 0 && !can_spend(host, &to_pk).map_err(map_svm_host_err)? {
+                return Err((
+                    OutcomeStatus::Revert,
+                    String::from("Transfer destination cannot spend BUD"),
+                ));
+            }
             if lamports > 0 {
                 let attos = u128::from(lamports).saturating_mul(ATTOS_PER_LAMPORT);
                 host.bud_transfer(
@@ -721,6 +752,17 @@ impl SvmWorker {
                 gas_used: 0,
             };
         };
+
+        // Whatever a call reaches here is a program, and no program of this
+        // worker can pay BUD out: what the host moved to it would stay there.
+        // A revert gives it back.
+        if call.value.0 > 0 {
+            return EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"VALUE_NOT_ACCEPTED".to_vec(),
+                gas_used: 0,
+            };
+        }
 
         if target_pk == VOTE_PROGRAM_ID || target_pk == STAKE_PROGRAM_ID {
             return EeOutcome {
@@ -2043,10 +2085,11 @@ mod tests {
         assert_eq!(run_out.status, OutcomeStatus::Success);
     }
 
-    /// The host moves the value of a call before the worker runs; the worker
-    /// moved it a second time.
+    /// The host moves the value of a call before the worker runs. No program
+    /// here can pay it out again, so a call that carries some is refused, and
+    /// the worker itself moves nothing.
     #[test]
-    fn the_worker_does_not_move_the_value_of_a_call_again() {
+    fn a_call_or_deployment_with_value_is_refused() {
         let id = |byte: u8| EeIdentity {
             ee: EeId::SVM,
             id: vec![byte; 32],
@@ -2058,7 +2101,7 @@ mod tests {
             (EeCallKind::Deploy, minimal_sbpf_ok_program()),
             (EeCallKind::Call, b"paid".to_vec()),
         ] {
-            let call = EeCall {
+            let mut call = EeCall {
                 kind,
                 caller: id(0x11),
                 target: id(0x77),
@@ -2069,8 +2112,47 @@ mod tests {
                 tx_hash: [0x08; 32],
             };
             let out = SvmWorker.execute(&test_ctx(), &call, &mut host).unwrap();
+            assert_eq!(out.status, OutcomeStatus::Revert);
+            assert_eq!(out.output, b"VALUE_NOT_ACCEPTED");
+            call.value = BudAmount(0);
+            let out = SvmWorker.execute(&test_ctx(), &call, &mut host).unwrap();
             assert_eq!(out.status, OutcomeStatus::Success);
             assert_eq!(host.balances, before);
+        }
+
+        // A transfer to the program, or to a built-in one, is refused as well.
+        for (to, status) in [
+            ([0x77; 32], OutcomeStatus::Revert),
+            (SPL_TOKEN_PROGRAM_ID, OutcomeStatus::Revert),
+            ([0x78; 32], OutcomeStatus::Success),
+        ] {
+            let mut data = 2u32.to_le_bytes().to_vec();
+            data.extend_from_slice(&1u64.to_le_bytes());
+            let meta = |pubkey, is_signer| SvmAccountMeta {
+                pubkey,
+                is_signer,
+                is_writable: true,
+            };
+            let ix = SvmInstructionEnvelope {
+                accounts: vec![meta([0x11; 32], true), meta(to, false)],
+                data,
+            };
+            host.balances.insert(id(0x11), ATTOS_PER_LAMPORT);
+            let call = EeCall {
+                kind: EeCallKind::Call,
+                caller: id(0x11),
+                target: EeIdentity {
+                    ee: EeId::SVM,
+                    id: SYSTEM_PROGRAM_ID.to_vec(),
+                },
+                value: BudAmount(0),
+                input: serde_json::to_vec(&ix).unwrap(),
+                gas_limit: 100_000,
+                depth: 0,
+                tx_hash: [0x08; 32],
+            };
+            let out = SvmWorker.execute(&test_ctx(), &call, &mut host).unwrap();
+            assert_eq!(out.status, status, "{to:?}");
         }
     }
 
