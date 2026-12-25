@@ -5896,6 +5896,8 @@ pub(crate) mod variant_table {
                     key_block_seqno: 1,
                     utime_since: 1_000,
                     utime_until: 2_000,
+                    workchain_id: 0,
+                    account_prefix: 0,
                     validators: vec![TonValidator {
                         ed25519_pubkey: h(0x2c),
                         weight: 10,

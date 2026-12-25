@@ -6556,11 +6556,15 @@ fn encode_ton_catchain_bft_pin(
         key_block_seqno,
         utime_since,
         utime_until,
+        workchain_id,
+        account_prefix,
         validators,
     } = pin;
     put_u64(out, *key_block_seqno);
     put_u64(out, *utime_since);
     put_u64(out, *utime_until);
+    put_fixed(out, &workchain_id.to_le_bytes());
+    put_u64(out, *account_prefix);
     put_u64(out, validators.len() as u64);
     for validator in validators {
         let crate::cross_domain::external::ton_catchain::TonValidator {

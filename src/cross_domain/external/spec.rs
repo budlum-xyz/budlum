@@ -716,7 +716,7 @@ pub trait ExternalFinalityAdapter: Send + Sync {
     ///
     /// By default a slot has one true claim, so any difference in the roots is
     /// a contradiction. An adapter whose one block holds several claims the
-    /// submitter may choose from (the shards of a block, the blobs of a
+    /// submitter may choose from (the blobs of a
     /// namespace) overrides this: two claims out of one block are both true,
     /// and reading them as a contradiction takes the bond of an honest prover.
     fn contradicts(&self, accepted: &FinalityAttestation, second: &FinalityAttestation) -> bool {

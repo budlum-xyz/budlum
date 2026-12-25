@@ -2853,6 +2853,8 @@ mod tests {
             key_block_seqno: 500,
             utime_since: 1_700_000_000,
             utime_until: 1_700_065_536,
+            workchain_id: 0,
+            account_prefix: 0,
             validators: vec![TonValidator {
                 ed25519_pubkey: k_ed.public_key_bytes(),
                 weight: 7_700,

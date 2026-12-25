@@ -34,14 +34,15 @@
 //! 5. **Transparent hash-STARK verification**: `step_program` is non-trivial,
 //!    matches `pinned.step_program_hash`, and `bud_proof::DefaultAdapter`
 //!    verifies `envelope` against `inputs` with `exit_code == 0`,
-//!    `block_height == tip.blockchain_length`, `final_state_root ==
-//!    tip.snarked_ledger_root`, and `state_writes_digest ==
-//!    tip.protocol_state_hash`.
+//!    `block_height == tip.blockchain_length`, and the four caller words equal
+//!    to a domain-separated hash of `(protocol_state_hash,
+//!    snarked_ledger_root)`. A step program that never reads those words is
+//!    refused: its proof would say nothing about the tip.
 //! 6. **Aggregator binding (Ed25519)**: `pinned.aggregator_ed25519_pubkey`
 //!    signs the domain-separated binding of `(network, genesis_state_hash,
-//!    protocol_state_hash, public_inputs_hash)`. The step proof binds only
-//!    63-bit tags of the tip, so this signature is what ties the whole tip to
-//!    the proof. The post-quantum co-signature profile it once used is
+//!    protocol_state_hash, public_inputs_hash, epoch transitions)`. The caller words are chosen
+//!    by whoever proves, so this signature stands beside the step program's
+//!    own check of them. The post-quantum co-signature profile it once used is
 //!    retired, so the binding is classical and the domain is quantum-isolated
 //!    on a quantum alarm like every other classical domain.
 //!
@@ -209,13 +210,25 @@ fn recursive_attest_sign_bytes(
     genesis_state_hash: &Hash32,
     protocol_state_hash: &Hash32,
     public_inputs_hash: &Hash32,
+    epoch_chain: &[EpochLedgerStep],
 ) -> Hash32 {
+    // Of the chain only its two ends are known elsewhere (the pinned genesis
+    // ledger and the tip's); the ledgers and seeds between them have no other
+    // witness than this signature.
+    let epochs = epoch_chain.iter().fold([0u8; 32], |acc, step| {
+        crate::core::hash::hash_fields_bytes(&[
+            b"BDLM_MINA_EPOCH_V1",
+            &acc,
+            &step.compute_digest(genesis_state_hash),
+        ])
+    });
     crate::core::hash::hash_fields_bytes(&[
         b"BDLM_MINA_ATTEST_V1",
         network.as_bytes(),
         genesis_state_hash,
         protocol_state_hash,
         public_inputs_hash,
+        &epochs,
     ])
 }
 
@@ -599,6 +612,13 @@ impl SuccinctRecursiveAdapter {
                 rule: "recursive STARK step program does not match pinned step_program_hash".into(),
             });
         }
+        if !super::stark_admission::program_reads_every_caller_word(&decoded.step_program) {
+            return Err(AdapterError::ConsensusRule {
+                rule:
+                    "pinned recursive step program never reads the caller words that carry the tip"
+                        .into(),
+            });
+        }
         let expected_words = recursive_tip_binding_words(tip);
         let mut words_ok = subtle::Choice::from(1u8);
         for (got, want) in decoded
@@ -633,6 +653,7 @@ impl SuccinctRecursiveAdapter {
             &pinned.genesis_state_hash,
             &tip.protocol_state_hash,
             &decoded.envelope.public_inputs_hash,
+            &decoded.epoch_chain,
         );
         crate::crypto::primitives::verify_signature(
             &attest_msg,
@@ -784,8 +805,12 @@ pub(crate) mod tests {
     use bud_proof::ProverAdapter;
 
     fn recursive_step_program() -> Vec<u64> {
-        bud_vm::syscall_context::build_syscall_context_check_program()
-            .expect("canonical recursive step program")
+        let mut program = super::super::stark_admission::caller_word_reads_for_test();
+        program.extend(
+            bud_vm::syscall_context::build_syscall_context_check_program()
+                .expect("canonical context program"),
+        );
+        program
     }
 
     fn build_succinct_fixture(
@@ -874,6 +899,7 @@ pub(crate) mod tests {
             &genesis_hash,
             &tip.protocol_state_hash,
             &envelope.public_inputs_hash,
+            std::slice::from_ref(&step1),
         );
         let aggregator_sig = aggregator.sign(&attest_msg).to_vec();
 
@@ -994,6 +1020,42 @@ pub(crate) mod tests {
         assert!(matches!(
             adapter.verify(&ev, &policy),
             Err(AdapterError::Crypto { .. })
+        ));
+    }
+
+    /// The seed and the ledgers between genesis and tip appear nowhere else in
+    /// the evidence: only the aggregator's signature can vouch for them.
+    #[test]
+    fn an_epoch_transition_the_aggregator_did_not_sign_is_refused() {
+        let (pinned, _, mut bundle, mut ev) = build_succinct_fixture([0x77; 32], None);
+        let genesis = pinned.genesis_state_hash;
+        let adapter = SuccinctRecursiveAdapter::new("mina-stark-1", Some(pinned));
+        let policy = VerificationPolicy::proven(130);
+        assert!(adapter.verify(&ev, &policy).is_ok());
+        let step = &mut bundle.epoch_chain[0];
+        step.epoch_seed = [0x45; 32];
+        step.transition_digest = step.compute_digest(&genesis);
+        ev.payload = encode_recursive_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::Crypto { ref what }) if what.contains("aggregator")
+        ));
+    }
+
+    /// The tip travels in words the prover picks; a step program that never
+    /// reads them proves nothing about it.
+    #[test]
+    fn a_step_program_blind_to_the_tip_is_refused() {
+        let (mut pinned, _, mut bundle, mut ev) = build_succinct_fixture([0x77; 32], None);
+        bundle.step_program.remove(3);
+        let blind = bud_proof::canonical_set::program_hash_of(&bundle.step_program);
+        bundle.inputs.program_hash = blind;
+        pinned.step_program_hash = blind;
+        ev.payload = encode_recursive_evidence(&bundle).unwrap();
+        let adapter = SuccinctRecursiveAdapter::new("mina-stark-1", Some(pinned));
+        assert!(matches!(
+            adapter.verify(&ev, &VerificationPolicy::proven(130)),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("never reads")
         ));
     }
 

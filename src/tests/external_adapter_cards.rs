@@ -73,7 +73,7 @@ const HASH_FAMILIES: [&str; 5] = [
 
 /// The families whose one block holds several claims, of which the carrier
 /// picks one: only another block contradicts.
-const MANY_CLAIMS_A_BLOCK: [&str; 3] = ["DataAvailability", "BitVmCovenant", "TonCatchainBft"];
+const MANY_CLAIMS_A_BLOCK: [&str; 2] = ["DataAvailability", "BitVmCovenant"];
 
 /// The families no production build admits.
 const CLOSED_FAMILIES: [&str; 3] = ["EthereumSync", "ZkVm", "HoneyBadgerBft"];

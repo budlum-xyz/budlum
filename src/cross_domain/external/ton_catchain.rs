@@ -21,16 +21,18 @@
 //! 3. **Catchain BFT commit**: distinct active validators with combined weight
 //!    strictly exceeding `2/3 * total_weight` sign `(network, catchain_seqno,
 //!    validator_list_hash, mc_seqno, root_hash, file_hash)`.
-//! 4. **TON binary shard prefix discipline**: every shard identifier encodes a
-//!    prefix of length `0..=60` bits via its lowest set tag bit
-//!    (`tag = prefix & prefix.wrapping_neg()`, `tag != 0`); overlapping shard
-//!    prefixes (for instance an unsplit parent alongside its split child) are
-//!    refused fail-closed.
-//! 5. **Shardchain inclusion & split/merge continuity**: when attesting a
-//!    workchain shard, its `ShardDescr` carries a verified Merkle inclusion
-//!    path into `mc.shard_hashes_root`, plus optional split (1 parent -> 2
-//!    sibling children) or merge (2 sibling children -> 1 parent) bit-exact
-//!    prefix algebra verification.
+//! 4. **One pinned account**: the anchor names the workchain and the leading
+//!    64 bits of the account the domain speaks for. The same account id exists
+//!    in every workchain, and a block carries one state root per shard, so an
+//!    evidence that chose its own shard could answer with the state of another
+//!    contract, or fill the block's one slot with a shard nobody asked about.
+//!    Only the shard that holds the pinned account is accepted, however the
+//!    workchain has split or merged since the pin.
+//! 5. **Shardchain inclusion**: a workchain's shards are the leaves of a binary
+//!    tree whose path from the root spells the shard prefix. The `ShardDescr`
+//!    carries a Merkle path into `mc.shard_hashes_root`, and the path's lowest
+//!    turns must be the bits of its prefix. A shard registered anywhere else,
+//!    an unsplit parent beside its own child for instance, has no such path.
 //! 6. **Hybrid post-quantum non-downgrade**: any validator carrying an
 //!    disabled signature profile public key MUST attach a valid disabled signature profile co-signature under
 //!    [`crate::crypto::ctx::CROSS_DOMAIN_V1`].
@@ -59,8 +61,6 @@ const ADAPTER_VERSION: u32 = 1;
 const EVIDENCE_VERSION: u32 = 1;
 const CATCHAIN_COMMIT_DEPTH: u64 = 1;
 
-/// Full unsplit TON shard identifier (`prefix_len = 0`, tag bit at MSB `1 << 63`).
-const SHARD_PREFIX_FULL: u64 = 1u64 << 63;
 /// Maximum dynamic shard split depth in TON (`60` prefix bits; lowest tag bit `>= 1 << 3`).
 const MAX_SHARD_SPLIT_DEPTH: u32 = 60;
 
@@ -68,8 +68,13 @@ const PAYLOAD_MAGIC: &[u8; 8] = b"BDLMTN01";
 const MAX_TON_PAYLOAD_BYTES: usize = 512 * 1024;
 const MAX_TON_VALIDATORS: usize = 256;
 const MAX_KEY_BLOCK_ROTATIONS: usize = 8;
-const MAX_SHARD_MERKLE_DEPTH: usize = 32;
-const MAX_SIBLING_SHARDS: usize = 64;
+/// Prefix turns (at most `MAX_SHARD_SPLIT_DEPTH`) plus the levels above the
+/// workchain's own tree.
+const MAX_SHARD_MERKLE_DEPTH: usize = 63;
+/// The workchain identifier of the Masterchain itself.
+const MASTERCHAIN_WORKCHAIN_ID: i32 = -1;
+/// The Masterchain is never split: its shard prefix is the bare tag bit.
+const MASTERCHAIN_SHARD_PREFIX: u64 = 1u64 << 63;
 
 /// One validator in a TON Masterchain `ValidatorSet` (`ConfigParam 34`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,13 +98,19 @@ pub struct PinnedTonMasterchainAnchor {
     pub utime_since: u64,
     /// Exclusive end timestamp (`utime_until`, must exceed `utime_since`).
     pub utime_until: u64,
+    /// Workchain of the account this domain speaks for (`-1` for a Masterchain
+    /// account, whose state is the Masterchain's own).
+    pub workchain_id: i32,
+    /// Leading 64 bits of that account's 256-bit id: they select its shard.
+    pub account_prefix: u64,
     /// Active validators committed in this key block (`ConfigParam 34`).
     pub validators: Vec<TonValidator>,
 }
 
 impl PinnedTonMasterchainAnchor {
     /// Canonical length-prefixed SHA3-256 commitment over the pinned key-block
-    /// sequence number, validator-cycle timestamps, and `ConfigParam 34` set.
+    /// sequence number, validator-cycle timestamps, the account the domain
+    /// speaks for, and the `ConfigParam 34` set.
     ///
     /// WIRING: checked in constant time by `crate::cross_domain::economic_guard`
     /// on both backing refreshes and contradiction submissions.
@@ -110,6 +121,8 @@ impl PinnedTonMasterchainAnchor {
             &self.key_block_seqno.to_le_bytes(),
             &self.utime_since.to_le_bytes(),
             &self.utime_until.to_le_bytes(),
+            &self.workchain_id.to_le_bytes(),
+            &self.account_prefix.to_le_bytes(),
             &(self.validators.len() as u64).to_le_bytes(),
         ]);
         for v in &self.validators {
@@ -211,19 +224,6 @@ struct KeyBlockRotation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-enum SplitMergeTransition {
-    /// No topology change at this shard block.
-    None,
-    /// Parent shard split into left (`0`) and right (`1`) children; target is one of them.
-    SplitFrom { parent_prefix: u64 },
-    /// Two adjacent sibling shards merged into their common parent target shard.
-    MergedFrom {
-        left_child_prefix: u64,
-        right_child_prefix: u64,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TonShardProof {
     workchain_id: i32,
     shard_prefix: u64,
@@ -234,10 +234,6 @@ struct TonShardProof {
     file_hash: Hash32,
     leaf_index: u64,
     merkle_siblings: Vec<Hash32>,
-    /// Active co-registered shard prefixes in the same workchain checked for
-    /// strict pairwise prefix disjointness.
-    co_active_prefixes: Vec<u64>,
-    topology_step: SplitMergeTransition,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,7 +258,7 @@ impl TonMasterchainBlock {
             b"BDLM_TON_MC_ROOT_V1",
             network.as_bytes(),
             &(-1i32).to_le_bytes(),
-            &SHARD_PREFIX_FULL.to_le_bytes(),
+            &MASTERCHAIN_SHARD_PREFIX.to_le_bytes(),
             &self.key_block_seqno.to_le_bytes(),
             &self.catchain_seqno.to_le_bytes(),
             &self.mc_seqno.to_le_bytes(),
@@ -292,53 +288,33 @@ struct TonCatchainEvidence {
     rotations: Vec<KeyBlockRotation>,
     masterchain: TonMasterchainBlock,
     catchain_sigs: Vec<CatchainSig>,
-    /// Optional workchain shard proof; when `None`, the attestation commits the
-    /// Masterchain state root directly.
+    /// The shard that holds the pinned account; absent when that account lives
+    /// on the Masterchain.
     target_shard: Option<TonShardProof>,
 }
 
-/// Validate a TON trailing-tag shard prefix and return `(prefix_bits_len, low_tag_bit)`.
-fn parse_shard_prefix(prefix: u64) -> Result<(u32, u64), AdapterError> {
+/// The number of leading account bits a TON shard prefix fixes. The prefix ends
+/// in a tag bit, which is the lowest one set.
+fn shard_prefix_len(prefix: u64) -> Result<u32, AdapterError> {
     if prefix == 0 {
         return Err(AdapterError::ConsensusRule {
             rule: "TON shard_prefix cannot be zero (missing trailing tag bit)".into(),
         });
     }
-    let tz = prefix.trailing_zeros();
-    let prefix_len = 63u32.saturating_sub(tz);
+    let prefix_len = 63u32.saturating_sub(prefix.trailing_zeros());
     if prefix_len > MAX_SHARD_SPLIT_DEPTH {
         return Err(AdapterError::ConsensusRule {
             rule: format!("TON shard split depth {prefix_len} exceeds {MAX_SHARD_SPLIT_DEPTH}"),
         });
     }
-    let tag = 1u64 << tz;
-    Ok((prefix_len, tag))
+    Ok(prefix_len)
 }
 
-/// Split a valid TON shard prefix into its exact `(left_child, right_child)` pair.
-fn split_shard_prefix(parent: u64) -> Result<(u64, u64), AdapterError> {
-    let (len, tag) = parse_shard_prefix(parent)?;
-    if len >= MAX_SHARD_SPLIT_DEPTH {
-        return Err(AdapterError::ConsensusRule {
-            rule: "TON shard at maximum depth 60 cannot split further".into(),
-        });
-    }
-    let half = tag >> 1;
-    let left = (parent & !tag) | half;
-    let right = parent | half;
-    Ok((left, right))
-}
-
-/// True when two valid TON shard prefixes cover overlapping account-id ranges.
-fn shard_prefixes_overlap(a: u64, b: u64) -> Result<bool, AdapterError> {
-    let (len_a, _) = parse_shard_prefix(a)?;
-    let (len_b, _) = parse_shard_prefix(b)?;
-    let common = len_a.min(len_b);
-    if common == 0 {
-        return Ok(true);
-    }
-    let mask = !0u64 << (64 - common);
-    Ok((a & mask) == (b & mask))
+/// The leading `bits` of `value`, as a number. Zero bits are the number zero.
+fn leading_bits(value: u64, bits: u32) -> u64 {
+    value
+        .checked_shr(64u32.saturating_sub(bits))
+        .unwrap_or_default()
 }
 
 /// Compute the canonical validator-list commitment for a TON key-block cycle.
@@ -538,8 +514,12 @@ fn verify_catchain_quorum(
     Ok((signed, all_pq))
 }
 
-fn verify_shard_proof(shard: &TonShardProof, mc_shard_root: &Hash32) -> Result<(), AdapterError> {
-    if shard.workchain_id == -1 {
+fn verify_shard_proof(
+    pinned: &PinnedTonMasterchainAnchor,
+    shard: &TonShardProof,
+    mc_shard_root: &Hash32,
+) -> Result<(), AdapterError> {
+    if shard.workchain_id == MASTERCHAIN_WORKCHAIN_ID {
         return Err(AdapterError::ConsensusRule {
             rule: "ShardHashes entry cannot claim Masterchain workchain_id -1".into(),
         });
@@ -548,68 +528,32 @@ fn verify_shard_proof(shard: &TonShardProof, mc_shard_root: &Hash32) -> Result<(
         || shard.state_root == [0u8; 32]
         || shard.file_hash == [0u8; 32]
         || shard.merkle_siblings.len() > MAX_SHARD_MERKLE_DEPTH
-        || shard.co_active_prefixes.len() > MAX_SIBLING_SHARDS
     {
         return Err(AdapterError::ConsensusRule {
             rule: "malformed TON ShardDescr metadata or bounds".into(),
         });
     }
-    let (target_depth, _) = parse_shard_prefix(shard.shard_prefix)?;
-
-    // The target shard and its declared co-active shards must not overlap
-    // and must together cover the whole 64-bit account space. A set with a
-    // hole would let the proof leave out the shard that holds the account a
-    // caller asks about while still reading as the active shard layout.
-    let span = |depth: u32| 1u128 << (64u32.saturating_sub(depth));
-    let mut covered = span(target_depth);
-    let mut all_prefixes = Vec::with_capacity(shard.co_active_prefixes.len().saturating_add(1));
-    all_prefixes.push(shard.shard_prefix);
-    for &other in &shard.co_active_prefixes {
-        let (other_depth, _) = parse_shard_prefix(other)?;
-        covered = covered.saturating_add(span(other_depth));
-        for &existing in &all_prefixes {
-            if shard_prefixes_overlap(existing, other)? {
-                return Err(AdapterError::ConsensusRule {
-                    rule: format!(
-                        "overlapping TON shard prefixes 0x{existing:016x} and 0x{other:016x}"
-                    ),
-                });
-            }
-        }
-        all_prefixes.push(other);
-    }
-    if covered != 1u128 << 64 {
+    let prefix_len = shard_prefix_len(shard.shard_prefix)?;
+    if shard.workchain_id != pinned.workchain_id
+        || leading_bits(shard.shard_prefix, prefix_len)
+            != leading_bits(pinned.account_prefix, prefix_len)
+    {
         return Err(AdapterError::ConsensusRule {
-            rule: "TON active shard prefixes do not partition the full 64-bit account space".into(),
+            rule: "TON shard does not hold the account the domain is pinned to".into(),
         });
     }
 
-    // Verify dynamic split/merge binary-prefix algebra when declared.
-    match shard.topology_step {
-        SplitMergeTransition::None => {}
-        SplitMergeTransition::SplitFrom { parent_prefix } => {
-            let (left, right) = split_shard_prefix(parent_prefix)?;
-            if shard.shard_prefix != left && shard.shard_prefix != right {
-                return Err(AdapterError::ConsensusRule {
-                    rule: "TON shard SplitFrom prefix is not an immediate child of parent_prefix"
-                        .into(),
-                });
-            }
-        }
-        SplitMergeTransition::MergedFrom {
-            left_child_prefix,
-            right_child_prefix,
-        } => {
-            let (expected_left, expected_right) = split_shard_prefix(shard.shard_prefix)?;
-            if left_child_prefix != expected_left || right_child_prefix != expected_right {
-                return Err(AdapterError::ConsensusRule {
-                    rule: "TON shard MergedFrom children do not recombine to target shard_prefix"
-                        .into(),
-                });
-            }
-        }
+    // The turns nearest the leaf are the bits of the prefix; what lies above
+    // them places the workchain. A path too short to spell the prefix has no
+    // room for it.
+    let turns = shard.leaf_index & ((1u64 << prefix_len) - 1);
+    if shard.merkle_siblings.len() < prefix_len as usize
+        || turns != leading_bits(shard.shard_prefix, prefix_len)
+    {
+        return Err(AdapterError::ConsensusRule {
+            rule: "TON ShardHashes path does not spell the shard prefix".into(),
+        });
     }
-
     if shard.merkle_siblings.len() < 64 && (shard.leaf_index >> shard.merkle_siblings.len()) != 0 {
         return Err(AdapterError::ConsensusRule {
             rule: "TON ShardHashes leaf_index out of bounds for proof depth".into(),
@@ -1028,11 +972,20 @@ impl TonCatchainAdapter {
         // The block is the Masterchain block either way: it is what the
         // validators signed, and what tells two shards of one block from two
         // blocks at one seqno.
-        let (state_root, tx_root, event_root) = if let Some(shard) = &decoded.target_shard {
-            verify_shard_proof(shard, &mc.shard_hashes_root)?;
-            (shard.state_root, shard.tx_root, shard.event_root)
-        } else {
-            (mc.mc_state_root, mc.mc_tx_root, mc.mc_event_root)
+        let (state_root, tx_root, event_root) = match &decoded.target_shard {
+            Some(shard) => {
+                verify_shard_proof(pinned, shard, &mc.shard_hashes_root)?;
+                (shard.state_root, shard.tx_root, shard.event_root)
+            }
+            None if pinned.workchain_id == MASTERCHAIN_WORKCHAIN_ID => {
+                (mc.mc_state_root, mc.mc_tx_root, mc.mc_event_root)
+            }
+            None => {
+                return Err(AdapterError::ConsensusRule {
+                    rule: "TON evidence shows no shard for a domain pinned to a workchain account"
+                        .into(),
+                });
+            }
         };
 
         if policy.require_declared_match {
@@ -1131,10 +1084,6 @@ impl ExternalFinalityAdapter for TonCatchainAdapter {
 
     /// A seqno holds the Masterchain's own roots and one set per shard, and
     /// the submitter picks which to carry. Only another block contradicts.
-    fn contradicts(&self, accepted: &FinalityAttestation, second: &FinalityAttestation) -> bool {
-        accepted.attested_block_hash != second.attested_block_hash
-    }
-
     fn has_pinned_trust_anchor(&self) -> bool {
         self.pinned
             .as_ref()
@@ -1224,6 +1173,12 @@ pub(crate) mod tests {
     use crate::crypto::facts::CryptoFacts;
     use crate::crypto::primitives::KeyPair;
 
+    /// An account in the left half of its workchain.
+    const ACCOUNT_PREFIX: u64 = 0x1234_5678_9ABC_DEF0;
+    /// The two halves of a workchain that split once.
+    const LEFT_HALF: u64 = 1 << 62;
+    const RIGHT_HALF: u64 = 3 << 62;
+
     struct TonTestKey {
         ed: KeyPair,
         weight: u64,
@@ -1276,6 +1231,8 @@ pub(crate) mod tests {
             key_block_seqno: 1_000,
             utime_since: 10_000,
             utime_until: 20_000,
+            workchain_id: 0,
+            account_prefix: ACCOUNT_PREFIX,
             validators: gen0.iter().map(TonTestKey::validator).collect(),
         };
         let next_vals: Vec<TonValidator> = gen1.iter().map(TonTestKey::validator).collect();
@@ -1291,11 +1248,10 @@ pub(crate) mod tests {
             prev_committee_sigs: vec![gen0[0].sign(&rot_msg), gen0[1].sign(&rot_msg)],
         };
 
-        // Split basechain (workchain 0) SHARD_PREFIX_FULL -> (0x4000.., 0xC000..).
-        let (left_prefix, right_prefix) = split_shard_prefix(SHARD_PREFIX_FULL).unwrap();
+        // The basechain (workchain 0) has split once; the account is on the left.
         let mut left_shard = TonShardProof {
             workchain_id: 0,
-            shard_prefix: left_prefix,
+            shard_prefix: LEFT_HALF,
             shard_seqno: 88_001,
             state_root: [0x51; 32],
             tx_root: [0x52; 32],
@@ -1303,10 +1259,6 @@ pub(crate) mod tests {
             file_hash: [0x54; 32],
             leaf_index: 0,
             merkle_siblings: Vec::new(),
-            co_active_prefixes: vec![right_prefix],
-            topology_step: SplitMergeTransition::SplitFrom {
-                parent_prefix: SHARD_PREFIX_FULL,
-            },
         };
         let right_leaf = [0x9A; 32];
         left_shard.merkle_siblings = vec![right_leaf];
@@ -1391,7 +1343,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn overlapping_shards_bad_merge_expired_keyblock_and_unrotated_sigs_fail_closed() {
+    fn a_retired_cosignature_and_a_rotation_without_two_thirds_fail_closed() {
         let (pinned, _, mut bundle, mut ev) = build_rotated_shard_fixture();
         let adapter = TonCatchainAdapter::new("ton-mainnet", Some(pinned));
         let policy = VerificationPolicy {
@@ -1402,31 +1354,7 @@ pub(crate) mod tests {
             require_slashable: true,
         };
 
-        // 1. Overlapping parent shard SHARD_PREFIX_FULL alongside child 0x4000.. is refused.
-        let shard = bundle.target_shard.as_mut().unwrap();
-        let orig_co = shard.co_active_prefixes.clone();
-        shard.co_active_prefixes.push(SHARD_PREFIX_FULL);
-        ev.payload = encode_ton_evidence(&bundle).unwrap();
-        assert!(matches!(
-            adapter.verify(&ev, &policy),
-            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("overlapping TON shard")
-        ));
-        bundle.target_shard.as_mut().unwrap().co_active_prefixes = orig_co;
-
-        // 2. Invalid MergedFrom children (wrong sibling pair) are refused.
-        let orig_tr = bundle.target_shard.as_ref().unwrap().topology_step.clone();
-        bundle.target_shard.as_mut().unwrap().topology_step = SplitMergeTransition::MergedFrom {
-            left_child_prefix: 1u64 << 61,
-            right_child_prefix: 7u64 << 61,
-        };
-        ev.payload = encode_ton_evidence(&bundle).unwrap();
-        assert!(matches!(
-            adapter.verify(&ev, &policy),
-            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("MergedFrom")
-        ));
-        bundle.target_shard.as_mut().unwrap().topology_step = orig_tr;
-
-        // 3. A stray co-signature in the retired post-quantum profile on a
+        // 1. A stray co-signature in the retired post-quantum profile on a
         //    key-block rotation vote is a second encoding of that vote: refused.
         bundle.rotations[0].prev_committee_sigs[0].pq_sig = vec![0x24; 4_627];
         ev.payload = encode_ton_evidence(&bundle).unwrap();
@@ -1436,7 +1364,7 @@ pub(crate) mod tests {
         ));
         bundle.rotations[0].prev_committee_sigs[0].pq_sig.clear();
 
-        // 4. Key-block rotation with <= 2/3 stake (only 40/100) fails closed.
+        // 2. Key-block rotation with <= 2/3 stake (only 40/100) fails closed.
         bundle.rotations[0].prev_committee_sigs.truncate(1);
         ev.payload = encode_ton_evidence(&bundle).unwrap();
         assert!(matches!(
@@ -1457,8 +1385,10 @@ pub(crate) mod tests {
 
         // Equivocating Catchain Masterchain commit by rotated gen1 supermajority at mc_seqno 2050.
         let next_vhash = bundle_b.rotations[0].next_validator_list_hash;
-        bundle_b.target_shard = None;
-        bundle_b.masterchain.mc_state_root = [0xDE; 32];
+        let shard_b = bundle_b.target_shard.as_mut().unwrap();
+        shard_b.state_root = [0xDE; 32];
+        bundle_b.masterchain.shard_hashes_root =
+            shard_merkle_node(&shard_descr_leaf(shard_b), &shard_b.merkle_siblings[0]);
         bundle_b.masterchain.root_hash = bundle_b
             .masterchain
             .compute_root_hash("ton-mainnet", &next_vhash);
@@ -1555,57 +1485,167 @@ pub(crate) mod tests {
             .contains_key(&(att.height, EVIDENCE_VERSION)));
     }
 
-    /// One Masterchain block holds its own roots and those of every shard.
-    /// Whoever shows another part of the block an honest prover carried has
-    /// contradicted nothing, and must not take the bond for it.
-    #[test]
-    fn another_part_of_the_same_block_does_not_slash_its_carrier() {
-        use crate::cross_domain::external::intake::{
-            AdapterSpec, IntakeError, IntakeState, PinnedExternalAnchor, RegistrationRequest,
-        };
-        use crate::cross_domain::external::{DomainState, VersionPolicy};
-
-        let (pinned, _, mut bundle, shard) = build_rotated_shard_fixture();
-        let spec = AdapterSpec::TonCatchainBft {
-            network: "ton-mainnet".into(),
-            pinned: Some(pinned),
-        };
-        let mut intake = IntakeState::new();
-        for anchor in spec.governance_anchors().unwrap() {
-            assert!(matches!(anchor, PinnedExternalAnchor::InlineSpec(_)));
-            intake.install_pinned_anchor("ton-mainnet", anchor);
+    fn policy_at(now: u64) -> VerificationPolicy {
+        VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 100,
+            now,
+            require_slashable: true,
         }
-        let economics = IntakeState::conservative_economics(1_000_000);
-        let adapter_id = AdapterId::from_name(ADAPTER_NAME);
-        let key = intake
-            .register_domain(
-                RegistrationRequest {
-                    spec,
-                    policy: VerificationPolicy::strict(0),
-                    economics,
-                    versions: VersionPolicy::single(adapter_id, EVIDENCE_VERSION, 0),
-                    bond_atoms: economics.required_bond_atoms(),
-                    poster: shard.submitter,
-                    golden: shard.clone(),
-                },
-                None,
-            )
-            .unwrap();
-        intake.submit_evidence(&shard, None).unwrap();
+    }
 
-        // The same signed block, shown without the shard proof.
-        let challenger = Address::from([0x96; 32]);
-        let mut masterchain = shard;
-        bundle.target_shard = None;
-        masterchain.declared_root = bundle.masterchain.mc_state_root;
-        masterchain.payload = encode_ton_evidence(&bundle).unwrap();
-        masterchain.submitter = challenger;
-        assert!(matches!(
-            intake.slash_on_contradiction(&masterchain, challenger, None),
-            Err(IntakeError::InvalidContradiction { .. })
-        ));
-        let record = &intake.registry.domain(&key).unwrap().record;
-        assert_ne!(record.state, DomainState::Faulted);
+    /// Rebuild the fixture's block over `root`, sign it with the active set and
+    /// show `shard` for it.
+    fn reseal(
+        bundle: &mut TonCatchainEvidence,
+        signers: &[TonTestKey],
+        root: Hash32,
+        shard: Option<TonShardProof>,
+        ev: &mut RawConsensusEvidence,
+    ) {
+        let vhash = bundle.rotations[0].next_validator_list_hash;
+        let mc = &mut bundle.masterchain;
+        mc.shard_hashes_root = root;
+        mc.root_hash = mc.compute_root_hash(&ev.network, &vhash);
+        mc.file_hash = mc.compute_file_hash(&mc.root_hash);
+        let msg = catchain_commit_sign_bytes(
+            &ev.network,
+            mc.catchain_seqno,
+            &vhash,
+            mc.mc_seqno,
+            &mc.root_hash,
+            &mc.file_hash,
+        );
+        bundle.catchain_sigs = signers.iter().take(3).map(|v| v.sign(&msg)).collect();
+        ev.declared_root = shard
+            .as_ref()
+            .map_or(bundle.masterchain.mc_state_root, |s| s.state_root);
+        bundle.target_shard = shard;
+        ev.payload = encode_ton_evidence(bundle).unwrap();
+    }
+
+    fn refusal(adapter: &TonCatchainAdapter, ev: &RawConsensusEvidence) -> String {
+        match adapter.verify(ev, &policy_at(2_060)) {
+            Err(AdapterError::ConsensusRule { rule }) => rule,
+            other => panic!("not refused by a rule: {other:?}"),
+        }
+    }
+
+    /// One signed block carries the state of the Masterchain and of every
+    /// shard of every workchain, and the same account id exists in all of
+    /// them. Whoever brings the evidence must not get to pick.
+    #[test]
+    fn only_the_shard_of_the_pinned_account_speaks_for_the_domain() {
+        let (pinned, keys, mut bundle, mut ev) = build_rotated_shard_fixture();
+        let left = bundle.target_shard.clone().unwrap();
+        let right = TonShardProof {
+            shard_prefix: RIGHT_HALF,
+            state_root: [0x61; 32],
+            leaf_index: 1,
+            ..left.clone()
+        };
+        let other_workchain = TonShardProof {
+            workchain_id: 7,
+            state_root: [0x71; 32],
+            ..left.clone()
+        };
+        let halves = shard_merkle_node(&shard_descr_leaf(&left), &shard_descr_leaf(&right));
+        let foreign = shard_merkle_node(&shard_descr_leaf(&other_workchain), &[0x9A; 32]);
+        let root = shard_merkle_node(&halves, &foreign);
+        let with_path = |shard: &TonShardProof, index: u64, path: [Hash32; 2]| TonShardProof {
+            leaf_index: index,
+            merkle_siblings: path.to_vec(),
+            ..shard.clone()
+        };
+        let adapter = TonCatchainAdapter::new("ton-mainnet", Some(pinned.clone()));
+
+        let own = with_path(&left, 0, [shard_descr_leaf(&right), foreign]);
+        reseal(&mut bundle, &keys, root, Some(own), &mut ev);
+        let att = adapter.verify(&ev, &policy_at(2_060)).unwrap();
+        assert_eq!(att.state_root, left.state_root);
+
+        for shown in [
+            with_path(&right, 1, [shard_descr_leaf(&left), foreign]),
+            with_path(&other_workchain, 2, [[0x9A; 32], halves]),
+        ] {
+            reseal(&mut bundle, &keys, root, Some(shown), &mut ev);
+            assert!(refusal(&adapter, &ev).contains("does not hold the account"));
+        }
+        reseal(&mut bundle, &keys, root, None, &mut ev);
+        assert!(refusal(&adapter, &ev).contains("shows no shard"));
+
+        // A Masterchain account reads the Masterchain's own state, and no shard.
+        let masterchain = TonCatchainAdapter::new(
+            "ton-mainnet",
+            Some(PinnedTonMasterchainAnchor {
+                workchain_id: MASTERCHAIN_WORKCHAIN_ID,
+                ..pinned
+            }),
+        );
+        let att = masterchain.verify(&ev, &policy_at(2_060)).unwrap();
+        assert_eq!(att.state_root, bundle.masterchain.mc_state_root);
+        let own = with_path(&left, 0, [shard_descr_leaf(&right), foreign]);
+        reseal(&mut bundle, &keys, root, Some(own), &mut ev);
+        assert!(refusal(&masterchain, &ev).contains("does not hold the account"));
+    }
+
+    /// The account keeps its domain through later splits and merges.
+    #[test]
+    fn the_pinned_account_is_followed_through_a_split_and_a_merge() {
+        let (pinned, keys, mut bundle, mut ev) = build_rotated_shard_fixture();
+        let base = bundle.target_shard.clone().unwrap();
+        let adapter = TonCatchainAdapter::new("ton-mainnet", Some(pinned));
+        for depth in [0u32, 1, 2, 5, 32, MAX_SHARD_SPLIT_DEPTH] {
+            let bits = leading_bits(ACCOUNT_PREFIX, depth);
+            let shard = TonShardProof {
+                shard_prefix: ((u128::from(bits) << (64 - depth)) as u64) | (1 << (63 - depth)),
+                leaf_index: bits,
+                merkle_siblings: vec![[0x9A; 32]; depth as usize],
+                ..base.clone()
+            };
+            let mut root = shard_descr_leaf(&shard);
+            for level in 0..depth {
+                root = if (bits >> level) & 1 == 0 {
+                    shard_merkle_node(&root, &[0x9A; 32])
+                } else {
+                    shard_merkle_node(&[0x9A; 32], &root)
+                };
+            }
+            reseal(&mut bundle, &keys, root, Some(shard), &mut ev);
+            adapter
+                .verify(&ev, &policy_at(2_060))
+                .unwrap_or_else(|e| panic!("depth {depth}: {e:?}"));
+        }
+    }
+
+    /// A parent registered beside its own child would give one account two
+    /// states. The path of a leaf says which shard it can be.
+    #[test]
+    fn a_shard_whose_path_does_not_spell_its_prefix_is_refused() {
+        let (pinned, keys, mut bundle, mut ev) = build_rotated_shard_fixture();
+        let left = bundle.target_shard.clone().unwrap();
+        let adapter = TonCatchainAdapter::new("ton-mainnet", Some(pinned));
+
+        // The left half sits where only the right half can.
+        let misplaced = TonShardProof {
+            leaf_index: 1,
+            ..left.clone()
+        };
+        let root = shard_merkle_node(&left.merkle_siblings[0], &shard_descr_leaf(&misplaced));
+        reseal(&mut bundle, &keys, root, Some(misplaced), &mut ev);
+        let refused = adapter.verify(&ev, &policy_at(2_060)).unwrap_err();
+        assert!(format!("{refused:?}").contains("does not spell"));
+
+        // The left half stands as the whole tree, with no turn to spell it.
+        let alone = TonShardProof {
+            merkle_siblings: Vec::new(),
+            ..left
+        };
+        let root = shard_descr_leaf(&alone);
+        reseal(&mut bundle, &keys, root, Some(alone), &mut ev);
+        let refused = adapter.verify(&ev, &policy_at(2_060)).unwrap_err();
+        assert!(format!("{refused:?}").contains("does not spell"));
     }
 
     fn assert_ton_shape_and_future_freshness(
@@ -1632,30 +1672,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_shard_layout_that_leaves_part_of_the_account_space_uncovered_is_refused() {
-        let (pinned, _, mut bundle, mut ev) = build_rotated_shard_fixture();
-        let adapter = TonCatchainAdapter::new("ton-mainnet", Some(pinned));
-        let policy = VerificationPolicy {
-            min_depth: 1,
-            require_declared_match: true,
-            max_age: 100,
-            now: 2_060,
-            require_slashable: true,
-        };
-        assert!(adapter.verify(&ev, &policy).is_ok());
-        // The fixture's left half names the right half as co-active; without
-        // it, half of the account space is unaccounted for.
-        if let Some(shard) = bundle.target_shard.as_mut() {
-            shard.co_active_prefixes.clear();
-        }
-        ev.payload = encode_ton_evidence(&bundle).unwrap();
-        assert!(matches!(
-            adapter.verify(&ev, &policy),
-            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("partition")
-        ));
-    }
-
-    #[test]
     fn a_key_block_rotation_that_does_not_extend_the_window_is_refused() {
         let net = "ton-mainnet";
         let gen0 = [
@@ -1672,6 +1688,8 @@ pub(crate) mod tests {
             key_block_seqno: 1_000,
             utime_since: 10_000,
             utime_until: 20_000,
+            workchain_id: 0,
+            account_prefix: ACCOUNT_PREFIX,
             validators: gen0.iter().map(TonTestKey::validator).collect(),
         };
         let next_vals: Vec<TonValidator> = gen1.iter().map(TonTestKey::validator).collect();

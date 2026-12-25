@@ -13,8 +13,7 @@
 //! inherit a multi-day withdrawal delay and L1 censorship surface. Combining
 //! three pairwise-independent verification families -
 //!   1. `HashStark`: canonical `BudZKVM` Plonky3 Goldilocks/FRI execution proof,
-//!   2. `FaultWindow`: bonded proposer state transition past its dispute window
-//!      with zero unresolved bisection challenges,
+//!   2. `FaultWindow`: bonded proposer state transition past its dispute window,
 //!   3. `PqAttestedCommittee`: strict `> 2/3` stake-weighted independent
 //!      re-execution committee bound to a pinned enclave/client measurement with
 //!      Ed25519 + disabled signature profile (`CROSS_DOMAIN_V1`) dual signatures.
@@ -163,6 +162,11 @@ pub struct StarkProverLeg {
 }
 
 /// Leg 2: Bonded fault-proof transition claim past its L1 dispute window.
+///
+/// The leg shows that the window has run out, not that nobody disputed the
+/// claim inside it: no signature here speaks about open fault games, and a
+/// count the submitter wrote down would be worth nothing. An unresolved
+/// dispute is what the second family is for; this leg never settles alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultWindowLeg {
     /// Claimed post-state root proposed on L1.
@@ -173,8 +177,6 @@ pub struct FaultWindowLeg {
     pub proposed_at_secs: u64,
     /// Escrowed slashable proposer bond in atoms.
     pub proposer_bond_atoms: u128,
-    /// Count of open, unresolved bisection fault games (must be `0`).
-    pub open_challenges: u32,
     /// Bonded proposer Ed25519 public key (must be pinned).
     pub proposer_ed25519_pk: [u8; 32],
     /// Ed25519 signature over `fault_claim_sign_bytes`.
@@ -501,6 +503,14 @@ fn verify_stark_leg(
             rule: "MultiProver STARK program_hash mismatches pinned guest program".into(),
         });
     }
+    // The batch is carried in the caller words, and those are the prover's to
+    // choose: only a guest that reads them can have checked the batch.
+    if !super::stark_admission::program_reads_every_caller_word(&leg.program) {
+        return Err(AdapterError::ConsensusRule {
+            rule: "MultiProver pinned guest never reads the caller words that carry the batch"
+                .into(),
+        });
+    }
     if leg.inputs.chain_id != pinned.chain_id {
         return Err(AdapterError::ConsensusRule {
             rule: "MultiProver STARK chain_id mismatches pinned chain_id".into(),
@@ -575,14 +585,6 @@ fn verify_fault_leg(
     if leg.post_state_root == [0u8; 32] {
         return Err(AdapterError::ConsensusRule {
             rule: "MultiProver FaultWindow post_state_root is zero".into(),
-        });
-    }
-    if leg.open_challenges > 0 {
-        return Err(AdapterError::ConsensusRule {
-            rule: format!(
-                "MultiProver FaultWindow has {} unresolved challenge(s)",
-                leg.open_challenges
-            ),
         });
     }
     if leg.proposer_bond_atoms < pinned.min_fault_bond_atoms {
@@ -1153,13 +1155,14 @@ pub(crate) mod tests {
         // Canonical state-writing rollup batch transition guest:
         // reads pre-state register r3, folds batch delta 42 into r2, commits
         // SWrite into the AIR-constrained storage fold, and halts cleanly.
-        let program = vec![
+        let mut program = super::super::stark_admission::caller_word_reads_for_test();
+        program.extend([
             enc(Opcode::Load, 1, 0, 0, 7),
             enc(Opcode::Load, 2, 0, 0, 42),
             enc(Opcode::Add, 2, 2, 3, 0),
             enc(Opcode::SWrite, 0, 2, 1, -1),
             enc(Opcode::Halt, 0, 0, 0, 0),
-        ];
+        ]);
         let program_hash = bud_proof::canonical_set::program_hash_of(&program);
         let mut vm = bud_vm::Vm::new(10_000);
         vm.registers[3] = 0x5EED_0042;
@@ -1248,7 +1251,6 @@ pub(crate) mod tests {
             withdrawal_root,
             proposed_at_secs,
             proposer_bond_atoms: bond,
-            open_challenges: 0,
             proposer_ed25519_pk: fx.fault_key.public_key_bytes(),
             proposer_ed25519_sig: fx.fault_key.sign(&digest).to_vec(),
             proposer_pq_sig: Vec::new(),
@@ -1658,6 +1660,23 @@ pub(crate) mod tests {
             );
             fx.claim = claim;
         }
+    }
+
+    /// The batch travels in words the prover picks. A pinned guest that never
+    /// reads them would certify any withdrawal root next to the same run.
+    #[test]
+    fn a_pinned_guest_blind_to_the_batch_is_refused() {
+        let mut fx = make_fixture();
+        assert!(verify_stark_leg(NET, &fx.pinned, &fx.claim, &fx.stark).is_ok());
+        fx.stark.program.remove(0);
+        let blind = bud_proof::canonical_set::program_hash_of(&fx.stark.program);
+        fx.stark.inputs.program_hash = blind;
+        fx.pinned.stark_program_hash = blind;
+        let err = verify_stark_leg(NET, &fx.pinned, &fx.claim, &fx.stark).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("never reads")),
+            "{err:?}"
+        );
     }
 
     /// The batch time decides how old the evidence is, so whoever submits it

@@ -36,7 +36,10 @@
 //!    of all 256 bits with `inputs.sender_words` while requiring `inputs.final_state_root ==
 //!    inputs.state_writes_digest == post_state_root` (in-circuit Poseidon
 //!    storage-write chain) before verifying the transparent Goldilocks FRI
-//!    STARK proof against the pinned program hash.
+//!    STARK proof against the pinned program hash. The caller words are the
+//!    prover's to choose, so the pinned program has to read all four and halt
+//!    with an error on a header it does not agree with; one that never reads
+//!    them is refused here.
 //! 5. **Atomic anchor progression.** [`advance_stark_rollup_anchor`] advances
 //!    the trusted `(batch_number, state_root, expected_forced_queue_head)` only
 //!    from a cryptographically verified batch.
@@ -595,6 +598,12 @@ fn verify_rollup_batch(
             rule: "StarkRollup program_hash mismatches pinned rollup verifier program".into(),
         });
     }
+    if !super::stark_admission::program_reads_every_caller_word(&ev.program) {
+        return Err(AdapterError::ConsensusRule {
+            rule: "StarkRollup pinned program never reads the caller words that carry the batch header"
+                .into(),
+        });
+    }
 
     if pinned.require_canonical_program {
         bud_proof::DefaultAdapter::verify_canonical_program(&ev.envelope, &ev.inputs, &ev.program)
@@ -887,7 +896,8 @@ pub(crate) mod tests {
         // queue commitment projected into Goldilocks) and SYSCALL_BLOCK_HEIGHT
         // (sequential batch number), writes updated rollup slot via SWrite
         // (commits non-zero Poseidon state_writes_digest / post_state_root), halts.
-        vec![
+        let mut program = super::super::stark_admission::caller_word_reads_for_test();
+        program.extend([
             enc(Opcode::Log, 0, 4, 0, 0),
             enc(Opcode::Syscall, 1, 0, 0, SYSCALL_SENDER),
             enc(Opcode::Syscall, 2, 0, 0, SYSCALL_BLOCK_HEIGHT),
@@ -897,7 +907,8 @@ pub(crate) mod tests {
             enc(Opcode::Log, 0, 1, 0, 0),
             enc(Opcode::Log, 0, 3, 0, 0),
             enc(Opcode::Halt, 0, 0, 0, 0),
-        ]
+        ]);
+        program
     }
 
     const PARENT_SEED_WORD: u64 = 0xC0FF_EE42;
@@ -1227,6 +1238,30 @@ pub(crate) mod tests {
         // above is the switch and nothing else.
         let _open = super::super::stark_admission::OpenStarkContinuityForTest::new();
         adapter.verify(&raw, &policy).expect("admitted when open");
+    }
+
+    /// The withdrawal root is no output of the transition. A program that never
+    /// reads the words it travels in proves the same transition for any root.
+    #[test]
+    fn a_pinned_program_blind_to_the_batch_header_is_refused() {
+        let mut pinned = base_config();
+        let diffs = vec![ContractStateDiff {
+            contract_address: [0x03; 32],
+            storage_key: [0x01; 32],
+            previous_value: [0x00; 32],
+            new_value: [0x11; 32],
+        }];
+        let (mut ev, _) = prove_rollup_batch(&pinned, diffs, Vec::new(), 0);
+        assert!(verify_rollup_batch(&pinned, &ev).is_ok());
+        ev.program.remove(0);
+        let blind = bud_proof::canonical_set::program_hash_of(&ev.program);
+        ev.inputs.program_hash = blind;
+        pinned.pinned_program_hash = blind;
+        let err = verify_rollup_batch(&pinned, &ev).unwrap_err();
+        assert!(
+            matches!(&err, AdapterError::ConsensusRule { rule } if rule.contains("never reads")),
+            "{err:?}"
+        );
     }
 
     /// The family's row of the shared adapter card.
