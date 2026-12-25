@@ -151,8 +151,11 @@ pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<String, WalletError> {
 #[must_use]
 pub fn normalize_mnemonic_nfkd(mnemonic: &str) -> zeroize::Zeroizing<String> {
     use unicode_normalization::UnicodeNormalization;
-    let mut decomposed: zeroize::Zeroizing<String> =
-        zeroize::Zeroizing::new(mnemonic.nfkd().collect());
+    // Room for the whole phrase up front: a string that grows leaves the
+    // words it already held behind in freed memory. An ASCII phrase keeps
+    // its length under NFKD.
+    let mut decomposed = zeroize::Zeroizing::new(String::with_capacity(mnemonic.len()));
+    decomposed.extend(mnemonic.nfkd());
     // Built in place: a lowercase copy per word would leave each secret
     // word behind in freed memory.
     let mut canonical = zeroize::Zeroizing::new(String::with_capacity(decomposed.len()));

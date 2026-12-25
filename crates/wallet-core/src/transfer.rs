@@ -563,7 +563,10 @@ mod tests {
         let mut next = transfer.clone();
         next.nonce = 1;
         let json = signed_transfer_v10_json(&mut account, &next, 1, &[1u8; 32]).unwrap();
-        assert!(json.contains("\"signer_public_key\":[]"), "an open account carries no keys");
+        assert!(
+            json.contains("\"signer_public_key\":[]"),
+            "an open account carries no keys"
+        );
     }
 
     #[test]

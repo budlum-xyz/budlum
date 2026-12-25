@@ -61,6 +61,18 @@ test("detects confusable ASCII .bud lookalikes and allows exact matches", () => 
   assert.equal(w7?.similarTo, "budlum.bud");
   assert.equal(w7?.reason, "near_edit_distance");
 
+  // The pair is only there once the digit is read as a letter.
+  const w9 = detectConfusableBudName("c1oud-app.bud", ["cloudapp.bud"]);
+  assert.equal(w9?.reason, "visual_skeleton_match");
+  const w10 = detectConfusableBudName("paypla.bud", known);
+  assert.equal(w10?.reason, "near_edit_distance");
+  // The holder of the name under a subdomain is the one paid.
+  const w11 = detectConfusableBudName("login.paypa1.bud", known);
+  assert.equal(w11?.similarTo, "paypal.bud");
+  assert.equal(w11?.reason, "visual_skeleton_match");
+  assert.equal(detectConfusableBudName("login.paypal.bud", known), null);
+  assert.equal(detectConfusableBudName("ciao.bud", known), null);
+
   // Spoofing reserved protocol names (e.g. faucet.bud -> fauc3t.bud) must also warn.
   const w8 = detectConfusableBudName("fauc3t.bud", ["faucet.bud"]);
   assert.equal(w8?.similarTo, "faucet.bud");
