@@ -1225,13 +1225,19 @@ fn execute_cosmwasm_json(
             .get("symbol")
             .and_then(|v| v.as_str())
             .unwrap_or("CW");
-        let decimals = init_cw20
-            .get("decimals")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(6);
+        // A token is instantiated once: a field read as its default because it
+        // was malformed could never be put right.
+        let decimals = init_cw20.get("decimals").map_or(Ok(6), |v| {
+            v.as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| String::from("message field `decimals` must be a number up to 255"))
+        })?;
         let mut total = 0u128;
         let mut seen = std::collections::BTreeSet::new();
-        if let Some(arr) = init_cw20.get("initial_balances").and_then(|v| v.as_array()) {
+        if let Some(balances) = init_cw20.get("initial_balances") {
+            let arr = balances
+                .as_array()
+                .ok_or_else(|| String::from("message field `initial_balances` must be a list"))?;
             for item in arr {
                 let addr = msg_text(item, "address")?;
                 if addr.is_empty() {
@@ -1407,17 +1413,16 @@ fn execute_cosmwasm_json(
         if let Err(reason) = require_creator_or_self(host, contract, sender_str) {
             return Ok((OutcomeStatus::Revert, reason.into_bytes()));
         }
-        let tid = mint_nft
-            .get("token_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("1");
+        let tid = msg_text(mint_nft, "token_id")?;
         if read_store(host, contract, format!("cw721:owner:{tid}").as_bytes())?.is_some() {
             return Ok((OutcomeStatus::Revert, b"cw721 already minted".to_vec()));
         }
-        let owner = mint_nft
-            .get("owner")
-            .and_then(|v| v.as_str())
-            .unwrap_or(sender_str);
+        // Left out, the token is the sender's. Written wrong, it is nobody's.
+        let owner = if mint_nft.get("owner").is_some() {
+            msg_text(mint_nft, "owner")?
+        } else {
+            sender_str
+        };
         let uri = mint_nft
             .get("token_uri")
             .and_then(|v| v.as_str())
@@ -2031,6 +2036,12 @@ mod creator_gate_tests {
             serde_json::json!({"execute": {"transfer_from": {"owner": "x", "amount": "0"}}}),
             serde_json::json!({"execute": {"transfer_nft": {"token_id": "1"}}}),
             serde_json::json!({"execute": {"approve": {"token_id": "1"}}}),
+            serde_json::json!({"execute": {"mint_nft": {"owner": "bob"}}}),
+            serde_json::json!({"execute": {"mint_nft": {"token_id": 2, "owner": "bob"}}}),
+            serde_json::json!({"execute": {"mint_nft": {"token_id": "2", "owner": ""}}}),
+            serde_json::json!({"execute": {"instantiate_cw20": {"decimals": 256}}}),
+            serde_json::json!({"execute": {"instantiate_cw20": {"decimals": "6"}}}),
+            serde_json::json!({"execute": {"instantiate_cw20": {"initial_balances": {}}}}),
         ] {
             let mut host = MockHost::with_creator(contract, "creator");
             host.store.insert(
