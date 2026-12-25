@@ -1,6 +1,6 @@
 //! What an AI inference layer model is allowed to read, and in what form.
 //!
-//! AI inference layer already answers "may this operator touch this data" through Pollen.
+//! AI inference layer already answers "may this operator touch this data" through the data market.
 //! This module answers the question underneath it: **what kind of reading is
 //! being asked for.** Text and an image are not the same request even when
 //! the grant is identical, because they cost different amounts, they fail in
@@ -274,7 +274,7 @@ impl ModalitySet {
 /// A declared read: which object, what kind, and how much of it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PerceptionRequest {
-    /// The Pollen asset the content belongs to. Carried so the permission
+    /// The data market asset the content belongs to. Carried so the permission
     /// check and the modality check name the same thing; a request that
     /// passed one for asset A and the other for asset B would be a hole.
     pub asset_id: AssetId,

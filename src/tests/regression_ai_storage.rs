@@ -274,7 +274,7 @@ fn bns_default_cost_and_expiry_overflow_are_safe() {
 }
 
 /// Admission refuses a request without a perception
-/// declaration and one whose declaration names another asset than the Pollen
+/// declaration and one whose declaration names another asset than the data market
 /// reference; a result must commit canonically to its output bytes.
 #[test]
 fn admission_requires_matching_perception() {

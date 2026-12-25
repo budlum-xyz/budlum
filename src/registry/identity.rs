@@ -670,6 +670,12 @@ impl IdentityRegistry {
         self.credentials.get(hex32(id).as_str())
     }
 
+    /// Every credential the pool still holds, the revoked ones included.
+    #[cfg(test)]
+    pub(crate) fn credentials(&self) -> impl Iterator<Item = &CredentialCommitment> {
+        self.credentials.values()
+    }
+
     #[must_use]
     pub fn is_revoked(&self, id: &[u8; 32]) -> bool {
         self.revoked.contains(hex32(id).as_str())

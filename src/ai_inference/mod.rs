@@ -33,17 +33,17 @@ pub mod social;
 /// 2. Refusal if the model did not declare this modality at registration. An unregistered
 ///    model defaults to the empty set (`ModalitySet::none`): everything is refused.
 /// 3. Refusal if the declaration violates its own ceilings (`check_admissible`).
-/// 4. If `input_ref` carries a Pollen reference it must point at the same asset as the
+/// 4. If `input_ref` carries a data market reference it must point at the same asset as the
 ///    declaration - taking a grant for asset A and reading B is closed off.
 ///
-/// The grant RULES are not duplicated here: the Pollen check already happens in the executor's
+/// The grant RULES are not duplicated here: the data market check already happens in the executor's
 /// `validate_ai_read_ref` call; this gate only checks WHAT the read is
 /// (modality + asset consistency).
 ///
 /// # Errors
 ///
 /// Errors if the request carries no perception declaration, the model did
-/// not declare the modality, `input_ref` is a malformed Pollen reference or
+/// not declare the modality, `input_ref` is a malformed data market reference or
 /// names another asset, or the commitment is not canonical.
 pub fn admit_inference_request(
     registry: &crate::ai::AiRegistry,
@@ -68,8 +68,8 @@ pub fn admit_inference_request(
     perception
         .check_admissible(modalities)
         .map_err(|e| e.to_string())?;
-    // A reference that starts like a Pollen input_ref but does not decode is
-    // refused, not skipped: `Ok(None)` (no Pollen prefix) and `Err` used to
+    // A reference that starts like a data market input_ref but does not decode is
+    // refused, not skipped: `Ok(None)` (no data market prefix) and `Err` used to
     // take the same path, so a malformed reference passed with no asset
     // comparison at all.
     if let Some(data_ref) =
@@ -203,9 +203,9 @@ mod tests {
         assert!(reason.contains("point at different assets"), "{reason}");
     }
 
-    /// A reference with the Pollen prefix but the wrong length is malformed.
+    /// A reference with the data market prefix but the wrong length is malformed.
     /// It used to pass admission with no asset comparison, because the decode
-    /// error was discarded on the same path as "not a Pollen reference".
+    /// error was discarded on the same path as "not a data market reference".
     #[test]
     fn admit_rejects_a_malformed_pollen_input_ref() {
         let (registry, model_id) = registry_with_a_text_model();

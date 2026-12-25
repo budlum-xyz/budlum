@@ -626,14 +626,14 @@ fn finalized_ai_output_is_bridged_to_socialfi_nft() {
         "finalized output must be bridged as a requester-owned NFT"
     );
 
-    // Proof of the reverse direction (the Pollen bridge): the same output is
+    // Proof of the reverse direction (the data market bridge): the same output is
     // registered as a DataAsset, the manifest of its owner, readable through the
     // grant mechanism.
     let asset_id =
         crate::data_market::data_rights::DataAsset::derive_id(&requester, &cid, &commitment);
     assert!(
         state.marketplace.data_assets.contains_key(&asset_id),
-        "finalized output must be registered as a Pollen DataAsset"
+        "finalized output must be registered as a data market asset"
     );
 }
 

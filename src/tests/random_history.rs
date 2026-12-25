@@ -113,6 +113,7 @@ fn start() -> AccountState {
         state.add_balance(&Address([n; 32]), 1_000 * BUD_UNIT);
     }
     state.install_bud_directory();
+    state.execution_domain = crate::domain::ConsensusKind::PoA;
     state.current_block_height = 1;
     state
 }
@@ -146,9 +147,11 @@ fn draw(
         ];
         all[dice.roll(all.len() as u64) as usize].0
     };
-    match dice.roll(85) {
+    match dice.roll(110) {
         60..80 => draw_bud(dice, state, from),
         80..85 => draw_references(dice, state, from),
+        85..95 => draw_identity(dice, state, from),
+        95..110 => draw_rights(dice, state, from),
         35..47 => draw_ai(dice, state, from),
         47..60 => draw_market(dice, state, from),
         0 | 1 => (from, dice.person(), dice.amount(), T::Transfer, vec![]),
@@ -538,7 +541,23 @@ fn draw_bud(dice: &mut Dice, state: &AccountState, stranger: Address) -> Drawn {
     use crate::bud::tx::BudTx;
     use crate::data_market::sale;
     let zero = Address::zero();
-    let (record, sale_key) = &contents()[dice.roll(6) as usize];
+    // Half the time a sealed object with a token bound to it, the only kind
+    // that is sold.
+    let saleable: Vec<_> = contents()
+        .iter()
+        .filter(|(record, _)| {
+            let sealed = record.content_id.kind == crate::bud::ContentIdKind::Sealed;
+            sealed
+                && state.nft_registry.nfts.values().any(|nft| {
+                    let id = crate::socialfi::derive_bud_nft_id(nft.id);
+                    state.bud.nft_object(&id) == Some(record.commitment)
+                })
+        })
+        .collect();
+    let (record, sale_key) = saleable
+        .get(dice.roll(2 * saleable.len() as u64) as usize)
+        .copied()
+        .unwrap_or(&contents()[dice.roll(6) as usize]);
     let object = record.commitment;
     let entry = state.bud.object(&object);
     let honest = dice.roll(8) > 0;
@@ -558,7 +577,7 @@ fn draw_bud(dice: &mut Dice, state: &AccountState, stranger: Address) -> Drawn {
         let id = crate::socialfi::derive_bud_nft_id(nft.id);
         state.bud.nft_object(&id) != Some(object)
     });
-    let token = tokens.get(dice.roll(3) as usize);
+    let token = tokens.get(dice.roll(4).saturating_sub(1) as usize);
     let holder = party(token.map(|nft| nft.owner.0));
     let nft = token.map_or([0xEE; 32], |nft| crate::socialfi::derive_bud_nft_id(nft.id));
     let book = state.bud.sales();
@@ -829,6 +848,277 @@ fn draw_references(dice: &mut Dice, state: &AccountState, stranger: Address) -> 
     (from, Address::zero(), 0, kind, Vec::new())
 }
 
+/// DID records and the credentials a subject issues itself. The guardian of
+/// everybody is the next person, so a recovery has somebody to send it.
+fn draw_identity(dice: &mut Dice, state: &AccountState, from: Address) -> Drawn {
+    use crate::registry::identity as id;
+    let after = |who: Address| Address([1 + who.0[0] % PEOPLE; 32]);
+    let now = state.epoch_index;
+    let step = match dice.roll(8) {
+        0 | 1 => {
+            let method = id::VerificationMethod::new(from.0, id::MethodKind::AccountPolicy);
+            let record = id::IdentityRecord::new(from, vec![method], vec![after(from)], 1)
+                .expect("a well-formed record");
+            id::IdentityTx::Register { record }
+        }
+        2..5 => id::IdentityTx::Issue {
+            credential: id::CredentialCommitment {
+                issuer: from,
+                subject: from,
+                schema: "residence".into(),
+                fields: vec![id::FieldCommitment {
+                    name: "city".into(),
+                    commitment: [1 + dice.roll(9) as u8; 32],
+                }],
+                issued_at: now,
+                expires_at: (dice.roll(2) == 0).then(|| now + 1 + dice.roll(20)),
+            },
+            consent: None,
+        },
+        5 | 6 => {
+            let mut issued: Vec<_> = state
+                .identity
+                .credentials()
+                .filter(|credential| credential.issuer == from)
+                .collect();
+            issued.sort_by_key(|credential| id::credential_id(credential));
+            let at = dice.roll(issued.len() as u64) as usize;
+            let Some(credential) = issued.get(at) else {
+                return (from, from, 1, TransactionType::Transfer, vec![]);
+            };
+            let credential = (*credential).clone();
+            id::IdentityTx::Revoke { credential }
+        }
+        _ => {
+            let subject = dice.person();
+            let step = id::IdentityTx::Recover {
+                subject,
+                new_key: [0x80 + dice.roll(100) as u8; 32],
+                approvals: vec![],
+            };
+            let kind = TransactionType::Identity(step);
+            return (after(subject), Address::zero(), 0, kind, vec![]);
+        }
+    };
+    let kind = TransactionType::Identity(step);
+    (from, Address::zero(), 0, kind, vec![])
+}
+
+/// The view grants of a token, the data rights that stand on them, the
+/// catalogs, the tags and the app records.
+fn draw_rights(dice: &mut Dice, state: &AccountState, stranger: Address) -> Drawn {
+    use crate::bud::grants;
+    use crate::bud::tx::BudTx;
+    use crate::data_market::{AccessGrant, DataAsset, SaleAuthorization, Signature64};
+    use TransactionType as T;
+    let zero = Address::zero();
+    let (record, _) = &contents()[dice.roll(6) as usize];
+    let object = record.commitment;
+    let holder = |object: &[u8; 32]| state.bud.object(object).map(|entry| Address(entry.owner));
+    let owner = holder(&object).unwrap_or(stranger);
+    let height = state.current_block_height;
+    let secret = |tag: &[u8; 32]| crate::core::hash::calculate_hash_bytes(tag);
+    let asset = {
+        let assets = &state.marketplace.data_assets;
+        let at = dice.roll(assets.len() as u64) as usize;
+        assets.values().nth(at).cloned()
+    };
+    let nonce = |n: u64| {
+        let mut nonce = [0x33; 32];
+        nonce[0] = n as u8;
+        nonce
+    };
+    // A token bound to a sealed object, and the grant one of its nonces names.
+    let mut bound: Vec<_> = state
+        .nft_registry
+        .nfts
+        .values()
+        .map(|nft| (crate::socialfi::derive_bud_nft_id(nft.id), nft))
+        .filter(|(id, nft)| {
+            nft.content_id.kind == crate::bud::ContentIdKind::Sealed
+                && state.bud.nft_object(id).is_some()
+        })
+        .collect();
+    bound.sort_by_key(|(_, nft)| nft.id);
+    let token = bound.get(dice.roll(bound.len() as u64) as usize);
+    let grant_nonce = nonce(dice.roll(6));
+    let nft = token.map_or([0xEE; 32], |(id, _)| *id);
+    let grant_tag = grants::compute_grant_tag(&nft, &grant_nonce);
+    // A grant that stands, for the steps that need one.
+    let live: Vec<[u8; 32]> = bound
+        .iter()
+        .flat_map(|(id, _)| (0..6).map(|n| grants::compute_grant_tag(id, &nonce(n))))
+        .filter(|tag| state.bud.active_grant(tag, state.epoch_index).is_some())
+        .collect();
+    let live = live
+        .get(dice.roll(live.len() as u64) as usize)
+        .copied()
+        .unwrap_or(grant_tag);
+    let token_holder = token.map_or(stranger, |(_, nft)| nft.owner);
+    match dice.roll(15) {
+        0..3 => {
+            let (receive, _) = sale_keys();
+            let capsule = grants::Capsule::direct(
+                receive.public_key(),
+                &grant_tag,
+                &object,
+                &crate::bud::content_id::ContentKey([9; 32]),
+            )
+            .expect("a receive key");
+            let terms = grants::GrantTerms {
+                revoke_secret: &secret(&grant_tag),
+                capsule: &capsule,
+                policy: grants::GrantPolicy::DIRECT,
+                expires_at_epoch: state.epoch_index + 1 + dice.roll(40),
+            };
+            let (row, capsule) = grants::build_grant(&nft, &grant_nonce, &terms, 0)
+                .expect("the terms of a direct grant");
+            let step = BudTx::IssueViewGrant {
+                nft,
+                grant_nonce,
+                row,
+                capsule,
+            };
+            (token_holder, zero, 0, T::Bud(Box::new(step)), vec![])
+        }
+        3 => {
+            let step = BudTx::RevokeViewGrant {
+                grant_tag: live,
+                revoke_secret: secret(&live),
+            };
+            (stranger, zero, 0, T::Bud(Box::new(step)), vec![])
+        }
+        4 => {
+            let grant_shreds = (0..6)
+                .map(|n| grants::compute_grant_tag(&nft, &nonce(n)))
+                .filter(|tag| state.bud.grant_row(tag).is_some())
+                .map(|tag| crate::bud::delete::GrantShredAuth {
+                    grant_tag: tag,
+                    revoke_secret: secret(&tag),
+                })
+                .collect();
+            let step = BudTx::SocialDelete { nft, grant_shreds };
+            (token_holder, zero, 0, T::Bud(Box::new(step)), vec![])
+        }
+        5 => {
+            let tag = [1 + dice.roll(20) as u8; 32];
+            let step = BudTx::SetCatalog { tag, object };
+            (owner, zero, 0, T::Bud(Box::new(step)), vec![])
+        }
+        6 | 7 => {
+            let note = [dice.roll(6) as u8; 32];
+            let asset = DataAsset::new(owner, record.content_id, note, true);
+            (owner, zero, 0, T::PollenRegisterDataAsset(asset), vec![])
+        }
+        8 | 9 => {
+            let Some(asset) = asset else {
+                return (stranger, stranger, 1, T::Transfer, vec![]);
+            };
+            let mut grant = AccessGrant::new_unsigned(
+                asset.asset_id,
+                asset.owner,
+                dice.person(),
+                dice.person(),
+                dice.amount(),
+                height,
+                height + 1 + dice.roll(200),
+                1 + dice.roll(5) as u32,
+                [7; 32],
+            )
+            .bound_to_bud_grant(live);
+            // The owner speaks through the transaction; the field is only
+            // refused when it is left blank.
+            grant.owner_signature = Signature64([1; 64]);
+            (asset.owner, zero, 0, T::PollenGrantAccess(grant), vec![])
+        }
+        10 => {
+            let Some(asset) = asset else {
+                return (stranger, stranger, 1, T::Transfer, vec![]);
+            };
+            let mut sale = SaleAuthorization::new_unsigned(
+                asset.asset_id,
+                asset.owner,
+                dice.amount(),
+                height,
+                height + 1 + dice.roll(200),
+                1 + dice.roll(5) as u32,
+                [8; 32],
+            );
+            sale.seller_signature = Signature64([1; 64]);
+            (asset.owner, zero, 0, T::PollenAuthorizeSale(sale), vec![])
+        }
+        11 => {
+            let grants = &state.marketplace.access_grants;
+            let at = dice.roll(grants.len() as u64) as usize;
+            let Some((id, grant)) = grants.iter().nth(at) else {
+                return (stranger, stranger, 1, T::Transfer, vec![]);
+            };
+            (grant.owner, zero, 0, T::PollenRevokeGrant(*id), vec![])
+        }
+        12 => {
+            let Some(asset) = asset.filter(|_| dice.roll(3) == 0) else {
+                return (stranger, stranger, 1, T::Transfer, vec![]);
+            };
+            let kind = T::PollenRevokeDataAsset(asset.asset_id);
+            (asset.owner, zero, 0, kind, vec![])
+        }
+        13 => {
+            let nft_id = 1 + dice.roll(u64::from(PEOPLE) * 4);
+            let holder = state.nft_registry.get_nft(nft_id);
+            let from = holder.map_or(stranger, |nft| nft.owner);
+            let kind = if dice.roll(2) == 0 {
+                let tag = format!("tag{}", dice.roll(20));
+                T::NftTag { nft_id, tag }
+            } else {
+                let delta_mcd = dice.roll(2_000) as i64 - 1_000;
+                T::NftUpdateLight { nft_id, delta_mcd }
+            };
+            (from, zero, 0, kind, vec![])
+        }
+        _ => {
+            let app_id = dice.roll(8);
+            if dice.roll(2) == 0 {
+                return (stranger, zero, 0, T::BudlumxyzAttestApp { app_id }, vec![]);
+            }
+            let kind = T::BudlumxyzRegisterApp {
+                name: format!("app{app_id}"),
+                category: crate::budlumxyz::types::AppCategory::Other,
+                website_url: "https://app.example".into(),
+                manifest_id: None,
+            };
+            let fee = crate::app_registry::REGISTRATION_FEE;
+            (stranger, zero, fee, kind, vec![])
+        }
+    }
+}
+
+/// A block in which every keeper confirms the shares it was given.
+fn acknowledgements(state: &AccountState) -> Vec<Transaction> {
+    let mut block = Vec::new();
+    for keeper in KEEPERS.chain(1..=VALIDATORS).map(|n| Address([n; 32])) {
+        let mut nonce = state.get_nonce(&keeper);
+        for (record, _) in contents() {
+            let object = record.commitment;
+            if !state.bud.ack_would_confirm(&object, &keeper.0) {
+                continue;
+            }
+            let step = crate::bud::tx::BudTx::CustodyAck { object };
+            block.push(Transaction::new_with_chain_id(
+                keeper,
+                Address::zero(),
+                0,
+                1,
+                nonce,
+                Vec::new(),
+                DEFAULT_CHAIN_ID,
+                TransactionType::Bud(Box::new(step)),
+            ));
+            nonce += 1;
+        }
+    }
+    block
+}
+
 /// A decision on one of the storage rules, on a chain that stores objects.
 fn decide(dice: &mut Dice, state: &mut AccountState) -> &'static str {
     let choices = [
@@ -896,6 +1186,33 @@ fn ledgers_agree(state: &AccountState, step: u32) {
         rows + notes,
         "step {step}: a deposit no row names, or a row no deposit backs"
     );
+    let records = state
+        .pool_deposit_rows
+        .keys()
+        .filter(|row| row.starts_with("identity-record:"));
+    assert_eq!(
+        records.count(),
+        state.identity.record_count(),
+        "step {step}: a DID record and its deposit went separate ways"
+    );
+    let mut backed: Vec<&str> = state
+        .pool_deposit_rows
+        .keys()
+        .filter_map(|row| row.strip_prefix("identity-credential:"))
+        .collect();
+    let mut unrevoked: Vec<String> = state
+        .identity
+        .credentials()
+        .map(crate::registry::identity::credential_id)
+        .filter(|id| !state.identity.is_revoked(id))
+        .map(hex::encode)
+        .collect();
+    backed.sort_unstable();
+    unrevoked.sort_unstable();
+    assert_eq!(
+        backed, unrevoked,
+        "step {step}: a credential and its deposit went separate ways"
+    );
     let escrow = Address(crate::data_market::sale::escrow_account());
     assert_eq!(
         u128::from(state.get_balance(&escrow)),
@@ -937,14 +1254,18 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
         .reward_pool()
         .expect("the testnet pays its epochs from a pool");
     let mut seeds = Dice(0x9E37_79B9_7F4A_7C15);
-    for _ in 0..4 {
+    for _ in 0..8 {
         let mut dice = Dice(seeds.roll(u64::MAX) | 1);
         let mut state = start();
         let supply = state.total_bud_committed() + u128::from(state.burned_total);
         for step in 0..steps {
             let what = match dice.roll(400) {
                 0..10 => {
-                    let epochs = if dice.roll(4) == 0 { 130 } else { dice.roll(8) };
+                    let epochs = if dice.roll(10) == 0 {
+                        130
+                    } else {
+                        dice.roll(8)
+                    };
                     for _ in 0..=epochs {
                         let closed = state.epoch_index;
                         pay_epoch(&mut state, &schedule, closed, DEFAULT_CHAIN_ID);
@@ -958,6 +1279,13 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
                     let ratio = 1 + dice.roll(400_000);
                     state.slash_validator(&dice.validator(), ratio, "random history");
                     "slash".to_string()
+                }
+                13..23 => {
+                    let block = acknowledgements(&state);
+                    let producer = Address([0x90; 32]);
+                    let done = Executor::apply_block_checked(&mut state, &block, Some(&producer));
+                    done.expect("a holder still in place confirms its own shares");
+                    "acknowledgements".to_string()
                 }
                 11..13 => decide(&mut dice, &mut state).to_string(),
                 _ => {
@@ -993,6 +1321,13 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
                 }
             };
             state.current_block_height += 1;
+            // What a block does after its transactions, now and then after a
+            // silence longer than the window the AI records are kept for.
+            if dice.roll(400) == 0 {
+                state.current_block_height += 11_000;
+            }
+            let height = state.current_block_height;
+            crate::chain::blockchain::Blockchain::apply_ai_registry_maintenance(&mut state, height);
             assert_eq!(
                 state.total_bud_committed() + u128::from(state.burned_total),
                 supply,
@@ -1010,5 +1345,5 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
     }
     println!("{taken:?}");
     // The history is worth nothing if the doors stay shut.
-    assert!(taken.len() >= 40, "{taken:?}");
+    assert!(taken.len() >= 50, "{taken:?}");
 }

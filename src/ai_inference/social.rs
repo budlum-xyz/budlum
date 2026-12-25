@@ -1,7 +1,7 @@
 //! What a finalized answer leaves behind: an NFT of the requester.
 //!
 //! WIRING: wired - the executor calls `ai_output_to_nft` when an
-//! `AiInferenceResult` finalizes its request, and writes the `Pollen`
+//! `AiInferenceResult` finalizes its request, and writes the data market
 //! `DataAsset` record of the answer in the same block. Both are best effort:
 //! a refusal here never undoes the answer.
 

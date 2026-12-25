@@ -5146,7 +5146,7 @@ impl BudRegistry {
     /// an unacknowledged first-placement share of a holder that is not lost,
     /// or an unacknowledged renewal assigned to it.
     #[must_use]
-    fn ack_would_confirm(&self, key: &ObjectKey, holder: &Address) -> bool {
+    pub(crate) fn ack_would_confirm(&self, key: &ObjectKey, holder: &Address) -> bool {
         let Some(obj) = self.objects.get(key) else {
             return false;
         };
