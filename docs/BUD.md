@@ -204,6 +204,10 @@ types every field of it. Clients read the same limits from
 `bud_storagePlan` (`limits`, `min_lifetime_epochs`, `epoch_secs`) and the
 upload manager from the registry's parameters, so no client codes within a
 set the chain does not run.
+A decision on the most holders of a segment reaches the objects registered
+after it: shares are drawn again on every read, so each object keeps the
+bounds it was registered under
+(`a_decision_on_the_holder_bounds_leaves_the_placed_objects_where_they_are`).
 
 - **Placement by rule.** A `RegisterObject` transaction names no holder. The
  placement of a record registered in epoch `e` is drawn at epoch

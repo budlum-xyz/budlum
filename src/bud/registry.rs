@@ -51,7 +51,7 @@ use super::key_release::{
 use super::lineage::{LineageError, Transition, TransitionKind};
 use super::params::{BudParams, RetireMode};
 use super::pipeline::ObjectRecord;
-use super::placement::{renewal_holder, Class, Directory, Share};
+use super::placement::{renewal_holder, Class, Directory, Rule, Share};
 use super::reference::{select_successor, Sketch, SketchIndex, FIND_BASE_LIMIT};
 use super::segment::Segmentation;
 use super::view::{PaidViewReceipt, MIN_PAID_VIEW_FEE_ATOMS};
@@ -274,6 +274,9 @@ fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
     ]);
     let c = &o.custody;
     fold(&[b"due", &c.due_epoch.to_le_bytes()]);
+    if c.bounds > 0 {
+        fold(&[b"bounds", &c.bounds.to_le_bytes()]);
+    }
     if let Some(p) = c.placement {
         fold(&[b"placed", &p.epoch.to_le_bytes(), &p.seed, &p.directory]);
     }
@@ -928,6 +931,10 @@ pub struct BudRegistry {
     sketch_index: SketchIndex,
     /// The chain's B.U.D. parameters, from genesis and governance.
     params: BudParams,
+    /// The placement bounds decisions replaced, oldest first, as the most
+    /// Full and the most Mobile holders of a segment: those of the objects
+    /// registered before each decision ([`Custody::bounds`]).
+    past_bounds: Vec<(u32, u32)>,
     /// The custodian directory of the current epoch.
     directory: Directory,
     /// Directory snapshots that placed live objects, by digest.
@@ -1102,6 +1109,8 @@ struct FlatRegistry {
     #[serde(default)]
     params: BudParams,
     #[serde(default)]
+    past_bounds: Vec<(u32, u32)>,
+    #[serde(default)]
     directory: Directory,
     #[serde(default)]
     snapshots: Vec<([u8; 32], Directory)>,
@@ -1151,6 +1160,7 @@ impl From<BudRegistry> for FlatRegistry {
             party_nfts: r.party_nfts.into_iter().collect(),
             epoch_roots: r.epoch_roots.into_iter().collect(),
             params: r.params,
+            past_bounds: r.past_bounds,
             directory: r.directory,
             snapshots: r.snapshots.into_iter().collect(),
             epoch: r.epoch,
@@ -1200,6 +1210,7 @@ impl From<FlatRegistry> for BudRegistry {
             epoch_roots: f.epoch_roots.into_iter().collect(),
             sketch_index,
             params: f.params,
+            past_bounds: f.past_bounds,
             directory: f.directory,
             snapshots: f.snapshots.into_iter().collect(),
             epoch: f.epoch,
@@ -1960,7 +1971,7 @@ impl BudRegistry {
                 owner,
                 references: BTreeSet::new(),
                 expires_at,
-                custody: Custody::new(due),
+                custody: Custody::new(due, self.bounds()),
                 endowment,
                 custody_confirmed: false,
             },
@@ -2278,8 +2289,38 @@ impl BudRegistry {
     }
 
     /// Install the chain's B.U.D. parameters (genesis, or a passed proposal).
-    pub const fn set_params(&mut self, params: BudParams) {
+    ///
+    /// The objects registered so far keep the placement bounds they were
+    /// registered under.
+    pub fn set_params(&mut self, params: BudParams) {
+        let of = |p: &BudParams| (p.placement.max_full_holders, p.placement.max_mobile_holders);
+        if self.objects.is_empty() {
+            self.past_bounds.clear();
+        } else if of(&params) != of(&self.params) {
+            self.past_bounds.push(of(&self.params));
+        }
         self.params = params;
+    }
+
+    /// The bounds an object registered now is placed under.
+    fn bounds(&self) -> u32 {
+        u32::try_from(self.past_bounds.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The rule `obj` is placed by: its own bounds over its committed space.
+    /// The fewest Full holders is a condition of the draw and not of the
+    /// result, so a later decision on it does not take back a placement.
+    fn rule_of(&self, obj: &ObjectEntry) -> Rule {
+        let mut placement = self.params.placement;
+        placement.min_full_holders = 0;
+        let past = usize::try_from(obj.custody.bounds)
+            .ok()
+            .and_then(|at| self.past_bounds.get(at));
+        if let Some((full, mobile)) = past {
+            placement.max_full_holders = *full;
+            placement.max_mobile_holders = *mobile;
+        }
+        Rule::new(&placement, obj.record.symbols_per_segment)
     }
 
     /// The custodian directory of the current epoch.
@@ -2321,7 +2362,7 @@ impl BudRegistry {
             record: &obj.record,
             custody: &obj.custody,
             directory,
-            params: &self.params,
+            rule: self.rule_of(obj),
         })
     }
 
@@ -4568,7 +4609,7 @@ impl BudRegistry {
                 owner: old_entry.owner,
                 references,
                 expires_at,
-                custody: Custody::new(due),
+                custody: Custody::new(due, self.bounds()),
                 endowment,
                 custody_confirmed: false,
             },
@@ -6704,6 +6745,7 @@ impl BudRegistry {
             && self.party_nfts.is_empty()
             && self.epoch_roots.is_empty()
             && self.params == BudParams::default()
+            && self.past_bounds.is_empty()
             && self.directory.holders().is_empty()
             && self.snapshots.is_empty()
             && self.epoch == 0
@@ -6946,6 +6988,9 @@ impl BudRegistry {
         // Parameters and the custody directory are consensus state. Each
         // folds only when it differs from the empty registry, so a registry
         // without storage keeps its root.
+        for (full, mobile) in &self.past_bounds {
+            fold(&[b"bounds", &full.to_le_bytes(), &mobile.to_le_bytes()]);
+        }
         if self.params != BudParams::default() {
             let bytes = bincode::serialize(&self.params).unwrap_or_default();
             fold(&[b"params", &bytes]);
@@ -9964,6 +10009,74 @@ mod tests {
         let post_key = post_up.record.commitment;
         placed(&mut r, bob, post_up.record, 0, 60).unwrap();
         assert_eq!(r.dependents_of(&dict), vec![post_key]);
+    }
+
+    /// A decision on the holder bounds reaches the objects registered after
+    /// it. Shares are drawn on every read, so it used to name other holders
+    /// for the bytes already stored, or none at all.
+    #[test]
+    fn a_decision_on_the_holder_bounds_leaves_the_placed_objects_where_they_are() {
+        let mut r = BudRegistry::with_full_custodians(12);
+        let up = |n: u8| {
+            prepare_public_upload(
+                &[n; 900],
+                &P,
+                &super::super::limits::BudLimits::default(),
+                space(),
+            )
+            .unwrap()
+            .record
+        };
+        let register = |r: &mut BudRegistry, n: u8, epoch: u64| match r
+            .register_placed(addr(1), up(n), epoch, 5_000)
+            .unwrap()
+        {
+            Registered::New(key) => key,
+            other => panic!("{other:?}"),
+        };
+        let old = register(&mut r, 1, 0);
+        let shares = r.shares_of(&old);
+        let holders = |r: &BudRegistry, key: &ObjectKey| {
+            let segment = r.shares_of(key).into_iter().filter(|s| s.segment == 0);
+            segment.count()
+        };
+        assert_eq!(holders(&r, &old), 12);
+        // Registered under the old bounds, drawn after the decisions.
+        let Registered::New(waiting) = r.register_object(addr(1), up(2), r.epoch(), 5_000).unwrap()
+        else {
+            panic!("a new object");
+        };
+
+        for (key, value) in [
+            ("bud.placement.min_full_holders", "6"),
+            ("bud.placement.max_full_holders", "6"),
+            ("bud.placement.max_mobile_holders", "7"),
+            ("bud.placement.max_full_holders", "9"),
+            ("bud.placement.max_full_holders", "128"),
+            ("bud.placement.min_full_holders", "13"),
+        ] {
+            let root = r.state_root();
+            r.set_params(r.params().with_update(key, value).unwrap());
+            assert_ne!(r.state_root(), root, "{key}");
+            assert_eq!(r.shares_of(&old), shares, "{key} = {value}");
+            let copy: BudRegistry =
+                serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+            assert_eq!(copy.state_root(), r.state_root());
+            assert_eq!(copy.shares_of(&old), shares);
+        }
+        assert!(r.object(&old).unwrap().custody_stands());
+
+        r.set_params(
+            r.params()
+                .with_update("bud.placement.min_full_holders", "5")
+                .and_then(|p| p.with_update("bud.placement.max_full_holders", "5"))
+                .unwrap(),
+        );
+        let now = r.epoch();
+        let new = register(&mut r, 3, now);
+        assert_eq!(holders(&r, &new), 5, "a new object takes the new bound");
+        assert_eq!(holders(&r, &waiting), 12);
+        assert_eq!(r.shares_of(&old), shares);
     }
 
     fn replace_keys() -> BTreeMap<Address, Vec<u8>> {

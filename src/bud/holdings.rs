@@ -19,7 +19,6 @@
 use super::custody::{
     sub_block_count, verify_segment_root, Audit, CustodyProof, PathStep, ProofContext, ShareRef,
 };
-use super::params::BudParams;
 use super::pipeline::ObjectRecord;
 use super::placement::{
     fault_base, place_segment, Class, Directory, PlacementError, Rule, SegmentPlacement, Share,
@@ -223,6 +222,11 @@ impl ObjectRoots {
 pub struct Custody {
     /// The epoch the placement is drawn in.
     pub due_epoch: u64,
+    /// The holder bounds the object was registered under: how many decisions
+    /// on them the chain had made. Its shares are drawn again on every read,
+    /// so another bound would name holders that never got the bytes.
+    #[serde(default)]
+    pub bounds: u32,
     /// The drawn placement; `None` until `due_epoch`.
     pub placement: Option<Placement>,
     /// One bit per snapshot holder: acknowledged its first-placement shares.
@@ -244,11 +248,13 @@ pub struct Custody {
 }
 
 impl Custody {
-    /// The custody of an object registered to be placed in `due_epoch`.
+    /// The custody of an object registered under `bounds` to be placed in
+    /// `due_epoch`.
     #[must_use]
-    pub fn new(due_epoch: u64) -> Self {
+    pub fn new(due_epoch: u64, bounds: u32) -> Self {
         Self {
             due_epoch,
+            bounds,
             ..Self::default()
         }
     }
@@ -329,8 +335,9 @@ pub struct View<'a> {
     pub custody: &'a Custody,
     /// The directory snapshot the placement read.
     pub directory: &'a Directory,
-    /// The chain parameters.
-    pub params: &'a BudParams,
+    /// The placement rule over the record's committed space, with the bounds
+    /// the object was registered under.
+    pub rule: Rule,
 }
 
 impl View<'_> {
@@ -352,12 +359,6 @@ impl View<'_> {
             .and_then(|k| u32::try_from(k).ok())
     }
 
-    /// The placement rule over the record's committed space.
-    #[must_use]
-    pub const fn rule(&self) -> Rule {
-        Rule::new(&self.params.placement, self.record.symbols_per_segment)
-    }
-
     fn seed(&self) -> Option<[u8; 32]> {
         self.custody.placement.map(|p| p.seed)
     }
@@ -377,7 +378,7 @@ impl View<'_> {
             segment,
             k,
             self.directory,
-            &self.rule(),
+            &self.rule,
         )
     }
 
@@ -385,7 +386,7 @@ impl View<'_> {
     /// share of it: the common case, answered without ranking anyone.
     fn everyone_holds(&self, segment: u64) -> Option<u32> {
         let k = self.k(segment)?;
-        let rule = self.rule();
+        let rule = self.rule;
         let full = u32::try_from(self.directory.full_count()).ok()?;
         let mobile = u32::try_from(self.directory.holders().len()).ok()? - full;
         if full < rule.min_full.max(4) || full > rule.max_full {
@@ -640,7 +641,7 @@ mod tests {
 
     #[test]
     fn the_bitmap_sets_and_reads_one_bit_per_holder() {
-        let mut c = Custody::new(3);
+        let mut c = Custody::new(3, 0);
         assert!(!c.acked(0));
         c.set_acked(0);
         c.set_acked(9);

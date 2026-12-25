@@ -465,7 +465,7 @@ impl BudRegistry {
                 owner,
                 references: BTreeSet::new(),
                 expires_at,
-                custody: Custody::new(due),
+                custody: Custody::new(due, self.bounds()),
                 endowment,
                 custody_confirmed: false,
             },
