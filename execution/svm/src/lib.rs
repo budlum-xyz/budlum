@@ -880,11 +880,20 @@ impl SvmWorker {
                     gas_used: call.gas_limit,
                 };
             }
-            let _ = host.emit_log(EeLog {
-                emitter: call.target.clone(),
-                topics: vec![b"spl-memo".to_vec()],
-                data: raw_memo.clone(),
-            });
+            if host
+                .emit_log(EeLog {
+                    emitter: call.target.clone(),
+                    topics: vec![b"spl-memo".to_vec()],
+                    data: raw_memo.clone(),
+                })
+                .is_err()
+            {
+                return EeOutcome {
+                    status: OutcomeStatus::Revert,
+                    output: b"memo log refused".to_vec(),
+                    gas_used: 500,
+                };
+            }
             return EeOutcome {
                 status: OutcomeStatus::Success,
                 output: raw_memo,
@@ -2177,8 +2186,9 @@ mod tests {
         fn charge(&mut self, gas: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
             self.inner.charge(gas)
         }
-        fn emit_log(&mut self, log: budlum_uel_abi::EeLog) -> Result<(), HostError> {
-            self.inner.emit_log(log)
+        /// Refused, as inside a static call.
+        fn emit_log(&mut self, _log: budlum_uel_abi::EeLog) -> Result<(), HostError> {
+            Err(HostError::Denied("static call cannot emit logs".into()))
         }
         fn bud_transfer(
             &mut self,
@@ -2515,5 +2525,37 @@ mod tests {
         assert!(used > load);
         call.gas_limit = load - 1;
         assert_eq!(run(&call), (OutcomeStatus::OutOfGas, load - 1));
+    }
+
+    /// A memo is its log: one the host does not take is not a success.
+    #[test]
+    fn a_memo_whose_log_is_refused_reverts() {
+        let caller = EeIdentity {
+            ee: EeId::SVM,
+            id: vec![0x51; 32],
+        };
+        let call = EeCall {
+            kind: EeCallKind::Call,
+            caller: caller.clone(),
+            target: EeIdentity {
+                ee: EeId::SVM,
+                id: MEMO_PROGRAM_ID.to_vec(),
+            },
+            value: BudAmount(0),
+            input: b"paid".to_vec(),
+            gas_limit: 100_000,
+            depth: 1,
+            tx_hash: [0x52; 32],
+        };
+        let mut host = MemoryHost::new(100_000);
+        let taken = SvmWorker.execute(&test_ctx(), &call, &mut host).unwrap();
+        assert_eq!(taken.status, OutcomeStatus::Success);
+        let mut deaf = FailingReadHost {
+            inner: MemoryHost::new(100_000),
+            fail_with_oog: false,
+        };
+        let refused = SvmWorker.execute(&test_ctx(), &call, &mut deaf).unwrap();
+        assert_eq!(refused.status, OutcomeStatus::Revert);
+        assert_eq!(refused.output, b"memo log refused");
     }
 }

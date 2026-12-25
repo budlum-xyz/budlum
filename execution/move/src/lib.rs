@@ -635,7 +635,14 @@ impl MoveWorker {
             ) {
                 Ok(verified) => {
                     for log in logs {
-                        let _ = host.emit_log(log);
+                        if host.emit_log(log).is_err() {
+                            journal.rollback(host, &ns);
+                            return EeOutcome {
+                                status: OutcomeStatus::Revert,
+                                output: b"emit_log refused".to_vec(),
+                                gas_used,
+                            };
+                        }
                     }
                     EeOutcome {
                         status: OutcomeStatus::Success,
