@@ -153,6 +153,7 @@ mod tests {
                     record: upload.record.clone(),
                     lifetime_epochs: 100,
                     gateway: None,
+                    max_fee: None,
                 })),
             );
             register_tx.sign(&alice_keypair);

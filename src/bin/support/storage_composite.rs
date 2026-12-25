@@ -19,9 +19,10 @@ use budlum_core::bud::composite::{
     CompositeShape, MapChild, ObjectAt, ResumeJournal, SpooledBases, MAP_FANOUT,
 };
 use budlum_core::bud::content_id::{ContentId, ContentIdKind, PublicHasher};
+use budlum_core::bud::fees::fee_bound;
 use budlum_core::bud::limits::Profile;
 use budlum_core::bud::pipeline::{
-    fresh_sealed_salt, prepare_public_map, prepare_sealed_map, PreparedUpload,
+    fresh_sealed_salt, prepare_public_map, prepare_sealed_map, PreparedUpload, SpacePlan,
 };
 use budlum_core::bud::segment::Segmentation;
 use budlum_core::bud::stream::{
@@ -69,6 +70,7 @@ impl Session {
         let (field, value) = lifetime.request_field();
         if let Some(map) = request.as_object_mut() {
             map.insert(field.to_string(), json!(value));
+            map.insert("class".to_owned(), json!(self.class.name()));
         }
         let answer = self.call("bud_storagePlan", request)?;
         let (plan, limits) = parse_plan(&answer)?;
@@ -471,7 +473,7 @@ fn lay_parts(
     journal: &mut ResumeJournal,
 ) -> Result<Vec<Registered>, String> {
     let shape = &ctx.shape;
-    let sps = ctx.plan.symbols_per_segment;
+    let sps = ctx.plan.space;
     let mut level: Vec<Registered> = Vec::new();
     for (i, (offset, plen)) in (0u64..).zip(part_ranges(journal.content_len, journal.span)) {
         let part_key = ctx.top_key.map(|k| leaf_key(k, shape, i));
@@ -488,10 +490,17 @@ fn lay_parts(
                     .record()
                     .map_err(|e| format!("coding part {i}: {e:?}"))?;
                 let key = record.commitment;
+                let fee = s
+                    .plan(
+                        record.object_len,
+                        Lifetime::Epochs(ctx.plan.lifetime_epochs),
+                    )?
+                    .fee_atoms;
                 s.register_and_wait(BudTx::RegisterObject {
                     record,
                     lifetime_epochs: ctx.plan.lifetime_epochs,
                     gateway: None,
+                    max_fee: Some(fee_bound(fee)),
                 })?;
                 journal.record(i, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
                 write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;
@@ -546,7 +555,7 @@ fn lay_map(
     children: &[MapChild],
 ) -> Result<Registered, String> {
     let shape = &ctx.shape;
-    let sps = ctx.plan.symbols_per_segment;
+    let sps = ctx.plan.space;
     let top = depth == shape.levels;
     let lifetime = ctx
         .plan
@@ -604,6 +613,7 @@ fn lay_map(
             parts: plan_map.parts.clone(),
             lifetime_epochs: lifetime,
             gateway: None,
+            max_fee: None,
         })?;
         journal.record_map(depth, g, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
         write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;
@@ -631,26 +641,14 @@ fn code_part<'a>(
     key: Option<&ContentKey>,
     salt: Option<[u8; 32]>,
     limits: &budlum_core::bud::limits::BudLimits,
-    symbols_per_segment: u32,
+    space: SpacePlan,
     s: &Session,
 ) -> Result<StreamUpload<'a>, String> {
     match (key, salt) {
-        (Some(k), Some(salt)) => StreamUpload::sealed(
-            range,
-            k,
-            salt,
-            &Profile::P0,
-            limits,
-            symbols_per_segment,
-            &s.state_dir,
-        ),
-        _ => StreamUpload::public(
-            range,
-            &Profile::P0,
-            limits,
-            symbols_per_segment,
-            &s.state_dir,
-        ),
+        (Some(k), Some(salt)) => {
+            StreamUpload::sealed(range, k, salt, &Profile::P0, limits, space, &s.state_dir)
+        }
+        _ => StreamUpload::public(range, &Profile::P0, limits, space, &s.state_dir),
     }
     .map_err(|e| format!("coding: {e:?}"))
 }
@@ -730,7 +728,7 @@ pub(super) fn put_composite(
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
     s.wait_included(&pending)?;
     for r in &laid.deliver {
-        deliver_one(s, file, r, plan.symbols_per_segment)?;
+        deliver_one(s, file, r, plan.space)?;
     }
     s.finish_catalog(&cat_prepared, head)?;
     let _ = std::fs::remove_file(&journal_path);
@@ -763,7 +761,7 @@ pub(super) fn deliver_composite(
         ));
     }
     for r in &laid.deliver {
-        deliver_one(s, file, r, plan.symbols_per_segment)?;
+        deliver_one(s, file, r, plan.space)?;
     }
     let _ = std::fs::remove_file(&journal_path);
     Ok(())
@@ -800,16 +798,12 @@ pub(super) fn renew_to(
     s.register_and_wait(BudTx::RenewObject {
         object: *object,
         extra_epochs: end - expires,
+        max_fee: None,
     })
 }
 
 /// Hand every holder of a registered child its shares.
-fn deliver_one(
-    s: &Session,
-    file: &Path,
-    r: &Registered,
-    symbols_per_segment: u32,
-) -> Result<(), String> {
+fn deliver_one(s: &Session, file: &Path, r: &Registered, space: SpacePlan) -> Result<(), String> {
     match &r.source {
         Source::Foreign => Ok(()),
         Source::Map(prepared) => s.deliver(prepared),
@@ -821,7 +815,7 @@ fn deliver_one(
         } => {
             let limits = *s.limits()?;
             let range = FileRange::open(file, *offset, *len).map_err(|e| e.to_string())?;
-            let stream = code_part(&range, key.as_ref(), *salt, &limits, symbols_per_segment, s)?;
+            let stream = code_part(&range, key.as_ref(), *salt, &limits, space, s)?;
             let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
             if record.commitment != r.child.key {
                 return Err("the file no longer rebuilds a part it registered".into());

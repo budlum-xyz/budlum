@@ -820,6 +820,9 @@ mod tests {
             symbols_per_segment: new_up.record.symbols_per_segment,
             segments_root: new_up.record.segments_root,
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
         let vkeys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12]
             .into_iter()

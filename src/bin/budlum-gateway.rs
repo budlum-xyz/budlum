@@ -3748,6 +3748,7 @@ mod tests {
                 record: record.clone(),
                 lifetime_epochs: 100,
                 gateway: None,
+                max_fee: None,
             })),
         );
         apply(

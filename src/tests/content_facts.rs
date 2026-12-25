@@ -87,6 +87,7 @@ fn hub_with_object(uploader: Address) -> (AccountState, [u8; 32]) {
             record: up.record,
             lifetime_epochs: 100,
             gateway: None,
+            max_fee: None,
         })),
     );
     apply(&mut state, &register).unwrap();

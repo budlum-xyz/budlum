@@ -20,12 +20,13 @@
 
 use super::bof1::{Bof1Error, CodecId, Object};
 use super::content_id::ContentId;
-use super::custody::{prove_segment_root, segments_root, symbol_leaf, symbol_root, PathStep};
+use super::custody::{prove_segment_root, segments_root, symbol_leaves, symbol_root, PathStep};
 use super::fountain::verify::{self, VerifiedSymbol};
 use super::fountain::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
 use super::limits::{BudLimits, LimitError, Profile};
 use super::meter::Meter;
-use super::segment::{commit_object, Segmentation};
+use super::placement::{segment_space, Durability, RULE_1, RULE_2};
+use super::segment::{commit_object, Segmentation, Spaces};
 #[cfg(test)]
 use super::volume;
 use super::volume::VolumeError;
@@ -54,6 +55,211 @@ pub struct ObjectRecord {
     /// `no_base` flag ([`super::reference`]).
     #[serde(default)]
     pub reference: super::reference::ReferenceFields,
+    /// How many holders of a segment may vanish: the uploader's choice,
+    /// fixed at registration. Read by placement rule 2.
+    #[serde(default)]
+    pub class: Durability,
+    /// The placement rule that reads the record. The chain refuses a record
+    /// coded for another rule than the one open when it registers.
+    #[serde(default = "first_rule")]
+    pub placement_rule: u8,
+    /// Symbols the last segment commits; zero when it commits what the
+    /// others do. It is on the record, not derived by the reader, because
+    /// the numbers it follows from are governed and the record's roots are
+    /// not.
+    #[serde(default)]
+    pub tail_symbols: u32,
+}
+
+const fn first_rule() -> u8 {
+    RULE_1
+}
+
+impl ObjectRecord {
+    /// The committed symbols of the full segments and of the last one.
+    #[must_use]
+    pub const fn spaces(&self) -> Spaces {
+        Spaces {
+            full: self.symbols_per_segment,
+            tail: if self.tail_symbols == 0 {
+                self.symbols_per_segment
+            } else {
+                self.tail_symbols
+            },
+        }
+    }
+
+    /// The committed symbols of `segment`: the one place a reader asks.
+    #[must_use]
+    pub fn space_of(&self, segment: u64) -> u32 {
+        let count = Segmentation::new(self.object_len, &self.profile).map_or(0, |s| s.count());
+        self.spaces().at(segment, count)
+    }
+
+    /// What a digest or a signature over the record adds for its class,
+    /// rule and last space: nothing for a rule-1 record, which hashes as it
+    /// did before the fields existed.
+    #[must_use]
+    pub fn placement_fields(&self) -> Option<Vec<u8>> {
+        if self.placement_rule == RULE_1 && self.class == Durability::Kale && self.tail_symbols == 0
+        {
+            return None;
+        }
+        let mut out = b"placement".to_vec();
+        out.push(self.placement_rule);
+        out.push(self.class.tag());
+        out.extend_from_slice(&self.tail_symbols.to_le_bytes());
+        Some(out)
+    }
+}
+
+/// How an upload commits symbols: one space for every segment (rule 1), or a
+/// space for each segment's own `k` and the uploader's class (rule 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SpacePlan {
+    /// The placement rule the record is coded for.
+    pub rule: u8,
+    /// The class the uploader picks.
+    pub class: Durability,
+    /// The space of a full segment.
+    pub full: u32,
+    /// The space of the last segment.
+    pub tail: TailSpace,
+}
+
+/// What the last segment of a [`SpacePlan`] commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TailSpace {
+    /// What the others commit (rule 1).
+    Full,
+    /// What its own `k` gives on a chain with these numbers (rule 2).
+    Of(super::params::PlacementParams),
+    /// What a record already names, for a segment below `k_max`: the plan
+    /// that codes a stored object again.
+    Named {
+        /// Source symbols of a full segment.
+        k_max: u32,
+        /// The record's last space.
+        symbols: u32,
+    },
+}
+
+impl From<u32> for SpacePlan {
+    fn from(full: u32) -> Self {
+        Self {
+            rule: RULE_1,
+            class: Durability::Kale,
+            full,
+            tail: TailSpace::Full,
+        }
+    }
+}
+
+impl From<&ObjectRecord> for SpacePlan {
+    /// The plan `record` was coded with: coding the same object by it gives
+    /// the same roots.
+    fn from(record: &ObjectRecord) -> Self {
+        Self {
+            rule: record.placement_rule,
+            class: record.class,
+            full: record.symbols_per_segment,
+            tail: if record.tail_symbols == 0 {
+                TailSpace::Full
+            } else {
+                TailSpace::Named {
+                    k_max: record.profile.k_max,
+                    symbols: record.tail_symbols,
+                }
+            },
+        }
+    }
+}
+
+impl SpacePlan {
+    /// The plan of a chain with `params` at `epoch` for objects under
+    /// `profile`: `class` counts once custody rule 2 is open.
+    ///
+    /// # Errors
+    ///
+    /// [`PipelineError::TooManySymbols`] when a full segment's space is
+    /// above the protocol ceiling.
+    pub fn of(
+        profile: &Profile,
+        params: &super::params::BudParams,
+        epoch: u64,
+        class: Durability,
+    ) -> Result<Self, PipelineError> {
+        if !params.custody_rule_2_at(epoch) {
+            return committed_symbols(profile, params).map(Self::from);
+        }
+        Ok(Self {
+            rule: RULE_2,
+            class,
+            full: under_ceiling(segment_space(profile.k_max, class, &params.placement))?,
+            tail: TailSpace::Of(params.placement),
+        })
+    }
+
+    /// The symbols a segment of `k` source symbols commits.
+    ///
+    /// # Errors
+    ///
+    /// [`PipelineError::TooFewSymbols`] below `k + 2` and
+    /// [`PipelineError::TooManySymbols`] above the protocol ceiling.
+    pub fn space(&self, k: u32) -> Result<u32, PipelineError> {
+        let space = match &self.tail {
+            TailSpace::Of(p) => under_ceiling(segment_space(k, self.class, p))?,
+            TailSpace::Named { k_max, symbols } if k < *k_max => *symbols,
+            TailSpace::Named { .. } | TailSpace::Full => self.full,
+        };
+        if space < k.saturating_add(2) {
+            return Err(PipelineError::TooFewSymbols { want: space, k });
+        }
+        if space > MAX_SYMBOLS_PER_SEGMENT {
+            return Err(PipelineError::TooManySymbols {
+                want: space,
+                max: MAX_SYMBOLS_PER_SEGMENT,
+            });
+        }
+        Ok(space)
+    }
+
+    /// The record's `tail_symbols` for an object whose last segment has `k`
+    /// source symbols.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::space`].
+    pub fn tail(&self, k: u32) -> Result<u32, PipelineError> {
+        match self.tail {
+            TailSpace::Full => Ok(0),
+            TailSpace::Of(_) | TailSpace::Named { .. } => self.space(k),
+        }
+    }
+}
+
+fn under_ceiling(space: u64) -> Result<u32, PipelineError> {
+    u32::try_from(space)
+        .ok()
+        .filter(|s| *s <= MAX_SYMBOLS_PER_SEGMENT)
+        .ok_or(PipelineError::TooManySymbols {
+            want: u32::try_from(space).unwrap_or(u32::MAX),
+            max: MAX_SYMBOLS_PER_SEGMENT,
+        })
+}
+
+/// The committed symbols of one segment, their leaves folded to the
+/// segment's root.
+pub(crate) fn code_committed(
+    enc: &SegmentEncoder,
+    plan: &SpacePlan,
+) -> Result<(Vec<Symbol>, [u8; 32]), PipelineError> {
+    let k = enc.k();
+    let space = plan.space(k)?;
+    let mut symbols = enc.source_symbols();
+    symbols.extend(enc.repair_symbols(0, space - k)?);
+    let root = symbol_root(&symbol_leaves(&symbols));
+    Ok((symbols, root))
 }
 
 /// One object small enough to share a placed segment with other objects.
@@ -151,13 +357,7 @@ pub fn committed_symbols(
         params.repair.space_multiplier,
         params.placement.max_full_holders,
     );
-    u32::try_from(space)
-        .ok()
-        .filter(|s| *s <= MAX_SYMBOLS_PER_SEGMENT)
-        .ok_or(PipelineError::TooManySymbols {
-            want: u32::try_from(space).unwrap_or(u32::MAX),
-            max: MAX_SYMBOLS_PER_SEGMENT,
-        })
+    under_ceiling(space)
 }
 
 /// One ceiling for `symbols_per_segment` across registration, the
@@ -239,7 +439,7 @@ pub fn prepare_public_upload(
     content: &[u8],
     profile: &Profile,
     limits: &BudLimits,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
 ) -> Result<PreparedUpload, PipelineError> {
     limits
         .admit_object(content.len() as u64)
@@ -262,7 +462,7 @@ fn prepare_public_upload_selected(
     content: &[u8],
     selected: bud_codec::Selected,
     profile: &Profile,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
 ) -> Result<PreparedUpload, PipelineError> {
     let object = Object::public_coded(selected.codec, selected.payload, content)?;
     // Public content carries its sketch, so a later near copy finds it as
@@ -275,7 +475,7 @@ fn prepare_public_upload_selected(
         &object,
         ContentId::public(content),
         profile,
-        symbols_per_segment,
+        symbols_per_segment.into(),
         reference,
     )
 }
@@ -297,7 +497,7 @@ pub fn prepare_derived_upload(
     (base_content, base_key): (&[u8], [u8; 32]),
     profile: &Profile,
     limits: &BudLimits,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
 ) -> Result<Option<PreparedUpload>, PipelineError> {
     let len = u64::try_from(content.len()).map_err(|_| PipelineError::TooLarge)?;
     limits.admit_object(len).map_err(PipelineError::Limit)?;
@@ -336,7 +536,7 @@ pub fn prepare_derived_upload(
         &object,
         ContentId::public(content),
         profile,
-        symbols_per_segment,
+        symbols_per_segment.into(),
         reference,
     )
     .map(Some)
@@ -348,7 +548,7 @@ fn code_public_object(
     object: &Object,
     content_id: ContentId,
     profile: &Profile,
-    symbols_per_segment: u32,
+    plan: SpacePlan,
     reference: super::reference::ReferenceFields,
 ) -> Result<PreparedUpload, PipelineError> {
     let codec = object.header.codec;
@@ -358,6 +558,7 @@ fn code_public_object(
     let commitment = commit_object(&bytes, profile).ok_or(PipelineError::TooLarge)?;
     let mut segments = Vec::new();
     let mut segment_roots = Vec::new();
+    let mut tail_symbols = 0;
     for index in 0..seg.count() {
         let start = usize::try_from(seg.offset(index).ok_or(PipelineError::TooLarge)?)
             .map_err(|_| PipelineError::TooLarge)?;
@@ -366,26 +567,9 @@ fn code_public_object(
         let end = start.checked_add(len).ok_or(PipelineError::TooLarge)?;
         let slice = bytes.get(start..end).ok_or(PipelineError::TooLarge)?;
         let enc = SegmentEncoder::new(index, slice, profile)?;
-        let k = enc.k();
-        if symbols_per_segment < k.saturating_add(2) {
-            return Err(PipelineError::TooFewSymbols {
-                want: symbols_per_segment,
-                k,
-            });
-        }
-        if symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
-            return Err(PipelineError::TooManySymbols {
-                want: symbols_per_segment,
-                max: MAX_SYMBOLS_PER_SEGMENT,
-            });
-        }
-        let mut symbols = enc.source_symbols();
-        symbols.extend(enc.repair_symbols(0, symbols_per_segment - k)?);
-        let leaves: Vec<(u32, [u8; 32])> = symbols
-            .iter()
-            .map(|s| (s.esi, symbol_leaf(&s.data)))
-            .collect();
-        segment_roots.push(symbol_root(&leaves));
+        tail_symbols = plan.tail(enc.k())?;
+        let (symbols, root) = code_committed(&enc, &plan)?;
+        segment_roots.push(root);
         segments.push(symbols);
     }
     Ok(PreparedUpload {
@@ -395,9 +579,12 @@ fn code_public_object(
             commitment,
             profile: *profile,
             codec,
-            symbols_per_segment,
+            symbols_per_segment: plan.full,
             segments_root: segments_root(&segment_roots),
             reference,
+            class: plan.class,
+            placement_rule: plan.rule,
+            tail_symbols,
         },
         segments,
         segment_roots,
@@ -418,7 +605,7 @@ pub fn prepare_public_map(
     content_id: ContentId,
     bases: &[[u8; 32]],
     profile: &Profile,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
 ) -> Result<PreparedUpload, PipelineError> {
     let map = super::registry::BudRegistry::map_ref(bases).ok_or(PipelineError::ContentMismatch)?;
     let object =
@@ -427,7 +614,7 @@ pub fn prepare_public_map(
         &object,
         content_id,
         profile,
-        symbols_per_segment,
+        symbols_per_segment.into(),
         super::reference::ReferenceFields {
             map: Some(map),
             ..Default::default()
@@ -448,7 +635,7 @@ pub fn prepare_sealed_map(
     salt: [u8; super::seal::SEAL_SALT_LEN],
     bases: &[[u8; 32]],
     limits: &BudLimits,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
 ) -> Result<PreparedUpload, PipelineError> {
     let map = super::registry::BudRegistry::map_ref(bases).ok_or(PipelineError::ContentMismatch)?;
     let mut prepared = prepare_sealed_upload(
@@ -560,9 +747,9 @@ pub fn verify_object_symbols<I>(
 where
     I: IntoIterator<Item = Symbol>,
 {
-    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+    if record.spaces().widest() > MAX_SYMBOLS_PER_SEGMENT {
         return Err(PipelineError::TooManySymbols {
-            want: record.symbols_per_segment,
+            want: record.spaces().widest(),
             max: MAX_SYMBOLS_PER_SEGMENT,
         });
     }
@@ -571,7 +758,8 @@ where
     let seg_count = seg.count();
     let per_segment = usize::try_from(
         record
-            .symbols_per_segment
+            .spaces()
+            .widest()
             .saturating_add(super::fountain::MAX_EXTRA_SYMBOLS),
     )
     .map_err(|_| PipelineError::TooLarge)?;
@@ -590,7 +778,7 @@ where
         &record.segments_root,
         record.object_len,
         &record.profile,
-        record.symbols_per_segment,
+        record.spaces(),
         &by_segment,
     )
     .map_err(|e| match e {
@@ -625,9 +813,9 @@ where
     // `symbols_per_segment`. Refuse an overstated record at the entry, before
     // any allocation, so a caller can never read the outcome as a missing
     // segment.
-    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+    if record.spaces().widest() > MAX_SYMBOLS_PER_SEGMENT {
         return Err(PipelineError::TooManySymbols {
-            want: record.symbols_per_segment,
+            want: record.spaces().widest(),
             max: MAX_SYMBOLS_PER_SEGMENT,
         });
     }
@@ -640,7 +828,8 @@ where
     let mut seen_esis: std::collections::BTreeSet<(u64, u32)> = std::collections::BTreeSet::new();
     let step_budget = u64::from(
         record
-            .symbols_per_segment
+            .spaces()
+            .widest()
             .saturating_add(super::fountain::MAX_EXTRA_SYMBOLS),
     )
     .saturating_mul(seg_count);
@@ -1062,7 +1251,7 @@ pub fn prepare_public_upload_two_path(
     content: &[u8],
     profile: &Profile,
     limits: &BudLimits,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
 ) -> Result<(PreparedUpload, [u8; 32]), PipelineError> {
     limits
         .admit_object(content.len() as u64)
@@ -1141,7 +1330,7 @@ pub fn prepare_sealed_upload_csprng(
     content_key: &super::content_id::ContentKey,
     profile: &Profile,
     limits: &BudLimits,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
 ) -> Result<PreparedUpload, PipelineError> {
     prepare_sealed_upload(
         content,
@@ -1172,7 +1361,7 @@ pub fn prepare_sealed_upload(
     salt: [u8; super::seal::SEAL_SALT_LEN],
     profile: &Profile,
     limits: &BudLimits,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
 ) -> Result<PreparedUpload, PipelineError> {
     limits
         .admit_object(content.len() as u64)
@@ -1196,7 +1385,7 @@ pub fn prepare_sealed_upload(
 pub fn prepare_sealed_object(
     object: &Object,
     profile: &Profile,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
 ) -> Result<PreparedUpload, PipelineError> {
     if !object.header.is_sealed() {
         return Err(PipelineError::ContentMismatch);
@@ -1206,6 +1395,7 @@ pub fn prepare_sealed_object(
         digest: object.header.content_digest,
         len: 0,
     };
+    let plan: SpacePlan = symbols_per_segment.into();
     let codec = object.header.codec;
     let bytes = object.encode()?;
     let seg = Segmentation::new(bytes.len() as u64, profile)
@@ -1213,6 +1403,7 @@ pub fn prepare_sealed_object(
     let commitment = commit_object(&bytes, profile).ok_or(PipelineError::TooLarge)?;
     let mut segments = Vec::new();
     let mut segment_roots = Vec::new();
+    let mut tail_symbols = 0;
     for index in 0..seg.count() {
         let start = usize::try_from(seg.offset(index).ok_or(PipelineError::TooLarge)?)
             .map_err(|_| PipelineError::TooLarge)?;
@@ -1221,26 +1412,9 @@ pub fn prepare_sealed_object(
         let end = start.checked_add(len).ok_or(PipelineError::TooLarge)?;
         let slice = bytes.get(start..end).ok_or(PipelineError::TooLarge)?;
         let enc = SegmentEncoder::new(index, slice, profile)?;
-        let k = enc.k();
-        if symbols_per_segment < k.saturating_add(2) {
-            return Err(PipelineError::TooFewSymbols {
-                want: symbols_per_segment,
-                k,
-            });
-        }
-        if symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
-            return Err(PipelineError::TooManySymbols {
-                want: symbols_per_segment,
-                max: MAX_SYMBOLS_PER_SEGMENT,
-            });
-        }
-        let mut symbols = enc.source_symbols();
-        symbols.extend(enc.repair_symbols(0, symbols_per_segment - k)?);
-        let leaves: Vec<(u32, [u8; 32])> = symbols
-            .iter()
-            .map(|s| (s.esi, symbol_leaf(&s.data)))
-            .collect();
-        segment_roots.push(symbol_root(&leaves));
+        tail_symbols = plan.tail(enc.k())?;
+        let (symbols, root) = code_committed(&enc, &plan)?;
+        segment_roots.push(root);
         segments.push(symbols);
     }
     Ok(PreparedUpload {
@@ -1250,9 +1424,12 @@ pub fn prepare_sealed_object(
             commitment,
             profile: *profile,
             codec,
-            symbols_per_segment,
+            symbols_per_segment: plan.full,
             segments_root: segments_root(&segment_roots),
             reference: Default::default(),
+            class: plan.class,
+            placement_rule: plan.rule,
+            tail_symbols,
         },
         segments,
         segment_roots,

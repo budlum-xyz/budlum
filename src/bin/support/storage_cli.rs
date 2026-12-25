@@ -26,14 +26,16 @@ use budlum_core::bud::bof1::Object;
 use budlum_core::bud::client::{self, GrantRequest, Share};
 use budlum_core::bud::content_id::{ContentIdKind, ContentKey};
 use budlum_core::bud::custody::{prove_segment_root, PathStep};
+use budlum_core::bud::fees::fee_bound;
 use budlum_core::bud::fountain::{FountainError, Symbol};
 use budlum_core::bud::grants::{Capsule, GrantPolicy};
 use budlum_core::bud::limits::BudLimits;
 use budlum_core::bud::meter::Meter;
 use budlum_core::bud::pipeline::{
     decode_object, fresh_sealed_salt, verify_object_symbols, ObjectRecord, PipelineError,
-    PreparedUpload,
+    PreparedUpload, SpacePlan, TailSpace,
 };
+use budlum_core::bud::placement::{Durability, RULE_2};
 use budlum_core::bud::registry::ObjectKey;
 use budlum_core::bud::segment::{commit_object, Segmentation};
 use budlum_core::bud::stream::{FileSource, Reopen, SegmentFetch, StreamUpload};
@@ -82,6 +84,11 @@ pub(super) enum StorageAction {
         /// Upload in the open: anyone reads it.
         #[arg(long)]
         public: bool,
+        /// How many holders may vanish before the object is in danger, and
+        /// so what it costs: kale (a third of them), denge (a fifth), yalin
+        /// (an eighth). It is fixed for the object's life.
+        #[arg(long, value_parser = parse_class, default_value = "kale")]
+        class: Durability,
         #[command(flatten)]
         lifetime: LifetimeArgs,
         /// Mint a `SocialFi` NFT over the object and bind it.
@@ -482,6 +489,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             signer,
             file,
             public,
+            class,
             lifetime,
             mint,
             name,
@@ -494,6 +502,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             ref_budget,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            s.class = *class;
             let name = match name {
                 Some(n) => n.clone(),
                 None => file
@@ -1466,8 +1475,7 @@ fn parse_plan(v: &Value) -> Result<(Plan, BudLimits), String> {
             .get("registrable")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        symbols_per_segment: u32::try_from(num("symbols_per_segment")?)
-            .map_err(|_| "symbols_per_segment out of range")?,
+        space: parse_space(v)?,
         lifetime_epochs: num("lifetime_epochs")?,
         epoch: num("epoch")?,
         epochs_per_day: num("epochs_per_day")?.max(1),
@@ -1481,6 +1489,35 @@ fn parse_plan(v: &Value) -> Result<(Plan, BudLimits), String> {
         needed_holders: num("needed_holders")?,
     };
     Ok((plan, limits))
+}
+
+/// How the chain codes a record registered now, from a `bud_storagePlan`
+/// answer. A node older than rule 2 names no rule: it is on rule 1.
+fn parse_space(v: &Value) -> Result<SpacePlan, String> {
+    let full = record_sps(v)?;
+    if v.get("placement_rule").and_then(Value::as_u64) != Some(u64::from(RULE_2)) {
+        return Ok(SpacePlan::from(full));
+    }
+    let read = |field: &str| {
+        v.get(field)
+            .cloned()
+            .ok_or_else(|| format!("bud_storagePlan answered no `{field}`"))
+    };
+    Ok(SpacePlan {
+        rule: RULE_2,
+        class: serde_json::from_value(read("class")?)
+            .map_err(|_| "bud_storagePlan answered an unknown `class`")?,
+        full,
+        tail: TailSpace::Of(
+            serde_json::from_value(read("placement")?)
+                .map_err(|_| "bud_storagePlan answered unreadable `placement`")?,
+        ),
+    })
+}
+
+/// The durability class a flag names.
+fn parse_class(raw: &str) -> Result<Durability, String> {
+    Durability::by_name(raw).ok_or_else(|| "one of: kale, denge, yalin".to_owned())
 }
 
 /// `bud storage price`: one plan, printed; nothing is sent.
@@ -1524,6 +1561,25 @@ fn price(rpc_url: &str, len: u64, sealed: bool, lifetime: Lifetime) -> Result<()
             plan.fee_atoms
         ),
     }
+    for class in answer
+        .get("classes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let read = |field: &str| class.get(field).and_then(Value::as_u64).unwrap_or(0);
+        let name = class
+            .get("class")
+            .cloned()
+            .and_then(|c| serde_json::from_value::<Durability>(c).ok())
+            .map_or("?", Durability::name);
+        println!(
+            "  --class {name}: {} holders may vanish, {} physical bytes, fee {} atoms",
+            read("fault_tolerance"),
+            read("user_physical_bytes"),
+            read("fee_atoms")
+        );
+    }
     check_lifetime(&plan)?;
     println!(
         "the network takes {capacity} more object bytes; {} of {} Full custodians a \
@@ -1552,7 +1608,8 @@ fn check_lifetime(plan: &Plan) -> Result<(), String> {
 /// What `bud_storagePlan` answers, the fields a command reads.
 struct Plan {
     registrable: bool,
-    symbols_per_segment: u32,
+    /// How a record registered now is coded.
+    space: SpacePlan,
     lifetime_epochs: u64,
     epoch: u64,
     epochs_per_day: u64,
@@ -1616,6 +1673,8 @@ struct Session {
     device: u32,
     state_dir: PathBuf,
     fee: Option<u64>,
+    /// The durability class this run stores under.
+    class: Durability,
     next_nonce: Option<u64>,
     wait: Duration,
     /// The chain's limits, read from the first plan this run asks for: a
@@ -1641,6 +1700,7 @@ impl Session {
             device,
             state_dir,
             fee: signer.fee,
+            class: Durability::Kale,
             next_nonce: None,
             wait: Duration::from_secs(wait_secs),
             limits: std::cell::OnceCell::new(),
@@ -1723,6 +1783,7 @@ impl Session {
         let (field, value) = lifetime.request_field();
         if let Some(map) = request.as_object_mut() {
             map.insert(field.to_string(), json!(value));
+            map.insert("class".to_owned(), json!(self.class.name()));
         }
         let (plan, limits) = parse_plan(&self.call("bud_storagePlan", request)?)?;
         let _ = self.limits.set(limits);
@@ -1791,13 +1852,14 @@ impl Session {
             .map_err(|e| format!("catalog: {e}"))?;
         let encoded = object.encode().map_err(|e| format!("catalog: {e:?}"))?;
         let plan = self.plan(encoded.len() as u64, Lifetime::Days(CATALOG_DAYS))?;
-        let prepared = client::prepare_sealed(&object, plan.symbols_per_segment)
-            .map_err(|e| format!("catalog: {e}"))?;
+        let prepared =
+            client::prepare_sealed(&object, plan.space).map_err(|e| format!("catalog: {e}"))?;
         write_private(&self.state_dir.join("catalog.bof"), &encoded)?;
         pending.push(self.send_bud(BudTx::RegisterObject {
             record: prepared.record.clone(),
             lifetime_epochs: plan.lifetime_epochs,
             gateway: None,
+            max_fee: Some(fee_bound(plan.fee_atoms)),
         })?);
         pending.push(self.send_bud(BudTx::SetCatalog {
             tag: self.root.catalog_tag(),
@@ -2144,7 +2206,7 @@ impl Session {
         &self,
         source: &FileSource,
         dict: &ObjectKey,
-        symbols_per_segment: u32,
+        space: SpacePlan,
     ) -> Result<Option<PreparedUpload>, String> {
         if source.content_len() > bud_codec::MAX_BLOCK_BYTES {
             return Err("a shared dictionary codes objects of at most 8 MiB".to_owned());
@@ -2159,13 +2221,9 @@ impl Session {
             .reopen()
             .and_then(|mut r| r.read_to_end(&mut content))
             .map_err(|e| format!("cannot read the source: {e}"))?;
-        let prepared = client::prepare_derived(
-            &content,
-            (&dictionary, *dict),
-            symbols_per_segment,
-            self.limits()?,
-        )
-        .map_err(|e| format!("coding: {e}"))?;
+        let prepared =
+            client::prepare_derived(&content, (&dictionary, *dict), space, self.limits()?)
+                .map_err(|e| format!("coding: {e}"))?;
         match &prepared {
             Some(p) => println!(
                 "coded against dictionary {}: {} bytes",
@@ -2185,7 +2243,7 @@ impl Session {
         &self,
         source: &FileSource,
         record: &ObjectRecord,
-        symbols_per_segment: u32,
+        space: SpacePlan,
     ) -> Result<Option<PreparedUpload>, String> {
         let Some(sketch) = record.reference.sketch else {
             return Ok(None);
@@ -2241,13 +2299,9 @@ impl Session {
             if self.view_to(&base, None, &mut base_content).is_err() {
                 continue;
             }
-            if let Some(prepared) = client::prepare_derived(
-                &content,
-                (&base_content, base),
-                symbols_per_segment,
-                self.limits()?,
-            )
-            .map_err(|e| format!("coding: {e}"))?
+            if let Some(prepared) =
+                client::prepare_derived(&content, (&base_content, base), space, self.limits()?)
+                    .map_err(|e| format!("coding: {e}"))?
             {
                 println!(
                     "near copy of {}: storing a {}-byte delta",
@@ -2388,19 +2442,13 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
     } else {
         EntryVisibility::Sealed
     };
-    let stream = code(
-        s,
-        &source,
-        visibility,
-        (s.device, index),
-        plan.symbols_per_segment,
-    )?;
+    let stream = code(s, &source, visibility, (s.device, index), plan.space)?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
     // Public content coded against a named shared dictionary, or close to
     // a base already held, is stored as a derivative.
     let derived = match (public, dictionary) {
-        (true, Some(dict)) => s.derive_from_dictionary(&source, &dict, plan.symbols_per_segment)?,
-        (true, None) => s.derive_from_base(&source, &record, plan.symbols_per_segment)?,
+        (true, Some(dict)) => s.derive_from_dictionary(&source, &dict, plan.space)?,
+        (true, None) => s.derive_from_base(&source, &record, plan.space)?,
         (false, _) => None,
     };
     let record = derived.as_ref().map_or(record, |d| d.record.clone());
@@ -2442,6 +2490,7 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
         record,
         lifetime_epochs: plan.lifetime_epochs,
         gateway: None,
+        max_fee: Some(fee_bound(plan.fee_atoms)),
     })?;
     s.wait_included(&[hash])?;
     let nft = if mint {
@@ -2483,24 +2532,15 @@ fn code<'a>(
     source: &'a dyn Reopen,
     visibility: EntryVisibility,
     path: (u32, u64),
-    symbols_per_segment: u32,
+    space: SpacePlan,
 ) -> Result<StreamUpload<'a>, String> {
     match visibility {
-        EntryVisibility::Sealed => client::seal_stream(
-            source,
-            &s.root,
-            path,
-            symbols_per_segment,
-            s.limits()?,
-            &s.state_dir,
-        ),
-        EntryVisibility::Public => client::prepare_upload_stream(
-            source,
-            None,
-            symbols_per_segment,
-            s.limits()?,
-            &s.state_dir,
-        ),
+        EntryVisibility::Sealed => {
+            client::seal_stream(source, &s.root, path, space, s.limits()?, &s.state_dir)
+        }
+        EntryVisibility::Public => {
+            client::prepare_upload_stream(source, None, space, s.limits()?, &s.state_dir)
+        }
     }
     .map_err(|e| format!("coding: {e}"))
 }
@@ -2515,8 +2555,8 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
         if answer.get("status").and_then(Value::as_str) == Some("live")
             && answer.get("custody_confirmed").and_then(Value::as_bool) != Some(true)
         {
-            let sps = record_sps(&answer)?;
-            let prepared = client::prepare_sealed(&object, sps).map_err(|e| e.to_string())?;
+            let space = coded_space(&answer)?;
+            let prepared = client::prepare_sealed(&object, space).map_err(|e| e.to_string())?;
             s.deliver(&prepared)?;
         }
     }
@@ -2546,7 +2586,7 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
         &source,
         entry.visibility,
         (entry.device, entry.index),
-        record_sps(&answer)?,
+        coded_space(&answer)?,
     )?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
     if record.commitment != t.object {
@@ -2557,6 +2597,16 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
         ));
     }
     s.deliver_stream(&stream, &t.object, &roots)
+}
+
+/// How a live object was coded, read from its record.
+fn coded_space(answer: &Value) -> Result<SpacePlan, String> {
+    let record: ObjectRecord = answer
+        .get("record")
+        .cloned()
+        .and_then(|r| serde_json::from_value(r).ok())
+        .ok_or("the object is not live")?;
+    Ok(SpacePlan::from(&record))
 }
 
 fn record_sps(answer: &Value) -> Result<u32, String> {
@@ -3042,13 +3092,14 @@ fn change_visibility(
     let plan = s.plan(len, lifetime)?;
     check_lifetime(&plan)?;
     let index = cat.next_index(s.device);
-    let stream = code(s, &source, to, (s.device, index), plan.symbols_per_segment)?;
+    let stream = code(s, &source, to, (s.device, index), plan.space)?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
     let object = record.commitment;
     let mut pending = vec![s.send_bud(BudTx::RegisterObject {
         record,
         lifetime_epochs: plan.lifetime_epochs,
         gateway: None,
+        max_fee: Some(fee_bound(plan.fee_atoms)),
     })?];
     if let Some(id) = entry.nft {
         pending.push(
@@ -3726,7 +3777,7 @@ mod lifetime_tests {
         let mut registry = BudRegistry::default();
         registry.set_params(params);
         let answer = registry
-            .storage_plan(1, 16, 0, None)
+            .storage_plan(1, 16, 0, None, Durability::Kale)
             .map_err(|e| format!("{e:?}"))
             .and_then(|plan| serde_json::to_value(plan).map_err(|e| e.to_string()))
             .expect("a plan");

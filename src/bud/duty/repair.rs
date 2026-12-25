@@ -108,89 +108,156 @@ pub fn repair_job(
     })
 }
 
-/// Rebuild the new holder's share from `live` items: every item is checked
-/// against the job's roots (unchecked ones are dropped), the segment is
-/// decoded and must code to its committed root, and each fresh symbol is
-/// returned with its sub-block 0 proof under the root its range is in.
+/// The new holder's share taken straight from `live`, when every symbol of
+/// it is there and checks against the job's roots: a holder leaving in good
+/// order hands its share over without decoding anything.
+fn handed_over(job: &RepairJob, live: &[VerifiedSymbolItem]) -> Option<Vec<VerifiedSymbolItem>> {
+    let mut out: Vec<VerifiedSymbolItem> = Vec::with_capacity(job.fresh.len());
+    for esi in job.fresh.clone() {
+        let item = live.iter().find(|i| i.symbol.esi == esi)?;
+        verify_item(&job.roots, job.profile.symbol_size, job.segment, item).ok()?;
+        out.push(item.clone());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// One segment decoded from live symbols, its committed root proven: every
+/// renewal of the segment is served from it, so losing several holders
+/// costs one decoding.
+pub struct RebuiltSegment {
+    segment: verify::VerifiedSegment,
+    root: [u8; 32],
+    path: Vec<super::super::custody::PathStep>,
+    /// The symbols and leaves of the last space asked for, by first ESI.
+    space: Option<(u32, Vec<VerifiedSymbol>, Vec<(u32, [u8; 32])>)>,
+}
+
+impl RebuiltSegment {
+    /// Decode `job`'s segment from `live` items: every item is checked
+    /// against the job's roots (unchecked ones are dropped) and the segment
+    /// must code to its committed root.
+    ///
+    /// # Errors
+    ///
+    /// [`RepairError::SegmentUnrecoverable`] when the checked symbols do not
+    /// decode or none proves the committed root, and
+    /// [`RepairError::RootMismatch`] when the decoded segment does not code
+    /// to it.
+    pub fn decode(job: &RepairJob, live: &[VerifiedSymbolItem]) -> Result<Self, RepairError> {
+        let symbol_size = job.profile.symbol_size;
+        let space = job.roots.space_of(job.segment);
+        let mut committed = None;
+        let mut symbols = Vec::with_capacity(live.len());
+        for item in live {
+            if verify_item(&job.roots, symbol_size, job.segment, item).is_err() {
+                continue;
+            }
+            if committed.is_none() && item.symbol.esi < space {
+                committed = Some((item.proof.segment_root, item.proof.segment_path.clone()));
+            }
+            symbols.push(item.symbol.clone());
+        }
+        let (root, path) = committed.ok_or(RepairError::SegmentUnrecoverable)?;
+        let decoded = std::cell::Cell::new(false);
+        let root_ok = |r: &[u8; 32]| {
+            decoded.set(true);
+            *r == root
+        };
+        let segment = verify::verify_segment(
+            job.segment,
+            job.segment_len,
+            &job.profile,
+            space,
+            &root_ok,
+            &symbols,
+        )
+        .ok_or(if decoded.get() {
+            RepairError::RootMismatch
+        } else {
+            RepairError::SegmentUnrecoverable
+        })?;
+        Ok(Self {
+            segment,
+            root,
+            path,
+            space: None,
+        })
+    }
+
+    /// The share of `job`, a renewal of this segment: each symbol with its
+    /// sub-block 0 proof under the root its range is in.
+    ///
+    /// # Errors
+    ///
+    /// [`RepairError::InvalidFreshEsi`] when the range is under no root and
+    /// [`RepairError::RootMismatch`] when its space does not code to it.
+    pub fn share(&mut self, job: &RepairJob) -> Result<Vec<VerifiedSymbolItem>, RepairError> {
+        let target = job
+            .roots
+            .resolve(job.segment, job.fresh.start, &self.root, &self.path)
+            .ok_or(RepairError::InvalidFreshEsi)?;
+        let target_end = u64::from(target.first_esi) + u64::from(target.count);
+        if job.fresh.start >= job.fresh.end || u64::from(job.fresh.end) > target_end {
+            return Err(RepairError::InvalidFreshEsi);
+        }
+        if self
+            .space
+            .as_ref()
+            .is_none_or(|(at, _, _)| *at != target.first_esi)
+        {
+            let space = self.segment.derive(target.first_esi, target.count)?;
+            let placed: Vec<(u32, [u8; 32])> = space
+                .iter()
+                .map(|s| {
+                    let s = s.symbol();
+                    (s.esi, symbol_leaf(&s.data))
+                })
+                .collect();
+            if symbol_root(&placed) != target.root {
+                return Err(RepairError::RootMismatch);
+            }
+            self.space = Some((target.first_esi, space, placed));
+        }
+        let (_, space, placed) = self.space.as_ref().ok_or(RepairError::InvalidFreshEsi)?;
+        let mut out = Vec::with_capacity(job.fresh.len());
+        for esi in job.fresh.clone() {
+            let position = usize::try_from(esi - target.first_esi)
+                .map_err(|_| RepairError::InvalidFreshEsi)?;
+            let symbol = space
+                .get(position)
+                .map(|s| s.symbol().clone())
+                .ok_or(RepairError::InvalidFreshEsi)?;
+            let proof = prove(job.segment, placed, position, &symbol.data, 0)
+                .ok_or(RepairError::InvalidFreshEsi)?;
+            let proof = if target.first_esi == 0 {
+                proof.with_segment_path(self.path.clone())
+            } else {
+                proof
+            };
+            out.push(VerifiedSymbolItem { symbol, proof });
+        }
+        Ok(out)
+    }
+}
+
+/// The new holder's share for `job` from `live` items: handed over whole
+/// when they carry it, rebuilt from the decoded segment otherwise. `segment`
+/// keeps the decoded segment for the next renewal of the same one.
 ///
 /// # Errors
 ///
-/// [`RepairError::SegmentUnrecoverable`] when the checked symbols do not
-/// decode or none proves the committed root, [`RepairError::RootMismatch`]
-/// when the decoded segment does not code to it, and
-/// [`RepairError::InvalidFreshEsi`] when the fresh range is under no root.
+/// As [`RebuiltSegment::decode`] and [`RebuiltSegment::share`].
 pub fn rebuild_renewal(
     job: &RepairJob,
     live: &[VerifiedSymbolItem],
+    segment: &mut Option<RebuiltSegment>,
 ) -> Result<Vec<VerifiedSymbolItem>, RepairError> {
-    let symbol_size = job.profile.symbol_size;
-    let spp = job.roots.symbols_per_segment;
-    let mut committed = None;
-    let mut symbols = Vec::with_capacity(live.len());
-    for item in live {
-        if verify_item(&job.roots, symbol_size, job.segment, item).is_err() {
-            continue;
-        }
-        if committed.is_none() && item.symbol.esi < spp {
-            committed = Some((item.proof.segment_root, item.proof.segment_path.clone()));
-        }
-        symbols.push(item.symbol.clone());
+    if let Some(items) = handed_over(job, live) {
+        return Ok(items);
     }
-    let (segment_root, segment_path) = committed.ok_or(RepairError::SegmentUnrecoverable)?;
-    let decoded = std::cell::Cell::new(false);
-    let root_ok = |root: &[u8; 32]| {
-        decoded.set(true);
-        *root == segment_root
+    let rebuilt = match segment {
+        Some(rebuilt) => rebuilt,
+        None => segment.insert(RebuiltSegment::decode(job, live)?),
     };
-    let rebuilt = verify::verify_segment(
-        job.segment,
-        job.segment_len,
-        &job.profile,
-        spp,
-        &root_ok,
-        &symbols,
-    )
-    .ok_or(if decoded.get() {
-        RepairError::RootMismatch
-    } else {
-        RepairError::SegmentUnrecoverable
-    })?;
-    let target = job
-        .roots
-        .resolve(job.segment, job.fresh.start, &segment_root, &segment_path)
-        .ok_or(RepairError::InvalidFreshEsi)?;
-    let target_end = u64::from(target.first_esi) + u64::from(target.count);
-    if job.fresh.start >= job.fresh.end || u64::from(job.fresh.end) > target_end {
-        return Err(RepairError::InvalidFreshEsi);
-    }
-    let space: Vec<VerifiedSymbol> = rebuilt.derive(target.first_esi, target.count)?;
-    let placed: Vec<(u32, [u8; 32])> = space
-        .iter()
-        .map(|s| {
-            let s = s.symbol();
-            (s.esi, symbol_leaf(&s.data))
-        })
-        .collect();
-    if symbol_root(&placed) != target.root {
-        return Err(RepairError::RootMismatch);
-    }
-    let in_committed = target.first_esi == 0;
-    let mut out = Vec::with_capacity(job.fresh.len());
-    for esi in job.fresh.clone() {
-        let position =
-            usize::try_from(esi - target.first_esi).map_err(|_| RepairError::InvalidFreshEsi)?;
-        let symbol = space
-            .get(position)
-            .map(|s| s.symbol().clone())
-            .ok_or(RepairError::InvalidFreshEsi)?;
-        let proof = prove(job.segment, &placed, position, &symbol.data, 0)
-            .ok_or(RepairError::InvalidFreshEsi)?;
-        let proof = if in_committed {
-            proof.with_segment_path(segment_path.clone())
-        } else {
-            proof
-        };
-        out.push(VerifiedSymbolItem { symbol, proof });
-    }
-    Ok(out)
+    rebuilt.share(job)
 }

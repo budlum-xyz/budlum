@@ -16,6 +16,7 @@
 //! `src/bud/registry.rs` charges a binding to another owner's public object.
 
 use super::pipeline::ObjectRecord;
+use super::placement::Uneven;
 use crate::core::address::Address as ChainAddress;
 use crate::core::hash::hash_fields_bytes;
 use crate::tokenomics::reward_pool::reward_pool_account;
@@ -112,8 +113,8 @@ pub enum FeeError {
     ArithmeticOverflow,
 }
 
-/// Physical-byte accounting: the bytes the uploader pays for (the Full base
-/// of the placement rule at its widest) and the extra redundancy the network
+/// Physical-byte accounting: the bytes the uploader pays for (the Full
+/// shares of the placement rule) and the extra redundancy the network
 /// adds on top.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FeeRecord {
@@ -125,20 +126,26 @@ pub struct FeeRecord {
 }
 
 impl FeeRecord {
-    /// The physical bytes the placement rule can take for `record`: per
-    /// segment, the Full base at its widest, `ceil(3 (k + 2) / 2)` symbols
-    /// (the fault base never exceeds 1.5x). The fee is fixed when the record
-    /// is registered, before the placement is drawn; Mobile shares are extra
+    /// The physical bytes the placement rule can take for `record`. Under
+    /// rule 2 (`uneven`, the numbers the record is placed by) they are the
+    /// symbols its first placement puts on Full holders, to the symbol.
+    /// Under rule 1 they are the Full base at its widest, `ceil(3 (k + 2) /
+    /// 2)` symbols a segment. The fee is fixed when the record is
+    /// registered, before the placement is drawn; Mobile shares are extra
     /// redundancy the network adds and are not charged to the uploader.
     #[must_use]
-    pub fn from_rule(record: &ObjectRecord) -> Self {
-        Self::from_layout(record.object_len, &record.profile)
+    pub fn from_rule(record: &ObjectRecord, uneven: Option<&Uneven>) -> Self {
+        Self::from_layout(record.object_len, &record.profile, uneven)
     }
 
     /// [`Self::from_rule`] for an object of `object_len` bytes under
     /// `profile`, before any record exists: what a storage plan quotes.
     #[must_use]
-    pub fn from_layout(object_len: u64, profile: &super::limits::Profile) -> Self {
+    pub fn from_layout(
+        object_len: u64,
+        profile: &super::limits::Profile,
+        uneven: Option<&Uneven>,
+    ) -> Self {
         let symbol_bytes = u64::from(profile.symbol_size);
         let Some(seg) = super::segment::Segmentation::new(object_len, profile) else {
             return Self::default();
@@ -146,7 +153,10 @@ impl FeeRecord {
         // A layout has at most two distinct `k` values (full segments and
         // the last one), so the per-segment sum is a closed form: the work
         // does not grow with the segment count.
-        let per = |k: u64| k.saturating_add(2).saturating_mul(3).div_ceil(2);
+        let per = |k: u64| match uneven {
+            Some(u) => u.symbols(u32::try_from(k).unwrap_or(u32::MAX)),
+            None => k.saturating_add(2).saturating_mul(3).div_ceil(2),
+        };
         let full = seg.full_segments();
         let tail = if full == seg.count() {
             0
@@ -280,6 +290,14 @@ pub fn storage_fee_for_epochs(
         .ok_or(FeeError::ArithmeticOverflow)?;
     let raw = u64::try_from(num.div_ceil(den)).map_err(|_| FeeError::ArithmeticOverflow)?;
     Ok(raw.max(params.min_fee))
+}
+
+/// The bound a client signs over a quoted `fee`: a tenth above it, so the few
+/// holders that join between the quote and the block do not refuse the
+/// transaction and nothing larger is ever paid.
+#[must_use]
+pub const fn fee_bound(fee: u64) -> u64 {
+    fee.saturating_add(fee.div_ceil(10))
 }
 
 /// Compute a new NFT reference's share of a shared public object's
@@ -496,7 +514,7 @@ mod tests {
             }
             for len in lengths {
                 assert_eq!(
-                    FeeRecord::from_layout(len, profile),
+                    FeeRecord::from_layout(len, profile, None),
                     FeeRecord::from_layout_by_segments(len, profile),
                     "length {len}"
                 );

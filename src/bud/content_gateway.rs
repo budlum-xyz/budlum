@@ -341,6 +341,9 @@ mod tests {
             symbols_per_segment: space(),
             segments_root: segments_root(&[root_new]),
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
 
         let mut reg = BudRegistry::with_full_custodians(4);

@@ -263,7 +263,7 @@ fn verify_segment_candidate(
         seg,
         seg_len,
         &record.profile,
-        record.symbols_per_segment,
+        record.space_of(seg),
         root_ok,
         candidate_syms,
     )?;
@@ -831,6 +831,9 @@ mod tests {
             symbols_per_segment: space(),
             segments_root: segments_root(&[root_new]),
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
 
         let mut reg = BudRegistry::with_full_custodians(4);
@@ -918,6 +921,9 @@ mod tests {
             symbols_per_segment: new_up.record.symbols_per_segment,
             segments_root: new_up.record.segments_root,
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
         let atts: Vec<_> = [10u8, 11, 12]
             .into_iter()

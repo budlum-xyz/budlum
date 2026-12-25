@@ -15,6 +15,7 @@
 use super::content_id::{ContentKey, PublicHasher};
 use super::fees::{storage_fee_for_epochs, FeeParams, FeeRecord};
 use super::limits::Profile;
+use super::placement::Uneven;
 use super::registry::ObjectKey;
 use super::seal::{padme_padded_len, sealed_inner_prefix, sealed_payload_len};
 use crate::core::hash::hash_fields_bytes;
@@ -326,11 +327,11 @@ pub fn composite_quote(
     span: u64,
     sealed: bool,
     lifetime_epochs: u64,
-    fees: &FeeParams,
+    (fees, uneven): (&FeeParams, Option<&Uneven>),
 ) -> Result<CompositeQuote, CompositeError> {
     let shape = CompositeShape::of(content_len, span)?;
     let fee_of = |object_len: u64| -> Result<u64, CompositeError> {
-        let physical = FeeRecord::from_layout(object_len, &Profile::P0).user_physical_bytes;
+        let physical = FeeRecord::from_layout(object_len, &Profile::P0, uneven).user_physical_bytes;
         storage_fee_for_epochs(physical, lifetime_epochs, fees)
             .map_err(|e| CompositeError::Codec(format!("fee: {e:?}")))
     };

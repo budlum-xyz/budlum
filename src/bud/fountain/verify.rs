@@ -26,14 +26,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{FountainError, SegmentDecoder, SegmentEncoder, Symbol};
-use crate::bud::custody::{segments_root, symbol_leaf, symbol_root};
+use crate::bud::custody::{segments_root, symbol_leaves, symbol_root};
 #[cfg(test)]
 use crate::bud::custody::{verify_symbol_root_path, PathStep};
 use crate::bud::limits::Profile;
 use crate::bud::meter::Meter;
-use crate::bud::segment::Segmentation;
 #[cfg(test)]
 use crate::bud::segment::{commit_object, ObjectCommitment};
+use crate::bud::segment::{Segmentation, Spaces};
 
 /// The largest committed symbol space a check codes again.
 const MAX_SPACE: u32 = crate::bud::pipeline::MAX_SYMBOLS_PER_SEGMENT;
@@ -180,10 +180,7 @@ impl VerifiedSegment {
     /// The leaves of the committed space, in ESI order.
     #[must_use]
     pub fn leaves(&self) -> Vec<(u32, [u8; 32])> {
-        self.space
-            .iter()
-            .map(|s| (s.esi, symbol_leaf(&s.data)))
-            .collect()
+        symbol_leaves(&self.space)
     }
 
     /// The symbols the recovered bytes code at ESIs `first..first + count`,
@@ -307,11 +304,7 @@ fn code_space(
     }
     let mut symbols = enc.source_symbols();
     symbols.extend(enc.repair_symbols(0, space - k).ok()?);
-    let leaves: Vec<(u32, [u8; 32])> = symbols
-        .iter()
-        .map(|s| (s.esi, symbol_leaf(&s.data)))
-        .collect();
-    let root = symbol_root(&leaves);
+    let root = symbol_root(&symbol_leaves(&symbols));
     Some((symbols, root))
 }
 
@@ -371,7 +364,7 @@ pub enum ObjectCheckError {
 
 /// Recover every segment of an object of `object_len` bytes from its
 /// candidates (by segment) and accept them when the symbol roots of their
-/// first `space` symbols fold to `expected_segments_root`.
+/// committed spaces (`spaces`) fold to `expected_segments_root`.
 ///
 /// # Errors
 ///
@@ -381,10 +374,11 @@ pub fn verify_object_segments(
     expected_segments_root: &[u8; 32],
     object_len: u64,
     profile: &Profile,
-    space: u32,
+    spaces: impl Into<Spaces>,
     candidates: &BTreeMap<u64, Vec<Symbol>>,
 ) -> Result<Vec<VerifiedSegment>, ObjectCheckError> {
-    if space > MAX_SPACE {
+    let spaces: Spaces = spaces.into();
+    if spaces.widest() > MAX_SPACE {
         return Err(ObjectCheckError::Layout);
     }
     let layout = Segmentation::new(object_len, profile).ok_or(ObjectCheckError::Layout)?;
@@ -396,6 +390,7 @@ pub fn verify_object_segments(
     let mut roots = Vec::with_capacity(reserve);
     for index in 0..count {
         let unrecovered = ObjectCheckError::Unrecovered(index);
+        let space = spaces.at(index, count);
         let len = layout.len(index).ok_or(ObjectCheckError::Layout)?;
         let mine = candidates.get(&index).ok_or(unrecovered)?;
         let mut meter = space_budget(len, space, mine.len());

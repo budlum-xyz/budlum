@@ -232,7 +232,17 @@ fn repairer_for(
     let assigned_height = renewal
         .assigned_epoch
         .saturating_mul(at.blocks_per_epoch.max(1));
-    let elapsed = at.height.saturating_sub(assigned_height);
+    let mut elapsed = at.height.saturating_sub(assigned_height);
+    // A holder leaving in good order hands its symbols over itself; the
+    // others take turns only once it had its own.
+    if renewal.same_symbols && renewal.repairer == renewal.replaces {
+        if elapsed < super::super::repair::REPAIR_HANDOVER_BLOCKS
+            && obj.custody.serves(&renewal.replaces)
+        {
+            return Some(renewal.replaces);
+        }
+        elapsed = elapsed.saturating_sub(super::super::repair::REPAIR_HANDOVER_BLOCKS);
+    }
     assign_repairer(object, renewal.segment, &candidates, elapsed)
 }
 
@@ -325,10 +335,17 @@ pub fn plan(registry: &BudRegistry, store: &dyn ShareStore, at: &DutyAt) -> Duty
                     .filter(|r| r.segment == segment && !r.acked)
                     .count()
             });
+            let faults = registry
+                .object(&object)
+                .and_then(|o| o.custody.uneven)
+                .map_or_else(
+                    || u64::try_from(holders.saturating_sub(1) / 3).unwrap_or(u64::MAX),
+                    |u| u64::from(u.faults),
+                );
             slot.insert(SegmentRisk {
                 object,
                 segment,
-                max_lost_shares: u64::try_from(holders.saturating_sub(1) / 3).unwrap_or(u64::MAX),
+                max_lost_shares: faults,
                 lost_shares: u64::try_from(renewing).unwrap_or(u64::MAX),
             });
         }

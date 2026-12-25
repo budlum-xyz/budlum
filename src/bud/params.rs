@@ -67,10 +67,45 @@ pub struct PlacementParams {
     /// of what the Full custodians can hold is refused.
     #[serde(default = "default_capacity_fill_ppm")]
     pub capacity_fill_ppm: u32,
+    /// The holders each durability class lets go, in ppm of the segment's
+    /// Full holders: Kale, Denge, Yalin. Read by placement rule 2.
+    #[serde(default = "default_class_fault_ppm")]
+    pub class_fault_ppm: [u32; 3],
+    /// Extra Mobile symbols a Kale segment takes, in ppm of its source
+    /// symbols. Read by placement rule 2.
+    #[serde(default = "default_mobile_extra_ppm")]
+    pub mobile_extra_ppm: u32,
 }
 
 const fn default_capacity_fill_ppm() -> u32 {
     800_000
+}
+
+const fn default_class_fault_ppm() -> [u32; 3] {
+    [333_333, 200_000, 125_000]
+}
+
+const fn default_mobile_extra_ppm() -> u32 {
+    500_000
+}
+
+/// The epoch each rule that changes consensus opens in. `None` is closed,
+/// so a genesis file written before a rule existed runs without it. A new
+/// chain opens them at epoch 0; a running one through governance, once: a
+/// rule that is set is never set again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activation {
+    /// Durability classes, uneven shares, the domain bound, repairs in the
+    /// lost share's own range, fees and capacity by placed bytes.
+    #[serde(default)]
+    pub custody_rule_2: Option<u64>,
+}
+
+impl Activation {
+    /// Every rule open from the first epoch: what a new chain is born with.
+    pub const OPEN: Self = Self {
+        custody_rule_2: Some(0),
+    };
 }
 
 /// What happens to an object others stand on when its owner deletes it or
@@ -219,6 +254,9 @@ pub struct BudParams {
     /// Party-held record rules.
     #[serde(default)]
     pub party: PartyParams,
+    /// When each later rule opens.
+    #[serde(default)]
+    pub activation: Activation,
     /// Seconds per epoch: slot duration times slots per epoch, from the
     /// genesis file. Not a governance key.
     pub epoch_secs: u64,
@@ -263,6 +301,8 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.placement.max_mobile_holders",
     "bud.placement.ack_deadline_secs",
     "bud.placement.capacity_fill_ppm",
+    "bud.placement.class_fault_ppm",
+    "bud.placement.mobile_extra_ppm",
     "bud.repair.space_multiplier",
     "bud.repair.repair_audit_ppm",
     "bud.retention.paid_view_secs",
@@ -274,12 +314,14 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.party.max_parties",
     "bud.party.max_records_per_account",
     "bud.party.pending_secs",
+    "bud.activation.custody_rule_2",
 ];
 
 impl BudParams {
     /// The parameters of the public testnet: 3-second slots, 50 slots per
     /// epoch. A genesis file that names no `bud` set starts with these, its
-    /// epoch length taken from its own slots.
+    /// epoch length taken from its own slots. Every later rule is closed
+    /// here; the genesis files open them ([`Self::NEW_CHAIN`]).
     pub const TESTNET: Self = Self {
         limits: BudLimits::TESTNET,
         fees: FeeParams::TESTNET,
@@ -297,7 +339,9 @@ impl BudParams {
             max_mobile_holders: 1024,
             seed_lag_epochs: 3,
             ack_deadline_secs: 30 * 60,
-            capacity_fill_ppm: 800_000,
+            capacity_fill_ppm: default_capacity_fill_ppm(),
+            class_fault_ppm: default_class_fault_ppm(),
+            mobile_extra_ppm: default_mobile_extra_ppm(),
         },
         repair: RepairParams {
             space_multiplier: 4,
@@ -306,8 +350,30 @@ impl BudParams {
         retention: RetentionParams::TESTNET,
         reference: ReferenceParams::TESTNET,
         party: PartyParams::TESTNET,
+        activation: Activation {
+            custody_rule_2: None,
+        },
         epoch_secs: TESTNET_EPOCH_SECS,
     };
+
+    /// What a chain born today starts with: [`Self::TESTNET`] with every
+    /// rule open, and the network filled to 95 percent, since capacity then
+    /// counts placed bytes.
+    pub const NEW_CHAIN: Self = {
+        let mut p = Self::TESTNET;
+        p.activation = Activation::OPEN;
+        p.placement.capacity_fill_ppm = 950_000;
+        p
+    };
+
+    /// Whether custody rule 2 is open at `epoch`.
+    #[must_use]
+    pub const fn custody_rule_2_at(&self, epoch: u64) -> bool {
+        match self.activation.custody_rule_2 {
+            Some(from) => epoch >= from,
+            None => false,
+        }
+    }
 
     /// The same parameters on a chain whose epoch lasts `epoch_secs`.
     #[must_use]
@@ -449,6 +515,19 @@ impl BudParams {
         if p.capacity_fill_ppm == 0 || p.capacity_fill_ppm > 1_000_000 {
             return Err("bud.placement.capacity_fill_ppm is ppm in 1..=1000000".into());
         }
+        let [kale, denge, yalin] = p.class_fault_ppm;
+        if kale > 333_333 || kale < denge || denge < yalin || yalin == 0 {
+            return Err(
+                "bud.placement.class_fault_ppm falls from at most 333333 and stays above 0".into(),
+            );
+        }
+        if p.mobile_extra_ppm > 1_000_000 {
+            return Err("bud.placement.mobile_extra_ppm is ppm".into());
+        }
+        // Past 128 holders a class needs its own table to keep its aim.
+        if self.activation.custody_rule_2.is_some() && p.max_full_holders > 128 {
+            return Err("bud.placement.max_full_holders is at most 128 under rule 2".into());
+        }
         if self.fees.reference_share_ppm > 1_000_000 {
             return Err("bud.fees.reference_share_ppm is ppm".into());
         }
@@ -520,6 +599,26 @@ impl BudParams {
             "bud.placement.ack_deadline_secs" => next.placement.ack_deadline_secs = int(value)?,
             "bud.placement.capacity_fill_ppm" => {
                 next.placement.capacity_fill_ppm = small(value)?;
+            }
+            "bud.placement.class_fault_ppm" => {
+                let read = value
+                    .split(',')
+                    .map(|v| small(v.trim()))
+                    .collect::<Result<Vec<u32>, String>>()?;
+                next.placement.class_fault_ppm = read
+                    .try_into()
+                    .map_err(|_| format!("invalid {key}: three values, comma separated"))?;
+            }
+            "bud.placement.mobile_extra_ppm" => {
+                next.placement.mobile_extra_ppm = small(value)?;
+            }
+            "bud.activation.custody_rule_2" => {
+                // Records are read by the rule they were registered under,
+                // so a rule never moves once it is set.
+                if self.activation.custody_rule_2.is_some() {
+                    return Err(format!("{key} is already set"));
+                }
+                next.activation.custody_rule_2 = Some(int(value)?);
             }
             "bud.repair.space_multiplier" => next.repair.space_multiplier = small(value)?,
             "bud.repair.repair_audit_ppm" => next.repair.repair_audit_ppm = small(value)?,
@@ -593,8 +692,23 @@ mod tests {
                 .strip_prefix("bud.")
                 .and_then(|k| k.split_once('.'))
                 .unwrap();
+            if group == "activation" {
+                let next = base.with_update(key, "7").unwrap();
+                let moved = serde_json::to_value(next).unwrap();
+                assert_eq!(moved[group][field].as_u64(), Some(7), "{key}");
+                assert!(next.with_update(key, "8").is_err(), "{key} moved twice");
+                continue;
+            }
+            if *key == "bud.placement.class_fault_ppm" {
+                let next = base.with_update(key, "300000, 200000,100000").unwrap();
+                assert_eq!(next.placement.class_fault_ppm, [300_000, 200_000, 100_000]);
+                assert!(base.with_update(key, "300000,200000").is_err());
+                assert!(base.with_update(key, "100000,200000,300000").is_err());
+                assert!(base.with_update(key, "400000,200000,100000").is_err());
+                continue;
+            }
             let Some(old) = current[group][field].as_u64() else {
-                // The one non-numeric key, the retirement mode.
+                // The one other non-numeric key, the retirement mode.
                 assert_eq!(*key, "bud.reference.retire_mode");
                 let next = base.with_update(key, "Rebase").unwrap();
                 assert_eq!(next.reference.retire_mode, RetireMode::Rebase);
@@ -639,15 +753,20 @@ mod tests {
         let obj = json.as_object_mut().unwrap();
         obj.remove("reference");
         obj.remove("party");
-        obj["placement"]
-            .as_object_mut()
-            .unwrap()
-            .remove("capacity_fill_ppm");
+        let placement = obj["placement"].as_object_mut().unwrap();
+        placement.remove("capacity_fill_ppm");
+        placement.remove("class_fault_ppm");
+        placement.remove("mobile_extra_ppm");
+        obj.remove("activation");
         obj["fees"]
             .as_object_mut()
             .unwrap()
             .remove("reference_share_ppm");
         let back: BudParams = serde_json::from_value(json).unwrap();
         assert_eq!(back, BudParams::TESTNET);
+        // A rule the file does not name stays closed at every epoch.
+        assert!(!back.custody_rule_2_at(u64::MAX));
+        assert!(BudParams::NEW_CHAIN.custody_rule_2_at(0));
+        BudParams::NEW_CHAIN.validate().unwrap();
     }
 }

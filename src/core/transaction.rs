@@ -2712,6 +2712,16 @@ fn put_option_fixed32(out: &mut Vec<u8>, value: Option<[u8; 32]>) {
         None => put_u8(out, 0),
     }
 }
+fn put_option_u64(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(v) => {
+            put_u8(out, 1);
+            put_u64(out, v);
+        }
+        None => put_u8(out, 0),
+    }
+}
+
 fn put_option_address(out: &mut Vec<u8>, value: Option<Address>) {
     match value {
         Some(v) => {
@@ -4139,6 +4149,20 @@ fn encode_bud_record(record: &crate::bud::pipeline::ObjectRecord, out: &mut Vec<
     out.extend_from_slice(&record.reference.encode());
 }
 
+/// The placement fields of `record` and the most its signer pays, signed only
+/// under the variant tags that carry them: a rule-1 record without a bound
+/// keeps the bytes it always had, and no two forms share a tag.
+fn encode_bud_placement(
+    record: &crate::bud::pipeline::ObjectRecord,
+    max_fee: Option<u64>,
+    out: &mut Vec<u8>,
+) {
+    put_u8(out, record.placement_rule);
+    put_u8(out, record.class.tag());
+    put_u32(out, record.tail_symbols);
+    put_option_u64(out, max_fee);
+}
+
 fn encode_bud_proof(proof: &crate::bud::custody::CustodyProof, out: &mut Vec<u8>) {
     put_u64(out, proof.segment);
     put_u32(out, proof.esi);
@@ -4288,8 +4312,14 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             record,
             lifetime_epochs,
             gateway,
+            max_fee,
         } => {
-            put_u8(out, 0);
+            if record.placement_fields().is_some() || max_fee.is_some() {
+                put_u8(out, 40);
+                encode_bud_placement(record, *max_fee, out);
+            } else {
+                put_u8(out, 0);
+            }
             encode_bud_record(record, out);
             put_u64(out, *lifetime_epochs);
             // The gateway is signed: a relay cannot redirect its share.
@@ -4331,8 +4361,14 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
         BudTx::RenewObject {
             object,
             extra_epochs,
+            max_fee,
         } => {
-            put_u8(out, 6);
+            if max_fee.is_some() {
+                put_u8(out, 42);
+                put_option_u64(out, *max_fee);
+            } else {
+                put_u8(out, 6);
+            }
             put_fixed(out, object);
             put_u64(out, *extra_epochs);
         }
@@ -4390,7 +4426,12 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             attestations,
             proposer_stake,
         } => {
-            put_u8(out, 12);
+            if new_record.placement_fields().is_some() {
+                put_u8(out, 43);
+                encode_bud_placement(new_record, None, out);
+            } else {
+                put_u8(out, 12);
+            }
             put_fixed(out, old_object);
             encode_bud_record(new_record, out);
             put_u64(out, attestations.len() as u64);
@@ -4565,8 +4606,14 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             parts,
             lifetime_epochs,
             gateway,
+            max_fee,
         } => {
-            put_u8(out, 30);
+            if record.placement_fields().is_some() || max_fee.is_some() {
+                put_u8(out, 41);
+                encode_bud_placement(record, *max_fee, out);
+            } else {
+                put_u8(out, 30);
+            }
             encode_bud_record(record, out);
             put_u64(out, bases.len() as u64);
             for base in bases {

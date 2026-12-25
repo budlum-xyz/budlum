@@ -5,12 +5,12 @@
 
 use super::bof1::{Bof1Error, Flags, Object, CODEC_RAW};
 use super::content_id::{ContentId, PublicHasher};
-use super::custody::{segments_root, symbol_leaf, symbol_root};
+use super::custody::segments_root;
 use super::fountain::{FountainError, SegmentEncoder, Symbol};
 use super::frame::BudFrame;
 use super::limits::{BudLimits, LimitError, Profile};
-use super::pipeline::{committed_symbols, ObjectRecord, PipelineError};
-use super::placement::PlacementError;
+use super::pipeline::{code_committed, ObjectRecord, PipelineError, SpacePlan};
+use super::placement::{Durability, PlacementError};
 use super::qr::BudQrError;
 use super::registry::{Address, BudRegistry, ObjectKey};
 use super::seal::{MIN_SEALED_BUCKET_BYTES, SEAL_AUTH_TAG_LEN, SEAL_SALT_LEN};
@@ -105,6 +105,22 @@ impl From<Bof1Error> for UploadError {
 impl From<FountainError> for UploadError {
     fn from(e: FountainError) -> Self {
         Self::Fountain(e)
+    }
+}
+
+impl From<PipelineError> for UploadError {
+    fn from(e: PipelineError) -> Self {
+        match e {
+            PipelineError::TooFewSymbols { want, k } => {
+                Self::Placement(PlacementError::SpaceTooSmall {
+                    needed: u64::from(k.saturating_add(2)),
+                    space: want,
+                })
+            }
+            PipelineError::TooManySymbols { .. } => Self::TooLarge,
+            PipelineError::Fountain(e) => Self::Fountain(e),
+            _ => Self::Fountain(FountainError::InvalidProfile),
+        }
     }
 }
 
@@ -247,6 +263,7 @@ struct ActiveUploadSession {
     declared_len: u64,
     received_len: u64,
     lifetime_epochs: u64,
+    class: Durability,
     pre_sealed_object: bool,
     hasher: PublicHasher,
     buffer: Vec<u8>,
@@ -292,6 +309,19 @@ impl UploadSessionManager {
     pub const fn set_params(&mut self, params: &super::params::BudParams) {
         self.limits = params.limits;
         self.min_lifetime_epochs = params.min_lifetime_epochs();
+    }
+
+    /// The durability class session `sid` stores its object under; the
+    /// strongest unless the uploader says otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`UploadError::UnknownOrExpiredSession`].
+    pub fn set_class(&mut self, sid: u64, class: Durability) -> Result<(), UploadError> {
+        self.sessions
+            .get_mut(&sid)
+            .map(|s| s.class = class)
+            .ok_or(UploadError::UnknownOrExpiredSession)
     }
 
     /// The limits the manager enforces.
@@ -417,6 +447,7 @@ impl UploadSessionManager {
                 declared_len,
                 received_len: 0,
                 lifetime_epochs,
+                class: Durability::Kale,
                 pre_sealed_object,
                 hasher: PublicHasher::new(),
                 buffer: Vec::new(),
@@ -577,6 +608,7 @@ impl UploadSessionManager {
             for key in registry.public_candidates(&content_id.digest).to_vec() {
                 if let Some(existing) = registry.object(&key).filter(|entry| {
                     entry.record.content_id == content_id
+                        && entry.record.class == session.class
                         && entry.record.commitment == commitment
                         && entry.record.object_len == encoded_bytes.len() as u64
                         && entry.record.codec == codec
@@ -590,6 +622,7 @@ impl UploadSessionManager {
                             record: record.clone(),
                             lifetime_epochs: session.lifetime_epochs,
                             gateway: None,
+                            max_fee: None,
                         },
                         record,
                         segments: Vec::new(),
@@ -602,11 +635,8 @@ impl UploadSessionManager {
         let deduplicated_existing = None;
         let seg = Segmentation::new(encoded_bytes.len() as u64, profile)
             .ok_or(UploadError::Fountain(FountainError::InvalidProfile))?;
-        let symbols_per_segment =
-            committed_symbols(profile, registry.params()).map_err(|e| match e {
-                PipelineError::TooManySymbols { .. } => UploadError::TooLarge,
-                _ => UploadError::Fountain(FountainError::InvalidProfile),
-            })?;
+        let plan = SpacePlan::of(profile, registry.params(), registry.epoch(), session.class)?;
+        let mut tail_symbols = 0;
 
         let mut peak_working_bytes = 0usize;
         let mut segments = Vec::new();
@@ -623,17 +653,8 @@ impl UploadSessionManager {
 
             let enc = SegmentEncoder::new(index, slice, profile)?;
             let k = enc.k();
-            if symbols_per_segment < k.saturating_add(2) {
-                return Err(UploadError::Placement(PlacementError::SpaceTooSmall {
-                    needed: u64::from(k.saturating_add(2)),
-                    space: symbols_per_segment,
-                }));
-            }
-            if symbols_per_segment > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
-                return Err(UploadError::TooLarge);
-            }
-            let mut syms = enc.source_symbols();
-            syms.extend(enc.repair_symbols(0, symbols_per_segment - k)?);
+            tail_symbols = plan.tail(k)?;
+            let (syms, root) = code_committed(&enc, &plan)?;
             let working = slice
                 .len()
                 .saturating_add(syms.len().saturating_mul(usize::from(profile.symbol_size)));
@@ -659,9 +680,7 @@ impl UploadSessionManager {
                 },
             )?;
 
-            let leaves: Vec<(u32, [u8; 32])> =
-                syms.iter().map(|s| (s.esi, symbol_leaf(&s.data))).collect();
-            segment_roots.push(symbol_root(&leaves));
+            segment_roots.push(root);
             segments.push(syms);
         }
 
@@ -671,14 +690,21 @@ impl UploadSessionManager {
             commitment,
             profile: *profile,
             codec,
-            symbols_per_segment,
+            symbols_per_segment: plan.full,
             segments_root: segments_root(&segment_roots),
             reference: Default::default(),
+            class: plan.class,
+            placement_rule: plan.rule,
+            tail_symbols,
         };
         let unsigned_tx = BudTx::RegisterObject {
             record: record.clone(),
             lifetime_epochs: session.lifetime_epochs,
             gateway: None,
+            max_fee: registry
+                .registration_fee(&record, session.lifetime_epochs)
+                .ok()
+                .map(super::fees::fee_bound),
         };
         Ok(FinishedUploadSession {
             deduplicated_existing,
@@ -917,6 +943,7 @@ mod tests {
             record,
             lifetime_epochs,
             gateway: None,
+            ..
         } = finished.unsigned_tx
         else {
             panic!("deduplicated uploads must produce a registration transaction");

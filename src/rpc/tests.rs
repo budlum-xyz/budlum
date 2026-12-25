@@ -4518,6 +4518,9 @@ mod rpc_tests {
             symbols_per_segment: crate::bud::pipeline::test_space(&profile),
             segments_root: crate::bud::custody::segments_root(&[symbol_root(&leaves_new)]),
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
         let vkeys: BTreeMap<[u8; 32], Vec<u8>> = [holder_a, holder_b, holder_c]
             .into_iter()

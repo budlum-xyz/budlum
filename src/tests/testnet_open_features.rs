@@ -98,6 +98,7 @@ fn bud_core_is_open_on_testnet() {
         BudTx::RenewObject {
             object: [1; 32],
             extra_epochs: 10,
+            max_fee: None,
         },
         BudTx::ReleaseShares {
             object: [1; 32],
@@ -205,6 +206,7 @@ fn reference_map_is_open_on_testnet() {
         parts: Vec::new(),
         lifetime_epochs: 50,
         gateway: None,
+        max_fee: None,
     };
     admitted(vec![tx]);
     let epoch = registry.epoch();
@@ -403,6 +405,7 @@ fn gateway_upload_is_open_on_testnet() {
         record,
         lifetime_epochs: 100,
         gateway: Some([7; 32]),
+        max_fee: None,
     }]);
 }
 

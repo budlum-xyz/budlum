@@ -404,6 +404,7 @@ fn the_party_record_fuzz_seeds_decode_to_their_transactions() {
                 parts: vec![1],
                 lifetime_epochs: 50,
                 gateway: Some([3; 32]),
+                max_fee: None,
             },
         ),
         (

@@ -328,10 +328,10 @@ fn the_plan_prices_a_composite_as_the_sum_of_its_parts() {
     let fees = BudParams::TESTNET.fee_schedule();
     let span = 1 << 20;
     let len = 3 * span + 5;
-    let quote = composite_quote(len, span, false, 1_000, &fees).unwrap();
+    let quote = composite_quote(len, span, false, 1_000, (&fees, None)).unwrap();
     let price = |object_len: u64| {
         storage_fee_for_epochs(
-            FeeRecord::from_layout(object_len, &Profile::P0).user_physical_bytes,
+            FeeRecord::from_layout(object_len, &Profile::P0, None).user_physical_bytes,
             1_000,
             &fees,
         )
@@ -454,7 +454,7 @@ fn the_documented_fee_examples_hold() {
     // 1 TiB as 64 parts of 16 GiB: each part its own fee, the map its own.
     let parts = 64 * fee(25_782_392_235, year);
     assert_eq!(parts, 1_536_750_336);
-    let quote = composite_quote(1 << 40, 16 << 30, false, year, &fees).unwrap();
+    let quote = composite_quote(1 << 40, 16 << 30, false, year, (&fees, None)).unwrap();
     assert_eq!(quote.parts, 64);
     // Each part priced at its own coded length lands within a hundredth of
     // the guide's figure.

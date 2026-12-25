@@ -22,9 +22,10 @@ use super::custody::{
 use super::params::BudParams;
 use super::pipeline::ObjectRecord;
 use super::placement::{
-    fault_base, place_segment, Class, Directory, PlacementError, Rule, SegmentPlacement, Share,
+    fault_base, place_segment, uneven_shares, Class, Directory, PlacementError, Rule,
+    SegmentPlacement, Share, Uneven,
 };
-use super::segment::Segmentation;
+use super::segment::{Segmentation, Spaces};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A custodian or account address.
@@ -56,6 +57,16 @@ pub enum HolderFlag {
         /// Epoch the loss became final.
         since: u64,
     },
+    /// Rule 2: leaving on its own word. The shares stand, are audited and
+    /// are paid for until their new holders acknowledge; the leaver hands
+    /// the symbols over.
+    Releasing {
+        /// Epoch of the release.
+        since: u64,
+        /// Audits missed since, if any: past the class loss time the leaver
+        /// is lost as anyone.
+        unseen: Option<u64>,
+    },
 }
 
 /// What the chain reports for one holder of one object.
@@ -71,6 +82,8 @@ pub enum ShareHealth {
     Lost,
     /// Lost and replaced everywhere; no live share is its own.
     Gone,
+    /// Leaving: its shares stand until their new holders acknowledge.
+    Releasing,
 }
 
 /// An audit waiting for its answer.
@@ -112,6 +125,24 @@ pub struct Renewal {
     /// Whether the new holder acknowledged. Until then the replaced share
     /// still stands.
     pub acked: bool,
+    /// Rule 2: the new holder takes the very symbols the lost one had, so
+    /// the segment never runs out of symbols to place.
+    #[serde(default)]
+    pub same_symbols: bool,
+}
+
+impl Renewal {
+    /// Whether this renewal takes the place of `share`, a share of the same
+    /// segment: the replaced holder's under rule 1, whoever holds the same
+    /// symbols under rule 2.
+    #[must_use]
+    pub fn stands_for(&self, share: &Share) -> bool {
+        if self.same_symbols {
+            share.first_esi == self.share.first_esi
+        } else {
+            share.validator == self.replaces
+        }
+    }
 }
 
 /// A symbol space opened for a segment after the committed one ran out.
@@ -153,11 +184,27 @@ pub struct ObjectRoots {
     pub segments: u64,
     /// Committed symbols per segment.
     pub symbols_per_segment: u32,
+    /// Committed symbols of the last segment; zero when it commits what the
+    /// others do.
+    #[serde(default)]
+    pub tail_symbols: u32,
     /// Spaces opened later, in order.
     pub spaces: Vec<SegmentSpace>,
 }
 
 impl ObjectRoots {
+    /// The committed symbols of `segment`.
+    #[must_use]
+    pub const fn space_of(&self, segment: u64) -> u32 {
+        let full = self.symbols_per_segment;
+        let tail = if self.tail_symbols == 0 {
+            full
+        } else {
+            self.tail_symbols
+        };
+        Spaces { full, tail }.at(segment, self.segments)
+    }
+
     /// The roots of `record` with the spaces of `custody`.
     #[must_use]
     pub fn of(record: &ObjectRecord, custody: &Custody) -> Self {
@@ -166,6 +213,7 @@ impl ObjectRoots {
             segments: Segmentation::new(record.object_len, &record.profile)
                 .map_or(0, |s| s.count()),
             symbols_per_segment: record.symbols_per_segment,
+            tail_symbols: record.tail_symbols,
             spaces: custody.spaces.clone(),
         }
     }
@@ -185,7 +233,8 @@ impl ObjectRoots {
         if segment >= self.segments {
             return None;
         }
-        if esi < self.symbols_per_segment {
+        let space = self.space_of(segment);
+        if esi < space {
             return verify_segment_root(
                 &self.segments_root,
                 self.segments,
@@ -197,7 +246,7 @@ impl ObjectRoots {
                 segment,
                 root: *segment_root,
                 first_esi: 0,
-                count: self.symbols_per_segment,
+                count: space,
             });
         }
         self.spaces
@@ -241,6 +290,11 @@ pub struct Custody {
     pub spaces: Vec<SegmentSpace>,
     /// Segments whose space ran out and wait for a new one.
     pub exhausted: BTreeSet<u64>,
+    /// Rule 2: the numbers this object is placed by, fixed when it is drawn.
+    /// A governed change of the parameters places later objects differently
+    /// and never moves the shares of this one.
+    #[serde(default)]
+    pub uneven: Option<Uneven>,
 }
 
 impl Custody {
@@ -269,6 +323,16 @@ impl Custody {
     #[must_use]
     pub fn is_gone(&self, holder: &Address) -> bool {
         matches!(self.flags.get(holder), Some(HolderFlag::Gone { .. }))
+    }
+
+    /// Whether `holder` still answers for its symbols: healthy, or leaving
+    /// in good order.
+    #[must_use]
+    pub fn serves(&self, holder: &Address) -> bool {
+        matches!(
+            self.flags.get(holder),
+            None | Some(HolderFlag::Releasing { unseen: None, .. })
+        )
     }
 
     /// Whether `holder` missed audits in this object.
@@ -352,10 +416,14 @@ impl View<'_> {
             .and_then(|k| u32::try_from(k).ok())
     }
 
-    /// The placement rule over the record's committed space.
+    /// The placement rule over the committed space of `segment`.
     #[must_use]
-    pub const fn rule(&self) -> Rule {
-        Rule::new(&self.params.placement, self.record.symbols_per_segment)
+    pub fn rule(&self, segment: u64) -> Rule {
+        let space = self.record.space_of(segment);
+        match self.custody.uneven {
+            Some(uneven) => Rule::uneven(uneven, space),
+            None => Rule::new(&self.params.placement, space),
+        }
     }
 
     fn seed(&self) -> Option<[u8; 32]> {
@@ -377,7 +445,7 @@ impl View<'_> {
             segment,
             k,
             self.directory,
-            &self.rule(),
+            &self.rule(segment),
         )
     }
 
@@ -385,11 +453,20 @@ impl View<'_> {
     /// share of it: the common case, answered without ranking anyone.
     fn everyone_holds(&self, segment: u64) -> Option<u32> {
         let k = self.k(segment)?;
-        let rule = self.rule();
+        let rule = self.rule(segment);
         let full = u32::try_from(self.directory.full_count()).ok()?;
         let mobile = u32::try_from(self.directory.holders().len()).ok()? - full;
         if full < rule.min_full.max(4) || full > rule.max_full {
             return None;
+        }
+        if let Some(kept) = rule.uneven {
+            // Uneven shares differ by holder, and Mobile shares have a room
+            // of their own: only an even split over Full holders alone is
+            // the same for everyone.
+            let u = uneven_shares(full, k, kept.faults);
+            let symbols = u.each + u.one_more / full;
+            return (full == kept.full && mobile == 0 && u.one_more % full == 0 && symbols > 0)
+                .then_some(symbols);
         }
         let (_, s) = fault_base(full, k);
         let base = u64::from(full) * u64::from(s);
@@ -425,7 +502,7 @@ impl View<'_> {
             if r.segment != segment || !r.acked {
                 continue;
             }
-            shares.retain(|s| s.share.validator != r.replaces);
+            shares.retain(|s| !r.stands_for(&s.share));
             shares.push(LiveShare {
                 segment,
                 share: r.share,
@@ -545,8 +622,9 @@ impl View<'_> {
     /// opened later. With the first ESI and the symbol count of that root.
     #[must_use]
     fn root_of(&self, segment: u64, esi: u32) -> Option<(Option<[u8; 32]>, u32, u32)> {
-        if esi < self.record.symbols_per_segment {
-            return Some((None, 0, self.record.symbols_per_segment));
+        let space = self.record.space_of(segment);
+        if esi < space {
+            return Some((None, 0, space));
         }
         self.custody
             .spaces
@@ -612,7 +690,13 @@ impl View<'_> {
         match self.custody.flag(holder) {
             Some(HolderFlag::Lost { .. }) => ShareHealth::Lost,
             Some(HolderFlag::Gone { .. }) => ShareHealth::Gone,
-            Some(HolderFlag::Suspect { .. }) => ShareHealth::Suspect,
+            Some(
+                HolderFlag::Suspect { .. }
+                | HolderFlag::Releasing {
+                    unseen: Some(_), ..
+                },
+            ) => ShareHealth::Suspect,
+            Some(HolderFlag::Releasing { unseen: None, .. }) => ShareHealth::Releasing,
             None => {
                 let first = self
                     .directory

@@ -918,6 +918,9 @@ fn open_offline(
         symbols_per_segment: 0,
         segments_root: [0u8; 32],
         reference: budlum_core::bud::reference::ReferenceFields::default(),
+        class: Default::default(),
+        placement_rule: 1,
+        tail_symbols: 0,
     };
     if header.codec == bud_codec::REFERENCE_MAP {
         let digests = map_digests_of_object(&mut file)?;

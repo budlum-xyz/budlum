@@ -11415,12 +11415,12 @@ impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
         // A verified item of the holder's committed share carries the segment
         // root and its path to the segments root.
         let (live_key, _) = self.registry.resolve_live_object(object)?;
-        let symbols_per_segment = self.registry.object(&live_key)?.record.symbols_per_segment;
+        let space = self.registry.object(&live_key)?.record.space_of(segment);
         let share = self
             .registry
             .segment_shares(&live_key, segment)
             .into_iter()
-            .find(|s| s.share.validator == *holder && s.share.first_esi < symbols_per_segment)?;
+            .find(|s| s.share.validator == *holder && s.share.first_esi < space)?;
         let from_memory = self
             .symbols
             .verified_range(

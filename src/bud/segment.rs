@@ -339,6 +339,47 @@ impl SegmentStreamCommitter {
     }
 }
 
+/// The symbols each segment of an object commits: one number for the full
+/// segments, one for the last, whose source symbols may be fewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spaces {
+    /// Every segment but the last.
+    pub full: u32,
+    /// The last segment.
+    pub tail: u32,
+}
+
+impl Spaces {
+    /// The space of segment `index` of `count`.
+    #[must_use]
+    pub const fn at(&self, index: u64, count: u64) -> u32 {
+        if index.saturating_add(1) >= count {
+            self.tail
+        } else {
+            self.full
+        }
+    }
+
+    /// The larger of the two.
+    #[must_use]
+    pub const fn widest(&self) -> u32 {
+        if self.full > self.tail {
+            self.full
+        } else {
+            self.tail
+        }
+    }
+}
+
+impl From<u32> for Spaces {
+    fn from(space: u32) -> Self {
+        Self {
+            full: space,
+            tail: space,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -287,6 +287,9 @@ fn registered_plaintext_content(state: &mut AccountState, owner: Address, seed: 
         symbols_per_segment: 6,
         segments_root: [seed; 32],
         reference: Default::default(),
+        class: Default::default(),
+        placement_rule: 1,
+        tail_symbols: 0,
     };
     state
         .bud

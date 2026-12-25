@@ -50,7 +50,10 @@ use super::key_release::{
 use super::lineage::{LineageError, Transition, TransitionKind};
 use super::params::{BudParams, RetireMode};
 use super::pipeline::ObjectRecord;
-use super::placement::{renewal_holder, Class, Directory, Share};
+use super::placement::{
+    renewal_holder, segment_space, Class, Directory, Durability, Holder, Share, Uneven, RULE_1,
+    RULE_2,
+};
 use super::reference::{select_successor, Sketch, SketchIndex, FIND_BASE_LIMIT};
 use super::segment::Segmentation;
 use super::view::{PaidViewReceipt, MIN_PAID_VIEW_FEE_ATOMS};
@@ -141,6 +144,10 @@ fn object_record_digest(
     if !record.reference.is_default() {
         fields.push(&reference);
     }
+    let placement = record.placement_fields();
+    if let Some(p) = &placement {
+        fields.push(p);
+    }
     hash_fields_bytes(&fields)
 }
 
@@ -158,6 +165,7 @@ const fn health_name(health: ShareHealth) -> &'static str {
         ShareHealth::Suspect => "suspect",
         ShareHealth::Lost => "lost",
         ShareHealth::Gone => "gone",
+        ShareHealth::Releasing => "releasing",
     }
 }
 
@@ -168,6 +176,7 @@ pub fn roots_json(roots: &ObjectRoots) -> serde_json::Value {
         "segments_root": hex::encode(roots.segments_root),
         "segments": roots.segments,
         "symbols_per_segment": roots.symbols_per_segment,
+        "tail_symbols": roots.tail_symbols,
         "spaces": roots.spaces.iter().map(|r| serde_json::json!({
             "segment": r.segment,
             "root": hex::encode(r.root),
@@ -208,6 +217,11 @@ pub fn roots_from_json(val: &serde_json::Value) -> Option<ObjectRoots> {
         segments_root: hex32(val.get("segments_root")?)?,
         segments: val.get("segments")?.as_u64()?,
         symbols_per_segment: u32::try_from(val.get("symbols_per_segment")?.as_u64()?).ok()?,
+        // A server older than rule 2 does not send the field.
+        tail_symbols: match val.get("tail_symbols") {
+            Some(v) => u32::try_from(v.as_u64()?).ok()?,
+            None => 0,
+        },
         spaces,
     })
 }
@@ -262,6 +276,16 @@ fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
         fold(&[b"placed", &p.epoch.to_le_bytes(), &p.seed, &p.directory]);
     }
     fold(&[b"acks", &c.acks]);
+    if let Some(u) = c.uneven {
+        fold(&[
+            b"uneven",
+            &u.full.to_le_bytes(),
+            &u.faults.to_le_bytes(),
+            &u.fault_ppm.to_le_bytes(),
+            &u.max_mobile.to_le_bytes(),
+            &u.mobile_extra_ppm.to_le_bytes(),
+        ]);
+    }
     for (h, flag) in &c.flags {
         match flag {
             HolderFlag::Suspect { since, misses } => {
@@ -269,6 +293,13 @@ fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
             }
             HolderFlag::Lost { since } => fold(&[b"lost", h, &since.to_le_bytes()]),
             HolderFlag::Gone { since } => fold(&[b"gone", h, &since.to_le_bytes()]),
+            HolderFlag::Releasing { since, unseen } => fold(&[
+                b"releasing",
+                h,
+                &since.to_le_bytes(),
+                &[u8::from(unseen.is_some())],
+                &unseen.unwrap_or(0).to_le_bytes(),
+            ]),
         }
     }
     for (h, a) in &c.audits {
@@ -294,6 +325,9 @@ fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
             &r.assigned_epoch.to_le_bytes(),
             &[u8::from(r.acked)],
         ]);
+        if r.same_symbols {
+            fold(&[b"same-symbols"]);
+        }
     }
     for (segment, cursor) in &c.cursors {
         fold(&[b"cursor", &segment.to_le_bytes(), &cursor.to_le_bytes()]);
@@ -428,6 +462,19 @@ pub struct PlanQuote {
     pub fee_atoms: u64,
 }
 
+/// What one durability class costs and gives for the planned object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClassQuote {
+    /// The class.
+    pub class: Durability,
+    /// Full holders that may vanish while every segment still decodes.
+    pub fault_tolerance: u32,
+    /// The physical bytes the fee prices.
+    pub user_physical_bytes: u64,
+    /// The storage fee for the lifetime.
+    pub fee_atoms: u64,
+}
+
 /// What [`BudRegistry::storage_plan`] answers.
 ///
 /// Convenience: what `storage_plan` returns; `src/bud/rpc.rs` answers plan requests with it.
@@ -473,6 +520,20 @@ pub struct StoragePlan {
     /// The chain's size and session limits, which a client codes and
     /// uploads within.
     pub limits: super::limits::BudLimits,
+    /// The placement rule a record registered now must be coded for.
+    pub placement_rule: u8,
+    /// The durability class the plan prices.
+    pub class: Durability,
+    /// The placement numbers the last segment's space follows from.
+    pub placement: super::params::PlacementParams,
+    /// The three classes' prices for the planned object, once rule 2 is
+    /// open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classes: Option<[ClassQuote; 3]>,
+    /// How full the network is, in ppm of what it admits.
+    pub utilization_ppm: u32,
+    /// Bytes placed on Mobile holders, on top of what uploaders pay for.
+    pub mobile_bytes: u64,
     /// Content longer than one object, when asked with `content_len`: its
     /// parts, its levels of maps and the whole fee.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -942,6 +1003,10 @@ pub struct BudRegistry {
 struct LocalIndexes {
     /// Live object bytes (`object_len` summed over live objects).
     stored_object_bytes: u128,
+    /// Billed physical bytes of live objects: what Full holders keep.
+    physical_bytes: u128,
+    /// Physical bytes of live objects on Mobile holders.
+    mobile_bytes: u128,
     /// `expires_at` to the objects that may end then. An entry can be stale
     /// (the object renewed or left); [`BudRegistry::expire`] checks each
     /// against the object before it acts.
@@ -963,15 +1028,39 @@ impl PartialEq for LocalIndexes {
 impl Eq for LocalIndexes {}
 
 impl LocalIndexes {
+    fn count(&mut self, entry: &ObjectEntry) {
+        let fee = entry.endowment.fee_record;
+        self.stored_object_bytes = self
+            .stored_object_bytes
+            .saturating_add(u128::from(entry.record.object_len));
+        self.physical_bytes = self
+            .physical_bytes
+            .saturating_add(u128::from(fee.user_physical_bytes));
+        self.mobile_bytes = self
+            .mobile_bytes
+            .saturating_add(u128::from(fee.decentralization_physical_bytes));
+    }
+
+    fn uncount(&mut self, entry: &ObjectEntry) {
+        let fee = entry.endowment.fee_record;
+        self.stored_object_bytes = self
+            .stored_object_bytes
+            .saturating_sub(u128::from(entry.record.object_len));
+        self.physical_bytes = self
+            .physical_bytes
+            .saturating_sub(u128::from(fee.user_physical_bytes));
+        self.mobile_bytes = self
+            .mobile_bytes
+            .saturating_sub(u128::from(fee.decentralization_physical_bytes));
+    }
+
     fn rebuild(
         objects: &BTreeMap<ObjectKey, ObjectEntry>,
         paid_views: &BTreeMap<[u8; 32], PaidViewRecord>,
     ) -> Self {
         let mut local = Self::default();
         for (key, entry) in objects {
-            local.stored_object_bytes = local
-                .stored_object_bytes
-                .saturating_add(u128::from(entry.record.object_len));
+            local.count(entry);
             local
                 .expiry
                 .entry(entry.expires_at)
@@ -1282,7 +1371,11 @@ const fn fee_error(e: super::fees::FeeError) -> RegistryError {
     }
 }
 
-fn check_record(record: &ObjectRecord, params: &BudParams) -> Result<(), RegistryError> {
+fn check_record(
+    record: &ObjectRecord,
+    params: &BudParams,
+    epoch: u64,
+) -> Result<(), RegistryError> {
     // The ceiling bounds the object, never the content: content longer than
     // one object is stored as parts named by a reference map.
     params
@@ -1300,9 +1393,39 @@ fn check_record(record: &ObjectRecord, params: &BudParams) -> Result<(), Registr
         return Err(RegistryError::BadRecord("zero segments root"));
     }
     check_reference_fields(record)?;
-    if record.symbols_per_segment > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
+    if record.spaces().widest() > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
         return Err(RegistryError::BadPlacement(
             "symbols_per_segment above the protocol ceiling",
+        ));
+    }
+    let open = if params.custody_rule_2_at(epoch) {
+        RULE_2
+    } else {
+        RULE_1
+    };
+    if record.placement_rule != open {
+        return Err(RegistryError::BadPlacement(
+            "the record is coded for another placement rule than the open one",
+        ));
+    }
+    if open == RULE_2 {
+        // Every number follows from the class and the layout, so there is
+        // one right value and nothing for an uploader to pick.
+        let last = u32::try_from(seg.last_source_symbols())
+            .map_err(|_| RegistryError::BadRecord("segment"))?;
+        let space = |k: u32| segment_space(k, record.class, &params.placement);
+        if u64::from(record.symbols_per_segment) != space(record.profile.k_max)
+            || u64::from(record.tail_symbols) != space(last)
+        {
+            return Err(RegistryError::BadPlacement(
+                "the committed space is not the one the class and the layout give",
+            ));
+        }
+        return Ok(());
+    }
+    if record.class != Durability::Kale || record.tail_symbols != 0 {
+        return Err(RegistryError::BadPlacement(
+            "durability classes open with custody rule 2",
         ));
     }
     // A layout has at most two distinct `k` values (the full segments and
@@ -1327,6 +1450,40 @@ fn check_record(record: &ObjectRecord, params: &BudParams) -> Result<(), Registr
         }
     }
     Ok(())
+}
+
+/// Mark `holder` as leaving the object. Under rule 2 it keeps its shares,
+/// answers audits and is paid until their new holders acknowledge, and hands
+/// the symbols over itself. Under rule 1, and for a holder that is not
+/// `serving` (it never acknowledged) or already misses audits, it is lost at
+/// once.
+fn release_holder(custody: &mut Custody, holder: Address, serving: bool, epoch: u64) {
+    if custody.uneven.is_some() && serving && custody.serves(&holder) {
+        custody
+            .flags
+            .entry(holder)
+            .or_insert(HolderFlag::Releasing {
+                since: epoch,
+                unseen: None,
+            });
+    } else {
+        custody
+            .flags
+            .insert(holder, HolderFlag::Lost { since: epoch });
+        custody.audits.remove(&holder);
+    }
+}
+
+/// Refuse a second registration of an owner's object under another class: the
+/// class was priced and placed once, for the object's whole life.
+fn refuse_other_class(stored: &ObjectRecord, asked: &ObjectRecord) -> Result<(), RegistryError> {
+    if stored.class == asked.class {
+        Ok(())
+    } else {
+        Err(RegistryError::BadRecord(
+            "a stored object's durability class cannot change",
+        ))
+    }
 }
 
 /// The capacity of a directory: `q_min * n * (n' - f') / n'`, where `n` is
@@ -1354,7 +1511,67 @@ fn directory_capacity(directory: &Directory, max_full_holders: u32) -> u128 {
         / n_prime
 }
 
+/// What a directory holds in physical bytes: the smallest Full quota (read
+/// at the Full floor) times the Full custodians. The draw spreads shares
+/// evenly, so the smallest quota fills first.
+fn directory_quota(directory: &Directory) -> u128 {
+    let full = directory
+        .holders()
+        .iter()
+        .filter(|h| h.class == super::placement::Class::Full)
+        .map(|h| h.quota_bytes.max(super::placement::FULL_QUOTA_FLOOR_BYTES));
+    let (n, q_min) = full.fold((0u128, u64::MAX), |(n, q), h| (n + 1, q.min(h)));
+    if n == 0 {
+        0
+    } else {
+        n.saturating_mul(u128::from(q_min))
+    }
+}
+
+/// `part` of `whole` in ppm, at most a million; an empty whole is full.
+fn share_ppm(part: u128, whole: u128) -> u32 {
+    part.saturating_mul(1_000_000)
+        .checked_div(whole)
+        .map_or(1_000_000, |p| {
+            u32::try_from(p.min(1_000_000)).unwrap_or(1_000_000)
+        })
+}
+
 impl BudRegistry {
+    /// The rule-2 numbers `class` is placed by over the current directory.
+    fn uneven_for(&self, class: Durability) -> Uneven {
+        let full = u32::try_from(self.directory.full_count()).unwrap_or(u32::MAX);
+        Uneven::new(full, class, &self.params.placement)
+    }
+
+    /// The rule-2 numbers an object of `class` planned at `epoch` is priced
+    /// by, `None` before the rule opens.
+    #[must_use]
+    pub fn plan_uneven(&self, epoch: u64, class: Durability) -> Option<Uneven> {
+        self.params
+            .custody_rule_2_at(epoch)
+            .then(|| self.uneven_for(class))
+    }
+
+    /// The rule-2 numbers `record` is placed by, `None` under rule 1.
+    fn uneven_of(&self, record: &ObjectRecord) -> Option<Uneven> {
+        (record.placement_rule == RULE_2).then(|| self.uneven_for(record.class))
+    }
+
+    /// The bytes `record` is billed for on the current directory.
+    fn billed(&self, record: &ObjectRecord) -> FeeRecord {
+        FeeRecord::from_rule(record, self.uneven_of(record).as_ref())
+    }
+
+    /// The custody of a record registered at `epoch`, placed when its seed
+    /// epoch comes.
+    fn new_custody(&self, record: &ObjectRecord, epoch: u64) -> Custody {
+        Custody {
+            uneven: self.uneven_of(record),
+            ..Custody::new(epoch.saturating_add(self.params.placement.seed_lag_epochs))
+        }
+    }
+
     fn with_local_indexes(mut self) -> Self {
         self.local = LocalIndexes::rebuild(&self.objects, &self.paid_views);
         self
@@ -1362,10 +1579,7 @@ impl BudRegistry {
 
     /// Put an object in the table and in the node-local indexes.
     fn insert_object(&mut self, key: ObjectKey, entry: ObjectEntry) {
-        self.local.stored_object_bytes = self
-            .local
-            .stored_object_bytes
-            .saturating_add(u128::from(entry.record.object_len));
+        self.local.count(&entry);
         self.local
             .expiry
             .entry(entry.expires_at)
@@ -1379,20 +1593,14 @@ impl BudRegistry {
                 .insert(key);
         }
         if let Some(old) = self.objects.insert(key, entry) {
-            self.local.stored_object_bytes = self
-                .local
-                .stored_object_bytes
-                .saturating_sub(u128::from(old.record.object_len));
+            self.local.uncount(&old);
         }
     }
 
     /// Take an object out of the table and the byte counter.
     fn take_object(&mut self, key: &ObjectKey) -> Option<ObjectEntry> {
         let entry = self.objects.remove(key)?;
-        self.local.stored_object_bytes = self
-            .local
-            .stored_object_bytes
-            .saturating_sub(u128::from(entry.record.object_len));
+        self.local.uncount(&entry);
         Some(entry)
     }
 
@@ -1410,16 +1618,57 @@ impl BudRegistry {
         directory_capacity(&self.directory, self.params.placement.max_full_holders)
     }
 
+    /// Whether custody rule 2 is open in the current epoch.
+    #[must_use]
+    pub const fn custody_rule_2(&self) -> bool {
+        self.params.custody_rule_2_at(self.epoch)
+    }
+
+    /// `bytes` cut to the chain's fill share.
+    fn fillable(&self, bytes: u128) -> u128 {
+        bytes.saturating_mul(u128::from(self.params.placement.capacity_fill_ppm)) / 1_000_000
+    }
+
+    /// Physical bytes Full holders still take under rule 2: the filled
+    /// share of the quotas minus what live objects are billed for.
+    fn physical_left(&self) -> u128 {
+        self.fillable(directory_quota(&self.directory))
+            .saturating_sub(self.local.physical_bytes)
+    }
+
+    /// How full the network is, in ppm of what it admits.
+    #[must_use]
+    pub fn utilization_ppm(&self) -> u32 {
+        if self.custody_rule_2() {
+            share_ppm(
+                self.local.physical_bytes,
+                self.fillable(directory_quota(&self.directory)),
+            )
+        } else {
+            share_ppm(
+                self.local.stored_object_bytes,
+                self.fillable(self.capacity_bytes()),
+            )
+        }
+    }
+
     test_visible! {
         /// Object bytes the network still admits: the filled share of the
-        /// capacity minus the live object bytes, zero when full.
+        /// capacity minus what live objects take, zero when full. Under rule
+        /// 2 the count is physical, so this is what is left at the strongest
+        /// class's redundancy of a full segment.
         #[must_use]
         fn capacity_left(&self) -> u64 {
-            let fillable = self
-                .capacity_bytes()
-                .saturating_mul(u128::from(self.params.placement.capacity_fill_ppm))
-                / 1_000_000;
-            u64::try_from(fillable.saturating_sub(self.local.stored_object_bytes)).unwrap_or(u64::MAX)
+            let left = if self.custody_rule_2() {
+                let k = super::limits::Profile::P0.k_max;
+                self.physical_left()
+                    .saturating_mul(u128::from(k))
+                    / u128::from(self.uneven_for(Durability::Kale).symbols(k).max(1))
+            } else {
+                self.fillable(self.capacity_bytes())
+                    .saturating_sub(self.local.stored_object_bytes)
+            };
+            u64::try_from(left).unwrap_or(u64::MAX)
         }
     }
 
@@ -1446,7 +1695,12 @@ impl BudRegistry {
             return Err(RegistryError::LifetimeTooShort { min_epochs });
         }
         let capacity_left = self.capacity_left();
-        if record.object_len > capacity_left {
+        let full = if self.custody_rule_2() {
+            u128::from(self.billed(record).user_physical_bytes) > self.physical_left()
+        } else {
+            record.object_len > capacity_left
+        };
+        if full {
             return Err(RegistryError::CapacityExceeded { capacity_left });
         }
         Ok(())
@@ -1832,7 +2086,7 @@ impl BudRegistry {
         {
             return Err(RegistryError::CodecNotOpen(record.codec));
         }
-        check_record(&record, &self.params)?;
+        check_record(&record, &self.params, epoch)?;
         if record.reference.map.is_some() {
             return Err(RegistryError::BadBase(
                 "a map registers through RegisterMap",
@@ -1883,6 +2137,7 @@ impl BudRegistry {
                 return Ok(Registered::Deduplicated(raw_key));
             }
             if entry.owner == owner {
+                refuse_other_class(&entry.record, &record)?;
                 if entry.record.content_id.kind == ContentIdKind::Public {
                     return Err(RegistryError::BadRecord("awaiting custody confirmation"));
                 }
@@ -1896,6 +2151,7 @@ impl BudRegistry {
                 return Err(RegistryError::BadRecord("commitment was already replaced"));
             }
             if let Some(own_entry) = self.objects.get(&scoped) {
+                refuse_other_class(&own_entry.record, &record)?;
                 if own_entry.record.content_id.kind == ContentIdKind::Public {
                     if own_entry.custody_stands() {
                         return Ok(Registered::Deduplicated(scoped));
@@ -1914,7 +2170,7 @@ impl BudRegistry {
         if let Some(base) = &base {
             self.check_base(&owner, &record, base, false)?;
         }
-        let fee_record = FeeRecord::from_rule(&record);
+        let fee_record = self.billed(&record);
         let initial_fee = storage_fee_for_epochs(
             fee_record.user_physical_bytes,
             lifetime_epochs,
@@ -1927,7 +2183,7 @@ impl BudRegistry {
             self.base_extension_fee(base, expires_at)?;
         }
         let endowment = ObjectEndowment::new(fee_record, split_storage_fee(initial_fee));
-        let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
+        let custody = self.new_custody(&record, epoch);
         self.tombstones.remove(&key);
         self.insert_object(
             key,
@@ -1936,7 +2192,7 @@ impl BudRegistry {
                 owner,
                 references: BTreeSet::new(),
                 expires_at,
-                custody: Custody::new(due),
+                custody,
                 endowment,
                 custody_confirmed: false,
             },
@@ -2091,7 +2347,7 @@ impl BudRegistry {
             return Err(RegistryError::BadLifetime);
         }
         storage_fee_for_epochs(
-            FeeRecord::from_rule(record).user_physical_bytes,
+            self.billed(record).user_physical_bytes,
             lifetime_epochs,
             &self.params.fee_schedule(),
         )
@@ -2169,6 +2425,8 @@ impl BudRegistry {
     /// current directory gives, the epoch whose seed draws the placement and
     /// the storage fee. With `delta_len`, the same for the object stored as a
     /// derivative of a base (its delta object), so a client picks the cheaper.
+    /// `class` is the durability class priced; every class but the strongest
+    /// needs custody rule 2.
     ///
     /// # Errors
     ///
@@ -2180,36 +2438,72 @@ impl BudRegistry {
         lifetime_epochs: u64,
         epoch: u64,
         delta_len: Option<u64>,
+        class: Durability,
     ) -> Result<StoragePlan, RegistryError> {
         let profile = super::limits::Profile::P0;
         if lifetime_epochs == 0 {
             return Err(RegistryError::BadLifetime);
         }
+        let uneven = self
+            .params
+            .custody_rule_2_at(epoch)
+            .then(|| self.uneven_for(class));
+        if uneven.is_none() && class != Durability::Kale {
+            return Err(RegistryError::BadPlacement(
+                "durability classes open with custody rule 2",
+            ));
+        }
+        let price = |len: u64, uneven: Option<&Uneven>| -> Result<(u64, u64), RegistryError> {
+            let physical = FeeRecord::from_layout(len, &profile, uneven).user_physical_bytes;
+            let fee =
+                storage_fee_for_epochs(physical, lifetime_epochs, &self.params.fee_schedule())
+                    .map_err(fee_error)?;
+            Ok((physical, fee))
+        };
         let quote = |len: u64| -> Result<PlanQuote, RegistryError> {
             let seg = Segmentation::new(len, &profile).ok_or(RegistryError::BadRecord(
                 "no segmentation holds this length",
             ))?;
             let max_k = seg.widest_source_symbols();
-            let physical = FeeRecord::from_layout(len, &profile).user_physical_bytes;
+            let (user_physical_bytes, fee_atoms) = price(len, uneven.as_ref())?;
             Ok(PlanQuote {
                 object_len: len,
                 segments: seg.count(),
                 max_source_symbols: u32::try_from(max_k).unwrap_or(u32::MAX),
-                user_physical_bytes: physical,
-                fee_atoms: storage_fee_for_epochs(
-                    physical,
-                    lifetime_epochs,
-                    &self.params.fee_schedule(),
-                )
-                .map_err(fee_error)?,
+                user_physical_bytes,
+                fee_atoms,
             })
         };
         let standalone = quote(object_len)?;
         let derivative = delta_len.map(quote).transpose()?;
         let full = u32::try_from(self.directory.full_count()).unwrap_or(u32::MAX);
         let needed = self.params.placement.min_full_holders.max(4);
-        let (fault_tolerance, symbols_per_holder) =
-            super::placement::fault_base(full, standalone.max_source_symbols);
+        let k = standalone.max_source_symbols;
+        let (fault_tolerance, symbols_per_holder) = match &uneven {
+            Some(u) => {
+                let shares = super::placement::uneven_shares(u.full, k, u.faults);
+                (u.faults, shares.each + u32::from(shares.one_more > 0))
+            }
+            None => super::placement::fault_base(full, k),
+        };
+        let classes = if uneven.is_some() {
+            let one = |class: Durability| -> Result<ClassQuote, RegistryError> {
+                let u = self.uneven_for(class);
+                let (user_physical_bytes, fee_atoms) = price(object_len, Some(&u))?;
+                Ok(ClassQuote {
+                    class,
+                    fault_tolerance: u.faults,
+                    user_physical_bytes,
+                    fee_atoms,
+                })
+            };
+            let [a, b, c] = Durability::ALL;
+            Some([one(a)?, one(b)?, one(c)?])
+        } else {
+            None
+        };
+        let space = super::pipeline::SpacePlan::of(&profile, &self.params, epoch, class)
+            .map_err(|_| RegistryError::BadRecord("repair space above the ceiling"))?;
         Ok(StoragePlan {
             standalone,
             derivative,
@@ -2220,8 +2514,7 @@ impl BudRegistry {
             symbols_per_holder,
             placement_epoch: epoch.saturating_add(self.params.placement.seed_lag_epochs),
             lifetime_epochs,
-            symbols_per_segment: super::pipeline::committed_symbols(&profile, &self.params)
-                .map_err(|_| RegistryError::BadRecord("repair space above the ceiling"))?,
+            symbols_per_segment: space.full,
             epoch,
             epochs_per_day: self.params.epochs_per_day(),
             max_object_bytes: self.params.limits.max_object_bytes,
@@ -2230,6 +2523,12 @@ impl BudRegistry {
             reference_share_ppm: self.params.fees.reference_share_ppm,
             epoch_secs: self.params.epoch_secs,
             limits: self.params.limits,
+            placement_rule: space.rule,
+            class,
+            placement: self.params.placement,
+            classes,
+            utilization_ppm: self.utilization_ppm(),
+            mobile_bytes: u64::try_from(self.local.mobile_bytes).unwrap_or(u64::MAX),
             composite: None,
             map_fees: None,
         })
@@ -4349,7 +4648,7 @@ impl BudRegistry {
         .map_err(RegistryError::BadReplacement)?;
 
         let new_key = new_record.commitment;
-        check_record(&new_record, &self.params)?;
+        check_record(&new_record, &self.params, epoch)?;
         self.check_holders()?;
         if self.tombstones.contains_key(&new_key)
             || self.objects.contains_key(&new_key)
@@ -4378,7 +4677,7 @@ impl BudRegistry {
         }
         let expires_at = old_entry.expires_at.max(epoch.saturating_add(1));
         let remaining_epochs = expires_at.saturating_sub(epoch).max(1);
-        let fee_record = FeeRecord::from_rule(&new_record);
+        let fee_record = self.billed(&new_record);
         let new_fee = storage_fee_for_epochs(
             fee_record.user_physical_bytes,
             remaining_epochs,
@@ -4403,7 +4702,7 @@ impl BudRegistry {
         }
         let content = old_entry.record.content_id;
         let new_object_len = new_record.object_len;
-        let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
+        let custody = self.new_custody(&new_record, epoch);
         self.insert_object(
             new_key,
             ObjectEntry {
@@ -4411,7 +4710,7 @@ impl BudRegistry {
                 owner: old_entry.owner,
                 references,
                 expires_at,
-                custody: Custody::new(due),
+                custody,
                 endowment,
                 custody_confirmed: false,
             },
@@ -4768,10 +5067,8 @@ impl BudRegistry {
         match segment {
             None if !released.is_empty() => {
                 if let Some(obj) = self.objects.get_mut(key) {
-                    obj.custody
-                        .flags
-                        .insert(*holder, HolderFlag::Lost { since: epoch });
-                    obj.custody.audits.remove(holder);
+                    let serving = released.iter().all(|s| s.acked);
+                    release_holder(&mut obj.custody, *holder, serving, epoch);
                 }
                 self.renew_object(key, epoch);
             }
@@ -4827,11 +5124,26 @@ impl BudRegistry {
                 }
             }
             let took_renewal = !renewals.is_empty();
-            for i in renewals {
-                if let Some(r) = obj.custody.renewals.get_mut(i) {
+            let mut taken: BTreeSet<(u64, u32)> = BTreeSet::new();
+            for i in &renewals {
+                if let Some(r) = obj.custody.renewals.get_mut(*i) {
                     r.acked = true;
                     n += 1;
+                    if r.same_symbols {
+                        taken.insert((r.segment, r.share.first_esi));
+                    }
                 }
+            }
+            // The same symbols changed hands again: the earlier renewal of
+            // them says nothing any more, so an object never keeps more
+            // renewals than it has shares.
+            if !taken.is_empty() {
+                let mut at = 0usize;
+                obj.custody.renewals.retain(|r| {
+                    let new = renewals.contains(&at);
+                    at += 1;
+                    new || !r.acked || !taken.contains(&(r.segment, r.share.first_esi))
+                });
             }
             // A holder gone from this object that takes a renewal holds a
             // share again.
@@ -4992,7 +5304,11 @@ impl BudRegistry {
                 .flags
                 .iter()
                 .filter_map(|(h, f)| match f {
-                    HolderFlag::Lost { since } if !live.contains_key(h) => Some((*h, *since)),
+                    HolderFlag::Lost { since } | HolderFlag::Releasing { since, .. }
+                        if !live.contains_key(h) =>
+                    {
+                        Some((*h, *since))
+                    }
                     _ => None,
                 })
                 .collect()
@@ -5218,6 +5534,35 @@ impl BudRegistry {
         );
     }
 
+    /// Write down the bytes the draw put on Mobile holders of `key`: the
+    /// network's own redundancy, which no uploader pays for.
+    fn count_mobile(&mut self, key: &ObjectKey) {
+        let bytes = {
+            let Some(obj) = self.objects.get(key) else {
+                return;
+            };
+            if obj.custody.uneven.is_none_or(|u| u.mobile_extra_ppm == 0) {
+                return;
+            }
+            let Some(view) = self.view(obj) else {
+                return;
+            };
+            if view.directory.full_count() == view.directory.holders().len() {
+                return;
+            }
+            let symbols = view
+                .holder_symbols()
+                .into_values()
+                .filter(|(class, _)| *class == Class::Mobile)
+                .fold(0u64, |acc, (_, n)| acc.saturating_add(n));
+            symbols.saturating_mul(u64::from(obj.record.profile.symbol_size))
+        };
+        if let Some(obj) = self.objects.get_mut(key) {
+            obj.endowment.fee_record.decentralization_physical_bytes = bytes;
+            self.local.mobile_bytes = self.local.mobile_bytes.saturating_add(u128::from(bytes));
+        }
+    }
+
     /// Draw the placement of every record whose seed epoch has come. While
     /// the directory has fewer Full custodians than the fault base needs the
     /// record waits.
@@ -5249,14 +5594,19 @@ impl BudRegistry {
         self.snapshots
             .entry(digest)
             .or_insert_with(|| self.directory.clone());
+        let population = u32::try_from(self.directory.full_count()).unwrap_or(u32::MAX);
         for key in &due {
             if let Some(obj) = self.objects.get_mut(key) {
+                obj.custody.uneven = obj.custody.uneven.map(|u| u.at_draw(population));
                 obj.custody.placement = Some(Placement {
                     epoch,
                     seed: self.selection_seed,
                     directory: digest,
                 });
             }
+        }
+        for key in &due {
+            self.count_mobile(key);
         }
         // A holder that declined this content takes no share of it: the
         // shares the rule drew for it are handed on at once.
@@ -5443,6 +5793,11 @@ impl BudRegistry {
                 if obj.custody.is_suspect(holder) {
                     obj.custody.flags.remove(holder);
                 }
+                if let Some(HolderFlag::Releasing { unseen, .. }) =
+                    obj.custody.flags.get_mut(holder)
+                {
+                    *unseen = None;
+                }
             }
         }
         Ok(hits.len())
@@ -5550,6 +5905,10 @@ impl BudRegistry {
             obj.custody.audits.remove(&h);
             let next = match obj.custody.flags.get(&h) {
                 Some(HolderFlag::Lost { .. } | HolderFlag::Gone { .. }) => continue,
+                Some(HolderFlag::Releasing { since, unseen }) => HolderFlag::Releasing {
+                    since: *since,
+                    unseen: Some(unseen.unwrap_or(opened)),
+                },
                 Some(HolderFlag::Suspect { since, misses }) => HolderFlag::Suspect {
                     since: *since,
                     misses: misses.saturating_add(1),
@@ -5576,7 +5935,12 @@ impl BudRegistry {
                 continue;
             };
             for (h, flag) in &obj.custody.flags {
-                if let HolderFlag::Suspect { since, .. } = flag {
+                if let HolderFlag::Suspect { since, .. }
+                | HolderFlag::Releasing {
+                    unseen: Some(since),
+                    ..
+                } = flag
+                {
                     let limit = match Self::holder_class(&view, h) {
                         Class::Full => audit.full_loss,
                         Class::Mobile => audit.mobile_loss,
@@ -5688,7 +6052,7 @@ impl BudRegistry {
                 .map(|r| (r.segment, r.replaces))
                 .collect();
             for (h, flag) in &obj.custody.flags {
-                if !matches!(flag, HolderFlag::Lost { .. }) {
+                if !matches!(flag, HolderFlag::Lost { .. } | HolderFlag::Releasing { .. }) {
                     continue;
                 }
                 for share in view.holder_shares(h) {
@@ -5767,7 +6131,7 @@ impl BudRegistry {
             Some(c) => *c,
             None => view.first_placement(segment).ok()?.end_esi(),
         };
-        let mut spaces: Vec<(u32, u32)> = vec![(0, view.record.symbols_per_segment)];
+        let mut spaces: Vec<(u32, u32)> = vec![(0, view.record.space_of(segment))];
         spaces.extend(
             view.custody
                 .spaces
@@ -5795,7 +6159,7 @@ impl BudRegistry {
         class: Class,
         replaces: &Address,
     ) -> Option<super::placement::Holder> {
-        let draw = |gone_too: bool| {
+        let draw = |gone_too: bool, accept: &dyn Fn(&Holder) -> bool| {
             let mut exclude = self.renewal_exclusions(obj, view, segment, gone_too);
             exclude.push(*replaces);
             renewal_holder(
@@ -5805,13 +6169,52 @@ impl BudRegistry {
                 &self.directory,
                 class,
                 &exclude,
+                accept,
             )
         };
-        draw(true).or_else(|| draw(false))
+        let anyone = |_: &Holder| true;
+        let Some(uneven) = obj.custody.uneven else {
+            return draw(true, &anyone).or_else(|| draw(false, &anyone));
+        };
+        // The holders of the segment by consensus domain, the one replaced
+        // left out: no domain takes more of them than the segment can lose,
+        // while some other domain can.
+        let mut domains: BTreeMap<u32, u32> = BTreeMap::new();
+        let standing = view
+            .live_shares(segment)
+            .into_iter()
+            .map(|s| s.share)
+            .chain(
+                obj.custody
+                    .renewals
+                    .iter()
+                    .filter(|r| r.segment == segment && !r.acked)
+                    .map(|r| r.share),
+            )
+            .filter(|s| s.class == Class::Full && s.validator != *replaces);
+        for share in standing {
+            let holder = self
+                .directory
+                .get_custodian(&share.validator)
+                .or_else(|| view.directory.get_custodian(&share.validator));
+            if let Some(h) = holder {
+                let n = domains.entry(h.domain).or_default();
+                *n = n.saturating_add(1);
+            }
+        }
+        let cap = uneven.faults.max(1);
+        let spread = |h: &Holder| domains.get(&h.domain).copied().unwrap_or(0) < cap;
+        draw(true, &spread)
+            .or_else(|| draw(true, &anyone))
+            .or_else(|| draw(false, &spread))
+            .or_else(|| draw(false, &anyone))
     }
 
-    /// Renew one live share of `key` on a new holder with fresh symbols. A
-    /// segment whose space ran out is marked for a new space.
+    /// Renew one live share of `key` on a new holder. Under rule 2 the new
+    /// holder takes the very symbols the old one had, so a segment never
+    /// runs out; under rule 1 it takes fresh ones, and a segment whose space
+    /// ran out is marked for a new space. A share whose renewal still waits
+    /// is left alone: repeating a release must not grow the object's state.
     fn renew_share(&mut self, key: &ObjectKey, lost: &LiveShare, epoch: u64) {
         let renewal = {
             let Some(obj) = self.objects.get(key) else {
@@ -5821,7 +6224,25 @@ impl BudRegistry {
                 return;
             };
             let segment = lost.segment;
-            let Some(start) = Self::fresh_range(&view, segment, lost.share.symbols) else {
+            let same_symbols = obj.custody.uneven.is_some();
+            let waits = |r: &Renewal| {
+                !r.acked
+                    && r.segment == segment
+                    && if same_symbols {
+                        r.share.first_esi == lost.share.first_esi
+                    } else {
+                        r.replaces == lost.share.validator
+                    }
+            };
+            if obj.custody.renewals.iter().any(waits) {
+                return;
+            }
+            let start = if same_symbols {
+                Some(lost.share.first_esi)
+            } else {
+                Self::fresh_range(&view, segment, lost.share.symbols)
+            };
+            let Some(start) = start else {
                 if let Some(obj) = self.objects.get_mut(key) {
                     obj.custody.exhausted.insert(segment);
                 }
@@ -5847,8 +6268,15 @@ impl BudRegistry {
                 })
                 .map(|s| s.share.validator)
                 .collect();
-            let repairer =
-                super::repair::assign_repairer(key, segment, &repairers, 0).unwrap_or(next.address);
+            // A holder that leaves in good order still has the symbols: it
+            // hands them over itself, and nobody decodes the segment.
+            let hands_over =
+                same_symbols && lost.acked && obj.custody.serves(&lost.share.validator);
+            let repairer = if hands_over {
+                lost.share.validator
+            } else {
+                super::repair::assign_repairer(key, segment, &repairers, 0).unwrap_or(next.address)
+            };
             Renewal {
                 segment,
                 replaces: lost.share.validator,
@@ -5861,16 +6289,19 @@ impl BudRegistry {
                 repairer,
                 assigned_epoch: epoch,
                 acked: false,
+                same_symbols,
             }
         };
         if let Some(obj) = self.objects.get_mut(key) {
-            obj.custody.cursors.insert(
-                renewal.segment,
-                renewal
-                    .share
-                    .first_esi
-                    .saturating_add(renewal.share.symbols),
-            );
+            if !renewal.same_symbols {
+                obj.custody.cursors.insert(
+                    renewal.segment,
+                    renewal
+                        .share
+                        .first_esi
+                        .saturating_add(renewal.share.symbols),
+                );
+            }
             obj.custody.renewals.push(renewal);
         }
     }
@@ -5924,7 +6355,12 @@ impl BudRegistry {
         if segment >= segments || root == [0u8; 32] {
             return Err(RegistryError::BadRepair("no such segment, or a zero root"));
         }
-        let count = obj.record.symbols_per_segment;
+        if obj.custody.uneven.is_some() {
+            return Err(RegistryError::BadRepair(
+                "rule 2 renews the same symbols and never opens a space",
+            ));
+        }
+        let count = obj.record.space_of(segment);
         let first = obj
             .custody
             .spaces
@@ -5963,7 +6399,10 @@ impl BudRegistry {
                 .into_iter()
                 .map(|(holder, (_, symbols))| {
                     let declined = self.declines.contains_key(&(digest, holder));
-                    let eligible = view.health(&holder) == ShareHealth::Healthy && !declined;
+                    let eligible = matches!(
+                        view.health(&holder),
+                        ShareHealth::Healthy | ShareHealth::Releasing
+                    ) && !declined;
                     ShareRewardInput {
                         validator: holder,
                         symbol_bytes: symbols.saturating_mul(symbol_size),
@@ -6085,7 +6524,7 @@ impl BudRegistry {
         at_risk.extend(obj.custody.exhausted.iter().copied());
         if let Some(view) = self.view(obj) {
             for (h, flag) in &obj.custody.flags {
-                if matches!(flag, HolderFlag::Lost { .. }) {
+                if matches!(flag, HolderFlag::Lost { .. } | HolderFlag::Releasing { .. }) {
                     at_risk.extend(view.holder_shares(h).iter().map(|s| s.segment));
                 }
             }
@@ -6260,6 +6699,8 @@ impl BudRegistry {
                         "codec": o.record.codec,
                         "codec_name": bud_codec::registry::entry(o.record.codec).map_or("unknown", |row| row.name),
                         "symbols_per_segment": o.record.symbols_per_segment,
+                        "class": o.record.class.name(),
+                        "placement_rule": o.record.placement_rule,
                         "segments": Segmentation::new(o.record.object_len, &o.record.profile).map_or(0, |s| s.count()),
                         "segments_root": hex::encode(o.record.segments_root),
                         "placement": o.custody.placement.map(|p| serde_json::json!({
@@ -9253,6 +9694,9 @@ mod tests {
                 .unwrap(),
             segments_root: [9; 32],
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
         let segments = Segmentation::new(record.object_len, &record.profile)
             .unwrap()
@@ -9262,6 +9706,7 @@ mod tests {
             record: record.clone(),
             lifetime_epochs: 1 << 20,
             gateway: Some([3; 32]),
+            max_fee: None,
         };
         let bytes = bincode::serialize(&tx).unwrap().len();
         assert!(bytes < 1024, "the registration is {bytes} bytes");
@@ -10282,7 +10727,7 @@ mod tests {
             Err(RegistryError::FeeOverflow)
         );
         assert!(matches!(
-            r.storage_plan(1 << 60, u64::MAX / 2, 0, None),
+            r.storage_plan(1 << 60, u64::MAX / 2, 0, None, Durability::Kale),
             Err(RegistryError::FeeOverflow)
         ));
         // An object past the chain's ceiling is refused for its length
@@ -10349,7 +10794,7 @@ mod tests {
         let key = up.record.commitment;
         let lifetime = 10_000 * 365 * r.params().epochs_per_day();
         let fee = r.registration_fee(&up.record, lifetime).unwrap();
-        let physical = FeeRecord::from_rule(&up.record).user_physical_bytes;
+        let physical = FeeRecord::from_rule(&up.record, None).user_physical_bytes;
         assert_eq!(
             fee,
             storage_fee_for_epochs(physical, lifetime, &r.params().fee_schedule()).unwrap()
@@ -10394,7 +10839,9 @@ mod tests {
         let seg = Segmentation::new(record.object_len, &record.profile).unwrap();
         assert_eq!(seg.count(), 1 << 39);
         let fee = r.registration_fee(&record, 100).unwrap();
-        let plan = r.storage_plan(1 << 50, 100, 0, None).unwrap();
+        let plan = r
+            .storage_plan(1 << 50, 100, 0, None, Durability::Kale)
+            .unwrap();
         // A plan prices the canonical profile, whatever profile a record
         // was coded under.
         assert_eq!(
@@ -10402,7 +10849,7 @@ mod tests {
             Segmentation::new(1 << 50, &Profile::P0).unwrap().count()
         );
         assert_eq!(
-            FeeRecord::from_layout(1 << 50, &Profile::P0).user_physical_bytes,
+            FeeRecord::from_layout(1 << 50, &Profile::P0, None).user_physical_bytes,
             plan.standalone.user_physical_bytes
         );
         assert!(fee > 0);

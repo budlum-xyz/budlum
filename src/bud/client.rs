@@ -34,7 +34,7 @@ use super::pipeline::{
 };
 use super::pipeline::{
     prepare_sealed_object, prepare_sealed_upload, verify_object_symbols, ObjectRecord,
-    PipelineError, PreparedUpload,
+    PipelineError, PreparedUpload, SpacePlan,
 };
 use super::registry::{Address, NftId, ObjectKey};
 use super::stream::{view_stream, Reopen, SegmentFetch, StreamUpload};
@@ -304,7 +304,7 @@ fn roots_from_answer(answer: &Value) -> Vec<([u8; 32], Vec<PathStep>)> {
 fn prepare_upload(
     content: &[u8],
     key: Option<&ContentKey>,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
     limits: &BudLimits,
 ) -> Result<PreparedUpload, ClientError> {
     let profile = Profile::P0;
@@ -343,7 +343,7 @@ pub fn seal(
     content: &[u8],
     root: &DataRoot,
     (device, index): (u32, u64),
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
     limits: &BudLimits,
 ) -> Result<PreparedUpload, ClientError> {
     Ok(prepare_sealed_upload(
@@ -367,7 +367,7 @@ pub fn seal(
 pub fn prepare_upload_stream<'a>(
     source: &'a dyn Reopen,
     key: Option<&ContentKey>,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
     limits: &BudLimits,
     spool_dir: &std::path::Path,
 ) -> Result<StreamUpload<'a>, ClientError> {
@@ -398,7 +398,7 @@ pub fn seal_stream<'a>(
     source: &'a dyn Reopen,
     root: &DataRoot,
     (device, index): (u32, u64),
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
     limits: &BudLimits,
     spool_dir: &std::path::Path,
 ) -> Result<StreamUpload<'a>, ClientError> {
@@ -449,7 +449,7 @@ where
 /// [`ClientError::Pipeline`] for an object that is not sealed.
 pub fn prepare_sealed(
     object: &Object,
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
 ) -> Result<PreparedUpload, ClientError> {
     Ok(prepare_sealed_object(
         object,
@@ -567,7 +567,7 @@ where
 pub fn prepare_derived(
     content: &[u8],
     base: (&[u8], ObjectKey),
-    symbols_per_segment: u32,
+    symbols_per_segment: impl Into<SpacePlan>,
     limits: &BudLimits,
 ) -> Result<Option<PreparedUpload>, ClientError> {
     Ok(super::pipeline::prepare_derived_upload(

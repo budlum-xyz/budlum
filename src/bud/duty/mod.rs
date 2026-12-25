@@ -17,7 +17,7 @@ pub mod repair;
 #[cfg(test)]
 pub use plan::repairer_at;
 pub use plan::{plan, DutyAt, DutyPlan, DutyTask, ShareStore};
-pub use repair::{rebuild_renewal, repair_job, RepairJob};
+pub use repair::{rebuild_renewal, repair_job, RebuiltSegment, RepairJob};
 
 use super::tx::BudTx;
 

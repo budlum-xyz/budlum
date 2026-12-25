@@ -42,6 +42,7 @@ use super::delivery::{DeliveryQueue, Push};
 use super::fountain::Symbol;
 use super::limits::{BudLimits, Profile};
 use super::maintenance::BudStorageMetrics;
+use super::placement::Durability;
 use super::registry::{Address, BudQuery, BudRegistry, NftId, ObjectKey};
 use super::repair::verify_repaired_symbol;
 
@@ -250,6 +251,7 @@ impl BudRpcService {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let ip_bucket = upload_client_bucket(params, &account)?;
+                let class = requested_class(params, registry, view.epoch)?;
                 let sid =
                     if let Some(days_u64) = params.get("lifetime_days").and_then(Value::as_u64) {
                         let days = u32::try_from(days_u64)
@@ -276,6 +278,9 @@ impl BudRpcService {
                             )
                             .map_err(|e| format!("{e:?}"))?
                     };
+                self.uploads
+                    .set_class(sid, class)
+                    .map_err(|e| format!("{e:?}"))?;
                 // The gateway codes small objects only, and says so.
                 Ok(json!({
                     "session_id": sid,
@@ -510,8 +515,10 @@ impl BudRpcService {
                     .ok_or_else(|| String::from("missing `object_len`"))?;
                 let lifetime_epochs = requested_lifetime_epochs(params, registry.params())?;
                 let delta_len = params.get("delta_object_len").and_then(Value::as_u64);
+                let class = requested_class(params, registry, view.epoch)?;
+                let uneven = registry.plan_uneven(view.epoch, class);
                 let mut plan = registry
-                    .storage_plan(object_len, lifetime_epochs, view.epoch, delta_len)
+                    .storage_plan(object_len, lifetime_epochs, view.epoch, delta_len, class)
                     .map_err(|e| format!("{e:?}"))?;
                 let sealed = params.get("sealed").and_then(Value::as_bool) == Some(true);
                 // Content longer than one object is priced as its parts and
@@ -527,7 +534,7 @@ impl BudRpcService {
                                 span,
                                 sealed,
                                 lifetime_epochs,
-                                &registry.params().fee_schedule(),
+                                (&registry.params().fee_schedule(), uneven.as_ref()),
                             )
                             .map_err(|e| e.to_string())?,
                         );
@@ -553,6 +560,7 @@ impl BudRpcService {
                                 (object_len, content_len),
                                 &bases,
                                 lifetime_epochs,
+                                class,
                             )
                             .map_err(|e| format!("{e:?}"))?,
                     );
@@ -1056,6 +1064,10 @@ impl BudRpcService {
                 let tx = BudTx::RenewObject {
                     object,
                     extra_epochs,
+                    max_fee: registry
+                        .renewal_fee(&object, extra_epochs)
+                        .ok()
+                        .map(super::fees::fee_bound),
                 };
                 Ok(serde_json::to_value(tx).map_err(|e| e.to_string())?)
             }
@@ -1119,6 +1131,26 @@ impl BudRpcService {
 }
 
 /// The fields a plan request may name its lifetime in, exactly one of them.
+/// The durability class a request names, the strongest when it names none.
+/// Another class before custody rule 2 opens is refused, not ignored.
+fn requested_class(
+    params: &Value,
+    registry: &BudRegistry,
+    epoch: u64,
+) -> Result<Durability, String> {
+    let Some(name) = params.get("class") else {
+        return Ok(Durability::Kale);
+    };
+    let class = name
+        .as_str()
+        .and_then(Durability::by_name)
+        .ok_or_else(|| String::from("`class` is one of kale, denge, yalin"))?;
+    if class != Durability::Kale && !registry.params().custody_rule_2_at(epoch) {
+        return Err(String::from("durability classes open with custody rule 2"));
+    }
+    Ok(class)
+}
+
 const LIFETIME_FIELDS: [&str; 3] = ["lifetime_epochs", "lifetime_days", "lifetime_secs"];
 
 /// The lifetime a plan request names, in epochs. The request names exactly
@@ -1454,6 +1486,9 @@ mod upload_delivery_tests {
             symbols_per_segment: crate::bud::pipeline::test_space(&profile),
             segments_root: crate::bud::custody::segments_root(&[symbol_root(&leaves_new)]),
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
 
         let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];

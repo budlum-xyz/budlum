@@ -13,7 +13,9 @@
 //! key on disk is refused by the same rule that refuses a validator key on
 //! disk, and the worker does not start.
 
-use crate::bud::duty::{rebuild_renewal, DutyStep, DutyTask, DutyWorker, RepairJob};
+use crate::bud::duty::{
+    rebuild_renewal, DutyStep, DutyTask, DutyWorker, RebuiltSegment, RepairJob,
+};
 use crate::bud::registry::ObjectKey;
 use crate::bud::repair::{RepairError, REPAIR_HANDOVER_BLOCKS};
 use crate::bud::symbol_protocol::{
@@ -202,8 +204,18 @@ async fn peer_of(chain: &ChainHandle, holder: [u8; 32]) -> Option<libp2p::PeerId
     ed25519_key_to_peer_id(&bytes).ok()
 }
 
+/// What the last repair gathered and decoded, kept for the next renewal of
+/// the same segment.
+#[derive(Default)]
+struct Gathered {
+    at: Option<(ObjectKey, u64)>,
+    live: Vec<VerifiedSymbolItem>,
+    segment: Option<RebuiltSegment>,
+}
+
 /// Rebuild `job` from `own` symbols and those of the other live holders, and
-/// push the new holder its share. Returns the symbols pushed.
+/// push the new holder its share. Returns the symbols pushed. `kept` carries
+/// one segment's symbols from one renewal to the next.
 ///
 /// # Errors
 ///
@@ -213,11 +225,24 @@ async fn repair(
     client: &NodeClient,
     job: &RepairJob,
     own: Vec<VerifiedSymbolItem>,
+    kept: &mut Gathered,
 ) -> Result<usize, RepairFailure> {
     let needed = job.needed_symbols() as usize;
-    let mut live = own;
+    if kept.at != Some((job.object, job.segment)) {
+        *kept = Gathered {
+            at: Some((job.object, job.segment)),
+            live: own,
+            segment: None,
+        };
+    }
+    let live = &mut kept.live;
+    // The whole share at hand needs nobody else's symbols.
+    let whole = job
+        .fresh
+        .clone()
+        .all(|esi| live.iter().any(|i| i.symbol.esi == esi));
     for source in &job.sources {
-        if live.len() >= needed {
+        if whole || live.len() >= needed {
             break;
         }
         let Some(peer) = peer_of(chain, source.holder).await else {
@@ -249,7 +274,8 @@ async fn repair(
             at = at.saturating_add(count);
         }
     }
-    let items = rebuild_renewal(job, &live).map_err(RepairFailure::Undecodable)?;
+    let items =
+        rebuild_renewal(job, live, &mut kept.segment).map_err(RepairFailure::Undecodable)?;
     let target = peer_of(chain, job.target)
         .await
         .ok_or(RepairFailure::NoRoute)?;
@@ -310,11 +336,12 @@ pub async fn run(
         metrics
             .bud_duty_pending
             .set(i64::try_from(waiting).unwrap_or(i64::MAX));
+        let mut kept = Gathered::default();
         for (job, own) in std::mem::take(&mut view.repairs) {
             if !repairs.due(&job, view.height) {
                 continue;
             }
-            match repair(&chain, &client, &job, own).await {
+            match repair(&chain, &client, &job, own, &mut kept).await {
                 Ok(pushed) => {
                     repairs.sent(&job, view.height);
                     metrics

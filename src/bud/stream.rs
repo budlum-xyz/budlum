@@ -28,11 +28,13 @@
 
 use super::bof1::{Bof1Error, CodecId, Flags, Header, CODEC_RAW};
 use super::content_id::{ContentId, ContentIdKind, ContentKey, PublicHasher, SealedHasher};
-use super::custody::{symbol_leaf, symbol_root, verify_segment_root, PathStep};
+use super::custody::{verify_segment_root, PathStep};
 use super::fountain::verify::verify_segment;
 use super::fountain::{FountainError, SegmentEncoder, Symbol};
 use super::limits::{BudLimits, Profile};
-use super::pipeline::{ObjectRecord, PipelineError, MAX_SYMBOLS_PER_SEGMENT};
+use super::pipeline::{
+    code_committed, ObjectRecord, PipelineError, SpacePlan, MAX_SYMBOLS_PER_SEGMENT,
+};
 use super::reference::{ReferenceFields, Sketch, SketchBuilder};
 use super::seal::{
     open_sealed_chunk, padme_padded_len, parse_sealed_inner_prefix, sealed_id_key,
@@ -383,7 +385,7 @@ pub struct StreamUpload<'a> {
     payload_len: u64,
     header: Header,
     profile: Profile,
-    symbols_per_segment: u32,
+    plan: SpacePlan,
 }
 
 impl<'a> StreamUpload<'a> {
@@ -401,7 +403,7 @@ impl<'a> StreamUpload<'a> {
         salt: [u8; SEAL_SALT_LEN],
         profile: &Profile,
         limits: &BudLimits,
-        symbols_per_segment: u32,
+        symbols_per_segment: impl Into<SpacePlan>,
         spool_dir: &Path,
     ) -> Result<Self, PipelineError> {
         if salt == [0u8; SEAL_SALT_LEN] {
@@ -427,7 +429,7 @@ impl<'a> StreamUpload<'a> {
         source: &'a dyn Reopen,
         profile: &Profile,
         limits: &BudLimits,
-        symbols_per_segment: u32,
+        symbols_per_segment: impl Into<SpacePlan>,
         spool_dir: &Path,
     ) -> Result<Self, PipelineError> {
         Self::coded(
@@ -445,14 +447,15 @@ impl<'a> StreamUpload<'a> {
         sealing: Option<(ContentKey, [u8; SEAL_SALT_LEN])>,
         profile: &Profile,
         limits: &BudLimits,
-        symbols_per_segment: u32,
+        symbols_per_segment: impl Into<SpacePlan>,
         spool_dir: &Path,
     ) -> Result<Self, PipelineError> {
         let len = source.content_len();
         limits.admit_object(len).map_err(PipelineError::Limit)?;
-        if symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+        let plan: SpacePlan = symbols_per_segment.into();
+        if plan.full > MAX_SYMBOLS_PER_SEGMENT {
             return Err(PipelineError::TooManySymbols {
-                want: symbols_per_segment,
+                want: plan.full,
                 max: MAX_SYMBOLS_PER_SEGMENT,
             });
         }
@@ -499,7 +502,7 @@ impl<'a> StreamUpload<'a> {
             payload_len,
             header,
             profile: *profile,
-            symbols_per_segment,
+            plan,
         })
     }
 
@@ -593,25 +596,10 @@ impl<'a> StreamUpload<'a> {
                 .push(&buf)
                 .map_err(|_| PipelineError::CommitmentMismatch)?;
             let enc = SegmentEncoder::new(index, &buf, &self.profile)?;
-            let k = enc.k();
-            if self.symbols_per_segment < k.saturating_add(2) {
-                return Err(PipelineError::TooFewSymbols {
-                    want: self.symbols_per_segment,
-                    k,
-                });
-            }
-            let mut symbols = enc.source_symbols();
-            symbols.extend(enc.repair_symbols(0, self.symbols_per_segment - k)?);
+            let (symbols, root) = code_committed(&enc, &self.plan)?;
             // The coder's state goes before the caller sees the symbols: at
             // most the segment and its symbols are held while it works.
             drop(enc);
-            let root = {
-                let leaves: Vec<(u32, [u8; 32])> = symbols
-                    .iter()
-                    .map(|s| (s.esi, symbol_leaf(&s.data)))
-                    .collect();
-                symbol_root(&leaves)
-            };
             visit(index, &symbols, &root)?;
         }
         buf.zeroize();
@@ -652,6 +640,10 @@ impl<'a> StreamUpload<'a> {
             },
             None => self.content_id,
         };
+        let last = Segmentation::new(self.object_len(), &self.profile)
+            .map(|s| s.last_source_symbols())
+            .and_then(|k| u32::try_from(k).ok())
+            .ok_or(PipelineError::TooLarge)?;
         Ok((
             ObjectRecord {
                 content_id,
@@ -659,12 +651,15 @@ impl<'a> StreamUpload<'a> {
                 commitment,
                 profile: self.profile,
                 codec: self.header.codec,
-                symbols_per_segment: self.symbols_per_segment,
+                symbols_per_segment: self.plan.full,
                 segments_root: super::custody::segments_root(&roots),
                 reference: ReferenceFields {
                     sketch: self.sketch,
                     ..ReferenceFields::default()
                 },
+                class: self.plan.class,
+                placement_rule: self.plan.rule,
+                tail_symbols: self.plan.tail(last)?,
             },
             roots,
         ))
@@ -702,9 +697,9 @@ pub fn view_stream<F>(
 where
     F: FnMut(u64) -> Result<SegmentFetch, PipelineError>,
 {
-    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+    if record.spaces().widest() > MAX_SYMBOLS_PER_SEGMENT {
         return Err(PipelineError::TooManySymbols {
-            want: record.symbols_per_segment,
+            want: record.spaces().widest(),
             max: MAX_SYMBOLS_PER_SEGMENT,
         });
     }
@@ -792,9 +787,9 @@ pub fn object_stream<F>(
 where
     F: FnMut(u64) -> Result<SegmentFetch, PipelineError>,
 {
-    if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+    if record.spaces().widest() > MAX_SYMBOLS_PER_SEGMENT {
         return Err(PipelineError::TooManySymbols {
-            want: record.symbols_per_segment,
+            want: record.spaces().widest(),
             max: MAX_SYMBOLS_PER_SEGMENT,
         });
     }
@@ -846,9 +841,9 @@ where
     /// [`PipelineError`] for a record that names no segmentation or too
     /// many symbols a segment.
     pub fn new(record: ObjectRecord, fetch: F) -> Result<Self, PipelineError> {
-        if record.symbols_per_segment > MAX_SYMBOLS_PER_SEGMENT {
+        if record.spaces().widest() > MAX_SYMBOLS_PER_SEGMENT {
             return Err(PipelineError::TooManySymbols {
-                want: record.symbols_per_segment,
+                want: record.spaces().widest(),
                 max: MAX_SYMBOLS_PER_SEGMENT,
             });
         }
@@ -970,7 +965,7 @@ where
         index,
         len,
         &record.profile,
-        record.symbols_per_segment,
+        record.spaces().at(index, count),
         &accept,
         &fetched.symbols,
     )

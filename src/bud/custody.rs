@@ -159,6 +159,17 @@ pub fn symbol_leaf(symbol: &[u8]) -> [u8; 32] {
     merkle(SYMBOL_TAG, sub_leaves(symbol), None).0
 }
 
+/// The `(esi, leaf)` pairs of `symbols`, in their order, hashed over the
+/// machine's cores: the pairs, and so the root, are those of a serial pass.
+#[must_use]
+pub fn symbol_leaves(symbols: &[super::fountain::Symbol]) -> Vec<(u32, [u8; 32])> {
+    use rayon::prelude::*;
+    symbols
+        .par_iter()
+        .map(|s| (s.esi, symbol_leaf(&s.data)))
+        .collect()
+}
+
 fn symbol_root_leaves(leaves: &[(u32, [u8; 32])]) -> Vec<[u8; 32]> {
     leaves
         .iter()

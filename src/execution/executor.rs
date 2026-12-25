@@ -4525,6 +4525,7 @@ impl Executor {
                     BudTx::RenewObject {
                         object,
                         extra_epochs,
+                        ..
                     } => {
                         // The registry's one renewal price: the object and
                         // every base extended to its new end.
@@ -4611,6 +4612,26 @@ impl Executor {
                         .map_or(0, |l| l.price_atoms),
                     _ => 0,
                 };
+
+                // The signer's own bound: the price follows the holders of the
+                // block that runs the transaction, not those of its quote.
+                if let BudTx::RegisterObject {
+                    max_fee: Some(max), ..
+                }
+                | BudTx::RegisterMap {
+                    max_fee: Some(max), ..
+                }
+                | BudTx::RenewObject {
+                    max_fee: Some(max), ..
+                } = storage_tx.as_ref()
+                {
+                    if pre_storage_fee > *max {
+                        return Err(BudlumError::validation(
+                            "bud_fee_above_max",
+                            format!("the storage fee {pre_storage_fee} is above the signed bound {max}"),
+                        ));
+                    }
+                }
 
                 let required_total = total_cost.checked_add(pre_storage_fee).ok_or_else(|| {
                     BudlumError::validation("bud_fee_overflow", "storage fee overflow")
@@ -7762,6 +7783,7 @@ mod tests {
                 record: up.record,
                 lifetime_epochs: 10,
                 gateway: None,
+                max_fee: None,
             })),
         );
         Executor::apply_transaction_checked(&mut state, &reg_tx).unwrap();

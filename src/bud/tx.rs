@@ -30,6 +30,11 @@ pub enum BudTx {
         /// Custody Endowment.
         #[serde(default)]
         gateway: Option<Address>,
+        /// The most the signer pays for storage, in atoms: the price is
+        /// read when the block runs, and a higher one refuses the
+        /// transaction. None: whatever the chain's price is.
+        #[serde(default)]
+        max_fee: Option<u64>,
     },
     /// Confirm the signer's shares of an object. Signed by the holder.
     CustodyAck {
@@ -76,6 +81,11 @@ pub enum BudTx {
         object: ObjectKey,
         /// Extra epochs.
         extra_epochs: u64,
+        /// The most the signer pays for storage, in atoms: the price is
+        /// read when the block runs, and a higher one refuses the
+        /// transaction. None: whatever the chain's price is.
+        #[serde(default)]
+        max_fee: Option<u64>,
     },
     /// Refuse future shares of a content id. Signed by the validator.
     DeclineContent {
@@ -282,6 +292,11 @@ pub enum BudTx {
         lifetime_epochs: u64,
         /// The gateway that served the upload, as its receipt names it.
         gateway: Option<Address>,
+        /// The most the signer pays for storage, in atoms: the price is
+        /// read when the block runs, and a higher one refuses the
+        /// transaction. None: whatever the chain's price is.
+        #[serde(default)]
+        max_fee: Option<u64>,
     },
     /// Record the heads a party session's parties agreed on. Signed by one
     /// of the parties, who pays the minimum fee for every started year of
@@ -530,6 +545,7 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::RenewObject {
             object,
             extra_epochs,
+            ..
         } => registry.renew(&object, extra_epochs).map(Applied::Renewed),
         BudTx::DeclineContent { content } => registry
             .decline(signer, &content, epoch)
@@ -737,6 +753,7 @@ mod tests {
                 record: up.record,
                 lifetime_epochs: 50,
                 gateway: None,
+                max_fee: None,
             },
             key,
         )
@@ -796,7 +813,8 @@ mod tests {
                 [9; 32],
                 BudTx::RenewObject {
                     object: key,
-                    extra_epochs: 5
+                    extra_epochs: 5,
+                    max_fee: None,
                 },
                 2
             ),

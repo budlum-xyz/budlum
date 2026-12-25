@@ -21,6 +21,8 @@ use super::{
     TempFile, TransactionType, Value,
 };
 use budlum_core::bud::content_ref::ContentRef;
+use budlum_core::bud::fees::fee_bound;
+use budlum_core::bud::pipeline::SpacePlan;
 use budlum_core::bud::stream::{FileSource, Reopen};
 use budlum_core::bud::tx::BudTx;
 use budlum_core::bud::wallet_data::EntryVisibility;
@@ -422,13 +424,7 @@ impl SiteBackend for SessionSite<'_> {
         let source =
             FileSource::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let plan = self.s.plan(source.content_len(), self.lifetime)?;
-        let stream = code(
-            self.s,
-            &source,
-            EntryVisibility::Public,
-            (0, 0),
-            plan.symbols_per_segment,
-        )?;
+        let stream = code(self.s, &source, EntryVisibility::Public, (0, 0), plan.space)?;
         let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
         let content = ContentRef::new(record.content_id, record.commitment, None)
             .map_err(|e| format!("{}: {e:?}", path.display()))?;
@@ -474,6 +470,7 @@ impl SiteBackend for SessionSite<'_> {
                 record,
                 lifetime_epochs: plan.lifetime_epochs,
                 gateway: None,
+                max_fee: Some(fee_bound(plan.fee_atoms)),
             });
         }
         if txs.is_empty() {
@@ -497,7 +494,7 @@ impl SiteBackend for SessionSite<'_> {
             &source,
             EntryVisibility::Public,
             (0, 0),
-            record.symbols_per_segment,
+            SpacePlan::from(&record),
         )?;
         self.s.deliver_stream(&stream, &record.commitment, &roots)
     }

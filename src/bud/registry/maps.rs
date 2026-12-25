@@ -226,7 +226,7 @@ impl BudRegistry {
         lifetime_epochs: u64,
     ) -> Result<Option<Admitted>, RegistryError> {
         check_map_shape(record, bases, parts)?;
-        check_record(record, &self.params)?;
+        check_record(record, &self.params, epoch)?;
         self.check_holders()?;
         if lifetime_epochs == 0 {
             return Err(RegistryError::BadLifetime);
@@ -260,7 +260,7 @@ impl BudRegistry {
         }
         let schedule = self.params.fee_schedule();
         let storage = storage_fee_for_epochs(
-            FeeRecord::from_rule(record).user_physical_bytes,
+            self.billed(record).user_physical_bytes,
             lifetime_epochs,
             &schedule,
         )
@@ -374,14 +374,20 @@ impl BudRegistry {
         (object_len, content_len): (u64, u64),
         bases: &[ObjectKey],
         lifetime_epochs: u64,
+        class: Durability,
     ) -> Result<MapFees, RegistryError> {
+        let uneven = self.custody_rule_2().then(|| self.uneven_for(class));
         let expires_at = self
             .epoch
             .checked_add(lifetime_epochs)
             .ok_or(RegistryError::LifetimeOverflow)?;
         let storage = storage_fee_for_epochs(
-            FeeRecord::from_layout(object_len, &super::super::limits::Profile::P0)
-                .user_physical_bytes,
+            FeeRecord::from_layout(
+                object_len,
+                &super::super::limits::Profile::P0,
+                uneven.as_ref(),
+            )
+            .user_physical_bytes,
             lifetime_epochs,
             &self.params.fee_schedule(),
         )
@@ -454,9 +460,9 @@ impl BudRegistry {
             shares,
             extend,
         } = admitted;
-        let fee_record = FeeRecord::from_rule(&record);
+        let fee_record = self.billed(&record);
         let endowment = ObjectEndowment::new(fee_record, split_storage_fee(fees.storage));
-        let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
+        let custody = self.new_custody(&record, epoch);
         self.tombstones.remove(&key);
         self.insert_object(
             key,
@@ -465,7 +471,7 @@ impl BudRegistry {
                 owner,
                 references: BTreeSet::new(),
                 expires_at,
-                custody: Custody::new(due),
+                custody,
                 endowment,
                 custody_confirmed: false,
             },

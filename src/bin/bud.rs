@@ -6957,6 +6957,7 @@ mod rpc_auth_tests {
                 record: upload.record.clone(),
                 lifetime_epochs: 100,
                 gateway: None,
+                max_fee: None,
             };
             let mut tx = Transaction::new_with_chain_id(
                 alice,
