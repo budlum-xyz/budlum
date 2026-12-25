@@ -486,8 +486,8 @@ pub(crate) fn apply_with_validators_and_nft_owner(
     verified_nft_owner: Option<Address>,
     schemes: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> Result<Applied, RegistryError> {
-    registry.set_pays_gateway(tx.paid_gateway(&signer).is_some());
-    let applied = apply_split(
+    registry.begin_fees(tx.paid_gateway(&signer).is_some());
+    apply_split(
         registry,
         signer,
         tx,
@@ -495,9 +495,7 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         validator_keys,
         verified_nft_owner,
         schemes,
-    );
-    registry.set_pays_gateway(false);
-    applied
+    )
 }
 
 fn apply_split(

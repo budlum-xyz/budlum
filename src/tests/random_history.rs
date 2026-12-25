@@ -20,6 +20,8 @@ const PEOPLE: u8 = 6;
 const VALIDATORS: u8 = 3;
 /// Validators nobody else plays: they stay bonded, so objects have holders.
 const KEEPERS: std::ops::Range<u8> = 0x40..0x45;
+/// Accounts the validator directory holds, for the records of a session.
+const PARTIES: [u8; 3] = [0x50, 0x51, 0x52];
 const POA_DOMAIN: u32 = 9;
 
 struct Dice(u64);
@@ -91,6 +93,25 @@ fn start() -> AccountState {
         state.add_balance(&keeper, 1_000 * BUD_UNIT);
         state.add_validator(keeper, 20_000 * BUD_UNIT);
     }
+    for n in PARTIES {
+        let registration = crate::validators::ValidatorRegistration {
+            owner: Address([n; 32]),
+            class: crate::validators::ValidatorClass::Mobile,
+            operator_key: vec![n; 64],
+            bls_key: vec![n; crate::validators::BLS_KEY_LEN],
+            bls_pop: vec![n; crate::validators::BLS_POP_LEN],
+            seat: None,
+            custody_quota_bytes: 0,
+            relay_offer: None,
+            gateway_offer: None,
+            peer_id: [n; 32],
+        };
+        state
+            .validator_directory
+            .register(&registration, BUD_UNIT, 1, 0)
+            .expect("a directory row");
+        state.add_balance(&Address([n; 32]), 1_000 * BUD_UNIT);
+    }
     state.install_bud_directory();
     state.current_block_height = 1;
     state
@@ -126,7 +147,8 @@ fn draw(
         all[dice.roll(all.len() as u64) as usize].0
     };
     match dice.roll(85) {
-        60..85 => draw_bud(dice, state, from),
+        60..80 => draw_bud(dice, state, from),
+        80..85 => draw_references(dice, state, from),
         35..47 => draw_ai(dice, state, from),
         47..60 => draw_market(dice, state, from),
         0 | 1 => (from, dice.person(), dice.amount(), T::Transfer, vec![]),
@@ -665,6 +687,181 @@ fn draw_bud(dice: &mut Dice, state: &AccountState, stranger: Address) -> Drawn {
     (from, zero, 0, kind, Vec::new())
 }
 
+/// The records that stand on public contents: a map over those that live, and
+/// a derivative of the first.
+fn standing() -> &'static [crate::bud::pipeline::ObjectRecord; 2] {
+    use crate::bud::{limits, pipeline};
+    static RECORDS: std::sync::OnceLock<[pipeline::ObjectRecord; 2]> = std::sync::OnceLock::new();
+    RECORDS.get_or_init(|| {
+        [6u8, 7].map(|n| {
+            let profile = limits::Profile {
+                id: 0,
+                qr_version: 40,
+                symbol_size: 128,
+                fps: 10,
+                k_max: 16,
+            };
+            let space = pipeline::committed_symbols(&profile, &crate::bud::BudParams::default())
+                .expect("the default space");
+            let limit = limits::BudLimits::default();
+            let upload = pipeline::prepare_public_upload(&[n; 300], &profile, &limit, space);
+            let mut record = upload.expect("a small upload").record;
+            record.reference = crate::bud::reference::ReferenceFields::default();
+            record
+        })
+    })
+}
+
+/// What stands on another object, the views paid for one, and the records of
+/// a session.
+fn draw_references(dice: &mut Dice, state: &AccountState, stranger: Address) -> Drawn {
+    use crate::bud::party::chain::PartyHead;
+    use crate::bud::tx::BudTx;
+    let lifetime_epochs = 1 + dice.roll(400);
+    let gateway = (dice.roll(2) == 0).then(|| dice.person().0);
+    let [map, derived] = standing();
+    let member = |dice: &mut Dice| Address([PARTIES[dice.roll(3) as usize]; 32]);
+    let sessions: Vec<[u8; 32]> = PARTIES
+        .iter()
+        .flat_map(|n| state.bud.party_records_of(&[*n; 32]))
+        .collect();
+    let session = |dice: &mut Dice| {
+        let at = dice.roll(sessions.len() as u64) as usize;
+        sessions.get(at).copied().unwrap_or([0xEE; 32])
+    };
+    let object = contents()[dice.roll(3) as usize].0.commitment;
+    let (from, step) = match dice.roll(9) {
+        0 | 1 => {
+            let mut bases: Vec<_> = contents()
+                .iter()
+                .take(3)
+                .map(|(record, _)| record.commitment)
+                .filter(|base| state.bud.object(base).is_some())
+                .collect();
+            bases.sort_unstable();
+            let owns = |base: &[u8; 32]| {
+                let entry = state.bud.object(base);
+                entry.is_some_and(|entry| entry.owner == stranger.0)
+            };
+            let parts = (0u16..)
+                .zip(&bases)
+                .filter(|(_, base)| owns(base))
+                .map(|(place, _)| place)
+                .collect();
+            let mut record = map.clone();
+            record.codec = bud_codec::REFERENCE_MAP;
+            record.content_id.len = 300 * (1 + dice.roll(4));
+            record.reference.map = crate::bud::registry::BudRegistry::map_ref(&bases);
+            let step = BudTx::RegisterMap {
+                record,
+                bases,
+                parts,
+                lifetime_epochs,
+                gateway,
+            };
+            (stranger, step)
+        }
+        2 => {
+            let mut record = derived.clone();
+            record.codec = bud_codec::codecs::DERIVATION;
+            record.reference.base = Some(object);
+            let step = BudTx::RegisterObject {
+                record,
+                lifetime_epochs,
+                gateway,
+            };
+            (stranger, step)
+        }
+        3 => {
+            let object = standing()[dice.roll(2) as usize].commitment;
+            let entry = state.bud.object(&object);
+            let owner = entry.map_or(stranger, |entry| Address(entry.owner));
+            let step = match dice.roll(3) {
+                0 => BudTx::DeleteObject { object },
+                _ => BudTx::RenewObject {
+                    object,
+                    extra_epochs: dice.roll(300),
+                },
+            };
+            (owner, step)
+        }
+        4 => {
+            let step = BudTx::PayFallbackView {
+                object,
+                receipt_id: [dice.roll(256) as u8; 32],
+                amount_atoms: dice.amount(),
+            };
+            (stranger, step)
+        }
+        5 => {
+            let mut parties: Vec<[u8; 32]> = PARTIES.iter().map(|n| [*n; 32]).collect();
+            parties.truncate(2 + dice.roll(2) as usize);
+            let head = PartyHead {
+                head: [0x33; 32],
+                objects: 1,
+                bytes: 10,
+            };
+            let step = BudTx::RegisterPartyRecord {
+                session_id: [dice.roll(3) as u8; 32],
+                heads: vec![head; parties.len()],
+                parties,
+                lifetime_epochs,
+            };
+            (member(dice), step)
+        }
+        6 | 7 => {
+            let record = session(dice);
+            (member(dice), BudTx::ConfirmPartyRecord { record })
+        }
+        _ => {
+            let record = session(dice);
+            let step = match dice.roll(3) {
+                0 => BudTx::LeavePartyRecord { record },
+                _ => BudTx::RenewPartyRecord {
+                    record,
+                    extra_epochs: dice.roll(300),
+                },
+            };
+            (member(dice), step)
+        }
+    };
+    let kind = TransactionType::Bud(Box::new(step));
+    (from, Address::zero(), 0, kind, Vec::new())
+}
+
+/// A decision on one of the storage rules, on a chain that stores objects.
+fn decide(dice: &mut Dice, state: &mut AccountState) -> &'static str {
+    let choices = [
+        ("bud.placement.min_full_holders", ["4", "5", "8"]),
+        ("bud.placement.max_full_holders", ["8", "9", "128"]),
+        ("bud.fees.price_per_gib_year", ["1", "3000", "1000000000"]),
+        ("bud.fees.min_fee", ["1", "999", "1000"]),
+        ("bud.fees.reference_share_ppm", ["0", "333333", "1000000"]),
+        ("bud.audit.full_ppm", ["0", "50000", "1000000"]),
+        (
+            "bud.reference.retire_mode",
+            ["Rebase", "Handover", "Handover"],
+        ),
+        ("bud.reference.max_dependents", ["1", "2", "65536"]),
+        ("bud.party.max_records_per_account", ["1", "2", "4096"]),
+    ];
+    let (key, values) = choices[dice.roll(choices.len() as u64) as usize];
+    let value = values[dice.roll(3) as usize];
+    // A value the others do not go with is refused, as on the chain.
+    if let Ok(params) = state.bud.params().with_update(key, value) {
+        let held = |state: &AccountState| {
+            contents()
+                .iter()
+                .map(|(record, _)| state.bud.shares_of(&record.commitment))
+                .collect::<Vec<_>>()
+        };
+        let before = held(state);
+        state.bud.set_params(params);
+        assert_eq!(held(state), before, "{key} = {value} moved a stored object");
+    }
+    key
+}
+
 /// The state a node holds that stored this one and read it back: every
 /// remembered root is computed again.
 fn read_back(state: &AccountState) -> AccountState {
@@ -704,6 +901,12 @@ fn ledgers_agree(state: &AccountState, step: u32) {
         u128::from(state.get_balance(&escrow)),
         state.bud.sales().escrowed(),
         "step {step}: the sale escrow does not hold what the book owes"
+    );
+    let endowment = crate::bud::fees::custody_endowment_account();
+    assert_eq!(
+        u128::from(state.get_balance(&endowment)),
+        state.bud.endowment_owed(),
+        "step {step}: the custody endowment does not hold what the objects are owed"
     );
     for (address, validator) in state.validators.iter() {
         let delegated = state.registry.delegated_stake(address);
@@ -748,6 +951,7 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
                     state.slash_validator(&dice.validator(), ratio, "random history");
                     "slash".to_string()
                 }
+                11..13 => decide(&mut dice, &mut state).to_string(),
                 _ => {
                     let (from, to, amount, kind, payload) = draw(&mut dice, &state);
                     let name = format!("{kind:?}");

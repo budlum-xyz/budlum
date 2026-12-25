@@ -4474,7 +4474,7 @@ impl Executor {
                 }
 
                 use crate::bud::content_id::ContentIdKind;
-                use crate::bud::fees::{custody_endowment_account, split_storage_fee};
+                use crate::bud::fees::custody_endowment_account;
                 let public_network = crate::core::chain_config::Network::from_chain_id(tx.chain_id)
                     .is_some_and(|n| n.is_public_network());
                 use crate::bud::registry::Registered;
@@ -4723,10 +4723,9 @@ impl Executor {
                     .paid_gateway(tx.from.as_bytes())
                     .map_or(endowment_acct, Address::from);
                 if pre_storage_fee > 0 {
-                    let split = split_storage_fee(pre_storage_fee);
                     state
                         .get_balance(&endowment_acct)
-                        .checked_add(split.endowment_share)
+                        .checked_add(pre_storage_fee)
                         .ok_or_else(|| {
                             BudlumError::validation(
                                 "balance_overflow",
@@ -4735,7 +4734,7 @@ impl Executor {
                         })?;
                     state
                         .get_balance(&gateway_acct)
-                        .checked_add(split.gateway_share)
+                        .checked_add(pre_storage_fee)
                         .ok_or_else(|| {
                             BudlumError::validation(
                                 "balance_overflow",
@@ -5070,12 +5069,15 @@ impl Executor {
                 }
 
                 if charged_storage_fee > 0 {
-                    let split = split_storage_fee(charged_storage_fee);
-                    if split.endowment_share > 0 {
+                    // The registry split each deposit; the account keeps
+                    // exactly what the endowments count.
+                    let gateway_share = state.bud.gateway_share().min(charged_storage_fee);
+                    let endowment_share = charged_storage_fee - gateway_share;
+                    if endowment_share > 0 {
                         let end_acc = state.get_or_create(&endowment_acct);
                         end_acc.balance = end_acc
                             .balance
-                            .checked_add(split.endowment_share)
+                            .checked_add(endowment_share)
                             .ok_or_else(|| {
                                 BudlumError::validation(
                                     "balance_overflow",
@@ -5083,11 +5085,11 @@ impl Executor {
                                 )
                             })?;
                     }
-                    if split.gateway_share > 0 {
+                    if gateway_share > 0 {
                         let gw_acc = state.get_or_create(&gateway_acct);
                         gw_acc.balance = gw_acc
                             .balance
-                            .checked_add(split.gateway_share)
+                            .checked_add(gateway_share)
                             .ok_or_else(|| {
                                 BudlumError::validation(
                                     "balance_overflow",

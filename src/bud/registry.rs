@@ -980,9 +980,10 @@ struct LocalIndexes {
     /// Objects waiting for their placement, by the epoch whose seed draws
     /// it.
     awaiting_placement: BTreeMap<u64, BTreeSet<ObjectKey>>,
-    /// Whether the transaction being applied pays a gateway its share. False
-    /// outside a transaction.
+    /// Whether the last transaction paid a gateway its share.
     pays_gateway: bool,
+    /// What the last transaction's fees left to its gateway.
+    gateway_share: u64,
 }
 
 impl PartialEq for LocalIndexes {
@@ -2047,18 +2048,22 @@ impl BudRegistry {
     /// derivative's registration ([`Self::base_bond_fee`]).
     fn bond_base_lifetime(&mut self, base: &ObjectKey, expires_at: u64) {
         let fees = self.params.fee_schedule();
-        let split = self.fee_splitter();
+        let Some(entry) = self.objects.get(base) else {
+            return;
+        };
+        let extra = expires_at.saturating_sub(entry.expires_at);
+        if extra == 0 {
+            return;
+        }
+        let bytes = entry.endowment.fee_record.user_physical_bytes;
+        let fee = if bytes > 0 {
+            renewal_fee_epochs(bytes, extra, &fees).unwrap_or(0)
+        } else {
+            0
+        };
+        let paid = self.split_fee(fee);
         if let Some(entry) = self.objects.get_mut(base) {
-            let extra = expires_at.saturating_sub(entry.expires_at);
-            if extra == 0 {
-                return;
-            }
-            let bytes = entry.endowment.fee_record.user_physical_bytes;
-            if bytes > 0 {
-                if let Ok(fee) = renewal_fee_epochs(bytes, extra, &fees) {
-                    entry.endowment.deposit(split(fee));
-                }
-            }
+            entry.endowment.deposit(paid);
             entry.expires_at = expires_at;
             self.local
                 .expiry
@@ -3290,20 +3295,37 @@ impl BudRegistry {
     /// share of the storage fee. Every deposit it makes is split that way, so
     /// the endowments never count what the gateway was paid, nor lose what no
     /// gateway took.
-    pub(super) const fn set_pays_gateway(&mut self, pays: bool) {
-        self.local.pays_gateway = pays;
+    pub(super) const fn begin_fees(&mut self, pays_gateway: bool) {
+        self.local.pays_gateway = pays_gateway;
+        self.local.gateway_share = 0;
     }
 
-    const fn fee_splitter(&self) -> fn(u64) -> FeeSplit {
-        if self.local.pays_gateway {
-            split_storage_fee
-        } else {
-            FeeSplit::without_gateway
+    /// What the last transaction left to its gateway: the sum over its
+    /// deposits, for a share of the whole fee may round to an atom more than
+    /// the endowments gave up.
+    pub(crate) const fn gateway_share(&self) -> u64 {
+        self.local.gateway_share
+    }
+
+    const fn split_fee(&mut self, fee: u64) -> FeeSplit {
+        if !self.local.pays_gateway {
+            return FeeSplit::without_gateway(fee);
         }
+        let split = split_storage_fee(fee);
+        self.local.gateway_share = self.local.gateway_share.saturating_add(split.gateway_share);
+        split
     }
 
-    fn split_fee(&self, fee: u64) -> FeeSplit {
-        self.fee_splitter()(fee)
+    /// What the Endowment account has to hold: what is left of every object,
+    /// and what the next epoch boundary pays out.
+    #[cfg(test)]
+    pub(crate) fn endowment_owed(&self) -> u128 {
+        let left = self.objects.values().map(|o| o.endowment.remaining_balance);
+        let owed = self.custody_credits.values().copied();
+        left.chain(owed)
+            .chain([self.forfeited_pool_total])
+            .map(u128::from)
+            .sum()
     }
 
     /// The custody rewards earned and the amount forfeited since the last
@@ -4442,7 +4464,6 @@ impl BudRegistry {
             .resolve_renewal_target(key)
             .ok_or(RegistryError::UnknownObject)?;
         let fees = self.params.fee_schedule();
-        let split = self.fee_splitter();
         let obj = self
             .objects
             .get_mut(&target_key)
@@ -4458,7 +4479,8 @@ impl BudRegistry {
                 &fees,
             )
             .map_err(fee_error)?;
-            obj.endowment.deposit(split(fee));
+            // A renewal has no gateway.
+            obj.endowment.deposit(FeeSplit::without_gateway(fee));
         }
         obj.expires_at = new_expires;
         self.local
