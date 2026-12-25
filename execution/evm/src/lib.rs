@@ -25,7 +25,8 @@ use revm::context_interface::result::{ExecutionResult, HaltReason};
 use revm::context_interface::JournalTr;
 use revm::interpreter::interpreter::EthInterpreter;
 use revm::interpreter::{
-    CallInputs, CallOutcome, CreateInputs, CreateOutcome, Gas, InstructionResult, InterpreterResult,
+    CallInputs, CallOutcome, CreateInputs, CreateOutcome, CreateScheme, Gas, InstructionResult,
+    InterpreterResult,
 };
 use revm::primitives::eip3860::MAX_INITCODE_SIZE;
 use revm::primitives::hardfork::SpecId;
@@ -34,7 +35,7 @@ use revm::{InspectEvm, Inspector, MainBuilder};
 use sha2::{Digest, Sha256};
 
 use crate::abi::{MAX_PRECOMPILE_BYTES, UNIVERSAL_CALL_PRECOMPILE, UOL_PRECOMPILE};
-use crate::db::{commit_evm_state, HostDb, ReadOnlyHostDb};
+use crate::db::{commit_evm_state, HostDb, PrepaidValue, ReadOnlyHostDb};
 use crate::precompile_universal::{handle_universal_precompile_call, PrecompileValueDebit};
 
 /// Default Budlum EVM chain ID (`EIP-155`).
@@ -56,6 +57,8 @@ pub struct BudlumEvmInspector {
     call_checkpoints: Vec<Option<u64>>,
     create_checkpoints: Vec<Option<u64>>,
     frame_value_debits: Vec<Vec<PrecompileValueDebit>>,
+    /// Where the contract of a deploy goes; taken by its first create.
+    deploy_at: Option<Address>,
 }
 
 impl BudlumEvmInspector {
@@ -67,7 +70,14 @@ impl BudlumEvmInspector {
             call_checkpoints: Vec::new(),
             create_checkpoints: Vec::new(),
             frame_value_debits: vec![Vec::new()],
+            deploy_at: None,
         }
+    }
+
+    /// Create the contract of a deploy at the address the call names.
+    const fn deploying_at(mut self, address: Option<Address>) -> Self {
+        self.deploy_at = address;
+        self
     }
 
     fn committed_debits(&self) -> std::collections::BTreeMap<Address, U256> {
@@ -123,6 +133,11 @@ impl<'a> Inspector<EvmHostCtx<'a>, EthInterpreter> for BudlumEvmInspector {
             ));
         };
         let nonce = caller_acc.data.info.nonce;
+        // The first create of a deploy is the deploy itself: its address, its
+        // value and its receipt were fixed by the host.
+        if let Some(address) = self.deploy_at.take() {
+            inputs.set_scheme(CreateScheme::Custom { address });
+        }
         let candidate = inputs.created_address(nonce);
         let reserved_precompile =
             candidate == UNIVERSAL_CALL_PRECOMPILE || candidate == UOL_PRECOMPILE;
@@ -381,6 +396,7 @@ impl EvmWorker {
             };
         };
 
+        let mut deploy_at = None;
         let tx_kind = match call.kind {
             EeCallKind::Deploy => {
                 if !call.target.id.is_empty() && call.target.ee != EeId::EVM {
@@ -418,6 +434,13 @@ impl EvmWorker {
                             gas_used: call.gas_limit,
                         };
                     }
+                    deploy_at = Some(target_addr);
+                } else if call.value.0 > 0 {
+                    return EeOutcome {
+                        status: OutcomeStatus::Revert,
+                        output: b"a deploy with value must name its address".to_vec(),
+                        gas_used: 0,
+                    };
                 }
                 TxKind::Create
             }
@@ -439,6 +462,12 @@ impl EvmWorker {
                 TxKind::Call(target_addr)
             }
         };
+
+        let paid_to = match tx_kind {
+            TxKind::Call(target) => Some(target),
+            TxKind::Create => deploy_at,
+        };
+        let prepaid = paid_to.and_then(|to| PrepaidValue::new(caller_addr, to, call.value.0));
 
         let chain_id = if ctx.chain_id == 0 {
             BUDLUM_EVM_CHAIN_ID
@@ -480,11 +509,13 @@ impl EvmWorker {
         };
         let child_gas_charged = Rc::new(Cell::new(0u64));
         let (exec_out, settled_debits, checkpoint_error) = {
-            let host_db = HostDb::with_child_gas_tracker(host, chain_id, child_gas_charged.clone());
+            let host_db = HostDb::with_child_gas_tracker(host, chain_id, child_gas_charged.clone())
+                .with_prepaid(prepaid);
             let evm_ctx = Context::<BlockEnv, _, _, _, _, _>::new(host_db, SpecId::OSAKA)
                 .with_cfg(cfg)
                 .with_block(block_env);
-            let mut evm = evm_ctx.build_mainnet_with_inspector(BudlumEvmInspector::new());
+            let mut evm = evm_ctx
+                .build_mainnet_with_inspector(BudlumEvmInspector::new().deploying_at(deploy_at));
             let out = evm.inspect_tx(tx_env);
             let debits = evm.inspector.committed_debits();
             let cp_err = evm.inspector.checkpoint_error;
@@ -532,7 +563,14 @@ impl EvmWorker {
 
         match result_and_state.result {
             ExecutionResult::Success { logs, output, .. } => {
-                if commit_evm_state(host, &result_and_state.state, &logs, &settled_debits).is_err()
+                if commit_evm_state(
+                    host,
+                    &result_and_state.state,
+                    &logs,
+                    &settled_debits,
+                    prepaid,
+                )
+                .is_err()
                 {
                     let _ = host.checkpoint_rollback(top_cp);
                     return EeOutcome {
@@ -1145,6 +1183,96 @@ mod tests {
         assert_eq!(run1.state, run2.state);
         assert_eq!(run1.gas_charged, run2.gas_charged);
         assert_eq!(run1.logs, run2.logs);
+    }
+
+    /// The host moves the value of a call before the worker runs. The worker
+    /// moved it again, so a caller paid twice, and a deploy landed at another
+    /// address than the one its value and its receipt name.
+    #[test]
+    fn the_value_of_a_call_is_paid_once_and_a_deploy_lands_where_it_was_sent() {
+        let id = |byte: u8| EeIdentity {
+            ee: EeId::EVM,
+            id: vec![byte; 20],
+        };
+        let (payer, contract, friend) = (id(0x51), id(0x52), id(0x53));
+        let ctx = BlockContext {
+            chain_id: BUDLUM_EVM_CHAIN_ID,
+            height: 9,
+            timestamp_ms: 1_762_000_000_000,
+        };
+        let held =
+            |host: &MemoryHost, who: &EeIdentity| host.balances.get(who).copied().unwrap_or(0);
+        // What the coordinator does: move the value, run, undo on failure.
+        let send = |host: &mut MemoryHost, kind, target: &EeIdentity, attos, input| {
+            let before = host.checkpoint_begin().unwrap();
+            host.bud_transfer(&payer, target, attos).unwrap();
+            let call = EeCall {
+                kind,
+                caller: payer.clone(),
+                target: target.clone(),
+                value: BudAmount(attos),
+                input,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0x51; 32],
+            };
+            let out = EvmWorker.execute(&ctx, &call, host).unwrap();
+            if out.status == OutcomeStatus::Success {
+                host.checkpoint_commit(before).unwrap();
+            } else {
+                host.checkpoint_rollback(before).unwrap();
+            }
+            out
+        };
+        let mut host = MemoryHost::new(50_000_000);
+        host.balances.insert(payer.clone(), 1_000);
+
+        // Sends 5 on to a friend, then returns CALLVALUE and SELFBALANCE.
+        let mut code = Asm::default();
+        for _ in 0..4 {
+            code.push1(0);
+        }
+        code.push1(5)
+            .push20([0x53; 20])
+            .op(opcode::GAS)
+            .op(opcode::CALL)
+            .op(opcode::POP)
+            .op(opcode::CALLVALUE)
+            .push1(0)
+            .op(opcode::MSTORE)
+            .op(opcode::SELFBALANCE)
+            .push1(0x20)
+            .op(opcode::MSTORE)
+            .push1(0x40)
+            .push1(0)
+            .op(opcode::RETURN);
+        let init = wrap_initcode(&[], &code.finish());
+        let out = send(&mut host, EeCallKind::Deploy, &contract, 100, init.clone());
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!(
+            out.output, contract.id,
+            "the contract is where the call said"
+        );
+        assert_eq!((held(&host, &payer), held(&host, &contract)), (900, 100));
+
+        let out = send(&mut host, EeCallKind::Call, &contract, 40, Vec::new());
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!((out.output[31], out.output[63]), (40, 135));
+        assert_eq!(
+            [&payer, &contract, &friend].map(|who| held(&host, who)),
+            [860, 135, 5]
+        );
+
+        // The whole balance: the payer has nothing left once the host moved it.
+        let out = send(&mut host, EeCallKind::Call, &friend, 860, Vec::new());
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!((held(&host, &payer), held(&host, &friend)), (0, 865));
+
+        // An occupied address is refused, and the value goes back.
+        host.balances.insert(payer.clone(), 10);
+        let out = send(&mut host, EeCallKind::Deploy, &contract, 10, init);
+        assert_ne!(out.status, OutcomeStatus::Success);
+        assert_eq!((held(&host, &payer), held(&host, &contract)), (10, 135));
     }
 
     #[test]

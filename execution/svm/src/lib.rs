@@ -728,16 +728,6 @@ impl SvmWorker {
             };
         }
 
-        if call.value.0 > 0 {
-            if let Err(e) = host.bud_transfer(&call.caller, &call.target, call.value.0) {
-                return EeOutcome {
-                    status: OutcomeStatus::Revert,
-                    output: e.to_string().into_bytes(),
-                    gas_used: 0,
-                };
-            }
-        }
-
         if call.kind == EeCallKind::Deploy {
             if call.input.len() > MAX_SBPF_CODE_BYTES {
                 return EeOutcome {
@@ -2026,6 +2016,37 @@ mod tests {
             panic!("call fault");
         };
         assert_eq!(run_out.status, OutcomeStatus::Success);
+    }
+
+    /// The host moves the value of a call before the worker runs; the worker
+    /// moved it a second time.
+    #[test]
+    fn the_worker_does_not_move_the_value_of_a_call_again() {
+        let id = |byte: u8| EeIdentity {
+            ee: EeId::SVM,
+            id: vec![byte; 32],
+        };
+        let mut host = MemoryHost::new(1_000_000);
+        host.balances.insert(id(0x11), 1_000);
+        let before = host.balances.clone();
+        for (kind, input) in [
+            (EeCallKind::Deploy, minimal_sbpf_ok_program()),
+            (EeCallKind::Call, b"paid".to_vec()),
+        ] {
+            let call = EeCall {
+                kind,
+                caller: id(0x11),
+                target: id(0x77),
+                value: BudAmount(400),
+                input,
+                gas_limit: 100_000,
+                depth: 0,
+                tx_hash: [0x08; 32],
+            };
+            let out = SvmWorker.execute(&test_ctx(), &call, &mut host).unwrap();
+            assert_eq!(out.status, OutcomeStatus::Success);
+            assert_eq!(host.balances, before);
+        }
     }
 
     #[test]

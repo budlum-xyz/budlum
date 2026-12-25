@@ -673,24 +673,6 @@ impl MoveWorker {
             }
         };
 
-        // Transfer any attached call value in octas/attoBUD before running entry logic.
-        if call.value.0 > 0 {
-            if let Err(err) = host.bud_transfer(&call.caller, &call.target, call.value.0) {
-                return match map_host_err(err) {
-                    StepErr::OutOfGas => EeOutcome {
-                        status: OutcomeStatus::OutOfGas,
-                        output: Vec::new(),
-                        gas_used: cap,
-                    },
-                    StepErr::Revert(msg) => EeOutcome {
-                        status: OutcomeStatus::Revert,
-                        output: msg.into_bytes(),
-                        gas_used: 0,
-                    },
-                };
-            }
-        }
-
         let res = match &payload {
             MovePayload::PublishPackage { modules, .. } => {
                 if modules.is_empty() {
@@ -1076,6 +1058,33 @@ mod tests {
         bcs_push_uleb128(&mut out, raw.len() as u64);
         out.extend_from_slice(raw);
         out
+    }
+
+    /// The host moves the value of a call before the worker runs; the worker
+    /// moved it a second time. Here only the entry function's own 9 octas move.
+    #[test]
+    fn the_worker_does_not_move_the_value_of_a_call_again() {
+        let (sender, recipient) = ([0x55u8; 32], [0x66u8; 32]);
+        let mut host = MemoryHost::new(2_000_000);
+        host.balances
+            .insert(move_identity(sender), 50 * ATTO_PER_OCTA);
+        let input = serde_json::to_vec(&MovePayload::EntryFunction {
+            module_address: FRAMEWORK_ADDRESS,
+            module_name: "aptos_account".to_string(),
+            function_name: "transfer".to_string(),
+            ty_args: Vec::new(),
+            args: vec![recipient.to_vec(), 9u64.to_le_bytes().to_vec()],
+        })
+        .unwrap();
+        let mut call = make_call(sender, FRAMEWORK_ADDRESS, input);
+        call.value = BudAmount(20 * ATTO_PER_OCTA);
+        let out = MoveWorker::new()
+            .execute(&sample_ctx(), &call, &mut host)
+            .unwrap();
+        assert_eq!(out.status, OutcomeStatus::Success);
+        let held = |who| host.bud_balance(&move_identity(who)).unwrap().0 / ATTO_PER_OCTA;
+        assert_eq!((held(sender), held(recipient)), (41, 9));
+        assert_eq!(held(FRAMEWORK_ADDRESS), 0);
     }
 
     /// Address-scheme gate: `move_alias_scheme_byte_is_unused`.
