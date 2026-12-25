@@ -36,7 +36,8 @@ use super::dedup_index::DedupIndex;
 use super::delete::{check_same_owner_dependency, GrantShredAuth, ShredOutcome};
 use super::fees::{
     distribute_object_endowment_epoch, renewal_fee_epochs, split_storage_fee,
-    storage_fee_for_epochs, FeeRecord, ObjectEndowment, ShareRewardInput, PRESENCE_PPM_SCALE,
+    storage_fee_for_epochs, FeeRecord, FeeSplit, ObjectEndowment, ShareRewardInput,
+    PRESENCE_PPM_SCALE,
 };
 use super::grants::{GrantBudError, GrantPolicy, GrantRow};
 pub use super::holdings::{
@@ -869,6 +870,7 @@ pub struct BudRegistry {
     retiring: BTreeSet<ObjectKey>,
     /// `(content digest, validator)` to the last epoch the decline holds.
     declines: BTreeMap<([u8; 32], Address), u64>,
+    /// Custody rewards earned and not paid yet.
     custody_credits: BTreeMap<Address, u64>,
     presence_ppm: BTreeMap<Address, u32>,
     forfeited_pool_total: u64,
@@ -971,6 +973,9 @@ struct LocalIndexes {
     /// Objects waiting for their placement, by the epoch whose seed draws
     /// it.
     awaiting_placement: BTreeMap<u64, BTreeSet<ObjectKey>>,
+    /// Whether the transaction being applied pays a gateway its share. False
+    /// outside a transaction.
+    pays_gateway: bool,
 }
 
 impl PartialEq for LocalIndexes {
@@ -1945,7 +1950,7 @@ impl BudRegistry {
         if let Some(base) = &base {
             self.base_extension_fee(base, expires_at)?;
         }
-        let endowment = ObjectEndowment::new(fee_record, split_storage_fee(initial_fee));
+        let endowment = ObjectEndowment::new(fee_record, self.split_fee(initial_fee));
         let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
         self.tombstones.remove(&key);
         self.insert_object(
@@ -2031,6 +2036,7 @@ impl BudRegistry {
     /// derivative's registration ([`Self::base_bond_fee`]).
     fn bond_base_lifetime(&mut self, base: &ObjectKey, expires_at: u64) {
         let fees = self.params.fee_schedule();
+        let split = self.fee_splitter();
         if let Some(entry) = self.objects.get_mut(base) {
             let extra = expires_at.saturating_sub(entry.expires_at);
             if extra == 0 {
@@ -2039,7 +2045,7 @@ impl BudRegistry {
             let bytes = entry.endowment.fee_record.user_physical_bytes;
             if bytes > 0 {
                 if let Ok(fee) = renewal_fee_epochs(bytes, extra, &fees) {
-                    entry.endowment.deposit(split_storage_fee(fee));
+                    entry.endowment.deposit(split(fee));
                 }
             }
             entry.expires_at = expires_at;
@@ -2588,6 +2594,7 @@ impl BudRegistry {
                 "paid view receipt limit reached for payer on object",
             ));
         }
+        let paid = self.split_fee(amount_atoms);
         let obj = self
             .objects
             .get_mut(&target_object)
@@ -2597,7 +2604,7 @@ impl BudRegistry {
                 "fallback view only allowed for public objects",
             ));
         }
-        obj.endowment.deposit(split_storage_fee(amount_atoms));
+        obj.endowment.deposit(paid);
         self.local
             .paid_views_by_object
             .entry(target_object)
@@ -3232,9 +3239,50 @@ impl BudRegistry {
         if fee == 0 {
             return;
         }
+        let paid = self.split_fee(fee);
         if let Some(obj) = self.objects.get_mut(key) {
-            obj.endowment.deposit(split_storage_fee(fee));
+            obj.endowment.deposit(paid);
         }
+    }
+
+    /// Say whether the transaction about to be applied pays a gateway its
+    /// share of the storage fee. Every deposit it makes is split that way, so
+    /// the endowments never count what the gateway was paid, nor lose what no
+    /// gateway took.
+    pub(super) const fn set_pays_gateway(&mut self, pays: bool) {
+        self.local.pays_gateway = pays;
+    }
+
+    const fn fee_splitter(&self) -> fn(u64) -> FeeSplit {
+        if self.local.pays_gateway {
+            split_storage_fee
+        } else {
+            FeeSplit::without_gateway
+        }
+    }
+
+    fn split_fee(&self, fee: u64) -> FeeSplit {
+        self.fee_splitter()(fee)
+    }
+
+    /// The custody rewards earned and the amount forfeited since the last
+    /// call: the epoch boundary pays them out of the Endowment account.
+    pub(crate) fn take_custody_payouts(&mut self) -> (BTreeMap<Address, u64>, u64) {
+        (
+            std::mem::take(&mut self.custody_credits),
+            std::mem::take(&mut self.forfeited_pool_total),
+        )
+    }
+
+    /// Keep a reward the boundary could not pay, for the next one.
+    pub(crate) fn owe_custody_reward(&mut self, validator: Address, atoms: u64) {
+        let owed = self.custody_credits.entry(validator).or_insert(0);
+        *owed = owed.saturating_add(atoms);
+    }
+
+    /// Keep a forfeited amount the boundary could not move, for the next one.
+    pub(crate) const fn owe_security_pool(&mut self, atoms: u64) {
+        self.forfeited_pool_total = self.forfeited_pool_total.saturating_add(atoms);
     }
 
     /// How many NFTs the owner of `key` has bound to it.
@@ -4353,6 +4401,7 @@ impl BudRegistry {
             .resolve_renewal_target(key)
             .ok_or(RegistryError::UnknownObject)?;
         let fees = self.params.fee_schedule();
+        let split = self.fee_splitter();
         let obj = self
             .objects
             .get_mut(&target_key)
@@ -4368,7 +4417,7 @@ impl BudRegistry {
                 &fees,
             )
             .map_err(fee_error)?;
-            obj.endowment.deposit(split_storage_fee(fee));
+            obj.endowment.deposit(split(fee));
         }
         obj.expires_at = new_expires;
         self.local
@@ -4493,7 +4542,7 @@ impl BudRegistry {
             &self.params.fee_schedule(),
         )
         .map_err(|_| RegistryError::BadLifetime)?;
-        let endowment = ObjectEndowment::new(fee_record, split_storage_fee(new_fee));
+        let endowment = ObjectEndowment::new(fee_record, self.split_fee(new_fee));
         // A rebase is paid from the retiring base's unspent endowment
         // ([`Self::replacement_fee`] charges the sender only the rest).
         if let Some(x) = &retiring_base {
@@ -6108,15 +6157,15 @@ impl BudRegistry {
     }
 
     test_visible! {
-        /// Read cumulative Custody Endowment rewards earned by `validator`.
+        /// The custody rewards `validator` earned and was not paid yet.
         #[must_use]
         fn validator_custody_credit(&self, validator: &Address) -> u64 {
             self.custody_credits.get(validator).copied().unwrap_or(0)
         }
     }
 
-    /// Read cumulative Custody Endowment amounts forfeited to the
-    /// Network Security Pool by missed audits, declined shares, or early burns.
+    /// What missed audits, declined shares and early burns forfeited and the
+    /// next epoch boundary moves to the Network Security Pool.
     #[must_use]
     #[cfg(test)]
     pub const fn forfeited_security_pool_total(&self) -> u64 {
@@ -6348,7 +6397,7 @@ impl BudRegistry {
         serde_json::json!({
             "validator": hex::encode(validator),
             "count": objects.len(),
-            "earned_custody_rewards": self.validator_custody_credit(validator),
+            "unpaid_custody_rewards": self.validator_custody_credit(validator),
             "objects": objects,
             "next_cursor": next_cursor.map(hex::encode),
         })
@@ -11057,7 +11106,7 @@ mod tests {
         let after = r.object(&x).unwrap().endowment;
         assert_eq!(
             after.total_deposited - obj.endowment.total_deposited,
-            split_storage_fee(expected).endowment_share,
+            expected,
             "the share goes to the object's endowment"
         );
         // A refused bind pays nothing and changes nothing.

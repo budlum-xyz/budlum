@@ -394,10 +394,11 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
     )
     .unwrap();
 
-    // 0.001 BUD minimum fee (1,000 base units) splits 950 to Custody Endowment and 50 to gateway.
+    // No gateway served the upload, so the whole minimum fee (1,000 base
+    // units) is the object's.
     let obj = state.bud.query_json(&BudQuery::Object(key));
-    assert_eq!(obj["endowment"]["total_deposited"], 950);
-    assert_eq!(obj["endowment"]["gateway_paid"], 50);
+    assert_eq!(obj["endowment"]["total_deposited"], 1_000);
+    assert_eq!(obj["endowment"]["gateway_paid"], 0);
 
     // Only holder 30 acknowledges its share; the others remain pending.
     place(&mut state);
@@ -407,17 +408,35 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
     )
     .unwrap();
 
+    // The boundary pays out of the endowment account what the epoch unlocked:
+    // the confirmed holder its part, the security pool the rest.
+    let pool = crate::tokenomics::reward_pool::reward_pool_account();
+    let accounts = [
+        confirmed_holder,
+        unconfirmed_holder,
+        pool,
+        custody_endowment_account(),
+    ];
+    let before = accounts.map(|a| state.get_balance(&a));
+    let unlocked =
+        |state: &AccountState| state.bud.object(&key).unwrap().endowment.remaining_balance;
+    let held = unlocked(&state);
+    assert_eq!(
+        before[3], held,
+        "the account holds what the object has left"
+    );
     state.advance_epoch(0, DEFAULT_CHAIN_ID);
-    let earned_confirmed = state.bud.validator_custody_credit(&[30; 32]);
-    let earned_unconfirmed = state
-        .bud
-        .validator_custody_credit(unconfirmed_holder.as_bytes());
-    let forfeited = state.bud.forfeited_security_pool_total();
-    assert!(earned_confirmed > 0);
-    assert_eq!(earned_unconfirmed, 0);
-    assert!(forfeited > 0);
+    let [confirmed, unconfirmed, pooled, endowment] = accounts.map(|a| state.get_balance(&a));
+    assert!(confirmed > before[0]);
+    assert_eq!(unconfirmed, before[1]);
+    assert!(pooled > before[2]);
+    let paid = (confirmed - before[0]) + (pooled - before[2]);
+    assert_eq!(endowment, before[3] - paid);
+    assert_eq!(endowment, unlocked(&state));
+    assert_eq!(state.bud.validator_custody_credit(&[30; 32]), 0);
+    assert_eq!(state.bud.forfeited_security_pool_total(), 0);
 
-    // Renewing adds another 950 base units to the object's Custody Endowment.
+    // Renewing adds another 1,000 base units to the object's Custody Endowment.
     apply(
         &mut state,
         &storage_tx(
@@ -433,8 +452,67 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
     )
     .unwrap();
     let obj_after = state.bud.query_json(&BudQuery::Object(key));
-    assert_eq!(obj_after["endowment"]["total_deposited"], 1_900);
-    assert_eq!(obj_after["endowment"]["gateway_paid"], 100);
+    assert_eq!(obj_after["endowment"]["total_deposited"], 2_000);
+    assert_eq!(obj_after["endowment"]["gateway_paid"], 0);
+}
+
+/// Every atom a storage fee paid leaves the endowment account by the end of
+/// the object's life: to its holders, to the gateway that served it, and the
+/// rest to the security pool. A holder that cannot be paid stays owed. All of
+/// it used to stay in an account nobody holds the key of.
+#[test]
+fn a_storage_fee_is_all_paid_out_by_the_end_of_the_objects_life() {
+    let uploader = Address::from([21u8; 32]);
+    let gateway = Address::from([22u8; 32]);
+    let holders = [30u8, 31, 32, 33].map(|id| Address::from([id; 32]));
+    let pool = crate::tokenomics::reward_pool::reward_pool_account();
+    let endowment = custody_endowment_account();
+    for named in [None, Some([22u8; 32]), Some([21u8; 32])] {
+        let mut state = AccountState::new();
+        state.add_balance(&uploader, 10_000);
+        bond_custodians(&mut state, &[30, 31, 32, 33]);
+        let up = prepare_public_upload(b"paid for", &P, &BudLimits::default(), space()).unwrap();
+        let key = up.record.commitment;
+        let register = BudTx::RegisterObject {
+            record: up.record,
+            lifetime_epochs: 10,
+            gateway: named,
+        };
+        apply(&mut state, &storage_tx(uploader, 0, 1, 0, register)).unwrap();
+        let fee = 10_000 - 1 - state.get_balance(&uploader);
+        let gateway_share = if named == Some([22; 32]) { fee / 20 } else { 0 };
+        assert_eq!(state.get_balance(&gateway), gateway_share);
+        assert_eq!(state.get_balance(&endowment), fee - gateway_share);
+        place(&mut state);
+        state.bud.ack_all(&key);
+
+        // A full account cannot take its reward: it stays owed.
+        let full = holders[0];
+        let own = state.get_balance(&full);
+        state.get_or_create(&full).balance = u64::MAX;
+        state.advance_epoch(0, DEFAULT_CHAIN_ID);
+        let owed = state.bud.validator_custody_credit(full.as_bytes());
+        assert_eq!(state.get_balance(&full), u64::MAX);
+        let left = state.bud.object(&key).unwrap().endowment.remaining_balance;
+        assert_eq!(state.get_balance(&endowment), left + owed);
+        state.get_or_create(&full).balance = own;
+
+        let before = holders.map(|h| state.get_balance(&h));
+        for epoch in 0..20 {
+            state.advance_epoch(0, DEFAULT_CHAIN_ID);
+            let left = state
+                .bud
+                .object(&key)
+                .map_or(0, |o| o.endowment.remaining_balance);
+            assert_eq!(state.get_balance(&endowment), left, "boundary {epoch}");
+        }
+        assert!(state.bud.object(&key).is_none(), "its lifetime ended");
+        assert_eq!(state.get_balance(&endowment), 0);
+        assert!(state.get_balance(&pool) > 0);
+        let gained = |at: usize| state.get_balance(&holders[at]) - before[at];
+        assert!((0..4).any(|at| gained(at) > 0), "the holders were paid");
+        assert!(gained(0) >= owed);
+    }
 }
 
 #[test]
@@ -1520,20 +1598,16 @@ fn bud_missed_audit_does_not_slash_and_custody_proof_verifies() {
     // slash), it turns Suspect, and that epoch's reward routes to the
     // security pool while the honest holder is paid.
     let sleepy_balance_before = state.get_balance(&sleepy_holder);
-    let honest_credit = state.bud.validator_custody_credit(honest_holder.as_bytes());
-    let sleepy_credit = state.bud.validator_custody_credit(sleepy_holder.as_bytes());
-    let forfeited = state.bud.forfeited_security_pool_total();
+    let honest_balance_before = state.get_balance(&honest_holder);
+    let pool = crate::tokenomics::reward_pool::reward_pool_account();
+    let pool_before = state.get_balance(&pool);
     state.step_bud_epoch(deadline + 1);
     let view = state.bud.object_view(&obj_key).unwrap();
     assert_eq!(view.health(sleepy_holder.as_bytes()), ShareHealth::Suspect);
     assert_eq!(view.health(honest_holder.as_bytes()), ShareHealth::Healthy);
     assert_eq!(state.get_balance(&sleepy_holder), sleepy_balance_before);
-    assert!(state.bud.validator_custody_credit(honest_holder.as_bytes()) > honest_credit);
-    assert_eq!(
-        state.bud.validator_custody_credit(sleepy_holder.as_bytes()),
-        sleepy_credit
-    );
-    assert!(state.bud.forfeited_security_pool_total() > forfeited);
+    assert!(state.get_balance(&honest_holder) > honest_balance_before);
+    assert!(state.get_balance(&pool) > pool_before);
 }
 
 #[test]

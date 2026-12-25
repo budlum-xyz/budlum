@@ -575,6 +575,17 @@ base; a sealed one only on its own owner's sealed base. A base outlives its
 derivatives: one paid past its base extends the base, paid with the
 derivative's registration.
 
+**Where the storage fee goes.** 95% of it is the object's endowment and 5% the
+share of the gateway its registration names; without a gateway the endowment
+takes it all. Every epoch unlocks what is left over the epochs left, and the
+epoch boundary pays it out of the custody endowment account: each confirmed
+holder that kept its audits by the bytes it holds and its presence, the rest to
+the Network Security Pool, as is what a deleted object leaves. An amount the
+boundary cannot book stays owed (`unpaid_custody_rewards` of
+`bud_storageGetCustody`) and is tried again at the next one. Tests:
+`endowment_settles_custody_rewards_and_renewal_across_epochs`,
+`a_storage_fee_is_all_paid_out_by_the_end_of_the_objects_life`.
+
 **Who stands on an object.** An address stands on a public object when it
 holds an NFT bound to it, or owns an object derived from it, and is not the
 object's owner. A sealed object and one marked `reference.no_base` have no

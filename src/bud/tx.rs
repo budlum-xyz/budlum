@@ -399,6 +399,20 @@ pub enum Applied {
     BoundPaying(u64),
 }
 
+impl BudTx {
+    /// The gateway this transaction of `signer` pays its share of the fee:
+    /// the one that served the upload, unless that is the signer itself.
+    #[must_use]
+    pub(crate) fn paid_gateway(&self, signer: &Address) -> Option<Address> {
+        match self {
+            Self::RegisterObject { gateway, .. } | Self::RegisterMap { gateway, .. } => {
+                gateway.filter(|g| *g != [0u8; 32] && g != signer)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Apply a transaction governance decided: a passed two-lane vote with LDF
 /// finality. Only [`BudTx::Takedown`] runs here.
 ///
@@ -464,6 +478,29 @@ pub fn apply(
 ///
 /// The [`RegistryError`] of the refused step; the registry is unchanged.
 pub(crate) fn apply_with_validators_and_nft_owner(
+    registry: &mut BudRegistry,
+    signer: Address,
+    tx: BudTx,
+    (chain_id, epoch): (u64, u64),
+    validator_keys: &std::collections::BTreeMap<Address, Vec<u8>>,
+    verified_nft_owner: Option<Address>,
+    schemes: &crate::crypto::scheme::SchemeStatusRegistry,
+) -> Result<Applied, RegistryError> {
+    registry.set_pays_gateway(tx.paid_gateway(&signer).is_some());
+    let applied = apply_split(
+        registry,
+        signer,
+        tx,
+        (chain_id, epoch),
+        validator_keys,
+        verified_nft_owner,
+        schemes,
+    );
+    registry.set_pays_gateway(false);
+    applied
+}
+
+fn apply_split(
     registry: &mut BudRegistry,
     signer: Address,
     tx: BudTx,

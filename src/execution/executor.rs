@@ -4719,19 +4719,9 @@ impl Executor {
                 // The gateway share is paid to the gateway the upload's
                 // receipt names; without one it stays in the endowment. It
                 // never goes to a general reward pool.
-                let gateway_acct = match storage_tx.as_ref() {
-                    BudTx::RegisterObject {
-                        gateway: Some(gateway),
-                        ..
-                    }
-                    | BudTx::RegisterMap {
-                        gateway: Some(gateway),
-                        ..
-                    } if *gateway != [0u8; 32] && gateway != tx.from.as_bytes() => {
-                        Address::from(*gateway)
-                    }
-                    _ => endowment_acct,
-                };
+                let gateway_acct = storage_tx
+                    .paid_gateway(tx.from.as_bytes())
+                    .map_or(endowment_acct, Address::from);
                 if pre_storage_fee > 0 {
                     let split = split_storage_fee(pre_storage_fee);
                     state

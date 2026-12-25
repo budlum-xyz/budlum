@@ -4141,6 +4141,7 @@ impl AccountState {
         let registry = &mut self.bud;
         registry.expire(epoch);
         registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);
+        self.pay_custody_endowment();
         // A handover drawn at this boundary burned the former owner's NFT:
         // it leaves the NFT registry in the same step.
         for (nft, holder) in self.bud.take_nft_burns() {
@@ -4164,27 +4165,51 @@ impl AccountState {
         });
     }
 
+    /// Pay the custody rewards the epoch step settled, and move what was
+    /// forfeited to the Network Security Pool, out of the Endowment account.
+    /// What cannot be paid stays owed: the boundary cannot refuse.
+    fn pay_custody_endowment(&mut self) {
+        let endowment = crate::bud::fees::custody_endowment_account();
+        let (rewards, forfeited) = self.bud.take_custody_payouts();
+        for (holder, atoms) in rewards {
+            if !self.pay_from_keyless(&endowment, &Address::from(holder), atoms) {
+                self.bud.owe_custody_reward(holder, atoms);
+            }
+        }
+        let pool = crate::tokenomics::reward_pool::reward_pool_account();
+        if !self.pay_from_keyless(&endowment, &pool, forfeited) {
+            self.bud.owe_security_pool(forfeited);
+        }
+    }
+
+    /// Move `atoms` from an account nobody holds the key of, which has to hold
+    /// them, to `to`. `false`: nothing moved.
+    fn pay_from_keyless(&mut self, from: &Address, to: &Address, atoms: u64) -> bool {
+        if atoms == 0 {
+            return true;
+        }
+        let Some(left) = self.get_balance(from).checked_sub(atoms) else {
+            tracing::error!(atoms, %from, "a keyless account holds less than it owes");
+            return false;
+        };
+        // Without a key it is never its own payee, so `left` is still right
+        // after the credit.
+        if let Err(error) = self.try_add_balance(to, atoms) {
+            tracing::error!(%error, %from, "a payout was not booked");
+            return false;
+        }
+        self.get_or_create(from).balance = left;
+        self.dirty_accounts.insert(*from);
+        true
+    }
+
     /// Pay out what the epoch step settled in the sale book. The escrow holds
     /// every deposit it owes, so a refusal is a broken invariant: it is logged
     /// and the money stays in escrow, for the boundary cannot refuse.
     fn pay_from_sale_escrow(&mut self, flow: crate::data_market::sale::SaleFlow) {
         let escrow = Address::from(crate::data_market::sale::escrow_account());
         for (to, atoms) in flow.payouts {
-            if atoms == 0 {
-                continue;
-            }
-            let Some(left) = self.get_balance(&escrow).checked_sub(atoms) else {
-                tracing::error!(atoms, "sale escrow holds less than it owes");
-                continue;
-            };
-            // Nobody holds the escrow's key, so it is never its own payee and
-            // `left` is still right after the credit.
-            if let Err(error) = self.try_add_balance(&Address::from(to), atoms) {
-                tracing::error!(%error, "sale payout not booked");
-                continue;
-            }
-            self.get_or_create(&escrow).balance = left;
-            self.dirty_accounts.insert(escrow);
+            self.pay_from_keyless(&escrow, &Address::from(to), atoms);
         }
     }
 

@@ -1884,7 +1884,7 @@ fn a_direct_transfer_to_a_pq_account_pays_it_on_every_wallet() {
     };
 
     // Each sends three BUD in its own unit.
-    let three_bud = 3 * 1_000_000 * u128::from(ATTOS_PER_ATOM);
+    let sent = 3 * 1_000_000 * u128::from(ATTOS_PER_ATOM);
     let mut coord = ExecutionCoordinator::new();
     for (at, (sender, tx)) in [
         (
@@ -1917,7 +1917,7 @@ fn a_direct_transfer_to_a_pq_account_pays_it_on_every_wallet() {
             .process_foreign_envelope(&mut state, &tx, NOW)
             .expect("the transfer is admitted");
         assert_eq!(state.get_balance(&sender), 2_000_000, "wallet {at}");
-        assert_eq!(state.get_attos_balance(&heir), (at as u128 + 1) * three_bud);
+        assert_eq!(state.get_attos_balance(&heir), (at as u128 + 1) * sent);
         assert!(coord
             .process_foreign_envelope(&mut state, &tx, NOW)
             .is_err());

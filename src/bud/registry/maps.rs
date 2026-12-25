@@ -455,7 +455,7 @@ impl BudRegistry {
             extend,
         } = admitted;
         let fee_record = FeeRecord::from_rule(&record);
-        let endowment = ObjectEndowment::new(fee_record, split_storage_fee(fees.storage));
+        let endowment = ObjectEndowment::new(fee_record, self.split_fee(fees.storage));
         let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
         self.tombstones.remove(&key);
         self.insert_object(
@@ -840,7 +840,7 @@ mod tests {
             gained_a > 0 && gained_b > 0,
             "each foreign base receives its part"
         );
-        let paid = split_storage_fee(fees.reference_share / 2).endowment_share;
+        let paid = fees.reference_share / 2;
         assert!(gained_a.min(gained_b) >= paid, "the share is split evenly");
         assert_eq!(
             before(&r, &own),
