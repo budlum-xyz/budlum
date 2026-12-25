@@ -268,11 +268,11 @@ fn compute_twap_price(observations: &[AmmReserveSnapshot]) -> Result<u128, Liqui
         let duration = observations.get(i + 1).map_or(1u128, |next| {
             u128::from(next.epoch.saturating_sub(obs.epoch))
         });
-        weighted_sum = weighted_sum.saturating_add(
-            price
-                .checked_mul(duration)
-                .ok_or(LiquidationError::PriceOverflow)?,
-        );
+        // A sum cut off at the type would be a lower price than the average.
+        weighted_sum = price
+            .checked_mul(duration)
+            .and_then(|weighted| weighted_sum.checked_add(weighted))
+            .ok_or(LiquidationError::PriceOverflow)?;
         total_duration = total_duration.saturating_add(duration);
     }
 
@@ -315,27 +315,24 @@ pub struct QuoteDeviationAdvisory {
 ///
 /// # Errors
 ///
-/// Returns [`LiquidationError`] when fewer than `MIN_TWAP_EPOCHS` observations
-/// are provided, any reserve is zero, or arithmetic overflows.
+/// Returns [`LiquidationError`] when the observation sequence is malformed,
+/// any reserve is zero, or arithmetic overflows.
 pub fn evaluate_quote_against_proven_twap(
     observations: &[AmmReserveSnapshot],
     quoted_price_scaled: u128,
     warn_threshold_bps: u64,
 ) -> Result<QuoteDeviationAdvisory, LiquidationError> {
-    let obs_len = u64::try_from(observations.len()).unwrap_or(u64::MAX);
-    if obs_len < MIN_TWAP_EPOCHS {
-        return Err(LiquidationError::InsufficientObservations {
-            got: observations.len(),
-            min: MIN_TWAP_EPOCHS,
-        });
-    }
+    // Out of order, an observation weighs nothing and the average moves.
+    validate_observations(observations)?;
     let reference_twap_scaled = compute_twap_price(observations)?;
     if reference_twap_scaled == 0 {
         return Err(LiquidationError::ZeroReserve { epoch: 0 });
     }
     let diff = quoted_price_scaled.abs_diff(reference_twap_scaled);
-    let dev_wide = diff.saturating_mul(u128::from(BPS_DEN)) / reference_twap_scaled;
-    let deviation_bps = u64::try_from(dev_wide).unwrap_or(u64::MAX);
+    let deviation_bps =
+        crate::unification::mul_div_floor(diff, u128::from(BPS_DEN), reference_twap_scaled)
+            .and_then(|bps| u64::try_from(bps).ok())
+            .unwrap_or(u64::MAX);
     Ok(QuoteDeviationAdvisory {
         reference_twap_scaled,
         quoted_price_scaled,
@@ -367,12 +364,19 @@ fn seizure_y(
     multiplier_bps: u64,
     available_y: u128,
 ) -> u128 {
-    twap_price_scaled
-        .checked_mul(u128::from(multiplier_bps))
-        .and_then(|price| {
-            crate::unification::mul_div_floor(debt_x, price, PRICE_SCALE * u128::from(BPS_DEN))
-        })
-        .map_or(available_y, |seized| seized.min(available_y))
+    use crate::unification::mul_div_floor;
+    let multiplier = u128::from(multiplier_bps);
+    let bps = u128::from(BPS_DEN);
+    // Where the price times the multiplier passes the type, the debt is priced
+    // first. Only a result past the type is worth all there is.
+    let seized = twap_price_scaled.checked_mul(multiplier).map_or_else(
+        || {
+            mul_div_floor(debt_x, twap_price_scaled, PRICE_SCALE)
+                .and_then(|value| mul_div_floor(value, multiplier, bps))
+        },
+        |price| mul_div_floor(debt_x, price, PRICE_SCALE * bps),
+    );
+    seized.map_or(available_y, |seized| seized.min(available_y))
 }
 
 /// Compute the amount of collateral to seize for a liquidation.
@@ -770,10 +774,12 @@ pub fn execute_proven_cross_domain_liquidation(
         });
     }
 
-    let max_repay = (position
-        .debt_x
-        .saturating_mul(u128::from(LIQ_CLOSE_FACTOR_MAX_BPS))
-        / u128::from(BPS_DEN))
+    let max_repay = crate::unification::mul_div_floor(
+        position.debt_x,
+        u128::from(LIQ_CLOSE_FACTOR_MAX_BPS),
+        u128::from(BPS_DEN),
+    )
+    .unwrap_or(position.debt_x)
     .max(1)
     .min(position.debt_x);
     if params.repay_debt_x == 0 || params.repay_debt_x > max_repay {
@@ -837,6 +843,40 @@ mod tests {
             .collect()
     }
 
+    /// Prices whose products pass 128 bits. The sum used to stop at the type,
+    /// so the average came out too low, and the deviation of a quote shrank
+    /// until it warned of nothing.
+    #[test]
+    fn a_large_price_is_averaged_and_compared_whole() {
+        const HIGH: u128 = 200_000_000_000_000_000_000;
+        let epochs = MIN_TWAP_EPOCHS + 1;
+        let high: Vec<_> = (1..=epochs).map(|epoch| (epoch, 1, HIGH)).collect();
+        assert!(matches!(
+            compute_twap_price(&make_observations(&high)),
+            Err(LiquidationError::PriceOverflow)
+        ));
+
+        let price = 10_000_000_000_000_000_u128;
+        let fair: Vec<_> = (1..=epochs).map(|epoch| (epoch, 1, price)).collect();
+        let twap = price * PRICE_SCALE;
+        let advice =
+            |quote| evaluate_quote_against_proven_twap(&make_observations(&fair), quote, 500);
+        let honest = advice(twap).unwrap();
+        assert_eq!((honest.deviation_bps, honest.exceeds_threshold), (0, false));
+        let tenfold = advice(twap * 10).unwrap();
+        assert_eq!(
+            (tenfold.deviation_bps, tenfold.exceeds_threshold),
+            (90_000, true)
+        );
+
+        let mut shuffled = make_observations(&fair);
+        shuffled.swap(0, 1);
+        assert!(matches!(
+            evaluate_quote_against_proven_twap(&shuffled, twap, 500),
+            Err(LiquidationError::NonMonotonicEpochs { .. })
+        ));
+    }
+
     /// Amounts in 18-decimal units: the products pass 128 bits. They used to
     /// stop there, and a position worth three times its debt was liquidated.
     #[test]
@@ -848,6 +888,13 @@ mod tests {
         assert_eq!(health_factor_bps(u128::MAX, 1, 1), u128::MAX);
         assert_eq!(seizure_y(debt, price, 10_500, 6 * debt), debt * 21 / 10);
         assert_eq!(seizure_y(debt, price, 10_500, debt), debt);
+        // A price that passes the type once multiplied: one unit of debt still
+        // costs its price and the bonus, not the whole collateral.
+        let dear = 100_000_000_000_000_000 * UNIT;
+        assert_eq!(
+            seizure_y(1, dear, 10_500, u128::MAX),
+            105_000_000_000_000_000
+        );
         assert_eq!(seizure_y(u128::MAX, price, 10_500, 7), 7);
     }
 
