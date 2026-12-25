@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: 7e860d9ef50099c6946618d9ae2b6956a19ef6062f9d09537b48bd475c95c358
+digest: 584150d153aad26e8a75ef0fbb4aceac1109cae763144a8241b515f4e79d08ea
 files: 193
 Cargo.lock	2c1e2b56880550632a91e9d793aa7b7d9265311b12a7146159ff68c434ce7bee
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -68,7 +68,7 @@ src/gates/every_opcode_forgery.rs	2e286674e416d0ab9a445527a9ee0d8cdc362ebf59dc2b
 src/gates/evidence_provenance.rs	68c9d4a6bd85f6ee31f13641158658d887fa856114c4ef63d2af2fcca47be812
 src/gates/exact_named_tests.rs	e4085d55434dab5abc8ba3ebf47bb2ec292e5ecdc786d4cdec97639ef7cefc39
 src/gates/explorer_parity.rs	4363a8ad2aaa3b268d505c3ff44a6bf0dad5c2393f958089463baa6b78f3aefa
-src/gates/explorer_patchset.rs	21f40d70534cb98a9741b516b07a822c3efadea913130d95b83ba4736107e233
+src/gates/explorer_patchset.rs	d1d564290dc2e68cfca99a3c631b4d1d0b05d54706d336bf8ffbf5f9d0e424e4
 src/gates/fixture_integrity.rs	5a78c66a7907b0b48492cf9db521c687fd636ef41525d0b428cd77a0dce525ab
 src/gates/forgery_tests.rs	a858fb319c8dde7e002e9fb9f7ebcda2861064e90f5a664786a9958e120cce88
 src/gates/fork_choice_gate.rs	af9098f6ee63eacd79c233dd90d9b9fa34e3efbd877b38694a23f170cd7bff7b

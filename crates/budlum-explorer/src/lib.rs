@@ -49,9 +49,8 @@
 //!
 //! Part of this crate is a record of **what cannot be done**:
 //!
-//! * BNS resolution cannot be proven per name today, because
-//!   `BnsRegistry::root()` writes the whole ledger into a single SHA-256
-//!   stream ([`bns_proof`]).
+//! * A name is proven against a `bns_v1` root the caller supplies; this crate
+//!   does not verify the finality of the header it came from ([`bns_proof`]).
 //! * Ethereum has several light-client formats and none of them were
 //!   implemented on the client side ([`light_client`]).
 //! * IPFS `dag-pb` multi-block content is not verified ([`cid`]).
