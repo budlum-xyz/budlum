@@ -42,6 +42,8 @@ use crate::programs::{
 
 /// Maximum deployed sBPF binary size (`2 MiB`).
 pub const MAX_SBPF_CODE_BYTES: usize = 2 * 1024 * 1024;
+/// Price in compute units of each byte of a program a call loads.
+const SBPF_LOAD_BYTE_CU: u64 = 1;
 /// Maximum sBPF heap per invocation (`32 KiB`).
 pub const SBPF_HEAP_BYTES: usize = 32 * 1024;
 /// Read-only `query` CU ceiling (`1_400_000 CU`).
@@ -740,14 +742,6 @@ impl SvmWorker {
                     gas_used: 0,
                 };
             }
-            let loader = Arc::new(BuiltinProgram::new_loader(deterministic_sbpf_config()));
-            if let Err(msg) = load_and_verify_sbpf(&call.input, loader) {
-                return EeOutcome {
-                    status: OutcomeStatus::InvalidCode,
-                    output: msg.into_bytes(),
-                    gas_used: 0,
-                };
-            }
             match svm_account_exists(host, &target_pk) {
                 Ok(true) => {
                     return EeOutcome {
@@ -767,7 +761,8 @@ impl SvmWorker {
             }
             // Published code is permanent state every validator keeps:
             // the deploy pays the shared per-byte publication rate on top
-            // of the flat entry fee.
+            // of the flat entry fee. It pays before the code is verified,
+            // which is the same work for code that turns out to be invalid.
             let deploy_gas = 2_000u64.saturating_add(
                 u64::try_from(call.input.len())
                     .unwrap_or(u64::MAX)
@@ -780,6 +775,14 @@ impl SvmWorker {
                     gas_used: call.gas_limit,
                 };
             }
+            let loader = Arc::new(BuiltinProgram::new_loader(deterministic_sbpf_config()));
+            if let Err(msg) = load_and_verify_sbpf(&call.input, loader) {
+                return EeOutcome {
+                    status: OutcomeStatus::InvalidCode,
+                    output: msg.into_bytes(),
+                    gas_used: deploy_gas,
+                };
+            }
             let rec = SvmAccountRecord {
                 owner: BPF_LOADER_UPGRADEABLE_ID,
                 executable: true,
@@ -790,7 +793,7 @@ impl SvmWorker {
                 return EeOutcome {
                     status: OutcomeStatus::Revert,
                     output: e.to_string().into_bytes(),
-                    gas_used: 0,
+                    gas_used: deploy_gas,
                 };
             }
             return EeOutcome {
@@ -1077,8 +1080,20 @@ impl SvmWorker {
                 gas_used: 0,
             };
         }
-        match execute_sbpf_bytecode(&prog_rec.data, &call.input, call.gas_limit) {
+        // Every call parses and verifies the whole program again, however few
+        // instructions it then runs.
+        let load_cu = (prog_rec.data.len() as u64).saturating_mul(SBPF_LOAD_BYTE_CU);
+        let Some(cu_limit) = call.gas_limit.checked_sub(load_cu) else {
+            let _ = host.charge(call.gas_limit);
+            return EeOutcome {
+                status: OutcomeStatus::OutOfGas,
+                output: Vec::new(),
+                gas_used: call.gas_limit,
+            };
+        };
+        match execute_sbpf_bytecode(&prog_rec.data, &call.input, cu_limit) {
             Ok((_, cu_used, out_buf)) => {
+                let cu_used = cu_used.saturating_add(load_cu);
                 if host.charge(cu_used).is_err() {
                     return EeOutcome {
                         status: OutcomeStatus::OutOfGas,
@@ -1093,6 +1108,7 @@ impl SvmWorker {
                 }
             }
             Err((st, msg, cu_used)) => {
+                let cu_used = cu_used.saturating_add(load_cu);
                 let _ = host.charge(cu_used);
                 EeOutcome {
                     status: st,
@@ -2450,5 +2466,54 @@ mod tests {
                 "malformed-length InitializeMint must revert"
             );
         }
+    }
+
+    /// Verifying a program is the work, so an invalid one is paid for, and so
+    /// is every call that loads one.
+    #[test]
+    fn verifying_and_loading_a_program_is_paid_for() {
+        let mut worker = SvmWorker;
+        let mut host = MemoryHost::new(100_000_000);
+        let ctx = BlockContext {
+            height: 1,
+            timestamp_ms: 1_000,
+            chain_id: 45_261,
+        };
+        let mut call = EeCall {
+            kind: EeCallKind::Deploy,
+            caller: EeIdentity {
+                ee: EeId::SVM,
+                id: vec![0x11; 32],
+            },
+            target: EeIdentity {
+                ee: EeId::SVM,
+                id: vec![0x22; 32],
+            },
+            value: BudAmount(0),
+            input: vec![0x7f; 10_000],
+            gas_limit: 1_000_000,
+            depth: 0,
+            tx_hash: [0x33; 32],
+        };
+        let mut run = |call: &EeCall| {
+            let before = host.gas_charged;
+            let Ok(out) = worker.execute(&ctx, call, &mut host) else {
+                panic!("faulted");
+            };
+            assert_eq!(host.gas_charged - before, out.gas_used);
+            (out.status, out.gas_used)
+        };
+        assert_eq!(run(&call), (OutcomeStatus::InvalidCode, 252_000));
+
+        call.input = minimal_sbpf_ok_program();
+        let load = call.input.len() as u64 * SBPF_LOAD_BYTE_CU;
+        assert_eq!(run(&call).0, OutcomeStatus::Success);
+        call.kind = EeCallKind::Call;
+        call.input = Vec::new();
+        let (status, used) = run(&call);
+        assert_eq!(status, OutcomeStatus::Success);
+        assert!(used > load);
+        call.gas_limit = load - 1;
+        assert_eq!(run(&call), (OutcomeStatus::OutOfGas, load - 1));
     }
 }
