@@ -443,7 +443,10 @@ pub fn commit_evm_state(
         }
 
         let code_hash = acc.info.code_hash;
-        if code_hash != KECCAK_EMPTY && !code_hash.is_zero() {
+        let original = acc.original_info();
+        // An account that was only read is not written back, nor is its code.
+        let new_code = code_hash != original.code_hash;
+        if new_code && code_hash != KECCAK_EMPTY && !code_hash.is_zero() {
             if let Some(code) = &acc.info.code {
                 let raw = code.original_byte_slice();
                 if !raw.is_empty() {
@@ -457,7 +460,9 @@ pub fn commit_evm_state(
             }
         }
 
-        if acc.info.nonce == 0 && (code_hash == KECCAK_EMPTY || code_hash.is_zero()) {
+        if !new_code && acc.info.nonce == original.nonce {
+            // Nothing in the row changed.
+        } else if acc.info.nonce == 0 && (code_hash == KECCAK_EMPTY || code_hash.is_zero()) {
             host.write(&ns_acc, addr.as_slice(), None)?;
         } else {
             let meta = encode_account_meta(acc.info.nonce, code_hash);

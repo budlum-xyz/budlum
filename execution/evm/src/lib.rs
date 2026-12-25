@@ -522,7 +522,7 @@ impl EvmWorker {
             (out, debits, cp_err)
         };
 
-        let Ok(result_and_state) = exec_out else {
+        let Ok(mut result_and_state) = exec_out else {
             let _ = host.checkpoint_rollback(top_cp);
             let _ = host.charge(call.gas_limit.saturating_sub(child_gas_charged.get()));
             return EeOutcome {
@@ -559,6 +559,17 @@ impl EvmWorker {
                 output: Vec::new(),
                 gas_used,
             };
+        }
+
+        // revm counts every execution as a transaction of its caller. A call
+        // from another environment is not one, and the count is a write a
+        // static call may not make: every read-only call failed on it.
+        if call.depth > 0 {
+            if let Some(caller) = result_and_state.state.get_mut(&caller_addr) {
+                if caller.info.is_empty_code_hash() {
+                    caller.info.nonce = caller.info.nonce.saturating_sub(1);
+                }
+            }
         }
 
         match result_and_state.result {
@@ -1971,5 +1982,114 @@ mod tests {
             OutcomeStatus::InvalidCode,
             "0xEF initcode deploy must return InvalidCode"
         );
+    }
+
+    /// A host in a static frame: it reads and refuses every change.
+    struct StaticHost(MemoryHost);
+
+    impl HostRead for StaticHost {
+        fn read(&self, ns: &Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
+            self.0.read(ns, key)
+        }
+        fn bud_balance(&self, who: &EeIdentity) -> Result<BudAmount, HostError> {
+            self.0.bud_balance(who)
+        }
+    }
+
+    impl HostApi for StaticHost {
+        fn write(&mut self, _: &Namespace, _: &[u8], _: Option<&[u8]>) -> Result<(), HostError> {
+            Err(HostError::Denied(String::from("static")))
+        }
+        fn universal_call(&mut self, call: UniversalCall) -> Result<UniversalResult, HostError> {
+            self.0.universal_call(call)
+        }
+        fn emit_log(&mut self, _: EeLog) -> Result<(), HostError> {
+            Err(HostError::Denied(String::from("static")))
+        }
+        fn charge(&mut self, bgu: u64) -> Result<(), OutOfGas> {
+            self.0.charge(bgu)
+        }
+        fn bud_transfer(
+            &mut self,
+            _: &EeIdentity,
+            _: &EeIdentity,
+            _: u128,
+        ) -> Result<(), HostError> {
+            Err(HostError::Denied(String::from("static")))
+        }
+        fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
+            self.0.checkpoint_begin()
+        }
+        fn checkpoint_commit(&mut self, id: u64) -> Result<(), HostError> {
+            self.0.checkpoint_commit(id)
+        }
+        fn checkpoint_rollback(&mut self, id: u64) -> Result<(), HostError> {
+            self.0.checkpoint_rollback(id)
+        }
+    }
+
+    /// Every static call into this worker reverted: the count of the caller's
+    /// transactions was written back even when the contract only read.
+    #[test]
+    fn a_static_call_from_another_environment_can_read_and_not_write() {
+        let ctx = BlockContext {
+            chain_id: BUDLUM_EVM_CHAIN_ID,
+            height: 40,
+            timestamp_ms: 1_762_000_000_000,
+        };
+        let run = |host: &mut dyn HostApi, kind, target: Vec<u8>, input: Vec<u8>, depth| {
+            let call = EeCall {
+                kind,
+                caller: EeIdentity {
+                    ee: EeId::EVM,
+                    id: vec![0x55; 20],
+                },
+                target: EeIdentity {
+                    ee: EeId::EVM,
+                    id: target,
+                },
+                value: BudAmount(0),
+                input,
+                gas_limit: 1_000_000,
+                depth,
+                tx_hash: [0x77; 32],
+            };
+            let Ok(out) = EvmWorker.execute(&ctx, &call, host) else {
+                panic!("worker fault");
+            };
+            out
+        };
+        // Writes the first word of the calldata to slot 0 when there is one,
+        // and returns slot 0.
+        let mut asm = Asm::default();
+        asm.op(opcode::CALLDATASIZE).jumpi_to("write");
+        asm.push1(0).op(opcode::SLOAD).push1(0).op(opcode::MSTORE);
+        asm.push1(32).push1(0).op(opcode::RETURN);
+        asm.label("write");
+        asm.push1(0)
+            .op(opcode::CALLDATALOAD)
+            .push1(0)
+            .op(opcode::SSTORE)
+            .op(opcode::STOP);
+        let mut base = MemoryHost::new(50_000_000);
+        let init = wrap_initcode(&[], &asm.finish());
+        let deployed = run(&mut base, EeCallKind::Deploy, vec![0; 20], init, 0);
+        assert_eq!(deployed.status, OutcomeStatus::Success);
+        let contract = deployed.output;
+        let word = vec![0x2A; 32];
+        let wrote = run(
+            &mut base,
+            EeCallKind::Call,
+            contract.clone(),
+            word.clone(),
+            1,
+        );
+        assert_eq!(wrote.status, OutcomeStatus::Success);
+
+        let mut host = StaticHost(base);
+        let read = run(&mut host, EeCallKind::Call, contract.clone(), Vec::new(), 1);
+        assert_eq!((read.status, read.output), (OutcomeStatus::Success, word));
+        let write = run(&mut host, EeCallKind::Call, contract, vec![0x2B; 32], 1);
+        assert_eq!(write.status, OutcomeStatus::Revert);
     }
 }
