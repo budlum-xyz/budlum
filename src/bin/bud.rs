@@ -220,9 +220,9 @@ enum Command {
         /// The request id (32 bytes hex).
         #[arg(long, required = true)]
         request_id: String,
-        /// The output commitment (32 bytes hex).
+        /// The answer itself (hex). Its commitment is derived from it.
         #[arg(long, required = true)]
-        output_commitment: String,
+        output: String,
     },
     /// Start unbonding a delegation (`Undelegate`); it stays slashable until
     /// the exit matures.
@@ -3234,20 +3234,22 @@ fn run_claim_rewards(rpc_url: &str, signer: &V5Signer, validator: &str) -> Resul
     )
 }
 
-/// `bud ai-answer`: sign one AI verifier result.
+/// `bud ai-answer`: sign one AI verifier result. The chain takes an answer
+/// only when its commitment is the one of the bytes it carries.
 fn run_ai_answer(
     rpc_url: &str,
     signer: &V5Signer,
     request_id: &str,
-    output_commitment: &str,
+    output: &str,
 ) -> Result<(), String> {
+    let output = hex_bytes(output, "output")?;
     let key = open_wallet(signer)?;
     let height = tip_height(rpc_url)?;
     let result = budlum_core::ai::types::AiInferenceResult {
         request_id: budlum_core::ai::types::AiRequestId(hex32(request_id, "request id")?),
         verifier: key.address(),
-        output_commitment: hex32(output_commitment, "output commitment")?,
-        output_ref: budlum_core::ai::types::BoundedBytes::try_new(Vec::new())?,
+        output_commitment: budlum_core::ai::types::canonical_output_commitment(&output),
+        output_ref: budlum_core::ai::types::BoundedBytes::try_new(output)?,
         result_nonce: height,
         signature: Vec::new(),
         submitted_at_block: height,
@@ -6555,8 +6557,8 @@ fn main() {
         Command::AiAnswer {
             signer,
             request_id,
-            output_commitment,
-        } => run_ai_answer(&cli.rpc_url, signer, request_id, output_commitment),
+            output,
+        } => run_ai_answer(&cli.rpc_url, signer, request_id, output),
         Command::WithdrawDelegation { signer, validator } => {
             run_delegation(&cli.rpc_url, signer, validator, None, false)
         }
