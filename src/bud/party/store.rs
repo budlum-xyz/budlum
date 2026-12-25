@@ -284,6 +284,21 @@ impl<K: PartyKv> PartyStore<K> {
             .collect()
     }
 
+    /// The sessions `opener` opened here: those still open, and all of them.
+    #[must_use]
+    pub fn held_by(&self, opener: &Address) -> (usize, usize) {
+        self.sessions()
+            .iter()
+            .filter_map(|id| self.session(id))
+            .filter(|s| s.opener == *opener)
+            .fold((0, 0), |(open, all), s| {
+                (
+                    open.saturating_add(usize::from(s.state == SessionState::Open)),
+                    all.saturating_add(1),
+                )
+            })
+    }
+
     /// The session secret of `id`, if this node holds it.
     #[must_use]
     pub fn secret(&self, id: &[u8; 32]) -> Option<SessionSecret> {
@@ -445,7 +460,18 @@ impl<K: PartyKv> PartyStore<K> {
                 expected_seq: head.objects,
             };
         }
-        match self.append(id, sender, link) {
+        let taken = self.append(id, sender, link).and_then(|commitment| {
+            // A closed session says every head agreed. A link that comes
+            // after that is kept, and the claim is not: closing again
+            // settles it.
+            if session.state == SessionState::Closed {
+                let mut session = session;
+                session.state = SessionState::Mismatch;
+                self.put_session(id, &session)?;
+            }
+            Ok(commitment)
+        });
+        match taken {
             Ok(commitment) => PartyResponse::Receipt { seq, commitment },
             Err(PartyError::Store("full")) => PartyResponse::Reject {
                 reason: RejectReason::StoreFull,
@@ -850,5 +876,31 @@ mod tests {
             sb.answer_fetch(&[3u8; 32], &id, &a, 0, 1),
             PartyResponse::Reject { .. }
         ));
+    }
+
+    /// `Closed` says every party holds the same links. A link taken after it
+    /// ends that, and a closed session still counts for its opener.
+    #[test]
+    fn a_link_after_the_close_is_kept_and_unsettles_it() {
+        let (mut sa, mut sb, s, _) = pair(1 << 30);
+        let a = [1u8; 32];
+        let id = *s.id();
+        assert_eq!(sb.held_by(&a), (1, 1));
+        let agreed = sa.heads(&id).unwrap();
+        assert_eq!(sb.close(&id, &agreed).unwrap().0, SessionState::Closed);
+        assert_eq!(sb.held_by(&a), (0, 1));
+        // A sent this one before it knew of the close.
+        sa.send(&id, b"late", LinkCodec::Raw, [1; 32]).unwrap();
+        let link = sa.link(&id, &a, 0).unwrap();
+        assert!(matches!(
+            sb.accept_push(&a, &id, &a, 0, &link),
+            PartyResponse::Receipt { seq: 0, .. }
+        ));
+        assert_eq!(sb.session(&id).unwrap().state, SessionState::Mismatch);
+        let agreed = sa.heads(&id).unwrap();
+        assert_eq!(sb.close(&id, &agreed).unwrap().0, SessionState::Closed);
+        // The same link again changes nothing.
+        sb.accept_push(&a, &id, &a, 0, &link);
+        assert_eq!(sb.session(&id).unwrap().state, SessionState::Closed);
     }
 }

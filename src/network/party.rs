@@ -55,6 +55,17 @@ const PUSH_BUCKET_FILLS: Duration = Duration::from_secs(2);
 /// The open sessions one opener may hold at this node.
 const MAX_SESSIONS_PER_OPENER: usize = 256;
 
+/// The sessions one opener may leave at this node, closed ones included. A
+/// session costs its opener nothing to close, so without this bound the
+/// records grow for ever, and every delivery round reads them all.
+const MAX_KEPT_SESSIONS_PER_OPENER: usize = 4_096;
+
+/// Whether an opener that holds `open` open sessions, `all` with the closed
+/// ones, may open another.
+const fn may_open((open, all): (usize, usize)) -> bool {
+    open < MAX_SESSIONS_PER_OPENER && all < MAX_KEPT_SESSIONS_PER_OPENER
+}
+
 /// The longest wait before a party that is away is tried again.
 const MAX_BACKOFF: Duration = Duration::from_mins(5);
 
@@ -1274,17 +1285,8 @@ impl PartyService {
             if stored.opener != opener {
                 return decline(DeclineReason::NotParty);
             }
-        } else {
-            let held = st
-                .store
-                .sessions()
-                .iter()
-                .filter_map(|s| st.store.session(s))
-                .filter(|s| s.opener == opener && s.state == SessionState::Open)
-                .count();
-            if held >= MAX_SESSIONS_PER_OPENER {
-                return decline(DeclineReason::RateLimited);
-            }
+        } else if !may_open(st.store.held_by(&opener)) {
+            return decline(DeclineReason::RateLimited);
         }
         if st.store.open(&session, &opener, None).is_err() {
             return decline(DeclineReason::NotParty);
@@ -1550,6 +1552,17 @@ pub(crate) mod tests {
         // The third validator, connected to both, stores none of it.
         assert!(!c.party.holds(&id));
         assert_eq!(kc.party_keys(), 0);
+    }
+
+    /// Closing a session does not make room for another one for ever.
+    #[test]
+    fn closed_sessions_count_against_their_opener() {
+        assert!(may_open((
+            MAX_SESSIONS_PER_OPENER - 1,
+            MAX_KEPT_SESSIONS_PER_OPENER - 1
+        )));
+        assert!(!may_open((MAX_SESSIONS_PER_OPENER, MAX_SESSIONS_PER_OPENER)));
+        assert!(!may_open((0, MAX_KEPT_SESSIONS_PER_OPENER)));
     }
 
     /// Peer ids are free, so a table with one entry each must not grow with
