@@ -186,6 +186,10 @@ pub enum ObjectLayerTx {
         auth: HomeKeyStipendAuth,
         action: Box<Self>,
     },
+    /// Take back an offer the signer made.
+    CancelOffer {
+        offer: Hash32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -304,9 +308,10 @@ impl ObjectLayerTx {
                 wants,
                 expiry,
             } => {
-                registry.offer(me, calls.clone(), wants.clone(), *expiry)?;
+                registry.offer(me, calls.clone(), wants.clone(), *expiry, ctx.height)?;
             }
             Self::Accept { offer, calls } => registry.accept(me, *offer, calls, ctx.height)?,
+            Self::CancelOffer { offer } => registry.cancel_offer(&me, *offer)?,
             Self::HomeCall(proof) => {
                 registry.home_call(proof, ctx.finality)?;
             }

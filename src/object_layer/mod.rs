@@ -75,5 +75,8 @@ pub const DEFAULT_CHALLENGE_WINDOW_BLOCKS: u64 = 200;
 /// Maximum byte length of a registered home escape/adoption address binding.
 pub const MAX_ESCAPE_ADDRESS_BYTES: usize = 128;
 
+/// The longest an offer may stand, in blocks.
+pub(crate) const MAX_OFFER_LIFETIME_BLOCKS: u64 = 259_200;
+
 #[cfg(test)]
 mod tests;

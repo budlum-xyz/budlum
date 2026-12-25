@@ -38,7 +38,7 @@ use crate::object_layer::tx::{
 };
 use crate::object_layer::{
     DEFAULT_CHALLENGE_WINDOW_BLOCKS, DEFAULT_MIN_REFERENCE_SAMPLES, MAX_COMPOSITE_CALLS,
-    MAX_ESCAPE_ADDRESS_BYTES, MAX_REFERENCE_SAMPLES,
+    MAX_ESCAPE_ADDRESS_BYTES, MAX_OFFER_LIFETIME_BLOCKS, MAX_REFERENCE_SAMPLES,
 };
 
 /// Maximum single-call gasless stipend authorized via `UOL-K1` (`0.01 BUD`).
@@ -168,6 +168,22 @@ pub struct UniqueAsset {
     pub location: Location,
     /// `None` while the asset is at home.
     pub holder: Option<Holder>,
+    /// The first home height an event of this asset may still come from. Home
+    /// events reach the hub in any order, and one older than the event that
+    /// placed the asset last says nothing about where it is now.
+    #[serde(default)]
+    pub next_home_height: u64,
+}
+
+impl UniqueAsset {
+    /// Take in a home event of this asset at `home_height`.
+    fn follow_home(&mut self, home_height: u64) -> Result<(), Refusal> {
+        if home_height < self.next_home_height {
+            return Err(Refusal::StaleHomeEvent);
+        }
+        self.next_home_height = home_height;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,7 +278,10 @@ pub enum Refusal {
     Rule(RuleRefusal),
     TooManyCalls,
     EmptyComposite,
-    HomeNonce { expected: u64, got: u64 },
+    HomeNonce {
+        expected: u64,
+        got: u64,
+    },
     BadCallList,
     UnknownDeparture,
     UnknownOffer,
@@ -276,6 +295,10 @@ pub enum Refusal {
     NoChallengeOpen,
     Overflow,
     TooManySamples,
+    /// The home event is older than the one that last placed the asset.
+    StaleHomeEvent,
+    /// The offer would stand longer than `MAX_OFFER_LIFETIME_BLOCKS`.
+    OfferTooLong,
 }
 
 impl From<FamilyError> for Refusal {
@@ -748,12 +771,14 @@ impl ObjectLayerRegistry {
                         native_id: native_id.clone(),
                         location: Location::Home,
                         holder: None,
+                        next_home_height: 0,
                     });
                     // N-3: one location. A second arrival of an asset that is
                     // already here, or departing, is refused.
                     if entry.location != Location::Home {
                         return Err(Refusal::AssetNotHere);
                     }
+                    entry.follow_home(proof.home_height)?;
                     entry.location = Location::ObjectLayer;
                     entry.holder = Some(holder);
                 }
@@ -900,7 +925,8 @@ impl ObjectLayerRegistry {
     }
 
     /// `ObjectLayerTx::Offer`. The maker's calls are checked when the offer
-    /// is accepted, not now, so an offer locks nothing.
+    /// is accepted, not now, so an offer locks nothing. It stands for at most
+    /// [`MAX_OFFER_LIFETIME_BLOCKS`], and offers past their expiry leave here.
     ///
     /// # Errors
     ///
@@ -911,9 +937,17 @@ impl ObjectLayerRegistry {
         offer_calls: Vec<Call>,
         wants: Vec<Condition>,
         expiry: u64,
+        height: u64,
     ) -> Result<Hash32, Refusal> {
         self.check_composite(&offer_calls)?;
+        if expiry < height {
+            return Err(Refusal::OfferExpired);
+        }
+        if expiry - height > MAX_OFFER_LIFETIME_BLOCKS {
+            return Err(Refusal::OfferTooLong);
+        }
         self.atomic(|r| {
+            r.offers.retain(|_, offer| offer.expiry >= height);
             r.offer_seq = r.offer_seq.checked_add(1).ok_or(Refusal::Overflow)?;
             let encoded = postcard::to_allocvec(&(&maker, &offer_calls, &wants, expiry))
                 .map_err(|_| Refusal::Overflow)?;
@@ -933,6 +967,22 @@ impl ObjectLayerRegistry {
             );
             Ok(id)
         })
+    }
+
+    /// `ObjectLayerTx::CancelOffer`: the maker takes an offer back. Without
+    /// it a price once named stood until its expiry, whatever the asset came
+    /// to be worth.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an unknown offer and anyone but its maker.
+    pub fn cancel_offer(&mut self, maker: &Holder, offer_id: Hash32) -> Result<(), Refusal> {
+        let offer = self.offers.get(&offer_id).ok_or(Refusal::UnknownOffer)?;
+        if offer.maker != *maker {
+            return Err(Refusal::NotAuthorized);
+        }
+        self.offers.remove(&offer_id);
+        Ok(())
     }
 
     /// `ObjectLayerTx::Accept`: both sides run, and every want of the maker
@@ -1150,6 +1200,7 @@ impl ObjectLayerRegistry {
                 return Err(Refusal::WrongEmitter);
             }
             if let Some(a) = r.unique.get_mut(&d.asset) {
+                a.follow_home(proof.home_height)?;
                 a.location = Location::Home;
                 a.holder = None;
             }
@@ -1188,6 +1239,15 @@ impl ObjectLayerRegistry {
             let class = AssetClassId::derive(proof.domain, &class_ref_bytes(kind, &contract));
             let asset = AssetId::derive(&class, &native_id);
             let a = r.unique.get_mut(&asset).ok_or(Refusal::UnknownAsset)?;
+            // An escape names an asset the endpoint held, so its arrival comes
+            // first. Taken before it, the escape would be spent on nothing and
+            // the arrival would then place here what is already out at home.
+            if a.location == Location::Home {
+                return Err(Refusal::AssetNotHere);
+            }
+            a.follow_home(proof.home_height)?;
+            // Nothing of the escape's own block arrives after it.
+            a.next_home_height = proof.home_height.checked_add(1).ok_or(Refusal::Overflow)?;
             if let Location::Departing(d) = a.location {
                 r.departures.remove(&d);
             }
@@ -1698,8 +1758,9 @@ impl ObjectLayerRegistry {
                     wants,
                     expiry,
                 } => {
-                    r.offer(actor, calls.clone(), wants.clone(), *expiry)?;
+                    r.offer(actor, calls.clone(), wants.clone(), *expiry, height)?;
                 }
+                ObjectLayerTx::CancelOffer { offer } => r.cancel_offer(&actor, *offer)?,
                 ObjectLayerTx::Accept { offer, calls } => {
                     r.accept(actor, *offer, calls, height)?;
                 }

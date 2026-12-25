@@ -1358,6 +1358,7 @@ fn uol_inbound_and_stipend_gates_refuse_sentry_halted_or_refuted_domains() {
             native_id: native_place.clone(),
             location: Location::ObjectLayer,
             holder: Some(Holder::Account(addr(0x77))),
+            next_home_height: 0,
         },
     );
     let native_return = fx.native_id(2);
@@ -1373,6 +1374,7 @@ fn uol_inbound_and_stipend_gates_refuse_sentry_halted_or_refuted_domains() {
                 holder: guest_holder,
             },
             holder: Some(guest_holder),
+            next_home_height: 0,
         },
     );
 

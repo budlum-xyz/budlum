@@ -353,6 +353,7 @@ fn is_uol_home_stipend_tx(tx: &Transaction) -> bool {
             crate::object_layer::ObjectLayerTx::Call { .. }
                 | crate::object_layer::ObjectLayerTx::Offer { .. }
                 | crate::object_layer::ObjectLayerTx::Accept { .. }
+                | crate::object_layer::ObjectLayerTx::CancelOffer { .. }
                 | crate::object_layer::ObjectLayerTx::Depart { .. }
                 | crate::object_layer::ObjectLayerTx::GuestPlace { .. }
         )

@@ -682,6 +682,7 @@ fn offer_accept_runs_both_sides_or_none() {
                 min_amount: 25,
             }],
             100,
+            10,
         )
         .unwrap();
     let before = w.reg.clone();
@@ -746,6 +747,92 @@ fn escape_removes_asset_from_object_layer() {
     assert_eq!(w.reg.record_escape(&p, &YES), Ok(asset));
     assert_eq!(w.reg.unique.get(&asset).unwrap().location, Location::Home);
     assert_eq!(w.reg.unique.get(&asset).unwrap().holder, None);
+}
+
+/// Home events come in the order their submitter likes. A deposit handed in
+/// after the escape that ended it must not place the asset here again.
+#[test]
+fn a_deposit_behind_its_own_escape_is_refused() {
+    let owner = |w: &World| w.fx.address(0x31);
+    let escape = |w: &mut World| {
+        let (to, id) = (owner(w), w.fx.native_id(4));
+        let raw =
+            w.fx.escaped(&w.endpoint, AssetKind::Unique, &w.unique, &id, &to);
+        w.proof(raw)
+    };
+    let deposit = |w: &mut World| {
+        let raw = w.fx.arrive(
+            &w.endpoint,
+            ArriveSpec {
+                kind: AssetKind::Unique,
+                contract: &w.unique,
+                native_id: &w.fx.native_id(4),
+                amount: 1,
+                depositor: &w.fx.address(0x31),
+                recipient: Some(Address([0xa1; 32])),
+            },
+        );
+        w.proof(raw)
+    };
+    let mut w = World::new(HomeVmFamily::Evm);
+    let (first, out, second, out_again) = (
+        deposit(&mut w),
+        escape(&mut w),
+        deposit(&mut w),
+        escape(&mut w),
+    );
+    let asset = w.reg.arrive(&first, &YES).unwrap();
+    // The second stay is over before the hub heard of it.
+    assert_eq!(w.reg.record_escape(&out_again, &YES), Ok(asset));
+    let settled = w.reg.clone();
+    assert_eq!(w.reg.arrive(&second, &YES), Err(Refusal::StaleHomeEvent));
+    // An escape with nothing here to end is kept for when there is.
+    assert_eq!(w.reg.record_escape(&out, &YES), Err(Refusal::AssetNotHere));
+    assert_eq!(w.reg, settled);
+
+    // A deposit in the block of the escape is not known to be the later one.
+    let mut same_block = deposit(&mut w);
+    same_block.home_height = out_again.home_height;
+    assert_eq!(
+        w.reg.arrive(&same_block, &YES),
+        Err(Refusal::StaleHomeEvent)
+    );
+
+    let third = deposit(&mut w);
+    assert_eq!(w.reg.arrive(&third, &YES), Ok(asset));
+    // Nor does the first stay's escape end the third.
+    assert_eq!(
+        w.reg.record_escape(&out, &YES),
+        Err(Refusal::StaleHomeEvent)
+    );
+}
+
+/// An offer is a standing price: its maker takes it back, it has an end, and
+/// after the end it leaves the state.
+#[test]
+fn an_offer_is_cancelled_by_its_maker_and_leaves_when_it_expires() {
+    let longest = crate::object_layer::MAX_OFFER_LIFETIME_BLOCKS;
+    let mut w = World::new(HomeVmFamily::Evm);
+    w.arrive_unique(2, &w.fx.address(0x31), Some(alice()))
+        .unwrap();
+    let calls = vec![w.unique_call(2, alice(), bob())];
+    let offer = |w: &mut World, expiry: u64, height: u64| {
+        w.reg.offer(alice(), calls.clone(), vec![], expiry, height)
+    };
+    assert_eq!(offer(&mut w, 9, 10), Err(Refusal::OfferExpired));
+    assert_eq!(offer(&mut w, 11 + longest, 10), Err(Refusal::OfferTooLong));
+    let id = offer(&mut w, 10 + longest, 10).unwrap();
+    assert_eq!(w.reg.cancel_offer(&bob(), id), Err(Refusal::NotAuthorized));
+    w.reg.cancel_offer(&alice(), id).unwrap();
+    assert_eq!(w.reg.cancel_offer(&alice(), id), Err(Refusal::UnknownOffer));
+    assert_eq!(w.reg.accept(bob(), id, &[], 11), Err(Refusal::UnknownOffer));
+
+    let short = offer(&mut w, 20, 10).unwrap();
+    offer(&mut w, 30, 20).unwrap();
+    assert!(w.reg.offers.contains_key(&short));
+    offer(&mut w, 30, 21).unwrap();
+    assert!(!w.reg.offers.contains_key(&short));
+    assert_eq!(w.reg.offers.len(), 2);
 }
 
 /// The escaped event has a transaction door: without one the asset was out at
