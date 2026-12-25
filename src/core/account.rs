@@ -2207,6 +2207,29 @@ impl AccountState {
         self.duty_lane_signers_for_chain(crate::core::transaction::DEFAULT_CHAIN_ID)
     }
 
+    /// Whether `address` holds a seat as a Full validator: a staked member
+    /// of the validator set whose directory record, if it has one, is of a
+    /// class that holds a seat.
+    #[must_use]
+    pub fn is_full_validator(&self, address: &Address) -> bool {
+        self.validators.get(address).is_some_and(|v| v.stake > 0)
+            && self
+                .validator_directory
+                .get(address)
+                .is_none_or(|r| r.class.holds_seat())
+    }
+
+    /// Every Full validator, for the duty lane's batch rule. Whether one may
+    /// use the lane at all is [`Self::duty_lane_signers_for_chain`].
+    #[must_use]
+    pub fn full_duty_signers(&self) -> std::collections::BTreeSet<Address> {
+        self.validators
+            .keys()
+            .filter(|address| self.is_full_validator(address))
+            .copied()
+            .collect()
+    }
+
     /// Accounts eligible for the mempool's zero-fee validator duty lane on `chain_id`.
     ///
     /// A duty batch pays zero fee only while a live, unslashed, unjailed bond
@@ -2614,7 +2637,7 @@ impl AccountState {
         // carries its own authority.
         match authority {
             TxAuthority::ClaimChecked => {
-                if !tx.claimed_shape_is_canonical() {
+                if !tx.claimed_shape_is_canonical() || !tx.custody_proofs_are_bound() {
                     return Err("claimed transaction carries a witness or a wrong id".into());
                 }
             }
@@ -4076,6 +4099,8 @@ impl AccountState {
         let registry = &mut self.bud;
         registry.expire(epoch);
         registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);
+        let (rewards, pool) = registry.take_payouts();
+        self.pay_custody_rewards(rewards, pool);
         // A handover drawn at this boundary burned the former owner's NFT:
         // it leaves the NFT registry in the same step.
         for (nft, holder) in self.bud.take_nft_burns() {
@@ -4093,6 +4118,26 @@ impl AccountState {
             bud.object(object)
                 .is_some_and(super::super::bud::registry::ObjectEntry::custody_stands)
         });
+    }
+
+    /// Pay what the epoch step settled out of the custody endowment
+    /// account: each holder the rewards its answered audits vested, and the
+    /// Network Security Pool what nobody earned. A payment is never more than
+    /// the account holds, so no atom is made here.
+    fn pay_custody_rewards(&mut self, rewards: BTreeMap<[u8; 32], u64>, pool: u64) {
+        let endowment = crate::bud::fees::custody_endowment_account();
+        let security_pool = crate::tokenomics::reward_pool::reward_pool_account();
+        let payees = rewards
+            .into_iter()
+            .map(|(holder, atoms)| (Address::from(holder), atoms))
+            .chain(std::iter::once((security_pool, pool)));
+        for (payee, atoms) in payees {
+            let paid = atoms.min(self.get_balance(&endowment));
+            if paid > 0 && self.try_add_balance(&payee, paid).is_ok() {
+                let account = self.get_or_create(&endowment);
+                account.balance = account.balance.saturating_sub(paid);
+            }
+        }
     }
 
     /// Install the custody directory built from the validator set, as

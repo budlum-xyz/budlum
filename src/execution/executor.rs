@@ -448,6 +448,25 @@ impl Executor {
         state: &mut AccountState,
         tx: &Transaction,
     ) -> BudlumResult<()> {
+        Self::apply_transaction_in(state, tx, false)
+    }
+
+    /// [`Self::apply_transaction_checked`], for a block whose witness may be
+    /// `pruned`: one this node pruned itself, or one a finality certificate
+    /// covers. Custody answers without their proofs then replay as the
+    /// validators that finalized them checked them.
+    pub(crate) fn apply_transaction_in(
+        state: &mut AccountState,
+        tx: &Transaction,
+        pruned: bool,
+    ) -> BudlumResult<()> {
+        let stripped = pruned && tx.custody_proofs.is_empty();
+        if !stripped && !tx.custody_proofs_are_bound() {
+            return Err(BudlumError::validation(
+                "custody_proofs_missing",
+                "the witness does not carry the custody proofs the body commits to",
+            ));
+        }
         check_transaction_features(tx.chain_id, &tx.tx_type)?;
 
         // The zero address is not a sender: only the canonical genesis
@@ -4602,6 +4621,14 @@ impl Executor {
                         .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?,
                     // The release fee is escrowed for the board members.
                     BudTx::ConsumeGrant { fee_atoms, .. } => *fee_atoms,
+                    // A requested audit pays its holders' fee into the
+                    // reward stream of the next epoch.
+                    BudTx::RequestAudit {
+                        object, segment, ..
+                    } => state
+                        .bud
+                        .request_fee(object, *segment)
+                        .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?,
                     // A listing's bond and a purchase's price go to the
                     // sale escrow.
                     BudTx::ListForSale { bond_atoms, .. } => *bond_atoms,
@@ -4872,15 +4899,25 @@ impl Executor {
                     BudTx::BindNft { nft, object } => plan_party_promotion(state, &tx.from, nft, object, epoch)?,
                     _ => None,
                 };
-                let applied = crate::bud::tx::apply_with_validators_and_nft_owner(
+                let witnessed = crate::bud::tx::apply_with_witness(
                     &mut state.bud,
-                    *tx.from.as_bytes(),
-                    verified_storage_tx,
-                    (tx.chain_id, epoch),
-                    &validator_keys,
-                    verified_nft_owner,
-                    &state.scheme_registry,
-                )
+                    tx.from.as_bytes(),
+                    &verified_storage_tx,
+                    (!stripped).then_some(tx.custody_proofs.as_slice()),
+                    epoch,
+                );
+                let applied = match witnessed {
+                    Some(applied) => applied,
+                    None => crate::bud::tx::apply_with_validators_and_nft_owner(
+                        &mut state.bud,
+                        *tx.from.as_bytes(),
+                        verified_storage_tx,
+                        (tx.chain_id, epoch),
+                        &validator_keys,
+                        verified_nft_owner,
+                        &state.scheme_registry,
+                    ),
+                }
                 .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?;
                 if let Some(plan) = nft_move {
                     state.nft_registry.commit_rebind(plan);
@@ -4907,7 +4944,8 @@ impl Executor {
                     | Applied::PaidFallbackView => pre_storage_fee,
                     Applied::BoundPaying(fee)
                     | Applied::HandedOver(fee)
-                    | Applied::PartyPaid(fee) => fee,
+                    | Applied::PartyPaid(fee)
+                    | Applied::AuditRequested(fee) => fee,
                     _ => 0,
                 };
                 // A board grant's release fee sits in that grant's own
@@ -5576,6 +5614,7 @@ impl Executor {
             transactions,
             block_producer,
             &ClaimSettlement::default(),
+            false,
         )
     }
 
@@ -5586,11 +5625,13 @@ impl Executor {
     /// it is not executed and pays nothing. The claim fee of every other
     /// paying transaction is taken out of its fee before the fee is burned
     /// and split, and goes to the aggregators and the block producer.
+    /// `pruned` is that of [`Self::apply_transaction_in`].
     pub(crate) fn apply_block_candidate_with_claims(
         state: &mut AccountState,
         transactions: &[Transaction],
         block_producer: Option<&Address>,
         claims: &ClaimSettlement,
+        pruned: bool,
     ) -> BudlumResult<()> {
         Self::check_block_contract_gas(transactions)?;
         for (at, tx) in transactions.iter().enumerate() {
@@ -5598,7 +5639,7 @@ impl Executor {
                 continue;
             }
             Self::check_block_transaction_nonce(state, tx)?;
-            Self::apply_transaction_checked(state, tx)?;
+            Self::apply_transaction_in(state, tx, pruned)?;
         }
         Self::finalize_block_with_claims(state, transactions, block_producer, claims)
     }

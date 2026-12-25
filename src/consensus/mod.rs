@@ -583,11 +583,23 @@ pub trait ConsensusEngine: Send + Sync {
         let serialized = serde_json::to_vec(block).map_err(|e| {
             ConsensusError(format!("Failed to serialize block for size check: {e}"))
         })?;
-        if serialized.len() > MAX_BLOCK_SIZE {
+        // A transaction with custody proofs counts in binary
+        // ([`crate::core::transaction::Transaction::block_bytes`]): its JSON
+        // comes out of the sum and its binary length goes in.
+        let mut size = serialized.len();
+        for tx in &block.transactions {
+            if !tx.custody_proofs.is_empty() {
+                let json = serde_json::to_vec(tx).map_err(|e| {
+                    ConsensusError(format!("Failed to serialize a transaction: {e}"))
+                })?;
+                size = size
+                    .saturating_sub(json.len().saturating_add(1))
+                    .saturating_add(tx.block_bytes());
+            }
+        }
+        if size > MAX_BLOCK_SIZE {
             return Err(ConsensusError(format!(
-                "Block too large. Max: {} bytes, Got: {} bytes",
-                MAX_BLOCK_SIZE,
-                serialized.len()
+                "Block too large. Max: {MAX_BLOCK_SIZE} bytes, Got: {size} bytes"
             )));
         }
         Ok(())

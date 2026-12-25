@@ -1,6 +1,6 @@
 //! The custody duty loop: once per new block, the node plans its custody
-//! duties ([`crate::bud::duty::plan`](fn@crate::bud::duty::plan)), signs at most one duty transaction
-//! with the validator account's wallet key and hands it to the pool and to
+//! duties ([`crate::bud::duty::plan`](fn@crate::bud::duty::plan)), signs the duty transactions the
+//! duty lane takes from it with the validator account's wallet key and hands it to the pool and to
 //! the `transactions` topic. A renewal it is the named repairer of is
 //! rebuilt from checked live symbols and pushed to the new holder
 //! (`repair`); one it cannot decode is counted and left for the next
@@ -13,9 +13,7 @@
 //! key on disk is refused by the same rule that refuses a validator key on
 //! disk, and the worker does not start.
 
-use crate::bud::duty::{
-    rebuild_renewal, DutyStep, DutyTask, DutyWorker, RebuiltSegment, RepairJob,
-};
+use crate::bud::duty::{rebuild_renewal, DutyStep, DutyWorker, RebuiltSegment, RepairJob};
 use crate::bud::registry::ObjectKey;
 use crate::bud::repair::{RepairError, REPAIR_HANDOVER_BLOCKS};
 use crate::bud::symbol_protocol::{
@@ -297,16 +295,6 @@ async fn repair(
     Ok(pushed)
 }
 
-/// How many shares and proofs a duty transaction carries, for the metrics.
-const fn counted(task: &DutyTask) -> (u64, u64) {
-    match task {
-        DutyTask::Ack(objects) => (objects.len() as u64, 0),
-        DutyTask::Prove(proofs) => (0, proofs.len() as u64),
-        DutyTask::Reclaim { proofs, .. } => (0, proofs.len() as u64),
-        DutyTask::Repair { .. } => (0, 0),
-    }
-}
-
 /// Run the duty loop for ever: one step per new block, checked every
 /// `slot_ms`.
 pub async fn run(
@@ -361,8 +349,8 @@ pub async fn run(
                 }
             }
         }
-        let step = worker.step(view.height, view.nonce, &view.plan);
-        let DutyStep::Send { tx, nonce } = step else {
+        let step = worker.step(view.height, view.nonce, &view.plan, view.batches);
+        let DutyStep::Send { txs, nonce } = step else {
             continue;
         };
         if !view.duty_signer {
@@ -373,34 +361,29 @@ pub async fn run(
             );
             continue;
         }
-        let first = view
-            .plan
-            .tasks
-            .iter()
-            .find(|t| t.transaction().as_ref() == Some(&*tx))
-            .map_or((0, 0), counted);
-        let mut signed = view.transaction(node, tx, nonce);
-        if let Err(e) = key.sign(&mut signed) {
-            metrics.bud_duty_last_error.set(unix_now());
-            tracing::error!("custody duty: the duty key cannot sign: {e}");
-            continue;
-        }
-        match chain.add_transaction(signed.clone()).await {
-            Ok(()) => {
-                worker.sent(nonce, view.height);
-                metrics.bud_duty_acks_total.inc_by(first.0);
-                metrics.bud_duty_proofs_total.inc_by(first.1);
-                client
-                    .broadcast(
-                        "transactions".to_string(),
-                        NetworkMessage::Transaction(signed),
-                    )
-                    .await;
+        for (at, duty) in (nonce..).zip(&txs) {
+            let mut signed = view.transaction(node, duty, at);
+            if let Err(e) = key.sign(&mut signed) {
+                metrics.bud_duty_last_error.set(unix_now());
+                tracing::error!("custody duty: the duty key cannot sign: {e}");
+                break;
             }
-            Err(e) => {
+            // A refused transaction leaves a nonce gap, so the ones after it
+            // wait for the next plan.
+            if let Err(e) = chain.add_transaction(signed.clone()).await {
                 metrics.bud_duty_last_error.set(unix_now());
                 tracing::warn!("custody duty transaction refused by the pool: {e}");
+                break;
             }
+            worker.sent(at, view.height);
+            metrics.bud_duty_acks_total.inc_by(duty.acks);
+            metrics.bud_duty_proofs_total.inc_by(duty.answers);
+            client
+                .broadcast(
+                    "transactions".to_string(),
+                    NetworkMessage::Transaction(signed),
+                )
+                .await;
         }
     }
 }

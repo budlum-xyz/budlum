@@ -677,7 +677,7 @@ impl BudRegistry {
     /// [`RegistryError::BadRecord`] when the object is not placed under rule
     /// 2, the segment does not exist, or the audit was already asked for.
     pub fn request_audit(&mut self, key: &ObjectKey, segment: u64) -> Result<(), RegistryError> {
-        self.request_fee(key, segment)?;
+        let fee = self.request_fee(key, segment)?;
         if self.book.requests.contains(&(*key, segment)) {
             return Err(RegistryError::BadRecord("this audit is already asked for"));
         }
@@ -685,6 +685,7 @@ impl BudRegistry {
             return Err(RegistryError::BadRecord("the epoch takes no more requests"));
         }
         self.book.requests.insert((*key, segment));
+        self.book.extra = self.book.extra.saturating_add(fee);
         Ok(())
     }
 
@@ -721,12 +722,63 @@ impl BudRegistry {
             .collect()
     }
 
-    /// The open audit `proof` of `key` answers.
-    pub(super) fn sampled_audit(
+    /// `CustodyAnswers`: check the proof of each `(object, segment)` against
+    /// its open audit; the good ones close it. All or nothing. Without
+    /// `proofs` the answers of a finalized block whose witness was pruned
+    /// are replayed. Returns the number answered.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::BadProof`] for an answer without an open audit of
+    /// the holder, an order that is not strictly ascending, or a proof that
+    /// does not verify. The registry is unchanged.
+    pub fn answer_audits(
+        &mut self,
+        holder: &Address,
+        answers: &[(ObjectKey, u64)],
+        proofs: Option<&[CustodyProof]>,
+        epoch: u64,
+    ) -> Result<usize, RegistryError> {
+        let ordered = answers.windows(2).all(|w| matches!(w, [a, b] if a < b));
+        if answers.is_empty()
+            || !ordered
+            || proofs.is_some_and(|proofs| proofs.len() != answers.len())
+        {
+            return Err(RegistryError::BadProof);
+        }
+        let mut hits = Vec::with_capacity(answers.len());
+        for (i, (key, segment)) in answers.iter().enumerate() {
+            let (at, open) = self
+                .sampled_audit(holder, key, *segment)
+                .filter(|(_, a)| epoch <= a.deadline)
+                .ok_or(RegistryError::BadProof)?;
+            let view = self.object_view(key).ok_or(RegistryError::UnknownObject)?;
+            // A share that moved on after the audit opened answers nothing.
+            let owns = view
+                .live_shares(*segment)
+                .iter()
+                .any(|s| s.acked && s.share.validator == *holder);
+            let good = proofs.is_none_or(|p| {
+                p.get(i)
+                    .is_some_and(|proof| view.verify(&open.audit, proof))
+            });
+            if !owns || !good {
+                return Err(RegistryError::BadProof);
+            }
+            hits.push(at);
+        }
+        for at in &hits {
+            self.answered(*at, epoch);
+        }
+        Ok(hits.len())
+    }
+
+    /// The open audit of `segment` of `key` that `holder` answers.
+    fn sampled_audit(
         &self,
         holder: &Address,
         key: &ObjectKey,
-        proof: &CustodyProof,
+        segment: u64,
     ) -> Option<((u64, u32), OpenAudit)> {
         self.local
             .places
@@ -735,7 +787,7 @@ impl BudRegistry {
             .iter()
             .find_map(|at| {
                 let a = self.book.audits.get(at)?;
-                (a.object == *key && a.audit.segment == proof.segment).then_some((
+                (a.object == *key && a.audit.segment == segment).then_some((
                     *at,
                     OpenAudit {
                         audit: a.audit,
@@ -747,7 +799,7 @@ impl BudRegistry {
 
     /// `holder` answered the audit at `at`: its score counts it, its rewards
     /// that waited are its own, and a missed audit of that object is made up.
-    pub(super) fn answered(&mut self, at: (u64, u32), epoch: u64) {
+    fn answered(&mut self, at: (u64, u32), epoch: u64) {
         let Some(row) = self.close_sampled(at) else {
             return;
         };
@@ -1110,30 +1162,24 @@ impl BudRegistry {
     pub fn reclaim_holder(
         &mut self,
         holder: &Address,
-        proofs: &[(ObjectKey, CustodyProof)],
+        proofs: Option<&[CustodyProof]>,
     ) -> Result<usize, RegistryError> {
         let Some(since) = self.book.lost.get(holder).copied() else {
             return Err(RegistryError::BadRepair("only a lost holder reclaims"));
         };
         let challenges = self.return_challenges(holder);
-        if challenges.is_empty() {
-            let empty = self.book.sweep.is_none()
-                && !self.book.held.contains_key(holder)
-                && !self.waiting_on(holder);
-            if !empty {
-                return Err(RegistryError::BadRepair(
-                    "no share of the holder was drawn this epoch",
-                ));
-            }
+        if challenges.is_empty() && !self.owes_nothing(holder) {
+            return Err(RegistryError::BadRepair(
+                "no share of the holder was drawn this epoch",
+            ));
         }
-        if challenges.len() != proofs.len() {
-            return Err(RegistryError::BadProof);
-        }
-        for ((key, audit), (named, proof)) in challenges.iter().zip(proofs) {
-            let good = key == named
-                && self
-                    .object_view(key)
-                    .is_some_and(|view| view.verify(audit, proof));
+        // `None` replays a finalized block whose witness was pruned.
+        if let Some(proofs) = proofs {
+            let good = challenges.len() == proofs.len()
+                && challenges.iter().zip(proofs).all(|((key, audit), proof)| {
+                    self.object_view(key)
+                        .is_some_and(|view| view.verify(audit, proof))
+                });
             if !good {
                 return Err(RegistryError::BadProof);
             }
@@ -1156,6 +1202,14 @@ impl BudRegistry {
             self.take_back(&key, holder);
         }
         Ok(challenges.len())
+    }
+
+    /// Whether every share the lost `holder` had went to somebody else.
+    #[must_use]
+    pub fn owes_nothing(&self, holder: &Address) -> bool {
+        self.book.sweep.is_none()
+            && !self.book.held.contains_key(holder)
+            && !self.waiting_on(holder)
     }
 
     fn waiting_on(&self, holder: &Address) -> bool {
@@ -1362,7 +1416,7 @@ impl BudRegistry {
 
     /// `amount` is `holder`'s: it enters its credit and is paid out with the
     /// epoch step.
-    fn vest(&mut self, holder: Address, amount: u64) {
+    pub(super) fn vest(&mut self, holder: Address, amount: u64) {
         CustodyBook::put(&mut self.custody_credits, holder, amount);
         CustodyBook::put(&mut self.book.payable, holder, amount);
     }
@@ -1518,11 +1572,6 @@ impl BudRegistry {
             std::mem::take(&mut self.book.payable),
             std::mem::take(&mut self.book.pool_due),
         )
-    }
-
-    /// Put `amount` paid for a requested audit into the next epoch's unlock.
-    pub(crate) fn endow(&mut self, amount: u64) {
-        self.book.extra = self.book.extra.saturating_add(amount);
     }
 
     // ---- epoch acknowledgments ---------------------------------------------

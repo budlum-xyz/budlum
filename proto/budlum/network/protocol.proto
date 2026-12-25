@@ -255,6 +255,9 @@ message ProtoTransaction {
     // The proofs of a proof-carrying transaction (binding proofs and fact
     // ids), bincode-encoded; empty when it carries none.
     bytes proofs = 18;
+    // The custody proofs of the witness (`Transaction::custody_proofs`),
+    // bincode-encoded; empty when the transaction carries none.
+    bytes custody_proofs = 19;
 }
 
 // A t-of-n owner set and the signatures authorizing one transaction.

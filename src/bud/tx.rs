@@ -344,6 +344,43 @@ pub enum BudTx {
         /// The record key.
         record: [u8; 32],
     },
+    /// Custody rule 2: the signer has every share `epoch` placed on it, but
+    /// for those of the objects in `except`. Sent again with a shorter list
+    /// once more arrived. Signed by the holder.
+    CustodyAckEpoch {
+        /// The epoch that placed the shares.
+        epoch: u64,
+        /// The objects it does not have whole, strictly ascending, at most
+        /// [`super::registry::MAX_ACK_EXCEPTIONS`].
+        except: Vec<ObjectKey>,
+    },
+    /// Custody rule 2: answer open audits. The proofs travel in the
+    /// transaction's witness, one for each answer and in its order. Signed
+    /// by the holder.
+    CustodyAnswers {
+        /// The `(object, segment)` of each audit, strictly ascending.
+        answers: Vec<(ObjectKey, u64)>,
+        /// [`crate::core::transaction::custody_proofs_digest`] of the
+        /// proofs.
+        proofs_digest: [u8; 32],
+    },
+    /// Custody rule 2: a holder lost in every object proves the shares this
+    /// epoch's seed drew and comes back. The proofs travel in the witness.
+    /// Signed by the holder.
+    ReclaimHolder {
+        /// The digest of the proofs, in challenge order.
+        proofs_digest: [u8; 32],
+    },
+    /// Custody rule 2: have every holder of a segment audited with the next
+    /// epoch's seed, for `audit.request_fee` a holder. Signed by anyone.
+    RequestAudit {
+        /// The object.
+        object: ObjectKey,
+        /// The segment.
+        segment: u64,
+        /// The most the signer pays, in atoms.
+        max_fee: u64,
+    },
 }
 
 /// What an applied transaction did.
@@ -412,6 +449,11 @@ pub enum Applied {
     /// NFT bound to another account's public object; the share it paid
     /// into that object's endowment.
     BoundPaying(u64),
+    /// An epoch's first shares were acknowledged: the number of objects.
+    EpochAcked(usize),
+    /// A segment's audit was asked for; the fee it pays into the Custody
+    /// Endowment.
+    AuditRequested(u64),
 }
 
 /// Apply a transaction governance decided: a passed two-lane vote with LDF
@@ -465,6 +507,36 @@ pub fn apply(
     )
 }
 
+/// Apply a transaction whose custody proofs travel in its witness. `None`
+/// for `proofs` replays a block whose witness was pruned after finality: the
+/// validators that finalized it checked the proofs, and the state root
+/// checks the replay. `None` back: `tx` takes no such witness.
+///
+/// # Errors
+///
+/// The [`RegistryError`] of the refused step; the registry is unchanged.
+pub fn apply_with_witness(
+    registry: &mut BudRegistry,
+    signer: &Address,
+    tx: &BudTx,
+    proofs: Option<&[CustodyProof]>,
+    epoch: u64,
+) -> Option<Result<Applied, RegistryError>> {
+    match tx {
+        BudTx::CustodyAnswers { answers, .. } => Some(
+            registry
+                .answer_audits(signer, answers, proofs, epoch)
+                .map(Applied::Proved),
+        ),
+        BudTx::ReclaimHolder { .. } => Some(
+            registry
+                .reclaim_holder(signer, proofs)
+                .map(Applied::Reclaimed),
+        ),
+        _ => None,
+    }
+}
+
 /// Apply one transaction signed by `signer` at `epoch` on `chain_id`,
 /// supplying the active consensus disabled signature profile validator key directory and, for
 /// `BindNft`, the chain-verified owner of the referenced NFT id.
@@ -508,6 +580,26 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::ReclaimShare { object, proofs } => registry
             .reclaim(&signer, &object, &proofs)
             .map(Applied::Reclaimed),
+        BudTx::CustodyAckEpoch { epoch, except } => registry
+            .ack_epoch(&signer, epoch, except)
+            .map(Applied::EpochAcked),
+        // Their proofs are in the witness: the executor hands them over
+        // through [`apply_with_witness`].
+        BudTx::CustodyAnswers { .. } | BudTx::ReclaimHolder { .. } => Err(RegistryError::BadProof),
+        BudTx::RequestAudit {
+            object,
+            segment,
+            max_fee,
+        } => {
+            let fee = registry.request_fee(&object, segment)?;
+            if fee > max_fee {
+                return Err(RegistryError::BadRecord(
+                    "the audit costs more than the signed bound",
+                ));
+            }
+            registry.request_audit(&object, segment)?;
+            Ok(Applied::AuditRequested(fee))
+        }
         BudTx::BindNft { nft, object } => {
             // A reference to another account's public object pays its
             // share into that object's endowment.

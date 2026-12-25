@@ -15,6 +15,12 @@
 //! 4. [`DutyTask::Repair`]: the renewals this node rebuilds at this height,
 //!    the segment closest to its fault ceiling first.
 //!
+//! Under custody rule 2 the same duties have shorter transactions: a
+//! `CustodyAckEpoch` for everything an epoch placed on the node, sent once
+//! it is whole or half the acknowledgment window passed, and again when more
+//! arrived; `CustodyAnswers` in as many batches as the node may have pending;
+//! and one `ReclaimHolder` for a node lost in every object.
+//!
 //! Every transaction a task builds is cut to fit the duty lane's share of
 //! one block ([`crate::mempool::duty_lane::block_bytes`]), with room left
 //! for the signature.
@@ -23,12 +29,22 @@ use super::super::custody::{prove_stored, Audit, CustodyProof};
 use super::super::holdings::{LiveShare, Renewal};
 use super::super::maintenance::{prioritize_shrink_repairs, SegmentRisk};
 use super::super::placement::Class;
-use super::super::registry::{Address, BudRegistry, ObjectKey, MAX_ACK_BATCH};
+use super::super::registry::{Address, BudRegistry, ObjectKey, MAX_ACK_BATCH, MAX_ACK_EXCEPTIONS};
 use super::super::repair::assign_repairer;
 use super::super::symbol_protocol::VerifiedSymbolItem;
 use super::super::tx::BudTx;
-use crate::core::transaction::{Transaction, TransactionType};
+use crate::consensus::budget::MAX_TX_BYTES;
+use crate::core::transaction::{
+    custody_proofs_digest, Transaction, TransactionType, MAX_CUSTODY_PROOFS_PER_TX,
+};
 use crate::mempool::duty_lane;
+
+/// One `(object, segment)` of a `CustodyAnswers` body.
+const ANSWER_BYTES: u64 = 40;
+/// What a signed answer batch takes beside its answers and proofs: an
+/// ML-DSA-87 key and signature, or a policy witness of several, and the
+/// fixed fields.
+const SIGNED_BODY_BYTES: usize = 32 * 1024;
 
 /// The most proofs one `CustodyProofBatch` carries.
 const MAX_PROOFS_PER_BATCH: usize = 256;
@@ -49,6 +65,20 @@ pub trait ShareStore {
 pub enum DutyTask {
     /// Answer open audits.
     Prove(Vec<(ObjectKey, CustodyProof)>),
+    /// Answer open audits under rule 2: `(object, segment)` with its proof,
+    /// strictly ascending. The proofs travel in the witness.
+    Answer(Vec<((ObjectKey, u64), CustodyProof)>),
+    /// Come back from being lost in every object.
+    Return(Vec<CustodyProof>),
+    /// Acknowledge what `epoch` placed on the node, but for `except`.
+    AckEpoch {
+        /// The epoch.
+        epoch: u64,
+        /// The objects the node does not have whole, strictly ascending.
+        except: Vec<ObjectKey>,
+        /// The objects it does.
+        whole: usize,
+    },
     /// Answer the reclaim challenges of an object the node is lost in.
     Reclaim {
         /// The object.
@@ -83,7 +113,48 @@ impl DutyTask {
             Self::Ack(objects) => Some(BudTx::CustodyAckBatch {
                 objects: objects.clone(),
             }),
+            Self::Answer(answers) => Some(BudTx::CustodyAnswers {
+                answers: answers.iter().map(|(at, _)| *at).collect(),
+                proofs_digest: custody_proofs_digest(&self.proofs()),
+            }),
+            Self::Return(proofs) => Some(BudTx::ReclaimHolder {
+                proofs_digest: custody_proofs_digest(proofs),
+            }),
+            Self::AckEpoch { epoch, except, .. } => Some(BudTx::CustodyAckEpoch {
+                epoch: *epoch,
+                except: except.clone(),
+            }),
             Self::Repair { .. } => None,
+        }
+    }
+
+    /// Its transaction with the witness it needs and what it settles.
+    #[must_use]
+    pub fn send(&self) -> Option<super::DutySend> {
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let (acks, answers) = match self {
+            Self::Ack(objects) => (count(objects.len()), 0),
+            Self::AckEpoch { whole, .. } => (count(*whole), 0),
+            Self::Prove(proofs) => (0, count(proofs.len())),
+            Self::Answer(answers) => (0, count(answers.len())),
+            Self::Reclaim { proofs, .. } | Self::Return(proofs) => (0, count(proofs.len())),
+            Self::Repair { .. } => (0, 0),
+        };
+        self.transaction().map(|tx| super::DutySend {
+            tx,
+            proofs: self.proofs(),
+            acks,
+            answers,
+        })
+    }
+
+    /// The proofs its transaction carries in the witness.
+    #[must_use]
+    pub fn proofs(&self) -> Vec<CustodyProof> {
+        match self {
+            Self::Answer(answers) => answers.iter().map(|(_, proof)| proof.clone()).collect(),
+            Self::Return(proofs) => proofs.clone(),
+            _ => Vec::new(),
         }
     }
 }
@@ -113,6 +184,9 @@ pub struct DutyAt {
     pub blocks_per_epoch: u64,
     /// The duty lane's share of one block, in bytes.
     pub lane_bytes: usize,
+    /// Duty transactions the node may have pending at once
+    /// ([`duty_lane::batches_per_window`]).
+    pub batches: usize,
 }
 
 /// The bytes `tx` costs a block before it is signed.
@@ -148,6 +222,30 @@ fn cut<T: Clone>(items: &[T], lane_bytes: usize, build: impl Fn(Vec<T>) -> BudTx
         n /= 2;
     }
     Vec::new()
+}
+
+/// The longest prefix of `answers` whose signed transaction fits the lane,
+/// by halving; its binary size counts body and witness.
+fn cut_answers(
+    answers: &[((ObjectKey, u64), CustodyProof)],
+    lane_bytes: usize,
+) -> &[((ObjectKey, u64), CustodyProof)] {
+    let mut n = answers.len().min(MAX_CUSTODY_PROOFS_PER_TX);
+    while n > 0 {
+        let Some(prefix) = answers.get(..n) else {
+            return &[];
+        };
+        let bytes = prefix.iter().fold(0u64, |sum, (_, proof)| {
+            sum.saturating_add(ANSWER_BYTES)
+                .saturating_add(bincode::serialized_size(proof).unwrap_or(u64::MAX))
+        });
+        let size = usize::try_from(bytes).unwrap_or(usize::MAX);
+        if size.saturating_add(SIGNED_BODY_BYTES) <= lane_bytes.min(MAX_TX_BYTES) {
+            return prefix;
+        }
+        n /= 2;
+    }
+    &[]
 }
 
 /// The ESI an audit position names among `node`'s shares of its segment.
@@ -226,6 +324,7 @@ fn repairer_for(
                 && s.share.class == Class::Full
                 && s.share.validator != renewal.replaces
                 && obj.custody.flag(&s.share.validator).is_none()
+                && !view.lost(&s.share.validator)
         })
         .map(|s| s.share.validator)
         .collect();
@@ -260,6 +359,11 @@ pub fn plan(registry: &BudRegistry, store: &dyn ShareStore, at: &DutyAt) -> Duty
         .filter(|(_, _, deadline)| *deadline >= at.epoch)
         .collect();
     audits.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let (sampled, audits): (Vec<_>, Vec<_>) = audits.into_iter().partition(|(object, _, _)| {
+        registry
+            .object(object)
+            .is_some_and(|o| o.custody.uneven.is_some())
+    });
     let mut proofs = Vec::new();
     for (object, audit, _) in &audits {
         match answer(registry, store, object, &node, audit) {
@@ -273,6 +377,37 @@ pub fn plan(registry: &BudRegistry, store: &dyn ShareStore, at: &DutyAt) -> Duty
     });
     if !proofs.is_empty() {
         out.tasks.push(DutyTask::Prove(proofs));
+    }
+
+    let mut answers = Vec::new();
+    for (object, audit, _) in &sampled {
+        match answer(registry, store, object, &node, audit) {
+            Some(proof) => answers.push(((*object, audit.segment), proof)),
+            None => out.unanswerable = out.unanswerable.saturating_add(1),
+        }
+    }
+    // The nearest deadlines fill the first batch; inside one the chain wants
+    // the answers in order.
+    let mut rest = answers.as_slice();
+    for _ in 0..at.batches.max(1) {
+        let batch = cut_answers(rest, at.lane_bytes);
+        rest = rest.get(batch.len()..).unwrap_or_default();
+        if batch.is_empty() {
+            break;
+        }
+        let mut batch = batch.to_vec();
+        batch.sort_by_key(|(at, _)| *at);
+        out.tasks.push(DutyTask::Answer(batch));
+    }
+    if registry.is_lost_everywhere(&node) {
+        let challenges = registry.return_challenges(&node);
+        let proofs: Option<Vec<CustodyProof>> = challenges
+            .iter()
+            .map(|(object, c)| answer(registry, store, object, &node, c))
+            .collect();
+        if let Some(proofs) = proofs.filter(|p| !p.is_empty() || registry.owes_nothing(&node)) {
+            out.tasks.push(DutyTask::Return(proofs));
+        }
     }
 
     // 2. Reclaims and 3. acknowledgments.
@@ -310,6 +445,29 @@ pub fn plan(registry: &BudRegistry, store: &dyn ShareStore, at: &DutyAt) -> Duty
     });
     if !whole.is_empty() {
         out.tasks.push(DutyTask::Ack(whole));
+    }
+
+    let half = registry.params().ack_deadline_epochs().div_ceil(2);
+    for (epoch, objects, said) in registry.epochs_to_ack(&node) {
+        let mut except: Vec<ObjectKey> = objects
+            .iter()
+            .filter(|object| {
+                let shares = registry.holder_shares(object, &node);
+                !shares.is_empty() && !holds_whole(store, object, &shares)
+            })
+            .copied()
+            .collect();
+        out.withheld = out.withheld.saturating_add(except.len());
+        except.truncate(MAX_ACK_EXCEPTIONS);
+        let late = at.epoch.saturating_sub(epoch) >= half;
+        let news = said.as_ref().is_none_or(|said| except.len() < said.len());
+        if news && (except.is_empty() || late) {
+            out.tasks.push(DutyTask::AckEpoch {
+                epoch,
+                whole: objects.len() - except.len(),
+                except,
+            });
+        }
     }
 
     // 4. Repairs this node owes at this height, the segment with the

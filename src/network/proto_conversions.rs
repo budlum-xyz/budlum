@@ -862,6 +862,12 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 bincode::serialize(&tx.proofs)
                     .unwrap_or_else(|_| b"budlum/serialize-failed/proofs".to_vec())
             },
+            custody_proofs: if tx.custody_proofs.is_empty() {
+                Vec::new()
+            } else {
+                bincode::serialize(&tx.custody_proofs)
+                    .unwrap_or_else(|_| b"budlum/serialize-failed/custody-proofs".to_vec())
+            },
             signer_public_key: tx.signer_public_key.clone(),
             authorization: tx
                 .authorization
@@ -1293,6 +1299,17 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     .with_limit(crate::consensus::budget::MAX_TX_BYTES as u64)
                     .deserialize(&proto.proofs)
                     .map_err(|e| format!("Invalid transaction proofs: {e}"))?
+            };
+        let custody_proofs: Vec<crate::bud::custody::CustodyProof> =
+            if proto.custody_proofs.is_empty() {
+                Vec::new()
+            } else {
+                use bincode::Options;
+                bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .with_limit(crate::consensus::budget::MAX_TX_BYTES as u64)
+                    .deserialize(&proto.custody_proofs)
+                    .map_err(|e| format!("Invalid transaction custody proofs: {e}"))?
             };
         if proofs.len() > crate::settlement::binding_proof::MAX_PROOFS_PER_TX {
             return Err(format!(
@@ -2247,6 +2264,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             auth_claim,
             claim_refs,
             proofs,
+            custody_proofs,
         })
     }
 }
@@ -3759,6 +3777,7 @@ mod tests {
             authorization: None,
             auth_claim: Vec::new(),
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
 
@@ -3810,6 +3829,7 @@ mod tests {
             authorization: None,
             auth_claim: Vec::new(),
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         assert!(Transaction::try_from(proto.clone()).is_err());

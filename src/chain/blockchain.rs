@@ -1209,6 +1209,7 @@ impl Blockchain {
         let mut mempool = Mempool::new(mempool_config);
         mempool.sync_scheme_registry(&state.scheme_registry);
         mempool.sync_duty_validators(state.duty_lane_signers_for_chain(chain_id));
+        mempool.sync_full_validators(state.full_duty_signers());
         if let Some(ref store) = storage {
             if let Ok(txs) = store.load_mempool_txs() {
                 let count = txs.len();
@@ -5690,6 +5691,7 @@ impl Blockchain {
             let mut probe = self.mempool.clone();
             probe.sync_scheme_registry(&self.state.scheme_registry);
             probe.sync_duty_validators(self.active_duty_validators());
+            probe.sync_full_validators(self.state.full_duty_signers());
             if let Err(err) = probe.add_transaction(tx.clone()) {
                 let reason = match err {
                     crate::mempool::pool::MempoolError::PoolFull => "pool_full",
@@ -6011,7 +6013,7 @@ impl Blockchain {
     /// The JSON bytes one transaction takes in a block, separator included:
     /// the measure the block size limit of consensus uses.
     fn transaction_block_bytes(tx: &Transaction) -> usize {
-        serde_json::to_vec(tx).map_or(usize::MAX, |bytes| bytes.len().saturating_add(1))
+        tx.block_bytes()
     }
 
     /// The transaction byte budget of a block: the block size limit less
@@ -6147,8 +6149,7 @@ impl Blockchain {
                 // between array entries. An unserializable transaction can
                 // never enter a valid block; treat it as infinitely large
                 // here and let the discard scan below deal with it.
-                let tx_bytes = serde_json::to_vec(tx)
-                    .map_or(usize::MAX, |bytes| bytes.len().saturating_add(1));
+                let tx_bytes = tx.block_bytes();
                 if block_bytes.saturating_add(tx_bytes) > tx_byte_budget {
                     continue;
                 }
@@ -6676,6 +6677,10 @@ impl Blockchain {
             &block.transactions,
             block.producer.as_ref(),
             &claim_fees,
+            // Every caller checked the witnesses of a block that carries
+            // them; a block without them is one this node pruned or a
+            // certificate covers.
+            true,
         )
         .map_err(|e| format!("Failed to apply block: {e}"))?;
         Self::apply_hcle_reveal(&mut next_state, block)?;
@@ -7311,6 +7316,8 @@ impl Blockchain {
         );
         self.mempool
             .sync_duty_validators(self.active_duty_validators());
+        self.mempool
+            .sync_full_validators(self.state.full_duty_signers());
         self.emit_chain_metrics();
         self.emit_tx_processed(block.transactions.len() as u64);
         self.emit_applied_tx_metrics(&block.transactions, ai_outcomes_before);
@@ -7334,6 +7341,8 @@ impl Blockchain {
             .sync_scheme_registry(&self.state.scheme_registry);
         self.mempool
             .sync_duty_validators(self.active_duty_validators());
+        self.mempool
+            .sync_full_validators(self.state.full_duty_signers());
         self.mempool
             .add_transaction(transaction.clone())
             .map_err(|e| format!("Mempool error: {e:?}"))?;
@@ -7371,6 +7380,8 @@ impl Blockchain {
             .sync_scheme_registry(&self.state.scheme_registry);
         self.mempool
             .sync_duty_validators(self.active_duty_validators());
+        self.mempool
+            .sync_full_validators(self.state.full_duty_signers());
         self.mempool.add_transaction_bundle(transactions.clone())?;
         if let Some(ref store) = self.storage {
             for transaction in &transactions {
@@ -7812,7 +7823,7 @@ impl Blockchain {
                     return Err(format!("Invalid transaction at index {i}: {e}"));
                 }
             }
-            if let Err(e) = Executor::apply_transaction_checked(&mut temp_state, tx) {
+            if let Err(e) = Executor::apply_transaction_in(&mut temp_state, tx, witness_pruned) {
                 return Err(format!("Failed to apply transaction at index {i}: {e}"));
             }
         }
@@ -8156,14 +8167,13 @@ impl Blockchain {
                         )
                     })?;
                 }
-                Executor::apply_transaction_checked(&mut projected, transaction).map_err(
-                    |error| {
+                Executor::apply_transaction_in(&mut projected, transaction, witness_pruned)
+                    .map_err(|error| {
                         format!(
                             "Candidate transaction {} at block {} cannot execute: {}",
                             tx_index, block.index, error
                         )
-                    },
-                )?;
+                    })?;
             }
 
             let mut next_state =
@@ -8639,6 +8649,8 @@ impl Blockchain {
             .sync_scheme_registry(&self.state.scheme_registry);
         self.mempool
             .sync_duty_validators(self.active_duty_validators());
+        self.mempool
+            .sync_full_validators(self.state.full_duty_signers());
         for tx in new_pending {
             let _ = self.mempool.add_transaction(tx);
         }
@@ -11220,6 +11232,8 @@ pub struct DutyView {
     pub fee: u64,
     /// The node's duties at this block.
     pub plan: crate::bud::duty::DutyPlan,
+    /// Duty transactions the node may have pending at once.
+    pub batches: usize,
     /// The renewals this node rebuilds at this block, each with the
     /// verified symbols of its own share of the segment.
     pub repairs: Vec<(
@@ -11235,10 +11249,10 @@ impl DutyView {
     pub fn transaction(
         &self,
         node: Address,
-        duty: Box<crate::bud::tx::BudTx>,
+        duty: &crate::bud::duty::DutySend,
         nonce: u64,
     ) -> Transaction {
-        Transaction::new_with_chain_id(
+        let mut tx = Transaction::new_with_chain_id(
             node,
             Address::zero(),
             0,
@@ -11246,8 +11260,10 @@ impl DutyView {
             nonce,
             Vec::new(),
             self.chain_id,
-            crate::core::transaction::TransactionType::Bud(duty),
-        )
+            crate::core::transaction::TransactionType::Bud(Box::new(duty.tx.clone())),
+        );
+        tx.custody_proofs.clone_from(&duty.proofs);
+        tx
     }
 }
 
@@ -11268,6 +11284,9 @@ impl Blockchain {
             height,
             blocks_per_epoch: crate::core::chain_config::epoch_len_for_chain_id(self.chain_id),
             lane_bytes: crate::mempool::pool::DEFAULT_DUTY_BLOCK_BYTES,
+            batches: crate::mempool::duty_lane::batches_per_window(
+                self.state.is_full_validator(node),
+            ),
         };
         let plan = crate::bud::duty::plan(&self.state.bud, &store, &at);
         let repairs = plan
@@ -11291,6 +11310,7 @@ impl Blockchain {
             duty_signer: self.active_duty_validators().contains(node),
             fee: self.state.base_fee,
             plan,
+            batches: at.batches,
             repairs,
         }
     }

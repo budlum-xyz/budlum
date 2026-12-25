@@ -897,6 +897,40 @@ pub struct Transaction {
     /// the stored record so the reader runs into the next one.
     #[serde(default, deserialize_with = "deserialize_bounded_proofs")]
     pub proofs: Vec<crate::settlement::binding_proof::ProofAttachment>,
+    /// The custody proofs a `CustodyAnswers` or `ReclaimHolder` answers
+    /// with, one for each answer. Witness, like the signature: the body
+    /// commits to them by `proofs_digest`, a node drops them after finality
+    /// and an archive keeps them.
+    #[serde(default, deserialize_with = "deserialize_bounded_custody_proofs")]
+    pub custody_proofs: Vec<crate::bud::custody::CustodyProof>,
+}
+
+/// The most custody proofs one transaction carries in its witness.
+pub const MAX_CUSTODY_PROOFS_PER_TX: usize = 256;
+
+fn deserialize_bounded_custody_proofs<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::bud::custody::CustodyProof>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, crate::bud::custody::CustodyProof, MAX_CUSTODY_PROOFS_PER_TX>(
+        deserializer,
+    )
+}
+
+/// The digest a transaction body commits to its custody proofs with.
+#[must_use]
+pub fn custody_proofs_digest(proofs: &[crate::bud::custody::CustodyProof]) -> [u8; 32] {
+    let mut bytes = Vec::new();
+    for proof in proofs {
+        encode_bud_proof(proof, &mut bytes);
+    }
+    crate::core::hash::hash_fields_bytes(&[
+        TX_CUSTODY_PROOFS_TAG,
+        &(proofs.len() as u64).to_le_bytes(),
+        &bytes,
+    ])
 }
 
 fn deserialize_bounded_proofs<'de, D>(
@@ -1018,7 +1052,13 @@ pub struct TxWitness {
     /// The V6 owner signatures, empty for other versions.
     #[serde(deserialize_with = "deserialize_bounded_signatures")]
     pub authorization_signatures: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The custody proofs the body's `proofs_digest` commits to.
+    #[serde(skip)]
+    pub custody_proofs: Vec<crate::bud::custody::CustodyProof>,
 }
+
+/// Follows the witness of a transaction with custody proofs, before them.
+const CUSTODY_WITNESS_MARKER: u8 = 0x02;
 
 /// Follows the serialized witness of a claimed transaction, before its claim
 /// digest.
@@ -1028,6 +1068,7 @@ const CLAIMED_WITNESS_MARKER: u8 = 0x01;
 /// signing hash.
 const TX_CLAIM_REFS_TAG: &[u8] = b"BDLM_TX_CLAIM_REFS_V1";
 const TX_PROOFS_TAG: &[u8] = b"BDLM_TX_PROOFS_V1";
+const TX_CUSTODY_PROOFS_TAG: &[u8] = b"BDLM_TX_CUSTODY_PROOFS_V1";
 
 /// The domain tag of a witness hash.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
@@ -1051,6 +1092,9 @@ impl TxWitness {
         for (key, sig) in &self.authorization_signatures {
             put(key);
             put(sig);
+        }
+        if !self.custody_proofs.is_empty() {
+            put(&custody_proofs_digest(&self.custody_proofs));
         }
         hasher.finalize().into()
     }
@@ -1279,6 +1323,7 @@ impl Transaction {
             tx_type,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         tx.hash = tx.calculate_hash();
@@ -1325,6 +1370,7 @@ impl Transaction {
             tx_type: TransactionType::Transfer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         tx.hash = tx.calculate_hash();
@@ -1538,6 +1584,13 @@ impl Transaction {
             bytes.push(CLAIMED_WITNESS_MARKER);
             bytes.extend_from_slice(claim);
         }
+        if !self.custody_proofs.is_empty() {
+            bytes.push(CUSTODY_WITNESS_MARKER);
+            bytes.extend_from_slice(&(self.custody_proofs.len() as u64).to_le_bytes());
+            for proof in &self.custody_proofs {
+                encode_bud_proof(proof, &mut bytes);
+            }
+        }
         bytes
     }
 
@@ -1580,7 +1633,56 @@ impl Transaction {
                 .as_ref()
                 .map(|a| a.signatures.clone())
                 .unwrap_or_default(),
+            custody_proofs: self.custody_proofs.clone(),
         }
+    }
+
+    /// The digest and the number of custody proofs the body commits to;
+    /// `None` for a transaction that takes no custody proof.
+    #[must_use]
+    pub fn committed_custody_proofs(&self) -> Option<([u8; 32], Option<usize>)> {
+        use crate::bud::tx::BudTx;
+        let TransactionType::Bud(payload) = &self.tx_type else {
+            return None;
+        };
+        match payload.as_ref() {
+            BudTx::CustodyAnswers {
+                answers,
+                proofs_digest,
+            } => Some((*proofs_digest, Some(answers.len()))),
+            BudTx::ReclaimHolder { proofs_digest } => Some((*proofs_digest, None)),
+            _ => None,
+        }
+    }
+
+    /// Whether the witness carries exactly the custody proofs the body
+    /// commits to: none for a transaction that commits to none.
+    #[must_use]
+    pub fn custody_proofs_are_bound(&self) -> bool {
+        match self.committed_custody_proofs() {
+            Some((digest, count)) => {
+                count.is_none_or(|n| n == self.custody_proofs.len())
+                    && digest == custody_proofs_digest(&self.custody_proofs)
+            }
+            None => self.custody_proofs.is_empty(),
+        }
+    }
+
+    /// The bytes this transaction costs a block, by the block size rule: its
+    /// JSON and the byte between two entries. One with custody proofs is
+    /// counted in binary, body and witness, as it travels and is stored: a
+    /// proof in JSON is more than three times its size. A transaction that
+    /// does not serialize never enters a block and counts as infinite.
+    #[must_use]
+    pub fn block_bytes(&self) -> usize {
+        let bytes = if self.custody_proofs.is_empty() {
+            serde_json::to_vec(self).map(|b| b.len()).ok()
+        } else {
+            bincode::serialized_size(self)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+        };
+        bytes.map_or(usize::MAX, |n| n.saturating_add(1))
     }
 
     /// Split into the body and its witness. The body keeps the transaction id
@@ -1590,6 +1692,7 @@ impl Transaction {
         let witness = self.witness();
         self.signer_public_key = Vec::new();
         self.signature = None;
+        self.custody_proofs = Vec::new();
         if let Some(auth) = &mut self.authorization {
             auth.signatures = Vec::new();
         }
@@ -1606,6 +1709,7 @@ impl Transaction {
         } else {
             Some(witness.signature)
         };
+        self.custody_proofs = witness.custody_proofs;
         if let Some(auth) = &mut self.authorization {
             auth.signatures = witness.authorization_signatures;
         }
@@ -1634,6 +1738,10 @@ impl Transaction {
             && self.signature_version != SIGNATURE_VERSION_V4
             && !canonical_genesis
         {
+            return false;
+        }
+        if !self.custody_proofs_are_bound() {
+            debug!("TX witness does not carry the custody proofs its body commits to");
             return false;
         }
         if self.hash != self.calculate_hash() {
@@ -4670,6 +4778,40 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
         BudTx::LeavePartyRecord { record } => {
             put_u8(out, 36);
             put_fixed(out, record);
+        }
+        BudTx::CustodyAckEpoch { epoch, except } => {
+            put_u8(out, 44);
+            put_u64(out, *epoch);
+            put_u64(out, except.len() as u64);
+            for object in except {
+                put_fixed(out, object);
+            }
+        }
+        BudTx::CustodyAnswers {
+            answers,
+            proofs_digest,
+        } => {
+            put_u8(out, 45);
+            put_u64(out, answers.len() as u64);
+            for (object, segment) in answers {
+                put_fixed(out, object);
+                put_u64(out, *segment);
+            }
+            put_fixed(out, proofs_digest);
+        }
+        BudTx::ReclaimHolder { proofs_digest } => {
+            put_u8(out, 46);
+            put_fixed(out, proofs_digest);
+        }
+        BudTx::RequestAudit {
+            object,
+            segment,
+            max_fee,
+        } => {
+            put_u8(out, 47);
+            put_fixed(out, object);
+            put_u64(out, *segment);
+            put_u64(out, *max_fee);
         }
     }
 }

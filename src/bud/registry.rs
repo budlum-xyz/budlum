@@ -5866,13 +5866,12 @@ impl BudRegistry {
         epoch: u64,
     ) -> Result<usize, RegistryError> {
         let mut hits: BTreeSet<ObjectKey> = BTreeSet::new();
-        let mut sampled: BTreeSet<(u64, u32)> = BTreeSet::new();
         for (key, proof) in proofs {
             let obj = self.objects.get(key).ok_or(RegistryError::UnknownObject)?;
-            let by_segment = self.sampled_audit(holder, key, proof);
-            let open = by_segment
-                .map(|(_, a)| a)
-                .or_else(|| obj.custody.audits.get(holder).copied())
+            let open = obj
+                .custody
+                .audits
+                .get(holder)
                 .filter(|a| epoch <= a.deadline)
                 .ok_or(RegistryError::BadProof)?;
             let view = self.view(obj).ok_or(RegistryError::BadProof)?;
@@ -5883,16 +5882,9 @@ impl BudRegistry {
                     && u64::from(proof.esi)
                         < u64::from(s.share.first_esi) + u64::from(s.share.symbols)
             });
-            let fresh = match by_segment {
-                Some((at, _)) => sampled.insert(at),
-                None => hits.insert(*key),
-            };
-            if !fresh || !owns || !view.verify(&open.audit, proof) {
+            if !hits.insert(*key) || !owns || !view.verify(&open.audit, proof) {
                 return Err(RegistryError::BadProof);
             }
-        }
-        for at in &sampled {
-            self.answered(*at, epoch);
         }
         for key in &hits {
             if let Some(obj) = self.objects.get_mut(key) {
@@ -5907,7 +5899,7 @@ impl BudRegistry {
                 }
             }
         }
-        Ok(hits.len() + sampled.len())
+        Ok(hits.len())
     }
 
     /// `ReclaimShare`: a lost holder shows it still keeps its shares of
@@ -6532,12 +6524,9 @@ impl BudRegistry {
             let settlement =
                 distribute_object_endowment_epoch(&mut obj.endowment, remaining_epochs, &inputs, 0);
             for (validator, amount) in settlement.holder_payouts {
-                let entry = self.custody_credits.entry(validator).or_insert(0);
-                *entry = entry.saturating_add(amount);
+                self.vest(validator, amount);
             }
-            self.forfeited_pool_total = self
-                .forfeited_pool_total
-                .saturating_add(settlement.forfeited_to_security_pool);
+            self.to_pool(settlement.forfeited_to_security_pool);
         }
     }
 

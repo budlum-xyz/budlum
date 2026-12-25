@@ -221,6 +221,8 @@ pub struct Mempool {
     /// Fail-closed (empty by default): an unregistered account cannot bypass
     /// the fee floor or lock the duty lane by crafting a duty-shaped payload.
     duty_validators: std::collections::HashSet<Address>,
+    /// Those of them that are Full validators and may hold several batches.
+    full_validators: std::collections::HashSet<Address>,
 
     /// Entries this pool removed while a bundle was being admitted.
     ///
@@ -324,6 +326,7 @@ impl Mempool {
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             authority_cache: crate::mempool::authority_cache::AuthorityCache::default(),
             duty_validators: std::collections::HashSet::new(),
+            full_validators: std::collections::HashSet::new(),
             journal: None,
             lanes: crate::mempool::lanes::MultiLaneMempool::new(1024, 16 * 1024 * 1024),
         }
@@ -378,6 +381,13 @@ impl Mempool {
     /// zero-fee batches into the validator duty lane.
     pub fn sync_duty_validators<I: IntoIterator<Item = Address>>(&mut self, validators: I) {
         self.duty_validators = validators.into_iter().collect();
+        self.full_validators.clear();
+    }
+
+    /// Name the Full validators among the duty signers: each may hold
+    /// [`duty_lane::FULL_BATCHES_PER_WINDOW`] batches in a window.
+    pub fn sync_full_validators<I: IntoIterator<Item = Address>>(&mut self, validators: I) {
+        self.full_validators = validators.into_iter().collect();
     }
 
     /// The bytes currently held.
@@ -571,8 +581,10 @@ impl Mempool {
         let incoming = charged_bytes(&tx);
         let mut duty_victims: Vec<PendingTx> = Vec::new();
         if let Some(batch) = duty.as_ref() {
-            if let Some((open_nonce, _)) = self.open_duty_batch(&tx.from, batch.window) {
-                if open_nonce != tx.nonce {
+            let open = self.open_duty_batches(&tx.from, batch.window);
+            let allowed = duty_lane::batches_per_window(self.full_validators.contains(&tx.from));
+            if let Some(open_nonce) = open.last().copied() {
+                if open.len() >= allowed && !open.contains(&tx.nonce) {
                     return Err(MempoolError::DutyLaneRefused(
                         DutyRefusal::SecondBatchInWindow {
                             window: batch.window,
@@ -1045,21 +1057,26 @@ impl Mempool {
             .and_then(|nonces| nonces.get(&nonce).cloned())
     }
 
-    /// The validator's pending duty batch in `window`, as `(nonce, hash)`.
+    /// The nonces of the validator's pending duty batches in `window`,
+    /// ascending.
     ///
     /// Walked over the sender's own entries rather than kept as a side index:
-    /// a validator holds a handful of transactions and at most one batch, so
+    /// a validator holds a handful of transactions and a few batches, so
     /// the walk is short, and an index would need the same removal bookkeeping
     /// the lane byte total avoids.
-    fn open_duty_batch(&self, operator: &Address, window: u64) -> Option<(u64, String)> {
-        let nonces = self.by_sender.get(operator)?;
-        for (nonce, hash) in nonces {
-            let batch = self.transactions.get(hash).and_then(|entry| entry.duty);
-            if batch.is_some_and(|held| held.window == window) {
-                return Some((*nonce, hash.clone()));
-            }
-        }
-        None
+    fn open_duty_batches(&self, operator: &Address, window: u64) -> Vec<u64> {
+        self.by_sender
+            .get(operator)
+            .into_iter()
+            .flatten()
+            .filter(|(_, hash)| {
+                self.transactions
+                    .get(*hash)
+                    .and_then(|entry| entry.duty)
+                    .is_some_and(|held| held.window == window)
+            })
+            .map(|(nonce, _)| *nonce)
+            .collect()
     }
 
     /// The bytes the pool's duty lane holds, over the block measure.

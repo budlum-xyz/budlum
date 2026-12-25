@@ -645,6 +645,7 @@ fn boost_pays_the_creator_sixteen_percent_and_holds_nothing_back() {
         },
         auth_claim: None,
         claim_refs: Vec::new(),
+        custody_proofs: Vec::new(),
         proofs: Vec::new(),
     };
 
@@ -703,6 +704,7 @@ fn a_boost_never_credits_the_reserve_account() {
         },
         auth_claim: None,
         claim_refs: Vec::new(),
+        custody_proofs: Vec::new(),
         proofs: Vec::new(),
     };
     Executor::apply_transaction_checked(&mut state, &tx).unwrap();
