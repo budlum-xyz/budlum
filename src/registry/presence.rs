@@ -98,8 +98,21 @@ fn verify_presence_signal(
         .map_err(PresenceError::InvalidSignature)
 }
 
+/// Whether two signals of one validator claim two classes for the same time.
+///
+/// A window number counts windows of its class's own length: window 100 of a
+/// Full validator is epoch 100, window 100 of a phone starts at epoch 400. A
+/// validator that left its seat and came back as a phone signs both honestly,
+/// so only classes with windows of one length can contradict each other.
+fn contradicts(first: &PresenceSignal, second: &PresenceSignal) -> bool {
+    first.validator == second.validator
+        && first.window == second.window
+        && first.class != second.class
+        && first.class.presence_window_epochs() == second.class.presence_window_epochs()
+}
+
 /// Provable equivocation when a validator signs two different [`PresenceClass`] values
-/// in the same `window` (1% stake slash).
+/// for the same window of time (1% stake slash).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceDoubleSignEvidence {
     pub first: PresenceSignal,
@@ -121,7 +134,9 @@ pub enum GossipIngestOutcome {
 /// Per-window gossip deduplicator and double-sign detector for `/budlum/presence/1`.
 #[derive(Debug, Clone, Default)]
 pub struct PresenceGossipInbox {
-    seen: BTreeMap<(Address, u64), PresenceSignal>,
+    /// By validator, window number and window length: numbers of classes with
+    /// windows of different lengths name different times.
+    seen: BTreeMap<(Address, u64, u64), PresenceSignal>,
 }
 
 impl PresenceGossipInbox {
@@ -143,9 +158,10 @@ impl PresenceGossipInbox {
             ));
         }
         verify_presence_signal(&signal, bls_public_key, chain_id)?;
-        let key = (signal.validator, signal.window);
+        let window_epochs = signal.class.presence_window_epochs();
+        let key = (signal.validator, signal.window, window_epochs);
         if let Some(existing) = self.seen.get(&key) {
-            if existing.class != signal.class {
+            if contradicts(existing, &signal) {
                 return Ok(GossipIngestOutcome::DoubleSignDetected(Box::new(
                     PresenceDoubleSignEvidence {
                         first: existing.clone(),
@@ -161,7 +177,7 @@ impl PresenceGossipInbox {
             let Some(oldest_key) = self
                 .seen
                 .iter()
-                .min_by_key(|((_, w), _)| *w)
+                .min_by_key(|((_, window, epochs), _)| window.saturating_mul(*epochs))
                 .map(|(k, _)| *k)
             else {
                 break;
@@ -578,10 +594,7 @@ impl PresenceTracker {
         bls_public_key: &[u8],
         chain_id: u64,
     ) -> Result<u64, PresenceError> {
-        if evidence.first.validator != evidence.second.validator
-            || evidence.first.window != evidence.second.window
-            || evidence.first.class == evidence.second.class
-        {
+        if !contradicts(&evidence.first, &evidence.second) {
             return Err(PresenceError::InvalidDoubleSignEvidence);
         }
         // Always authenticate double-sign evidence against the accused
@@ -825,7 +838,7 @@ mod tests {
                 val,
                 CHAIN_ID,
                 42,
-                PresenceClass::Full,
+                PresenceClass::MobileOpportunistic,
                 [1; 32],
                 &attacker_sk,
             ),
@@ -841,7 +854,14 @@ mod tests {
         let sig_mobile =
             sign_presence_signal(val, CHAIN_ID, 42, PresenceClass::Mobile, [1; 32], &sk);
         let sig_dup = sign_presence_signal(val, CHAIN_ID, 42, PresenceClass::Mobile, [2; 32], &sk);
-        let sig_full = sign_presence_signal(val, CHAIN_ID, 42, PresenceClass::Full, [1; 32], &sk);
+        let sig_other = sign_presence_signal(
+            val,
+            CHAIN_ID,
+            42,
+            PresenceClass::MobileOpportunistic,
+            [1; 32],
+            &sk,
+        );
 
         assert_eq!(
             inbox.ingest(sig_mobile, &pk, CHAIN_ID).unwrap(),
@@ -853,7 +873,22 @@ mod tests {
                 peer_score_delta: DUPLICATE_SIGNAL_PEER_PENALTY
             }
         );
-        let outcome = inbox.ingest(sig_full, &pk, CHAIN_ID).unwrap();
+        // Window 42 of a Full validator is another day than a phone's: no
+        // contradiction, in the inbox or as evidence.
+        let sig_full = sign_presence_signal(val, CHAIN_ID, 42, PresenceClass::Full, [1; 32], &sk);
+        assert_eq!(
+            inbox.ingest(sig_full.clone(), &pk, CHAIN_ID).unwrap(),
+            GossipIngestOutcome::Accepted
+        );
+        let honest = PresenceDoubleSignEvidence {
+            first: sig_other.clone(),
+            second: sig_full,
+        };
+        assert_eq!(
+            tracker.slash_double_sign(&honest, &pk, CHAIN_ID),
+            Err(PresenceError::InvalidDoubleSignEvidence)
+        );
+        let outcome = inbox.ingest(sig_other, &pk, CHAIN_ID).unwrap();
         let GossipIngestOutcome::DoubleSignDetected(ev) = outcome else {
             panic!("expected double-sign evidence");
         };
@@ -874,7 +909,14 @@ mod tests {
 
         let ev = PresenceDoubleSignEvidence {
             first: sign_presence_signal(val, CHAIN_ID, 7, PresenceClass::Mobile, [1; 32], &sk),
-            second: sign_presence_signal(val, CHAIN_ID, 7, PresenceClass::Full, [2; 32], &sk),
+            second: sign_presence_signal(
+                val,
+                CHAIN_ID,
+                7,
+                PresenceClass::MobileOpportunistic,
+                [2; 32],
+                &sk,
+            ),
         };
         assert_eq!(
             tracker.slash_double_sign(&ev, &pk, CHAIN_ID).unwrap(),
@@ -902,7 +944,14 @@ mod tests {
 
         let ev2 = PresenceDoubleSignEvidence {
             first: sign_presence_signal(val2, CHAIN_ID, 8, PresenceClass::Mobile, [3; 32], &sk2),
-            second: sign_presence_signal(val2, CHAIN_ID, 8, PresenceClass::Full, [4; 32], &sk2),
+            second: sign_presence_signal(
+                val2,
+                CHAIN_ID,
+                8,
+                PresenceClass::MobileOpportunistic,
+                [4; 32],
+                &sk2,
+            ),
         };
         assert_eq!(
             tracker2.slash_double_sign(&ev2, &pk2, CHAIN_ID).unwrap(),
@@ -1016,7 +1065,14 @@ mod tests {
         tracker.register_validator_bls_key(&val, &pk);
         let ev = PresenceDoubleSignEvidence {
             first: sign_presence_signal(val, CHAIN_ID, 12, PresenceClass::Mobile, [1; 32], &sk),
-            second: sign_presence_signal(val, CHAIN_ID, 12, PresenceClass::Full, [2; 32], &sk),
+            second: sign_presence_signal(
+                val,
+                CHAIN_ID,
+                12,
+                PresenceClass::MobileOpportunistic,
+                [2; 32],
+                &sk,
+            ),
         };
         assert_eq!(
             tracker.slash_double_sign(&ev, &pk, CHAIN_ID).unwrap(),
@@ -1074,7 +1130,9 @@ mod tests {
         for w in 0..65_536u64 {
             let mut s = template.clone();
             s.window = w;
-            inbox.seen.insert((val, w), s);
+            inbox
+                .seen
+                .insert((val, w, PresenceClass::Mobile.presence_window_epochs()), s);
         }
         let fresh =
             sign_presence_signal(val, CHAIN_ID, 70_000, PresenceClass::Mobile, [6; 32], &sk);
