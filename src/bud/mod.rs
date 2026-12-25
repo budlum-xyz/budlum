@@ -88,6 +88,7 @@ pub mod party;
 pub mod pipeline;
 pub mod placement;
 pub mod private_dedup;
+pub mod public_read;
 pub mod qr;
 pub mod reference;
 pub mod registry;

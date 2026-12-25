@@ -1396,9 +1396,9 @@ maps each route (`/index.html`, `/css/site.css`, ...) to the file's
 `ContentRef` and type; it is a public object too, and `BnsSetContent` points
 the name at it once every object is registered and every holder of every
 segment has its share. Only the types the gateway serves are admitted (html,
-css, txt, js, json, png, jpeg, webp, svg, woff2), a site needs an
-`index.html`, and a file longer than one object is refused before anything is
-paid. A second publish uploads only what changed: a file live under the wallet
+css, txt, js, json, png, jpeg, webp, svg, woff2, mp4, webm, mp3, m4a, ogg) and
+a site needs an `index.html`. A file longer than one object is stored as parts
+under a map, and the manifest names the map. A second publish uploads only what changed: a file live under the wallet
 with confirmed custody is kept, and an unconfirmed one is delivered again.
 Every object of the site is brought to the same end, so no file lapses before
 its manifest; `--prune` deletes the objects the previous manifest named and
@@ -1410,7 +1410,11 @@ reads the manifest and the route's object and checks each body against the
 content id the manifest names. With `[bud] mode = "symbols"`, the default, it
 collects the symbols from the holders and decodes itself; the paid decode is
 the fallback. Its answers name the verified app bundle in `x-bud-app-bundle`
-(`src/bns/README.md`, "App bundles"). The tests:
+(`src/bns/README.md`, "App bundles"). A route answers `Range`; a file longer
+than 10 MiB is not held but streamed from the segments the range needs, as
+`/o/<commitment>/content` is (below). The tests:
+`a_site_file_longer_than_one_object_is_published_as_a_composite`,
+`the_gateway_serves_a_composite_site_file_by_range`,
 `a_published_site_is_served_by_the_gateway_from_its_manifest`,
 `publish_site_delivers_every_share_before_it_returns`,
 `a_second_publish_uploads_only_changed_files`,
@@ -1467,9 +1471,10 @@ no name and no command line:
 | --- | --- |
 | `GET /o/<commitment>/text` | The canonical `BUD-OBJECT 1` text, `text/plain`, streamed |
 | `GET /o/<commitment>/frames` | The frame stream file, `52 + frames x (4 + 26 + symbol)` bytes, two repair frames a segment |
+| `GET /o/<commitment>/content` | The content of a public object, whole or the `Range` asked for |
 | `GET /o/<commitment>/qr` | A static page that reads the frame stream and draws it on a canvas (`?planes=3&tiles=2x2&px=4&fps=10`); the gateway draws no picture |
 
-Both answers are written from the object's symbols as the holders hand
+The text and the frames are written from the object's symbols as the holders hand
 them out: the record must be the one every configured node answers, each
 segment is accepted only under a root its path proves, and the whole is
 held to the commitment before the last segment is written. A byte that is
@@ -1482,6 +1487,18 @@ public. The answers carry the commitment as their `ETag`, an immutable
 cache header and the gateway's rate and fill budgets. `bud` is a reserved
 label: the object host is answered before any name is looked at, so no
 site can stand there (`a_site_name_cannot_shadow_the_object_host`).
+
+`content` reads only what a range needs (`src/bud/public_read.rs`): of a raw
+object the segments that hold it, of a block frame the blocks that cover it,
+of a map its literals and the same ranges of its bases. Every segment is held
+to its object's commitment before a byte of it is used. The digest of the
+content is checked when the whole is asked for; a range is made of committed
+bytes and cannot be held to a digest of the whole. Verified segments stay in
+`cache_dir/view` within `view_cache_bytes` (16 GiB), so a film watched twice is
+collected once (`a_seek_reads_only_the_segments_it_needs`,
+`a_range_of_a_public_object_is_served_from_the_symbols_that_cover_it`). A
+gateway writes at most 64 such answers at once and drops one whose client has
+taken nothing for a minute.
 
 ### Live content
 

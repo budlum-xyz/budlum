@@ -26,6 +26,11 @@ rpc = [
 cache_dir = "/var/lib/budlum-gateway"
 cache_max_bytes = 10000000000
 
+# Verified segments of content too long to hold (films, archives) are kept in
+# `cache_dir/view` within this budget, so a second viewer does not collect them
+# from the holders again. 0 keeps none; 16 GiB when absent.
+view_cache_bytes = 17179869184
+
 # Requests per minute, per client address.
 rate_per_minute = 120
 

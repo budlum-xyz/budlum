@@ -135,6 +135,8 @@ state = "open"
 evidence = "site_publishing_is_open_on_testnet"
 gates = [
     "a_published_site_is_served_by_the_gateway_from_its_manifest",
+    "a_site_file_longer_than_one_object_is_published_as_a_composite",
+    "the_gateway_serves_a_composite_site_file_by_range",
     "publish_site_delivers_every_share_before_it_returns",
     "a_second_publish_uploads_only_changed_files",
     "a_site_the_gateway_cannot_serve_is_refused_before_anything_is_paid",

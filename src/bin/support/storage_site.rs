@@ -63,10 +63,15 @@ fn mime_of(path: &Path) -> Result<&'static str, String> {
         Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
         Some("woff2") => "font/woff2",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("ogg" | "opus") => "audio/ogg",
         _ => {
             return Err(format!(
                 "{} has a type the gateway does not serve (html, css, txt, js, json, png, \
-                 jpeg, webp, svg, woff2)",
+                 jpeg, webp, svg, woff2, mp4, webm, mp3, m4a, ogg)",
                 path.display()
             ))
         }
@@ -175,6 +180,9 @@ trait SiteBackend {
     fn file_len(&mut self, path: &Path) -> Result<u64, String>;
     /// Code the file at `path` as a public object and answer its reference.
     fn content_of(&mut self, path: &Path) -> Result<ContentRef, String>;
+    /// Store the file at `path`, longer than one object, as parts under a
+    /// map: registered and delivered when this returns.
+    fn publish_long(&mut self, path: &Path) -> Result<ContentRef, String>;
     /// Whether the object is live, and whose.
     fn held(&mut self, content: &ContentRef) -> Result<Held, String>;
     /// Register every coded file of `paths` and wait for their blocks.
@@ -208,7 +216,7 @@ struct Published {
 ///
 /// # Errors
 ///
-/// A bad name, a file the gateway cannot serve in one object, a manifest
+/// A bad name, a file of a type the gateway does not serve, a manifest
 /// the gateway would refuse, or any refusal of the chain or a holder. The
 /// name is not moved unless every object was registered and delivered.
 fn publish<B: SiteBackend>(
@@ -227,20 +235,21 @@ fn publish<B: SiteBackend>(
     let max = b.max_object_bytes()?;
     let mut routes = BTreeMap::new();
     let mut by_route = BTreeMap::new();
+    let mut long = Vec::new();
     for file in files {
         let len = b.file_len(&file.path)?;
         if len == 0 {
             return Err(format!("{} is empty", file.path.display()));
         }
-        // A file longer than one object is a map of parts, and the gateway
-        // serves a site route from one object.
-        if len > max {
-            return Err(format!(
-                "{} is {len} bytes; a site file is at most {max} bytes",
-                file.path.display()
-            ));
-        }
-        let content = b.content_of(&file.path)?;
+        // A file longer than one object is parts under a map. The map's
+        // name is known once its parts are registered, so a stand-in holds
+        // its route until the rest of the site is checked.
+        let content = if len > max {
+            long.push(file);
+            stand_in(len)?
+        } else {
+            b.content_of(&file.path)?
+        };
         routes.insert(
             file.route.clone(),
             Route {
@@ -250,7 +259,7 @@ fn publish<B: SiteBackend>(
         );
         by_route.insert(file.route.clone(), (file.path.clone(), content));
     }
-    let manifest = SiteManifest {
+    let mut manifest = SiteManifest {
         index: index.to_owned(),
         routes,
         csp,
@@ -262,6 +271,28 @@ fn publish<B: SiteBackend>(
     manifest
         .resolve("/")
         .map_err(|e| format!("the manifest does not serve its index: {e:?}"))?;
+    let mut own = Vec::new();
+    let mut uploaded = Vec::new();
+    let mut kept = Vec::new();
+    for file in long {
+        by_route.remove(&file.route);
+        let content = b.publish_long(&file.path)?;
+        own.push(content.object_commitment);
+        let had = before.manifest.as_ref().is_some_and(|m| {
+            m.routes
+                .values()
+                .any(|r| r.content.object_commitment == content.object_commitment)
+        });
+        if had {
+            kept.push(file.route.clone());
+        } else {
+            uploaded.push(file.route.clone());
+        }
+        if let Some(route) = manifest.routes.get_mut(&file.route) {
+            route.content = content;
+        }
+    }
+    let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
     std::fs::write(manifest_path, &bytes)
         .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let manifest_ref = b.content_of(manifest_path)?;
@@ -281,9 +312,6 @@ fn publish<B: SiteBackend>(
 
     let mut register = Vec::new();
     let mut deliver = Vec::new();
-    let mut own = Vec::new();
-    let mut uploaded = Vec::new();
-    let mut kept = Vec::new();
     for (object, (path, content, named_by)) in &objects {
         match b.held(content)? {
             Held::Absent => {
@@ -328,7 +356,7 @@ fn publish<B: SiteBackend>(
             old.extend(prev.routes.values().map(|r| r.content.object_commitment));
         }
         for object in old {
-            if objects.contains_key(&object) {
+            if objects.contains_key(&object) || own.contains(&object) {
                 continue;
             }
             let content = before
@@ -358,6 +386,16 @@ fn publish<B: SiteBackend>(
         kept,
         pruned,
     })
+}
+
+/// What a route names while its file waits to be stored.
+fn stand_in(len: u64) -> Result<ContentRef, String> {
+    let id = budlum_core::bud::content_id::ContentId {
+        kind: budlum_core::bud::content_id::ContentIdKind::Public,
+        digest: [1; 32],
+        len,
+    };
+    ContentRef::new(id, [1; 32], None).map_err(|e| format!("{e:?}"))
 }
 
 /// The objects a site's manifest stands on, the manifest first.
@@ -430,6 +468,11 @@ impl SiteBackend for SessionSite<'_> {
             .map_err(|e| format!("{}: {e:?}", path.display()))?;
         self.coded.insert(path.to_path_buf(), (record, roots));
         Ok(content)
+    }
+
+    fn publish_long(&mut self, path: &Path) -> Result<ContentRef, String> {
+        let (id, map) = composite_put::publish_composite(self.s, path, self.lifetime)?;
+        ContentRef::new(id, map, None).map_err(|e| format!("{}: {e:?}", path.display()))
     }
 
     fn held(&mut self, content: &ContentRef) -> Result<Held, String> {
@@ -745,6 +788,17 @@ mod tests {
             self.bytes.insert(r.object_commitment, bytes);
             Ok(r)
         }
+        fn publish_long(&mut self, path: &Path) -> Result<ContentRef, String> {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let r = reference(&bytes);
+            self.log
+                .push(format!("compose {}", hex::encode(r.object_commitment)));
+            self.live
+                .insert(r.object_commitment, Held::Own { confirmed: true });
+            self.delivered.insert(r.object_commitment);
+            self.bytes.insert(r.object_commitment, bytes);
+            Ok(r)
+        }
         fn held(&mut self, content: &ContentRef) -> Result<Held, String> {
             Ok(match self.live.get(&content.object_commitment) {
                 Some(Held::Own { .. }) => Held::Own {
@@ -950,8 +1004,10 @@ mod tests {
         assert!(walk(no_index.path()).is_err());
         let bad_type = site_dir(&[("index.html", b"x"), ("tool.exe", b"MZ")]);
         assert!(walk(bad_type.path()).is_err());
+        // The long file would be stored before the manifest; the empty one
+        // refuses the site first.
         fake.max = 4;
-        let long = site_dir(&[("index.html", b"longer than four")]);
+        let long = site_dir(&[("index.html", b"longer than four"), ("z.txt", b"")]);
         let (index, files) = walk(long.path()).expect("walk");
         let manifest = tempfile::NamedTempFile::new().expect("manifest file");
         assert!(publish(
@@ -965,5 +1021,37 @@ mod tests {
         )
         .is_err());
         assert!(fake.log.is_empty());
+    }
+
+    #[test]
+    fn a_site_file_longer_than_one_object_is_published_as_a_composite() {
+        let mut fake = fake();
+        fake.max = 64;
+        let film = vec![7u8; 1_000];
+        let site = site_dir(&[("index.html", b"<video src=film.mp4>"), ("film.mp4", &film)]);
+        let first = run(&mut fake, site.path(), false);
+        let manifest =
+            SiteManifest::from_json_bytes(&fake.bytes[&first.manifest.object_commitment])
+                .expect("manifest");
+        // The manifest names the map the parts stand under, and the name
+        // moved only after it was stored.
+        let route = route_of(&manifest, "/film.mp4").expect("route");
+        assert_eq!(route.content, reference(&film));
+        assert_eq!(route.mime, "video/mp4");
+        assert!(fake.log[0].starts_with("compose "));
+        assert_eq!(
+            fake.log.last().map(String::as_str),
+            Some("bind with 0 undelivered")
+        );
+        assert!(first.uploaded.contains(&"/film.mp4".to_owned()));
+        // Every object of the site is brought to one end, the map included.
+        assert!(fake.log.contains(&"align 3".to_owned()), "{:?}", fake.log);
+        let second = run(&mut fake, site.path(), true);
+        assert!(second.kept.contains(&"/film.mp4".to_owned()));
+        assert!(second.pruned.is_empty());
+        // Replaced by a page, the old map is pruned.
+        let page = site_dir(&[("index.html", b"<p>no film</p>")]);
+        let third = run(&mut fake, page.path(), true);
+        assert!(third.pruned.contains(&reference(&film).object_commitment));
     }
 }

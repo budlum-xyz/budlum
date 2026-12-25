@@ -64,3 +64,4 @@ pub mod manifest;
 pub mod object_views;
 pub mod policy;
 pub mod resolve;
+pub mod view_cache;

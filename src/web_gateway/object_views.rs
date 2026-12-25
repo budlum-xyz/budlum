@@ -77,6 +77,8 @@ pub enum ObjectView {
     Text,
     /// The frame stream file.
     Frames,
+    /// The content itself, whole or a range of it; public objects only.
+    Content,
     /// The canvas page.
     Qr,
 }
@@ -87,14 +89,15 @@ impl ObjectView {
     pub const fn mime(self) -> &'static str {
         match self {
             Self::Text => "text/plain; charset=utf-8",
-            Self::Frames => "application/octet-stream",
+            Self::Frames | Self::Content => "application/octet-stream",
             Self::Qr => "text/html; charset=utf-8",
         }
     }
 }
 
 /// The commitment and view a `/o/<commitment>/<view>` path names: 64 hex
-/// digits (an optional `0x`), then `text`, `frames` or `qr`, nothing after.
+/// digits (an optional `0x`), then `text`, `frames`, `content` or `qr`,
+/// nothing after.
 #[must_use]
 pub fn parse_object_view(path: &str) -> Option<(ObjectKey, ObjectView)> {
     let rest = path.strip_prefix(OBJECT_VIEW_PREFIX)?;
@@ -111,6 +114,7 @@ pub fn parse_object_view(path: &str) -> Option<(ObjectKey, ObjectView)> {
     let view = match view {
         "text" => ObjectView::Text,
         "frames" => ObjectView::Frames,
+        "content" => ObjectView::Content,
         "qr" => ObjectView::Qr,
         _ => return None,
     };

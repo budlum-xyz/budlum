@@ -386,6 +386,8 @@ fn group_ids(
 struct Laid {
     deliver: Vec<Registered>,
     top: ObjectKey,
+    /// The whole content's id; of a public composite only.
+    id: ContentId,
 }
 
 /// What laying a composite out reads at every step.
@@ -464,7 +466,11 @@ fn lay_composite(
     let top = level.pop().ok_or("no top map")?;
     let key = top.child.key;
     deliver.push(top);
-    Ok(Laid { deliver, top: key })
+    Ok(Laid {
+        deliver,
+        top: key,
+        id: ctx.whole_id,
+    })
 }
 
 /// Level 0 of a composite: every part, registered unless the journal names
@@ -658,19 +664,21 @@ fn code_part<'a>(
     .map_err(|e| format!("coding: {e:?}"))
 }
 
-/// `bud storage put` of a file longer than one object.
-pub(super) fn put_composite(
-    s: &mut Session,
-    file: &Path,
-    how: &PutHow,
-    name: &str,
-    kind: &str,
-) -> Result<(), String> {
+/// A composite upload checked and ready to lay: its price is covered.
+struct Ready {
+    plan: Plan,
+    journal: ResumeJournal,
+    journal_path: std::path::PathBuf,
+    len: u64,
+}
+
+/// Plan the parts and maps of `file`, load the journal of an unfinished run
+/// and check that the wallet covers what is still owed. Nothing is sent.
+fn ready(s: &Session, file: &Path, sealed: bool, lifetime: Lifetime) -> Result<Ready, String> {
     let source =
         FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let len = source.content_len();
-    let sealed = !how.public;
-    let (plan, quote) = s.plan_composite(len, sealed, how.lifetime)?;
+    let (plan, quote) = s.plan_composite(len, sealed, lifetime)?;
     check_lifetime(&plan)?;
     if !plan.registrable {
         return Err(format!(
@@ -687,7 +695,7 @@ pub(super) fn put_composite(
         quote.parts, quote.levels, quote.fee_atoms
     );
     let journal_path = ResumeJournal::path_for(file);
-    let mut journal = ResumeJournal::load(&journal_path, len, span)?.unwrap_or(ResumeJournal {
+    let journal = ResumeJournal::load(&journal_path, len, span)?.unwrap_or(ResumeJournal {
         content_len: len,
         span,
         parts: Vec::new(),
@@ -722,7 +730,7 @@ pub(super) fn put_composite(
             let bytes = of(span)
                 .and_then(|p| p.checked_mul(whole)?.checked_add(of(last)?))
                 .ok_or("the parity is too long")?;
-            let parity = s.plan(bytes, how.lifetime)?;
+            let parity = s.plan(bytes, lifetime)?;
             println!(
                 "and the parity of its parts, fee {} atoms",
                 parity.fee_atoms
@@ -732,6 +740,46 @@ pub(super) fn put_composite(
         None => owed,
     };
     covers(owed, s.spendable()?)?;
+    Ok(Ready {
+        plan,
+        journal,
+        journal_path,
+        len,
+    })
+}
+
+/// A public file longer than one object as parts under a map, for a door
+/// that lists it itself: registered and delivered when this returns. Run
+/// again, it registers nothing twice.
+pub(super) fn publish_composite(
+    s: &mut Session,
+    file: &Path,
+    lifetime: Lifetime,
+) -> Result<(ContentId, ObjectKey), String> {
+    let mut r = ready(s, file, false, lifetime)?;
+    let laid = lay_composite(s, file, &r.plan, None, &mut r.journal)?;
+    for child in &laid.deliver {
+        deliver_one(s, file, child, r.plan.space)?;
+    }
+    let _ = std::fs::remove_file(&r.journal_path);
+    Ok((laid.id, laid.top))
+}
+
+/// `bud storage put` of a file longer than one object.
+pub(super) fn put_composite(
+    s: &mut Session,
+    file: &Path,
+    how: &PutHow,
+    name: &str,
+    kind: &str,
+) -> Result<(), String> {
+    let sealed = !how.public;
+    let Ready {
+        plan,
+        mut journal,
+        journal_path,
+        len,
+    } = ready(s, file, sealed, how.lifetime)?;
     let (mut cat, head) = s.load_catalog()?;
     let index = cat.next_index(s.device);
     let top_key = sealed.then(|| s.root.content_key(s.device, index));

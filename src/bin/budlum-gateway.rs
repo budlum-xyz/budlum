@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use budlum_core::bud::pipeline::{ObjectRecord, PipelineError};
+use budlum_core::bud::public_read::{PublicContent, PublicObjects};
 use budlum_core::bud::qr::container::{frame_stream_len, FrameStreamHeader, FrameStreamWriter};
 use budlum_core::bud::registry::ObjectKey;
 use budlum_core::bud::stream::{SegmentFetch, VerifiedObjectReader};
@@ -79,6 +80,7 @@ use budlum_core::web_gateway::resolve::{
     resolve_verified, route_of, served_content_of, CacheMiss, ContentCache, ContentSource,
     GatewayError, NameProof, NameProver, StateRoots,
 };
+use budlum_core::web_gateway::view_cache::ViewCache;
 use hyper::body::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::service::service_fn;
@@ -107,6 +109,9 @@ struct GatewayConfig {
     /// The cache budget in bytes.
     #[serde(default = "default_cache_bytes")]
     cache_max_bytes: usize,
+    /// The budget of verified segments kept for content read by range.
+    #[serde(default = "default_view_cache_bytes")]
+    view_cache_bytes: u64,
     /// Requests per minute per client address.
     #[serde(default = "default_rate")]
     rate_per_minute: u32,
@@ -220,6 +225,10 @@ fn default_listen() -> String {
     "0.0.0.0:8080".to_string()
 }
 
+const fn default_view_cache_bytes() -> u64 {
+    budlum_core::web_gateway::view_cache::DEFAULT_VIEW_CACHE_BYTES
+}
+
 const fn default_cache_bytes() -> usize {
     10_000_000_000
 }
@@ -290,6 +299,7 @@ struct GatewayState {
     /// The network source again, for the object host's views; `None` on a
     /// rehearsal gateway serving a directory.
     objects: Option<Arc<BudRpcSource>>,
+    streams: Arc<Semaphore>,
     blocklist: BlockList,
     identity: http_support::ClientIdentity,
     limiter: std::sync::Mutex<RateLimiter>,
@@ -787,6 +797,8 @@ struct BudRpcSource {
     /// Bytes currently held inside `cache_dir` so bounded writes never walk
     /// the whole directory on each fill.
     cache_bytes: std::sync::Mutex<u64>,
+    /// Verified segments of content read by range.
+    views: std::sync::Mutex<ViewCache>,
 }
 
 impl BudRpcSource {
@@ -795,6 +807,7 @@ impl BudRpcSource {
         cfg: &BudSourceConfig,
         cache_dir: PathBuf,
         cache_max_bytes: usize,
+        view_cache_bytes: u64,
     ) -> Result<Self, String> {
         if endpoints.is_empty() {
             return Err("bud content source requires at least one rpc endpoint".into());
@@ -815,6 +828,7 @@ impl BudRpcSource {
             .build()
             .map_err(|e| format!("bud rpc client: {e}"))?;
         let held = Self::sweep_orphan_tmp_and_measure(&cache_dir);
+        let views = ViewCache::open(cache_dir.join("view"), view_cache_bytes);
         Ok(Self {
             endpoints,
             mode: cfg.mode,
@@ -825,6 +839,7 @@ impl BudRpcSource {
             cache_dir,
             cache_max_bytes: cache_max_bytes as u64,
             cache_bytes: std::sync::Mutex::new(held),
+            views: std::sync::Mutex::new(views),
         })
     }
 
@@ -990,8 +1005,17 @@ impl BudRpcSource {
     /// The record every configured node answers for `commitment`; a node
     /// that answers another, or one that is not live, refuses the view.
     fn agreed_record(&self, commitment: &ObjectKey) -> Result<ObjectRecord, String> {
+        Ok(self.agreed_object(commitment)?.0)
+    }
+
+    /// [`Self::agreed_record`] with the bases of a map, in the chain's
+    /// order, agreed on the same way.
+    fn agreed_object(
+        &self,
+        commitment: &ObjectKey,
+    ) -> Result<(ObjectRecord, Vec<ObjectKey>), String> {
         let commitment_hex = hex::encode(commitment);
-        let mut agreed: Option<ObjectRecord> = None;
+        let mut agreed: Option<(ObjectRecord, Vec<ObjectKey>)> = None;
         for url in &self.endpoints {
             let answer = self.call_rpc(
                 url,
@@ -1006,12 +1030,21 @@ impl BudRpcSource {
             if record.commitment != *commitment {
                 return Err(format!("{url}: the record names another object"));
             }
+            let bases = answer
+                .get("bases")
+                .and_then(serde_json::Value::as_array)
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(|b| hex32(b.as_str().unwrap_or_default()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("{url}: a map base: {e}"))?;
+            let answered = (record, bases);
             match &agreed {
-                Some(seen) if *seen != record => {
+                Some(seen) if *seen != answered => {
                     return Err("the configured nodes disagree on the record".into());
                 }
                 Some(_) => {}
-                None => agreed = Some(record),
+                None => agreed = Some(answered),
             }
         }
         agreed.ok_or_else(|| "no rpc endpoint is configured".into())
@@ -1127,6 +1160,7 @@ impl BudRpcSource {
                     }),
                 })
             }
+            ObjectView::Content => Err("content is answered by range".into()),
             ObjectView::Qr => Err("the canvas page is static".into()),
         }
     }
@@ -1276,6 +1310,56 @@ impl std::io::Write for CappedBody {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// The nodes as a source of public content: records every node agrees on,
+/// and segments decoded here from proven symbols.
+struct NodeObjects(Arc<BudRpcSource>);
+
+impl PublicObjects for NodeObjects {
+    fn record(&mut self, key: &ObjectKey) -> Result<(ObjectRecord, Vec<ObjectKey>), String> {
+        self.0.agreed_object(key)
+    }
+
+    fn segment(&mut self, record: &ObjectRecord, index: u64) -> Result<Vec<u8>, String> {
+        let seg = budlum_core::bud::segment::Segmentation::new(record.object_len, &record.profile)
+            .ok_or("the record names no segmentation")?;
+        let views = || match self.0.views.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(bytes) = views().get(&record.commitment, index) {
+            return Ok(bytes);
+        }
+        let mut last = String::from("no rpc endpoint is configured");
+        // A node that answers symbols which do not prove is passed over for
+        // the next one.
+        for url in &self.0.endpoints {
+            let call = |method: &str, request: serde_json::Value| {
+                self.0.call_rpc(url, method, &serde_json::json!([request]))
+            };
+            let mut fetch = |segment| {
+                budlum_core::bud::client::fetch_segment_via(
+                    &call,
+                    &record.commitment,
+                    &seg,
+                    segment,
+                )
+                .map_err(|e| {
+                    PipelineError::Fountain(budlum_core::bud::fountain::FountainError::Io(e))
+                })
+            };
+            match budlum_core::bud::stream::fetch_verified_segment(record, &seg, index, &mut fetch)
+            {
+                Ok(bytes) => {
+                    views().put(&record.commitment, index, &bytes);
+                    return Ok(bytes);
+                }
+                Err(e) => last = format!("{url}: {e:?}"),
+            }
+        }
+        Err(last)
     }
 }
 
@@ -1472,12 +1556,20 @@ impl hyper::body::Body for BoxBody {
 /// write goes to the response body, and a client that left ends it.
 struct ChannelWriter {
     tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    runtime: tokio::runtime::Handle,
 }
+
+/// How long a streamed answer waits for its client to take more.
+const STALLED_CLIENT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Streamed answers written at once: each holds a thread and a few segments.
+const MAX_STREAMS: usize = 64;
 
 impl std::io::Write for ChannelWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.tx
-            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
+        let piece = Ok(Bytes::copy_from_slice(buf));
+        self.runtime
+            .block_on(self.tx.send_timeout(piece, STALLED_CLIENT))
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client gone"))?;
         Ok(buf.len())
     }
@@ -1689,6 +1781,24 @@ fn answer(
             bytes
         }
         None => {
+            if is_long(route.content.content_id.len) {
+                let mut headers = content_headers_with_csp(
+                    &route.mime,
+                    RESOLUTION_CACHE,
+                    manifest.csp.as_deref(),
+                );
+                if let Some(digest) = resolution.bundle {
+                    headers.push((APP_BUNDLE_HEADER.to_owned(), hex::encode(digest)));
+                }
+                let content = &route.content;
+                return answer_long(
+                    &request,
+                    state,
+                    &content.object_commitment,
+                    Some(&content.content_id),
+                    headers,
+                );
+            }
             if let Ok(bytes) = state.content.fetch(&route.content) {
                 state.counters.cache_fills.fetch_add(1, Ordering::Relaxed);
                 let mut cache = match state.cache.lock() {
@@ -1718,8 +1828,21 @@ fn answer(
     if let Some(digest) = resolution.bundle {
         headers.push((APP_BUNDLE_HEADER.to_owned(), hex::encode(digest)));
     }
-    let mut response = Response::new(BoxBody::from(Bytes::from(bytes)));
-    *response.status_mut() = StatusCode::OK;
+    // A player seeks in a site's film the way it does in a long one.
+    let len = bytes.len() as u64;
+    let wanted = request
+        .headers()
+        .get(hyper::header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let range = parse_range(wanted, len);
+    headers.extend(range_headers(&route.content.object_commitment, range, len));
+    let body = match range {
+        ByteRange::Full => bytes,
+        ByteRange::Partial { .. } => range.slice(&bytes).to_vec(),
+        ByteRange::Unsatisfiable => Vec::new(),
+    };
+    let mut response = Response::new(BoxBody::from(Bytes::from(body)));
+    *response.status_mut() = StatusCode::from_u16(range_status(range)).unwrap_or(StatusCode::OK);
     apply_headers(&mut response, headers);
     if method == hyper::Method::HEAD {
         *response.body_mut() = BoxBody::from(Bytes::new());
@@ -1793,6 +1916,10 @@ fn answer_object_view(
             return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
         }
     }
+    if view == ObjectView::Content {
+        let headers = content_headers_with_csp(view.mime(), IMMUTABLE_CACHE, None);
+        return answer_long(request, state, &commitment, None, headers);
+    }
     let body = match BudRpcSource::object_view(objects, &commitment, view) {
         Ok(body) => body,
         Err(e) => {
@@ -1815,24 +1942,115 @@ fn answer_object_view(
         apply_headers(&mut response, headers);
         return response;
     }
+    stream_answer(
+        state,
+        StatusCode::OK,
+        headers,
+        body,
+        hex::encode(commitment),
+    )
+}
+
+/// Answer `headers` and stream `body` behind them from a blocking thread.
+fn stream_answer(
+    state: &GatewayState,
+    status: StatusCode,
+    headers: Vec<(String, String)>,
+    body: ViewBody,
+    object: String,
+) -> Response<BoxBody> {
+    let Ok(permit) = Arc::clone(&state.streams).try_acquire_owned() else {
+        return plain(StatusCode::SERVICE_UNAVAILABLE, "busy, try again");
+    };
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     let failed = tx.clone();
     let write = body.write;
-    let object = hex::encode(commitment);
+    let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let mut out = std::io::BufWriter::with_capacity(64 * 1024, ChannelWriter { tx });
+        let _permit = permit;
+        let writer = ChannelWriter { tx, runtime };
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, writer);
         let done = write(&mut out)
             .and_then(|()| std::io::Write::flush(&mut out).map_err(|e| e.to_string()));
         if let Err(e) = done {
             // The body ends short of its length, so the client sees the
             // answer cut, never an unproven byte.
             tracing::debug!(%object, "object view stopped: {e}");
-            let _ = failed.blocking_send(Err(std::io::Error::other(e)));
+            let _ = failed.try_send(Err(std::io::Error::other(e)));
         }
     });
     let mut response = Response::new(BoxBody::Stream { rx, len: body.len });
+    *response.status_mut() = status;
     apply_headers(&mut response, headers);
     response
+}
+
+/// Answer the content of `commitment`, or the range `range` names, read
+/// from the segments that hold it. `expected` is the content id a proof
+/// named, when one did.
+fn answer_long(
+    request: &Request<hyper::body::Incoming>,
+    state: &GatewayState,
+    commitment: &ObjectKey,
+    expected: Option<&budlum_core::bud::content_id::ContentId>,
+    mut headers: Vec<(String, String)>,
+) -> Response<BoxBody> {
+    let Some(objects) = state.objects.as_ref() else {
+        return plain(StatusCode::BAD_GATEWAY, "content unavailable");
+    };
+    let wanted = request
+        .headers()
+        .get(hyper::header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let (range, len, body) = match content_view(objects, commitment, expected, wanted) {
+        Ok(view) => view,
+        Err(e) => {
+            tracing::debug!(object = %hex::encode(commitment), "content refused: {e}");
+            return plain(StatusCode::BAD_GATEWAY, "content unavailable");
+        }
+    };
+    headers.extend(range_headers(commitment, range, len));
+    headers.push(("Content-Length".to_owned(), body.len.to_string()));
+    let status = StatusCode::from_u16(range_status(range)).unwrap_or(StatusCode::OK);
+    if request.method() == hyper::Method::HEAD || body.len == 0 {
+        let mut response = Response::new(BoxBody::from(Bytes::new()));
+        *response.status_mut() = status;
+        apply_headers(&mut response, headers);
+        return response;
+    }
+    stream_answer(state, status, headers, body, hex::encode(commitment))
+}
+
+/// The part of `commitment`'s content that `wanted` names, the content's
+/// length and the body that writes that part from proven segments.
+fn content_view(
+    objects: &Arc<BudRpcSource>,
+    commitment: &ObjectKey,
+    expected: Option<&budlum_core::bud::content_id::ContentId>,
+    wanted: Option<&str>,
+) -> Result<(ByteRange, u64, ViewBody), String> {
+    let mut content = PublicContent::new(NodeObjects(Arc::clone(objects)));
+    let id = content.content_id(commitment)?;
+    if expected.is_some_and(|e| *e != id) {
+        return Err("the object holds another content than the one proved".into());
+    }
+    let range = parse_range(wanted, id.len);
+    let span = match range {
+        ByteRange::Full => (0, id.len),
+        ByteRange::Partial { start, end } => (start, end.saturating_add(1)),
+        ByteRange::Unsatisfiable => (0, 0),
+    };
+    let key = *commitment;
+    let body = ViewBody {
+        len: span.1.saturating_sub(span.0),
+        write: Box::new(move |out| content.copy_to(&key, span, out)),
+    };
+    Ok((range, id.len, body))
+}
+
+/// Content the gateway reads by range instead of holding it whole.
+const fn is_long(len: u64) -> bool {
+    len > budlum_core::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64
 }
 
 /// `GET /bud/<commitment>`: the object's bytes under an immutable cache
@@ -1906,6 +2124,12 @@ fn answer_bud_path(
             if fills.check(&client, now) == LimitDecision::Refused {
                 return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
             }
+        }
+        if is_long(content.content_id.len) {
+            let headers =
+                content_headers_with_csp("application/octet-stream", IMMUTABLE_CACHE, None);
+            let id = &content.content_id;
+            return answer_long(request, state, commitment, Some(id), headers);
         }
         let Ok(bytes) = state.content.fetch(&content) else {
             return plain(StatusCode::BAD_GATEWAY, "content unavailable");
@@ -2169,6 +2393,7 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
                     &bud_cfg,
                     config.cache_dir.clone(),
                     config.cache_max_bytes,
+                    config.view_cache_bytes,
                 )?);
                 objects = Some(Arc::clone(&source));
                 source
@@ -2195,6 +2420,7 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
         roots: Arc::new(PinnedHeaderRoots { pinned, followed }),
         content,
         objects,
+        streams: Arc::new(Semaphore::new(MAX_STREAMS)),
         blocklist,
         identity,
         limiter: std::sync::Mutex::new(RateLimiter::new(rate, 60)),
@@ -2463,6 +2689,7 @@ mod tests {
             rpc: vec!["http://127.0.0.1:8545".into()],
             cache_dir: std::env::temp_dir(),
             cache_max_bytes: 1024,
+            view_cache_bytes: 0,
             rate_per_minute: 10,
             blocklist_file: None,
             content_dir: None,
@@ -2488,6 +2715,7 @@ mod tests {
             rpc: Vec::new(),
             cache_dir: std::env::temp_dir(),
             cache_max_bytes: 1024,
+            view_cache_bytes: 0,
             rate_per_minute: 10,
             blocklist_file: None,
             content_dir: Some(std::env::temp_dir()),
@@ -2512,6 +2740,7 @@ mod tests {
             rpc: vec!["http://127.0.0.1:8545".into()],
             cache_dir: std::env::temp_dir(),
             cache_max_bytes: 1024,
+            view_cache_bytes: 0,
             rate_per_minute: 10,
             blocklist_file: None,
             content_dir: Some(std::env::temp_dir()),
@@ -2925,6 +3154,7 @@ mod tests {
             &cfg,
             cache.path().to_path_buf(),
             1024 * 1024,
+            1 << 30,
         )
         .unwrap();
         // The manifest and the page it routes `/` to are decoded here from
@@ -2942,6 +3172,18 @@ mod tests {
     async fn holder_node(
         ups: Vec<budlum_core::bud::pipeline::PreparedUpload>,
         tamper: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let asked = Arc::default();
+        holder_node_of(ups, std::collections::BTreeMap::new(), tamper, asked).await
+    }
+
+    /// [`holder_node`] with the bases of its maps by commitment; `asked`
+    /// collects the object of every symbol request.
+    async fn holder_node_of(
+        ups: Vec<budlum_core::bud::pipeline::PreparedUpload>,
+        bases: std::collections::BTreeMap<String, Vec<String>>,
+        tamper: Arc<std::sync::atomic::AtomicBool>,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
     ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         use budlum_core::bud::client::{cut_share, Share};
         let holder = [9u8; 32];
@@ -2968,6 +3210,7 @@ mod tests {
                     "content_digest": hex::encode(up.record.content_id.digest),
                     "content_len": up.record.content_id.len,
                     "record": up.record,
+                    "bases": bases.get(&key),
                 }),
                 "bud_storageGetPlacement" => serde_json::json!({
                     "shares": [{
@@ -2978,6 +3221,7 @@ mod tests {
                     }],
                 }),
                 "bud_storageGetSymbols" => {
+                    asked.lock().unwrap().push(key.clone());
                     let first = u32::try_from(p["first_esi"].as_u64().unwrap()).unwrap();
                     let want = u32::try_from(p["count"].as_u64().unwrap()).unwrap();
                     let share = Share {
@@ -3033,6 +3277,7 @@ mod tests {
                 &cfg,
                 cache.to_path_buf(),
                 1024 * 1024,
+                1 << 30,
             )
             .unwrap(),
         )
@@ -3121,6 +3366,117 @@ mod tests {
         tamper.store(true, Ordering::Relaxed);
         assert!(BudRpcSource::object_view(&source, &commitment, ObjectView::Text).is_err());
         assert!(BudRpcSource::object_view(&source, &[0x5a; 32], ObjectView::Text).is_err());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_range_of_a_public_object_is_served_from_the_symbols_that_cover_it() {
+        budlum_core::crypto::tls::install_default_provider();
+        let up = noise_upload(50_000, 3);
+        let commitment = up.record.commitment;
+        let tamper = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (addr, server) = holder_node(vec![up.clone()], Arc::clone(&tamper)).await;
+        let cache = tempfile::tempdir().unwrap();
+        let source = symbols_source(addr, cache.path());
+        let (range, len, body) = content_view(&source, &commitment, None, None).expect("the whole");
+        assert_eq!((range, len), (ByteRange::Full, 50_000));
+        let (_, written, whole) = served(body).await;
+        written.unwrap();
+        assert!(up.record.content_id.matches_public(&whole));
+        let (range, len, body) =
+            content_view(&source, &commitment, None, Some("bytes=40000-40099")).expect("a range");
+        assert_eq!((range_status(range), len, body.len), (206, 50_000, 100));
+        let (_, written, part) = served(body).await;
+        written.unwrap();
+        assert_eq!(part, whole[40_000..40_100]);
+        let (range, _, body) =
+            content_view(&source, &commitment, None, Some("bytes=50000-")).expect("past the end");
+        assert_eq!((range_status(range), body.len), (416, 0));
+        // Another content than the proved one is not served.
+        let other = budlum_core::bud::content_id::ContentId::public(b"other");
+        assert!(content_view(&source, &commitment, Some(&other), None).is_err());
+        // A holder whose symbols do not prove gets nothing served.
+        tamper.store(true, Ordering::Relaxed);
+        let empty = tempfile::tempdir().unwrap();
+        let fresh = symbols_source(addr, empty.path());
+        assert!(content_view(&fresh, &commitment, None, None).is_err());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_gateway_serves_a_composite_site_file_by_range() {
+        use budlum_core::bud::composite::{map_over, MapChild};
+        use budlum_core::bud::content_id::ContentId;
+        budlum_core::crypto::tls::install_default_provider();
+        let parts: Vec<_> = (1..=3u8).map(|i| noise_upload(30_000, i)).collect();
+        // Each part's content, read back through its own object.
+        let children: Vec<MapChild> = parts
+            .iter()
+            .map(|p| MapChild {
+                key: p.record.commitment,
+                digest: p.record.content_id.digest,
+                len: p.record.content_id.len,
+                own: true,
+            })
+            .collect();
+        let plan = map_over(&children).unwrap();
+        let tamper = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cache = tempfile::tempdir().unwrap();
+        let mut film = Vec::new();
+        {
+            let (addr, server) = holder_node(parts.clone(), Arc::clone(&tamper)).await;
+            let source = symbols_source(addr, cache.path());
+            for p in &parts {
+                let (_, _, body) = content_view(&source, &p.record.commitment, None, None).unwrap();
+                let (_, written, bytes) = served(body).await;
+                written.unwrap();
+                film.extend(bytes);
+            }
+            server.abort();
+        }
+        let map = budlum_core::bud::pipeline::prepare_public_map(
+            plan.payload.clone(),
+            ContentId::public(&film),
+            &plan.bases,
+            &budlum_core::bud::limits::Profile::P0,
+            parts[0].record.symbols_per_segment,
+        )
+        .unwrap();
+        let key = map.record.commitment;
+        let id = map.record.content_id;
+        let bases = std::collections::BTreeMap::from([(
+            hex::encode(key),
+            plan.bases.iter().map(hex::encode).collect::<Vec<_>>(),
+        )]);
+        let mut ups = parts.clone();
+        ups.push(map);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (addr, server) = holder_node_of(ups, bases, tamper, Arc::clone(&asked)).await;
+        let empty = tempfile::tempdir().unwrap();
+        let source = symbols_source(addr, empty.path());
+        // A seek into the last part collects the map and that part alone.
+        let (range, len, body) =
+            content_view(&source, &key, Some(&id), Some("bytes=70000-70999")).unwrap();
+        assert_eq!((range_status(range), len, body.len), (206, 90_000, 1_000));
+        let (_, written, part) = served(body).await;
+        written.unwrap();
+        assert_eq!(part, film[70_000..71_000]);
+        let read: std::collections::BTreeSet<String> = asked.lock().unwrap().drain(..).collect();
+        assert_eq!(
+            read,
+            [hex::encode(key), hex::encode(parts[2].record.commitment)].into(),
+        );
+        // The same seek again is answered from the gateway's own cache.
+        let (_, _, body) =
+            content_view(&source, &key, Some(&id), Some("bytes=70000-70999")).unwrap();
+        assert_eq!(served(body).await.2, part);
+        assert!(asked.lock().unwrap().is_empty());
+        // Whole, across every part, to the digest the manifest names.
+        let (_, _, body) = content_view(&source, &key, Some(&id), None).unwrap();
+        let (_, written, whole) = served(body).await;
+        written.unwrap();
+        assert_eq!(whole, film);
+        assert!(is_long(11 << 20), "a long file takes this path");
         server.abort();
     }
 
@@ -3265,6 +3621,7 @@ mod tests {
             &cfg,
             cache.path().to_path_buf(),
             1024 * 1024,
+            1 << 30,
         )
         .unwrap();
 
@@ -3497,6 +3854,7 @@ mod tests {
             &cfg,
             dir.path().to_path_buf(),
             64,
+            1 << 30,
         )
         .unwrap();
 
@@ -3534,6 +3892,7 @@ mod tests {
             &cfg,
             dir.path().to_path_buf(),
             64,
+            1 << 30,
         )
         .unwrap();
 
@@ -3857,6 +4216,7 @@ mod tests {
             &cfg,
             cache_dir.path().to_path_buf(),
             1024,
+            1 << 30,
         )
         .unwrap();
         assert!(
