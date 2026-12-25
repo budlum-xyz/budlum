@@ -43,6 +43,72 @@ pub struct AuditTimes {
     pub full_ppm: u32,
     /// Per-epoch audit probability of a Mobile holder, in ppm.
     pub mobile_ppm: u32,
+    /// Segments drawn for an audit each epoch, in proportion to the symbols
+    /// they place. Read by custody rule 2, as every field below.
+    #[serde(default = "AuditTimes::segments_per_epoch_default")]
+    pub segments_per_epoch: u32,
+    /// The share of a drawn segment's Mobile holders that is audited, in ppm.
+    #[serde(default = "AuditTimes::mobile_sample_ppm_default")]
+    pub mobile_sample_ppm: u32,
+    /// What a requested audit costs for each holder of the segment, in atoms.
+    #[serde(default = "AuditTimes::request_fee_default")]
+    pub request_fee: u64,
+    /// How far back a holder's score looks.
+    #[serde(default = "AuditTimes::score_window_secs_default")]
+    pub score_window_secs: u64,
+    /// Extra audits an epoch opens for a holder whose score is not whole.
+    #[serde(default = "AuditTimes::escalation_audits_default")]
+    pub escalation_audits: u32,
+    /// Audits a score needs before it can lose a holder everywhere.
+    #[serde(default = "AuditTimes::score_min_asked_default")]
+    pub score_min_asked: u32,
+    /// The score below which a holder is lost in every object, in ppm.
+    #[serde(default = "AuditTimes::score_floor_ppm_default")]
+    pub score_floor_ppm: u32,
+    /// Shares a holder lost everywhere proves to come back.
+    #[serde(default = "AuditTimes::reclaim_challenges_default")]
+    pub reclaim_challenges: u32,
+    /// How hard a miss cuts the reward: a holder that misses one audit in a
+    /// hundred loses this many hundredths of it.
+    #[serde(default = "AuditTimes::miss_weight_default")]
+    pub miss_weight: u32,
+    /// Taken from a lost holder's waiting rewards on top of what it forfeits
+    /// to the repairer, in ppm of that, for the Custody Endowment.
+    #[serde(default = "AuditTimes::loss_penalty_ppm_default")]
+    pub loss_penalty_ppm: u32,
+}
+
+impl AuditTimes {
+    const fn segments_per_epoch_default() -> u32 {
+        4
+    }
+    const fn mobile_sample_ppm_default() -> u32 {
+        125_000
+    }
+    const fn request_fee_default() -> u64 {
+        1_000
+    }
+    const fn score_window_secs_default() -> u64 {
+        DAY_SECS
+    }
+    const fn escalation_audits_default() -> u32 {
+        8
+    }
+    const fn score_min_asked_default() -> u32 {
+        64
+    }
+    const fn score_floor_ppm_default() -> u32 {
+        900_000
+    }
+    const fn reclaim_challenges_default() -> u32 {
+        16
+    }
+    const fn miss_weight_default() -> u32 {
+        10
+    }
+    const fn loss_penalty_ppm_default() -> u32 {
+        0
+    }
 }
 
 /// Placement bounds.
@@ -188,6 +254,14 @@ pub struct RepairParams {
     pub space_multiplier: u32,
     /// Probability that a finished repair batch is audited, in ppm.
     pub repair_audit_ppm: u32,
+    /// Objects one epoch step visits to renew the shares of holders lost
+    /// everywhere. Read by custody rule 2.
+    #[serde(default = "default_sweep_objects")]
+    pub sweep_objects_per_epoch: u32,
+}
+
+const fn default_sweep_objects() -> u32 {
+    1_000
 }
 
 ///
@@ -296,6 +370,16 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.audit.mobile_loss_secs",
     "bud.audit.full_ppm",
     "bud.audit.mobile_ppm",
+    "bud.audit.segments_per_epoch",
+    "bud.audit.mobile_sample_ppm",
+    "bud.audit.request_fee",
+    "bud.audit.score_window_secs",
+    "bud.audit.escalation_audits",
+    "bud.audit.score_min_asked",
+    "bud.audit.score_floor_ppm",
+    "bud.audit.reclaim_challenges",
+    "bud.audit.miss_weight",
+    "bud.audit.loss_penalty_ppm",
     "bud.placement.min_full_holders",
     "bud.placement.max_full_holders",
     "bud.placement.max_mobile_holders",
@@ -305,6 +389,7 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.placement.mobile_extra_ppm",
     "bud.repair.space_multiplier",
     "bud.repair.repair_audit_ppm",
+    "bud.repair.sweep_objects_per_epoch",
     "bud.retention.paid_view_secs",
     "bud.retention.tombstone_secs",
     "bud.retention.decline_secs",
@@ -332,6 +417,16 @@ impl BudParams {
             mobile_loss_secs: 7 * DAY_SECS,
             full_ppm: super::custody::FULL_AUDIT_PPM,
             mobile_ppm: super::custody::MOBILE_AUDIT_PPM,
+            segments_per_epoch: AuditTimes::segments_per_epoch_default(),
+            mobile_sample_ppm: AuditTimes::mobile_sample_ppm_default(),
+            request_fee: AuditTimes::request_fee_default(),
+            score_window_secs: AuditTimes::score_window_secs_default(),
+            escalation_audits: AuditTimes::escalation_audits_default(),
+            score_min_asked: AuditTimes::score_min_asked_default(),
+            score_floor_ppm: AuditTimes::score_floor_ppm_default(),
+            reclaim_challenges: AuditTimes::reclaim_challenges_default(),
+            miss_weight: AuditTimes::miss_weight_default(),
+            loss_penalty_ppm: AuditTimes::loss_penalty_ppm_default(),
         },
         placement: PlacementParams {
             min_full_holders: 4,
@@ -346,6 +441,7 @@ impl BudParams {
         repair: RepairParams {
             space_multiplier: 4,
             repair_audit_ppm: 10_000,
+            sweep_objects_per_epoch: default_sweep_objects(),
         },
         retention: RetentionParams::TESTNET,
         reference: ReferenceParams::TESTNET,
@@ -357,12 +453,14 @@ impl BudParams {
     };
 
     /// What a chain born today starts with: [`Self::TESTNET`] with every
-    /// rule open, and the network filled to 95 percent, since capacity then
-    /// counts placed bytes.
+    /// rule open, the network filled to 95 percent, since capacity then
+    /// counts placed bytes, and twenty minutes to answer an audit.
     pub const NEW_CHAIN: Self = {
         let mut p = Self::TESTNET;
         p.activation = Activation::OPEN;
         p.placement.capacity_fill_ppm = 950_000;
+        // Too short to gather a segment from the others for one symbol.
+        p.audit.full_window_secs = 20 * 60;
         p
     };
 
@@ -426,6 +524,18 @@ impl BudParams {
             mobile_loss: self.epochs_for(self.audit.mobile_loss_secs),
             full_ppm: self.audit.full_ppm,
             mobile_ppm: self.audit.mobile_ppm,
+        }
+    }
+
+    /// Half the score window in epochs: a score keeps two such slices, so it
+    /// slides without a row per audit.
+    #[must_use]
+    pub const fn score_slice_epochs(&self) -> u64 {
+        let n = self.epochs_for(self.audit.score_window_secs) / 2;
+        if n == 0 {
+            1
+        } else {
+            n
         }
     }
 
@@ -497,6 +607,25 @@ impl BudParams {
         if a.full_ppm > 1_000_000 || a.mobile_ppm > 1_000_000 {
             return Err("bud.audit rates are ppm".into());
         }
+        if a.mobile_sample_ppm > 1_000_000
+            || a.score_floor_ppm > 1_000_000
+            || a.loss_penalty_ppm > 1_000_000
+        {
+            return Err("bud.audit shares are ppm".into());
+        }
+        // Each of these is work every node does in one epoch step.
+        if a.segments_per_epoch == 0
+            || a.segments_per_epoch > 1_024
+            || a.escalation_audits > 64
+            || a.score_min_asked == 0
+            || a.reclaim_challenges == 0
+            || a.reclaim_challenges > 64
+        {
+            return Err("bud.audit: a sampled audit count is out of range".into());
+        }
+        if a.score_window_secs == 0 || a.request_fee == 0 {
+            return Err("bud.audit.score_window_secs and request_fee must be positive".into());
+        }
         let p = &self.placement;
         if p.min_full_holders < 4 {
             return Err("bud.placement.min_full_holders: the fault base needs four".into());
@@ -547,6 +676,9 @@ impl BudParams {
         if r.repair_audit_ppm > 1_000_000 {
             return Err("bud.repair.repair_audit_ppm is ppm".into());
         }
+        if r.sweep_objects_per_epoch == 0 || r.sweep_objects_per_epoch > 100_000 {
+            return Err("bud.repair.sweep_objects_per_epoch is 1..=100000".into());
+        }
         let t = &self.retention;
         if t.paid_view_secs == 0 || t.tombstone_secs == 0 || t.decline_secs == 0 {
             return Err("bud.retention times must be positive".into());
@@ -591,6 +723,16 @@ impl BudParams {
             "bud.audit.mobile_loss_secs" => next.audit.mobile_loss_secs = int(value)?,
             "bud.audit.full_ppm" => next.audit.full_ppm = small(value)?,
             "bud.audit.mobile_ppm" => next.audit.mobile_ppm = small(value)?,
+            "bud.audit.segments_per_epoch" => next.audit.segments_per_epoch = small(value)?,
+            "bud.audit.mobile_sample_ppm" => next.audit.mobile_sample_ppm = small(value)?,
+            "bud.audit.request_fee" => next.audit.request_fee = int(value)?,
+            "bud.audit.score_window_secs" => next.audit.score_window_secs = int(value)?,
+            "bud.audit.escalation_audits" => next.audit.escalation_audits = small(value)?,
+            "bud.audit.score_min_asked" => next.audit.score_min_asked = small(value)?,
+            "bud.audit.score_floor_ppm" => next.audit.score_floor_ppm = small(value)?,
+            "bud.audit.reclaim_challenges" => next.audit.reclaim_challenges = small(value)?,
+            "bud.audit.miss_weight" => next.audit.miss_weight = small(value)?,
+            "bud.audit.loss_penalty_ppm" => next.audit.loss_penalty_ppm = small(value)?,
             "bud.placement.min_full_holders" => next.placement.min_full_holders = small(value)?,
             "bud.placement.max_full_holders" => next.placement.max_full_holders = small(value)?,
             "bud.placement.max_mobile_holders" => {
@@ -622,6 +764,9 @@ impl BudParams {
             }
             "bud.repair.space_multiplier" => next.repair.space_multiplier = small(value)?,
             "bud.repair.repair_audit_ppm" => next.repair.repair_audit_ppm = small(value)?,
+            "bud.repair.sweep_objects_per_epoch" => {
+                next.repair.sweep_objects_per_epoch = small(value)?;
+            }
             "bud.retention.paid_view_secs" => next.retention.paid_view_secs = int(value)?,
             "bud.retention.tombstone_secs" => next.retention.tombstone_secs = int(value)?,
             "bud.retention.decline_secs" => next.retention.decline_secs = int(value)?,

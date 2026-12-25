@@ -295,6 +295,18 @@ pub struct Custody {
     /// and never moves the shares of this one.
     #[serde(default)]
     pub uneven: Option<Uneven>,
+    /// Rule 2: the acknowledgments of the epoch that placed the object are
+    /// in. A first holder without a flag then has its shares, so no bit per
+    /// holder is kept.
+    #[serde(default)]
+    pub settled: bool,
+    /// Rule 2: the bytes of holders that are not paid for them now.
+    #[serde(default, with = "crate::core::map_keys")]
+    pub withheld: BTreeMap<Address, u64>,
+    /// Rule 2: what a lost holder earned here since its last answered audit,
+    /// for whoever repairs its shares.
+    #[serde(default, with = "crate::core::map_keys")]
+    pub forfeits: BTreeMap<Address, u64>,
 }
 
 impl Custody {
@@ -395,6 +407,8 @@ pub struct View<'a> {
     pub directory: &'a Directory,
     /// The chain parameters.
     pub params: &'a BudParams,
+    /// Holders lost in every object, by the epoch of the loss.
+    pub lost_holders: &'a BTreeMap<Address, u64>,
 }
 
 impl View<'_> {
@@ -424,6 +438,25 @@ impl View<'_> {
             Some(uneven) => Rule::uneven(uneven, space),
             None => Rule::new(&self.params.placement, space),
         }
+    }
+
+    /// Whether `holder` is lost here: in this object, or in every one.
+    #[must_use]
+    pub fn lost(&self, holder: &Address) -> bool {
+        self.custody.is_lost(holder)
+            || (self.custody.uneven.is_some() && self.lost_holders.contains_key(holder))
+    }
+
+    /// Whether `holder` acknowledged its first-placement shares.
+    #[must_use]
+    pub fn first_acked(&self, holder: &Address) -> bool {
+        self.directory.index_of(holder).is_some_and(|i| {
+            if self.custody.uneven.is_some() {
+                self.custody.settled && !self.custody.is_lost(holder)
+            } else {
+                self.custody.acked(i)
+            }
+        })
     }
 
     fn seed(&self) -> Option<[u8; 32]> {
@@ -492,10 +525,7 @@ impl View<'_> {
                 segment,
                 share,
                 renewal: None,
-                acked: self
-                    .directory
-                    .index_of(&share.validator)
-                    .is_some_and(|i| self.custody.acked(i)),
+                acked: self.first_acked(&share.validator),
             })
             .collect();
         for (i, r) in self.custody.renewals.iter().enumerate() {
@@ -690,6 +720,7 @@ impl View<'_> {
         match self.custody.flag(holder) {
             Some(HolderFlag::Lost { .. }) => ShareHealth::Lost,
             Some(HolderFlag::Gone { .. }) => ShareHealth::Gone,
+            _ if self.lost(holder) => ShareHealth::Lost,
             Some(
                 HolderFlag::Suspect { .. }
                 | HolderFlag::Releasing {
@@ -698,10 +729,7 @@ impl View<'_> {
             ) => ShareHealth::Suspect,
             Some(HolderFlag::Releasing { unseen: None, .. }) => ShareHealth::Releasing,
             None => {
-                let first = self
-                    .directory
-                    .index_of(holder)
-                    .is_some_and(|i| self.custody.acked(i));
+                let first = self.first_acked(holder);
                 let renewed = self
                     .custody
                     .renewals

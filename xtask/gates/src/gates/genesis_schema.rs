@@ -72,6 +72,16 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
             "mobile_loss_secs",
             "full_ppm",
             "mobile_ppm",
+            "segments_per_epoch",
+            "mobile_sample_ppm",
+            "request_fee",
+            "score_window_secs",
+            "escalation_audits",
+            "score_min_asked",
+            "score_floor_ppm",
+            "reclaim_challenges",
+            "miss_weight",
+            "loss_penalty_ppm",
         ],
     ),
     (
@@ -83,9 +93,17 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
             "seed_lag_epochs",
             "ack_deadline_secs",
             "capacity_fill_ppm",
+            "mobile_extra_ppm",
         ],
     ),
-    ("repair", &["space_multiplier", "repair_audit_ppm"]),
+    (
+        "repair",
+        &[
+            "space_multiplier",
+            "repair_audit_ppm",
+            "sweep_objects_per_epoch",
+        ],
+    ),
     (
         "retention",
         &[
@@ -156,11 +174,49 @@ fn check_bud(bud: &Value, errs: &mut Vec<String>) {
             "bud.reference.retire_mode: must be \"Handover\" or \"Rebase\"",
         )),
     }
+    // The durability classes, strongest first: each lets fewer holders go
+    // than the one before it.
+    let faults: Option<Vec<u64>> = map
+        .get("placement")
+        .and_then(|p| p.get("class_fault_ppm"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(as_u64).collect());
+    match faults.as_deref() {
+        Some([kale, denge, yalin])
+            if 1_000_000 > *kale && kale > denge && denge > yalin && *yalin > 0 => {}
+        _ => errs.push(String::from(
+            "bud.placement.class_fault_ppm: must be three falling integers in ppm",
+        )),
+    }
+    // An activation is the epoch a rule opens at; a null keeps it closed.
+    match map.get("activation").and_then(Value::as_object) {
+        None => errs.push(String::from("bud.activation is missing")),
+        Some(keys) => {
+            for name in BUD_ACTIVATIONS {
+                match keys.get(*name) {
+                    None => errs.push(format!("bud.activation.{name} is missing")),
+                    Some(Value::Null) => {}
+                    Some(v) if as_u64(v).is_some() => {}
+                    Some(_) => errs.push(format!(
+                        "bud.activation.{name}: must be an epoch or null"
+                    )),
+                }
+            }
+            for name in keys.keys() {
+                if !BUD_ACTIVATIONS.contains(&name.as_str()) {
+                    errs.push(format!("bud.activation.{name}: no such rule"));
+                }
+            }
+        }
+    }
     match map.get("epoch_secs").and_then(as_u64) {
         Some(0) | None => errs.push(String::from("bud.epoch_secs: must be an integer > 0")),
         Some(_) => {}
     }
 }
+
+/// The rules a chain opens by epoch.
+const BUD_ACTIVATIONS: &[&str] = &["custody_rule_2"];
 
 const INT_TOP: &[&str] = &["chain_id", "block_reward", "base_fee", "timestamp"];
 
@@ -387,6 +443,15 @@ pub fn self_test() -> Result<String, String> {
         }),
         ("an unknown retire_mode", |g| {
             g["bud"]["reference"]["retire_mode"] = Value::from("Burn");
+        }),
+        ("durability classes that do not fall", |g| {
+            g["bud"]["placement"]["class_fault_ppm"] = serde_json::json!([200, 200, 100]);
+        }),
+        ("an activation nobody defined", |g| {
+            g["bud"]["activation"]["custody_rule_9"] = Value::from(0);
+        }),
+        ("an activation that is no epoch", |g| {
+            g["bud"]["activation"]["custody_rule_2"] = Value::from("now");
         }),
     ];
     for (name, mutate) in variants {

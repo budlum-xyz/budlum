@@ -258,6 +258,15 @@ impl Directory {
         Self { holders }
     }
 
+    /// The snapshot without the holders `lost` names.
+    #[must_use]
+    pub fn without(mut self, lost: &std::collections::BTreeMap<[u8; 32], u64>) -> Self {
+        if !lost.is_empty() {
+            self.holders.retain(|h| !lost.contains_key(&h.address));
+        }
+        self
+    }
+
     /// The holders, ordered by address.
     #[must_use]
     pub fn holders(&self) -> &[Holder] {

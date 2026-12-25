@@ -360,8 +360,13 @@ pub struct ObjectEndowment {
     pub fee_record: FeeRecord,
     /// Cumulative 95% endowment deposits from registration, shared bindings, and renewals.
     pub total_deposited: u64,
-    /// Undistributed endowment balance remaining for future epochs.
+    /// Undistributed endowment balance remaining for future epochs. Under
+    /// custody rule 2 it is zero while the object is on the reward stream.
     pub remaining_balance: u64,
+    /// Custody rule 2: what the object adds to the reward stream each epoch
+    /// until it ends.
+    #[serde(default)]
+    pub rate: u64,
     /// Cumulative 5% gateway fees booked for this object.
     pub gateway_paid: u64,
     /// Cumulative missed-audit / declined-share rewards forfeited to the Network Security Pool.
@@ -376,6 +381,7 @@ impl ObjectEndowment {
             fee_record,
             total_deposited: split.endowment_share,
             remaining_balance: split.endowment_share,
+            rate: 0,
             gateway_paid: split.gateway_share,
             forfeited_to_security_pool: 0,
         }

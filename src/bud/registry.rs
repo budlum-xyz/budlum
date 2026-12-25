@@ -270,6 +270,9 @@ fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
         &o.endowment.forfeited_to_security_pool.to_le_bytes(),
         &[u8::from(o.custody_confirmed)],
     ]);
+    if o.endowment.rate > 0 {
+        fold(&[b"rate", &o.endowment.rate.to_le_bytes()]);
+    }
     let c = &o.custody;
     fold(&[b"due", &c.due_epoch.to_le_bytes()]);
     if let Some(p) = c.placement {
@@ -284,7 +287,14 @@ fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
             &u.fault_ppm.to_le_bytes(),
             &u.max_mobile.to_le_bytes(),
             &u.mobile_extra_ppm.to_le_bytes(),
+            &[u8::from(c.settled)],
         ]);
+    }
+    for (h, bytes) in &c.withheld {
+        fold(&[b"withheld", h, &bytes.to_le_bytes()]);
+    }
+    for (h, amount) in &c.forfeits {
+        fold(&[b"forfeit", h, &amount.to_le_bytes()]);
     }
     for (h, flag) in &c.flags {
         match flag {
@@ -845,7 +855,10 @@ impl From<GrantBudError> for RegistryError {
     }
 }
 
+mod book;
 mod maps;
+use book::BookPlaces;
+pub use book::{CustodyBook, MAX_ACK_EXCEPTIONS};
 pub use maps::{MapEntry, MapFees};
 
 mod party_records;
@@ -984,6 +997,8 @@ pub struct BudRegistry {
     selection_seed: [u8; 32],
     /// Polen listings, sales in flight and sale locks.
     sales: SaleBook,
+    /// What custody rule 2 keeps by holder instead of by object.
+    book: CustodyBook,
     /// Objects removed since the block-end step last drained them
     /// ([`BudRegistry::take_deletions`]).
     deletions: PendingDeletions,
@@ -1017,6 +1032,8 @@ struct LocalIndexes {
     /// Objects waiting for their placement, by the epoch whose seed draws
     /// it.
     awaiting_placement: BTreeMap<u64, BTreeSet<ObjectKey>>,
+    /// Where the rows of the custody book are.
+    places: BookPlaces,
 }
 
 impl PartialEq for LocalIndexes {
@@ -1181,6 +1198,8 @@ struct FlatRegistry {
     selection_seed: [u8; 32],
     #[serde(default)]
     sales: SaleBook,
+    #[serde(default)]
+    book: CustodyBook,
 }
 
 impl From<BudRegistry> for FlatRegistry {
@@ -1225,6 +1244,7 @@ impl From<BudRegistry> for FlatRegistry {
             epoch_seed: r.epoch_seed,
             selection_seed: r.selection_seed,
             sales: r.sales,
+            book: r.book,
         }
     }
 }
@@ -1274,6 +1294,7 @@ impl From<FlatRegistry> for BudRegistry {
             epoch_seed: f.epoch_seed,
             selection_seed: f.selection_seed,
             sales: f.sales,
+            book: f.book,
             deletions: PendingDeletions::default(),
             nft_burns: PendingBurns::default(),
             local: LocalIndexes::default(),
@@ -1452,28 +1473,6 @@ fn check_record(
     Ok(())
 }
 
-/// Mark `holder` as leaving the object. Under rule 2 it keeps its shares,
-/// answers audits and is paid until their new holders acknowledge, and hands
-/// the symbols over itself. Under rule 1, and for a holder that is not
-/// `serving` (it never acknowledged) or already misses audits, it is lost at
-/// once.
-fn release_holder(custody: &mut Custody, holder: Address, serving: bool, epoch: u64) {
-    if custody.uneven.is_some() && serving && custody.serves(&holder) {
-        custody
-            .flags
-            .entry(holder)
-            .or_insert(HolderFlag::Releasing {
-                since: epoch,
-                unseen: None,
-            });
-    } else {
-        custody
-            .flags
-            .insert(holder, HolderFlag::Lost { since: epoch });
-        custody.audits.remove(&holder);
-    }
-}
-
 /// Refuse a second registration of an owner's object under another class: the
 /// class was priced and placed once, for the object's whole life.
 fn refuse_other_class(stored: &ObjectRecord, asked: &ObjectRecord) -> Result<(), RegistryError> {
@@ -1574,11 +1573,13 @@ impl BudRegistry {
 
     fn with_local_indexes(mut self) -> Self {
         self.local = LocalIndexes::rebuild(&self.objects, &self.paid_views);
+        self.rebuild_places();
         self
     }
 
     /// Put an object in the table and in the node-local indexes.
     fn insert_object(&mut self, key: ObjectKey, entry: ObjectEntry) {
+        self.take_object(&key);
         self.local.count(&entry);
         self.local
             .expiry
@@ -1592,15 +1593,24 @@ impl BudRegistry {
                 .or_default()
                 .insert(key);
         }
-        if let Some(old) = self.objects.insert(key, entry) {
-            self.local.uncount(&old);
+        if entry.custody.uneven.is_none() {
+            self.local.places.rule_1.insert(key);
         }
+        let placed = entry.custody.placement;
+        self.objects.insert(key, entry);
+        if let Some(p) = placed {
+            self.note_placed(&key, p.epoch, p.directory);
+        }
+        self.open_stream(&key);
     }
 
-    /// Take an object out of the table and the byte counter.
+    /// Take an object out of the table and every count. What its endowment
+    /// did not unlock is the entry's `remaining_balance`.
     fn take_object(&mut self, key: &ObjectKey) -> Option<ObjectEntry> {
+        self.close_stream(key);
         let entry = self.objects.remove(key)?;
         self.local.uncount(&entry);
+        self.forget_object(key, &entry);
         Some(entry)
     }
 
@@ -2268,11 +2278,15 @@ impl BudRegistry {
     /// derivative's registration ([`Self::base_bond_fee`]).
     fn bond_base_lifetime(&mut self, base: &ObjectKey, expires_at: u64) {
         let fees = self.params.fee_schedule();
+        let extra = self
+            .objects
+            .get(base)
+            .map_or(0, |e| expires_at.saturating_sub(e.expires_at));
+        if extra == 0 {
+            return;
+        }
+        self.close_stream(base);
         if let Some(entry) = self.objects.get_mut(base) {
-            let extra = expires_at.saturating_sub(entry.expires_at);
-            if extra == 0 {
-                return;
-            }
             let bytes = entry.endowment.fee_record.user_physical_bytes;
             if bytes > 0 {
                 if let Ok(fee) = renewal_fee_epochs(bytes, extra, &fees) {
@@ -2286,6 +2300,7 @@ impl BudRegistry {
                 .or_default()
                 .insert(*base);
         }
+        self.open_stream(base);
     }
 
     /// What extending `base` to `expires_at` costs at the base's renewal
@@ -2596,6 +2611,7 @@ impl BudRegistry {
             custody: &obj.custody,
             directory,
             params: &self.params,
+            lost_holders: &self.book.lost,
         })
     }
 
@@ -2851,14 +2867,14 @@ impl BudRegistry {
         }
         let obj = self
             .objects
-            .get_mut(&target_object)
+            .get(&target_object)
             .ok_or(RegistryError::UnknownObject)?;
         if obj.record.content_id.kind != ContentIdKind::Public {
             return Err(RegistryError::InvalidPaidView(
                 "fallback view only allowed for public objects",
             ));
         }
-        obj.endowment.deposit(split_storage_fee(amount_atoms));
+        self.deposit_fee(&target_object, amount_atoms);
         self.local
             .paid_views_by_object
             .entry(target_object)
@@ -2983,9 +2999,7 @@ impl BudRegistry {
                     self.public_index.remove_candidate(&digest, &old);
                     self.public_index.admit(digest, *key);
                 }
-                self.forfeited_pool_total = self
-                    .forfeited_pool_total
-                    .saturating_add(obj.endowment.remaining_balance);
+                self.to_pool(obj.endowment.remaining_balance);
                 if let Some(deps) = self.base_deps.remove(&old) {
                     self.base_deps.entry(*key).or_default().extend(deps);
                 }
@@ -3297,11 +3311,7 @@ impl BudRegistry {
             self.unlink_map(key, obj.owner);
             // Early burn or replacement never refunds prior storage fees; any
             // undistributed balance enters the Network Security Pool.
-            if obj.endowment.remaining_balance > 0 {
-                self.forfeited_pool_total = self
-                    .forfeited_pool_total
-                    .saturating_add(obj.endowment.remaining_balance);
-            }
+            self.to_pool(obj.endowment.remaining_balance);
             if obj.record.content_id.kind == ContentIdKind::Public {
                 self.public_index
                     .remove_candidate(&obj.record.content_id.digest, key);
@@ -3493,9 +3503,11 @@ impl BudRegistry {
         if fee == 0 {
             return;
         }
+        self.close_stream(key);
         if let Some(obj) = self.objects.get_mut(key) {
             obj.endowment.deposit(split_storage_fee(fee));
         }
+        self.open_stream(key);
     }
 
     /// How many NFTs the owner of `key` has bound to it.
@@ -4544,14 +4556,18 @@ impl BudRegistry {
             .resolve_renewal_target(key)
             .ok_or(RegistryError::UnknownObject)?;
         let fees = self.params.fee_schedule();
+        let new_expires = self
+            .objects
+            .get(&target_key)
+            .ok_or(RegistryError::UnknownObject)?
+            .expires_at
+            .checked_add(extra_epochs)
+            .ok_or(RegistryError::LifetimeOverflow)?;
+        self.close_stream(&target_key);
         let obj = self
             .objects
             .get_mut(&target_key)
             .ok_or(RegistryError::UnknownObject)?;
-        let new_expires = obj
-            .expires_at
-            .checked_add(extra_epochs)
-            .ok_or(RegistryError::LifetimeOverflow)?;
         if obj.endowment.fee_record.user_physical_bytes > 0 {
             let fee = renewal_fee_epochs(
                 obj.endowment.fee_record.user_physical_bytes,
@@ -4562,6 +4578,7 @@ impl BudRegistry {
             obj.endowment.deposit(split_storage_fee(fee));
         }
         obj.expires_at = new_expires;
+        self.open_stream(&target_key);
         self.local
             .expiry
             .entry(new_expires)
@@ -4689,10 +4706,12 @@ impl BudRegistry {
         // ([`Self::replacement_fee`] charges the sender only the rest).
         if let Some(x) = &retiring_base {
             let covered = self.rebase_cover(x, new_fee);
+            self.close_stream(x);
             if let Some(entry) = self.objects.get_mut(x) {
                 entry.endowment.remaining_balance =
                     entry.endowment.remaining_balance.saturating_sub(covered);
             }
+            self.open_stream(x);
         }
         let references = old_entry.references.clone();
         for nft in &references {
@@ -4784,9 +4803,7 @@ impl BudRegistry {
     /// What of a rebase's `fee` the retiring base `x`'s unspent endowment
     /// covers.
     fn rebase_cover(&self, x: &ObjectKey, fee: u64) -> u64 {
-        self.objects
-            .get(x)
-            .map_or(0, |e| e.endowment.remaining_balance.min(fee))
+        self.objects.get(x).map_or(0, |e| self.unspent(e).min(fee))
     }
 
     /// Expire every object and unlinkable view grant past its paid lifetime.
@@ -4923,12 +4940,7 @@ impl BudRegistry {
             .map(|(k, _)| *k)
             .collect();
         for key in keys {
-            if let Some(obj) = self.objects.get_mut(&key) {
-                obj.custody
-                    .flags
-                    .insert(validator, HolderFlag::Lost { since: epoch });
-                obj.custody.audits.remove(&validator);
-            }
+            self.set_flag(&key, validator, Some(HolderFlag::Lost { since: epoch }));
             self.renew_object(&key, epoch);
         }
         Ok(())
@@ -5040,6 +5052,26 @@ impl BudRegistry {
         self.tombstones.contains_key(key)
     }
 
+    /// Mark `holder` as leaving every share it has of `key`. Under rule 2 a
+    /// holder in good order keeps its shares, answers for them and is paid
+    /// until their new holders acknowledge; under rule 1, or when it does not
+    /// serve what it was given, it is lost and its shares are rebuilt.
+    fn release_holder(&mut self, key: &ObjectKey, holder: Address, serving: bool, epoch: u64) {
+        let Some(obj) = self.objects.get(key) else {
+            return;
+        };
+        let good = obj.custody.uneven.is_some() && serving && obj.custody.serves(&holder);
+        let flag = match obj.custody.flag(&holder) {
+            Some(leaving @ HolderFlag::Releasing { .. }) if good => leaving,
+            _ if good => HolderFlag::Releasing {
+                since: epoch,
+                unseen: None,
+            },
+            _ => HolderFlag::Lost { since: epoch },
+        };
+        self.set_flag(key, holder, Some(flag));
+    }
+
     /// `ReleaseShares`: `holder` voluntarily gives up its share of `segment`
     /// of `key` (or every share of `key` when `None`) and lowers its declared
     /// quota by `lower_quota_bytes`, without slash or penalty. The released
@@ -5066,10 +5098,8 @@ impl BudRegistry {
             .collect();
         match segment {
             None if !released.is_empty() => {
-                if let Some(obj) = self.objects.get_mut(key) {
-                    let serving = released.iter().all(|s| s.acked);
-                    release_holder(&mut obj.custody, *holder, serving, epoch);
-                }
+                let serving = released.iter().all(|s| s.acked);
+                self.release_holder(key, *holder, serving, epoch);
                 self.renew_object(key, epoch);
             }
             _ => {
@@ -5111,11 +5141,17 @@ impl BudRegistry {
                 .filter(|(_, r)| r.share.validator == *holder && !r.acked)
                 .map(|(i, _)| i)
                 .collect();
-            (index, first_holder, renewals)
+            // Rule 2 acknowledges first shares by the epoch
+            // ([`Self::ack_epoch`]), not one object at a time.
+            (
+                index,
+                first_holder && obj.custody.uneven.is_none(),
+                renewals,
+            )
         };
+        let moved = self.moves_of(key, &renewals);
         let mut n = 0;
-        let mut public_digest = None;
-        let mut complete = false;
+        let mut back = false;
         if let Some(obj) = self.objects.get_mut(key) {
             if first_holder && !obj.custody.is_lost(holder) {
                 if let Some(i) = bit.filter(|i| !obj.custody.acked(*i)) {
@@ -5147,25 +5183,69 @@ impl BudRegistry {
             }
             // A holder gone from this object that takes a renewal holds a
             // share again.
-            if took_renewal && obj.custody.is_gone(holder) {
-                obj.custody.flags.remove(holder);
-            }
-            public_digest = (obj.record.content_id.kind == ContentIdKind::Public)
-                .then_some(obj.record.content_id.digest);
+            back = took_renewal && obj.custody.is_gone(holder);
+        }
+        if back {
+            self.set_flag(key, *holder, None);
+        }
+        for (parties, bytes) in moved {
+            self.move_share(key, parties, bytes);
         }
         if n > 0 {
             self.settle_lost(key);
-            complete = self.first_placement_complete(key);
-            if complete {
-                if let Some(obj) = self.objects.get_mut(key) {
-                    obj.custody_confirmed = true;
-                }
+            self.note_unsettled(key);
+            self.confirm(key);
+        }
+        Ok(n)
+    }
+
+    /// The pay the acknowledgment of `renewals` of `key` moves: from whom,
+    /// to whom, by whose repair, and how many bytes.
+    fn moves_of(
+        &self,
+        key: &ObjectKey,
+        renewals: &[usize],
+    ) -> Vec<((Address, Address, Address), u64)> {
+        let Some(obj) = self.objects.get(key) else {
+            return Vec::new();
+        };
+        let Some(view) = self.view(obj).filter(|_| obj.custody.uneven.is_some()) else {
+            return Vec::new();
+        };
+        let size = u64::from(obj.record.profile.symbol_size);
+        renewals
+            .iter()
+            .filter_map(|i| obj.custody.renewals.get(*i))
+            .filter_map(|r| {
+                let from = view
+                    .live_shares(r.segment)
+                    .into_iter()
+                    .find(|s| r.stands_for(&s.share))?;
+                Some((
+                    (from.share.validator, r.share.validator, r.repairer),
+                    u64::from(r.share.symbols).saturating_mul(size),
+                ))
+            })
+            .collect()
+    }
+
+    /// Note that every first holder of `key` has its shares, once it does.
+    /// The object then carries its content: it enters the public dedup
+    /// index, and an object it replaces lets its custody go.
+    fn confirm(&mut self, key: &ObjectKey) {
+        let complete = self.first_placement_complete(key);
+        if complete {
+            if let Some(obj) = self.objects.get_mut(key) {
+                obj.custody_confirmed = true;
             }
         }
+        let public_digest = self.objects.get(key).and_then(|obj| {
+            (obj.record.content_id.kind == ContentIdKind::Public)
+                .then_some(obj.record.content_id.digest)
+        });
         // The new object carries the content from here on, so it enters the
         // public dedup index and any replaced object may let its custody go.
-        if n > 0
-            && complete
+        if complete
             && self
                 .objects
                 .get(key)
@@ -5176,7 +5256,6 @@ impl BudRegistry {
             }
             self.release_replaced(key);
         }
-        Ok(n)
     }
 
     /// Whether `ack` would confirm at least one share of `holder` in `key`:
@@ -5191,7 +5270,8 @@ impl BudRegistry {
             return false;
         };
         let first = view.directory.index_of(holder).is_some_and(|i| {
-            view.first_holders().contains(holder)
+            obj.custody.uneven.is_none()
+                && view.first_holders().contains(holder)
                 && !obj.custody.is_lost(holder)
                 && !obj.custody.acked(i)
         });
@@ -5211,17 +5291,47 @@ impl BudRegistry {
     pub fn duty_objects(&self, holder: &Address) -> (Vec<ObjectKey>, Vec<ObjectKey>) {
         let mut lost = Vec::new();
         let mut unacked = Vec::new();
-        for (key, obj) in &self.objects {
+        for (key, obj) in self.objects_to_watch() {
             if obj.custody.placement.is_none() {
                 continue;
             }
             if obj.custody.is_lost(holder) {
+                // A holder lost everywhere comes back everywhere
+                // ([`Self::reclaim_holder`]).
+                if obj.custody.uneven.is_some() && self.is_lost_everywhere(holder) {
+                    continue;
+                }
                 lost.push(*key);
             } else if self.ack_would_confirm(key, holder) {
                 unacked.push(*key);
             }
         }
         (lost, unacked)
+    }
+
+    /// The objects whose custody may ask something of a holder: every rule 1
+    /// object, and the rule 2 objects with a loss, a leaver or a renewal
+    /// waiting, in key order.
+    fn objects_to_watch(&self) -> impl Iterator<Item = (&ObjectKey, &ObjectEntry)> {
+        let keys: BTreeSet<&ObjectKey> = self
+            .local
+            .places
+            .rule_1
+            .iter()
+            .chain(&self.local.places.unsettled)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| self.objects.get_key_value(k))
+    }
+
+    /// The rule 1 objects, which the per-object epoch steps walk. A chain
+    /// born with rule 2 has none.
+    fn rule_1_objects(&self) -> impl Iterator<Item = (&ObjectKey, &ObjectEntry)> {
+        self.local
+            .places
+            .rule_1
+            .iter()
+            .filter_map(|k| self.objects.get_key_value(k))
     }
 
     /// `CustodyAckBatch`: [`BudRegistry::ack`] over each of `objects`, all
@@ -5279,12 +5389,9 @@ impl BudRegistry {
             return false;
         };
         let live = view.holder_symbols();
-        view.first_holders().iter().all(|h| {
-            view.directory
-                .index_of(h)
-                .is_some_and(|i| obj.custody.acked(i))
-                || !live.contains_key(h)
-        })
+        view.first_holders()
+            .iter()
+            .all(|h| view.first_acked(h) || !live.contains_key(h))
     }
 
     /// Mark gone every lost holder of `key` that no longer holds a live
@@ -5313,11 +5420,8 @@ impl BudRegistry {
                 })
                 .collect()
         };
-        if let Some(obj) = self.objects.get_mut(key) {
-            for (h, since) in gone {
-                obj.custody.flags.insert(h, HolderFlag::Gone { since });
-                obj.custody.audits.remove(&h);
-            }
+        for (h, since) in gone {
+            self.set_flag(key, h, Some(HolderFlag::Gone { since }));
         }
     }
 
@@ -5359,8 +5463,7 @@ impl BudRegistry {
     /// renewal names every 20 blocks.
     #[must_use]
     pub fn open_renewals(&self) -> Vec<(ObjectKey, Renewal)> {
-        self.objects
-            .iter()
+        self.objects_to_watch()
             .flat_map(|(key, obj)| {
                 obj.custody
                     .renewals
@@ -5391,14 +5494,22 @@ impl BudRegistry {
         self.epoch = epoch;
         self.epoch_seed = challenge_seed;
         self.selection_seed = selection_seed;
-        self.directory = directory;
+        // A holder lost everywhere is given nothing new until it is back.
+        self.directory = directory.without(&self.book.lost);
         self.close_windows(epoch);
+        let again = self.close_sampled_windows(epoch);
         self.sales.sweep_locks(epoch);
+        self.settle_due(epoch);
         self.mark_losses(epoch);
+        self.lose_the_unseen(epoch);
         self.renew_all(epoch);
+        self.sweep_lost(epoch);
+        self.renew_waiting(epoch);
         self.place_due(epoch);
         self.tick_endowments_at_epoch(epoch);
+        self.pay_stream(epoch);
         self.open_audits(epoch);
+        self.sample_audits(epoch, &again);
         self.advance_retirements(epoch, opening_root);
         self.drain_cascade(epoch);
         self.expire_party_records(epoch);
@@ -5606,6 +5717,7 @@ impl BudRegistry {
             }
         }
         for key in &due {
+            self.note_placed(key, epoch, digest);
             self.count_mobile(key);
         }
         // A holder that declined this content takes no share of it: the
@@ -5627,25 +5739,11 @@ impl BudRegistry {
             if declined.is_empty() {
                 continue;
             }
-            if let Some(obj) = self.objects.get_mut(&key) {
-                for holder in declined {
-                    obj.custody
-                        .flags
-                        .insert(holder, HolderFlag::Lost { since: epoch });
-                }
+            for holder in declined {
+                self.set_flag(&key, holder, Some(HolderFlag::Lost { since: epoch }));
             }
             self.renew_object(&key, epoch);
         }
-    }
-
-    /// Forget directory snapshots no live object was placed under.
-    fn prune_snapshots(&mut self) {
-        let used: BTreeSet<[u8; 32]> = self
-            .objects
-            .values()
-            .filter_map(|o| o.custody.placement.map(|p| p.directory))
-            .collect();
-        self.snapshots.retain(|d, _| used.contains(d));
     }
 
     /// The class `holder` holds `obj` in: its directory class, or the class
@@ -5673,7 +5771,7 @@ impl BudRegistry {
             let seed = self.epoch_seed;
             let audit = self.params.audit_epochs();
             let mut opened: Vec<(ObjectKey, Address, OpenAudit)> = Vec::new();
-            for (key, obj) in &self.objects {
+            for (key, obj) in self.rule_1_objects() {
                 let Some(view) = self.view(obj) else {
                     continue;
                 };
@@ -5740,15 +5838,17 @@ impl BudRegistry {
         &self,
         holder: &Address,
     ) -> Vec<(ObjectKey, super::custody::Audit, u64)> {
-        self.objects
-            .iter()
+        let mut out: Vec<_> = self
+            .rule_1_objects()
             .filter_map(|(key, obj)| {
                 obj.custody
                     .audits
                     .get(holder)
                     .map(|a| (*key, a.audit, a.deadline))
             })
-            .collect()
+            .collect();
+        out.extend(self.sampled_audits_for(holder));
+        out
     }
 
     /// `CustodyProofBatch`: check each proof of `holder` against its open
@@ -5765,13 +5865,14 @@ impl BudRegistry {
         proofs: &[(ObjectKey, CustodyProof)],
         epoch: u64,
     ) -> Result<usize, RegistryError> {
-        let mut hits: Vec<ObjectKey> = Vec::new();
+        let mut hits: BTreeSet<ObjectKey> = BTreeSet::new();
+        let mut sampled: BTreeSet<(u64, u32)> = BTreeSet::new();
         for (key, proof) in proofs {
             let obj = self.objects.get(key).ok_or(RegistryError::UnknownObject)?;
-            let open = obj
-                .custody
-                .audits
-                .get(holder)
+            let by_segment = self.sampled_audit(holder, key, proof);
+            let open = by_segment
+                .map(|(_, a)| a)
+                .or_else(|| obj.custody.audits.get(holder).copied())
                 .filter(|a| epoch <= a.deadline)
                 .ok_or(RegistryError::BadProof)?;
             let view = self.view(obj).ok_or(RegistryError::BadProof)?;
@@ -5782,10 +5883,16 @@ impl BudRegistry {
                     && u64::from(proof.esi)
                         < u64::from(s.share.first_esi) + u64::from(s.share.symbols)
             });
-            if !owns || !view.verify(&open.audit, proof) || hits.contains(key) {
+            let fresh = match by_segment {
+                Some((at, _)) => sampled.insert(at),
+                None => hits.insert(*key),
+            };
+            if !fresh || !owns || !view.verify(&open.audit, proof) {
                 return Err(RegistryError::BadProof);
             }
-            hits.push(*key);
+        }
+        for at in &sampled {
+            self.answered(*at, epoch);
         }
         for key in &hits {
             if let Some(obj) = self.objects.get_mut(key) {
@@ -5800,7 +5907,7 @@ impl BudRegistry {
                 }
             }
         }
-        Ok(hits.len())
+        Ok(hits.len() + sampled.len())
     }
 
     /// `ReclaimShare`: a lost holder shows it still keeps its shares of
@@ -5822,7 +5929,7 @@ impl BudRegistry {
         proofs: &[CustodyProof],
     ) -> Result<usize, RegistryError> {
         let obj = self.objects.get(key).ok_or(RegistryError::UnknownObject)?;
-        if !obj.custody.is_lost(holder) {
+        if !obj.custody.is_lost(holder) || self.is_lost_everywhere(holder) {
             return Err(RegistryError::BadRepair("only a lost holder reclaims"));
         }
         let view = self.view(obj).ok_or(RegistryError::BadProof)?;
@@ -5843,12 +5950,10 @@ impl BudRegistry {
         }
         let restored = shares.len();
         if let Some(obj) = self.objects.get_mut(key) {
-            obj.custody.flags.remove(holder);
             obj.custody.audits.remove(holder);
-            obj.custody
-                .renewals
-                .retain(|r| r.acked || r.replaces != *holder);
         }
+        self.take_back(key, holder);
+        self.confirm(key);
         Ok(restored)
     }
 
@@ -5884,7 +5989,7 @@ impl BudRegistry {
         // there, not from the end of the answer window.
         let audit = self.params.audit_epochs();
         let mut ended: Vec<(ObjectKey, Address, u64)> = Vec::new();
-        for (key, obj) in &self.objects {
+        for (key, obj) in self.rule_1_objects() {
             let view = self.view(obj);
             for (h, a) in &obj.custody.audits {
                 if a.deadline >= epoch {
@@ -5930,7 +6035,7 @@ impl BudRegistry {
         let audit = self.params.audit_epochs();
         let ack_deadline = self.params.ack_deadline_epochs();
         let mut lost: Vec<(ObjectKey, Address)> = Vec::new();
-        for (key, obj) in &self.objects {
+        for (key, obj) in self.rule_1_objects() {
             let Some(view) = self.view(obj) else {
                 continue;
             };
@@ -6013,8 +6118,7 @@ impl BudRegistry {
     /// new holder did not acknowledge in time to the next holder.
     fn renew_all(&mut self, epoch: u64) {
         let keys: Vec<ObjectKey> = self
-            .objects
-            .iter()
+            .rule_1_objects()
             .filter(|(_, o)| {
                 o.custody
                     .flags
@@ -6120,6 +6224,7 @@ impl BudRegistry {
                 .filter(|(d, _)| *d == digest)
                 .map(|(_, v)| *v),
         );
+        exclude.extend(self.book.lost.keys());
         exclude
     }
 
@@ -6265,6 +6370,7 @@ impl BudRegistry {
                         && s.share.class == Class::Full
                         && s.share.validator != lost.share.validator
                         && obj.custody.flag(&s.share.validator).is_none()
+                        && !view.lost(&s.share.validator)
                 })
                 .map(|s| s.share.validator)
                 .collect();
@@ -6304,6 +6410,7 @@ impl BudRegistry {
             }
             obj.custody.renewals.push(renewal);
         }
+        self.note_unsettled(key);
     }
 
     /// Hand renewal `index` of `key`, unacknowledged past its deadline, to
@@ -6385,7 +6492,7 @@ impl BudRegistry {
 
     fn tick_endowments_at_epoch(&mut self, epoch: u64) {
         let mut payouts: Vec<(ObjectKey, Vec<ShareRewardInput>)> = Vec::new();
-        for (key, obj) in &self.objects {
+        for (key, obj) in self.rule_1_objects() {
             if obj.endowment.remaining_balance == 0 {
                 continue;
             }
@@ -6741,7 +6848,7 @@ impl BudRegistry {
                             "user_physical_bytes": o.endowment.fee_record.user_physical_bytes,
                             "decentralization_physical_bytes": o.endowment.fee_record.decentralization_physical_bytes,
                             "total_deposited": o.endowment.total_deposited,
-                            "remaining_balance": o.endowment.remaining_balance,
+                            "remaining_balance": self.unspent(o),
                             "gateway_paid": o.endowment.gateway_paid,
                             "forfeited_to_security_pool": o.endowment.forfeited_to_security_pool,
                         },
@@ -6987,6 +7094,7 @@ impl BudRegistry {
             && self.epoch == 0
             && self.epoch_seed == [0u8; 32]
             && self.selection_seed == [0u8; 32]
+            && self.book == CustodyBook::default()
     }
 
     /// The registry state root over every serialized field, in deterministic order.
@@ -7199,6 +7307,9 @@ impl BudRegistry {
         // anything. The board has its own leaf (`key_release_root`).
         if !self.sales.is_empty() {
             fold(&[b"sales", &self.sales.digest()]);
+        }
+        if self.book != CustodyBook::default() {
+            fold(&[b"custody_book", &self.book.digest()]);
         }
         // Parameters and the custody directory are consensus state. Each
         // folds only when it differs from the empty registry, so a registry

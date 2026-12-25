@@ -133,12 +133,22 @@
       "reference_share_ppm": 100000
     },
     "audit": {
-      "full_window_secs": 7200,
+      "full_window_secs": 1200,
       "mobile_window_secs": 86400,
       "full_loss_secs": 86400,
       "mobile_loss_secs": 604800,
       "full_ppm": 20000,
-      "mobile_ppm": 10000
+      "mobile_ppm": 10000,
+      "segments_per_epoch": 4,
+      "mobile_sample_ppm": 125000,
+      "request_fee": 1000,
+      "score_window_secs": 86400,
+      "escalation_audits": 8,
+      "score_min_asked": 64,
+      "score_floor_ppm": 900000,
+      "reclaim_challenges": 16,
+      "miss_weight": 10,
+      "loss_penalty_ppm": 0
     },
     "placement": {
       "min_full_holders": 4,
@@ -146,11 +156,18 @@
       "max_mobile_holders": 1024,
       "seed_lag_epochs": 3,
       "ack_deadline_secs": 1800,
-      "capacity_fill_ppm": 800000
+      "capacity_fill_ppm": 950000,
+      "class_fault_ppm": [
+        333333,
+        200000,
+        125000
+      ],
+      "mobile_extra_ppm": 500000
     },
     "repair": {
       "space_multiplier": 4,
-      "repair_audit_ppm": 10000
+      "repair_audit_ppm": 10000,
+      "sweep_objects_per_epoch": 1000
     },
     "retention": {
       "paid_view_secs": 2592000,
@@ -167,6 +184,9 @@
       "max_records_per_account": 4096,
       "pending_secs": 86400
     },
-    "epoch_secs": 600
+    "epoch_secs": 600,
+    "activation": {
+      "custody_rule_2": 0
+    }
   }
 }

@@ -1528,7 +1528,7 @@ fn address(byte: u8) -> Address {
 /// public testnet numbers on the network's own epoch length. The file, not
 /// the binary, is what a node reads; the template only seeds it.
 fn network_bud_params(network: Network) -> crate::bud::params::BudParams {
-    crate::bud::params::BudParams::TESTNET.with_epoch_secs(
+    crate::bud::params::BudParams::NEW_CHAIN.with_epoch_secs(
         crate::core::chain_config::epoch_seconds_for_chain_id(network.chain_id().value()),
     )
 }
