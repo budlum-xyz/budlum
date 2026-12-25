@@ -18,7 +18,7 @@ use super::registry::{Address, BudQuery, BudRegistry, ObjectKey};
 use super::symbol_protocol::VerifiedSymbolItem;
 use super::upload::FinishedUploadSession;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
 /// The most objects the queue holds at once.
@@ -29,6 +29,11 @@ const MAX_QUEUED_BYTES: u64 = 512 << 20;
 
 /// How long an object waits for its registration before it is dropped.
 const REGISTRATION_WAIT_SECS: u64 = 3_600;
+
+/// How long a registered object's shares are offered to their holders. A
+/// holder that has not taken its share by then is a holder the registry's own
+/// repair replaces, and the symbols it is owed must not hold the queue.
+const DELIVERY_WAIT_SECS: u64 = 86_400;
 
 /// How long a delivered object's status is kept.
 const STATUS_KEEP_SECS: u64 = 3_600;
@@ -87,6 +92,25 @@ impl Queued {
         }
         self.segments = Vec::new();
         self.bytes = 0;
+    }
+
+    /// Mark the object delivered and wipe its symbols once every share its
+    /// placement names is.
+    fn settle(&mut self, now_sec: u64) {
+        if self.delivered_at.is_none()
+            && !self.shares.is_empty()
+            && self.shares.values().all(|s| s.0 == ShareState::Delivered)
+        {
+            self.delivered_at = Some(now_sec);
+            self.wipe();
+        }
+    }
+
+    /// Whether the chain holds this very record. Another record under the
+    /// same commitment is not this object's registration: anyone can write
+    /// one.
+    fn registered(&self, key: &ObjectKey, registry: &BudRegistry) -> bool {
+        registry.object(key).map(|o| &o.record) == Some(&self.record)
     }
 }
 
@@ -161,15 +185,19 @@ impl DeliveryQueue {
         Ok(())
     }
 
-    /// Drop the objects whose registration did not come in time and the
-    /// delivered ones whose status was kept long enough, wiping their
-    /// symbols.
+    /// Drop the objects whose registration did not come in time, the ones
+    /// whose holders did not take them in time and the delivered ones whose
+    /// status was kept long enough, wiping their symbols.
     pub fn purge_expired(&mut self, registry: &BudRegistry, now_sec: u64) {
         self.entries.retain(|key, e| match e.delivered_at {
             Some(at) => now_sec.saturating_sub(at) <= STATUS_KEEP_SECS,
             None => {
-                registry.object(key).is_some()
-                    || now_sec.saturating_sub(e.queued_at) <= REGISTRATION_WAIT_SECS
+                let wait = if e.registered(key, registry) {
+                    DELIVERY_WAIT_SECS
+                } else {
+                    REGISTRATION_WAIT_SECS
+                };
+                now_sec.saturating_sub(e.queued_at) <= wait
             }
         });
     }
@@ -181,9 +209,7 @@ impl DeliveryQueue {
         self.purge_expired(registry, now_sec);
         let mut out = Vec::new();
         for (key, e) in &mut self.entries {
-            if e.delivered_at.is_some()
-                || registry.object(key).map(|o| &o.record) != Some(&e.record)
-            {
+            if e.delivered_at.is_some() || !e.registered(key, registry) {
                 continue;
             }
             let mut placement: Vec<Share> = Vec::new();
@@ -202,6 +228,10 @@ impl DeliveryQueue {
             if !drawn {
                 continue;
             }
+            // A holder the registry replaced is owed nothing any more.
+            let named: BTreeSet<(u64, Address)> =
+                placement.iter().map(|s| (s.segment, s.holder)).collect();
+            e.shares.retain(|slot, _| named.contains(slot));
             for share in placement {
                 let slot = e
                     .shares
@@ -229,6 +259,7 @@ impl DeliveryQueue {
                     });
                 }
             }
+            e.settle(now_sec);
         }
         out
     }
@@ -253,10 +284,7 @@ impl DeliveryQueue {
             Ok(_) => {}
             Err(_) => *slot = (ShareState::Waiting, 0),
         }
-        if !e.shares.is_empty() && e.shares.values().all(|s| s.0 == ShareState::Delivered) {
-            e.delivered_at = Some(now_sec);
-            e.wipe();
-        }
+        e.settle(now_sec);
     }
 
     /// `bud_storageUploadStatus`: where an object's delivery stands.
@@ -272,7 +300,7 @@ impl DeliveryQueue {
             .count();
         let stage = if e.delivered_at.is_some() {
             "delivered"
-        } else if registry.object(object).map(|o| &o.record) != Some(&e.record) {
+        } else if !e.registered(object, registry) {
             "awaiting_registration"
         } else if e.shares.is_empty() {
             "awaiting_placement"
@@ -428,5 +456,67 @@ mod tests {
             queue.enqueue(finished(&bytes, &reg), 502),
             Err(DeliveryError::Full)
         );
+    }
+
+    /// Another record under the same commitment is not this object's
+    /// registration, and a holder that never answers does not keep the
+    /// symbols for ever: either would fill the queue for good.
+    #[test]
+    fn neither_a_foreign_record_nor_a_silent_holder_keeps_an_object_queued() {
+        let mut reg = BudRegistry::with_full_custodians(4);
+        let done = finished(&content(3000), &reg);
+        let key = done.record.commitment;
+        let mut other = done.record.clone();
+        other.segments_root = [9; 32];
+        let mut queue = DeliveryQueue::default();
+        queue.enqueue(done, 502).unwrap();
+        assert!(reg.register_object([7; 32], other, 0, 20).is_ok());
+        reg.place_pending(0);
+        assert!(queue.due(&reg, 503).is_empty());
+        assert_eq!(
+            queue.status(&key, &reg)["delivery"],
+            "awaiting_registration"
+        );
+        queue.purge_expired(&reg, 502 + REGISTRATION_WAIT_SECS + 1);
+        assert_eq!((queue.pending(), queue.bytes()), (0, 0));
+
+        let mut reg = BudRegistry::with_full_custodians(4);
+        let done = finished(&content(3000), &reg);
+        let record = done.record.clone();
+        queue.enqueue(done, 502).unwrap();
+        assert!(reg.register_object([2; 32], record, 0, 20).is_ok());
+        reg.place_pending(0);
+        assert!(!queue.due(&reg, 503).is_empty());
+        queue.purge_expired(&reg, 502 + DELIVERY_WAIT_SECS);
+        assert_eq!(queue.pending(), 1);
+        queue.purge_expired(&reg, 502 + DELIVERY_WAIT_SECS + 1);
+        assert_eq!((queue.pending(), queue.bytes()), (0, 0));
+    }
+
+    /// The last share owed to a holder the placement no longer names does
+    /// not hold the delivery open.
+    #[test]
+    fn a_replaced_holder_is_owed_nothing() {
+        let mut reg = BudRegistry::with_full_custodians(4);
+        let done = finished(&content(3000), &reg);
+        let record = done.record.clone();
+        let key = record.commitment;
+        let mut queue = DeliveryQueue::default();
+        queue.enqueue(done, 502).unwrap();
+        assert!(reg.register_object([2; 32], record, 0, 20).is_ok());
+        reg.place_pending(0);
+        let pushes = queue.due(&reg, 503);
+        // One share more, owed to a holder that left since it was drawn.
+        let entry = queue.entries.get_mut(&key).unwrap();
+        entry
+            .shares
+            .insert((0, [0xEE; 32]), (ShareState::Waiting, 0));
+        for push in &pushes {
+            queue.report(push, Ok(push.items.len()), 504);
+        }
+        assert_eq!(queue.status(&key, &reg)["delivery"], "pending");
+        assert!(queue.due(&reg, 505).is_empty());
+        assert_eq!(queue.status(&key, &reg)["delivery"], "delivered");
+        assert_eq!(queue.bytes(), 0);
     }
 }

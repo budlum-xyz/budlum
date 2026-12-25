@@ -143,8 +143,10 @@ fn upload_client_bucket(params: &Value, account: &Address) -> Result<[u8; 16], S
             .or_else(|_| text.parse::<std::net::SocketAddr>().map(|addr| addr.ip()))
             .map_err(|_| String::from("invalid `client_ip`"))?;
         // An IPv4 caller is bucketed by its IPv4-mapped IPv6 form, so both
-        // families land in one 16-byte key without a partial copy.
-        return Ok(match parsed {
+        // families land in one 16-byte key without a partial copy. An IPv6
+        // caller is bucketed by its /64: one host is handed the whole of it,
+        // and a session under each of its addresses would fill the gateway.
+        return Ok(match crate::rpc::server::rate_limit_bucket_key(parsed) {
             std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
             std::net::IpAddr::V6(v6) => v6.octets(),
         });
@@ -1231,6 +1233,16 @@ mod upload_delivery_tests {
             &network,
             102,
         )
+    }
+
+    /// One IPv6 host holds a whole /64: its addresses are one uploader.
+    #[test]
+    fn an_ipv6_host_is_one_uploader() {
+        let bucket = |ip: &str| upload_client_bucket(&json!({ "client_ip": ip }), &[2; 32]);
+        assert_eq!(bucket("2001:db8:1:2::1"), bucket("2001:db8:1:2:ffff::9"));
+        assert_ne!(bucket("2001:db8:1:2::1"), bucket("2001:db8:1:3::1"));
+        assert_eq!(bucket("::ffff:192.0.2.1"), bucket("192.0.2.1"));
+        assert_ne!(bucket("192.0.2.1"), bucket("192.0.2.2"));
     }
 
     #[test]

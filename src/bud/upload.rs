@@ -262,7 +262,6 @@ impl Drop for ActiveUploadSession {
 /// Node-local upload session manager enforcing upload limits.
 #[derive(Default)]
 pub struct UploadSessionManager {
-    next_id: u64,
     limits: BudLimits,
     /// The shortest lifetime the chain admits, in epochs
     /// ([`super::params::BudParams::min_lifetime_epochs`]).
@@ -276,7 +275,6 @@ impl UploadSessionManager {
     #[must_use]
     pub const fn new(limits: BudLimits) -> Self {
         Self {
-            next_id: 1,
             limits,
             // A manager built without the chain's parameters admits any
             // positive lifetime; the node installs the chain's floor with
@@ -325,6 +323,19 @@ impl UploadSessionManager {
                         *used = used.saturating_sub(unreceived);
                     }
                 }
+            }
+        }
+    }
+
+    /// An unused session id nobody can guess. The id is all that names a
+    /// session in `append` and `finish`: numbered in order, any caller could
+    /// write bytes into another uploader's object. It stays under 2^53, the
+    /// largest integer every JSON client reads exactly.
+    fn fresh_session_id(&self) -> u64 {
+        loop {
+            let id = rand_core::RngCore::next_u64(&mut rand_core::OsRng) >> 11;
+            if id != 0 && !self.sessions.contains_key(&id) {
+                return id;
             }
         }
     }
@@ -406,8 +417,7 @@ impl UploadSessionManager {
             used_today.saturating_add(declared_len),
         );
 
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
+        let id = self.fresh_session_id();
         self.sessions.insert(
             id,
             ActiveUploadSession {
@@ -1160,5 +1170,23 @@ mod tests {
         );
         assert_eq!(honest_finished.record.commitment, key);
         assert!(!honest_finished.segments.is_empty());
+    }
+
+    /// A session's id is its only key, so one must not lead to the next.
+    #[test]
+    fn a_session_id_does_not_tell_the_next_one() {
+        let mut mgr = UploadSessionManager::new(BudLimits::default());
+        let ids: Vec<u64> = (0..8u8)
+            .map(|i| {
+                mgr.open_session(([i; 32], [i; 16]), 16, 0, 10, false, 100)
+                    .unwrap()
+            })
+            .collect();
+        assert!(ids.iter().all(|id| *id < 1 << 53));
+        assert!(ids.iter().all(|id| {
+            !ids.contains(&id.wrapping_add(1))
+                && mgr.append_chunk(id.wrapping_add(1), b"x", 101)
+                    == Err(UploadError::UnknownOrExpiredSession)
+        }));
     }
 }

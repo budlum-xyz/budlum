@@ -1561,7 +1561,10 @@ pub(crate) mod tests {
             MAX_SESSIONS_PER_OPENER - 1,
             MAX_KEPT_SESSIONS_PER_OPENER - 1
         )));
-        assert!(!may_open((MAX_SESSIONS_PER_OPENER, MAX_SESSIONS_PER_OPENER)));
+        assert!(!may_open((
+            MAX_SESSIONS_PER_OPENER,
+            MAX_SESSIONS_PER_OPENER
+        )));
         assert!(!may_open((0, MAX_KEPT_SESSIONS_PER_OPENER)));
     }
 

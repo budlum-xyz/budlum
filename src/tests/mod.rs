@@ -337,6 +337,10 @@ pub mod rpc_door_solana;
 #[cfg(test)]
 pub mod rpc_party_and_upload_doors;
 
+// Every RPC method called with the extreme values of its argument types.
+#[cfg(test)]
+pub mod rpc_extreme_arguments;
+
 // Success and refusal RPC coverage for BNS, bridge, encoding/relayer, and role registry.
 #[cfg(test)]
 pub mod rpc_bridge_bns_registry_coverage;
