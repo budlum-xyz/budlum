@@ -1104,6 +1104,35 @@ impl BridgeEconomicGuard {
         Ok(())
     }
 
+    /// [`Self::configure_domain`] at block `height`, for a chain that already
+    /// moved value: a window of another length numbers the blocks anew, so what
+    /// the open window used is carried into the one `height` falls in. Under
+    /// the old number a longer window lay in the past, and every flow of the
+    /// domain was refused as regressed until the height caught up with it.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::configure_domain`].
+    pub(crate) fn reconfigure_domain(
+        &mut self,
+        domain_id: DomainId,
+        policy: DomainCeilingPolicy,
+        prover_bond: Option<ProverBond>,
+        height: u64,
+    ) -> Result<(), EconomicGuardError> {
+        let used = self.window_flow(domain_id, height);
+        let old_len = self.record(domain_id).map(|r| r.policy.window_blocks);
+        let new_len = policy.window_blocks;
+        self.configure_domain(domain_id, policy, prover_bond)?;
+        if old_len != Some(new_len) {
+            if let Some(record) = self.domains.get_mut(&domain_id) {
+                record.active_window = height / new_len.max(1);
+                record.window_used_atoms = used;
+            }
+        }
+        Ok(())
+    }
+
     /// Start the exit of the bond `prover` keeps behind `domain_id`: from
     /// `epoch` on it backs no new flow, and evidence still takes it until the
     /// unbonding window has passed. A frozen domain does not hold the bond
@@ -3655,6 +3684,38 @@ mod tests {
             })
         );
         assert_eq!(guard.root(), before);
+    }
+
+    /// A decision on the length of the window neither closes the domain nor
+    /// gives back what the open window used.
+    #[test]
+    fn a_window_of_another_length_keeps_the_domain_open_and_its_use_counted() {
+        let policy = |blocks| signature_set_policy(3_000, blocks);
+        let height = 100_005;
+        for new_len in [1, 7, 10, 100, 1_000_000] {
+            let mut guard = BridgeEconomicGuard::production();
+            guard
+                .reconfigure_domain(999, policy(10), Some(stake_bond()), height)
+                .unwrap();
+            let ceiling = effective_ceiling_atoms(guard.record(999).unwrap());
+            assert!(ceiling > 1);
+            guard
+                .check_and_record_flow(999, ceiling - 1, height)
+                .unwrap();
+            guard
+                .reconfigure_domain(999, policy(new_len), Some(stake_bond()), height)
+                .unwrap();
+            assert_eq!(guard.window_flow(999, height), ceiling - 1);
+            assert!(matches!(
+                guard.check_and_record_flow(999, 2, height),
+                Err(EconomicGuardError::CeilingExceeded { .. })
+            ));
+            guard.check_and_record_flow(999, 1, height).unwrap();
+            // The next window starts empty.
+            guard
+                .check_and_record_flow(999, ceiling, height + new_len)
+                .unwrap();
+        }
     }
 
     /// A zero challenger is refused, a frozen domain's bond is not

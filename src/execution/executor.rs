@@ -6167,10 +6167,11 @@ impl Executor {
                     policy.prover_ed25519_pubkey =
                         existing.and_then(|r| r.policy.prover_ed25519_pubkey);
                 }
+                let height = state.current_block_height;
                 if let Err(e) = state
                     .bridge_state
                     .economic_guard
-                    .configure_domain(domain_id, policy, bond)
+                    .reconfigure_domain(domain_id, policy, bond, height)
                 {
                     return Ok(Err(format!("bridge ceiling: {e}")));
                 }

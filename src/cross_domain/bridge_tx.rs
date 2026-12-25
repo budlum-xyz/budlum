@@ -1264,7 +1264,7 @@ pub(crate) fn configure_domain_economic_guard(
     state
         .bridge_state
         .economic_guard
-        .configure_domain(domain_id, policy, prover_bond)
+        .reconfigure_domain(domain_id, policy, prover_bond, state.current_block_height)
         .map_err(|e| e.to_string())?;
 
     if let Some((old_prover, old_atoms)) = prior_bond {
