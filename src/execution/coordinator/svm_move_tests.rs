@@ -1158,6 +1158,94 @@ fn svm_programs_and_move_modules_refuse_value() {
     run(&mut MoveEe::new(), module, move_input);
 }
 
+/// Value sent with a deployment, to a built-in program, or by a transfer to a
+/// program or a malformed address went where no one can spend it.
+#[test]
+fn svm_and_move_never_pay_an_account_that_cannot_spend() {
+    use budlum_uel_abi::mock::MemoryHost;
+    use budlum_uel_abi::{BudAmount, EeCallKind, EeIdentity};
+    let caller = [0x51u8; 32];
+    let program = [0x52u8; 32];
+    let person = [0x53u8; 32];
+    let framework = {
+        let mut address = [0u8; 32];
+        address[31] = 1;
+        address
+    };
+    let mut module = MOVE_BINARY_MAGIC.to_vec();
+    module.extend_from_slice(&[0x06, 0x00, 0x00, 0x00]);
+    let svm_transfer = |to: &[u8]| {
+        let to = to.try_into().expect("32 bytes");
+        serde_json::to_vec(&SvmInstructionEnvelope::SystemTransfer { to, lamports: 1 })
+            .expect("json")
+    };
+    let move_transfer = |to: &[u8]| {
+        serde_json::to_vec(&MoveCallEnvelope::EntryFunction {
+            module_id: String::from("0x1::aptos_account"),
+            function_name: String::from("transfer"),
+            args: vec![hex::encode(to), String::from("1")],
+        })
+        .expect("json")
+    };
+    type Transfer<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+    let check = |worker: &mut dyn ExecutionEnvironment,
+                 code: Vec<u8>,
+                 transfer: Transfer,
+                 built_in: [u8; 32],
+                 refused: &[&[u8]]| {
+        let ee = worker.id();
+        let mut host = MemoryHost::new(50_000_000);
+        let payer = EeIdentity {
+            ee,
+            id: caller.to_vec(),
+        };
+        host.balances.insert(payer.clone(), 1_000_000_000_000);
+        let mut deploy = ee_call(ee, &caller, &program, code);
+        deploy.kind = EeCallKind::Deploy;
+        deploy.value = BudAmount(1);
+        assert!(!succeeded(&worker.execute(
+            &sample_ctx(),
+            &deploy,
+            &mut host
+        )));
+        deploy.value = BudAmount(0);
+        assert!(succeeded(&worker.execute(
+            &sample_ctx(),
+            &deploy,
+            &mut host
+        )));
+
+        let mut paid = ee_call(ee, &caller, &built_in, transfer(&person));
+        paid.value = BudAmount(1);
+        assert!(!succeeded(&worker.execute(&sample_ctx(), &paid, &mut host)));
+
+        let before = host.balances.clone();
+        for to in refused {
+            let call = ee_call(ee, &caller, &built_in, transfer(to));
+            let out = worker.execute(&sample_ctx(), &call, &mut host);
+            assert!(!succeeded(&out), "{ee:?} {to:?} {out:?}");
+        }
+        assert_eq!(host.balances, before);
+        let call = ee_call(ee, &caller, &built_in, transfer(&person));
+        assert!(succeeded(&worker.execute(&sample_ctx(), &call, &mut host)));
+        assert_ne!(host.balances, before);
+    };
+    check(
+        &mut SvmEe::new(),
+        b"\x7fELF\x02\x01\x01\x00".to_vec(),
+        &svm_transfer,
+        [0; 32],
+        &[&program, &SVM_SPL_TOKEN_PROGRAM_ID],
+    );
+    check(
+        &mut MoveEe::new(),
+        module,
+        &move_transfer,
+        framework,
+        &[&program, &framework, &person[..20], &[1]],
+    );
+}
+
 /// A contract that forwards a user's message to a fixed mint, program or module
 /// is the sender of that message. The message may only be for that target.
 #[test]

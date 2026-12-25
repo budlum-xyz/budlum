@@ -1547,9 +1547,21 @@ impl HostRead for HostBridge<'_> {
                     return Ok(hit.then(|| vec![1u8]));
                 }
             }
+            if let Some((ee, candidate)) = alias::parse_alias_owner_probe(key) {
+                let owner = self
+                    .state
+                    .execution_state
+                    .resolve_alias_owner(ee, &candidate);
+                return Ok(owner.map(|address| address.0.to_vec()));
+            }
+            // Alias rows are written to the state itself, past the overlay and
+            // the block's read cache: a cached "none" would outlive the
+            // registration that ended it.
             return self
-                .overlay
-                .read(&self.state.execution_state, self.cache, ns.as_str(), key);
+                .state
+                .execution_state
+                .read(ns.as_str(), key)
+                .map_err(HostError::Denied);
         }
         let caller_group =
             crate::execution::coordinator::state::RootGroup::for_ee(self.frame_actor.ee)

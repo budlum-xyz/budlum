@@ -89,6 +89,23 @@ pub fn derive_contract_account(ee: EeId, local_addr: &[u8]) -> Address {
     Address::from(digest)
 }
 
+/// Prefix of an [`alias_owner_probe_key`].
+const ALIAS_OWNER_PROBE: &[u8] = b"owner:";
+
+/// The key an environment reads in `uel/alias` to learn whose alias `alias` is.
+/// No such row is stored: the host answers from its index. At 39 bytes it
+/// cannot be the key of a stored row, which has 33.
+#[must_use]
+pub(crate) fn alias_owner_probe_key(ee: EeId, alias: &[u8; 32]) -> Vec<u8> {
+    [ALIAS_OWNER_PROBE, &[ee.0], alias].concat()
+}
+
+/// The environment and the alias an [`alias_owner_probe_key`] asks about.
+pub(crate) fn parse_alias_owner_probe(key: &[u8]) -> Option<(EeId, [u8; 32])> {
+    let (ee, alias) = key.strip_prefix(ALIAS_OWNER_PROBE)?.split_first()?;
+    Some((EeId(*ee), alias.try_into().ok()?))
+}
+
 /// Deterministic 20-byte EVM alias of a native 32-byte account:
 /// `keccak256("BDLM_EVM_ALIAS_V1" || addr32)[12..32]`.
 #[must_use]

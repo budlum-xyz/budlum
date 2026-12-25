@@ -603,6 +603,27 @@ fn refused(reason: String, gas_limit: u64) -> EeOutcome {
     }
 }
 
+/// Whether BUD held by the account at `pk` could ever leave it again.
+///
+/// Nothing in this runtime debits a program, a mint, a token account or a
+/// pointer: only the account a call comes from pays, and none of them makes
+/// one. What is paid to them would be lost.
+fn can_spend(host: &dyn HostRead, pk: &[u8; 32]) -> bool {
+    let built_in = [
+        SVM_SYSTEM_PROGRAM_ID,
+        SVM_SPL_TOKEN_PROGRAM_ID,
+        SVM_TOKEN_2022_PROGRAM_ID,
+        SVM_ATA_PROGRAM_ID,
+        SVM_MEMO_PROGRAM_ID,
+        SVM_BPF_LOADER_ID,
+        FORBIDDEN_SVM_VOTE_PROGRAM_ID,
+        FORBIDDEN_SVM_STAKE_PROGRAM_ID,
+        svm_universal_program_id(),
+    ];
+    !built_in.contains(pk)
+        && read_svm_account(host, pk).is_ok_and(|acct| !acct.executable && acct.data.is_empty())
+}
+
 fn coerce_pk32(raw: &[u8]) -> [u8; 32] {
     if let Ok(arr) = <[u8; 32]>::try_from(raw) {
         return arr;
@@ -629,6 +650,13 @@ impl SvmEe {
 
         let caller_pk = coerce_pk32(&call.caller.id);
         let target_pk = coerce_pk32(&call.target.id);
+        if call.value.0 > 0 && (call.kind == EeCallKind::Deploy || !can_spend(host, &target_pk)) {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"SVM program account rejects value".to_vec(),
+                gas_used: 5_000,
+            });
+        }
 
         match call.kind {
             EeCallKind::Deploy => {
@@ -690,16 +718,6 @@ impl SvmEe {
                 let mut target_in_use = false;
                 if let Ok(target_acc) = read_svm_account(host, &target_pk) {
                     target_in_use = target_acc.executable || !target_acc.data.is_empty();
-                    // Nothing in this runtime debits a program, a mint or a
-                    // pointer: only the caller's own account pays. Value sent
-                    // to one of them would be lost.
-                    if call.value.0 > 0 && target_in_use {
-                        return Ok(EeOutcome {
-                            status: OutcomeStatus::Revert,
-                            output: b"SVM program account rejects value".to_vec(),
-                            gas_used: 5_000,
-                        });
-                    }
                     match verify_canonical_pointer_bytecode(&target_acc.data, EeId::SVM, &target_pk)
                     {
                         Err(reason) => {
@@ -816,6 +834,13 @@ impl SvmEe {
                 }
                 match ix {
                     SvmInstructionEnvelope::SystemTransfer { to, lamports } => {
+                        if lamports > 0 && !can_spend(host, &to) {
+                            return Ok(EeOutcome {
+                                status: OutcomeStatus::Revert,
+                                output: b"SVM program account rejects value".to_vec(),
+                                gas_used: 5_000,
+                            });
+                        }
                         let attos = u128::from(lamports).saturating_mul(ATTOS_PER_LAMPORT);
                         if let Err(e) = host.bud_transfer(
                             &EeIdentity {

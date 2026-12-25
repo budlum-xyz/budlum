@@ -15,7 +15,8 @@
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::execution::coordinator::alias::{
-    bech32_contract_addr, derive_evm_alias, derive_wasm_alias, is_ed25519_on_curve, ALIAS_NAMESPACE,
+    alias_owner_probe_key, alias_storage_key, bech32_contract_addr, derive_alias_bytes,
+    derive_evm_alias, derive_wasm_alias, is_ed25519_on_curve, ALIAS_NAMESPACE,
 };
 use crate::execution::coordinator::state::{
     derive_uel_asset_id, NS_CAIRO_STATE, NS_EVM_ACCOUNT, NS_EVM_CODE, NS_MOVE_STATE, NS_NEAR_STATE,
@@ -101,6 +102,10 @@ pub enum MovePointerOp {
 
 /// Resolves a 32-byte recipient/owner argument inside a cross-EE pointer call
 /// to the target `home_ee` identity bytes using `uel/alias` when available.
+///
+/// The argument is an account's address, or its alias in SVM or Move: that is
+/// the address an account goes by where these pointers live. An alias taken
+/// for an address named an account nobody has, and a transfer to it was lost.
 #[must_use]
 pub fn resolve_pointer_party_for_home(
     host: &dyn HostRead,
@@ -123,6 +128,25 @@ pub fn resolve_pointer_party_for_home(
         }
         if let Ok(Some(alias)) = host.read(&ns, &key) {
             return alias;
+        }
+        for ee in [EeId::SVM, EeId::MOVE] {
+            if ee == home_ee {
+                continue;
+            }
+            let probe = alias_owner_probe_key(ee, raw32);
+            let Ok(Some(owner)) = host.read(&ns, &probe) else {
+                continue;
+            };
+            let Ok(owner) = <[u8; 32]>::try_from(owner.as_slice()) else {
+                continue;
+            };
+            let owner = Address::from(owner);
+            if let Ok(Some(alias)) = host.read(&ns, &alias_storage_key(&owner, home_ee)) {
+                return alias;
+            }
+            if let Ok(alias) = derive_alias_bytes(&owner, home_ee) {
+                return alias;
+            }
         }
     }
     match home_ee {

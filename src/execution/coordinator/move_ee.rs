@@ -209,6 +209,30 @@ fn refused(base_bgu: u64, why: &str) -> EeOutcome {
     }
 }
 
+/// Whether `addr` is a module or a pointer at an address of its own.
+///
+/// Nobody signs for that address, so nothing debits it, and value sent there
+/// would be lost. A user who publishes under their own account still can
+/// receive value there and spend it.
+fn is_module_address(host: &dyn HostRead, move_ns: &Namespace, addr: &[u8; 32]) -> bool {
+    [
+        state_key_module(addr, "pointer"),
+        state_key_resource(addr, "admin"),
+    ]
+    .iter()
+    .any(|key| match host.read(move_ns, key) {
+        Ok(None) => false,
+        Ok(Some(holder)) => holder.as_slice() != addr,
+        Err(_) => true,
+    })
+}
+
+/// Whether `addr` is one of the framework's own, `0x0` to `0xf`: no account.
+fn is_framework_address(addr: &[u8; 32]) -> bool {
+    let [zeros @ .., last] = addr;
+    zeros.iter().all(|b| *b == 0) && *last < 0x10
+}
+
 fn execute_move_pointer(
     ptr: &PointerDescriptor,
     signer32: &[u8; 32],
@@ -760,6 +784,9 @@ impl ExecutionEnvironment for MoveEe {
 
         match call.kind {
             EeCallKind::Deploy => {
+                if call.value.0 > 0 {
+                    return Ok(refused(base_bgu, "Move module address rejects value"));
+                }
                 if let Err(r) = self.validate_deploy(&call.input) {
                     return Ok(EeOutcome {
                         status: OutcomeStatus::InvalidCode,
@@ -799,18 +826,8 @@ impl ExecutionEnvironment for MoveEe {
             EeCallKind::Call => {
                 let (is_static, clean_input) = unwrap_static_universal_input(&call.input);
                 let ptr_key = state_key_module(&target32, "pointer");
-                // A module deployed at an address of its own: nobody signs for that
-                // address, so nothing debits it, and value sent there would be
-                // lost. A user who publishes under their own account still can
-                // receive value there and spend it.
-                let deployed = [ptr_key.clone(), state_key_resource(&target32, "admin")]
-                    .iter()
-                    .any(|key| match host.read(&move_ns, key) {
-                        Ok(None) => false,
-                        Ok(Some(holder)) => holder.as_slice() != target32,
-                        Err(_) => true,
-                    });
-                if call.value.0 > 0 && deployed {
+                let deployed = is_module_address(host, &move_ns, &target32);
+                if call.value.0 > 0 && (deployed || is_framework_address(&target32)) {
                     return Ok(refused(base_bgu, "Move module address rejects value"));
                 }
                 if let Ok(Some(code)) = host.read(&move_ns, &ptr_key) {
@@ -1064,6 +1081,17 @@ impl ExecutionEnvironment for MoveEe {
                                     gas_used: base_bgu,
                                 });
                             };
+                            // Every Move account has 32 bytes. Money sent to
+                            // anything shorter is on an account nobody has.
+                            let Ok(dst32) = <[u8; 32]>::try_from(dst_vec.as_slice()) else {
+                                return Ok(refused(base_bgu, "Move recipient is not 32 bytes"));
+                            };
+                            if octas > 0
+                                && (is_framework_address(&dst32)
+                                    || is_module_address(host, &move_ns, &dst32))
+                            {
+                                return Ok(refused(base_bgu, "Move module address rejects value"));
+                            }
                             let attos = u128::from(octas).saturating_mul(ATTOS_PER_OCTA);
                             if let Err(e) = host.bud_transfer(
                                 &EeIdentity {

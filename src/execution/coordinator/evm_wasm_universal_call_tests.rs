@@ -1164,6 +1164,96 @@ fn svm_pointer_holds_no_balance() {
     );
 }
 
+/// An SVM user goes by its SVM alias. A pointer took that alias for an address,
+/// and credited the EVM alias of an account that does not exist.
+#[test]
+fn a_pointer_pays_the_owner_of_the_alias_it_is_given() {
+    let (alice_seed, alice) = super::test_uel_signer(0x71);
+    let bob = Address::from([0x72; 32]);
+    let proposer = Address::from([0x73; 32]);
+    let mut state = funded(&[alice, bob, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    let mut nonce = 0;
+    let mut run = |state: &mut AccountState, ee: EeId, action: UelAction| {
+        let tx = plain_tx((&alice_seed, alice), nonce, ee, action, 0);
+        nonce += 1;
+        let receipt = state
+            .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+            .expect("block")
+            .remove(0);
+        assert_eq!(receipt.status, UelReceiptStatus::Success);
+        receipt.output
+    };
+    let code = encode_std_evm_token_code(&StdEvmTokenSpec {
+        standard: AssetStandard::Fungible,
+        name: String::from("Home"),
+        symbol: String::from("HOM"),
+        decimals: 6,
+        initial_holder: derive_evm_alias(&alice),
+        initial_supply_or_token_id: 1_000,
+        base_uri: String::new(),
+    })
+    .expect("token");
+    let salt = [0x81; 32];
+    let home = run(&mut state, EeId::EVM, UelAction::Deploy { code, salt });
+    let asset = register_asset_entry(
+        &mut state,
+        EeId::EVM,
+        &home,
+        AssetStandard::Fungible,
+        6,
+        String::from("HOM"),
+        String::from("Home"),
+    )
+    .expect("asset");
+    let pointer = deploy_asset_pointer(
+        &mut state,
+        budlum_uel_abi::BUDLUM_DEVNET_CHAIN_ID,
+        &asset.asset_id,
+        EeId::SVM,
+    )
+    .expect("pointer");
+    // Bob has used SVM and never the EVM.
+    let bob_svm: [u8; 32] = state
+        .execution_state
+        .ensure_alias_registered(&bob, EeId::SVM)
+        .expect("alias")
+        .try_into()
+        .expect("32 bytes");
+    let call = |op: SplPointerOp| UelAction::Call {
+        target: pointer.clone(),
+        input: serde_json::to_vec(&op).expect("json"),
+    };
+    run(
+        &mut state,
+        EeId::SVM,
+        call(SplPointerOp::Transfer {
+            to: bob_svm,
+            amount: 250,
+        }),
+    );
+    for owner in [bob_svm, bob.0] {
+        let held = run(
+            &mut state,
+            EeId::SVM,
+            call(SplPointerOp::BalanceOf { owner }),
+        );
+        assert_eq!(held, 250u128.to_le_bytes());
+    }
+    let mut query = solidity_selector("balanceOf(address)").to_vec();
+    query.extend_from_slice(&[0; 12]);
+    query.extend_from_slice(&derive_evm_alias(&bob));
+    let held = run(
+        &mut state,
+        EeId::EVM,
+        UelAction::Call {
+            target: home,
+            input: query,
+        },
+    );
+    assert_eq!(held.get(16..32), Some(&250u128.to_be_bytes()[..]));
+}
+
 #[test]
 fn move_pointer_holds_no_balance() {
     let (alice_seed, alice) = super::test_uel_signer(0x91);
