@@ -1432,7 +1432,7 @@ fn claim_alias_deposit(
     overlay.transfer_attos(state, &waiting, owner, attos, BudEnvUnit::EvmWei)
 }
 
-/// BGU per byte of key and value read by an environment that charges by the step.
+/// BGU per byte of key and value read by an environment that does not price reads.
 const READ_BYTE_BGU: u64 = 1;
 
 /// The EVM worker runs the code at the last 20 bytes of a longer target, and the
@@ -1587,9 +1587,10 @@ impl HostRead for HostBridge<'_> {
         let row = self
             .overlay
             .read(&self.state.execution_state, self.cache, ns.as_str(), key)?;
-        // As with the bytes they write, these three do not price what they
-        // load, and a program is decoded and checked again on every call.
-        if let EeId::SVM | EeId::MOVE | EeId::BUDZERO = self.frame_actor.ee {
+        // The EVM and CosmWasm price what they load themselves. No other
+        // environment does, and each works through a program again on every
+        // call: half a megabyte was hashed for the price of an empty call.
+        if !matches!(self.frame_actor.ee, EeId::EVM | EeId::WASM) {
             let value_bytes = row.as_ref().map_or(0, Vec::len);
             let bytes = u64::try_from(key.len().saturating_add(value_bytes)).unwrap_or(u64::MAX);
             if self

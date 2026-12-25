@@ -1187,7 +1187,7 @@ fn a_pointer_pays_the_owner_of_the_alias_it_is_given() {
     let code = encode_std_evm_token_code(&StdEvmTokenSpec {
         standard: AssetStandard::Fungible,
         name: String::from("Home"),
-        symbol: String::from("HOM"),
+        symbol: String::from("HOME"),
         decimals: 6,
         initial_holder: derive_evm_alias(&alice),
         initial_supply_or_token_id: 1_000,
@@ -1202,7 +1202,7 @@ fn a_pointer_pays_the_owner_of_the_alias_it_is_given() {
         &home,
         AssetStandard::Fungible,
         6,
-        String::from("HOM"),
+        String::from("HOME"),
         String::from("Home"),
     )
     .expect("asset");

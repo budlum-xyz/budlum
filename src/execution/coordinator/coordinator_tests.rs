@@ -1095,7 +1095,9 @@ fn expansion_ee_all_twelve_environments_execute_on_devnet() {
     let mut nonce = 0u64;
     for (idx, (ee, ns)) in expansion_envs.iter().enumerate() {
         let idx_byte = u8::try_from(idx).unwrap_or(0);
-        let code = format!("expansion-contract-0x{:02x}", ee.0).into_bytes();
+        let mut code = format!("expansion-contract-0x{:02x}", ee.0).into_bytes();
+        code.resize(5_000, 0);
+        let code_bytes = code.len() as u64;
         let dep = state
             .execute_uel_block(
                 &mut coord,
@@ -1183,6 +1185,36 @@ fn expansion_ee_all_twelve_environments_execute_on_devnet() {
             .expect("expansion call");
         nonce += 1;
         assert_eq!(call[0].status, UelReceiptStatus::Success);
+        // Base price, input, and the whole program with its key.
+        let price = 5_000 + 16 * 6 + 6 + target.len() as u64 + code_bytes;
+        assert_eq!(call[0].gas_used_bgu, price);
+
+        // One BGU less does not run it.
+        let short = state
+            .execute_uel_block(
+                &mut coord,
+                ctx,
+                proposer,
+                &[UelTx {
+                    tx_hash: [0xF0u8.saturating_add(idx_byte); 32],
+                    sender,
+                    nonce,
+                    ee: *ee,
+                    action: UelAction::Call {
+                        target: target.clone(),
+                        input: b"invoke".to_vec(),
+                    },
+                    value_attos: 0,
+                    gas_limit_bgu: price - 1,
+                    max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                    max_priority_fee_per_bgu_attos: 100,
+                    auth: UelTxAuth::default(),
+                }
+                .signed(ctx.chain_id, &sender_seed)],
+            )
+            .expect("expansion call without the gas to load its program");
+        nonce += 1;
+        assert_eq!(short[0].status, UelReceiptStatus::OutOfGas);
 
         let mut proof_key = Vec::with_capacity(5 + target.len() + 5);
         proof_key.extend_from_slice(b"data:");

@@ -79,7 +79,8 @@ All environments share the single Budlum BUD supply:
  when the block ends, by what all of its calls used.
 - State growth: `EVM` and `WASM` price the bytes they store in their own schedules. For
  `SVM`, `Move` and `BudZero` the host charges `16 BGU` per byte of key and value written
- and `1 BGU` per byte of key and value read. A call that cannot pay for a read ends out of gas.
+ and `1 BGU` per byte of key and value read; reads cost the same in the devnet-only
+ environments. A call that cannot pay for a read ends out of gas.
 - Environment soft caps: `EVM = 30M BGU`, `WASM = 24M BGU`, `SVM = 24M BGU`,
  `Move = 24M BGU`, `BudZero = MAX_BLOCK_CONTRACT_GAS`.
 - Fee distribution (`settle_uel_fee_attos` in `src/execution/coordinator/gas.rs`): `10%` of base fee burned, `90%` of
