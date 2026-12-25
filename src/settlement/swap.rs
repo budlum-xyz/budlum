@@ -43,6 +43,7 @@ use crate::cross_domain::DomainEvent;
 use crate::domain::types::DomainId;
 use crate::settlement::domains::{SettlementTxContext, SettlementTxError};
 use crate::settlement::registries::{Fact, FactId, FactKind};
+use crate::tokenomics::pool_deposit::occupancy_floor;
 
 /// A swap id: `H(tag, opener, salt)`, so an opener cannot take another
 /// opener's id.
@@ -60,6 +61,15 @@ const SWAP_SECRET_LEN: usize = 32;
 
 /// Open swaps a single opener may hold at once.
 const MAX_OPEN_SWAPS_PER_OPENER: usize = 64;
+
+/// Open swaps the hub holds in all. Every swap write hashes and walks the
+/// whole book, and an address costs nothing, so the limit of one opener
+/// bounds no table.
+const MAX_OPEN_SWAPS: usize = 16_384;
+
+/// The open swaps the book takes before a new one has to lock at least what
+/// `occupancy_floor` asks.
+const FREE_OPEN_SWAPS: usize = 1_024;
 
 /// The swap id `opener` gets for `salt`.
 #[must_use]
@@ -402,6 +412,20 @@ pub fn execute_swap_tx(
             if state.settlement.swaps.open_count(&ctx.sender) >= MAX_OPEN_SWAPS_PER_OPENER {
                 return Err(refused(format!(
                     "an opener holds at most {MAX_OPEN_SWAPS_PER_OPENER} open swaps"
+                )));
+            }
+            let rows = state.settlement.swaps.open.len();
+            if rows >= MAX_OPEN_SWAPS {
+                return Err(refused(format!(
+                    "the hub holds at most {MAX_OPEN_SWAPS} open swaps"
+                )));
+            }
+            // A swap holds its opener's own money, so it needs no deposit
+            // beside it: a book filling up takes only the larger ones.
+            let floor = occupancy_floor(rows, FREE_OPEN_SWAPS, MAX_OPEN_SWAPS);
+            if *amount < floor {
+                return Err(refused(format!(
+                    "the swap book is crowded: a new swap locks at least {floor} atoms"
                 )));
             }
             let needed = amount
@@ -867,5 +891,68 @@ mod tests {
         }
         assert!(rich.settlement.swaps.is_empty());
         assert_eq!(rich.get_balance(&alice), 100);
+    }
+
+    /// Sixty-four open swaps an opener bound no table when addresses cost
+    /// nothing: swaps of one atom held for a million blocks made every later
+    /// swap write hash and walk them all.
+    #[test]
+    fn a_filling_book_takes_no_dust_and_a_full_one_no_swap() {
+        let alice = Address::from([1u8; 32]);
+        let bob = Address::from([2u8; 32]);
+        let mut state = funded(alice, 1_000_000_000);
+        let fill = |state: &mut AccountState, rows: usize| {
+            for n in state.settlement.swaps.open.len()..rows {
+                let mut id = [0xAA; 32];
+                id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                state.settlement.swaps.open.insert(
+                    id,
+                    Swap {
+                        opener: Address::from(id),
+                        counterparty: bob,
+                        amount: 1,
+                        hash_lock: Some([1u8; 32]),
+                        payment: None,
+                        timeout_height: 200,
+                        opened_at: 100,
+                    },
+                );
+            }
+        };
+        let open_for = |state: &mut AccountState, salt: u8, amount: u64| {
+            execute_swap_tx(
+                state,
+                &ctx(alice),
+                &SwapTx::Open {
+                    salt: [salt; 32],
+                    counterparty: bob,
+                    amount,
+                    hash_lock: Some([1u8; 32]),
+                    payment: None,
+                    timeout_height: 200,
+                },
+            )
+            .map_err(|e| e.to_string())
+        };
+        fill(&mut state, FREE_OPEN_SWAPS - 1);
+        open_for(&mut state, 1, 1).unwrap();
+        let floor = occupancy_floor(FREE_OPEN_SWAPS, FREE_OPEN_SWAPS, MAX_OPEN_SWAPS);
+        assert!(floor > 1);
+        let before = state.get_balance(&alice);
+        let dust = open_for(&mut state, 2, floor - 1).unwrap_err();
+        assert!(dust.contains("crowded"), "{dust}");
+        assert_eq!(state.get_balance(&alice), before);
+        open_for(&mut state, 2, floor).unwrap();
+        fill(&mut state, MAX_OPEN_SWAPS - 1);
+        let last = occupancy_floor(MAX_OPEN_SWAPS - 1, FREE_OPEN_SWAPS, MAX_OPEN_SWAPS);
+        assert!(open_for(&mut state, 3, last - 1).is_err());
+        open_for(&mut state, 3, last).unwrap();
+        let full = open_for(&mut state, 4, last).unwrap_err();
+        assert!(full.contains("at most"), "{full}");
+        // A swap that closes makes room again.
+        state.current_block_height = 200;
+        let id = swap_id(&alice, &[3u8; 32]);
+        execute_swap_tx(&mut state, &ctx(bob), &SwapTx::Refund { id }).unwrap();
+        assert_eq!(state.settlement.swaps.open.len(), MAX_OPEN_SWAPS - 1);
     }
 }

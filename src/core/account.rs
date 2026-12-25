@@ -4400,6 +4400,7 @@ impl AccountState {
         self.settlement.quantum.prune(self.current_block_height);
         self.release_ended_canary_deposits();
         self.release_ended_market_deposits();
+        self.release_ended_settlement_deposits();
         self.retire_notary_roots();
 
         // B13: drop the names whose grace window closed at or before this
@@ -6156,6 +6157,71 @@ impl AccountState {
             })
             .cloned()
             .collect()
+    }
+
+    /// What the deposit row of a bundle starts with.
+    const BUNDLE_ROW: &'static str = "bundle:";
+
+    /// The deposit row of the bundle `id`.
+    pub(crate) fn bundle_row(id: &[u8; 32]) -> String {
+        format!("{}{}", Self::BUNDLE_ROW, hex::encode(id))
+    }
+
+    /// What the deposit row of a recorded fact starts with.
+    const FACT_ROW: &'static str = "fact:";
+
+    /// Records `fact` for `prover`, who locks what a filling ledger asks for
+    /// a new row beside the `fee` of the transaction. Any object and any
+    /// height names a fact of its own, and the ledger keeps each one for a
+    /// fact lifetime while every block walks it. The deposit comes back once
+    /// the ledger forgot the fact. A refusal changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The ledger refuses the fact, or the prover cannot cover the deposit.
+    pub(crate) fn record_priced_fact(
+        &mut self,
+        fact: crate::settlement::registries::Fact,
+        prover: Address,
+        fee: u64,
+        archive: Option<[u8; 32]>,
+    ) -> Result<(), String> {
+        let height = self.current_block_height;
+        let id = fact.id();
+        let deposit = self.settlement.facts.row_deposit();
+        let new = self.settlement.facts.live(&id, height).is_none();
+        if new && deposit > 0 && self.spendable_balance(&prover) < fee.saturating_add(deposit) {
+            return Err(format!(
+                "the fact ledger is crowded: a new fact needs its fee and a deposit of {deposit} atoms"
+            ));
+        }
+        let recorded = self
+            .settlement
+            .facts
+            .record(fact, prover, height, archive)
+            .map_err(|e| e.to_string())?;
+        if recorded {
+            let row = format!("{}{}", Self::FACT_ROW, hex::encode(id));
+            self.lock_crowded_row(&row, &prover, fee, deposit)?;
+        }
+        Ok(())
+    }
+
+    /// Gives back the deposit of every bundle and every fact the settlement
+    /// registries forgot. The epoch step calls it, so it refuses nothing.
+    fn release_ended_settlement_deposits(&mut self) {
+        let settlement = &self.settlement;
+        let mut ended = self.ended_deposit_rows(Self::BUNDLE_ROW, |id| {
+            settlement.bundles.get(&id.0).is_some()
+        });
+        ended.extend(
+            self.ended_deposit_rows(Self::FACT_ROW, |id| settlement.facts.get(&id.0).is_some()),
+        );
+        for key in ended {
+            if let Err(error) = self.release_pool_deposit_row(&key) {
+                tracing::error!(%error, key, "settlement deposit not released");
+            }
+        }
     }
 
     /// Gives back the deposit of every sale authorization and access grant

@@ -723,16 +723,13 @@ pub fn execute_content_fact_tx(
             let listed = state.bud.sales().listing_of(object).is_some();
             let record = ContentRecord::of(object, entry, listed);
             state
-                .settlement
-                .facts
-                .record(
+                .record_priced_fact(
                     content_record_fact(&record, height),
                     ctx.sender,
-                    height,
+                    ctx.fee,
                     None,
                 )
-                .map_err(|e| refused(e.to_string()))?;
-            Ok(())
+                .map_err(refused)
         }
         ContentFactTx::RegisterMirror { object, mirror } => {
             owned_object(state, object, &ctx.sender)?;
@@ -760,10 +757,8 @@ pub fn execute_content_fact_tx(
                 .ok_or_else(|| refused(format!("{} is not a live object", hex::encode(object))))?;
             let record = CustodyRecord::of(object, entry, state.epoch_index);
             state
-                .settlement
-                .facts
-                .record(custody_fact(&record, height), ctx.sender, height, None)
-                .map_err(|e| refused(e.to_string()))?;
+                .record_priced_fact(custody_fact(&record, height), ctx.sender, ctx.fee, None)
+                .map_err(refused)?;
             state
                 .settlement
                 .domain_data

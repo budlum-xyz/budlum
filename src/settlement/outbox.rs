@@ -46,9 +46,19 @@ use crate::settlement::domains::{
     is_the_chain_it_names, CommitmentAttestation, SettlementTxContext, SettlementTxError,
 };
 use crate::settlement::registries::{FactId, FactKind, FACT_TTL_BLOCKS};
+use crate::tokenomics::pool_deposit::occupancy_floor;
 
 /// Messages one sender may hold in flight at once.
 const MAX_IN_FLIGHT_PER_SENDER: usize = 256;
+
+/// Messages the hub holds in flight in all. Every outbox write hashes the
+/// whole table, and an address costs nothing, so the limit of one sender
+/// bounds no table.
+const MAX_IN_FLIGHT: usize = 16_384;
+
+/// The messages in flight before a new one has to carry at least what
+/// `occupancy_floor` asks.
+const FREE_IN_FLIGHT: usize = 1_024;
 
 /// Hub blocks after which a message in flight is refunded without a proof:
 /// one fact life for the target to be proven, one more to settle with the
@@ -299,6 +309,20 @@ pub fn execute_outbox_tx(
             if state.settlement.outbox.in_flight_from(&ctx.sender) >= MAX_IN_FLIGHT_PER_SENDER {
                 return Err(refused(format!(
                     "a sender holds at most {MAX_IN_FLIGHT_PER_SENDER} messages in flight"
+                )));
+            }
+            let rows = state.settlement.outbox.in_flight.len();
+            if rows >= MAX_IN_FLIGHT {
+                return Err(refused(format!(
+                    "the hub holds at most {MAX_IN_FLIGHT} messages in flight"
+                )));
+            }
+            // A message holds its sender's own money, so it needs no deposit
+            // beside it: an outbox filling up takes only the larger ones.
+            let floor = occupancy_floor(rows, FREE_IN_FLIGHT, MAX_IN_FLIGHT);
+            if *value < floor {
+                return Err(refused(format!(
+                    "the outbox is crowded: a new message carries at least {floor} atoms"
                 )));
             }
             let needed = value
@@ -785,5 +809,53 @@ mod tests {
                 .payload_hash,
             [8u8; 32]
         );
+    }
+
+    /// A message may carry nothing and stands for two fact lifetimes, so
+    /// free addresses could grow the outbox every write hashes without end.
+    #[test]
+    fn a_filling_outbox_takes_no_empty_message_and_a_full_one_none() {
+        let alice = Address::from([1u8; 32]);
+        let mut state = setup(alice);
+        state.try_add_balance(&alice, 1_000_000_000).unwrap();
+        let fill = |state: &mut AccountState, rows: usize| {
+            let outbox = &mut state.settlement.outbox;
+            for n in outbox.in_flight.len()..rows {
+                let sequence = 1_000_000 + n as u64;
+                outbox.in_flight.insert(
+                    (ETHEREUM, sequence),
+                    OutboundMessage {
+                        sender: Address::from([3u8; 32]),
+                        target: ETHEREUM,
+                        sequence,
+                        payload_hash: [7u8; 32],
+                        value: 0,
+                        beneficiary: alice,
+                        deadline_target_height: 1_100,
+                        sent_at: 50,
+                    },
+                );
+            }
+        };
+        let send_with = |state: &mut AccountState, value: u64| {
+            let tx = OutboxTx::Send {
+                target: ETHEREUM,
+                payload_hash: [7u8; 32],
+                value,
+                beneficiary: alice,
+                deadline_target_height: 1_100,
+            };
+            execute_outbox_tx(state, &ctx(alice), &tx).map_err(|e| e.to_string())
+        };
+        fill(&mut state, FREE_IN_FLIGHT - 1);
+        send_with(&mut state, 0).unwrap();
+        let floor = occupancy_floor(FREE_IN_FLIGHT, FREE_IN_FLIGHT, MAX_IN_FLIGHT);
+        let empty = send_with(&mut state, 0).unwrap_err();
+        assert!(empty.contains("crowded"), "{empty}");
+        assert!(send_with(&mut state, floor - 1).is_err());
+        send_with(&mut state, floor).unwrap();
+        fill(&mut state, MAX_IN_FLIGHT);
+        let full = send_with(&mut state, 500_000_000).unwrap_err();
+        assert!(full.contains("at most"), "{full}");
     }
 }

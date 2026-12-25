@@ -47,11 +47,20 @@ use crate::settlement::domains::{SettlementTxContext, SettlementTxError};
 use crate::settlement::registries::{
     Fact, FactId, FactKind, SettlementRegistries, FACT_TTL_BLOCKS,
 };
+use crate::tokenomics::pool_deposit::occupancy_floor;
 
 /// Steps one bundle may hold.
 const MAX_BUNDLE_STEPS: usize = 16;
 /// Undecided bundles one opener may hold at once.
 const MAX_OPEN_PER_OPENER: usize = 64;
+
+/// Bundles the hub holds in all, open or decided. Every block walks the
+/// book, a bundle stays in it for up to two fact lifetimes, and an address
+/// costs nothing, so the limit of one opener bounds no table.
+const MAX_BUNDLES: usize = 16_384;
+/// The bundles the book takes before a new one has to lock a deposit
+/// (`occupancy_floor`). It comes back once the book forgot the bundle.
+const FREE_BUNDLES: usize = 1_024;
 
 /// A bundle's 32-byte id.
 pub type BundleId = [u8; 32];
@@ -411,6 +420,21 @@ pub fn execute_bundle_tx(
             if state.settlement.bundles.bundles.contains_key(&id) {
                 return Err(refused("the bundle is open already"));
             }
+            let rows = state.settlement.bundles.bundles.len();
+            if rows >= MAX_BUNDLES {
+                return Err(refused(format!(
+                    "the hub holds at most {MAX_BUNDLES} bundles"
+                )));
+            }
+            let deposit = occupancy_floor(rows, FREE_BUNDLES, MAX_BUNDLES);
+            state
+                .lock_crowded_row(
+                    &AccountState::bundle_row(&id),
+                    &ctx.sender,
+                    ctx.fee,
+                    deposit,
+                )
+                .map_err(refused)?;
             state.settlement.bundles.bundles.insert(
                 id,
                 BundleState {
@@ -555,5 +579,84 @@ mod tests {
             decision_value(&id, Outcome::Committed),
             decision_value(&id, Outcome::Aborted)
         );
+    }
+
+    /// Opening a bundle locked nothing, and every block walks the book: free
+    /// addresses could grow it without end.
+    #[test]
+    fn a_filling_book_asks_a_deposit_that_comes_back_when_it_forgets() {
+        const CHAIN: u64 = 45_262;
+        let alice = Address::from([1u8; 32]);
+        let mut state = AccountState::new();
+        state.current_block_height = 100;
+        state.try_add_balance(&alice, 1_000_000_000).unwrap();
+        let domain = crate::domain::default_domain(
+            7,
+            crate::domain::types::ConsensusKind::PoA,
+            CHAIN,
+            "poa-authority-quorum",
+            1,
+        );
+        crate::settlement::domains::register_domain(&mut state, domain).unwrap();
+        let fill = |state: &mut AccountState, rows: usize| {
+            let book = &mut state.settlement.bundles.bundles;
+            for n in book.len()..rows {
+                let mut id = [0xAA; 32];
+                id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                let row = BundleState {
+                    opener: Address::from(id),
+                    spec: BundleSpec {
+                        steps: Vec::new(),
+                        deadline: 1_000,
+                    },
+                    prepared: BTreeMap::new(),
+                    decision: Some((Outcome::Aborted, 100)),
+                };
+                book.insert(id, row);
+            }
+        };
+        let open = |state: &mut AccountState, deadline: u64, fee: u64| {
+            let spec = BundleSpec {
+                steps: vec![BundleStep {
+                    domain: 7,
+                    action_digest: [1; 32],
+                    emitter: Address::from([0xE0; 32]),
+                }],
+                deadline,
+            };
+            let ctx = SettlementTxContext {
+                sender: alice,
+                chain_id: CHAIN,
+                fee,
+                bls: crate::cross_domain::external::IntakeState::production_bls,
+            };
+            let id = spec.id(&alice);
+            execute_bundle_tx(state, &ctx, &BundleTx::Open { spec })
+                .map(|()| id)
+                .map_err(|e| e.to_string())
+        };
+        let supply = state.total_bud_committed();
+        fill(&mut state, FREE_BUNDLES - 1);
+        open(&mut state, 200, 1).unwrap();
+        assert_eq!(state.get_balance(&alice), 1_000_000_000);
+        let deposit = occupancy_floor(FREE_BUNDLES, FREE_BUNDLES, MAX_BUNDLES);
+        assert!(deposit > 0);
+        // The deposit stands beside the fee, and a refusal opens nothing.
+        let poor = open(&mut state, 201, 1_000_000_000 - deposit + 1).unwrap_err();
+        assert!(poor.contains("crowded"), "{poor}");
+        assert_eq!(state.settlement.bundles.bundles.len(), FREE_BUNDLES);
+        let priced = open(&mut state, 201, 1).unwrap();
+        assert_eq!(state.get_balance(&alice), 1_000_000_000 - deposit);
+        assert_eq!(state.total_bud_committed(), supply);
+        // A bundle the book still holds keeps its deposit.
+        state.advance_epoch(0, CHAIN);
+        assert_eq!(state.get_balance(&alice), 1_000_000_000 - deposit);
+        fill(&mut state, MAX_BUNDLES);
+        let full = open(&mut state, 202, 1).unwrap_err();
+        assert!(full.contains("at most"), "{full}");
+        state.settlement.bundles.bundles.remove(&priced);
+        state.advance_epoch(0, CHAIN);
+        assert_eq!(state.get_balance(&alice), 1_000_000_000);
+        assert_eq!(state.total_bud_committed(), supply);
     }
 }

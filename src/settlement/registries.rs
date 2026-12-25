@@ -799,6 +799,14 @@ pub type FactId = [u8; 32];
 /// archive, proves it again.
 pub const FACT_TTL_BLOCKS: u64 = 100_800;
 
+/// The facts the ledger holds before a prover locks a deposit for a new one.
+const FREE_FACTS: usize = 16_384;
+
+/// The size the deposit of a fact is measured against. It is no limit: a
+/// ledger that turned a fact away would hold up a bridge mint or a deletion,
+/// so a full one asks the highest deposit instead.
+const CROWDED_FACTS: usize = 1_048_576;
+
 /// The share of a fact's usage fee that goes to its first prover, in basis
 /// points; the rest is burned. There is no pool: the protocol owes no one.
 const FACT_PROVER_SHARE_BPS: u64 = 5_000;
@@ -1007,6 +1015,15 @@ impl FactLedger {
     #[must_use]
     pub fn len(&self) -> usize {
         self.facts.len()
+    }
+
+    /// What a prover locks for one more fact.
+    pub(crate) fn row_deposit(&self) -> u64 {
+        crate::tokenomics::pool_deposit::occupancy_floor(
+            self.facts.len(),
+            FREE_FACTS,
+            CROWDED_FACTS,
+        )
     }
 
     /// The record of `id`, live or not.
@@ -1622,5 +1639,71 @@ mod tests {
                 * crate::core::chain_config::SLOT_MS,
             60 * 60 * 1_000
         );
+    }
+
+    /// Any object at any height names a fact of its own, and one base fee
+    /// kept it for a fact lifetime: the ledger every block walks grew without
+    /// end.
+    #[test]
+    fn a_filling_fact_ledger_asks_a_deposit_that_comes_back_at_expiry() {
+        use crate::core::account::AccountState;
+        use crate::core::address::Address;
+        const CHAIN: u64 = 45_262;
+        let prover = Address::from([1u8; 32]);
+        let mut state = AccountState::new();
+        state.current_block_height = 100;
+        state.try_add_balance(&prover, 1_000_000_000).unwrap();
+        let fact = |n: u64| {
+            let mut subject = [0xAA; 32];
+            subject[..8].copy_from_slice(&n.to_be_bytes());
+            Fact {
+                domain: 3,
+                height: 5,
+                kind: FactKind::Event,
+                subject,
+                value_hash: [2u8; 32],
+                finality_ref: [6u8; 32],
+                guarantee: crate::consensus::universal_finality::FinalityGuarantee::settlement_hub(
+                ),
+            }
+        };
+        let filler = Address::from([9u8; 32]);
+        for n in 1..FREE_FACTS as u64 {
+            let facts = &mut state.settlement.facts;
+            facts.record(fact(n), filler, 100, None).unwrap();
+        }
+        let supply = state.total_bud_committed();
+        state
+            .record_priced_fact(fact(1_000_000), prover, 1, None)
+            .unwrap();
+        assert_eq!(state.get_balance(&prover), 1_000_000_000);
+        let deposit = state.settlement.facts.row_deposit();
+        assert!(deposit > 0);
+        // The deposit stands beside the fee, and a refusal records nothing.
+        let short = 1_000_000_000 - deposit + 1;
+        let poor = state
+            .record_priced_fact(fact(1_000_001), prover, short, None)
+            .unwrap_err();
+        assert!(poor.contains("crowded"), "{poor}");
+        assert_eq!(state.settlement.facts.len(), FREE_FACTS);
+        state
+            .record_priced_fact(fact(1_000_001), prover, 1, None)
+            .unwrap();
+        assert_eq!(state.get_balance(&prover), 1_000_000_000 - deposit);
+        // The same live fact again is no new row and locks nothing more, and
+        // needs no money for one either.
+        state
+            .record_priced_fact(fact(1_000_001), prover, short, None)
+            .unwrap();
+        assert_eq!(state.get_balance(&prover), 1_000_000_000 - deposit);
+        assert_eq!(state.total_bud_committed(), supply);
+        state.advance_epoch(0, CHAIN);
+        assert_eq!(state.get_balance(&prover), 1_000_000_000 - deposit);
+        let later = 100 + FACT_TTL_BLOCKS;
+        assert_eq!(state.settlement.facts.expire(later), FREE_FACTS + 1);
+        state.current_block_height = later;
+        state.advance_epoch(0, CHAIN);
+        assert_eq!(state.get_balance(&prover), 1_000_000_000);
+        assert_eq!(state.total_bud_committed(), supply);
     }
 }

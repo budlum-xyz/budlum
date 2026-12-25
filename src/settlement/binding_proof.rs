@@ -437,11 +437,7 @@ pub fn apply_attachments(
             ProofAttachment::Binding(proof) => {
                 let fact = proof.verify(state)?;
                 let id = fact.id();
-                state
-                    .settlement
-                    .facts
-                    .record(fact, tx.from, height, proof.archive)
-                    .map_err(|e| e.to_string())?;
+                state.record_priced_fact(fact, tx.from, tx.fee, proof.archive)?;
                 state.tx_facts.insert(id);
             }
             ProofAttachment::Fact(id) => {
