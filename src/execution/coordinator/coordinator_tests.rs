@@ -1376,3 +1376,74 @@ fn universal_call_rolls_back_overbudget_child_and_never_leaks_alias_on_static_or
         "over-budget child must also roll back newly inserted alias"
     );
 }
+
+/// Deploys a `BudZero` program that logs a constant, owned by `[1; 32]`, and
+/// calls it as `caller` with `value` and a storage write.
+fn budzero_write_as(caller: EeIdentity, value: u128) -> (EeOutcome, bool) {
+    let code: Vec<u8> = [
+        (Opcode::Load, 1, 0, 7),
+        (Opcode::Log, 0, 1, 0),
+        (Opcode::Halt, 0, 0, 0),
+    ]
+    .into_iter()
+    .flat_map(|(opcode, rd, rs1, imm)| {
+        Instruction {
+            opcode,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+        }
+        .encode()
+        .to_le_bytes()
+    })
+    .collect();
+    let mut call = EeCall {
+        kind: EeCallKind::Deploy,
+        caller: EeIdentity::new(EeId::BUDZERO, vec![1; 32]).unwrap(),
+        target: EeIdentity::new(EeId::BUDZERO, vec![2; 32]).unwrap(),
+        value: BudAmount(0),
+        input: code,
+        gas_limit: 200_000,
+        depth: 0,
+        tx_hash: [3; 32],
+    };
+    let mut host = budlum_uel_abi::mock::MemoryHost::new(1_000_000);
+    let mut ee = StatefulBudZeroEe::new();
+    let deployed = ee.execute(&sample_ctx(), &call, &mut host).unwrap();
+    assert_eq!(deployed.status, OutcomeStatus::Success);
+    call.kind = EeCallKind::Call;
+    call.caller = caller;
+    call.value = BudAmount(value);
+    call.input = [[4u8; 32].as_slice(), b"written"].concat();
+    let out = ee.execute(&sample_ctx(), &call, &mut host).unwrap();
+    let written = host.state.keys().any(|(ns, _)| ns == NS_BUDZERO_STORAGE);
+    (out, written)
+}
+
+/// The owner was compared by the bytes of its id alone, so an identity of
+/// another environment with the same bytes was the owner. Neither may a
+/// contract be sent BUD it can never spend.
+#[test]
+fn the_owner_of_a_budzero_contract_is_a_budzero_account() {
+    let id = |ee, bytes: &[u8]| EeIdentity::new(ee, bytes.to_vec()).unwrap();
+    let owner = id(EeId::BUDZERO, &[1; 32]);
+    let (out, written) = budzero_write_as(owner.clone(), 0);
+    assert_eq!((out.status, written), (OutcomeStatus::Success, true));
+    for stranger in [
+        id(EeId::SVM, &[1; 32]),
+        id(EeId::MOVE, &[2; 32]),
+        id(EeId::BUDZERO, &[5; 32]),
+    ] {
+        let (out, written) = budzero_write_as(stranger, 0);
+        assert_eq!((out.status, written), (OutcomeStatus::Revert, false));
+    }
+    let (out, written) = budzero_write_as(owner.clone(), 1);
+    assert_eq!((out.status, written), (OutcomeStatus::Revert, false));
+
+    // What a program reads as its sender.
+    assert_eq!(budzero_sender(&owner), [1; 32]);
+    let evm = budzero_sender(&id(EeId::EVM, &[1; 20]));
+    assert_ne!(evm.get(..20), Some([1u8; 20].as_slice()));
+    assert_ne!(evm, budzero_sender(&id(EeId::POLKAVM, &[1; 20])));
+}

@@ -574,6 +574,16 @@ fn budzero_owner_key(id: &[u8]) -> Vec<u8> {
     k
 }
 
+/// The sender a program sees, as the worker (`execution/budzero`) shows it: a
+/// `BudZero` address is itself, and an identity of any other environment is a
+/// digest, so it never reads as an account it is not.
+fn budzero_sender(caller: &EeIdentity) -> [u8; 32] {
+    match (caller.ee, <[u8; 32]>::try_from(caller.id.as_slice())) {
+        (EeId::BUDZERO, Ok(address)) => address,
+        _ => hash_fields_bytes(&[b"bud-ee-budzero-caller-v1", &[caller.ee.0], &caller.id]),
+    }
+}
+
 impl ExecutionEnvironment for StatefulBudZeroEe {
     fn id(&self) -> EeId {
         EeId::BUDZERO
@@ -625,6 +635,16 @@ impl ExecutionEnvironment for StatefulBudZeroEe {
                 gas_used: call.gas_limit,
             });
         };
+
+        // A program here cannot spend BUD: what the coordinator moved to the
+        // contract would stay there. A revert gives it back.
+        if call.value.0 > 0 {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"BudZero takes no value".to_vec(),
+                gas_used: call.gas_limit.min(1_000),
+            });
+        }
 
         match call.kind {
             EeCallKind::Deploy => {
@@ -678,14 +698,7 @@ impl ExecutionEnvironment for StatefulBudZeroEe {
                         });
                     }
                 };
-                let mut caller_addr = [0u8; 32];
-                let copy_len = call.caller.id.len().min(32);
-                if let (Some(dst), Some(src)) = (
-                    caller_addr.get_mut(..copy_len),
-                    call.caller.id.get(..copy_len),
-                ) {
-                    dst.copy_from_slice(src);
-                }
+                let caller_addr = budzero_sender(&call.caller);
                 let sender_words =
                     crate::execution::zkvm::address_to_four_words(&Address::from(caller_addr));
                 let [w0, ..] = sender_words;
@@ -713,11 +726,14 @@ impl ExecutionEnvironment for StatefulBudZeroEe {
                         gas_used: call.gas_limit,
                     });
                 }
-                let is_owner_or_self = call.caller.id == call.target.id
-                    || matches!(
-                        host.read(&prog_ns, &budzero_owner_key(&call.target.id)),
-                        Ok(Some(ref owner)) if owner.as_slice() == call.caller.id.as_slice()
-                    );
+                // The owner record holds the id of a `BudZero` account. The same
+                // bytes from another environment are somebody else.
+                let is_owner_or_self = call.caller.ee == EeId::BUDZERO
+                    && (call.caller.id == call.target.id
+                        || matches!(
+                            host.read(&prog_ns, &budzero_owner_key(&call.target.id)),
+                            Ok(Some(ref owner)) if owner.as_slice() == call.caller.id.as_slice()
+                        ));
                 if call.input.first().copied() == Some(BUDZERO_SYSCALL_UNIVERSAL_CALL) {
                     if !is_owner_or_self {
                         return Ok(EeOutcome {
