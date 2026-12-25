@@ -284,6 +284,7 @@ fn object_state_digest(o: &ObjectEntry) -> [u8; 32] {
             b"uneven",
             &u.full.to_le_bytes(),
             &u.faults.to_le_bytes(),
+            &[u.class.tag()],
             &u.fault_ppm.to_le_bytes(),
             &u.max_mobile.to_le_bytes(),
             &u.mobile_extra_ppm.to_le_bytes(),

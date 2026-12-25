@@ -53,6 +53,8 @@ pub mod ai_test_verifier;
 pub mod audit_deps;
 pub mod audit_guard;
 pub mod backup_drill;
+pub mod class_rule;
+pub mod class_table;
 pub mod clippy_extra_report;
 pub mod contracts;
 pub mod dep_snapshot;

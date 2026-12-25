@@ -660,9 +660,9 @@ impl BudParams {
         if p.mobile_extra_ppm > 1_000_000 {
             return Err("bud.placement.mobile_extra_ppm is ppm".into());
         }
-        // Past 128 holders a class needs its own table to keep its aim.
-        if self.activation.custody_rule_2.is_some() && p.max_full_holders > 128 {
-            return Err("bud.placement.max_full_holders is at most 128 under rule 2".into());
+        // The class table ends there.
+        if p.max_full_holders > super::placement::MOST_FULL_HOLDERS {
+            return Err("bud.placement.max_full_holders is at most 1024".into());
         }
         if self.fees.reference_share_ppm > 1_000_000 {
             return Err("bud.fees.reference_share_ppm is ppm".into());

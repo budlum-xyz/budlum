@@ -214,14 +214,38 @@ set the chain does not run.
  transaction order or echo digest enters it, so a proposer cannot move a
  placement by what its block holds, and the uploader cannot know it when it
  registers. Renewal holders, retirement successors and board members come
- from the same seed. Of `n` Full holders (at least 4, at
- most 128 per segment) the segment tolerates `f = floor((n - 1) / 3)` losses
- and each holder takes `s = ceil((k + 2) / (n - f))` consecutive symbols, so any
- `n - f` of them still hold `k + 2` symbols and the segment decodes. Mobile
- holders (at most 1024) take further shares from the rest of the space.
- Placement spreads holders over domains. The `placement-table` tool
- (`xtask/tools/src/placement_table.rs`) prints the published rows and
- checks that `src/bud/placement.rs` computes the same base:
+ from the same seed. A segment has at least 4 and at most `max_full_holders`
+ Full holders (128 on the testnet, at most 1 024). The uploader picks a
+ class, which says how many of `n` holders may vanish (`f`), and pays for it;
+ it never changes after registration. The segment's `k + 2` symbols go out
+ in consecutive ranges: with `a = floor((k + 2) / (n - f))` and `r` the
+ remainder, the first `f + r` holders take `a + 1` symbols and the rest `a`,
+ so any `n - f` of them still hold `k + 2` symbols and the segment decodes.
+ Up to 128 holders `f` is a fraction of them: a third (Kale), a fifth
+ (Denge), an eighth (Yalın). Past that `f` is the least number that keeps
+ the class's aim: a group that offers a tenth (Kale), a twentieth (Denge) or
+ a fortieth (Yalın) of all quota holds more than `f` of a segment's holders
+ with probability at most 2^-41, 2^-29 or 2^-25. So redundancy falls as
+ holders join. The numbers are the constant `CLASS_F`
+ (`src/bud/class_table.rs`), which `budlum-tools class-table` writes and
+ checks in whole-number arithmetic. For `k` = 4096:
+
+ | Full holders `n` | Kale `f`, times | Denge `f`, times | Yalın `f`, times |
+ |---:|---:|---:|---:|
+ | 4 | 1, 1.334 | 1, 1.334 | 1, 1.334 |
+ | 16 | 5, 1.456 | 3, 1.232 | 2, 1.144 |
+ | 128 | 42, 1.493 | 25, 1.245 | 16, 1.145 |
+ | 256 | 66, 1.355 | 38, 1.177 | 24, 1.106 |
+ | 512 | 106, 1.285 | 59, 1.145 | 36, 1.080 |
+ | 1 024 | 177, 1.217 | 97, 1.119 | 57, 1.070 |
+
+ Mobile holders (at most 1024) take further shares of a Kale object, up to
+ `mobile_extra_ppm` of `k`. One consensus domain holds at most `f` holders of
+ a segment. An object registered before `activation.custody_rule_2` keeps
+ rule 1: `f = floor((n - 1) / 3)` and every holder takes
+ `s = ceil((k + 2) / (n - f))`. The `placement-table` tool
+ (`xtask/tools/src/placement_table.rs`) prints both rules' rows and checks
+ that `src/bud/placement.rs` computes the same. Rule 1's:
 
  | Full holders `n` | Tolerated `f` | Symbols each `s` (`k` = 4096) | Redundancy |
  |---:|---:|---:|---:|

@@ -9,7 +9,12 @@
 //! in floating point (consensus code never touches floats), the probability
 //! that more than `f` holders of one segment are lost inside one loss-and-
 //! repair window at a given annual Full loss rate.
+//!
+//! Those are rule 1's rows. Under rule 2 the uploader picks a class, `f` is
+//! the class's number for `n` (`class_rule`), and the first `f + r` holders
+//! take one symbol more than the rest; [`class_rows`] lists what that costs.
 
+use crate::class_rule::{faults, AIMS};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -56,6 +61,62 @@ pub struct BaseRow {
 
 /// The network sizes the published table lists.
 pub const TABLE_SIZES: [u32; 5] = [4, 7, 10, 16, 128];
+
+/// The network sizes the classes are listed at.
+pub const CLASS_SIZES: [u32; 7] = [4, 16, 64, 128, 256, 512, 1_024];
+
+/// One rule-2 row: a class at `n` Full holders.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClassRow {
+    /// The class.
+    pub class: &'static str,
+    /// Full holders.
+    pub n_full: u32,
+    /// Tolerated failures.
+    pub faults: u32,
+    /// Symbols of every holder.
+    pub each: u32,
+    /// Holders that take one more.
+    pub one_more: u32,
+    /// Placed symbols over `k`.
+    pub redundancy: f64,
+}
+
+/// Every class at every listed size over `k` source symbols, checked: the
+/// holders left after the `f` fullest vanish keep `k + 2` symbols, and
+/// redundancy stays under `max_redundancy`.
+///
+/// # Errors
+///
+/// A row that breaks either promise.
+pub fn class_rows(k: u32, max_redundancy: f64) -> Result<Vec<ClassRow>, String> {
+    let mut rows = Vec::new();
+    for aim in &AIMS {
+        for n in CLASS_SIZES {
+            let f = faults(n, aim);
+            let (each, r) = ((k + 2) / (n - f), (k + 2) % (n - f));
+            let one_more = if r == 0 { 0 } else { f + r };
+            let left = u64::from(each) * u64::from(n - f) + u64::from(one_more.saturating_sub(f));
+            let total = u64::from(each) * u64::from(n) + u64::from(one_more);
+            let redundancy = total as f64 / f64::from(k);
+            if left < u64::from(k) + 2 || redundancy > max_redundancy + 1e-9 {
+                return Err(format!(
+                    "{} at n = {n}: {left} surviving symbols, redundancy {redundancy:.3}",
+                    aim.name
+                ));
+            }
+            rows.push(ClassRow {
+                class: aim.name,
+                n_full: n,
+                faults: f,
+                each,
+                one_more,
+                redundancy,
+            });
+        }
+    }
+    Ok(rows)
+}
 
 /// The fault base of `n` Full holders over `k` source symbols, as the chain
 /// computes it.
@@ -135,6 +196,9 @@ pub fn run(root: &Path, _args: &[&str]) -> Result<String, String> {
         "pub const fn fault_base",
         "let f = (n - 1) / 3;",
         "(k + 2).div_ceil(n - f)",
+        "pub fn holder_faults",
+        "let need = k.saturating_add(2);",
+        "f.saturating_add(r).min(n)",
     ] {
         if !placement_src.contains(needle) {
             return Err(format!(
@@ -148,6 +212,14 @@ pub fn run(root: &Path, _args: &[&str]) -> Result<String, String> {
             report,
             "{},{},{},{:.3},{:.3e}",
             r.n_full, r.faults, r.per_holder, r.redundancy, r.window_loss
+        );
+    }
+    report.push_str("\nclass,n_full,f,each,one_more,redundancy\n");
+    for r in class_rows(4_096, 1.5)? {
+        let _ = writeln!(
+            report,
+            "{},{},{},{},{},{:.3}",
+            r.class, r.n_full, r.faults, r.each, r.one_more, r.redundancy
         );
     }
     Ok(report)
@@ -183,7 +255,19 @@ pub fn self_test() -> Result<String, String> {
     if compute_canonical_table(&tight).is_ok() {
         return Err(String::from("canary: a 1.2x redundancy bound passed"));
     }
+    let rows = class_rows(4_096, 1.5)?;
+    let at = |class: &str, n: u32| {
+        rows.iter()
+            .find(|r| r.class == class && r.n_full == n)
+            .map(|r| (r.faults, r.each, r.one_more))
+    };
+    if at("kale", 128) != Some((42, 47, 98)) || at("kale", 1_024) != Some((177, 4, 887)) {
+        return Err(format!("the class rows moved: {rows:?}"));
+    }
+    if class_rows(4_096, 1.4).is_ok() {
+        return Err(String::from("canary: a 1.4x bound on the classes passed"));
+    }
     Ok(String::from(
-        "placement-table canary OK: the five published k = 4096 rows reproduce; an unreachable redundancy bound fails.",
+        "placement-table canary OK: the published k = 4096 rows of both rules reproduce; an unreachable redundancy bound fails.",
     ))
 }

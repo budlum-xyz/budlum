@@ -15,7 +15,7 @@
 //! for the records registered before.
 //!
 //! * Fault base, rule 2. The uploader picks a [`Durability`]; with `n` Full
-//!   holders it tolerates `f` failures ([`class_faults`]). The segment's
+//!   holders it tolerates `f` failures ([`holder_faults`]). The segment's
 //!   `k + 2` symbols go out unevenly ([`uneven_shares`]): with
 //!   `a = floor((k + 2) / (n - f))` and `r` the remainder, the first `f + r`
 //!   holders of the order take `a + 1` symbols and the rest `a`. Any `n - f`
@@ -47,6 +47,12 @@ use crate::core::hash::hash_fields_bytes;
 const PLACEMENT_TAG: &[u8] = b"BDLM_BUD_PLACEMENT_V2";
 /// Directory snapshot digest tag.
 const DIRECTORY_TAG: &[u8] = b"BDLM_BUD_DIRECTORY_V1";
+
+/// Holders up to which a class lets a fixed fraction go.
+pub const FRACTION_HOLDERS: u32 = 128;
+
+/// Full holders one segment may have at most: the length of the class table.
+pub const MOST_FULL_HOLDERS: u32 = 1_024;
 
 /// The weight a Full custodian is drawn with when it declared less: a Full
 /// validator runs a server, so its declared quota is never read below 1 TiB.
@@ -168,6 +174,25 @@ pub fn class_faults(n: u32, ppm: u32) -> u32 {
         .max(1)
 }
 
+/// The failures `class` tolerates among `n` Full holders. Up to
+/// [`FRACTION_HOLDERS`] the chain's fraction `ppm` decides ([`class_faults`]);
+/// past that the class keeps its aim with fewer, read from
+/// [`super::class_table::CLASS_F`], so redundancy falls as holders join.
+#[must_use]
+pub fn holder_faults(n: u32, class: Durability, ppm: u32) -> u32 {
+    if n <= FRACTION_HOLDERS {
+        return class_faults(n, ppm);
+    }
+    let [kale, denge, yalin] = &super::class_table::CLASS_F;
+    let row = match class {
+        Durability::Kale => kale,
+        Durability::Denge => denge,
+        Durability::Yalin => yalin,
+    };
+    let at = n.min(MOST_FULL_HOLDERS) as usize;
+    row.get(at).map_or(1, |f| u32::from(*f))
+}
+
 /// How `k + 2` symbols go out to `n` holders of which `f` may vanish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnevenShares {
@@ -209,7 +234,7 @@ pub fn segment_space(k: u32, class: Durability, params: &super::params::Placemen
     // From four holders up, whatever the chain asks for a registration: a
     // population that shrinks before the draw still finds its space.
     let base = (4..=params.max_full_holders.max(4))
-        .map(|n| uneven_shares(n, k, class_faults(n, ppm)).total)
+        .map(|n| uneven_shares(n, k, holder_faults(n, class, ppm)).total)
         .max()
         .unwrap_or(0);
     base + u64::from(class.mobile_room(k, params))
@@ -339,7 +364,10 @@ pub struct Uneven {
     pub full: u32,
     /// Full holders that may vanish (`f`).
     pub faults: u32,
-    /// The share of holders the class lets go, in ppm.
+    /// The object's class.
+    pub class: Durability,
+    /// The share of holders the class lets go up to [`FRACTION_HOLDERS`],
+    /// in ppm.
     pub fault_ppm: u32,
     /// Most Mobile holders of one segment.
     pub max_mobile: u32,
@@ -355,7 +383,8 @@ impl Uneven {
         let fault_ppm = class.fault_ppm(params);
         Self {
             full,
-            faults: class_faults(full, fault_ppm),
+            faults: holder_faults(full, class, fault_ppm),
+            class,
             fault_ppm,
             max_mobile: params.max_mobile_holders,
             mobile_extra_ppm: match class {
@@ -373,7 +402,7 @@ impl Uneven {
         let full = self.full.min(population);
         Self {
             full,
-            faults: class_faults(full, self.fault_ppm),
+            faults: holder_faults(full, self.class, self.fault_ppm),
             ..self
         }
     }
@@ -728,6 +757,11 @@ pub fn renewal_holder(
     }
 }
 
+/// The table's generator, held against the table by the tests.
+#[cfg(test)]
+#[path = "../../xtask/tools/src/class_rule.rs"]
+mod class_rule;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,6 +826,96 @@ mod tests {
         }
         let at = |c: Durability| class_faults(128, c.fault_ppm(&PARAMS));
         assert_eq!(Durability::ALL.map(at), [42, 25, 16]);
+    }
+
+    use super::class_rule::{self, AIMS, FRACTION_HOLDERS as FRACTION, MOST_HOLDERS};
+
+    #[test]
+    fn the_class_table_is_what_the_rule_generates() {
+        assert_eq!(
+            (FRACTION, MOST_HOLDERS),
+            (FRACTION_HOLDERS, MOST_FULL_HOLDERS)
+        );
+        for (aim, row) in AIMS.iter().zip(&super::super::class_table::CLASS_F) {
+            for n in 4..=MOST_HOLDERS {
+                let f = class_rule::faults(n, aim);
+                assert_eq!(u32::from(row[n as usize]), f, "{} at {n}", aim.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_class_table_matches_the_fraction_rule_up_to_128_holders() {
+        for (class, row) in Durability::ALL
+            .into_iter()
+            .zip(&super::super::class_table::CLASS_F)
+        {
+            let ppm = class.fault_ppm(&PARAMS);
+            for n in 4..=FRACTION_HOLDERS {
+                assert_eq!(u32::from(row[n as usize]), class_faults(n, ppm));
+                assert_eq!(holder_faults(n, class, ppm), class_faults(n, ppm));
+            }
+        }
+        for (n, want) in [
+            (128, [42, 25, 16]),
+            (256, [66, 38, 24]),
+            (512, [106, 59, 36]),
+            (1_024, [177, 97, 57]),
+        ] {
+            let at = |c: Durability| holder_faults(n, c, c.fault_ppm(&PARAMS));
+            assert_eq!(Durability::ALL.map(at), want, "n = {n}");
+        }
+    }
+
+    /// The tail computed another way than the generator does it: in logs,
+    /// far from any rounding error that could matter.
+    #[test]
+    fn no_class_lets_its_coalition_pass_its_target_at_any_holder_count_above_128() {
+        let ln_fact: Vec<f64> = (0..=MOST_HOLDERS)
+            .scan(0.0f64, |sum, i| {
+                *sum += f64::from(i.max(1)).ln();
+                Some(*sum)
+            })
+            .collect();
+        let tail = |n: u32, f: u32, p: f64| -> f64 {
+            (f + 1..=n)
+                .map(|i| {
+                    let choose =
+                        ln_fact[n as usize] - ln_fact[i as usize] - ln_fact[(n - i) as usize];
+                    (choose + f64::from(i) * p.ln() + f64::from(n - i) * (1.0 - p).ln()).exp()
+                })
+                .sum()
+        };
+        let targets = [(0.10, 41), (0.05, 29), (0.025, 25)];
+        for (class, (p, bits)) in Durability::ALL.into_iter().zip(targets) {
+            let most = 2.0f64.powi(-bits);
+            for n in FRACTION_HOLDERS + 1..=MOST_FULL_HOLDERS {
+                let f = holder_faults(n, class, class.fault_ppm(&PARAMS));
+                assert!(tail(n, f, p) <= most * 1.000_001, "{class:?} at {n}");
+                assert!(
+                    tail(n, f - 1, p) > most * 0.999_999,
+                    "{class:?} at {n}: one fewer"
+                );
+                // Every survivor set still decodes.
+                assert!(uneven_shares(n, 4_096, f).total < 6_200);
+            }
+        }
+    }
+
+    #[test]
+    fn a_thousand_holders_cost_a_fifth_more_than_the_bytes() {
+        let mut wide = PARAMS;
+        wide.max_full_holders = MOST_FULL_HOLDERS;
+        for (class, most) in Durability::ALL.into_iter().zip([4_983, 4_583, 4_383]) {
+            let rule = Uneven::new(5_000, class, &wide);
+            assert_eq!(rule.full, MOST_FULL_HOLDERS);
+            let placed = rule.symbols(4_096);
+            assert!(placed <= most, "{class:?}: {placed}");
+            assert!(placed <= segment_space(4_096, class, &wide));
+            // A population that shrinks reads its own row.
+            let left = rule.at_draw(200);
+            assert_eq!(left.faults, holder_faults(200, class, rule.fault_ppm));
+        }
     }
 
     #[test]
