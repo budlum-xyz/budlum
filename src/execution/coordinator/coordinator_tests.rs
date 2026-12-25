@@ -1123,6 +1123,41 @@ fn expansion_ee_all_twelve_environments_execute_on_devnet() {
         assert_eq!(dep[0].status, UelReceiptStatus::Success);
         let target = dep[0].output.clone();
 
+        // Nothing in these environments spends BUD: value sent to one would be
+        // locked, so it is refused and only the fee leaves the sender.
+        let before = state.spendable_attos(&sender);
+        let paid = state
+            .execute_uel_block(
+                &mut coord,
+                ctx,
+                proposer,
+                &[UelTx {
+                    tx_hash: [0xE0u8.saturating_add(idx_byte); 32],
+                    sender,
+                    nonce,
+                    ee: *ee,
+                    action: UelAction::Call {
+                        target: target.clone(),
+                        input: b"paid".to_vec(),
+                    },
+                    value_attos: 1_000,
+                    gas_limit_bgu: 200_000,
+                    max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                    max_priority_fee_per_bgu_attos: 100,
+                    auth: UelTxAuth::default(),
+                }
+                .signed(ctx.chain_id, &sender_seed)],
+            )
+            .expect("expansion call with value");
+        nonce += 1;
+        assert_eq!(paid[0].status, UelReceiptStatus::Revert);
+        assert_eq!(
+            before - state.spendable_attos(&sender),
+            paid[0].fee.burned_attos
+                + paid[0].fee.security_pool_attos
+                + paid[0].fee.proposer_tip_attos
+        );
+
         let call = state
             .execute_uel_block(
                 &mut coord,

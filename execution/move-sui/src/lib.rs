@@ -351,6 +351,11 @@ impl ExecutionEnvironment for MoveSuiWorker {
         if !self.is_active(ctx) {
             return Ok(ee_reverted(b"MOVE_SUI_CLOSED_ON_TESTNET".to_vec(), 0));
         }
+        // Nothing here can spend BUD: what the host moved to the target would
+        // stay there. A revert gives it back.
+        if call.value.0 > 0 {
+            return Ok(ee_reverted(b"VALUE_NOT_ACCEPTED".to_vec(), 0));
+        }
         let Ok(sender32) = <[u8; 32]>::try_from(call.caller.id.as_slice()) else {
             return Ok(ee_reverted(b"Sui caller must be 32 bytes".to_vec(), 0));
         };

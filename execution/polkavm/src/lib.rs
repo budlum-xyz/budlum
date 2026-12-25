@@ -420,6 +420,11 @@ impl ExecutionEnvironment for PolkaVmWorker {
         if !self.is_active(ctx) {
             return Ok(ee_reverted(b"POLKAVM_CLOSED_ON_TESTNET".to_vec(), 0));
         }
+        // Nothing here can spend BUD: what the host moved to the target would
+        // stay there. A revert gives it back.
+        if call.value.0 > 0 {
+            return Ok(ee_reverted(b"VALUE_NOT_ACCEPTED".to_vec(), 0));
+        }
         let Ok(caller32) = <[u8; 32]>::try_from(call.caller.id.as_slice()) else {
             return Ok(ee_reverted(b"PolkaVM caller must be 32 bytes".to_vec(), 0));
         };

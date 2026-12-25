@@ -521,6 +521,11 @@ impl ExecutionEnvironment for NearWasmWorker {
         if !self.is_active(ctx) {
             return Ok(ee_reverted(b"NEAR_WASM_CLOSED_ON_TESTNET".to_vec(), 0));
         }
+        // Nothing here can spend BUD: what the host moved to the target would
+        // stay there. A revert gives it back.
+        if call.value.0 > 0 {
+            return Ok(ee_reverted(b"VALUE_NOT_ACCEPTED".to_vec(), 0));
+        }
         let mut gas_used: u64 = 1_500;
         if gas_used > call.gas_limit || host.charge(gas_used).is_err() {
             return Ok(ee_out_of_gas(call.gas_limit));
