@@ -144,8 +144,15 @@ mod tests {
         assert_eq!(receipt.settled_at_block, 11);
         assert!(registry.is_payment_id_consumed(&pay.payment_id));
 
-        let reuse = registry.submit_agent_payment(pay, 12);
+        let reuse = registry.submit_agent_payment(pay.clone(), 12);
         assert!(reuse.is_err(), "settled payment_id must not be reusable");
+
+        // The receipt stays through the retention window and leaves the
+        // state root after it.
+        assert_eq!(registry.prune_expired(111, 100).0, 0);
+        assert!(registry.is_payment_id_consumed(&pay.payment_id));
+        assert_eq!(registry.prune_expired(112, 100).0, 1);
+        assert!(registry.settled_agent_payments.is_empty());
     }
 
     /// A refused settle must not consume the payment on its way out.

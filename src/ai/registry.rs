@@ -140,7 +140,8 @@ pub struct AiRegistry {
     /// Between AI agents in the Agentic Economy.
     #[serde(with = "crate::core::map_keys")]
     pub agent_payments: BTreeMap<[u8; 32], AiAgentPayment>,
-    /// Finalized payment receipts (`payment_id` never reusable).
+    /// Finalized payment receipts. `prune_expired` retires them; until then
+    /// their `payment_id` is not reusable.
     #[serde(with = "crate::core::map_keys")]
     pub settled_agent_payments: BTreeMap<[u8; 32], AiAgentPaymentSettlement>,
     /// Verifier whitelist - only whitelisted verifiers
@@ -822,11 +823,7 @@ impl AiRegistry {
         // An execution proof is keyed by its request. Once the request is
         // gone (expired unfinalized, or its outcome retired) the proof has no
         // reader left, but up to 256 KiB of `proof_bytes` per verifier stayed
-        // in the map and was rehashed into `state_root` on every block. The
-        // settled agent-payment receipts are deliberately not swept here:
-        // `submit_agent_payment` refuses a `payment_id` found among them,
-        // and `payment_id` is caller-supplied rather than derived, so the
-        // receipt is the replay guard, not a record of one.
+        // in the map and was rehashed into `state_root` on every block.
         let retired_requests: BTreeSet<AiRequestId> = expired_request_ids
             .iter()
             .chain(prunable_outcomes.iter())
@@ -841,6 +838,16 @@ impl AiRegistry {
         self.fully_verified_proofs
             .retain(|(request_id, _)| !retired_requests.contains(request_id));
         pruned += before_verified - self.fully_verified_proofs.len();
+
+        // A payment of one base unit left its receipt in `state_root` for the
+        // life of the chain. What stops a signed payment from applying twice
+        // is its transaction nonce, so the receipt is a record, kept as long
+        // as the other records here.
+        let before_receipts = self.settled_agent_payments.len();
+        self.settled_agent_payments.retain(|_, receipt| {
+            current_block <= receipt.settled_at_block.saturating_add(retention_blocks)
+        });
+        pruned += before_receipts - self.settled_agent_payments.len();
 
         (pruned, refunds)
     }

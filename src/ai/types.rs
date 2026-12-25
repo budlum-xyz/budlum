@@ -1280,7 +1280,8 @@ pub enum AiPaymentEscrowStatus {
 }
 
 /// Immutable settlement receipt kept after a payment leaves the live escrow map.
-/// Prevents `payment_id` reuse and preserves audit/root inclusion.
+/// Keeps the `payment_id` taken and the settlement in the root until
+/// `AiRegistry::prune_expired` retires it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiAgentPaymentSettlement {
     pub payment_id: [u8; 32],
