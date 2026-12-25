@@ -46,7 +46,8 @@ pub struct PartyRecord {
     pub confirmed: BTreeSet<Address>,
     /// The epoch it was registered at.
     pub registered_at: u64,
-    /// The last epoch an unconfirmed record waits.
+    /// The last epoch an unconfirmed record waits; without end once a party
+    /// left a record every party had confirmed.
     pub pending_until: u64,
     /// The epoch it ends at.
     pub expires_at: u64,
@@ -164,11 +165,22 @@ impl BudRegistry {
             .ok_or(RegistryError::FeeOverflow)
     }
 
-    fn party_count(&self, who: &Address) -> usize {
-        self.party_records
+    /// Refuse one more record of `who` past the chain's limit. Those it
+    /// confirmed count: a record somebody else wrote it into takes no room.
+    fn check_party_room(&self, who: &Address) -> Result<(), RegistryError> {
+        let limit =
+            usize::try_from(self.params.party.max_records_per_account).unwrap_or(usize::MAX);
+        let held = self
+            .party_records
             .values()
-            .filter(|r| r.is_party(who))
-            .count()
+            .filter(|r| r.confirmed.contains(who))
+            .count();
+        if held >= limit {
+            return Err(party_err(
+                "the party holds as many records as the chain allows",
+            ));
+        }
+        Ok(())
     }
 
     /// `RegisterPartyRecord`: what it costs, checked in full before any
@@ -216,13 +228,7 @@ impl BudRegistry {
         {
             return Err(party_err("the record is already registered"));
         }
-        let limit =
-            usize::try_from(self.params.party.max_records_per_account).unwrap_or(usize::MAX);
-        if parties.iter().any(|p| self.party_count(p) >= limit) {
-            return Err(party_err(
-                "a party holds as many records as the chain allows",
-            ));
-        }
+        self.check_party_room(signer)?;
         self.party_fee(lifetime_epochs)
     }
 
@@ -273,7 +279,8 @@ impl BudRegistry {
     /// # Errors
     ///
     /// [`RegistryError::Party`] for an unknown record, a signer that is not
-    /// a party or already confirmed, or a record past its wait.
+    /// a party, already confirmed or holds its most records, or a record past
+    /// its wait.
     pub fn confirm_party_record(
         &mut self,
         signer: &Address,
@@ -282,7 +289,7 @@ impl BudRegistry {
     ) -> Result<(), RegistryError> {
         let record = self
             .party_records
-            .get_mut(key)
+            .get(key)
             .ok_or_else(|| party_err("no such record"))?;
         if !record.is_party(signer) {
             return Err(party_err("the signer is not a party"));
@@ -293,7 +300,10 @@ impl BudRegistry {
         if !record.is_confirmed() && epoch > record.pending_until {
             return Err(party_err("the record waited past its confirmation window"));
         }
-        record.confirmed.insert(*signer);
+        self.check_party_room(signer)?;
+        if let Some(record) = self.party_records.get_mut(key) {
+            record.confirmed.insert(*signer);
+        }
         Ok(())
     }
 
@@ -407,7 +417,8 @@ impl BudRegistry {
     }
 
     /// `LeavePartyRecord`: remove the signer's confirmation and its NFT
-    /// binding; a record no party confirms any more is deleted.
+    /// binding; a record no party confirms any more is deleted. One that every
+    /// party had confirmed stays for the others to its paid end.
     ///
     /// # Errors
     ///
@@ -424,6 +435,9 @@ impl BudRegistry {
             .ok_or_else(|| party_err("no such record"))?;
         if !record.is_party(signer) {
             return Err(party_err("the signer is not a party"));
+        }
+        if record.is_confirmed() {
+            record.pending_until = u64::MAX;
         }
         record.confirmed.remove(signer);
         let empty = record.confirmed.is_empty();

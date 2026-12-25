@@ -1484,15 +1484,17 @@ registered once. A record not confirmed by every party within
 The registrar pays `bud.fees.min_fee` for every started year of the lifetime,
 all of it to the custody endowment account and counted in the Network
 Security Pool total; `RenewPartyRecord` extends a record at the same rate. A
-record drops at its end with its NFT bindings. An address is a party to at
-most `bud.party.max_records_per_account` records.
+record drops at its end with its NFT bindings. An address confirms at most
+`bud.party.max_records_per_account` records; one it did not confirm takes none
+of its room.
 
 Once every party confirmed, each party may mint one NFT over the record (an
 `NftMint` naming the record key; sealed, with no length) and bind it with
 `BindPartyNft`. A bound NFT does not transfer and binds to no object;
 `UnbindPartyNft` frees it. `LeavePartyRecord` takes the signer's confirmation
 and binding off the record, and a record no party confirms any more is
-deleted. The record says which validators talked and how many links each
+deleted; one that every party had confirmed stays for the others until its
+paid end. The record says which validators talked and how many links each
 sent: it is public, and `bud party record` asks for consent before it sends
 it. It does not say the bytes still exist; the chain does not audit party
 custody.
