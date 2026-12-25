@@ -799,6 +799,23 @@ impl ExecutionEnvironment for MoveEe {
             EeCallKind::Call => {
                 let (is_static, clean_input) = unwrap_static_universal_input(&call.input);
                 let ptr_key = state_key_module(&target32, "pointer");
+                // Nothing in this runtime debits a module address: only the
+                // signer pays. Value sent to one would be lost.
+                if call.value.0 > 0
+                    && [
+                        state_key_module(&target32, "default"),
+                        state_key_resource(&target32, "admin"),
+                        ptr_key.clone(),
+                    ]
+                    .iter()
+                    .any(|key| matches!(host.read(&move_ns, key), Ok(Some(_)) | Err(_)))
+                {
+                    return Ok(EeOutcome {
+                        status: OutcomeStatus::Revert,
+                        output: b"Move module address rejects value".to_vec(),
+                        gas_used: base_bgu,
+                    });
+                }
                 if let Ok(Some(code)) = host.read(&move_ns, &ptr_key) {
                     match verify_canonical_pointer_bytecode(&code, EeId::MOVE, &target32) {
                         Err(reason) => {

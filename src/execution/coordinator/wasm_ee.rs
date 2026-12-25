@@ -1726,6 +1726,14 @@ impl ExecutionEnvironment for WasmEe {
                             });
                         }
                     };
+                // A pointer cannot pay BUD out: value sent to one would be lost.
+                if call.value.0 > 0 && verified_ptr.is_some() {
+                    return Ok(EeOutcome {
+                        status: OutcomeStatus::Revert,
+                        output: b"pointer contract rejects value".to_vec(),
+                        gas_used: 15_000,
+                    });
+                }
                 let Ok(msg_json) = serde_json::from_slice::<serde_json::Value>(raw_in) else {
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,

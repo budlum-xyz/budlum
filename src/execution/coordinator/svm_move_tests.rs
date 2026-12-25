@@ -1115,3 +1115,45 @@ fn an_svm_call_pays_for_the_program_it_loads() {
     let (status, spent) = run(code(64 + 50_000), 40_000);
     assert_eq!((status, spent), (UelReceiptStatus::OutOfGas, 40_000));
 }
+
+/// Neither runtime debits a program, a mint or a module, so value sent to one
+/// could never leave it again.
+#[test]
+fn svm_programs_and_move_modules_refuse_value() {
+    use budlum_uel_abi::{BudAmount, EeCallKind};
+    let caller = [0x51u8; 32];
+    let elf = {
+        let mut elf = vec![0x7f, b'E', b'L', b'F'];
+        elf.extend_from_slice(&[0x02, 0x01, 0x01, 0x00]);
+        elf
+    };
+    let mut module = MOVE_BINARY_MAGIC.to_vec();
+    module.extend_from_slice(&[0x06, 0x00, 0x00, 0x00]);
+    let svm_input = serde_json::to_vec(&SvmInstructionEnvelope::InvokeProgram {
+        program_id: [0x52; 32],
+        data: Vec::new(),
+    })
+    .expect("json");
+    let move_input = serde_json::to_vec(&MoveCallEnvelope::EntryFunction {
+        module_id: String::from("0x7::m"),
+        function_name: String::from("f"),
+        args: Vec::new(),
+    })
+    .expect("json");
+    let run = |worker: &mut dyn ExecutionEnvironment, code: Vec<u8>, input: Vec<u8>| {
+        let ee = worker.id();
+        let mut host = budlum_uel_abi::mock::MemoryHost::new(50_000_000);
+        let mut deploy = ee_call(ee, &caller, &[0x52; 32], code);
+        deploy.kind = EeCallKind::Deploy;
+        let deployed = worker.execute(&sample_ctx(), &deploy, &mut host);
+        assert!(succeeded(&deployed), "{ee:?} {deployed:?}");
+        let mut call = ee_call(ee, &caller, &[0x52; 32], input);
+        let free = worker.execute(&sample_ctx(), &call, &mut host);
+        assert!(succeeded(&free), "{ee:?} {free:?}");
+        call.value = BudAmount(1);
+        let paid = worker.execute(&sample_ctx(), &call, &mut host);
+        assert!(!succeeded(&paid), "{ee:?} {paid:?}");
+    };
+    run(&mut SvmEe::new(), elf, svm_input);
+    run(&mut MoveEe::new(), module, move_input);
+}

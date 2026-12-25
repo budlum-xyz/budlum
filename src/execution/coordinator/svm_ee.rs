@@ -668,6 +668,16 @@ impl SvmEe {
                 }
                 let (is_static, clean_input) = unwrap_static_universal_input(&call.input);
                 if let Ok(target_acc) = read_svm_account(host, &target_pk) {
+                    // Nothing in this runtime debits a program, a mint or a
+                    // pointer: only the caller's own account pays. Value sent
+                    // to one of them would be lost.
+                    if call.value.0 > 0 && (target_acc.executable || !target_acc.data.is_empty()) {
+                        return Ok(EeOutcome {
+                            status: OutcomeStatus::Revert,
+                            output: b"SVM program account rejects value".to_vec(),
+                            gas_used: 5_000,
+                        });
+                    }
                     match verify_canonical_pointer_bytecode(&target_acc.data, EeId::SVM, &target_pk)
                     {
                         Err(reason) => {
