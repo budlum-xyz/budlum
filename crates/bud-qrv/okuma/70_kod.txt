@@ -1,0 +1,384 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { promisify } = require('util');
+
+/**
+ * Loads the configuration from the given file.
+ * @param {string} file - The path to the file.
+ * @param {Object} [options={}] - The options.
+ * @returns {Promise<Object>} The parsed configuration.
+ */
+async function loadConfig(file, options = {}) {
+  if (!file || typeof file !== 'string') {
+    throw new TypeError('Expected a string');
+  }
+  try {
+    const data = await fs.promises.readFile(path.join(__dirname, file), 'utf8');
+    return Object.assign({}, options, JSON.parse(data));
+  } catch (error) {
+    console.error('Error:', error.message);
+    return null;
+  }
+}
+
+module.exports = { loadConfig };
+
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+
+export default function App({ children, onChange }) {
+  const [count, setCount] = useState(0);
+  const ref = useRef(null);
+
+  useEffect(() => {
+    const handler = (event) => setCount((prev) => prev + 1);
+    window.addEventListener('resize', handler);
+    return () => window.removeEventListener('resize', handler);
+  }, []);
+
+  if (count === 0) return null;
+
+  return (
+    <div className="app" ref={ref} onClick={() => onChange(count)}>
+      {items.map((item, index) => <li key={index}>{item.name}</li>)}
+      {children}
+    </div>
+  );
+}
+
+export class Animal extends EventEmitter {
+  constructor(name) {
+    super();
+    this.name = name;
+    this.items = new Map();
+  }
+  get length() { return this.items.size; }
+  static from(value) { return new this(value); }
+}
+
+export interface Options {
+  readonly name: string;
+  value?: number | undefined;
+  callback: (error: Error | null, result?: unknown) => void;
+}
+export type Result<T> = { ok: true; value: T } | { ok: false; error: string };
+
+document.addEventListener('DOMContentLoaded', function () {
+  var button = document.getElementById('button');
+  var elements = document.querySelectorAll('.item');
+  for (var i = 0; i < elements.length; i++) {
+    elements[i].classList.add('active');
+    elements[i].style.display = 'none';
+  }
+  button.addEventListener('click', function (e) {
+    e.preventDefault();
+    fetch('/api/items', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: 1 }) })
+      .then(response => response.json())
+      .then(data => { document.querySelector('#result').innerHTML = data.message; })
+      .catch(err => console.log(err));
+  });
+});
+
+let seed, palette = ["#264653", "#2a9d8f", "#e9c46a", "#f4a261", "#e76f51"];
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+  noStroke();
+  randomSeed(seed);
+}
+function draw() {
+  background(0);
+  for (let x = 0; x < width; x += 10) {
+    for (let y = 0; y < height; y += 10) {
+      const n = noise(x * 0.01, y * 0.01, frameCount * 0.01);
+      fill(random(palette));
+      ellipse(x, y, n * 10, n * 10);
+    }
+  }
+}
+const canvas = document.createElement('canvas');
+const ctx = canvas.getContext('2d');
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+ctx.beginPath();
+ctx.moveTo(0, 0);
+ctx.lineTo(Math.cos(angle) * radius, Math.sin(angle) * radius);
+ctx.arc(x, y, r, 0, Math.PI * 2);
+ctx.stroke();
+requestAnimationFrame(animate);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+precision highp float; uniform vec2 u_resolution; uniform float u_time; varying vec2 vUv;
+void main() { vec2 uv = gl_FragCoord.xy / u_resolution.xy; vec3 color = 0.5 + 0.5 * cos(u_time + uv.xyx + vec3(0.0, 2.0, 4.0)); gl_FragColor = vec4(color, 1.0); }
+!function(e,t){"object"==typeof exports&&"undefined"!=typeof module?t(exports):"function"==typeof define&&define.amd?define(["exports"],t):t((e="undefined"!=typeof globalThis?globalThis:e||self).example={})}(this,function(e){"use strict";var t=function(e){return null!=e&&e.length>0?e[0]:void 0};for(var n=0,r=t.length;n<r;n++){var o=t[n];if(!o)continue;o.call(this,n)}e.default=t,Object.defineProperty(e,"__esModule",{value:!0})});
+
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""A short description of the module."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+class Example(object):
+    """Represents an example.
+
+    Args:
+        name: The name of the example.
+        value (int, optional): The value. Defaults to None.
+
+    Returns:
+        bool: True if successful, False otherwise.
+
+    Raises:
+        ValueError: If the value is negative.
+    """
+
+    def __init__(self, name: str, value: Optional[int] = None) -> None:
+        self.name = name
+        self._value = value
+
+    @property
+    def value(self) -> int:
+        return self._value
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}(name={self.name!r})"
+
+    def process(self, items, *args, **kwargs):
+        result = []
+        for i, item in enumerate(items):
+            if item is None or not isinstance(item, dict):
+                continue
+            elif len(item) == 0:
+                raise ValueError("Invalid value: %s" % item)
+            else:
+                result.append(item.get("name", ""))
+        return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", "-o", type=str, default="output.json", help="path to the output file")
+    args = parser.parse_args()
+    try:
+        with open(args.output, "w", encoding="utf-8") as f:
+            json.dump({"key": "value"}, f, indent=4, ensure_ascii=False)
+    except (IOError, KeyError) as e:
+        print("Error: {}".format(e), file=sys.stderr)
+        sys.exit(1)
+    np.random.seed(0)
+    x = np.zeros((10, 3), dtype=np.float32)
+    assert x.shape == (10, 3)
+
+
+if __name__ == "__main__":
+    main()
+
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+import "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+
+/// @title An example collection
+/// @notice Mints tokens
+/// @dev Extends ERC721
+contract ExampleNFT is ERC721, ERC721URIStorage, Ownable {
+    using Strings for uint256;
+
+    uint256 public constant MAX_SUPPLY = 10000;
+    uint256 public price = 0.05 ether;
+    uint256 private _nextTokenId;
+    mapping(address => uint256) public balances;
+    mapping(address => mapping(address => bool)) private _operatorApprovals;
+
+    event Transfer(address indexed from, address indexed to, uint256 indexed tokenId);
+    error InsufficientBalance(uint256 available, uint256 required);
+
+    modifier onlyWhenActive() {
+        require(isActive, "Sale is not active");
+        _;
+    }
+
+    constructor(string memory baseURI_) ERC721("Example", "EXM") Ownable(msg.sender) {}
+
+    function mint(address to, uint256 quantity) external payable onlyWhenActive returns (uint256) {
+        require(msg.value >= price * quantity, "Not enough ether sent");
+        for (uint256 i = 0; i < quantity; i++) {
+            uint256 tokenId = _nextTokenId++;
+            _safeMint(to, tokenId);
+            emit Transfer(address(0), to, tokenId);
+        }
+        return _nextTokenId;
+    }
+
+    function tokenURI(uint256 tokenId) public view override(ERC721, ERC721URIStorage) returns (string memory) {
+        return string(abi.encodePacked("data:application/json;base64,", Base64.encode(bytes(json))));
+    }
+
+    function withdraw() public onlyOwner {
+        (bool success, ) = payable(owner()).call{value: address(this).balance}("");
+        require(success, "Transfer failed");
+    }
+
+    function supportsInterface(bytes4 interfaceId) public view virtual override returns (bool) {
+        return interfaceId == type(IERC721).interfaceId || super.supportsInterface(interfaceId);
+    }
+}
+
+//! A short description of the crate.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+#![deny(missing_docs)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::{self, Display};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+/// The errors that can occur.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The input is not valid.
+    Invalid(String),
+    Io(std::io::Error),
+}
+
+impl std::error::Error for Error {}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(s) => write!(f, "invalid input: {s}"),
+            Self::Io(e) => write!(f, "i/o error: {}", e),
+        }
+    }
+}
+
+/// A block.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Block {
+    pub height: u64,
+    pub(crate) hash: [u8; 32],
+    transactions: Vec<Transaction>,
+}
+
+impl Block {
+    /// Creates a new block.
+    #[must_use]
+    pub fn new(height: u64) -> Self {
+        Self { height, ..Default::default() }
+    }
+
+    pub fn verify<'a, T: AsRef<[u8]>>(&'a self, data: &T) -> Result<bool, Error> {
+        let mut hasher = Sha256::new();
+        hasher.update(data.as_ref());
+        let Some(first) = self.transactions.iter().filter(|t| t.amount > 0).map(|t| t.id).next() else {
+            return Err(Error::Invalid("no transactions".to_string()));
+        };
+        for (i, tx) in self.transactions.iter().enumerate() {
+            if i as u64 >= self.height {
+                break;
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_works() {
+        let block = Block::new(1);
+        assert_eq!(block.height, 1);
+        assert!(block.verify(&[1u8, 2, 3]).is_ok());
+    }
+}
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef EXAMPLE_H
+#define EXAMPLE_H
+typedef struct node { int value; struct node *next; } node_t;
+#endif
+
+static int compare(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+
+int main(int argc, char *argv[]) {
+    unsigned char *buffer = malloc(1024 * sizeof(char));
+    if (buffer == NULL) {
+        fprintf(stderr, "Out of memory\n");
+        return EXIT_FAILURE;
+    }
+    printf("Hello, world!\n");
+    free(buffer);
+    return 0;
+}
+
+package main
+
+import (
+	"fmt"
+	"net/http"
+)
+
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(w, "Hello, %s!", r.URL.Path[1:])
+	})
+}
+
+public class Main {
+    private static final String NAME = "example";
+
+    public static void main(String[] args) throws Exception {
+        List<String> list = new ArrayList<>();
+        System.out.println("Hello, " + NAME);
+    }
+}
+
+CREATE TABLE IF NOT EXISTS users (
+  id SERIAL PRIMARY KEY,
+  name VARCHAR(255) NOT NULL,
+  email VARCHAR(255) UNIQUE NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO users (name, email) VALUES ('Ayşe', 'ayse@example.com');
+SELECT u.id, u.name, COUNT(o.id) AS total FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.active = 1 GROUP BY u.id ORDER BY total DESC LIMIT 10;
+
+#!/bin/bash
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+if [ ! -d "$DIR" ]; then
+  mkdir -p "$DIR" && cd "$DIR" || exit 1
+fi
+for file in *.txt; do
+  echo "Processing $file"
+done
+sudo apt-get update && sudo apt-get install -y curl git

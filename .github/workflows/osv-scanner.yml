@@ -119,6 +119,10 @@ jobs:
             --lockfile=crates/ai-inference/Cargo.lock \
             --lockfile=crates/budl/Cargo.lock \
             --lockfile=crates/bud-codec/Cargo.lock \
+            --lockfile=crates/bud-mix/Cargo.lock \
+            --lockfile=crates/bud-origin/Cargo.lock \
+            --lockfile=crates/bud-qrv/Cargo.lock \
+            --lockfile=crates/bud-web/Cargo.lock \
             --lockfile=crates/budlum-explorer/Cargo.lock \
             --lockfile=crates/budlum-nipopow/Cargo.lock \
             --lockfile=crates/budlum-types/Cargo.lock \
@@ -155,6 +159,10 @@ jobs:
             --lockfile=crates/ai-inference/Cargo.lock \
             --lockfile=crates/budl/Cargo.lock \
             --lockfile=crates/bud-codec/Cargo.lock \
+            --lockfile=crates/bud-mix/Cargo.lock \
+            --lockfile=crates/bud-origin/Cargo.lock \
+            --lockfile=crates/bud-qrv/Cargo.lock \
+            --lockfile=crates/bud-web/Cargo.lock \
             --lockfile=crates/budlum-explorer/Cargo.lock \
             --lockfile=crates/budlum-nipopow/Cargo.lock \
             --lockfile=crates/budlum-types/Cargo.lock \

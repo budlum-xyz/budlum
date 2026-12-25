@@ -20,8 +20,9 @@
 //! stuffing and restart markers. The rebuild must be bit exact, and the
 //! encoder proves it on every call: it decodes its own payload and compares
 //! the result with the input, and refuses (so selection falls back to zstd or
-//! raw) when one bit differs. Progressive, arithmetic-coded, 12-bit and
-//! multi-scan files are refused the same way.
+//! raw) when one bit differs. Progressive and multi-scan files go the same
+//! way under version 3 ([`scans`]); arithmetic-coded and 12-bit ones are
+//! refused.
 //!
 //! Payload: `5`, version `2`, `u32` prefix length, `u32` suffix length,
 //! `u32` length of the zstd frame of prefix and suffix, that frame, then the
@@ -29,6 +30,9 @@
 
 use crate::rc::{BitCoder, Counter, RangeDecoder, RangeEncoder};
 use crate::{CodecError, MAX_BLOCK_BYTES};
+
+pub mod copy;
+pub mod scans;
 
 const TAG: u8 = 5;
 const VERSION: u8 = 2;
@@ -331,6 +335,70 @@ fn be16(data: &[u8], at: usize) -> Result<usize, CodecError> {
     Ok((usize::from(hi) << 8) | usize::from(lo))
 }
 
+/// Read the Huffman tables of a DHT segment.
+fn huffman_tables(
+    seg: &[u8],
+    dc_tables: &mut [Option<Huffman>; 4],
+    ac_tables: &mut [Option<Huffman>; 4],
+) -> Result<(), CodecError> {
+    let mut at = 0usize;
+    while at < seg.len() {
+        let tc_th = seg[at];
+        let (tc, th) = (tc_th >> 4, usize::from(tc_th & 15));
+        if tc > 1 || th > 3 {
+            return Err(malformed("Huffman table id"));
+        }
+        let counts_slice = seg
+            .get(at + 1..at + 17)
+            .ok_or_else(|| malformed("Huffman counts"))?;
+        let mut counts = [0u8; 16];
+        counts.copy_from_slice(counts_slice);
+        let total: usize = counts.iter().map(|&c| usize::from(c)).sum();
+        let values = seg
+            .get(at + 17..at + 17 + total)
+            .ok_or_else(|| malformed("Huffman values"))?;
+        let table = Huffman::build(&counts, values)?;
+        if tc == 0 {
+            dc_tables[th] = Some(table);
+        } else {
+            ac_tables[th] = Some(table);
+        }
+        at += 17 + total;
+    }
+    Ok(())
+}
+
+/// Read the quantisation tables of a DQT segment, in natural (row-major)
+/// order.
+fn quant_tables(seg: &[u8], quant: &mut [Option<[i64; 64]>; 4]) -> Result<(), CodecError> {
+    let mut at = 0usize;
+    while at < seg.len() {
+        let pq_tq = seg[at];
+        let (pq, tq) = (pq_tq >> 4, usize::from(pq_tq & 15));
+        if pq > 1 || tq > 3 {
+            return Err(malformed("quantisation table"));
+        }
+        let wide = pq == 1;
+        let size = if wide { 128 } else { 64 };
+        let body = seg
+            .get(at + 1..at + 1 + size)
+            .ok_or_else(|| malformed("quantisation table"))?;
+        // Kept in natural (row-major) order.
+        let mut table = [0i64; 64];
+        for (k, n) in ZIGZAG.iter().enumerate() {
+            let q = if wide {
+                (i64::from(body[2 * k]) << 8) | i64::from(body[2 * k + 1])
+            } else {
+                i64::from(body[k])
+            };
+            table[usize::from(*n)] = q.max(1);
+        }
+        quant[tq] = Some(table);
+        at += 1 + size;
+    }
+    Ok(())
+}
+
 /// Parse the markers up to the end of the first SOS segment.
 /// A frame header: width, height and each component's id, horizontal and
 /// vertical sampling and quantisation table.
@@ -400,59 +468,8 @@ fn parse_header(data: &[u8]) -> Result<Layout, CodecError> {
                 return Err(malformed("only baseline and extended Huffman frames"));
             }
             0xCC => return Err(malformed("arithmetic coding")),
-            0xC4 => {
-                let mut at = 0usize;
-                while at < seg.len() {
-                    let tc_th = seg[at];
-                    let (tc, th) = (tc_th >> 4, usize::from(tc_th & 15));
-                    if tc > 1 || th > 3 {
-                        return Err(malformed("Huffman table id"));
-                    }
-                    let counts_slice = seg
-                        .get(at + 1..at + 17)
-                        .ok_or_else(|| malformed("Huffman counts"))?;
-                    let mut counts = [0u8; 16];
-                    counts.copy_from_slice(counts_slice);
-                    let total: usize = counts.iter().map(|&c| usize::from(c)).sum();
-                    let values = seg
-                        .get(at + 17..at + 17 + total)
-                        .ok_or_else(|| malformed("Huffman values"))?;
-                    let table = Huffman::build(&counts, values)?;
-                    if tc == 0 {
-                        dc_tables[th] = Some(table);
-                    } else {
-                        ac_tables[th] = Some(table);
-                    }
-                    at += 17 + total;
-                }
-            }
-            0xDB => {
-                let mut at = 0usize;
-                while at < seg.len() {
-                    let pq_tq = seg[at];
-                    let (pq, tq) = (pq_tq >> 4, usize::from(pq_tq & 15));
-                    if pq > 1 || tq > 3 {
-                        return Err(malformed("quantisation table"));
-                    }
-                    let wide = pq == 1;
-                    let size = if wide { 128 } else { 64 };
-                    let body = seg
-                        .get(at + 1..at + 1 + size)
-                        .ok_or_else(|| malformed("quantisation table"))?;
-                    // Kept in natural (row-major) order.
-                    let mut table = [0i64; 64];
-                    for (k, n) in ZIGZAG.iter().enumerate() {
-                        let q = if wide {
-                            (i64::from(body[2 * k]) << 8) | i64::from(body[2 * k + 1])
-                        } else {
-                            i64::from(body[k])
-                        };
-                        table[usize::from(*n)] = q.max(1);
-                    }
-                    quant[tq] = Some(table);
-                    at += 1 + size;
-                }
-            }
+            0xC4 => huffman_tables(seg, &mut dc_tables, &mut ac_tables)?,
+            0xDB => quant_tables(seg, &mut quant)?,
             0xDD => {
                 if seg.len() != 2 {
                     return Err(malformed("restart interval"));
@@ -1164,13 +1181,36 @@ fn check_block_count(layout: &Layout, content_len: usize) -> Result<(), CodecErr
 /// [`CodecError::Encode`] for a file this codec does not cover or whose
 /// rebuild differs from the input.
 pub fn encode(content: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let out = encode_once(content)?;
+    // Bit-exact proof before the payload leaves the encoder.
+    match decode(&out, content.len() as u64) {
+        Ok(rebuilt) if rebuilt == content => Ok(out),
+        _ => Err(CodecError::Encode(String::from(
+            "jpeg: the rebuild is not bit exact",
+        ))),
+    }
+}
+
+/// Encode a JPEG for a caller that rebuilds the whole content itself before
+/// it lets go of the input: the proof [`encode`] makes is then made once,
+/// not twice. Here only the scan is proved, which is quick: the coefficients
+/// must give the bits they were read from.
+///
+/// # Errors
+///
+/// [`CodecError::Encode`] for a file this codec does not cover or whose scan
+/// another writer wrote.
+pub fn encode_once(content: &[u8]) -> Result<Vec<u8>, CodecError> {
     let refused = |e: CodecError| CodecError::Encode(format!("{e:?}"));
     if content.len() as u64 > MAX_BLOCK_BYTES {
         return Err(CodecError::Encode(String::from(
             "jpeg: larger than one block",
         )));
     }
-    let layout = parse_header(content).map_err(refused)?;
+    let Ok(layout) = parse_header(content) else {
+        // Not one baseline scan: progressive, or a scan for each component.
+        return scans::encode(content).map_err(refused);
+    };
     check_block_count(&layout, content.len()).map_err(refused)?;
     let mut rows: Vec<Rows> = layout
         .comps
@@ -1181,10 +1221,15 @@ pub fn encode(content: &[u8]) -> Result<Vec<u8>, CodecError> {
     let mut reader = BitReader::new(content, layout.scan_start);
     let mut model = Model::new();
     let mut coder = RangeEncoder::new();
+    let mut again = BitWriter::new(Vec::new(), content.len());
+    let mut again_preds = preds.clone();
     walk(&layout, |step| match step {
         Step::Restart(interval) => {
             reader.restart(interval)?;
+            again.pad();
+            again.marker(0xD0 + u8::try_from(interval % 8).unwrap_or(0));
             preds.iter_mut().for_each(|p| *p = 0);
+            again_preds.iter_mut().for_each(|p| *p = 0);
             Ok(())
         }
         Step::Block(c, x, y) => {
@@ -1192,6 +1237,7 @@ pub fn encode(content: &[u8]) -> Result<Vec<u8>, CodecError> {
             let (dc_table, ac_table) = layout.tables(comp)?;
             let mut coefs = [0i16; 64];
             huffman_decode_block(&mut reader, dc_table, ac_table, &mut preds[c], &mut coefs)?;
+            huffman_encode_block(&mut again, dc_table, ac_table, &mut again_preds[c], &coefs)?;
             let comp_rows = &mut rows[c];
             let block = code_block(
                 &mut coder,
@@ -1208,6 +1254,10 @@ pub fn encode(content: &[u8]) -> Result<Vec<u8>, CodecError> {
     .map_err(refused)?;
     reader.align();
     let scan_end = reader.pos;
+    again.pad();
+    if again.out != content[layout.scan_start..scan_end] {
+        return Err(refused(malformed("a scan another writer wrote")));
+    }
     let prefix = &content[..layout.scan_start];
     let suffix = &content[scan_end..];
     let mut head = Vec::with_capacity(prefix.len() + suffix.len());
@@ -1226,13 +1276,7 @@ pub fn encode(content: &[u8]) -> Result<Vec<u8>, CodecError> {
     }
     out.extend_from_slice(&frame);
     out.extend_from_slice(&coder.finish());
-    // Bit-exact proof before the payload leaves the encoder.
-    match decode(&out, content.len() as u64) {
-        Ok(rebuilt) if rebuilt == content => Ok(out),
-        _ => Err(CodecError::Encode(String::from(
-            "jpeg: the rebuild is not bit exact",
-        ))),
-    }
+    Ok(out)
 }
 
 fn extend(v: u32, t: u32) -> i32 {
@@ -1357,6 +1401,9 @@ pub fn decode(payload: &[u8], content_len: u64) -> Result<Vec<u8>, CodecError> {
     }
     let want =
         usize::try_from(content_len).map_err(|_| CodecError::TooLong { max: content_len })?;
+    if payload.get(..2) == Some(&[TAG, scans::VERSION]) {
+        return scans::decode(payload, want);
+    }
     if payload.first().copied() != Some(TAG) || payload.get(1).copied() != Some(VERSION) {
         return Err(malformed("tag"));
     }

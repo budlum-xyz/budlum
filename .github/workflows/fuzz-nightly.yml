@@ -66,6 +66,19 @@ jobs:
           # Codec 28: a reference map's copies and literals, against bases
           # cut from the input.
           - bud_codec_map_decode
+          # The QR video machine (codec 29): every eye, the cover, the map, the
+          # letters, the coloured scene, the B94 text, and the records of an
+          # edit. A client reads all of them from strangers.
+          - bud_mix_photo
+          - bud_mix_film
+          - bud_mix_pixel
+          - bud_qrv_decode
+          - bud_qrv_letters
+          - bud_qrv_colour
+          - bud_qrv_map_decode
+          - bud_text_armor_b94_decode
+          - bud_timeline_decode
+          - bud_score_decode
           # The optical frame is the third parser on that path and the only
           # one a camera feeds: a declared drop length, a digest and a nested
           # decoder, all over untrusted bytes.

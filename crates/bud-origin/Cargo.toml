@@ -1,0 +1,24 @@
+[package]
+name = "bud-origin"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "B.U.D.: an edit is a recipe over its sources (KMR1, KZC1, KIK1, KSC1), drawn in whole numbers"
+
+[lib]
+path = "src/kmr1.rs"
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+
+# The renderer draws whole pictures in its tests; unoptimised they take minutes.
+[profile.test]
+opt-level = 3
