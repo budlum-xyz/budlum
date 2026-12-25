@@ -55,7 +55,7 @@ pub const SELECTOR_UNPAUSE: &str = "0x3f4ba83a"; // unpause()
 pub const SELECTOR_PAUSED: &str = "0x5c975abb"; // paused()
 pub const SELECTOR_MINT: &str = "0x40c10f19"; // mint(address,uint256)
 pub const SELECTOR_SET_MINTER: &str = "0xcf456ae7"; // setMinter(address,bool)
-pub const SELECTOR_BURN: &str = "0x42966c5e"; // burn(uint256)
+pub const SELECTOR_BURN: &str = "0x42966c68"; // burn(uint256)
 pub const SELECTOR_TOTAL_SUPPLY: &str = "0x18160ddd"; // totalSupply()
 
 /// The risk level.
