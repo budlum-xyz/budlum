@@ -555,7 +555,7 @@ impl LaneKey {
     }
 }
 
-/// The signer parameter of the BUDL keys of `seed`: public, the same in every
+/// The signer parameter of the lane A keys of `seed`: public, the same in every
 /// era of one signer.
 #[must_use]
 pub(in crate::consensus) fn budl_param(seed: &[u8; 32]) -> [u8; 16] {
@@ -571,6 +571,7 @@ pub(in crate::consensus) fn budl_param(seed: &[u8; 32]) -> [u8; 16] {
 pub(super) fn budl_leaves(
     row: BudlRow,
     seed: [u8; 32],
+    param: [u8; 16],
     window: u64,
     era_start: u64,
     range: std::ops::Range<u32>,
@@ -579,7 +580,7 @@ pub(super) fn budl_leaves(
     macro_rules! leaves {
         ($params:ty) => {
             BudlSigner::<$params, CanonicalHash>::derive_leaves(
-                seed, window, era_start, LANE_ROLES, range,
+                seed, param, window, era_start, LANE_ROLES, range,
             )
         };
     }
@@ -645,8 +646,8 @@ impl BudlLaneSigner {
     fn from_derived(
         row: BudlRow,
         seed: [u8; 32],
-        window: u64,
-        era_start: u64,
+        param: [u8; 16],
+        (window, era_start): (u64, u64),
         leaves: Vec<[u8; 32]>,
         spent: Option<u32>,
     ) -> Result<Self, String> {
@@ -654,6 +655,7 @@ impl BudlLaneSigner {
             ($variant:ident) => {
                 BudlSigner::from_derived_leaves(
                     seed,
+                    param,
                     EpochWindow(window),
                     era_start,
                     LANE_ROLES,
@@ -876,15 +878,15 @@ impl LaneSigner {
     pub(super) fn lane_a_from_derived(
         row: BudlRow,
         seed: [u8; 32],
+        param: [u8; 16],
         (window, era_start): (u64, u64),
         leaves: Vec<[u8; 32]>,
         spent_through: Option<u32>,
     ) -> Result<Self, String> {
-        BudlLaneSigner::from_derived(row, seed, window, era_start, leaves, spent_through).map(
-            |signer| Self {
+        BudlLaneSigner::from_derived(row, seed, param, (window, era_start), leaves, spent_through)
+            .map(|signer| Self {
                 inner: LaneSignerInner::Budl(signer),
-            },
-        )
+            })
     }
 
     /// The lane signer around an LMS signer whose leaf 0 signs slot

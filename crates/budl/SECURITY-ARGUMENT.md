@@ -44,8 +44,10 @@ Notation: H(dom, parts) = the canonical framing (u16le dom length, dom,
 u32le part length, part) digested once per hash call; every construction
 step uses one `BudlHash` backend. N is the row's digest width in bytes.
 P is the 16-byte public signer parameter, `P = H(SIGNER_PARAM,
-root_seed)[0..16]`; it is part of the public key (`P || root`) and the same
-for every era of one signer. A position `p` is absolute: `era_start + e`.
+root_seed)[0..16]`, or for a work-lane standby a value the chain binds to the
+member (`work_key::standby_param`); it is part of the public key
+(`P || root`) and the same for every era of one signer. The argument needs P to
+differ between signers and needs one P for each root seed, not how P is made. A position `p` is absolute: `era_start + e`.
 
 1. Window, era and leaf: a lane key's leaf at slot s and role r is
    `2 * (s - era_start) + r` (two roles per slot), refused unless it lies in

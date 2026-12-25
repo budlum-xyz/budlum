@@ -435,7 +435,9 @@ impl ValidatorKeys {
             // Told by the identifier first: the tree of another seed would
             // hash for minutes to be refused.
             let seed = self.lane_standby_seed(*era_start)?;
-            if crate::consensus::ldf::work_key::lms_identifier(&seed) == public.identifier {
+            if crate::consensus::ldf::work_key::lms_identifier(&self.address().0, *era_start, &seed)
+                == public.identifier
+            {
                 let signer =
                     self.lane_standby_signer_of(public.height, *era_start, spent_through)?;
                 if signer.key() == *key {
@@ -487,7 +489,11 @@ impl ValidatorKeys {
             .lms(
                 height,
                 &seed,
-                crate::consensus::ldf::work_key::lms_identifier(&seed),
+                crate::consensus::ldf::work_key::lms_identifier(
+                    &self.address().0,
+                    era_start,
+                    &seed,
+                ),
                 era_start,
                 spent_through,
             )

@@ -123,6 +123,10 @@ bud --rpc-url http://127.0.0.1:18545 work status --address <wallet address>
 - An era registers a standby key beside its LMS key (`--no-standby` leaves it
   out). The lane signs with it should governance disable the LMS scheme.
   `bud work standby` registers the one of the current era.
+- The public keys name the member they were made for (12 bytes of the LMS
+  identifier and of the standby's signer parameter), and the chain takes a
+  lane B key, or a standby on either lane, from that member only. Somebody who
+  copies a pending handover cannot register it first.
 - Deriving the keys of an era takes minutes on every core. On the node's own
   machine run the command under `nice`.
 - `budlum_lane_b_eras_ahead` and `budlum_lane_b_leaves_left` tell how far the

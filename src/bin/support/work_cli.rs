@@ -48,7 +48,7 @@ pub(super) fn init(
     rand::rng().fill_bytes(seed.as_mut_slice());
     // The node and the commands below read the leaves this stores beside the
     // key file instead of deriving the trees again.
-    let secret = WorkKeySecret::new(*seed, lms_height, LeafRowCache::beside(key_file));
+    let secret = WorkKeySecret::new(address.0, *seed, lms_height, LeafRowCache::beside(key_file));
     let key = secret.signer(0, 0)?.key();
     // The BUDL-2 standby of the SHAKE-256 family, from the same seed.
     let standby = secret.standby_signer(0, 0)?.key();

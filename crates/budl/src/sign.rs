@@ -529,6 +529,12 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// [`BudlSigner::from_derived_leaves`]. The local copy of the seed and
     /// every secret on the way are wiped.
     ///
+    /// `param` is the signer parameter the tree is built under:
+    /// [`signer_param`] of the seed, or one a protocol fixes for the signer.
+    /// It is public and enters every hash of the tree. The one-time secrets
+    /// come from the seed alone, so a seed serves one parameter only: under
+    /// two of them one leaf would sign twice.
+    ///
     /// exposed for: the lane signer of the node crate, which has threads; this
     /// crate has none.
     ///
@@ -538,6 +544,7 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// chain epoch range.
     pub fn derive_leaves(
         mut root_seed: [u8; 32],
+        param: [u8; 16],
         window: EpochWindow,
         era_start: u64,
         roles: u64,
@@ -545,7 +552,6 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     ) -> Result<Vec<[u8; 32]>, BudlError> {
         crate::params::ensure_valid_params::<P>()?;
         let mut walker = SeedChain::start::<H>(&root_seed);
-        let param = signer_param::<H>(&root_seed);
         root_seed.fill(0);
         core::hint::black_box(&mut root_seed);
         if u64::from(range.end) > 1u64 << P::T_LOG2 {
@@ -578,20 +584,15 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// of [`BudlSigner::from_leaf_row`].
     pub fn from_derived_leaves(
         root_seed: [u8; 32],
+        param: [u8; 16],
         window: EpochWindow,
         era_start: u64,
         roles: u64,
         leaf_row: Vec<[u8; 32]>,
         spent_through: Option<u32>,
     ) -> Result<Self, BudlError> {
-        let public = BudlPublicKey::from_parts_in_era(
-            signer_param::<H>(&root_seed),
-            [0u8; 32],
-            window,
-            P::NAME,
-            era_start,
-        )
-        .with_roles(roles);
+        let public = BudlPublicKey::from_parts_in_era(param, [0u8; 32], window, P::NAME, era_start)
+            .with_roles(roles);
         Self::from_row(root_seed, public, None, leaf_row, spent_through)
     }
 
@@ -601,10 +602,9 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     /// Deriving a production tree walks every one of its leaves. The leaf
     /// row is public data, so a device that signs from a new process each
     /// time stores it once and folds it here. The row is not trusted: it must
-    /// fold to the registered root, the seed must give the registered signer
-    /// parameter, and the seed must derive the first leaf the device may still
-    /// sign, so a row or a seed of another key is refused before anything is
-    /// signed. `spent_through` is as in [`BudlSigner::from_chain_log`].
+    /// fold to the registered root, and the seed must derive, under the
+    /// registered signer parameter, the first leaf the device may still sign,
+    /// so a row or a seed of another key is refused before anything is signed. `spent_through` is as in [`BudlSigner::from_chain_log`].
     ///
     /// exposed for: the domain producer and the lane signer, which sign from
     /// a process of their own.
@@ -639,14 +639,9 @@ impl<P: BudlParams, H: BudlHash> BudlSigner<P, H> {
     ) -> Result<Self, BudlError> {
         crate::params::ensure_valid_params::<P>()?;
         let mut chain = SeedChain::start::<H>(&root_seed);
-        let param = signer_param::<H>(&root_seed);
+        let param = public.param;
         root_seed.fill(0);
         core::hint::black_box(&mut root_seed);
-        if param != public.param {
-            return Err(BudlError::Malformed(
-                "the seed does not give the registered signer parameter",
-            ));
-        }
         if leaf_row.len() != 1usize << P::T_LOG2 {
             return Err(BudlError::Malformed(
                 "the stored leaf row does not match the parameter row",
@@ -1543,14 +1538,15 @@ mod sign_tests {
         let mut whole =
             S::lane_key_in_window([5u8; 32], window, 3, Some(4)).unwrap_or_else(|e| panic!("{e}"));
         let leaves = u32::try_from(whole.leaf_row().len()).unwrap_or_else(|e| panic!("{e}"));
+        let param = signer_param::<H>(&[5u8; 32]);
         let mut row = Vec::new();
         for range in [0..1, 1..7, 7..leaves] {
             row.extend(
-                S::derive_leaves([5u8; 32], window, 3, 2, range).unwrap_or_else(|e| panic!("{e}")),
+                S::derive_leaves([5u8; 32], param, window, 3, 2, range).unwrap_or_else(|e| panic!("{e}")),
             );
         }
         assert_eq!(row, whole.leaf_row());
-        let mut parts = S::from_derived_leaves([5u8; 32], window, 3, 2, row.clone(), Some(4))
+        let mut parts = S::from_derived_leaves([5u8; 32], param, window, 3, 2, row.clone(), Some(4))
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(parts.public(), whole.public());
         assert!(parts.sign_role(5, 0, b"m").is_err(), "leaf 4 is spent");
@@ -1562,10 +1558,40 @@ mod sign_tests {
         };
         assert_eq!(sign(&mut parts), sign(&mut whole));
         // A leaf past the tree, a short row and a row of another seed.
-        assert!(S::derive_leaves([5u8; 32], window, 3, 2, 0..leaves + 1).is_err());
+        assert!(S::derive_leaves([5u8; 32], param, window, 3, 2, 0..leaves + 1).is_err());
         let short = row[1..].to_vec();
-        assert!(S::from_derived_leaves([5u8; 32], window, 3, 2, short, None).is_err());
-        assert!(S::from_derived_leaves([6u8; 32], window, 3, 2, row, None).is_err());
+        assert!(S::from_derived_leaves([5u8; 32], param, window, 3, 2, short, None).is_err());
+        assert!(S::from_derived_leaves([6u8; 32], param, window, 3, 2, row, None).is_err());
+    }
+
+    /// The parameter a protocol fixes for a signer is part of the tree: its
+    /// signatures verify under it, and the stored row opens under no other.
+    #[test]
+    fn a_tree_under_a_given_parameter_signs_under_it_alone() {
+        type S = BudlSigner<P, H>;
+        let (seed, window) = ([5u8; 32], EpochWindow(1));
+        let leaves = 1u32 << P::T_LOG2;
+        let row = |param| {
+            S::derive_leaves(seed, param, window, 0, 2, 0..leaves)
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let own = row([0xAB; 16]);
+        assert_ne!(own, row(signer_param::<H>(&seed)));
+        let mut signer = S::from_derived_leaves(seed, [0xAB; 16], window, 0, 2, own.clone(), None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let public = signer.public().clone();
+        assert_eq!(public.param, [0xAB; 16]);
+        let signature = signer
+            .sign_role(1, 0, b"m")
+            .unwrap_or_else(|e| panic!("{e}"));
+        verify_role::<H, P>(&public, 1, 0, b"m", &signature).unwrap_or_else(|e| panic!("{e}"));
+        assert!(S::from_leaf_row(seed, &public, own.clone(), None).is_ok());
+        let other = BudlPublicKey {
+            param: signer_param::<H>(&seed),
+            ..public
+        };
+        assert!(verify_role::<H, P>(&other, 1, 0, b"m", &signature).is_err());
+        assert!(S::from_leaf_row(seed, &other, own, None).is_err());
     }
 
     #[test]

@@ -79,7 +79,16 @@ fn two_lane_chain(path: &str) -> (BlockHarness, KeyPair, KeyPair, u64, u64) {
         bond,
         Vec::new(),
         TransactionType::Lane(LaneTx::RegisterWork {
-            key: LaneSigner::lms(LmsHeight::H5, [7; 32], [7; 16]).key(),
+            key: LaneSigner::lms(
+                LmsHeight::H5,
+                [7; 32],
+                crate::consensus::ldf::work_key::lms_identifier(
+                    &Address::from(worker.public_key_bytes()).0,
+                    0,
+                    &[7; 32],
+                ),
+            )
+            .key(),
             hcle_commitment: [7; 32],
         }),
     );

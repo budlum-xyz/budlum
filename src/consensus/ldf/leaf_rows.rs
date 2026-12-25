@@ -69,7 +69,25 @@ impl LeafRowCache {
         era_start: u64,
         spent_through: Option<u32>,
     ) -> Result<LaneSigner, String> {
-        self.budl(row, seed, (window, era_start), None, spent_through)
+        let param = budl_param(seed);
+        self.budl(row, seed, param, (window, era_start), None, spent_through)
+    }
+
+    /// The work-lane standby signer of `seed` under the member's `param`, at
+    /// one slot per block, for the era from slot `era_start`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::lane_a`].
+    pub(super) fn standby(
+        &self,
+        row: BudlRow,
+        seed: &[u8; 32],
+        param: [u8; 16],
+        era_start: u64,
+        spent_through: Option<u32>,
+    ) -> Result<LaneSigner, String> {
+        self.budl(row, seed, param, (1, era_start), None, spent_through)
     }
 
     /// The signer of the registered lane A `key` from `seed`, resuming above
@@ -85,6 +103,18 @@ impl LeafRowCache {
         seed: &[u8; 32],
         spent_through: Option<u32>,
     ) -> Result<LaneSigner, String> {
+        self.signer_under(key, seed, budl_param(seed), spent_through)
+    }
+
+    /// [`Self::signer`] for a seed whose keys carry the signer parameter
+    /// `own`.
+    pub(super) fn signer_under(
+        &self,
+        key: &LaneKey,
+        seed: &[u8; 32],
+        own: [u8; 16],
+        spent_through: Option<u32>,
+    ) -> Result<LaneSigner, String> {
         let LaneKey::Budl {
             row,
             param,
@@ -97,8 +127,15 @@ impl LeafRowCache {
         };
         // Asked before the tree is: another seed would hash for minutes to be
         // refused.
-        if budl_param(seed) == *param {
-            let signer = self.budl(*row, seed, (*window, *era_start), Some(key), spent_through)?;
+        if own == *param {
+            let signer = self.budl(
+                *row,
+                seed,
+                own,
+                (*window, *era_start),
+                Some(key),
+                spent_through,
+            )?;
             if signer.key() == *key {
                 return Ok(signer);
             }
@@ -110,6 +147,7 @@ impl LeafRowCache {
         &self,
         row: BudlRow,
         seed: &[u8; 32],
+        param: [u8; 16],
         (window, era_start): (u64, u64),
         registered: Option<&LaneKey>,
         spent_through: Option<u32>,
@@ -117,7 +155,7 @@ impl LeafRowCache {
         if spent_through.is_some_and(|leaf| u64::from(leaf) + 1 >= row.leaves()) {
             return Err("every leaf of the lane key's era is spent".into());
         }
-        let name = budl_name(row, &budl_param(seed), window, era_start);
+        let name = budl_name(row, &param, window, era_start);
         let stored = self.read(&name, row.leaves()).filter(|(key, _)| {
             registered.is_none_or(|registered| registered == key)
                 && matches!(key, LaneKey::Budl { row: r, window: w, era_start: e, .. }
@@ -131,11 +169,12 @@ impl LeafRowCache {
         }
         let leaves = u32::try_from(row.leaves()).map_err(|e| e.to_string())?;
         let derived = self.derive(&name, leaves, |range| {
-            budl_leaves(row, *seed, window, era_start, range)
+            budl_leaves(row, *seed, param, window, era_start, range)
         })?;
         let signer = LaneSigner::lane_a_from_derived(
             row,
             *seed,
+            param,
             (window, era_start),
             derived,
             spent_through,

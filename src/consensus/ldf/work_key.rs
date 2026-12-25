@@ -97,6 +97,7 @@ impl SigningLock {
 /// come from.
 #[derive(Clone)]
 pub struct WorkKeySecret {
+    member: [u8; 32],
     seed: zeroize::Zeroizing<[u8; 32]>,
     height: LmsHeight,
     rows: LeafRowCache,
@@ -114,8 +115,9 @@ impl WorkKeySecret {
     /// The secret `seed` of a member whose LMS trees have `height`, with the
     /// leaves of its trees kept in `rows`.
     #[must_use]
-    pub fn new(seed: [u8; 32], height: LmsHeight, rows: LeafRowCache) -> Self {
+    pub fn new(member: [u8; 32], seed: [u8; 32], height: LmsHeight, rows: LeafRowCache) -> Self {
         Self {
+            member,
             seed: zeroize::Zeroizing::new(seed),
             height,
             rows,
@@ -147,7 +149,7 @@ impl WorkKeySecret {
         self.rows.lms(
             self.height,
             &seed,
-            lms_identifier(&seed),
+            lms_identifier(&self.member, era_start, &seed),
             era_start,
             spent_in_tree(era_start, next_leaf),
         )
@@ -167,10 +169,10 @@ impl WorkKeySecret {
             super::sig::BudlRow::TestFast
         };
         let seed = zeroize::Zeroizing::new(standby_seed(&self.seed));
-        self.rows.lane_a(
+        self.rows.standby(
             row,
             &seed,
-            1,
+            standby_param(&self.member, &seed),
             era_start,
             spent_in_tree(era_start, next_leaf),
         )
@@ -189,14 +191,16 @@ impl WorkKeySecret {
         let signer = match key {
             LaneKey::Lms { public_key, .. } => {
                 let seed = zeroize::Zeroizing::new(era_seed(&self.seed, era_start));
-                let own = budlum_budl::lms::LmsPublicKey::from_bytes(public_key)
-                    .is_ok_and(|pk| pk.identifier == lms_identifier(&seed));
+                let own = budlum_budl::lms::LmsPublicKey::from_bytes(public_key).is_ok_and(|pk| {
+                    pk.identifier == lms_identifier(&self.member, era_start, &seed)
+                });
                 own.then(|| self.signer(era_start, next_leaf)).transpose()?
             }
             LaneKey::Budl { .. } => {
                 let seed = zeroize::Zeroizing::new(standby_seed(&self.seed));
                 let spent = spent_in_tree(era_start, next_leaf);
-                Some(self.rows.signer(key, &seed, spent)?)
+                let own = standby_param(&self.member, &seed);
+                Some(self.rows.signer_under(key, &seed, own, spent)?)
             }
         };
         signer.filter(|signer| signer.key() == *key).ok_or_else(|| {
@@ -362,15 +366,75 @@ fn hex32(value: &str, what: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("the work-lane key {what} does not hold 32 bytes"))
 }
 
-/// The LMS identifier derived from `seed`.
-#[must_use]
-pub fn lms_identifier(seed: &[u8; 32]) -> [u8; 16] {
-    let digest = hash_fields_bytes(&[b"BDLM_WORK_LMS_ID_V1", seed]);
+/// How much of a key's public identifier names its owner. The rest tells the
+/// trees of two seeds of one owner apart.
+const OWNER_BYTES: usize = 12;
+
+/// An identifier that names `owner`, told apart from the owner's others by
+/// `own`.
+fn owned_id(owner: &[u8; 32], own: &[u8; 32]) -> [u8; 16] {
     let mut id = [0u8; 16];
-    for (slot, byte) in id.iter_mut().zip(digest) {
-        *slot = byte;
+    let bytes = owner.iter().take(OWNER_BYTES).chain(own);
+    for (slot, byte) in id.iter_mut().zip(bytes) {
+        *slot = *byte;
     }
     id
+}
+
+/// Whether `id` is an [`owned_id`] of `owner`.
+fn id_names(id: &[u8; 16], owner: &[u8; 32]) -> bool {
+    id.iter()
+        .zip(owner)
+        .take(OWNER_BYTES)
+        .all(|(have, want)| have == want)
+}
+
+/// The part of an LMS identifier that names the owner and the era.
+fn lms_owner(member: &[u8; 32], era_start: u64) -> [u8; 32] {
+    hash_fields_bytes(&[b"BDLM_LMS_OWNER_V1", member, &era_start.to_le_bytes()])
+}
+
+/// The LMS identifier of the tree `seed` gives `member` for the era from slot
+/// `era_start`. Every hash of an LMS tree covers its identifier, so a tree is
+/// its owner's by construction: a public key copied from a pending transaction
+/// is of no use to another account, and holds nobody's place.
+#[must_use]
+pub fn lms_identifier(member: &[u8; 32], era_start: u64, seed: &[u8; 32]) -> [u8; 16] {
+    let owner = lms_owner(member, era_start);
+    let digest = hash_fields_bytes(&[b"BDLM_WORK_LMS_ID_V1", seed]);
+    owned_id(&owner, &digest)
+}
+
+/// The part of a work-lane standby's signer parameter that names the member.
+fn standby_owner(member: &[u8; 32]) -> [u8; 32] {
+    hash_fields_bytes(&[b"BDLM_WORK_STANDBY_OWNER_V1", member])
+}
+
+/// The BUDL signer parameter of the standby keys `seed` gives `member`: the
+/// same in every era, and the member's by construction as
+/// [`lms_identifier`] is.
+#[must_use]
+pub(crate) fn standby_param(member: &[u8; 32], seed: &[u8; 32]) -> [u8; 16] {
+    owned_id(
+        &standby_owner(member),
+        &hash_fields_bytes(&[b"BDLM_WORK_STANDBY_PARAM_V1", seed]),
+    )
+}
+
+/// Whether `key` names `member`: an LMS key by its identifier and era
+/// ([`lms_identifier`]), a BUDL key as the member's work-lane standby
+/// ([`standby_param`]).
+#[must_use]
+pub(crate) fn key_names(key: &LaneKey, member: &[u8; 32]) -> bool {
+    let (public_key, era_start) = match key {
+        LaneKey::Budl { param, .. } => return id_names(param, &standby_owner(member)),
+        LaneKey::Lms {
+            public_key,
+            era_start,
+        } => (public_key, era_start),
+    };
+    budlum_budl::lms::LmsPublicKey::from_bytes(public_key)
+        .is_ok_and(|public| id_names(&public.identifier, &lms_owner(member, *era_start)))
 }
 
 /// The seed of a signer's LMS tree for the era from slot `era_start`: `seed`
@@ -626,7 +690,7 @@ fn load_text(text: &str, password: Option<&str>, path: &Path) -> Result<WorkLane
     }
     let member = member.ok_or("the work-lane key file names no member")?;
     let seed = seed.ok_or("the work-lane key file holds no seed")?;
-    let secret = WorkKeySecret::new(seed, height, LeafRowCache::beside(path));
+    let secret = WorkKeySecret::new(member, seed, height, LeafRowCache::beside(path));
     Ok(WorkLaneKey {
         member,
         hcle: WorkHcleChains::new(member, secret.clone()),
@@ -679,7 +743,12 @@ mod tests {
     /// took the refresh back.
     #[test]
     fn a_refreshed_hcle_head_is_opened_from_the_next_chain() {
-        let secret = WorkKeySecret::new([0x22; 32], LmsHeight::H5, LeafRowCache::default());
+        let secret = WorkKeySecret::new(
+            [0x11; 32],
+            [0x22; 32],
+            LmsHeight::H5,
+            LeafRowCache::default(),
+        );
         let member = [0x11; 32];
         let mut chains = WorkHcleChains::new(member, secret);
         let heads: Vec<[u8; 32]> = (0..2).filter_map(|n| chains.commitment(n)).collect();
@@ -847,7 +916,12 @@ mod tests {
     #[test]
     fn one_key_file_holds_the_keys_of_every_era() {
         use super::super::sig::{BudlRow, LaneRole};
-        let secret = WorkKeySecret::new([0x22; 32], LmsHeight::H5, LeafRowCache::default());
+        let secret = WorkKeySecret::new(
+            [0x11; 32],
+            [0x22; 32],
+            LmsHeight::H5,
+            LeafRowCache::default(),
+        );
         let first = secret.signer(0, 0).unwrap().key();
         let end = first.era_end();
         let next = secret.signer(end, 0).unwrap().key();
@@ -879,7 +953,12 @@ mod tests {
         assert_eq!(standby.era_start(), end);
         assert_eq!(secret.signer_of(&standby, 0).unwrap().key(), standby);
 
-        let other = WorkKeySecret::new([0x23; 32], LmsHeight::H5, LeafRowCache::default());
+        let other = WorkKeySecret::new(
+            [0x11; 32],
+            [0x23; 32],
+            LmsHeight::H5,
+            LeafRowCache::default(),
+        );
         for key in [&first, &next, &standby] {
             assert!(other.signer_of(key, 0).is_err());
         }
