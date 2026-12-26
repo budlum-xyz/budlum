@@ -212,6 +212,49 @@ fn a_deleted_object_leaves_a_fact_and_notifies_its_mirrors() {
     assert_eq!(state.settlement.mirrors.notices_for(MIRROR_DOMAIN).len(), 1);
 }
 
+/// One block deletes an object, takes it in again and takes it down: two
+/// deletions of different kinds under one fact id. The mirror of the second
+/// upload hears of it as well.
+#[test]
+fn a_second_deletion_in_a_block_reaches_the_mirrors_of_the_second_upload() {
+    use crate::bud::registry::TombstoneKind;
+    let (mut state, key) = hub_with_object(Address::from([1u8; 32]));
+    let mirror = Mirror {
+        domain: MIRROR_DOMAIN,
+        contract: [0xC0; 32],
+        token: [0x02; 32],
+    };
+    let fact = |kind| {
+        let epoch = state.bud.epoch();
+        let commitment = key;
+        deletion_fact(
+            &DeletionRecord {
+                commitment,
+                kind,
+                epoch,
+            },
+            20,
+        )
+    };
+    let (first, second) = (
+        fact(TombstoneKind::OwnerDeleted),
+        fact(TombstoneKind::Takedown),
+    );
+    assert_eq!(first.id(), second.id());
+    state
+        .settlement
+        .facts
+        .record(first.clone(), Address::zero(), 20, None)
+        .unwrap();
+    state.settlement.mirrors.register(key, mirror).unwrap();
+    state.bud.note_deletion(&key, TombstoneKind::Takedown);
+    record_deletions(&mut state, 20);
+    let notices = state.settlement.mirrors.notices_for(MIRROR_DOMAIN);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].1.deletion_fact, first.id());
+    assert!(state.settlement.mirrors.mirrors_of(&key).is_empty());
+}
+
 /// Seat a one-member work-lane committee: the chain runs LDF from here on.
 fn run_ldf(state: &mut AccountState) {
     use crate::consensus::ldf::lanes::{CommitteeSeat, LaneMember, LaneSet};
@@ -318,7 +361,7 @@ fn a_custody_proof_sets_the_data_availability_of_the_domain_whose_data_it_holds(
         "a route keeps the flag only when every leg has it"
     );
 
-    // The owner deletes the object: the next epoch boundary clears the flag.
+    // The owner deletes the object: the end of the block clears the flag.
     apply(
         &mut state,
         &tx(
@@ -328,8 +371,7 @@ fn a_custody_proof_sets_the_data_availability_of_the_domain_whose_data_it_holds(
         ),
     )
     .unwrap();
-    let next = state.epoch_index + 1;
-    state.step_bud_epoch(next);
+    record_deletions(&mut state, 31);
     assert!(!state.settlement.domain_data.available(MIRROR_DOMAIN, 20));
     assert!(state.settlement.domain_data.get(MIRROR_DOMAIN).is_some());
 }

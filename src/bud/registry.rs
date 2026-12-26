@@ -3148,6 +3148,13 @@ impl BudRegistry {
         std::mem::take(&mut self.deletions.0)
     }
 
+    /// Queue a deletion of `key` in this epoch, without an object behind it.
+    #[cfg(test)]
+    pub(crate) fn note_deletion(&mut self, key: &ObjectKey, kind: TombstoneKind) {
+        let epoch = self.epoch;
+        self.deletions.0.push((*key, Tombstone { kind, epoch }));
+    }
+
     /// Who stands on `key`: the holders of NFTs bound to it that are not its
     /// owner, and the owners of objects built on it that are not its owner.
     /// A sealed object and a `no_base` object have no one standing on them:

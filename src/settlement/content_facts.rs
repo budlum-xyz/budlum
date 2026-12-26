@@ -813,19 +813,28 @@ pub fn record_deletions(state: &mut AccountState, height: u64) {
         let fact = deletion_fact(&record, height);
         let id = fact.id();
         // The same commitment deleted twice in one block (a re-upload in
-        // between) keeps the first fact: the second has another value under
-        // the same id, and the first already notified the mirrors.
-        if state
+        // between), once by its owner and once by a takedown: the second has
+        // another value under the same id and the first keeps the record. It
+        // proves the deletion to the mirrors of either upload.
+        if let Err(error) = state
             .settlement
             .facts
             .record(fact, Address::zero(), height, None)
-            .is_ok()
         {
+            tracing::debug!("deletion of {}: {error}", hex::encode(commitment));
+        }
+        if state.settlement.facts.live(&id, height).is_some() {
             state
                 .settlement
                 .mirrors
                 .on_deletion(&commitment, id, height);
         }
+        // Data that is gone is available to nobody, from this block on and
+        // not from the next epoch boundary on.
+        state
+            .settlement
+            .domain_data
+            .on_custody_proof(&commitment, false, height);
     }
     state.settlement.mirrors.change_if(
         |mirrors| mirrors.holds_expired(height),
