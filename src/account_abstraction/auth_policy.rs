@@ -30,7 +30,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::core::hash::hash_fields_bytes;
+use crate::core::module_tree::{keyed_leaf, root_of_leaves};
+use crate::core::shared::Shared;
 use crate::core::transaction::TransactionType;
 use crate::crypto::auth_policy::{
     self as policy_keys, DeviceKey, DeviceRow, DeviceView, Mode, PolicyError, PolicyView,
@@ -51,7 +54,7 @@ const SESSION_MAX_BLOCKS_MAINNET: u64 = 14_400;
 /// The longest session on every other network.
 const SESSION_MAX_BLOCKS_OTHER: u64 = 28_800;
 
-const ROOT_TAG: &[u8] = b"BDLM_AUTH_POLICY_ROOT_V5";
+const ROOT_TAG: &[u8] = b"BDLM_AUTH_POLICY_ROOT_V6";
 const CHANGE_TAG: &[u8] = b"BDLM_AUTH_POLICY_CHANGE_V2";
 const RECOVERED_POLICY_TAG: &[u8] = b"BDLM_RECOVERED_POLICY_V1";
 
@@ -806,11 +809,21 @@ pub struct ChangeContext<'a> {
 /// Every account policy, and the recovery commitments.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthPolicyRegistry {
-    policies: BTreeMap<Address, AccountPolicy>,
+    /// Copies of the registry share the rows, and a row keeps its leaf of the
+    /// root: a block pays for the policies it touches, not for all of them.
+    policies: ChunkMap<Address, Shared<AccountPolicy>>,
     /// Recovery commitments by their own digest, with the height each was
     /// accepted at. Nobody can displace another's.
     #[serde(with = "crate::core::map_keys")]
     recovery_commits: BTreeMap<[u8; 32], u64>,
+}
+
+/// The leaf of one policy in [`AuthPolicyRegistry::root`].
+fn policy_leaf(account: &Address, policy: &AccountPolicy) -> [u8; 32] {
+    let row =
+        bincode::serialize(policy).unwrap_or_else(|_| b"budlum/serialize-failed/policy".to_vec());
+    let key = [b"policy/".as_slice(), account.as_bytes()].concat();
+    keyed_leaf(ROOT_TAG, &key, &hash_fields_bytes(&[ROOT_TAG, &row]))
 }
 
 /// The policy change a transaction carries for its own sender, if any.
@@ -825,7 +838,7 @@ impl AuthPolicyRegistry {
     /// The policy of `account`.
     #[must_use]
     pub fn policy(&self, account: &Address) -> Option<&AccountPolicy> {
-        self.policies.get(account)
+        self.policies.get(account).map(|policy| &**policy)
     }
 
     /// What the registry says about `account` once a waiting transaction with
@@ -841,7 +854,7 @@ impl AuthPolicyRegistry {
             return Err(AuthPolicyError::OpeningMismatch);
         }
         Ok(Self {
-            policies: BTreeMap::from([(*account, AccountPolicy::of_opening(&opening))]),
+            policies: ChunkMap::from_iter([(*account, AccountPolicy::of_opening(&opening).into())]),
             recovery_commits: BTreeMap::new(),
         })
     }
@@ -1064,7 +1077,7 @@ impl AuthPolicyRegistry {
                 return Err(AuthPolicyError::AlreadyOpen);
             }
             self.policies
-                .insert(*from, AccountPolicy::of_opening(opening));
+                .insert(*from, AccountPolicy::of_opening(opening).into());
         }
         let Authority::Policy {
             leaves, session, ..
@@ -1329,7 +1342,7 @@ impl AuthPolicyRegistry {
                 if policy.root_digest != root_digest {
                     return Err(AuthPolicyError::RootMismatch);
                 }
-                policy.clone()
+                AccountPolicy::clone(policy)
             }
             (None, Some(opening)) => {
                 AccountPolicy::of_named_keys(&tx.account, opening, root_digest, public)?
@@ -1425,7 +1438,7 @@ impl AuthPolicyRegistry {
             .version
             .checked_add(1)
             .ok_or(AuthPolicyError::Exhausted)?;
-        self.policies.insert(tx.account, policy);
+        self.policies.insert(tx.account, policy.into());
         Ok(())
     }
 
@@ -1455,7 +1468,7 @@ impl AuthPolicyRegistry {
         let mut policy = self
             .policies
             .get(&tx.account)
-            .cloned()
+            .map(|policy| AccountPolicy::clone(policy))
             .ok_or(AuthPolicyError::NoPolicy)?;
         match &tx.change {
             PolicyChange::OpenSession {
@@ -1565,7 +1578,7 @@ impl AuthPolicyRegistry {
             .version
             .checked_add(1)
             .ok_or(AuthPolicyError::Exhausted)?;
-        self.policies.insert(tx.account, policy);
+        self.policies.insert(tx.account, policy.into());
         Ok(())
     }
 
@@ -1646,14 +1659,17 @@ impl AuthPolicyRegistry {
         }
     }
 
-    /// The `auth_policy` leaf of the Module Root Tree: every policy and
-    /// every recovery commitment.
+    /// The `auth_policy` leaf of the Module Root Tree: a keyed tree with one
+    /// leaf per policy and one over every recovery commitment.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
-        let policies = bincode::serialize(&self.policies)
-            .unwrap_or_else(|_| b"budlum/serialize-failed/policies".to_vec());
-        let commits = self.commits_bytes();
-        hash_fields_bytes(&[ROOT_TAG, &policies, &commits])
+        let mut leaves = self
+            .policies
+            .par_map(|account, policy| policy.root_of(|policy| policy_leaf(account, policy)));
+        // `policy/` sorts before `recovery`.
+        let commits = hash_fields_bytes(&[ROOT_TAG, &self.commits_bytes()]);
+        leaves.push(keyed_leaf(ROOT_TAG, b"recovery", &commits));
+        root_of_leaves(ROOT_TAG, leaves)
     }
 
     /// The recovery commitments as bincode writes them (a `u64` count, then
@@ -1877,6 +1893,52 @@ mod tests {
             reg.commits_bytes(),
             bincode::serialize(&reg.recovery_commits).unwrap()
         );
+    }
+
+    /// The rows keep their leaves between two roots, so a row that changes
+    /// has to drop its own, and the root is the one a fresh copy gives.
+    #[test]
+    fn the_root_follows_every_change_of_every_row() {
+        fn fresh(reg: &AuthPolicyRegistry) -> [u8; 32] {
+            let bytes = bincode::serialize(reg).unwrap();
+            bincode::deserialize::<AuthPolicyRegistry>(&bytes)
+                .unwrap()
+                .root()
+        }
+        let (opened, _, account) = opened(3);
+        let row = opened.policy(&account).unwrap().clone();
+        let mut reg = AuthPolicyRegistry::default();
+        let mut seen = std::collections::BTreeSet::from([reg.root()]);
+        for n in 0..600u32 {
+            let mut key = [0; 32];
+            key[28..].copy_from_slice(&n.wrapping_mul(0x9E37_79B9).to_be_bytes());
+            reg.policies.insert(Address::from(key), row.clone().into());
+            assert!(seen.insert(reg.root()), "row {n} is not in the root");
+        }
+        assert_eq!(reg.root(), fresh(&reg));
+
+        let before = reg.root();
+        let copy = reg.clone();
+        let accounts: Vec<Address> = reg.policies.keys().copied().collect();
+        for at in [0, 255, 256, 599] {
+            let authorized = Authorized {
+                authority: Authority::Policy {
+                    mode: Mode::Full,
+                    leaves: vec![(row.devices[0].tag, 9)],
+                    session: None,
+                },
+                opening: None,
+                spend: 0,
+            };
+            reg.commit_tx(&accounts[at], &authorized).unwrap();
+            assert!(seen.insert(reg.root()), "account {at}");
+            assert_eq!(reg.root(), fresh(&reg), "account {at}");
+        }
+        assert_eq!((copy.root(), fresh(&copy)), (before, before));
+        assert!(copy.policies.chunks_apart(&reg.policies) <= 4);
+
+        reg.recovery_commits.insert([1; 32], 5);
+        assert!(seen.insert(reg.root()), "a commitment is in the root");
     }
 
     #[test]
