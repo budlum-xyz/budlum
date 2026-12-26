@@ -1542,12 +1542,14 @@ mod sign_tests {
         let mut row = Vec::new();
         for range in [0..1, 1..7, 7..leaves] {
             row.extend(
-                S::derive_leaves([5u8; 32], param, window, 3, 2, range).unwrap_or_else(|e| panic!("{e}")),
+                S::derive_leaves([5u8; 32], param, window, 3, 2, range)
+                    .unwrap_or_else(|e| panic!("{e}")),
             );
         }
         assert_eq!(row, whole.leaf_row());
-        let mut parts = S::from_derived_leaves([5u8; 32], param, window, 3, 2, row.clone(), Some(4))
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut parts =
+            S::from_derived_leaves([5u8; 32], param, window, 3, 2, row.clone(), Some(4))
+                .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(parts.public(), whole.public());
         assert!(parts.sign_role(5, 0, b"m").is_err(), "leaf 4 is spent");
         let sign = |signer: &mut S| {
@@ -1572,8 +1574,7 @@ mod sign_tests {
         let (seed, window) = ([5u8; 32], EpochWindow(1));
         let leaves = 1u32 << P::T_LOG2;
         let row = |param| {
-            S::derive_leaves(seed, param, window, 0, 2, 0..leaves)
-                .unwrap_or_else(|e| panic!("{e}"))
+            S::derive_leaves(seed, param, window, 0, 2, 0..leaves).unwrap_or_else(|e| panic!("{e}"))
         };
         let own = row([0xAB; 16]);
         assert_ne!(own, row(signer_param::<H>(&seed)));

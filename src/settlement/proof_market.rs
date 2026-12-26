@@ -65,7 +65,7 @@ pub enum ProofTaskKind {
     /// for every signature the window carried. The window is only worth
     /// proving when the aggregate is smaller than half the raw witness an
     /// archive would otherwise keep, so the task carries both sizes and
-    /// [`pul_proof_is_warranted`] compares them. No transaction settles such
+    /// `pul_proof_is_warranted` compares them. No transaction settles such
     /// a proof yet, so the block transition opens no task of this kind.
     PulAggregate {
         window_start: u64,

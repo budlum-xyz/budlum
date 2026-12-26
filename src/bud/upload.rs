@@ -323,7 +323,7 @@ impl UploadSessionManager {
     }
 
     /// Purge sessions older than the chain's `upload_session_secs` or idle for
-    /// [`IDLE_SESSION_SECS`], and prune
+    /// `IDLE_SESSION_SECS`, and prune
     /// historical daily quota buckets so node RAM stays strictly bounded.
     pub fn purge_expired(&mut self, now_sec: u64) {
         let cur_day = now_sec / 86_400;

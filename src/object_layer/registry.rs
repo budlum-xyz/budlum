@@ -926,7 +926,7 @@ impl ObjectLayerRegistry {
 
     /// `ObjectLayerTx::Offer`. The maker's calls are checked when the offer
     /// is accepted, not now, so an offer locks nothing. It stands for at most
-    /// [`MAX_OFFER_LIFETIME_BLOCKS`], and offers past their expiry leave here.
+    /// `MAX_OFFER_LIFETIME_BLOCKS`, and offers past their expiry leave here.
     ///
     /// # Errors
     ///
