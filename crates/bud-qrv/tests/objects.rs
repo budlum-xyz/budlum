@@ -124,7 +124,10 @@ fn a_put_object_is_its_difference_video() {
         (from + video.len()) as u64,
         "a header and the video"
     );
-    assert!(video.starts_with(&first[from..]));
+    let shown = &first[from..];
+    let (shown, rest) = shown.split_at(shown.len().min(video.len()));
+    assert!(video.starts_with(shown));
+    assert!(rest.iter().all(|b| *b == 0), "a short object is filled up");
     assert!(stored.record.object_len < PACKAGE.len() as u64);
     // Its first symbol alone tells the cover.
     let cover = stored.head.cover(&stored.record).unwrap();

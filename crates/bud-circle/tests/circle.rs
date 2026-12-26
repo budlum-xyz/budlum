@@ -130,6 +130,9 @@ fn two_concurrent_commits_leave_one_epoch() {
         assert_eq!(circle.epoch(), e.epoch());
         assert_eq!(circle.devices(), e.devices());
         assert_eq!(circle.call_key(), e.call_key());
+        for device in e.devices() {
+            assert_eq!(circle.seat(device), e.seat(device));
+        }
     }
     assert_eq!(a.devices().len(), 5);
 }

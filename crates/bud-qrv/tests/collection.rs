@@ -7,10 +7,13 @@ use bud_core::film::Cover;
 use bud_core::film_process::{digest, Machine};
 use bud_core::params::RefParams;
 use bud_qrv::video::{Care, Object};
+use bud_qrv::zlib::{pack, Way};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const SIDE: usize = 120;
+/// The pictures are as large as the ones a collection has: a row of a part is
+/// longer than the shortest stretch of a source the machine takes.
+const SIDE: usize = 600;
 
 fn machine() -> Machine {
     Machine::at(PathBuf::from(env!("CARGO_BIN_EXE_bud-qrv")))
@@ -22,6 +25,21 @@ fn crc(bytes: &[u8]) -> u32 {
             (c >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(c & 1))
         })
     })
+}
+
+/// `rows` as zlib packs them for nearly every program that writes PNG.
+fn zlibbed(rows: &[u8]) -> Vec<u8> {
+    let way = Way {
+        level: 6,
+        memory: 8,
+        strategy: 0,
+    };
+    let (low, high) = rows.iter().fold((1u32, 0u32), |(low, high), b| {
+        let low = (low + u32::from(*b)) % 65_521;
+        (low, (high + low) % 65_521)
+    });
+    let sum = (high << 16 | low).to_be_bytes();
+    [&[0x78, 0x9c][..], &pack(rows, way, None).unwrap(), &sum].concat()
 }
 
 /// A picture of `SIDE` x `SIDE` colours as a PNG.
@@ -39,10 +57,7 @@ fn png(rgb: &[u8]) -> Vec<u8> {
         .chunks(SIDE * 3)
         .flat_map(|row| [&[0u8][..], row].concat())
         .collect();
-    chunk(
-        b"IDAT",
-        &miniz_oxide::deflate::compress_to_vec_zlib(&rows, 6),
-    );
+    chunk(b"IDAT", &zlibbed(&rows));
     chunk(b"IEND", b"");
     out
 }
@@ -70,12 +85,13 @@ fn part(seed: u32, at: (usize, usize), side: usize, rgb: &mut [u8]) {
     }
 }
 
-/// The `n`th picture of a set drawn from layers: a ground, a body, eyes.
+/// The `n`th picture of a set drawn from layers: a ground they share, a
+/// body, a head, eyes.
 fn layered(n: u32) -> Vec<u8> {
-    let mut rgb = vec![(40 + n % 3 * 60) as u8; SIDE * SIDE * 3];
-    part(1 + n % 4, (10, 20), 60, &mut rgb);
-    part(11 + n / 4 % 5, (74, 10), 40, &mut rgb);
-    part(21 + n / 3 % 6, (74, 66), 36, &mut rgb);
+    let mut rgb = vec![40u8; SIDE * SIDE * 3];
+    part(1 + n % 4, (50, 100), 300, &mut rgb);
+    part(11 + n / 4 % 5, (370, 50), 200, &mut rgb);
+    part(21 + n / 3 % 6, (370, 330), 180, &mut rgb);
     png(&rgb)
 }
 
@@ -206,7 +222,9 @@ fn a_later_mint_leans_on_the_collection() {
             .stands(&path, w.stored.len() as u64, &w.kept)
             .unwrap();
     }
-    let new = layered(8);
+    // The parts of earlier members, put together as in none of them.
+    let new = layered(21);
+    assert!(!contents.contains(&new));
     let path = put(later.path(), "new", &new);
     let minted = writer.write(&path).unwrap();
     let kept = shelf(&written);
@@ -216,7 +234,7 @@ fn a_later_mint_leans_on_the_collection() {
         .sources
         .iter()
         .all(|s| kept.contains_key(&hex_of(s))));
-    assert!(minted.stored.len() * 2 < alone(&new));
+    assert!(minted.stored.len() * 10 < alone(&new));
     let room = tempfile::tempdir().unwrap();
     let mut reader = Reader::new(Some(&machine), room.path());
     let own = hex_of(&minted.kept.stored);

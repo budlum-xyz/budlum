@@ -434,7 +434,7 @@ fn the_tunnel_reaches_only_the_persons_own_circle() {
     assert_eq!(a.address().octets()[0], 0xfd);
     let hello = packet(a.address(), b.address(), b"hello");
     let (seat, sent) = a.send(&hello, now).unwrap();
-    assert_eq!(u32::from(seat), second.device());
+    assert_eq!(Some(seat), first.seat(second.device()));
     assert_eq!(b.receive(&sent, now + 20).unwrap(), hello);
     assert!(c.receive(&sent, now + 20).is_err());
     // Nothing leaves for the internet, a broadcast or another circle.

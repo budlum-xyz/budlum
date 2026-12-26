@@ -26,6 +26,7 @@ use bud_core::sealed_volume::{
 use bud_core::wallet_data::{Catalog, CatalogOp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::slice;
 use zeroize::Zeroizing;
 
 /// The circles that stop taking in what others wrote after a year away.
@@ -450,6 +451,16 @@ impl Circle {
     #[must_use]
     pub fn devices(&self) -> Vec<u32> {
         self.tree.as_ref().map(Tree::devices).unwrap_or_default()
+    }
+
+    /// The place of `device` among the members of this epoch, which every one
+    /// of them counts alike: where it sits in a call. It holds as long as
+    /// [`Self::call_key`] does; a device's own number is longer than a unit
+    /// on the line has room for.
+    #[must_use]
+    pub fn seat(&self, device: u32) -> Option<u16> {
+        let place = self.devices().iter().position(|d| *d == device)?;
+        u16::try_from(place).ok()
     }
 
     /// The key of the calls of this epoch.
@@ -951,7 +962,13 @@ impl Circle {
         let mut refs = self.leans(kit, &big.version)?;
         // A whole film may fit where the file does not.
         let whole = item_of(big, 0, 1, big.body.clone());
-        let body = Body::write(kit, &[whole], &refs);
+        let mut body = Body::write(kit, slice::from_ref(&whole), &refs);
+        // Who plays a film that leans on others fetches those first: a cut
+        // of an earlier one is worth it, a small gain is not.
+        if is_stream(&big.version.kind) && !refs.0.is_empty() && !body.is_mostly_known() {
+            refs = Leans::default();
+            body = Body::write(kit, &[whole], &refs);
+        }
         if Class::L.inner_len() >= body.frame_len(&refs) {
             let slot = self.put_volume(kit, epoch, &body, &refs.names(), None)?;
             parts.push(slot);
@@ -1177,7 +1194,7 @@ impl Circle {
     /// then those with the most traces in common. Only volumes this device
     /// may write again are leaned on, so a deletion never waits for others.
     fn leans(&mut self, kit: &mut Kit<'_>, version: &Version) -> Result<Leans, CircleError> {
-        if !matches!(version.at, Place::Volumes(_)) || is_stream(&version.kind) {
+        if !matches!(version.at, Place::Volumes(_)) {
             return Ok(Leans::default());
         }
         let files = self.files();
@@ -2244,6 +2261,14 @@ impl Body {
             raw_len: raw.len(),
             film,
         }
+    }
+
+    /// Whether at least half of it stands elsewhere: no machine shortens a
+    /// film that much by itself.
+    fn is_mostly_known(&self) -> bool {
+        self.film
+            .as_ref()
+            .is_some_and(|film| film.len() <= self.raw_len / 2)
     }
 
     fn frame_len(&self, refs: &Leans) -> usize {

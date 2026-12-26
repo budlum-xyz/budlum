@@ -30,7 +30,7 @@ pub struct End {
 }
 
 impl End {
-    /// An end at `seat`, the device's number in its circle.
+    /// An end at `seat`, the device's place in its circle's epoch.
     #[must_use]
     pub fn new(secret: CallSecret, seat: u16) -> Self {
         let session = rand::random();

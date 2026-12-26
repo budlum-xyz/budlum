@@ -120,9 +120,10 @@ pub fn make(
             .any(|k| original.kind.starts_with(k));
         let preview = if shows {
             match preview(&content).or_else(|| phone.picture(&original.version)) {
-                Some(small) => Some(small),
-                // Nothing would be left to see in its place.
-                None => continue,
+                Some(small) if small.len() < content.len() => Some(small),
+                // Nothing would be left to see in its place, or what is left
+                // would take as much room.
+                _ => continue,
             }
         } else {
             None

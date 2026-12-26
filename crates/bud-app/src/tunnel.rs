@@ -85,7 +85,7 @@ impl Tunnel {
     /// [`TunnelError::Out`].
     pub fn new(circle: &Circle) -> Result<Self, TunnelError> {
         let key = circle.call_key().ok_or(TunnelError::Out)?;
-        let seat = |device: u32| u16::try_from(device).map_err(|_| TunnelError::Out);
+        let seat = |device: u32| circle.seat(device).ok_or(TunnelError::Out);
         let me = circle.device();
         let mut peers = BTreeMap::new();
         for device in circle.devices().into_iter().filter(|d| *d != me) {

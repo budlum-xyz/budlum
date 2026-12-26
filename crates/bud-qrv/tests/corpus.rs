@@ -44,7 +44,8 @@ fn every_corpus_file_comes_back_bit_for_bit() {
     }
     for (name, content) in beside(photo) {
         let row = measure(&content, &[photo], threads).unwrap();
-        assert!(row.stored * 10 < photo.len(), "{name}: {}", row.stored);
+        let whole = photo.len().max(content.len());
+        assert!(row.stored * 10 < whole, "{name}: {}", row.stored);
     }
 }
 

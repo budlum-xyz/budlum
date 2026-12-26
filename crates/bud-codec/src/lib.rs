@@ -359,6 +359,20 @@ pub(crate) fn zstd_encode(
     )
 }
 
+/// Encode the head of a picture, whose length its payload already says: the
+/// frame does not say it again. What photographs were written as before
+/// stays what they are written as.
+pub(crate) fn zstd_encode_head(head: &[u8]) -> Result<Vec<u8>, CodecError> {
+    zstd_enc::encode(
+        head,
+        zstd_enc::Plan {
+            level: STORE_LEVEL,
+            window_log: Some(19),
+            ..zstd_enc::Plan::default()
+        },
+    )
+}
+
 /// Encode one short block on its own with zstd (codec 1), the way a small
 /// object volume stores its blocks. None when the block does not get
 /// smaller or the encoder fails: it is stored as it is.

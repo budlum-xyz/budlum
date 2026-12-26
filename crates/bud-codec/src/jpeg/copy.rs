@@ -958,7 +958,7 @@ mod tests {
         let payload = encode(COPY, &Picture::of(ORIGINAL).unwrap(), 7, 2).unwrap();
         let digest = sha2::Sha256::digest(&payload);
         let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!((payload.len(), hex.as_str()), (1016, "0872a121fdb833e7"));
+        assert_eq!((payload.len(), hex.as_str()), (1015, "c49af926b1ab9ad6"));
     }
 
     #[test]

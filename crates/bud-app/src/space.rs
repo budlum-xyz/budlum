@@ -359,7 +359,10 @@ impl Space {
     pub fn stream(&self) -> Result<End, SpaceError> {
         let key = self.circle.call_key().ok_or(SpaceError::NoSpace)?;
         let secret = bud_call::talk::CallSecret::new(&key, b"bud app stream 1");
-        let seat = u16::try_from(self.circle.device()).map_err(|_| SpaceError::NoSpace)?;
+        let seat = self
+            .circle
+            .seat(self.circle.device())
+            .ok_or(SpaceError::NoSpace)?;
         Ok(End::new(secret, seat))
     }
 

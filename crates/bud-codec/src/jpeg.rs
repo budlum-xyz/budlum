@@ -1282,7 +1282,7 @@ pub(crate) fn encode_once(content: &[u8]) -> Result<Vec<u8>, CodecError> {
     let mut head = Vec::with_capacity(prefix.len() + suffix.len());
     head.extend_from_slice(prefix);
     head.extend_from_slice(suffix);
-    let frame = crate::zstd_encode(&head, crate::STORE_LEVEL, false)?;
+    let frame = crate::zstd_encode_head(&head)?;
     let mut out = Vec::with_capacity(frame.len() + 16);
     out.push(TAG);
     out.push(VERSION);

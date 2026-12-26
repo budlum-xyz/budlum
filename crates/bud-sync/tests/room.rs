@@ -55,13 +55,13 @@ fn noise(seed: u32, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// A picture with the grain a lens leaves, which no format packs well.
 fn photo(seed: u8) -> Vec<u8> {
+    let grain = noise(u32::from(seed) + 1, 2_000 * 1_200);
     let picture = image::RgbImage::from_fn(2_000, 1_200, |x, y| {
-        image::Rgb([
-            seed,
-            u8::try_from(x % 256).unwrap(),
-            u8::try_from(y % 256).unwrap(),
-        ])
+        let g = grain[(y * 2_000 + x) as usize] % 16;
+        let of = |v: u32| u8::try_from(v % 240).unwrap() + g;
+        image::Rgb([of(u32::from(seed)), of(x / 8), of(y / 5)])
     });
     let mut out = io::Cursor::new(Vec::new());
     picture.write_to(&mut out, image::ImageFormat::Png).unwrap();
@@ -176,6 +176,13 @@ fn a_freed_photo_opens_from_its_preview() {
             .collect::<Vec<u8>>()
     });
     assert_eq!(back, content);
+    // A picture whose preview would take as much room stays.
+    let mut dot = io::Cursor::new(Vec::new());
+    image::RgbImage::new(8, 8)
+        .write_to(&mut dot, image::ImageFormat::Png)
+        .unwrap();
+    let mut s = setting(vec![(dot.into_inner(), "image/png", 100)]);
+    assert!(s.make(1).is_empty());
     // A film nobody can make a picture of stays.
     let mut s = setting(vec![(noise(3, 9_000), "video/mp4", 100)]);
     assert!(s.make(1).is_empty());

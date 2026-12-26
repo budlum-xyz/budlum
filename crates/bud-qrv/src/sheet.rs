@@ -1,8 +1,9 @@
 //! A coloured scene as a picture file: a PNG, for it keeps every colour.
 //!
 //! One picture holds 1, 3, 6, 9 or 24 symbols ([`crate::colour`]). Nothing in
-//! the file says how many: every symbol carries its own correction, so the
-//! right line is the one that reads.
+//! the file says how many: the right line is the one that draws the same
+//! picture again from what it read. That a line reads is not enough, for the
+//! black and white one reads a single symbol of a coloured picture.
 
 use crate::colour::{Line, LINES};
 use crate::qr::{Layouts, QrError};
@@ -107,12 +108,12 @@ pub fn read(png: &[u8], layouts: &mut Layouts) -> Option<Vec<Vec<u8>>> {
             cells.push(255);
         }
     }
-    LINES
-        .iter()
-        .filter_map(|&n| Line::new(n))
-        .find_map(|line| line.read(side, &cells, layouts).ok())
-        .map(|(payloads, _)| payloads)
-        .filter(|p| !p.is_empty())
+    LINES.iter().filter_map(|&n| Line::new(n)).find_map(|line| {
+        let (payloads, _) = line.read(side, &cells, layouts).ok()?;
+        let shown: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let same = line.draw(&shown, layouts).ok()? == (side, cells.clone());
+        (same && !payloads.is_empty()).then_some(payloads)
+    })
 }
 
 #[cfg(test)]
