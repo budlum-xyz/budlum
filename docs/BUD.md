@@ -1663,8 +1663,17 @@ no name and no command line:
 | --- | --- |
 | `GET /o/<commitment>/text` | The canonical `BUD-OBJECT 1` text, `text/plain`, streamed |
 | `GET /o/<commitment>/frames` | The frame stream file, `52 + frames x (4 + 26 + symbol)` bytes, two repair frames a segment |
-| `GET /o/<commitment>/content` | The content of a public object, whole or the `Range` asked for |
+| `GET /o/<commitment>/content` | The content of a public object, whole or the `Range` asked for. Of a QR video, the bytes that went straight (a song, an AV1 film) come out of their own symbols; what the machine wrote is refused with 502, for the gateway runs no machine |
+| `GET /o/<commitment>/film` | The QR video a public object stores, with the objects it leans on in `X-Bud-Sources` and its content's length in `X-Bud-Content-Length`; 404 for any other object |
 | `GET /o/<commitment>/qr` | A static page that reads the frame stream and draws it on a canvas (`?planes=3&tiles=2x2&px=4&fps=10`); the gateway draws no picture |
+
+With `machine_module = "<path>/bud_web.wasm"` in its configuration (built by
+`crates/bud-web/build.sh`) the gateway's `/qr` page plays a QR video as its
+24-symbol colour pictures (`?line=1|3|6|9|24&fps=10`), reads each picture
+back from its own canvas, and rebuilds the content in the browser from what
+it read and nothing else. The objects the video leans on are fetched and
+played first, the same way. The page's policy allows WebAssembly from the
+gateway's own host; no site under a name can ask for that policy.
 
 The text and the frames are written from the object's symbols as the holders hand
 them out: the record must be the one every configured node answers, each

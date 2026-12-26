@@ -28,6 +28,8 @@ const SCENE_BYTES: usize = 2_911;
 pub const MAX_FILM_CONTENT: u64 = 1 << 30;
 /// The most sources one video names.
 pub const MAX_SOURCES: usize = 16;
+/// The most lanes one video has.
+const MAX_LANES: u64 = 4_096;
 /// A content of up to so many bytes is held to four bytes of its root, a
 /// longer one to eight.
 const SMALL: u64 = 64 << 10;
@@ -91,6 +93,30 @@ impl<'a> Reader<'a> {
         }
         None
     }
+
+    /// Step over one plane of the machine.
+    fn plane(&mut self) -> Option<()> {
+        match self.byte()? & 15 {
+            0 | 4 => {}
+            1 => {
+                self.byte()?;
+            }
+            2 | 5 => {
+                self.varint()?;
+                self.varint()?;
+            }
+            3 => {
+                let row = self.varint()?;
+                self.byte()?;
+                self.varint()?;
+                if row > 0 {
+                    self.varint()?;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
 }
 
 impl Cover {
@@ -106,6 +132,12 @@ impl Cover {
 
     fn parse(head: &[u8]) -> Option<Self> {
         let mut r = Reader(head);
+        Self::take(&mut r).map(|(cover, ..)| cover)
+    }
+
+    /// The cover's part every reader shares, with its flags and how many
+    /// bytes its scenes show.
+    fn take(r: &mut Reader<'_>) -> Option<(Self, u8, u64)> {
         if r.take(4)? != MAGIC {
             return None;
         }
@@ -132,11 +164,12 @@ impl Cover {
         for _ in 0..count {
             sources.push(FilmName::try_from(r.take(8)?).ok()?);
         }
-        Some(Self {
+        let cover = Self {
             len,
             check,
             sources,
-        })
+        };
+        Some((cover, kind, shown))
     }
 
     /// Hold the cover to a record: the content's length and name, and the
@@ -158,6 +191,86 @@ impl Cover {
             Err(FilmError::Sources)
         }
     }
+}
+
+/// Bytes of a content that stand in its video as they are: a player reads
+/// them out of the symbols, and no machine runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Straight {
+    /// Where they start in the content.
+    pub content: u64,
+    /// Where they start in the video.
+    pub stored: u64,
+    /// How many there are.
+    pub len: u64,
+}
+
+/// The straight bytes of the video that starts with `head`, in order: all of
+/// a song or an AV1 film, and none of a content that was opened or laid over
+/// another. `None` where `head` ends inside the cover or is none.
+#[must_use]
+pub fn straight_bytes(head: &[u8]) -> Option<Vec<Straight>> {
+    const OPENED: u8 = 1;
+    const DIFFERS: u8 = 1 << 1;
+    const LAID: u8 = 1 << 4;
+    const USUAL: u8 = 1 << 6;
+    let mut r = Reader(head);
+    let (_, kind, shown) = Cover::take(&mut r)?;
+    if kind & (OPENED | LAID | USUAL) != 0 {
+        return Some(Vec::new());
+    }
+    let whole = |r: &Reader<'_>| (head.len() - r.0.len()) as u64;
+    if kind & DIFFERS == 0 {
+        return Some(vec![Straight {
+            content: 0,
+            stored: whole(&r),
+            len: shown,
+        }]);
+    }
+    let lanes = r.varint().filter(|n| (1..=MAX_LANES).contains(n))?;
+    for _ in 0..lanes {
+        r.plane()?;
+    }
+    let count = r.varint()?;
+    if count == 0 || count > shown.div_ceil(SCENE_BYTES as u64) {
+        return None;
+    }
+    let (mut at, mut stored) = (0u64, 0u64);
+    let mut out: Vec<Straight> = Vec::new();
+    for k in 1..=count {
+        let last = k == count;
+        let v = r.varint()?;
+        let len = match (last, v >> 1) {
+            (true, 0) => shown.checked_sub(at)?,
+            (false, n) => n.checked_mul(SCENE_BYTES as u64)?,
+            _ => return None,
+        };
+        let end = at.checked_add(len).filter(|e| len > 0 && *e <= shown)?;
+        if v & 1 == 1 {
+            match out.last_mut() {
+                Some(s) if s.content + s.len == at && s.stored + s.len == stored => s.len += len,
+                _ => out.push(Straight {
+                    content: at,
+                    stored,
+                    len,
+                }),
+            }
+            stored = stored.checked_add(len)?;
+        } else {
+            if lanes > 1 {
+                r.varint().filter(|l| *l < lanes)?;
+            }
+            if !last {
+                stored = stored.checked_add(r.varint()?)?;
+            }
+        }
+        at = end;
+    }
+    let cover = whole(&r);
+    for s in &mut out {
+        s.stored = s.stored.checked_add(cover)?;
+    }
+    Some(out)
 }
 
 /// The first symbol of a public QR video with its paths to the record: the

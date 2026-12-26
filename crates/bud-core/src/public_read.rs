@@ -15,10 +15,11 @@
 use super::bof1::Header;
 use super::composite::ObjectAt;
 use super::content_id::{ContentId, ContentIdKind, PublicHasher};
+use super::film::{straight_bytes, Straight};
 use super::ids::ObjectKey;
 use super::pipeline::ObjectRecord;
 use super::segment::Segmentation;
-use bud_codec::{CodecError, MapEntry, BLOCK_FRAME, MAX_BLOCK_BYTES, REFERENCE_MAP};
+use bud_codec::{CodecError, MapEntry, BLOCK_FRAME, MAX_BLOCK_BYTES, QRV, REFERENCE_MAP};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -80,6 +81,8 @@ enum Coding {
     },
     /// One block with this codec.
     Whole(u16),
+    /// A QR video: the bytes that stand in it as they are.
+    Film(Vec<Straight>),
 }
 
 struct Opened {
@@ -220,6 +223,55 @@ impl<S: PublicObjects> PublicContent<S> {
         Ok(self.open(key)?.record.content_id)
     }
 
+    /// Whether content bytes `start..end` of `key` are read here: a QR video
+    /// answers what stands in it as it is, and its player the rest.
+    ///
+    /// # Errors
+    ///
+    /// The reason this range is not read, or an object that cannot be had.
+    pub fn answers(&mut self, key: &ObjectKey, (start, end): (u64, u64)) -> Result<(), String> {
+        self.answers_at(key, start, end, MAX_DEPTH)
+    }
+
+    fn answers_at(
+        &mut self,
+        key: &ObjectKey,
+        start: u64,
+        end: u64,
+        depth: u8,
+    ) -> Result<(), String> {
+        let depth = depth.checked_sub(1).ok_or("maps over maps over maps")?;
+        let o = self.open(key)?;
+        match &o.coding {
+            Coding::Film(straight) => {
+                let mut at = start;
+                for s in straight {
+                    if s.content <= at {
+                        at = at.max(s.content + s.len);
+                    }
+                }
+                if at < end {
+                    return Err(PLAYED.into());
+                }
+            }
+            Coding::Map { stretches, bases } => {
+                for (i, (from, stretch)) in stretches.iter().enumerate() {
+                    let to = stretches
+                        .get(i + 1)
+                        .map_or(o.header.content_len, |(next, _)| *next);
+                    let (a, b) = (start.max(*from), end.min(to));
+                    if let (true, Stretch::Copy { base, offset, .. }) = (a < b, stretch) {
+                        let (key, _) = bases.get(*base).ok_or("map base")?;
+                        let at = offset.checked_add(a - from).ok_or("map copy")?;
+                        self.answers_at(key, at, at.saturating_add(b - a), depth)?;
+                    }
+                }
+            }
+            Coding::Raw | Coding::Blocks(_) | Coding::Whole(_) => {}
+        }
+        Ok(())
+    }
+
     /// Fill `buf` with the content of `key` from `offset`.
     ///
     /// # Errors
@@ -318,6 +370,7 @@ impl<S: PublicObjects> PublicContent<S> {
                 Coding::Blocks(block)
             }
             REFERENCE_MAP => index_map(&mut object, payload, &header, &bases)?,
+            QRV => Coding::Film(film_bytes(&mut object, payload, &header)?),
             codec if header.content_len <= MAX_BLOCK_BYTES => Coding::Whole(codec),
             _ => return Err("the coding is not read by range".into()),
         };
@@ -372,6 +425,19 @@ impl<S: PublicObjects> PublicContent<S> {
                 Coding::Whole(codec) => {
                     let content = self.whole(&o, *codec, depth)?;
                     copy_part(&content, at, rest)?
+                }
+                Coding::Film(straight) => {
+                    let s = straight
+                        .iter()
+                        .find(|s| s.content <= at && at - s.content < s.len)
+                        .ok_or(PLAYED)?;
+                    let n = usize::try_from(s.len - (at - s.content))
+                        .unwrap_or(usize::MAX)
+                        .min(rest.len());
+                    let from = o.payload + s.stored + (at - s.content);
+                    self.bytes(&o)
+                        .read_at(from, rest.get_mut(..n).ok_or("film")?)?;
+                    n
                 }
                 Coding::Map { stretches, bases } => {
                     let place = stretches.partition_point(|(start, _)| *start <= at);
@@ -551,6 +617,38 @@ impl<S: PublicObjects> PublicContent<S> {
     }
 }
 
+/// Why a range of a QR video is refused here: the machine wrote it, and only
+/// a reader that has one plays it.
+pub const PLAYED: &str = "a QR video is played by its reader, from its symbols";
+
+/// The most bytes of a video's cover read here; the cover of a longer one
+/// is its player's.
+const LONGEST_COVER: u64 = 64 << 10;
+
+/// The straight bytes of the video in `object`'s payload.
+fn film_bytes<O: ObjectAt>(
+    object: &mut O,
+    payload: u64,
+    header: &Header,
+) -> Result<Vec<Straight>, String> {
+    for most in [512, LONGEST_COVER] {
+        let len = header.payload_len.min(most);
+        let mut head = vec![0u8; usize::try_from(len).map_err(|e| e.to_string())?];
+        object.read_at(payload, &mut head)?;
+        let Some(straight) = straight_bytes(&head) else {
+            continue;
+        };
+        if straight.iter().any(|s| {
+            s.content.saturating_add(s.len) > header.content_len
+                || s.stored.saturating_add(s.len) > header.payload_len
+        }) {
+            return Err("the video is shorter than its cover says".into());
+        }
+        return Ok(straight);
+    }
+    Err(PLAYED.into())
+}
+
 fn copy_part(from: &[u8], at: u64, to: &mut [u8]) -> Result<usize, String> {
     let at = usize::try_from(at).map_err(|e| e.to_string())?;
     let from = from
@@ -723,6 +821,88 @@ mod tests {
             .unwrap();
         assert_eq!(buf, content[2 * size - 1_000..2 * size + 1_000]);
         assert_eq!(shelf.read, [(key, 0), (key, 1), (key, 2)]);
+    }
+
+    /// `content` as a QR video that goes straight after `lane` scenes the
+    /// machine wrote in `stored` bytes; without them, all of it straight.
+    fn film(content: &[u8], lane: Option<(usize, usize)>) -> Object {
+        let mut payload = crate::film::MAGIC.to_vec();
+        let differs = lane.is_some();
+        payload.push(u8::from(differs) << 1);
+        let varint = |out: &mut Vec<u8>, mut v: usize| {
+            while v > 127 {
+                out.push(u8::try_from(v & 127).unwrap() | 128);
+                v >>= 7;
+            }
+            out.push(u8::try_from(v).unwrap());
+        };
+        varint(&mut payload, content.len());
+        payload.extend(
+            &crate::film::film_name(content)[..if content.len() <= 64 << 10 { 4 } else { 8 }],
+        );
+        let mut from = 0;
+        if let Some((scenes, stored)) = lane {
+            // One lane of text; its scenes, then the rest straight.
+            payload.extend([1, 0, 2]);
+            varint(&mut payload, scenes << 1);
+            varint(&mut payload, stored);
+            varint(&mut payload, 1);
+            payload.extend(std::iter::repeat_n(0xAA, stored));
+            from = scenes * 2_911;
+        }
+        payload.extend(&content[from..]);
+        let mut object = Object::raw_public(content);
+        object.header.codec = QRV;
+        object.header.payload_len = payload.len() as u64;
+        object.payload = payload;
+        object
+    }
+
+    #[test]
+    fn a_seek_in_a_straight_film_reads_only_its_symbols() {
+        let size = usize::try_from(Profile::P0.segment_bytes()).unwrap();
+        let content = noise(3 * size, 5);
+        let id = ContentId::public(&content);
+        let mut shelf = Shelf::default();
+        let song = shelf.put(&film(&content, None), id, &[]);
+        let mut buf = vec![0u8; 2_000];
+        let mut reader = PublicContent::new(&mut shelf);
+        reader
+            .answers(&song, (0, content.len() as u64))
+            .expect("the whole is straight");
+        reader
+            .read(&song, 2 * size as u64 + 5_000, &mut buf)
+            .unwrap();
+        assert_eq!(buf, content[2 * size + 5_000..2 * size + 7_000]);
+        assert_eq!(shelf.read, [(song, 0), (song, 2)]);
+        // Whole, to the content id of the record.
+        let mut whole = Vec::new();
+        PublicContent::new(&mut shelf)
+            .copy_to(&song, (0, content.len() as u64), &mut whole)
+            .unwrap();
+        assert_eq!(whole, content);
+
+        // The scenes a machine wrote are its player's; those behind them
+        // are read as they stand.
+        let mixed = shelf.put(&film(&content, Some((10, 700))), id, &[]);
+        let end = content.len() as u64;
+        let mut reader = PublicContent::new(&mut shelf);
+        assert_eq!(reader.answers(&mixed, (0, end)), Err(PLAYED.to_owned()));
+        assert_eq!(
+            reader.answers(&mixed, (29_109, end)),
+            Err(PLAYED.to_owned())
+        );
+        reader.answers(&mixed, (29_110, end)).unwrap();
+        assert!(reader.read(&mixed, 29_000, &mut buf).is_err());
+        reader.read(&mixed, 29_110, &mut buf).unwrap();
+        assert_eq!(buf, content[29_110..31_110]);
+
+        // A cover that says more than the object holds is refused.
+        let mut short = film(&content[..20_000], None);
+        short.payload.truncate(9_000);
+        short.header.payload_len = 9_000;
+        let short = shelf.put(&short, ContentId::public(&content[..20_000]), &[]);
+        assert!(PublicContent::new(&mut shelf).content_id(&short).is_err());
     }
 
     /// `content` as a block frame, each block stored as it is, or

@@ -52,6 +52,7 @@
 //!
 //! If neither is configured (or both are set), the process refuses to start.
 
+use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,12 +70,13 @@ use budlum_core::web_gateway::content_path::{
 use budlum_core::web_gateway::host::DEFAULT_GATEWAY_SUFFIX;
 use budlum_core::web_gateway::manifest::{RouteError as RouteErrorKind, SiteManifest};
 use budlum_core::web_gateway::object_views::{
-    parse_object_view, qr_page, qr_script, route_host, HostRoute, ObjectView, FRAMES_REPAIR,
-    QR_PAGE_CSP, QR_SCRIPT_PATH,
+    machine_file, parse_object_view, qr_page, qr_script, route_host, HostRoute, ObjectView,
+    CONTENT_LENGTH_HEADER, FILM_PAGE_CSP, FRAMES_REPAIR, MACHINE_MODULE_PATH, QR_PAGE_CSP,
+    QR_SCRIPT_PATH, SOURCES_HEADER,
 };
 use budlum_core::web_gateway::policy::{
-    content_headers_with_csp, BlockList, LimitDecision, RateLimiter, BLOCKED_STATUS,
-    IMMUTABLE_CACHE, RESOLUTION_CACHE,
+    content_headers_with_csp, own_page_headers, BlockList, LimitDecision, RateLimiter,
+    BLOCKED_STATUS, IMMUTABLE_CACHE, RESOLUTION_CACHE,
 };
 use budlum_core::web_gateway::resolve::{
     resolve_verified, route_of, served_content_of, CacheMiss, ContentCache, ContentSource,
@@ -125,6 +127,11 @@ struct GatewayConfig {
     /// Production B.U.D. RPC content source configuration.
     #[serde(default)]
     bud: Option<BudSourceConfig>,
+    /// `bud_web.wasm`, the machine a page plays QR videos with
+    /// (`crates/bud-web/build.sh`). Without it `/o/<object>/qr` draws the
+    /// frame stream of every object.
+    #[serde(default)]
+    machine_module: Option<PathBuf>,
     /// How long a cached name resolution is trusted, in seconds.
     #[serde(default = "default_resolve_ttl")]
     resolve_ttl_secs: u64,
@@ -299,6 +306,8 @@ struct GatewayState {
     /// The network source again, for the object host's views; `None` on a
     /// rehearsal gateway serving a directory.
     objects: Option<Arc<BudRpcSource>>,
+    /// The machine's module, for the page of a QR video.
+    machine: Option<Bytes>,
     streams: Arc<Semaphore>,
     blocklist: BlockList,
     identity: http_support::ClientIdentity,
@@ -1166,8 +1175,52 @@ impl BudRpcSource {
                 })
             }
             ObjectView::Content => Err("content is answered by range".into()),
+            ObjectView::Film => Err("a film is answered with its sources".into()),
             ObjectView::Qr => Err("the canvas page is static".into()),
         }
+    }
+
+    /// The QR video `commitment` stores, from its proven source symbols, and
+    /// the objects it leans on in the chain's order. `None` for any other
+    /// object, a sealed one included.
+    fn film_view(
+        source: &Arc<Self>,
+        commitment: &ObjectKey,
+    ) -> Result<Option<(FilmBody, Vec<ObjectKey>)>, String> {
+        let (record, sources) = source.agreed_object(commitment)?;
+        if record.codec != bud_codec::QRV {
+            return Ok(None);
+        }
+        if record.object_len > budlum_core::bud::limits::BudLimits::default().max_object_bytes {
+            return Err("the record is longer than an object may be".into());
+        }
+        let content = record.content_id.len;
+        let object_len = record.object_len;
+        let fetch = Self::segment_fetch(Arc::clone(source), &record)?;
+        let mut reader = VerifiedObjectReader::new(record, fetch).map_err(|e| format!("{e:?}"))?;
+        let header = reader.header().map_err(|e| format!("{e:?}"))?;
+        if header.is_sealed() || header.codec != bud_codec::QRV {
+            return Ok(None);
+        }
+        let head = header.encode_prefix().len() as u64;
+        if head.checked_add(header.payload_len) != Some(object_len) {
+            return Err("the object's header does not fit its record".into());
+        }
+        let len = header.payload_len;
+        let body = ViewBody {
+            len,
+            write: Box::new(move |out| {
+                let read = |e: std::io::Error| e.to_string();
+                std::io::copy(&mut (&mut reader).take(head), &mut std::io::sink()).map_err(read)?;
+                let wrote = std::io::copy(&mut reader, out).map_err(read)?;
+                if wrote == len {
+                    Ok(())
+                } else {
+                    Err("the film ended early".into())
+                }
+            }),
+        };
+        Ok(Some((FilmBody { content, body }, sources)))
     }
 
     fn verify_object_record(
@@ -1587,6 +1640,12 @@ impl std::io::Write for ChannelWriter {
 /// The writer that streams an object view into a response.
 type ViewWriter = Box<dyn FnOnce(&mut dyn std::io::Write) -> Result<(), String> + Send>;
 
+/// A stored QR video on its way out, and the length of its content.
+struct FilmBody {
+    content: u64,
+    body: ViewBody,
+}
+
 /// What an object view answers: its length, and the writer that streams it.
 struct ViewBody {
     len: u64,
@@ -1856,12 +1915,14 @@ fn answer(
 }
 
 /// A whole answer of `body` as `mime` under `csp`, briefly cached.
-fn static_answer(method: &hyper::Method, body: String, mime: &str, csp: &str) -> Response<BoxBody> {
-    let mut response = Response::new(BoxBody::from(Bytes::from(body)));
-    apply_headers(
-        &mut response,
-        content_headers_with_csp(mime, RESOLUTION_CACHE, Some(csp)),
-    );
+fn static_answer(
+    method: &hyper::Method,
+    body: impl Into<Bytes>,
+    mime: &str,
+    csp: &'static str,
+) -> Response<BoxBody> {
+    let mut response = Response::new(BoxBody::from(body.into()));
+    apply_headers(&mut response, own_page_headers(mime, RESOLUTION_CACHE, csp));
     if method == hyper::Method::HEAD {
         *response.body_mut() = BoxBody::from(Bytes::new());
     }
@@ -1903,11 +1964,22 @@ fn answer_object_view(
             QR_PAGE_CSP,
         );
     }
+    if let Some(module) = &state.machine {
+        if path == MACHINE_MODULE_PATH {
+            return static_answer(&method, module.clone(), "application/wasm", FILM_PAGE_CSP);
+        }
+        if let Some(script) = machine_file(path) {
+            let mime = "text/javascript; charset=utf-8";
+            return static_answer(&method, script, mime, FILM_PAGE_CSP);
+        }
+    }
     let Some((commitment, view)) = parse_object_view(path) else {
         return plain(StatusCode::NOT_FOUND, "no such object view");
     };
     if view == ObjectView::Qr {
-        return static_answer(&method, qr_page(), view.mime(), QR_PAGE_CSP);
+        let machine = state.machine.is_some();
+        let csp = if machine { FILM_PAGE_CSP } else { QR_PAGE_CSP };
+        return static_answer(&method, qr_page(machine), view.mime(), csp);
     }
     let Some(objects) = state.objects.as_ref() else {
         return plain(StatusCode::NOT_FOUND, "this gateway serves no object");
@@ -1925,7 +1997,22 @@ fn answer_object_view(
         let headers = content_headers_with_csp(view.mime(), IMMUTABLE_CACHE, None);
         return answer_long(request, state, &commitment, None, headers);
     }
-    let body = match BudRpcSource::object_view(objects, &commitment, view) {
+    let mut leans = Vec::new();
+    let seen = if view == ObjectView::Film {
+        match BudRpcSource::film_view(objects, &commitment) {
+            Ok(Some((film, sources))) => {
+                let sources: Vec<String> = sources.iter().map(hex::encode).collect();
+                leans.push((SOURCES_HEADER.to_owned(), sources.join(",")));
+                leans.push((CONTENT_LENGTH_HEADER.to_owned(), film.content.to_string()));
+                Ok(film.body)
+            }
+            Ok(None) => return plain(StatusCode::NOT_FOUND, "the object is no public QR video"),
+            Err(e) => Err(e),
+        }
+    } else {
+        BudRpcSource::object_view(objects, &commitment, view)
+    };
+    let body = match seen {
         Ok(body) => body,
         Err(e) => {
             tracing::debug!(object = %hex::encode(commitment), "object view refused: {e}");
@@ -1935,12 +2022,14 @@ fn answer_object_view(
     let mut headers = content_headers_with_csp(view.mime(), IMMUTABLE_CACHE, None);
     let tag = match view {
         ObjectView::Text => "text",
+        ObjectView::Film => "film",
         _ => "frames",
     };
     headers.push((
         "etag".to_owned(),
         format!("\"{}-{tag}\"", hex::encode(commitment)),
     ));
+    headers.extend(leans);
     headers.push(("content-length".to_owned(), body.len.to_string()));
     if method == hyper::Method::HEAD {
         let mut response = Response::new(BoxBody::from(Bytes::new()));
@@ -2045,6 +2134,8 @@ fn content_view(
         ByteRange::Partial { start, end } => (start, end.saturating_add(1)),
         ByteRange::Unsatisfiable => (0, 0),
     };
+    // What only the machine writes is refused before the answer starts.
+    content.answers(commitment, span)?;
     let key = *commitment;
     let body = ViewBody {
         len: span.1.saturating_sub(span.0),
@@ -2404,6 +2495,18 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
                 source
             }
         };
+    let machine = config
+        .machine_module
+        .as_ref()
+        .map(|path| {
+            let module = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if module.starts_with(b"\0asm") {
+                Ok(Bytes::from(module))
+            } else {
+                Err(format!("{}: not a WebAssembly module", path.display()))
+            }
+        })
+        .transpose()?;
     let pinned = checkpoint_table(&config.checkpoints)?;
     let followed = config
         .checkpoints_file
@@ -2425,6 +2528,7 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
         roots: Arc::new(PinnedHeaderRoots { pinned, followed }),
         content,
         objects,
+        machine,
         streams: Arc::new(Semaphore::new(MAX_STREAMS)),
         blocklist,
         identity,
@@ -2699,6 +2803,7 @@ mod tests {
             blocklist_file: None,
             content_dir: None,
             bud: None,
+            machine_module: None,
             resolve_ttl_secs: 10,
             allow_direct: true,
             trusted_proxies: Vec::new(),
@@ -2725,6 +2830,7 @@ mod tests {
             blocklist_file: None,
             content_dir: Some(std::env::temp_dir()),
             bud: None,
+            machine_module: None,
             resolve_ttl_secs: 10,
             allow_direct: true,
             trusted_proxies: Vec::new(),
@@ -2750,6 +2856,7 @@ mod tests {
             blocklist_file: None,
             content_dir: Some(std::env::temp_dir()),
             bud: None,
+            machine_module: None,
             resolve_ttl_secs: 10,
             allow_direct,
             trusted_proxies,
@@ -3482,6 +3589,80 @@ mod tests {
         written.unwrap();
         assert_eq!(whole, film);
         assert!(is_long(11 << 20), "a long file takes this path");
+        server.abort();
+    }
+
+    /// A photo and the QR video the machine writes of it.
+    const PHOTO: &[u8] = include_bytes!("../../crates/bud-qrv/tests/data/larger.jpg");
+    const VIDEO: &[u8] = include_bytes!("../../crates/bud-qrv/tests/data/larger.bqv3");
+
+    /// The upload of [`PHOTO`] as its video, coded in `dir`.
+    fn film_upload(dir: &std::path::Path) -> budlum_core::bud::pipeline::PreparedUpload {
+        use budlum_core::bud::pipeline::{PreparedUpload, SpacePlan};
+        use budlum_core::bud::stream::{held, MadeFilm, StreamUpload};
+        let film = dir.join("larger.bqv3");
+        std::fs::write(&film, VIDEO).unwrap();
+        let up = StreamUpload::film(
+            &PHOTO,
+            None,
+            MadeFilm {
+                file: held(film),
+                len: VIDEO.len() as u64,
+                sources: &[],
+            },
+            &budlum_core::bud::limits::Profile::P0,
+            &budlum_core::bud::limits::BudLimits::default(),
+            SpacePlan {
+                named: true,
+                ..SpacePlan::from(4_900)
+            },
+        )
+        .unwrap();
+        let (record, segment_roots) = up.record().unwrap();
+        let mut segments = Vec::new();
+        up.for_each_segment(|_, symbols, _| {
+            segments.push(symbols.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        PreparedUpload {
+            record,
+            segments,
+            segment_roots,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_gateway_serves_a_film_with_what_it_leans_on() {
+        budlum_core::crypto::tls::install_default_provider();
+        let cache = tempfile::tempdir().unwrap();
+        let up = film_upload(cache.path());
+        let commitment = up.record.commitment;
+        let leans = "5a".repeat(32);
+        let bases = [(hex::encode(commitment), vec![leans.clone()])].into();
+        let plain = noise_upload(9_000, 3);
+        let plain_key = plain.record.commitment;
+        let tamper = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (addr, server) =
+            holder_node_of(vec![up, plain], bases, Arc::clone(&tamper), Arc::default()).await;
+        let source = symbols_source(addr, cache.path());
+        let (film, sources) = BudRpcSource::film_view(&source, &commitment)
+            .unwrap()
+            .unwrap();
+        assert_eq!(film.content, PHOTO.len() as u64);
+        assert_eq!(sources, [[0x5a; 32]]);
+        let (len, written, bytes) = served(film.body).await;
+        written.unwrap();
+        assert_eq!(len, VIDEO.len() as u64);
+        assert_eq!(bytes, VIDEO, "the page plays what the holders store");
+        // Its content is the player's to make: no answer starts.
+        assert!(content_view(&source, &commitment, None, None).is_err());
+        // Another object is no film, and an unproven one is refused.
+        assert!(BudRpcSource::film_view(&source, &plain_key)
+            .unwrap()
+            .is_none());
+        tamper.store(true, Ordering::Relaxed);
+        assert!(BudRpcSource::film_view(&source, &commitment).is_err());
         server.abort();
     }
 

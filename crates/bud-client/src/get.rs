@@ -19,7 +19,7 @@ use bud_core::composite::part_key;
 use bud_core::content_id::{ContentIdKind, ContentKey, PublicHasher};
 use bud_core::ids::ObjectKey;
 use bud_core::pipeline::{ObjectRecord, PipelineError};
-use bud_core::public_read::{PublicContent, PublicObjects};
+use bud_core::public_read::{PublicContent, PublicObjects, PLAYED};
 use bud_core::segment::Segmentation;
 use bud_core::stream::{fetch_verified_segment, ObjectView, Seen, SegmentFetch};
 use serde_json::{json, Value};
@@ -461,19 +461,8 @@ pub async fn read_range<H: Host>(
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     let (record, _) = live(host, object).await?;
-    if record.codec == bud_codec::QRV {
-        // A video plays from its start: the whole, and the range of it.
-        if end < start || end > record.content_id.len {
-            return Err(Error::Content("a range past the content".to_owned()));
-        }
-        let mut window = Window {
-            skip: start,
-            left: end - start,
-            out,
-        };
-        let levels = (MAX_DEPTH, MAX_ROW);
-        view(host, *object, None, &mut window, levels).await?;
-        return Ok(());
+    if end < start || end > record.content_id.len {
+        return Err(Error::Content("a range past the content".to_owned()));
     }
     let fed = Fed::default();
     let mut content = PublicContent::new(fed.clone());
@@ -486,9 +475,12 @@ pub async fn read_range<H: Host>(
         buf.resize(n, 0);
         let mut misses = 0u32;
         loop {
-            let tried = content
-                .content_id(object)
-                .and_then(|known| content.read(object, at, &mut buf).map(|()| known));
+            let tried = content.content_id(object).and_then(|known| {
+                if id.is_none() {
+                    content.answers(object, (start, end))?;
+                }
+                content.read(object, at, &mut buf).map(|()| known)
+            });
             match tried {
                 Ok(known) => {
                     if id.is_none() {
@@ -499,6 +491,18 @@ pub async fn read_range<H: Host>(
                 }
                 Err(why) => {
                     let missing = fed.0.borrow_mut().missing.take();
+                    if missing.is_none() && id.is_none() && why == PLAYED {
+                        // What the machine wrote plays from its start: the
+                        // whole, and the range of it.
+                        let mut window = Window {
+                            skip: start,
+                            left: end - start,
+                            out,
+                        };
+                        let levels = (MAX_DEPTH, MAX_ROW);
+                        view(host, *object, None, &mut window, levels).await?;
+                        return Ok(());
+                    }
                     let missing = missing.ok_or(Error::Content(why))?;
                     misses += 1;
                     if misses > MAX_MISSES {

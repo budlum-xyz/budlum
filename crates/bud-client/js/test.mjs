@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Desk } from "./desk.js";
+import { LINES, contentOf, restore, sourcesOf } from "./film.js";
 import { Machine } from "./machine.js";
 
 const [pkg, answersFile] = process.argv.slice(2);
@@ -256,6 +257,48 @@ const machineModule = await WebAssembly.compile(fs.readFileSync(path.join(pkg, "
   assert.deepEqual(second.stored.sources, [first.stored.object]);
 }
 console.log("a_browser_object_matches_the_node_object_byte_for_byte: ok");
+
+{
+  // What the gateway's page does: the video's pictures are shown, read from
+  // the screen, and the content comes back from them. The gateway answers a
+  // video with the objects it leans on, and each of those the same way.
+  const desk = await Desk.open(machineModule);
+  const base = await desk.write(pages(0));
+  const next = await desk.write(pages(1), [pages(0)]);
+  const third = pages(2).subarray(0, 40_000);
+  const last = await desk.write(third, [pages(1)]);
+  const held = {
+    base: { film: base, sources: [] },
+    next: { film: next, sources: ["base"] },
+    last: { film: last, sources: ["next"] },
+  };
+  let asked = 0;
+  const store = {
+    film: async (key) => { asked++; return held[key] ?? null; },
+    content: async (key) => (key === "plain" ? pages(3) : assert.fail(key)),
+  };
+  const known = new Map();
+  assert.deepEqual(await contentOf(desk, store, "plain", known), pages(3));
+  const sources = await sourcesOf(desk, store, held.last.sources, known);
+  assert.deepEqual(sources, [pages(1)]);
+  assert.equal(asked, 3);
+  for (const line of LINES) {
+    let pictures = 0;
+    // A screen that spoils a corner of every picture.
+    const screen = (side, cells) => {
+      pictures++;
+      const shown = cells.slice();
+      for (let i = 0; i < 6; i++) shown.fill(0, (20 * side + 40 + i) * 4, (20 * side + 41 + i) * 4);
+      return shown;
+    };
+    const content = await restore(desk, last, sources, line, screen);
+    assert.deepEqual(Buffer.from(content), Buffer.from(third), `${line} symbols a picture`);
+    assert.equal(pictures, Math.ceil(desk.hold(last) / line));
+  }
+  // A screen that shows nothing gives nothing.
+  await assert.rejects(restore(desk, last, sources, 24, (_, cells) => cells.fill(255)));
+}
+console.log("the_gateway_page_restores_from_symbols: ok");
 
 {
   // Workers that answer, and one that falls at its first work.

@@ -3,7 +3,7 @@
 
 use bud_core::content_id::ContentId;
 use bud_core::custody::prove_segment_root;
-use bud_core::film::{film_name, FilmHead};
+use bud_core::film::{film_name, straight_bytes, FilmHead};
 use bud_core::film_process::{cover_of, digest, Machine, Way};
 use bud_core::fountain::Symbol;
 use bud_core::limits::{BudLimits, Profile};
@@ -252,4 +252,37 @@ fn the_stored_video_is_what_the_machine_writes() {
     let film: &[u8] = include_bytes!("data/larger.bqv3");
     let object = Object::make_wide(content, &[], bud_qrv::video::Care::default()).unwrap();
     assert_eq!(object.to_bytes(), film);
+}
+
+/// A gateway answers a range of what stands in a video as it is from
+/// [`straight_bytes`], which knows nothing of the machine.
+#[test]
+fn what_goes_straight_is_found_without_the_machine() {
+    let mut x = 0x9E37_79B9u32;
+    let noise: Vec<u8> = (0..60_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x.to_le_bytes()[1]
+        })
+        .collect();
+    let words = "a holder keeps the symbols it was given; ".repeat(600);
+    let mixed = [words.as_bytes(), &noise].concat();
+    let mut found = [0u64; 3];
+    for (k, content) in [&noise[..], &mixed, words.as_bytes()].iter().enumerate() {
+        let object = Object::make_wide(content, &[], bud_qrv::video::Care::default()).unwrap();
+        let film = object.to_bytes();
+        for s in straight_bytes(&film).unwrap() {
+            let at = |from: u64| {
+                let from = usize::try_from(from).unwrap();
+                from..from + usize::try_from(s.len).unwrap()
+            };
+            assert_eq!(film[at(s.stored)], content[at(s.content)]);
+            found[k] += s.len;
+        }
+        assert_eq!(object.is_straight(), found[k] == content.len() as u64);
+    }
+    assert_eq!(found[0], noise.len() as u64, "nothing shortens noise");
+    assert_eq!(found[2], 0, "words are the machine's");
 }

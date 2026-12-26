@@ -45,6 +45,24 @@ export class Machine {
     return this.#ask("traces", [content]);
   }
 
+  // A film to show: `hold` it, draw each `picture`, `see` what the screen
+  // shows, and `seen` gives the content back. One film at a time.
+  hold(film) {
+    return this.#ask("hold", [film]);
+  }
+
+  picture(line, first) {
+    return this.#ask("picture", [line, first]);
+  }
+
+  see(line, side, cells) {
+    return this.#ask("see", [line, side, cells]);
+  }
+
+  seen(sources) {
+    return this.#ask("seen", [sources]);
+  }
+
   // Start the crew before the first file needs it.
   warm() {
     this.#line = this.#line.then(() => this.#stand()).catch(() => {});

@@ -750,6 +750,21 @@ pub extern "C" fn gathered() -> i32 {
     })
 }
 
+/// Hold the stored form in OBJECT to be drawn: [`coloured`] and
+/// [`difference`] show its symbols. Returns how many there are.
+#[no_mangle]
+pub extern "C" fn hold_film() -> i32 {
+    with(|d| {
+        d.film = Vec::new();
+        let bytes = std::mem::take(&mut d.buffers[OBJECT]);
+        let held = Object::from_bytes(&bytes).map(|o| {
+            d.hold(o);
+            d.cuts.len()
+        });
+        answer(d, held)
+    })
+}
+
 /// Read the stored form in OBJECT. Returns its lanes.
 #[no_mangle]
 pub extern "C" fn load() -> i32 {

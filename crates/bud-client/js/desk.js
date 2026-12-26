@@ -5,7 +5,7 @@
 //
 // `module` is the compiled `crates/bud-web`: numbered buffers and verbs.
 
-const CONTENT = 0, OBJECT = 1, HASH = 5, WHY = 6, JOB = 7, ANSWER = 8, MISSED = 9;
+const CONTENT = 0, OBJECT = 1, FILM = 2, PICTURE = 4, HASH = 5, WHY = 6, JOB = 7, ANSWER = 8, MISSED = 9;
 // How a content is opened: at once, every place checked, left closed.
 const QUICK = 0, CLOSED = 1, CHECKED = 2;
 // Photographs are opened up to so many bytes together, as `bud-qrv` does.
@@ -118,10 +118,11 @@ export class Desk {
     return must(x.finish());
   }
 
-  // The content of the video in OBJECT, into CONTENT.
-  async #read() {
+  // The content of the video in OBJECT, or of the one whose scenes were
+  // read, into CONTENT. `lanes`: what its opening answered.
+  async #read(lanes = this.#m.must(this.#m.x.load())) {
     const { x, must } = this.#m;
-    await this.#each(must(x.load()), (k) => x.read_lane(k), (k) => must(x.read_done(k)));
+    await this.#each(lanes, (k) => x.read_lane(k), (k) => must(x.read_done(k)));
     await this.#each(must(x.join()), (k) => x.stack(k), (k) => x.stack_done(k));
     await this.#places(must(x.close()), {
       cut: x.pack_pieces,
@@ -166,6 +167,41 @@ export class Desk {
       this.#stand(sources);
       put(OBJECT, film);
       await this.#read();
+      return get(CONTENT);
+    } finally {
+      this.#stand([]);
+    }
+  }
+
+  // Hold `film` to be shown: how many symbols it has.
+  hold(film) {
+    const { x, put, must } = this.#m;
+    this.#stand([]);
+    put(OBJECT, film);
+    return must(x.hold_film());
+  }
+
+  // The picture of `line` symbols from symbol `first`: its side, and its
+  // cells as red, green, blue and alpha.
+  picture(line, first) {
+    const { x, get, must } = this.#m;
+    const side = must(x.coloured(line, first));
+    return { side, cells: get(PICTURE) };
+  }
+
+  // Take the symbols of a picture that was seen: how many there were.
+  see(line, side, cells) {
+    const { x, put, must } = this.#m;
+    put(FILM, cells);
+    return must(x.uncolour(line, side));
+  }
+
+  // The content, from the pictures seen and nothing else.
+  async seen(sources = []) {
+    const { x, get, must } = this.#m;
+    try {
+      this.#stand(sources);
+      await this.#read(must(x.gathered()));
       return get(CONTENT);
     } finally {
       this.#stand([]);
