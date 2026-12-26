@@ -1051,7 +1051,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                 .and_then(Value::as_u64)
                 .ok_or("the object is not live")?
                 .saturating_add(extra_epochs);
-            composite_put::renew_to(&mut s, &t.object, end, 0)?;
+            composite_put::renew_to(&mut s, &t.object, end, extra_epochs, 0)?;
             println!("renewed {} by {extra_epochs} epochs", hex::encode(t.object));
             Ok(())
         }
@@ -1237,6 +1237,36 @@ impl Lifetime {
             Self::Days(n) => ("lifetime_days", n),
             Self::Secs(n) => ("lifetime_secs", n),
         }
+    }
+
+    /// The epochs this lifetime is on the chain `chain_id`, counted here: the
+    /// chain knows no longest lifetime and charges what the wallet signed.
+    fn epochs_on(self, chain_id: u64) -> u64 {
+        let epoch_secs = budlum_core::core::chain_config::epoch_seconds_for_chain_id(chain_id);
+        let chain = budlum_core::bud::params::BudParams::TESTNET.with_epoch_secs(epoch_secs);
+        match self {
+            Self::Epochs(n) => n,
+            Self::Days(n) => chain.epochs_for(n.saturating_mul(86_400)),
+            Self::Secs(n) => chain.epochs_for(n),
+        }
+    }
+
+    /// Refuse a plan whose lifetime is not the one asked for.
+    ///
+    /// # Errors
+    ///
+    /// The two lifetimes, or a missing `--signing-chain-id`.
+    pub(super) fn check_planned(self, planned: u64) -> Result<(), String> {
+        let asked = match self {
+            Self::Epochs(n) => n,
+            Self::Days(_) | Self::Secs(_) => self.epochs_on(super::requested_chain_id()?),
+        };
+        if planned != asked {
+            return Err(format!(
+                "the node plans {planned} epochs for a lifetime of {asked}: nothing signed"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1968,6 +1998,7 @@ impl Session {
             map.insert(field.to_string(), json!(value));
         }
         let (plan, limits) = parse_plan(&self.call("bud_storagePlan", request)?)?;
+        lifetime.check_planned(plan.lifetime_epochs)?;
         let _ = self.limits.set(limits);
         Ok(plan)
     }
@@ -3189,10 +3220,24 @@ fn sell(s: &mut Session, target: &str, price: u64, bond: u64) -> Result<(), Stri
     s.finish_catalog(&cat_prepared, head)
 }
 
+/// The ticket holds the only seed that opens or disputes its purchase, so a
+/// second purchase never replaces it.
+fn check_ticket_is_free(ticket: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(ticket) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", ticket.display())),
+        Ok(_) => Err(format!(
+            "{} exists; the ticket of a purchase is never overwritten: name another file",
+            ticket.display()
+        )),
+    }
+}
+
 fn buy(s: &mut Session, listing: &str, ticket: &Path) -> Result<(), String> {
     use budlum_core::crypto::hpke::encapsulate_seeded;
     use budlum_core::data_market::sale::{sale_id, SaleMode};
     let id = parse_key(listing)?;
+    check_ticket_is_free(ticket)?;
     let answer = s.call("bud_storageGetSale", json!({ "listing": hex::encode(id) }))?;
     let terms = listing_terms(&id, &answer)?;
     let SaleMode::Online { receive_key } = &terms.mode else {
@@ -3280,7 +3325,7 @@ fn answer(s: &mut Session, listing: &str) -> Result<(), String> {
 
 fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
     use budlum_core::crypto::hpke::encapsulate_seeded;
-    use budlum_core::data_market::sale::{apply_mask, sale_key_digest, sale_mask};
+    use budlum_core::data_market::sale::{apply_mask, sale_key_digest, sale_mask, SaleMode};
     let raw = std::fs::read_to_string(ticket)
         .map_err(|e| format!("cannot read {}: {e}", ticket.display()))?;
     let record: SaleTicket =
@@ -3290,7 +3335,20 @@ fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
         parse_key(&record.seed)?,
         parse_key(&record.object)?,
     );
-    let listing = s.call("bud_storageGetSale", json!({ "listing": record.listing }))?;
+    // Read against the id the ticket names: a node that shows another key or
+    // digest makes the right key look wrong, and the dispute publishes the seed.
+    let listing = parse_key(&record.listing)?;
+    let answer = s.call(
+        "bud_storageGetSale",
+        json!({ "listing": hex::encode(listing) }),
+    )?;
+    let terms = listing_terms(&listing, &answer)?;
+    let SaleMode::Online { receive_key } = &terms.mode else {
+        return Err("no online listing with this id".into());
+    };
+    if terms.object != object {
+        return Err("the ticket names another object than its listing".into());
+    }
     let state = s.call("bud_storageGetSale", json!({ "sale": record.sale }))?;
     if state.get("stage").and_then(Value::as_str) != Some("key_posted") {
         return Err("the seller has not posted the key yet".into());
@@ -3300,20 +3358,10 @@ fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
         .and_then(Value::as_str)
         .ok_or("no masked key")
         .and_then(|h| parse_key(h).map_err(|_| "a malformed masked key"))?;
-    let receive_key = listing
-        .get("receive_key")
-        .and_then(Value::as_str)
-        .and_then(|h| hex::decode(h).ok())
-        .ok_or("the listing names no receive key")?;
-    let digest = listing
-        .get("key_digest")
-        .and_then(Value::as_str)
-        .ok_or("the listing names no key digest")
-        .and_then(|h| parse_key(h).map_err(|_| "a malformed digest"))?;
     let (_, secret) =
-        encapsulate_seeded(&receive_key, &seed).map_err(|e| format!("encapsulate: {e}"))?;
+        encapsulate_seeded(receive_key, &seed).map_err(|e| format!("encapsulate: {e}"))?;
     let key = apply_mask(&masked, &sale_mask(&sale, &secret));
-    if sale_key_digest(&object, &key) != digest {
+    if sale_key_digest(&object, &key) != terms.key_digest {
         // The key is wrong: the seed proves it and the chain refunds.
         let hash = s.send_bud(BudTx::DisputeSale { sale, seed })?;
         s.wait_included(&[hash])?;
@@ -4170,6 +4218,32 @@ mod lifetime_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_cannot_stretch_the_lifetime_the_wallet_pays_for() {
+        // 150 seconds an epoch on the testnet, 600 on mainnet.
+        assert_eq!(Lifetime::Days(30).epochs_on(45_261), 17_280);
+        assert_eq!(Lifetime::Days(30).epochs_on(45_260), 4_320);
+        assert_eq!(Lifetime::Secs(601).epochs_on(45_260), 2);
+        assert_eq!(Lifetime::Epochs(16).epochs_on(45_260), 16);
+        assert_eq!(Lifetime::Epochs(16).check_planned(16), Ok(()));
+        for planned in [0, 15, 17, u64::MAX] {
+            let error = Lifetime::Epochs(16)
+                .check_planned(planned)
+                .expect_err("another lifetime than the one asked for");
+            assert!(error.contains("nothing signed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_second_purchase_never_replaces_a_ticket() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ticket = dir.path().join("ticket.json");
+        assert_eq!(check_ticket_is_free(&ticket), Ok(()));
+        write_private(&ticket, b"seed").expect("writes");
+        let error = check_ticket_is_free(&ticket).expect_err("a ticket stands there");
+        assert!(error.contains("never overwritten"), "{error}");
+    }
 
     #[test]
     fn a_node_cannot_show_a_buyer_other_terms() {

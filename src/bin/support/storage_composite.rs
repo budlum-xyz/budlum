@@ -72,6 +72,7 @@ impl Session {
         }
         let answer = self.call("bud_storagePlan", request)?;
         let (plan, limits) = parse_plan(&answer)?;
+        lifetime.check_planned(plan.lifetime_epochs)?;
         let _ = self.limits.set(limits);
         let quote = answer
             .get("composite")
@@ -807,10 +808,13 @@ pub(super) fn deliver_composite(
 /// Renew `object` to end at epoch `end`: the maps it stands on first, from
 /// the inside out, since a map base must already outlive the map renewed
 /// over it; the bases that are not maps are extended by the chain with it.
+/// A base outlives what stands on it, so no renewal here is longer than the
+/// `most` epochs `object` itself is extended by.
 pub(super) fn renew_to(
     s: &mut Session,
     object: &ObjectKey,
     end: u64,
+    most: u64,
     depth: u8,
 ) -> Result<(), String> {
     if depth > composite::MAX_LEVELS {
@@ -825,16 +829,23 @@ pub(super) fn renew_to(
         for base in s.map_bases(object)? {
             let inner = s.object_answer(&base)?;
             if inner.get("bases").is_some_and(|b| !b.is_null()) {
-                renew_to(s, &base, end, depth + 1)?;
+                renew_to(s, &base, end, most, depth + 1)?;
             }
         }
     }
     if expires >= end {
         return Ok(());
     }
+    let extra_epochs = end - expires;
+    if extra_epochs > most {
+        return Err(format!(
+            "the node asks {extra_epochs} epochs for {} where {most} were asked for: not signed",
+            hex::encode(object)
+        ));
+    }
     s.register_and_wait(BudTx::RenewObject {
         object: *object,
-        extra_epochs: end - expires,
+        extra_epochs,
     })
 }
 

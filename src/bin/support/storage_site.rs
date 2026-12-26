@@ -511,8 +511,8 @@ impl SiteBackend for SessionSite<'_> {
             return Ok(());
         };
         for (object, expires) in ends {
-            if expires.is_some_and(|e| e < end) {
-                composite_put::renew_to(self.s, &object, end, 0)?;
+            if let Some(short) = expires.and_then(|e| end.checked_sub(e)).filter(|n| *n > 0) {
+                composite_put::renew_to(self.s, &object, end, short, 0)?;
             }
         }
         Ok(())
@@ -631,6 +631,7 @@ pub(super) fn run_renew(s: &mut Session, name: &str, lifetime: Lifetime) -> Resu
     let objects = site_objects(&content, &manifest);
     let extra = s.plan(1, lifetime)?.lifetime_epochs;
     let mut latest = 0u64;
+    let mut ends = Vec::with_capacity(objects.len());
     for object in &objects {
         let answer = s.call(
             "bud_storageGetObject",
@@ -641,10 +642,11 @@ pub(super) fn run_renew(s: &mut Session, name: &str, lifetime: Lifetime) -> Resu
             .and_then(Value::as_u64)
             .ok_or_else(|| format!("{} is not live", hex::encode(object)))?;
         latest = latest.max(expires);
+        ends.push((object, expires));
     }
     let end = latest.saturating_add(extra);
-    for object in &objects {
-        composite_put::renew_to(s, object, end, 0)?;
+    for (object, expires) in ends {
+        composite_put::renew_to(s, object, end, end.saturating_sub(expires), 0)?;
     }
     println!("{name}: {} objects run to epoch {end}", objects.len());
     Ok(())

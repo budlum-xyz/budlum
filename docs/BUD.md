@@ -1190,7 +1190,7 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `reseal <object>` | Public to sealed: a new sealed object, `MoveNft` with the sealed metadata commitment, the public object deleted. |
 | `receive-key` | The wallet's X-Wing receive key, which others seal grants to. |
 | `sell <object> --price <atoms>` | `ListForSale` on Polen with the object's content key digest, the wallet's receive key and a bond (`--bond`, default the price); mints an NFT first when the object has none. |
-| `buy <listing> --ticket <file>` | Encapsulates a shared secret to the seller's receive key from a fresh seed, writes the seed to the ticket, then `BuySale`. Refuses a node whose answer is not the terms the listing id stands for. |
+| `buy <listing> --ticket <file>` | Refuses a ticket file that exists already. Encapsulates a shared secret to the seller's receive key from a fresh seed, writes the seed to the ticket, then `BuySale`. Refuses a node whose answer is not the terms the listing id stands for. |
 | `answer <listing>` | The seller's side: decapsulates each sale awaiting its key and sends `AnswerSale` with the masked content key. |
 | `unlock <ticket> --out <file>` | Unmasks the posted key and checks its digest: a right key opens the object; a wrong one sends `DisputeSale` with the seed. |
 | `close-sale <sale>` | `CloseSale` once the sale's window passed. |
