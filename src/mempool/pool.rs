@@ -560,13 +560,7 @@ impl Mempool {
             // paying non-duty transaction must still honour the RBF fee bump so
             // validators cannot cancel pending fee-paying transactions for free.
             if duty.is_none() || existing.duty.is_none() {
-                let bump = (u128::from(existing.tx.fee) * u128::from(self.config.rbf_bump_percent))
-                    .div_ceil(100);
-                let min_new_fee = existing
-                    .tx
-                    .fee
-                    .saturating_add(u64::try_from(bump.max(1)).unwrap_or(u64::MAX));
-                if tx.fee < min_new_fee {
+                if tx.fee < self.fee_over(existing.tx.fee) {
                     return Err(MempoolError::RbfFeeTooLow);
                 }
             }
@@ -1046,6 +1040,24 @@ impl Mempool {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The least fee that replaces a transaction that pays `fee`.
+    fn fee_over(&self, fee: u64) -> u64 {
+        let bump = (u128::from(fee) * u128::from(self.config.rbf_bump_percent)).div_ceil(100);
+        fee.saturating_add(u64::try_from(bump.max(1)).unwrap_or(u64::MAX))
+    }
+
+    /// What it costs `sender` to send something else at each nonce it has a
+    /// transaction at here.
+    #[must_use]
+    pub fn replacement_fees(&self, sender: &Address) -> BTreeMap<u64, u64> {
+        let own = self.by_sender.get(sender).into_iter().flatten();
+        own.filter_map(|(nonce, hash)| {
+            let pending = self.transactions.get(hash)?;
+            Some((*nonce, self.fee_over(pending.tx.fee)))
+        })
+        .collect()
     }
 
     pub fn drain(&mut self) -> Vec<Transaction> {

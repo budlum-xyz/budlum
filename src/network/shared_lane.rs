@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
@@ -31,7 +32,7 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String
 }
 
 fn write<T: Serialize>(path: &Path, kept: &T) -> Result<(), String> {
-    let bytes = serde_json::to_vec(kept).map_err(|e| e.to_string())?;
+    let bytes = Zeroizing::new(serde_json::to_vec(kept).map_err(|e| e.to_string())?);
     crate::crypto::key_file::write_atomic_owner_only(path, &bytes)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -66,6 +67,9 @@ pub struct SharedLane {
     seen: Option<(u32, Instant)>,
     /// Purchases that are in no block yet, with the height they were sent.
     sent: BTreeMap<[u8; 32], u64>,
+    /// Whether the file is behind: a relay looks at every block, and most
+    /// blocks change nothing it keeps.
+    changed: bool,
 }
 
 /// Blocks a purchase is given to stand in one.
@@ -92,11 +96,14 @@ impl SharedLane {
             kept,
             seen: None,
             sent: BTreeMap::new(),
+            changed: false,
         })
     }
 
-    fn save(&self) -> Result<(), String> {
-        write(&self.path, &self.kept)
+    fn save(&mut self) -> Result<(), String> {
+        write(&self.path, &self.kept)?;
+        self.changed = false;
+        Ok(())
     }
 
     /// Takes a device's root of the hour that just ended.
@@ -108,6 +115,7 @@ impl SharedLane {
         if self.kept.speaker.lane().is_none() && self.kept.deck.left(Ticket::Lane) == 0 {
             return Err("this relay has no lane yet".into());
         }
+        self.changed = true;
         self.kept
             .desk
             .give(hour, root, now)
@@ -131,6 +139,7 @@ impl SharedLane {
 
     /// The purchase did not go out.
     pub fn not_bought(&mut self) {
+        self.changed = true;
         self.kept.deck.not_bought();
     }
 
@@ -143,6 +152,20 @@ impl SharedLane {
     ///
     /// What the chain refused; it is tried again at the next block.
     pub fn step(
+        &mut self,
+        net: &mut impl Network,
+        at: (u32, u64, u64),
+        now: Instant,
+    ) -> Result<Option<Purchase>, String> {
+        let wants = self.look(net, at, now);
+        // What was said is written down even when the network then failed.
+        if self.changed {
+            self.save()?;
+        }
+        wants
+    }
+
+    fn look(
         &mut self,
         net: &mut impl Network,
         (hour, height, epoch): (u32, u64, u64),
@@ -159,11 +182,15 @@ impl SharedLane {
             speaker,
             desk,
         } = &mut self.kept;
-        let (_, unknown) = collect(net, owners, deck, epoch).map_err(text)?;
+        let waits = deck.waiting().count();
+        let got = collect(net, owners, deck, epoch);
+        self.changed |= deck.waiting().count() != waits;
+        let (_, unknown) = got.map_err(text)?;
         for id in unknown {
             let at = *self.sent.entry(id).or_insert(height);
             if height > at.saturating_add(PURCHASE_BLOCKS) {
                 deck.refunded(&id);
+                self.changed = true;
                 self.sent.remove(&id);
             }
         }
@@ -171,6 +198,7 @@ impl SharedLane {
             let due: Vec<u32> = desk.unsaid().filter(|h| *h < hour).collect();
             let root = due.first().and_then(|due| Some((*due, desk.gather(*due)?)));
             if let Some((due, root)) = root {
+                self.changed = true;
                 let stood = speaker.say(net, (owners, deck), (due, root), epoch);
                 if let Some(stood) = stood.map_err(text)? {
                     desk.said(due, (stood.word, stood.mark), stood.height);
@@ -185,13 +213,13 @@ impl SharedLane {
         let mut wants = None;
         if speaker.wants_ticket(deck, hour) {
             if let Some((now, true)) = season(net).map_err(text)? {
+                self.changed = true;
                 let points = deck
                     .ask(owners, Ticket::Lane, now, 1)
                     .map_err(|e| e.to_string())?;
                 wants = Some((now, Ticket::Lane.class(), points));
             }
         }
-        self.save()?;
         Ok(wants)
     }
 }
@@ -204,6 +232,10 @@ pub struct CarryBook {
     /// The height each meter was first seen bound at: it is good once that
     /// block is final.
     bound: BTreeMap<u64, u64>,
+    /// Whether the file is behind.
+    changed: bool,
+    /// The hour of the last look.
+    hour: Option<u32>,
 }
 
 impl CarryBook {
@@ -218,11 +250,15 @@ impl CarryBook {
             ledger: read(path)?.unwrap_or_else(|| Ledger::new(relay)),
             relay,
             bound: BTreeMap::new(),
+            changed: false,
+            hour: None,
         })
     }
 
-    fn save(&self) -> Result<(), String> {
-        write(&self.path, &self.ledger)
+    fn save(&mut self) -> Result<(), String> {
+        write(&self.path, &self.ledger)?;
+        self.changed = false;
+        Ok(())
     }
 
     /// Takes in what the chain holds of a meter at `height`.
@@ -276,6 +312,7 @@ impl CarryBook {
     ///
     /// The key of the next step is due.
     pub fn carry(&mut self, number: u64, bytes: u64) -> Result<(), String> {
+        self.changed = true;
         self.ledger.carry(number, bytes).map_err(|e| e.to_string())
     }
 
@@ -309,8 +346,12 @@ impl CarryBook {
         }
         self.ledger.sweep(hour);
         let claims = self.ledger.claims(hour);
-        if let Err(e) = self.save() {
-            tracing::error!("the relay's meters: {e}");
+        // What the chain settled it says again after a restart.
+        let new_hour = self.hour.replace(hour) != Some(hour);
+        if self.changed || new_hour || !claims.is_empty() {
+            if let Err(e) = self.save() {
+                tracing::error!("the relay's meters: {e}");
+            }
         }
         claims
     }
@@ -407,5 +448,15 @@ mod tests {
         assert!(meters.carry(1, 5).is_err());
         meters.save().unwrap();
         assert!(CarryBook::open(&book, [6; 32]).unwrap().meters().is_empty());
+        meters.claims(5, &[]);
+        let stamp = || std::fs::metadata(&book).unwrap().modified().unwrap();
+        let first = stamp();
+        std::thread::sleep(Duration::from_millis(20));
+        meters.claims(5, &[]);
+        assert_eq!(
+            stamp(),
+            first,
+            "a block that changes nothing writes nothing"
+        );
     }
 }

@@ -1484,3 +1484,41 @@ fn the_duty_worker_pays_the_floor_its_lane_admits() {
         .expect("a duty transaction at the floor enters the lane");
     assert_eq!(chain.mempool.len(), 1);
 }
+
+/// A transaction no block takes, a purchase at a price that has moved, held
+/// its nonce until the pool forgot it an hour later, and every custody answer
+/// waited behind it. The next one pays a little more and takes its place.
+#[test]
+fn a_duty_goes_over_what_no_block_takes() {
+    use crate::chain::blockchain::Blockchain;
+    use crate::consensus::pow::PoWEngine;
+    let key = KeyPair::from_seed(&[52u8; 32]).unwrap();
+    let engine = std::sync::Arc::new(PoWEngine::new(0));
+    let mut chain = Blockchain::new(engine, None, DEFAULT_CHAIN_ID, None);
+    let owner = register_class(&mut chain.state, &key, ValidatorClass::Mobile, 52);
+    let send = |chain: &mut Blockchain, tx: BudTx| {
+        let duty = crate::bud::duty::DutySend {
+            tx,
+            proofs: Vec::new(),
+            acks: 0,
+            answers: 0,
+        };
+        let view = chain.bud_duty_view(&owner);
+        let mut tx = view.transaction(owner, &duty, view.nonce);
+        tx.sign(&key);
+        chain.add_transaction(tx.clone()).map(|()| tx.fee)
+    };
+    let purchase = BudTx::BuyTickets {
+        season: 9,
+        class: 1,
+        blinded: vec![0; 48],
+        max_fee: Some(1),
+        nonce: 0,
+    };
+    let first = send(&mut chain, purchase.clone()).unwrap();
+    let ack = BudTx::CustodyAck { object: [9; 32] };
+    let over = send(&mut chain, ack).unwrap();
+    assert!(over > first);
+    assert!(send(&mut chain, purchase).unwrap() > over);
+    assert_eq!(chain.mempool.len(), 1, "one nonce, one transaction");
+}

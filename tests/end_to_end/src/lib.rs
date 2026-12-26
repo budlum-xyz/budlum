@@ -12,7 +12,7 @@ use bud_core::relayed::{hear, ASK_SIZES, FREE_ANSWER, SHORT_ASK};
 use bud_core::ticket::purchase_id;
 use bud_home::ways::{Node, RelayAt, Route};
 use bud_lane::net::{place_answer, NetError, Network};
-use budlum_core::bud::duty::{DutySend, DutyStep, DutyWorker};
+use budlum_core::bud::duty::{DutySend, DutyStep, DutyTask, DutyWorker};
 use budlum_core::bud::lane::rpc::{answer as lane_answer, LANE_METHODS};
 use budlum_core::bud::params::BudParams;
 use budlum_core::bud::rpc::{BudRpcService, BudRpcView, BUD_RPC_METHODS};
@@ -29,7 +29,6 @@ use budlum_core::network::board_duty::{tasks, BoardSecrets};
 use budlum_core::network::mailbox::Mailbox;
 use budlum_core::network::shared_lane::{CarryBook, SharedLane};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -83,8 +82,8 @@ struct Relay {
     of: usize,
     carry: CarryBook,
     lane: SharedLane,
-    /// Purchases its lane waits to make.
-    wants: VecDeque<BudTx>,
+    /// The purchase its lane waits to make.
+    wants: Option<BudTx>,
     /// Bytes it carried, and those of them a meter paid.
     carried: u64,
 }
@@ -201,19 +200,40 @@ impl Parts {
     }
 
     /// The duties of validator `at` at this block, signed and in the pool.
+    /// A relay buys the ticket of its lane among them, so that no nonce is
+    /// used twice; what did not go out is drawn again at the next block.
     fn duty(&mut self, at: usize) {
-        let Some(v) = self.validators.get_mut(at) else {
+        let relay = self.relays.iter().position(|r| r.of == at);
+        let wanted = relay.and_then(|r| self.relays.get_mut(r)?.wants.take());
+        let waits = wanted.is_some();
+        let bought = self.duties(at, wanted);
+        let height = self.height();
+        let Some(relay) = relay.and_then(|r| self.relays.get_mut(r)) else {
             return;
         };
+        if let Some(id) = bought {
+            relay.lane.bought(id, height);
+        } else if waits {
+            relay.lane.not_bought();
+        }
+    }
+
+    /// Sends them, `wanted` first, and says which purchase went out.
+    fn duties(&mut self, at: usize, wanted: Option<BudTx>) -> Option<Hash> {
+        let v = self.validators.get_mut(at)?;
         let me = Address::from(v.address);
         let mut view = self.chain.bud_duty_view(&me);
         view.plan.tasks.extend(tasks(&v.board, CHAIN, &view.board));
+        if let Some(tx) = wanted {
+            view.plan.tasks.insert(0, DutyTask::Board(Box::new(tx)));
+        }
         let step = v
             .worker
             .step(view.height, view.nonce, &view.plan, view.batches);
         let DutyStep::Send { txs, nonce } = step else {
-            return;
+            return None;
         };
+        let mut bought = None;
         for (at, duty) in (nonce..).zip(&txs) {
             let mut signed = view.transaction(me, duty, at);
             signed.fee = signed.fee.max(1);
@@ -224,7 +244,11 @@ impl Parts {
                 break;
             }
             v.worker.sent(at, view.height);
+            if matches!(duty.tx, BudTx::BuyTickets { .. }) {
+                bought = Some(purchase_id(&v.key.public_key_bytes(), at));
+            }
         }
+        bought
     }
 
     /// The relays' work at one block: claims, and the hour of the lane.
@@ -246,13 +270,15 @@ impl Parts {
             }
             let mut net = Here(&mut self.chain);
             match relay.lane.step(&mut net, (hour, height, epoch), now) {
-                Ok(Some((season, class, blinded))) => relay.wants.push_back(BudTx::BuyTickets {
-                    season,
-                    class,
-                    blinded,
-                    max_fee: None,
-                    nonce: 0,
-                }),
+                Ok(Some((season, class, blinded))) => {
+                    relay.wants = Some(BudTx::BuyTickets {
+                        season,
+                        class,
+                        blinded,
+                        max_fee: None,
+                        nonce: 0,
+                    })
+                }
                 Ok(None) => {}
                 Err(e) => self.refused.push(format!("the lane: {e}")),
             }
@@ -263,22 +289,7 @@ impl Parts {
     fn block(&mut self) -> Result<(), Words> {
         self.relay_work();
         for at in 0..self.validators.len() {
-            let relay = self.relays.iter().position(|r| r.of == at);
-            let wanted = relay.and_then(|r| Some((r, self.relays.get(r)?.wants.front()?.clone())));
-            let Some(key) = self.validators.get(at).map(|v| v.key.clone()) else {
-                continue;
-            };
-            if let Some((r, tx)) = wanted {
-                let nonce = self.send(&key, tx)?;
-                let height = self.height();
-                if let Some(relay) = self.relays.get_mut(r) {
-                    relay.wants.pop_front();
-                    let id = purchase_id(&key.public_key_bytes(), nonce);
-                    relay.lane.bought(id, height);
-                }
-            } else {
-                self.duty(at);
-            }
+            self.duty(at);
         }
         self.chain.check_lane_pool();
         let producer = self.validators.first().map(|v| v.address);
@@ -506,7 +517,7 @@ impl Town {
                     of,
                     carry: CarryBook::open(&at("carry"), v.address)?,
                     lane: SharedLane::open(&at("lane"), CHAIN)?,
-                    wants: VecDeque::new(),
+                    wants: None,
                     carried: 0,
                 })
             })

@@ -69,7 +69,10 @@ fn bind(town: &Town, shops: &mut [Shop], routes: &[Route], all: &[(usize, u64, u
             };
             if row.relay.is_some() {
                 assert_eq!(row.relay, Some(addresses[relay]));
-                return row.seen.height > row.seen.final_height;
+                // The relay says when its name is final too.
+                let asked = json!({ "owner": row.seen.number });
+                let answer = ways[relay].near("bud_meterOpen", &asked).unwrap();
+                return answer["bound"] != true;
             }
             let ours = owners.see(n, &row.seen).unwrap();
             assert!(ours, "nobody spoils a word in this town");
@@ -82,7 +85,8 @@ fn bind(town: &Town, shops: &mut [Shop], routes: &[Route], all: &[(usize, u64, u
             return;
         }
         for (relay, messages) in said.iter().enumerate() {
-            for some in messages.chunks(32) {
+            // As many as a relay carries for nothing: no meter pays yet.
+            for some in messages.chunks(4) {
                 let taken = submit(&mut Lane(&ways[relay]), some).unwrap();
                 assert!(taken.iter().all(Result::is_ok), "{taken:?}");
             }
@@ -249,6 +253,8 @@ fn a_thousand_devices_live_a_day_without_a_transaction() {
             let came = ways.at(&keeper, "bud_mailboxWait", &asked).unwrap();
             let found = came.to_string().contains(&hex::encode(&envelope));
             assert!(found, "the keeper gives the envelope back");
+            // The relay carried that answer too.
+            (_, d.steps, d.carried) = ways.paid().unwrap();
             assert_eq!(key.open(day, &envelope).unwrap(), words.as_bytes());
             d.left.push((now, tag, envelope));
         }

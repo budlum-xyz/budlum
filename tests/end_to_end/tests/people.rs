@@ -310,8 +310,8 @@ fn an_edit_shows_its_sources_and_their_hours() {
     let town = Town::new(12, 3).unwrap();
     let mine = town.account(ME).unwrap();
     let mut me = home(&town, "me", ME);
-    buy(&town, &mut me, &mine, Ticket::Carry64M, 4);
-    buy(&town, &mut me, &mine, Ticket::S, 8);
+    buy(&town, &mut me, &mine, Ticket::Carry64M, 16);
+    buy(&town, &mut me, &mine, Ticket::S, 16);
     let files = town.room("clips");
     std::fs::create_dir_all(&files).unwrap();
 

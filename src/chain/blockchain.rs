@@ -11468,6 +11468,10 @@ pub struct DutyView {
     /// The consensus fee floor. A duty transaction pays it like every
     /// other: the lane lifts the pool's floor above it, not this one.
     pub fee: u64,
+    /// What a transaction at a nonce pays that the node's account has one in
+    /// the pool at: a block that did not take the first one, because the
+    /// chain refuses it by now, would hold up every duty behind it.
+    pub over: BTreeMap<u64, u64>,
     /// The node's duties at this block.
     pub plan: crate::bud::duty::DutyPlan,
     /// Duty transactions the node may have pending at once.
@@ -11490,7 +11494,8 @@ pub struct DutyView {
 
 impl DutyView {
     /// The unsigned duty transaction `node` sends at `nonce`: no value, the
-    /// consensus fee floor this view names, the duty itself as the payload.
+    /// consensus fee floor this view names or what replaces the one that
+    /// stands there, the duty itself as the payload.
     #[must_use]
     pub fn transaction(
         &self,
@@ -11502,7 +11507,7 @@ impl DutyView {
             node,
             Address::zero(),
             0,
-            self.fee,
+            self.over.get(&nonce).copied().unwrap_or(0).max(self.fee),
             nonce,
             Vec::new(),
             self.chain_id,
@@ -11555,6 +11560,7 @@ impl Blockchain {
             nonce: self.state.get_nonce(node),
             duty_signer: self.active_duty_validators().contains(node),
             fee: self.state.base_fee,
+            over: self.mempool.replacement_fees(node),
             plan,
             batches: at.batches,
             repairs,
