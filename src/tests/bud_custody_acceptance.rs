@@ -723,6 +723,12 @@ mod repair_duty {
         let (run, _, renewals) = lost_run();
         let (key, renewal) = renewals[0];
         let job = duty::repair_job(&run.reg, &key, &renewal, &renewal.repairer).unwrap();
+        assert_eq!(job.name(), hex::encode(key));
+        let private = duty::RepairJob {
+            sealed: true,
+            ..job.clone()
+        };
+        assert!(!private.name().contains(&hex::encode(key)));
         let all = gathered(&run, &job);
         // Too few symbols: nothing to send.
         let k = usize::try_from(job.needed_symbols()).unwrap() - 2;

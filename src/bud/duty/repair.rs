@@ -36,6 +36,8 @@ pub struct SourceShare {
 pub struct RepairJob {
     /// The object.
     pub object: ObjectKey,
+    /// Whether its content is sealed: a log does not name it then.
+    pub sealed: bool,
     /// The segment.
     pub segment: u64,
     /// The segment's length in bytes.
@@ -56,6 +58,17 @@ pub struct RepairJob {
 }
 
 impl RepairJob {
+    /// What a log calls the object: a line with a sealed one's name would
+    /// say when this node dealt with it.
+    #[must_use]
+    pub fn name(&self) -> String {
+        if self.sealed {
+            String::from("a sealed object")
+        } else {
+            hex::encode(self.object)
+        }
+    }
+
     /// Live symbols to gather before decoding: the segment's source symbols
     /// and two more, as the decoder succeeds with near certainty from them.
     #[must_use]
@@ -91,6 +104,7 @@ pub fn repair_job(
     let end = renewal.share.first_esi.checked_add(renewal.share.symbols)?;
     let mut job = RepairJob {
         object: *object,
+        sealed: obj.record.content_id.kind == super::super::content_id::ContentIdKind::Sealed,
         segment: renewal.segment,
         segment_len,
         profile: obj.record.profile,

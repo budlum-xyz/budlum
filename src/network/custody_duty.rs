@@ -485,7 +485,7 @@ fn note_repair(
             metrics.bud_duty_last_error.set(unix_now());
             tracing::warn!(
                 "custody repair of {} segment {}: {e}; nothing sent",
-                hex::encode(job.object),
+                job.name(),
                 job.segment
             );
         }

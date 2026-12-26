@@ -48,8 +48,7 @@ async fn deliver(chain: &ChainHandle, client: &NodeClient, push: Push) {
     let outcome = send(chain, client, &push).await;
     if let Err(e) = &outcome {
         tracing::debug!(
-            "gateway delivery of {} segment {} to {} failed: {e}",
-            hex::encode(push.object),
+            "gateway delivery of a segment {} to {} failed: {e}",
             push.segment,
             hex::encode(push.holder)
         );

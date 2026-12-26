@@ -1504,7 +1504,7 @@ impl ContentSource for BudRpcSource {
                     return Ok(bytes);
                 }
                 Err(e) => {
-                    tracing::debug!(object = %commitment_hex, "symbols read failed, paid decode: {e}");
+                    tracing::debug!("symbols read failed, paid decode: {e}");
                 }
             }
         }
@@ -2090,7 +2090,7 @@ fn answer_object_view(
     let body = match seen {
         Ok(body) => body,
         Err(e) => {
-            tracing::debug!(object = %hex::encode(commitment), "object view refused: {e}");
+            tracing::debug!("object view refused: {e}");
             return plain(StatusCode::BAD_GATEWAY, "content unavailable");
         }
     };
@@ -2111,13 +2111,7 @@ fn answer_object_view(
         apply_headers(&mut response, headers);
         return response;
     }
-    stream_answer(
-        state,
-        StatusCode::OK,
-        headers,
-        body,
-        hex::encode(commitment),
-    )
+    stream_answer(state, StatusCode::OK, headers, body)
 }
 
 /// `GET /c/<tag>/volume`: the sealed volume that stands under a tag, as its
@@ -2156,7 +2150,7 @@ fn answer_link_volume(
         apply_headers(&mut response, headers);
         return response;
     }
-    stream_answer(state, StatusCode::OK, headers, body, "a link".to_owned())
+    stream_answer(state, StatusCode::OK, headers, body)
 }
 
 /// How long making a thumbnail may take, its content's collection included.
@@ -2197,7 +2191,7 @@ fn answer_derived(
     let jpeg = match tokio::task::block_in_place(|| derived_view(objects, commitment, width)) {
         Ok(jpeg) => jpeg,
         Err((status, e)) => {
-            tracing::debug!(object = %hex::encode(commitment), "no thumbnail: {e}");
+            tracing::debug!("no thumbnail: {e}");
             return plain(status, "no thumbnail of this object");
         }
     };
@@ -2251,7 +2245,6 @@ fn stream_answer(
     status: StatusCode,
     headers: Vec<(String, String)>,
     body: ViewBody,
-    object: String,
 ) -> Response<BoxBody> {
     let Ok(permit) = Arc::clone(&state.streams).try_acquire_owned() else {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "busy, try again");
@@ -2269,7 +2262,7 @@ fn stream_answer(
         if let Err(e) = done {
             // The body ends short of its length, so the client sees the
             // answer cut, never an unproven byte.
-            tracing::debug!(%object, "object view stopped: {e}");
+            tracing::debug!("object view stopped: {e}");
             let _ = failed.try_send(Err(std::io::Error::other(e)));
         }
     });
@@ -2299,7 +2292,7 @@ fn answer_long(
     let (range, len, body) = match content_view(objects, commitment, expected, wanted) {
         Ok(view) => view,
         Err(e) => {
-            tracing::debug!(object = %hex::encode(commitment), "content refused: {e}");
+            tracing::debug!("content refused: {e}");
             return plain(StatusCode::BAD_GATEWAY, "content unavailable");
         }
     };
@@ -2312,7 +2305,7 @@ fn answer_long(
         apply_headers(&mut response, headers);
         return response;
     }
-    stream_answer(state, status, headers, body, hex::encode(commitment))
+    stream_answer(state, status, headers, body)
 }
 
 /// The part of `commitment`'s content that `wanted` names, the content's
