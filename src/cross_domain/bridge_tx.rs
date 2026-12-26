@@ -358,7 +358,11 @@ pub fn lock(
     }
     // The message registry refusal rolls the row back,
     // so the order row -> registry -> debit leaves nothing behind.
-    let bridge_before = state.bridge_state.clone();
+    let counter =
+        state
+            .bridge_state
+            .replay
+            .counter(params.source_domain, params.target_domain, owner);
     let result = state
         .bridge_state
         .lock(
@@ -375,7 +379,10 @@ pub fn lock(
         .map_err(|e| e.to_string())?;
     if let Some(message) = result.1.message.clone() {
         if let Err(e) = register_bridge_message(state, message, height) {
-            state.bridge_state = bridge_before;
+            state
+                .bridge_state
+                .unwind_lock(&result.0.message_id, params.source_domain);
+            state.bridge_state.replay.put_back(counter);
             return Err(e);
         }
     }
@@ -726,7 +733,11 @@ pub fn burn_with_event(
             "Insufficient spendable balance for bridge burn: burner has {burner_balance}, needed {needed}"
         ));
     }
-    let bridge_before = state.bridge_state.clone();
+    let counter = state
+        .bridge_state
+        .replay
+        .counter(request.domain, transfer.source_domain, burner);
+    let (status, expiry) = (transfer.status.clone(), transfer.expiry_height);
     let event = state
         .bridge_state
         .burn_with_event(
@@ -740,7 +751,8 @@ pub fn burn_with_event(
         .map_err(|e| e.to_string())?;
     if let Some(message) = event.message.clone() {
         if let Err(e) = register_bridge_message(state, message, height) {
-            state.bridge_state = bridge_before;
+            state.bridge_state.unwind_burn(&message_id, status, expiry);
+            state.bridge_state.replay.put_back(counter);
             return Err(e);
         }
     }
@@ -869,7 +881,10 @@ pub fn unlock_from_verified_event(
             .map_err(|e| e.to_string())?;
     }
 
-    let bridge_before = state.bridge_state.clone();
+    state
+        .bridge_state
+        .check_burn_message(&message, height)
+        .map_err(|e| e.to_string())?;
     if let Some(finality_cert) = state.settlement.universal_finality_certificate(height) {
         state
             .bridge_state
@@ -881,13 +896,10 @@ pub fn unlock_from_verified_event(
             .unlock(transfer_id, message.source_domain, height)
             .map_err(|e| e.to_string())?;
     }
-    if let Err(e) = state
+    state
         .bridge_state
         .record_burn_message_processed(&message, height)
-    {
-        state.bridge_state = bridge_before;
-        return Err(e.to_string());
-    }
+        .map_err(|e| e.to_string())?;
     state
         .try_add_balance(&owner, returned)
         .map_err(|e| format!("Bridge unlock (owner credit): {e}"))
@@ -1124,7 +1136,10 @@ fn apply_relay_effects(
                     .ensure_domain_configured(message.source_domain)
                     .map_err(|e| e.to_string())?;
             }
-            let bridge_before = state.bridge_state.clone();
+            state
+                .bridge_state
+                .check_burn_message(message, height)
+                .map_err(|e| e.to_string())?;
             if let Some(finality_cert) = state.settlement.universal_finality_certificate(height) {
                 state
                     .bridge_state
@@ -1141,13 +1156,10 @@ fn apply_relay_effects(
                     .unlock(transfer_id, message.source_domain, height)
                     .map_err(|e| e.to_string())?;
             }
-            if let Err(e) = state
+            state
                 .bridge_state
                 .record_burn_message_processed(message, height)
-            {
-                state.bridge_state = bridge_before;
-                return Err(e.to_string());
-            }
+                .map_err(|e| e.to_string())?;
             state
                 .try_add_balance(&transfer.owner, returned)
                 .map_err(|e| format!("Bridge relay unlock overflow (owner): {e}"))?;

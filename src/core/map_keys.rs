@@ -215,6 +215,19 @@ impl MapKey for (DomainId, u64, u64) {
     }
 }
 
+impl MapKey for (DomainId, DomainId) {
+    fn to_key_string(&self) -> String {
+        format!("{}:{}", self.0, self.1)
+    }
+    fn from_key_string(s: &str) -> Result<Self, String> {
+        let [source, target] = parts::<2>(s)?;
+        Ok((
+            parse_uint(source, "source domain")?,
+            parse_uint(target, "target domain")?,
+        ))
+    }
+}
+
 impl MapKey for (DomainId, u64) {
     fn to_key_string(&self) -> String {
         format!("{}:{}", self.0, self.1)
