@@ -350,7 +350,8 @@ mod poa_compliance_gate {
             .expect("the domain registers");
 
         let err = bc
-            .freeze_poa_account(7, addr(7), addr(0x42), [9u8; 32])
+            .state
+            .apply_poa_compliance_request(7, addr(7), addr(0x42), [9u8; 32], false, 1)
             .expect_err("freezing in a permissionless domain must be refused");
         assert!(
             err.contains("Poa") || err.contains("PoA") || err.contains("Permissionless"),
@@ -369,7 +370,8 @@ mod poa_compliance_gate {
         bc.register_consensus_domain(poa_domain(8))
             .expect("the domain registers");
 
-        bc.freeze_poa_account(8, addr(0x43), addr(0x43), [9u8; 32])
+        bc.state
+            .apply_poa_compliance_request(8, addr(0x43), addr(0x43), [9u8; 32], false, 1)
             .expect_err("an unauthorized freeze must be refused");
         assert!(!bc
             .state
@@ -384,7 +386,8 @@ mod poa_compliance_gate {
         bc.register_consensus_domain(poa_domain(9))
             .expect("the domain registers");
 
-        bc.freeze_poa_account(9, addr(9), addr(0x44), [0u8; 32])
+        bc.state
+            .apply_poa_compliance_request(9, addr(9), addr(0x44), [0u8; 32], false, 1)
             .expect_err("a zero reason digest must be refused");
         assert!(!bc
             .state
@@ -397,7 +400,8 @@ mod poa_compliance_gate {
     fn an_unknown_domain_cannot_be_frozen() {
         let mut bc = chain();
         let err = bc
-            .freeze_poa_account(4242, addr(1), addr(0x45), [9u8; 32])
+            .state
+            .apply_poa_compliance_request(4242, addr(1), addr(0x45), [9u8; 32], false, 1)
             .expect_err("an unknown domain must be refused");
         assert!(err.contains("unknown domain"), "{err}");
     }
@@ -451,7 +455,8 @@ mod poa_compliance_gate {
             .expect("with no freeze the packet must pass");
 
         // The operator is frozen.
-        bc.freeze_poa_account(11, operator, operator, [8u8; 32])
+        bc.state
+            .apply_poa_compliance_request(11, operator, operator, [8u8; 32], false, 1)
             .expect("an authorized freeze");
 
         let err = bc
@@ -695,7 +700,8 @@ mod poa_compliance_gate {
             .expect("the domain registers");
         let target = addr(0x46);
 
-        bc.freeze_poa_account(10, addr(10), target, [7u8; 32])
+        bc.state
+            .apply_poa_compliance_request(10, addr(10), target, [7u8; 32], false, 1)
             .expect("an authorised freeze must pass");
 
         assert!(bc
@@ -719,9 +725,11 @@ mod poa_compliance_gate {
             .expect("the domain registers");
         let target = addr(0x47);
 
-        bc.freeze_poa_account(12, addr(12), target, [5u8; 32])
+        bc.state
+            .apply_poa_compliance_request(12, addr(12), target, [5u8; 32], false, 1)
             .expect("the freeze passes");
-        bc.unfreeze_poa_account(12, addr(12), target, [6u8; 32])
+        bc.state
+            .apply_poa_compliance_request(12, addr(12), target, [6u8; 32], true, 1)
             .expect("the unfreeze passes");
         assert!(!bc
             .state
@@ -735,7 +743,7 @@ mod poa_compliance_gate {
             target,
             reason_hash: [7u8; 32],
         });
-        assert_eq!(bc.apply_pending_poa_compliance(), 1);
+        assert_eq!(bc.state.drain_pending_poa_compliance(2), 1);
         assert!(bc
             .state
             .poa_compliance
@@ -823,7 +831,7 @@ mod poa_compliance_gate {
             reason_hash: [0x22; 32],
         });
         // Meanwhile the registered operator of a genuine PoA domain must succeed
-        // through drain_pending_poa_compliance just as through freeze_poa_account.
+        // through drain_pending_poa_compliance.
         bc.state.pending_poa_freezes.push(PendingPoaCompliance {
             domain_id: poa_id,
             admin: addr(poa_id as u8),
@@ -886,7 +894,9 @@ mod poa_compliance_gate {
         bc.register_sovereign_template(t22).unwrap();
 
         // Domain 21's admin freezes domain 22's operator address in domain 21.
-        bc.freeze_poa_account(21, op21, op22, [8u8; 32]).unwrap();
+        bc.state
+            .apply_poa_compliance_request(21, op21, op22, [8u8; 32], false, 1)
+            .unwrap();
         assert!(bc
             .state
             .poa_compliance
@@ -899,7 +909,9 @@ mod poa_compliance_gate {
         bc.validate_sovereign_audit_export(&bundle22).unwrap();
 
         // An unfreeze in domain 22 does not erase domain 21's freeze.
-        bc.unfreeze_poa_account(22, op22, op22, [9u8; 32]).unwrap();
+        bc.state
+            .apply_poa_compliance_request(22, op22, op22, [9u8; 32], true, 1)
+            .unwrap();
         assert!(bc
             .state
             .poa_compliance

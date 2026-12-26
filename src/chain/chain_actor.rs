@@ -267,6 +267,7 @@ pub enum ChainCommand {
     },
     ValidatorPeerId([u8; 32], oneshot::Sender<Option<[u8; 32]>>),
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
+    GetVoteKeyAddress(oneshot::Sender<Option<Address>>),
     GetAggregatorState(oneshot::Sender<crate::chain::finality::AggregatorState>),
     GetStateRoot(u64, oneshot::Sender<Option<String>>),
     #[cfg(test)]
@@ -555,6 +556,8 @@ pub enum ChainCommand {
         checkpoint_height: u64,
         checkpoint_hash: String,
         voter_id: Address,
+        /// The precommit this node last cast (`Blockchain::check_vote_lock`).
+        precommitted: Option<(u64, String)>,
         response: oneshot::Sender<Result<Prevote, String>>,
     },
     SignPrecommit {
@@ -992,6 +995,14 @@ impl ChainHandle {
         rx.await.unwrap_or(0)
     }
 
+    /// The address of the key this node votes with, whether or not it is in
+    /// the active set now: what the key has signed binds it either way.
+    pub async fn get_vote_key_address(&self) -> Option<Address> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetVoteKeyAddress(tx)).await;
+        rx.await.unwrap_or(None)
+    }
+
     pub async fn get_validator_address(&self) -> Option<Address> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetValidatorAddress(tx)).await;
@@ -1109,6 +1120,7 @@ impl ChainHandle {
         checkpoint_height: u64,
         checkpoint_hash: String,
         voter_id: Address,
+        precommitted: Option<(u64, String)>,
     ) -> Result<Prevote, String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
@@ -1118,6 +1130,7 @@ impl ChainHandle {
                 checkpoint_height,
                 checkpoint_hash,
                 voter_id,
+                precommitted,
                 response: res_tx,
             })
             .await;
@@ -3388,6 +3401,9 @@ impl ChainActor {
                         });
                     let _ = tx.send(addr);
                 }
+                ChainCommand::GetVoteKeyAddress(tx) => {
+                    let _ = tx.send(self.blockchain.consensus().validator_address());
+                }
                 ChainCommand::GetAggregatorState(tx) => {
                     let state = self.blockchain.get_aggregator_state();
                     let _ = tx.send(state);
@@ -3429,14 +3445,20 @@ impl ChainActor {
                     checkpoint_height,
                     checkpoint_hash,
                     voter_id,
+                    precommitted,
                     response,
                 } => {
-                    let result = self.blockchain.sign_prevote(
-                        epoch,
-                        checkpoint_height,
-                        &checkpoint_hash,
-                        &voter_id,
-                    );
+                    let result = self
+                        .blockchain
+                        .check_vote_lock(precommitted.as_ref())
+                        .and_then(|()| {
+                            self.blockchain.sign_prevote(
+                                epoch,
+                                checkpoint_height,
+                                &checkpoint_hash,
+                                &voter_id,
+                            )
+                        });
                     let _ = response.send(result);
                 }
                 ChainCommand::SignPrecommit {

@@ -841,6 +841,41 @@ fn a_voter_without_a_lane_seat_is_counted() {
     assert_eq!(node.finalized_height, interval);
 }
 
+/// A precommit may stand in a certificate its signer never saw. A prevote on
+/// a branch without that checkpoint would help a second finality, and no
+/// member would have signed two hashes of one height.
+#[tokio::test]
+async fn a_validator_does_not_vote_on_a_branch_without_its_precommitted_checkpoint() {
+    let (node, producer, interval) = leader_at_a_checkpoint();
+    let checkpoint = node.chain[usize::try_from(interval).unwrap()].clone();
+    let (epoch, hash) = (checkpoint.epoch, checkpoint.hash);
+    let held = Some((interval, hash.clone()));
+    let left = Some((interval, "11".repeat(32)));
+    let ahead = Some((interval * 1_000, hash.clone()));
+
+    assert!(node.check_vote_lock(None).is_ok());
+    assert!(node.check_vote_lock(held.as_ref()).is_ok());
+    assert!(node.check_vote_lock(left.as_ref()).is_err());
+    assert!(node.check_vote_lock(ahead.as_ref()).is_err());
+
+    // The door the node loop signs through.
+    let (actor, handle) = crate::chain::chain_actor::ChainActor::new(node);
+    let actor = tokio::spawn(actor.run());
+    let vote = |lock| handle.sign_prevote(epoch, interval, hash.clone(), producer, lock);
+    let refused = vote(left.clone()).await.unwrap_err();
+    assert!(refused.contains("vote lock"), "{refused}");
+    vote(held).await.unwrap();
+    vote(None).await.unwrap();
+    actor.abort();
+
+    // Finality at or above the height ends the lock: two thirds signed there.
+    let (mut node, _, interval) = leader_at_a_checkpoint();
+    node.finalized_height = interval - 1;
+    assert!(node.check_vote_lock(left.as_ref()).is_err());
+    node.finalized_height = interval;
+    assert!(node.check_vote_lock(left.as_ref()).is_ok());
+}
+
 /// A node off the committee holds a work-lane key as well. Asking it for an
 /// attestation used to spend a leaf of that key on every beat of the round.
 #[test]

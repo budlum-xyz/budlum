@@ -90,6 +90,13 @@ then precommits once prevote quorum (2/3 of stake) is observed
 (`Blockchain::sign_precommit()`), and `FinalityAggregator::try_produce_cert()`
 aggregates the G1 precommit signatures with a signer bitmap.
 
+A precommit locks its signer. If a reorg takes the checkpoint off the chain, the
+node casts no prevote for a later checkpoint until the chain holds the locked
+one again, finalizes that height or a later one, or two thirds prevote for a
+later checkpoint without it (`Blockchain::check_vote_lock()`). Two branches
+could otherwise both reach finality without one member signing twice at one
+height.
+
 `FinalityCert::verify(snapshot)`:
 1. Validates `set_hash` and epoch match.
 2. Builds signer list from bitmap, sums voted stake, checks quorum.

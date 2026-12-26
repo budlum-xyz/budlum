@@ -632,4 +632,41 @@ fn a_compliance_decision_without_its_ground_is_refused() {
         70,
         &member
     ));
+
+    // A freeze decided after a release stands, whether or not the account was
+    // frozen before the block.
+    let frozen = |state: &AccountState, domain_id| {
+        state.poa_compliance.is_frozen(
+            crate::registry::ComplianceDomainKind::PoA,
+            domain_id,
+            &member,
+        )
+    };
+    let mut state = due(
+        base(),
+        vec![
+            freeze(70, operator, member),
+            release(70, operator, member),
+            freeze(70, operator, member),
+        ],
+    );
+    state.advance_epoch(1_000, DEFAULT_CHAIN_ID);
+    state.drain_pending_poa_compliance(1);
+    assert!(frozen(&state, 70));
+
+    let mut held = due(base(), vec![freeze(70, operator, member)]);
+    held.advance_epoch(1_000, DEFAULT_CHAIN_ID);
+    held.drain_pending_poa_compliance(1);
+    assert!(frozen(&held, 70));
+    let mut state = base();
+    state.poa_compliance = held.poa_compliance;
+    let mut state = due(
+        state,
+        vec![release(70, operator, member), freeze(70, operator, member)],
+    );
+    state.advance_epoch(1_000, DEFAULT_CHAIN_ID);
+    assert_eq!(status(&state, 1), ProposalStatus::Executed);
+    assert_eq!(status(&state, 2), ProposalStatus::Executed);
+    state.drain_pending_poa_compliance(2);
+    assert!(frozen(&state, 70), "the later freeze was undone");
 }

@@ -305,7 +305,8 @@ pub struct NodeConfig {
 
     /// Where a validator's vote high-water marks are persisted.
     ///
-    /// Defaults to `./data/<network>/vote-history.json`. Without them a
+    /// Defaults to `./data/<network>/validators/<validator address>/vote-history.json`:
+    /// the marks belong to the signing key and outlive a new P2P identity. Without them a
     /// Restart re-signs heights this key has already voted at, which across a
     /// Reorg is equivocation and costs half the bond.
     #[arg(long)]

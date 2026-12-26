@@ -51,13 +51,13 @@ pub struct PendingDomainTipReset {
 }
 
 /// A governance-queued `PoA` compliance freeze/unfreeze,
-/// applied by `Blockchain::apply_pending_poa_compliance` where the domain
+/// applied by [`AccountState::drain_pending_poa_compliance`] where the domain
 /// kind can be read from the domain record (never from the transaction).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 ///
 /// Convenience: pub because the pending lists on `AccountState`
-/// carry it across module lines; the chain drains them in
-/// `Blockchain::apply_pending_poa_compliance`.
+/// carry it across module lines; block execution drains them in
+/// [`AccountState::drain_pending_poa_compliance`].
 pub struct PendingPoaCompliance {
     pub domain_id: u32,
     /// The admin the request stands on (audit trail; verified at apply).
@@ -5274,7 +5274,8 @@ impl AccountState {
             ));
         }
         // Freezes drain before unfreezes, so an unfreeze may answer a freeze
-        // of the same block.
+        // of the same block. A freeze decided after an unfreeze takes that
+        // unfreeze out of the queue: the later decision stands.
         let on_domain = |queued: &&PendingPoaCompliance| queued.domain_id == domain_id;
         if unfreeze {
             let frozen = self.poa_compliance.is_frozen(
@@ -5300,6 +5301,8 @@ impl AccountState {
                 self.pending_poa_freezes.iter().filter(on_domain).count(),
             )
             .map_err(|e| format!("{e:?}"))?;
+        self.pending_poa_unfreezes
+            .retain(|queued| queued.domain_id != domain_id || queued.target != target);
         self.pending_poa_freezes.push(request);
         Ok(())
     }

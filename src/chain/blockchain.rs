@@ -2073,136 +2073,6 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Freeze an address in a `PoA` domain.
-    ///
-    /// Freezing may only be done in permissioned (`PoA`) domains and only on a
-    /// NAMED admin's authority - the bare `bool` that anybody could pass is
-    /// gone. The admin must be an admin of the domain in the admission
-    /// registry, or the domain's registered operator when the domain has no
-    /// admins yet. The reason digest cannot be zero - a freeze without
-    /// evidence makes the record unauditable.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the domain is not registered, is not `PoA`, if the
-    /// named admin holds no authority on it, or if the reason digest is zero.
-    pub(crate) fn freeze_poa_account(
-        &mut self,
-        domain_id: u32,
-        admin: crate::core::address::Address,
-        address: crate::core::address::Address,
-        reason_hash: [u8; 32],
-    ) -> Result<(), String> {
-        self.apply_poa_compliance_request(domain_id, admin, address, reason_hash, false)
-    }
-
-    /// The reverse of `Self::freeze_poa_account`,
-    /// with the same authority rules.
-    pub(crate) fn unfreeze_poa_account(
-        &mut self,
-        domain_id: u32,
-        admin: crate::core::address::Address,
-        address: crate::core::address::Address,
-        reason_hash: [u8; 32],
-    ) -> Result<(), String> {
-        self.apply_poa_compliance_request(domain_id, admin, address, reason_hash, true)
-    }
-
-    /// Shared body of the freeze/unfreeze pair: domain kind from the record,
-    /// named admin verified, ledger write in consensus state.
-    fn apply_poa_compliance_request(
-        &mut self,
-        domain_id: u32,
-        admin: crate::core::address::Address,
-        address: crate::core::address::Address,
-        reason_hash: [u8; 32],
-        unfreeze: bool,
-    ) -> Result<(), String> {
-        let domain = self
-            .state
-            .settlement
-            .domains
-            .get(domain_id)
-            .ok_or_else(|| format!("unknown domain {domain_id}"))?;
-        // The domain's kind is read from its record, not from the caller: a caller
-        // cannot declare its own domain "PoA" and manufacture freeze authority.
-        let kind = if matches!(domain.kind, crate::domain::ConsensusKind::PoA) {
-            crate::registry::ComplianceDomainKind::PoA
-        } else {
-            crate::registry::ComplianceDomainKind::Permissionless
-        };
-        // The named admin must actually hold authority on this domain: an
-        // admin in the admission registry, or the registered operator while
-        // the domain has no admins yet.
-        //
-        // Only a PoA domain has such authority to check. A permissionless
-        // domain has none to hold, and the compliance ledger refuses it by
-        // KIND - the refusal that says why, rather than a missing admin.
-        if kind == crate::registry::ComplianceDomainKind::PoA {
-            let admin_is_admin = self
-                .state
-                .poa_onboarding
-                .registry()
-                .is_admin(domain_id, &admin);
-            let admin_is_operator = domain.operator == Some(admin);
-            if !admin_is_admin && !admin_is_operator {
-                return Err(format!(
-                    "admin {} holds no authority on domain {domain_id}",
-                    admin.to_hex()
-                ));
-            }
-        }
-        let height = self.chain.len() as u64;
-        let result = if unfreeze {
-            self.state
-                .poa_compliance
-                .unfreeze(kind, domain_id, admin, address, reason_hash, height)
-        } else {
-            self.state.poa_compliance.freeze_suspicious(
-                kind,
-                domain_id,
-                admin,
-                address,
-                reason_hash,
-                height,
-            )
-        };
-        result.map_err(|e| format!("{e:?}"))
-    }
-
-    /// Apply the governance-queued `PoA` compliance requests,
-    /// mirroring the governance domain unfreezes: the queue is drained at
-    /// block close and each request runs the same verification path as the
-    /// direct API.
-    ///
-    /// Convenience: pub as the block-close entry for the governance
-    /// queue; both block paths in this file drain it beside the
-    /// governance domain unfreezes.
-    pub fn apply_pending_poa_compliance(&mut self) -> usize {
-        let freezes = self.state.pending_poa_freezes.clone();
-        let unfreezes = self.state.pending_poa_unfreezes.clone();
-        self.state.pending_poa_freezes.clear();
-        self.state.pending_poa_unfreezes.clear();
-        let mut applied = 0;
-        for req in freezes {
-            if self
-                .freeze_poa_account(req.domain_id, req.admin, req.target, req.reason_hash)
-                .is_ok()
-            {
-                applied += 1;
-            }
-        }
-        for req in unfreezes {
-            if self
-                .unfreeze_poa_account(req.domain_id, req.admin, req.target, req.reason_hash)
-                .is_ok()
-            {
-                applied += 1;
-            }
-        }
-        applied
-    }
-
     /// Take double-sign evidence for a later block of this node. `Ok(true)`
     /// when the pool did not hold any against the offender yet: that is what
     /// is worth relaying.
@@ -11846,6 +11716,45 @@ impl Blockchain {
             ));
         }
         Ok(())
+    }
+
+    /// The vote lock: whether this node may prevote on this chain after the
+    /// precommit it last cast, `(height, hash)`.
+    ///
+    /// A precommit says that two thirds prevoted for that checkpoint, and it
+    /// may already stand in a certificate this node has not seen. If the chain
+    /// left the checkpoint in a reorg since, a prevote for a later one here
+    /// would help a second, contradicting branch to finality, and no member
+    /// would have signed two hashes of one height: nobody could be slashed for
+    /// it. So the node stays silent. Three things end that:
+    ///
+    /// * the chain holds the checkpoint again;
+    /// * it finalized that height or a later one;
+    /// * two thirds prevoted for a later checkpoint without this node. Then
+    ///   the abandoned one cannot have its quorum, and the precommit this node
+    ///   casts, which needs that prevote quorum, moves the lock.
+    ///
+    /// # Errors
+    ///
+    /// This chain left the checkpoint and has not finalized past it.
+    pub fn check_vote_lock(&self, precommitted: Option<&(u64, String)>) -> Result<(), String> {
+        let Some((height, hash)) = precommitted else {
+            return Ok(());
+        };
+        if self.finalized_height >= *height {
+            return Ok(());
+        }
+        let held = usize::try_from(*height)
+            .ok()
+            .and_then(|index| self.chain.get(index))
+            .is_some_and(|block| block.hash == *hash);
+        if held {
+            return Ok(());
+        }
+        Err(format!(
+            "vote lock: this chain does not hold checkpoint {height} ({hash}), which this node \
+             precommitted"
+        ))
     }
 
     pub fn sign_prevote(

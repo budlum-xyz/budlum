@@ -63,6 +63,7 @@ const CALLS: &[(&str, Class)] = &[
     ("bud_duty_view", Read),
     ("bud_symbol_source", Read),
     ("build_global_header", Read),
+    ("check_vote_lock", Read),
     ("consensus", Read),
     ("domain_commitment_view", Read),
     ("drain_local_slashing_evidence", NodeLocal),

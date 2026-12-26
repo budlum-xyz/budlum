@@ -1494,11 +1494,18 @@ pub struct Node {
     /// When this node last had a precommit due and could not sign it: it asks
     /// its keys again on the retry cadence, not on every beat.
     precommit_failed_at: Option<std::time::Instant>,
+    /// The same for a prevote.
+    prevote_failed_at: Option<std::time::Instant>,
     /// Where the vote high-water marks are persisted between runs.
     ///
     /// `None` disables persistence, which is what tests and ephemeral devnet
     /// nodes want. A validator with a bonded stake should set it.
     pub vote_history_db: Option<std::path::PathBuf>,
+    /// The network whose default vote-history path is in use, if the operator
+    /// named no path.
+    vote_history_default: Option<crate::core::chain_config::Network>,
+    /// The address of the key this node votes with, read when it starts.
+    vote_key: Option<String>,
     pub identity_path: Option<std::path::PathBuf>,
     pub banned_peer_db: Option<std::path::PathBuf>,
     pub mdns_enabled: bool,
@@ -1693,15 +1700,26 @@ struct VoteHistory {
     /// rather than adopting a height some other process may have written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node: Option<String>,
+    /// The validator address whose key signed these votes.
+    ///
+    /// The marks belong to the signing key, not to the P2P identity: an
+    /// operator who replaces the identity file still signs with the same key,
+    /// and marks forgotten with the old identity let that key sign a second
+    /// hash at one height. Absent in files written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    validator: Option<String>,
 }
 
-/// Whether `history` was written by the node called `ours`.
+/// Whether `history` holds the marks of this node's own votes.
 ///
-/// Free function rather than a method so the rule is testable without a live
-/// `Node`: the rule is "an owner we can read and that is not us", and a file
-/// with no owner fails it.
-fn vote_history_was_written_by(history: &VoteHistory, ours: &str) -> bool {
-    history.node.as_deref() == Some(ours)
+/// The signing key decides where the file and this node both name one. A file
+/// without a key is judged by the P2P identity that wrote it, and a file with
+/// no owner at all says nothing about who wrote it.
+fn vote_history_is_ours(history: &VoteHistory, node: &str, validator: Option<&str>) -> bool {
+    match (history.validator.as_deref(), validator) {
+        (Some(signed_by), Some(ours)) => signed_by == ours,
+        _ => history.node.as_deref() == Some(node),
+    }
 }
 
 /// Whether signing `hash` at `height` would be equivocation.
@@ -3772,7 +3790,10 @@ impl Node {
             prevote_published: None,
             precommit_published: None,
             precommit_failed_at: None,
+            prevote_failed_at: None,
             vote_history_db: None,
+            vote_history_default: None,
+            vote_key: None,
             identity_path: None,
             banned_peer_db: None,
             mdns_enabled,
@@ -3870,6 +3891,7 @@ impl Node {
                 std::path::Path::new("data"),
                 &self.peer_id.to_base58(),
             ));
+            self.vote_history_default = Some(network);
         }
         // Kademlia poisoning: `Identify` accepts whatever a peer
         // says its listen addresses are, and the routing table used to take
@@ -4303,6 +4325,48 @@ impl Node {
             .join("vote-history.json")
     }
 
+    /// The default vote-history file of a node that holds a validator key.
+    ///
+    /// Named after the key: a new P2P identity must find the marks the key
+    /// left behind.
+    fn validator_vote_history_path(
+        network: crate::core::chain_config::Network,
+        data_dir: &std::path::Path,
+        validator: &str,
+    ) -> std::path::PathBuf {
+        data_dir
+            .join(network.name().to_lowercase())
+            .join("validators")
+            .join(validator)
+            .join("vote-history.json")
+    }
+
+    /// Bind the vote marks to the key this node votes with, and restore them.
+    ///
+    /// Under the default path the marks move to a file named after the key.
+    /// The file named after the P2P identity is still read when the key has
+    /// none yet; the next vote is written to the new place.
+    fn restore_vote_history(&mut self, vote_key: Option<String>, data_dir: &std::path::Path) {
+        self.vote_key = vote_key;
+        let of_key = match (self.vote_history_default, self.vote_key.as_deref()) {
+            (Some(network), Some(key)) => {
+                Some(Self::validator_vote_history_path(network, data_dir, key))
+            }
+            _ => None,
+        };
+        match of_key {
+            Some(path) if path.exists() => {
+                self.vote_history_db = Some(path);
+                self.load_vote_history();
+            }
+            Some(path) => {
+                self.load_vote_history();
+                self.vote_history_db = Some(path);
+            }
+            None => self.load_vote_history(),
+        }
+    }
+
     /// Restore the vote high-water marks written by a previous run.
     ///
     /// Both marks exist to stop this node signing twice at one checkpoint
@@ -4356,10 +4420,11 @@ impl Node {
         // so once, and start from zero: this node's own mark can only come from
         // this node's own votes.
         let ours = self.peer_id.to_base58();
-        if !vote_history_was_written_by(&restored, &ours) {
+        if !vote_history_is_ours(&restored, &ours, self.vote_key.as_deref()) {
             warn!(
                 path = %path.display(),
                 owner = restored.node.as_deref().unwrap_or("<unowned file>"),
+                validator = restored.validator.as_deref().unwrap_or("<not named>"),
                 ours,
                 "Vote history was not written by this node; ignoring it so a foreign mark cannot stop this validator signing"
             );
@@ -4395,6 +4460,7 @@ impl Node {
                 prevote_hash: self.last_prevote_hash.clone(),
                 precommit_hash: self.last_precommit_hash.clone(),
                 node: Some(self.peer_id.to_base58()),
+                validator: self.vote_key.clone(),
             },
         )
     }
@@ -4602,7 +4668,11 @@ impl Node {
         }
         // The prevote high-water mark now lives on `self` so it can be
         // persisted; see `load_vote_history`.
-        self.load_vote_history();
+        let vote_key = self.chain.get_vote_key_address().await;
+        self.restore_vote_history(
+            vote_key.map(|address| address.to_hex()),
+            std::path::Path::new("data"),
+        );
 
         loop {
             tokio::select! {
@@ -5055,6 +5125,9 @@ impl Node {
                             self.last_prevote_hash.as_deref(),
                             same_round_retry(prevote_retry, self.prevote_published.as_ref()),
                         )
+                        && self
+                            .prevote_failed_at
+                            .is_none_or(|at| at.elapsed() >= FINALITY_VOTE_RETRY)
                     {
                         if prevote_retry {
                             info!(
@@ -5077,10 +5150,14 @@ impl Node {
                                 checkpoint_height,
                                 agg_state.checkpoint_hash.clone(),
                                 voter_addr,
+                                self.last_precommit_hash
+                                    .clone()
+                                    .map(|hash| (self.last_precommit_height, hash)),
                             )
                             .await
                         {
                             Ok(prevote) => {
+                                self.prevote_failed_at = None;
                                 info!("Finality: voting for checkpoint height {checkpoint_height} (epoch {epoch})");
                                 // Persist the high-water mark BEFORE admitting
                                 // or gossiping the prevote so neither a mid-round
@@ -5145,7 +5222,8 @@ impl Node {
                                 }
                             }
                             Err(e) => {
-                                warn!("Failed to sign prevote: {e}");
+                                self.prevote_failed_at = Some(std::time::Instant::now());
+                                warn!("No prevote for checkpoint {checkpoint_height}: {e}");
                             }
                         }
                     }
@@ -8680,6 +8758,94 @@ mod vote_history_wiring_tests {
         assert!(first.ends_with("vote-history.json"));
     }
 
+    fn node_of_chain(tag: u8) -> super::Node {
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::ChainActor;
+        let consensus = std::sync::Arc::new(crate::consensus::pow::PoWEngine::new(1));
+        let chain = Blockchain::new(consensus, None, 45262 + u64::from(tag), None);
+        super::Node::new(ChainActor::new(chain).1).expect("node")
+    }
+
+    /// A validator that replaces its P2P identity keeps signing with the same
+    /// key, so it must keep the marks of that key. Read by the identity alone,
+    /// the marks were dropped and the key could sign a second hash at a height
+    /// it had voted at: half the bond, and the vote lock gone with it.
+    #[tokio::test]
+    async fn a_new_p2p_identity_does_not_forget_the_votes_of_its_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = || Some("aa".repeat(32));
+        for operator_path in [None, Some(dir.path().join("named.json"))] {
+            let start = |vote_key: Option<String>| {
+                let mut node = node_of_chain(0);
+                if let Some(path) = operator_path.clone() {
+                    node.vote_history_db = Some(path);
+                } else {
+                    node.vote_history_default = Some(Network::Testnet);
+                    node.vote_history_db = Some(super::Node::default_vote_history_path(
+                        Network::Testnet,
+                        dir.path(),
+                        &node.peer_id.to_base58(),
+                    ));
+                }
+                node.restore_vote_history(vote_key, dir.path());
+                node
+            };
+            let mut first = start(key());
+            assert_eq!(first.last_precommit_height, 0);
+            first.last_prevote_height = 20;
+            first.last_prevote_hash = Some("h20".into());
+            first.last_precommit_height = 10;
+            first.last_precommit_hash = Some("h10".into());
+            first.save_vote_history().expect("saved");
+
+            let again = start(key());
+            assert_ne!(first.peer_id, again.peer_id, "the identity is a new one");
+            assert_eq!(again.last_prevote_height, 20);
+            assert_eq!(again.last_prevote_hash.as_deref(), Some("h20"));
+            assert_eq!(again.last_precommit_height, 10);
+            assert_eq!(again.last_precommit_hash.as_deref(), Some("h10"));
+
+            // Another key never voted at these heights and is not held by them.
+            let other = start(Some("bb".repeat(32)));
+            assert_eq!(other.last_prevote_height, 0);
+            assert_eq!(other.last_precommit_height, 0);
+        }
+    }
+
+    /// Marks written before the file named its key are found by the identity
+    /// that wrote them, and move to the file of the key with the next vote.
+    #[tokio::test]
+    async fn marks_without_a_key_name_are_carried_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut node = node_of_chain(0);
+        let old = super::Node::default_vote_history_path(
+            Network::Testnet,
+            dir.path(),
+            &node.peer_id.to_base58(),
+        );
+        super::Node::write_vote_history_file_with_hashes(
+            &old,
+            &super::VoteHistory {
+                last_prevote_height: 8,
+                last_precommit_height: 6,
+                prevote_hash: Some("p".into()),
+                precommit_hash: Some("c".into()),
+                node: Some(node.peer_id.to_base58()),
+                validator: None,
+            },
+        )
+        .expect("written");
+        node.vote_history_default = Some(Network::Testnet);
+        node.vote_history_db = Some(old.clone());
+        node.restore_vote_history(Some("cc".repeat(32)), dir.path());
+        assert_eq!(node.last_prevote_height, 8);
+        assert_eq!(node.last_precommit_height, 6);
+        let of_key = node.vote_history_db.clone().expect("a path");
+        assert_ne!(of_key, old);
+        node.save_vote_history().expect("saved");
+        assert!(of_key.exists());
+    }
+
     /// A vote-history file that names another node must not be adopted.
     ///
     /// This is the case the default path created for real: one directory, four
@@ -8699,6 +8865,7 @@ mod vote_history_wiring_tests {
             prevote_hash: Some("aa".to_string()),
             precommit_hash: Some("aa".to_string()),
             node: Some("node-a".to_string()),
+            validator: None,
         };
         let imported = super::VoteHistory {
             last_prevote_height: 66,
@@ -8706,6 +8873,7 @@ mod vote_history_wiring_tests {
             prevote_hash: None,
             precommit_hash: None,
             node: Some("node-b".to_string()),
+            validator: None,
         };
         let legacy = super::VoteHistory {
             last_prevote_height: 66,
@@ -8713,11 +8881,12 @@ mod vote_history_wiring_tests {
             prevote_hash: None,
             precommit_hash: None,
             node: None,
+            validator: None,
         };
-        assert!(super::vote_history_was_written_by(&own_record, "node-a"));
-        assert!(!super::vote_history_was_written_by(&imported, "node-a"));
+        assert!(super::vote_history_is_ours(&own_record, "node-a", None));
+        assert!(!super::vote_history_is_ours(&imported, "node-a", None));
         assert!(
-            !super::vote_history_was_written_by(&legacy, "node-a"),
+            !super::vote_history_is_ours(&legacy, "node-a", None),
             "a file with no owner says nothing about who wrote it"
         );
         // The owner round-trips through the on-disk shape, including absence.
@@ -10005,6 +10174,7 @@ mod finality_publish_tests {
                 prevote_hash: Some("aa".to_string()),
                 precommit_hash: Some("bb".to_string()),
                 node: Some("node-a".to_string()),
+                validator: None,
             },
         )
         .unwrap();
@@ -10034,6 +10204,7 @@ mod finality_publish_tests {
                 prevote_hash: None,
                 precommit_hash: None,
                 node: Some("node-a".to_string()),
+                validator: None,
             },
         )
         .is_err());
