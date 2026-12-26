@@ -1940,6 +1940,22 @@ jobs:
             "budlum-types|crates/budlum-types/Cargo.toml|--config .quality/deny.toml"
             "mobile-core|mobile/core/Cargo.toml|--config .quality/deny.toml"
             "mobile-ffi|mobile/ffi/Cargo.toml|--config .quality/deny-mobile-ffi.toml"
+            "bud-call|crates/bud-call/Cargo.toml|--config .quality/deny.toml"
+            "bud-camera|crates/bud-camera/Cargo.toml|--config .quality/deny.toml"
+            "bud-codec|crates/bud-codec/Cargo.toml|--config .quality/deny.toml"
+            "bud-core|crates/bud-core/Cargo.toml|--config .quality/deny.toml"
+            "bud-lane|crates/bud-lane/Cargo.toml|--config .quality/deny.toml"
+            "bud-mix|crates/bud-mix/Cargo.toml|--config .quality/deny.toml"
+            "bud-origin|crates/bud-origin/Cargo.toml|--config .quality/deny.toml"
+            "bud-party|crates/bud-party/Cargo.toml|--config .quality/deny.toml"
+            "bud-app|crates/bud-app/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-circle|crates/bud-circle/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-client|crates/bud-client/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-home|crates/bud-home/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-qrv|crates/bud-qrv/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-sync|crates/bud-sync/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-web|crates/bud-web/Cargo.toml|--config .quality/deny-people.toml"
+            "end-to-end|tests/end_to_end/Cargo.toml|--config .quality/deny-people.toml"
           )
           overall=0
           for entry in "${entries[@]}"; do
@@ -1964,8 +1980,8 @@ jobs:
     # four sections, but a failure there surfaces as one red "Cargo Deny" check
     # and the reason has to be dug out of the log. Licence compatibility is a
     # legal-exposure question rather than a hygiene one, so it gets a check
-    # that says in its own name what broke. Checking all 14 manifests inside
-    # one job installs cargo-deny once instead of repeating 14 installs.
+    # that says in its own name what broke. Checking every manifest inside
+    # one job installs cargo-deny once instead of once per manifest.
     name: License Compliance (dependency licences)
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -2024,6 +2040,22 @@ jobs:
             "budlum-types|crates/budlum-types/Cargo.toml|--config .quality/deny.toml"
             "mobile-core|mobile/core/Cargo.toml|--config .quality/deny.toml"
             "mobile-ffi|mobile/ffi/Cargo.toml|--config .quality/deny-mobile-ffi.toml"
+            "bud-call|crates/bud-call/Cargo.toml|--config .quality/deny.toml"
+            "bud-camera|crates/bud-camera/Cargo.toml|--config .quality/deny.toml"
+            "bud-codec|crates/bud-codec/Cargo.toml|--config .quality/deny.toml"
+            "bud-core|crates/bud-core/Cargo.toml|--config .quality/deny.toml"
+            "bud-lane|crates/bud-lane/Cargo.toml|--config .quality/deny.toml"
+            "bud-mix|crates/bud-mix/Cargo.toml|--config .quality/deny.toml"
+            "bud-origin|crates/bud-origin/Cargo.toml|--config .quality/deny.toml"
+            "bud-party|crates/bud-party/Cargo.toml|--config .quality/deny.toml"
+            "bud-app|crates/bud-app/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-circle|crates/bud-circle/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-client|crates/bud-client/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-home|crates/bud-home/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-qrv|crates/bud-qrv/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-sync|crates/bud-sync/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-web|crates/bud-web/Cargo.toml|--config .quality/deny-people.toml"
+            "end-to-end|tests/end_to_end/Cargo.toml|--config .quality/deny-people.toml"
           )
           overall=0
           for entry in "${entries[@]}"; do
@@ -2061,6 +2093,22 @@ jobs:
             "budlum-types|crates/budlum-types/Cargo.toml|--config .quality/deny.toml"
             "mobile-core|mobile/core/Cargo.toml|--config .quality/deny.toml"
             "mobile-ffi|mobile/ffi/Cargo.toml|--config .quality/deny-mobile-ffi.toml"
+            "bud-call|crates/bud-call/Cargo.toml|--config .quality/deny.toml"
+            "bud-camera|crates/bud-camera/Cargo.toml|--config .quality/deny.toml"
+            "bud-codec|crates/bud-codec/Cargo.toml|--config .quality/deny.toml"
+            "bud-core|crates/bud-core/Cargo.toml|--config .quality/deny.toml"
+            "bud-lane|crates/bud-lane/Cargo.toml|--config .quality/deny.toml"
+            "bud-mix|crates/bud-mix/Cargo.toml|--config .quality/deny.toml"
+            "bud-origin|crates/bud-origin/Cargo.toml|--config .quality/deny.toml"
+            "bud-party|crates/bud-party/Cargo.toml|--config .quality/deny.toml"
+            "bud-app|crates/bud-app/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-circle|crates/bud-circle/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-client|crates/bud-client/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-home|crates/bud-home/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-qrv|crates/bud-qrv/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-sync|crates/bud-sync/Cargo.toml|--config .quality/deny-people.toml"
+            "bud-web|crates/bud-web/Cargo.toml|--config .quality/deny-people.toml"
+            "end-to-end|tests/end_to_end/Cargo.toml|--config .quality/deny-people.toml"
           )
           for entry in "${entries[@]}"; do
             IFS='|' read -r name manifest config <<< "$entry"

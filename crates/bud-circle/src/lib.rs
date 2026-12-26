@@ -17,6 +17,7 @@ pub mod recovery;
 pub mod report;
 pub mod share;
 pub mod shelf;
+mod signer;
 pub mod tree;
 
 pub use bud_core::sealed_volume::Hash;

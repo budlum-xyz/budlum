@@ -68,6 +68,30 @@ allow = [
 # builds for.
 confidence-threshold = 0.8
 
+# The fuzz targets link the person's side.
+#
+# cabac: preflate-rs, which writes a deflate stream again byte for byte, codes
+# its corrections with it. LGPL-3.0-or-later asks that whoever gets the program
+# can build it with another version of the library: this repository holds the
+# whole source and its lockfiles. NOTICE names it.
+[[licenses.exceptions]]
+crate = "cabac@=0.15.0"
+allow = ["LGPL-3.0-or-later"]
+
+# hpke-rs seals the keys of a circle for openmls. MPL-2.0 covers its own files,
+# which are used as published.
+[[licenses.exceptions]]
+crate = "hpke-rs@=0.8.3"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "hpke-rs-crypto@=0.8.1"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "hpke-rs-libcrux@=0.8.3"
+allow = ["MPL-2.0"]
+
 [bans]
 multiple-versions = "warn"
 deny = []

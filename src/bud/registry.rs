@@ -6881,8 +6881,8 @@ impl BudRegistry {
         keys.len()
     }
 
-    /// Ages of currently open audits: the opening epoch is the deadline
-    /// minus the class window.
+    /// Ages of currently open audits. An audit of the first placement rule
+    /// carries no opening epoch: it is the deadline minus the class window.
     #[must_use]
     pub fn open_audit_ages(&self, epoch: u64) -> Vec<u64> {
         let audit = self.params.audit_epochs();
@@ -6899,6 +6899,13 @@ impl BudRegistry {
                 ages.push(epoch.saturating_sub(a.deadline.saturating_sub(window)));
             }
         }
+        // Under the second placement rule the book holds them.
+        ages.extend(
+            self.book
+                .audits
+                .values()
+                .map(|a| epoch.saturating_sub(a.opened)),
+        );
         ages
     }
 

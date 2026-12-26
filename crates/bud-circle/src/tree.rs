@@ -7,15 +7,15 @@
 //! A device draws a signing key of its own for every circle, so two circles
 //! of one person share nothing.
 
+use crate::signer::DeviceKey;
 use bud_core::sealed_volume::Hash;
 use openmls::prelude::tls_codec::{DeserializeBytes, Serialize as _};
 use openmls::prelude::{
-    BasicCredential, Capabilities, Ciphersuite, CredentialWithKey, GroupId, KeyPackage,
-    KeyPackageIn, LeafNodeIndex, LeafNodeParameters, MlsGroup, MlsGroupCreateConfig,
+    BasicCredential, Capabilities, Ciphersuite, CredentialType, CredentialWithKey, GroupId,
+    KeyPackage, KeyPackageIn, LeafNodeIndex, LeafNodeParameters, MlsGroup, MlsGroupCreateConfig,
     MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, ProcessedMessageContent, ProtocolVersion,
     StagedWelcome, PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
 };
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::crypto::OpenMlsCrypto as _;
 use openmls_traits::signatures::Signer as _;
@@ -73,19 +73,19 @@ pub struct EpochSecrets {
 #[derive(Serialize, Deserialize)]
 struct Kept {
     circle: Option<Hash>,
-    signer: SignatureKeyPair,
+    signer: DeviceKey,
     values: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 fn keep(
     provider: &Provider,
-    signer: &SignatureKeyPair,
+    signer: &DeviceKey,
     circle: Option<Hash>,
 ) -> Result<Zeroizing<Vec<u8>>, TreeError> {
     #[derive(Serialize)]
     struct Keeping<'a> {
         circle: Option<Hash>,
-        signer: &'a SignatureKeyPair,
+        signer: &'a DeviceKey,
         values: Vec<(&'a Vec<u8>, &'a Vec<u8>)>,
     }
     let values = provider.storage().values.read().map_err(refused)?;
@@ -112,13 +112,19 @@ fn wake(bytes: &[u8]) -> Result<(Provider, Kept), TreeError> {
 }
 
 fn capabilities() -> Capabilities {
-    Capabilities::new(None, Some(&[SUITE]), None, None, None)
+    Capabilities::new(
+        None,
+        Some(&[SUITE]),
+        None,
+        None,
+        Some(&[CredentialType::Basic]),
+    )
 }
 
-fn credential(device: u32, signer: &SignatureKeyPair) -> CredentialWithKey {
+fn credential(device: u32, signer: &DeviceKey) -> CredentialWithKey {
     CredentialWithKey {
         credential: BasicCredential::new(device.to_be_bytes().to_vec()).into(),
-        signature_key: signer.to_public_vec().into(),
+        signature_key: signer.public().into(),
     }
 }
 
@@ -129,7 +135,7 @@ fn number_of(identity: &[u8]) -> Option<u32> {
 /// A device that waits to be let in.
 pub struct Joiner {
     provider: Provider,
-    signer: SignatureKeyPair,
+    signer: DeviceKey,
     /// The number it will have.
     pub device: u32,
     /// What the inviting device needs.
@@ -152,7 +158,7 @@ impl Joiner {
     /// [`TreeError::Refused`] when the device gives no randomness.
     pub fn new() -> Result<Self, TreeError> {
         let provider = Provider::new().map_err(refused)?;
-        let signer = SignatureKeyPair::new(SignatureScheme::ED25519).map_err(refused)?;
+        let signer = DeviceKey::new(&provider).map_err(refused)?;
         let device = rand::random::<u32>().max(1);
         let bundle = KeyPackage::builder()
             .leaf_node_capabilities(capabilities())
@@ -275,7 +281,7 @@ pub enum Applied {
 /// A device's side of the tree.
 pub struct Tree {
     provider: Provider,
-    signer: SignatureKeyPair,
+    signer: DeviceKey,
     group: MlsGroup,
     circle: Hash,
 }
@@ -288,7 +294,7 @@ impl Tree {
     /// [`TreeError::Refused`] when the device gives no randomness.
     pub fn found() -> Result<(Self, u32), TreeError> {
         let provider = Provider::new().map_err(refused)?;
-        let signer = SignatureKeyPair::new(SignatureScheme::ED25519).map_err(refused)?;
+        let signer = DeviceKey::new(&provider).map_err(refused)?;
         let device = rand::random::<u32>().max(1);
         let circle: Hash = rand::random();
         let config = MlsGroupCreateConfig::builder()
@@ -427,17 +433,15 @@ impl Tree {
     /// [`TreeError::Refused`] after this device was taken out.
     pub fn secrets(&self) -> Result<EpochSecrets, TreeError> {
         let one = |label: &str| -> Result<Zeroizing<Hash>, TreeError> {
-            let secret = Zeroizing::new(
-                self.group
-                    .export_secret(self.provider.crypto(), label, &self.circle, 32)
-                    .map_err(refused)?,
-            );
-            let mut out = Zeroizing::new([0; 32]);
-            if secret.len() != out.len() {
-                return Err(refused("a key of another length"));
-            }
-            out.copy_from_slice(&secret);
-            Ok(out)
+            let secret = self
+                .group
+                .export_secret(self.provider.crypto(), label, &self.circle, 32)
+                .map_err(refused)?;
+            secret
+                .as_slice()
+                .try_into()
+                .map(Zeroizing::new)
+                .map_err(|_| refused("a key of another length"))
         };
         Ok(EpochSecrets {
             epoch: self.epoch(),

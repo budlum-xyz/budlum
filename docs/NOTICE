@@ -118,6 +118,16 @@ redistributed and no single upstream repository is named here).
 
 --------------------------------------------------------------------------------
 
+Two families of dependencies of the programs on a person's own machine carry
+a licence that asks something of whoever passes the program on. No node links
+either of them.
+
+    cabac 0.15.0, through preflate-rs: LGPL-3.0-or-later. This repository
+    holds the whole source of the programs and their lockfiles, so anybody can
+    build them with another version of the library.
+    hpke-rs 0.8.3, hpke-rs-crypto 0.8.1 and hpke-rs-libcrux 0.8.3, through openmls:
+    MPL-2.0. They are used as published on crates.io.
+
 Dependencies obtained through Cargo are not vendored into this repository and
 are governed by their own licences. The permitted set is enforced in CI by the
 "License Compliance" job against the allow-list in .quality/deny.toml; a full

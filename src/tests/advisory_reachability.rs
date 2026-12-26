@@ -336,6 +336,14 @@ mod tests {
                 ".quality/deny-fuzz.toml",
                 include_str!("../../.quality/deny-fuzz.toml"),
             ),
+            (
+                ".quality/deny-people.toml",
+                include_str!("../../.quality/deny-people.toml"),
+            ),
+            (
+                ".quality/deny-mobile-ffi.toml",
+                include_str!("../../.quality/deny-mobile-ffi.toml"),
+            ),
             ("budzero/deny.toml", include_str!("../../budzero/deny.toml")),
         ] {
             assert!(
