@@ -243,6 +243,7 @@ pub mod bundle_history;
 pub mod domain_history;
 #[cfg(test)]
 pub mod intent_history;
+pub mod small_doors_history;
 pub mod swap_history;
 
 // Accounts on other chains bound through the identity door.
