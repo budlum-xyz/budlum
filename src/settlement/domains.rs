@@ -2821,10 +2821,7 @@ fn enforce_relayer_route_finality_and_ceiling(
         let prior = state
             .settlement
             .relayer_policy
-            .domain_outflow_atoms
-            .get(&dom)
-            .copied()
-            .unwrap_or(0);
+            .outflow_of(dom, state.current_block_height);
         if prior.saturating_add(amount_atoms) > econ.safe_value_outflow_ceiling_atoms {
             return Err(SettlementTxError::Refused(format!(
                 "relayer intent exceeds economic outflow ceiling on domain {dom}: {} + {} > {}",
@@ -2995,7 +2992,11 @@ pub(crate) fn execute_relayer_intent_tx(
             let transfer_key = state
                 .settlement
                 .relayer_policy
-                .ensure_delivery_transfer_unused(result.chain, &result.tx_hash)
+                .ensure_delivery_transfer_unused(
+                    result.chain,
+                    &result.tx_hash,
+                    state.current_block_height,
+                )
                 .map_err(SettlementTxError::Refused)?;
             crate::relayer::policy::verify_intent_result(
                 &state.external_roots,
@@ -3045,6 +3046,7 @@ pub(crate) fn execute_relayer_intent_tx(
                     intent_source_domain,
                     intent_target_domain,
                     u128::from(*paid_fee),
+                    state.current_block_height,
                 );
             state
                 .settlement

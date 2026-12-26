@@ -4328,6 +4328,7 @@ impl AccountState {
         // deletion is as deterministic as the index it walks; doing it lazily
         // when the registry happened to be full would make the state root
         // depend on which unrelated registration arrived first.
+        self.marketplace.prune_ended(self.current_block_height);
         let pruned = self.bns_registry.prune_expired(self.epoch_index);
         if pruned > 0 {
             tracing::info!(

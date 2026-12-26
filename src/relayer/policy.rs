@@ -607,12 +607,23 @@ pub struct RelayerPolicyRegistry {
     pub freeze_grace_blocks: BTreeMap<[u8; 32], u64>,
     /// External delivery transfers (`delivery_transfer_key(chain, tx_hash)`)
     /// already consumed to close an intent (K4-C O-C.7). Prevents one external
-    /// transfer from closing two separate intents.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub consumed_delivery_transfers: BTreeSet<[u8; 32]>,
-    /// Cumulative settled value outflow in atoms per domain (K4-C O-C.10).
+    /// transfer from closing two separate intents. Beside each stands the
+    /// height it closed one at: the delivery names its intent, and no intent
+    /// outlives [`DELIVERY_MEMORY_BLOCKS`], so an older row guards nothing.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::core::map_keys"
+    )]
+    pub consumed_delivery_transfers: BTreeMap<[u8; 32], u64>,
+    /// The window `domain_outflow_atoms` counts: the height divided by
+    /// [`crate::cross_domain::economic_guard::DEFAULT_GUARD_WINDOW_BLOCKS`].
+    #[serde(default)]
+    pub outflow_window: u64,
+    /// Settled value outflow of the window in atoms per domain (K4-C O-C.10).
     /// Checked against the universal finality certificate's
-    /// `safe_value_outflow_ceiling_atoms`.
+    /// `safe_value_outflow_ceiling_atoms`. A window like the bridge guard's:
+    /// a sum over the chain's whole life would only ever fill up.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub domain_outflow_atoms: BTreeMap<u32, u128>,
 }
@@ -620,6 +631,10 @@ pub struct RelayerPolicyRegistry {
 /// Maximum number of consumed external delivery transfer keys retained in
 /// consensus state to bound memory growth (A-F.1 / K4-C O-C.7).
 pub const MAX_CONSUMED_DELIVERY_TRANSFERS: usize = 65_536;
+
+/// How long a consumed delivery is remembered: twice what an intent may live,
+/// for the grace a frozen domain adds.
+const DELIVERY_MEMORY_BLOCKS: u64 = 2 * MAX_RELAYER_INTENT_LIFETIME_BLOCKS;
 
 /// Domain-separated canonical key for an external delivery transfer `(chain, tx_hash)`
 /// used to enforce K4-C O-C.7 (one external transfer cannot close two intents).
@@ -731,20 +746,46 @@ impl RelayerPolicyRegistry {
         &self,
         chain: ExternalChain,
         tx_hash: &str,
+        current_block: u64,
     ) -> Result<[u8; 32], String> {
         let key = delivery_transfer_key(chain, tx_hash);
-        if self.consumed_delivery_transfers.contains(&key) {
+        if self.consumed_delivery_transfers.contains_key(&key) {
             return Err(format!(
                 "relayer delivery transfer `{tx_hash}` on domain {} was already consumed by another intent",
                 chain.domain_id()
             ));
         }
-        if self.consumed_delivery_transfers.len() >= MAX_CONSUMED_DELIVERY_TRANSFERS {
+        let remembered = |at: &&u64| Self::remembers(**at, current_block);
+        if self.consumed_delivery_transfers.len() >= MAX_CONSUMED_DELIVERY_TRANSFERS
+            && self
+                .consumed_delivery_transfers
+                .values()
+                .filter(remembered)
+                .count()
+                >= MAX_CONSUMED_DELIVERY_TRANSFERS
+        {
             return Err(format!(
                 "relayer consumed delivery transfer capacity exceeded (max={MAX_CONSUMED_DELIVERY_TRANSFERS})"
             ));
         }
         Ok(key)
+    }
+
+    const fn remembers(at: u64, current_block: u64) -> bool {
+        at.saturating_add(DELIVERY_MEMORY_BLOCKS) > current_block
+    }
+
+    const fn window_of(current_block: u64) -> u64 {
+        current_block / crate::cross_domain::economic_guard::DEFAULT_GUARD_WINDOW_BLOCKS
+    }
+
+    /// What `domain` settled in the window `current_block` falls in.
+    #[must_use]
+    pub fn outflow_of(&self, domain: u32, current_block: u64) -> u128 {
+        if self.outflow_window != Self::window_of(current_block) {
+            return 0;
+        }
+        self.domain_outflow_atoms.get(&domain).copied().unwrap_or(0)
     }
 
     /// Record a consumed external delivery transfer key and accumulate
@@ -755,8 +796,17 @@ impl RelayerPolicyRegistry {
         source_domain: u32,
         target_domain: u32,
         amount_atoms: u128,
+        current_block: u64,
     ) {
-        self.consumed_delivery_transfers.insert(transfer_key);
+        self.consumed_delivery_transfers
+            .retain(|_, at| Self::remembers(*at, current_block));
+        self.consumed_delivery_transfers
+            .insert(transfer_key, current_block);
+        let window = Self::window_of(current_block);
+        if self.outflow_window != window {
+            self.outflow_window = window;
+            self.domain_outflow_atoms.clear();
+        }
         let entry = self.domain_outflow_atoms.entry(source_domain).or_insert(0);
         *entry = entry.saturating_add(amount_atoms);
         if target_domain != source_domain {
@@ -1321,10 +1371,12 @@ impl RelayerPolicyRegistry {
             }
         }
         if !self.consumed_delivery_transfers.is_empty() || !self.domain_outflow_atoms.is_empty() {
-            hasher.update(b"BDLM_RELAYER_POLICY_DELIVERY_V1");
+            hasher.update(b"BDLM_RELAYER_POLICY_DELIVERY_V2");
+            hasher.update(self.outflow_window.to_le_bytes());
             hasher.update((self.consumed_delivery_transfers.len() as u64).to_le_bytes());
-            for key in &self.consumed_delivery_transfers {
+            for (key, at) in &self.consumed_delivery_transfers {
                 hasher.update(key);
+                hasher.update(at.to_le_bytes());
             }
             hasher.update((self.domain_outflow_atoms.len() as u64).to_le_bytes());
             for (dom, atoms) in &self.domain_outflow_atoms {
@@ -1971,6 +2023,43 @@ mod tests {
             .settle_intent(intent_id, addr(9), 40, 30)
             .unwrap_err()
             .contains("bid expired"));
+    }
+
+    #[test]
+    fn deliveries_and_outflow_are_remembered_for_their_time_only() {
+        use crate::cross_domain::economic_guard::DEFAULT_GUARD_WINDOW_BLOCKS as WINDOW;
+        let chain = ExternalChain::Ethereum;
+        let mut registry = RelayerPolicyRegistry::new();
+        let key = registry
+            .ensure_delivery_transfer_unused(chain, "0x01", 5)
+            .unwrap();
+        registry.record_delivery_transfer_and_outflow(key, 1, 2, 40, 5);
+        registry.record_delivery_transfer_and_outflow([1; 32], 1, 1, 2, WINDOW - 1);
+        assert_eq!(registry.outflow_of(1, WINDOW - 1), 42);
+        assert_eq!(registry.outflow_of(2, WINDOW - 1), 40);
+        assert_eq!(registry.outflow_of(1, WINDOW), 0, "a new window");
+        let last = 5 + DELIVERY_MEMORY_BLOCKS;
+        assert!(registry
+            .ensure_delivery_transfer_unused(chain, "0x01", last - 1)
+            .is_err());
+
+        // A full table refuses while its rows are young, and takes the next
+        // delivery once they are not.
+        for n in 0..MAX_CONSUMED_DELIVERY_TRANSFERS as u64 {
+            let mut key = [9; 32];
+            key[..8].copy_from_slice(&n.to_le_bytes());
+            registry.consumed_delivery_transfers.insert(key, 6);
+        }
+        assert!(registry
+            .ensure_delivery_transfer_unused(chain, "0x02", last)
+            .is_err());
+        let next = registry
+            .ensure_delivery_transfer_unused(chain, "0x02", last + 1)
+            .unwrap();
+        registry.record_delivery_transfer_and_outflow(next, 1, 2, 7, last + 1);
+        assert_eq!(registry.outflow_of(1, last + 1), 7);
+        let left: Vec<_> = registry.consumed_delivery_transfers.keys().collect();
+        assert_eq!(left.len(), 2, "the young one of the first window and this");
     }
 
     /// Pruning settlement rows must not reopen a settled intent. Rows go
