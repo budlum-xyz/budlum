@@ -712,8 +712,12 @@ impl<'a> Shelves<'a> {
                 if ahead < WINDOW {
                     continue;
                 }
-                let behind = back(&content[whole..p], &source[..at]);
-                // A copy of the content itself ends before it starts.
+                // A copy of the content itself ends before it starts, so it
+                // is no longer than the way back to it. Looking further back
+                // would only move its end to before this window, the search
+                // with it, and read a long row of one word again and again.
+                let first = if m.source == 0 { whole.max(at) } else { whole };
+                let behind = back(&content[first..p], &source[..at]);
                 let (from, len) = (at - behind, behind + ahead);
                 let len = if m.source == 0 {
                     len.min(p - behind - from)
@@ -875,5 +879,35 @@ impl<'a> Shelves<'a> {
                 },
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A period too short for an address where a machine can read, and then
+    /// a scene where any address pays: the search never goes back.
+    #[test]
+    fn a_short_period_before_an_even_scene_is_laid_out() {
+        let mut x = 7u32;
+        let word: Vec<u8> = (0..60)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x.to_le_bytes()[1]
+            })
+            .collect();
+        for scenes in [2, 200] {
+            let content = word.repeat(scenes * SCENE / word.len());
+            let mut even = vec![false; scenes];
+            even[scenes - 1] = true;
+            let map = Shelves::new(Vec::new()).cut(&content, true, &even);
+            let fresh = map.fresh(&content);
+            assert!(fresh.len() < content.len());
+            let back = map.join(&fresh, &[], content.len() as u64);
+            assert_eq!(back, Some(content));
+        }
     }
 }

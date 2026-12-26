@@ -19,6 +19,8 @@ use budlum_core::bud::rpc::{BudRpcService, BudRpcView, BUD_RPC_METHODS};
 use budlum_core::bud::symbol_protocol::VerifiedSymbolItem;
 use budlum_core::bud::tx::BudTx;
 use budlum_core::chain::blockchain::{Blockchain, DutyView};
+use budlum_core::consensus::ldf::lanes::WorkMember;
+use budlum_core::consensus::ldf::sig::LaneKey;
 use budlum_core::consensus::pow::PoWEngine;
 use budlum_core::core::address::Address;
 use budlum_core::crypto::hpke::HpkeKeyPair;
@@ -47,6 +49,9 @@ const BEHIND: u64 = 3;
 const REST_BLOCKS: u64 = 4;
 /// What an account starts with, in atoms.
 const PURSE: u64 = 1_000_000_000_000;
+
+/// What a validator puts down, in atoms.
+const STAKE: u64 = 10_000_000_000;
 
 /// A 32-byte name.
 pub type Hash = [u8; 32];
@@ -138,6 +143,22 @@ fn refusal(reason: impl std::fmt::Display) -> Words {
 
 fn due(reason: impl std::fmt::Display) -> Words {
     format!("-32051: {reason}")
+}
+
+/// A seat in the work lane. Its key signs nothing: this chain is made by one
+/// process and locks no block.
+fn work_member() -> WorkMember {
+    WorkMember {
+        bond: u128::from(STAKE),
+        key: LaneKey::Lms {
+            public_key: vec![0; 56],
+        },
+        hcle_commitment: [0; 32],
+        last_leaf: None,
+        recent_leaves: Vec::new(),
+        work_credit: 0,
+        joined_epoch: 0,
+    }
 }
 
 fn validator(n: u8, dir: &Path) -> Result<Validator, Words> {
@@ -464,10 +485,15 @@ impl Town {
         let all: Vec<Validator> = (0..validators)
             .map(|n| validator(n, dir.path()))
             .collect::<Result<_, _>>()?;
-        for v in &all {
+        for (n, v) in all.iter().enumerate() {
             let who = Address::from(v.address);
             chain.state.add_balance(&who, PURSE);
-            chain.state.add_validator(who, 10_000_000_000);
+            chain.state.add_validator(who, STAKE);
+            // A board has members of both lanes, and neither fills it alone.
+            if n % 2 == 1 {
+                let members = &mut chain.state.settlement.work_lane.members;
+                members.insert(v.address, work_member());
+            }
         }
         let relays = all
             .iter()
