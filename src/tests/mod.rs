@@ -240,6 +240,7 @@ pub mod content_facts;
 pub mod atomic_bundle;
 pub mod bridge_history;
 pub mod bundle_history;
+pub mod domain_history;
 #[cfg(test)]
 pub mod intent_history;
 pub mod swap_history;
