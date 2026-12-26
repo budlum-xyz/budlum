@@ -215,6 +215,21 @@ impl SettlementRegistries {
             |bundles| bundles.prune(height),
         );
         crate::settlement::bundle::decide_overdue(self, height);
+        // The payment of a swap cannot be shown while its domain is frozen,
+        // and the swap does not run out on it.
+        if !self.swaps.is_empty() {
+            let frozen: std::collections::BTreeSet<u32> = self
+                .domains
+                .domains()
+                .iter()
+                .map(|domain| domain.id)
+                .filter(|id| self.domain_frozen(*id))
+                .collect();
+            self.swaps.change_if(
+                |swaps| swaps.holds_any(height, |id| frozen.contains(&id)),
+                |swaps| swaps.hold(height, |id| frozen.contains(&id)),
+            );
+        }
         self.proof_parts.sweep(height);
     }
 
@@ -500,6 +515,100 @@ impl SettlementRegistries {
         }
     }
 
+    /// What `domain` stands on at `checkpoint_height`: the commitment of its
+    /// tip, the guarantee it carries and the verdict of the certificate. Only
+    /// evidence that already existed at that height counts: a later commitment
+    /// would settle an earlier height, and one checkpoint could carry
+    /// different certificates.
+    fn domain_verdict(
+        &self,
+        domain: &crate::domain::ConsensusDomain,
+        checkpoint_height: u64,
+    ) -> (
+        Option<&crate::domain::types::DomainCommitment>,
+        crate::consensus::universal_finality::FinalityGuarantee,
+        crate::consensus::universal_finality::FinalityVerdict,
+    ) {
+        use crate::consensus::universal_finality::{
+            FinalityGuarantee, FinalityPendingReason, FinalityVerdict, FINALITY_TRUST_PERIOD_BLOCKS,
+        };
+        use crate::domain::types::DomainStatus;
+
+        let tip = (
+            domain.id,
+            domain.last_committed_height,
+            domain.last_committed_hash,
+        );
+        let evidence = if tip.1 > 0 && tip.2 != [0u8; 32] {
+            self.commitments.evidence_by(tip, checkpoint_height)
+        } else {
+            None
+        };
+        let guarantee = self.claimed_domain_finality.certify_guarantee_for_domain(
+            domain,
+            evidence,
+            FinalityGuarantee::for_domain(domain),
+        );
+        // Settlement blocks since the commitment this row stands on was
+        // accepted. A commitment the registry cannot date is as old as
+        // the chain, so it falls past the trust period instead of passing
+        // as fresh. Counted in blocks, never wall-clock time.
+        let staleness = evidence.map_or(checkpoint_height, |c| {
+            self.commitments
+                .accepted_height(c.domain_id, c.domain_height, c.sequence)
+                .map_or(checkpoint_height, |accepted| {
+                    checkpoint_height.saturating_sub(accepted)
+                })
+        });
+        let verdict = match domain.status {
+            DomainStatus::Frozen => FinalityVerdict::Refuted { code: 1 },
+            DomainStatus::Retired => FinalityVerdict::Pending {
+                reason: FinalityPendingReason::RuleNotSatisfied,
+            },
+            DomainStatus::Active if self.external_chain_stopped(domain) => {
+                FinalityVerdict::Pending {
+                    reason: FinalityPendingReason::RuleNotSatisfied,
+                }
+            }
+            DomainStatus::Active => match evidence {
+                Some(c) if c.state_root != [0u8; 32] => {
+                    if !guarantee.attestation.binds_every_commitment() {
+                        FinalityVerdict::Pending {
+                            reason: FinalityPendingReason::AttestationUnbound,
+                        }
+                    } else if guarantee.fault_tolerance_bps == 0 {
+                        FinalityVerdict::Pending {
+                            reason: FinalityPendingReason::RuleNotSatisfied,
+                        }
+                    } else if staleness > FINALITY_TRUST_PERIOD_BLOCKS {
+                        // The domain stopped bringing evidence: its last
+                        // commitment no longer carries value.
+                        FinalityVerdict::Pending {
+                            reason: FinalityPendingReason::EvidenceMissing,
+                        }
+                    } else {
+                        FinalityVerdict::Established
+                    }
+                }
+                _ => FinalityVerdict::Pending {
+                    reason: FinalityPendingReason::EvidenceMissing,
+                },
+            },
+        };
+        (evidence, guarantee, verdict)
+    }
+
+    /// Whether the certificate of `checkpoint_height` takes `domain` for
+    /// settled: no value moves over one it leaves pending or refutes.
+    pub(crate) fn is_established(
+        &self,
+        domain: &crate::domain::ConsensusDomain,
+        checkpoint_height: u64,
+    ) -> bool {
+        self.domain_verdict(domain, checkpoint_height).2
+            == crate::consensus::universal_finality::FinalityVerdict::Established
+    }
+
     /// Derive the canonical three-bucket [`crate::consensus::universal_finality::GlobalFinalityCertificate`]
     /// for `checkpoint_height` strictly from on-chain settlement state.
     ///
@@ -511,89 +620,17 @@ impl SettlementRegistries {
         &self,
         checkpoint_height: u64,
     ) -> Option<crate::consensus::universal_finality::GlobalFinalityCertificate> {
-        use crate::consensus::universal_finality::{
-            compose, DomainFinalityEntry, FinalityGuarantee, FinalityPendingReason,
-            FinalityVerdict, FINALITY_TRUST_PERIOD_BLOCKS,
-        };
-        use crate::domain::types::DomainStatus;
+        use crate::consensus::universal_finality::{compose, DomainFinalityEntry};
 
         if self.domains.is_empty() {
             return None;
         }
-        // Only evidence that already existed at this checkpoint may finalise
-        // it: reading the whole map let a later commitment settle an earlier
-        // height, so one checkpoint could carry different certificates.
-        let all_commitments = self
-            .commitments
-            .commitments_accepted_at_or_before(checkpoint_height);
         let mut entries = Vec::new();
         for domain in self.domains.domains() {
-            let base_guarantee = FinalityGuarantee::for_domain(&domain);
-            let latest_commitment =
-                if domain.last_committed_height > 0 && domain.last_committed_hash != [0u8; 32] {
-                    all_commitments.iter().find(|c| {
-                        c.domain_id == domain.id
-                            && c.domain_height == domain.last_committed_height
-                            && c.domain_block_hash == domain.last_committed_hash
-                    })
-                } else {
-                    None
-                };
-            let guarantee = self.claimed_domain_finality.certify_guarantee_for_domain(
-                &domain,
-                latest_commitment,
-                base_guarantee,
-            );
-            let (state_root, finality_proof_hash) = latest_commitment
-                .map_or(([0u8; 32], [0u8; 32]), |c| {
-                    (c.state_root, c.finality_proof_hash)
-                });
-            // Settlement blocks since the commitment this row stands on was
-            // accepted. A commitment the registry cannot date is as old as
-            // the chain, so it falls past the trust period instead of passing
-            // as fresh. Counted in blocks, never wall-clock time.
-            let staleness = latest_commitment.map_or(checkpoint_height, |c| {
-                self.commitments
-                    .accepted_height(c.domain_id, c.domain_height, c.sequence)
-                    .map_or(checkpoint_height, |accepted| {
-                        checkpoint_height.saturating_sub(accepted)
-                    })
+            let (evidence, guarantee, verdict) = self.domain_verdict(&domain, checkpoint_height);
+            let (state_root, finality_proof_hash) = evidence.map_or(([0u8; 32], [0u8; 32]), |c| {
+                (c.state_root, c.finality_proof_hash)
             });
-            let verdict = match domain.status {
-                DomainStatus::Frozen => FinalityVerdict::Refuted { code: 1 },
-                DomainStatus::Retired => FinalityVerdict::Pending {
-                    reason: FinalityPendingReason::RuleNotSatisfied,
-                },
-                DomainStatus::Active if self.external_chain_stopped(&domain) => {
-                    FinalityVerdict::Pending {
-                        reason: FinalityPendingReason::RuleNotSatisfied,
-                    }
-                }
-                DomainStatus::Active => match latest_commitment {
-                    Some(c) if c.state_root != [0u8; 32] => {
-                        if !guarantee.attestation.binds_every_commitment() {
-                            FinalityVerdict::Pending {
-                                reason: FinalityPendingReason::AttestationUnbound,
-                            }
-                        } else if guarantee.fault_tolerance_bps == 0 {
-                            FinalityVerdict::Pending {
-                                reason: FinalityPendingReason::RuleNotSatisfied,
-                            }
-                        } else if staleness > FINALITY_TRUST_PERIOD_BLOCKS {
-                            // The domain stopped bringing evidence: its last
-                            // commitment no longer carries value.
-                            FinalityVerdict::Pending {
-                                reason: FinalityPendingReason::EvidenceMissing,
-                            }
-                        } else {
-                            FinalityVerdict::Established
-                        }
-                    }
-                    _ => FinalityVerdict::Pending {
-                        reason: FinalityPendingReason::EvidenceMissing,
-                    },
-                },
-            };
             let guarantee_backing_hash = if domain.validator_set_hash != [0u8; 32] {
                 domain.validator_set_hash
             } else {

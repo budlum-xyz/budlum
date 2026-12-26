@@ -329,7 +329,10 @@ counterparty of a hash lock holds the secret and claims on the hub, so the
 hub lock times out first and the lock on the other chain later, by more than a
 claim there takes. A payment that closes a swap by its fact reaches the hub,
 proven and final, before the timeout: from that height on only the refund
-works.
+works. While the payment's domain is frozen nothing can show the payment, so
+those blocks move the end of the fact close and of the refund, by at most
+100,800 (`a_freeze_of_the_payment_domain_does_not_run_the_swap_out`). The
+secret's own timeout does not move: the lock on the other chain is set by it.
 
 ### Content facts and mirrors
 

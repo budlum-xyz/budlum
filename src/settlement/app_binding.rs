@@ -629,6 +629,14 @@ impl AppBindingRegistry {
             && self.used_messages.is_empty()
     }
 
+    /// The domains the open intents are answered on, with repeats.
+    pub(crate) fn open_domains(&self) -> impl Iterator<Item = u32> + '_ {
+        self.intents
+            .values()
+            .filter_map(|intent| self.apps.get(&intent.app_binding_id))
+            .map(|app| app.domain_key)
+    }
+
     /// The Merkle root of the payment window.
     #[must_use]
     pub fn payments_root(&self) -> [u8; 32] {

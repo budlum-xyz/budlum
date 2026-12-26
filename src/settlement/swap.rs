@@ -24,7 +24,11 @@
 //! counterparty holds it here, so the opener's lock on this hub times out
 //! first and the counterparty's lock on the other chain later, by more than
 //! a claim there takes. A payment that closes a swap by its fact has to
-//! reach the hub, proven and final, before the timeout.
+//! reach the hub, proven and final, before the timeout. While its domain is
+//! frozen no fact of it closes anything, so those blocks do not count: the
+//! refund and the fact close move by them, up to `MAX_FREEZE_GRACE_BLOCKS`.
+//! The secret's own timeout stands where it was signed, because the lock on
+//! the other chain is timed against it.
 //!
 //! A swap can carry both conditions; the first one met closes it. A swap
 //! still open at its timeout returns to the opener on request. Nothing in
@@ -41,6 +45,7 @@ use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::DomainEvent;
 use crate::domain::types::DomainId;
+use crate::relayer::policy::MAX_FREEZE_GRACE_BLOCKS;
 use crate::settlement::domains::{SettlementTxContext, SettlementTxError};
 use crate::settlement::registries::{Fact, FactId, FactKind};
 use crate::tokenomics::pool_deposit::occupancy_floor;
@@ -211,9 +216,17 @@ pub struct Swap {
     pub timeout_height: u64,
     /// The hub height it was opened at.
     pub opened_at: u64,
+    /// The blocks before its end in which the payment's domain was frozen.
+    pub frozen_blocks: u64,
 }
 
 impl Swap {
+    /// The hub height from which the opener may take the BUD back, and before
+    /// which the payment's fact closes the swap.
+    const fn ends_at(&self) -> u64 {
+        self.timeout_height.saturating_add(self.frozen_blocks)
+    }
+
     fn row(&self, id: &SwapId) -> [u8; 32] {
         let lock = self.hash_lock.map_or([0u8; 33], |h| {
             let mut tagged = [1u8; 33];
@@ -224,7 +237,7 @@ impl Swap {
         });
         let payment = self.payment.map_or([0u8; 32], |p| p.row());
         hash_fields_bytes(&[
-            b"BDLM_SWAP_ROW_V1",
+            b"BDLM_SWAP_ROW_V2",
             id,
             self.opener.as_bytes(),
             self.counterparty.as_bytes(),
@@ -233,6 +246,7 @@ impl Swap {
             &payment,
             &self.timeout_height.to_le_bytes(),
             &self.opened_at.to_le_bytes(),
+            &self.frozen_blocks.to_le_bytes(),
         ])
     }
 }
@@ -287,6 +301,31 @@ impl SwapBook {
             .iter()
             .find(|(_, swap)| swap.payment.as_ref() == Some(payment))
             .map(|(id, _)| id)
+    }
+
+    /// Whether the block `height` does not count for `swap`: it is open, and
+    /// its payment could not be shown in that block.
+    fn is_held(swap: &Swap, height: u64, frozen: &impl Fn(DomainId) -> bool) -> bool {
+        height < swap.ends_at()
+            && swap.frozen_blocks < MAX_FREEZE_GRACE_BLOCKS
+            && swap.payment.is_some_and(|p| frozen(p.domain()))
+    }
+
+    /// Whether [`Self::hold`] would move the end of any swap.
+    pub(crate) fn holds_any(&self, height: u64, frozen: impl Fn(DomainId) -> bool) -> bool {
+        self.open
+            .values()
+            .any(|swap| Self::is_held(swap, height, &frozen))
+    }
+
+    /// Move the end of every swap whose payment stands on a frozen domain by
+    /// the block `height` that ends now.
+    pub(crate) fn hold(&mut self, height: u64, frozen: impl Fn(DomainId) -> bool) {
+        for swap in self.open.values_mut() {
+            if Self::is_held(swap, height, &frozen) {
+                swap.frozen_blocks = swap.frozen_blocks.saturating_add(1);
+            }
+        }
     }
 
     fn open_count(&self, opener: &Address) -> usize {
@@ -384,7 +423,7 @@ pub fn execute_swap_tx(
                     .domains
                     .get(id)
                     .ok_or_else(|| refused(format!("unknown payment domain {id}")))?;
-                if !domain.is_active() {
+                if !domain.is_active() || state.settlement.domain_frozen(id) {
                     return Err(refused(format!("payment domain {id} is not active")));
                 }
                 // The payment's fact closes one swap. Were a second one to
@@ -451,6 +490,7 @@ pub fn execute_swap_tx(
                     payment: *payment,
                     timeout_height: *timeout_height,
                     opened_at: height,
+                    frozen_blocks: 0,
                 },
             );
             Ok(())
@@ -480,7 +520,7 @@ pub fn execute_swap_tx(
             let payment = swap
                 .payment
                 .ok_or_else(|| refused("this swap names no payment fact"))?;
-            if height >= swap.timeout_height {
+            if height >= swap.ends_at() {
                 return Err(refused("the swap timed out; only a refund closes it now"));
             }
             let record = state
@@ -501,10 +541,10 @@ pub fn execute_swap_tx(
         }
         SwapTx::Refund { id } => {
             let swap = open_swap(state, id)?;
-            if height < swap.timeout_height {
+            if height < swap.ends_at() {
                 return Err(refused(format!(
                     "the swap is refundable from height {}, now {height}",
-                    swap.timeout_height
+                    swap.ends_at()
                 )));
             }
             pay_out(state, id, swap.opener, swap.amount)
@@ -577,7 +617,8 @@ pub fn swap_json(state: &AccountState, id: &SwapId) -> serde_json::Value {
             "payment": swap.payment.map(|p| payment_json(state, id, &p)),
             "timeoutHeight": swap.timeout_height,
             "openedAt": swap.opened_at,
-            "refundable": state.current_block_height >= swap.timeout_height,
+            "refundableFrom": swap.ends_at(),
+            "refundable": state.current_block_height >= swap.ends_at(),
         },
     })
 }
@@ -815,6 +856,96 @@ mod tests {
         assert_eq!(state.get_balance(&bob), 40);
     }
 
+    /// No fact of a frozen domain closes a swap, so the counterparty that
+    /// had paid waited out the timeout before a shut door, and the opener took
+    /// the BUD back with the payment received.
+    #[test]
+    fn a_freeze_of_the_payment_domain_does_not_run_the_swap_out() {
+        use crate::settlement::binding_proof::{slot_subject, slot_value_hash};
+        let alice = Address::from([1u8; 32]);
+        let bob = Address::from([2u8; 32]);
+        let secret = vec![7u8; 32];
+        let lock: [u8; 32] = Sha256::digest(&secret).into();
+        let mut state = with_a_payment_domain(alice);
+        let subject = slot_subject(b"alice/invoice/1");
+        let value_hash = slot_value_hash(b"40 paid to alice");
+        let payment = CounterPayment::Slot {
+            domain: 3,
+            subject,
+            value_hash,
+        };
+        let id = open(&mut state, alice, bob, Some(lock), Some(payment)).unwrap();
+        let place = (FactKind::StorageSlot, subject);
+        let fact = fact_of_domain_3(&mut state, 8, place, value_hash);
+        let end_blocks = |state: &mut AccountState, from: u64, to: u64| {
+            for height in from..to {
+                state.settlement.on_block_end(height);
+            }
+            state.current_block_height = to;
+        };
+        end_blocks(&mut state, 100, 190);
+        let opened = state.settlement.root();
+        crate::settlement::domains::freeze_domain(&mut state, 3, "a rival block".into());
+        end_blocks(&mut state, 190, 300);
+        assert_ne!(state.settlement.root(), opened);
+        let claim = SwapTx::ClaimByFact {
+            id,
+            fact,
+            event: None,
+        };
+        let refused = execute_swap_tx(&mut state, &ctx(bob), &claim)
+            .expect_err("a frozen domain shows no payment");
+        assert!(refused.to_string().contains("frozen"), "{refused}");
+        // The secret keeps the time the lock on the other chain was set by.
+        let late = execute_swap_tx(&mut state, &ctx(bob), &SwapTx::Claim { id, secret })
+            .expect_err("the secret ran out at 200");
+        assert!(late.to_string().contains("timed out"), "{late}");
+        let refused = execute_swap_tx(&mut state, &ctx(alice), &SwapTx::Refund { id })
+            .expect_err("ten blocks are left to show the payment");
+        assert!(refused.to_string().contains("310"), "{refused}");
+        let vote = crate::core::account::PendingDomainUnfreeze {
+            domain_id: 3,
+            expected_validator_set_hash: [0; 32],
+            justification_hash: [1; 32],
+        };
+        let thawed = crate::settlement::domains::apply_domain_unfreezes(&mut state, &[vote]);
+        assert_eq!(thawed, [3]);
+        end_blocks(&mut state, 300, 309);
+        let mut unpaid = state.clone();
+        execute_swap_tx(&mut state, &ctx(bob), &claim).unwrap();
+        assert_eq!(state.get_balance(&bob), 40);
+        // Nobody shows it: the opener has the BUD back at the moved end.
+        end_blocks(&mut unpaid, 309, 310);
+        assert!(execute_swap_tx(&mut unpaid, &ctx(bob), &claim).is_err());
+        execute_swap_tx(&mut unpaid, &ctx(alice), &SwapTx::Refund { id }).unwrap();
+        assert_eq!(unpaid.get_balance(&alice), 100);
+    }
+
+    /// A domain that never thaws does not hold the opener's BUD for good.
+    #[test]
+    fn a_domain_that_stays_frozen_holds_a_swap_for_a_bounded_time() {
+        let alice = Address::from([1u8; 32]);
+        let bob = Address::from([2u8; 32]);
+        let mut state = with_a_payment_domain(alice);
+        let payment = CounterPayment::Event {
+            domain: 3,
+            emitter: Address::from([0xE1; 32]),
+            terms: [0x7E; 32],
+        };
+        let id = open(&mut state, alice, bob, None, Some(payment)).unwrap();
+        crate::settlement::domains::freeze_domain(&mut state, 3, "a rival block".into());
+        let last = 200 + MAX_FREEZE_GRACE_BLOCKS;
+        for height in 100..last {
+            state.settlement.on_block_end(height);
+        }
+        let refund = SwapTx::Refund { id };
+        state.current_block_height = last - 1;
+        assert!(execute_swap_tx(&mut state, &ctx(alice), &refund).is_err());
+        state.current_block_height = last;
+        execute_swap_tx(&mut state, &ctx(alice), &refund).unwrap();
+        assert_eq!(state.get_balance(&alice), 100);
+    }
+
     #[test]
     fn a_swap_open_at_its_timeout_returns_to_the_opener_and_not_before() {
         let alice = Address::from([1u8; 32]);
@@ -915,6 +1046,7 @@ mod tests {
                         payment: None,
                         timeout_height: 200,
                         opened_at: 100,
+                        frozen_blocks: 0,
                     },
                 );
             }

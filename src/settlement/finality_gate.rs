@@ -1059,6 +1059,44 @@ mod tests {
         domain
     }
 
+    /// [`domain_at`] under a finality that attests its state root, so the
+    /// certificate settles on the commitment of its tip.
+    fn mined_at(id: u32, height: u64) -> crate::domain::ConsensusDomain {
+        let mut domain = crate::domain::default_domain(
+            id,
+            crate::domain::types::ConsensusKind::PoW,
+            u64::from(id),
+            crate::domain::POW_HEADER_CHAIN_ADAPTER,
+            6,
+        );
+        domain.last_committed_height = height;
+        domain.last_committed_hash = [u8::try_from(height).expect("small"); 32];
+        domain
+    }
+
+    /// The commitment of the block [`domain_at`] puts at `height`.
+    fn commitment_at(id: u32, height: u8) -> crate::domain::types::DomainCommitment {
+        crate::domain::types::DomainCommitment {
+            domain_id: id,
+            domain_height: u64::from(height),
+            domain_block_hash: [height; 32],
+            parent_domain_block_hash: [0; 32],
+            state_root: [0xB1; 32],
+            tx_root: [0xC1; 32],
+            event_root: [0xE5; 32],
+            finality_proof_hash: [0xD1; 32],
+            consensus_kind: crate::domain::types::ConsensusKind::PoW,
+            validator_set_hash: [0; 32],
+            timestamp_ms: 1_000,
+            sequence: u64::from(height),
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
+        }
+    }
+
     /// An outage closes the value doors of a domain and its next finalized
     /// block opens them. They used to stay closed for the life of the chain.
     #[test]
@@ -1090,10 +1128,21 @@ mod tests {
         let (owner, solver) = (Address([1; 32]), Address([2; 32]));
         let mut state = crate::core::account::AccountState::new();
         for id in [41, 42] {
-            let domain = domain_at(id, 5);
+            let domain = mined_at(id, 5);
             state.settlement.domains.register(domain).expect("register");
         }
+        let show = |state: &mut crate::core::account::AccountState, domain: u32, height: u8| {
+            let row = state.settlement.domains.get_mut(domain).expect("domain");
+            row.last_committed_height = u64::from(height);
+            row.last_committed_hash = [height; 32];
+            let shown = commitment_at(domain, height);
+            let at = state.current_block_height;
+            let commitments = &mut state.settlement.commitments;
+            commitments.insert_at_height(shown, at).expect("evidence");
+        };
         state.current_block_height = 1;
+        show(&mut state, 41, 5);
+        show(&mut state, 42, 5);
         state.refresh_consensus_sentry(1_000);
         assert!(state.settlement.relayer_policy.frozen_domains.is_empty());
 
@@ -1129,13 +1178,8 @@ mod tests {
 
         // Domain 42 falls silent; 41 goes on. The doors are shut from block 20
         // to block 58, two blocks before the deadline.
-        let show = |state: &mut crate::core::account::AccountState, domain: u32, height: u8| {
-            let row = state.settlement.domains.get_mut(domain).expect("domain");
-            row.last_committed_height = u64::from(height);
-            row.last_committed_hash = [height; 32];
-        };
-        show(&mut state, 41, 6);
         state.current_block_height = 20;
+        show(&mut state, 41, 6);
         state.refresh_consensus_sentry(10_000);
         assert!(mint_door(&state, 42).is_err());
         let suspended = |state: &crate::core::account::AccountState| {
@@ -1149,8 +1193,8 @@ mod tests {
         state.current_block_height = 30;
         state.refresh_consensus_sentry(10_003);
         assert_eq!(suspended(&state), [(42, 20)], "one suspension, one start");
-        show(&mut state, 42, 6);
         state.current_block_height = 58;
+        show(&mut state, 42, 6);
         state.refresh_consensus_sentry(10_006);
         assert_eq!(mint_door(&state, 42), Ok(()));
         assert!(suspended(&state).is_empty());
@@ -1163,6 +1207,87 @@ mod tests {
         assert!(early.contains("not expired"), "{early}");
         let (_, escrow, unhonoured) = registry.expire_intent(id, 98).expect("overdue");
         assert_eq!((escrow, unhonoured.len()), (40, 1));
+    }
+
+    /// The certificate drops a domain whose last evidence is older than the
+    /// trust period, however little time the block clock says went by. No
+    /// delivery passes from that block on, and the clock stops with it.
+    #[test]
+    fn a_domain_the_certificate_drops_stops_the_clock_of_the_open_intents() {
+        use crate::consensus::universal_finality::FINALITY_TRUST_PERIOD_BLOCKS;
+        use crate::core::address::Address;
+        use crate::relayer::{PolicyEnvelope, RelayerActionKind, UserIntent};
+
+        let mut state = crate::core::account::AccountState::new();
+        for id in [41, 42] {
+            let domain = mined_at(id, 5);
+            state.settlement.domains.register(domain).expect("register");
+            let shown = commitment_at(id, 5);
+            let commitments = &mut state.settlement.commitments;
+            commitments.insert_at_height(shown, 1).expect("evidence");
+        }
+        let last = 1 + FINALITY_TRUST_PERIOD_BLOCKS;
+        let at = |state: &mut crate::core::account::AccountState, height: u64| {
+            state.current_block_height = height;
+            state.refresh_consensus_sentry(1_000);
+            state.settlement.relayer_policy.frozen_domains.clone()
+        };
+        // Nobody works on either: there is no clock to stop.
+        assert!(at(&mut state, last).is_empty());
+
+        let owner = Address([1; 32]);
+        let policy = PolicyEnvelope {
+            owner,
+            session_key: None,
+            spending_cap: 100,
+            allowed_domains: vec![],
+            requires_multisig: false,
+            requires_hsm: false,
+            expires_at_block: last + 1_000,
+        };
+        let action = RelayerActionKind::ExternalTransaction {
+            chain: crate::core::transaction::ExternalChain::Custom(42),
+            target_address: "0x00000000000000000000000000000000000000B2".into(),
+            payload_hash: [0x51; 32],
+        };
+        let hash = policy.policy_hash();
+        let end = last + 500;
+        let intent = UserIntent::new(owner, 41, 42, action, 50, end, 7, hash, Address([9; 32]));
+        let registry = &mut state.settlement.relayer_policy;
+        let id = registry
+            .submit_intent(intent, &policy, last)
+            .expect("intent");
+        registry.lock_escrow(id, 40).expect("escrow");
+        assert!(at(&mut state, last - 1).is_empty());
+        let door = |state: &crate::core::account::AccountState, height: u64| {
+            enforce_domain_not_refuted(
+                &state.settlement,
+                height,
+                ValueGate::RelayerIntentSettle,
+                42,
+            )
+        };
+        assert_eq!(door(&state, last), Ok(()));
+        assert_eq!(at(&mut state, last), [(41, last), (42, last)].into());
+        assert!(door(&state, last + 1).is_err());
+        assert_eq!(mint_door(&state, 42), Ok(()));
+
+        // Both come back with fresh evidence, 20 and 30 blocks later.
+        for (domain, height) in [(41, last + 20), (42, last + 30)] {
+            let row = state.settlement.domains.get_mut(domain).expect("domain");
+            row.last_committed_height = 6;
+            row.last_committed_hash = [6; 32];
+            let shown = commitment_at(domain, 6);
+            let commitments = &mut state.settlement.commitments;
+            commitments
+                .insert_at_height(shown, height)
+                .expect("evidence");
+            at(&mut state, height);
+        }
+        let registry = &mut state.settlement.relayer_policy;
+        assert!(registry.frozen_domains.is_empty());
+        assert!(registry.expire_intent(id, end + 29).is_err());
+        registry.expire_intent(id, end + 30).expect("overdue");
     }
 
     /// The canary book holds the quantum alarm. It never reached the Sentry:

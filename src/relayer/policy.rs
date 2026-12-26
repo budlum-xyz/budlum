@@ -915,13 +915,16 @@ impl RelayerPolicyRegistry {
         stands: impl Fn(u32) -> bool,
     ) {
         self.record_domain_freeze(domain_id, block_height);
-        let named: BTreeSet<u32> = self
-            .intents
-            .values()
-            .flat_map(|intent| [intent.source_domain, intent.target_domain])
-            .collect();
+        let named: BTreeSet<u32> = self.open_domains().collect();
         self.frozen_domains
             .retain(|id, _| stands(*id) || named.contains(id));
+    }
+
+    /// The domains the open intents deliver between, with repeats.
+    pub(crate) fn open_domains(&self) -> impl Iterator<Item = u32> + '_ {
+        self.intents
+            .values()
+            .flat_map(|intent| [intent.source_domain, intent.target_domain])
     }
 
     fn intent_has_frozen_domain(&self, intent: &UserIntent) -> bool {

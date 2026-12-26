@@ -7444,14 +7444,22 @@ impl AccountState {
 
     /// Suspend the open intents on every domain that takes no delivery from
     /// this block on, and let the clock of those on a domain that opened run
-    /// again. A closed circuit refuses a solver exactly as a frozen record
-    /// does, and nobody froze the record: without this the deadline ran on
-    /// while the solver stood at a shut door, and whoever expired the intent
-    /// after the door opened burned its bond.
+    /// again. A closed circuit, and a domain the finality certificate no longer
+    /// takes for settled, refuse a solver exactly as a frozen record does, and
+    /// nobody froze the record: without this the deadline ran on while the
+    /// solver stood at a shut door, and whoever expired the intent after the
+    /// door opened burned its bond.
     fn suspend_work_on_closed_domains(&mut self) {
         use crate::cross_domain::external::sentry::ConsensusSentry;
         let sentry = &self.bridge_state.consensus_sentry;
         let suspended = &self.settlement.relayer_policy.frozen_domains;
+        let next = self.current_block_height.saturating_add(1);
+        let worked_on: std::collections::BTreeSet<crate::domain::DomainId> = self
+            .settlement
+            .relayer_policy
+            .open_domains()
+            .chain(self.settlement.app_binding.open_domains())
+            .collect();
         let turned: Vec<(crate::domain::DomainId, bool)> = self
             .settlement
             .domains
@@ -7461,7 +7469,10 @@ impl AccountState {
                 let circuit_open = sentry
                     .domain(&ConsensusSentry::domain_key_for_id(domain.id))
                     .is_none_or(|watched| watched.circuit.accepts_settlement());
-                (domain.id, !domain.is_active() || !circuit_open)
+                let settled =
+                    !worked_on.contains(&domain.id) || self.settlement.is_established(domain, next);
+                let open = domain.is_active() && circuit_open && settled;
+                (domain.id, !open)
             })
             .filter(|(id, closed)| suspended.contains_key(id) != *closed)
             .collect();
