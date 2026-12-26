@@ -9017,7 +9017,7 @@ mod tests {
         };
         let content_key = ContentKey(sale_key);
         let capsule =
-            seal_board_capsule(&with_keys, &tag, (&key, &content_key), &mut fill).unwrap();
+            seal_board_capsule(&with_keys, &tag, (&key, &content_key), None, &mut fill).unwrap();
         let terms = GrantTerms {
             revoke_secret: &[0x46; 32],
             capsule: &capsule,
@@ -9080,7 +9080,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            open_released(&capsule, &ephemeral, &tag, &released).unwrap(),
+            open_released(&capsule, &ephemeral, &tag, &released, None).unwrap(),
             (key, content_key)
         );
         // Until a threshold reports, the seller waits.
@@ -9150,7 +9150,8 @@ mod tests {
                 .into_iter()
                 .map(|m| (m, r.board_key(&m).unwrap().kem_public.clone()))
                 .collect();
-            let capsule = seal_board_capsule(&members, &tag, (&key, &will), &mut fill).unwrap();
+            let capsule =
+                seal_board_capsule(&members, &tag, (&key, &will), None, &mut fill).unwrap();
             let terms = GrantTerms {
                 revoke_secret: &[0x46; 32],
                 capsule: &capsule,
@@ -9192,7 +9193,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            open_released(&capsule, &heir, &tag, &released).unwrap(),
+            open_released(&capsule, &heir, &tag, &released, None).unwrap(),
             (key, will.clone())
         );
         assert!(asked(&r, &tag, 90).is_err(), "it has ended");
@@ -9234,6 +9235,8 @@ mod tests {
             .map(|m| (*m, r.board_key(m).unwrap().kem_public.clone()))
             .collect();
         let content_key = ContentKey([0x99; 32]);
+        // Whoever holds the link reads; the chain never sees this secret.
+        let link = [0x4C; 32];
         let mut n = 1u8;
         let mut fill = |buf: &mut [u8]| {
             for b in buf {
@@ -9241,8 +9244,14 @@ mod tests {
                 *b = n;
             }
         };
-        let capsule =
-            seal_board_capsule(&with_keys, &tag, (&key, &content_key), &mut fill).unwrap();
+        let capsule = seal_board_capsule(
+            &with_keys,
+            &tag,
+            (&key, &content_key),
+            Some(&link),
+            &mut fill,
+        )
+        .unwrap();
         let secret = [0x46; 32];
         let policy = GrantPolicy::ONCE.with(GrantPolicy::BOARD);
         let terms = GrantTerms {
@@ -9258,7 +9267,8 @@ mod tests {
         let mut wrong = with_keys.clone();
         wrong[0].0 = addr(0x7F);
         wrong.sort_by_key(|member| member.0);
-        let stray = seal_board_capsule(&wrong, &tag, (&key, &content_key), &mut fill).unwrap();
+        let stray =
+            seal_board_capsule(&wrong, &tag, (&key, &content_key), Some(&link), &mut fill).unwrap();
         let stray_terms = GrantTerms {
             capsule: &stray,
             ..terms
@@ -9311,9 +9321,14 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            open_released(&capsule, &ephemeral, &tag, &released).unwrap(),
+            open_released(&capsule, &ephemeral, &tag, &released, Some(&link)).unwrap(),
             (key, content_key)
         );
+        // A stranger who read the tag in the chain and asked first holds the
+        // same shares and still opens nothing.
+        for guess in [None, Some(&[0; 32])] {
+            assert!(open_released(&capsule, &ephemeral, &tag, &released, guess).is_err());
+        }
 
         // Reports pay the answering members; a stranger is refused, and so
         // is the payer while the grant lives.

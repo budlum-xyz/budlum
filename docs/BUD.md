@@ -526,7 +526,7 @@ reaches it.
 |---|---|
 | membership | `RegisterBoardKey` seats a validator's X-Wing receive key; the executor reads the lane from the validator sets (an eligible staked validator is lane A, a bonded work-lane member lane B) |
 | selection | per capsule, 7 members ranked by `H(tag, HCLE epoch seed, grant tag, member)`; each lane holds 3 or 4 seats, so with threshold 5 neither lane alone rebuilds the mask |
-| capsule | a fresh 32-byte mask is split with Shamir over GF(2^8) (`key_release/shamir.rs`), each share sealed to its member, and the key package wrapped under `KDF(mask, grant tag)`; `IssueViewGrant` refuses a capsule that names other members or another threshold, or lives longer than 90 days |
+| capsule | a fresh 32-byte mask is split with Shamir over GF(2^8) (`key_release/shamir.rs`), each share sealed to its member, and the key package wrapped under `KDF(mask, grant tag)`, for a one-time view under `KDF(mask, grant tag, link secret)`; `IssueViewGrant` refuses a capsule that names other members or another threshold, or lives longer than 90 days |
 | claim | `ConsumeGrant` carries an ephemeral receive key and the release fee; a board grant is consumed once, so a `ONCE` row's second claim is refused. The executor stamps the including block's height |
 | release | a member answers `bud_boardRelease` through a relay: given the capsule, it opens its share and seals it again to the key in the final claim, then reports with `ReportRelease`; the chain has the row, the member never sees the content |
 | time lock | from `opens_at_epoch` on, members release a `TIMELOCK` capsule to whoever asks, with no claim and no fee: the key it holds opens a will that only the heirs' circle has, so nobody can take it before them |
@@ -536,7 +536,10 @@ reaches it.
 The board never sees the content or who asked. Its open risk is stated: five
 members drawn from both lanes acting together can rebuild a mask before the
 condition holds; two lanes, stake, the 90-day bound and the owner's choice are
-the mitigations. `bud_storageGetBoard` answers the selection a wallet seals to
+the mitigations. A second one: the tag and the capsule of a one-time view stand
+in the chain, so an account that is neither the owner nor the reader may claim
+it first, for the fee. It then holds shares that open nothing, because the
+link's secret never reaches the chain, and the owner issues the view again. `bud_storageGetBoard` answers the selection a wallet seals to
 and the consumption members release to.
 
 ### Polen sales

@@ -120,7 +120,7 @@ pub fn write(
         .map(Zeroizing::new)
         .map_err(|e| CircleError::State(e.to_string()))?;
     let sealed = crate::keep::lock(&key.0, WILL_TAG, &plain).ok_or(WillError::Shut)?;
-    let capsule = seal_board_capsule(members, &tag, (&name_of(&sealed), &key), &mut |out| {
+    let capsule = seal_board_capsule(members, &tag, (&name_of(&sealed), &key), None, &mut |out| {
         rand::fill(out);
     })?;
     let revoke: Zeroizing<Hash> = Zeroizing::new(rand::random());
@@ -167,7 +167,7 @@ impl Will {
     ) -> Result<BTreeMap<Hash, Vec<EpochKeys>>, WillError> {
         let bytes = |text: &str| hex::decode(text).map_err(|_| WillError::Shut);
         let capsule = Capsule::from_bytes(&bytes(&self.capsule)?).map_err(WillError::Grant)?;
-        let (name, key) = open_released(&capsule, ephemeral, &self.tag, released)?;
+        let (name, key) = open_released(&capsule, ephemeral, &self.tag, released, None)?;
         let sealed = bytes(&self.sealed)?;
         if name != name_of(&sealed) {
             return Err(WillError::Shut);

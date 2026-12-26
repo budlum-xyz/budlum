@@ -50,8 +50,11 @@ impl From<shamir::ShamirError> for BoardError {
     }
 }
 
-fn wrap_key(mask: &[u8; 32], grant_tag: &[u8; 32]) -> ChaCha20Poly1305 {
-    let mut key = hash_fields_bytes(&[BOARD_WRAP_TAG, mask, grant_tag]);
+fn wrap_key(mask: &[u8; 32], grant_tag: &[u8; 32], link: Option<&[u8; 32]>) -> ChaCha20Poly1305 {
+    let mut key = match link {
+        Some(link) => hash_fields_bytes(&[BOARD_WRAP_TAG, mask, grant_tag, link]),
+        None => hash_fields_bytes(&[BOARD_WRAP_TAG, mask, grant_tag]),
+    };
     let cipher = ChaCha20Poly1305::new(&key.into());
     key.zeroize();
     cipher
@@ -70,6 +73,13 @@ fn package(object: &ObjectKey, content_key: &ContentKey) -> [u8; KEYPKG_PLAINTEX
 /// member, and the key package wrapped under the mask. `fill` supplies the
 /// mask and the polynomial's coefficients.
 ///
+/// The capsule and its tag stand in the chain, and whoever asks the board
+/// first is answered. So a one-time view is sealed with `link`, a secret that
+/// travels to its reader outside the chain, behind the link's `#`: a stranger
+/// who asks first may use the view up, but reads nothing. `None` is for a
+/// sale, which only the buyer may claim, and for a will, whose sealed bytes
+/// only the heirs hold.
+///
 /// # Errors
 ///
 /// [`BoardError::BadKey`] for a receive key that is not X-Wing,
@@ -79,6 +89,7 @@ pub fn seal_board_capsule(
     members: &[(Address, Vec<u8>)],
     grant_tag: &[u8; 32],
     (object, content_key): (&ObjectKey, &ContentKey),
+    link: Option<&[u8; 32]>,
     fill: &mut dyn FnMut(&mut [u8]),
 ) -> Result<Capsule, BoardError> {
     let ascending = members
@@ -113,7 +124,7 @@ pub fn seal_board_capsule(
         });
     }
     let mut pt = package(object, content_key);
-    let wrapped = wrap_key(&mask, grant_tag).encrypt(
+    let wrapped = wrap_key(&mask, grant_tag, link).encrypt(
         &Nonce::default(),
         Payload {
             msg: &pt,
@@ -174,7 +185,8 @@ pub fn reseal_share(
 }
 
 /// The requester's side: open released shares with the ephemeral key,
-/// rebuild the mask and unwrap `(object, content key)`.
+/// rebuild the mask and unwrap `(object, content key)`; `link` is the secret
+/// the capsule was sealed with, if any.
 ///
 /// # Errors
 ///
@@ -185,6 +197,7 @@ pub fn open_released(
     ephemeral: &HpkeKeyPair,
     grant_tag: &[u8; 32],
     released: &[(Address, Vec<u8>)],
+    link: Option<&[u8; 32]>,
 ) -> Result<(ObjectKey, ContentKey), BoardError> {
     let Capsule::Board {
         threshold,
@@ -213,7 +226,7 @@ pub fn open_released(
         return Err(BoardError::Open);
     }
     let mut mask = shamir::combine(&shares)?;
-    let opened = wrap_key(&mask, grant_tag).decrypt(
+    let opened = wrap_key(&mask, grant_tag, link).decrypt(
         &Nonce::default(),
         Payload {
             msg: wrapped_key,

@@ -16,7 +16,10 @@
 //!   threshold, so the mask comes out only when both lanes take part.
 //! * **The shared secret** is a 32-byte mask, not the content key: the mask
 //!   is split with Shamir ([`shamir`]), each share sealed to one member, and
-//!   the key package wrapped under `KDF(mask, grant_tag)`.
+//!   the key package wrapped under `KDF(mask, grant_tag)`. A one-time view
+//!   puts the secret of its link in as well: the tag and the capsule stand in
+//!   the chain, so a stranger may ask before the reader does, and then holds
+//!   shares that open nothing.
 //! * **Release:** the requester sends `ConsumeGrant` with an ephemeral
 //!   receive key. Once the block that holds it is final under LDF, each
 //!   member opens its share and seals it again to the ephemeral key
@@ -375,8 +378,14 @@ mod tests {
             .collect();
         let object = [0x44u8; 32];
         let key = ContentKey([0x55u8; 32]);
-        let capsule =
-            seal_board_capsule(&with_keys, &grant_tag, (&object, &key), &mut stream(3)).unwrap();
+        let capsule = seal_board_capsule(
+            &with_keys,
+            &grant_tag,
+            (&object, &key),
+            None,
+            &mut stream(3),
+        )
+        .unwrap();
         check_board_capsule(&capsule, &members).unwrap();
         assert!(Capsule::from_bytes(&capsule.to_bytes()).is_ok());
 
@@ -410,7 +419,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            open_released(&capsule, &ephemeral, &grant_tag, &released[..5]).unwrap(),
+            open_released(&capsule, &ephemeral, &grant_tag, &released[..5], None).unwrap(),
             (object, key.clone())
         );
         // Every member of one lane together: below the threshold.
@@ -421,11 +430,11 @@ mod tests {
                 .cloned()
                 .collect();
             assert!(one_lane.len() < usize::from(BOARD_THRESHOLD));
-            assert!(open_released(&capsule, &ephemeral, &grant_tag, &one_lane).is_err());
+            assert!(open_released(&capsule, &ephemeral, &grant_tag, &one_lane, None).is_err());
         }
         // Another requester's key opens nothing.
         let other = HpkeKeyPair::from_seed(&[0x78; 32]).unwrap();
-        assert!(open_released(&capsule, &other, &grant_tag, &released).is_err());
+        assert!(open_released(&capsule, &other, &grant_tag, &released, None).is_err());
         // A capsule for other members is refused at the door.
         assert_eq!(
             check_board_capsule(&capsule, &members[1..]),
