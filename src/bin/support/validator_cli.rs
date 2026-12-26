@@ -10,6 +10,7 @@ use std::path::Path;
 
 use budlum_core::consensus::hash_chain_election::{self, HcleChains, HcleCommitment};
 use budlum_core::consensus::ldf::lane_tx::LaneTx;
+use budlum_core::consensus::ldf::succession::HeirCursor;
 use budlum_core::core::address::Address;
 use budlum_core::core::transaction::TransactionType;
 use budlum_core::crypto::primitives::ValidatorKeys;
@@ -277,22 +278,9 @@ pub(super) struct HeirSyncArgs {
 
 /// `bud validator heir-sync`: relay the heir's ledger to the chain.
 pub(super) fn heir_sync(rpc_url: &str, args: &HeirSyncArgs) -> Result<(), String> {
-    use budlum_core::consensus::ldf::succession::{ACC_SLOT, COUNT_SLOT};
+    use budlum_core::consensus::ldf::succession::{HeirProof, ACC_SLOT, COUNT_SLOT};
     let keys = load(&args.key_file)?;
     let (eth_rpc, ledger) = (args.eth_rpc.as_str(), args.ledger.as_str());
-    // Where the chain stands in the ledger. A node that lies about it only
-    // makes the sync one the chain refuses.
-    let status = rpc_call(rpc_url, "bud_getLaneStatus", json!([]))?;
-    let cursor_count = status
-        .get("heir_cursor_count")
-        .and_then(Value::as_u64)
-        .ok_or("the lane status names no heir cursor")?;
-    let cursor_acc: [u8; 32] = status
-        .get("heir_cursor_acc")
-        .and_then(Value::as_str)
-        .and_then(|h| hex::decode(h.trim_start_matches("0x")).ok())
-        .and_then(|b| b.try_into().ok())
-        .ok_or("the lane status names no heir cursor digest")?;
     let block_tag = format!("0x{:x}", args.heir_block);
     let block = rpc_call(eth_rpc, "eth_getBlockByNumber", json!([block_tag, false]))?;
     let root_hex = block
@@ -330,17 +318,56 @@ pub(super) fn heir_sync(rpc_url: &str, args: &HeirSyncArgs) -> Result<(), String
         }]),
     )?;
     let logs = logs.as_array().cloned().unwrap_or_default();
-    let sync = budlum_core::relayer::heir::assemble(root, &proof, &logs, cursor_count, cursor_acc)?;
-    let (count, entries) = (sync.count, sync.entries.len());
-    let sent = send_signed(
-        rpc_url,
-        &keys,
-        0,
-        args.fee,
-        TransactionType::Lane(LaneTx::HeirSync(Box::new(sync))),
-    )?;
-    println!("heir sync sent: {sent} ({entries} entries, ledger count {count})");
-    Ok(())
+    // One transaction holds few entries: send until the ledger is read.
+    loop {
+        let (cursor, marks) = heir_position(rpc_url)?;
+        let sync = budlum_core::relayer::heir::assemble(root, &proof, &logs, &cursor, &marks)?;
+        let (count, entries) = (sync.count, sync.entries.len());
+        let left = sync.rest.len();
+        // From the root itself and with nothing left out: the end.
+        let last = left == 0 && !matches!(sync.proof, HeirProof::Held);
+        let sent = send_signed(
+            rpc_url,
+            &keys,
+            0,
+            args.fee,
+            TransactionType::Lane(LaneTx::HeirSync(Box::new(sync))),
+        )?;
+        println!("heir sync sent: {sent} ({entries} entries, {left} later ones, up to ledger count {count})");
+        if last {
+            return Ok(());
+        }
+        wait_for_receipt(rpc_url, &sent)?;
+    }
+}
+
+/// Where the chain stands in the heir's ledger: its cursor and the marks it
+/// holds past it. A node that lies about them only makes the sync one the
+/// chain refuses.
+fn heir_position(rpc_url: &str) -> Result<(HeirCursor, Vec<HeirCursor>), String> {
+    let status = rpc_call(rpc_url, "bud_getLaneStatus", json!([]))?;
+    let point = |count: Option<&Value>, acc: Option<&Value>| -> Option<HeirCursor> {
+        Some(HeirCursor {
+            count: count?.as_u64()?,
+            acc: hex::decode(acc?.as_str()?.trim_start_matches("0x"))
+                .ok()?
+                .try_into()
+                .ok()?,
+        })
+    };
+    let cursor = point(
+        status.get("heir_cursor_count"),
+        status.get("heir_cursor_acc"),
+    )
+    .ok_or("the lane status names no heir cursor")?;
+    let marks = status
+        .get("heir_marks")
+        .and_then(Value::as_array)
+        .ok_or("the lane status names no heir marks")?
+        .iter()
+        .map(|mark| point(mark.get(0), mark.get(1)).ok_or("a heir mark does not decode"))
+        .collect::<Result<_, _>>()?;
+    Ok((cursor, marks))
 }
 
 /// What `bud validator heir-header` is told. The files are the SSZ answers of

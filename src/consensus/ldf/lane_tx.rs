@@ -711,6 +711,15 @@ pub fn apply(
             Ok(())
         }
         LaneTx::HeirSync(sync) => {
+            // A mark is as good as the client that proved it: with that
+            // client out of trust the chain takes nothing more from it.
+            if matches!(sync.proof, super::succession::HeirProof::Held)
+                && !heir_is_eligible(state, ctx.chain_id)
+            {
+                return Err(LaneTxError::Heir(
+                    super::succession::SuccessionError::Proof("the heir is not eligible".into()),
+                ));
+            }
             let heir_root = eligible_heir_root(state, ctx.chain_id, &sync.root_ref);
             let settlement = &mut state.settlement;
             settlement

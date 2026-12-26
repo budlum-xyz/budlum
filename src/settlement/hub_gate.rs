@@ -105,6 +105,9 @@ pub struct LaneStatusView {
     pub heir_cursor_count: u64,
     /// The digest chain over them, hex.
     pub heir_cursor_acc: String,
+    /// Points of the ledger past the cursor that earlier syncs proved, the
+    /// lowest last: the count and the digest chain, hex.
+    pub heir_marks: Vec<(u64, String)>,
     /// The sync-committee period the heir's light client follows; `None`
     /// before its first header.
     pub heir_period: Option<u64>,
@@ -151,6 +154,11 @@ pub fn lane_status(state: &AccountState, chain_id: u64, height: u64) -> LaneStat
         lane_family_shared: ldf.lane_family_shared(height),
         heir_cursor_count: succession.cursor.count,
         heir_cursor_acc: hex::encode(succession.cursor.acc),
+        heir_marks: succession
+            .marks
+            .iter()
+            .map(|mark| (mark.count, hex::encode(mark.acc)))
+            .collect(),
         heir_period: succession.client.committee.map(|(period, _)| period),
         heir_next_committee: succession.client.next.is_some(),
         heir_slot: succession.client.newest().map(|root| root.slot),

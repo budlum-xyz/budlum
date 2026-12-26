@@ -4431,8 +4431,20 @@ fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>
                     put_list(out, acc_proof);
                 }
                 HeirProof::Fake => put_u8(out, 1),
+                HeirProof::Held => put_u8(out, 2),
             }
             put_list(out, &sync.entries);
+            put_u64(out, sync.rest.len() as u64);
+            for digest in &sync.rest {
+                put_fixed(out, digest);
+            }
+            match &sync.below {
+                Some(below) => {
+                    put_u8(out, 1);
+                    put_fixed(out, below);
+                }
+                None => put_u8(out, 0),
+            }
         }
         LaneTx::HeirHeader(header) => {
             put_u8(out, 9);

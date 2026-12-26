@@ -159,7 +159,7 @@ fn half_b(subject: CheckpointSubject, signers: u8, era_start: u64) -> HalfCertif
 }
 
 fn anchor_entries(half: &HalfCertificate) -> Vec<Vec<u8>> {
-    half.entries(CHAIN, usize::MAX).unwrap()
+    half.entries(usize::MAX).unwrap()
 }
 
 /// The sync of `entries` on top of the chain's cursor.
@@ -172,6 +172,8 @@ fn sync_of(ldf: &LdfState, entries: Vec<Vec<u8>>) -> HeirSync {
         acc,
         proof: HeirProof::Fake,
         entries,
+        rest: Vec::new(),
+        below: None,
     }
 }
 
@@ -253,21 +255,21 @@ fn leak_does_not_advance_without_two_thirds_half_certificate() {
     let height = 300 * cp();
     let half = half_a(subject(&w, height, [0; 32]), 1);
     let out = replay(&mut w, anchor_entries(&half)).unwrap();
-    assert!(matches!(out[..], [EntryOutcome::Void(_)]));
+    assert_eq!(out, [EntryOutcome::Part]);
     assert_eq!(w.ldf.succession.witnessed_missed(&params()), 0);
-    // The cursor still passed the void entry.
+    // The cursor still passed the entry.
     assert_eq!(w.ldf.succession.cursor.count, 1);
 }
 
 #[test]
-fn anchor_below_two_thirds_is_void() {
+fn an_anchor_below_two_thirds_waits() {
     let mut w = world();
     open(&mut w);
     // Two of three equal weights reach two thirds; one does not.
     let half = half_a(subject(&w, 5 * cp(), [0; 32]), 2);
     let below = half_a(subject(&w, 5 * cp(), [0; 32]), 1);
     let out = replay(&mut w, anchor_entries(&below)).unwrap();
-    assert!(matches!(out[..], [EntryOutcome::Void(_)]));
+    assert_eq!(out, [EntryOutcome::Part]);
     assert!(w.ldf.succession.anchors.is_empty());
     let out = replay(&mut w, anchor_entries(&half)).unwrap();
     assert!(matches!(out[..], [EntryOutcome::Anchor { .. }]));
@@ -334,7 +336,7 @@ fn symmetric_partition_never_finalizes() {
     let mut entries = anchor_entries(&a);
     entries.extend(anchor_entries(&b));
     let out = replay(&mut w, entries).unwrap();
-    assert!(out.iter().all(|o| matches!(o, EntryOutcome::Void(_))));
+    assert!(out.iter().all(|o| *o == EntryOutcome::Part));
     assert_eq!(w.ldf.final_height, 0);
     assert_eq!(w.ldf.succession.dead, None);
     assert_eq!(w.ldf.succession.leak_view(&params()).missed, 0);
@@ -438,7 +440,7 @@ fn succession_needs_half_certificate_and_canonical_anchor() {
     // Below two thirds: no succession.
     let weak = half_a(subject(&w, height, prev), 1);
     let out = replay(&mut w, anchor_entries(&weak)).unwrap();
-    assert!(matches!(out[..], [EntryOutcome::Void(_)]));
+    assert_eq!(out, [EntryOutcome::Part]);
     assert_eq!(w.ldf.final_height, before);
     // Not on the tip: no succession.
     let off = half_a(subject(&w, height, [9; 32]), 3);
@@ -493,24 +495,251 @@ fn second_anchor_on_same_parent_is_void() {
 }
 
 #[test]
-fn multipart_anchor_counts_at_last_part() {
+fn an_anchor_in_parts_stands_what_others_write_between() {
     let mut w = world();
     open(&mut w);
     let half = half_a(subject(&w, 4 * cp(), [0; 32]), 3);
-    let parts = half.entries(CHAIN, 4_000).unwrap();
-    assert!(parts.len() > 1, "the anchor splits");
-    let last = parts.len() - 1;
-    let out = replay(&mut w, parts[..last].to_vec()).unwrap();
-    assert!(out.iter().all(|o| *o == EntryOutcome::Part));
+    let parts = half.entries(1).unwrap();
+    assert_eq!(parts.len(), 3, "one signature a part");
+    let alone = |half: &HalfCertificate, signature: usize| HalfCertificate {
+        signatures: vec![half.signatures[signature].clone()],
+        ..half.clone()
+    };
+    // Between two parts, for the price of a write each: a repeated part, the
+    // same subject with another member's signature altered, a subject with no
+    // signature, bytes that decode to nothing, and ten more subjects.
+    let mut forged = alone(&half, 1);
+    forged.signatures[0].signature[40] ^= 1;
+    let empty = HalfCertificate {
+        signatures: Vec::new(),
+        ..half.clone()
+    };
+    let mut entries = vec![parts[0].clone(), parts[0].clone()];
+    entries.extend(anchor_entries(&forged));
+    entries.extend(anchor_entries(&empty));
+    entries.push(vec![1, 2, 3]);
+    for height in 5..15 {
+        let mut other = alone(&half, 0);
+        other.subject.height = height * cp();
+        entries.extend(anchor_entries(&other));
+    }
+    let out = replay(&mut w, entries).unwrap();
+    assert_eq!(out[0], EntryOutcome::Part);
+    assert!(out[1..].iter().all(|o| matches!(o, EntryOutcome::Void(_))));
+    let gathering = |w: &World| {
+        let section = w.ldf.succession.section.as_ref().unwrap();
+        section.gathering.0.clone()
+    };
+    assert_eq!(gathering(&w).len(), 1);
     assert!(w.ldf.succession.anchors.is_empty());
-    let out = replay(&mut w, parts[last..].to_vec()).unwrap();
+
+    // A member that signs one subject after another fills no more than the
+    // room there is.
+    let mut full = world();
+    open(&mut full);
+    let spam = (5..20)
+        .flat_map(|height| anchor_entries(&half_a(subject(&full, height * cp(), [0; 32]), 1)))
+        .collect();
+    replay(&mut full, spam).unwrap();
+    assert_eq!(gathering(&full).len(), 8);
+
+    // The last part completes it, whatever the order.
+    let out = replay(&mut w, vec![parts[2].clone()]).unwrap();
     assert!(matches!(out[..], [EntryOutcome::Anchor { .. }]));
-    assert_eq!(w.ldf.succession.anchors.len(), 1);
+    let anchors = &w.ldf.succession.anchors;
+    assert_eq!(anchors.len(), 1);
     assert_eq!(
-        w.ldf.succession.anchors[0].sequence,
-        parts.len() as u64,
+        anchors[0].sequence, w.ldf.succession.cursor.count,
         "the anchor sits at its last part"
     );
+    assert!(gathering(&w).is_empty());
+}
+
+/// A lone member that signs subject after subject pushes out its own, not the
+/// anchor most of the lane is behind.
+#[test]
+fn the_lightest_gathering_anchor_goes_first() {
+    use crate::consensus::ldf::succession::{AnchorRules, GatheringAnchors};
+    let mut w = world();
+    w.lanes = lanes_with_window(6, WINDOW);
+    let dead = std::collections::BTreeSet::new();
+    let rules = AnchorRules {
+        chain_id: CHAIN,
+        tip: (0, [0; 32]),
+        lane_a: &w.lanes.a,
+        lane_b: &w.lanes.b,
+        dead_schemes: &dead,
+    };
+    let mut gathering = GatheringAnchors::default();
+    let mut add = |half| gathering.add(half, &rules, |_, _| true);
+    let honest = half_a(subject(&w, cp(), [0; 32]), 3);
+    assert_eq!(add(honest.clone()), Ok(None));
+    for height in 2..20 {
+        assert_eq!(
+            add(half_a(subject(&w, height * cp(), [0; 32]), 1)),
+            Ok(None)
+        );
+    }
+    let mut rest = half_a(honest.subject, 6);
+    rest.signatures.drain(..3);
+    let whole = add(rest).unwrap().expect("the first three were kept");
+    assert_eq!(whole.signatures.len(), 6);
+}
+
+/// The digests of `entries`, as [`HeirSync::rest`] carries them.
+fn digests(entries: &[Vec<u8>]) -> Vec<[u8; 32]> {
+    use crate::consensus::ldf::succession::keccak;
+    entries.iter().map(|entry| keccak(entry)).collect()
+}
+
+/// Two entries of the ledger's largest size fit no transaction together, and
+/// anybody can write them in one block of the heir. The chain once took only
+/// syncs that carry every entry up to the ledger's count: with no root of the
+/// heir between the two, its cursor would never have moved again.
+#[test]
+fn a_ledger_ahead_of_one_transaction_is_replayed_in_steps() {
+    let mut w = world();
+    open(&mut w);
+    let half = half_a(subject(&w, cp(), [0; 32]), 3);
+    let mut entries = vec![vec![0xF0; 120_000]; 2];
+    entries.extend(anchor_entries(&half));
+    let whole = sync_of(&w.ldf, entries.clone());
+    for next in 0..entries.len() {
+        let step = HeirSync {
+            entries: vec![entries[next].clone()],
+            rest: digests(&entries[next + 1..]),
+            ..whole.clone()
+        };
+        // An entry that is not the ledger's next one, or a digest left out.
+        let mut skipped = step.clone();
+        skipped.entries[0][5] ^= 1;
+        assert_eq!(
+            w.ldf
+                .apply_heir_sync(&skipped, CHAIN, None, &mut w.work)
+                .unwrap_err(),
+            SuccessionError::AccMismatch
+        );
+        if let Some(last) = step.rest.len().checked_sub(1) {
+            let mut short = step.clone();
+            short.rest.truncate(last);
+            assert!(matches!(
+                w.ldf.apply_heir_sync(&short, CHAIN, None, &mut w.work),
+                Err(SuccessionError::Gap { .. })
+            ));
+            let bare = HeirSync {
+                entries: Vec::new(),
+                rest: digests(&entries[next..]),
+                ..step.clone()
+            };
+            assert_eq!(
+                w.ldf.apply_heir_sync(&bare, CHAIN, None, &mut w.work),
+                Err(SuccessionError::NoProgress)
+            );
+        }
+        let out = w
+            .ldf
+            .apply_heir_sync(&step, CHAIN, None, &mut w.work)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(w.ldf.succession.cursor.count, next as u64 + 1);
+        assert_eq!(
+            w.ldf.succession.anchors.is_empty(),
+            next + 1 < entries.len()
+        );
+    }
+    assert_eq!(w.ldf.succession.cursor.acc, whole.acc);
+}
+
+/// A ledger so far ahead that the digests alone fill no transaction is walked
+/// down from its proved count, and read from the marks that leaves.
+#[test]
+fn a_ledger_ahead_of_every_transaction_is_walked_down() {
+    let mut w = world();
+    open(&mut w);
+    let entries: Vec<Vec<u8>> = (0..1_000u32).map(|n| n.to_le_bytes().to_vec()).collect();
+    let mut chain = vec![[0u8; 32]];
+    for entry in &entries {
+        chain.push(heir_acc(chain.last().unwrap(), entry));
+    }
+    let whole = sync_of(&w.ldf, entries.clone());
+    let walk = |proof: HeirProof, from: usize, to: usize| HeirSync {
+        count: from as u64,
+        acc: chain[from],
+        proof,
+        entries: Vec::new(),
+        rest: digests(&entries[to..from]),
+        below: Some(chain[to]),
+        ..whole.clone()
+    };
+    let apply = |w: &mut World, sync: &HeirSync| {
+        let before = w.ldf.succession.clone();
+        let out = w.ldf.apply_heir_sync(sync, CHAIN, None, &mut w.work);
+        if out.is_err() {
+            assert_eq!(before, w.ldf.succession, "a refused sync moves nothing");
+        }
+        out
+    };
+    let marks =
+        |w: &World| -> Vec<u64> { w.ldf.succession.marks.iter().map(|m| m.count).collect() };
+
+    // Too few steps for a free relay, down to the cursor, onto a point that is
+    // not the ledger's, and from a mark nobody proved.
+    for refused in [
+        walk(HeirProof::Fake, 1_000, 745),
+        walk(HeirProof::Fake, 1_000, 0),
+    ] {
+        assert_eq!(apply(&mut w, &refused), Err(SuccessionError::Walk));
+    }
+    let mut elsewhere = walk(HeirProof::Fake, 1_000, 700);
+    elsewhere.below = Some([9; 32]);
+    assert_eq!(apply(&mut w, &elsewhere), Err(SuccessionError::AccMismatch));
+    let unproved = walk(HeirProof::Held, 1_000, 700);
+    assert!(matches!(
+        apply(&mut w, &unproved),
+        Err(SuccessionError::Proof(_))
+    ));
+
+    let root = w.ldf.succession.digest();
+    assert_eq!(
+        apply(&mut w, &walk(HeirProof::Fake, 1_000, 700)),
+        Ok(vec![])
+    );
+    assert_ne!(
+        root,
+        w.ldf.succession.digest(),
+        "the state root holds a mark"
+    );
+    // Lower by a few entries only, or from the mark's own count but not it.
+    assert_eq!(
+        apply(&mut w, &walk(HeirProof::Fake, 1_000, 500)),
+        Err(SuccessionError::Walk)
+    );
+    let mut other = walk(HeirProof::Held, 700, 400);
+    other.acc = [7; 32];
+    assert!(matches!(
+        apply(&mut w, &other),
+        Err(SuccessionError::Proof(_))
+    ));
+    assert_eq!(apply(&mut w, &walk(HeirProof::Held, 700, 60)), Ok(vec![]));
+    assert_eq!(marks(&w), [700, 60]);
+
+    // Entries against the lowest mark; passing it uncovers the one above.
+    let read = |from: usize, to: usize, up_to: usize| HeirSync {
+        count: up_to as u64,
+        acc: chain[up_to],
+        proof: HeirProof::Held,
+        entries: entries[from..to].to_vec(),
+        rest: digests(&entries[to..up_to]),
+        below: None,
+        ..whole.clone()
+    };
+    assert_eq!(apply(&mut w, &read(0, 40, 60)).unwrap().len(), 40);
+    assert_eq!(marks(&w), [700, 60]);
+    assert_eq!(apply(&mut w, &read(40, 60, 60)).unwrap().len(), 20);
+    assert_eq!(marks(&w), [700]);
+    assert_eq!(apply(&mut w, &read(60, 124, 700)).unwrap().len(), 64);
+    assert_eq!(w.ldf.succession.cursor.count, 124);
+    assert_eq!(w.ldf.succession.cursor.acc, chain[124]);
 }
 
 #[test]
@@ -821,8 +1050,8 @@ fn light_client_accepts_succession_only_with_canonical_proof() {
     let half = half_a(subject(&w, cp(), w.ldf.last_certificate), 3);
     let entries = anchor_entries(&half);
     let proof = SuccessionProof {
-        half: half.clone(),
-        part_bytes: u32::MAX,
+        subject: half.subject.clone(),
+        lane: half.lane,
         sync: sync_of(&w.ldf, entries.clone()),
     };
     let verified = verify_succession(&trust, &proof).expect("the canonical proof is taken");
@@ -853,7 +1082,7 @@ fn light_client_accepts_succession_only_with_canonical_proof() {
     assert!(err.contains("heir ledger proof"), "{err}");
 
     // A real proof form against no trusted heir root.
-    let mut evm = proof;
+    let mut evm = proof.clone();
     evm.sync.proof = HeirProof::Evm {
         account_proof: Vec::new(),
         count_proof: Vec::new(),
@@ -866,21 +1095,53 @@ fn light_client_accepts_succession_only_with_canonical_proof() {
     let thin = half_a(subject(&w, cp(), w.ldf.last_certificate), 1);
     let thin_proof = SuccessionProof {
         sync: sync_of(&w.ldf, anchor_entries(&thin)),
-        half: thin,
-        part_bytes: u32::MAX,
+        subject: thin.subject,
+        lane: thin.lane,
     };
     let err = verify_succession(&trust, &thin_proof).expect_err("one signer of three");
-    assert!(err.contains("half certificate"), "{err}");
+    assert!(err.contains("two thirds"), "{err}");
 
     // A half certificate that does not extend the client's tip.
     let stray = half_a(subject(&w, cp(), [0xEE; 32]), 3);
     let stray_proof = SuccessionProof {
         sync: sync_of(&w.ldf, anchor_entries(&stray)),
-        half: stray,
-        part_bytes: u32::MAX,
+        subject: stray.subject,
+        lane: stray.lane,
     };
     let err = verify_succession(&trust, &stray_proof).expect_err("another parent");
     assert!(err.contains("does not extend"), "{err}");
+
+    // Another checkpoint on the same parent that the ledger holds first is the
+    // canonical one, whichever the proof names.
+    let rival = half_a(subject(&w, 2 * cp(), w.ldf.last_certificate), 3);
+    let mut both = anchor_entries(&rival);
+    both.extend(entries.clone());
+    let second = SuccessionProof {
+        sync: sync_of(&w.ldf, both),
+        ..proof.clone()
+    };
+    let err = verify_succession(&trust, &second).expect_err("the second on one parent");
+    assert!(err.contains("first"), "{err}");
+
+    // In parts, with entries between and after them: the client stops at the
+    // part that completes the anchor, and reads on from there.
+    let parts = half.entries(1).unwrap();
+    let ledger = vec![
+        parts[0].clone(),
+        vec![0xF0, 1],
+        parts[2].clone(),
+        vec![0xF0, 2],
+    ];
+    let mut parted = SuccessionProof {
+        sync: sync_of(&w.ldf, ledger.clone()),
+        ..proof.clone()
+    };
+    parted.sync.rest = digests(&ledger[3..]);
+    parted.sync.entries.truncate(3);
+    let verified = verify_succession(&trust, &parted).expect("two parts of three");
+    assert_eq!((verified.sequence, verified.cursor.count), (3, 3));
+    let after = ledger[..3].iter().fold([0; 32], |acc, e| heir_acc(&acc, e));
+    assert_eq!(verified.cursor.acc, after);
 }
 
 /// An entry the proof leaves out, or carries out of order, is caught
@@ -897,8 +1158,8 @@ fn light_client_rejects_skipped_heir_entry() {
     let mut entries = vec![vec![0xF0, 1], vec![0xF0, 2]];
     entries.extend(anchor_entries(&half));
     let full = SuccessionProof {
-        half,
-        part_bytes: u32::MAX,
+        subject: half.subject,
+        lane: half.lane,
         sync: sync_of(&w.ldf, entries),
     };
     assert!(verify_succession(&trust, &full).is_ok());
@@ -911,18 +1172,18 @@ fn light_client_rejects_skipped_heir_entry() {
     let mut skipped = full.clone();
     skipped.sync.entries.remove(0);
     let err = verify_succession(&trust, &skipped).expect_err("a skipped entry");
-    assert!(err.contains("skipped"), "{err}");
+    assert!(err.contains("gap"), "{err}");
 
     // The count adjusted to the shorter list: the digest chain breaks.
     skipped.sync.count -= 1;
     let err = verify_succession(&trust, &skipped).expect_err("a skipped entry");
-    assert!(err.contains("do not replay"), "{err}");
+    assert!(err.contains("do not chain"), "{err}");
 
     // Two entries swapped.
     let mut swapped = full.clone();
     swapped.sync.entries.swap(0, 1);
     let err = verify_succession(&trust, &swapped).expect_err("reordered entries");
-    assert!(err.contains("do not replay"), "{err}");
+    assert!(err.contains("do not chain"), "{err}");
 
     // A client further along than the proof.
     let ahead = crate::light_client::succession::SuccessionTrust {
@@ -933,7 +1194,7 @@ fn light_client_rejects_skipped_heir_entry() {
         ..trust.clone()
     };
     let err = verify_succession(&ahead, &full).expect_err("behind the cursor");
-    assert!(err.contains("behind"), "{err}");
+    assert!(err.contains("does not move"), "{err}");
 }
 
 /// The RPC reads the grade, each lane's state, one-lane mode, the
@@ -1003,8 +1264,8 @@ fn light_client_verifies_return_over_joint_run() {
     let half = half_a(subject(&w, last.0 + cp(), last.1), 3);
     let proof = SuccessionProof {
         sync: sync_of(&w.ldf, anchor_entries(&half)),
-        half,
-        part_bytes: u32::MAX,
+        subject: half.subject,
+        lane: half.lane,
     };
     let ret = verify_return(&trust, &joint, &proof).expect("the return");
     assert_eq!((ret.from, ret.to), (cp(), last.0));

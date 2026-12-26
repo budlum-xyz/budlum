@@ -10,10 +10,11 @@
 //! 2. the entries the proof carries continue the client's cursor without a
 //!    gap: replayed from the cursor, they give exactly that `count` and
 //!    `acc`, so a skipped or reordered entry is refused;
-//! 3. the half certificate's anchor parts sit among those entries, in order;
-//! 4. the half certificate extends the client's last certificate, binds the
-//!    lane sets the client holds and carries two thirds of its lane's live
-//!    weight over the floor of live members.
+//! 3. the anchor entries among them add up to two thirds of the lane's live
+//!    weight over the checkpoint, before those of any other checkpoint on the
+//!    same parent do;
+//! 4. the checkpoint extends the client's last certificate and binds the lane
+//!    sets the client holds, over the floor of live members.
 //!
 //! A half certificate without its ledger proof is never a succession: the
 //! same signatures, outside the ledger, are no finality at all.
@@ -34,12 +35,13 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::consensus::ldf::certificate::CheckpointSubject;
 use crate::consensus::ldf::heir::HeirConfig;
 use crate::consensus::ldf::lanes::LaneSet;
 use crate::consensus::ldf::params::LdfParams;
 use crate::consensus::ldf::sig::Lane;
 use crate::consensus::ldf::succession::{
-    heir_acc, verify_heir_log, HalfCertificate, HeirCursor, HeirSync,
+    anchor_part, heir_acc, verify_heir_log, AnchorRules, GatheringAnchors, HeirCursor, HeirSync,
 };
 use crate::consensus::universal_finality::co_finality::FinalityGrade;
 
@@ -70,11 +72,11 @@ pub struct SuccessionTrust<'a> {
 /// A succession as a node exports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuccessionProof {
-    /// The one-lane half certificate.
-    pub half: HalfCertificate,
-    /// The part size its anchor was written with.
-    pub part_bytes: u32,
-    /// The heir ledger's proof and every entry after the client's cursor.
+    /// The checkpoint the surviving lane anchored.
+    pub subject: CheckpointSubject,
+    /// That lane.
+    pub lane: Lane,
+    /// The ledger entries that anchor it, with their proof.
     pub sync: HeirSync,
 }
 
@@ -93,7 +95,8 @@ pub struct VerifiedSuccession {
     pub sequence: u64,
     /// The grade: always [`FinalityGrade::Succession`].
     pub grade: FinalityGrade,
-    /// The client's cursor after the proof's entries.
+    /// The client's cursor after the anchor. What the ledger holds past it is
+    /// the next proof's.
     pub cursor: HeirCursor,
 }
 
@@ -106,86 +109,54 @@ pub fn verify_succession(
     trust: &SuccessionTrust<'_>,
     proof: &SuccessionProof,
 ) -> Result<VerifiedSuccession, String> {
-    let sync = &proof.sync;
+    let SuccessionProof {
+        subject,
+        lane,
+        sync,
+    } = proof;
     // 2. No gap: the entries continue the cursor exactly.
-    let added = sync
-        .count
-        .checked_sub(trust.cursor.count)
-        .ok_or("the ledger proof is behind the client's cursor")?;
-    if usize::try_from(added).ok() != Some(sync.entries.len()) {
-        return Err(format!(
-            "the proof carries {} entries for {added} ledger positions: an entry is skipped",
-            sync.entries.len()
-        ));
-    }
-    let acc = sync
-        .entries
-        .iter()
-        .fold(trust.cursor.acc, |acc, entry| heir_acc(&acc, entry));
-    if acc != sync.acc {
-        return Err("the entries do not replay to the ledger's digest".into());
-    }
+    sync.follow(&trust.cursor).map_err(|e| e.to_string())?;
     // 1. The ledger itself, against the heir root the client trusts.
     verify_heir_log(sync, trust.heir, trust.heir_root, trust.chain_id)
         .map_err(|e| format!("the heir ledger proof: {e:?}"))?;
-    // 3. The anchor's parts, in order, among the entries.
-    let half = &proof.half;
-    let parts = half.entries(
-        trust.chain_id,
-        usize::try_from(proof.part_bytes).unwrap_or(usize::MAX),
-    )?;
-    let first = sync
-        .entries
-        .windows(parts.len().max(1))
-        .position(|window| window == parts.as_slice())
-        .ok_or("the half certificate is not anchored in the ledger entries")?;
-    let sequence = trust
-        .cursor
-        .count
-        .saturating_add((first + parts.len()) as u64);
-    // 4. The half certificate itself.
-    let subject = &half.subject;
-    let params = LdfParams::for_chain(trust.chain_id);
-    let floor = LdfParams::min_live_lane_members(trust.chain_id);
-    if subject.chain_id != trust.chain_id || subject.policy_id != params.finality_policy_id {
-        return Err("the half certificate names another chain or policy".into());
-    }
-    if subject.prev_certificate != trust.prev_certificate || subject.height <= trust.tip_height {
-        return Err("the half certificate does not extend the client's last certificate".into());
-    }
-    if subject.lane_set_roots.lane_a != trust.lane_a.root()
-        || subject.lane_set_roots.lane_b != trust.lane_b.root()
-    {
-        return Err("the half certificate binds other lane sets".into());
-    }
-    let set = match half.lane {
-        Lane::A => trust.lane_a,
-        Lane::B => trust.lane_b,
+    // 4. What the anchor extends and who may sign it.
+    let rules = AnchorRules {
+        chain_id: trust.chain_id,
+        tip: (trust.tip_height, trust.prev_certificate),
+        lane_a: trust.lane_a,
+        lane_b: trust.lane_b,
+        dead_schemes: trust.dead_schemes,
     };
-    let live = set.live_view(subject.height, trust.dead_schemes);
-    let live_members = live.members.values().filter(|m| m.weight > 0).count();
-    crate::core::constitution::guard::check_lane_counted(live_members, floor)
-        .map_err(|e| format!("the signing lane: {e:?}"))?;
-    crate::consensus::ldf::certificate::verify_lane(
-        half.lane,
-        &live,
-        subject.height,
-        &subject.message(half.lane),
-        &half.signatures,
-        LaneSet::reaches_two_thirds,
-    )
-    .map_err(|e| format!("the half certificate: {e:?}"))?;
-    Ok(VerifiedSuccession {
-        height: subject.height,
-        digest: half.digest(),
-        lane: half.lane,
-        sequence,
-        grade: FinalityGrade::Succession,
-        cursor: HeirCursor {
-            count: sync.count,
-            acc: sync.acc,
-        },
-    })
+    rules.live(subject, *lane).map_err(str::to_string)?;
+    // 3. The first anchor of the lane the ledger completes, counted as the
+    // hub counts it: the signatures of each entry add up over their subject.
+    let mut gathering = GatheringAnchors::default();
+    let mut cursor = trust.cursor.clone();
+    for entry in &sync.entries {
+        cursor = HeirCursor {
+            count: cursor.count.saturating_add(1),
+            acc: heir_acc(&cursor.acc, entry),
+        };
+        let Some(part) = anchor_part(entry).filter(|part| part.lane == *lane) else {
+            continue;
+        };
+        // An entry the hub would void is void here.
+        let Ok(Some(half)) = gathering.add(part, &rules, |_, _| true) else {
+            continue;
+        };
+        if half.subject != *subject {
+            return Err("the ledger anchors another checkpoint on the same parent first".into());
+        }
+        return Ok(VerifiedSuccession {
+            height: subject.height,
+            digest: half.digest(),
+            lane: *lane,
+            sequence: cursor.count,
+            grade: FinalityGrade::Succession,
+            cursor,
+        });
+    }
+    Err("the checkpoint is not anchored in the ledger entries with two thirds of its lane".into())
 }
 
 /// A return the client accepted.

@@ -213,7 +213,6 @@ fn verify_lane_with(
     quorum: &dyn Fn(&LaneSet, &BTreeSet<[u8; 32]>) -> bool,
 ) -> Result<Vec<([u8; 32], u64)>, CertificateError> {
     let mut seen = BTreeSet::new();
-    let mut leaves = Vec::new();
     for a in attestations {
         if !seen.insert(a.member) {
             return Err(CertificateError::DuplicateSigner {
@@ -232,17 +231,6 @@ fn verify_lane_with(
                 lane,
                 member: a.member,
             })?;
-        // The LMS leaves of the work lane feed its once-only leaf record; a
-        // BUDL leaf, and a lane A member's LMS standby leaf, is pinned by its
-        // slot and needs none.
-        if lane == Lane::B && matches!(member.key, super::sig::LaneKey::Lms { .. }) {
-            leaves.extend(
-                member
-                    .key
-                    .lane_leaf(height, super::sig::LaneRole::Finality)
-                    .map(|leaf| (a.member, leaf)),
-            );
-        }
     }
     let signed = set.weight_of(seen.iter());
     if !quorum(set, &seen) {
@@ -252,7 +240,30 @@ fn verify_lane_with(
             total: set.total_weight(),
         });
     }
-    Ok(leaves)
+    Ok(lms_leaves(lane, set, height, attestations))
+}
+
+/// The one-time leaves the verified `attestations` spent. The LMS leaves of
+/// the work lane feed its once-only leaf record; a BUDL leaf, and a lane A
+/// member's LMS standby leaf, is pinned by its slot and needs none.
+pub(super) fn lms_leaves(
+    lane: Lane,
+    set: &LaneSet,
+    height: u64,
+    attestations: &[LaneAttestation],
+) -> Vec<([u8; 32], u64)> {
+    if lane != Lane::B {
+        return Vec::new();
+    }
+    attestations
+        .iter()
+        .filter_map(|a| {
+            let key = &set.get(&a.member)?.key;
+            matches!(key, super::sig::LaneKey::Lms { .. })
+                .then(|| key.lane_leaf(height, super::sig::LaneRole::Finality))?
+                .map(|leaf| (a.member, leaf))
+        })
+        .collect()
 }
 
 impl LdfCertificate {

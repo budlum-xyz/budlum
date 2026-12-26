@@ -14,7 +14,10 @@
 //! checks against the heir's finalized state root, and whose entries it
 //! replays in order, each with its data, recomputing the digest chain. An
 //! entry that is left out, or whose data is missing, is refused with the
-//! whole sync.
+//! whole sync. Anybody writes to the ledger, and a transaction holds a
+//! hundred and sixty kilobytes: a sync names the entries it has no room for
+//! by their digests, and leaves them to the next one
+//! ([`HeirSync::rest`], [`HeirSync::below`]).
 //!
 //! - An **anchor** (`0x01`) is a half certificate: one lane's two-thirds
 //!   signature set over a checkpoint subject. It is canonical when it names
@@ -22,7 +25,9 @@
 //!   section's first canonical anchor), extends the tip (`prev_certificate`
 //!   is the tip and the height is above it) and carries two thirds of the
 //!   live weight of the lane set its subject binds with at least the
-//!   network's floor of live members. Anything else is void. Every node that
+//!   network's floor of live members. An entry may carry a part of the
+//!   signatures: verified ones over one subject add up
+//!   ([`GatheringAnchors`]). Anything else is void. Every node that
 //!   replays the same ledger reaches the same tip, whatever fork it is on.
 //! - The **witnessed leak**: the lane that is not the anchor lane melts over
 //!   the checkpoints the latest canonical anchor covers since the section
@@ -82,11 +87,17 @@ const MAX_ENTRY_BYTES: usize = 120_000;
 /// The largest transaction a door entry carries.
 const MAX_DOOR_TX_BYTES: usize = 16_384;
 /// The most entries one [`HeirSync`] replays.
-const MAX_SYNC_ENTRIES: usize = 64;
+pub(crate) const MAX_SYNC_ENTRIES: usize = 64;
 /// Seconds of one slot of the heir's beacon chain.
 const HEIR_SLOT_SECS: u64 = 12;
-/// The most parts one anchor is split into.
-const MAX_ANCHOR_PARTS: u16 = 16;
+/// The most anchors gathered side by side ([`GatheringAnchors`]).
+const MAX_GATHERING: usize = 8;
+/// The fewest entries a sync that lowers the held mark steps over
+/// ([`HeirSync::below`]). Each of them cost its writer a burn on the heir, and
+/// a relay may be free here.
+pub(crate) const MIN_WALK: usize = 256;
+/// The most marks held at once; past it the lowest one gives way to the next.
+const MAX_MARKS: usize = 256;
 /// The ledger's storage slot of `count` (a `uint64` at slot 0).
 pub const COUNT_SLOT: [u8; 32] = [0; 32];
 /// The ledger's storage slot of `acc` (a `bytes32` at slot 1).
@@ -105,9 +116,16 @@ pub fn keccak(data: &[u8]) -> [u8; 32] {
 /// The ledger's digest chain: `acc' = keccak256(acc ‖ keccak256(data))`.
 #[must_use]
 pub fn heir_acc(acc: &[u8; 32], data: &[u8]) -> [u8; 32] {
-    let mut preimage = Vec::with_capacity(64);
-    preimage.extend_from_slice(acc);
-    preimage.extend_from_slice(&keccak(data));
+    heir_link(acc, &keccak(data))
+}
+
+/// One step of [`heir_acc`] over an entry known by its digest.
+#[must_use]
+pub(crate) fn heir_link(acc: &[u8; 32], entry: &[u8; 32]) -> [u8; 32] {
+    let mut preimage = [0u8; 64];
+    let (head, tail) = preimage.split_at_mut(32);
+    head.copy_from_slice(acc);
+    tail.copy_from_slice(entry);
     keccak(&preimage)
 }
 
@@ -185,56 +203,214 @@ impl HalfCertificate {
         self.as_certificate().digest()
     }
 
-    /// The ledger entries that write this half certificate for the hub
-    /// chain `hub_chain_id`, split into parts of at most `part_bytes`.
+    /// The ledger entries that write this half certificate, each with as many
+    /// of the signatures as fit `part_bytes` (one at least). Every entry is a
+    /// half certificate of its own over the same subject.
     ///
     /// # Errors
     ///
-    /// The certificate does not encode, or needs more than
-    /// `MAX_ANCHOR_PARTS` parts.
-    pub fn entries(&self, hub_chain_id: u64, part_bytes: usize) -> Result<Vec<Vec<u8>>, String> {
-        let bytes = bincode::serialize(self).map_err(|e| e.to_string())?;
-        let chunks: Vec<&[u8]> = bytes.chunks(part_bytes.max(1)).collect();
-        let total = u16::try_from(chunks.len())
-            .ok()
-            .filter(|t| *t <= MAX_ANCHOR_PARTS)
-            .ok_or("the anchor needs too many parts")?;
-        let subject_digest = self.subject.digest();
-        chunks
+    /// The certificate does not encode.
+    pub fn entries(&self, part_bytes: usize) -> Result<Vec<Vec<u8>>, String> {
+        let size = |part: &Self| -> Result<usize, String> {
+            bincode::serialized_size(part)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "the anchor does not encode".into())
+        };
+        let empty = Self {
+            subject: self.subject.clone(),
+            lane: self.lane,
+            signatures: Vec::new(),
+        };
+        let base = size(&empty)?.saturating_add(1);
+        let mut parts = vec![(base, empty.clone())];
+        for signature in &self.signatures {
+            // A member id, a length and the bytes.
+            let added = signature.signature.len().saturating_add(40);
+            let fits = parts.last().is_some_and(|(held, part)| {
+                part.signatures.is_empty() || held.saturating_add(added) <= part_bytes
+            });
+            if !fits {
+                parts.push((base, empty.clone()));
+            }
+            if let Some((held, part)) = parts.last_mut() {
+                *held = held.saturating_add(added);
+                part.signatures.push(signature.clone());
+            }
+        }
+        parts
             .iter()
-            .enumerate()
-            .map(|(part, chunk)| {
-                let part = AnchorPart {
-                    hub_chain_id,
-                    lane: self.lane,
-                    subject_digest,
-                    part: u16::try_from(part).unwrap_or(u16::MAX),
-                    total,
-                    bytes: chunk.to_vec(),
-                };
+            .map(|(_, part)| {
                 let mut entry = vec![ENTRY_ANCHOR];
-                entry.extend(bincode::serialize(&part).map_err(|e| e.to_string())?);
+                entry.extend(bincode::serialize(part).map_err(|e| e.to_string())?);
                 Ok(entry)
             })
             .collect()
     }
 }
 
-/// One part of an anchor entry.
+/// The half certificate, whole or in part, that an anchor `entry` carries.
+/// `None` for an entry of another kind and for one that does not decode.
+#[must_use]
+pub(crate) fn anchor_part(entry: &[u8]) -> Option<HalfCertificate> {
+    match entry.split_first() {
+        Some((&ENTRY_ANCHOR, body)) => bincode::deserialize(body).ok(),
+        _ => None,
+    }
+}
+
+/// What an anchor has to match, whoever reads the ledger.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AnchorRules<'a> {
+    pub chain_id: u64,
+    /// The height and the digest of the tip an anchor extends.
+    pub tip: (u64, [u8; 32]),
+    pub lane_a: &'a LaneSet,
+    pub lane_b: &'a LaneSet,
+    pub dead_schemes: &'a BTreeSet<u16>,
+}
+
+impl AnchorRules<'_> {
+    /// The live members of `lane` whose signatures over `subject` count, or
+    /// why none does.
+    pub(crate) fn live(
+        &self,
+        subject: &CheckpointSubject,
+        lane: Lane,
+    ) -> Result<LaneSet, &'static str> {
+        let policy = LdfParams::for_chain(self.chain_id).finality_policy_id;
+        if subject.chain_id != self.chain_id || subject.policy_id != policy {
+            return Err("the anchor names another chain or policy");
+        }
+        let (tip_height, tip_digest) = self.tip;
+        if subject.prev_certificate != tip_digest || subject.height <= tip_height {
+            return Err("the anchor does not extend the tip");
+        }
+        if subject.lane_set_roots.lane_a != self.lane_a.root()
+            || subject.lane_set_roots.lane_b != self.lane_b.root()
+        {
+            return Err("the anchor binds other lane sets");
+        }
+        let set = match lane {
+            Lane::A => self.lane_a,
+            Lane::B => self.lane_b,
+        };
+        let live = set.live_view(subject.height, self.dead_schemes);
+        let floor = LdfParams::min_live_lane_members(self.chain_id);
+        let members = live.members.values().filter(|m| m.weight > 0).count();
+        if crate::core::constitution::guard::check_lane_counted(members, floor).is_err() {
+            return Err("the anchor lane counts fewer live members than the floor");
+        }
+        Ok(live)
+    }
+}
+
+/// The verified signatures over one subject that have not reached two thirds.
+///
+/// exposed for: a row of [`GatheringAnchors`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AnchorPart {
-    /// The hub chain the anchor is for.
-    pub hub_chain_id: u64,
-    /// The lane that signed.
-    pub lane: Lane,
-    /// The digest of the subject the anchor certifies.
-    pub subject_digest: [u8; 32],
-    /// This part's index.
-    pub part: u16,
-    /// The parts of the anchor.
-    pub total: u16,
-    /// This part's slice of the encoded [`HalfCertificate`].
-    pub bytes: Vec<u8>,
+pub struct GatheringAnchor {
+    /// The subject and its signatures so far.
+    pub half: HalfCertificate,
+    /// Their live weight.
+    pub weight: u128,
+}
+
+/// The anchors whose signatures are arriving.
+///
+/// Anybody writes to the ledger, so an anchor in parts has to stand entries
+/// between them. A part is held only for signatures that verify, and those
+/// over one subject add up in any order and from any writer: an entry of
+/// somebody else takes nothing away from it. When there are too many, the
+/// lightest goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatheringAnchors(pub Vec<GatheringAnchor>);
+
+impl GatheringAnchors {
+    /// Add the signatures of `part`, and take the whole anchor out once two
+    /// thirds of its lane's live weight signed. `leaf_open` refuses a one-time
+    /// leaf the reader has seen spent.
+    ///
+    /// # Errors
+    ///
+    /// Why the part adds nothing.
+    pub(crate) fn add(
+        &mut self,
+        part: HalfCertificate,
+        rules: &AnchorRules<'_>,
+        leaf_open: impl Fn(&[u8; 32], u64) -> bool,
+    ) -> Result<Option<HalfCertificate>, &'static str> {
+        let HalfCertificate {
+            subject,
+            lane,
+            mut signatures,
+        } = part;
+        let live = rules.live(&subject, lane)?;
+        let at = self
+            .0
+            .iter()
+            .position(|held| held.half.lane == lane && held.half.subject == subject);
+        let held = at.and_then(|at| self.0.get(at));
+        if let Some(held) = held {
+            let known: BTreeSet<_> = held.half.signatures.iter().map(|a| a.member).collect();
+            signatures.retain(|a| !known.contains(&a.member));
+        }
+        let leaves = super::certificate::verify_lane(
+            lane,
+            &live,
+            subject.height,
+            &subject.message(lane),
+            &signatures,
+            |_, weight| weight > 0,
+        )
+        .map_err(|_| "the anchor adds no weight or carries a bad signature")?;
+        if !leaves.iter().all(|(member, leaf)| leaf_open(member, *leaf)) {
+            return Err("the anchor reuses an LMS leaf");
+        }
+        if let Some(held) = held {
+            signatures.extend(held.half.signatures.iter().cloned());
+        }
+        let weight = live.weight_of(signatures.iter().map(|a| &a.member));
+        let anchor = GatheringAnchor {
+            half: HalfCertificate {
+                subject,
+                lane,
+                signatures,
+            },
+            weight,
+        };
+        if let Some(at) = at {
+            self.0.remove(at);
+        }
+        if live.reaches_two_thirds(weight) {
+            // The signatures held so far were read under the schemes of their
+            // own time; one disabled since signs for nobody.
+            let half = &anchor.half;
+            super::certificate::verify_lane(
+                lane,
+                &live,
+                half.subject.height,
+                &half.subject.message(lane),
+                &half.signatures,
+                LaneSet::reaches_two_thirds,
+            )
+            .map_err(|_| "a signature held for the anchor no longer counts")?;
+            return Ok(Some(anchor.half));
+        }
+        self.0.push(anchor);
+        if self.0.len() > MAX_GATHERING {
+            let lightest = self
+                .0
+                .iter()
+                .enumerate()
+                .min_by_key(|(at, held)| (held.weight, std::cmp::Reverse(*at)))
+                .map(|(at, _)| at);
+            if let Some(lightest) = lightest {
+                self.0.remove(lightest);
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// The alive mark of a silent lane: more than a third of its live weight
@@ -349,6 +525,9 @@ pub enum HeirProof {
     /// entries are still replayed against them. Accepted on a development
     /// chain alone.
     Fake,
+    /// The lowest mark the chain holds from an earlier sync
+    /// ([`HeirSync::below`]): `count` and `acc` are its own.
+    Held,
 }
 
 /// `LaneTx::HeirSync`: the next entries of the heir's ledger.
@@ -363,8 +542,70 @@ pub struct HeirSync {
     pub acc: [u8; 32],
     /// The proof of both.
     pub proof: HeirProof,
-    /// Every entry after the chain's cursor up to `count`, in order.
+    /// The entries after the chain's cursor, in order: up to `count`, or as
+    /// many as the transaction holds.
     pub entries: Vec<Vec<u8>>,
+    /// The Keccak-256 digests of the entries after those, up to `count`. The
+    /// chain checks with them that `entries` is what the ledger holds next,
+    /// and leaves the entries themselves to a later sync. Without them one
+    /// burst of writes between two roots of the heir, more than a transaction
+    /// carries, would have closed the ledger to the chain for good.
+    #[serde(default)]
+    pub rest: Vec<[u8; 32]>,
+    /// The ledger's digest before the entries `rest` names. Such a sync
+    /// carries no entry: `rest` runs down from `count`, and the chain keeps
+    /// the point it reaches as a mark that the next one opens against
+    /// ([`HeirProof::Held`]). For a ledger so far ahead that even the digests
+    /// do not fit one transaction.
+    #[serde(default)]
+    pub below: Option<[u8; 32]>,
+}
+
+impl HeirSync {
+    /// Check that the entries continue `cursor` and that they and `rest` chain
+    /// to `count` and `acc`. Returns the cursor after the entries.
+    ///
+    /// # Errors
+    ///
+    /// [`SuccessionError`] for a sync behind the cursor, one with no entry, a
+    /// gap, or entries that are not the ledger's.
+    pub(crate) fn follow(&self, cursor: &HeirCursor) -> Result<HeirCursor, SuccessionError> {
+        let expected = self
+            .count
+            .checked_sub(cursor.count)
+            .filter(|gap| *gap > 0)
+            .ok_or(SuccessionError::NoProgress)?;
+        let got = self.entries.len().saturating_add(self.rest.len());
+        if u64::try_from(got).ok() != Some(expected) {
+            return Err(SuccessionError::Gap { expected, got });
+        }
+        if self.entries.is_empty() {
+            return Err(SuccessionError::NoProgress);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.len() > MAX_ENTRY_BYTES)
+        {
+            return Err(SuccessionError::Oversize);
+        }
+        let acc = self
+            .entries
+            .iter()
+            .fold(cursor.acc, |acc, entry| heir_acc(&acc, entry));
+        if self
+            .rest
+            .iter()
+            .fold(acc, |acc, entry| heir_link(&acc, entry))
+            != self.acc
+        {
+            return Err(SuccessionError::AccMismatch);
+        }
+        Ok(HeirCursor {
+            count: self.count.saturating_sub(self.rest.len() as u64),
+            acc,
+        })
+    }
 }
 
 /// Why a [`HeirSync`] was refused.
@@ -389,6 +630,9 @@ pub enum SuccessionError {
     Oversize,
     /// The entries do not chain to `acc`: one was left out or altered.
     AccMismatch,
+    /// A sync that lowers the held mark carries an entry, steps over too few,
+    /// or does not end between the cursor and the lowest mark.
+    Walk,
 }
 
 impl std::fmt::Display for SuccessionError {
@@ -406,6 +650,10 @@ impl std::fmt::Display for SuccessionError {
             Self::AccMismatch => write!(
                 f,
                 "the entries do not chain to the ledger's digest: one is missing or altered"
+            ),
+            Self::Walk => write!(
+                f,
+                "a sync below the ledger's count steps over {MIN_WALK} entries or more, to a point above the cursor and that far under the lowest mark"
             ),
         }
     }
@@ -438,23 +686,6 @@ pub enum EntryOutcome {
     Void(&'static str),
 }
 
-/// The anchor parts received so far.
-///
-/// exposed for: a field of the open section.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingAnchor {
-    /// The lane.
-    pub lane: Lane,
-    /// The subject digest every part names.
-    pub subject_digest: [u8; 32],
-    /// The parts of the anchor.
-    pub total: u16,
-    /// The bytes of the parts received, in order.
-    pub bytes: Vec<u8>,
-    /// The next part expected.
-    pub next: u16,
-}
-
 /// A one-lane section: from the last full certificate to the return.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Section {
@@ -482,8 +713,8 @@ pub struct Section {
     pub witness_slot: u64,
     /// The live weight of lane A and lane B at the section start.
     pub alive_total: [u128; 2],
-    /// The anchor whose parts are arriving.
-    pub pending: Option<PendingAnchor>,
+    /// The anchors whose signatures are arriving.
+    pub gathering: GatheringAnchors,
 }
 
 /// A canonical anchor, kept forever with its ledger position.
@@ -584,7 +815,7 @@ impl StateBytes {
             witness_since,
             witness_slot,
             alive_total,
-            pending,
+            gathering,
         } = section;
         self.number(*start_height);
         self.raw(start_digest);
@@ -600,22 +831,49 @@ impl StateBytes {
         for weight in alive_total {
             self.raw(&weight.to_le_bytes());
         }
-        self.flag(pending.is_some());
-        if let Some(PendingAnchor {
-            lane,
-            subject_digest,
-            total,
-            bytes,
-            next,
-        }) = pending
-        {
+        self.length(gathering.0.len());
+        for GatheringAnchor { half, weight } in &gathering.0 {
+            let HalfCertificate {
+                subject,
+                lane,
+                signatures,
+            } = half;
+            self.subject(subject);
             self.lane(*lane);
-            self.raw(subject_digest);
-            self.raw(&total.to_le_bytes());
-            self.length(bytes.len());
-            self.raw(bytes);
-            self.raw(&next.to_le_bytes());
+            self.length(signatures.len());
+            for LaneAttestation { member, signature } in signatures {
+                self.raw(member);
+                self.length(signature.len());
+                self.raw(signature);
+            }
+            self.raw(&weight.to_le_bytes());
         }
+    }
+
+    fn subject(&mut self, subject: &CheckpointSubject) {
+        let CheckpointSubject {
+            chain_id,
+            height,
+            block_hash,
+            lock_hash,
+            state_root,
+            prev_certificate,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots { lane_a, lane_b },
+            policy_id,
+        } = subject;
+        self.number(*chain_id);
+        self.number(*height);
+        for digest in [
+            block_hash,
+            lock_hash,
+            state_root,
+            prev_certificate,
+            lane_a,
+            lane_b,
+        ] {
+            self.raw(digest);
+        }
+        self.raw(&policy_id.to_le_bytes());
     }
 }
 
@@ -649,6 +907,10 @@ pub struct SuccessionState {
     pub door_queue: Vec<Vec<u8>>,
     /// The heir's light client: the finalized roots a sync opens against.
     pub client: super::heir_client::HeirClient,
+    /// Points of the ledger above the cursor that earlier syncs proved, the
+    /// lowest last ([`HeirSync::below`]).
+    #[serde(default)]
+    pub marks: Vec<HeirCursor>,
 }
 
 /// The heir's time a sync is read at, in finalized beacon slots.
@@ -662,6 +924,65 @@ struct HeirClock {
 }
 
 impl SuccessionState {
+    /// Move the cursor over the entries of `sync`, or a mark down to the point
+    /// it steps to. The proof of any `sync` but one against a mark is the
+    /// caller's to check.
+    pub(crate) fn pass(&mut self, sync: &HeirSync) -> Result<(), SuccessionError> {
+        if matches!(sync.proof, HeirProof::Held) {
+            self.opens_against_a_mark(sync)?;
+        }
+        if let Some(below) = &sync.below {
+            return self.lower_mark(sync, below);
+        }
+        if sync.entries.len() > MAX_SYNC_ENTRIES {
+            return Err(SuccessionError::TooMany);
+        }
+        let passed = sync.follow(&self.cursor)?;
+        self.marks.retain(|mark| mark.count > passed.count);
+        self.cursor = passed;
+        Ok(())
+    }
+
+    /// Check that `sync` opens against the lowest held mark.
+    fn opens_against_a_mark(&self, sync: &HeirSync) -> Result<(), SuccessionError> {
+        match self.marks.last() {
+            Some(mark) if (mark.count, mark.acc) == (sync.count, sync.acc) => Ok(()),
+            _ => Err(SuccessionError::Proof(
+                "the chain holds no such mark as its lowest".into(),
+            )),
+        }
+    }
+
+    /// Keep the point `sync` steps down to as the lowest mark. The digest
+    /// chain has one preimage, so `below` is what the ledger held there.
+    fn lower_mark(&mut self, sync: &HeirSync, below: &[u8; 32]) -> Result<(), SuccessionError> {
+        let steps = sync.rest.len() as u64;
+        let count = sync
+            .count
+            .checked_sub(steps)
+            .filter(|count| *count > self.cursor.count)
+            .ok_or(SuccessionError::Walk)?;
+        let far_enough = self
+            .marks
+            .last()
+            .is_none_or(|lowest| count.saturating_add(MIN_WALK as u64) <= lowest.count);
+        if !sync.entries.is_empty() || sync.rest.len() < MIN_WALK || !far_enough {
+            return Err(SuccessionError::Walk);
+        }
+        let reached = sync
+            .rest
+            .iter()
+            .fold(*below, |acc, entry| heir_link(&acc, entry));
+        if reached != sync.acc {
+            return Err(SuccessionError::AccMismatch);
+        }
+        if self.marks.len() >= MAX_MARKS {
+            self.marks.pop();
+        }
+        self.marks.push(HeirCursor { count, acc: *below });
+        Ok(())
+    }
+
     /// The heir's time `sync` is read at. `None` for the fake heir, which a
     /// development chain alone accepts.
     fn heir_clock(&self, sync: &HeirSync) -> Option<HeirClock> {
@@ -669,6 +990,10 @@ impl SuccessionState {
             return None;
         }
         let newest = self.client.newest()?.slot;
+        if matches!(sync.proof, HeirProof::Held) {
+            // Nobody says when the heir held a mark, so it moves no clock.
+            return Some(HeirClock { read: 0, newest });
+        }
         let read = self
             .client
             .roots
@@ -705,6 +1030,7 @@ impl SuccessionState {
                     next,
                     roots,
                 },
+            marks,
         } = self;
         let mut out = StateBytes::default();
         out.number(*count);
@@ -778,6 +1104,11 @@ impl SuccessionState {
         for super::heir_client::HeirRoot { slot, state_root } in roots {
             out.number(*slot);
             out.raw(state_root);
+        }
+        out.length(marks.len());
+        for HeirCursor { count, acc } in marks {
+            out.number(*count);
+            out.raw(acc);
         }
         out.0
     }
@@ -884,7 +1215,7 @@ impl SuccessionState {
                 witness_since: None,
                 witness_slot: 0,
                 alive_total: [live_a, live_b],
-                pending: None,
+                gathering: GatheringAnchors::default(),
             });
         }
     }
@@ -958,6 +1289,9 @@ pub fn verify_heir_log(
 ) -> Result<(), SuccessionError> {
     use crate::cross_domain::evm::account_proof::{verify_account, verify_storage};
     match &sync.proof {
+        HeirProof::Held => Err(SuccessionError::Proof(
+            "a held mark is the chain's own and proves nothing elsewhere".into(),
+        )),
         HeirProof::Fake => {
             if super::params::is_dev_chain(chain_id) {
                 Ok(())
@@ -1096,45 +1430,21 @@ impl super::LdfState {
         work_lane: &mut super::lanes::WorkLaneState,
     ) -> Result<Vec<EntryOutcome>, SuccessionError> {
         let heir = super::heir::heir_for_chain(chain_id).ok_or(SuccessionError::NoHeir)?;
-        verify_heir_log(sync, &heir, heir_root, chain_id)?;
-        let cursor = self.succession.cursor.clone();
-        if sync.count <= cursor.count {
-            return Err(SuccessionError::NoProgress);
+        if !matches!(sync.proof, HeirProof::Held) {
+            verify_heir_log(sync, &heir, heir_root, chain_id)?;
         }
-        let expected = sync.count - cursor.count;
-        if u64::try_from(sync.entries.len()).ok() != Some(expected) {
-            return Err(SuccessionError::Gap {
-                expected,
-                got: sync.entries.len(),
-            });
-        }
-        if sync.entries.len() > MAX_SYNC_ENTRIES {
-            return Err(SuccessionError::TooMany);
-        }
-        let mut acc = cursor.acc;
-        for entry in &sync.entries {
-            if entry.len() > MAX_ENTRY_BYTES {
-                return Err(SuccessionError::Oversize);
-            }
-            acc = heir_acc(&acc, entry);
-        }
-        if acc != sync.acc {
-            return Err(SuccessionError::AccMismatch);
-        }
+        let first = self.succession.cursor.count.saturating_add(1);
         let clock = self.succession.heir_clock(sync);
+        self.succession.pass(sync)?;
         let heir_domain = heir.heir_order.first().copied().unwrap_or_default();
         let outcomes = sync
             .entries
             .iter()
-            .zip(cursor.count + 1..)
+            .zip(first..)
             .map(|(entry, sequence)| {
                 self.replay_entry(entry, sequence, chain_id, heir_domain, clock, work_lane)
             })
             .collect();
-        self.succession.cursor = HeirCursor {
-            count: sync.count,
-            acc,
-        };
         Ok(outcomes)
     }
 
@@ -1170,8 +1480,8 @@ impl super::LdfState {
     ) -> EntryOutcome {
         match entry.split_first() {
             Some((&ENTRY_ANCHOR, body)) => {
-                let Ok(part) = bincode::deserialize::<AnchorPart>(body) else {
-                    return EntryOutcome::Void("the anchor part does not decode");
+                let Ok(part) = bincode::deserialize::<HalfCertificate>(body) else {
+                    return EntryOutcome::Void("the anchor does not decode");
                 };
                 self.take_anchor_part(part, sequence, chain_id, heir_domain, clock, work_lane)
             }
@@ -1196,59 +1506,48 @@ impl super::LdfState {
         }
     }
 
+    /// Add an anchor entry's signatures to those over the same subject, and
+    /// take the anchor once two thirds of its lane signed.
     fn take_anchor_part(
         &mut self,
-        part: AnchorPart,
+        part: HalfCertificate,
         sequence: u64,
         chain_id: u64,
         heir_domain: u32,
         clock: Option<HeirClock>,
         work_lane: &mut super::lanes::WorkLaneState,
     ) -> EntryOutcome {
-        if part.hub_chain_id != chain_id {
-            return EntryOutcome::Void("the anchor names another hub chain");
+        let lane = part.lane;
+        if self.succession.dead == Some(lane) {
+            return EntryOutcome::Void("a dead lane anchors nothing");
         }
         let Some(section) = self.succession.section.as_mut() else {
             return EntryOutcome::Void("no section is open");
         };
-        if part.total == 0 || part.total > MAX_ANCHOR_PARTS || part.part >= part.total {
-            return EntryOutcome::Void("the anchor part is out of range");
+        if section.anchor_lane.is_some_and(|anchor| anchor != lane) {
+            return EntryOutcome::Void("only the section's anchor lane anchors");
         }
-        let mut pending = match section.pending.take() {
-            Some(p)
-                if p.subject_digest == part.subject_digest
-                    && p.lane == part.lane
-                    && p.total == part.total
-                    && p.next == part.part =>
-            {
-                p
+        let rules = AnchorRules {
+            chain_id,
+            tip: (section.tip_height, section.tip_digest),
+            lane_a: &self.lane_a,
+            lane_b: &self.committee,
+            dead_schemes: &self.dead_lane_schemes,
+        };
+        let added = section.gathering.add(part, &rules, |member, leaf| {
+            work_lane.check_leaf(member, leaf).is_ok()
+        });
+        match added {
+            Err(why) => EntryOutcome::Void(why),
+            Ok(None) => EntryOutcome::Part,
+            Ok(Some(half)) => {
+                self.take_anchor(&half, sequence, chain_id, heir_domain, clock, work_lane)
             }
-            // A part out of order, or a new anchor over an unfinished one,
-            // starts over: only a first part opens an anchor.
-            _ if part.part == 0 => PendingAnchor {
-                lane: part.lane,
-                subject_digest: part.subject_digest,
-                total: part.total,
-                bytes: Vec::new(),
-                next: 0,
-            },
-            _ => return EntryOutcome::Void("an anchor part out of order"),
-        };
-        pending.bytes.extend_from_slice(&part.bytes);
-        pending.next += 1;
-        if pending.next < pending.total {
-            section.pending = Some(pending);
-            return EntryOutcome::Part;
         }
-        let Ok(half) = bincode::deserialize::<HalfCertificate>(&pending.bytes) else {
-            return EntryOutcome::Void("the anchor does not decode");
-        };
-        if half.lane != pending.lane || half.subject.digest() != pending.subject_digest {
-            return EntryOutcome::Void("the anchor's parts name another subject");
-        }
-        self.take_anchor(&half, sequence, chain_id, heir_domain, clock, work_lane)
     }
 
+    /// Take the canonical anchor `half`, whose signatures and place on the tip
+    /// [`GatheringAnchors::add`] checked.
     fn take_anchor(
         &mut self,
         half: &HalfCertificate,
@@ -1259,51 +1558,15 @@ impl super::LdfState {
         work_lane: &mut super::lanes::WorkLaneState,
     ) -> EntryOutcome {
         let params = LdfParams::for_chain(chain_id);
+        let floor = LdfParams::min_live_lane_members(chain_id);
         let lane = half.lane;
-        let subject = &half.subject;
-        let Some(section) = self.succession.section.as_ref() else {
-            return EntryOutcome::Void("no section is open");
-        };
-        if subject.chain_id != chain_id || subject.policy_id != params.finality_policy_id {
-            return EntryOutcome::Void("the anchor names another chain or policy");
-        }
-        if self.succession.dead == Some(lane) {
-            return EntryOutcome::Void("a dead lane anchors nothing");
-        }
-        if section.anchor_lane.is_some_and(|anchor| anchor != lane) {
-            return EntryOutcome::Void("only the section's anchor lane anchors");
-        }
-        if subject.prev_certificate != section.tip_digest || subject.height <= section.tip_height {
-            return EntryOutcome::Void("the anchor does not extend the tip");
-        }
-        if subject.lane_set_roots.lane_a != self.lane_a.root()
-            || subject.lane_set_roots.lane_b != self.committee.root()
-        {
-            return EntryOutcome::Void("the anchor binds other lane sets");
-        }
+        let height = half.subject.height;
         let set = match lane {
             Lane::A => &self.lane_a,
             Lane::B => &self.committee,
         };
-        let height = subject.height;
         let live = set.live_view(height, &self.dead_lane_schemes);
-        let floor = LdfParams::min_live_lane_members(chain_id);
-        let live_members = live.members.values().filter(|m| m.weight > 0).count();
-        if crate::core::constitution::guard::check_lane_counted(live_members, floor).is_err() {
-            return EntryOutcome::Void("the anchor lane counts fewer live members than the floor");
-        }
-        let Ok(leaves) = super::certificate::verify_lane(
-            lane,
-            &live,
-            height,
-            &subject.message(lane),
-            &half.signatures,
-            LaneSet::reaches_two_thirds,
-        ) else {
-            return EntryOutcome::Void(
-                "the anchor carries less than two thirds or a bad signature",
-            );
-        };
+        let leaves = super::certificate::lms_leaves(lane, &live, height, &half.signatures);
         // A leaf an anchor spends is spent: the same once-only record as a
         // certificate's.
         let mut lanes = work_lane.clone();
@@ -1331,6 +1594,8 @@ impl super::LdfState {
         section.anchor_lane = Some(lane);
         section.tip_height = height;
         section.tip_digest = digest;
+        // None of them extends the new tip.
+        section.gathering = GatheringAnchors::default();
         self.succession.anchors.push(CanonicalAnchor {
             height,
             digest,
@@ -1568,19 +1833,39 @@ mod tests {
             witness_since: Some(77),
             witness_slot: 78,
             alive_total: [u128::MAX, 9],
-            pending: None,
+            gathering: GatheringAnchors::default(),
         });
         assert_eq!(state.encoded(), stored(&state));
         if let Some(section) = state.section.as_mut() {
             section.anchor_lane = None;
-            section.pending = Some(PendingAnchor {
-                lane: Lane::B,
-                subject_digest: [4; 32],
-                total: 300,
-                bytes: vec![5; 3],
-                next: 2,
+            section.gathering.0.push(GatheringAnchor {
+                half: HalfCertificate {
+                    subject: CheckpointSubject {
+                        chain_id: 1,
+                        height: 2,
+                        block_hash: [3; 32],
+                        lock_hash: [4; 32],
+                        state_root: [5; 32],
+                        prev_certificate: [6; 32],
+                        lane_set_roots: crate::consensus::global_block::LaneSetRoots {
+                            lane_a: [7; 32],
+                            lane_b: [8; 32],
+                        },
+                        policy_id: 9,
+                    },
+                    lane: Lane::B,
+                    signatures: vec![LaneAttestation {
+                        member: [4; 32],
+                        signature: vec![5; 3],
+                    }],
+                },
+                weight: 300,
             });
         }
+        state.marks = vec![HeirCursor {
+            count: 900,
+            acc: [9; 32],
+        }];
         state.anchors = vec![CanonicalAnchor {
             height: 20,
             digest: [6; 32],

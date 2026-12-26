@@ -47,10 +47,18 @@ coordinator compares the root with a second, independent beacon node.
 3. Read every `Entry(uint64 sequence, bytes32 acc, bytes data)` event from the
    chain's cursor up to `count`, check each against its stated digest
    (`acc' = keccak256(acc ‖ keccak256(data))`).
-4. Send `HeirSync { root_ref, count, acc, proof, entries }`.
+4. Send `HeirSync { root_ref, count, acc, proof, entries, rest, below }`.
+
+Anybody writes to the ledger and one transaction holds 160 KiB, so a sync
+carries the entries that fit and names the later ones in `rest` by their
+Keccak-256 digests. When even the digests do not fit, a sync without entries
+steps down from the proved count over 256 digests or more to `below`, the
+ledger's digest there; the chain keeps that point (`heir_marks` of
+`bud_getLaneStatus`) and the next sync opens against the lowest one with the
+proof `Held`. The command below does all of this until the ledger is read.
 
 The chain refuses a sync whose entries leave a gap or do not chain to `acc`,
-and replays the rest in order: anchors (`0x01`), alive marks (`0x02`) and door
+and replays the entries in order: anchors (`0x01`), alive marks (`0x02`) and door
 transactions (`0x03`).
 
 ```bash
@@ -70,7 +78,8 @@ The command reads the cursor from the node. The code is `src/relayer/heir.rs`
 CLI prints the calldata; any Ethereum wallet sends it, for example:
 
 ```bash
-# The live lane's next anchor, one call per part, in order.
+# The live lane's next anchor, one call per part. Each part holds signatures
+# of its own; the chain adds up those of one checkpoint in any order.
 bud --rpc-url http://127.0.0.1:8545 validator heir-write | while read -r data; do
     cast send --value 0.05ether "$LEDGER" "$data"
 done

@@ -5896,7 +5896,7 @@ impl Blockchain {
                 }
             })?;
         let calldata = half
-            .entries(self.chain_id, PART_BYTES)
+            .entries(PART_BYTES)
             .ok()?
             .iter()
             .map(|entry| format!("0x{}", hex::encode(ledger_calldata(entry))))

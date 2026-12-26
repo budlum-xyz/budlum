@@ -8,7 +8,8 @@
 //! `tools/heir-relayer/` directory documents the loop.
 
 use crate::consensus::ldf::succession::{
-    heir_acc, keccak, HeirProof, HeirSync, ACC_SLOT, COUNT_SLOT,
+    heir_acc, keccak, HeirCursor, HeirProof, HeirSync, ACC_SLOT, COUNT_SLOT, MAX_SYNC_ENTRIES,
+    MIN_WALK,
 };
 use serde_json::Value;
 
@@ -183,35 +184,107 @@ fn proof_from_get_proof(answer: &Value) -> Result<(HeirProof, u64, [u8; 32]), St
     ))
 }
 
-/// Assemble the sync from the chain's cursor to the ledger's state at the
-/// heir root `root_ref`.
+/// The binary bytes of a sync transaction that are not its proof, its entries
+/// or its digests: the envelope and an ML-DSA-87 key and signature.
+const RESERVED_BYTES: usize = 12 * 1024;
+/// How far under a proved point entries are carried rather than walked to.
+const NEAR: u64 = 1_024;
+
+/// The next [`HeirSync`] that moves the chain, whose cursor and held `marks`
+/// (the lowest last) are given, toward the ledger `get_proof` proves at
+/// `root_ref`. `logs` are the ledger's `Entry` events after the cursor.
+///
+/// A transaction holds few entries and a ledger anybody writes to may be far
+/// ahead. The sync carries what fits, and names the rest by digest; when even
+/// the digests are too many it walks down from the proved point instead and
+/// leaves a mark for the next one to open against. Called again after each
+/// sync is applied, it reaches the ledger's end.
 ///
 /// # Errors
 ///
-/// As `proof_from_get_proof` and `entries_between`; and a ledger that
-/// has no new entry.
+/// An answer that does not decode, a ledger with nothing past the cursor, or
+/// logs that do not chain to it.
 pub fn assemble(
     root_ref: [u8; 32],
     get_proof: &Value,
     logs: &[Value],
-    cursor_count: u64,
-    cursor_acc: [u8; 32],
+    cursor: &HeirCursor,
+    marks: &[HeirCursor],
 ) -> Result<HeirSync, String> {
     let (proof, count, acc) = proof_from_get_proof(get_proof)?;
-    if count <= cursor_count {
+    if count <= cursor.count {
         return Err("the ledger has no entry past the cursor".into());
     }
-    let entries = entries_between(logs, cursor_count, cursor_acc, count)?;
-    if entries.iter().fold(cursor_acc, |a, e| heir_acc(&a, e)) != acc {
+    let entries = entries_between(logs, cursor.count, cursor.acc, count)?;
+    // The digest chain at every position from the cursor on.
+    let mut chain = vec![cursor.acc];
+    for entry in &entries {
+        let last = chain.last().copied().unwrap_or(cursor.acc);
+        chain.push(heir_acc(&last, entry));
+    }
+    if chain.last() != Some(&acc) {
         return Err("the entries do not chain to the ledger's acc".into());
     }
-    Ok(HeirSync {
+    let place = |count: u64| {
+        count
+            .checked_sub(cursor.count)
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    // From the lowest mark when it is one of this ledger, else from the root.
+    let held = marks.last().filter(|mark| {
+        place(mark.count).is_some_and(|at| at > 0 && chain.get(at) == Some(&mark.acc))
+    });
+    let (proof, count, acc) = match held {
+        Some(mark) => (HeirProof::Held, mark.count, mark.acc),
+        None => (proof, count, acc),
+    };
+    let gap = place(count).ok_or("the ledger is too long")?;
+    let entries = entries.get(..gap).ok_or("the entries are too few")?;
+    let digests: Vec<[u8; 32]> = entries.iter().map(|entry| keccak(entry)).collect();
+    let room = crate::consensus::budget::MAX_TX_BYTES
+        .saturating_sub(RESERVED_BYTES)
+        .saturating_sub(proof_bytes(&proof));
+    let sync = |entries: &[Vec<u8>], rest: &[[u8; 32]], below| HeirSync {
         root_ref,
         count,
         acc,
-        proof,
-        entries,
-    })
+        proof: proof.clone(),
+        entries: entries.to_vec(),
+        rest: rest.to_vec(),
+        below,
+    };
+
+    let mut carried = 0;
+    let mut used = gap.saturating_mul(32);
+    for entry in entries.iter().take(MAX_SYNC_ENTRIES) {
+        used = used.saturating_sub(32).saturating_add(entry.len() + 8);
+        if used > room {
+            break;
+        }
+        carried += 1;
+    }
+    let near = gap as u64 <= NEAR;
+    if carried > 0 && (near || carried == gap) {
+        let now = entries.get(..carried).unwrap_or(&[]);
+        let later = digests.get(carried..).unwrap_or(&[]);
+        return Ok(sync(now, later, None));
+    }
+    let keep = if near { 1 } else { MIN_WALK };
+    let steps = gap.saturating_sub(keep).min(room / 32);
+    if steps < MIN_WALK {
+        return Err("an entry does not fit one transaction".into());
+    }
+    let from = gap - steps;
+    let below = chain.get(from).copied();
+    Ok(sync(&[], digests.get(from..).unwrap_or(&[]), below))
+}
+
+/// The size of a ledger proof in a transaction.
+fn proof_bytes(proof: &HeirProof) -> usize {
+    bincode::serialized_size(proof)
+        .ok()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
@@ -287,5 +360,40 @@ mod tests {
         let (proof, c, a) = proof_from_get_proof(&answer).unwrap();
         assert_eq!((c, a), (3, [9; 32]));
         assert!(matches!(proof, HeirProof::Evm { .. }));
+    }
+
+    /// Whatever the ledger holds, the relay's steps reach its end, each in one
+    /// transaction the chain takes.
+    #[test]
+    fn a_relay_reaches_the_end_of_any_ledger() {
+        use crate::consensus::ldf::succession::SuccessionState;
+        let big = vec![7u8; 120_000];
+        let small = |n: usize| -> Vec<Vec<u8>> { vec![vec![1u8, 2]; n] };
+        let mixed = [vec![big.clone()], small(900), vec![big.clone(); 2]].concat();
+        for data in [vec![big.clone(); 3], small(65), small(9_500), mixed] {
+            let borrowed: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+            let (logs, acc) = ledger(&borrowed);
+            let answer = json!({
+                "accountProof": [format!("0x{}", hex::encode([0u8; 6_000]))],
+                "storageProof": [
+                    {"key": "0x0", "value": format!("0x{:x}", data.len()), "proof": ["0xc1"]},
+                    {"key": "0x1", "value": format!("0x{}", hex::encode(acc)), "proof": ["0xc2"]},
+                ],
+            });
+            let mut state = SuccessionState::default();
+            let mut steps = 0;
+            while state.cursor.count < data.len() as u64 {
+                let sync = assemble([5; 32], &answer, &logs, &state.cursor, &state.marks)
+                    .expect("a next step");
+                let size = bincode::serialized_size(&sync).unwrap() as usize;
+                assert!(size + RESERVED_BYTES <= crate::consensus::budget::MAX_TX_BYTES + 128);
+                assert!(sync.entries.len() <= MAX_SYNC_ENTRIES);
+                state.pass(&sync).expect("the chain takes it");
+                steps += 1;
+                assert!(steps < 200, "the relay makes progress");
+            }
+            assert_eq!(state.cursor.acc, acc);
+            assert!(state.marks.is_empty());
+        }
     }
 }

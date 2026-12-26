@@ -54,7 +54,8 @@ wait for the return. The chain reads the ledger through its own light client of 
 ([src/consensus/ldf/heir_client.rs](src/consensus/ldf/heir_client.rs)): the genesis names one sync
 committee, and every `LaneTx::HeirHeader` is a finality update that committee, or its proved
 successor, signed. Relayers carry the ledger with `LaneTx::HeirSync`
-([tools/heir-relayer/README.md](tools/heir-relayer/README.md)); a skipped entry is refused. Both are
+([tools/heir-relayer/README.md](tools/heir-relayer/README.md)); a skipped entry is refused, and one that does not fit the transaction is named
+by its digest and carried by the next. Both are
 free and refused when they move nothing. The client knows the heir's fork schedule at genesis: a
 later fork of the heir needs a protocol upgrade, and until then the heir proves nothing new. A
 client that misses a whole sync-committee period (about 27 hours) has to be handed every committee
