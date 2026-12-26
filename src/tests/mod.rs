@@ -212,6 +212,7 @@ pub mod bud_door;
 pub mod bud_film;
 #[cfg(test)]
 pub mod bud_gateway_sessions;
+mod bud_live;
 pub mod bud_outer;
 pub mod bud_reencode;
 mod bud_reencode_sealed;

@@ -364,6 +364,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bud_live_wire_decode"
+path = "fuzz_targets/bud_live_wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "bud_text_armor_b94_decode"
 path = "fuzz_targets/bud_text_armor_b94_decode.rs"
 test = false

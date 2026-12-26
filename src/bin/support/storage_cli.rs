@@ -61,6 +61,8 @@ mod collection;
 mod composite_put;
 #[path = "storage_film.rs"]
 mod film;
+#[path = "storage_live.rs"]
+mod live;
 #[path = "storage_members.rs"]
 mod members;
 #[path = "storage_qr.rs"]
@@ -212,6 +214,11 @@ pub(super) enum StorageAction {
         /// Seconds to wait for the holders and the transactions.
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
+    },
+    /// Live streams: publish, watch, hand out.
+    Live {
+        #[command(subcommand)]
+        action: live::LiveAction,
     },
     /// Collections that grow by their changes: keys and values, or rows. Each
     /// write stores what changed; every 64th stores the whole.
@@ -767,6 +774,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
         }
         StorageAction::Volume { action } => members::run(rpc_url, action),
         StorageAction::Coll { action } => table::run(rpc_url, action),
+        StorageAction::Live { action } => live::run(rpc_url, action),
         StorageAction::PutCollection {
             signer,
             dir,

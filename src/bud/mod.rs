@@ -21,8 +21,8 @@
 //! | `repair` | Segment repair scheduling and Instant Duty Handover |
 //! | `pipeline` | Upload (content to record and symbols) and view (symbols to checked content) |
 //! | `fountain` | RFC 6330 per-segment encoder and decoder, and the streaming encoder |
-//! | `live` | One-to-many live stream segments and their send order; built for tests only, as one-to-many streams are closed on this chain |
-//! | `live_broadcast` | Live gateway and bounded-subscriber broadcast driver; built for tests only, for the same reason |
+//! | `live` | Live streams: the chain of slices and the content they end as |
+//! | `live_broadcast` | What a gateway holds of the live streams it hands out |
 //! | `compression_context` | Shared dictionaries: a class dictionary trained from a public corpus, coded against with codec 12 |
 //! | `private_dedup` | Post-launch threshold-OPRF private cross-owner deduplication |
 //! | `upload` | Rate-limited chunked upload sessions, streamed content identity and segment-coded finishes |
@@ -72,9 +72,7 @@ pub mod gateway_spool;
 pub mod holdings;
 pub mod key_release;
 pub mod lineage;
-#[cfg(test)]
 pub mod live;
-#[cfg(test)]
 pub mod live_broadcast;
 pub mod maintenance;
 pub mod party;

@@ -51,34 +51,6 @@ fn rpc_methods() -> Vec<String> {
         .collect()
 }
 
-/// One-to-many open broadcast is not wired: the broadcast driver and its
-/// gateway door live in their module and nothing else names them, no RPC
-/// method or network protocol carries a live stream, and the command line
-/// has no broadcast. A party call uses the sealed live chain instead
-/// (`bud_live`).
-#[test]
-fn live_stream_is_closed_on_testnet() {
-    let roots = ["src", "crates"];
-    for needle in ["BroadcastDriver", "LiveGateway"] {
-        assert_eq!(
-            files_naming(&roots, needle),
-            vec!["src/bud/live_broadcast.rs"],
-            "{needle} is served somewhere"
-        );
-    }
-    // `live` as a word of the method name (`bud_liveX`, `bud_storageLive`),
-    // not inside one (`Deliveries`).
-    for method in rpc_methods() {
-        let names_live =
-            method.contains("Live") || method.split('_').any(|w| w.starts_with("live"));
-        assert!(
-            !names_live && !method.to_ascii_lowercase().contains("broadcast"),
-            "{method} serves a live stream"
-        );
-    }
-    assert!(files_naming(&roots, "\"/budlum/bud/live").is_empty());
-}
-
 /// A storage mirror's attestation is checked by its own type and accepted
 /// by no door: no transaction, RPC method or command takes one.
 #[test]

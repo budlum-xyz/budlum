@@ -5275,6 +5275,84 @@ impl BudlumApiServer for RpcServer {
         }))
     }
 
+    async fn live_push(
+        &self,
+        stream: String,
+        index: u64,
+        slice_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_livePush")?;
+        let stream = party_hex32(&stream, "stream")?;
+        let slice = party_bytes(&slice_hex, "slice_hex")?;
+        let height = self.chain.get_height().await;
+        let hub = self.node.live().hub();
+        let now = std::time::Instant::now();
+        hub.push(stream, index, slice, (height, false), now)
+            .map_err(|e| party_err(e.to_string()))?;
+        Ok(serde_json::json!({ "viewers": hub.viewers(&stream, now) }))
+    }
+
+    async fn live_end(
+        &self,
+        stream: String,
+        content: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_liveEnd")?;
+        let stream = party_hex32(&stream, "stream")?;
+        let content = party_hex32(&content, "content")?;
+        self.node
+            .live()
+            .hub()
+            .end(&stream, content, std::time::Instant::now())
+            .map_err(|e| party_err(e.to_string()))?;
+        Ok(serde_json::json!({ "ended": true }))
+    }
+
+    async fn live_follow(
+        &self,
+        stream: String,
+        peer: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_liveFollow")?;
+        let stream = party_hex32(&stream, "stream")?;
+        let peer: libp2p::PeerId = peer.parse().map_err(|e| party_err(format!("peer: {e}")))?;
+        let height = self.chain.get_height().await;
+        self.node
+            .live()
+            .follow(stream, peer, height)
+            .await
+            .map_err(party_err)?;
+        Ok(serde_json::json!({ "following": true }))
+    }
+
+    async fn live_next(
+        &self,
+        stream: String,
+        viewer: String,
+        after: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let stream = party_hex32(&stream, "stream")?;
+        let viewer: [u8; 16] = party_bytes(&viewer, "viewer")?
+            .try_into()
+            .map_err(|_| party_err("viewer: 16 bytes of hex".into()))?;
+        let batch = self
+            .node
+            .live()
+            .hub()
+            .next(
+                &stream,
+                crate::bud::live_broadcast::Viewer::Client(viewer),
+                after,
+                std::time::Instant::now(),
+            )
+            .map_err(|e| party_err(e.to_string()))?;
+        Ok(serde_json::json!({
+            "first": batch.first,
+            "slices": batch.slices.iter().map(hex::encode).collect::<Vec<_>>(),
+            "content": batch.end.map(hex::encode),
+        }))
+    }
+
     // === B.U.D. Storage RPC implementations ====================
     // This surface keeps temporary grant and reveal operations. Legacy
     // manifest, deal, challenge, and encoding RPCs are not registered.

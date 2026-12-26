@@ -334,8 +334,15 @@ evidence = "foreign_sui_is_closed_on_testnet"
 
 [[feature]]
 id = "live_stream"
-state = "closed"
-evidence = "live_stream_is_closed_on_testnet"
+state = "open"
+evidence = "live_stream_is_open_on_testnet"
+gates = [
+    "a_live_stream_reaches_a_bounded_set_of_viewers",
+    "a_hub_takes_only_the_next_slice_of_a_chain",
+    "a_stream_crosses_from_node_to_node",
+    "a_finished_stream_reads_back_as_one_content",
+    "a_stream_past_one_map_ends_under_maps_of_maps",
+]
 
 [[feature]]
 id = "move_sui"

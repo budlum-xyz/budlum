@@ -460,6 +460,75 @@ impl request_response::Codec for BudPartyCodec {
     }
 }
 
+/// `/budlum/bud/live/1`: the slices of a live stream, in their canonical
+/// encoding, each message bounded before it is read.
+#[derive(Debug, Clone, Default)]
+pub struct BudLiveCodec;
+
+fn live_wire() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "not a live message")
+}
+
+impl request_response::Codec for BudLiveCodec {
+    type Protocol = StreamProtocol;
+    type Request = crate::bud::live_broadcast::LiveRequest;
+    type Response = crate::bud::live_broadcast::LiveResponse;
+
+    async fn read_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Request>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let bytes =
+            read_bounded_bytes(io, crate::bud::live_broadcast::MAX_LIVE_REQUEST_BYTES).await?;
+        Self::Request::decode(&bytes).ok_or_else(live_wire)
+    }
+
+    async fn read_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<Self::Response>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let bytes =
+            read_bounded_bytes(io, crate::bud::live_broadcast::MAX_LIVE_RESPONSE_BYTES).await?;
+        Self::Response::decode(&bytes).ok_or_else(live_wire)
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        req: Self::Request,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&req.encode()).await?;
+        io.close().await?;
+        Ok(())
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _protocol: &Self::Protocol,
+        io: &mut T,
+        resp: Self::Response,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&resp.encode()).await?;
+        io.close().await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use futures::io::Cursor;

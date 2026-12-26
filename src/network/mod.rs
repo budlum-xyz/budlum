@@ -6,6 +6,7 @@ pub mod film_duty;
 pub mod fork_rewalk;
 pub mod gateway_delivery;
 pub mod gossip_dedup;
+pub mod live;
 pub mod mobile;
 pub mod node;
 pub mod party;

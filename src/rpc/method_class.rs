@@ -203,6 +203,10 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_partyCheckArchive", Operator, Read),
     row("bud_partyCallPush", Operator, LocalAdmin),
     row("bud_partyCallNext", Operator, LocalAdmin),
+    row("bud_livePush", Operator, LocalAdmin),
+    row("bud_liveEnd", Operator, LocalAdmin),
+    row("bud_liveFollow", Operator, LocalAdmin),
+    row("bud_liveNext", Public, Read),
     // Refused on every chain until grants ride a block transaction.
     row("bud_bnsResolve", Public, Read),
     row("bud_bnsResolveFull", Public, Read),

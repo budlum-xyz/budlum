@@ -849,6 +849,47 @@ pub trait BudlumApi {
         max: Option<u32>,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    // --- B.U.D. live streams ---
+
+    /// Operator-only: hand out the next slice of a stream this operator
+    /// publishes: the bytes of its object (`slice_hex`) at place `index`.
+    #[method(name = "bud_livePush")]
+    async fn live_push(
+        &self,
+        stream: String,
+        index: u64,
+        slice_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: the stream ended and became the object `content`.
+    #[method(name = "bud_liveEnd")]
+    async fn live_end(
+        &self,
+        stream: String,
+        content: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: take a stream from the node `peer` (its libp2p id) and
+    /// hand it out here until it ends.
+    #[method(name = "bud_liveFollow")]
+    async fn live_follow(
+        &self,
+        stream: String,
+        peer: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The slices of a stream after the one at place `after`, oldest first;
+    /// without `after`, the newest. `viewer` is a 16-byte token (hex) the
+    /// viewer picked and keeps while it watches: this node takes a bounded
+    /// number of viewers a stream.
+    #[method(name = "bud_liveNext")]
+    async fn live_next(
+        &self,
+        stream: String,
+        viewer: String,
+        after: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     // --- B.U.D. Name Service (BNS) ---
 
     /// Resolve a human-readable name to an address.

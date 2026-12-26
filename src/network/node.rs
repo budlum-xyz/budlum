@@ -129,6 +129,10 @@ struct PendingBudSymbolRequest {
     sender: oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
 }
 
+struct PendingLiveRequest {
+    peer_id: PeerId,
+    sender: oneshot::Sender<Result<crate::bud::live_broadcast::LiveResponse, String>>,
+}
 struct PendingPartyRequest {
     peer_id: PeerId,
     sender: oneshot::Sender<Result<crate::bud::party::wire::PartyResponse, String>>,
@@ -731,6 +735,8 @@ pub struct BudlumBehaviour {
     bud_custody: request_response::Behaviour<crate::network::bud_protocol::BudCustodyCodec>,
     /// `/budlum/bud/party/1`: party sessions, kept by their parties alone.
     bud_party: request_response::Behaviour<crate::network::bud_protocol::BudPartyCodec>,
+    /// `/budlum/bud/live/1`: the slices of live streams, node to node.
+    bud_live: request_response::Behaviour<crate::network::bud_protocol::BudLiveCodec>,
     /// Connection budget: without it a peer can open unbounded connections
     /// and exhaust memory (libp2p resource-management `DoS`, RUSTSEC-2022-0084).
     /// The incoming cap plus the per-peer cap also blunt eclipse attempts: an
@@ -811,6 +817,13 @@ pub enum NodeCommand {
         request: crate::bud::party::wire::PartyRequest,
         response: oneshot::Sender<Result<crate::bud::party::wire::PartyResponse, String>>,
     },
+    /// Ask a node for the next slices of a live stream over
+    /// `/budlum/bud/live/1`.
+    LiveRequest {
+        peer_id: PeerId,
+        request: crate::bud::live_broadcast::LiveRequest,
+        response: oneshot::Sender<Result<crate::bud::live_broadcast::LiveResponse, String>>,
+    },
 }
 #[derive(Clone)]
 pub struct NodeClient {
@@ -819,8 +832,14 @@ pub struct NodeClient {
     pub peer_count: Arc<AtomicUsize>,
     sync_state: Arc<AtomicUsize>,
     party: Option<Arc<crate::network::party::PartyService>>,
+    live: Arc<crate::network::live::LiveDesk>,
 }
 impl NodeClient {
+    /// The live streams this node hands out.
+    #[must_use]
+    pub const fn live(&self) -> &Arc<crate::network::live::LiveDesk> {
+        &self.live
+    }
     /// The node's party service, when this node is a validator that keeps
     /// party sessions.
     #[must_use]
@@ -1475,6 +1494,10 @@ pub struct Node {
     bud_custody_requests: HashMap<request_response::OutboundRequestId, PendingBudCustodyRequest>,
     /// Party requests in flight on `/budlum/bud/party/1`.
     bud_party_requests: HashMap<request_response::OutboundRequestId, PendingPartyRequest>,
+    /// Live requests in flight on `/budlum/bud/live/1`.
+    bud_live_requests: HashMap<request_response::OutboundRequestId, PendingLiveRequest>,
+    /// The live streams this node hands out.
+    live: Arc<crate::network::live::LiveDesk>,
     /// The party service of a validator that keeps party sessions.
     pub party: Option<Arc<crate::network::party::PartyService>>,
     /// Per-peer rate and custody stream limits for B.U.D. protocols.
@@ -3211,6 +3234,13 @@ impl Node {
                 StreamProtocol::new(crate::bud::party::wire::PARTY_PROTOCOL),
                 request_response::ProtocolSupport::Full,
             )],
+            req_cfg.clone(),
+        );
+        let bud_live = request_response::Behaviour::new(
+            [(
+                StreamProtocol::new(crate::bud::live_broadcast::LIVE_PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
             req_cfg,
         );
 
@@ -3230,6 +3260,7 @@ impl Node {
             bud_symbols,
             bud_custody,
             bud_party,
+            bud_live,
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established(Some(
@@ -3390,6 +3421,7 @@ impl Node {
         let (swarm, dns_transport_available) =
             Self::build_swarm(local_key, mdns_enabled, mobile_mode, try_system_dns)?;
         let (command_tx, command_rx) = mpsc::channel(32);
+        let live = Arc::new(crate::network::live::LiveDesk::new(command_tx.clone()));
         let peer_manager = Arc::new(Mutex::new(PeerManager::new()));
         let gossip_dedup = Arc::new(Mutex::new(GossipDedup::default()));
         let peer_count = Arc::new(AtomicUsize::new(0));
@@ -3462,6 +3494,8 @@ impl Node {
             bud_symbol_requests: HashMap::new(),
             bud_custody_requests: HashMap::new(),
             bud_party_requests: HashMap::new(),
+            bud_live_requests: HashMap::new(),
+            live,
             party: None,
             bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter::default(),
             reorg_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3855,6 +3889,7 @@ impl Node {
             peer_count: self.peer_count.clone(),
             sync_state: self.sync_state.clone(),
             party: self.party.clone(),
+            live: self.live.clone(),
         }
     }
     /// Listens for TCP and QUIC P2P connections on `0.0.0.0:<port>`.
@@ -5158,6 +5193,36 @@ impl Node {
                                     self.bud_party_requests.insert(
                                         req_id,
                                         PendingPartyRequest {
+                                            peer_id,
+                                            sender: response,
+                                        },
+                                    );
+                                }
+                            }
+                            NodeCommand::LiveRequest {
+                                peer_id,
+                                request,
+                                response,
+                            } => {
+                                self.bud_live_requests
+                                    .retain(|_, pending| !pending.sender.is_closed());
+                                if self.peer_manager_lock().is_banned(&peer_id) {
+                                    let _ = response.send(Err(format!(
+                                        "refused a live request to banned peer {peer_id}"
+                                    )));
+                                } else if self.bud_live_requests.len() >= MAX_INFLIGHT_BUD_REQUESTS
+                                {
+                                    let _ = response
+                                        .send(Err(String::from("live request limit reached")));
+                                } else {
+                                    let req_id = self
+                                        .swarm
+                                        .behaviour_mut()
+                                        .bud_live
+                                        .send_request(&peer_id, request);
+                                    self.bud_live_requests.insert(
+                                        req_id,
+                                        PendingLiveRequest {
                                             peer_id,
                                             sender: response,
                                         },
@@ -8140,6 +8205,66 @@ impl Node {
                                     {
                                         let _ = sender.send(Err(format!(
                                             "party request to {peer} failed: {error:?}"
+                                        )));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::BudLive(event)) => {
+                            match event {
+                                request_response::Event::Message {
+                                    peer,
+                                    message:
+                                        request_response::Message::Request {
+                                            request, channel, ..
+                                        },
+                                    ..
+                                } => {
+                                    if self.peer_manager_lock().is_banned(&peer) {
+                                        continue;
+                                    }
+                                    let reply = self.live.answer(&peer, &request);
+                                    let _ = self
+                                        .swarm
+                                        .behaviour_mut()
+                                        .bud_live
+                                        .send_response(channel, reply);
+                                }
+                                request_response::Event::Message {
+                                    peer,
+                                    message:
+                                        request_response::Message::Response {
+                                            request_id,
+                                            response,
+                                        },
+                                    ..
+                                } => {
+                                    let Some(PendingLiveRequest { peer_id, sender }) =
+                                        self.bud_live_requests.remove(&request_id)
+                                    else {
+                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        continue;
+                                    };
+                                    if peer_id != peer {
+                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        let _ = sender
+                                            .send(Err(String::from("live answer peer mismatch")));
+                                        continue;
+                                    }
+                                    let _ = sender.send(Ok(response));
+                                }
+                                request_response::Event::OutboundFailure {
+                                    peer,
+                                    request_id,
+                                    error,
+                                    ..
+                                } => {
+                                    if let Some(PendingLiveRequest { sender, .. }) =
+                                        self.bud_live_requests.remove(&request_id)
+                                    {
+                                        let _ = sender.send(Err(format!(
+                                            "live request to {peer} failed: {error:?}"
                                         )));
                                     }
                                 }

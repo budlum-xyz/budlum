@@ -18,7 +18,7 @@
 //! selects the codec and stores its payload, the view path decodes it back.
 //! Nothing after the object changes with the codec.
 
-use super::bof1::{Bof1Error, CodecId, Object};
+use super::bof1::{Bof1Error, CodecId, Flags, Object};
 use super::content_id::ContentId;
 use super::custody::{prove_segment_root, segments_root, symbol_leaves, symbol_root, PathStep};
 use super::fountain::verify::{self, VerifiedSymbol};
@@ -470,6 +470,39 @@ fn prepare_public_upload_selected(
         &object,
         ContentId::public(content),
         profile,
+        plan,
+        reference,
+    )
+}
+
+/// Prepare public content as one slice of a live stream: the object carries
+/// the live flag and names the slice before it, `prev`.
+///
+/// # Errors
+///
+/// As [`prepare_public_upload`].
+pub fn prepare_live_upload(
+    content: &[u8],
+    prev: [u8; 32],
+    limits: &BudLimits,
+    plan: SpacePlan,
+) -> Result<PreparedUpload, PipelineError> {
+    limits
+        .admit_object(content.len() as u64)
+        .map_err(PipelineError::Limit)?;
+    let selected = bud_codec::select(content);
+    let mut object = Object::public_coded(selected.codec, selected.payload, content)?;
+    let flags = object.header.flags.bits() | Flags::LIVE;
+    object.header.flags = Flags::from_byte(flags)?;
+    object.header.prev_object = Some(prev);
+    let reference = super::reference::ReferenceFields {
+        name: plan.named.then(|| super::film::film_name(content)),
+        ..super::reference::ReferenceFields::default()
+    };
+    code_public_object(
+        &object,
+        ContentId::public(content),
+        &Profile::P0,
         plan,
         reference,
     )

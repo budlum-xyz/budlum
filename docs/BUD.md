@@ -1425,6 +1425,8 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `rewrite <object>` | Writes a sealed object again over its nearest contents, over `--version-of <object>` or `--alone` (`ReencodeSealed`). Same key; the old object is kept for the probation. |
 | `rollback <old object>` | `RollbackReencode`: the old object stands again. |
 | `keep` | Looks after what this wallet's contents lean on ("How long a source lives" above); `--now` samples the sources at once. Run it at least once a month. |
+| `live publish --name <name>` | Publishes standard input as a live stream, and stores it as one content when it ends. |
+| `live watch\|follow <account>/<nonce>` | Writes a live stream as it comes; makes this node hand out one another node has. |
 | `coll put\|get\|scan <name>` | A collection of keys and values, or with `--rows` of rows: a write stores what changed, every 64th the whole. `<account>/<name>` reads a public one, `<account>/sealed-<tag>` a shared one. |
 | `coll share <name> --to <receive key>` | Lets somebody read a sealed collection. |
 | `coll have\|play\|take <name>` | Brings a second device up to date from screen to camera: what it has, the values after that, and taking them. |
@@ -1746,9 +1748,32 @@ between the parties of a session: a party call is a sealed live chain, kept
 by its parties alone (below; `bud_live_is_open_on_testnet`, gated by the
 party chain and call tests).
 
-One-to-many open broadcast is closed. `src/bud/live_broadcast.rs` holds a
-broadcast driver and a gateway door, and no RPC method, network protocol or
-command serves them (`live_stream_is_closed_on_testnet`).
+**Live streams.** One publisher, many viewers
+(`live_stream_is_open_on_testnet`). `ffmpeg … -f mpegts - | bud storage live
+publish --name <name>` cuts what comes in every 2 seconds, or at 4 MiB. Each
+slice is a public live object that stands alone, so a viewer starts at the
+newest one; the publisher registers and pays it like any object, shows it to
+its own node (`bud_livePush`) and delivers it to its holders beside that. The
+stream id is the hash of the publisher's account and a nonce, and
+`<account>/<nonce>` is what viewers are given.
+
+A node hands streams out from a hub (`src/bud/live_broadcast.rs`): the newest
+8 slices of at most 16 streams, 256 MiB in all, and at most 1 024 viewers a
+stream over RPC (`bud_liveNext`) and as many other nodes over
+`/budlum/bud/live/1`. A viewer asks for what follows the slice it has, so a
+slow one costs the node nothing and skips ahead; one silent for 30 seconds
+gives its place back. An operator makes a node take a stream from another
+(`bud storage live follow`), and every such node has viewers of its own.
+
+`bud storage live watch` checks that each slice names the one before it and
+that the chain registers it to the publisher within three minutes: a node that
+hands out something else is found out by then, not before. The first slice a
+viewer sees is believed until that check.
+
+When the input ends, a reference map over the slices, their owner's parts,
+makes the stream one ordinary public content (maps of maps past 1 024 slices);
+`bud_liveEnd` tells the viewers which. Slices are not coded against each other,
+because a map's base may not lean on a third object.
 
 One more row is closed for the same reason: the storage mirror attestation
 of `src/bud/app_bundle.rs` is accepted by no door
