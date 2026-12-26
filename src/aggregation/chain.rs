@@ -183,7 +183,9 @@ const fn backend_available() -> bool {
 ///
 /// Only a program account (`auth_program_hash == Some(h)`) is authorized by
 /// a claim: `Claim::Prog { program_hash: h, input_hash: tx.signing_hash(),
-/// output_hash: AUTH_OK }`. Every other account signs with its account
+/// output_hash: AUTH_OK }`. The program decides by that input alone: one that
+/// asks for the caller, the nonce or the block height stands for no claim,
+/// because the claim could not say what it was told. Every other account signs with its account
 /// policy (Ed25519, ML-DSA-87 and a device hash key, all three), and that
 /// signature travels inline: no single domain of it may stand for the
 /// account, so no signature claim does either.

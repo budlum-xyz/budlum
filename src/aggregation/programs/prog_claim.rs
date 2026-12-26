@@ -362,6 +362,11 @@ pub(crate) fn claim_of_execution(
     if public_inputs.exit_code != 0 {
         return Err(ObjectError::Invalid);
     }
+    // The claim names a program, an input and an output. Whoever reads it
+    // could not see that the rule ran for another caller or an earlier block.
+    if !crate::prover::runs_without_context(program, public_inputs) {
+        return Err(ObjectError::Invalid);
+    }
     let expected_writes = published_writes_digest_many(&[input_hash, output_hash]);
     if public_inputs.state_writes_digest != expected_writes
         || public_inputs.final_state_root != expected_writes

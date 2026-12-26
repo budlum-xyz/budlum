@@ -169,11 +169,12 @@ pub const MAX_ZK_CLAIM_ADVANCE: u64 = 8 * MAX_ZK_PROOF_HEIGHT_LAG;
 struct ContextReads {
     caller: bool,
     height: bool,
+    nonce: bool,
 }
 
 impl ContextReads {
     fn of(program: &[u64]) -> Self {
-        use bud_vm::syscall_context::{SYSCALL_BLOCK_HEIGHT, SYSCALL_SENDER};
+        use bud_vm::syscall_context::{SYSCALL_BLOCK_HEIGHT, SYSCALL_NONCE, SYSCALL_SENDER};
         /// The inference request: its answer is a sum with the block height.
         const SYSCALL_AI_REQUEST: i32 = 6;
         let mut reads = Self::default();
@@ -187,6 +188,7 @@ impl ContextReads {
             match inst.imm {
                 SYSCALL_BLOCK_HEIGHT | SYSCALL_AI_REQUEST => reads.height = true,
                 SYSCALL_SENDER => reads.caller = true,
+                SYSCALL_NONCE => reads.nonce = true,
                 imm if bud_isa::is_sender_word_syscall(imm) => reads.caller = true,
                 _ => {}
             }
@@ -257,6 +259,14 @@ pub(crate) fn check_statement_context(
         ));
     }
     Ok(())
+}
+
+/// Whether a proof says nothing about a caller, a nonce or a height, and its
+/// program asks for none: a statement that carries no such fact cannot let a
+/// rule depend on one.
+pub(crate) fn runs_without_context(program: &[u64], pi: &ExecutionPublicInputs) -> bool {
+    ContextReads::of(program) == ContextReads::default()
+        && (pi.sender, pi.sender_words, pi.nonce, pi.block_height) == (0, [0; 4], 0, 0)
 }
 
 impl ZkProofSubmission {
