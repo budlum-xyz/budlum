@@ -39,7 +39,7 @@ const MAX_RELAYER_INTENT_LIFETIME_BLOCKS: u64 = 259_200;
 /// Only governance thaws a domain and nothing obliges it to, so a suspension
 /// without an end would hold the owner's escrow and the awarded relayer's
 /// bond for as long as the domain stays frozen.
-const MAX_FREEZE_GRACE_BLOCKS: u64 = 100_800;
+pub(crate) const MAX_FREEZE_GRACE_BLOCKS: u64 = 100_800;
 /// Minimum time a new award must leave both the selected solver and the
 /// intent to deliver an anchored proof; operators should use longer windows
 /// when the target chain's finality needs them.

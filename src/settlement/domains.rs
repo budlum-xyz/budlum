@@ -2419,6 +2419,7 @@ pub fn apply_domain_unfreezes(
         match moved {
             Ok(()) => {
                 carry_decision_into_sentry(state, domain_id);
+                crate::settlement::app_binding::credit_suspension(state, domain_id);
                 state
                     .settlement
                     .relayer_policy
