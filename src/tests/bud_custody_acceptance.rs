@@ -54,8 +54,14 @@ fn with_newcomers(n: u8) -> Directory {
     Directory::new(holders)
 }
 
+/// The leaves of one segment, with their symbol ids.
+type Leaves = std::rc::Rc<Vec<(u32, [u8; 32])>>;
+
 struct Run {
     reg: BudRegistry,
+    /// The leaves of the segments proved so far: a holder hashes its share
+    /// once, not at every audit.
+    leaves: std::cell::RefCell<std::collections::BTreeMap<usize, Leaves>>,
     up: PreparedUpload,
     key: ObjectKey,
     placed_at: u64,
@@ -97,6 +103,7 @@ fn place(up: PreparedUpload) -> Run {
     reg.ack_all(&key);
     Run {
         reg,
+        leaves: std::cell::RefCell::default(),
         up,
         key,
         placed_at,
@@ -142,10 +149,18 @@ impl Run {
 
     fn proof_for(&self, audit: &crate::bud::custody::Audit) -> crate::bud::custody::CustodyProof {
         let seg = usize::try_from(audit.segment).unwrap();
-        let leaves: Vec<(u32, [u8; 32])> = self.up.segments[seg]
-            .iter()
-            .map(|s| (s.esi, symbol_leaf(&s.data)))
-            .collect();
+        let leaves = self
+            .leaves
+            .borrow_mut()
+            .entry(seg)
+            .or_insert_with(|| {
+                self.up.segments[seg]
+                    .iter()
+                    .map(|s| (s.esi, symbol_leaf(&s.data)))
+                    .collect::<Vec<_>>()
+                    .into()
+            })
+            .clone();
         let pos = usize::try_from(audit.position).unwrap();
         let sub = usize::try_from(audit.sub_block).unwrap();
         prove(
