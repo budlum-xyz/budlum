@@ -9,7 +9,7 @@ description = "B.U.D. without a node: objects, symbols, placement, fees, sealing
 # Every dependency here is one a browser and a phone inherit. The versions are
 # the node's own: one lock-step definition per primitive.
 [dependencies]
-bud-codec = { path = "../bud-codec" }
+bud-codec = { path = "../bud-codec", default-features = false }
 # RFC 6330 (RaptorQ), pinned exactly so the golden symbol vectors lock the
 # encoder version.
 raptorq = { version = "=2.0.2", default-features = false, features = ["std"] }
@@ -31,13 +31,21 @@ zeroize = { version = "=1.9.2", features = ["alloc"] }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 rayon = "1.10"
 
+# A page has no system call for randomness: both generations read the
+# browser's.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
 [dev-dependencies]
 bincode = "1.3"
 sha3 = "0.12"
 tempfile = "3.10"
 
 [features]
-default = []
+default = ["zstd-c"]
+# The node's zstd encoder. Without it the pure-Rust one codes.
+zstd-c = ["bud-codec/zstd-c"]
 # Items only tests reach, for the tests of the node that stand on them.
 testing = []
 

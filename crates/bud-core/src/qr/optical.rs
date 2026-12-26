@@ -143,14 +143,17 @@ fn bits_per_pixel(depth: u8, color: u8) -> Result<usize, String> {
 }
 
 fn next_png_chunk(png: &[u8], off: usize) -> Result<(&[u8], &[u8], usize), String> {
-    let len_bytes = png.get(off..off + 4).ok_or_else(|| "png len".to_string())?;
+    let len_bytes = off
+        .checked_add(4)
+        .and_then(|end| png.get(off..end))
+        .ok_or_else(|| "png len".to_string())?;
     let mut lb = [0u8; 4];
     lb.copy_from_slice(len_bytes);
     let len = u32::from_be_bytes(lb) as usize;
-    let chunk_kind = png
-        .get(off + 4..off + 8)
-        .ok_or_else(|| "png ty".to_string())?;
     let body_start = off.checked_add(8).ok_or("png chunk")?;
+    let chunk_kind = png
+        .get(body_start - 4..body_start)
+        .ok_or_else(|| "png ty".to_string())?;
     let crc_end = body_start
         .checked_add(len)
         .and_then(|end| end.checked_add(4))

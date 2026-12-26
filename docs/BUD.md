@@ -1662,6 +1662,48 @@ party order; each reads the archive back with `bud storage get` and checks
 it with `bud party check`, which opens every link with the node's session
 keys and compares the chains with the heads the node keeps.
 
+### Browser and phone client (`crates/bud-client`)
+
+`bud-client` stores and reads content on the user's own device: the file is
+coded, and sealed when asked, there, and the gateway carries symbols. It is
+built from `bud-core` and `bud-codec`, holds one segment in memory, and
+reaches its surroundings through one trait, `Host`: calls to the node's API,
+the wallet that signs the registration, a clock and a progress report.
+
+| where | file | scratch | calls |
+|---|---|---|---|
+| browser (`src/web.rs`, `js/`) | `File.slice()` in a worker | the origin private file system | `fetch`, six at a time |
+| phone (`src/blocking.rs`, `mobile/ffi/src/storage.rs`) | the file | the app's cache directory | the app's `StorageDevice`, one thread per call |
+
+A page has one entry, `js/index.js`:
+
+```js
+const bud = openBud({ gateway, register });
+const { object } = await bud.put(file, { class: "kale", days: 365, sealed: true, onSeal, onProgress });
+bud.get(object, { key });         // a ReadableStream of checked bytes
+bud.read(object, start, end);     // a range of a public object
+```
+
+`put` asks `bud_storagePlan` for the price and the space each segment
+commits, makes the record in one pass, has the wallet register it, waits for
+the placement and sends each holder its share through `bud_storagePutSymbols`.
+A refusal for rate is waited out and sent again; a batch no holder took is
+counted in the answer's `undelivered`, and a second `put` of the same file
+with `registered` finishes it. Content longer than one object is refused with
+the way that takes it: an upload session at a gateway.
+
+`get` and `read` ask `bud_storageGetPlacement` and `bud_storageGetSymbols` and
+trust neither: each symbol is held to its segment root, the root to the
+record, and the whole to its content id. A range fetches the segments that
+hold it and no others.
+
+A WebAssembly build links no C library (`bud-codec` without its `zstd-c`
+feature): it compresses with the pure-Rust encoder, which is fast and
+shortens less than libzstd at the CLI's levels, so one file may give two
+objects. Both read everywhere. `build-web.sh` writes the module, `js/test.mjs`
+puts 1 GiB through it with the memory of a four-segment file, and the codec's
+and the client's tests run on a 32-bit target in CI.
+
 ### Client SDK and the wallet's data
 
 `src/bud/client.rs` is what a wallet or the CLI runs: `prepare_upload` and

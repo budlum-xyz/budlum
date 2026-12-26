@@ -199,6 +199,8 @@ budlum-budl = { path = "crates/budl" }
 prost-build = "0.14.3"
 
 [dev-dependencies]
+# The client a page and a phone run, tested against this node's answers.
+bud-client = { path = "crates/bud-client" }
 bud-core = { path = "crates/bud-core", features = ["testing"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tempfile = "3.10"

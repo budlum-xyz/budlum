@@ -104,6 +104,16 @@ fn io_err(e: &std::io::Error) -> ContainerError {
     ContainerError::Io(e.to_string())
 }
 
+/// `at + len`, or nothing when a 32-bit reader cannot hold it.
+const fn after(at: usize, len: usize) -> Option<usize> {
+    at.checked_add(len)
+}
+
+/// `bytes[at..at + len]`, or nothing outside them.
+fn span(bytes: &[u8], at: usize, len: usize) -> Option<&[u8]> {
+    bytes.get(at..after(at, len)?)
+}
+
 /// The container a file's first bytes name: a frame stream by its magic,
 /// an APNG by an `acTL` chunk ahead of its first `IDAT`, else a PNG (one
 /// picture of a directory).
@@ -116,9 +126,9 @@ pub fn recognize(head: &[u8]) -> Option<ContainerKind> {
         return None;
     }
     let mut off = PNG_SIGNATURE.len();
-    while let Some(len_bytes) = head.get(off..off + 4) {
+    while let Some(len_bytes) = span(head, off, 4) {
         let len = u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
-        let kind = head.get(off + 4..off + 8)?;
+        let kind = span(head, off.checked_add(4)?, 4)?;
         if kind == b"acTL" {
             return Some(ContainerKind::Apng);
         }
@@ -336,21 +346,21 @@ fn chunks(png: &[u8]) -> Result<Vec<Chunk<'_>>, ContainerError> {
     let mut out = Vec::new();
     let mut off = PNG_SIGNATURE.len();
     while off < png.len() {
-        let len = png
-            .get(off..off + 4)
-            .ok_or(ContainerError::Malformed("chunk"))?;
+        let len = span(png, off, 4).ok_or(ContainerError::Malformed("chunk"))?;
         let len = usize::try_from(u32::from_be_bytes([len[0], len[1], len[2], len[3]]))
             .map_err(|_| ContainerError::Malformed("chunk"))?;
         let mut kind = [0u8; 4];
         kind.copy_from_slice(
-            png.get(off + 4..off + 8)
+            after(off, 4)
+                .and_then(|at| span(png, at, 4))
                 .ok_or(ContainerError::Malformed("chunk"))?,
         );
-        let body = png
-            .get(off + 8..off + 8 + len)
-            .ok_or(ContainerError::Malformed("chunk"))?;
+        let body_at = after(off, 8).ok_or(ContainerError::Malformed("chunk"))?;
+        let body = span(png, body_at, len).ok_or(ContainerError::Malformed("chunk"))?;
         out.push((kind, body));
-        off += 12 + len;
+        off = after(body_at, len)
+            .and_then(|end| after(end, 4))
+            .ok_or(ContainerError::Malformed("chunk"))?;
     }
     Ok(out)
 }

@@ -40,6 +40,7 @@ pub mod bns_expanded;
 #[cfg(test)]
 pub mod bridge_negatives;
 #[cfg(test)]
+pub mod bud_client_testnet;
 pub mod bud_custody_acceptance;
 #[cfg(test)]
 pub mod bud_fuzz_seeds;

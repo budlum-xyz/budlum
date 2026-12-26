@@ -162,10 +162,12 @@ impl Header {
                 _ => {}
             }
             let len = be16(data, at)?;
-            let seg = data
-                .get(at + 2..at + len)
+            let end = super::after(at, len)?;
+            let seg = super::after(at, 2)
+                .ok()
+                .and_then(|from| data.get(from..end))
                 .ok_or_else(|| malformed("segment length"))?;
-            *pos = at + len;
+            *pos = end;
             match marker {
                 0xC0..=0xC2 if self.frame.is_none() => {
                     self.frame = Some(Frame::read(seg, marker == 0xC2)?);
@@ -816,7 +818,7 @@ pub(super) fn encode(content: &[u8]) -> Result<Vec<u8>, CodecError> {
 }
 
 fn word(b: &[u8], at: usize) -> Result<usize, CodecError> {
-    let b = b.get(at..at + 4).and_then(|b| b.try_into().ok());
+    let b = crate::span(b, at, 4).and_then(|b| b.try_into().ok());
     b.map(|b| u32::from_le_bytes(b) as usize)
         .ok_or_else(|| malformed("truncated header"))
 }
@@ -833,7 +835,8 @@ pub(super) fn unpack(rest: &[u8], want: usize) -> Result<(Apart, &[u8]), CodecEr
         .unwrap_or_default()
         .split_at_checked(frame_len)
         .ok_or_else(|| malformed("truncated head frame"))?;
-    let mut head = crate::decode(crate::ZSTD, frame, (head_len + places_len) as u64)?;
+    let both = super::after(head_len, places_len)?;
+    let mut head = crate::decode(crate::ZSTD, frame, both as u64)?;
     let places = head.split_off(head_len);
     if head.get(..2) != Some(&[0xFF, 0xD8]) {
         return Err(malformed("no SOI"));

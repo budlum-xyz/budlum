@@ -34,9 +34,9 @@ use budlum_core::bud::meter::Meter;
 use budlum_core::bud::outer::{Layout, ParityWriter};
 use budlum_core::bud::pipeline::{
     decode_object, fresh_sealed_salt, verify_object_symbols, ObjectRecord, PipelineError,
-    PreparedUpload, SpacePlan, TailSpace,
+    PreparedUpload, SpacePlan,
 };
-use budlum_core::bud::placement::{Durability, RULE_2};
+use budlum_core::bud::placement::Durability;
 use budlum_core::bud::registry::ObjectKey;
 use budlum_core::bud::seal::Padding;
 use budlum_core::bud::segment::{commit_object, SegmentHint, Segmentation};
@@ -1508,7 +1508,7 @@ fn parse_plan(v: &Value) -> Result<(Plan, BudLimits), String> {
             .get("registrable")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        space: parse_space(v)?,
+        space: client::space_from_plan(v).map_err(|e| e.to_string())?,
         lifetime_epochs: num("lifetime_epochs")?,
         epoch: num("epoch")?,
         epochs_per_day: num("epochs_per_day")?.max(1),
@@ -1524,31 +1524,6 @@ fn parse_plan(v: &Value) -> Result<(Plan, BudLimits), String> {
     Ok((plan, limits))
 }
 
-/// How the chain codes a record registered now, from a `bud_storagePlan`
-/// answer. A node older than rule 2 names no rule: it is on rule 1.
-fn parse_space(v: &Value) -> Result<SpacePlan, String> {
-    let full = record_sps(v)?;
-    if v.get("placement_rule").and_then(Value::as_u64) != Some(u64::from(RULE_2)) {
-        return Ok(SpacePlan::from(full));
-    }
-    let read = |field: &str| {
-        v.get(field)
-            .cloned()
-            .ok_or_else(|| format!("bud_storagePlan answered no `{field}`"))
-    };
-    Ok(SpacePlan {
-        rule: RULE_2,
-        class: serde_json::from_value(read("class")?)
-            .map_err(|_| "bud_storagePlan answered an unknown `class`")?,
-        full,
-        tail: TailSpace::Of(
-            serde_json::from_value(read("placement")?)
-                .map_err(|_| "bud_storagePlan answered unreadable `placement`")?,
-        ),
-    })
-}
-
-/// The durability class a flag names.
 fn parse_class(raw: &str) -> Result<Durability, String> {
     Durability::by_name(raw).ok_or_else(|| "one of: kale, denge, yalin".to_owned())
 }
@@ -2108,8 +2083,10 @@ impl Session {
             }
             std::thread::sleep(POLL);
         };
+        let cutter = client::Cutter::new(object, symbols, path, hint);
         for share in &shares {
-            for batch in client::cut_share(object, symbols, path, hint, share)
+            for batch in cutter
+                .cut(share)
                 .map_err(|e| format!("cutting a share: {e}"))?
             {
                 let items = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
@@ -2797,14 +2774,6 @@ fn coded_space(answer: &Value) -> Result<SpacePlan, String> {
         .and_then(|r| serde_json::from_value(r).ok())
         .ok_or("the object is not live")?;
     Ok(SpacePlan::from(&record))
-}
-
-fn record_sps(answer: &Value) -> Result<u32, String> {
-    answer
-        .get("symbols_per_segment")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| "the object is not live".to_owned())
 }
 
 /// What `bud storage grant --out` writes for the grantee.

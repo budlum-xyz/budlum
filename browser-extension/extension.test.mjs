@@ -14,6 +14,7 @@ import {
   encodePaymentRequestUri,
   formatPaymentPrompt,
 } from "./payment_uri.js";
+import { parseObjectView } from "./object_view.js";
 
 test("rejects punycode and RFC 5891 R-LDH homograph labels", () => {
   assert.equal(isValidLabel("xn--pypal-4ve", 3), false);
@@ -118,4 +119,14 @@ test("the resolver refuses a lookalike of a trusted or reserved name and resolve
   assert.equal(reserved?.similarTo, "budlum.bud");
   assert.equal(confusableRefusal("paypal.bud", "paypal", trusted), null);
   assert.equal(confusableRefusal("coffee.bud", "coffee", "not a list"), null);
+});
+
+test("a viewer address names an object and keeps its key in the fragment", () => {
+  const object = "ab".repeat(32);
+  const key = "07".repeat(32);
+  assert.deepEqual(parseObjectView(`?object=0x${object}`, ""), { ok: true, object, key: undefined });
+  assert.deepEqual(parseObjectView(`?object=${object}`, `#${key}`), { ok: true, object, key });
+  assert.equal(parseObjectView(`?object=${object}&key=${key}`, "").ok, false);
+  assert.equal(parseObjectView("?object=abcd", "").ok, false);
+  assert.equal(parseObjectView(`?object=${object}`, "#abcd").ok, false);
 });

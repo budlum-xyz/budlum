@@ -22,7 +22,7 @@
 
 use super::bof1::Object;
 use super::content_id::{ContentIdKind, ContentKey};
-use super::custody::{symbol_leaf, PathStep};
+use super::custody::{symbol_leaves, PathStep};
 use super::fountain::Symbol;
 use super::grants::{
     build_grant, compute_grant_tag, Capsule, GrantBudError, GrantPolicy, GrantRow,
@@ -35,8 +35,9 @@ use super::pipeline::{
 };
 use super::pipeline::{
     prepare_sealed_object, prepare_sealed_upload, verify_object_symbols, ObjectRecord,
-    PipelineError, PreparedUpload, SpacePlan,
+    PipelineError, PreparedUpload, SpacePlan, TailSpace,
 };
+use super::placement::RULE_2;
 use super::seal::Padding;
 use super::segment::SegmentHint;
 use super::stream::{view_stream, Reopen, SegmentFetch, StreamUpload};
@@ -163,10 +164,7 @@ pub fn fetch_segment_via(
     segment: u64,
 ) -> Result<SegmentFetch, String> {
     let object_hex = hex::encode(object);
-    let need = seg
-        .source_symbols(segment)
-        .unwrap_or(0)
-        .saturating_add(FETCH_SLACK);
+    let need = symbols_needed(seg, segment);
     let placement = call(
         "bud_storageGetPlacement",
         serde_json::json!({ "object": object_hex, "segment": segment }),
@@ -174,49 +172,79 @@ pub fn fetch_segment_via(
     let mut fetch = SegmentFetch::default();
     let mut got = 0u64;
     for share in shares_from_answer(segment, &placement) {
-        let end = share.first_esi.saturating_add(share.symbols);
-        let mut esi = share.first_esi;
-        while esi < end && got < need {
-            let count = (end - esi).min(64);
-            let request = serde_json::json!({
-                "holder": hex::encode(share.holder),
-                "object": object_hex,
-                "segment": share.segment,
-                "first_esi": esi,
-                "count": count,
-            });
+        for request in share_requests(object, &share) {
+            if got >= need {
+                break;
+            }
             let mut tries = 0;
             let answer = loop {
                 match call("bud_storageGetSymbols", request.clone()) {
-                    Err(e) if e.contains("rate limit") && tries < RATE_LIMIT_RETRIES => {
+                    Err(e) if is_rate_limited(&e) && tries < RATE_LIMIT_RETRIES => {
                         tries += 1;
                         std::thread::sleep(std::time::Duration::from_millis(250));
                     }
                     other => break other,
                 }
             };
-            let Ok(answer) = answer else {
-                break;
-            };
-            for claim in roots_from_answer(&answer) {
-                if !fetch.roots.contains(&claim) {
-                    fetch.roots.push(claim);
-                }
-            }
-            let (items, symbols) = symbols_from_answer(&answer);
-            if items.is_empty() && symbols.is_empty() {
+            let took = answer.map_or(0, |a| absorb_answer(&mut fetch, &a));
+            if took == 0 {
                 break;
             }
-            got = got.saturating_add((items.len() + symbols.len()) as u64);
-            fetch.items.extend(items);
-            fetch.symbols.extend(symbols);
-            esi = esi.saturating_add(count);
+            got = got.saturating_add(took);
         }
         if got >= need {
             break;
         }
     }
     Ok(fetch)
+}
+
+/// Symbols a reader of `segment` asks for before it decodes.
+#[must_use]
+pub fn symbols_needed(seg: &super::segment::Segmentation, segment: u64) -> u64 {
+    seg.source_symbols(segment)
+        .unwrap_or(0)
+        .saturating_add(FETCH_SLACK)
+}
+
+/// The `bud_storageGetSymbols` requests that read all of `share`, in order.
+pub fn share_requests<'a>(
+    object: &'a ObjectKey,
+    share: &'a Share,
+) -> impl Iterator<Item = Value> + 'a {
+    let end = share.first_esi.saturating_add(share.symbols);
+    (share.first_esi..end)
+        .step_by(MAX_SYMBOLS_PER_REQUEST as usize)
+        .map(move |esi| {
+            serde_json::json!({
+                "holder": hex::encode(share.holder),
+                "object": hex::encode(object),
+                "segment": share.segment,
+                "first_esi": esi,
+                "count": (end - esi).min(MAX_SYMBOLS_PER_REQUEST),
+            })
+        })
+}
+
+/// Whether a node refused a call for its rate, so it may be sent again.
+#[must_use]
+pub fn is_rate_limited(error: &str) -> bool {
+    error.contains("rate limit")
+}
+
+/// Add what a `bud_storageGetSymbols` answer carries to `fetch`: how many
+/// symbols it had.
+pub fn absorb_answer(fetch: &mut SegmentFetch, answer: &Value) -> u64 {
+    for claim in roots_from_answer(answer) {
+        if !fetch.roots.contains(&claim) {
+            fetch.roots.push(claim);
+        }
+    }
+    let (items, symbols) = symbols_from_answer(answer);
+    let took = (items.len() + symbols.len()) as u64;
+    fetch.items.extend(items);
+    fetch.symbols.extend(symbols);
+    took
 }
 
 /// The symbols of a `bud_storageGetSymbols` answer: those with a custody
@@ -384,7 +412,7 @@ pub fn prepare_upload_stream<'a>(
     key: Option<&ContentKey>,
     symbols_per_segment: impl Into<SpacePlan>,
     limits: &BudLimits,
-    spool_dir: &std::path::Path,
+    spool_dir: &(impl super::stream::Scratch + ?Sized),
 ) -> Result<StreamUpload<'a>, ClientError> {
     let profile = Profile::P0;
     Ok(match key {
@@ -416,7 +444,7 @@ pub fn seal_stream<'a>(
     (device, index): (u32, u64),
     symbols_per_segment: impl Into<SpacePlan>,
     limits: &BudLimits,
-    spool_dir: &std::path::Path,
+    spool_dir: &(impl super::stream::Scratch + ?Sized),
     padding: Padding,
 ) -> Result<StreamUpload<'a>, ClientError> {
     let reader = source
@@ -522,39 +550,105 @@ pub fn cut_share(
     hint: Option<&SegmentHint>,
     share: &Share,
 ) -> Result<Vec<Vec<VerifiedSymbolItem>>, ClientError> {
-    let end = share
-        .first_esi
-        .checked_add(share.symbols)
-        .ok_or(ClientError::ShareOutOfRange)?;
-    if u64::from(end) > symbols.len() as u64 {
-        return Err(ClientError::ShareOutOfRange);
-    }
-    let leaves: Vec<(u32, [u8; 32])> = symbols
-        .iter()
-        .map(|s| (s.esi, symbol_leaf(&s.data)))
-        .collect();
-    let mut batches = Vec::new();
-    let mut first = share.first_esi;
-    while first < end {
-        let count = (end - first).min(MAX_SYMBOLS_PER_REQUEST);
-        let req = SymbolRangeRequest {
+    Cutter::new(object, symbols, path, hint).cut(share)
+}
+
+/// One coded segment, ready to be cut into the shares of its holders: the
+/// symbols are hashed once, however many holders there are.
+pub struct Cutter<'s> {
+    object: ObjectKey,
+    symbols: &'s [Symbol],
+    leaves: Vec<(u32, [u8; 32])>,
+    path: &'s [PathStep],
+    hint: Option<&'s SegmentHint>,
+}
+
+impl<'s> Cutter<'s> {
+    /// The committed `symbols` of a segment of `object` in ESI order, the
+    /// `path` from its root to the record's segments root, and the digest
+    /// hint every batch starts with.
+    #[must_use]
+    pub fn new(
+        object: &ObjectKey,
+        symbols: &'s [Symbol],
+        path: &'s [PathStep],
+        hint: Option<&'s SegmentHint>,
+    ) -> Self {
+        Self {
             object: *object,
-            segment: share.segment,
-            first_esi: first,
-            count,
-        };
-        let mut resp = build_symbol_range_response_with_path(&req, &leaves, path, symbols)
-            .map_err(|_| ClientError::ShareOutOfRange)?;
-        if u64::from(count) != resp.items.len() as u64 {
+            symbols,
+            leaves: symbol_leaves(symbols),
+            path,
+            hint,
+        }
+    }
+
+    /// The items of `share` in batches of [`MAX_SYMBOLS_PER_REQUEST`].
+    ///
+    /// # Errors
+    ///
+    /// As [`cut_share`].
+    pub fn cut(&self, share: &Share) -> Result<Vec<Vec<VerifiedSymbolItem>>, ClientError> {
+        let end = share
+            .first_esi
+            .checked_add(share.symbols)
+            .ok_or(ClientError::ShareOutOfRange)?;
+        if u64::from(end) > self.symbols.len() as u64 {
             return Err(ClientError::ShareOutOfRange);
         }
-        if let Some(head) = resp.items.first_mut() {
-            head.hint = hint.cloned();
+        let mut batches = Vec::new();
+        let mut first = share.first_esi;
+        while first < end {
+            let count = (end - first).min(MAX_SYMBOLS_PER_REQUEST);
+            let req = SymbolRangeRequest {
+                object: self.object,
+                segment: share.segment,
+                first_esi: first,
+                count,
+            };
+            let mut resp =
+                build_symbol_range_response_with_path(&req, &self.leaves, self.path, self.symbols)
+                    .map_err(|_| ClientError::ShareOutOfRange)?;
+            if u64::from(count) != resp.items.len() as u64 {
+                return Err(ClientError::ShareOutOfRange);
+            }
+            if let Some(head) = resp.items.first_mut() {
+                head.hint = self.hint.cloned();
+            }
+            batches.push(resp.items);
+            first = first.saturating_add(count);
         }
-        batches.push(resp.items);
-        first = first.saturating_add(count);
+        Ok(batches)
     }
-    Ok(batches)
+}
+
+/// How the chain codes a record registered now, from a `bud_storagePlan`
+/// answer. A node older than rule 2 names no rule: it is on rule 1.
+///
+/// # Errors
+///
+/// [`ClientError::Answer`] for an answer without the fields a rule needs.
+pub fn space_from_plan(answer: &Value) -> Result<SpacePlan, ClientError> {
+    let full = answer
+        .get("symbols_per_segment")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(ClientError::Answer("no `symbols_per_segment`"))?;
+    if answer.get("placement_rule").and_then(Value::as_u64) != Some(u64::from(RULE_2)) {
+        return Ok(SpacePlan::from(full));
+    }
+    let class = answer.get("class").cloned().unwrap_or(Value::Null);
+    let placement = answer.get("placement").cloned().unwrap_or(Value::Null);
+    Ok(SpacePlan {
+        rule: RULE_2,
+        class: serde_json::from_value(class)
+            .map_err(|_| ClientError::Answer("an unknown `class`"))?,
+        full,
+        tail: TailSpace::Of(
+            serde_json::from_value(placement)
+                .map_err(|_| ClientError::Answer("an unreadable `placement`"))?,
+        ),
+    })
 }
 
 /// Check fetched `symbols` against `record` and decode them: a public

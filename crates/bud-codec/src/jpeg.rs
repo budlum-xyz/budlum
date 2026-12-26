@@ -176,7 +176,13 @@ impl<'a> BitReader<'a> {
                 .get(self.pos)
                 .ok_or_else(|| malformed("scan data ran out"))?;
             if b == 0xFF {
-                if self.data.get(self.pos + 1).copied() != Some(0x00) {
+                if self
+                    .pos
+                    .checked_add(1)
+                    .and_then(|at| self.data.get(at))
+                    .copied()
+                    != Some(0x00)
+                {
                     return Err(malformed("marker inside the scan data"));
                 }
                 self.pos += 2;
@@ -207,7 +213,12 @@ impl<'a> BitReader<'a> {
         self.align();
         let want = 0xD0 + u8::try_from(index % 8).unwrap_or(0);
         if self.data.get(self.pos).copied() != Some(0xFF)
-            || self.data.get(self.pos + 1).copied() != Some(want)
+            || self
+                .pos
+                .checked_add(1)
+                .and_then(|at| self.data.get(at))
+                .copied()
+                != Some(want)
         {
             return Err(malformed("restart marker missing"));
         }
@@ -327,12 +338,16 @@ impl Layout {
     }
 }
 
+/// `at + len`, refused when a 32-bit reader cannot hold it.
+fn after(at: usize, len: usize) -> Result<usize, CodecError> {
+    at.checked_add(len).ok_or_else(|| malformed("offset"))
+}
+
 fn be16(data: &[u8], at: usize) -> Result<usize, CodecError> {
-    let hi = *data.get(at).ok_or_else(|| malformed("truncated header"))?;
-    let lo = *data
-        .get(at + 1)
-        .ok_or_else(|| malformed("truncated header"))?;
-    Ok((usize::from(hi) << 8) | usize::from(lo))
+    match crate::span(data, at, 2) {
+        Some([hi, lo]) => Ok((usize::from(*hi) << 8) | usize::from(*lo)),
+        _ => Err(malformed("truncated header")),
+    }
 }
 
 /// Read the Huffman tables of a DHT segment.
@@ -348,22 +363,22 @@ fn huffman_tables(
         if tc > 1 || th > 3 {
             return Err(malformed("Huffman table id"));
         }
-        let counts_slice = seg
-            .get(at + 1..at + 17)
-            .ok_or_else(|| malformed("Huffman counts"))?;
+        let at_counts = after(at, 1)?;
+        let counts_slice =
+            crate::span(seg, at_counts, 16).ok_or_else(|| malformed("Huffman counts"))?;
         let mut counts = [0u8; 16];
         counts.copy_from_slice(counts_slice);
         let total: usize = counts.iter().map(|&c| usize::from(c)).sum();
-        let values = seg
-            .get(at + 17..at + 17 + total)
-            .ok_or_else(|| malformed("Huffman values"))?;
+        let at_values = after(at_counts, 16)?;
+        let values =
+            crate::span(seg, at_values, total).ok_or_else(|| malformed("Huffman values"))?;
         let table = Huffman::build(&counts, values)?;
         if tc == 0 {
             dc_tables[th] = Some(table);
         } else {
             ac_tables[th] = Some(table);
         }
-        at += 17 + total;
+        at = after(at_values, total)?;
     }
     Ok(())
 }
@@ -380,9 +395,9 @@ fn quant_tables(seg: &[u8], quant: &mut [Option<[i64; 64]>; 4]) -> Result<(), Co
         }
         let wide = pq == 1;
         let size = if wide { 128 } else { 64 };
-        let body = seg
-            .get(at + 1..at + 1 + size)
-            .ok_or_else(|| malformed("quantisation table"))?;
+        let at_body = after(at, 1)?;
+        let body =
+            crate::span(seg, at_body, size).ok_or_else(|| malformed("quantisation table"))?;
         // Kept in natural (row-major) order.
         let mut table = [0i64; 64];
         for (k, n) in ZIGZAG.iter().enumerate() {
@@ -394,7 +409,7 @@ fn quant_tables(seg: &[u8], quant: &mut [Option<[i64; 64]>; 4]) -> Result<(), Co
             table[usize::from(*n)] = q.max(1);
         }
         quant[tq] = Some(table);
-        at += 1 + size;
+        at = after(at_body, size)?;
     }
     Ok(())
 }
@@ -430,10 +445,11 @@ fn parse_header(data: &[u8]) -> Result<Layout, CodecError> {
             _ => {}
         }
         let len = be16(data, pos)?;
-        if len < 2 || pos + len > data.len() {
-            return Err(malformed("segment length"));
-        }
-        let seg = &data[pos + 2..pos + len];
+        let end = after(pos, len)?;
+        let seg = after(pos, 2)
+            .ok()
+            .and_then(|from| data.get(from..end))
+            .ok_or_else(|| malformed("segment length"))?;
         match marker {
             0xC0 | 0xC1 => {
                 if frame.is_some() {
@@ -1408,9 +1424,7 @@ pub fn decode(payload: &[u8], content_len: u64) -> Result<Vec<u8>, CodecError> {
         return Err(malformed("tag"));
     }
     let word = |at: usize| -> Result<usize, CodecError> {
-        let b = payload
-            .get(at..at + 4)
-            .ok_or_else(|| malformed("truncated header"))?;
+        let b = crate::span(payload, at, 4).ok_or_else(|| malformed("truncated header"))?;
         let mut arr = [0u8; 4];
         arr.copy_from_slice(b);
         usize::try_from(u32::from_le_bytes(arr)).map_err(|_| malformed("length"))
@@ -1420,9 +1434,8 @@ pub fn decode(payload: &[u8], content_len: u64) -> Result<Vec<u8>, CodecError> {
         .checked_add(suffix_len)
         .filter(|&n| n <= want)
         .ok_or(CodecError::TooLong { max: content_len })?;
-    let frame = payload
-        .get(14..14usize.saturating_add(frame_len))
-        .ok_or_else(|| malformed("truncated head frame"))?;
+    let frame =
+        crate::span(payload, 14, frame_len).ok_or_else(|| malformed("truncated head frame"))?;
     let head = crate::decode(crate::ZSTD, frame, head_len as u64)?;
     let (prefix, suffix) = head.split_at(prefix_len);
     let layout = parse_header(prefix)?;
@@ -1430,7 +1443,7 @@ pub fn decode(payload: &[u8], content_len: u64) -> Result<Vec<u8>, CodecError> {
         return Err(malformed("the prefix does not end at the scan"));
     }
     check_block_count(&layout, want)?;
-    let stream = payload.get(14 + frame_len..).unwrap_or(&[]);
+    let stream = payload.get(after(14, frame_len)?..).unwrap_or(&[]);
     let mut coder = RangeDecoder::new(stream)?;
     let mut model = Model::new();
     let mut rows: Vec<Rows> = layout

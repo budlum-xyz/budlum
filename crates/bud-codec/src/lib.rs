@@ -31,6 +31,12 @@
 
 use std::io::Read;
 
+/// `data[at..at + len]`, or nothing where the range leaves the data or, on
+/// a 32-bit reader, the address space.
+pub(crate) fn span(data: &[u8], at: usize, len: usize) -> Option<&[u8]> {
+    data.get(at..at.checked_add(len)?)
+}
+
 /// A codec id.
 pub type CodecId = u16;
 
@@ -39,6 +45,7 @@ pub mod jpeg;
 pub mod map;
 mod rc;
 pub mod registry;
+mod zstd_enc;
 
 pub use codecs::{decode_with_base, decode_with_base_at, encode_with_base, BaseAt};
 pub use map::{
@@ -199,19 +206,15 @@ fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'_>>,
     let mut blocks = Vec::with_capacity(usize::try_from(count.min(1 << 16)).unwrap_or(0));
     let mut pos = 6usize;
     for i in 0..count {
-        let header = payload
-            .get(pos..pos + 6)
-            .ok_or_else(|| bad("truncated block"))?;
+        let header = span(payload, pos, 6).ok_or_else(|| bad("truncated block"))?;
         let codec = CodecId::from_le_bytes([header[0], header[1]]);
         let len = usize::try_from(u32::from_le_bytes([
             header[2], header[3], header[4], header[5],
         ]))
         .map_err(|_| bad("length"))?;
-        pos += 6;
-        let body = payload
-            .get(pos..pos + len)
-            .ok_or_else(|| bad("truncated block"))?;
-        pos += len;
+        pos = pos.checked_add(6).ok_or_else(|| bad("offset"))?;
+        let body = span(payload, pos, len).ok_or_else(|| bad("truncated block"))?;
+        pos = pos.checked_add(len).ok_or_else(|| bad("offset"))?;
         if codec == BLOCK_FRAME
             || codec == REFERENCE_MAP
             || !is_open(codec)
@@ -334,19 +337,17 @@ pub(crate) fn zstd_encode(
     level: i32,
     long_range: bool,
 ) -> Result<Vec<u8>, CodecError> {
-    let failed = |e: std::io::Error| CodecError::Encode(e.to_string());
-    let mut enc = zstd::stream::Encoder::new(Vec::new(), level).map_err(failed)?;
-    enc.set_pledged_src_size(Some(content.len() as u64))
-        .map_err(failed)?;
     let ceiling = if long_range { ZSTD_WINDOW_LOG } else { 19 };
-    if long_range && content.len() > SMALL_INPUT_BYTES {
-        enc.long_distance_matching(true).map_err(failed)?;
-    }
-    enc.window_log(window_for(content.len(), ceiling))
-        .map_err(failed)?;
-    enc.include_checksum(false).map_err(failed)?;
-    std::io::Write::write_all(&mut enc, content).map_err(failed)?;
-    enc.finish().map_err(failed)
+    zstd_enc::encode(
+        content,
+        zstd_enc::Plan {
+            level,
+            window_log: Some(window_for(content.len(), ceiling)),
+            long_distance: long_range && content.len() > SMALL_INPUT_BYTES,
+            sized: true,
+            dictionary: None,
+        },
+    )
 }
 
 /// Encode one short block on its own with zstd (codec 1), the way a small
@@ -366,8 +367,9 @@ pub fn encode_small_block(block: &[u8]) -> Option<Vec<u8>> {
 /// ends that do not.
 #[must_use]
 pub fn incompressible(content: &[u8]) -> bool {
-    zstd_encode(content, SAMPLE_LEVEL, false)
-        .map_or(true, |p| p.len() as u64 * 100 > content.len() as u64 * SAMPLE_RAW_PERCENT)
+    zstd_encode(content, SAMPLE_LEVEL, false).map_or(true, |p| {
+        p.len() as u64 * 100 > content.len() as u64 * SAMPLE_RAW_PERCENT
+    })
 }
 
 /// Whether the start of `content` reads as text: no NUL, and at most one byte
@@ -485,7 +487,7 @@ fn select_block(content: &[u8]) -> Selected {
     let gain_ok = u128::from(best.payload.len() as u64) * 100 < u128::from(len) * 95;
     for &cid in candidates {
         let specific = cid != ZSTD && cid == candidates[0] && format_specific;
-        if !gain_ok && !specific {
+        if (!gain_ok && !specific) || (cid == ZSTD && !zstd_enc::HAS_LEVELS) {
             continue;
         }
         let encoded = if cid == ZSTD {
@@ -526,6 +528,53 @@ mod tests {
                 (x >> 24) as u8
             })
             .collect()
+    }
+
+    /// Every length a payload names, driven to what a 32-bit address adds
+    /// up wrong: each decoder refuses it or reads something, and none
+    /// panics. CI runs this where `usize` has 32 bits; overflow checks are
+    /// on in a test build, so a wrapped sum is a panic there.
+    #[test]
+    fn a_malformed_frame_never_overflows_on_a_32_bit_target() {
+        const HUGE: [&[u8]; 5] = [
+            &[0xFF; 4],
+            &[0xFC, 0xFF, 0xFF, 0xFF],
+            // Varints of 2^32 - 1, 2^32 and 2^64 - 1.
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0x0F],
+            &[0x80, 0x80, 0x80, 0x80, 0x10],
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],
+        ];
+        let base = text(40_000);
+        let mut records = Vec::new();
+        for i in 0u64..600 {
+            records.extend_from_slice(&(i * 1_000).to_le_bytes());
+        }
+        let seeds = [text(3_000), noise(3_000), records, base.clone()];
+        let read = |id: CodecId, payload: &[u8], len: u64| {
+            let _ = decode(id, payload, len);
+            let _ = decode_frame_block(id, payload, len);
+            let _ = codecs::decode_with_base(id, payload, &base, len);
+            let _ = map::walk_map(payload, |_| {});
+        };
+        for id in 0..29 {
+            for seed in &seeds {
+                let len = seed.len() as u64;
+                let coded = codecs::encode_codec(id, seed)
+                    .or_else(|_| codecs::encode_with_base(id, seed, &base));
+                let coded = coded.unwrap_or_else(|_| seed.get(..64).unwrap().to_vec());
+                // The head holds the lengths; past it, one place in 97.
+                let places = (0..coded.len().min(48)).chain((48..coded.len()).step_by(97));
+                for at in places {
+                    for huge in HUGE {
+                        let mut hurt = coded.clone();
+                        hurt.splice(at..(at + huge.len()).min(coded.len()), huge.iter().copied());
+                        read(id, &hurt, len);
+                        read(id, &hurt, u64::from(u32::MAX));
+                    }
+                    read(id, coded.get(..at).unwrap(), len);
+                }
+            }
+        }
     }
 
     /// The adaptive range coder, by its id in the registry.
@@ -622,10 +671,7 @@ mod tests {
         assert_eq!(select(&c).codec, RAW);
         assert_eq!(select(b"").codec, RAW);
         let big = noise(400_000);
-        assert!(
-            incompressible(&big),
-            "a block of noise stays raw"
-        );
+        assert!(incompressible(&big), "a block of noise stays raw");
         assert_eq!(select(&big).codec, RAW);
     }
 

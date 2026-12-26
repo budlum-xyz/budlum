@@ -155,16 +155,58 @@ fn io_err(e: &io::Error) -> PipelineError {
     PipelineError::Fountain(FountainError::Io(e.to_string()))
 }
 
-/// The coded payload of pass 1, in a file removed on drop.
+/// Where an upload's coded payload waits between its passes: a directory
+/// on a node, the browser's private file system in a page.
+pub trait Scratch {
+    /// A new empty store, gone when dropped.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn create(&self) -> io::Result<Box<dyn ScratchFile>>;
+}
+
+/// One store of a [`Scratch`]: written once, then read in passes.
+pub trait ScratchFile {
+    /// Append `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error, or a write after [`Self::close`].
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Finish writing.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn close(&mut self) -> io::Result<()>;
+    /// A reader from the first byte.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn reader(&self) -> io::Result<Box<dyn Read + '_>>;
+    /// Keep what was written as the file at `keep`.
+    ///
+    /// # Errors
+    ///
+    /// The store's error; a store that is no file refuses.
+    fn keep(&mut self, keep: &Path) -> io::Result<()> {
+        let _ = keep;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// A file of a directory, removed on drop.
 struct Spool {
     path: PathBuf,
     writer: Option<io::BufWriter<std::fs::File>>,
 }
 
-impl Spool {
-    fn create(dir: &Path) -> io::Result<Self> {
+impl Scratch for Path {
+    fn create(&self) -> io::Result<Box<dyn ScratchFile>> {
         let name = super::pipeline::fresh_sealed_salt();
-        let path = dir.join(format!(
+        let path = self.join(format!(
             "bud-spool-{}",
             hex::encode(name.get(..8).unwrap_or_default())
         ));
@@ -176,12 +218,20 @@ impl Spool {
             options.mode(0o600);
         }
         let file = options.open(&path)?;
-        Ok(Self {
+        Ok(Box::new(Spool {
             path,
             writer: Some(io::BufWriter::with_capacity(1 << 20, file)),
-        })
+        }))
     }
+}
 
+impl Scratch for PathBuf {
+    fn create(&self) -> io::Result<Box<dyn ScratchFile>> {
+        self.as_path().create()
+    }
+}
+
+impl ScratchFile for Spool {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self.writer.as_mut() {
             Some(w) => w.write_all(bytes),
@@ -196,11 +246,16 @@ impl Spool {
         Ok(())
     }
 
-    fn reader(&self) -> io::Result<io::BufReader<std::fs::File>> {
-        Ok(io::BufReader::with_capacity(
+    fn reader(&self) -> io::Result<Box<dyn Read + '_>> {
+        Ok(Box::new(io::BufReader::with_capacity(
             1 << 20,
             std::fs::File::open(&self.path)?,
-        ))
+        )))
+    }
+
+    fn keep(&mut self, keep: &Path) -> io::Result<()> {
+        self.close()?;
+        std::fs::rename(&self.path, keep)
     }
 }
 
@@ -245,9 +300,9 @@ impl ContentHasher {
 /// spooled payload (`None`: the payload is the content) and its length.
 fn code_content(
     source: &dyn Reopen,
-    spool_dir: &Path,
+    spool_dir: &(impl Scratch + ?Sized),
     hasher: &mut ContentHasher,
-) -> Result<(CodecId, Option<Spool>, u64), PipelineError> {
+) -> Result<(CodecId, Option<Box<dyn ScratchFile>>, u64), PipelineError> {
     let len = source.content_len();
     let mut reader = source.reopen().map_err(|e| io_err(&e))?;
     let block = usize::try_from(bud_codec::MAX_BLOCK_BYTES).map_err(|_| PipelineError::TooLarge)?;
@@ -261,14 +316,14 @@ fn code_content(
         if selected.codec == bud_codec::RAW {
             return Ok((CODEC_RAW, None, len));
         }
-        let mut spool = Spool::create(spool_dir).map_err(|e| io_err(&e))?;
+        let mut spool = spool_dir.create().map_err(|e| io_err(&e))?;
         spool.write(&selected.payload).map_err(|e| io_err(&e))?;
         spool.close().map_err(|e| io_err(&e))?;
         return Ok((selected.codec, Some(spool), selected.payload.len() as u64));
     }
     // Above one block: the block frame, each block selected on its own,
     // given up for raw once the frame is no shorter than the content.
-    let mut spool = Some(Spool::create(spool_dir).map_err(|e| io_err(&e))?);
+    let mut spool = Some(spool_dir.create().map_err(|e| io_err(&e))?);
     let mut framed: u64 = 0;
     let mut head = vec![bud_codec::BLOCK_FRAME as u8, bud_codec::FRAME_VERSION];
     head.extend_from_slice(
@@ -386,7 +441,7 @@ pub struct StreamUpload<'a> {
     content_id: ContentId,
     sketch: Option<Sketch>,
     codec: CodecId,
-    spool: Option<Spool>,
+    spool: Option<Box<dyn ScratchFile>>,
     payload_len: u64,
     header: Header,
     profile: Profile,
@@ -411,7 +466,7 @@ impl<'a> StreamUpload<'a> {
         profile: &Profile,
         limits: &BudLimits,
         symbols_per_segment: impl Into<SpacePlan>,
-        spool_dir: &Path,
+        spool_dir: &(impl Scratch + ?Sized),
     ) -> Result<Self, PipelineError> {
         if salt == [0u8; SEAL_SALT_LEN] {
             return Err(PipelineError::Seal(SealBudError::EncryptFailed));
@@ -437,7 +492,7 @@ impl<'a> StreamUpload<'a> {
         profile: &Profile,
         limits: &BudLimits,
         symbols_per_segment: impl Into<SpacePlan>,
-        spool_dir: &Path,
+        spool_dir: &(impl Scratch + ?Sized),
     ) -> Result<Self, PipelineError> {
         Self::coded(
             source,
@@ -455,7 +510,7 @@ impl<'a> StreamUpload<'a> {
         profile: &Profile,
         limits: &BudLimits,
         symbols_per_segment: impl Into<SpacePlan>,
-        spool_dir: &Path,
+        spool_dir: &(impl Scratch + ?Sized),
     ) -> Result<Self, PipelineError> {
         let len = source.content_len();
         limits.admit_object(len).map_err(PipelineError::Limit)?;
@@ -655,7 +710,7 @@ impl<'a> StreamUpload<'a> {
     ) -> Result<Box<dyn Read + '_>, PipelineError> {
         let head = io::Cursor::new(self.prefix());
         let body: Box<dyn Read + '_> = match &self.spool {
-            Some(spool) => Box::new(spool.reader().map_err(|e| io_err(&e))?),
+            Some(spool) => spool.reader().map_err(|e| io_err(&e))?,
             None => Box::new(HashingReader {
                 inner: self.source.reopen().map_err(|e| io_err(&e))?,
                 hasher: Rc::clone(check),
@@ -698,48 +753,41 @@ impl<'a> StreamUpload<'a> {
     where
         F: FnMut(u64, &[Symbol], &[u8; 32]) -> Result<(), PipelineError>,
     {
+        let mut pass = self.pass()?;
+        while let Some((index, symbols, root)) = pass.next_segment()? {
+            visit(index, &symbols, &root)?;
+        }
+        pass.finish()
+    }
+
+    /// A pass over the object that hands out one coded segment when it is
+    /// asked for the next: what an uploader that waits between segments
+    /// reads. [`Self::for_each_segment`] is this pass run to its end.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::for_each_segment`].
+    pub fn pass(&self) -> Result<SegmentPass<'_>, PipelineError> {
         let object_len = self.object_len();
         let seg = Segmentation::new(object_len, &self.profile)
             .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
         let check = Rc::new(RefCell::new(Self::hasher(self.sealing.as_ref())));
-        let mut reader = self.object_reader(&check)?;
-        let mut committer = SegmentStreamCommitter::new(object_len, &self.profile)
-            .ok_or(PipelineError::TooLarge)?;
-        let mut buf = Vec::new();
-        for index in 0..seg.count() {
-            let len = usize::try_from(seg.len(index).ok_or(PipelineError::TooLarge)?)
-                .map_err(|_| PipelineError::TooLarge)?;
-            buf.resize(len, 0);
-            reader.read_exact(&mut buf).map_err(|e| io_err(&e))?;
-            committer
-                .push(&buf)
-                .map_err(|_| PipelineError::CommitmentMismatch)?;
-            let enc = SegmentEncoder::new(index, &buf, &self.profile)?;
-            let (symbols, root) = code_committed(&enc, &self.plan)?;
-            // The coder's state goes before the caller sees the symbols: at
-            // most the segment and its symbols are held while it works.
-            drop(enc);
-            visit(index, &symbols, &root)?;
-        }
-        buf.zeroize();
-        drop(reader);
-        if self.spool.is_none() {
-            let reread = Rc::try_unwrap(check)
-                .map_err(|_| PipelineError::ContentMismatch)?
-                .into_inner()
-                .finish()
-                .0;
-            if reread != self.content_id {
-                return Err(PipelineError::Fountain(FountainError::Io(
-                    "the source changed since it was first read".into(),
-                )));
-            }
-        }
-        let (commitment, digests) = committer
-            .finish_with_digests()
-            .map_err(|_| PipelineError::CommitmentMismatch)?;
-        self.digests.replace(digests);
-        Ok(commitment)
+        Ok(SegmentPass {
+            seg,
+            reader: Some(self.object_reader(&check)?),
+            check,
+            committer: Some(
+                SegmentStreamCommitter::new(object_len, &self.profile)
+                    .ok_or(PipelineError::TooLarge)?,
+            ),
+            next: 0,
+            buf: Vec::new(),
+            content_id: self.content_id,
+            digests: &self.digests,
+            rereads: self.spool.is_none(),
+            profile: self.profile,
+            plan: self.plan,
+        })
     }
 
     /// The digest hint of `segment` for its holders. `None` before a pass
@@ -770,8 +818,7 @@ impl<'a> StreamUpload<'a> {
         }
         let moved = match self.spool.as_mut() {
             Some(spool) => {
-                spool.close()?;
-                std::fs::rename(&spool.path, keep)?;
+                spool.keep(keep)?;
                 true
             }
             None => false,
@@ -786,10 +833,25 @@ impl<'a> StreamUpload<'a> {
     /// As [`Self::for_each_segment`].
     pub fn record(&self) -> Result<(ObjectRecord, Vec<[u8; 32]>), PipelineError> {
         let mut roots = Vec::new();
-        let commitment = self.for_each_segment(|_, _, root| {
+        self.for_each_segment(|_, _, root| {
             roots.push(*root);
             Ok(())
         })?;
+        Ok((self.record_of(&roots)?, roots))
+    }
+
+    /// The record to register, from the segment roots a whole
+    /// [`Self::pass`] handed out.
+    ///
+    /// # Errors
+    ///
+    /// [`PipelineError::CommitmentMismatch`] before a finished pass.
+    pub fn record_of(&self, roots: &[[u8; 32]]) -> Result<ObjectRecord, PipelineError> {
+        let digests = self.digests.borrow();
+        if digests.is_empty() || digests.len() != roots.len() {
+            return Err(PipelineError::CommitmentMismatch);
+        }
+        let commitment = super::segment::object_commitment(&digests);
         let content_id = match self.sealing {
             Some(_) => ContentId {
                 kind: ContentIdKind::Sealed,
@@ -802,25 +864,114 @@ impl<'a> StreamUpload<'a> {
             .map(|s| s.last_source_symbols())
             .and_then(|k| u32::try_from(k).ok())
             .ok_or(PipelineError::TooLarge)?;
-        Ok((
-            ObjectRecord {
-                content_id,
-                object_len: self.object_len(),
-                commitment,
-                profile: self.profile,
-                codec: self.header.codec,
-                symbols_per_segment: self.plan.full,
-                segments_root: super::custody::segments_root(&roots),
-                reference: ReferenceFields {
-                    sketch: self.sketch,
-                    ..ReferenceFields::default()
-                },
-                class: self.plan.class,
-                placement_rule: self.plan.rule,
-                tail_symbols: self.plan.tail(last)?,
+        Ok(ObjectRecord {
+            content_id,
+            object_len: self.object_len(),
+            commitment,
+            profile: self.profile,
+            codec: self.header.codec,
+            symbols_per_segment: self.plan.full,
+            segments_root: super::custody::segments_root(roots),
+            reference: ReferenceFields {
+                sketch: self.sketch,
+                ..ReferenceFields::default()
             },
-            roots,
-        ))
+            class: self.plan.class,
+            placement_rule: self.plan.rule,
+            tail_symbols: self.plan.tail(last)?,
+        })
+    }
+}
+
+/// One pass over an upload's object ([`StreamUpload::pass`]).
+pub struct SegmentPass<'u> {
+    seg: Segmentation,
+    reader: Option<Box<dyn Read + 'u>>,
+    check: Rc<RefCell<ContentHasher>>,
+    committer: Option<SegmentStreamCommitter>,
+    next: u64,
+    buf: Vec<u8>,
+    content_id: ContentId,
+    digests: &'u RefCell<Vec<[u8; 32]>>,
+    /// The payload is read from the source again, so its digest is checked.
+    rereads: bool,
+    profile: Profile,
+    plan: SpacePlan,
+}
+
+impl SegmentPass<'_> {
+    /// How many segments the object has.
+    #[must_use]
+    pub const fn count(&self) -> u64 {
+        self.seg.count()
+    }
+
+    /// The next segment's index, committed symbols and symbol root; `None`
+    /// past the last one.
+    ///
+    /// # Errors
+    ///
+    /// A coding error or the source's.
+    #[allow(clippy::type_complexity, reason = "one segment is these three")]
+    pub fn next_segment(&mut self) -> Result<Option<(u64, Vec<Symbol>, [u8; 32])>, PipelineError> {
+        let index = self.next;
+        if index >= self.seg.count() {
+            return Ok(None);
+        }
+        let len = usize::try_from(self.seg.len(index).ok_or(PipelineError::TooLarge)?)
+            .map_err(|_| PipelineError::TooLarge)?;
+        self.buf.resize(len, 0);
+        self.reader
+            .as_mut()
+            .ok_or(PipelineError::TooLarge)?
+            .read_exact(&mut self.buf)
+            .map_err(|e| io_err(&e))?;
+        self.committer
+            .as_mut()
+            .ok_or(PipelineError::TooLarge)?
+            .push(&self.buf)
+            .map_err(|_| PipelineError::CommitmentMismatch)?;
+        let enc = SegmentEncoder::new(index, &self.buf, &self.profile)?;
+        // The coder's state goes before the caller sees the symbols: at
+        // most the segment and its symbols are held while it works.
+        let (symbols, root) = code_committed(&enc, &self.plan)?;
+        self.next += 1;
+        Ok(Some((index, symbols, root)))
+    }
+
+    /// The object's commitment, once every segment was handed out.
+    ///
+    /// # Errors
+    ///
+    /// [`PipelineError::CommitmentMismatch`] for an unfinished pass, and an
+    /// error for a source that changed since it was first read.
+    pub fn finish(mut self) -> Result<[u8; 32], PipelineError> {
+        if self.next < self.seg.count() {
+            return Err(PipelineError::CommitmentMismatch);
+        }
+        self.reader = None;
+        if self.rereads {
+            let reread = self.check.borrow().clone().finish().0;
+            if reread != self.content_id {
+                return Err(PipelineError::Fountain(FountainError::Io(
+                    "the source changed since it was first read".into(),
+                )));
+            }
+        }
+        let (commitment, digests) = self
+            .committer
+            .take()
+            .ok_or(PipelineError::TooLarge)?
+            .finish_with_digests()
+            .map_err(|_| PipelineError::CommitmentMismatch)?;
+        self.digests.replace(digests);
+        Ok(commitment)
+    }
+}
+
+impl Drop for SegmentPass<'_> {
+    fn drop(&mut self) {
+        self.buf.zeroize();
     }
 }
 
@@ -873,33 +1024,103 @@ pub fn view_stream<F>(
 where
     F: FnMut(u64) -> Result<SegmentFetch, PipelineError>,
 {
-    if record.spaces().widest() > MAX_SYMBOLS_PER_SEGMENT {
-        return Err(PipelineError::TooManySymbols {
-            want: record.spaces().widest(),
-            max: MAX_SYMBOLS_PER_SEGMENT,
-        });
+    let mut view = ObjectView::new(record, key)?;
+    while let Some(index) = view.wants() {
+        view.push(fetch(index)?, out)?;
     }
-    let seg = Segmentation::new(record.object_len, &record.profile)
-        .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
-    let count = seg.count();
-    let mut committer = SegmentStreamCommitter::new(record.object_len, &record.profile)
-        .ok_or(PipelineError::TooLarge)?;
-    let mut parser = ObjectParser::new(record, key);
-    for index in 0..count {
-        let segment = fetch_segment_bytes(record, &seg, index, &mut fetch, true)?;
-        committer
+    view.finish(out)
+}
+
+/// A view handed its segments from outside: a page asks the network for one
+/// while nothing of the view runs, then pushes it. [`view_stream`] is this
+/// view run to its end.
+pub struct ObjectView<'k> {
+    record: &'k ObjectRecord,
+    seg: Segmentation,
+    committer: SegmentStreamCommitter,
+    parser: ObjectParser<'k>,
+    next: u64,
+}
+
+impl<'k> ObjectView<'k> {
+    /// A view of `record`, opened with `key` when it is sealed.
+    ///
+    /// # Errors
+    ///
+    /// [`PipelineError`] for a record that names no segmentation or too many
+    /// symbols a segment.
+    pub fn new(
+        record: &'k ObjectRecord,
+        key: Option<&'k ContentKey>,
+    ) -> Result<Self, PipelineError> {
+        if record.spaces().widest() > MAX_SYMBOLS_PER_SEGMENT {
+            return Err(PipelineError::TooManySymbols {
+                want: record.spaces().widest(),
+                max: MAX_SYMBOLS_PER_SEGMENT,
+            });
+        }
+        Ok(Self {
+            record,
+            seg: Segmentation::new(record.object_len, &record.profile)
+                .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?,
+            committer: SegmentStreamCommitter::new(record.object_len, &record.profile)
+                .ok_or(PipelineError::TooLarge)?,
+            parser: ObjectParser::new(record, key),
+            next: 0,
+        })
+    }
+
+    /// The segment [`Self::push`] takes next; `None` after the last one.
+    #[must_use]
+    pub const fn wants(&self) -> Option<u64> {
+        if self.next < self.seg.count() {
+            Some(self.next)
+        } else {
+            None
+        }
+    }
+
+    /// Check what was fetched of the wanted segment and write the content it
+    /// completes to `out`.
+    ///
+    /// # Errors
+    ///
+    /// As [`view_stream`]. After too few symbols
+    /// ([`PipelineError::SegmentMissing`]) the same segment may be pushed
+    /// again with more.
+    pub fn push(
+        &mut self,
+        fetched: SegmentFetch,
+        out: &mut dyn Write,
+    ) -> Result<(), PipelineError> {
+        let index = self.wants().ok_or(PipelineError::TooLarge)?;
+        let mut once = Some(fetched);
+        let mut fetch = |_| Ok(once.take().unwrap_or_default());
+        let segment = fetch_segment_bytes(self.record, &self.seg, index, &mut fetch, true)?;
+        self.committer
             .push(&segment)
             .map_err(|_| PipelineError::CommitmentMismatch)?;
-        parser.feed(&segment, out)?;
+        self.next += 1;
+        self.parser.feed(&segment, out)
     }
-    if committer
-        .finish()
-        .map_err(|_| PipelineError::CommitmentMismatch)?
-        != record.commitment
-    {
-        return Err(PipelineError::CommitmentMismatch);
+
+    /// Hold the whole to the record and write the last bytes. Its content
+    /// length.
+    ///
+    /// # Errors
+    ///
+    /// As [`view_stream`].
+    pub fn finish(self, out: &mut dyn Write) -> Result<u64, PipelineError> {
+        if self
+            .committer
+            .finish()
+            .map_err(|_| PipelineError::CommitmentMismatch)?
+            != self.record.commitment
+        {
+            return Err(PipelineError::CommitmentMismatch);
+        }
+        self.parser.finish(out)
     }
-    parser.finish(out)
 }
 
 /// View `record` from its object bytes read from `object`.

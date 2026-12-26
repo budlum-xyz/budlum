@@ -268,6 +268,7 @@ fn ci_runs_every_standalone_package_test_suite() {
     for pkg in [
         "crates/ai-inference",
         "crates/budl",
+        "crates/bud-client",
         "crates/bud-codec",
         "crates/bud-core",
         "crates/bud-mix",

@@ -14,7 +14,7 @@
 //! restarts goes on delivering.
 
 use super::bof1::{Header, CODEC_RAW};
-use super::client::{cut_share, Share};
+use super::client::{Cutter, Share};
 use super::composite::{
     map_over, needs_parts, part_ranges, part_span, CompositeShape, MapChild, MAP_FANOUT,
 };
@@ -641,9 +641,9 @@ impl SegmentJob {
         let path = prove_segment_root(&self.object.roots, place).ok_or("no such segment")?;
         let hint = SegmentHint::of(&self.object.digests, self.segment);
         let mut out = Vec::new();
+        let cutter = Cutter::new(&key, &symbols, &path, hint.as_ref());
         for share in &self.shares {
-            let batches = cut_share(&key, &symbols, &path, hint.as_ref(), share)
-                .map_err(|e| format!("{e:?}"))?;
+            let batches = cutter.cut(share).map_err(|e| format!("{e:?}"))?;
             out.extend(batches.into_iter().map(|items| Push {
                 holder: share.holder,
                 object: key,

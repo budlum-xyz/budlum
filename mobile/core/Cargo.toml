@@ -24,7 +24,7 @@ slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 # scheme.rs hashes with it; the shared presence vector test uses it as an
 # implementation independent of budlum-types' sha3 0.12.
 sha3 = "0.10"
-zeroize = { version = "=1.9.1", features = ["derive"] }
+zeroize = { version = "=1.9.2", features = ["derive"] }
 # The account policy's classical domain and per-device hash keys.
 ed25519-dalek = "=3.0.0"
 budlum-budl = { path = "../../crates/budl" }

@@ -516,3 +516,10 @@ evidence = "small_object_volumes_is_open_on_testnet"
 id = "outer_code"
 state = "open"
 evidence = "outer_code_is_open_on_testnet"
+
+# Beside the door test, `crates/bud-client` puts and gets against a chain in
+# memory, natively, on a 32-bit target and in WebAssembly (CI, `bud-client`).
+[[feature]]
+id = "bud_client"
+state = "open"
+evidence = "bud_client_is_open_on_testnet"

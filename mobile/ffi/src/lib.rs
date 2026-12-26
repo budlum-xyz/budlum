@@ -20,6 +20,8 @@
 
 uniffi::setup_scaffolding!();
 
+pub mod storage;
+
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 

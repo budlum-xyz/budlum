@@ -14,7 +14,7 @@
 //! disk ([`StoredObject`]), its shares are coded again segment by segment
 //! as they are sent, and the queue comes back after a restart.
 
-use super::client::{cut_share, shares_from_answer, Share};
+use super::client::{shares_from_answer, Cutter, Share};
 use super::custody::prove_segment_root;
 use super::fountain::Symbol;
 use super::gateway_spool::{Manifest, SegmentJob, StoredObject};
@@ -433,9 +433,9 @@ impl DeliveryQueue {
                 else {
                     continue;
                 };
+                let cutter = Cutter::new(key, symbols, &path, hints.get(index));
                 for share in shares {
-                    let Ok(batches) = cut_share(key, symbols, &path, hints.get(index), &share)
-                    else {
+                    let Ok(batches) = cutter.cut(&share) else {
                         continue;
                     };
                     out.extend(batches.into_iter().map(|items| Push {

@@ -163,11 +163,15 @@ pub fn symbol_leaf(symbol: &[u8]) -> [u8; 32] {
 /// machine's cores: the pairs, and so the root, are those of a serial pass.
 #[must_use]
 pub fn symbol_leaves(symbols: &[super::fountain::Symbol]) -> Vec<(u32, [u8; 32])> {
-    use rayon::prelude::*;
-    symbols
-        .par_iter()
-        .map(|s| (s.esi, symbol_leaf(&s.data)))
-        .collect()
+    let leaf = |s: &super::fountain::Symbol| (s.esi, symbol_leaf(&s.data));
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use rayon::prelude::*;
+        symbols.par_iter().map(leaf).collect()
+    }
+    // A page has one core for a module.
+    #[cfg(target_family = "wasm")]
+    symbols.iter().map(leaf).collect()
 }
 
 fn symbol_root_leaves(leaves: &[(u32, [u8; 32])]) -> Vec<[u8; 32]> {

@@ -1292,6 +1292,71 @@ jobs:
             cargo check --manifest-path mobile/ffi/Cargo.toml --locked --lib --target "$target"
           done
 
+  bud-client:
+    # Not on a dependency-bot pull request, as the other build jobs.
+    if: github.actor != 'dependabot[bot]'
+    # What a page and a phone run: the client in WebAssembly and its codec and
+    # storage core on a 32-bit target, where a length read from a file can
+    # pass the address space.
+    name: B.U.D. client (WebAssembly, 32-bit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: "1.97.1"
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown, i686-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bud-client
+          workspaces: |
+            crates/bud-client
+            crates/bud-core
+            crates/bud-codec
+      - name: Format
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo fmt --manifest-path crates/bud-client/Cargo.toml --all -- --check
+      - name: Clippy
+        if: always() && steps.rust.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cargo clippy --manifest-path crates/bud-client/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/bud-client/Cargo.toml --locked \
+            --target wasm32-unknown-unknown --features wasm -- -D warnings
+      - name: Tests
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo test --manifest-path crates/bud-client/Cargo.toml --locked --release
+      - name: Decoders on a 32-bit target
+        if: always() && steps.rust.outcome == 'success'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
+          cargo test --manifest-path crates/bud-codec/Cargo.toml --locked --release \
+            --target i686-unknown-linux-gnu
+          cargo test --manifest-path crates/bud-client/Cargo.toml --locked --release \
+            --target i686-unknown-linux-gnu
+      - name: Build the browser module
+        id: web
+        if: always() && steps.rust.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cargo install wasm-bindgen-cli --version 0.2.131 --locked
+          crates/bud-client/build-web.sh
+      - name: Upload 1 GiB from WebAssembly
+        if: always() && steps.web.outcome == 'success'
+        working-directory: crates/bud-client
+        run: |
+          set -euo pipefail
+          cargo run --release --locked --features zstd-c --example node_answers > "$RUNNER_TEMP/answers.json"
+          node js/test.mjs pkg "$RUNNER_TEMP/answers.json"
+
   # ============================ Budlum Explorer (web3 tarayici cekirdegi) ============================
   budlum-explorer:
     # Not on a dependency-bot pull request. A bot PR changes a version string
