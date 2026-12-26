@@ -836,6 +836,16 @@ impl LdfState {
         u32::try_from(leaf).ok()
     }
 
+    /// Whether a certificate of a checkpoint at or after `height` holds a
+    /// lane A signature of `member`.
+    pub(crate) fn signed_since(&self, member: &[u8; 32], height: u64) -> bool {
+        let signed = self.lane_a_leaves.get(member);
+        let key = self.lane_a.get(member).map(|m| &m.key);
+        signed
+            .zip(key.and_then(|key| key.chain_epoch(height)))
+            .is_some_and(|(signed, asked)| *signed >= asked)
+    }
+
     /// The root of the lane A leaf map.
     fn lane_a_leaf_map_root(&self) -> [u8; 32] {
         let mut tree = KeyedMerkle::new(b"BDLM_LANE_A_LEAF_MAP_V1");

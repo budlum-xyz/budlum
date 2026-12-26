@@ -6250,22 +6250,6 @@ impl Blockchain {
         state.refresh_poa_admissions(block.index);
     }
 
-    /// Epoch-close liveness observation, as a pure state transition.
-    ///
-    /// This used to run in `produce_block` / block-import **after** the block
-    /// Was already committed, mutating `self.state.liveness` outside the replay
-    /// Path. `liveness.root` is part of `calculate_state_root`, so the
-    /// Producer's state diverged from any state rebuilt by replaying the same
-    /// Blocks: the node could not even re-validate its own chain, and the first
-    /// Reorg failed with "Candidate state root mismatch" at the block right
-    /// After an epoch boundary (liveness/fork-choice split).
-    ///
-    /// Deriving it here, from `(state, block, preceding_chain)` only, makes the
-    /// Effect reproducible by every replay path.
-    /// item 8: at each epoch boundary the closing epoch is paid from
-    /// the validation reward pool, when the chain's profile has one. Runs in
-    /// the block transition, so every node pays the same validators the same
-    /// amounts.
     /// The schedule this block may pay from, if any.
     ///
     /// Both conditions have to hold, and neither implies the other: the
@@ -6287,6 +6271,10 @@ impl Blockchain {
         crate::core::chain_config::reward_pool_for_chain_id(chain_id)
     }
 
+    /// At each epoch boundary the closing epoch is paid from
+    /// the validation reward pool, when the chain's profile has one. Runs in
+    /// the block transition, so every node pays the same validators the same
+    /// amounts.
     fn apply_epoch_reward_pool(state: &mut AccountState, block: &Block) {
         // The flag is read from consensus state so a replay and a peer gate
         // identically.
@@ -6302,6 +6290,18 @@ impl Blockchain {
         crate::tokenomics::reward_pool::pay_epoch(state, &schedule, closed_epoch, block.chain_id);
     }
 
+    /// Epoch-close liveness observation, as a pure state transition.
+    ///
+    /// This used to run in `produce_block` / block-import **after** the block
+    /// Was already committed, mutating `self.state.liveness` outside the replay
+    /// Path. `liveness.root` is part of `calculate_state_root`, so the
+    /// Producer's state diverged from any state rebuilt by replaying the same
+    /// Blocks: the node could not even re-validate its own chain, and the first
+    /// Reorg failed with "Candidate state root mismatch" at the block right
+    /// After an epoch boundary (liveness/fork-choice split).
+    ///
+    /// Deriving it here, from `(state, block, preceding_chain)` only, makes the
+    /// Effect reproducible by every replay path.
     fn apply_epoch_close_liveness(
         state: &mut AccountState,
         block: &Block,
@@ -6341,10 +6341,18 @@ impl Blockchain {
             })
             .copied()
             .collect();
+        // A checkpoint's certificate lands some blocks after it, so the epoch
+        // before the closing one counts as well.
+        let since = block.index.saturating_sub(epoch_length.saturating_mul(2));
+        let ldf = &state.settlement.ldf;
         let suspended = state.liveness.record_epoch(
             closed_epoch,
             &expected,
-            |addr| participated.contains(addr),
+            |addr| {
+                // A small stake may go many epochs without a slot, so a
+                // signature the chain counted is a proof of presence too.
+                participated.contains(addr) || ldf.signed_since(&addr.0, since)
+            },
             &params,
         );
 
