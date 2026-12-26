@@ -52,6 +52,7 @@ use door_signer::DoorSigner;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
+use storage_cli::{shown_line, steers_terminal};
 
 const DEFAULT_RPC_URL: &str = "http://127.0.0.1:8545";
 const RPC_TIMEOUT_SECS: u64 = 15;
@@ -1814,7 +1815,7 @@ enum NodeAction {
         /// The identity file the node is started with (`p2p.identity_file`).
         #[arg(long, required = true)]
         identity_file: std::path::PathBuf,
-        /// The public IPv4 address or DNS name peers dial.
+        /// The public IP address or DNS name peers dial.
         #[arg(long, required = true)]
         host: String,
         /// The P2P port (testnet: 5001).
@@ -1961,24 +1962,66 @@ enum QueryAction {
     Status,
 }
 
-/// Parses a `http://host:port` URL into a (host, port) pair. The path is ignored.
+/// Parses a `http://host:port` URL into a (host, port) pair. The path is
+/// ignored. An IPv6 host stands in brackets, which are not part of it.
 fn parse_rpc_url(url: &str) -> Result<(String, u16), String> {
     let rest = url.strip_prefix("http://").ok_or_else(|| {
         format!("--rpc-url expects the 'http://' scheme (https unsupported): '{url}'")
     })?;
     let host_port = rest.split('/').next().unwrap_or(rest);
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (
-            h.to_string(),
-            p.parse::<u16>()
-                .map_err(|_| format!("invalid port: '{p}'"))?,
-        ),
-        None => (host_port.to_string(), 8545u16),
+    let (host, port) = match host_port.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, tail) = bracketed
+                .split_once(']')
+                .ok_or_else(|| format!("no ']' after the IPv6 host: '{host_port}'"))?;
+            host.parse::<std::net::Ipv6Addr>()
+                .map_err(|_| format!("not an IPv6 address: '{host}'"))?;
+            let port = match tail {
+                "" => None,
+                _ => Some(
+                    tail.strip_prefix(':')
+                        .ok_or_else(|| format!("invalid port: '{tail}'"))?,
+                ),
+            };
+            (host, port)
+        }
+        None => host_port
+            .rsplit_once(':')
+            .map_or((host_port, None), |(host, port)| (host, Some(port))),
     };
+    let port = port.map_or(Ok(8545), |p| {
+        p.parse::<u16>().map_err(|_| format!("invalid port: '{p}'"))
+    })?;
     if host.is_empty() {
         return Err("empty host".to_string());
     }
-    Ok((host, port))
+    Ok((host.to_string(), port))
+}
+
+/// Text that may quote a node, as a terminal may show it: every line as
+/// [`shown_line`] shows it.
+fn shown_text(text: &str) -> String {
+    text.split('\n')
+        .map(shown_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A node's answer as readable JSON. It carries text other accounts wrote,
+/// and JSON leaves DEL, the C1 controls and the direction overrides as they
+/// are: here each is its `\u` escape, so the value stays the same and the
+/// terminal shows it.
+fn shown_json(value: &serde_json::Value) -> String {
+    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c != '\n' && steers_terminal(c) {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A minimal HTTP/1.1 POST over a std `TcpStream`, reading the whole response body.
@@ -2043,8 +2086,13 @@ fn http_post_json_with_key_within(
         Some(key) => format!("x-api-key: {key}\r\n"),
         None => String::new(),
     };
+    let named = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
     let request = format!(
-        "POST / HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+        "POST / HTTP/1.1\r\nHost: {named}:{port}\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
         len = body.len()
     );
     stream
@@ -2101,7 +2149,7 @@ fn rpc_result(resp: &serde_json::Value) -> Result<serde_json::Value, String> {
             .get("message")
             .and_then(|m| m.as_str())
             .unwrap_or("unknown JSON-RPC error");
-        return Err(format!("JSON-RPC error: {msg}"));
+        return Err(format!("JSON-RPC error: {}", shown_line(msg)));
     }
     resp.get("result")
         .cloned()
@@ -2582,7 +2630,7 @@ fn run_tx_send(
     // Send it (bud_sendRawTransaction takes the Transaction object directly).
     let r = rpc_call_tx(rpc_url, "bud_sendRawTransaction", &tx)?;
     match r.as_str() {
-        Some(returned) => println!("sent \u{2713} - node tx hash: {returned}"),
+        Some(returned) => println!("sent \u{2713} - node tx hash: {}", shown_line(returned)),
         None => println!("sent \u{2713} - node response: {r}"),
     }
     Ok(())
@@ -2596,7 +2644,7 @@ fn run_query_balance(rpc_url: &str, address: &str) -> Result<(), String> {
         serde_json::json!([addr.to_hex()]),
     )?;
     match r.as_str() {
-        Some(balance) => println!("balance ({address}): {balance}"),
+        Some(balance) => println!("balance ({address}): {}", shown_line(balance)),
         None => println!("balance ({address}): {r}"),
     }
     Ok(())
@@ -2619,19 +2667,13 @@ fn run_query_block(rpc_url: &str, number: &str) -> Result<(), String> {
         "bud_getBlockByNumber",
         serde_json::json!([block_number]),
     )?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&r).unwrap_or_else(|_| r.to_string())
-    );
+    println!("{}", shown_json(&r));
     Ok(())
 }
 
 fn run_query_status(rpc_url: &str) -> Result<(), String> {
     let r = rpc_call(rpc_url, "bud_getStatus", serde_json::json!([]))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&r).unwrap_or_else(|_| r.to_string())
-    );
+    println!("{}", shown_json(&r));
     Ok(())
 }
 
@@ -2648,10 +2690,7 @@ fn run_tx_bundle(rpc_url: &str, file: &std::path::Path) -> Result<(), String> {
     let bundle: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("bundle file {} is not JSON: {e}", file.display()))?;
     let r = rpc_call(rpc_url, "bud_sendTxBundle", serde_json::json!([bundle]))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&r).unwrap_or_else(|_| r.to_string())
-    );
+    println!("{}", shown_json(&r));
     Ok(())
 }
 
@@ -2933,10 +2972,7 @@ fn vote_payload(proposal: u64, vote_for: bool) -> Vec<u8> {
 /// Print a read-only RPC answer as pretty JSON.
 fn print_rpc_read(rpc_url: &str, method: &str, params: serde_json::Value) -> Result<(), String> {
     let answer = rpc_call(rpc_url, method, params)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&answer).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&answer));
     Ok(())
 }
 
@@ -4375,10 +4411,7 @@ fn run_wallet_session(rpc_url: &str, action: &SessionAction) -> Result<(), Strin
                 .as_ref()
                 .and_then(|p| p.get("sessions").cloned())
                 .unwrap_or_else(|| serde_json::json!([]));
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&sessions).map_err(|e| e.to_string())?
-            );
+            println!("{}", shown_json(&sessions));
             return Ok(());
         }
         SessionAction::Close { signer, session_id } => (
@@ -4472,10 +4505,7 @@ fn run_wallet_device(rpc_url: &str, action: &DeviceAction) -> Result<(), String>
                 "bud_getAuthPolicy",
                 serde_json::json!([format!("0x{}", file.address)]),
             )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&policy).map_err(|e| e.to_string())?
-            );
+            println!("{}", shown_json(&policy));
             return Ok(());
         }
         DeviceAction::Add {
@@ -4696,7 +4726,10 @@ fn run_wallet_restore(
     println!("device {device} key file: {}", key_file.display());
     let r = rpc_call_tx(rpc_url, "bud_sendRawTransaction", &tx)?;
     match r.as_str() {
-        Some(returned) => println!("device listed by the root key \u{2713} - tx hash: {returned}"),
+        Some(returned) => println!(
+            "device listed by the root key \u{2713} - tx hash: {}",
+            shown_line(returned)
+        ),
         None => println!("device listed by the root key \u{2713} - node response: {r}"),
     }
     println!("drop the lost device with `bud wallet device remove`");
@@ -4829,7 +4862,7 @@ fn send_v5_with(
     );
     let r = rpc_call_tx(rpc_url, "bud_sendRawTransaction", &tx)?;
     match r.as_str() {
-        Some(returned) => println!("sent \u{2713} - node tx hash: {returned}"),
+        Some(returned) => println!("sent \u{2713} - node tx hash: {}", shown_line(returned)),
         None => println!("sent \u{2713} - node response: {r}"),
     }
     Ok(tx.hash)
@@ -5196,7 +5229,7 @@ fn run_bns_reverse(rpc_url: &str, address: &str) -> Result<(), String> {
         serde_json::json!([address]),
     )?;
     match ans.as_str() {
-        Some(name) => println!("{name}"),
+        Some(name) => println!("{}", shown_line(name)),
         None => println!("null"),
     }
     Ok(())
@@ -5237,10 +5270,7 @@ fn run_bns_set_record(
 
 fn run_bns_get_records(rpc_url: &str, name: &str) -> Result<(), String> {
     let ans = rpc_call(rpc_url, "bud_bnsGetRecords", serde_json::json!([name]))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&ans).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&ans));
     Ok(())
 }
 
@@ -5456,10 +5486,7 @@ fn run_bns_list_subdomains(rpc_url: &str, parent: &str) -> Result<(), String> {
         "bud_bnsListSubdomains",
         serde_json::json!([parent]),
     )?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&ans).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&ans));
     Ok(())
 }
 
@@ -5496,10 +5523,7 @@ fn run_bns_set_content(
 
 fn run_bns_get_content(rpc_url: &str, name: &str) -> Result<(), String> {
     let ans = rpc_call(rpc_url, "bud_bnsResolveContent", serde_json::json!([name]))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&ans).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&ans));
     Ok(())
 }
 
@@ -5509,19 +5533,13 @@ fn run_bns_list_by_owner(rpc_url: &str, owner: &str) -> Result<(), String> {
         "bud_bnsListNamesByOwner",
         serde_json::json!([owner]),
     )?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&ans).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&ans));
     Ok(())
 }
 
 fn run_bns_proof(rpc_url: &str, name: &str) -> Result<(), String> {
     let ans = rpc_call(rpc_url, "bud_bnsGetProof", serde_json::json!([name]))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&ans).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&ans));
     Ok(())
 }
 
@@ -5821,7 +5839,7 @@ fn run_bns_resolve(rpc_url: &str, name: &str, verify_proof: bool) -> Result<(), 
     }
     let ans = rpc_call(rpc_url, "bud_bnsResolve", serde_json::json!([name]))?;
     match ans.as_str() {
-        Some(addr) => println!("{addr}"),
+        Some(addr) => println!("{}", shown_line(addr)),
         None => println!("null"),
     }
     Ok(())
@@ -6039,10 +6057,7 @@ fn run_finality_show(
         })
     };
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&summary));
     Ok(())
 }
 
@@ -6136,10 +6151,7 @@ fn run_finality_route(
         "proofsVerified": true,
     });
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&summary));
     Ok(())
 }
 
@@ -6161,40 +6173,40 @@ fn run_bns_info(rpc_url: &str, name: &str) -> Result<(), String> {
         "proof_verified": true,
         "verified_live_owner": verified_owner.map(|o| format!("0x{}", o.to_hex())),
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&summary));
     Ok(())
 }
 
 fn run_bns_offers(rpc_url: &str, kind: Option<&str>) -> Result<(), String> {
     let ans = rpc_call(rpc_url, "bud_bnsListOffers", serde_json::json!([kind]))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&ans).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&ans));
     Ok(())
 }
 
 fn run_bns_get_offer(rpc_url: &str, offer_id: u64) -> Result<(), String> {
     let ans = rpc_call(rpc_url, "bud_bnsGetOffer", serde_json::json!([offer_id]))?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&ans).map_err(|e| e.to_string())?
-    );
+    println!("{}", shown_json(&ans));
     Ok(())
 }
 
-/// The multiaddr peers dial: `/ip4/...` for an address, `/dns4/...` for a
-/// name.
+/// The multiaddr peers dial: `/ip4/...` or `/ip6/...` for an address,
+/// `/dns4/...` for a name.
 fn bootnode_multiaddr(host: &str, port: u16, peer_id: &str) -> String {
-    let proto = if host.parse::<std::net::Ipv4Addr>().is_ok() {
-        "ip4"
-    } else {
-        "dns4"
+    let proto = match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => "ip4",
+        Ok(std::net::IpAddr::V6(_)) => "ip6",
+        Err(_) => "dns4",
     };
     format!("/{proto}/{host}/tcp/{port}/p2p/{peer_id}")
+}
+
+/// The type of the DNS record that points a seed name at `host`.
+fn seed_record_type(host: &str) -> &'static str {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => "A",
+        Ok(std::net::IpAddr::V6(_)) => "AAAA",
+        Err(_) => "CNAME",
+    }
 }
 
 /// `bud node identity`: the node's identity and its seed records.
@@ -6222,13 +6234,10 @@ fn run_node_identity(
         // `p2p.dns_seeds` names are resolved through their address records
         // (A/AAAA) and each address is dialled at the P2P port; the node does
         // not read libp2p `_dnsaddr` TXT records.
-        if host.parse::<std::net::IpAddr>().is_ok() {
-            println!(
-                "DNS seed record: {domain} A {host}   (config [p2p] dns_seeds = [\"{domain}\"])"
-            );
-        } else {
-            println!("DNS seed record: {domain} CNAME {host}   (config [p2p] dns_seeds = [\"{domain}\"])");
-        }
+        println!(
+            "DNS seed record: {domain} {} {host}   (config [p2p] dns_seeds = [\"{domain}\"])",
+            seed_record_type(host)
+        );
     }
     Ok(())
 }
@@ -6964,7 +6973,7 @@ fn main() {
         Command::PaymentUri { uri, now_unix_secs } => run_payment_uri(uri, *now_unix_secs),
     };
     if let Err(e) = result {
-        eprintln!("error: {e}");
+        eprintln!("error: {}", shown_text(&e));
         std::process::exit(1);
     }
 }
@@ -7436,6 +7445,34 @@ mod tests {
             bootnode_multiaddr("seed1.example.org", 5001, "12D3Koo"),
             "/dns4/seed1.example.org/tcp/5001/p2p/12D3Koo"
         );
+        assert_eq!(
+            bootnode_multiaddr("2001:db8::7", 5001, "12D3Koo"),
+            "/ip6/2001:db8::7/tcp/5001/p2p/12D3Koo"
+        );
+        assert_eq!(seed_record_type("203.0.113.7"), "A");
+        assert_eq!(seed_record_type("2001:db8::7"), "AAAA");
+        assert_eq!(seed_record_type("seed1.example.org"), "CNAME");
+    }
+
+    /// A record another account wrote is shown as itself in JSON and cannot
+    /// move the cursor or turn the text around.
+    #[test]
+    fn a_nodes_answer_cannot_steer_the_terminal() {
+        let answer = serde_json::json!({
+            "records": { "note": "a\u{9b}2Kb\u{202e}c\u{7f}\u{1b}[1A" }
+        });
+        let shown = shown_json(&answer);
+        assert!(!shown.chars().any(|c| c != '\n' && steers_terminal(c)));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&shown).unwrap(),
+            answer
+        );
+        let refused = rpc_result(&serde_json::json!({
+            "error": { "message": "no\n\u{1b}[2Jsent" }
+        }))
+        .unwrap_err();
+        assert!(!refused.contains('\u{1b}') && !refused.contains('\n'));
+        assert_eq!(shown_text("one\ntwo\u{1b}[2J"), "one\ntwo\\u{1b}[2J");
     }
 
     /// The CLI help names the product by its approved name, not
@@ -7515,6 +7552,19 @@ mod tests {
             parse_rpc_u64(&serde_json::json!("42"), "field").unwrap(),
             42
         );
+    }
+
+    #[test]
+    fn parse_rpc_url_reads_an_ipv6_host() {
+        let host = "2001:db8::7".to_string();
+        assert_eq!(
+            parse_rpc_url("http://[2001:db8::7]:9000/x"),
+            Ok((host.clone(), 9000))
+        );
+        assert_eq!(parse_rpc_url("http://[2001:db8::7]"), Ok((host, 8545)));
+        assert!(parse_rpc_url("http://[2001:db8::7").is_err());
+        assert!(parse_rpc_url("http://[2001:db8::7]9000").is_err());
+        assert!(parse_rpc_url("http://[node]:9000").is_err());
     }
 
     #[test]

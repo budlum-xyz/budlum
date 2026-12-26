@@ -3415,15 +3415,19 @@ fn settled_key(
     })
 }
 
-/// A line somebody else wrote as a terminal may show it: a control character
-/// other than a tab is spelled out, so the text cannot move the cursor,
-/// rewrite what stands above it or set the window title. So is a character
-/// that turns the reading direction of what follows it.
+/// Whether a terminal acts on `c` instead of showing it: a control character
+/// other than a tab can move the cursor, rewrite what stands above it or set
+/// the window title, and a direction override turns the text after it around.
+pub(super) fn steers_terminal(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') || (c.is_control() && c != '\t')
+}
+
+/// A line somebody else wrote as a terminal may show it: what would steer
+/// the terminal is spelled out.
 pub(super) fn shown_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for c in line.chars() {
-        let turns = matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        if turns || (c.is_control() && c != '\t') {
+        if steers_terminal(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -3648,10 +3652,7 @@ fn status(s: &Session, t: &Target) -> Result<(), String> {
         "handover": handover_line(&answer),
         "placement": placement,
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-    );
+    println!("{}", super::shown_json(&out));
     Ok(())
 }
 

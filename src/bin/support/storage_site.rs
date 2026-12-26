@@ -798,7 +798,7 @@ pub(super) fn run_status(rpc: &str, name: &str) -> Result<(), String> {
     }
     println!(
         "{}",
-        serde_json::to_string_pretty(&json!({
+        super::super::shown_json(&json!({
             "name": name,
             "index": manifest.index,
             "all_live": all_live,
@@ -806,7 +806,6 @@ pub(super) fn run_status(rpc: &str, name: &str) -> Result<(), String> {
             "checked_at": unix_now(),
             "objects": rows,
         }))
-        .map_err(|e| e.to_string())?
     );
     Ok(())
 }

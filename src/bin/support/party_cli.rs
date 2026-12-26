@@ -203,10 +203,7 @@ pub(super) enum PartyAction {
 }
 
 fn print(v: &serde_json::Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
-    );
+    println!("{}", super::shown_json(v));
 }
 
 /// The field `key` of a JSON answer, or `null` when the answer has none.
