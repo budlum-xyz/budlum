@@ -877,7 +877,22 @@ fn draw_identity(dice: &mut Dice, state: &AccountState, from: Address) -> Drawn 
     use crate::registry::identity as id;
     let after = |who: Address| Address([1 + who.0[0] % PEOPLE; 32]);
     let now = state.epoch_index;
-    let step = match dice.roll(8) {
+    let step = match dice.roll(10) {
+        // One of nine accounts of another chain: free, bound to the sender or
+        // to somebody else.
+        8 => {
+            let number = state.identity.account_bindings().nonce_of(&from);
+            let seed = 0x40 + dice.roll(9) as u8;
+            super::account_binding_door::signed_binding(&from, seed, number).1
+        }
+        9 => {
+            let bindings = state.identity.account_bindings();
+            let Some(bound) = bindings.accounts_of(&from).first() else {
+                return (from, from, 1, TransactionType::Transfer, vec![]);
+            };
+            let account = bound.account.clone();
+            id::IdentityTx::UnbindAccount { account }
+        }
         0 | 1 => {
             let method = id::VerificationMethod::new(from.0, id::MethodKind::AccountPolicy);
             let record = id::IdentityRecord::new(from, vec![method], vec![after(from)], 1)

@@ -373,10 +373,15 @@ pub struct SaleBook {
 }
 
 impl SaleBook {
-    /// Whether the book has no listing, sale or lock.
+    /// Whether the book is as it began. The count of opened sales is part of
+    /// it: the id of the next board sale is made of it, so a book whose rows
+    /// are all gone still has a digest of its own.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.listings.is_empty() && self.sales.is_empty() && self.locks.is_empty()
+        self.listings.is_empty()
+            && self.sales.is_empty()
+            && self.locks.is_empty()
+            && self.opened == 0
     }
 
     /// One listing.

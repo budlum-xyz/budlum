@@ -36,7 +36,7 @@ pub use super::ctx::{EXTRAS as PQ_CTX_EXTRAS, TABLE as PQ_CTX_TABLE};
 /// This table is exposed for the `domain-tags` gate, which reads it against the
 /// tags the sources use.
 pub const DOMAIN_TAGS: &[&str] = &[
-    "BDLM_ACCOUNT_BINDINGS_V1",
+    "BDLM_ACCOUNT_BINDINGS_V2",
     "BDLM_ADDR_V5",
     "BDLM_AGGREGATOR_ADDRESS_V1",
     "BDLM_AGGREGATOR_LMS_ID_V1",

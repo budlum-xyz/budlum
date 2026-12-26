@@ -26,14 +26,17 @@
 //! an address's bindings with the number its next statement carries through
 //! [`bindings_json`].
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::core::hash::hash_fields_bytes;
+use crate::core::module_tree::{keyed_leaf, root_of_leaves};
+use crate::core::shared::Shared;
 use crate::unification::interop::{evm_chain_id, to_erc7930, AccountId};
+
+const ROOT_TAG: &[u8] = b"BDLM_ACCOUNT_BINDINGS_V2";
 
 /// Accounts one hub address may bind.
 const MAX_BINDINGS_PER_ACCOUNT: usize = 8;
@@ -188,13 +191,64 @@ pub fn verify_control(
 }
 
 /// Every hub address's bound accounts.
+///
+/// Anybody may bind, and a statement number stays for good, so the rows are
+/// shared between copies of the state and each keeps its own leaf of the
+/// root: a block pays for the rows it touches.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "BindingRows")]
 pub struct AccountBindings {
-    bindings: BTreeMap<Address, Vec<AccountBinding>>,
-    /// The bound account to its hub address.
-    owners: BTreeMap<String, Address>,
+    bindings: ChunkMap<Address, Shared<Vec<AccountBinding>>>,
+    /// The bound account to its hub address: `bindings` read the other way.
+    /// It decides whether an account is taken and the root does not hold it,
+    /// so it is never read from a file but made from the rows.
+    #[serde(skip)]
+    owners: ChunkMap<String, Address>,
     /// The next statement number of each hub address.
-    nonces: BTreeMap<Address, u64>,
+    nonces: ChunkMap<Address, Shared<u64>>,
+}
+
+/// The rows of [`AccountBindings`] as a snapshot carries them.
+#[derive(Deserialize)]
+struct BindingRows {
+    bindings: ChunkMap<Address, Shared<Vec<AccountBinding>>>,
+    nonces: ChunkMap<Address, Shared<u64>>,
+}
+
+impl From<BindingRows> for AccountBindings {
+    fn from(BindingRows { bindings, nonces }: BindingRows) -> Self {
+        let owners = bindings
+            .iter()
+            .flat_map(|(hub, list)| list.iter().map(|b| (b.account.clone(), *hub)))
+            .collect();
+        Self {
+            bindings,
+            owners,
+            nonces,
+        }
+    }
+}
+
+fn accounts_leaf(hub: &Address, list: &[AccountBinding]) -> [u8; 32] {
+    let mut row = hash_fields_bytes(&[ROOT_TAG, &(list.len() as u64).to_le_bytes()]);
+    for b in list {
+        // No account is the empty string, so it stands for none.
+        let remote = b.remote_account.as_deref().unwrap_or("");
+        row = hash_fields_bytes(&[
+            &row,
+            b.account.as_bytes(),
+            remote.as_bytes(),
+            &b.bound_at.to_le_bytes(),
+        ]);
+    }
+    let key = [b"accounts/".as_slice(), hub.as_bytes()].concat();
+    keyed_leaf(ROOT_TAG, &key, &row)
+}
+
+fn number_leaf(hub: &Address, number: u64) -> [u8; 32] {
+    let key = [b"number/".as_slice(), hub.as_bytes()].concat();
+    let row = hash_fields_bytes(&[ROOT_TAG, &number.to_le_bytes()]);
+    keyed_leaf(ROOT_TAG, &key, &row)
 }
 
 impl AccountBindings {
@@ -207,7 +261,7 @@ impl AccountBindings {
     /// The accounts bound to `hub`.
     #[must_use]
     pub(crate) fn accounts_of(&self, hub: &Address) -> &[AccountBinding] {
-        self.bindings.get(hub).map_or(&[], Vec::as_slice)
+        self.bindings.get(hub).map_or(&[], |list| list.as_slice())
     }
 
     /// The hub address an account is bound to.
@@ -221,7 +275,7 @@ impl AccountBindings {
     /// The number the next binding statement of `hub` carries.
     #[must_use]
     pub(crate) fn nonce_of(&self, hub: &Address) -> u64 {
-        self.nonces.get(hub).copied().unwrap_or(0)
+        self.nonces.get(hub).map_or(0, |number| **number)
     }
 
     /// Bind `account` to `hub` with the remote key's `proof` over the
@@ -256,13 +310,15 @@ impl AccountBindings {
             &binding_statement(hub_account, &account, nonce),
             proof,
         )?;
-        self.nonces.insert(hub, nonce.saturating_add(1));
+        self.nonces.insert(hub, nonce.saturating_add(1).into());
         self.owners.insert(key.clone(), hub);
-        self.bindings.entry(hub).or_default().push(AccountBinding {
-            account: key,
-            remote_account,
-            bound_at: epoch,
-        });
+        self.bindings
+            .get_or_insert_with(&hub, Shared::default)
+            .push(AccountBinding {
+                account: key,
+                remote_account,
+                bound_at: epoch,
+            });
         Ok(())
     }
 
@@ -286,26 +342,19 @@ impl AccountBindings {
         Ok(())
     }
 
-    /// The bindings' commitment.
+    /// The bindings' commitment: a keyed tree with one leaf per list and one
+    /// per statement number.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
-        let mut acc = hash_fields_bytes(&[b"BDLM_ACCOUNT_BINDINGS_V1"]);
-        for (hub, list) in &self.bindings {
-            for b in list {
-                let remote = b.remote_account.as_deref().unwrap_or("");
-                acc = hash_fields_bytes(&[
-                    &acc,
-                    hub.as_bytes(),
-                    b.account.as_bytes(),
-                    remote.as_bytes(),
-                    &b.bound_at.to_le_bytes(),
-                ]);
-            }
-        }
-        for (hub, nonce) in &self.nonces {
-            acc = hash_fields_bytes(&[&acc, b"nonce", hub.as_bytes(), &nonce.to_le_bytes()]);
-        }
-        acc
+        let mut leaves = self
+            .bindings
+            .par_map(|hub, list| list.root_of(|list| accounts_leaf(hub, list)));
+        // `accounts/` sorts before `number/`.
+        leaves.extend(
+            self.nonces
+                .par_map(|hub, number| number.root_of(|number| number_leaf(hub, *number))),
+        );
+        root_of_leaves(ROOT_TAG, leaves)
     }
 }
 
@@ -401,6 +450,51 @@ mod tests {
             Err(BindingError::Proof(_))
         ));
         assert_eq!(bindings.unbind(&hub, &account), Err(BindingError::Unknown));
+    }
+
+    /// Which accounts are taken comes from the rows the root binds, whatever
+    /// a file says beside them, and the leaves kept follow every change.
+    #[test]
+    fn a_file_cannot_free_a_taken_account() {
+        let (key, account) = evm_key();
+        let parsed = canonical_account(&account).unwrap();
+        let (hub, other) = (Address::from([1; 32]), Address::from([2; 32]));
+        let hub_of = |who: &Address| AccountId::hub(CHAIN, who);
+        let proof = |who: &Address, number| {
+            eip191_sign(&key, &binding_statement(&hub_of(who), &parsed, number))
+        };
+        let read = |file: &serde_json::Value| {
+            serde_json::from_value::<AccountBindings>(file.clone()).expect("the rows are whole")
+        };
+        let mut bindings = AccountBindings::default();
+        let empty = bindings.root();
+        bindings
+            .bind(hub, &hub_of(&hub), &account, None, &proof(&hub, 0), 3)
+            .unwrap();
+        let bound = bindings.root();
+        let mut file = serde_json::to_value(&bindings).unwrap();
+        file["owners"] = serde_json::json!({});
+        let mut loaded = read(&file);
+        assert_eq!((&loaded, loaded.root()), (&bindings, bound));
+        assert_eq!(
+            loaded.bind(other, &hub_of(&other), &account, None, &proof(&other, 0), 4),
+            Err(BindingError::Taken)
+        );
+
+        // The number stays after the account is free again.
+        bindings.unbind(&hub, &account).unwrap();
+        let freed = bindings.root();
+        assert!(freed != bound && freed != empty);
+        assert_eq!(
+            read(&serde_json::to_value(&bindings).unwrap()).root(),
+            freed
+        );
+        bindings
+            .bind(hub, &hub_of(&hub), &account, None, &proof(&hub, 1), 3)
+            .unwrap();
+        assert_ne!(bindings.root(), bound, "the number moved on");
+        bindings.nonces.insert(hub, 1.into());
+        assert_eq!(bindings.root(), bound);
     }
 
     /// `eip155:01` is no second name of `eip155:1`: the account would bind to
