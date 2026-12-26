@@ -507,6 +507,7 @@ dependencies = [
 name = "bud-core"
 version = "0.1.0"
 dependencies = [
+ "bls12_381",
  "bud-codec",
  "chacha20poly1305",
  "flate2",
@@ -522,6 +523,7 @@ dependencies = [
  "rqrr",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sha2 0.11.1",
  "subtle",
  "thiserror 2.0.21",

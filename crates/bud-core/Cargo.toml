@@ -22,6 +22,9 @@ hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
+# Blind tickets. Its RFC 9380 interface takes digest 0.10.
+bls12_381 = { version = "0.9.0", features = ["experimental"] }
+sha2_010 = { package = "sha2", version = "0.10" }
 rand = "0.10.1"
 rand_core = { version = "0.6", features = ["getrandom"] }
 subtle = "2"
@@ -39,6 +42,8 @@ getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 bincode = "1.3"
+# A one-time address as the node derives it, for the volume vectors.
+ed25519-dalek = "3.0.0"
 sha3 = "0.12"
 tempfile = "3.10"
 

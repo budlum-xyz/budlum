@@ -52,10 +52,11 @@ macro_rules! test_visible {
 // The parts no node state reaches live in `crates/bud-core`, where a browser
 // and a phone build them too; every path below stays what it was.
 pub use bud_core::{
-    armor, bof1, class_table, collection, composite, compression_context, content_id, content_ref,
-    custody, embed, film, film_process, fountain, frame, grants, keys, limits, meter, outer,
-    params, party, pipeline, placement, public_read, qr, reference, repair, segment, single_frame,
-    source_life, stream, table, text, two_path, varint, video, volume, wallet_data,
+    armor, bof1, call, class_table, collection, composite, compression_context, content_id,
+    content_ref, custody, embed, film, film_process, fountain, frame, grants, keys, lane, limits,
+    meter, outer, params, party, pipeline, placement, public_read, qr, reference, repair,
+    sealed_volume, segment, single_frame, source_life, stream, table, text, ticket, two_path,
+    varint, video, volume, wallet_data,
 };
 
 pub mod access_tiering;

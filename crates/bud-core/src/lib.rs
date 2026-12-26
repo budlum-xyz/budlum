@@ -21,6 +21,7 @@ macro_rules! test_visible {
 
 pub mod armor;
 pub mod bof1;
+pub mod call;
 pub mod class_table;
 pub mod client;
 #[cfg(not(target_family = "wasm"))]
@@ -42,6 +43,7 @@ pub mod hash;
 pub mod hpke;
 pub mod ids;
 pub mod keys;
+pub mod lane;
 pub mod limits;
 pub mod meter;
 pub mod outer;
@@ -55,6 +57,7 @@ pub mod reference;
 pub mod repair;
 pub mod roots;
 pub mod seal;
+pub mod sealed_volume;
 pub mod segment;
 pub mod shamir;
 pub mod single_frame;
@@ -63,6 +66,7 @@ pub mod stream;
 pub mod symbol_items;
 pub mod table;
 pub mod text;
+pub mod ticket;
 pub mod two_path;
 pub mod varint;
 pub mod video;
