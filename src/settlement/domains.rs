@@ -1523,6 +1523,23 @@ impl CommitmentAttestation {
     }
 }
 
+/// Whether the domain of `commitment` passed its height, or a commitment waits
+/// there for the ones before it.
+fn height_is_taken(state: &AccountState, commitment: &DomainCommitment) -> bool {
+    let (domain_id, height) = (commitment.domain_id, commitment.domain_height);
+    let settlement = &state.settlement;
+    let passed = settlement
+        .domains
+        .get(domain_id)
+        .is_some_and(|domain| height <= domain.last_committed_height);
+    passed
+        || settlement
+            .commitments
+            .at_height(domain_id, height)
+            .next()
+            .is_some()
+}
+
 /// Whether a rival of a committed block is evidence against `domain` and
 /// freezes it.
 ///
@@ -2689,18 +2706,24 @@ pub fn execute_settlement_tx(
                 &payload.proof,
             )?;
             // Mandatory inclusion: a block of an in-tree domain that leaves
-            // out a due hub message is invalid.
-            crate::settlement::delivery::check_domain_block_delivery(
-                state,
-                ctx.chain_id,
-                payload.commitment.domain_id,
-                &payload.commitment.delivered,
-                payload
-                    .commitment
-                    .hub_echo
-                    .map(|echo| echo.checkpoint_height),
-            )
-            .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+            // out a due hub message is invalid. The rule is for a block that
+            // may still extend the domain. One at a height that is taken
+            // extends nothing: it is the block that stands there or evidence
+            // against it, and a rival that names the messages the first one
+            // took in must not pass for a block that names none the hub knows.
+            if !height_is_taken(state, &payload.commitment) {
+                crate::settlement::delivery::check_domain_block_delivery(
+                    state,
+                    ctx.chain_id,
+                    payload.commitment.domain_id,
+                    &payload.commitment.delivered,
+                    payload
+                        .commitment
+                        .hub_echo
+                        .map(|echo| echo.checkpoint_height),
+                )
+                .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+            }
             crate::settlement::delivery::check_delivery_binding(
                 state,
                 &payload.commitment,

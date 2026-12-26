@@ -585,6 +585,46 @@ mod tests {
         assert!(mined_delivering(&domain, echo(), list).is_err());
     }
 
+    /// Two blocks of one height both take the same hub messages in. The first
+    /// takes them off the queue, and the second is no less a contradiction
+    /// for naming messages the hub no longer holds for the domain.
+    #[test]
+    fn a_rival_that_takes_in_the_same_messages_freezes_the_domain() {
+        use crate::domain::types::DomainStatus;
+        use crate::settlement::delivery::delivered_root;
+        use crate::settlement::domains::{
+            execute_settlement_tx, SettlementTx, SettlementTxContext,
+        };
+        let (mut state, _) = hub();
+        let row = state.settlement.domains.get_mut(DOMAIN).unwrap();
+        row.bridge_enabled = true;
+        let domain = row.clone();
+        for id in [[5; 32], [6; 32]] {
+            state.settlement.delivery.enqueue(DOMAIN, id, 1, 9_000);
+        }
+        let ctx = SettlementTxContext {
+            sender: crate::core::address::Address::from([0xCB; 32]),
+            chain_id: DEV,
+            fee: 0,
+            bls: crate::cross_domain::external::IntakeState::production_bls,
+        };
+        let block = |list: Vec<[u8; 32]>| {
+            let mut bound = echo();
+            bound.delivered_root = delivered_root(&list);
+            let built = mined_delivering(&domain, bound, list).unwrap();
+            SettlementTx::SubmitCommitment(Box::new(built))
+        };
+        let (first, rival) = (block(vec![[5; 32], [6; 32]]), block(vec![[6; 32], [5; 32]]));
+        execute_settlement_tx(&mut state, &ctx, &first).unwrap();
+        assert!(state.settlement.delivery.is_empty());
+        // The same block again changes nothing.
+        execute_settlement_tx(&mut state, &ctx, &first).unwrap();
+        let status = |state: &AccountState| state.settlement.domains.get(DOMAIN).unwrap().status;
+        assert_eq!(status(&state), DomainStatus::Active);
+        execute_settlement_tx(&mut state, &ctx, &rival).unwrap();
+        assert_eq!(status(&state), DomainStatus::Frozen);
+    }
+
     #[test]
     fn a_deep_work_echo_is_recorded_and_raises_the_grade() {
         let (mut state, domain) = hub();
