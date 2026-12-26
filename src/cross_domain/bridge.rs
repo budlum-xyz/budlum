@@ -593,9 +593,7 @@ impl BridgeState {
     /// [`ReplayNonceStore::mark_processed_at`] records *when* the per-sender
     /// high-water mark was advanced; the height is committed in the replay
     /// root, so a node that mints the same message at a different height
-    /// carries a different root. The mark itself never needs pruning: one
-    /// row per direction and sender bounds the store by the number of
-    /// distinct bridging senders, not by traffic.
+    /// carries a different root.
     ///
     /// # Errors
     ///
@@ -693,6 +691,16 @@ impl BridgeState {
                 "Transfer is not locked on source domain".into(),
             ));
         }
+        // Asked before the flow is recorded: a refusal changes nothing.
+        self.replay
+            .check_processed_at(
+                message.source_domain,
+                message.target_domain,
+                &message.sender,
+                message.nonce,
+                current_height,
+            )
+            .map_err(BridgeError)?;
         let mint_flow_atoms = u128::from(transfer.amount.get());
         self.economic_guard
             .ensure_domain_not_frozen(message.target_domain)
@@ -1219,6 +1227,24 @@ impl BridgeState {
         Ok(transfer)
     }
 
+    /// Whether [`Self::record_burn_message_processed`] would take the
+    /// message: asked before the unlock, so that a refusal changes nothing.
+    pub(crate) fn check_burn_message(
+        &self,
+        message: &CrossDomainMessage,
+        settled_height: u64,
+    ) -> Result<(), BridgeError> {
+        self.replay
+            .check_processed_at(
+                message.source_domain,
+                message.target_domain,
+                &message.sender,
+                message.nonce,
+                settled_height,
+            )
+            .map_err(BridgeError)
+    }
+
     /// Record a delivered `BridgeBurn` message nonce in the replay store.
     ///
     /// # Errors
@@ -1387,6 +1413,7 @@ impl BridgeState {
             }
         }
         self.drop_settled_rows(current_height);
+        self.replay.prune(current_height, SETTLED_RETENTION_BLOCKS);
         Ok(released)
     }
 

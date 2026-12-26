@@ -29,6 +29,52 @@ Plonky3
     p3-fri, p3-goldilocks, p3-merkle-tree, p3-poseidon2 and others), which carry
     their own licence terms through Cargo.
 
+zlib
+    https://zlib.net
+    Copyright (C) 1995-2022 Jean-loup Gailly and Mark Adler
+    Licensed under the zlib License
+
+    crates/bud-qrv/src/zlib.rs is a translation into Rust of the deflate writer
+    of zlib 1.3: an altered version, plainly marked as such, and not the
+    original software. This software is provided 'as-is', without any express
+    or implied warranty. Permission is granted to anyone to use it for any
+    purpose, including commercial applications, and to alter it and
+    redistribute it freely, provided that its origin is not misrepresented,
+    that altered versions are plainly marked, and that this notice is not
+    removed from any source distribution.
+
+OpenH264
+    https://github.com/cisco/openh264
+    Copyright (c) 2013, Cisco Systems. All rights reserved.
+    Licensed under the BSD 2-Clause License
+
+    The tables of ITU-T H.264 in crates/bud-mix/src/tables.rs were derived from
+    OpenH264. Redistribution and use in source and binary forms, with or
+    without modification, are permitted provided that the following conditions
+    are met: redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer;
+    redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution. THIS SOFTWARE IS
+    PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS
+    OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+    WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+    DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+    LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+    CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+    SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+    INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+    CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+    ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+    POSSIBILITY OF SUCH DAMAGE.
+
+The album of the photograph eye
+    https://github.com/scikit-image/scikit-image
+    crates/bud-mix/album/kahve.jpg: a cup of coffee, photograph by Rachel
+    Michetti. crates/bud-mix/album/kedi.jpg: the cat Chelsea, photograph by
+    Stefan van der Walt. Both are dedicated to the public domain under CC0 1.0
+    and distributed with scikit-image. Their bytes are part of the BQV3 format.
+
 --------------------------------------------------------------------------------
 Design references (no code copied)
 --------------------------------------------------------------------------------
@@ -71,6 +117,16 @@ redistributed and no single upstream repository is named here).
     text was reproduced.
 
 --------------------------------------------------------------------------------
+
+Two families of dependencies of the programs on a person's own machine carry
+a licence that asks something of whoever passes the program on. No node links
+either of them.
+
+    cabac 0.15.0, through preflate-rs: LGPL-3.0-or-later. This repository
+    holds the whole source of the programs and their lockfiles, so anybody can
+    build them with another version of the library.
+    hpke-rs 0.8.3, hpke-rs-crypto 0.8.1 and hpke-rs-libcrux 0.8.3, through openmls:
+    MPL-2.0. They are used as published on crates.io.
 
 Dependencies obtained through Cargo are not vendored into this repository and
 are governed by their own licences. The permitted set is enforced in CI by the

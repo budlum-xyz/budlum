@@ -897,6 +897,40 @@ pub struct Transaction {
     /// the stored record so the reader runs into the next one.
     #[serde(default, deserialize_with = "deserialize_bounded_proofs")]
     pub proofs: Vec<crate::settlement::binding_proof::ProofAttachment>,
+    /// The custody proofs a `CustodyAnswers` or `ReclaimHolder` answers
+    /// with, one for each answer. Witness, like the signature: the body
+    /// commits to them by `proofs_digest`, a node drops them after finality
+    /// and an archive keeps them.
+    #[serde(default, deserialize_with = "deserialize_bounded_custody_proofs")]
+    pub custody_proofs: Vec<crate::bud::custody::CustodyProof>,
+}
+
+/// The most custody proofs one transaction carries in its witness.
+pub const MAX_CUSTODY_PROOFS_PER_TX: usize = 256;
+
+fn deserialize_bounded_custody_proofs<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::bud::custody::CustodyProof>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, crate::bud::custody::CustodyProof, MAX_CUSTODY_PROOFS_PER_TX>(
+        deserializer,
+    )
+}
+
+/// The digest a transaction body commits to its custody proofs with.
+#[must_use]
+pub fn custody_proofs_digest(proofs: &[crate::bud::custody::CustodyProof]) -> [u8; 32] {
+    let mut bytes = Vec::new();
+    for proof in proofs {
+        encode_bud_proof(proof, &mut bytes);
+    }
+    crate::core::hash::hash_fields_bytes(&[
+        TX_CUSTODY_PROOFS_TAG,
+        &(proofs.len() as u64).to_le_bytes(),
+        &bytes,
+    ])
 }
 
 fn deserialize_bounded_proofs<'de, D>(
@@ -1018,7 +1052,13 @@ pub struct TxWitness {
     /// The V6 owner signatures, empty for other versions.
     #[serde(deserialize_with = "deserialize_bounded_signatures")]
     pub authorization_signatures: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The custody proofs the body's `proofs_digest` commits to.
+    #[serde(skip)]
+    pub custody_proofs: Vec<crate::bud::custody::CustodyProof>,
 }
+
+/// Follows the witness of a transaction with custody proofs, before them.
+const CUSTODY_WITNESS_MARKER: u8 = 0x02;
 
 /// Follows the serialized witness of a claimed transaction, before its claim
 /// digest.
@@ -1028,6 +1068,7 @@ const CLAIMED_WITNESS_MARKER: u8 = 0x01;
 /// signing hash.
 const TX_CLAIM_REFS_TAG: &[u8] = b"BDLM_TX_CLAIM_REFS_V1";
 const TX_PROOFS_TAG: &[u8] = b"BDLM_TX_PROOFS_V1";
+const TX_CUSTODY_PROOFS_TAG: &[u8] = b"BDLM_TX_CUSTODY_PROOFS_V1";
 
 /// The domain tag of a witness hash.
 /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
@@ -1051,6 +1092,9 @@ impl TxWitness {
         for (key, sig) in &self.authorization_signatures {
             put(key);
             put(sig);
+        }
+        if !self.custody_proofs.is_empty() {
+            put(&custody_proofs_digest(&self.custody_proofs));
         }
         hasher.finalize().into()
     }
@@ -1279,6 +1323,7 @@ impl Transaction {
             tx_type,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         tx.hash = tx.calculate_hash();
@@ -1325,6 +1370,7 @@ impl Transaction {
             tx_type: TransactionType::Transfer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         tx.hash = tx.calculate_hash();
@@ -1538,6 +1584,13 @@ impl Transaction {
             bytes.push(CLAIMED_WITNESS_MARKER);
             bytes.extend_from_slice(claim);
         }
+        if !self.custody_proofs.is_empty() {
+            bytes.push(CUSTODY_WITNESS_MARKER);
+            bytes.extend_from_slice(&(self.custody_proofs.len() as u64).to_le_bytes());
+            for proof in &self.custody_proofs {
+                encode_bud_proof(proof, &mut bytes);
+            }
+        }
         bytes
     }
 
@@ -1580,7 +1633,56 @@ impl Transaction {
                 .as_ref()
                 .map(|a| a.signatures.clone())
                 .unwrap_or_default(),
+            custody_proofs: self.custody_proofs.clone(),
         }
+    }
+
+    /// The digest and the number of custody proofs the body commits to;
+    /// `None` for a transaction that takes no custody proof.
+    #[must_use]
+    fn committed_custody_proofs(&self) -> Option<([u8; 32], Option<usize>)> {
+        use crate::bud::tx::BudTx;
+        let TransactionType::Bud(payload) = &self.tx_type else {
+            return None;
+        };
+        match payload.as_ref() {
+            BudTx::CustodyAnswers {
+                answers,
+                proofs_digest,
+            } => Some((*proofs_digest, Some(answers.len()))),
+            BudTx::ReclaimHolder { proofs_digest } => Some((*proofs_digest, None)),
+            _ => None,
+        }
+    }
+
+    /// Whether the witness carries exactly the custody proofs the body
+    /// commits to: none for a transaction that commits to none.
+    #[must_use]
+    pub fn custody_proofs_are_bound(&self) -> bool {
+        match self.committed_custody_proofs() {
+            Some((digest, count)) => {
+                count.is_none_or(|n| n == self.custody_proofs.len())
+                    && digest == custody_proofs_digest(&self.custody_proofs)
+            }
+            None => self.custody_proofs.is_empty(),
+        }
+    }
+
+    /// The bytes this transaction costs a block, by the block size rule: its
+    /// JSON and the byte between two entries. One with custody proofs is
+    /// counted in binary, body and witness, as it travels and is stored: a
+    /// proof in JSON is more than three times its size. A transaction that
+    /// does not serialize never enters a block and counts as infinite.
+    #[must_use]
+    pub fn block_bytes(&self) -> usize {
+        let bytes = if self.custody_proofs.is_empty() {
+            serde_json::to_vec(self).map(|b| b.len()).ok()
+        } else {
+            bincode::serialized_size(self)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+        };
+        bytes.map_or(usize::MAX, |n| n.saturating_add(1))
     }
 
     /// Split into the body and its witness. The body keeps the transaction id
@@ -1590,6 +1692,7 @@ impl Transaction {
         let witness = self.witness();
         self.signer_public_key = Vec::new();
         self.signature = None;
+        self.custody_proofs = Vec::new();
         if let Some(auth) = &mut self.authorization {
             auth.signatures = Vec::new();
         }
@@ -1606,6 +1709,7 @@ impl Transaction {
         } else {
             Some(witness.signature)
         };
+        self.custody_proofs = witness.custody_proofs;
         if let Some(auth) = &mut self.authorization {
             auth.signatures = witness.authorization_signatures;
         }
@@ -1634,6 +1738,10 @@ impl Transaction {
             && self.signature_version != SIGNATURE_VERSION_V4
             && !canonical_genesis
         {
+            return false;
+        }
+        if !self.custody_proofs_are_bound() {
+            debug!("TX witness does not carry the custody proofs its body commits to");
             return false;
         }
         if self.hash != self.calculate_hash() {
@@ -2255,7 +2363,7 @@ mod tests {
             capsule: [3; 32],
             expires_at_epoch: 0x0102_0304_0506_0708,
             policy: crate::bud::grants::GrantPolicy(0x0A0B_0C0D),
-            reserved: 0x1122_3344,
+            opens_at_epoch: 0x1122_3344,
         };
         let mut out = Vec::new();
         encode_grant_row(&row, &mut out);
@@ -2668,14 +2776,14 @@ fn encode_grant_row(row: &crate::bud::grants::GrantRow, out: &mut Vec<u8>) {
         capsule: _,
         expires_at_epoch: _,
         policy: _,
-        reserved: _,
+        opens_at_epoch: _,
     } = row;
     put_fixed(out, &row.grant_tag);
     put_fixed(out, &row.revoke_lock);
     put_fixed(out, &row.capsule);
     put_fixed(out, &row.expires_at_epoch.to_le_bytes());
     put_fixed(out, &row.policy.0.to_le_bytes());
-    put_fixed(out, &row.reserved.to_le_bytes());
+    put_fixed(out, &row.opens_at_epoch.to_le_bytes());
 }
 
 fn put_u8(out: &mut Vec<u8>, value: u8) {
@@ -2712,6 +2820,16 @@ fn put_option_fixed32(out: &mut Vec<u8>, value: Option<[u8; 32]>) {
         None => put_u8(out, 0),
     }
 }
+fn put_option_u64(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(v) => {
+            put_u8(out, 1);
+            put_u64(out, v);
+        }
+        None => put_u8(out, 0),
+    }
+}
+
 fn put_option_address(out: &mut Vec<u8>, value: Option<Address>) {
     match value {
         Some(v) => {
@@ -4139,6 +4257,52 @@ fn encode_bud_record(record: &crate::bud::pipeline::ObjectRecord, out: &mut Vec<
     out.extend_from_slice(&record.reference.encode());
 }
 
+/// The placement fields of `record` and the most its signer pays, signed only
+/// under the variant tags that carry them: a rule-1 record without a bound
+/// keeps the bytes it always had, and no two forms share a tag.
+fn encode_bud_placement(
+    record: &crate::bud::pipeline::ObjectRecord,
+    max_fee: Option<u64>,
+    out: &mut Vec<u8>,
+) {
+    put_u8(out, record.placement_rule);
+    put_u8(out, record.class.tag());
+    put_u32(out, record.tail_symbols);
+    put_option_u64(out, max_fee);
+}
+
+fn encode_member_set(set: &crate::bud::volume::MemberSet, out: &mut Vec<u8>) {
+    put_fixed(out, &set.root);
+    put_u32(out, set.count);
+    put_u64(out, set.bytes);
+    put_u8(out, u8::from(set.own));
+}
+
+fn encode_member_proof(member: &crate::bud::volume::MemberProof, out: &mut Vec<u8>) {
+    put_u32(out, member.index);
+    put_fixed(out, &member.row.owner);
+    put_u32(out, member.row.len);
+    put_u8(out, member.row.flags);
+    put_fixed(out, &member.content);
+    put_u64(out, member.path.len() as u64);
+    for step in &member.path {
+        put_option_fixed32(out, *step);
+    }
+}
+
+fn encode_film_head(head: &crate::bud::film::FilmHead, out: &mut Vec<u8>) {
+    put_bytes(out, &head.symbol);
+    put_u64(out, head.symbol_path.len() as u64);
+    for step in &head.symbol_path {
+        put_option_fixed32(out, *step);
+    }
+    put_fixed(out, &head.segment_root);
+    put_u64(out, head.segment_path.len() as u64);
+    for step in &head.segment_path {
+        put_option_fixed32(out, *step);
+    }
+}
+
 fn encode_bud_proof(proof: &crate::bud::custody::CustodyProof, out: &mut Vec<u8>) {
     put_u64(out, proof.segment);
     put_u32(out, proof.esi);
@@ -4288,8 +4452,19 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             record,
             lifetime_epochs,
             gateway,
+            max_fee,
+            ticket,
         } => {
-            put_u8(out, 0);
+            if let Some(ticket) = ticket {
+                put_u8(out, 48);
+                encode_bud_placement(record, *max_fee, out);
+                put_fixed(out, ticket);
+            } else if record.placement_fields().is_some() || max_fee.is_some() {
+                put_u8(out, 40);
+                encode_bud_placement(record, *max_fee, out);
+            } else {
+                put_u8(out, 0);
+            }
             encode_bud_record(record, out);
             put_u64(out, *lifetime_epochs);
             // The gateway is signed: a relay cannot redirect its share.
@@ -4331,8 +4506,14 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
         BudTx::RenewObject {
             object,
             extra_epochs,
+            max_fee,
         } => {
-            put_u8(out, 6);
+            if max_fee.is_some() {
+                put_u8(out, 42);
+                put_option_u64(out, *max_fee);
+            } else {
+                put_u8(out, 6);
+            }
             put_fixed(out, object);
             put_u64(out, *extra_epochs);
         }
@@ -4390,7 +4571,12 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             attestations,
             proposer_stake,
         } => {
-            put_u8(out, 12);
+            if new_record.placement_fields().is_some() {
+                put_u8(out, 43);
+                encode_bud_placement(new_record, None, out);
+            } else {
+                put_u8(out, 12);
+            }
             put_fixed(out, old_object);
             encode_bud_record(new_record, out);
             put_u64(out, attestations.len() as u64);
@@ -4420,6 +4606,15 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_u8(out, 17);
             put_fixed(out, tag);
             put_fixed(out, object);
+        }
+        BudTx::SetPointer { tag, object, prev } => {
+            put_u8(out, 65);
+            put_fixed(out, tag);
+            put_fixed(out, object);
+            put_u8(out, u8::from(prev.is_some()));
+            if let Some(prev) = prev {
+                put_fixed(out, prev);
+            }
         }
         BudTx::MoveNft {
             nft,
@@ -4565,8 +4760,19 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             parts,
             lifetime_epochs,
             gateway,
+            max_fee,
+            ticket,
         } => {
-            put_u8(out, 30);
+            if let Some(ticket) = ticket {
+                put_u8(out, 49);
+                encode_bud_placement(record, *max_fee, out);
+                put_fixed(out, ticket);
+            } else if record.placement_fields().is_some() || max_fee.is_some() {
+                put_u8(out, 41);
+                encode_bud_placement(record, *max_fee, out);
+            } else {
+                put_u8(out, 30);
+            }
             encode_bud_record(record, out);
             put_u64(out, bases.len() as u64);
             for base in bases {
@@ -4623,6 +4829,269 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
         BudTx::LeavePartyRecord { record } => {
             put_u8(out, 36);
             put_fixed(out, record);
+        }
+        BudTx::CustodyAckEpoch { epoch, except } => {
+            put_u8(out, 44);
+            put_u64(out, *epoch);
+            put_u64(out, except.len() as u64);
+            for object in except {
+                put_fixed(out, object);
+            }
+        }
+        BudTx::CustodyAnswers {
+            answers,
+            proofs_digest,
+        } => {
+            put_u8(out, 45);
+            put_u64(out, answers.len() as u64);
+            for (object, segment) in answers {
+                put_fixed(out, object);
+                put_u64(out, *segment);
+            }
+            put_fixed(out, proofs_digest);
+        }
+        BudTx::ReclaimHolder { proofs_digest } => {
+            put_u8(out, 46);
+            put_fixed(out, proofs_digest);
+        }
+        BudTx::RequestAudit {
+            object,
+            segment,
+            max_fee,
+        } => {
+            put_u8(out, 47);
+            put_fixed(out, object);
+            put_u64(out, *segment);
+            put_u64(out, *max_fee);
+        }
+        BudTx::RegisterVolume {
+            record,
+            members,
+            lifetime_epochs,
+            gateway,
+            max_fee,
+        } => {
+            put_u8(out, 50);
+            encode_bud_placement(record, *max_fee, out);
+            encode_bud_record(record, out);
+            encode_member_set(members, out);
+            put_u64(out, *lifetime_epochs);
+            put_option_fixed32(out, *gateway);
+        }
+        BudTx::DeleteMember { volume, member } => {
+            put_u8(out, 51);
+            put_fixed(out, volume);
+            encode_member_proof(member, out);
+        }
+        BudTx::MintMemberNft {
+            volume,
+            member,
+            meta,
+        } => {
+            put_u8(out, 52);
+            put_fixed(out, volume);
+            encode_member_proof(member, out);
+            put_bytes(out, meta);
+        }
+        BudTx::BindMemberNft {
+            nft,
+            volume,
+            member,
+        } => {
+            put_u8(out, 53);
+            put_fixed(out, nft);
+            put_fixed(out, volume);
+            encode_member_proof(member, out);
+        }
+        BudTx::CompactVolume {
+            old,
+            record,
+            members,
+            leaves,
+            max_fee,
+        } => {
+            put_u8(out, 54);
+            put_fixed(out, old);
+            encode_bud_placement(record, *max_fee, out);
+            encode_bud_record(record, out);
+            encode_member_set(members, out);
+            put_u64(out, leaves.len() as u64);
+            for leaf in leaves {
+                put_fixed(out, leaf);
+            }
+        }
+        BudTx::ContinueCompaction { old, leaves } => {
+            put_u8(out, 55);
+            put_fixed(out, old);
+            put_u64(out, leaves.len() as u64);
+            for leaf in leaves {
+                put_fixed(out, leaf);
+            }
+        }
+        BudTx::OpenUploadTicket { terms, nonce } => {
+            put_u8(out, 56);
+            put_u64(out, terms.max_bytes);
+            put_u64(out, terms.lifetime_epochs);
+            put_u8(out, terms.class.tag());
+            put_fixed(out, &terms.gateway);
+            put_u64(out, terms.max_fee);
+            put_u64(out, *nonce);
+        }
+        BudTx::CloseUploadTicket {
+            ticket,
+            claim,
+            keys,
+            signature,
+        } => {
+            use crate::bud::registry::TicketClaim;
+            put_u8(out, 57);
+            put_fixed(out, ticket);
+            match claim {
+                TicketClaim::Members(atoms) => {
+                    put_u8(out, 0);
+                    put_u64(out, *atoms);
+                }
+                TicketClaim::Bytes(bytes) => {
+                    put_u8(out, 1);
+                    put_u64(out, *bytes);
+                }
+            }
+            put_bytes(out, keys);
+            put_bytes(out, signature);
+        }
+        BudTx::RegisterOuter {
+            record,
+            outer_of,
+            parity,
+            max_fee,
+        } => {
+            put_u8(out, 58);
+            encode_bud_placement(record, *max_fee, out);
+            encode_bud_record(record, out);
+            put_fixed(out, outer_of);
+            put_u8(out, *parity);
+        }
+        BudTx::RegisterFilm {
+            record,
+            sources,
+            head,
+            lifetime_epochs,
+            max_fee,
+        } => {
+            put_u8(out, 59);
+            encode_bud_placement(record, *max_fee, out);
+            encode_bud_record(record, out);
+            put_u64(out, sources.len() as u64);
+            for source in sources {
+                put_fixed(out, source);
+            }
+            encode_film_head(head, out);
+            put_u64(out, *lifetime_epochs);
+        }
+        BudTx::ReencodeObject { old, new, max_bond } => {
+            put_u8(out, 60);
+            put_fixed(out, old);
+            put_fixed(out, new);
+            put_u64(out, *max_bond);
+        }
+        BudTx::VoteReencode { old, new, accept } => {
+            put_u8(out, 61);
+            put_fixed(out, old);
+            put_fixed(out, new);
+            put_u8(out, u8::from(*accept));
+        }
+        BudTx::ChallengeReencode { old, max_deposit } => {
+            put_u8(out, 62);
+            put_fixed(out, old);
+            put_u64(out, *max_deposit);
+        }
+        BudTx::ReencodeSealed { old, new } => {
+            put_u8(out, 63);
+            put_fixed(out, old);
+            put_fixed(out, new);
+        }
+        BudTx::RollbackReencode { old } => {
+            put_u8(out, 64);
+            put_fixed(out, old);
+        }
+        BudTx::RegisterTicketKeys {
+            season,
+            keys,
+            proofs,
+        } => {
+            put_u8(out, 66);
+            put_u64(out, u64::from(*season));
+            put_bytes(out, keys);
+            put_bytes(out, proofs);
+        }
+        BudTx::VoteTicketPrice {
+            price,
+            stake,
+            electorate,
+        } => {
+            put_u8(out, 67);
+            put_u64(out, price.carry_tb);
+            put_u64(out, price.keep_tb_month);
+            put_u64(out, *stake);
+            put_u64(out, *electorate);
+        }
+        BudTx::BuyTickets {
+            season,
+            class,
+            blinded,
+            max_fee,
+            nonce,
+        } => {
+            put_u8(out, 68);
+            put_u64(out, u64::from(*season));
+            put_u8(out, *class);
+            put_bytes(out, blinded);
+            put_option_u64(out, *max_fee);
+            put_u64(out, *nonce);
+        }
+        BudTx::AnswerTickets { answers } => {
+            put_u8(out, 69);
+            put_u64(out, answers.len() as u64);
+            for (purchase, signed) in answers {
+                put_fixed(out, purchase);
+                put_bytes(out, signed);
+            }
+        }
+        BudTx::RegisterSealedVolume {
+            class,
+            record,
+            max_fee,
+        } => {
+            put_u8(out, 70);
+            put_u8(out, *class as u8);
+            put_fixed(out, &record.content_id);
+            put_fixed(out, &record.commitment);
+            put_fixed(out, &record.segments_root);
+            put_fixed(out, &record.meta_commitment);
+            put_fixed(out, &record.tag);
+            put_option_u64(out, *max_fee);
+        }
+        BudTx::MoveSealedNft { next } => {
+            put_u8(out, 71);
+            put_fixed(out, next);
+        }
+        BudTx::IssueSealedNft {
+            volume_nft,
+            item,
+            proof,
+            moves,
+            object,
+        } => {
+            put_u8(out, 72);
+            put_u64(out, *volume_nft);
+            put_fixed(out, item);
+            put_bytes(out, proof);
+            put_u64(out, moves.len() as u64);
+            for (owner, blind) in moves {
+                put_fixed(out, owner);
+                put_fixed(out, blind);
+            }
+            put_fixed(out, object);
         }
     }
 }

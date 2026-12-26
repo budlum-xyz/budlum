@@ -3,7 +3,7 @@
 // It covers the upload, the view and the repair exchange. This file is the wire contract
 // between a client, a gateway and a custody holder. It is deliberately smaller
 // than the object it describes: an object travels as symbols, and the object's
-// own header is BOF-1 in `src/bud/bof1.rs`, not a protobuf message.
+// own header is BOF-1 in `crates/bud-core/src/bof1.rs`, not a protobuf message.
 //
 // # Why no message here repeats a BOF-1 field
 //
@@ -68,7 +68,7 @@ message Symbol {
 }
 
 // What the chain records for one object (`ObjectRecord` in
-// `src/bud/pipeline.rs`). It is the object's identity and its placement, never
+// `crates/bud-core/src/pipeline.rs`). It is the object's identity and its placement, never
 // its bytes: no field here grows with the content's length.
 message ObjectRecord {
   // SHA-256 and length for public content, keyed HMAC-SHA-256 and length for
@@ -93,10 +93,19 @@ message ObjectRecord {
   // The object's reference fields: the base it is a delta against, its
   // sketch, its `no_base` flag and the bases a reference map copies from.
   Reference reference = 9;
+  // The durability class: 0 strong (kale), 1 balanced (denge), 2 lean
+  // (yalin). It is under the commitment.
+  uint32 class = 10;
+  // The placement rule the symbol space was sized by: 0 for rule 1, 2 for
+  // rule 2.
+  uint32 placement_rule = 11;
+  // Symbols of the last segment under rule 2, from its own `k`; 0 when it
+  // commits `symbols_per_segment` like the others.
+  uint32 tail_symbols = 12;
 }
 
 // The reference fields of an object record (`ReferenceFields` in
-// `src/bud/reference/mod.rs`).
+// `crates/bud-core/src/reference/mod.rs`).
 message Reference {
   // The commitment of the base the object is a delta against; empty for none.
   bytes base = 1;

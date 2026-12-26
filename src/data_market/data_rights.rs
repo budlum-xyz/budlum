@@ -33,6 +33,10 @@ pub const HPKE_SUITE_X25519_ONLY: u16 = 0x0020;
 /// exposed for: polen surface - offer/data-rights readers land with the polen rollout.
 pub const HPKE_MLKEM768_X25519_PUBLIC_KEY_BYTES: u16 = 1216;
 
+const _: () = assert!(
+    HPKE_MLKEM768_X25519_PUBLIC_KEY_BYTES as usize == crate::crypto::hpke::HPKE_PUBLIC_KEY_LEN
+);
+
 /// First policy version a mainnet chain accepts. Version 1 carried the
 /// X25519-only default; the post-quantum default starts at 2.
 /// exposed for: polen surface - offer/data-rights readers land with the polen rollout.

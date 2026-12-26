@@ -399,17 +399,12 @@ impl<'a> BridgeRelayerPipeline<'a> {
             .ok_or(PipelineError::MissingCorrelationId)?;
         self.bridge
             .verify_burn_message_matches_transfer(&transfer_id, message)?;
-        let bridge_before = self.bridge.clone();
+        self.bridge.check_burn_message(message, current_height)?;
         self.bridge
             .unlock(transfer_id, source_domain, current_height)?;
-        if let Err(err) = self
-            .bridge
+        self.bridge
             .record_burn_message_processed(message, current_height)
-        {
-            *self.bridge = bridge_before;
-            return Err(PipelineError::Bridge(err));
-        }
-        Ok(())
+            .map_err(PipelineError::Bridge)
     }
 
     /// Get the event tree root for a domain (for proof generation).

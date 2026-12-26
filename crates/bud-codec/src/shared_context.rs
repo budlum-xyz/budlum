@@ -4,7 +4,6 @@
 //! Convenience: exposed for workspace subcrate consumers, SDK bindings, and integration callers.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -74,27 +73,25 @@ fn hmac_verify(
 }
 
 fn zstd_compress(bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let mut enc = zstd::stream::Encoder::new(Vec::new(), STORE_LEVEL)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.long_distance_matching(true)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.window_log(ZSTD_WINDOW_LOG)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.include_checksum(false)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.write_all(bytes)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.finish().map_err(|e| CodecError::Encode(e.to_string()))
+    crate::zstd_enc::encode(
+        bytes,
+        crate::zstd_enc::Plan {
+            level: STORE_LEVEL,
+            window_log: Some(ZSTD_WINDOW_LOG),
+            long_distance: true,
+            ..crate::zstd_enc::Plan::default()
+        },
+    )
 }
 
 fn zstd_compress_small(bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let mut enc = zstd::stream::Encoder::new(Vec::new(), STORE_LEVEL)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.include_checksum(false)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.write_all(bytes)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.finish().map_err(|e| CodecError::Encode(e.to_string()))
+    crate::zstd_enc::encode(
+        bytes,
+        crate::zstd_enc::Plan {
+            level: STORE_LEVEL,
+            ..crate::zstd_enc::Plan::default()
+        },
+    )
 }
 
 fn find_longest_dict_match(dict_bytes: &[u8], remaining: &[u8]) -> Option<(u32, u16)> {
@@ -216,15 +213,13 @@ fn decode_with_shared_dict(
         pos += 1;
         match tag {
             0x00 => {
-                let lb = tokens
-                    .get(pos..pos + 2)
+                let lb = crate::span(&tokens, pos, 2)
                     .ok_or_else(|| CodecError::Malformed(String::from("truncated literal len")))?;
                 let mut arr = [0u8; 2];
                 arr.copy_from_slice(lb);
                 let run_len = usize::from(u16::from_le_bytes(arr));
                 pos += 2;
-                let lit = tokens
-                    .get(pos..pos + run_len)
+                let lit = crate::span(&tokens, pos, run_len)
                     .ok_or_else(|| CodecError::Malformed(String::from("truncated literal data")))?;
                 if out.len().saturating_add(run_len) > want {
                     return Err(CodecError::TooLong { max: content_len });
@@ -233,8 +228,7 @@ fn decode_with_shared_dict(
                 pos += run_len;
             }
             0x01 => {
-                let hdr = tokens
-                    .get(pos..pos + 6)
+                let hdr = crate::span(&tokens, pos, 6)
                     .ok_or_else(|| CodecError::Malformed(String::from("truncated dict ref")))?;
                 let mut ob = [0u8; 4];
                 let mut lb = [0u8; 2];

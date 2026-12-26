@@ -559,6 +559,19 @@ pub trait ConsensusEngine: Send + Sync {
         // transactions: a large lane A set must not crowd them out or make
         // a block unbuildable.
         let without_certificate;
+        let lane_bytes = block.lane_body_bytes();
+        // The words of the lanes have a budget of their own
+        // (`LaneSection::check_shape`); the lane messages of the body count
+        // by their bytes.
+        let without_lanes;
+        let block = if block.lane_section.is_some() {
+            let mut b = block.clone();
+            b.lane_section = None;
+            without_lanes = b;
+            &without_lanes
+        } else {
+            block
+        };
         let block = if let Some(cert) = &block.ldf_certificate {
             let wire = cert.to_wire().map_err(|e| {
                 ConsensusError(format!("Failed to encode the block's LDF certificate: {e}"))
@@ -583,11 +596,23 @@ pub trait ConsensusEngine: Send + Sync {
         let serialized = serde_json::to_vec(block).map_err(|e| {
             ConsensusError(format!("Failed to serialize block for size check: {e}"))
         })?;
-        if serialized.len() > MAX_BLOCK_SIZE {
+        // A transaction with custody proofs counts in binary
+        // ([`crate::core::transaction::Transaction::block_bytes`]): its JSON
+        // comes out of the sum and its binary length goes in.
+        let mut size = serialized.len().saturating_add(lane_bytes);
+        for tx in &block.transactions {
+            if !tx.custody_proofs.is_empty() {
+                let json = serde_json::to_vec(tx).map_err(|e| {
+                    ConsensusError(format!("Failed to serialize a transaction: {e}"))
+                })?;
+                size = size
+                    .saturating_sub(json.len().saturating_add(1))
+                    .saturating_add(tx.block_bytes());
+            }
+        }
+        if size > MAX_BLOCK_SIZE {
             return Err(ConsensusError(format!(
-                "Block too large. Max: {} bytes, Got: {} bytes",
-                MAX_BLOCK_SIZE,
-                serialized.len()
+                "Block too large. Max: {MAX_BLOCK_SIZE} bytes, Got: {size} bytes"
             )));
         }
         Ok(())

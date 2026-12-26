@@ -862,6 +862,11 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 bincode::serialize(&tx.proofs)
                     .unwrap_or_else(|_| b"budlum/serialize-failed/proofs".to_vec())
             },
+            custody_proofs: if tx.custody_proofs.is_empty() {
+                Vec::new()
+            } else {
+                bincode_payload_or_log("custody proofs", &tx.custody_proofs)
+            },
             signer_public_key: tx.signer_public_key.clone(),
             authorization: tx
                 .authorization
@@ -1293,6 +1298,17 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     .with_limit(crate::consensus::budget::MAX_TX_BYTES as u64)
                     .deserialize(&proto.proofs)
                     .map_err(|e| format!("Invalid transaction proofs: {e}"))?
+            };
+        let custody_proofs: Vec<crate::bud::custody::CustodyProof> =
+            if proto.custody_proofs.is_empty() {
+                Vec::new()
+            } else {
+                use bincode::Options;
+                bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .with_limit(crate::consensus::budget::MAX_TX_BYTES as u64)
+                    .deserialize(&proto.custody_proofs)
+                    .map_err(|e| format!("Invalid transaction custody proofs: {e}"))?
             };
         if proofs.len() > crate::settlement::binding_proof::MAX_PROOFS_PER_TX {
             return Err(format!(
@@ -2247,6 +2263,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
             auth_claim,
             claim_refs,
             proofs,
+            custody_proofs,
         })
     }
 }
@@ -2315,6 +2332,7 @@ impl From<&BlockHeader> for pb::ProtoBlockHeader {
             witness_root: header.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&header.seat_participation),
             frame_hash: header.frame_hash.map(Vec::from).unwrap_or_default(),
+            lanes: header.lanes.map(|l| l.bytes()).unwrap_or_default(),
             ldf_certificate_digest: header
                 .ldf_certificate_digest
                 .map(Vec::from)
@@ -2416,8 +2434,19 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
                 proto.ldf_certificate_digest,
                 "block header ldf_certificate_digest",
             )?,
+            lanes: decode_lane_roots(&proto.lanes)?,
         })
     }
+}
+
+/// The roots of a block's lanes; empty bytes before the lanes open.
+fn decode_lane_roots(bytes: &[u8]) -> Result<Option<crate::bud::lane::LaneRoots>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    crate::bud::lane::LaneRoots::read(bytes)
+        .map(Some)
+        .ok_or_else(|| "Invalid block lanes: not four roots".into())
 }
 
 impl From<&Block> for pb::ProtoBlock {
@@ -2470,6 +2499,12 @@ impl From<&Block> for pb::ProtoBlock {
             witness_root: block.witness_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&block.seat_participation),
             frame_hash: block.frame_hash.map(Vec::from).unwrap_or_default(),
+            lanes: block.lanes.map(|l| l.bytes()).unwrap_or_default(),
+            lane_section: block
+                .lane_section
+                .as_ref()
+                .map(crate::bud::lane::LaneSection::to_wire)
+                .unwrap_or_default(),
             ldf_certificate_digest: block
                 .ldf_certificate_digest
                 .map(Vec::from)
@@ -2622,6 +2657,15 @@ impl TryFrom<pb::ProtoBlock> for Block {
                 proto.ldf_certificate_digest,
                 "block ldf_certificate_digest",
             )?,
+            lanes: decode_lane_roots(&proto.lanes)?,
+            lane_section: if proto.lane_section.is_empty() {
+                None
+            } else {
+                Some(
+                    crate::bud::lane::LaneSection::from_wire(&proto.lane_section)
+                        .map_err(|e| format!("Invalid block lane_section: {e}"))?,
+                )
+            },
             ldf_certificate,
         })
     }
@@ -2661,7 +2705,7 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                 supported_schemes: supported_schemes.clone(),
             }),
             NetworkMessage::Block(block) => {
-                pb::proto_network_message::Payload::Block(pb::ProtoBlock::from(block))
+                pb::proto_network_message::Payload::Block(pb::ProtoBlock::from(block.as_ref()))
             }
             NetworkMessage::Transaction(tx) => {
                 pb::proto_network_message::Payload::Transaction(pb::ProtoTransaction::from(tx))
@@ -2883,6 +2927,11 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                     pb::ProtoSlashingEvidence::from(evidence.as_ref()),
                 )
             }
+            NetworkMessage::Lanes(messages) => {
+                pb::proto_network_message::Payload::Lanes(pb::ProtoLanes {
+                    messages: crate::bud::lane::write_list(messages),
+                })
+            }
             NetworkMessage::AggObject {
                 envelope,
                 transaction,
@@ -2948,7 +2997,9 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                     supported_schemes: h.supported_schemes,
                 })
             }
-            pb::proto_network_message::Payload::Block(b) => Ok(Self::Block(Block::try_from(b)?)),
+            pb::proto_network_message::Payload::Block(b) => {
+                Ok(Self::Block(Box::new(Block::try_from(b)?)))
+            }
             pb::proto_network_message::Payload::Transaction(t) => {
                 Ok(Self::Transaction(Transaction::try_from(t)?))
             }
@@ -3158,6 +3209,11 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
             pb::proto_network_message::Payload::SlashingEvidence(e) => Ok(Self::SlashingEvidence(
                 Box::new(SlashingEvidence::try_from(e)?),
             )),
+            pb::proto_network_message::Payload::Lanes(lanes) => {
+                crate::bud::lane::whole_list(&lanes.messages)
+                    .map(Self::Lanes)
+                    .map_err(|e| format!("Invalid lanes: {e}"))
+            }
             pb::proto_network_message::Payload::AggObject(object) => {
                 if object.envelope.is_empty()
                     || object.envelope.len() > crate::network::protocol::MAX_AGG_OBJECT_BYTES
@@ -3759,6 +3815,7 @@ mod tests {
             authorization: None,
             auth_claim: Vec::new(),
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
 
@@ -3810,6 +3867,7 @@ mod tests {
             authorization: None,
             auth_claim: Vec::new(),
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         assert!(Transaction::try_from(proto.clone()).is_err());
@@ -3950,7 +4008,7 @@ mod tests {
     #[test]
     fn test_network_message_block_conversion() {
         let block = Block::new(1, "PREV".to_string(), vec![]);
-        let msg = NetworkMessage::Block(block);
+        let msg = NetworkMessage::Block(Box::new(block));
 
         let proto_msg = pb::ProtoNetworkMessage::from(&msg);
 

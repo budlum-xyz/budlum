@@ -40,11 +40,13 @@ pub mod bns_expanded;
 #[cfg(test)]
 pub mod bridge_negatives;
 #[cfg(test)]
+pub mod bud_client_testnet;
 pub mod bud_custody_acceptance;
 #[cfg(test)]
 pub mod bud_fuzz_seeds;
 #[cfg(test)]
 pub mod bud_party_records;
+pub mod bud_proof_witness;
 #[cfg(test)]
 pub mod byzantine_settlement;
 #[cfg(test)]
@@ -204,8 +206,23 @@ pub mod regression_ops_crypto;
 pub mod validator_classes;
 
 // The B.U.D. storage door end to end.
+pub mod bud_composite;
 #[cfg(test)]
 pub mod bud_door;
+pub mod bud_film;
+#[cfg(test)]
+pub mod bud_gateway_sessions;
+#[cfg(test)]
+pub mod bud_lanes;
+mod bud_live;
+pub mod bud_outer;
+pub mod bud_reencode;
+mod bud_reencode_sealed;
+mod bud_scenes;
+mod bud_sealed_volume;
+#[cfg(test)]
+pub mod bud_tickets;
+pub mod bud_volumes;
 
 // B.U.D. content facts, mirrors and deletion notices.
 #[cfg(test)]
@@ -310,6 +327,9 @@ pub mod bitcoin_spv;
 #[cfg(test)]
 pub mod rpc_ai_coverage;
 
+// The doors of lanes, tickets, relays and volumes, answered and refused.
+#[cfg(test)]
+pub mod rpc_door_people;
 // The Solana compatibility door: every row answered and refused on the real wire.
 #[cfg(test)]
 pub mod rpc_door_solana;

@@ -221,6 +221,8 @@ pub struct Mempool {
     /// Fail-closed (empty by default): an unregistered account cannot bypass
     /// the fee floor or lock the duty lane by crafting a duty-shaped payload.
     duty_validators: std::collections::HashSet<Address>,
+    /// Those of them that are Full validators and may hold several batches.
+    full_validators: std::collections::HashSet<Address>,
 
     /// Entries this pool removed while a bundle was being admitted.
     ///
@@ -324,6 +326,7 @@ impl Mempool {
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             authority_cache: crate::mempool::authority_cache::AuthorityCache::default(),
             duty_validators: std::collections::HashSet::new(),
+            full_validators: std::collections::HashSet::new(),
             journal: None,
             lanes: crate::mempool::lanes::MultiLaneMempool::new(1024, 16 * 1024 * 1024),
         }
@@ -378,6 +381,13 @@ impl Mempool {
     /// zero-fee batches into the validator duty lane.
     pub fn sync_duty_validators<I: IntoIterator<Item = Address>>(&mut self, validators: I) {
         self.duty_validators = validators.into_iter().collect();
+        self.full_validators.clear();
+    }
+
+    /// Name the Full validators among the duty signers: each may hold
+    /// [`duty_lane::FULL_BATCHES_PER_WINDOW`] batches in a window.
+    pub fn sync_full_validators<I: IntoIterator<Item = Address>>(&mut self, validators: I) {
+        self.full_validators = validators.into_iter().collect();
     }
 
     /// The bytes currently held.
@@ -464,6 +474,16 @@ impl Mempool {
         // every other zero-address sender, so no special case is needed
         // here. A blanket zero-address exemption would let an attacker mint
         // unsigned transactions from 0x00..00.
+        //
+        // The custody proofs ride in the witness: neither the hash nor the
+        // signature covers them, only the digest in the body. They are held
+        // to it before the cache is asked, or a transaction that was accepted
+        // once would come back with other proofs and skip the check.
+        if !tx.custody_proofs_are_bound() {
+            return Err(MempoolError::InvalidTransaction(
+                "the custody proofs are not the ones the body commits to".into(),
+            ));
+        }
         let registry_commitment = self.scheme_registry.commitment();
         // The authorization is part of the cache key. Folded into empty bytes on
         // an encode failure, two transactions that differ only in it would share
@@ -539,16 +559,10 @@ impl Mempool {
             // nonce is exempt from the RBF fee bump. A duty batch replacing a
             // paying non-duty transaction must still honour the RBF fee bump so
             // validators cannot cancel pending fee-paying transactions for free.
-            if duty.is_none() || existing.duty.is_none() {
-                let bump = (u128::from(existing.tx.fee) * u128::from(self.config.rbf_bump_percent))
-                    .div_ceil(100);
-                let min_new_fee = existing
-                    .tx
-                    .fee
-                    .saturating_add(u64::try_from(bump.max(1)).unwrap_or(u64::MAX));
-                if tx.fee < min_new_fee {
-                    return Err(MempoolError::RbfFeeTooLow);
-                }
+            if (duty.is_none() || existing.duty.is_none())
+                && tx.fee < self.fee_over(existing.tx.fee)
+            {
+                return Err(MempoolError::RbfFeeTooLow);
             }
         } else if duty.is_none() && sender_count >= self.config.max_per_sender {
             return Err(MempoolError::SenderLimitReached);
@@ -571,8 +585,10 @@ impl Mempool {
         let incoming = charged_bytes(&tx);
         let mut duty_victims: Vec<PendingTx> = Vec::new();
         if let Some(batch) = duty.as_ref() {
-            if let Some((open_nonce, _)) = self.open_duty_batch(&tx.from, batch.window) {
-                if open_nonce != tx.nonce {
+            let open = self.open_duty_batches(&tx.from, batch.window);
+            let allowed = duty_lane::batches_per_window(self.full_validators.contains(&tx.from));
+            if let Some(open_nonce) = open.last().copied() {
+                if open.len() >= allowed && !open.contains(&tx.nonce) {
                     return Err(MempoolError::DutyLaneRefused(
                         DutyRefusal::SecondBatchInWindow {
                             window: batch.window,
@@ -1026,6 +1042,26 @@ impl Mempool {
             .unwrap_or_default()
     }
 
+    /// The least fee that replaces a transaction that pays `fee`.
+    fn fee_over(&self, fee: u64) -> u64 {
+        let bump = (u128::from(fee) * u128::from(self.config.rbf_bump_percent)).div_ceil(100);
+        fee.saturating_add(u64::try_from(bump.max(1)).unwrap_or(u64::MAX))
+    }
+
+    /// What it costs `sender` to send something else at each nonce it has a
+    /// transaction at here, and whether a duty stands there: another duty
+    /// takes its place for nothing more.
+    #[must_use]
+    pub fn replacement_fees(&self, sender: &Address) -> BTreeMap<u64, (u64, bool)> {
+        let own = self.by_sender.get(sender).into_iter().flatten();
+        own.filter_map(|(nonce, hash)| {
+            let pending = self.transactions.get(hash)?;
+            let duty = pending.duty.is_some();
+            Some((*nonce, (self.fee_over(pending.tx.fee), duty)))
+        })
+        .collect()
+    }
+
     pub fn drain(&mut self) -> Vec<Transaction> {
         let txs: Vec<Transaction> = self.transactions.values().map(|p| p.tx.clone()).collect();
         self.transactions.clear();
@@ -1045,21 +1081,26 @@ impl Mempool {
             .and_then(|nonces| nonces.get(&nonce).cloned())
     }
 
-    /// The validator's pending duty batch in `window`, as `(nonce, hash)`.
+    /// The nonces of the validator's pending duty batches in `window`,
+    /// ascending.
     ///
     /// Walked over the sender's own entries rather than kept as a side index:
-    /// a validator holds a handful of transactions and at most one batch, so
+    /// a validator holds a handful of transactions and a few batches, so
     /// the walk is short, and an index would need the same removal bookkeeping
     /// the lane byte total avoids.
-    fn open_duty_batch(&self, operator: &Address, window: u64) -> Option<(u64, String)> {
-        let nonces = self.by_sender.get(operator)?;
-        for (nonce, hash) in nonces {
-            let batch = self.transactions.get(hash).and_then(|entry| entry.duty);
-            if batch.is_some_and(|held| held.window == window) {
-                return Some((*nonce, hash.clone()));
-            }
-        }
-        None
+    fn open_duty_batches(&self, operator: &Address, window: u64) -> Vec<u64> {
+        self.by_sender
+            .get(operator)
+            .into_iter()
+            .flatten()
+            .filter(|(_, hash)| {
+                self.transactions
+                    .get(*hash)
+                    .and_then(|entry| entry.duty)
+                    .is_some_and(|held| held.window == window)
+            })
+            .map(|(nonce, _)| *nonce)
+            .collect()
     }
 
     /// The bytes the pool's duty lane holds, over the block measure.
@@ -2351,6 +2392,34 @@ mod tests {
                 "only one equal-fee entry should be evicted"
             );
         }
+    }
+
+    #[test]
+    fn a_cached_transaction_never_comes_back_with_other_custody_proofs() {
+        let mut pool = Mempool::new(MempoolConfig {
+            min_fee: 0,
+            ..MempoolConfig::default()
+        });
+        let tx = create_test_tx_from_seed(0x78, 0, 1);
+        let mut forged = tx.clone();
+        forged.custody_proofs = vec![crate::bud::custody::CustodyProof {
+            segment: 0,
+            esi: 0,
+            position: 0,
+            sub_block: 0,
+            bytes: [0; crate::bud::custody::SUB_BLOCK],
+            symbol_path: Vec::new(),
+            root_path: Vec::new(),
+            segment_root: [0; 32],
+            segment_path: Vec::new(),
+        }];
+        assert_eq!(forged.calculate_hash(), tx.hash, "the hash does not see it");
+        let hash = tx.hash.clone();
+        pool.add_transaction(tx).expect("admitted");
+        pool.remove_transaction(&hash).expect("removed");
+        assert_eq!(pool.authority_cache.len(), 1);
+        let refusal = pool.add_transaction(forged).expect_err("unbound proofs");
+        assert!(matches!(refusal, MempoolError::InvalidTransaction(_)));
     }
 
     #[test]

@@ -59,7 +59,8 @@ fn pub_fn_name(line: &str) -> Option<String> {
 /// Collect production `.rs` files (tests excluded).
 fn prod_files(root: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let mut stack: Vec<std::path::PathBuf> = vec![root.join("src")];
+    let mut stack: Vec<std::path::PathBuf> =
+        vec![root.join("src"), root.join("crates/bud-core/src")];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
@@ -96,10 +97,13 @@ fn prod_files(root: &Path) -> BTreeMap<String, String> {
     out
 }
 
-/// Remove `#[cfg(test)] mod ... { }` blocks, brace matched.
+/// Remove `#[cfg(test)] mod ... { }` blocks, brace matched. The `testing`
+/// feature counts as a test build: `no-idle-code` keeps it out of shipped
+/// ones.
 pub(crate) fn strip_test_mods(text: &str) -> String {
     let mut out = String::new();
-    let mut rest = text;
+    let text = &text.replace("#[cfg(any(test, feature = \"testing\"))]", "#[cfg(test)]");
+    let mut rest = text.as_str();
     loop {
         let Some(at) = rest.find("#[cfg(test)]") else {
             out.push_str(rest);

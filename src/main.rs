@@ -1775,6 +1775,19 @@ async fn async_main() {
             std::process::exit(1);
         }
     }
+    node.use_relays(config.relay);
+    if let Some(kbps) = config.relay_offer_kbps {
+        if let Err(e) = node.offer_relay(&config.relay_offer_addrs, kbps) {
+            eprintln!("Error: [p2p] {e}");
+            std::process::exit(1);
+        }
+        node.get_client().people().set_relay();
+    }
+    // Sealed questions that come through another node are answered as this
+    // node's own door answers them.
+    node.get_client()
+        .people()
+        .answer_with(RpcServer::new(chain.clone(), node.get_client()).answerer());
     // Party custody: a validator keeps the sessions it is a party to, in
     // its own database, and no byte of anyone else's.
     if let Err(e) = config.party.validate() {
@@ -2277,6 +2290,58 @@ async fn async_main() {
         network_params.slot_ms,
     ));
 
+    // The gateway's spool: sessions above the free allowance wait on disk
+    // beside the database and are coded one after the other.
+    let gateway = budlum_core::bud::gateway_spool::GatewaySettings::DEFAULT;
+    let beside_db = |kind: &str| std::path::Path::new(&config.db_path).with_extension(kind);
+    chain
+        .bud_set_gateway(budlum_core::bud::gateway_spool::GatewaySettings {
+            spool_dir: Some(beside_db("spool")),
+            spool_max_bytes: config
+                .gateway_spool_max_bytes
+                .unwrap_or(gateway.spool_max_bytes),
+            sessions: config.gateway_sessions.unwrap_or(gateway.sessions),
+            sessions_per_account: config
+                .gateway_sessions_per_account
+                .unwrap_or(gateway.sessions_per_account),
+            daily_bytes_per_account: config.gateway_daily_bytes_per_account,
+        })
+        .await;
+    tokio::spawn(budlum_core::network::gateway_delivery::run_spool(
+        chain.clone(),
+        network_params.slot_ms,
+    ));
+
+    // The volume loop: small objects share a segment, registered and paid
+    // for by this gateway, which collects by upload ticket.
+    match budlum_core::network::volume_duty::gateway_key(
+        config.network,
+        config.gateway_key_file.as_deref(),
+        config.gateway_password_file.as_deref(),
+    ) {
+        Ok(Some(key)) => {
+            let (send, more) = tokio::sync::mpsc::channel(16);
+            if config.gateway_deepen == Some(true) {
+                tokio::spawn(budlum_core::network::film_duty::deepen(
+                    chain.clone(),
+                    client.clone(),
+                    key.address(),
+                    (beside_db("deepen"), beside_db("spool")),
+                    send,
+                ));
+            }
+            tokio::spawn(budlum_core::network::volume_duty::run(
+                chain.clone(),
+                client.clone(),
+                key,
+                network_params.slot_ms,
+                more,
+            ));
+        }
+        Ok(None) => {}
+        Err(reason) => tracing::warn!("{reason}"),
+    }
+
     // The custody duty worker: acknowledgements, audit answers and repairs,
     // one duty transaction per block, signed with the validator's account
     // key, or with the wallet key `[custody] duty_key_file` names. Without
@@ -2300,6 +2365,8 @@ async fn async_main() {
                 key,
                 metrics.clone(),
                 network_params.slot_ms,
+                beside_db("films"),
+                beside_db("board"),
             ));
         }
     }
@@ -2356,7 +2423,7 @@ async fn async_main() {
                     if let Some(block) = chain_p.produce_block(producer).await {
                         tracing::info!("Produced block #{}", block.index);
                         client_p
-                            .broadcast("blocks".to_string(), NetworkMessage::Block(block))
+                            .broadcast("blocks".to_string(), NetworkMessage::Block(Box::new(block)))
                             .await;
                     }
                 }
@@ -2382,6 +2449,7 @@ async fn async_main() {
                let mut line = String::new();
                client.subscribe("blocks".to_string()).await;
                client.subscribe("transactions".to_string()).await;
+               client.subscribe(budlum_core::network::protocol::TOPIC_LANES.to_string()).await;
                loop {
                    line.clear();
                    use tokio::io::AsyncBufReadExt;

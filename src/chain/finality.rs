@@ -363,12 +363,8 @@ pub fn is_checkpoint_height_for_chain(height: u64, chain_id: u64) -> bool {
 /// what it cannot decode - deterministically, since every node holds the
 /// same string.
 fn hash32_from_hex(s: &str) -> Option<crate::domain::Hash32> {
-    let bytes = hex::decode(s).ok()?;
     let mut out = [0u8; 32];
-    if bytes.len() != 32 {
-        return None;
-    }
-    out.copy_from_slice(&bytes);
+    hex::decode_to_slice(s, &mut out).ok()?;
     Some(out)
 }
 

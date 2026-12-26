@@ -20,6 +20,7 @@ use budlum_core::bud::fountain::FountainError;
 use budlum_core::bud::limits::{BudLimits, Profile};
 use budlum_core::bud::params::BudParams;
 use budlum_core::bud::pipeline::{committed_symbols, ObjectRecord, PipelineError};
+use budlum_core::bud::seal::Padding;
 use budlum_core::bud::segment::Segmentation;
 use budlum_core::bud::stream::{Reopen, SegmentFetch};
 use budlum_core::bud::wallet_data::DataRoot;
@@ -252,9 +253,16 @@ fn a_sealed_upload_and_its_view_stay_under_the_client_memory_bound() {
         let uploader = scope.spawn(move || -> Result<[u8; 32], String> {
             let root = DataRoot::from_seed(&SEED);
             let source = Generated { len };
-            let stream =
-                client::seal_stream(&source, &root, PATH, sps, &BudLimits::default(), spool)
-                    .map_err(|e| format!("sealing: {e}"))?;
+            let stream = client::seal_stream(
+                &source,
+                &root,
+                PATH,
+                sps,
+                &BudLimits::default(),
+                spool,
+                Padding::Padme,
+            )
+            .map_err(|e| format!("sealing: {e}"))?;
             let (record, roots) = stream.record().map_err(|e| format!("record: {e:?}"))?;
             let seg = Segmentation::new(record.object_len, &record.profile)
                 .ok_or("the record names no segmentation")?;
@@ -278,6 +286,7 @@ fn a_sealed_upload_and_its_view_stay_under_the_client_memory_bound() {
                     assert_eq!(roots[at], *root, "the second run yields the same root");
                     let fetch = SegmentFetch {
                         symbols: picked,
+                        items: Vec::new(),
                         roots: vec![(*root, path)],
                     };
                     tx.send(Handover::Segment(index, fetch)).map_err(|_| gone())

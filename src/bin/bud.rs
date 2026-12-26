@@ -151,6 +151,8 @@ enum Command {
         #[command(subcommand)]
         action: party_cli::PartyAction,
     },
+    #[command(flatten)]
+    Home(storage_cli::home::HomeAction),
     /// Request testnet BUD after solving the faucet's work challenge.
     Faucet {
         #[command(subcommand)]
@@ -641,6 +643,36 @@ enum ValidatorAction {
         /// leaf 0 signs.
         #[arg(long, required = true)]
         era_start: u64,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
+    },
+    /// The files people reported to this validator (`bud file report`): each
+    /// was proved to lie in its sealed volume, and nothing else of the volume
+    /// is seen. Without `--open` or `--drop`, lists them.
+    Reports {
+        /// Where the node keeps them: beside its mail, ending in `.reports`.
+        #[arg(long, required = true)]
+        dir: std::path::PathBuf,
+        /// Write the reported file of this report to `--out`.
+        #[arg(long, requires = "out")]
+        open: Option<String>,
+        /// The file to write; one that exists is not overwritten.
+        #[arg(long, requires = "open")]
+        out: Option<std::path::PathBuf>,
+        /// Take this report away.
+        #[arg(long, conflicts_with = "open")]
+        drop: Option<String>,
+    },
+    /// Refuse to hold shares of an object (`DeclineContent`): the shares this
+    /// validator has of it are renewed elsewhere, without a penalty.
+    Decline {
+        /// The key set `bud validator init` wrote.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// The object: a commitment in hex, as `bud validator reports` shows it.
+        #[arg(long, required = true)]
+        object: String,
         /// Fee (base units; defaults to the network base fee).
         #[arg(long, value_parser = parse_positive_fee)]
         fee: Option<u64>,
@@ -2590,6 +2622,90 @@ fn run_validator_commission(
         },
     )?;
     println!("commission sent: {sent}");
+    Ok(())
+}
+
+/// `bud validator reports`: what the node keeps, for its operator's eyes.
+fn run_validator_reports(
+    dir: &std::path::Path,
+    open: Option<(&str, &std::path::Path)>,
+    drop: Option<&str>,
+) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("{} is no directory", dir.display()));
+    }
+    let kept = budlum_core::network::reports::ReportBox::open(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some(name) = drop {
+        kept.drop_one(name)?;
+        println!("{name} is taken away");
+        return Ok(());
+    }
+    let all = kept.all().map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some((name, out)) = open {
+        let (_, report) = all
+            .iter()
+            .find(|(one, _)| one == name)
+            .ok_or_else(|| format!("no report is called {name:?}"))?;
+        let item = report.item().map_err(|e| e.to_string())?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &item.body))
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        println!("wrote {} bytes to {}", item.body.len(), out.display());
+        return Ok(());
+    }
+    for (name, report) in &all {
+        let item = report.item().map_err(|e| e.to_string())?;
+        println!("{name}");
+        println!("  object   {}", hex::encode(report.object));
+        println!(
+            "  content  {} ({} bytes, part {} of {})",
+            hex::encode(item.digest),
+            item.content_len,
+            item.part.saturating_add(1),
+            item.parts
+        );
+        // A stranger wrote it: escaped, so it cannot steer the terminal.
+        println!("  reason   {:?}", report.reason);
+    }
+    println!("{} reports", all.len());
+    Ok(())
+}
+
+/// `bud validator decline`.
+fn run_validator_decline(
+    rpc_url: &str,
+    key_file: &std::path::Path,
+    object: &str,
+    fee: Option<u64>,
+) -> Result<(), String> {
+    check_key_file_mode(key_file)?;
+    let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
+        .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
+    let asked = object.strip_prefix("0x").unwrap_or(object);
+    let answer = rpc_call(
+        rpc_url,
+        "bud_storageGetObject",
+        serde_json::json!([{ "object": asked }]),
+    )?;
+    let record = answer
+        .get("record")
+        .ok_or_else(|| format!("the chain keeps no object {asked}"))?;
+    let record: budlum_core::bud::pipeline::ObjectRecord =
+        serde_json::from_value(record.clone()).map_err(|e| format!("the object's record: {e}"))?;
+    let sent = send_signed(
+        rpc_url,
+        &keys,
+        0,
+        fee,
+        TransactionType::Bud(Box::new(budlum_core::bud::tx::BudTx::DeclineContent {
+            content: record.content_id,
+        })),
+    )?;
+    println!("declined {asked}: {sent}");
     Ok(())
 }
 
@@ -5277,6 +5393,17 @@ fn main() {
                 rate_ppm,
                 fee,
             }) => run_validator_commission(&cli.rpc_url, key_file, *rate_ppm, *fee),
+            Some(ValidatorAction::Reports {
+                dir,
+                open,
+                out,
+                drop,
+            }) => run_validator_reports(dir, open.as_deref().zip(out.as_deref()), drop.as_deref()),
+            Some(ValidatorAction::Decline {
+                key_file,
+                object,
+                fee,
+            }) => run_validator_decline(&cli.rpc_url, key_file, object, *fee),
             Some(ValidatorAction::Hcle {
                 key_file,
                 seed_file,
@@ -5309,6 +5436,7 @@ fn main() {
         },
         Command::Faucet { action } => run_faucet(action),
         Command::Storage { action } => storage_cli::run(&cli.rpc_url, action),
+        Command::Home(action) => storage_cli::home::run(&cli.rpc_url, action),
         Command::Party { action } => party_cli::run(&cli.rpc_url, action),
         Command::Alias { address } => run_cli_alias(address),
         Command::Conformance { samples } => run_cli_conformance(*samples),
@@ -6957,6 +7085,8 @@ mod rpc_auth_tests {
                 record: upload.record.clone(),
                 lifetime_epochs: 100,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             };
             let mut tx = Transaction::new_with_chain_id(
                 alice,

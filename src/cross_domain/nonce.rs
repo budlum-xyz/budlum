@@ -35,10 +35,19 @@ const MAX_PROCESSED_CHANNELS: usize = 65_536;
 /// The high-water mark removes the trade-off instead of negotiating it.
 /// Message nonces are assigned sequentially per direction and sender by
 /// [`ReplayNonceStore::next_nonce`], so "this direction already processed
-/// nonce `n`" is exactly "the high water is at or past `n`". One row per
-/// bridging sender bounds the memory by the number of distinct senders, no
-/// eviction ever runs, and a processed nonce stays refused for the life of
-/// the store because the mark only moves forward.
+/// nonce `n`" is exactly "the high water is at or past `n`": one row per
+/// sender and direction, whatever the traffic.
+///
+/// A row that nothing moved for the bridge's retention is dropped
+/// ([`ReplayNonceStore::prune`]). Without that every sender the bridge ever
+/// had stayed a leaf of the root, and the ceiling on marks, once reached,
+/// shut out every new sender for ever. Neither drop reopens anything:
+///
+/// * A message moves value once because its transfer does: a mint takes a
+///   row that is `Locked`, an unlock one that is `Burned`, and neither
+///   status comes back. The mark refuses a repeat before that is asked.
+/// * A sender whose counter was dropped goes on from the highest nonce any
+///   dropped counter of that direction had, so no message id comes twice.
 ///
 /// Gap semantics: accepting nonce `n` advances the mark past every
 /// unprocessed `n' < n`, and a delayed pre-gap message is then refused. Its
@@ -48,8 +57,14 @@ const MAX_PROCESSED_CHANNELS: usize = 65_536;
 /// of the same sender forever.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ReplayNonceStore {
+    /// The next nonce per direction and sender, with the height of the
+    /// first sweep after it was given out; 0 until that sweep.
     #[serde(with = "crate::core::map_keys")]
-    outbound_nonces: BTreeMap<(DomainId, DomainId, Address), u64>,
+    outbound_nonces: BTreeMap<(DomainId, DomainId, Address), (u64, u64)>,
+    /// Where a sender without a counter begins, per direction: the highest
+    /// next nonce of a dropped counter.
+    #[serde(with = "crate::core::map_keys")]
+    floors: BTreeMap<(DomainId, DomainId), u64>,
     /// The highest processed message nonce per direction and sender, with
     /// the block height at which the mark was last advanced. The height is
     /// committed in [`ReplayNonceStore::root`], so two nodes that process
@@ -58,6 +73,13 @@ pub struct ReplayNonceStore {
     /// part of the honest record.
     #[serde(with = "crate::core::map_keys")]
     processed_high_water: BTreeMap<(DomainId, DomainId, Address), (u64, u64)>,
+}
+
+/// One counter as it stood before a message took a nonce of it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Counter {
+    key: (DomainId, DomainId, Address),
+    row: Option<(u64, u64)>,
 }
 
 /// There is no reader for the store shape that ended after
@@ -76,8 +98,51 @@ impl ReplayNonceStore {
     pub fn new() -> Self {
         Self {
             outbound_nonces: BTreeMap::new(),
+            floors: BTreeMap::new(),
             processed_high_water: BTreeMap::new(),
         }
+    }
+
+    /// Drops the counters and marks nothing moved for `retention` blocks,
+    /// and dates the counters used since the last sweep.
+    pub(crate) fn prune(&mut self, height: u64, retention: u64) {
+        let cutoff = height.saturating_sub(retention);
+        let floors = &mut self.floors;
+        self.outbound_nonces.retain(|(source, target, _), row| {
+            if row.1 == 0 {
+                row.1 = height;
+            }
+            let kept = row.1 >= cutoff;
+            if !kept {
+                let floor = floors.entry((*source, *target)).or_default();
+                *floor = (*floor).max(row.0);
+            }
+            kept
+        });
+        self.processed_high_water
+            .retain(|_, (_, moved)| *moved >= cutoff);
+    }
+
+    /// The counter of a direction and sender, to put back when the message
+    /// it was read for is refused.
+    pub(crate) fn counter(
+        &self,
+        source_domain: DomainId,
+        target_domain: DomainId,
+        sender: Address,
+    ) -> Counter {
+        let key = (source_domain, target_domain, sender);
+        Counter {
+            key,
+            row: self.outbound_nonces.get(&key).copied(),
+        }
+    }
+
+    pub(crate) fn put_back(&mut self, counter: Counter) {
+        match counter.row {
+            Some(row) => self.outbound_nonces.insert(counter.key, row),
+            None => self.outbound_nonces.remove(&counter.key),
+        };
     }
 
     pub fn next_nonce(
@@ -87,8 +152,15 @@ impl ReplayNonceStore {
         sender: Address,
     ) -> u64 {
         let key = (source_domain, target_domain, sender);
-        let nonce = self.outbound_nonces.get(&key).copied().unwrap_or(0);
-        self.outbound_nonces.insert(key, nonce.saturating_add(1));
+        let nonce = self.outbound_nonces.get(&key).map_or_else(
+            || {
+                let floor = self.floors.get(&(source_domain, target_domain));
+                floor.copied().unwrap_or(0)
+            },
+            |(next, _)| *next,
+        );
+        self.outbound_nonces
+            .insert(key, (nonce.saturating_add(1), 0));
         nonce
     }
 
@@ -124,6 +196,23 @@ impl ReplayNonceStore {
         nonce: u64,
         current_height: u64,
     ) -> Result<(), String> {
+        self.check_processed_at(source_domain, target_domain, sender, nonce, current_height)?;
+        self.processed_high_water.insert(
+            (source_domain, target_domain, *sender),
+            (nonce, current_height),
+        );
+        Ok(())
+    }
+
+    /// Whether [`Self::mark_processed_at`] would take `nonce`.
+    pub(crate) fn check_processed_at(
+        &self,
+        source_domain: DomainId,
+        target_domain: DomainId,
+        sender: &Address,
+        nonce: u64,
+        current_height: u64,
+    ) -> Result<(), String> {
         if source_domain == target_domain {
             return Err(format!(
                 "Cross-domain replay channel source and target domains must differ (both={source_domain})"
@@ -133,6 +222,12 @@ impl ReplayNonceStore {
             return Err("Cross-domain message nonce u64::MAX is reserved".into());
         }
         let key = (source_domain, target_domain, *sender);
+        // The gap bound is against a nonce nobody gave out. One this store
+        // gave out itself is honest however far it lies, and stays so after
+        // its counter was dropped into the floor.
+        let next = self.outbound_nonces.get(&key).map_or(0, |(next, _)| *next);
+        let floor = self.floors.get(&(source_domain, target_domain));
+        let issued = nonce < next.max(floor.copied().unwrap_or(0));
         if let Some((high_water, prev_height)) = self.processed_high_water.get(&key) {
             if current_height < *prev_height {
                 return Err(format!(
@@ -142,14 +237,14 @@ impl ReplayNonceStore {
             if nonce <= *high_water {
                 return Err("Cross-domain message was already processed".into());
             }
-            if nonce - *high_water > MAX_NONCE_GAP {
+            if !issued && nonce - *high_water > MAX_NONCE_GAP {
                 let gap = nonce - *high_water;
                 return Err(format!(
                     "Cross-domain nonce gap {gap} exceeds {MAX_NONCE_GAP}"
                 ));
             }
         } else {
-            if nonce > MAX_NONCE_GAP {
+            if !issued && nonce > MAX_NONCE_GAP {
                 return Err(format!(
                     "Cross-domain initial nonce {nonce} exceeds {MAX_NONCE_GAP}"
                 ));
@@ -160,13 +255,11 @@ impl ReplayNonceStore {
                 ));
             }
         }
-        self.processed_high_water
-            .insert(key, (nonce, current_height));
         Ok(())
     }
 
     /// Number of distinct (direction, sender) rows the replay memory holds.
-    /// Bounded by the number of distinct bridging senders, never by traffic.
+    /// Bounded by the senders of the last weeks, never by traffic.
     #[must_use]
     pub fn processed_count(&self) -> usize {
         self.processed_high_water.len()
@@ -176,13 +269,23 @@ impl ReplayNonceStore {
     pub fn root(&self) -> [u8; 32] {
         let mut leaves = Vec::new();
 
-        for ((source, target, sender), nonce) in &self.outbound_nonces {
+        for ((source, target, sender), (next, height)) in &self.outbound_nonces {
             leaves.push(crate::core::hash::hash_fields_bytes(&[
                 b"BDLM_NONCE_LEAF_V1",
                 &source.to_le_bytes(),
                 &target.to_le_bytes(),
                 sender.as_bytes(),
-                &nonce.to_le_bytes(),
+                &next.to_le_bytes(),
+                &height.to_le_bytes(),
+            ]));
+        }
+
+        for ((source, target), next) in &self.floors {
+            leaves.push(crate::core::hash::hash_fields_bytes(&[
+                b"BDLM_NONCE_FLOOR_LEAF_V1",
+                &source.to_le_bytes(),
+                &target.to_le_bytes(),
+                &next.to_le_bytes(),
             ]));
         }
 
@@ -279,6 +382,69 @@ mod tests {
         );
         assert!(store.mark_processed_at(1, 2, &sender(8), 0, 60).is_ok());
         assert_eq!(store.processed_count(), 2);
+    }
+
+    #[test]
+    fn a_full_table_of_marks_empties_and_takes_new_senders() {
+        let mut store = ReplayNonceStore::new();
+        for n in 0..MAX_PROCESSED_CHANNELS as u64 {
+            let mut who = [1u8; 32];
+            who[..8].copy_from_slice(&n.to_le_bytes());
+            store
+                .mark_processed_at(1, 2, &Address::from(who), 0, 5)
+                .unwrap();
+        }
+        let late = sender(9);
+        assert!(store.mark_processed_at(1, 2, &late, 0, 6).is_err());
+        store.prune(105, 100);
+        assert!(store.mark_processed_at(1, 2, &late, 0, 105).is_err());
+        store.prune(106, 100);
+        assert_eq!(store.processed_count(), 0);
+        assert!(store.mark_processed_at(1, 2, &late, 0, 106).is_ok());
+    }
+
+    #[test]
+    fn a_dropped_counter_never_gives_a_nonce_twice() {
+        let (quiet, busy) = (sender(1), sender(2));
+        let mut store = ReplayNonceStore::new();
+        for _ in 0..3 {
+            let _ = store.next_nonce(1, 2, quiet);
+        }
+        store.prune(10, 100);
+        let _ = store.next_nonce(1, 2, busy);
+        store.prune(110, 100);
+        assert_eq!(store.outbound_nonces.len(), 2, "still within its time");
+        store.prune(111, 100);
+        assert_eq!(store.outbound_nonces.len(), 1);
+        assert_eq!(store.next_nonce(1, 2, quiet), 3);
+        assert_eq!(store.next_nonce(1, 2, sender(3)), 3, "nor to another");
+        assert_eq!(store.next_nonce(1, 2, busy), 1);
+        assert_eq!(store.next_nonce(2, 1, quiet), 0, "another direction");
+        // What the store gave out is taken however far it lies.
+        store.floors.insert((1, 2), 10 * MAX_NONCE_GAP);
+        let far = store.next_nonce(1, 2, sender(4));
+        assert!(store.mark_processed_at(1, 2, &sender(5), far, 1).is_err());
+        // Also when the counter it came from was dropped before the mint.
+        store.prune(200, 100);
+        store.prune(301, 100);
+        assert!(store.outbound_nonces.is_empty());
+        assert!(store.mark_processed_at(1, 2, &sender(4), far, 301).is_ok());
+    }
+
+    #[test]
+    fn a_refused_message_puts_its_counter_back() {
+        let mut store = ReplayNonceStore::new();
+        let empty = store.root();
+        let before = store.counter(1, 2, sender(1));
+        let _ = store.next_nonce(1, 2, sender(1));
+        store.put_back(before);
+        assert_eq!(store.root(), empty);
+        let _ = store.next_nonce(1, 2, sender(1));
+        let one = store.root();
+        let before = store.counter(1, 2, sender(1));
+        let _ = store.next_nonce(1, 2, sender(1));
+        store.put_back(before);
+        assert_eq!(store.root(), one);
     }
 
     #[test]

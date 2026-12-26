@@ -1,0 +1,82 @@
+[package]
+name = "bud-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "B.U.D. without a node: objects, symbols, placement, fees, sealing and the client's steps"
+
+# Every dependency here is one a browser and a phone inherit. The versions are
+# the node's own: one lock-step definition per primitive.
+[dependencies]
+bud-codec = { path = "../bud-codec", default-features = false }
+# RFC 6330 (RaptorQ), pinned exactly so the golden symbol vectors lock the
+# encoder version.
+raptorq = { version = "=2.0.2", default-features = false, features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "getrandom", "chacha", "mlkem", "x25519", "hkdfsha2"] }
+qrcode = { version = "0.15", default-features = false, features = [] }
+rqrr = "0.11"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+# The passphrase of a link, for whoever writes or opens one.
+argon2 = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
+# Blind tickets. Its RFC 9380 interface takes digest 0.10.
+bls12_381 = { version = "0.9.0", features = ["experimental"] }
+sha2_010 = { package = "sha2", version = "0.10" }
+rand = "0.10.1"
+rand_core = { version = "0.6", features = ["getrandom"] }
+subtle = "2"
+thiserror = "2"
+zeroize = { version = "=1.9.2", features = ["alloc"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rayon = "1.10"
+
+# A page has no system call for randomness: both generations read the
+# browser's.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+bincode = "1.3"
+# A one-time address as the node derives it, for the volume vectors.
+ed25519-dalek = "3.0.0"
+sha3 = "0.12"
+tempfile = "3.10"
+
+[features]
+default = ["zstd-c"]
+# The node's zstd encoder. Without it the pure-Rust one codes.
+zstd-c = ["bud-codec/zstd-c"]
+# Links for people without a wallet (`link`).
+link = ["dep:argon2"]
+# Items only tests reach, for the tests of the node that stand on them.
+testing = []
+
+[lints.rust]
+unsafe_code = "forbid"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_import_braces = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+
+# The erasure code is minutes in a build without it.
+[profile.test]
+opt-level = 2
+
+# Its own checks are quadratic in the symbols.
+[profile.test.package.raptorq]
+opt-level = 3
+debug-assertions = false

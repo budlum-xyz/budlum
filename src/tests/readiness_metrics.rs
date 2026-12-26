@@ -24,10 +24,10 @@ fn chain_with_metrics(chain_id: u64) -> (Blockchain, Arc<Metrics>) {
     (bc, metrics)
 }
 
-/// The custodian directory these tests place under: four Full holders and
-/// two Mobile ones.
+/// The custodian directory these tests place under: twelve Full holders
+/// and two Mobile ones.
 fn install_directory(state: &mut AccountState) -> Directory {
-    let full = (0..4u8).map(|i| Holder {
+    let full = (0..12u8).map(|i| Holder {
         address: [20 + i; 32],
         class: Class::Full,
         quota_bytes: 1 << 40,
@@ -37,7 +37,7 @@ fn install_directory(state: &mut AccountState) -> Directory {
         address: [40 + i; 32],
         class: Class::Mobile,
         quota_bytes: 1 << 30,
-        domain: 9,
+        domain: 99,
     });
     let directory = Directory::new(full.chain(mobile).collect());
     state.bud.set_directory(directory.clone());
@@ -54,7 +54,8 @@ fn register_object(
     symbol_size: u16,
 ) -> (crate::bud::registry::ObjectKey, u64, u64) {
     use crate::bud::limits::{BudLimits, Profile};
-    use crate::bud::pipeline::{committed_symbols, prepare_public_upload};
+    use crate::bud::pipeline::{prepare_public_upload, SpacePlan};
+    use crate::bud::placement::Durability;
 
     let profile = Profile {
         id: 0,
@@ -63,11 +64,16 @@ fn register_object(
         fps: 10,
         k_max: 16,
     };
-    // One segment: 64 bytes of content is well under a segment.
-    let fill = u8::try_from(symbol_size & 0xFF).unwrap_or(7);
-    let space = committed_symbols(&profile, state.bud.params()).expect("space");
-    let upload = prepare_public_upload(&[fill; 64], &profile, &BudLimits::default(), space)
-        .expect("prepare");
+    // One segment of fourteen symbols: a Mobile share is an extra a segment of
+    // one symbol has no room for.
+    let noise: Vec<u8> = (0..u32::from(symbol_size) * 14 / 32)
+        .flat_map(|i| {
+            crate::core::hash::hash_fields_bytes(&[&symbol_size.to_le_bytes(), &i.to_le_bytes()])
+        })
+        .collect();
+    let space = SpacePlan::of(&profile, state.bud.params(), 0, Durability::Kale).expect("space");
+    let upload =
+        prepare_public_upload(&noise, &profile, &BudLimits::default(), space).expect("prepare");
     assert_eq!(upload.segments.len(), 1, "the fixture is one segment");
     let key = upload.record.commitment;
     state
@@ -252,10 +258,10 @@ fn bud_health_gauges_read_the_rooted_registry() {
     // goes to a custodian that joined after the placement.
     let mut grown = directory.holders().to_vec();
     grown.push(Holder {
-        address: [24; 32],
+        address: [35; 32],
         class: Class::Full,
         quota_bytes: 1 << 40,
-        domain: 4,
+        domain: 35,
     });
     bc.state
         .bud
@@ -287,34 +293,26 @@ fn bud_health_gauges_read_the_rooted_registry() {
     }
 }
 
-/// Open-audit latency is read from the canonical deadline and class window;
-/// observability does not add a field to the serialized share state.
+/// Open-audit latency is how long the audits of the book have waited, on the
+/// placement rule a new chain runs.
 #[test]
-fn open_audit_latency_uses_the_canonical_deadline() {
+fn open_audit_latency_is_read_from_the_book() {
     let (mut bc, metrics) = chain_with_metrics(45262);
     let owner = Address::from([6u8; 32]);
     install_directory(&mut bc.state);
     let (key, _, _) = register_object(&mut bc.state, owner, 128);
     bc.state.bud.ack_all(&key);
-    let mut params = *bc.state.bud.params();
-    params.audit.full_ppm = 1_000_000;
-    params.audit.mobile_ppm = 0;
-    bc.state.bud.set_params(params);
-    let opened = bc.state.bud.open_audits(10);
-    let full_holders = bc
-        .state
+    // Someone asks for the segment: every holder of it answers.
+    bc.state.bud.request_audit(&key, 0).expect("asked for");
+    let epoch = bc.state.bud.epoch() + 1;
+    let directory = bc.state.bud.directory().clone();
+    bc.state
         .bud
-        .shares_of(&key)
-        .iter()
-        .filter(|s| s.share.class == Class::Full)
-        .map(|s| s.share.validator)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
-    assert_eq!(
-        opened, full_holders,
-        "the certainty draw audits every Full holder"
-    );
-    bc.state.epoch_index = 12;
+        .begin_epoch(epoch, [0x5C; 32], [0x5C; 32], directory);
+    let holders = bc.state.bud.shares_of(&key).len();
+    let opened = bc.state.bud.open_audit_ages(epoch).len();
+    assert_eq!(opened, holders, "every holder of the segment is asked");
+    bc.state.epoch_index = epoch + 2;
     bc.emit_chain_metrics();
     let body = metrics.encode();
     assert_eq!(

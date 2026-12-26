@@ -117,7 +117,13 @@ mod tests {
             &b"an nft burned before a restart stays burned".repeat(4),
             &profile,
             &crate::bud::limits::BudLimits::default(),
-            crate::bud::pipeline::test_space(&profile),
+            crate::bud::pipeline::SpacePlan::of(
+                &profile,
+                &crate::bud::params::BudParams::NEW_CHAIN,
+                0,
+                crate::bud::placement::Durability::Kale,
+            )
+            .expect("space"),
         )
         .expect("public upload");
         let object = upload.record.commitment;
@@ -153,6 +159,8 @@ mod tests {
                     record: upload.record.clone(),
                     lifetime_epochs: 100,
                     gateway: None,
+                    max_fee: None,
+                    ticket: None,
                 })),
             );
             register_tx.sign(&alice_keypair);
@@ -385,7 +393,7 @@ async fn test_chaos_v2_ultimate_byzantine_recovery() {
         let height_before = (bc.chain.len() as u64).saturating_sub(1);
         let error = bc.try_reorg(longer_chain).unwrap_err();
         assert!(
-            error.contains("state root") || error.contains("consensus validation"),
+            error.contains("carries no lanes"),
             "unexpected rejection: {error}"
         );
         assert_eq!(

@@ -288,3 +288,5 @@ term_tr = "Evrensel Nesne Katmanı (UOL) terimleri"
 area = "object layer"
 owner = "object-layer"
 reason = "Professional terms replace metaphors."
+# Sentences in thirty languages that the reader of texts learns from.
+allow_paths = ["crates/bud-qrv/reading/"]

@@ -99,8 +99,8 @@ and AIR parity tests.
 ## A6 Network PQ layer and HPKE
 
 Scope: `src/crypto/tls.rs` (rustls with aws-lc-rs, X25519MLKEM768 only), the
-RPC TLS listener, `src/crypto/hpke.rs` (KEM 0x647a, HKDF-SHA256,
-ChaCha20-Poly1305), the B.U.D. key package (`src/bud/keys.rs`), the
+RPC TLS listener, `crates/bud-core/src/hpke.rs` (KEM 0x647a, HKDF-SHA256,
+ChaCha20-Poly1305), the B.U.D. key package (`crates/bud-core/src/keys.rs`), the
 Data market policy (`src/data_market/data_rights.rs`). Peer identity on the
 transport is libp2p's Noise handshake; there is no separate ML-DSA peer
 identity proof in the tree.

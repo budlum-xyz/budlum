@@ -407,7 +407,7 @@ impl DataMarketRegistry {
                 .ok_or(DataMarketError::Grant(GrantBudError::InvalidCapsule))?,
             expires_at_epoch,
             policy: GrantPolicy::SALE,
-            reserved: 0,
+            opens_at_epoch: 0,
         };
 
         // Validate every grant-issuance condition BEFORE debiting the buyer.

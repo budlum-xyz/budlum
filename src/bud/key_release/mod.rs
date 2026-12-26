@@ -16,7 +16,10 @@
 //!   threshold, so the mask comes out only when both lanes take part.
 //! * **The shared secret** is a 32-byte mask, not the content key: the mask
 //!   is split with Shamir ([`shamir`]), each share sealed to one member, and
-//!   the key package wrapped under `KDF(mask, grant_tag)`.
+//!   the key package wrapped under `KDF(mask, grant_tag)`. A one-time view
+//!   puts the secret of its link in as well: the tag and the capsule stand in
+//!   the chain, so a stranger may ask before the reader does, and then holds
+//!   shares that open nothing.
 //! * **Release:** the requester sends `ConsumeGrant` with an ephemeral
 //!   receive key. Once the block that holds it is final under LDF, each
 //!   member opens its share and seals it again to the ephemeral key
@@ -37,59 +40,22 @@
 //! records consumption and reports; `bud_storageGetBoard` answers the
 //! selection a wallet seals to.
 
-pub mod shamir;
+#[cfg(test)]
+pub use bud_core::board::{open_released, seal_board_capsule};
+pub use bud_core::board::{
+    reseal_share, BoardError, BOARD_MEMBERS, BOARD_THRESHOLD, MAX_BOARD_CAPSULE_DAYS,
+};
 
-#[cfg(test)]
-use super::content_id::ContentKey;
-use super::grants::Capsule;
-#[cfg(test)]
-use super::grants::{BoardShare, BOARD_WRAPPED_KEY_BYTES};
-#[cfg(test)]
-use super::keys::KEYPKG_PLAINTEXT_LEN;
-use super::registry::Address;
-#[cfg(test)]
-use super::registry::ObjectKey;
+use super::grants::{Capsule, GrantPolicy};
+use super::registry::{Address, BudRegistry};
 use crate::consensus::ldf::sig::Lane;
 use crate::core::hash::hash_fields_bytes;
-#[cfg(test)]
 use crate::crypto::hpke::HpkeKeyPair;
-#[cfg(test)]
-use crate::crypto::hpke::{HpkeEnvelope, HPKE_PUBLIC_KEY_LEN};
-#[cfg(test)]
-use chacha20poly1305::aead::Aead;
-#[cfg(test)]
-use chacha20poly1305::aead::KeyInit;
-#[cfg(test)]
-use chacha20poly1305::aead::Payload;
-#[cfg(test)]
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-#[cfg(test)]
-use zeroize::Zeroize;
-
-test_visible! {
-    /// Members one capsule names.
-    const BOARD_MEMBERS: usize = 7;
-}
-
-/// Members whose shares rebuild the mask.
-pub const BOARD_THRESHOLD: u8 = 5;
-
-/// The longest a board capsule may live, in days (testnet).
-pub const MAX_BOARD_CAPSULE_DAYS: u64 = 90;
 
 /// Domain of a member's rank for one capsule.
 const BOARD_RANK_TAG: &[u8] = b"bud/board-rank/v1";
-/// Domain of the key that wraps a capsule's key package under its mask.
-#[cfg(test)]
-const BOARD_WRAP_TAG: &[u8] = b"bud/board-wrap/v1";
-/// HPKE `info` of a share sealed to a member.
-#[cfg(test)]
-const BOARD_SHARE_INFO: &[u8] = b"bud/board-share/v1";
-/// HPKE `info` of a share released to a requester.
-#[cfg(test)]
-const BOARD_RELEASE_INFO: &[u8] = b"bud/board-release/v1";
 /// Domain of a grant's fee escrow account.
 const BOARD_ESCROW_TAG: &[u8] = b"bud/board-escrow/v1";
 
@@ -165,12 +131,9 @@ pub enum KeyReleaseError {
         /// Most seats a lane takes.
         max: usize,
     },
-    /// A receive key is not an X-Wing key.
-    #[error("not an X-Wing receive key")]
-    BadKey,
-    /// Sealing, opening or rebuilding failed.
-    #[error("the capsule does not open")]
-    Open,
+    /// The capsule or a key in it.
+    #[error(transparent)]
+    Capsule(#[from] BoardError),
     /// The capsule names other members or another threshold than the rule.
     #[error("the capsule's members are not the board's selection")]
     WrongMembers,
@@ -182,12 +145,6 @@ pub enum KeyReleaseError {
         /// The highest final height.
         final_height: u64,
     },
-}
-
-impl From<shamir::ShamirError> for KeyReleaseError {
-    fn from(_: shamir::ShamirError) -> Self {
-        Self::Open
-    }
 }
 
 /// Seats a lane takes in one capsule: enough that the other lane alone
@@ -259,96 +216,6 @@ pub fn select_members(
     Ok(members)
 }
 
-#[cfg(test)]
-fn wrap_key(mask: &[u8; 32], grant_tag: &[u8; 32]) -> ChaCha20Poly1305 {
-    let mut key = hash_fields_bytes(&[BOARD_WRAP_TAG, mask, grant_tag]);
-    let cipher = ChaCha20Poly1305::new(&key.into());
-    key.zeroize();
-    cipher
-}
-
-#[cfg(test)]
-fn package(object: &ObjectKey, content_key: &ContentKey) -> [u8; KEYPKG_PLAINTEXT_LEN] {
-    let mut pt = [0u8; KEYPKG_PLAINTEXT_LEN];
-    pt.iter_mut()
-        .zip(object.iter().chain(content_key.0.iter()))
-        .for_each(|(o, b)| *o = *b);
-    pt
-}
-
-/// The board flow runs in clients, not in the node: the
-/// seller seals here, a member answers with `release_share`, the buyer opens
-/// with `open_released`.
-///
-/// Seal `(object, content_key)` for the board: a fresh mask split among
-/// `members` (with their receive keys, ascending), each share sealed to its
-/// member, and the key package wrapped under the mask. `fill` supplies the
-/// mask and the polynomial's coefficients.
-///
-/// # Errors
-///
-/// [`KeyReleaseError::BadKey`] for a receive key that is not X-Wing,
-/// [`KeyReleaseError::WrongMembers`] for a member list that is not
-/// [`BOARD_MEMBERS`] ascending addresses.
-#[cfg(test)]
-pub fn seal_board_capsule(
-    members: &[(Address, Vec<u8>)],
-    grant_tag: &[u8; 32],
-    (object, content_key): (&ObjectKey, &ContentKey),
-    fill: &mut dyn FnMut(&mut [u8]),
-) -> Result<Capsule, KeyReleaseError> {
-    if members.len() != BOARD_MEMBERS || members.windows(2).any(|w| w[0].0 >= w[1].0) {
-        return Err(KeyReleaseError::WrongMembers);
-    }
-    let mut mask = [0u8; 32];
-    fill(&mut mask);
-    let xs: Vec<u8> = (1u8..).take(BOARD_MEMBERS).collect();
-    let shares = shamir::split(&mask, BOARD_THRESHOLD, &xs, fill)?;
-    let mut sealed = Vec::with_capacity(BOARD_MEMBERS);
-    for ((member, kem), share) in members.iter().zip(&shares) {
-        if kem.len() != HPKE_PUBLIC_KEY_LEN {
-            mask.zeroize();
-            return Err(KeyReleaseError::BadKey);
-        }
-        let mut plain = [0u8; 33];
-        plain[0] = share.x;
-        plain[1..].copy_from_slice(&share.y);
-        let envelope =
-            HpkeEnvelope::seal(kem, BOARD_SHARE_INFO, &share_aad(grant_tag, member), &plain);
-        plain.zeroize();
-        let envelope = envelope.map_err(|_| KeyReleaseError::BadKey)?;
-        sealed.push(BoardShare {
-            member: *member,
-            sealed: envelope.to_bytes(),
-        });
-    }
-    let mut pt = package(object, content_key);
-    let wrapped = wrap_key(&mask, grant_tag).encrypt(
-        &Nonce::default(),
-        Payload {
-            msg: &pt,
-            aad: grant_tag,
-        },
-    );
-    pt.zeroize();
-    mask.zeroize();
-    let wrapped_key = wrapped.map_err(|_| KeyReleaseError::Open)?;
-    debug_assert_eq!(wrapped_key.len(), BOARD_WRAPPED_KEY_BYTES);
-    Ok(Capsule::Board {
-        threshold: BOARD_THRESHOLD,
-        shares: sealed,
-        wrapped_key,
-    })
-}
-
-#[cfg(test)]
-fn share_aad(grant_tag: &[u8; 32], member: &Address) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(64);
-    aad.extend_from_slice(grant_tag);
-    aad.extend_from_slice(member);
-    aad
-}
-
 /// Check a board capsule against the board's selection for its row:
 /// exactly the selected members, the rule's threshold.
 ///
@@ -375,13 +242,13 @@ pub fn check_board_capsule(capsule: &Capsule, selected: &[Address]) -> Result<()
 /// # Errors
 ///
 /// [`KeyReleaseError::NotFinal`] before a final checkpoint covers the
-/// request; [`KeyReleaseError::Open`] when the capsule holds no share for
-/// `member` or it does not open; [`KeyReleaseError::BadKey`] for an
-/// ephemeral key that is not X-Wing.
-#[cfg(test)]
+/// request, and what [`reseal_share`] refuses.
+///
+/// Convenience: the tests of `src/bud/registry.rs` release a share with it; a
+/// node answers through `may_release` in `src/network/relayed_io.rs`.
 pub fn release_share(
     capsule: &Capsule,
-    (member, member_key): (&Address, &HpkeKeyPair),
+    member: (&Address, &HpkeKeyPair),
     grant_tag: &[u8; 32],
     consumption: &Consumption,
     final_height: u64,
@@ -396,91 +263,53 @@ pub fn release_share(
             final_height,
         });
     }
-    let Capsule::Board { shares, .. } = capsule else {
-        return Err(KeyReleaseError::Open);
-    };
-    let share = shares
-        .iter()
-        .find(|s| s.member == *member)
-        .ok_or(KeyReleaseError::Open)?;
-    let envelope = HpkeEnvelope::from_bytes(&share.sealed).map_err(|_| KeyReleaseError::Open)?;
-    let mut plain = member_key
-        .open(BOARD_SHARE_INFO, &share_aad(grant_tag, member), &envelope)
-        .map_err(|_| KeyReleaseError::Open)?;
-    let released = HpkeEnvelope::seal(
+    Ok(reseal_share(
+        capsule,
+        member,
+        grant_tag,
         &consumption.ephemeral_public,
-        BOARD_RELEASE_INFO,
-        &share_aad(grant_tag, member),
-        &plain,
-    );
-    plain.zeroize();
-    Ok(released.map_err(|_| KeyReleaseError::BadKey)?.to_bytes())
+    )?)
 }
 
-/// The requester's side: open released shares with the ephemeral key,
-/// rebuild the mask and unwrap `(object, content key)`.
+/// What a member needs to know of the chain before it releases a share of
+/// `grant_tag`: the row the capsule has to fit, and the key to seal to. A
+/// request that was paid for names its own key. A time-locked grant whose
+/// hour has come opens to whoever asks: what it leads to is sealed to the
+/// heirs besides, so that nobody can take the key before them.
 ///
 /// # Errors
 ///
-/// [`KeyReleaseError::Open`] for fewer than the threshold of good shares, a
-/// share that does not open, or a wrapped key the mask does not open.
-#[cfg(test)]
-pub fn open_released(
-    capsule: &Capsule,
-    ephemeral: &HpkeKeyPair,
+/// Why the member keeps its share, in words for the one who asks.
+pub fn may_release(
+    registry: &BudRegistry,
     grant_tag: &[u8; 32],
-    released: &[(Address, Vec<u8>)],
-) -> Result<(ObjectKey, ContentKey), KeyReleaseError> {
-    let Capsule::Board {
-        threshold,
-        wrapped_key,
-        ..
-    } = capsule
-    else {
-        return Err(KeyReleaseError::Open);
-    };
-    let mut shares = Vec::with_capacity(released.len());
-    for (member, bytes) in released {
-        let envelope = HpkeEnvelope::from_bytes(bytes).map_err(|_| KeyReleaseError::Open)?;
-        let mut plain = ephemeral
-            .open(BOARD_RELEASE_INFO, &share_aad(grant_tag, member), &envelope)
-            .map_err(|_| KeyReleaseError::Open)?;
-        if plain.len() != 33 {
-            plain.zeroize();
-            return Err(KeyReleaseError::Open);
+    ephemeral: Option<&[u8]>,
+    (epoch, final_height): (u64, u64),
+) -> Result<(super::grants::GrantRow, Vec<u8>), String> {
+    let row = registry
+        .active_grant(grant_tag, epoch)
+        .filter(|row| row.policy.contains(GrantPolicy::BOARD))
+        .ok_or("the board holds no such grant")?;
+    if let Some(consumption) = registry.consumption(grant_tag) {
+        if final_height >= consumption.height {
+            return Ok((*row, consumption.ephemeral_public.clone()));
         }
-        let mut y = [0u8; 32];
-        y.copy_from_slice(&plain[1..]);
-        shares.push(shamir::Share { x: plain[0], y });
-        plain.zeroize();
+        return Err("the request is not final yet".into());
     }
-    if shares.len() < usize::from(*threshold) {
-        return Err(KeyReleaseError::Open);
+    if !row.policy.contains(GrantPolicy::TIMELOCK) || row.policy.contains(GrantPolicy::ONCE) {
+        return Err("nobody has asked for this grant on the chain".into());
     }
-    let mut mask = shamir::combine(&shares)?;
-    let opened = wrap_key(&mask, grant_tag).decrypt(
-        &Nonce::default(),
-        Payload {
-            msg: wrapped_key,
-            aad: grant_tag,
-        },
-    );
-    mask.zeroize();
-    let mut pt = opened.map_err(|_| KeyReleaseError::Open)?;
-    if pt.len() != KEYPKG_PLAINTEXT_LEN {
-        pt.zeroize();
-        return Err(KeyReleaseError::Open);
+    if row.opens_at_epoch == 0 || epoch < u64::from(row.opens_at_epoch) {
+        return Err(format!("this grant opens at epoch {}", row.opens_at_epoch));
     }
-    let mut object = [0u8; 32];
-    object.copy_from_slice(&pt[..32]);
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&pt[32..]);
-    pt.zeroize();
-    Ok((object, ContentKey(key)))
+    ephemeral
+        .map(|key| (*row, key.to_vec()))
+        .ok_or_else(|| "missing `ephemeral`".into())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::content_id::ContentKey;
     use super::*;
 
     fn stream(seed: u8) -> impl FnMut(&mut [u8]) {
@@ -549,8 +378,14 @@ mod tests {
             .collect();
         let object = [0x44u8; 32];
         let key = ContentKey([0x55u8; 32]);
-        let capsule =
-            seal_board_capsule(&with_keys, &grant_tag, (&object, &key), &mut stream(3)).unwrap();
+        let capsule = seal_board_capsule(
+            &with_keys,
+            &grant_tag,
+            (&object, &key),
+            None,
+            &mut stream(3),
+        )
+        .unwrap();
         check_board_capsule(&capsule, &members).unwrap();
         assert!(Capsule::from_bytes(&capsule.to_bytes()).is_ok());
 
@@ -584,7 +419,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            open_released(&capsule, &ephemeral, &grant_tag, &released[..5]).unwrap(),
+            open_released(&capsule, &ephemeral, &grant_tag, &released[..5], None).unwrap(),
             (object, key.clone())
         );
         // Every member of one lane together: below the threshold.
@@ -595,11 +430,11 @@ mod tests {
                 .cloned()
                 .collect();
             assert!(one_lane.len() < usize::from(BOARD_THRESHOLD));
-            assert!(open_released(&capsule, &ephemeral, &grant_tag, &one_lane).is_err());
+            assert!(open_released(&capsule, &ephemeral, &grant_tag, &one_lane, None).is_err());
         }
         // Another requester's key opens nothing.
         let other = HpkeKeyPair::from_seed(&[0x78; 32]).unwrap();
-        assert!(open_released(&capsule, &other, &grant_tag, &released).is_err());
+        assert!(open_released(&capsule, &other, &grant_tag, &released, None).is_err());
         // A capsule for other members is refused at the door.
         assert_eq!(
             check_board_capsule(&capsule, &members[1..]),

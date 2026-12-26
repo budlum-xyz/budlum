@@ -127,8 +127,8 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/execution/executor.rs",
-        15,
-        "fifteen `checked_add` transfer/escrow settlements inside transaction \
+        18,
+        "eighteen `checked_add` transfer/escrow settlements inside transaction \
          execution: P2P transfer receiver credit (debited from sender), BNS \
          resale seller credit (debited from buyer), NFT boost creator and \
          burn-reserve shares (carved out of booster debit), data marketplace \
@@ -140,7 +140,10 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          payouts (the deposit is part of the sender's `final_debit`, each \
          payout is a `checked_sub` from the sale escrow first), and a board \
          grant escrow deposit and release payout (the same shape over the \
-         grant's own escrow account). None creates new supply.",
+         grant's own escrow account), the deposit of a viewing ticket and the \
+         bond of a re-encoding (each part of the sender's `final_debit`), and \
+         the credit in `move_atoms`, which takes the same atoms out of the \
+         paying account first. None creates new supply.",
     ),
     (
         "src/settlement/domains.rs",
@@ -217,7 +220,7 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/core/account.rs",
-        6,
+        9,
         "one is the release of the unbonding queue (money already committed as stake \
          and already counted against the ceiling is returned - not new supply \
          but supply changing category); one is the body of `try_mint_balance` itself, \
@@ -237,7 +240,13 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          of the same owner's balance, capped at what the pool-deposit escrow \
          actually holds, and that escrow counts in `total_bud_committed` the \
          whole time it is held - an occupancy deposit coming home, not new \
-         supply.",
+         supply. Three pay out of B.U.D. accounts that a transaction filled \
+         before, each capped at what the account holds and taken out of it in \
+         the same step: the rest of a ticket whose time ran out returns to \
+         its owner (`advance_bud_epoch`), the bond of a re-encoding that \
+         ended returns to who locked it (`pay_bonds`; a forfeited one is \
+         taken out and paid to nobody), and the custody endowment pays each \
+         holder and the Network Security Pool (`pay_custody_rewards`).",
     ),
     (
         "src/cross_domain/bridge_tx.rs",

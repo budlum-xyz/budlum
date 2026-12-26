@@ -46,6 +46,8 @@ hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "ge
 qrcode = { version = "0.15", default-features = false, features = [] }
 # Decode QR modules from our deterministic PNGs (MIT/Apache).
 rqrr = "0.11"
+# Thumbnails at the gateway (`web_gateway::derived`): plain Rust decoders.
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -80,6 +82,11 @@ libp2p = { version = "0.57.1", features = [
     "gossipsub",
     "kad",
     "request-response",
+    # Party sessions between nodes nobody can dial: a relay, a punched hole,
+    # and a probe that says whether this node needs them.
+    "relay",
+    "dcutr",
+    "autonat",
 ] }
 futures = "0.3"
 tracing = "0.1"
@@ -186,6 +193,14 @@ budlum-note-packing = { path = "crates/note-packing" }
 budlum-uel-abi = { path = "crates/uel-abi" }
 # B.U.D. A0 codec registry.
 bud-codec = { path = "crates/bud-codec" }
+# Glyph pictures and reference scenes for a camera: `bud storage qr` alone
+# links it, never the library.
+bud-camera = { path = "crates/bud-camera" }
+# B.U.D. without a node; `src/bud` re-exports it.
+bud-call = { path = "crates/bud-call" }
+bud-core = { path = "crates/bud-core" }
+bud-lane = { path = "crates/bud-lane" }
+bud-party = { path = "crates/bud-party" }
 # The wire types the node and the mobile core both bind. The phone must
 # not link the whole node to read an address (7.9.5), so the shared definitions
 # live below both and `core::address` re-exports them.
@@ -197,6 +212,10 @@ budlum-budl = { path = "crates/budl" }
 prost-build = "0.14.3"
 
 [dev-dependencies]
+# The client a page and a phone run, tested against this node's answers.
+bud-client = { path = "crates/bud-client" }
+bud-core = { path = "crates/bud-core", features = ["testing"] }
+bud-party = { path = "crates/bud-party", features = ["testing"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tempfile = "3.10"
 proptest = "1.5"
@@ -294,6 +313,12 @@ harness = false
 [[bench]]
 name = "bud_measure"
 path = "benches/bud_measure.rs"
+harness = false
+
+# What the lane costs: words, blind tickets, a relay's tree and receipts.
+[[bench]]
+name = "lane"
+path = "benches/lane.rs"
 harness = false
 
 # Aggregation Phase 0 baseline: what a post-quantum witness costs today, per

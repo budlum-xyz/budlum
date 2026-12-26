@@ -21,8 +21,8 @@
 //! | `repair` | Segment repair scheduling and Instant Duty Handover |
 //! | `pipeline` | Upload (content to record and symbols) and view (symbols to checked content) |
 //! | `fountain` | RFC 6330 per-segment encoder and decoder, and the streaming encoder |
-//! | `live` | One-to-many live stream segments and their send order; built for tests only, as one-to-many streams are closed on this chain |
-//! | `live_broadcast` | Live gateway and bounded-subscriber broadcast driver; built for tests only, for the same reason |
+//! | `live` | Live streams: the chain of slices and the content they end as |
+//! | `live_broadcast` | What a gateway holds of the live streams it hands out |
 //! | `compression_context` | Shared dictionaries: a class dictionary trained from a public corpus, coded against with codec 12 |
 //! | `private_dedup` | Post-launch threshold-OPRF private cross-owner deduplication |
 //! | `upload` | Rate-limited chunked upload sessions, streamed content identity and segment-coded finishes |
@@ -49,64 +49,46 @@ macro_rules! test_visible {
     };
 }
 
+// The parts no node state reaches live in `crates/bud-core`, where a browser
+// and a phone build them too; every path below stays what it was.
+pub use bud_core::{
+    armor, bof1, call, class_table, collection, composite, compression_context, content_id,
+    content_ref, custody, embed, film, film_process, fountain, frame, grants, keys, limits,
+    mailbox, meter, outer, params, party, pipeline, placement, public_read, qr, reference, relayed,
+    repair, report, sealed_volume, segment, shown, single_frame, source_life, stream, table, text,
+    ticket, two_path, varint, video, volume, wallet_data,
+};
+
 pub mod access_tiering;
 pub mod app_bundle;
 pub mod assemble;
-pub mod bof1;
 pub mod client;
-pub mod composite;
-pub mod compression_context;
 pub mod content_gateway;
-pub mod content_id;
-pub mod content_ref;
-pub mod custody;
 pub mod dedup_index;
 pub mod delete;
 pub mod delivery;
 pub mod duty;
-pub mod embed;
 pub mod fees;
-pub mod fountain;
-pub mod frame;
-pub mod grants;
+pub mod gateway_spool;
 pub mod holdings;
 pub mod key_release;
-pub mod keys;
-pub mod limits;
+pub mod lane;
 pub mod lineage;
-#[cfg(test)]
 pub mod live;
-#[cfg(test)]
 pub mod live_broadcast;
 pub mod maintenance;
-pub mod meter;
-pub mod params;
-pub mod party;
-pub mod pipeline;
-pub mod placement;
 pub mod private_dedup;
-pub mod qr;
-pub mod reference;
 pub mod registry;
-pub mod repair;
 pub mod replace;
 pub mod rpc;
 pub mod s3_face;
 pub mod seal;
-pub mod segment;
-pub mod single_frame;
-pub mod stream;
 pub mod symbol_protocol;
-pub mod text;
-pub mod two_path;
 pub mod tx;
 pub mod upload;
-pub mod varint;
-pub mod video;
 pub mod view;
 pub mod visibility;
-pub mod volume;
-pub mod wallet_data;
+pub mod volume_desk;
 
 pub use access_tiering::AccessTierTracker;
 pub use bof1::{Bof1Error, Flags, Header, Object};
@@ -173,6 +155,6 @@ pub use view::{
     ViewBudError, MIN_PAID_VIEW_FEE_ATOMS,
 };
 pub use volume::{
-    proof_for, root_of, AggregationVolume, PathStep, Visibility, VolumeError, VolumeMember,
-    DEFAULT_VOLUME_BYTES,
+    member_path, verify_member, BuiltVolume, MemberProof, MemberRow, MemberSet, OpenVolume,
+    VolumeBuilder, VolumeError, DEFAULT_MEMBER_MAX_BYTES, DEFAULT_VOLUME_BYTES,
 };

@@ -53,6 +53,8 @@ fn hub_with_record() -> (AccountState, [u8; 32]) {
             record: up.record,
             lifetime_epochs: 100,
             gateway: None,
+            max_fee: None,
+            ticket: None,
         })),
     );
     Executor::apply_transaction_checked(&mut state, &register).unwrap();

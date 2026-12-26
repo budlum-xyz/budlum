@@ -30,13 +30,15 @@
 //! | `propagation-sim [--write] [--check]` | |
 //! | `ai-test-verifier --port P --key-file K` | |
 //! | `resource-sample --pid P --data-dir D [--seconds N]` | |
+//! | `web-client [--machine] [dir]` | `crates/bud-client/build-web.sh`, `crates/bud-web/build.sh` |
 //! | `contracts build\|test\|deploy` | |
 //! | `--self-test` | (new: the canary of every tool) |
 
 use budlum_tools::{
-    ai_test_verifier, audit_deps, backup_drill, checked_repo_root, contracts, dep_snapshot, devnet,
-    docker_smoke, multinode_smoke, placement_table, prepush, propagation, resource_sample, sarif,
-    sbom, seed_corpus, smoke_rpc, testnet_genesis, testnet_rehearsal,
+    ai_test_verifier, audit_deps, backup_drill, checked_repo_root, class_table, contracts,
+    dep_snapshot, devnet, docker_smoke, multinode_smoke, placement_table, prepush, propagation,
+    qrv_corpus, resource_sample, sarif, sbom, seed_corpus, smoke_rpc, testnet_genesis,
+    testnet_rehearsal, web_client,
 };
 use budlum_tools::{
     audit_guard, clippy_extra_report, fsf_fit, merge_gate, pq_measure, stark_soundness,
@@ -71,6 +73,9 @@ fn usage() -> String {
      \x20 resource-sample       CPU, memory, disk, network of a running node\n\
      \x20 propagation-sim       p95 block propagation and the witness budget\n\
      \x20 placement-table       B.U.D. fault base per Full-holder count, checked against the chain\n\
+     \x20 class-table [--write] B.U.D. failures per class and holder count: check or write the table\n\
+     \x20 qrv-corpus            measure the QR video machine on its corpus and the git history\n\
+     \x20 web-client            build the browser modules (needs wasm-bindgen)\n\
      \x20 sarif                 convert JSON/text scanner reports to SARIF 2.1.0\n\
      \x20 dependency-snapshot   build or submit Cargo.lock GitHub dependency snapshot\n\
      \x20 --self-test           run the tool canaries, including testnet-rehearsal\n\
@@ -93,6 +98,9 @@ fn run_self_tests() {
         ("contracts", contracts::self_test()),
         ("propagation-sim", propagation::self_test()),
         ("placement-table", placement_table::self_test()),
+        ("class-table", class_table::self_test()),
+        ("qrv-corpus", qrv_corpus::self_test()),
+        ("web-client", web_client::self_test()),
         ("resource-sample", resource_sample::self_test()),
         ("ai-test-verifier", ai_test_verifier::self_test()),
         ("sarif", sarif::self_test()),
@@ -135,6 +143,39 @@ fn dispatch_ported(refs: &[&str], root: &std::path::Path) {
     }
 }
 
+/// The names `--list` prints.
+const TOOLS: &[&str] = &[
+    "pre-push",
+    "install-hook",
+    "devnet",
+    "seed-corpus",
+    "backup-drill",
+    "audit-deps",
+    "generate-sbom",
+    "smoke-rpc",
+    "docker-smoke-mainnet",
+    "devnet-multinode-smoke",
+    "audit-guard",
+    "merge-gate",
+    "step-reachability",
+    "clippy-extra-report",
+    "fsf-project-fit",
+    "stark-soundness",
+    "pq-measure",
+    "testnet-genesis",
+    "testnet-rehearsal",
+    "contracts",
+    "propagation-sim",
+    "placement-table",
+    "class-table",
+    "qrv-corpus",
+    "web-client",
+    "resource-sample",
+    "ai-test-verifier",
+    "sarif",
+    "dependency-snapshot",
+];
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -154,34 +195,7 @@ fn main() {
             std::process::exit(2);
         }
         Some(&"--list") => {
-            for name in [
-                "pre-push",
-                "install-hook",
-                "devnet",
-                "seed-corpus",
-                "backup-drill",
-                "audit-deps",
-                "generate-sbom",
-                "smoke-rpc",
-                "docker-smoke-mainnet",
-                "devnet-multinode-smoke",
-                "audit-guard",
-                "merge-gate",
-                "step-reachability",
-                "clippy-extra-report",
-                "fsf-project-fit",
-                "stark-soundness",
-                "pq-measure",
-                "testnet-genesis",
-                "testnet-rehearsal",
-                "contracts",
-                "propagation-sim",
-                "placement-table",
-                "resource-sample",
-                "ai-test-verifier",
-                "sarif",
-                "dependency-snapshot",
-            ] {
+            for name in TOOLS {
                 println!("{name}");
             }
             return;
@@ -220,6 +234,9 @@ fn main() {
         Some(&"resource-sample") => resource_sample::run(refs.get(1..).unwrap_or_default()),
         Some(&"propagation-sim") => propagation::run(&root, refs.get(1..).unwrap_or_default()),
         Some(&"placement-table") => placement_table::run(&root, refs.get(1..).unwrap_or_default()),
+        Some(&"class-table") => class_table::run(&root, refs.get(1..).unwrap_or_default()),
+        Some(&"qrv-corpus") => qrv_corpus::run(&root, refs.get(1..).unwrap_or_default()),
+        Some(&"web-client") => web_client::run(&root, refs.get(1..).unwrap_or_default()),
         Some(&"testnet-rehearsal") => {
             testnet_rehearsal::run(&root, refs.get(1..).unwrap_or_default())
         }

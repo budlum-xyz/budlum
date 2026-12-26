@@ -9,10 +9,15 @@ use super::content_id::ContentId;
 use super::custody::CustodyProof;
 use super::delete::{GrantShredAuth, ShredOutcome};
 use super::grants::GrantRow;
+use super::lane::VolumeRecord;
 use super::pipeline::ObjectRecord;
 use super::registry::{
     Address, BudRegistry, LineageEvidence, NftId, ObjectKey, Registered, RegistryError,
+    TicketClaim, TicketPayout, TicketTerms,
 };
+use super::sealed_volume::Class as SealedClass;
+use super::ticket::Price;
+use super::volume::{MemberProof, MemberSet};
 
 /// The `BudTx` transactions.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -30,6 +35,15 @@ pub enum BudTx {
         /// Custody Endowment.
         #[serde(default)]
         gateway: Option<Address>,
+        /// The most the signer pays for storage, in atoms: the price is
+        /// read when the block runs, and a higher one refuses the
+        /// transaction. None: whatever the chain's price is.
+        #[serde(default)]
+        max_fee: Option<u64>,
+        /// The upload ticket that pays instead of the signer, who opened it
+        /// at this gateway.
+        #[serde(default)]
+        ticket: Option<[u8; 32]>,
     },
     /// Confirm the signer's shares of an object. Signed by the holder.
     CustodyAck {
@@ -76,6 +90,11 @@ pub enum BudTx {
         object: ObjectKey,
         /// Extra epochs.
         extra_epochs: u64,
+        /// The most the signer pays for storage, in atoms: the price is
+        /// read when the block runs, and a higher one refuses the
+        /// transaction. None: whatever the chain's price is.
+        #[serde(default)]
+        max_fee: Option<u64>,
     },
     /// Refuse future shares of a content id. Signed by the validator.
     DeclineContent {
@@ -156,6 +175,17 @@ pub enum BudTx {
         tag: [u8; 32],
         /// The latest catalog object, a sealed object the signer owns.
         object: ObjectKey,
+    },
+    /// Move the signer's pointer `tag` to `object`, a live object the signer
+    /// owns, from `prev`, the value it has: a value that does not name the
+    /// one before it is refused.
+    SetPointer {
+        /// The pointer's name within the account.
+        tag: [u8; 32],
+        /// The new value.
+        object: ObjectKey,
+        /// The value it follows; none for a pointer's first.
+        prev: Option<ObjectKey>,
     },
     /// Seat a Key Release Board receive key. The executor sets `lane` from
     /// the validator sets, never from the signer.
@@ -282,6 +312,48 @@ pub enum BudTx {
         lifetime_epochs: u64,
         /// The gateway that served the upload, as its receipt names it.
         gateway: Option<Address>,
+        /// The most the signer pays for storage, in atoms: the price is
+        /// read when the block runs, and a higher one refuses the
+        /// transaction. None: whatever the chain's price is.
+        #[serde(default)]
+        max_fee: Option<u64>,
+        /// The upload ticket that pays instead of the signer, who opened it
+        /// at this gateway.
+        #[serde(default)]
+        ticket: Option<[u8; 32]>,
+    },
+    /// Register a QR video (codec 29): a public content as its differences
+    /// from what `sources` hold. The record binds the sources, `head` shows
+    /// the object's first symbol, and the names in its cover must be those
+    /// of the sources. Signed by the uploader, who pays the storage, the
+    /// sources' life up to the video's end and their share of its fee.
+    RegisterFilm {
+        /// The video's object record.
+        record: ObjectRecord,
+        /// The public objects it leans on, strictly ascending; none for a
+        /// video that stands alone.
+        sources: Vec<ObjectKey>,
+        /// The first symbol with its paths to the record.
+        head: super::film::FilmHead,
+        /// Paid lifetime in epochs.
+        lifetime_epochs: u64,
+        /// The most the signer pays for storage, in atoms.
+        max_fee: Option<u64>,
+    },
+    /// Register the parity object of the signer's object `outer_of`
+    /// ([`super::outer`]): its class, owner and end are the data object's,
+    /// it is renewed and removed with it, and no other transaction names
+    /// it. The signer pays its placed bytes to that end.
+    RegisterOuter {
+        /// The parity object's record.
+        record: ObjectRecord,
+        /// The data object.
+        outer_of: ObjectKey,
+        /// Parity segments of each group: 1, 2 or 3.
+        parity: u8,
+        /// The most the signer pays for storage, in atoms.
+        #[serde(default)]
+        max_fee: Option<u64>,
     },
     /// Record the heads a party session's parties agreed on. Signed by one
     /// of the parties, who pays the minimum fee for every started year of
@@ -329,6 +401,247 @@ pub enum BudTx {
         /// The record key.
         record: [u8; 32],
     },
+    /// Custody rule 2: the signer has every share `epoch` placed on it, but
+    /// for those of the objects in `except`. Sent again with a shorter list
+    /// once more arrived. Signed by the holder.
+    CustodyAckEpoch {
+        /// The epoch that placed the shares.
+        epoch: u64,
+        /// The objects it does not have whole, strictly ascending, at most
+        /// [`super::registry::MAX_ACK_EXCEPTIONS`].
+        except: Vec<ObjectKey>,
+    },
+    /// Custody rule 2: answer open audits. The proofs travel in the
+    /// transaction's witness, one for each answer and in its order. Signed
+    /// by the holder.
+    CustodyAnswers {
+        /// The `(object, segment)` of each audit, strictly ascending.
+        answers: Vec<(ObjectKey, u64)>,
+        /// [`crate::core::transaction::custody_proofs_digest`] of the
+        /// proofs.
+        proofs_digest: [u8; 32],
+    },
+    /// Custody rule 2: a holder lost in every object proves the shares this
+    /// epoch's seed drew and comes back. The proofs travel in the witness.
+    /// Signed by the holder.
+    ReclaimHolder {
+        /// The digest of the proofs, in challenge order.
+        proofs_digest: [u8; 32],
+    },
+    /// Custody rule 2: have every holder of a segment audited with the next
+    /// epoch's seed, for `audit.request_fee` a holder. Signed by anyone.
+    RequestAudit {
+        /// The object.
+        object: ObjectKey,
+        /// The segment.
+        segment: u64,
+        /// The most the signer pays, in atoms.
+        max_fee: u64,
+    },
+    /// Register a volume: a public object that carries many small ones. The
+    /// chain keeps its member root, count and bytes; rows and signatures
+    /// stay off it. Signed and paid by who closes the volume: a gateway,
+    /// which collects from its uploaders by ticket, or a wallet.
+    RegisterVolume {
+        /// The volume's object record.
+        record: ObjectRecord,
+        /// Its members, all together.
+        members: MemberSet,
+        /// Paid lifetime in epochs; it is rounded up to the end of its
+        /// thirty-day bucket.
+        lifetime_epochs: u64,
+        /// The gateway that served the upload, as its receipt names it.
+        gateway: Option<Address>,
+        /// The most the signer pays for storage, in atoms.
+        max_fee: Option<u64>,
+    },
+    /// Delete one member: its bit burns and it is served no more. Signed by
+    /// the owner its row names, or by the holder of the NFT bound to it.
+    DeleteMember {
+        /// The volume.
+        volume: ObjectKey,
+        /// The member and its path to the volume's root.
+        member: MemberProof,
+    },
+    /// Mint an NFT over a member and bind it. Signed by the member's owner.
+    MintMemberNft {
+        /// The volume.
+        volume: ObjectKey,
+        /// The member and its path to the volume's root.
+        member: MemberProof,
+        /// `NftMeta`, as an `NftMint` carries it.
+        meta: Vec<u8>,
+    },
+    /// Bind an NFT to a member that holds the content the NFT names. Signed
+    /// by the NFT's owner, who is the member's owner as well.
+    BindMemberNft {
+        /// The NFT.
+        nft: NftId,
+        /// The volume.
+        volume: ObjectKey,
+        /// The member and its path to the volume's root.
+        member: MemberProof,
+    },
+    /// Move the live members of a volume to a new one once less than half
+    /// of its bytes are live. Signed and paid by the volume's owner; what
+    /// the old volume did not spend comes back when it goes.
+    CompactVolume {
+        /// The volume.
+        old: ObjectKey,
+        /// The new volume's object record.
+        record: ObjectRecord,
+        /// The new volume's members, all together.
+        members: MemberSet,
+        /// The first leaves of the old volume, in table order.
+        leaves: Vec<[u8; 32]>,
+        /// The most the signer pays for storage, in atoms.
+        max_fee: Option<u64>,
+    },
+    /// Show the next leaves of a volume being compacted. Signed by its
+    /// owner.
+    ContinueCompaction {
+        /// The old volume.
+        old: ObjectKey,
+        /// The next leaves, in table order.
+        leaves: Vec<[u8; 32]>,
+    },
+    /// Open an upload ticket: its atoms are locked for one gateway.
+    OpenUploadTicket {
+        /// Its terms.
+        terms: TicketTerms,
+        /// The signer's nonce, filled by the executor: the ticket's id
+        /// binds it.
+        nonce: u64,
+    },
+    /// Close a ticket with the last total its uploader signed; the rest
+    /// goes back. Signed by the gateway.
+    CloseUploadTicket {
+        /// The ticket.
+        ticket: [u8; 32],
+        /// The total.
+        claim: TicketClaim,
+        /// The uploader's account policy keys.
+        keys: Vec<u8>,
+        /// The uploader's signature over [`TicketClaim::digest`].
+        signature: Vec<u8>,
+    },
+    /// Propose `new`, a shorter QR video of the same public content the
+    /// signer registered, for `old`. Locks a bond. Signed by anyone.
+    ReencodeObject {
+        /// The object that stands.
+        old: ObjectKey,
+        /// The shorter one.
+        new: ObjectKey,
+        /// The most the signer locks, in atoms.
+        max_bond: u64,
+    },
+    /// A committee member opened `new` and says whether it is the content of
+    /// `old`. Signed by the member.
+    VoteReencode {
+        /// The object that stands.
+        old: ObjectKey,
+        /// The shorter one the member opened.
+        new: ObjectKey,
+        /// Whether the content came back.
+        accept: bool,
+    },
+    /// Say that the object accepted for `old` does not open: a second
+    /// committee looks. Locks half the bond. Signed by anyone.
+    ChallengeReencode {
+        /// The object that stands.
+        old: ObjectKey,
+        /// The most the signer locks, in atoms.
+        max_deposit: u64,
+    },
+    /// The owner wrote a sealed object again: `new` stands for `old`, which
+    /// is kept for a probation. Signed by the owner of both.
+    ReencodeSealed {
+        /// The sealed object.
+        old: ObjectKey,
+        /// The sealed object that stands for it.
+        new: ObjectKey,
+    },
+    /// Take a `ReencodeSealed` back: `old` stands again. Signed by its owner.
+    RollbackReencode {
+        /// The sealed object that was written again.
+        old: ObjectKey,
+    },
+    /// Publish the keys a ticket board member signs a season with, one a
+    /// class. Signed by the member.
+    RegisterTicketKeys {
+        /// The season.
+        season: u16,
+        /// Eight keys of 96 bytes, in the order of the classes.
+        keys: Vec<u8>,
+        /// Eight proofs of 48 bytes that the member holds their secrets.
+        proofs: Vec<u8>,
+    },
+    /// Say what carrying and keeping should cost from the next season on.
+    /// Signed by a validator.
+    VoteTicketPrice {
+        /// The prices.
+        price: Price,
+        /// The signer's stake, filled by the executor.
+        stake: u64,
+        /// The stake of every validator, filled by the executor.
+        electorate: u64,
+    },
+    /// Buy tickets nobody can read: a board signs these points and sees
+    /// whom none of them names. Signed by the buyer.
+    BuyTickets {
+        /// The running season.
+        season: u16,
+        /// The class.
+        class: u8,
+        /// One to 64 points of 48 bytes.
+        blinded: Vec<u8>,
+        /// The most the signer pays, in atoms.
+        #[serde(default)]
+        max_fee: Option<u64>,
+        /// The signer's nonce, filled by the executor: the purchase's id
+        /// binds it.
+        nonce: u64,
+    },
+    /// Sign purchases. Signed by a member of their season's board.
+    AnswerTickets {
+        /// Each purchase with one signature of 48 bytes a point, in their
+        /// order. One that was settled meanwhile is passed over.
+        answers: Vec<([u8; 32], Vec<u8>)>,
+    },
+    /// Record a sealed volume for 90 days, paid by the signer: its NFT is
+    /// minted to the signer and bound, and its catalog tag is written, all
+    /// in this one step. The class gives every other field of the record,
+    /// so none of them can tell one volume from another. A volume paid with
+    /// a blind ticket needs no transaction.
+    RegisterSealedVolume {
+        /// The class.
+        class: SealedClass,
+        /// What the class does not give.
+        record: VolumeRecord,
+        /// The most the signer pays, in atoms.
+        #[serde(default)]
+        max_fee: Option<u64>,
+    },
+    /// Hand a sealed NFT on: 32 bytes that name neither it nor who has it
+    /// now. An account does this once. Signed by who has it.
+    MoveSealedNft {
+        /// The digest of the next state.
+        next: [u8; 32],
+    },
+    /// Take a sealed NFT out onto the chain, with the birth epoch of the
+    /// volume it was born in. Signed by who has it.
+    IssueSealedNft {
+        /// The NFT of the volume it was born in.
+        volume_nft: u64,
+        /// The sealed NFT's id.
+        item: [u8; 32],
+        /// Its birth proof.
+        proof: Vec<u8>,
+        /// Every owner it had with the blind of its state, the first first.
+        moves: Vec<([u8; 32], [u8; 16])>,
+        /// A live object of the signer the new NFT names.
+        object: ObjectKey,
+    },
 }
 
 /// What an applied transaction did.
@@ -369,6 +682,8 @@ pub enum Applied {
     PaidFallbackView,
     /// The wallet catalog pointer moved.
     CatalogSet,
+    /// A pointer moved.
+    PointerSet,
     /// The NFT moved; the object it named before.
     NftMoved(ObjectKey),
     /// A board key was seated.
@@ -397,6 +712,32 @@ pub enum Applied {
     /// NFT bound to another account's public object; the share it paid
     /// into that object's endowment.
     BoundPaying(u64),
+    /// An epoch's first shares were acknowledged: the number of objects.
+    EpochAcked(usize),
+    /// A segment's audit was asked for; the fee it pays into the Custody
+    /// Endowment.
+    AuditRequested(u64),
+    /// A member was deleted or an NFT bound to one, or leaves were shown.
+    MemberMoved,
+    /// A ticket was opened: its id and the atoms it locks.
+    TicketOpened([u8; 32], u64),
+    /// A re-encoding was proposed or challenged: the atoms it locks.
+    ReencodeLocked(u64),
+    /// A committee member's vote was counted.
+    ReencodeVoted,
+    /// A sealed object was written again, or that was taken back.
+    SealedReencoded,
+    /// A ticket was closed; what it pays.
+    TicketClosed(TicketPayout),
+    /// A board member published its keys or answered a purchase, or a
+    /// validator voted on the price.
+    TicketStep,
+    /// Blind tickets were paid for: the purchase and its price.
+    TicketsBought([u8; 32], u64),
+    /// A sealed volume was recorded, and what it paid.
+    SealedVolumeStored(ObjectKey, u64),
+    /// A sealed NFT was moved or issued.
+    SealedMoved,
 }
 
 /// Apply a transaction governance decided: a passed two-lane vote with LDF
@@ -450,6 +791,36 @@ pub fn apply(
     )
 }
 
+/// Apply a transaction whose custody proofs travel in its witness. `None`
+/// for `proofs` replays a block whose witness was pruned after finality: the
+/// validators that finalized it checked the proofs, and the state root
+/// checks the replay. `None` back: `tx` takes no such witness.
+///
+/// # Errors
+///
+/// The [`RegistryError`] of the refused step; the registry is unchanged.
+pub fn apply_with_witness(
+    registry: &mut BudRegistry,
+    signer: &Address,
+    tx: &BudTx,
+    proofs: Option<&[CustodyProof]>,
+    epoch: u64,
+) -> Option<Result<Applied, RegistryError>> {
+    match tx {
+        BudTx::CustodyAnswers { answers, .. } => Some(
+            registry
+                .answer_audits(signer, answers, proofs, epoch)
+                .map(Applied::Proved),
+        ),
+        BudTx::ReclaimHolder { .. } => Some(
+            registry
+                .reclaim_holder(signer, proofs)
+                .map(Applied::Reclaimed),
+        ),
+        _ => None,
+    }
+}
+
 /// Apply one transaction signed by `signer` at `epoch` on `chain_id`,
 /// supplying the active consensus disabled signature profile validator key directory and, for
 /// `BindNft`, the chain-verified owner of the referenced NFT id.
@@ -493,6 +864,26 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::ReclaimShare { object, proofs } => registry
             .reclaim(&signer, &object, &proofs)
             .map(Applied::Reclaimed),
+        BudTx::CustodyAckEpoch { epoch, except } => registry
+            .ack_epoch(&signer, epoch, except)
+            .map(Applied::EpochAcked),
+        // Their proofs are in the witness: the executor hands them over
+        // through [`apply_with_witness`].
+        BudTx::CustodyAnswers { .. } | BudTx::ReclaimHolder { .. } => Err(RegistryError::BadProof),
+        BudTx::RequestAudit {
+            object,
+            segment,
+            max_fee,
+        } => {
+            let fee = registry.request_fee(&object, segment)?;
+            if fee > max_fee {
+                return Err(RegistryError::BadRecord(
+                    "the audit costs more than the signed bound",
+                ));
+            }
+            registry.request_audit(&object, segment)?;
+            Ok(Applied::AuditRequested(fee))
+        }
         BudTx::BindNft { nft, object } => {
             // A reference to another account's public object pays its
             // share into that object's endowment.
@@ -530,6 +921,7 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::RenewObject {
             object,
             extra_epochs,
+            ..
         } => registry.renew(&object, extra_epochs).map(Applied::Renewed),
         BudTx::DeclineContent { content } => registry
             .decline(signer, &content, epoch)
@@ -587,6 +979,9 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::SetCatalog { tag, object } => registry
             .set_catalog(tag, signer, &object, epoch)
             .map(|()| Applied::CatalogSet),
+        BudTx::SetPointer { tag, object, prev } => registry
+            .set_pointer(tag, signer, &object, prev, epoch)
+            .map(|()| Applied::PointerSet),
         BudTx::RegisterBoardKey { kem_public, lane } => registry
             .register_board_key(signer, lane, kem_public)
             .map(|()| Applied::BoardKeySeated),
@@ -671,6 +1066,23 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         } => registry
             .register_map(signer, record, &bases, &parts, epoch, lifetime_epochs)
             .map(Applied::Registered),
+        BudTx::RegisterFilm {
+            record,
+            sources,
+            head,
+            lifetime_epochs,
+            ..
+        } => registry
+            .register_film(signer, record, &sources, &head, epoch, lifetime_epochs)
+            .map(Applied::Registered),
+        BudTx::RegisterOuter {
+            record,
+            outer_of,
+            parity,
+            ..
+        } => registry
+            .register_outer(signer, &outer_of, parity, record, epoch)
+            .map(Applied::Registered),
         BudTx::RegisterPartyRecord {
             session_id,
             parties,
@@ -707,6 +1119,108 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::LeavePartyRecord { record } => registry
             .leave_party_record(&signer, &record)
             .map(|()| Applied::PartyMoved),
+        BudTx::RegisterVolume {
+            record,
+            members,
+            lifetime_epochs,
+            ..
+        } => registry
+            .register_volume(signer, record, members, epoch, lifetime_epochs)
+            .map(Applied::Registered),
+        BudTx::DeleteMember { volume, member } => registry
+            .delete_member(&volume, &signer, &member)
+            .map(|()| Applied::MemberMoved),
+        BudTx::BindMemberNft {
+            nft,
+            volume,
+            member,
+        } => registry
+            .bind_member_nft(nft, signer, verified_nft_owner, &volume, &member)
+            .map(|()| Applied::MemberMoved),
+        // The NFT is minted first, so the executor runs it as a bind.
+        BudTx::MintMemberNft { .. } => Err(RegistryError::NotAuthorized),
+        BudTx::CompactVolume {
+            old,
+            record,
+            members,
+            leaves,
+            ..
+        } => registry
+            .compact_volume(signer, &old, record, members, &leaves, epoch)
+            .map(Applied::Registered),
+        BudTx::ContinueCompaction { old, leaves } => registry
+            .continue_compaction(&signer, &old, &leaves)
+            .map(|()| Applied::MemberMoved),
+        BudTx::OpenUploadTicket { terms, nonce } => registry
+            .open_ticket(signer, nonce, terms, epoch)
+            .map(|id| Applied::TicketOpened(id, terms.max_fee)),
+        BudTx::CloseUploadTicket { ticket, claim, .. } => registry
+            .close_ticket(&signer, &ticket, claim)
+            .map(Applied::TicketClosed),
+        BudTx::ReencodeObject { old, new, max_bond } => {
+            if registry.reencode_quote(&signer, &old, &new)?.bond > max_bond {
+                return Err(RegistryError::Reencode(
+                    "the bond is above the signed bound",
+                ));
+            }
+            registry
+                .reencode_object(signer, &old, &new)
+                .map(Applied::ReencodeLocked)
+        }
+        BudTx::VoteReencode { old, new, accept } => registry
+            .vote_reencode(&signer, &old, &new, accept)
+            .map(|()| Applied::ReencodeVoted),
+        BudTx::ChallengeReencode { old, max_deposit } => {
+            if registry.challenge_deposit(&old)? > max_deposit {
+                return Err(RegistryError::Reencode(
+                    "the deposit is above the signed bound",
+                ));
+            }
+            registry
+                .challenge_reencode(signer, &old)
+                .map(Applied::ReencodeLocked)
+        }
+        BudTx::ReencodeSealed { old, new } => registry
+            .reencode_sealed(&signer, &old, &new)
+            .map(|()| Applied::SealedReencoded),
+        BudTx::RollbackReencode { old } => registry
+            .rollback_reencode(&signer, &old)
+            .map(|()| Applied::SealedReencoded),
+        BudTx::RegisterTicketKeys {
+            season,
+            keys,
+            proofs,
+        } => registry
+            .register_ticket_keys((chain_id, epoch), &signer, season, keys, &proofs)
+            .map(|()| Applied::TicketStep),
+        BudTx::VoteTicketPrice {
+            price,
+            stake,
+            electorate,
+        } => registry
+            .vote_ticket_price(signer, price, (stake, electorate), epoch)
+            .map(|()| Applied::TicketStep),
+        BudTx::BuyTickets {
+            season,
+            class,
+            blinded,
+            nonce,
+            ..
+        } => registry
+            .buy_tickets((signer, nonce), (season, class), blinded, epoch)
+            .map(|(id, atoms)| Applied::TicketsBought(id, atoms)),
+        BudTx::AnswerTickets { answers } => registry
+            .answer_tickets(&signer, answers)
+            .map(|()| Applied::TicketStep),
+        BudTx::RegisterSealedVolume { class, record, .. } => registry
+            .register_sealed_volume(signer, class, &record, epoch)
+            .map(|(key, fee)| Applied::SealedVolumeStored(key, fee)),
+        BudTx::MoveSealedNft { next } => registry
+            .move_sealed_nft(signer, next, epoch)
+            .map(|()| Applied::SealedMoved),
+        // The executor checks the history against the NFT registry and marks
+        // the owner itself.
+        BudTx::IssueSealedNft { .. } => Err(RegistryError::NotAuthorized),
     }
 }
 
@@ -737,6 +1251,8 @@ mod tests {
                 record: up.record,
                 lifetime_epochs: 50,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
             key,
         )
@@ -796,7 +1312,8 @@ mod tests {
                 [9; 32],
                 BudTx::RenewObject {
                     object: key,
-                    extra_epochs: 5
+                    extra_epochs: 5,
+                    max_fee: None,
                 },
                 2
             ),

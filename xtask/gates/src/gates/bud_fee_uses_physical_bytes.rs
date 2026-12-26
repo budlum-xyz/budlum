@@ -65,7 +65,7 @@ pub fn run(root: &Path) -> Result<String, String> {
         ));
     }
 
-    let fees_raw = read_rel(root, "src/bud/fees.rs")?;
+    let fees_raw = read_rel(root, "crates/bud-core/src/fees.rs")?;
     let registry_raw = read_rel(root, "src/bud/registry.rs")?;
     let fees_prod = strip_line_comments(strip_cfg_test(&fees_raw));
     let registry_prod = strip_line_comments(strip_cfg_test(&registry_raw));
@@ -89,21 +89,21 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !fees_prod.contains(token) {
             problems.push(format!(
-                "`src/bud/fees.rs` is missing required pricing symbol `{token}`."
+                "`crates/bud-core/src/fees.rs` is missing required pricing symbol `{token}`."
             ));
         }
     }
 
     if !fees_prod.contains("9_500") || !fees_prod.contains("500") {
         problems.push(String::from(
-            "`src/bud/fees.rs` must pin the 95% / 5% Custody Endowment / gateway split (`9_500` / `500` bps).",
+            "`crates/bud-core/src/fees.rs` must pin the 95% / 5% Custody Endowment / gateway split (`9_500` / `500` bps).",
         ));
     }
 
     for float_tok in ["f32", "f64"] {
         if fees_prod.contains(float_tok) {
             problems.push(format!(
-                "`src/bud/fees.rs` contains floating-point type `{float_tok}` in consensus pricing code."
+                "`crates/bud-core/src/fees.rs` contains floating-point type `{float_tok}` in consensus pricing code."
             ));
         }
     }
@@ -181,7 +181,7 @@ pub fn reg() {
     let _ = split_storage_fee();
 }
 ";
-        put("src/bud/fees.rs", clean_fees)?;
+        put("crates/bud-core/src/fees.rs", clean_fees)?;
         put("src/bud/registry.rs", clean_reg)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
@@ -197,7 +197,7 @@ pub fn reg() {
 
         // Canary 2: float in fees.rs must fail.
         put(
-            "src/bud/fees.rs",
+            "crates/bud-core/src/fees.rs",
             &format!("{clean_fees}\npub fn bad() -> f64 {{ 0.0 }}\n"),
         )?;
         if run(&dir).is_ok() {
@@ -206,7 +206,7 @@ pub fn reg() {
 
         // Canary 3: dropping div_ceil must fail.
         put(
-            "src/bud/fees.rs",
+            "crates/bud-core/src/fees.rs",
             &clean_fees.replace("div_ceil", "wrapping_div"),
         )?;
         if run(&dir).is_ok() {

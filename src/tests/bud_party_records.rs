@@ -404,6 +404,8 @@ fn the_party_record_fuzz_seeds_decode_to_their_transactions() {
                 parts: vec![1],
                 lifetime_epochs: 50,
                 gateway: Some([3; 32]),
+                max_fee: None,
+                ticket: None,
             },
         ),
         (
@@ -595,4 +597,24 @@ fn party_custody_is_open_on_testnet() {
     assert!(crate::network::party::PartyConfig::default()
         .validate()
         .is_ok());
+}
+
+/// A party call is a sealed live chain: its first link is an object a testnet
+/// node reads from the first block on, and only its sender's key opens it.
+#[test]
+fn bud_live_is_open_on_testnet() {
+    use crate::bud::party::chain::{open_link, seal_link, LinkCodec, PartyHead};
+    use crate::bud::party::session::SessionSecret;
+    use crate::bud::{bof1::Flags, live::ACTIVATION, meter::Meter, Object};
+    assert!(ACTIVATION.is_open_at(0));
+    let (secret, id) = (SessionSecret::from_bytes([3; 32]), [1; 32]);
+    let key = secret.sender_key(&id, &[4; 32]);
+    let origin = PartyHead::origin(&id, &[4; 32]).head;
+    let (link, _) = seal_link(b"a word", &key, 0, &origin, [1; 32], LinkCodec::Chosen).unwrap();
+    let object = Object::decode(&link, &mut Meter::for_object(link.len() as u64)).unwrap();
+    assert_eq!(object.validate_testnet(), Ok(()));
+    assert!(object.header.is_sealed() && object.header.flags.has(Flags::LIVE));
+    assert_eq!(object.header.prev_object, Some(origin));
+    assert_eq!(open_link(&link, &key, 0).unwrap(), b"a word");
+    assert!(open_link(&link, &secret.sender_key(&id, &[5; 32]), 0).is_err());
 }

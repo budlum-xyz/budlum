@@ -8,6 +8,7 @@
 //! alone, names each registered part, so a second run registers none twice;
 //! it is removed once every share is delivered.
 
+use super::film::{AtHand, Film};
 use super::{
     check_lifetime, client, parse_key, parse_plan, parse_rpc_u64, rpc_call, write_private, BudTx,
     CatalogEntry, CatalogOp, ContentKey, EntryVisibility, FileSource, FountainError, Lifetime,
@@ -15,14 +16,16 @@ use super::{
 };
 use budlum_core::bud::bof1::Header;
 use budlum_core::bud::composite::{
-    self, key_at, leaf_key, map_over, part_ranges, part_span, BaseViewer, CompositeQuote,
-    CompositeShape, MapChild, ObjectAt, ResumeJournal, SpooledBases, MAP_FANOUT,
+    self, key_at, leaf_key, map_over, part_ranges, BaseViewer, CompositeQuote, CompositeShape,
+    MapChild, ObjectAt, ResumeJournal, SpooledBases, MAP_FANOUT,
 };
 use budlum_core::bud::content_id::{ContentId, ContentIdKind, PublicHasher};
 use budlum_core::bud::limits::Profile;
+use budlum_core::bud::outer::Layout;
 use budlum_core::bud::pipeline::{
-    fresh_sealed_salt, prepare_public_map, prepare_sealed_map, PreparedUpload,
+    fresh_sealed_salt, prepare_public_map, prepare_sealed_map, PreparedUpload, SpacePlan,
 };
+use budlum_core::bud::seal::Padding;
 use budlum_core::bud::segment::Segmentation;
 use budlum_core::bud::stream::{
     fetch_verified_segment, object_stream, view_object_reader, FileRange,
@@ -65,10 +68,16 @@ impl Session {
         sealed: bool,
         lifetime: Lifetime,
     ) -> Result<(Plan, Option<CompositeQuote>), String> {
-        let mut request = json!({ "object_len": 1, "content_len": content_len, "sealed": sealed });
+        let mut request = json!({
+            "object_len": 1,
+            "content_len": content_len,
+            "sealed": sealed,
+            "part_len": self.part_len(sealed)?,
+        });
         let (field, value) = lifetime.request_field();
         if let Some(map) = request.as_object_mut() {
             map.insert(field.to_string(), json!(value));
+            map.insert("class".to_owned(), json!(self.class.name()));
         }
         let answer = self.call("bud_storagePlan", request)?;
         let (plan, limits) = parse_plan(&answer)?;
@@ -382,6 +391,8 @@ fn group_ids(
 struct Laid {
     deliver: Vec<Registered>,
     top: ObjectKey,
+    /// The whole content's id; of a public composite only.
+    id: ContentId,
 }
 
 /// What laying a composite out reads at every step.
@@ -460,7 +471,11 @@ fn lay_composite(
     let top = level.pop().ok_or("no top map")?;
     let key = top.child.key;
     deliver.push(top);
-    Ok(Laid { deliver, top: key })
+    Ok(Laid {
+        deliver,
+        top: key,
+        id: ctx.whole_id,
+    })
 }
 
 /// Level 0 of a composite: every part, registered unless the journal names
@@ -471,7 +486,7 @@ fn lay_parts(
     journal: &mut ResumeJournal,
 ) -> Result<Vec<Registered>, String> {
     let shape = &ctx.shape;
-    let sps = ctx.plan.symbols_per_segment;
+    let sps = ctx.plan.space;
     let mut level: Vec<Registered> = Vec::new();
     for (i, (offset, plen)) in (0u64..).zip(part_ranges(journal.content_len, journal.span)) {
         let part_key = ctx.top_key.map(|k| leaf_key(k, shape, i));
@@ -483,16 +498,30 @@ fn lay_parts(
             _ => {
                 let range = FileRange::open(ctx.file, offset, plen).map_err(|e| e.to_string())?;
                 let salt = part_key.as_ref().map(|_| fresh_sealed_salt());
-                let stream = code_part(&range, part_key.as_ref(), salt, &ctx.limits, sps, s)?;
-                let (record, _) = stream
+                // Each public part may lean on the one before it.
+                let before = level
+                    .last()
+                    .filter(|r| part_key.is_none() && r.child.own)
+                    .and_then(|r| Some((r.child.key, offset.checked_sub(r.child.len)?)));
+                let film = film_part(s, ctx.file, (offset, plen), before)?;
+                let stream = match &film {
+                    Some(film) => film.upload(s, &range, part_key.clone().zip(salt), sps)?,
+                    None => code_part(&range, part_key.as_ref(), salt, &ctx.limits, sps, s)?,
+                };
+                let (record, roots) = stream
                     .record()
                     .map_err(|e| format!("coding part {i}: {e:?}"))?;
                 let key = record.commitment;
-                s.register_and_wait(BudTx::RegisterObject {
-                    record,
-                    lifetime_epochs: ctx.plan.lifetime_epochs,
-                    gateway: None,
-                })?;
+                let (tx, _) = s.registration(
+                    &stream,
+                    (&record, &roots),
+                    film.as_ref(),
+                    ctx.plan.lifetime_epochs,
+                )?;
+                if let Some(film) = &film {
+                    film.keep_for(s, &key)?;
+                }
+                s.register_and_wait(tx)?;
                 journal.record(i, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
                 write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;
                 (key, salt)
@@ -535,6 +564,54 @@ fn lay_parts(
     Ok(level)
 }
 
+/// The part of `file` at `offset` as a QR video that may lean on the part
+/// `before` it (its object and where it starts). `None` without a machine,
+/// and for a part that does not come back.
+fn film_part(
+    s: &Session,
+    file: &Path,
+    (offset, len): (u64, u64),
+    before: Option<(ObjectKey, u64)>,
+) -> Result<Option<Film>, String> {
+    let Some(machine) = s.machine()? else {
+        return Ok(None);
+    };
+    let cut = |at: u64, len: u64, what: &str| -> Result<super::TempFile, String> {
+        let path = part_path(s, what);
+        let guard = super::TempFile::new(&path);
+        let mut out = super::create_private(&path)?;
+        let range = FileRange::open(file, at, len).map_err(|e| e.to_string())?;
+        range
+            .reopen()
+            .and_then(|mut r| std::io::copy(&mut r, &mut out))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(guard)
+    };
+    let content = cut(offset, len, "part")?;
+    let mut near = Vec::new();
+    let mut hold = None;
+    if let Some((key, at)) = before {
+        // One that already stands on a full row begins a new one.
+        if let Some(name) = s.stands_for_own(&key)? {
+            hold = Some(cut(at, offset - at, "part-before")?);
+            near.push(AtHand {
+                key,
+                path: part_path(s, "part-before"),
+                name,
+            });
+        }
+    }
+    let film = s.film_of(machine, &part_path(s, "part"), &near);
+    drop(hold);
+    drop(content);
+    film
+}
+
+fn part_path(s: &Session, what: &str) -> std::path::PathBuf {
+    s.state_dir
+        .join(format!(".bud-{what}-{}", std::process::id()))
+}
+
 /// Map `g` at `depth` over `children`, registered unless the journal names
 /// it live; what the next level stands on.
 fn lay_map(
@@ -546,7 +623,7 @@ fn lay_map(
     children: &[MapChild],
 ) -> Result<Registered, String> {
     let shape = &ctx.shape;
-    let sps = ctx.plan.symbols_per_segment;
+    let sps = ctx.plan.space;
     let top = depth == shape.levels;
     let lifetime = ctx
         .plan
@@ -604,6 +681,8 @@ fn lay_map(
             parts: plan_map.parts.clone(),
             lifetime_epochs: lifetime,
             gateway: None,
+            max_fee: None,
+            ticket: None,
         })?;
         journal.record_map(depth, g, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
         write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;
@@ -631,28 +710,118 @@ fn code_part<'a>(
     key: Option<&ContentKey>,
     salt: Option<[u8; 32]>,
     limits: &budlum_core::bud::limits::BudLimits,
-    symbols_per_segment: u32,
+    space: SpacePlan,
     s: &Session,
 ) -> Result<StreamUpload<'a>, String> {
     match (key, salt) {
-        (Some(k), Some(salt)) => StreamUpload::sealed(
-            range,
-            k,
-            salt,
-            &Profile::P0,
-            limits,
-            symbols_per_segment,
-            &s.state_dir,
-        ),
-        _ => StreamUpload::public(
-            range,
-            &Profile::P0,
-            limits,
-            symbols_per_segment,
-            &s.state_dir,
-        ),
+        (Some(k), Some(salt)) => {
+            StreamUpload::sealed(range, k, salt, &Profile::P0, limits, space, &s.state_dir)
+                .and_then(|stream| stream.padded(s.padding))
+        }
+        _ => StreamUpload::public(range, &Profile::P0, limits, space, &s.state_dir),
     }
     .map_err(|e| format!("coding: {e:?}"))
+}
+
+/// A composite upload checked and ready to lay: its price is covered.
+struct Ready {
+    plan: Plan,
+    journal: ResumeJournal,
+    journal_path: std::path::PathBuf,
+    len: u64,
+}
+
+/// Plan the parts and maps of `file`, load the journal of an unfinished run
+/// and check that the wallet covers what is still owed. Nothing is sent.
+fn ready(s: &Session, file: &Path, sealed: bool, lifetime: Lifetime) -> Result<Ready, String> {
+    let source =
+        FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let len = source.content_len();
+    let (plan, quote) = s.plan_composite(len, sealed, lifetime)?;
+    check_lifetime(&plan)?;
+    if !plan.registrable {
+        return Err(format!(
+            "the network holds {} Full custodians of the {} a registration needs",
+            plan.full_holders, plan.needed_holders
+        ));
+    }
+    let max = s.limits()?.max_object_bytes;
+    let span = s.part_len(sealed)?;
+    let quote = quote.ok_or("the node did not price the parts: it predates composite plans")?;
+    println!(
+        "{len} bytes exceed one part ({span} bytes): {} parts under {} level(s) of maps, \
+         {} atoms in all",
+        quote.parts, quote.levels, quote.fee_atoms
+    );
+    let journal_path = ResumeJournal::path_for(file);
+    let journal = ResumeJournal::load(&journal_path, len, span)?.unwrap_or(ResumeJournal {
+        content_len: len,
+        span,
+        parts: Vec::new(),
+        maps: Vec::new(),
+        unpadded: s.padding == Padding::None,
+    });
+    if journal.unpadded != (s.padding == Padding::None) {
+        return Err(format!(
+            "an unfinished upload of this file was padded the other way: rerun as before, or \
+             remove {}",
+            journal_path.display()
+        ));
+    }
+    // The whole is checked before anything is sent; a resumed upload pays
+    // only for the parts still to register (and the maps).
+    let missing = journal.missing().len() as u64;
+    let owed = quote
+        .fee_atoms
+        .saturating_mul(missing.saturating_add(1))
+        .div_ceil(quote.parts.saturating_add(1));
+    // Three rows in 64 are under a twentieth of a full group; a short last
+    // group pays up to a whole segment a row.
+    let owed = match s.outer {
+        Some(rows) => {
+            // Coding and sealing add less than the room a part leaves.
+            let of = |bytes: u64| {
+                Layout::new(bytes.saturating_add(max - span), &Profile::P0, rows)
+                    .and_then(|l| l.parity_len())
+            };
+            let whole = quote.parts.saturating_sub(1);
+            let last = len.saturating_sub(whole.saturating_mul(span));
+            let bytes = of(span)
+                .and_then(|p| p.checked_mul(whole)?.checked_add(of(last)?))
+                .ok_or("the parity is too long")?;
+            let parity = s.plan(bytes, lifetime)?;
+            println!(
+                "and the parity of its parts, fee {} atoms",
+                parity.fee_atoms
+            );
+            owed.saturating_add(parity.fee_atoms)
+        }
+        None => owed,
+    };
+    covers(owed, s.spendable()?)?;
+    Ok(Ready {
+        plan,
+        journal,
+        journal_path,
+        len,
+    })
+}
+
+/// A public file longer than one object as parts under a map, for a door
+/// that lists it itself: registered and delivered when this returns. Run
+/// again, it registers nothing twice.
+pub(super) fn publish_composite(
+    s: &mut Session,
+    file: &Path,
+    lifetime: Lifetime,
+) -> Result<(ContentId, ObjectKey), String> {
+    let mut r = ready(s, file, false, lifetime)?;
+    let laid = lay_composite(s, file, &r.plan, None, &mut r.journal)?;
+    for child in &laid.deliver {
+        deliver_one(s, file, child, r.plan.space)?;
+    }
+    let _ = std::fs::remove_file(&r.journal_path);
+    Ok((laid.id, laid.top))
 }
 
 /// `bud storage put` of a file longer than one object.
@@ -663,41 +832,13 @@ pub(super) fn put_composite(
     name: &str,
     kind: &str,
 ) -> Result<(), String> {
-    let source =
-        FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-    let len = source.content_len();
     let sealed = !how.public;
-    let (plan, quote) = s.plan_composite(len, sealed, how.lifetime)?;
-    check_lifetime(&plan)?;
-    if !plan.registrable {
-        return Err(format!(
-            "the network holds {} Full custodians of the {} a registration needs",
-            plan.full_holders, plan.needed_holders
-        ));
-    }
-    let max = s.limits()?.max_object_bytes;
-    let span = part_span(max, sealed).map_err(|e| e.to_string())?;
-    let quote = quote.ok_or("the node did not price the parts: it predates composite plans")?;
-    println!(
-        "{len} bytes exceed one object ({max} bytes): {} parts under {} level(s) of maps, \
-         {} atoms in all",
-        quote.parts, quote.levels, quote.fee_atoms
-    );
-    let journal_path = ResumeJournal::path_for(file);
-    let mut journal = ResumeJournal::load(&journal_path, len, span)?.unwrap_or(ResumeJournal {
-        content_len: len,
-        span,
-        parts: Vec::new(),
-        maps: Vec::new(),
-    });
-    // The whole is checked before anything is sent; a resumed upload pays
-    // only for the parts still to register (and the maps).
-    let missing = journal.missing().len() as u64;
-    let owed = quote
-        .fee_atoms
-        .saturating_mul(missing.saturating_add(1))
-        .div_ceil(quote.parts.saturating_add(1));
-    covers(owed, s.spendable()?)?;
+    let Ready {
+        plan,
+        mut journal,
+        journal_path,
+        len,
+    } = ready(s, file, sealed, how.lifetime)?;
     let (mut cat, head) = s.load_catalog()?;
     let index = cat.next_index(s.device);
     let top_key = sealed.then(|| s.root.content_key(s.device, index));
@@ -730,7 +871,7 @@ pub(super) fn put_composite(
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
     s.wait_included(&pending)?;
     for r in &laid.deliver {
-        deliver_one(s, file, r, plan.symbols_per_segment)?;
+        deliver_one(s, file, r, plan.space)?;
     }
     s.finish_catalog(&cat_prepared, head)?;
     let _ = std::fs::remove_file(&journal_path);
@@ -747,11 +888,12 @@ pub(super) fn deliver_composite(
     entry: &CatalogEntry,
 ) -> Result<(), String> {
     let sealed = entry.visibility == EntryVisibility::Sealed;
-    let max = s.limits()?.max_object_bytes;
-    let span = part_span(max, sealed).map_err(|e| e.to_string())?;
     let journal_path = ResumeJournal::path_for(file);
-    let mut journal = ResumeJournal::load(&journal_path, entry.len, span)?
+    let mut journal = ResumeJournal::load(&journal_path, entry.len, s.part_len(sealed)?)?
         .ok_or("no unfinished upload of this file: its journal is gone or for another file")?;
+    if journal.unpadded {
+        s.padding = Padding::None;
+    }
     let (plan, _) = s.plan_composite(entry.len, sealed, Lifetime::Epochs(1))?;
     let top_key = sealed.then(|| s.root.content_key(entry.device, entry.index));
     let laid = lay_composite(s, file, &plan, top_key.as_ref(), &mut journal)?;
@@ -763,7 +905,7 @@ pub(super) fn deliver_composite(
         ));
     }
     for r in &laid.deliver {
-        deliver_one(s, file, r, plan.symbols_per_segment)?;
+        deliver_one(s, file, r, plan.space)?;
     }
     let _ = std::fs::remove_file(&journal_path);
     Ok(())
@@ -800,15 +942,16 @@ pub(super) fn renew_to(
     s.register_and_wait(BudTx::RenewObject {
         object: *object,
         extra_epochs: end - expires,
+        max_fee: None,
     })
 }
 
 /// Hand every holder of a registered child its shares.
 fn deliver_one(
-    s: &Session,
+    s: &mut Session,
     file: &Path,
     r: &Registered,
-    symbols_per_segment: u32,
+    space: SpacePlan,
 ) -> Result<(), String> {
     match &r.source {
         Source::Foreign => Ok(()),
@@ -821,12 +964,29 @@ fn deliver_one(
         } => {
             let limits = *s.limits()?;
             let range = FileRange::open(file, *offset, *len).map_err(|e| e.to_string())?;
-            let stream = code_part(&range, key.as_ref(), *salt, &limits, symbols_per_segment, s)?;
+            let film = Film::waiting(s, &r.child.key)?;
+            let stream = match &film {
+                Some(film) => film.upload(s, &range, key.clone().zip(*salt), space)?,
+                None => code_part(&range, key.as_ref(), *salt, &limits, space, s)?,
+            };
             let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
             if record.commitment != r.child.key {
                 return Err("the file no longer rebuilds a part it registered".into());
             }
-            s.deliver_stream(&stream, &r.child.key, &roots)
+            s.deliver_stream(&stream, &r.child.key, &roots)?;
+            if film.is_some() {
+                let _ = std::fs::remove_file(super::film::kept(s, &r.child.key));
+            }
+            // A part keeps its parity like any object; the maps are small
+            // and are what `renew` and `deliver` rebuild from the parts.
+            let answer = s.call(
+                "bud_storageGetObject",
+                json!({ "object": hex::encode(r.child.key) }),
+            )?;
+            match s.outer.or_else(|| super::outer_rows(&answer)) {
+                Some(rows) => s.put_outer(&stream, &record, rows),
+                None => Ok(()),
+            }
         }
     }
 }

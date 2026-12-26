@@ -1074,6 +1074,91 @@ impl RpcServer {
         answer.map_err(bud_refusal)
     }
 
+    /// Forward a volume member's read. A volume this node holds too few
+    /// symbols of is pulled from its holders and the request answered once
+    /// more; content listed on the market is sold through a grant and never
+    /// leaves here.
+    async fn forward_bud_member(
+        &self,
+        method: &str,
+        request: serde_json::Value,
+        volume: Option<[u8; 32]>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let mut answer = self.forward_bud(method, request.clone()).await;
+        if let (Err(e), Some(volume)) = (&answer, volume) {
+            let short = e.message().contains("InsufficientNetworkSymbols")
+                || e.message().contains("SegmentMissing");
+            if short {
+                self.hydrate_bud_object_from_peers(volume).await;
+                answer = self.forward_bud(method, request).await;
+            }
+        }
+        let answer = answer?;
+        let named = serde_json::from_value::<crate::bud::volume_desk::MemberAnswer>(answer.clone());
+        if let Ok(member) = named {
+            let content = crate::bud::ContentId::from_public_digest(
+                member.member.content,
+                u64::from(member.member.row.len),
+            );
+            if self.content_is_listed(content).await {
+                return Err(listed_content_grant_required());
+            }
+        }
+        Ok(answer)
+    }
+
+    /// How this door's methods are answered to a question that came through
+    /// another node: the same methods, without a listener.
+    #[must_use]
+    pub fn answerer(self) -> crate::network::relayed_io::Answerer {
+        let methods: jsonrpsee::Methods = self.into_rpc().into();
+        Arc::new(move |method, params| {
+            let methods = methods.clone();
+            Box::pin(async move {
+                methods
+                    .call::<_, serde_json::Value>(&method, [params])
+                    .await
+                    .map_err(|e| match e {
+                        jsonrpsee::MethodsError::JsonRpc(e) => e.message().to_owned(),
+                        other => other.to_string(),
+                    })
+            })
+        })
+    }
+
+    /// The validators a wallet can seal a question to: those that are active
+    /// and have seated a receive key.
+    async fn people_servers(&self) -> Result<Vec<([u8; 32], Vec<u8>)>, ErrorObjectOwned> {
+        self.chain
+            .chain_read(|chain| {
+                let state = &chain.state;
+                state
+                    .get_active_validators()
+                    .into_iter()
+                    .filter_map(|v| {
+                        let address = *v.address.as_bytes();
+                        state.validator_directory.get(&v.address)?;
+                        let key = state.bud.board_key(&address)?;
+                        Some((address, key.kem_public.clone()))
+                    })
+                    .collect()
+            })
+            .await
+            .ok_or_else(bud_actor_unavailable)
+    }
+
+    /// One of [`crate::bud::lane::rpc::LANE_METHODS`].
+    async fn lane_answer(
+        &self,
+        method: &'static str,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.chain
+            .lane_rpc(method, request)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))
+    }
+
     #[must_use]
     pub fn new(chain: ChainHandle, node: NodeClient) -> Self {
         Self {
@@ -2462,6 +2547,51 @@ fn validator_directory_unavailable() -> ErrorObjectOwned {
         "validator directory unavailable or not initialized for existing validators",
         None::<()>,
     )
+}
+
+/// 32 bytes of hex under `name`.
+pub(crate) fn hex32(params: &serde_json::Value, name: &str) -> Result<[u8; 32], String> {
+    let text = params.get(name).and_then(serde_json::Value::as_str);
+    let mut out = [0; 32];
+    hex::decode_to_slice(text.unwrap_or_default(), &mut out)
+        .map_err(|_| format!("`{name}` is not 32 bytes of hex"))?;
+    Ok(out)
+}
+
+fn bad_params(reason: impl Into<String>) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32602, reason.into(), None::<()>)
+}
+
+/// What a relay or a mailbox could not do.
+fn people_refusal(reason: String) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32050, reason, None::<()>)
+}
+
+/// The key of a meter's next step is due.
+fn meter_due(reason: String) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(-32051, reason, None::<()>)
+}
+
+fn hex_field(
+    params: &serde_json::Value,
+    name: &str,
+    most: usize,
+) -> Result<Vec<u8>, ErrorObjectOwned> {
+    let text = params.get(name).and_then(serde_json::Value::as_str);
+    text.filter(|t| t.len() <= most.saturating_mul(2))
+        .and_then(|t| hex::decode(t).ok())
+        .ok_or_else(|| bad_params(format!("`{name}` is not hex of at most {most} bytes")))
+}
+
+fn u64_field(params: &serde_json::Value, name: &str) -> Result<u64, ErrorObjectOwned> {
+    params
+        .get(name)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| bad_params(format!("missing `{name}`")))
+}
+
+fn hour_field(params: &serde_json::Value) -> Result<u32, ErrorObjectOwned> {
+    u32::try_from(u64_field(params, "hour")?).map_err(|_| bad_params("no such hour"))
 }
 
 fn parse_hex32_field(hex_str: &str, field_name: &str) -> Result<[u8; 32], ErrorObjectOwned> {
@@ -5242,6 +5372,84 @@ impl BudlumApiServer for RpcServer {
         }))
     }
 
+    async fn live_push(
+        &self,
+        stream: String,
+        index: u64,
+        slice_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_livePush")?;
+        let stream = party_hex32(&stream, "stream")?;
+        let slice = party_bytes(&slice_hex, "slice_hex")?;
+        let height = self.chain.get_height().await;
+        let hub = self.node.live().hub();
+        let now = std::time::Instant::now();
+        hub.push(stream, index, slice, (height, false), now)
+            .map_err(|e| party_err(e.to_string()))?;
+        Ok(serde_json::json!({ "viewers": hub.viewers(&stream, now) }))
+    }
+
+    async fn live_end(
+        &self,
+        stream: String,
+        content: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_liveEnd")?;
+        let stream = party_hex32(&stream, "stream")?;
+        let content = party_hex32(&content, "content")?;
+        self.node
+            .live()
+            .hub()
+            .end(&stream, content, std::time::Instant::now())
+            .map_err(|e| party_err(e.to_string()))?;
+        Ok(serde_json::json!({ "ended": true }))
+    }
+
+    async fn live_follow(
+        &self,
+        stream: String,
+        peer: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.require_operator("bud_liveFollow")?;
+        let stream = party_hex32(&stream, "stream")?;
+        let peer: libp2p::PeerId = peer.parse().map_err(|e| party_err(format!("peer: {e}")))?;
+        let height = self.chain.get_height().await;
+        self.node
+            .live()
+            .follow(stream, peer, height)
+            .await
+            .map_err(party_err)?;
+        Ok(serde_json::json!({ "following": true }))
+    }
+
+    async fn live_next(
+        &self,
+        stream: String,
+        viewer: String,
+        after: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let stream = party_hex32(&stream, "stream")?;
+        let viewer: [u8; 16] = party_bytes(&viewer, "viewer")?
+            .try_into()
+            .map_err(|_| party_err("viewer: 16 bytes of hex".into()))?;
+        let batch = self
+            .node
+            .live()
+            .hub()
+            .next(
+                &stream,
+                crate::bud::live_broadcast::Viewer::Client(viewer),
+                after,
+                std::time::Instant::now(),
+            )
+            .map_err(|e| party_err(e.to_string()))?;
+        Ok(serde_json::json!({
+            "first": batch.first,
+            "slices": batch.slices.iter().map(hex::encode).collect::<Vec<_>>(),
+            "content": batch.end.map(hex::encode),
+        }))
+    }
+
     // === B.U.D. Storage RPC implementations ====================
     // This surface keeps temporary grant and reveal operations. Legacy
     // manifest, deal, challenge, and encoding RPCs are not registered.
@@ -6092,6 +6300,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetAddress,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6153,6 +6362,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetPrimary,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6256,6 +6466,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetRecords,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6393,6 +6604,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsCreateOffer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6466,6 +6678,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsBuyName,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6538,6 +6751,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsCancelOffer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6615,6 +6829,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsRegisterSubdomain,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6706,6 +6921,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsRemoveSubdomain,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6774,6 +6990,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetSubdomainContent,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6836,6 +7053,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetContent,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6899,6 +7117,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsSetStorage,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -6964,6 +7183,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsRenew,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -7032,6 +7252,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::BnsTransfer,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -7222,6 +7443,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::NftMint,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -7270,6 +7492,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::NftBurn,
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -7314,6 +7537,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::NftBoost { nft_id, amount },
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -7387,6 +7611,7 @@ impl BudlumApiServer for RpcServer {
             },
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -7434,6 +7659,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiPurchaseData { offer_id },
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -7764,6 +7990,7 @@ impl BudlumApiServer for RpcServer {
             },
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -7821,6 +8048,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::UniversalRelay(ext_tx),
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -8124,6 +8352,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiModelRegister(spec),
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -8325,6 +8554,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiInferenceRequest(req.clone()),
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -8429,6 +8659,7 @@ impl BudlumApiServer for RpcServer {
             tx_type: crate::core::transaction::TransactionType::AiInferenceResult(res),
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -8688,6 +8919,7 @@ impl BudlumApiServer for RpcServer {
             },
             auth_claim: None,
             claim_refs: Vec::new(),
+            custody_proofs: Vec::new(),
             proofs: Vec::new(),
         };
         let tx = self.finish_template(tx).await?;
@@ -9265,6 +9497,20 @@ impl BudlumApiServer for RpcServer {
         self.forward_bud("bud_storageGetCatalog", request).await
     }
 
+    async fn storage_get_pointer(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetPointer", request).await
+    }
+
+    async fn storage_since(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageSince", request).await
+    }
+
     async fn storage_get_board(
         &self,
         request: serde_json::Value,
@@ -9277,6 +9523,20 @@ impl BudlumApiServer for RpcServer {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         self.forward_bud("bud_storageFindBase", request).await
+    }
+
+    async fn storage_find_root(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageFindRoot", request).await
+    }
+
+    async fn storage_offer_traces(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageOfferTraces", request).await
     }
 
     async fn storage_get_retirement(
@@ -9348,6 +9608,43 @@ impl BudlumApiServer for RpcServer {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         self.forward_bud("bud_storageUploadStatus", request).await
+    }
+
+    async fn storage_get_ticket(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageGetTicket", request).await
+    }
+
+    async fn storage_put_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storagePutMember", request).await
+    }
+
+    async fn storage_get_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let volume = parse_hex32_field(
+            request
+                .get("volume")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            "volume",
+        )?;
+        self.forward_bud_member("bud_storageGetMember", request, Some(volume))
+            .await
+    }
+
+    async fn storage_find_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud_member("bud_storageFindMember", request, None)
+            .await
     }
 
     async fn storage_put_symbols(
@@ -9441,6 +9738,249 @@ impl BudlumApiServer for RpcServer {
             "object": hex::encode(object),
             "segment": segment,
         }))
+    }
+
+    async fn lane_submit(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_laneSubmit", request).await
+    }
+
+    async fn lane_owner(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_laneOwner", request).await
+    }
+
+    async fn lane_receipt(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_laneReceipt", request).await
+    }
+
+    async fn lane_hour(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_laneHour", request).await
+    }
+
+    async fn ticket_season(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_ticketSeason", request).await
+    }
+
+    async fn ticket_purchase(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_ticketPurchase", request).await
+    }
+
+    async fn sealed_move(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_sealedMove", request).await
+    }
+
+    async fn public_digest_prefix(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let prefix = request
+            .get("prefix")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::bud::dedup_index::DigestPrefix::parse)
+            .ok_or_else(|| bad_params("`prefix` is five hex digits"))?;
+        let found = self
+            .chain
+            .bud_read(move |registry| registry.public_digests(prefix))
+            .await
+            .ok_or_else(bud_actor_unavailable)?;
+        Ok(found
+            .into_iter()
+            .map(|(digest, object)| {
+                serde_json::json!({
+                    "digest": hex::encode(digest),
+                    "object": hex::encode(object),
+                })
+            })
+            .collect())
+    }
+
+    async fn relayed_servers(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        Ok(self
+            .people_servers()
+            .await?
+            .into_iter()
+            .map(|(address, key)| {
+                serde_json::json!({
+                    "address": hex::encode(address),
+                    "key": hex::encode(key),
+                })
+            })
+            .collect())
+    }
+
+    async fn relayed(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        use crate::bud::relayed::{ASK_SIZES, FREE_ANSWER, LONGEST_ASK, SHORT_ASK};
+        use crate::network::relayed_io::{RelayedRequest, RelayedResponse};
+        let server = hex32(&request, "server").map_err(bad_params)?;
+        let sealed = hex_field(&request, "sealed", LONGEST_ASK)?;
+        if !ASK_SIZES.contains(&sealed.len()) {
+            return Err(bad_params("`sealed` has a length of no sealed question"));
+        }
+        let meter = request.get("meter").and_then(serde_json::Value::as_u64);
+        let people = self.node.people();
+        let charge = |bytes: usize, free: usize| -> Result<(), ErrorObjectOwned> {
+            match meter {
+                Some(meter) => people
+                    .carry(|book| book.carry(meter, bytes as u64))
+                    .map_err(meter_due),
+                None if bytes <= free => Ok(()),
+                None => Err(meter_due("a meter pays for more than a scene".into())),
+            }
+        };
+        charge(sealed.len(), SHORT_ASK)?;
+        match people
+            .send(&self.chain, server, RelayedRequest::Ask(sealed))
+            .await
+        {
+            Ok(RelayedResponse::Answer(answer)) => {
+                charge(answer.len(), FREE_ANSWER)?;
+                Ok(serde_json::json!({ "sealed": hex::encode(answer) }))
+            }
+            Ok(RelayedResponse::Refused(e)) | Err(e) => Err(people_refusal(e)),
+            Ok(RelayedResponse::Kept) => Err(people_refusal("no answer".into())),
+        }
+    }
+
+    async fn mailbox_put(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        use crate::bud::mailbox::{is_envelope, keepers, LONGEST_ENVELOPE};
+        use crate::network::relayed_io::{RelayedRequest, RelayedResponse};
+        let tag = hex32(&request, "tag").map_err(bad_params)?;
+        let envelope = hex_field(&request, "envelope", LONGEST_ENVELOPE)?;
+        if !is_envelope(&envelope) {
+            return Err(bad_params("an envelope has one of three lengths"));
+        }
+        let meter = request
+            .get("meter")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| bad_params("missing `meter`"))?;
+        let people = self.node.people();
+        people
+            .carry(|book| book.carry_mail(meter, envelope.len() as u64))
+            .map_err(meter_due)?;
+        let servers: Vec<[u8; 32]> = self
+            .people_servers()
+            .await?
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect();
+        let sent = keepers(&tag, &servers).into_iter().map(|keeper| {
+            let envelope = envelope.clone();
+            people.send(&self.chain, keeper, RelayedRequest::Mail { tag, envelope })
+        });
+        let kept = futures::future::join_all(sent)
+            .await
+            .into_iter()
+            .filter(|answer| matches!(answer, Ok(RelayedResponse::Kept)))
+            .count();
+        if kept == 0 {
+            return Err(people_refusal("no validator kept the envelope".into()));
+        }
+        Ok(serde_json::json!({ "kept": kept }))
+    }
+
+    async fn meter_open(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let number = u64_field(&request, "owner")?;
+        let seen = self
+            .chain
+            .chain_read(move |chain| {
+                let owner = chain.state.lanes.seat(number)?.owner.clone();
+                let height = chain.chain.len().saturating_sub(1) as u64;
+                Some((owner, height, chain.state.settlement.ldf.final_height))
+            })
+            .await
+            .ok_or_else(bud_actor_unavailable)?;
+        let (owner, height, final_height) =
+            seen.ok_or_else(|| people_refusal("the chain has no such owner".into()))?;
+        self.node
+            .people()
+            .carry(|book| {
+                let bound = book.open_meter(number, &owner, (height, final_height))?;
+                let (carried, paid) = book.account(number).unwrap_or_default();
+                Ok(serde_json::json!({ "bound": bound, "carried": carried, "paid": paid }))
+            })
+            .map_err(people_refusal)
+    }
+
+    async fn meter_pay(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let number = u64_field(&request, "owner")?;
+        let at = u16::try_from(u64_field(&request, "at")?)
+            .map_err(|_| bad_params("a meter has no such step"))?;
+        let key = hex32(&request, "key").map_err(bad_params)?;
+        self.node
+            .people()
+            .carry(|book| {
+                let paid = book.pay(number, at, &key)?;
+                let (carried, _) = book.account(number).unwrap_or_default();
+                Ok(serde_json::json!({ "carried": carried, "paid": paid }))
+            })
+            .map_err(people_refusal)
+    }
+
+    async fn shared_lane_give(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let hour = hour_field(&request)?;
+        let root = hex32(&request, "root").map_err(bad_params)?;
+        let now = self
+            .chain
+            .chain_read(|chain| chain.state.lanes.hours.hour())
+            .await
+            .ok_or_else(bud_actor_unavailable)?;
+        let mut lane = self.node.people().lane().await;
+        lane.as_mut()
+            .ok_or_else(|| people_refusal("this node keeps no shared lane".into()))?
+            .give(hour, root, now)
+            .map_err(people_refusal)?;
+        Ok(serde_json::json!({ "taken": true }))
+    }
+
+    async fn shared_lane_place(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let hour = hour_field(&request)?;
+        let root = hex32(&request, "root").map_err(bad_params)?;
+        let lane = self.node.people().lane().await;
+        let place = lane
+            .as_ref()
+            .ok_or_else(|| people_refusal("this node keeps no shared lane".into()))?
+            .place(hour, &root);
+        Ok(place
+            .as_ref()
+            .map_or(serde_json::Value::Null, bud_lane::net::place_answer))
     }
 
     async fn list_relays(&self) -> Result<serde_json::Value, ErrorObjectOwned> {

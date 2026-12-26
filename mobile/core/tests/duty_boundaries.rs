@@ -9,6 +9,7 @@ use budlum_mobile_core::{
 fn assigned(object: u8, value: u8) -> AssignedShare {
     let symbol = vec![value; 64];
     AssignedShare {
+        segment_path: Vec::new(),
         object: [object; 32],
         segment: 0,
         esi: 7,

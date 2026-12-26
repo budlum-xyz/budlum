@@ -39,7 +39,7 @@ pub(crate) enum Listener {
 pub(crate) enum Effect {
     /// Reads state, or computes from its arguments. Changes nothing.
     Read,
-    /// Hands a signed transaction to the mempool, or returns an unsigned
+    /// Hands a signed transaction or lane message to its pool, or returns an unsigned
     /// transaction template for the caller to sign. State changes only when
     /// a block carries the transaction.
     TxSubmit,
@@ -203,6 +203,10 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_partyCheckArchive", Operator, Read),
     row("bud_partyCallPush", Operator, LocalAdmin),
     row("bud_partyCallNext", Operator, LocalAdmin),
+    row("bud_livePush", Operator, LocalAdmin),
+    row("bud_liveEnd", Operator, LocalAdmin),
+    row("bud_liveFollow", Operator, LocalAdmin),
+    row("bud_liveNext", Public, Read),
     // Refused on every chain until grants ride a block transaction.
     row("bud_bnsResolve", Public, Read),
     row("bud_bnsResolveFull", Public, Read),
@@ -296,8 +300,12 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_storagePrepareBurn", Public, TxSubmit),
     row("bud_storagePrepareRenew", Public, TxSubmit),
     row("bud_storageGetCatalog", Public, Read),
+    row("bud_storageGetPointer", Public, Read),
+    row("bud_storageSince", Public, Read),
     row("bud_storageGetBoard", Public, Read),
     row("bud_storageFindBase", Public, Read),
+    row("bud_storageFindRoot", Public, Read),
+    row("bud_storageOfferTraces", Public, LocalAdmin),
     row("bud_storageGetRetirement", Public, Read),
     row("bud_storageGetSale", Public, Read),
     row("bud_storageResolveLink", Public, Read),
@@ -309,6 +317,25 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_storageUploadAppend", Public, LocalAdmin),
     row("bud_storageUploadFinish", Public, LocalAdmin),
     row("bud_storageUploadStatus", Public, Read),
+    row("bud_storageGetTicket", Public, Read),
+    row("bud_storagePutMember", Public, LocalAdmin),
+    row("bud_storageGetMember", Public, Read),
+    row("bud_storageFindMember", Public, Read),
+    row("bud_laneSubmit", Public, TxSubmit),
+    row("bud_laneOwner", Public, Read),
+    row("bud_laneReceipt", Public, Read),
+    row("bud_laneHour", Public, Read),
+    row("bud_ticketSeason", Public, Read),
+    row("bud_ticketPurchase", Public, Read),
+    row("bud_sealedMove", Public, Read),
+    row("bud_publicDigestPrefix", Public, Read),
+    row("bud_relayedServers", Public, Read),
+    row("bud_relayed", Public, Read),
+    row("bud_mailboxPut", Public, TxSubmit),
+    row("bud_meterOpen", Public, Read),
+    row("bud_meterPay", Public, TxSubmit),
+    row("bud_sharedLaneGive", Public, TxSubmit),
+    row("bud_sharedLanePlace", Public, Read),
     row("bud_listRelays", Public, Read),
     row("bud_listGateways", Public, Read),
     row("bud_getDomainInfo", Public, Read),
@@ -843,7 +870,7 @@ mod tests {
         let mut i = 0;
         while i < lines.len() {
             let head = lines[i].trim();
-            if head == "#[test]" || head == "#[tokio::test]" {
+            if ["#[test]", "#[tokio::test]"].contains(&head) || head.starts_with("#[tokio::test(") {
                 let mut j = i + 1;
                 while j < lines.len()
                     && !lines[j].trim().starts_with("fn ")

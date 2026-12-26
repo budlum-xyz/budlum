@@ -336,6 +336,14 @@ mod tests {
                 ".quality/deny-fuzz.toml",
                 include_str!("../../.quality/deny-fuzz.toml"),
             ),
+            (
+                ".quality/deny-people.toml",
+                include_str!("../../.quality/deny-people.toml"),
+            ),
+            (
+                ".quality/deny-mobile-ffi.toml",
+                include_str!("../../.quality/deny-mobile-ffi.toml"),
+            ),
             ("budzero/deny.toml", include_str!("../../budzero/deny.toml")),
         ] {
             assert!(
@@ -691,7 +699,7 @@ mod tests {
             ("RUSTSEC-2026-0173", "proc-macro-error2"),
             ("RUSTSEC-2026-0374", "basic-toml"),
         ];
-        let locks: [(&str, &str); 18] = [
+        let locks: [(&str, &str); 24] = [
             ("Cargo.lock", include_str!("../../Cargo.lock")),
             (
                 "budzero/Cargo.lock",
@@ -706,8 +714,32 @@ mod tests {
                 include_str!("../../crates/budl/Cargo.lock"),
             ),
             (
+                "crates/bud-client/Cargo.lock",
+                include_str!("../../crates/bud-client/Cargo.lock"),
+            ),
+            (
                 "crates/bud-codec/Cargo.lock",
                 include_str!("../../crates/bud-codec/Cargo.lock"),
+            ),
+            (
+                "crates/bud-core/Cargo.lock",
+                include_str!("../../crates/bud-core/Cargo.lock"),
+            ),
+            (
+                "crates/bud-mix/Cargo.lock",
+                include_str!("../../crates/bud-mix/Cargo.lock"),
+            ),
+            (
+                "crates/bud-origin/Cargo.lock",
+                include_str!("../../crates/bud-origin/Cargo.lock"),
+            ),
+            (
+                "crates/bud-qrv/Cargo.lock",
+                include_str!("../../crates/bud-qrv/Cargo.lock"),
+            ),
+            (
+                "crates/bud-web/Cargo.lock",
+                include_str!("../../crates/bud-web/Cargo.lock"),
             ),
             (
                 "crates/budlum-explorer/Cargo.lock",

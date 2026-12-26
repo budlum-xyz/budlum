@@ -10,7 +10,7 @@
 //! exactly the bases its record's root binds.
 
 use super::*;
-use crate::bud::reference::{map_bases_root, MapRef};
+use crate::bud::reference::map_bases_root;
 
 /// Most parts the cascade deletes at one epoch step.
 const CASCADE_PER_EPOCH: usize = 4_096;
@@ -104,7 +104,7 @@ impl BudRegistry {
 
     /// The key a map registers under for `owner`, and whether the same
     /// record already stands there (nothing new is stored, nothing paid).
-    fn map_key(
+    pub(super) fn map_key(
         &self,
         owner: &Address,
         record: &ObjectRecord,
@@ -170,7 +170,10 @@ impl BudRegistry {
             if !public && !own {
                 return Err(RegistryError::CrossOwnerDependency);
             }
-            let is_map = self.maps.get(base);
+            let is_map = self.maps.get(base).filter(|_| self.is_map(base));
+            if self.volume(base).is_some() {
+                return Err(RegistryError::BadBase("a volume is not a base"));
+            }
             if entry.record.reference.base.is_some() {
                 return Err(RegistryError::BadBase("a derivative is never a map's base"));
             }
@@ -226,7 +229,7 @@ impl BudRegistry {
         lifetime_epochs: u64,
     ) -> Result<Option<Admitted>, RegistryError> {
         check_map_shape(record, bases, parts)?;
-        check_record(record, &self.params)?;
+        check_record(record, &self.params, epoch)?;
         self.check_holders()?;
         if lifetime_epochs == 0 {
             return Err(RegistryError::BadLifetime);
@@ -258,19 +261,14 @@ impl BudRegistry {
         if depth > MAX_MAP_DEPTH {
             return Err(RegistryError::BadBase("maps stand at most three deep"));
         }
-        let schedule = self.params.fee_schedule();
+        let schedule = self.fees_now();
         let storage = storage_fee_for_epochs(
-            FeeRecord::from_rule(record).user_physical_bytes,
+            self.billed(record).user_physical_bytes,
             lifetime_epochs,
             &schedule,
         )
         .map_err(fee_error)?;
-        let mut extensions: u64 = 0;
-        for base in &extend {
-            extensions = extensions
-                .checked_add(self.base_extension_fee(base, expires_at)?)
-                .ok_or(RegistryError::FeeOverflow)?;
-        }
+        let extensions = self.extensions_fee(&extend, expires_at)?;
         let shares = if public {
             self.reference_shares(
                 (record.content_id.len, record.object_len),
@@ -324,7 +322,7 @@ impl BudRegistry {
             .checked_mul(3)
             .map(|b| b.div_ceil(2))
             .ok_or(RegistryError::FeeOverflow)?;
-        let full = storage_fee_for_epochs(weighted, lifetime_epochs, &self.params.fee_schedule())
+        let full = storage_fee_for_epochs(weighted, lifetime_epochs, &self.fees_now())
             .map_err(fee_error)?;
         let share = u64::try_from(
             u128::from(full) * u128::from(self.params.fees.reference_share_ppm) / 1_000_000,
@@ -374,19 +372,25 @@ impl BudRegistry {
         (object_len, content_len): (u64, u64),
         bases: &[ObjectKey],
         lifetime_epochs: u64,
+        class: Durability,
     ) -> Result<MapFees, RegistryError> {
+        let uneven = self.custody_rule_2().then(|| self.uneven_for(class));
         let expires_at = self
             .epoch
             .checked_add(lifetime_epochs)
             .ok_or(RegistryError::LifetimeOverflow)?;
         let storage = storage_fee_for_epochs(
-            FeeRecord::from_layout(object_len, &super::super::limits::Profile::P0)
-                .user_physical_bytes,
+            FeeRecord::from_layout(
+                object_len,
+                &super::super::limits::Profile::P0,
+                uneven.as_ref(),
+            )
+            .user_physical_bytes,
             lifetime_epochs,
-            &self.params.fee_schedule(),
+            &self.fees_now(),
         )
         .map_err(fee_error)?;
-        let mut extensions: u64 = 0;
+        let extensions = self.extensions_fee(bases, expires_at)?;
         let mut owned_len: u64 = 0;
         let mut foreign = Vec::new();
         for base in bases {
@@ -397,11 +401,6 @@ impl BudRegistry {
                 owned_len = owned_len.saturating_add(entry.record.content_id.len);
             } else {
                 foreign.push(*base);
-            }
-            if !self.maps.contains_key(base) {
-                extensions = extensions
-                    .checked_add(self.base_extension_fee(base, expires_at)?)
-                    .ok_or(RegistryError::FeeOverflow)?;
             }
         }
         let reference_share = if public {
@@ -454,9 +453,9 @@ impl BudRegistry {
             shares,
             extend,
         } = admitted;
-        let fee_record = FeeRecord::from_rule(&record);
+        let fee_record = self.billed(&record);
         let endowment = ObjectEndowment::new(fee_record, split_storage_fee(fees.storage));
-        let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
+        let custody = self.new_custody(&record, epoch);
         self.tombstones.remove(&key);
         self.insert_object(
             key,
@@ -465,7 +464,7 @@ impl BudRegistry {
                 owner,
                 references: BTreeSet::new(),
                 expires_at,
-                custody: Custody::new(due),
+                custody,
                 endowment,
                 custody_confirmed: false,
             },
@@ -476,8 +475,8 @@ impl BudRegistry {
                 self.part_of.insert(*base, key);
             }
         }
-        for base in &extend {
-            self.bond_base_lifetime(base, expires_at);
+        for base in self.ending_before(&extend, expires_at) {
+            self.bond_base_lifetime(&base, expires_at);
         }
         for (base, fee) in shares {
             self.deposit_fee(&base, fee);
@@ -584,15 +583,6 @@ impl BudRegistry {
             .all(|(base, d)| self.maps.get(d).is_some_and(|e| e.bases.contains(base)));
         maps_ok && parts_ok && deps_ok
     }
-
-    /// The map field of `record` for `bases`.
-    #[must_use]
-    pub fn map_ref(bases: &[ObjectKey]) -> Option<MapRef> {
-        Some(MapRef {
-            bases_root: map_bases_root(bases),
-            base_count: u16::try_from(bases.len()).ok()?,
-        })
-    }
 }
 
 /// What a map's bases add up to, before its fees.
@@ -623,6 +613,11 @@ fn check_map_shape(
     {
         return Err(RegistryError::BadBase(
             "the bases are 1 to 1024, ascending, and bound by the record",
+        ));
+    }
+    if record.codec == bud_codec::QRV {
+        return Err(RegistryError::BadRecord(
+            "a QR video registers through RegisterFilm",
         ));
     }
     if !strictly_ascending(parts) || parts.iter().any(|p| usize::from(*p) >= bases.len()) {
@@ -686,7 +681,7 @@ mod tests {
         // A map names its bases in its own field only: the sketch a public
         // upload computes for its content does not belong on it.
         record.reference = Default::default();
-        record.reference.map = BudRegistry::map_ref(bases);
+        record.reference.map = crate::bud::reference::MapRef::of(bases);
         record
     }
 

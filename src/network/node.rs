@@ -129,6 +129,15 @@ struct PendingBudSymbolRequest {
     sender: oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
 }
 
+struct PendingRelayedRequest {
+    peer_id: PeerId,
+    sender: oneshot::Sender<Result<crate::network::relayed_io::RelayedResponse, String>>,
+}
+
+struct PendingLiveRequest {
+    peer_id: PeerId,
+    sender: oneshot::Sender<Result<crate::bud::live_broadcast::LiveResponse, String>>,
+}
 struct PendingPartyRequest {
     peer_id: PeerId,
     sender: oneshot::Sender<Result<crate::bud::party::wire::PartyResponse, String>>,
@@ -531,6 +540,10 @@ fn refusal_is_benign_fork_or_lag(error: &str) -> bool {
 /// The gossip topics of the aggregation layer: objects on their way to the
 /// aggregators and the frames the aggregators publish. A node joins them
 /// when it runs the aggregation side of its chain.
+/// How often a node checks the tickets it was sent, all at once, and relays
+/// the lane messages it took.
+const LANE_ROUND: Duration = Duration::from_millis(250);
+
 const AGGREGATION_TOPICS: [&str; 2] = [
     crate::network::protocol::TOPIC_AGG_OBJECT,
     crate::network::protocol::TOPIC_AGG_FRAME,
@@ -725,12 +738,24 @@ pub struct BudlumBehaviour {
     /// `/budlum/witness/1.0.0`: witnesses of a block for a node that
     /// pruned them, checked against the block's `witness_root`.
     witness: request_response::Behaviour<crate::network::witness_protocol::WitnessCodec>,
-    /// `/budlum/bud/symbols/1`: B.U.D. bounded symbol range serving & Merkle verification.
+    /// `/budlum/bud/symbols/2`: B.U.D. bounded symbol range serving & Merkle verification.
     bud_symbols: request_response::Behaviour<crate::network::bud_protocol::BudSymbolsCodec>,
-    /// `/budlum/bud/custody/1`: B.U.D. verified custody share delivery.
+    /// `/budlum/bud/custody/2`: B.U.D. verified custody share delivery.
     bud_custody: request_response::Behaviour<crate::network::bud_protocol::BudCustodyCodec>,
+    /// The relay this node offers, when it offers one.
+    relay: libp2p::swarm::behaviour::toggle::Toggle<libp2p::relay::Behaviour>,
+    /// Being reached, and reaching, through a relay another node offers.
+    relay_client: libp2p::relay::client::Behaviour,
+    /// A direct connection made out of a relayed one.
+    dcutr: libp2p::dcutr::Behaviour,
+    /// Whether anyone can dial this node, asked of its peers.
+    autonat: libp2p::autonat::Behaviour,
     /// `/budlum/bud/party/1`: party sessions, kept by their parties alone.
     bud_party: request_response::Behaviour<crate::network::bud_protocol::BudPartyCodec>,
+    /// `/budlum/bud/live/1`: the slices of live streams, node to node.
+    bud_live: request_response::Behaviour<crate::network::bud_protocol::BudLiveCodec>,
+    bud_relayed: request_response::Behaviour<crate::network::relayed_io::RelayedCodec>,
+    call: request_response::Behaviour<crate::network::call::CallCodec>,
     /// Connection budget: without it a peer can open unbounded connections
     /// and exhaust memory (libp2p resource-management `DoS`, RUSTSEC-2022-0084).
     /// The incoming cap plus the per-peer cap also blunt eclipse attempts: an
@@ -790,7 +815,7 @@ pub enum NodeCommand {
     AdminSentryStatus {
         response: oneshot::Sender<Result<crate::network::sentry::SentryStatus, String>>,
     },
-    /// Fetch and Merkle-verify B.U.D. symbols from a specific custody peer over `/budlum/bud/symbols/1`.
+    /// Fetch and Merkle-verify B.U.D. symbols from a specific custody peer over `/budlum/bud/symbols/2`.
     BudFetchSymbols {
         peer_id: PeerId,
         request: crate::network::bud_protocol::BudSymbolsRequest,
@@ -799,17 +824,38 @@ pub enum NodeCommand {
         response:
             oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
     },
-    /// Push Merkle-verified B.U.D. custody symbols to a validator peer over `/budlum/bud/custody/1`.
+    /// Push Merkle-verified B.U.D. custody symbols to a validator peer over `/budlum/bud/custody/2`.
     BudPushCustody {
         peer_id: PeerId,
         request: crate::network::bud_protocol::BudCustodyRequest,
         response: oneshot::Sender<Result<usize, String>>,
     },
+    /// The relays the validator directory offers now.
+    PartyRelays(Vec<bud_party::relay::RelayPoint>),
     /// Send one party request over `/budlum/bud/party/1`.
     PartyRequest {
         peer_id: PeerId,
         request: crate::bud::party::wire::PartyRequest,
         response: oneshot::Sender<Result<crate::bud::party::wire::PartyResponse, String>>,
+    },
+    /// Ask a node for the next slices of a live stream over
+    /// `/budlum/bud/live/1`.
+    LiveRequest {
+        peer_id: PeerId,
+        request: crate::bud::live_broadcast::LiveRequest,
+        response: oneshot::Sender<Result<crate::bud::live_broadcast::LiveResponse, String>>,
+    },
+    /// Pass a person's sealed question or an envelope to another node over
+    /// `/budlum/bud/relayed/1`.
+    RelayedRequest {
+        peer_id: PeerId,
+        request: crate::network::relayed_io::RelayedRequest,
+        response: oneshot::Sender<Result<crate::network::relayed_io::RelayedResponse, String>>,
+    },
+    /// The answer to a question that came over it: made beside the loop.
+    RelayedReply {
+        channel: request_response::ResponseChannel<crate::network::relayed_io::RelayedResponse>,
+        response: crate::network::relayed_io::RelayedResponse,
     },
 }
 #[derive(Clone)]
@@ -819,8 +865,21 @@ pub struct NodeClient {
     pub peer_count: Arc<AtomicUsize>,
     sync_state: Arc<AtomicUsize>,
     party: Option<Arc<crate::network::party::PartyService>>,
+    live: Arc<crate::network::live::LiveDesk>,
+    people: Arc<crate::network::relayed_io::PeopleDesk>,
 }
 impl NodeClient {
+    /// What this node does for people.
+    #[must_use]
+    pub const fn people(&self) -> &Arc<crate::network::relayed_io::PeopleDesk> {
+        &self.people
+    }
+
+    /// The live streams this node hands out.
+    #[must_use]
+    pub const fn live(&self) -> &Arc<crate::network::live::LiveDesk> {
+        &self.live
+    }
     /// The node's party service, when this node is a validator that keeps
     /// party sessions.
     #[must_use]
@@ -979,7 +1038,7 @@ impl NodeClient {
             .map_err(|e| format!("failed to receive sentry status response: {e}"))?
     }
 
-    /// Fetch and Merkle-verify B.U.D. symbols from `peer_id` over `/budlum/bud/symbols/1`.
+    /// Fetch and Merkle-verify B.U.D. symbols from `peer_id` over `/budlum/bud/symbols/2`.
     ///
     /// # Errors
     ///
@@ -1010,7 +1069,7 @@ impl NodeClient {
             .map_err(|e| format!("failed to receive B.U.D. symbol response: {e}"))?
     }
 
-    /// Push verified B.U.D. custody symbols to `peer_id` over `/budlum/bud/custody/1`.
+    /// Push verified B.U.D. custody symbols to `peer_id` over `/budlum/bud/custody/2`.
     ///
     /// # Errors
     ///
@@ -1070,6 +1129,23 @@ fn handshake_requires_rfc9380_bls_scheme() {
 }
 
 pub const MAX_PEERS: usize = 50;
+
+/// The parties that may wait at a relay this node offers: each holds a
+/// connection, and the node's own peers keep the rest.
+const MAX_RELAY_RESERVATIONS: usize = MAX_PEERS / 4;
+
+/// When a node with party sessions is reached through relays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayUse {
+    /// When its peers cannot dial it.
+    #[default]
+    Auto,
+    /// Whatever its peers say.
+    Always,
+    /// Never.
+    Never,
+}
 pub const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Writes the identity key file. On unix the file is created with mode 0600,
@@ -1288,7 +1364,8 @@ fn plan_sync_headers(
             from,
             final_to,
             fork_recovery: true,
-            max_chunks: 12,
+            // An answer full of lane words holds fewer blocks than it may.
+            max_chunks: 32,
         }
     } else {
         let max_chunks = 4u32;
@@ -1469,12 +1546,27 @@ pub struct Node {
             PeerId,
         ),
     >,
-    /// B.U.D. symbol fetch requests in flight on `/budlum/bud/symbols/1`.
+    /// B.U.D. symbol fetch requests in flight on `/budlum/bud/symbols/2`.
     bud_symbol_requests: HashMap<request_response::OutboundRequestId, PendingBudSymbolRequest>,
-    /// B.U.D. custody push requests in flight on `/budlum/bud/custody/1`.
+    /// B.U.D. custody push requests in flight on `/budlum/bud/custody/2`.
     bud_custody_requests: HashMap<request_response::OutboundRequestId, PendingBudCustodyRequest>,
     /// Party requests in flight on `/budlum/bud/party/1`.
     bud_party_requests: HashMap<request_response::OutboundRequestId, PendingPartyRequest>,
+    /// Live requests in flight on `/budlum/bud/live/1`.
+    bud_live_requests: HashMap<request_response::OutboundRequestId, PendingLiveRequest>,
+    /// Sealed questions passed on and not answered yet.
+    relayed_requests: HashMap<request_response::OutboundRequestId, PendingRelayedRequest>,
+    /// What this node does for people.
+    people: Arc<crate::network::relayed_io::PeopleDesk>,
+    /// The live streams this node hands out.
+    live: Arc<crate::network::live::LiveDesk>,
+    /// The relays this node is reached through, and those it reaches a
+    /// party through.
+    relays: bud_party::relay::RelayKeeper<libp2p::core::transport::ListenerId>,
+    relay_use: RelayUse,
+    /// The peers that hold a reservation at this node: a phone among them
+    /// speaks no other protocol, so it never handshakes.
+    relay_clients: std::collections::HashSet<PeerId>,
     /// The party service of a validator that keeps party sessions.
     pub party: Option<Arc<crate::network::party::PartyService>>,
     /// Per-peer rate and custody stream limits for B.U.D. protocols.
@@ -2311,6 +2403,36 @@ impl Node {
             .report_message_validation_result(id, source, verdict);
     }
 
+    /// A peer sent a key off its chain, or a ticket no board signed. It
+    /// passed the same check before it relayed the message, or skipped it.
+    fn drop_false_lane_peer(&mut self, peer: PeerId) {
+        if self.sentry_shield.is_protected_peer(&peer) {
+            return;
+        }
+        warn!("{peer} sent a false lane message; disconnecting");
+        self.peer_manager_lock().report_invalid_tx(&peer);
+        let _ = self.swarm.disconnect_peer_id(peer);
+    }
+
+    /// One round of the lane pool: false tickets cost their senders the
+    /// connection, and everything new and checked goes out.
+    async fn relay_lanes(&mut self) {
+        let Some(checked) = self.chain.check_lanes().await else {
+            return;
+        };
+        for peer in checked.false_peers {
+            self.drop_false_lane_peer(peer);
+        }
+        if checked.relay.is_empty() {
+            return;
+        }
+        let topic = gossipsub::IdentTopic::new(crate::network::protocol::TOPIC_LANES);
+        let bytes = NetworkMessage::Lanes(checked.relay).to_bytes();
+        if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, bytes) {
+            tracing::debug!("lane messages found no peer: {e}");
+        }
+    }
+
     /// Open a sync round: ask one peer for headers over `/sync`.
     ///
     /// Sync requests go over the peer-bound `request_response` protocol and
@@ -3128,6 +3250,10 @@ impl Node {
                 budlum_topic_score_params(),
             );
         }
+        score_params.topics.insert(
+            gossipsub::IdentTopic::new(crate::network::protocol::TOPIC_LANES).hash(),
+            budlum_topic_score_params(),
+        );
         // The two topics of the aggregation layer, scored like the others.
         for topic in AGGREGATION_TOPICS {
             score_params.topics.insert(
@@ -3149,6 +3275,7 @@ impl Node {
             mdns::tokio::Behaviour,
         >,
         mobile_mode: bool,
+        relay_client: libp2p::relay::client::Behaviour,
     ) -> BudlumBehaviour {
         let kad_store = MemoryStore::new(key.public().to_peer_id());
         // Lightweight Kademlia for mobile
@@ -3211,7 +3338,29 @@ impl Node {
                 StreamProtocol::new(crate::bud::party::wire::PARTY_PROTOCOL),
                 request_response::ProtocolSupport::Full,
             )],
-            req_cfg,
+            req_cfg.clone(),
+        );
+        let bud_live = request_response::Behaviour::new(
+            [(
+                StreamProtocol::new(crate::bud::live_broadcast::LIVE_PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
+            req_cfg.clone(),
+        );
+        let bud_relayed = request_response::Behaviour::new(
+            [(
+                StreamProtocol::new(crate::bud::relayed::RELAYED_PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
+            req_cfg.clone(),
+        );
+        // A packet that is late is of no use: its stream is given up.
+        let call = request_response::Behaviour::new(
+            [(
+                StreamProtocol::new(bud_call::CALL_PROTOCOL),
+                request_response::ProtocolSupport::Full,
+            )],
+            req_cfg.with_request_timeout(Duration::from_millis(bud_call::STALE_MS)),
         );
 
         BudlumBehaviour {
@@ -3229,7 +3378,17 @@ impl Node {
             witness,
             bud_symbols,
             bud_custody,
+            relay: None.into(),
+            relay_client,
+            dcutr: libp2p::dcutr::Behaviour::new(key.public().to_peer_id()),
+            autonat: libp2p::autonat::Behaviour::new(
+                key.public().to_peer_id(),
+                libp2p::autonat::Config::default(),
+            ),
             bud_party,
+            bud_live,
+            bud_relayed,
+            call,
             limits: libp2p::connection_limits::Behaviour::new(
                 libp2p::connection_limits::ConnectionLimits::default()
                     .with_max_established(Some(
@@ -3285,7 +3444,8 @@ impl Node {
         macro_rules! finish_swarm {
             ($builder:expr, $gossipsub:expr) => {
                 $builder
-                    .with_behaviour(|key| {
+                    .with_relay_client((tls::Config::new, noise::Config::new), yamux_config)?
+                    .with_behaviour(|key, relay_client| {
                         #[cfg(feature = "p2p-mdns")]
                         let mdns = if mdns_enabled {
                             Some(mdns::tokio::Behaviour::new(
@@ -3303,6 +3463,7 @@ impl Node {
                                 #[cfg(feature = "p2p-mdns")]
                                 mdns,
                                 mobile_mode,
+                                relay_client,
                             ),
                         )
                     })?
@@ -3390,6 +3551,10 @@ impl Node {
         let (swarm, dns_transport_available) =
             Self::build_swarm(local_key, mdns_enabled, mobile_mode, try_system_dns)?;
         let (command_tx, command_rx) = mpsc::channel(32);
+        let live = Arc::new(crate::network::live::LiveDesk::new(command_tx.clone()));
+        let people = Arc::new(crate::network::relayed_io::PeopleDesk::new(
+            command_tx.clone(),
+        ));
         let peer_manager = Arc::new(Mutex::new(PeerManager::new()));
         let gossip_dedup = Arc::new(Mutex::new(GossipDedup::default()));
         let peer_count = Arc::new(AtomicUsize::new(0));
@@ -3462,6 +3627,13 @@ impl Node {
             bud_symbol_requests: HashMap::new(),
             bud_custody_requests: HashMap::new(),
             bud_party_requests: HashMap::new(),
+            bud_live_requests: HashMap::new(),
+            relayed_requests: HashMap::new(),
+            people,
+            live,
+            relays: bud_party::relay::RelayKeeper::new(peer_id),
+            relay_use: RelayUse::default(),
+            relay_clients: std::collections::HashSet::new(),
             party: None,
             bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter::default(),
             reorg_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3664,12 +3836,114 @@ impl Node {
             me,
             data_root,
             config,
-            self.chain.clone(),
-            self.command_tx.clone(),
-        )?
-        .with_metrics(self.metrics.clone());
+            Arc::new(crate::network::party::NodeParty {
+                chain: self.chain.clone(),
+                net: self.command_tx.clone(),
+                metrics: self.metrics.clone(),
+            }),
+        )?;
         self.party = Some(Arc::new(service));
         Ok(())
+    }
+
+    /// When this node is reached through relays.
+    pub const fn use_relays(&mut self, relay_use: RelayUse) {
+        self.relay_use = relay_use;
+    }
+
+    /// Offer a relay of `capacity_kbps` kilobits a second at `addrs`, the
+    /// addresses the validator's registration names. It joins two parties
+    /// that reach this node and not each other; what passes is encrypted
+    /// between them and is not kept.
+    ///
+    /// # Errors
+    ///
+    /// No capacity, no address, or one that does not parse.
+    pub fn offer_relay(&mut self, addrs: &[String], capacity_kbps: u64) -> Result<(), String> {
+        if capacity_kbps == 0 || addrs.is_empty() {
+            return Err("a relay needs a capacity and its public addresses".into());
+        }
+        let at = addrs
+            .iter()
+            .map(|addr| addr.parse().map_err(|e| format!("relay `{addr}`: {e}")))
+            .collect::<Result<Vec<Multiaddr>, _>>()?;
+        let config = bud_party::relay::server_config(capacity_kbps, MAX_RELAY_RESERVATIONS);
+        self.swarm.behaviour_mut().relay =
+            Some(libp2p::relay::Behaviour::new(self.peer_id, config)).into();
+        // The relay takes reservations once it hears of a public address, so
+        // it has to stand before one is named.
+        for addr in at {
+            self.swarm.add_external_address(addr);
+        }
+        Ok(())
+    }
+
+    /// Takes a line of a call: a seat, or a sealed packet whose copies go to
+    /// the others of the room once the sender's meter has paid for them.
+    fn take_call_line(&mut self, peer: PeerId, line: &bud_call::wire::Line) -> bool {
+        use crate::network::call::Taken;
+        if let bud_call::wire::Line::Join { meter, .. } = line {
+            // A seat is for somebody who pays: the meter was opened here.
+            let known = self.people.carry(|book| Ok(book.account(*meter).is_some()));
+            if known != Ok(true) {
+                return false;
+            }
+        }
+        match self.people.calls.take(peer, line) {
+            Taken::No => false,
+            Taken::Seated => {
+                // A phone in a call speaks no block protocol; it keeps its
+                // connection like one that holds a reservation.
+                self.relay_clients.insert(peer);
+                true
+            }
+            Taken::Copy(copies) => {
+                let bytes = (line.encode().len() * copies.to.len()) as u64;
+                if let Err(e) = self.people.carry(|book| book.carry(copies.meter, bytes)) {
+                    tracing::debug!("a call packet is not carried: {e}");
+                    return false;
+                }
+                for to in copies.to {
+                    self.swarm
+                        .behaviour_mut()
+                        .call
+                        .send_request(&to, line.clone());
+                }
+                true
+            }
+        }
+    }
+
+    /// Whether this node keeps reservations at relays: it has party
+    /// sessions, is not hidden behind sentries, and cannot be dialed.
+    fn needs_relays(&self) -> bool {
+        self.party.is_some()
+            && !self.sentry_shield.is_validator_shielded()
+            && match self.relay_use {
+                RelayUse::Always => true,
+                RelayUse::Never => false,
+                RelayUse::Auto => matches!(
+                    self.swarm.behaviour().autonat.nat_status(),
+                    libp2p::autonat::NatStatus::Private
+                ),
+            }
+    }
+
+    /// Ask for the reservations this node lacks.
+    fn reserve_relays(&mut self) {
+        if !self.needs_relays() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        for (relay, at) in self.relays.wanted(now) {
+            match self.swarm.listen_on(at) {
+                Ok(listener) => self.relays.listening(listener, relay),
+                Err(e) => {
+                    warn!("Cannot be reached through relay {relay}: {e}");
+                    self.relays.refused(relay, now);
+                }
+            }
+        }
     }
 
     /// Configures the sentry-node architecture policy (shielded validator or
@@ -3855,6 +4129,8 @@ impl Node {
             peer_count: self.peer_count.clone(),
             sync_state: self.sync_state.clone(),
             party: self.party.clone(),
+            live: self.live.clone(),
+            people: self.people.clone(),
         }
     }
     /// Listens for TCP and QUIC P2P connections on `0.0.0.0:<port>`.
@@ -4257,6 +4533,10 @@ impl Node {
         info!("Node running...");
         if let Some(party) = self.party.clone() {
             tokio::spawn(party.run_delivery());
+            tokio::spawn(crate::network::party::read_relays(
+                self.chain.clone(),
+                self.command_tx.clone(),
+            ));
         }
 
         // Load durable banned peers
@@ -4292,6 +4572,8 @@ impl Node {
         let mut gc_interval = tokio::time::interval(Duration::from_mins(1));
         let mut sentry_reconnect_interval = tokio::time::interval(Duration::from_secs(5));
         let mut discovery_interval = tokio::time::interval(Duration::from_mins(5));
+        let mut lane_interval = tokio::time::interval(LANE_ROUND);
+        lane_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         discovery_interval.reset();
         // The vote beat. A checkpoint is `finality_checkpoint_interval` blocks
         // away (two on the devnet, about 2.4 s) and an aggregator holds one
@@ -4336,6 +4618,11 @@ impl Node {
                         // manager is read through its recovering helper,
                         // which borrows the whole node.
                         let mut connected_at = std::mem::take(&mut self.peer_connected_at);
+                        for client in &self.relay_clients {
+                            if let Some(at) = connected_at.get_mut(client) {
+                                *at = std::time::Instant::now();
+                            }
+                        }
                         let expired = drain_expired_unhandshaked_peers(
                             &mut connected_at,
                             &self.peer_manager_lock(),
@@ -4380,6 +4667,7 @@ impl Node {
                 }
                 _ = sentry_reconnect_interval.tick() => {
                     self.maintain_sentry_shield_links();
+                    self.reserve_relays();
                 }
                 _ = discovery_interval.tick() => {
                     if self.sentry_policy.role() == crate::network::sentry::SentryRole::ShieldedValidator {
@@ -4409,6 +4697,9 @@ impl Node {
                     // Every node checks its own view, validator or not,
                     // so the health tick runs on a beat of its own.
                     self.state_recovery_tick().await;
+                }
+                _ = lane_interval.tick() => {
+                    self.relay_lanes().await;
                 }
                 _ = finality_interval.tick() => {
                     // Resolve validator address lazily
@@ -5132,6 +5423,20 @@ impl Node {
                                     );
                                 }
                             }
+                            NodeCommand::PartyRelays(offered) => {
+                                let private_ok = self.accept_private_peer_addresses;
+                                self.relays.offer(
+                                    offered
+                                        .into_iter()
+                                        .filter_map(|r| {
+                                            r.without(|a| {
+                                                !advertised_address_is_allowed(a, private_ok)
+                                            })
+                                        })
+                                        .collect(),
+                                );
+                                self.reserve_relays();
+                            }
                             NodeCommand::PartyRequest {
                                 peer_id,
                                 request,
@@ -5150,11 +5455,17 @@ impl Node {
                                         "party request limit reached",
                                     )));
                                 } else {
+                                    // Used only if the peer is not connected.
+                                    let ways = if self.sentry_shield.is_validator_shielded() {
+                                        Vec::new()
+                                    } else {
+                                        self.relays.ways_to(&peer_id)
+                                    };
                                     let req_id = self
                                         .swarm
                                         .behaviour_mut()
                                         .bud_party
-                                        .send_request(&peer_id, request);
+                                        .send_request_with_addresses(&peer_id, request, ways);
                                     self.bud_party_requests.insert(
                                         req_id,
                                         PendingPartyRequest {
@@ -5163,6 +5474,71 @@ impl Node {
                                         },
                                     );
                                 }
+                            }
+                            NodeCommand::LiveRequest {
+                                peer_id,
+                                request,
+                                response,
+                            } => {
+                                self.bud_live_requests
+                                    .retain(|_, pending| !pending.sender.is_closed());
+                                if self.peer_manager_lock().is_banned(&peer_id) {
+                                    let _ = response.send(Err(format!(
+                                        "refused a live request to banned peer {peer_id}"
+                                    )));
+                                } else if self.bud_live_requests.len() >= MAX_INFLIGHT_BUD_REQUESTS
+                                {
+                                    let _ = response
+                                        .send(Err(String::from("live request limit reached")));
+                                } else {
+                                    let req_id = self
+                                        .swarm
+                                        .behaviour_mut()
+                                        .bud_live
+                                        .send_request(&peer_id, request);
+                                    self.bud_live_requests.insert(
+                                        req_id,
+                                        PendingLiveRequest {
+                                            peer_id,
+                                            sender: response,
+                                        },
+                                    );
+                                }
+                            }
+                            NodeCommand::RelayedRequest {
+                                peer_id,
+                                request,
+                                response,
+                            } => {
+                                self.relayed_requests
+                                    .retain(|_, pending| !pending.sender.is_closed());
+                                if self.peer_manager_lock().is_banned(&peer_id) {
+                                    let _ = response
+                                        .send(Err(String::from("the node that answers is banned")));
+                                } else if self.relayed_requests.len() >= MAX_INFLIGHT_BUD_REQUESTS {
+                                    let _ = response
+                                        .send(Err(String::from("too many relayed questions wait")));
+                                } else {
+                                    let id = self
+                                        .swarm
+                                        .behaviour_mut()
+                                        .bud_relayed
+                                        .send_request(&peer_id, request);
+                                    self.relayed_requests.insert(
+                                        id,
+                                        PendingRelayedRequest {
+                                            peer_id,
+                                            sender: response,
+                                        },
+                                    );
+                                }
+                            }
+                            NodeCommand::RelayedReply { channel, response } => {
+                                let _ = self
+                                    .swarm
+                                    .behaviour_mut()
+                                    .bud_relayed
+                                    .send_response(channel, response);
                             }
                             NodeCommand::BudPushCustody {
                                 peer_id,
@@ -5217,8 +5593,13 @@ impl Node {
                         SwarmEvent::ListenerClosed {
                             listener_id,
                             addresses,
-                            reason: Err(err),
+                            reason,
                         } => {
+                            if self.relays.closed(&listener_id, std::time::Instant::now()) {
+                                info!("A relay reservation ended: {reason:?}");
+                                continue;
+                            }
+                            let Err(err) = reason else { continue };
                             warn!(
                                 "Listener {listener_id:?} on {addresses:?} closed with error: {err}"
                             );
@@ -5441,6 +5822,7 @@ impl Node {
                             }
                             if num_established == 0 {
                                 self.peer_connected_at.remove(&peer_id);
+                                self.relay_clients.remove(&peer_id);
                                 self.cert_fetches.retain(|_, (p, _)| *p != peer_id);
                             }
                             // Same treatment: a poisoned lock used to
@@ -5728,7 +6110,7 @@ impl Node {
                                                     }
                                                 }
                                             }
-                                            match self.chain.validate_and_add_block(block.clone()).await {
+                                            match self.chain.validate_and_add_block((*block).clone()).await {
                                                 Ok(()) => {
                                                     info!("Added block #{} to local chain", block.index);
                                                     {
@@ -5873,6 +6255,16 @@ impl Node {
                                                 continue;
                                             }
                                         }
+                                    }
+
+                                    NetworkMessage::Lanes(messages) => {
+                                        // Never passed on as it came: each
+                                        // node relays what it checked itself.
+                                        self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                        if self.chain.submit_lanes(messages, Some(peer_id)).await {
+                                            self.drop_false_lane_peer(peer_id);
+                                        }
+                                        continue;
                                     }
 
                                     NetworkMessage::AggObject { envelope, transaction } => {
@@ -7172,6 +7564,7 @@ impl Node {
                                                                 }
                                                             }
                                                         }
+                                                        blocks.truncate(crate::network::protocol::fits_one_frame(&blocks));
                                                         let response = NetworkMessage::Blocks(blocks);
                                                         let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_bytes());
                                                     }
@@ -8078,6 +8471,38 @@ impl Node {
                                 _ => {}
                             }
                         }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Relay(event)) => {
+                            use libp2p::relay::Event as Relay;
+                            match event {
+                                Relay::ReservationReqAccepted { src_peer_id, .. } => {
+                                    if self.peer_manager_lock().is_banned(&src_peer_id) {
+                                        let _ = self.swarm.disconnect_peer_id(src_peer_id);
+                                    } else {
+                                        self.relay_clients.insert(src_peer_id);
+                                    }
+                                }
+                                Relay::ReservationClosed { src_peer_id }
+                                | Relay::ReservationTimedOut { src_peer_id } => {
+                                    self.relay_clients.remove(&src_peer_id);
+                                }
+                                _ => {}
+                            }
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::RelayClient(
+                            libp2p::relay::client::Event::ReservationReqAccepted {
+                                relay_peer_id,
+                                renewal: false,
+                                ..
+                            },
+                        )) => {
+                            info!("Reached through relay {relay_peer_id}");
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Autonat(
+                            libp2p::autonat::Event::StatusChanged { new, .. },
+                        )) => {
+                            info!("This node's reachability: {new:?}");
+                            self.reserve_relays();
+                        }
                         SwarmEvent::Behaviour(BudlumBehaviourEvent::BudParty(event)) => {
                             match event {
                                 request_response::Event::Message {
@@ -8145,6 +8570,160 @@ impl Node {
                                 }
                                 _ => {}
                             }
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::BudLive(event)) => {
+                            match event {
+                                request_response::Event::Message {
+                                    peer,
+                                    message:
+                                        request_response::Message::Request {
+                                            request, channel, ..
+                                        },
+                                    ..
+                                } => {
+                                    if self.peer_manager_lock().is_banned(&peer) {
+                                        continue;
+                                    }
+                                    let reply = self.live.answer(&peer, &request);
+                                    let _ = self
+                                        .swarm
+                                        .behaviour_mut()
+                                        .bud_live
+                                        .send_response(channel, reply);
+                                }
+                                request_response::Event::Message {
+                                    peer,
+                                    message:
+                                        request_response::Message::Response {
+                                            request_id,
+                                            response,
+                                        },
+                                    ..
+                                } => {
+                                    let Some(PendingLiveRequest { peer_id, sender }) =
+                                        self.bud_live_requests.remove(&request_id)
+                                    else {
+                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        continue;
+                                    };
+                                    if peer_id != peer {
+                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        let _ = sender
+                                            .send(Err(String::from("live answer peer mismatch")));
+                                        continue;
+                                    }
+                                    let _ = sender.send(Ok(response));
+                                }
+                                request_response::Event::OutboundFailure {
+                                    peer,
+                                    request_id,
+                                    error,
+                                    ..
+                                } => {
+                                    if let Some(PendingLiveRequest { sender, .. }) =
+                                        self.bud_live_requests.remove(&request_id)
+                                    {
+                                        let _ = sender.send(Err(format!(
+                                            "live request to {peer} failed: {error:?}"
+                                        )));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::BudRelayed(event)) => {
+                            match event {
+                                request_response::Event::Message {
+                                    peer,
+                                    message:
+                                        request_response::Message::Request {
+                                            request, channel, ..
+                                        },
+                                    ..
+                                } => {
+                                    let allowed = {
+                                        let mut pm = self.peer_manager_lock();
+                                        !pm.is_banned(&peer)
+                                            && pm.is_handshaked(&peer)
+                                            && pm.check_rate_limit(&peer)
+                                    };
+                                    if !allowed {
+                                        continue;
+                                    }
+                                    // The answer may ask the chain, so the
+                                    // loop goes on without it.
+                                    let (people, back) =
+                                        (self.people.clone(), self.command_tx.clone());
+                                    tokio::spawn(async move {
+                                        let response = people.answer(&peer, request).await;
+                                        let _ = back
+                                            .send(NodeCommand::RelayedReply { channel, response })
+                                            .await;
+                                    });
+                                }
+                                request_response::Event::Message {
+                                    peer,
+                                    message:
+                                        request_response::Message::Response {
+                                            request_id,
+                                            response,
+                                        },
+                                    ..
+                                } => {
+                                    let Some(PendingRelayedRequest { peer_id, sender }) =
+                                        self.relayed_requests.remove(&request_id)
+                                    else {
+                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        continue;
+                                    };
+                                    if peer_id != peer {
+                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        let _ = sender.send(Err(String::from(
+                                            "relayed answer peer mismatch",
+                                        )));
+                                        continue;
+                                    }
+                                    let _ = sender.send(Ok(response));
+                                }
+                                request_response::Event::OutboundFailure {
+                                    request_id,
+                                    error,
+                                    ..
+                                } => {
+                                    if let Some(PendingRelayedRequest { sender, .. }) =
+                                        self.relayed_requests.remove(&request_id)
+                                    {
+                                        let _ = sender.send(Err(format!(
+                                            "the node that answers was not reached: {error:?}"
+                                        )));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Call(event)) => {
+                            let request_response::Event::Message {
+                                peer,
+                                message:
+                                    request_response::Message::Request {
+                                        request: line,
+                                        channel,
+                                        ..
+                                    },
+                                ..
+                            } = event
+                            else {
+                                continue;
+                            };
+                            if self.peer_manager_lock().is_banned(&peer) || !self.people.offers() {
+                                continue;
+                            }
+                            let taken = self.take_call_line(peer, &line);
+                            let _ = self
+                                .swarm
+                                .behaviour_mut()
+                                .call
+                                .send_response(channel, taken);
                         }
                         SwarmEvent::Behaviour(BudlumBehaviourEvent::BudCustody(event)) => {
                             use crate::network::bud_protocol::{
@@ -9752,7 +10331,7 @@ mod finality_publish_tests {
                 from: 8,
                 final_to: 28,
                 fork_recovery: true,
-                max_chunks: 12,
+                max_chunks: 32,
             }
         );
         assert_eq!(
@@ -10667,7 +11246,7 @@ mod identity_file_tests {
             .expect("validator produces block 1");
         let expected_hash = block.hash.clone();
         val_client
-            .broadcast("blocks".to_string(), NetworkMessage::Block(block))
+            .broadcast("blocks".to_string(), NetworkMessage::Block(Box::new(block)))
             .await;
 
         // Public follower P receives block #1 via Sentry S without ever connecting to V.

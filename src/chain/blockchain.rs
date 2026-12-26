@@ -254,6 +254,10 @@ pub struct Blockchain {
     /// transactions that use its claims. Set by the aggregator of the node,
     /// taken by `produce_block`.
     pending_block_frame: Option<(crate::aggregation::frame::ClaimFrame, Vec<Transaction>)>,
+    /// Lane messages that wait for a block.
+    lane_pool: crate::bud::lane::pool::LanePool,
+    /// The newest pruned height and the lanes' owners after it.
+    pruned_owners: std::sync::RwLock<Option<(u64, crate::bud::lane::LaneBook)>>,
     /// The aggregation side of this node: the object pool, the frames and
     /// the claimed transactions that wait for a block. `None` until
     /// `enable_aggregator` is called on a chain with the layer on. Node
@@ -298,6 +302,9 @@ pub struct Blockchain {
 /// Heights one finality event looks at for witness pruning: finality
 /// advances by one checkpoint interval at a time, which this covers.
 const WITNESS_PRUNE_WINDOW: u64 = 1024;
+
+/// What a producer puts into its block for the lanes.
+type BlockLanes = (crate::bud::lane::LaneSection, crate::bud::lane::LaneRoots);
 
 /// How many epochs before its lane A era ends a validator is told to hand
 /// over to the next era's key. The handover takes effect at an epoch boundary
@@ -1209,6 +1216,7 @@ impl Blockchain {
         let mut mempool = Mempool::new(mempool_config);
         mempool.sync_scheme_registry(&state.scheme_registry);
         mempool.sync_duty_validators(state.duty_lane_signers_for_chain(chain_id));
+        mempool.sync_full_validators(state.full_duty_signers());
         if let Some(ref store) = storage {
             if let Ok(txs) = store.load_mempool_txs() {
                 let count = txs.len();
@@ -1365,6 +1373,8 @@ impl Blockchain {
             finality_aggregator: None,
             last_seat_participation: None,
             pending_block_frame: None,
+            lane_pool: crate::bud::lane::pool::LanePool::default(),
+            pruned_owners: std::sync::RwLock::default(),
             agg_node: None,
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: None,
@@ -5690,6 +5700,7 @@ impl Blockchain {
             let mut probe = self.mempool.clone();
             probe.sync_scheme_registry(&self.state.scheme_registry);
             probe.sync_duty_validators(self.active_duty_validators());
+            probe.sync_full_validators(self.state.full_duty_signers());
             if let Err(err) = probe.add_transaction(tx.clone()) {
                 let reason = match err {
                     crate::mempool::pool::MempoolError::PoolFull => "pool_full",
@@ -6011,7 +6022,7 @@ impl Blockchain {
     /// The JSON bytes one transaction takes in a block, separator included:
     /// the measure the block size limit of consensus uses.
     fn transaction_block_bytes(tx: &Transaction) -> usize {
-        serde_json::to_vec(tx).map_or(usize::MAX, |bytes| bytes.len().saturating_add(1))
+        tx.block_bytes()
     }
 
     /// The transaction byte budget of a block: the block size limit less
@@ -6147,8 +6158,7 @@ impl Blockchain {
                 // between array entries. An unserializable transaction can
                 // never enter a valid block; treat it as infinitely large
                 // here and let the discard scan below deal with it.
-                let tx_bytes = serde_json::to_vec(tx)
-                    .map_or(usize::MAX, |bytes| bytes.len().saturating_add(1));
+                let tx_bytes = tx.block_bytes();
                 if block_bytes.saturating_add(tx_bytes) > tx_byte_budget {
                     continue;
                 }
@@ -6240,22 +6250,6 @@ impl Blockchain {
         state.refresh_poa_admissions(block.index);
     }
 
-    /// Epoch-close liveness observation, as a pure state transition.
-    ///
-    /// This used to run in `produce_block` / block-import **after** the block
-    /// Was already committed, mutating `self.state.liveness` outside the replay
-    /// Path. `liveness.root` is part of `calculate_state_root`, so the
-    /// Producer's state diverged from any state rebuilt by replaying the same
-    /// Blocks: the node could not even re-validate its own chain, and the first
-    /// Reorg failed with "Candidate state root mismatch" at the block right
-    /// After an epoch boundary (liveness/fork-choice split).
-    ///
-    /// Deriving it here, from `(state, block, preceding_chain)` only, makes the
-    /// Effect reproducible by every replay path.
-    /// item 8: at each epoch boundary the closing epoch is paid from
-    /// the validation reward pool, when the chain's profile has one. Runs in
-    /// the block transition, so every node pays the same validators the same
-    /// amounts.
     /// The schedule this block may pay from, if any.
     ///
     /// Both conditions have to hold, and neither implies the other: the
@@ -6277,6 +6271,10 @@ impl Blockchain {
         crate::core::chain_config::reward_pool_for_chain_id(chain_id)
     }
 
+    /// At each epoch boundary the closing epoch is paid from
+    /// the validation reward pool, when the chain's profile has one. Runs in
+    /// the block transition, so every node pays the same validators the same
+    /// amounts.
     fn apply_epoch_reward_pool(state: &mut AccountState, block: &Block) {
         // The flag is read from consensus state so a replay and a peer gate
         // identically.
@@ -6292,6 +6290,18 @@ impl Blockchain {
         crate::tokenomics::reward_pool::pay_epoch(state, &schedule, closed_epoch, block.chain_id);
     }
 
+    /// Epoch-close liveness observation, as a pure state transition.
+    ///
+    /// This used to run in `produce_block` / block-import **after** the block
+    /// Was already committed, mutating `self.state.liveness` outside the replay
+    /// Path. `liveness.root` is part of `calculate_state_root`, so the
+    /// Producer's state diverged from any state rebuilt by replaying the same
+    /// Blocks: the node could not even re-validate its own chain, and the first
+    /// Reorg failed with "Candidate state root mismatch" at the block right
+    /// After an epoch boundary (liveness/fork-choice split).
+    ///
+    /// Deriving it here, from `(state, block, preceding_chain)` only, makes the
+    /// Effect reproducible by every replay path.
     fn apply_epoch_close_liveness(
         state: &mut AccountState,
         block: &Block,
@@ -6331,10 +6341,18 @@ impl Blockchain {
             })
             .copied()
             .collect();
+        // A checkpoint's certificate lands some blocks after it, so the epoch
+        // before the closing one counts as well.
+        let since = block.index.saturating_sub(epoch_length.saturating_mul(2));
+        let ldf = &state.settlement.ldf;
         let suspended = state.liveness.record_epoch(
             closed_epoch,
             &expected,
-            |addr| participated.contains(addr),
+            |addr| {
+                // A small stake may go many epochs without a slot, so a
+                // signature the chain counted is a proof of presence too.
+                participated.contains(addr) || ldf.signed_since(&addr.0, since)
+            },
             &params,
         );
 
@@ -6514,6 +6532,11 @@ impl Blockchain {
         if !witness_pruned && block.carries_pruned_lock() {
             return Err("the block lock carries no signature".into());
         }
+        // The words of the lanes are a witness of their own: only a block
+        // this node pruned, or one a certificate covers, may lack them.
+        if !witness_pruned && block.lane_section_is_cut() {
+            return Err("the block carries no lane words".into());
+        }
         BlockBudget::new()
             .charge(Section::Witness, block.witness_section_bytes())
             .map_err(|_| {
@@ -6656,6 +6679,105 @@ impl Blockchain {
         preceding_chain: &[Block],
         aggregation: &crate::aggregation::params::AggParams,
     ) -> Result<(AccountState, Vec<DomainId>), String> {
+        let (state, unfrozen, _) =
+            Self::transition(base_state, block, preceding_chain, aggregation, None)?;
+        Ok((state, unfrozen))
+    }
+
+    /// Where `block` stands, as its lane messages are read: the final height
+    /// is the one its parent's state knows.
+    fn lane_place(
+        base_state: &AccountState,
+        block: &Block,
+    ) -> Result<crate::bud::lane::Place, String> {
+        let mut parent = [0u8; 32];
+        hex::decode_to_slice(&block.previous_hash, &mut parent)
+            .map_err(|e| format!("the parent hash is no hash: {e}"))?;
+        Ok(crate::bud::lane::Place {
+            chain_id: block.chain_id,
+            height: block.index,
+            parent,
+            final_height: base_state.settlement.ldf.final_height,
+        })
+    }
+
+    /// The place of the block after the tip.
+    fn next_lane_place(&self) -> crate::bud::lane::Place {
+        let mut parent = [0u8; 32];
+        if let Some(tip) = self.chain.last() {
+            // A tip without a hash is refused before it is one.
+            let _ = hex::decode_to_slice(&tip.hash, &mut parent);
+        }
+        crate::bud::lane::Place {
+            chain_id: self.chain_id,
+            height: self.chain.len() as u64,
+            parent,
+            final_height: self.state.settlement.ldf.final_height,
+        }
+    }
+
+    /// Takes lane messages from a peer or from this node's own door.
+    pub fn submit_lane_messages(
+        &mut self,
+        messages: &[crate::bud::lane::Message],
+        from: crate::bud::lane::pool::Source,
+    ) -> Vec<crate::bud::lane::pool::Admission> {
+        let place = self.next_lane_place();
+        messages
+            .iter()
+            .map(|message| self.lane_pool.submit(&self.state, message, &place, from))
+            .collect()
+    }
+
+    /// Checks the tickets that wait and returns what may be relayed.
+    pub fn check_lane_pool(&mut self) -> crate::bud::lane::pool::Checked {
+        let place = self.next_lane_place();
+        self.lane_pool.check(&self.state, &place)
+    }
+
+    /// The lane section of a block, after its transactions: a producer that
+    /// passes an `offer` gets the section of what could stand, everyone else
+    /// checks the one the block carries against its header.
+    fn apply_block_lanes(
+        base_state: &AccountState,
+        state: &mut AccountState,
+        block: &Block,
+        offer: Option<&crate::execution::lanes::LaneOffer>,
+    ) -> Result<Option<BlockLanes>, String> {
+        use crate::execution::lanes::{apply_section, build_section, lanes_on};
+        if !lanes_on(base_state, block.index) {
+            return if block.lanes.is_none() && block.lane_section.is_none() {
+                Ok(None)
+            } else {
+                Err("the block carries lanes before they open".into())
+            };
+        }
+        let place = Self::lane_place(base_state, block)?;
+        if let Some(offer) = offer {
+            return build_section(state, offer, &place)
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
+        let (Some(said), Some(section)) = (&block.lanes, &block.lane_section) else {
+            return Err("the block carries no lanes".into());
+        };
+        let roots = apply_section(state, section, said, &place).map_err(|e| e.to_string())?;
+        if roots == *said {
+            Ok(None)
+        } else {
+            Err("the block's lanes do not come to the roots of its header".into())
+        }
+    }
+
+    /// The `(state, block) -> state` transition. With an `offer` the lane
+    /// section is built, not checked, and returned.
+    fn transition(
+        base_state: &AccountState,
+        block: &Block,
+        preceding_chain: &[Block],
+        aggregation: &crate::aggregation::params::AggParams,
+        offer: Option<&crate::execution::lanes::LaneOffer>,
+    ) -> Result<(AccountState, Vec<DomainId>, Option<BlockLanes>), String> {
         // The claim fees of the block: who pays, which transaction fails and
         // who is paid. Empty for a block without a claim frame.
         let claim_fees = crate::aggregation::chain::settlement_of_with_accounts(
@@ -6676,8 +6798,13 @@ impl Blockchain {
             &block.transactions,
             block.producer.as_ref(),
             &claim_fees,
+            // Every caller checked the witnesses of a block that carries
+            // them; a block without them is one this node pruned or a
+            // certificate covers.
+            true,
         )
         .map_err(|e| format!("Failed to apply block: {e}"))?;
+        let lanes = Self::apply_block_lanes(base_state, &mut next_state, block, offer)?;
         Self::apply_hcle_reveal(&mut next_state, block)?;
         Self::apply_system_effects(&mut next_state, block);
         Self::apply_block_slashing_reports_in_state(&mut next_state, block)?;
@@ -6779,7 +6906,7 @@ impl Blockchain {
         // Fee settlement has a single authority: Executor::apply_block_checked
         // Credits the producer exactly once with flat fee, metabolic burn.
 
-        Ok((next_state, unfrozen))
+        Ok((next_state, unfrozen, lanes))
     }
 
     fn apply_bridge_sweep_to_state(
@@ -6890,11 +7017,19 @@ impl Blockchain {
         let frame_bytes = pending_frame.as_ref().map_or(0, |(frame, _)| {
             crate::aggregation::chain::frame_block_bytes(frame)
         });
+        // Lane messages that wait keep up to half of the body.
+        let mut lane_offer = if crate::execution::lanes::lanes_on(&self.state, index) {
+            let place = self.next_lane_place();
+            self.lane_pool.offer(&self.state, &place)
+        } else {
+            crate::execution::lanes::LaneOffer::default()
+        };
+        lane_offer.room = lane_offer.body_bytes();
         let (valid_txs, frame_taken) = self.collect_block_transactions(
             block_timestamp,
             &previous_hash,
             frame_txs,
-            frame_bytes,
+            frame_bytes.saturating_add(lane_offer.body_bytes()),
         );
         let mut block = Block::new_with_chain_id(index, previous_hash, valid_txs, self.chain_id);
         if let (false, Some((frame, _))) = (frame_taken, pending_frame.as_ref()) {
@@ -6970,9 +7105,8 @@ impl Blockchain {
                     .as_ref()
                     .map_or(0, crate::aggregation::chain::frame_block_bytes),
             )
-            .saturating_sub(
-                serde_json::to_vec(&block.transactions).map_or(usize::MAX, |b| b.len()),
-            );
+            .saturating_sub(serde_json::to_vec(&block.transactions).map_or(usize::MAX, |b| b.len()))
+            .saturating_sub(lane_offer.body_bytes());
         // An entry above the per-entry ceiling can never be embedded in any
         // block, so keeping it would only hold a queue slot forever. Admission
         // (`submit_slashing_evidence`) already refuses those; this sweep only
@@ -7148,13 +7282,17 @@ impl Blockchain {
         }
 
         let ai_outcomes_before = self.state.ai_registry.outcomes.len();
-        let (mut committed_state, unfrozen_domains) = match Self::apply_block_effects_with_unfreezes(
+        let (mut committed_state, unfrozen_domains) = match Self::transition(
             &self.state,
             &block,
             &self.chain,
             &self.aggregation_params(),
+            Some(&lane_offer),
         ) {
-            Ok(res) => res,
+            Ok((state, unfrozen, lanes)) => {
+                (block.lane_section, block.lanes) = lanes.unzip();
+                (state, unfrozen)
+            }
             Err(error) => {
                 tracing::warn!("Local block effects failed: {error}");
                 return None;
@@ -7311,6 +7449,8 @@ impl Blockchain {
         );
         self.mempool
             .sync_duty_validators(self.active_duty_validators());
+        self.mempool
+            .sync_full_validators(self.state.full_duty_signers());
         self.emit_chain_metrics();
         self.emit_tx_processed(block.transactions.len() as u64);
         self.emit_applied_tx_metrics(&block.transactions, ai_outcomes_before);
@@ -7334,6 +7474,8 @@ impl Blockchain {
             .sync_scheme_registry(&self.state.scheme_registry);
         self.mempool
             .sync_duty_validators(self.active_duty_validators());
+        self.mempool
+            .sync_full_validators(self.state.full_duty_signers());
         self.mempool
             .add_transaction(transaction.clone())
             .map_err(|e| format!("Mempool error: {e:?}"))?;
@@ -7371,6 +7513,8 @@ impl Blockchain {
             .sync_scheme_registry(&self.state.scheme_registry);
         self.mempool
             .sync_duty_validators(self.active_duty_validators());
+        self.mempool
+            .sync_full_validators(self.state.full_duty_signers());
         self.mempool.add_transaction_bundle(transactions.clone())?;
         if let Some(ref store) = self.storage {
             for transaction in &transactions {
@@ -7585,11 +7729,12 @@ impl Blockchain {
         for block in blocks {
             let pruned = block.witness_is_stripped();
             let index = block.index;
+            let owners = block.lane_section.as_ref().and_then(|s| s.owners.clone());
             self.validate_and_add_block_with(block, pruned)?;
             if pruned {
                 if let Some(store) = &self.storage {
                     store
-                        .prune_block_witnesses(index)
+                        .prune_block_witnesses(index, owners)
                         .map_err(|e| format!("cannot mark block {index} as pruned: {e}"))?;
                 }
             }
@@ -7636,7 +7781,55 @@ impl Blockchain {
     ///
     /// Returns the heights pruned now.
     /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    pub fn prune_released_witnesses(&self, retention_blocks: u64, window: u64) -> Vec<u64> {
+    fn pruned_lane_owners(&self) -> Option<(u64, crate::bud::lane::LaneBook)> {
+        if let Some(known) = self.pruned_owners.read().ok().and_then(|k| k.clone()) {
+            return Some(known);
+        }
+        self.chain.iter().rev().find_map(|block| {
+            let owners = block.lane_section.as_ref()?.owners.as_ref()?;
+            Some((block.index, owners.clone()))
+        })
+    }
+
+    /// The owners as the block at `height` left them, walked from those of an
+    /// earlier pruned block or from none. `None` while no block carried
+    /// lanes.
+    fn lane_owners_at(
+        &self,
+        before: Option<&(u64, crate::bud::lane::LaneBook)>,
+        height: u64,
+    ) -> Result<Option<crate::bud::lane::LaneBook>, String> {
+        let (from, mut book) = before.cloned().unwrap_or_default();
+        let mut carried = before.is_some();
+        for at in from.saturating_add(1)..=height {
+            let block = usize::try_from(at)
+                .ok()
+                .and_then(|at| self.chain.get(at))
+                .ok_or_else(|| format!("block {at} is not here"))?;
+            let (Some(roots), Some(section)) = (&block.lanes, &block.lane_section) else {
+                continue;
+            };
+            let mut parent = [0u8; 32];
+            hex::decode_to_slice(&block.previous_hash, &mut parent)
+                .map_err(|e| format!("the parent of block {at} has no hash: {e}"))?;
+            let place = crate::bud::lane::Place {
+                chain_id: block.chain_id,
+                height: at,
+                parent,
+                final_height: at,
+            };
+            book.replay(section, roots.lane_root, &place)
+                .map_err(|e| format!("the lanes of block {at}: {e}"))?;
+            if at == height && book.root(block.chain_id) != roots.state_root {
+                return Err(format!("the lanes of block {at} come to another root"));
+            }
+            carried = true;
+        }
+        Ok(carried.then_some(book))
+    }
+
+    /// Prune the witnesses the Pul-Lite rule releases.
+    fn prune_released_witnesses(&self, retention_blocks: u64, window: u64) -> Vec<u64> {
         use crate::persistence::witness_retention::{may_prune, NodeKind};
         let (Some(store), Some(pm)) = (&self.storage, &self.pruning_manager) else {
             return Vec::new();
@@ -7651,14 +7844,47 @@ impl Blockchain {
         let bound = self
             .finalized_height
             .min(tip.saturating_sub(retention_blocks));
-        let mut pruned = Vec::new();
-        for height in bound.saturating_sub(window).max(1)..=bound {
-            if may_prune(kind, height, self.finalized_height, tip, retention_blocks)
-                && store.prune_block_witnesses(height).unwrap_or(false)
-            {
+        let mut heights: Vec<u64> = (bound.saturating_sub(window).max(1)..=bound)
+            .filter(|height| {
+                may_prune(kind, *height, self.finalized_height, tip, retention_blocks)
+                    && !store.is_witness_pruned(*height).unwrap_or(true)
+            })
+            .collect();
+        // The newest one goes first and takes the owners' keys with it: a
+        // node that stops halfway still finds the words of every block below
+        // the last one that says what they came to.
+        let Some(newest) = heights.pop() else {
+            return Vec::new();
+        };
+        let before = self.pruned_lane_owners();
+        let owners = match self.lane_owners_at(before.as_ref(), newest) {
+            Ok(owners) => owners,
+            Err(error) => {
+                tracing::warn!("no witness pruned: {error}");
+                return Vec::new();
+            }
+        };
+        if !store
+            .prune_block_witnesses(newest, owners.clone())
+            .unwrap_or(false)
+        {
+            return Vec::new();
+        }
+        let mut pruned = vec![newest];
+        for height in heights.into_iter().rev() {
+            if store.prune_block_witnesses(height, None).unwrap_or(false) {
                 pruned.push(height);
             }
         }
+        if let (Some(owners), Ok(mut known)) = (owners, self.pruned_owners.write()) {
+            if let Some((height, _)) = before {
+                if let Err(error) = store.drop_lane_owners(height) {
+                    tracing::warn!("old lane owners stay at height {height}: {error}");
+                }
+            }
+            *known = Some((newest, owners));
+        }
+        pruned.sort_unstable();
         pruned
     }
 
@@ -7732,6 +7958,9 @@ impl Blockchain {
             return Err("witness_root mismatch or missing".into());
         }
         Self::check_block_witness_section(&block, witness_pruned)?;
+        if !witness_pruned && self.state.lanes.is_stale() {
+            return Err(crate::bud::lane::LaneError::Stale.to_string());
+        }
 
         let expected_hash = block.calculate_hash();
         if block.hash != expected_hash {
@@ -7812,7 +8041,7 @@ impl Blockchain {
                     return Err(format!("Invalid transaction at index {i}: {e}"));
                 }
             }
-            if let Err(e) = Executor::apply_transaction_checked(&mut temp_state, tx) {
+            if let Err(e) = Executor::apply_transaction_in(&mut temp_state, tx, witness_pruned) {
                 return Err(format!("Failed to apply transaction at index {i}: {e}"));
             }
         }
@@ -8103,6 +8332,13 @@ impl Blockchain {
             }
             Self::check_block_witness_section(block, witness_pruned)
                 .map_err(|e| format!("Candidate block {} refused: {e}", block.index))?;
+            if !witness_pruned && state.lanes.is_stale() {
+                return Err(format!(
+                    "Candidate block {} refused: {}",
+                    block.index,
+                    crate::bud::lane::LaneError::Stale
+                ));
+            }
             self.consensus
                 .full_validate(block, &chain[..index], &state)
                 .map_err(|error| {
@@ -8156,14 +8392,13 @@ impl Blockchain {
                         )
                     })?;
                 }
-                Executor::apply_transaction_checked(&mut projected, transaction).map_err(
-                    |error| {
+                Executor::apply_transaction_in(&mut projected, transaction, witness_pruned)
+                    .map_err(|error| {
                         format!(
                             "Candidate transaction {} at block {} cannot execute: {}",
                             tx_index, block.index, error
                         )
-                    },
-                )?;
+                    })?;
             }
 
             let mut next_state =
@@ -8639,6 +8874,8 @@ impl Blockchain {
             .sync_scheme_registry(&self.state.scheme_registry);
         self.mempool
             .sync_duty_validators(self.active_duty_validators());
+        self.mempool
+            .sync_full_validators(self.state.full_duty_signers());
         for tx in new_pending {
             let _ = self.mempool.add_transaction(tx);
         }
@@ -8943,7 +9180,26 @@ impl Blockchain {
                 "V2 snapshot state root mismatch (expected {expected_state_root}, got {actual_state_root})"
             ));
         }
+        Self::check_snapshot_lanes(snapshot_block, &restored)?;
         Ok(restored)
+    }
+
+    /// The lanes of a snapshot are those the header of its block names.
+    fn check_snapshot_lanes(block: &Block, state: &AccountState) -> Result<(), String> {
+        let lanes = &state.lanes;
+        let named = match &block.lanes {
+            Some(roots) => {
+                !lanes.is_stale()
+                    && lanes.root(block.chain_id) == roots.state_root
+                    && lanes.hours.root(block.chain_id) == roots.hours_root
+            }
+            None => *lanes == crate::bud::lane::LaneBook::default(),
+        };
+        if named {
+            Ok(())
+        } else {
+            Err("the snapshot's lanes are not those of its block".into())
+        }
     }
 
     fn expected_snapshot_state_root(&self, block: &Block) -> Result<String, String> {
@@ -9068,6 +9324,7 @@ impl Blockchain {
         // of a snapshot (a peer's engine is not this node's), so re-stamp it
         // from the local engine before the state goes live.
         snapshot_state.execution_domain = self.consensus.domain_kind();
+        Self::check_snapshot_lanes(block, &snapshot_state)?;
         let snapshot_state_root = snapshot_state.calculate_state_root();
         if snapshot_state_root != expected_state_root {
             return Err(format!(
@@ -9169,6 +9426,7 @@ impl Blockchain {
                 "V2 snapshot state root mismatch: expected {expected_state_root}, got {state_root}"
             ));
         }
+        Self::check_snapshot_lanes(block, &v2_state)?;
 
         // V2 restore also replaces the account map; make the replacement
         // Durable on the next commit rather than relying on a later mutation.
@@ -11218,27 +11476,43 @@ pub struct DutyView {
     /// The consensus fee floor. A duty transaction pays it like every
     /// other: the lane lifts the pool's floor above it, not this one.
     pub fee: u64,
+    /// What a transaction at a nonce pays that the node's account has one in
+    /// the pool at: a block that did not take the first one, because the
+    /// chain refuses it by now, would hold up every duty behind it. A duty
+    /// that stands there gives way to another one for nothing.
+    pub over: BTreeMap<u64, (u64, bool)>,
     /// The node's duties at this block.
     pub plan: crate::bud::duty::DutyPlan,
+    /// Duty transactions the node may have pending at once.
+    pub batches: usize,
     /// The renewals this node rebuilds at this block, each with the
     /// verified symbols of its own share of the segment.
     pub repairs: Vec<(
         crate::bud::duty::RepairJob,
         Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
     )>,
+    /// Re-encodings this node was drawn to open and has not voted on: the
+    /// object that stands and the shorter one.
+    pub votes_due: Vec<(
+        crate::bud::registry::ObjectKey,
+        crate::bud::registry::ObjectKey,
+    )>,
+    /// What the boards this node sits on want from it.
+    pub board: crate::network::board_duty::BoardWork,
 }
 
 impl DutyView {
     /// The unsigned duty transaction `node` sends at `nonce`: no value, the
-    /// consensus fee floor this view names, the duty itself as the payload.
+    /// consensus fee floor this view names or what replaces the one that
+    /// stands there, the duty itself as the payload.
     #[must_use]
     pub fn transaction(
         &self,
         node: Address,
-        duty: Box<crate::bud::tx::BudTx>,
+        duty: &crate::bud::duty::DutySend,
         nonce: u64,
     ) -> Transaction {
-        Transaction::new_with_chain_id(
+        let mut tx = Transaction::new_with_chain_id(
             node,
             Address::zero(),
             0,
@@ -11246,8 +11520,17 @@ impl DutyView {
             nonce,
             Vec::new(),
             self.chain_id,
-            crate::core::transaction::TransactionType::Bud(duty),
-        )
+            crate::core::transaction::TransactionType::Bud(Box::new(duty.tx.clone())),
+        );
+        tx.custody_proofs.clone_from(&duty.proofs);
+        let standing = self.over.get(&nonce).copied();
+        let is_duty = self.duty_signer && crate::mempool::duty_lane::is_duty(&tx);
+        if let Some((over, _)) = standing.filter(|(_, duty)| !(*duty && is_duty)) {
+            tx.fee = tx.fee.max(over);
+            tx.max_fee = tx.max_fee.max(tx.fee);
+            tx.hash = tx.calculate_hash();
+        }
+        tx
     }
 }
 
@@ -11268,6 +11551,9 @@ impl Blockchain {
             height,
             blocks_per_epoch: crate::core::chain_config::epoch_len_for_chain_id(self.chain_id),
             lane_bytes: crate::mempool::pool::DEFAULT_DUTY_BLOCK_BYTES,
+            batches: crate::mempool::duty_lane::batches_per_window(
+                self.state.is_full_validator(node),
+            ),
         };
         let plan = crate::bud::duty::plan(&self.state.bud, &store, &at);
         let repairs = plan
@@ -11290,8 +11576,16 @@ impl Blockchain {
             nonce: self.state.get_nonce(node),
             duty_signer: self.active_duty_validators().contains(node),
             fee: self.state.base_fee,
+            over: self.mempool.replacement_fees(node),
             plan,
+            batches: at.batches,
             repairs,
+            votes_due: self.state.bud.reencode_votes_due(&holder),
+            board: crate::network::board_duty::work_of(
+                &self.state.bud,
+                node,
+                self.state.epoch_index,
+            ),
         }
     }
 
@@ -11415,12 +11709,12 @@ impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
         // A verified item of the holder's committed share carries the segment
         // root and its path to the segments root.
         let (live_key, _) = self.registry.resolve_live_object(object)?;
-        let symbols_per_segment = self.registry.object(&live_key)?.record.symbols_per_segment;
+        let space = self.registry.object(&live_key)?.record.space_of(segment);
         let share = self
             .registry
             .segment_shares(&live_key, segment)
             .into_iter()
-            .find(|s| s.share.validator == *holder && s.share.first_esi < symbols_per_segment)?;
+            .find(|s| s.share.validator == *holder && s.share.first_esi < space)?;
         let from_memory = self
             .symbols
             .verified_range(
@@ -11491,6 +11785,8 @@ impl Clone for Blockchain {
             finality_aggregator: None,
             last_seat_participation: None,
             pending_block_frame: None,
+            lane_pool: crate::bud::lane::pool::LanePool::default(),
+            pruned_owners: std::sync::RwLock::default(),
             agg_node: None,
             early_finality_votes: EarlyFinalityVotes::default(),
             metrics: self.metrics.clone(),
@@ -15899,7 +16195,13 @@ mod bond_and_reorg_tests {
             payload,
             &profile,
             &BudLimits::default(),
-            crate::bud::pipeline::test_space(&profile),
+            crate::bud::pipeline::SpacePlan::of(
+                &profile,
+                &crate::bud::params::BudParams::NEW_CHAIN,
+                0,
+                crate::bud::placement::Durability::Kale,
+            )
+            .unwrap(),
         )
         .unwrap();
         let obj = up.record.commitment;
@@ -16044,7 +16346,13 @@ mod bond_and_reorg_tests {
             &payload,
             &p,
             &crate::bud::limits::BudLimits::default(),
-            crate::bud::pipeline::test_space(&p),
+            crate::bud::pipeline::SpacePlan::of(
+                &p,
+                &crate::bud::params::BudParams::NEW_CHAIN,
+                0,
+                crate::bud::placement::Durability::Kale,
+            )
+            .unwrap(),
         )
         .expect("prepare upload");
         let obj = up.record.commitment;

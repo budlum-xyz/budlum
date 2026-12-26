@@ -55,6 +55,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use budlum_core::bud::shown::{Says, Shown};
 use budlum_core::chain::finality::{FinalityCert, ValidatorSetSnapshot};
 use budlum_core::consensus::global_block::GlobalBlockHeader;
 use budlum_core::consensus::global_block::LaneSetRoots;
@@ -157,6 +158,15 @@ struct Cli {
     /// it. Empty demands nothing beyond the row being `Established`.
     #[arg(long, default_value = "")]
     require_binds: String,
+
+    /// Check a receipt (`bud receipt`) against the hours root of a header
+    /// this run finalized: which hour of the network a file existed by.
+    #[arg(long)]
+    receipt: Option<PathBuf>,
+
+    /// The file the receipt is of; without it the receipt alone is checked.
+    #[arg(long, requires = "receipt")]
+    receipt_file: Option<PathBuf>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -455,6 +465,44 @@ fn ensure_checkpoints_verified(
     Ok(())
 }
 
+/// The largest receipt and the largest file it speaks of that are read.
+const MAX_RECEIPT_BYTES: u64 = 1 << 20;
+const MAX_RECEIPT_FILE_BYTES: u64 = 1 << 30;
+
+/// Check `receipt` against the finalized headers: those up to `final_height`
+/// are linked by their hashes to a header a certificate signs, and each
+/// carries the one root of all hours before it.
+fn check_receipt(
+    (receipt, content): (&[u8], Option<&[u8]>),
+    headers: &[BlockHeader],
+    (chain_id, final_height): (u64, u64),
+) -> Result<Says, String> {
+    let shown: Shown =
+        serde_json::from_slice(receipt).map_err(|e| format!("not a receipt: {e}"))?;
+    if shown.chain_id != chain_id {
+        return Err(format!(
+            "the receipt is of chain {}, and this run verifies chain {chain_id}",
+            shown.chain_id
+        ));
+    }
+    let mut last = None;
+    let mut why = "no finalized header of the export has a root of the hours".to_string();
+    for header in headers.iter().filter(|h| h.index <= final_height).rev() {
+        let Some(root) = header.lanes.map(|l| l.hours_root) else {
+            continue;
+        };
+        // The root changes once an hour.
+        if last.replace(root) == Some(root) {
+            continue;
+        }
+        match shown.verify(&root, content) {
+            Ok(says) => return Ok(says),
+            Err(e) => why = e.to_string(),
+        }
+    }
+    Err(why)
+}
+
 /// Largest chain export the tool reads.
 const MAX_CHAIN_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -689,6 +737,38 @@ fn main() -> ExitCode {
         trusted.height, trusted.block_hash, trusted.set_hash
     );
     println!("TRUST MODE {}", client.trust_mode().describe());
+    if let Some(path) = &cli.receipt {
+        let checked = read_bounded(path, MAX_RECEIPT_BYTES).and_then(|receipt| {
+            let content = cli
+                .receipt_file
+                .as_ref()
+                .map(|p| read_bounded(p, MAX_RECEIPT_FILE_BYTES))
+                .transpose()?;
+            check_receipt(
+                (&receipt, content.as_deref()),
+                &export.headers,
+                (chain_id, trusted.height),
+            )
+        });
+        match checked {
+            Ok(says) => println!(
+                "RECEIPT VERIFIED hour={} content=0x{} len={} volume=0x{} file={}",
+                says.hour,
+                hex::encode(says.digest),
+                says.len,
+                hex::encode(says.volume),
+                if cli.receipt_file.is_some() {
+                    "checked"
+                } else {
+                    "not given"
+                }
+            ),
+            Err(e) => {
+                eprintln!("receipt rejected: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if let Some(digest) = client.accepted_certificate_digest() {
         println!("FINALITY CERTIFICATE HEAD 0x{}", hex::encode(digest));
     }

@@ -27,6 +27,12 @@ jobs:
     name: Fuzz Deep - ${{ matrix.target }} (4h)
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    # The C parts carry the sanitizer too, and it has to be the one the Rust
+    # parts have. gcc 13 marks a constant table of libzstd as a stack variable
+    # out of scope, and every input that reaches the slow encoder "crashes".
+    env:
+      CC: clang
+      CXX: clang++
     strategy:
       fail-fast: false
       # Twelve four-hour jobs at once took the whole shared runner pool and left
@@ -66,11 +72,47 @@ jobs:
           # Codec 28: a reference map's copies and literals, against bases
           # cut from the input.
           - bud_codec_map_decode
+          # The QR video machine (codec 29): every eye, the cover, the map, the
+          # letters, the coloured scene, the B94 text, and the records of an
+          # edit. A client reads all of them from strangers.
+          - bud_mix_photo
+          - bud_mix_film
+          - bud_mix_pixel
+          - bud_qrv_decode
+          - bud_qrv_letters
+          - bud_qrv_colour
+          - bud_qrv_map_decode
+          - bud_table_value_decode
+          - bud_camera_frame_decode
+          - bud_live_wire_decode
+          - bud_lane_message_decode
+          - bud_receipt_decode
+          - bud_ticket_verify
+          - nft_sealed_issue_verify
+          - bud_sealed_volume_open
+          - bud_sealed_volume_items
+          - bud_relayed_io_decode
+          - bud_mailbox_envelope
+          - bud_call_packet_open
+          - bud_voice_message_decode
+          - bud_circle_commit_apply
+          - bud_recovery_sheet_open
+          - bud_import_sidecar_decode
+          - bud_edit_list_decode
+          - bud_edit_record_decode
+          - bud_film_tables_read
+          - bud_air_frame_decode
+          - bud_fax_read
+          - bud_text_armor_b94_decode
+          - bud_outer_decode
+          - bud_timeline_decode
+          - bud_score_decode
           # The optical frame is the third parser on that path and the only
           # one a camera feeds: a declared drop length, a digest and a nested
           # decoder, all over untrusted bytes.
           - bud_qr_frame_decode
           - bud_qr_layout_read
+          - bud_qr_family_read
           - bud_frame_stream_decode
           - bud_party_wire_decode
           - bud_apng_decode

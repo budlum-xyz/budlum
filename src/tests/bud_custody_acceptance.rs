@@ -54,8 +54,14 @@ fn with_newcomers(n: u8) -> Directory {
     Directory::new(holders)
 }
 
+/// The leaves of one segment, with their symbol ids.
+type Leaves = std::rc::Rc<Vec<(u32, [u8; 32])>>;
+
 struct Run {
     reg: BudRegistry,
+    /// The leaves of the segments proved so far: a holder hashes its share
+    /// once, not at every audit.
+    leaves: std::cell::RefCell<std::collections::BTreeMap<usize, Leaves>>,
     up: PreparedUpload,
     key: ObjectKey,
     placed_at: u64,
@@ -97,6 +103,7 @@ fn place(up: PreparedUpload) -> Run {
     reg.ack_all(&key);
     Run {
         reg,
+        leaves: std::cell::RefCell::default(),
         up,
         key,
         placed_at,
@@ -142,10 +149,18 @@ impl Run {
 
     fn proof_for(&self, audit: &crate::bud::custody::Audit) -> crate::bud::custody::CustodyProof {
         let seg = usize::try_from(audit.segment).unwrap();
-        let leaves: Vec<(u32, [u8; 32])> = self.up.segments[seg]
-            .iter()
-            .map(|s| (s.esi, symbol_leaf(&s.data)))
-            .collect();
+        let leaves = self
+            .leaves
+            .borrow_mut()
+            .entry(seg)
+            .or_insert_with(|| {
+                self.up.segments[seg]
+                    .iter()
+                    .map(|s| (s.esi, symbol_leaf(&s.data)))
+                    .collect::<Vec<_>>()
+                    .into()
+            })
+            .clone();
         let pos = usize::try_from(audit.position).unwrap();
         let sub = usize::try_from(audit.sub_block).unwrap();
         prove(
@@ -612,6 +627,7 @@ mod repair_duty {
             height,
             blocks_per_epoch: BLOCKS_PER_EPOCH,
             lane_bytes: crate::mempool::pool::DEFAULT_DUTY_BLOCK_BYTES,
+            batches: 1,
         }
     }
 
@@ -661,7 +677,7 @@ mod repair_duty {
             let job = duty::repair_job(&run.reg, key, renewal, &named).unwrap();
             assert_eq!(job.sources[0].holder, named, "its own share is read first");
             assert!(job.sources.iter().all(|s| s.holder != NEWCOMER));
-            let items = duty::rebuild_renewal(&job, &gathered(&run, &job)).unwrap();
+            let items = duty::rebuild_renewal(&job, &gathered(&run, &job), &mut None).unwrap();
             assert_eq!(
                 items.iter().map(|i| i.symbol.esi).collect::<Vec<_>>(),
                 (renewal.share.first_esi..renewal.share.first_esi + renewal.share.symbols)
@@ -707,11 +723,17 @@ mod repair_duty {
         let (run, _, renewals) = lost_run();
         let (key, renewal) = renewals[0];
         let job = duty::repair_job(&run.reg, &key, &renewal, &renewal.repairer).unwrap();
+        assert_eq!(job.name(), hex::encode(key));
+        let private = duty::RepairJob {
+            sealed: true,
+            ..job.clone()
+        };
+        assert!(!private.name().contains(&hex::encode(key)));
         let all = gathered(&run, &job);
         // Too few symbols: nothing to send.
         let k = usize::try_from(job.needed_symbols()).unwrap() - 2;
         assert_eq!(
-            duty::rebuild_renewal(&job, &all[..k - 1]),
+            duty::rebuild_renewal(&job, &all[..k - 1], &mut None),
             Err(RepairError::SegmentUnrecoverable)
         );
         // Altered symbols fail their check and count for nothing.
@@ -720,12 +742,12 @@ mod repair_duty {
             item.symbol.data[0] ^= 1;
         }
         assert_eq!(
-            duty::rebuild_renewal(&job, &forged),
+            duty::rebuild_renewal(&job, &forged, &mut None),
             Err(RepairError::SegmentUnrecoverable)
         );
         // Nothing gathered at all.
         assert_eq!(
-            duty::rebuild_renewal(&job, &[]),
+            duty::rebuild_renewal(&job, &[], &mut None),
             Err(RepairError::SegmentUnrecoverable)
         );
         // The renewal is still open for the next repairer.

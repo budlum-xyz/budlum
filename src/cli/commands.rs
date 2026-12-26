@@ -123,6 +123,40 @@ pub struct NodeConfig {
     #[arg(long)]
     pub custody_duty_password_file: Option<String>,
 
+    /// The wallet key file this gateway registers volumes and redeems
+    /// upload tickets with. Without it the node takes no volume members.
+    #[arg(long)]
+    pub gateway_key_file: Option<String>,
+
+    /// The owner-only file holding the gateway key's password; else
+    /// `BUD_WALLET_PASSWORD`.
+    #[arg(long)]
+    pub gateway_password_file: Option<String>,
+
+    /// Content bytes this gateway keeps on disk at once for upload sessions
+    /// (default 64 GiB). A full spool makes new sessions wait.
+    #[arg(long)]
+    pub gateway_spool_max_bytes: Option<u64>,
+
+    /// Open upload sessions this gateway takes at once (default 64).
+    #[arg(long)]
+    pub gateway_sessions: Option<u32>,
+
+    /// Open upload sessions of one account (default 4).
+    #[arg(long)]
+    pub gateway_sessions_per_account: Option<u32>,
+
+    /// Bytes one account may upload through this gateway in a day (default:
+    /// no bound).
+    #[arg(long)]
+    pub gateway_daily_bytes_per_account: Option<u64>,
+
+    /// While idle, look for public objects that a content that came later
+    /// makes shorter, and propose them (needs the gateway key and the
+    /// `bud-qrv` helper).
+    #[arg(long)]
+    pub gateway_deepen: Option<bool>,
+
     /// Turn the custody duty worker off even with a duty key.
     #[arg(long)]
     pub custody_enabled: Option<bool>,
@@ -320,6 +354,15 @@ pub struct NodeConfig {
     /// `allowed_private_cidrs` (defaults to `true` for shielded validators).
     #[arg(long)]
     pub strict_private_network: Option<bool>,
+    /// `[p2p] relay`.
+    #[arg(skip)]
+    pub relay: crate::network::node::RelayUse,
+    /// `[p2p] relay_offer_kbps`.
+    #[arg(skip)]
+    pub relay_offer_kbps: Option<u64>,
+    /// `[p2p] relay_offer_addrs`.
+    #[arg(skip)]
+    pub relay_offer_addrs: Vec<String>,
 
     #[arg(long)]
     pub rpc_public_listener: Option<String>,
@@ -433,6 +476,13 @@ impl Default for NodeConfig {
             custody_duty_key_file: None,
             custody_duty_password_file: None,
             custody_enabled: None,
+            gateway_key_file: None,
+            gateway_password_file: None,
+            gateway_spool_max_bytes: None,
+            gateway_sessions: None,
+            gateway_sessions_per_account: None,
+            gateway_daily_bytes_per_account: None,
+            gateway_deepen: None,
             party: crate::network::party::PartyConfig::default(),
             gen_key: None,
             rpc_host: "127.0.0.1".to_string(),
@@ -494,6 +544,9 @@ impl Default for NodeConfig {
             allowed_private_cidrs: Vec::new(),
             disable_peer_discovery: None,
             strict_private_network: None,
+            relay: crate::network::node::RelayUse::default(),
+            relay_offer_kbps: None,
+            relay_offer_addrs: Vec::new(),
             rpc_public_listener: None,
             rpc_operator_listener: None,
             rpc_trusted_proxies: Vec::new(),
@@ -533,6 +586,7 @@ pub struct FileConfig {
     pub consensus: Option<ConsensusSection>, // for integration of other sections
     pub compat: Option<CompatSection>,
     pub custody: Option<CustodySection>,
+    pub gateway: Option<GatewaySection>,
     pub party: Option<crate::network::party::PartyConfig>,
 }
 
@@ -548,6 +602,31 @@ pub struct CustodySection {
     pub duty_password_file: Option<String>,
     /// Whether the worker runs; on when a key file is set.
     pub enabled: Option<bool>,
+}
+
+/// `[gateway]`: the key this node shares volumes with.
+///
+/// Convenience: the `[gateway]` table of the node config file, read into `FileConfig::gateway`.
+#[derive(Debug, serde::Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySection {
+    /// The gateway account's wallet key file.
+    pub key_file: Option<String>,
+    /// The file holding its password; else `BUD_WALLET_PASSWORD`.
+    pub password_file: Option<String>,
+    /// Content bytes kept on disk at once for upload sessions.
+    pub spool_max_bytes: Option<u64>,
+    /// Open upload sessions.
+    #[serde(alias = "sessions_per_gateway")]
+    pub sessions: Option<u32>,
+    /// Open upload sessions of one account.
+    pub sessions_per_account: Option<u32>,
+    /// Bytes one account may upload in a day; no bound unless set.
+    #[serde(alias = "daily_upload_bytes_per_account")]
+    pub daily_bytes_per_account: Option<u64>,
+    /// Whether the gateway looks for shorter videos of public objects while
+    /// it is idle and proposes them; off unless set.
+    pub deepen: Option<bool>,
 }
 
 /// Ecosystem compatibility RPC gateway sections (`[compat.*]`).
@@ -640,6 +719,14 @@ pub struct P2pSection {
     pub allowed_private_cidrs: Option<Vec<String>>,
     pub disable_peer_discovery: Option<bool>,
     pub strict_private_network: Option<bool>,
+    /// When party sessions are reached through relays: `auto`, `always` or
+    /// `never`.
+    pub relay: Option<crate::network::node::RelayUse>,
+    /// The relay this node offers, in kilobits a second; its registration
+    /// names the same.
+    pub relay_offer_kbps: Option<u64>,
+    /// The public addresses of that relay.
+    pub relay_offer_addrs: Option<Vec<String>>,
 }
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
@@ -943,6 +1030,9 @@ impl NodeConfig {
             if self.strict_private_network.is_none() {
                 self.strict_private_network = p2p.strict_private_network;
             }
+            self.relay = p2p.relay.unwrap_or_default();
+            self.relay_offer_kbps = p2p.relay_offer_kbps;
+            self.relay_offer_addrs = p2p.relay_offer_addrs.unwrap_or_default();
             if self.bootstrap.is_none() {
                 self.bootstrap = self.bootnodes.first().cloned();
             }
@@ -1105,6 +1195,24 @@ impl NodeConfig {
             if self.custody_enabled.is_none() {
                 self.custody_enabled = custody.enabled;
             }
+        }
+
+        if let Some(gateway) = fc.gateway {
+            if self.gateway_key_file.is_none() {
+                self.gateway_key_file = gateway.key_file;
+            }
+            if self.gateway_password_file.is_none() {
+                self.gateway_password_file = gateway.password_file;
+            }
+            self.gateway_spool_max_bytes = self.gateway_spool_max_bytes.or(gateway.spool_max_bytes);
+            self.gateway_sessions = self.gateway_sessions.or(gateway.sessions);
+            self.gateway_sessions_per_account = self
+                .gateway_sessions_per_account
+                .or(gateway.sessions_per_account);
+            self.gateway_daily_bytes_per_account = self
+                .gateway_daily_bytes_per_account
+                .or(gateway.daily_bytes_per_account);
+            self.gateway_deepen = self.gateway_deepen.or(gateway.deepen);
         }
 
         if let Some(features) = fc.features {

@@ -1,0 +1,40 @@
+Bir varmış bir yokmuş, evvel zaman içinde, deniz kıyısında küçük bir kasabada yaşlı bir saatçi yaşarmış. Dükkânının duvarları saatlerle doluymuş ama hiçbiri aynı zamanı göstermezmiş. Çocuklar her gün okuldan sonra onun yanına gelir, neden böyle olduğunu sorarlarmış. Saatçi gülümser, elindeki küçük vidayı masaya bırakır ve şöyle dermiş: "Herkesin zamanı başkadır. Ben yalnızca unutulanları bekletiyorum."
+
+Yıllar geçti, kasaba büyüdü, dükkânın bulunduğu sokak değişti. Yeni binalar yapıldı, eski evler birer birer yıkıldı. Ama saatçinin sözleri insanların aklında kaldı. Çünkü bir şeyin değerini çoğu zaman onu kaybettikten sonra anlarız. Bugün hâlâ o sokaktan geçerken durup dinleyenler var; bazıları o saatlerin sesini duyduğunu söylüyor.
+
+Bu eser, unutulmuş sesleri ve görüntüleri bir araya getiren bir koleksiyonun parçasıdır. Her parça tektir ve bir kez üretilmiştir. Koleksiyon, İstanbul'un farklı semtlerinde çekilmiş fotoğraflardan ve o semtlerde yaşayan insanların anlattığı hikâyelerden oluşur. Eserin sahibi, onu kişisel amaçlarla kullanabilir, sergileyebilir ve başkasına devredebilir. Telif hakkı sanatçıya aittir. Daha fazla bilgi için web sitemizi ziyaret edebilir veya bize e-posta gönderebilirsiniz.
+
+Nasıl çalışır?
+Önce içerik hiçbir bilgi kaybı olmadan küçültülür. Sonra parçalara ayrılır ve her parçaya kendi içeriğinden hesaplanan bir ad verilir. Böylece ad ile içerik birbirinden ayrılamaz. Son olarak bu adlar herkesin okuyabildiği ama kimsenin sessizce değiştiremediği bir deftere yazılır. İçeriği geri almak için aynı işlem tersten yapılır: adlar okunur, parçalar toplanır, doğrulanır ve birleştirilir. Bu işlem sırasında tek bir bit bile değişmez.
+
+Neden önemli?
+Çünkü bugün internette gördüğümüz sayfaların çoğu birkaç yıl içinde kayboluyor. Bir şirket kapandığında, bir sunucu bozulduğunda ya da birisi ödemeyi unuttuğunda içerik de onunla birlikte gidiyor. Biz bunu değiştirmek istiyoruz. Verinin tek bir yerde değil, birbirinden bağımsız birçok yerde durmasını, hiçbir kurumun izni olmadan okunabilmesini ve kaybolduğunda kalan parçalardan yeniden kurulabilmesini sağlıyoruz. Bunun için kimseye güvenmek zorunda değilsiniz; her şey açık ve herkes tarafından denetlenebilir.
+
+Sıkça sorulan sorular
+Bir şeyi yayımladıktan sonra silebilir miyim? Hayır. Ona olan bağlantıyı kaldırabilirsiniz ama yayımladığınız her şeyin kalıcı olduğunu düşünmelisiniz.
+Ne kadar ödemem gerekiyor? Yalnızca bir kez, saklarken ödersiniz. Ücret boyuta göre değişir; bu yüzden her şeyi olabildiğince küçültmek için bu kadar çok çalışıyoruz.
+Verilerim gizli mi? Varsayılan olarak her şey herkese açıktır. Bir şeyin yalnızca size ait kalmasını istiyorsanız yüklemeden önce şifreleyin ve anahtarı güvenli bir yerde saklayın.
+Peki siz olmazsanız ne olur? Hiçbir şey. Yazılım açık kaynaklıdır, biçim belgelenmiştir ve isteyen herkes kendi kopyasını çalıştırabilir.
+
+Sanatçı hakkında
+1987 yılında Ankara'da doğdu. Mimar Sinan Güzel Sanatlar Üniversitesi Resim Bölümü'nden mezun oldu. Çalışmalarında kent, beden ve makine arasındaki ilişkiyi ele alıyor. Eserleri Türkiye'de ve yurt dışında birçok sergide yer aldı. 2021 yılından bu yana kodla üretiyor; her serisi birkaç basit kuraldan ve tek bir rastgele sayıdan doğuyor. "Ben resmi çizmiyorum," diyor, "resmin ortaya çıkabileceği koşulları çiziyorum."
+
+Sevgili dostum,
+Mektubun için çok teşekkür ederim. Bu kadar geç cevap verdiğim için özür dilerim; ayın büyük bölümünde şehir dışındaydım ve ancak dün gece dönebildim. Gönderdiklerini trende iki kez okudum ve gerçekten çok beğendim. Bir önerim olacaksa, okura biraz daha güvenmeni isterim. Her şeyi açıklamak zorunda değilsin. Konuşmak istersen cuma gününe kadar buradayım. Yeni yılda her şey gönlünce olsun. Selamlar, sevgiler.
+
+Kadın kapıyı açtı ve bir süre hiçbir şey söylemeden adama baktı. "Geldin demek," dedi sonunda. "Geleceğimi söylemiştim." "İnsanlar çok şey söyler." Adam çantasını yere bıraktı, pencereden gelen ışığın düştüğü masaya oturdu. Dışarıda yağmur durmuştu. Uzakta bir köpek havlıyor, birisi adını sesleniyordu. "Peki," dedi kadın, "çay içersin herhalde." Adam başını salladı. Yazdan beri ilk kez gülümsüyordu ve belki de, diye düşündü kadın, her şey yoluna girecekti.
+
+Genel hükümler
+Madde 1. Bu sözleşme, taraflar arasında elektronik ortamda kurulan ilişkinin koşullarını düzenler. Kullanıcı, hizmeti kullanmaya başladığı anda bu koşulları okuduğunu, anladığını ve kabul ettiğini beyan eder.
+Madde 2. Hizmet sağlayıcı, hizmetin kesintisiz ve hatasız olacağını garanti etmez. Yazılım "olduğu gibi" sunulur; doğrudan veya dolaylı hiçbir zarardan sorumlu tutulamaz.
+Madde 3. Kullanıcı, yüklediği içeriğin tüm haklarına sahip olduğunu ve üçüncü kişilerin haklarını ihlal etmediğini kabul eder.
+Madde 4. Kişisel veriler, 6698 sayılı Kişisel Verilerin Korunması Kanunu kapsamında işlenir ve ilgili kişinin açık rızası olmadan üçüncü kişilerle paylaşılmaz.
+
+Uygulamayı kurmak için web sitesinden son sürümü indirin, dosyayı açın ve ekrandaki adımları izleyin. Bir uyarı görürseniz gerekli izinlere sahip olduğunuzdan emin olun ve yeniden deneyin. Dili, temayı ve bildirim ayarlarını istediğiniz zaman menüden değiştirebilirsiniz. İşiniz bittiğinde değişiklikleri kaydetmek için "Kaydet" düğmesine, geri dönmek için "Vazgeç" düğmesine dokunun. Sorun devam ederse destek ekibimizle iletişime geçin ve hata mesajını, cihazınızın adını ve sorun ortaya çıktığında ne yaptığınızı kısaca yazın.
+
+Türkiye'nin en büyük kentlerinden biri olan İstanbul'da nüfus son yirmi yılda yaklaşık yüzde kırk arttı. Türkiye İstatistik Kurumu'nun verilerine göre kentte 15 milyondan fazla insan yaşıyor. Uzmanlar, önümüzdeki on yıl içinde su, ulaşım ve konut sorunlarının daha da büyüyeceğini belirtiyor. "Yapmamız gereken şey belli," diyor şirketin genel müdürü, "ama bunun için herkesin birlikte çalışması gerekiyor." Toplantı pazartesi günü saat 10.00'da başlayacak ve iki gün sürecek.
+
+Zincir, düğüm, blok, imza, anahtar, cüzdan, adres, işlem, doğrulayıcı, oylama, teklif, hazine, ücret, ödül, kanıt, özet, kök, ağaç, dal, yaprak, parça, kopya, depolama, onarım, sürüm, güncelleme, yazılım, donanım, ağ, bağlantı, sunucu, istemci, kullanıcı, geliştirici, topluluk, yönetişim. Doğrulayıcılar bloğu imzalar; işlem sırası kesinleştiğinde geri döndürülemez. Bir düğüm çevrimdışı kalırsa görevi diğerleri üstlenir. Protokol, hiçbir tarafa ayrıcalık tanımaz ve kurallar herkes için aynıdır.
+
+gibi, için, olarak, olan, daha, kadar, sonra, değil, ile, veya, çünkü, ancak, ayrıca, böylece, bununla birlikte, bu nedenle, öte yandan, örneğin, yani, hatta, yine de, her zaman, hiçbir zaman, bazen, belki, mutlaka, elbette, birlikte, karşı, göre, rağmen, dolayı, itibaren, üzere, hakkında, arasında, içinde, üzerinde, altında, önünde, arkasında, yanında, dışında, boyunca.
+yapılır, edilir, olabilir, gerekir, sağlar, içerir, gösterir, verilir, alınır, başlar, biter, kullanılır, oluşturulur, belirlenir, hesaplanır, yazılır, okunur, saklanır, gönderilir, değiştirilir, kaldırılır, eklenir, çalışır, bulunur, kalır, gelir, gider, olur, eder, der, ister, bilir, görür, düşünür, anlatır, bekler, sever, yaşar.

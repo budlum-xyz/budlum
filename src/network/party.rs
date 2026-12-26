@@ -1,1313 +1,110 @@
-//! The node side of party custody: the party store over the node's
-//! database, the answers to `/budlum/bud/party/1` and the delivery of every
-//! link this node sends to every other party.
-//!
-//! A peer is a party only as the validator whose registered transport key
-//! is its libp2p identity: every request is checked against the validator
-//! directory before the store reads it. A party that is away is retried
-//! with a doubling backoff; its links wait in the store until it takes
-//! them.
+//! Party custody on a node: [`PartyService`] with the chain's validator
+//! directory behind it and the node's own connections in front.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use libp2p::PeerId;
-use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::bud::party::archive::PartyArchive;
-use crate::bud::party::chain::{open_link, LinkCodec};
-use crate::bud::party::session::{
-    check_parties, session_id, PartyKind, PartySession, SessionSecret,
-};
-use crate::bud::party::store::{session_of, PartyKv, PartyStore, SessionState};
-use crate::bud::party::wire::{DeclineReason, PartyRequest, PartyResponse, RejectReason};
-use crate::bud::party::{
-    PartyError, PeerDirectory, MAX_FETCH_LINKS, MAX_LINK_BYTES, MAX_PARTIES_CEILING, UNACKED_WINDOW,
-};
+use crate::bud::party::wire::{PartyRequest, PartyResponse};
 use crate::bud::registry::Address;
-use crate::bud::seal::SEAL_SALT_LEN;
 use crate::chain::chain_actor::ChainHandle;
-use crate::crypto::hpke::HpkeKeyPair;
+use crate::core::metrics::Metrics;
 use crate::network::node::NodeCommand;
+use bud_party::relay::RelayPoint;
+use bud_party::service::{Answer, PartyNet};
 
-/// The most content one link carries: the rest of [`MAX_LINK_BYTES`] is the
-/// object's framing and the seal.
-const MAX_LINK_CONTENT: usize = 3 << 20;
+pub use bud_party::service::{
+    PartyConfig, PartyMessage, PartyService, DEFAULT_CALL_BATCH, MAX_LINK_CONTENT,
+};
 
-/// The first byte of a link's content when a message goes on in the next
-/// link.
-const PART_MORE: u8 = 0;
+/// How often a node reads which relays the directory offers.
+const RELAYS_READ_EVERY: Duration = Duration::from_mins(1);
 
-/// The first byte of a message's last link.
-const PART_LAST: u8 = 1;
-
-/// The hellos one peer may open in a minute.
-const HELLOS_PER_MINUTE: u32 = 30;
-
-/// The open sessions one opener may hold at this node.
-const MAX_SESSIONS_PER_OPENER: usize = 256;
-
-/// The longest wait before a party that is away is tried again.
-const MAX_BACKOFF: Duration = Duration::from_mins(5);
-
-/// The first wait before a party that is away is tried again.
-const FIRST_BACKOFF: Duration = Duration::from_millis(500);
-
-/// The call segments one `bud_partyCallNext` hands out when it names no
-/// bound.
-pub const DEFAULT_CALL_BATCH: u32 = 64;
-
-/// How often the delivery loop runs.
-const DELIVERY_INTERVAL: Duration = Duration::from_millis(500);
-
-/// The `[party]` section of the node's configuration.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PartyConfig {
-    /// The most bytes of links the store holds.
-    pub store_max_bytes: u64,
-    /// The most kilobytes a second a peer pushes into one session; 0 takes
-    /// any rate.
-    pub max_kbps: u32,
-    /// When not empty, the only validators whose sessions this node takes.
-    pub allow: Vec<String>,
-    /// Validators whose sessions this node never takes.
-    pub deny: Vec<String>,
-    /// The most parties of a session; the chain's own bound caps it.
-    pub max_parties: usize,
+/// The node around its party service.
+pub(crate) struct NodeParty {
+    pub(crate) chain: ChainHandle,
+    pub(crate) net: mpsc::Sender<NodeCommand>,
+    pub(crate) metrics: Option<Arc<Metrics>>,
 }
 
-impl Default for PartyConfig {
-    fn default() -> Self {
-        Self {
-            store_max_bytes: crate::bud::party::store::DEFAULT_STORE_MAX_BYTES,
-            max_kbps: 8_000,
-            allow: Vec::new(),
-            deny: Vec::new(),
-            max_parties: MAX_PARTIES_CEILING,
-        }
-    }
-}
-
-fn parse_address(s: &str) -> Option<Address> {
-    let raw = hex::decode(s.trim_start_matches("0x")).ok()?;
-    raw.try_into().ok()
-}
-
-impl PartyConfig {
-    fn list(entries: &[String]) -> Result<Vec<Address>, String> {
-        entries
-            .iter()
-            .map(|e| parse_address(e).ok_or_else(|| format!("party: `{e}` is not an address")))
-            .collect()
+impl PartyNet for NodeParty {
+    fn peer_key<'a>(&'a self, address: &'a Address) -> Answer<'a, Option<[u8; 32]>> {
+        Box::pin(async move { self.chain.validator_peer_id(*address).await.ok().flatten() })
     }
 
-    /// Check the section: every listed address parses.
-    ///
-    /// # Errors
-    ///
-    /// The first entry that is not a 32-byte hex address.
-    pub fn validate(&self) -> Result<(), String> {
-        Self::list(&self.allow)?;
-        Self::list(&self.deny)?;
-        Ok(())
-    }
-}
-
-/// A byte bucket refilled at a fixed rate, in integers.
-#[derive(Debug, Clone, Copy)]
-struct Bucket {
-    tokens: u64,
-    at: Instant,
-}
-
-impl Bucket {
-    /// Take `n` tokens from a bucket that earns `rate` tokens every
-    /// `per_ms` milliseconds up to `cap`.
-    fn take(&mut self, n: u64, rate: u64, per_ms: u64, cap: u64, now: Instant) -> bool {
-        let ms =
-            u64::try_from(now.saturating_duration_since(self.at).as_millis()).unwrap_or(u64::MAX);
-        let earned = rate.saturating_mul(ms) / per_ms.max(1);
-        if earned > 0 {
-            self.tokens = self.tokens.saturating_add(earned).min(cap);
-            self.at = now;
-        }
-        if self.tokens < n {
-            return false;
-        }
-        self.tokens -= n;
-        true
-    }
-}
-
-/// A validator directory read once for one decision.
-struct DirectoryMap(BTreeMap<Address, [u8; 32]>);
-
-impl PeerDirectory for DirectoryMap {
-    fn peer_key(&self, address: &Address) -> Option<[u8; 32]> {
-        self.0.get(address).copied()
-    }
-}
-
-/// What the node keeps under one lock.
-struct PartyState {
-    store: PartyStore<Box<dyn PartyKv + Send>>,
-    receive: HpkeKeyPair,
-    allow: Vec<Address>,
-    deny: Vec<Address>,
-    max_kbps: u32,
-    max_parties: usize,
-    pushes: BTreeMap<(PeerId, [u8; 32]), Bucket>,
-    call_buffer: BTreeMap<[u8; 32], Vec<u8>>,
-    hellos: BTreeMap<PeerId, Bucket>,
-    backoff: BTreeMap<Address, (Instant, Duration)>,
-    refusals: BTreeMap<([u8; 32], Address), RejectReason>,
-}
-
-/// The node's party service: the store, the receive key and the way out to
-/// the network.
-pub struct PartyService {
-    state: Mutex<PartyState>,
-    chain: ChainHandle,
-    net: mpsc::Sender<NodeCommand>,
-    delivering: tokio::sync::Mutex<()>,
-    metrics: Option<Arc<crate::core::metrics::Metrics>>,
-}
-
-impl std::fmt::Debug for PartyService {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PartyService(..)")
-    }
-}
-
-fn store_err(e: PartyError) -> String {
-    e.to_string()
-}
-
-fn h(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(bytes))
-}
-
-fn salt() -> [u8; SEAL_SALT_LEN] {
-    let mut s = [0u8; SEAL_SALT_LEN];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut s);
-    s
-}
-
-/// One message as a reader takes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartyMessage {
-    /// Who sent it.
-    pub sender: Address,
-    /// Its first link.
-    pub first_seq: u64,
-    /// Its last link.
-    pub last_seq: u64,
-    /// The content.
-    pub content: Vec<u8>,
-}
-
-impl PartyService {
-    /// The service of the validator `me`, over `kv`, keeping secrets under
-    /// the store key of `data_root`.
-    ///
-    /// # Errors
-    ///
-    /// A configuration whose lists do not parse.
-    pub fn new(
-        kv: Box<dyn PartyKv + Send>,
-        me: Address,
-        data_root: &[u8; 32],
-        config: &PartyConfig,
-        chain: ChainHandle,
-        net: mpsc::Sender<NodeCommand>,
-    ) -> Result<Self, String> {
-        let store_key = crate::bud::party::store::store_key(data_root);
-        let seed = crate::core::hash::hash_fields_bytes(&[
-            crate::bud::party::store::PARTY_STORE_KEY_TAG,
-            b"receive",
-            &store_key,
-        ]);
-        let receive = HpkeKeyPair::from_seed(&seed).map_err(|e| format!("party: {e:?}"))?;
-        Ok(Self {
-            state: Mutex::new(PartyState {
-                store: PartyStore::new(kv, me, store_key, config.store_max_bytes),
-                receive,
-                allow: PartyConfig::list(&config.allow)?,
-                deny: PartyConfig::list(&config.deny)?,
-                max_kbps: config.max_kbps,
-                max_parties: config.max_parties.min(MAX_PARTIES_CEILING),
-                pushes: BTreeMap::new(),
-                call_buffer: BTreeMap::new(),
-                hellos: BTreeMap::new(),
-                backoff: BTreeMap::new(),
-                refusals: BTreeMap::new(),
-            }),
-            chain,
-            net,
-            delivering: tokio::sync::Mutex::new(()),
-            metrics: None,
-        })
-    }
-
-    /// Report push-to-receipt latency to `metrics`.
-    #[must_use]
-    pub fn with_metrics(mut self, metrics: Option<Arc<crate::core::metrics::Metrics>>) -> Self {
-        self.metrics = metrics;
-        self
-    }
-
-    fn lock(&self) -> MutexGuard<'_, PartyState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// This node's address.
-    #[must_use]
-    pub fn me(&self) -> Address {
-        *self.lock().store.me()
-    }
-
-    /// Whether this node holds any byte of session `id`.
-    #[must_use]
-    pub fn holds(&self, id: &[u8; 32]) -> bool {
-        self.lock().store.holds(id)
-    }
-
-    async fn peer_key(&self, address: &Address) -> Option<[u8; 32]> {
-        self.chain.validator_peer_id(*address).await.ok().flatten()
-    }
-
-    async fn peer_of(&self, address: &Address) -> Option<PeerId> {
-        crate::network::bud_protocol::ed25519_key_to_peer_id(&self.peer_key(address).await?).ok()
-    }
-
-    async fn directory(&self, parties: &[Address]) -> DirectoryMap {
-        let mut map = BTreeMap::new();
-        for p in parties {
-            if let Some(k) = self.peer_key(p).await {
-                map.insert(*p, k);
-            }
-        }
-        DirectoryMap(map)
-    }
-
-    /// The party among `parties` whose registered transport key is `peer`.
-    async fn party_of(&self, parties: &[Address], peer: &PeerId) -> Option<Address> {
-        for p in parties {
-            if self.peer_of(p).await.as_ref() == Some(peer) {
-                return Some(*p);
-            }
-        }
-        None
-    }
-
-    async fn request(&self, to: &Address, request: PartyRequest) -> Result<PartyResponse, String> {
-        let peer_id = self
-            .peer_of(to)
-            .await
-            .ok_or_else(|| format!("{} is not a validator", h(to)))?;
-        let (response, rx) = oneshot::channel();
-        self.net
-            .send(NodeCommand::PartyRequest {
-                peer_id,
-                request,
-                response,
-            })
-            .await
-            .map_err(|_| String::from("the node is not running"))?;
-        rx.await
-            .map_err(|_| String::from("the node dropped the request"))?
-    }
-
-    /// Open a session of this node with `with`: its id. Every other party
-    /// receives the hello and the session secret as soon as it answers.
-    ///
-    /// # Errors
-    ///
-    /// Parties out of rule, a party that is not a validator, or the store's
-    /// refusal.
-    pub async fn open(&self, with: &[Address], kind: PartyKind) -> Result<[u8; 32], String> {
-        let me = self.me();
-        let mut parties: Vec<Address> = with.to_vec();
-        parties.push(me);
-        parties.sort_unstable();
-        parties.dedup();
-        let max = self.lock().max_parties;
-        check_parties(&parties, max).map_err(store_err)?;
-        let dir = self.directory(&parties).await;
-        let mut nonce = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
-        let session = PartySession::new(parties, nonce, kind, max, &dir).map_err(store_err)?;
-        let secret = SessionSecret::generate();
-        {
-            let mut st = self.lock();
-            st.store
-                .open(&session, &me, Some(&secret))
-                .map_err(store_err)?;
-            for to in session.others(&me) {
-                st.store.queue_hello(session.id(), &to).map_err(store_err)?;
-            }
-        }
-        self.deliver().await;
-        Ok(*session.id())
-    }
-
-    /// Send `content` in session `id`, cut into links: the first and last
-    /// sequence numbers.
-    ///
-    /// # Errors
-    ///
-    /// An unknown or closed session, a full store, or a missing secret.
-    pub async fn send(&self, id: &[u8; 32], content: &[u8]) -> Result<(u64, u64), String> {
-        self.send_part(id, content, true).await
-    }
-
-    /// Send `content` in session `id`; with `last` false the message goes on
-    /// in the next send.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::send`].
-    pub async fn send_part(
+    fn request(
         &self,
-        id: &[u8; 32],
-        content: &[u8],
-        last: bool,
-    ) -> Result<(u64, u64), String> {
-        let (first, end) = self.append(id, content, last)?;
-        self.deliver().await;
-        Ok((first, end))
-    }
-
-    /// Store `content` as this node's next links in `id`, without waiting
-    /// for delivery.
-    fn append(&self, id: &[u8; 32], content: &[u8], ends: bool) -> Result<(u64, u64), String> {
-        let mut st = self.lock();
-        let stored = st
-            .store
-            .session(id)
-            .ok_or_else(|| String::from("no such session"))?;
-        let codec = match PartyKind::from_byte(stored.kind) {
-            Some(PartyKind::Call) => LinkCodec::Raw,
-            _ => LinkCodec::Chosen,
-        };
-        let mut parts: Vec<&[u8]> = content.chunks(MAX_LINK_CONTENT).collect();
-        if parts.is_empty() {
-            parts.push(&[]);
-        }
-        let count = parts.len();
-        let mut first = None;
-        let mut last = 0;
-        for (i, part) in parts.into_iter().enumerate() {
-            let mut body = Vec::with_capacity(part.len() + 1);
-            body.push(if ends && i + 1 == count {
-                PART_LAST
-            } else {
-                PART_MORE
-            });
-            body.extend_from_slice(part);
-            let (seq, _) = st.store.send(id, &body, codec, salt()).map_err(store_err)?;
-            first.get_or_insert(seq);
-            last = seq;
-        }
-        Ok((first.unwrap_or(last), last))
-    }
-
-    /// Whether a party of `id` has [`UNACKED_WINDOW`] of this node's links
-    /// still to take.
-    fn window_full(st: &PartyState, id: &[u8; 32]) -> bool {
-        let me = *st.store.me();
-        st.store.session(id).is_some_and(|s| {
-            s.parties.iter().filter(|p| **p != me).any(|p| {
-                st.store
-                    .pending(p)
-                    .iter()
-                    .filter(|(sid, _)| sid == id)
-                    .count() as u64
-                    >= UNACKED_WINDOW
-            })
-        })
-    }
-
-    /// Push one call segment in `id`: the sequence number of the link it
-    /// travels in. While a party has a full window of links still to take,
-    /// no new link is made: the segment waits and joins the next link, so
-    /// nothing is dropped.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::send`].
-    pub async fn push_segment(&self, id: &[u8; 32], segment: &[u8]) -> Result<u64, String> {
-        let body = {
-            let mut st = self.lock();
-            let next = st
-                .store
-                .head(id, st.store.me())
-                .ok_or_else(|| String::from("no such session"))?
-                .objects;
-            let full = Self::window_full(&st, id);
-            let buf = st.call_buffer.entry(*id).or_default();
-            buf.extend_from_slice(segment);
-            if full {
-                return Ok(next);
-            }
-            std::mem::take(buf)
-        };
-        let (_, seq) = self.append(id, &body, true)?;
-        self.deliver().await;
-        Ok(seq)
-    }
-
-    /// Make a link of every call buffer whose window has room again.
-    fn flush_calls(&self) {
-        let ready: Vec<([u8; 32], Vec<u8>)> = {
-            let mut st = self.lock();
-            let ids: Vec<[u8; 32]> = st
-                .call_buffer
-                .keys()
-                .copied()
-                .filter(|id| !Self::window_full(&st, id))
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| {
-                    let buf = st.call_buffer.remove(&id)?;
-                    (!buf.is_empty()).then_some((id, buf))
+        peer_id: PeerId,
+        request: PartyRequest,
+    ) -> Answer<'_, Result<PartyResponse, String>> {
+        Box::pin(async move {
+            let (response, rx) = oneshot::channel();
+            self.net
+                .send(NodeCommand::PartyRequest {
+                    peer_id,
+                    request,
+                    response,
                 })
-                .collect()
-        };
-        for (id, body) in ready {
-            // A closed or deleted session drops its unsent buffer.
-            let _ = self.append(&id, &body, true);
-        }
-    }
-
-    /// The next message of session `id` this node has not read, from any
-    /// other party, opened.
-    ///
-    /// # Errors
-    ///
-    /// An unknown session, a missing secret, or a link that does not open.
-    pub fn next(&self, id: &[u8; 32]) -> Result<Option<PartyMessage>, String> {
-        let mut st = self.lock();
-        let stored = st
-            .store
-            .session(id)
-            .ok_or_else(|| String::from("no such session"))?;
-        let Some(secret) = st.store.secret(id) else {
-            return Ok(None);
-        };
-        let me = *st.store.me();
-        for sender in stored.parties.iter().filter(|p| **p != me) {
-            let Some(head) = st.store.head(id, sender) else {
-                continue;
-            };
-            let from = st.store.cursor(id, sender);
-            let key = secret.sender_key(id, sender);
-            let mut content = Vec::new();
-            let mut seq = from;
-            while seq < head.objects {
-                let link = st
-                    .store
-                    .link(id, sender, seq)
-                    .ok_or_else(|| String::from("a stored link is missing"))?;
-                let body = open_link(&link, &key, seq).map_err(store_err)?;
-                let (flag, data) = body
-                    .split_first()
-                    .ok_or_else(|| String::from("an empty link"))?;
-                content.extend_from_slice(data);
-                if *flag == PART_LAST {
-                    st.store
-                        .set_cursor(id, sender, seq + 1)
-                        .map_err(store_err)?;
-                    return Ok(Some(PartyMessage {
-                        sender: *sender,
-                        first_seq: from,
-                        last_seq: seq,
-                        content,
-                    }));
-                }
-                seq += 1;
-            }
-        }
-        Ok(None)
-    }
-
-    /// The call segments of session `id` this node has not played, oldest
-    /// first, at most `max` of them: when more wait, the oldest are joined
-    /// into the first so a slow reader catches up and loses nothing.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::next`].
-    pub fn next_segments(&self, id: &[u8; 32], max: u32) -> Result<Vec<PartyMessage>, String> {
-        let mut all = Vec::new();
-        while let Some(m) = self.next(id)? {
-            all.push(m);
-        }
-        let max = usize::try_from(max.max(1)).unwrap_or(usize::MAX);
-        if all.len() <= max {
-            return Ok(all);
-        }
-        // Coalesce per sender, so a joined record still has one sender.
-        let mut out: Vec<PartyMessage> = Vec::new();
-        let mut excess = all.len() - max;
-        for m in all {
-            match out.last_mut() {
-                Some(prev) if excess > 0 && prev.sender == m.sender => {
-                    prev.content.extend_from_slice(&m.content);
-                    prev.last_seq = m.last_seq;
-                    excess -= 1;
-                }
-                _ => out.push(m),
-            }
-        }
-        Ok(out)
-    }
-
-    /// Where session `id` stands, as JSON.
-    ///
-    /// # Errors
-    ///
-    /// An unknown session.
-    pub fn status(&self, id: &[u8; 32]) -> Result<Value, String> {
-        let st = self.lock();
-        let stored = st
-            .store
-            .session(id)
-            .ok_or_else(|| String::from("no such session"))?;
-        let me = *st.store.me();
-        let heads = st.store.heads(id).unwrap_or_default();
-        let parties: Vec<Value> = stored
-            .parties
-            .iter()
-            .zip(heads.iter())
-            .map(|(p, head)| {
-                let pending = st.store.pending(p).iter().filter(|(s, _)| s == id).count();
-                json!({
-                    "address": h(p),
-                    "me": *p == me,
-                    "head": h(&head.head),
-                    "objects": head.objects,
-                    "bytes": head.bytes,
-                    "read": st.store.cursor(id, p),
-                    "pending": pending,
-                    "hello_pending": st.store.hello_pending(id, p),
-                    "refused": st.refusals.get(&(*id, *p)).map(|r| format!("{r:?}")),
-                })
-            })
-            .collect();
-        Ok(json!({
-            "session": h(id),
-            "kind": if stored.kind == PartyKind::Call.to_byte() { "call" } else { "message" },
-            "state": format!("{:?}", stored.state),
-            "opener": h(&stored.opener),
-            "has_secret": stored.secret.is_some(),
-            "parties": parties,
-            // Call segments waiting for the unacked window to open: not a
-            // link yet, so no party's `pending` counts them.
-            "unsent_bytes": st.call_buffer.get(id).map_or(0, Vec::len),
-            "used_bytes": st.store.used_bytes(),
-        }))
-    }
-
-    /// Every session this node is a party to.
-    #[must_use]
-    pub fn list(&self) -> Value {
-        let st = self.lock();
-        let rows: Vec<Value> = st
-            .store
-            .sessions()
-            .iter()
-            .filter_map(|id| {
-                let s = st.store.session(id)?;
-                Some(json!({
-                    "session": h(id),
-                    "state": format!("{:?}", s.state),
-                    "parties": s.parties.iter().map(|p| h(p)).collect::<Vec<_>>(),
-                }))
-            })
-            .collect();
-        json!({ "sessions": rows, "used_bytes": st.store.used_bytes() })
-    }
-
-    /// Remove this node's copy of session `id`.
-    ///
-    /// # Errors
-    ///
-    /// A write that fails.
-    pub fn delete(&self, id: &[u8; 32]) -> Result<(), String> {
-        self.lock().store.delete(id).map_err(store_err)
-    }
-
-    /// Forget the links of `id` as a disk that lost them would.
-    ///
-    /// # Errors
-    ///
-    /// A write that fails.
-    #[cfg(test)]
-    pub fn forget_links(&self, id: &[u8; 32]) -> Result<(), String> {
-        self.lock().store.forget_links(id).map_err(store_err)
-    }
-
-    /// The archive of session `id`: every link of every party.
-    ///
-    /// # Errors
-    ///
-    /// An unknown session or a missing link.
-    pub fn export(&self, id: &[u8; 32]) -> Result<Vec<u8>, String> {
-        let st = self.lock();
-        let stored = st
-            .store
-            .session(id)
-            .ok_or_else(|| String::from("no such session"))?;
-        let mut links = Vec::with_capacity(stored.parties.len());
-        for p in &stored.parties {
-            let head = st
-                .store
-                .head(id, p)
-                .ok_or_else(|| String::from("no such chain"))?;
-            let chain: Option<Vec<Vec<u8>>> = (0..head.objects)
-                .map(|seq| st.store.link(id, p, seq))
-                .collect();
-            links.push(chain.ok_or_else(|| String::from("a link is missing: refill first"))?);
-        }
-        let archive = PartyArchive {
-            session_id: *id,
-            nonce: stored.nonce,
-            parties: stored.parties,
-            links,
-        };
-        let mut out = Vec::new();
-        archive.write_to(&mut out).map_err(store_err)?;
-        Ok(out)
-    }
-
-    /// Every message of session `id`, every party's own included, opened:
-    /// what the user keeps for themself.
-    ///
-    /// # Errors
-    ///
-    /// An unknown session, a missing secret, or a link that does not open.
-    pub fn export_open(&self, id: &[u8; 32]) -> Result<Vec<PartyMessage>, String> {
-        let st = self.lock();
-        let stored = st
-            .store
-            .session(id)
-            .ok_or_else(|| String::from("no such session"))?;
-        let secret = st
-            .store
-            .secret(id)
-            .ok_or_else(|| String::from("no session secret"))?;
-        let mut out = Vec::new();
-        for sender in &stored.parties {
-            let head = st
-                .store
-                .head(id, sender)
-                .ok_or_else(|| String::from("no such chain"))?;
-            let key = secret.sender_key(id, sender);
-            let mut content = Vec::new();
-            let mut first = 0;
-            for seq in 0..head.objects {
-                let link = st
-                    .store
-                    .link(id, sender, seq)
-                    .ok_or_else(|| String::from("a link is missing: refill first"))?;
-                let body = open_link(&link, &key, seq).map_err(store_err)?;
-                let (flag, data) = body
-                    .split_first()
-                    .ok_or_else(|| String::from("an empty link"))?;
-                content.extend_from_slice(data);
-                if *flag == PART_LAST {
-                    out.push(PartyMessage {
-                        sender: *sender,
-                        first_seq: first,
-                        last_seq: seq,
-                        content: std::mem::take(&mut content),
-                    });
-                    first = seq + 1;
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Check an archive read back from the network: it names session `id`,
-    /// its links make the heads this node keeps, and every link opens under
-    /// the session's sender keys. Returns how many links and bytes it holds.
-    ///
-    /// # Errors
-    ///
-    /// An archive that does not parse, names another session, makes other
-    /// heads, or holds a link that does not open.
-    pub fn check_archive(&self, id: &[u8; 32], bytes: &[u8]) -> Result<Value, String> {
-        let mut reader = bytes;
-        let archive = PartyArchive::read_from(&mut reader).map_err(store_err)?;
-        if archive.session_id != *id {
-            return Err(String::from("the archive names another session"));
-        }
-        let st = self.lock();
-        let stored = st
-            .store
-            .session(id)
-            .ok_or_else(|| String::from("no such session"))?;
-        if archive.parties != stored.parties {
-            return Err(String::from("the archive names other parties"));
-        }
-        let heads = st
-            .store
-            .heads(id)
-            .ok_or_else(|| String::from("no heads for this session"))?;
-        archive.verify(&heads).map_err(store_err)?;
-        let secret = st
-            .store
-            .secret(id)
-            .ok_or_else(|| String::from("no session secret"))?;
-        let mut links = 0u64;
-        let mut opened = 0u64;
-        for (sender, chain) in archive.parties.iter().zip(&archive.links) {
-            let key = secret.sender_key(id, sender);
-            for (seq, link) in (0u64..).zip(chain) {
-                let body = open_link(link, &key, seq).map_err(store_err)?;
-                links += 1;
-                opened += body.len().saturating_sub(1) as u64;
-            }
-        }
-        Ok(json!({
-            "session": h(id),
-            "matches_heads": true,
-            "links": links,
-            "content_bytes": opened,
-        }))
-    }
-
-    /// Fetch back from the other parties every link of `id` this node
-    /// lacks: how many links were taken.
-    ///
-    /// # Errors
-    ///
-    /// An unknown session, or a party whose links do not follow.
-    pub async fn refill(&self, id: &[u8; 32]) -> Result<u64, String> {
-        let (parties, me) = {
-            let st = self.lock();
-            let s = st
-                .store
-                .session(id)
-                .ok_or_else(|| String::from("no such session"))?;
-            (s.parties, *st.store.me())
-        };
-        let mut taken = 0u64;
-        for sender in &parties {
-            for source in parties.iter().filter(|p| **p != me) {
-                loop {
-                    let from = {
-                        let st = self.lock();
-                        st.store.head(id, sender).map_or(0, |hd| hd.objects)
-                    };
-                    let answer = self
-                        .request(
-                            source,
-                            PartyRequest::Fetch {
-                                session_id: *id,
-                                sender: *sender,
-                                from_seq: from,
-                                count: MAX_FETCH_LINKS,
-                            },
-                        )
-                        .await;
-                    let Ok(PartyResponse::Objects { from_seq, objects }) = answer else {
-                        break;
-                    };
-                    if objects.is_empty() {
-                        break;
-                    }
-                    let n = self
-                        .lock()
-                        .store
-                        .refill(id, sender, from_seq, &objects)
-                        .map_err(store_err)?;
-                    taken += n;
-                    if n == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(taken)
-    }
-
-    /// Close session `id` with every other party: `Closed` when every head
-    /// agrees, `Mismatch` when one does not.
-    ///
-    /// # Errors
-    ///
-    /// An unknown session or a party that does not answer.
-    pub async fn close(&self, id: &[u8; 32]) -> Result<Value, String> {
-        let (others, mine) = {
-            let st = self.lock();
-            let s = st
-                .store
-                .session(id)
-                .ok_or_else(|| String::from("no such session"))?;
-            let me = *st.store.me();
-            (
-                s.parties
-                    .into_iter()
-                    .filter(|p| *p != me)
-                    .collect::<Vec<_>>(),
-                st.store.heads(id).ok_or_else(|| String::from("no heads"))?,
-            )
-        };
-        self.deliver().await;
-        let mut mismatch = None;
-        for to in &others {
-            match self
-                .request(
-                    to,
-                    PartyRequest::Close {
-                        session_id: *id,
-                        heads: mine.clone(),
-                    },
-                )
-                .await?
-            {
-                PartyResponse::CloseAck { heads } => {
-                    if heads != mine && mismatch.is_none() {
-                        mismatch = Some(heads);
-                    }
-                }
-                other => return Err(format!("{} answered {other:?}", h(to))),
-            }
-        }
-        let theirs = mismatch.unwrap_or_else(|| mine.clone());
-        let (state, _) = self.lock().store.close(id, &theirs).map_err(store_err)?;
-        Ok(json!({ "session": h(id), "state": format!("{state:?}") }))
-    }
-
-    /// Run one round of delivery: every hello still to be taken, then every
-    /// link still to be delivered, to each party not in backoff.
-    pub async fn deliver(&self) {
-        let _one = self.delivering.lock().await;
-        self.flush_calls();
-        let hellos = self.lock().store.hellos();
-        for (id, to) in hellos {
-            if self.in_backoff(&to) {
-                continue;
-            }
-            match self.hello(&id, &to).await {
-                Ok(()) => self.succeeded(&to),
-                Err(_) => self.failed(&to),
-            }
-        }
-        let (me, sessions) = {
-            let st = self.lock();
-            (*st.store.me(), st.store.sessions())
-        };
-        let mut targets: Vec<Address> = Vec::new();
-        {
-            let st = self.lock();
-            for id in &sessions {
-                if let Some(s) = st.store.session(id) {
-                    targets.extend(s.parties.into_iter().filter(|p| *p != me));
-                }
-            }
-        }
-        targets.sort_unstable();
-        targets.dedup();
-        for to in targets {
-            if self.in_backoff(&to) {
-                continue;
-            }
-            match self.push_pending(&to).await {
-                Ok(()) => self.succeeded(&to),
-                Err(_) => self.failed(&to),
-            }
-        }
-    }
-
-    /// A peer connected: every party in backoff is tried on the next
-    /// round.
-    pub fn peer_connected(&self) {
-        self.lock().backoff.clear();
-    }
-
-    fn in_backoff(&self, to: &Address) -> bool {
-        self.lock()
-            .backoff
-            .get(to)
-            .is_some_and(|(until, _)| Instant::now() < *until)
-    }
-
-    fn succeeded(&self, to: &Address) {
-        self.lock().backoff.remove(to);
-    }
-
-    fn failed(&self, to: &Address) {
-        let mut st = self.lock();
-        let wait = st
-            .backoff
-            .get(to)
-            .map_or(FIRST_BACKOFF, |(_, w)| w.saturating_mul(2).min(MAX_BACKOFF));
-        st.backoff.insert(*to, (Instant::now() + wait, wait));
-    }
-
-    async fn hello(&self, id: &[u8; 32], to: &Address) -> Result<(), String> {
-        let (stored, secret) = {
-            let st = self.lock();
-            let s = st
-                .store
-                .session(id)
-                .ok_or_else(|| String::from("no such session"))?;
-            (s, st.store.secret(id))
-        };
-        let secret = secret.ok_or_else(|| String::from("no session secret"))?;
-        let kind = PartyKind::from_byte(stored.kind).unwrap_or(PartyKind::Message);
-        let receive_key = self.lock().receive.public_key().to_vec();
-        let answer = self
-            .request(
-                to,
-                PartyRequest::Hello {
-                    session_id: *id,
-                    parties: stored.parties.clone(),
-                    nonce: stored.nonce,
-                    kind,
-                    receive_key,
-                },
-            )
-            .await?;
-        let their_key = match answer {
-            PartyResponse::HelloAck { receive_key } => receive_key,
-            other => return Err(format!("hello answered {other:?}")),
-        };
-        let capsule = secret.capsule_for(&their_key, id).map_err(store_err)?;
-        match self
-            .request(
-                to,
-                PartyRequest::Key {
-                    session_id: *id,
-                    capsule,
-                },
-            )
-            .await?
-        {
-            PartyResponse::Ok => self.lock().store.hello_done(id, to).map_err(store_err),
-            other => Err(format!("key answered {other:?}")),
-        }
-    }
-
-    async fn push_pending(&self, to: &Address) -> Result<(), String> {
-        let (me, pending) = {
-            let st = self.lock();
-            let me = *st.store.me();
-            let pending: Vec<([u8; 32], u64)> = st
-                .store
-                .pending(to)
-                .into_iter()
-                .filter(|(id, _)| !st.store.hello_pending(id, to))
-                .collect();
-            (me, pending)
-        };
-        let mut skip: Option<[u8; 32]> = None;
-        for (id, seq) in pending {
-            if skip == Some(id) {
-                continue;
-            }
-            let link = self
-                .lock()
-                .store
-                .link(&id, &me, seq)
-                .ok_or_else(|| String::from("a queued link is missing"))?;
-            let started = Instant::now();
-            let size = link.len();
-            let answer = match self
-                .request(
-                    to,
-                    PartyRequest::Push {
-                        session_id: id,
-                        sender: me,
-                        seq,
-                        object: link,
-                    },
-                )
                 .await
-            {
-                Ok(a) => a,
-                Err(e) => {
-                    if let Some(m) = &self.metrics {
-                        m.bud_party_resends_total.inc();
-                    }
-                    return Err(e);
-                }
-            };
-            match answer {
-                PartyResponse::Receipt { .. } => {
-                    if let Some(m) = &self.metrics {
-                        let ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-                        m.bud_party_latency_ms.observe(f64::from(ms));
-                        let kib = u32::try_from(size / 1_024).unwrap_or(u32::MAX);
-                        m.bud_party_link_kib.observe(f64::from(kib));
-                    }
-                    let mut st = self.lock();
-                    st.refusals.remove(&(id, *to));
-                    st.store.delivered(to, &id, seq).map_err(store_err)?;
-                }
-                PartyResponse::Nack { expected_seq } if expected_seq > seq => {
-                    self.lock()
-                        .store
-                        .delivered(to, &id, seq)
-                        .map_err(store_err)?;
-                }
-                PartyResponse::Nack { expected_seq } => {
-                    // The party lost links: queue them again from where it
-                    // stands.
-                    let mut st = self.lock();
-                    for again in expected_seq..seq {
-                        st.store.requeue(to, &id, again).map_err(store_err)?;
-                        if let Some(m) = &self.metrics {
-                            m.bud_party_resends_total.inc();
-                        }
-                    }
-                    skip = Some(id);
-                }
-                PartyResponse::Reject { reason } => {
-                    self.lock().refusals.insert((id, *to), reason);
-                    if reason == RejectReason::StoreFull || reason == RejectReason::RateLimited {
-                        return Err(format!("{} refused: {reason:?}", h(to)));
-                    }
-                    skip = Some(id);
-                }
-                other => return Err(format!("push answered {other:?}")),
-            }
-        }
-        Ok(())
+                .map_err(|_| String::from("the node is not running"))?;
+            rx.await
+                .map_err(|_| String::from("the node dropped the request"))?
+        })
     }
 
-    /// The answer to `request` from `peer`.
-    pub async fn answer(&self, peer: PeerId, request: PartyRequest) -> PartyResponse {
-        match request {
-            PartyRequest::Hello {
-                session_id: id,
-                parties,
-                nonce,
-                kind,
-                ..
-            } => self.answer_hello(peer, id, parties, nonce, kind).await,
-            PartyRequest::Key {
-                session_id: id,
-                capsule,
-            } => self.answer_key(peer, &id, &capsule).await,
-            PartyRequest::Push {
-                session_id: id,
-                sender,
-                seq,
-                object,
-            } => {
-                if self.peer_of(&sender).await != Some(peer) {
-                    return PartyResponse::Reject {
-                        reason: RejectReason::NotParty,
-                    };
-                }
-                let mut st = self.lock();
-                let rate = u64::from(st.max_kbps).saturating_mul(1_000);
-                if rate > 0 {
-                    let cap = rate.saturating_mul(2).max(MAX_LINK_BYTES);
-                    let now = Instant::now();
-                    let bucket = st.pushes.entry((peer, id)).or_insert(Bucket {
-                        tokens: cap,
-                        at: now,
-                    });
-                    if !bucket.take(object.len() as u64, rate, 1_000, cap, now) {
-                        return PartyResponse::Reject {
-                            reason: RejectReason::RateLimited,
-                        };
-                    }
-                }
-                st.store.accept_push(&sender, &id, &sender, seq, &object)
-            }
-            PartyRequest::Fetch {
-                session_id: id,
-                sender,
-                from_seq,
-                count,
-            } => {
-                let Some(parties) = self.lock().store.session(&id).map(|s| s.parties) else {
-                    return PartyResponse::Reject {
-                        reason: RejectReason::UnknownSession,
-                    };
-                };
-                let Some(asker) = self.party_of(&parties, &peer).await else {
-                    return PartyResponse::Reject {
-                        reason: RejectReason::NotParty,
-                    };
-                };
-                self.lock()
-                    .store
-                    .answer_fetch(&asker, &id, &sender, from_seq, count)
-            }
-            PartyRequest::Close {
-                session_id: id,
-                heads,
-            } => {
-                let Some(parties) = self.lock().store.session(&id).map(|s| s.parties) else {
-                    return PartyResponse::Reject {
-                        reason: RejectReason::UnknownSession,
-                    };
-                };
-                if self.party_of(&parties, &peer).await.is_none() {
-                    return PartyResponse::Reject {
-                        reason: RejectReason::NotParty,
-                    };
-                }
-                match self.lock().store.close(&id, &heads) {
-                    Ok((_, mine)) => PartyResponse::CloseAck { heads: mine },
-                    Err(_) => PartyResponse::Reject {
-                        reason: RejectReason::UnknownSession,
-                    },
-                }
-            }
+    fn delivered(&self, after: Duration, bytes: usize) {
+        if let Some(m) = &self.metrics {
+            let ms = u32::try_from(after.as_millis()).unwrap_or(u32::MAX);
+            m.bud_party_latency_ms.observe(f64::from(ms));
+            let kib = u32::try_from(bytes / 1_024).unwrap_or(u32::MAX);
+            m.bud_party_link_kib.observe(f64::from(kib));
         }
     }
 
-    async fn answer_hello(
-        &self,
-        peer: PeerId,
-        id: [u8; 32],
-        parties: Vec<Address>,
-        nonce: [u8; 32],
-        kind: PartyKind,
-    ) -> PartyResponse {
-        let decline = |reason| PartyResponse::Decline { reason };
-        {
-            let mut st = self.lock();
-            let now = Instant::now();
-            let per_min = u64::from(HELLOS_PER_MINUTE);
-            let bucket = st.hellos.entry(peer).or_insert(Bucket {
-                tokens: per_min,
-                at: now,
-            });
-            if !bucket.take(1, per_min, 60_000, per_min, now) {
-                return decline(DeclineReason::RateLimited);
-            }
-        }
-        let max = self.lock().max_parties;
-        if session_id(&parties, &nonce) != id || check_parties(&parties, max).is_err() {
-            return decline(DeclineReason::BadSession);
-        }
-        let me = self.me();
-        if parties.binary_search(&me).is_err() {
-            return decline(DeclineReason::NotParty);
-        }
-        let dir = self.directory(&parties).await;
-        let opener = dir.0.iter().find_map(|(a, k)| {
-            (crate::network::bud_protocol::ed25519_key_to_peer_id(k).ok() == Some(peer))
-                .then_some(*a)
-        });
-        let Some(opener) = opener else {
-            return decline(DeclineReason::NotParty);
-        };
-        let Ok(session) = PartySession::new(parties, nonce, kind, max, &dir) else {
-            return decline(DeclineReason::NotParty);
-        };
-        let mut st = self.lock();
-        if st.deny.contains(&opener) || (!st.allow.is_empty() && !st.allow.contains(&opener)) {
-            return decline(DeclineReason::Refused);
-        }
-        if let Some(stored) = st.store.session(&id) {
-            if stored.opener != opener {
-                return decline(DeclineReason::NotParty);
-            }
-        } else {
-            let held = st
-                .store
-                .sessions()
-                .iter()
-                .filter_map(|s| st.store.session(s))
-                .filter(|s| s.opener == opener && s.state == SessionState::Open)
-                .count();
-            if held >= MAX_SESSIONS_PER_OPENER {
-                return decline(DeclineReason::RateLimited);
-            }
-        }
-        if st.store.open(&session, &opener, None).is_err() {
-            return decline(DeclineReason::NotParty);
-        }
-        PartyResponse::HelloAck {
-            receive_key: st.receive.public_key().to_vec(),
+    fn resent(&self) {
+        if let Some(m) = &self.metrics {
+            m.bud_party_resends_total.inc();
         }
     }
+}
 
-    async fn answer_key(&self, peer: PeerId, id: &[u8; 32], capsule: &[u8]) -> PartyResponse {
-        let Some(opener) = self.lock().store.session(id).map(|s| s.opener) else {
-            return PartyResponse::Reject {
-                reason: RejectReason::UnknownSession,
-            };
-        };
-        if self.peer_of(&opener).await != Some(peer) {
-            return PartyResponse::Decline {
-                reason: DeclineReason::NotParty,
-            };
+/// Tell the node which relays the directory offers, now and every
+/// [`RELAYS_READ_EVERY`], as long as the node runs.
+pub(crate) async fn read_relays(chain: ChainHandle, net: mpsc::Sender<NodeCommand>) {
+    let mut tick = tokio::time::interval(RELAYS_READ_EVERY);
+    loop {
+        tick.tick().await;
+        let relays: Vec<RelayPoint> = chain
+            .relay_offers()
+            .await
+            .iter()
+            .filter_map(|(key, addrs)| RelayPoint::read(key, addrs))
+            .collect();
+        if net.send(NodeCommand::PartyRelays(relays)).await.is_err() {
+            return;
         }
-        let mut st = self.lock();
-        let Ok(secret) = SessionSecret::open_capsule(&st.receive, id, capsule) else {
-            return PartyResponse::Reject {
-                reason: RejectReason::BadLink,
-            };
-        };
-        match st.store.set_secret(id, &secret) {
-            Ok(()) => PartyResponse::Ok,
-            Err(_) => PartyResponse::Reject {
-                reason: RejectReason::UnknownSession,
-            },
-        }
-    }
-
-    /// Deliver forever, one round every `DELIVERY_INTERVAL`.
-    pub async fn run_delivery(self: Arc<Self>) {
-        let mut tick = tokio::time::interval(DELIVERY_INTERVAL);
-        loop {
-            tick.tick().await;
-            self.deliver().await;
-        }
-    }
-
-    /// Check a stored session against its own id: the session's kind.
-    ///
-    /// # Errors
-    ///
-    /// An unknown session or one stored out of rule.
-    pub fn check(&self, id: &[u8; 32]) -> Result<PartyKind, String> {
-        let stored = self
-            .lock()
-            .store
-            .session(id)
-            .ok_or_else(|| String::from("no such session"))?;
-        let (sid, kind) = session_of(&stored).map_err(store_err)?;
-        if &sid != id {
-            return Err(String::from("the stored session is not its id"));
-        }
-        Ok(kind)
-    }
-
-    /// Whether session `id` is closed with every head agreeing.
-    #[must_use]
-    pub fn is_closed(&self, id: &[u8; 32]) -> bool {
-        self.lock()
-            .store
-            .session(id)
-            .is_some_and(|s| s.state == SessionState::Closed)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::bud::party::archive::PartyArchive;
+    use crate::bud::party::session::PartyKind;
     use crate::bud::party::store::{MemoryKv, PARTY_PREFIX};
+    use crate::bud::party::store::{PartyKv, PartyStore};
+    use crate::bud::party::wire::{DeclineReason, RejectReason};
+    use crate::bud::party::{PartyError, MAX_FETCH_LINKS};
     use crate::chain::blockchain::Blockchain;
     use crate::chain::chain_actor::ChainActor;
     use crate::consensus::pow::PoWEngine;
     use crate::network::node::Node;
     use crate::validators::{ValidatorClass, ValidatorRegistration};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
 
     /// A key-value space a test keeps across a node's restarts.
     #[derive(Clone, Default)]
@@ -1351,6 +148,23 @@ pub(crate) mod tests {
     /// A chain whose validator directory holds validators `ids`, each with
     /// the transport key of its test node.
     pub(crate) fn chain_with(ids: &[u8]) -> ChainHandle {
+        chain_of(ids, None)
+    }
+
+    /// [`chain_with`], where one validator offers a relay at an address.
+    fn chain_of(ids: &[u8], relay: Option<(u8, String)>) -> ChainHandle {
+        actor_of(blockchain_of(ids, relay))
+    }
+
+    /// An actor that runs `bc`.
+    pub(crate) fn actor_of(bc: Blockchain) -> ChainHandle {
+        let (actor, handle) = ChainActor::new(bc);
+        tokio::spawn(async move { actor.run().await });
+        handle
+    }
+
+    /// The chain of [`chain_of`], before an actor has it.
+    pub(crate) fn blockchain_of(ids: &[u8], relay: Option<(u8, String)>) -> Blockchain {
         let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         for &i in ids {
             let owner = crate::core::address::Address(addr(i));
@@ -1363,7 +177,12 @@ pub(crate) mod tests {
                 bls_pop: vec![i; crate::validators::BLS_POP_LEN],
                 seat: None,
                 custody_quota_bytes: 0,
-                relay_offer: None,
+                relay_offer: relay.as_ref().filter(|(r, _)| *r == i).map(|(_, at)| {
+                    crate::validators::RelayOffer {
+                        multiaddrs: vec![at.clone()],
+                        capacity_kbps: 100_000,
+                    }
+                }),
                 gateway_offer: None,
                 peer_id: peer_key(i),
             };
@@ -1372,9 +191,7 @@ pub(crate) mod tests {
                 .register(&reg, 100_000, 1, 0)
                 .unwrap();
         }
-        let (actor, handle) = ChainActor::new(bc);
-        tokio::spawn(async move { actor.run().await });
-        handle
+        bc
     }
 
     /// A running test node.
@@ -1396,7 +213,17 @@ pub(crate) mod tests {
 
     /// Start validator `i` of `ids` over `kv`, dialing `dial`.
     pub(crate) fn up(i: u8, ids: &[u8], kv: &SharedKv, config: &PartyConfig, dial: &[&str]) -> Up {
-        let chain = chain_with(ids);
+        up_on(i, chain_with(ids), kv, config, dial)
+    }
+
+    /// [`up`], over a chain that is there.
+    pub(crate) fn up_on(
+        i: u8,
+        chain: ChainHandle,
+        kv: &SharedKv,
+        config: &PartyConfig,
+        dial: &[&str],
+    ) -> Up {
         let kp = libp2p::identity::Keypair::ed25519_from_bytes(seed(i)).unwrap();
         let mut node = Node::with_key(chain.clone(), kp, false, false).unwrap();
         node.enable_party(Box::new(kv.clone()), addr(i), &[i; 32], config)
@@ -1422,6 +249,79 @@ pub(crate) mod tests {
             chain,
             client,
         }
+    }
+
+    /// Start validator `i` of `ids` where nobody can dial it: it listens on
+    /// no address, and offers of `chain` are its only way.
+    fn hidden(i: u8, chain: ChainHandle, kv: &SharedKv) -> Up {
+        let kp = libp2p::identity::Keypair::ed25519_from_bytes(seed(i)).unwrap();
+        let mut node = Node::with_key(chain.clone(), kp, false, false).unwrap();
+        node.enable_party(
+            Box::new(kv.clone()),
+            addr(i),
+            &[i; 32],
+            &PartyConfig::default(),
+        )
+        .unwrap();
+        node.use_relays(crate::network::node::RelayUse::Always);
+        let client = node.get_client();
+        let party = node.party.clone().unwrap();
+        let task = tokio::spawn(async move { node.run().await });
+        Up {
+            task,
+            party,
+            multiaddr: String::new(),
+            chain,
+            client,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_unreachable_nodes_complete_a_session_through_a_relay() {
+        // Validator 3 offers a relay; 1 and 2 can be dialed by nobody and
+        // know no address but what the directory says of 3.
+        let ids = [1, 2, 3];
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let at = format!("/ip4/127.0.0.1/tcp/{port}");
+        let kc = SharedKv::default();
+        let kp = libp2p::identity::Keypair::ed25519_from_bytes(seed(3)).unwrap();
+        let mut relay = Node::with_key(chain_with(&ids), kp, false, false).unwrap();
+        let cfg = PartyConfig::default();
+        relay
+            .enable_party(Box::new(kc.clone()), addr(3), &[3; 32], &cfg)
+            .unwrap();
+        assert!(relay.offer_relay(&[], 8_000).is_err());
+        assert!(relay.offer_relay(std::slice::from_ref(&at), 0).is_err());
+        relay
+            .offer_relay(std::slice::from_ref(&at), 100_000)
+            .unwrap();
+        relay.listen_multiaddr(&at).unwrap();
+        let relay = tokio::spawn(async move { relay.run().await });
+
+        let (ka, kb) = (SharedKv::default(), SharedKv::default());
+        let offered = || chain_of(&ids, Some((3, at.clone())));
+        let a = hidden(1, offered(), &ka);
+        let b = hidden(2, offered(), &kb);
+        let id = a.party.open(&[addr(2)], PartyKind::Message).await.unwrap();
+        let voice = noise(MAX_LINK_CONTENT + 90_000, 26);
+        a.party.send(&id, &voice).await.unwrap();
+        eventually("B takes the session through the relay", || {
+            taken_by_all(&a.party, &id)
+        })
+        .await;
+        assert!(b.party.next(&id).unwrap().unwrap().content == voice);
+        b.party.send(&id, b"heard you").await.unwrap();
+        eventually("A takes the answer", || taken_by_all(&b.party, &id)).await;
+        assert_eq!(a.party.next(&id).unwrap().unwrap().content, b"heard you");
+        a.party.close(&id).await.unwrap();
+        assert!(a.party.is_closed(&id));
+        // The relay's own party store has not a byte of it.
+        assert_eq!(kc.party_keys(), 0);
+        relay.abort();
     }
 
     /// Wait up to 30 seconds for `f`.

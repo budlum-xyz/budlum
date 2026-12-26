@@ -28,7 +28,6 @@ budzero/bud-state/src/lib.rs	fn	get_empty_hash
 budzero/bud-state/src/lib.rs	fn	hash_account
 budzero/bud-state/src/lib.rs	fn	verify_account_proof
 budzero/bud-state/src/note.rs	fn	from_field_elements
-budzero/bud-state/src/note.rs	fn	spend
 budzero/bud-state/src/note.rs	struct	NoteRegistry
 budzero/bud-vm/src/lib.rs	const	POSEIDON_ALPHA
 budzero/bud-vm/src/lib.rs	const	POSEIDON_ROUNDS_IN_USE
@@ -91,7 +90,6 @@ crates/budlum-explorer/src/patchset.rs	struct	PatchEntry
 crates/budlum-explorer/src/query.rs	const	NEVER_OPENED_SCHEMES
 crates/budlum-explorer/src/resolve.rs	fn	address_bar
 crates/budlum-explorer/src/resolve.rs	fn	is_renderable
-crates/budlum-explorer/src/resolve.rs	struct	Page
 crates/budlum-explorer/src/search.rs	enum	Hit
 crates/budlum-explorer/src/search.rs	struct	AccountView
 crates/budlum-explorer/src/search.rs	struct	NftView
@@ -134,7 +132,6 @@ crates/ai-inference/crates/ai-knowledge/src/context.rs	struct	FactRow
 crates/ai-inference/crates/ai-knowledge/src/context.rs	struct	RelationRow
 crates/ai-inference/crates/ai-knowledge/src/embed.rs	const	DEFAULT_DIMENSIONS
 crates/ai-inference/crates/ai-knowledge/src/embed.rs	fn	cosine_similarity
-crates/ai-inference/crates/ai-knowledge/src/embed.rs	fn	fit
 crates/ai-inference/crates/ai-knowledge/src/embed.rs	fn	is_fitted
 crates/ai-inference/crates/ai-knowledge/src/embed.rs	fn	top_k_similar
 crates/ai-inference/crates/ai-knowledge/src/embed.rs	fn	vocabulary_size
@@ -144,7 +141,6 @@ crates/ai-inference/crates/ai-knowledge/src/memory.rs	enum	MemoryRecord
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	fn	decisions_for
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	fn	failures_for
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	fn	relevant_runs
-crates/ai-inference/crates/ai-knowledge/src/memory.rs	fn	runs
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	struct	TaskCommand
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	struct	TaskDecision
 crates/ai-inference/crates/ai-knowledge/src/memory.rs	struct	TaskFailure
@@ -510,7 +506,6 @@ src/execution/zkvm.rs	fn	prove_bytecode_mainnet
 src/execution/zkvm.rs	struct	ZkVmReceipt
 src/light_client/mod.rs	fn	sync_plan
 src/light_client/mod.rs	struct	LightSyncPlan
-src/ai_inference/effort.rs	const	DEEPEST
 src/ai_inference/effort.rs	const	FASTEST
 src/ai_inference/effort.rs	const	TIER_BASELINE_TENTHS
 src/ai_inference/effort.rs	const	TIER_MAX_TENTHS
@@ -688,7 +683,6 @@ src/settlement/proof_market.rs	const	MAX_PROOF_TASK_EPOCH_SPAN
 src/settlement/proof_market.rs	enum	ReceiptStatus
 src/settlement/proof_market.rs	fn	assign
 src/settlement/proof_market.rs	fn	enforce_max_sizes
-src/settlement/proof_market.rs	fn	is_paid
 src/settlement/proof_market.rs	fn	is_payable
 src/settlement/proof_market.rs	fn	mark_paid
 src/settlement/proof_market.rs	fn	pay_receipt

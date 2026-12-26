@@ -42,6 +42,10 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[path = "storage_camera.rs"]
+pub(super) mod camera;
+#[path = "storage_import.rs"]
+pub(super) mod film_import;
 #[path = "storage_text.rs"]
 pub(super) mod text;
 
@@ -86,18 +90,24 @@ pub(crate) enum Optical {
     /// A derived optical profile: the object is reframed for a camera; the
     /// object and its record do not change.
     P1(OpticalProfile),
+    /// The object's own symbols in glyph pictures or a reference session.
+    Camera(camera::Camera),
 }
 
-/// Parse `p0`, `p1` or `p1:<qr version>,<symbol bytes>,<fps>`.
+/// Parse `p0`, `p1`, `p1:<qr version>,<symbol bytes>,<fps>`, `p2-<candidate>`
+/// or `reference[:<cell px>]`.
 pub(super) fn parse_optical(s: &str) -> Result<Optical, String> {
     match s {
         "p0" => return Ok(Optical::P0),
         "p1" => return Ok(Optical::P1(OpticalProfile::P1_DEFAULT)),
         _ => {}
     }
+    if let Some(camera) = camera::parse(s) {
+        return Ok(Optical::Camera(camera));
+    }
     let rest = s
         .strip_prefix("p1:")
-        .ok_or("--optical is p0, p1 or p1:<version>,<symbol>,<fps>")?;
+        .ok_or("--optical is p0, p1, p1:<version>,<symbol>,<fps>, p2-a to p2-f, reference or reference:<cell px>")?;
     let parts: Vec<&str> = rest.split(',').collect();
     let [v, sym, fps] = parts.as_slice() else {
         return Err("--optical p1 takes <version>,<symbol>,<fps>".into());
@@ -147,9 +157,20 @@ pub(super) struct Presentation {
 }
 
 impl Presentation {
+    /// One symbol a picture, for a screen and a camera.
+    pub(super) const SCREEN: Self = Self {
+        format: QrFormat::PngDir,
+        raster: QrRaster::Screen,
+        planes: 1,
+        tiles: (1, 1),
+        optical: Optical::P0,
+        repair: 2,
+        self_contained: false,
+    };
+
     fn framing(&self, record_profile: &Profile) -> Profile {
         match self.optical {
-            Optical::P0 => *record_profile,
+            Optical::P0 | Optical::Camera(_) => *record_profile,
             Optical::P1(o) => o.as_ephemeral_profile(),
         }
     }
@@ -231,6 +252,14 @@ pub(super) fn write_container(
     let mut video = VideoFolder::new();
     let frames = frame_count(object_len, &framing, pres.repair)?;
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dest.display());
+    let camera = match pres.optical {
+        Optical::Camera(c) if pres.format == QrFormat::PngDir => Some(c),
+        Optical::Camera(_) => return Err("glyph pictures are written with --format png-dir".into()),
+        Optical::P0 | Optical::P1(_) => None,
+    };
+    if camera.is_some() && pres.self_contained {
+        return Err("--self-contained writes QR codes: leave --optical out".into());
+    }
     let mut failure: Option<String> = None;
     let mut fail = |e: String| {
         failure = Some(e);
@@ -281,6 +310,15 @@ pub(super) fn write_container(
                 }
                 w.finish().map(|_| ()).map_err(|e| fail(e.to_string()))
             })
+        }
+        QrFormat::PngDir if camera.is_some() => {
+            let camera = camera.ok_or("no camera profile")?;
+            let mut drawer = camera::Drawer::new(camera, &framing, dest)?;
+            let r = stream_object_frames(object, object_len, &framing, pres.repair, |f| {
+                video.push(&f)?;
+                drawer.push(f.encode_wire()).map_err(&mut fail)
+            });
+            r.and_then(|_| drawer.finish().map_err(&mut fail))
         }
         QrFormat::PngDir => {
             let layout = pres.layout(&framing)?;
@@ -506,6 +544,56 @@ fn assemble(
             },
         ));
     }
+    let asm = collect(path, planes, object_len, spool)?;
+    let frames = asm.frames_seen();
+    let (file, object_len) = asm
+        .finish(commitment, record_profile)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((file, Played { frames, object_len }))
+}
+
+/// The bytes of the small object a container holds, held to `commitment`.
+pub(super) fn played_object(
+    room: &Path,
+    path: &Path,
+    commitment: &ObjectKey,
+) -> Result<Vec<u8>, String> {
+    let spool = spool_path(room, "value", commitment);
+    let guard = TempFile::new(&spool);
+    let (mut file, played) = assemble(path, 1, None, commitment, &Profile::P0, &spool)?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let bytes = read_small_object(&mut file, played.object_len)?;
+    drop(guard);
+    Ok(bytes)
+}
+
+/// Draw the object of the bytes `bof` into `dest`.
+#[cfg(test)]
+pub(super) fn draw_object(
+    bof: &[u8],
+    commitment: &ObjectKey,
+    dest: &Path,
+    pres: &Presentation,
+) -> Result<(), String> {
+    let mut from = bof;
+    write_container(
+        &mut from,
+        bof.len() as u64,
+        commitment,
+        &Profile::P0,
+        pres,
+        dest,
+    )
+    .map(|_| ())
+}
+
+/// Every frame a container holds, assembled into `spool`.
+fn collect(
+    path: &Path,
+    planes: u8,
+    object_len: Option<u64>,
+    spool: &Path,
+) -> Result<FrameAssembler<File>, String> {
     let mut source = FrameSource::open(path, planes)?;
     let mut target = Some(open_spool(spool)?);
     let mut asm: Option<FrameAssembler<File>> = None;
@@ -542,12 +630,7 @@ fn assemble(
             break;
         }
     }
-    let asm = asm.ok_or_else(|| format!("{}: no frame read", path.display()))?;
-    let frames = asm.frames_seen();
-    let (file, object_len) = asm
-        .finish(commitment, record_profile)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok((file, Played { frames, object_len }))
+    asm.ok_or_else(|| format!("{}: no frame read", path.display()))
 }
 
 /// A spool path under `dir` for `what` of `commitment`.
@@ -687,6 +770,9 @@ pub(super) fn view_local(
     mut file: File,
     out: &mut dyn Write,
 ) -> Result<u64, String> {
+    if record.codec == bud_codec::QRV {
+        return s.view_played_file((object, record), key, &mut file, out);
+    }
     if record.reference.map.is_some() {
         return s.view_map(object, record, key, Some(&mut file), out);
     }
@@ -713,6 +799,9 @@ pub(super) fn view_local(
             .map_err(|e| format!("{e:?}"))?;
         out.write_all(&content).map_err(|e| e.to_string())?;
         return u64::try_from(content.len()).map_err(|e| e.to_string());
+    }
+    if record.content_id.kind == ContentIdKind::Sealed {
+        return s.view_played_file((object, record), key, &mut file, out);
     }
     view_object_reader(record, key, &mut BufReader::new(file), out).map_err(|e| format!("{e:?}"))
 }
@@ -787,6 +876,8 @@ struct OfflineIndex {
     dir: PathBuf,
     spool_dir: PathBuf,
     by_digest: Option<BTreeMap<[u8; 32], (ObjectKey, PathBuf)>>,
+    /// The containers being opened: a video never leans on itself.
+    opening: Vec<ObjectKey>,
 }
 
 impl OfflineIndex {
@@ -795,6 +886,7 @@ impl OfflineIndex {
             dir: dir.to_path_buf(),
             spool_dir: spool_dir.to_path_buf(),
             by_digest: None,
+            opening: Vec::new(),
         }
     }
 
@@ -842,12 +934,71 @@ impl OfflineIndex {
         })
     }
 
+    /// The content a QR video calls `name`, opened into a file from the
+    /// container that holds it.
+    fn content_named(
+        &mut self,
+        name: &budlum_core::bud::film::FilmName,
+    ) -> Result<(PathBuf, TempFile), String> {
+        let all: Vec<(ObjectKey, PathBuf)> = self.entries()?.values().cloned().collect();
+        let spool_dir = self.spool_dir.clone();
+        for (key, container) in all {
+            if self.opening.contains(&key) {
+                continue;
+            }
+            let object = spool_path(&spool_dir, "named-object", &key);
+            let _object_guard = TempFile::new(&object);
+            let path = spool_path(&spool_dir, "named", &key);
+            let guard = TempFile::new(&path);
+            let Ok((file, played)) = assemble(&container, 1, None, &key, &Profile::P0, &object)
+            else {
+                continue;
+            };
+            self.opening.push(key);
+            let opened = open_spool(&path).and_then(|f| {
+                let mut w = Naming {
+                    out: BufWriter::new(f),
+                    hasher: budlum_core::bud::film::VideoHasher::new(),
+                };
+                open_offline(self, file, played.object_len, &key, &mut w)?;
+                w.out.flush().map_err(|e| e.to_string())?;
+                Ok(w.hasher.name())
+            });
+            self.opening.pop();
+            if opened.is_ok_and(|n| n == *name) {
+                return Ok((path, guard));
+            }
+        }
+        Err(format!(
+            "the video leans on {}, and no container beside it holds that",
+            hex::encode(name)
+        ))
+    }
+
     fn by_key(&mut self, key: &ObjectKey) -> Result<([u8; 32], PathBuf), String> {
         self.entries()?
             .iter()
             .find(|(_, (k, _))| k == key)
             .map(|(d, (_, p))| (*d, p.clone()))
             .ok_or_else(|| format!("no container beside the played one is {}", hex::encode(key)))
+    }
+}
+
+/// Writes a content and takes its name as it passes.
+struct Naming {
+    out: BufWriter<File>,
+    hasher: budlum_core::bud::film::VideoHasher,
+}
+
+impl Write for Naming {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.out.write_all(buf)?;
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
     }
 }
 
@@ -918,7 +1069,13 @@ fn open_offline(
         symbols_per_segment: 0,
         segments_root: [0u8; 32],
         reference: budlum_core::bud::reference::ReferenceFields::default(),
+        class: Default::default(),
+        placement_rule: 1,
+        tail_symbols: 0,
     };
+    if header.codec == bud_codec::QRV {
+        return play_film_offline(index, &record, file, out);
+    }
     if header.codec == bud_codec::REFERENCE_MAP {
         let digests = map_digests_of_object(&mut file)?;
         file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
@@ -958,6 +1115,53 @@ fn open_offline(
         return u64::try_from(content.len()).map_err(|e| e.to_string());
     }
     view_object_reader(&record, None, &mut BufReader::new(file), out).map_err(|e| format!("{e:?}"))
+}
+
+/// The content of a QR video with no node: what its cover names is looked
+/// for among the containers beside it, by the name of what each holds.
+fn play_film_offline(
+    index: &mut OfflineIndex,
+    record: &ObjectRecord,
+    file: File,
+    out: &mut dyn Write,
+) -> Result<u64, String> {
+    use budlum_core::bud::film_process::{cover_of, Machine};
+    use budlum_core::bud::stream::{view_object_reader_or_film, Seen};
+    let spool_dir = index.spool_dir.clone();
+    let film = spool_path(&spool_dir, "film", &record.commitment);
+    let _film_guard = TempFile::new(&film);
+    let seen = {
+        let mut w = BufWriter::new(open_spool(&film)?);
+        let seen = view_object_reader_or_film(record, None, &mut BufReader::new(file), &mut w)
+            .map_err(|e| format!("{e:?}"))?;
+        w.flush().map_err(|e| e.to_string())?;
+        seen
+    };
+    let Seen::Film(held) = seen else {
+        return Err("the object changed its codec".into());
+    };
+    let cover = cover_of(&film).map_err(|e| e.to_string())?;
+    let mut hold = Vec::new();
+    let mut files = Vec::new();
+    index.opening.push(record.commitment);
+    for name in &cover.sources {
+        let (path, guard) = index.content_named(name)?;
+        files.push(path);
+        hold.push(guard);
+    }
+    index.opening.pop();
+    let content = spool_path(&spool_dir, "film-content", &record.commitment);
+    let _content_guard = TempFile::new(&content);
+    Machine::find()
+        .and_then(|m| m.play(&film, held.content_len, &files, &content))
+        .map_err(|e| e.to_string())?;
+    let mut played = File::open(&content).map_err(|e| e.to_string())?;
+    let len = held
+        .accept(&mut played)
+        .map_err(|_| "the QR video plays another content than its object names".to_owned())?;
+    played.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    std::io::copy(&mut played, out).map_err(|e| e.to_string())?;
+    Ok(len)
 }
 
 /// Play `path` into `out` with no node, held to `expect`.

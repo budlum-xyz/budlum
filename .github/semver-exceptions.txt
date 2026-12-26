@@ -110,3 +110,9 @@ inherent_associated_pub_const_missing | PR #126: `BnsRegistry::MAX_NAMES` moved 
 # Approved by the repository owner on PR #255 on 2026-12-12.
 trait_method_default_impl_removed | PR #255: DomainFinalityAdapter::verify_finality_in lost its default body, so every adapter verifies under the live scheme registry instead of silently falling back to the genesis one (2 items) | PR #255 owner approval 2026-12-12
 partial_ord_enum_variants_reordered | PR #255: ProtoTransactionType variants after the retired storage kinds moved up by one when those kinds were removed; the wire numbers are unchanged and the removed numbers are reserved (38 items) | PR #255 owner approval 2026-12-12
+
+# PR #276 (every content is a QR video): the storage layer was rebuilt before
+# the testnet. The lints of the wave are named above; this one is new. Measured
+# in Semver Check run 51947797961. Approved by the repository owner for PR #276
+# on 2026-12-25.
+enum_discriminants_undefined_variant_fields | PR #276: `bud::delivery::DeliveryError` says what it refused in the variant itself, so it is no longer a bare number; nothing casts it (1 item) | PR #276 owner approval 2026-12-25

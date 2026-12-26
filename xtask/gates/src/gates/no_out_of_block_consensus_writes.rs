@@ -65,6 +65,9 @@ const CALLS: &[(&str, Class)] = &[
     ("bud_duty_view", Read),
     ("bud_symbol_source", Read),
     ("build_global_header", Read),
+    // Empties the pool's own waiting list; the state is read for the owners'
+    // keys and never written.
+    ("check_lane_pool", NodeLocal),
     ("consensus", Read),
     ("credit_development_account", DevnetOnly),
     ("domain_commitment_view", Read),
@@ -125,6 +128,8 @@ const CALLS: &[(&str, Class)] = &[
     ("sign_precommit", NodeLocal),
     ("sign_prevote", NodeLocal),
     ("start_pending_finality_round", NodeLocal),
+    // Puts messages in the lane pool; a block's section takes them from there.
+    ("submit_lane_messages", NodeLocal),
     // Verifies symbols against `self.state.bud` through a shared borrow and
     // writes only the node's symbol cache and, with `persist`, its own `sled`
     // tree.
@@ -186,6 +191,8 @@ const READ_NAMES: &[&str] = &[
     "prove_name",
     "list_names_by_owner",
     "list_subdomains",
+    // The directory's list of relays, a `&self` filter over its records.
+    "relays",
 ];
 
 /// Read-only queries reached through an explicit sub-registry. The method

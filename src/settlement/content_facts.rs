@@ -513,6 +513,12 @@ impl DomainDataRegistry {
         self.bindings.get(&domain)
     }
 
+    /// Whether some domain's block data is in `object`.
+    #[must_use]
+    pub fn holds(&self, object: &ObjectKey) -> bool {
+        self.bindings.values().any(|d| d.object == *object)
+    }
+
     /// Name `object` as holding the block data of `domain` through
     /// `through_height`. A new object starts without a custody proof.
     ///

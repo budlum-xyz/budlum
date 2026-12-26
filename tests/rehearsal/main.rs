@@ -3,13 +3,11 @@
 
 use std::collections::BTreeSet;
 
-use budlum_core::bud::bof1::Object;
-use budlum_core::bud::content_id::ContentId;
-use budlum_core::bud::limits::Profile;
+use budlum_core::bud::limits::{BudLimits, Profile};
 use budlum_core::bud::pipeline::{verify_object_symbols, view_public};
 use budlum_core::bud::placement::{Class, Directory, Holder};
 use budlum_core::bud::registry::BudRegistry;
-use budlum_core::bud::volume::{root_of, AggregationVolume, Visibility};
+use budlum_core::bud::volume::{verify_member, OpenVolume, VolumeBuilder, ZstdBlocks};
 use budlum_core::core::address::Address;
 use budlum_core::registry::handover::HandoverCoordinator;
 use budlum_core::registry::presence::{PresenceClass, PresenceTracker, MOBILE_SUSPENSION_HOURS};
@@ -168,23 +166,22 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
     handover.observe_block_at_interval(51, 2, Some(51), checkpoint);
     assert_eq!(handover.budlum_finality_stalled(), 0);
 
-    // T-5 small-object packing smoke via AggregationVolume.
-    let mut vol = AggregationVolume::new(Visibility::Public, 1 << 20).unwrap();
+    // T-5 small-object packing smoke: every member reads back and proves
+    // itself against the root the chain would keep.
+    let gateway = [9u8; 32];
+    let mut volume = VolumeBuilder::new(gateway, false, &BudLimits::TESTNET, Box::new(ZstdBlocks));
     for idx in 0..32u16 {
-        let small = idx.to_le_bytes();
-        let obj = Object::public_coded(budlum_core::bud::bof1::CODEC_RAW, small.to_vec(), &small)
+        volume
+            .push([idx as u8 + 1; 32], false, &idx.to_le_bytes())
             .unwrap();
-        let cid = ContentId::public(&small);
-        vol.push(
-            &cid,
-            [idx as u8 + 1; 32],
-            &obj.encode().unwrap(),
-            u32::from(P.symbol_size),
-        )
-        .unwrap();
     }
-    assert!(!vol.bytes().is_empty());
-    assert_ne!(root_of(vol.members()), [0u8; 32]);
+    let built = volume.finish().unwrap();
+    let open = OpenVolume::open_checked(&built.content, &built.set, &gateway, &ZstdBlocks).unwrap();
+    for idx in 0..32u16 {
+        let proof = open.proof(u32::from(idx)).unwrap();
+        assert!(verify_member(&built.set, &proof));
+        assert_eq!(open.member(u32::from(idx)), Some(&idx.to_le_bytes()[..]));
+    }
 
     // Evaluate complete T-1..T-7 pass-criteria report.
     let report = RehearsalDrillReport {

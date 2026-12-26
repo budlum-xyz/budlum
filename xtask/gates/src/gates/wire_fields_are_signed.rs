@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 const TX: &str = "src/core/transaction.rs";
 
 /// Roots holding shipped library code, for resolving carried structs.
-const SCAN_ROOTS: &[&str] = &["src", "crates/wallet-core"];
+const SCAN_ROOTS: &[&str] = &["src", "crates/bud-core", "crates/wallet-core"];
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'

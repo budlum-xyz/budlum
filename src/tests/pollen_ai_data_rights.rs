@@ -118,6 +118,7 @@ fn live_bud_row(state: &mut AccountState, owner: Address, content: &ContentId) -
         capsule: &capsule,
         policy: GrantPolicy::DIRECT,
         expires_at_epoch: 1_000,
+        opens_at_epoch: 0,
     };
     let (row, bytes) = build_grant(&nft, &nonce, &terms, 0).expect("grant row");
     state
@@ -287,6 +288,9 @@ fn registered_plaintext_content(state: &mut AccountState, owner: Address, seed: 
         symbols_per_segment: 6,
         segments_root: [seed; 32],
         reference: Default::default(),
+        class: Default::default(),
+        placement_rule: 1,
+        tail_symbols: 0,
     };
     state
         .bud

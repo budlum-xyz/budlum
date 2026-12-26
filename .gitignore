@@ -21,3 +21,4 @@ execution/*/Cargo.lock
 protoc-*.zip
 sbom.cdx.json
 target/
+browser-extension/bud-client/

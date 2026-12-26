@@ -23,12 +23,13 @@
 //!   transaction.
 //! * Gateway uploads, for a user who reaches only this node: an upload
 //!   session (`bud_storageUploadOpen`, `bud_storageUploadAppend`,
-//!   `bud_storageUploadFinish`) codes a small object (at most
-//!   `MAX_BUFFERED_UPLOAD_BYTES`) and queues it for delivery; the owner signs
-//!   its `RegisterObject` naming this gateway, and once the registration is
-//!   on chain the node pushes every share to its holder
-//!   (`crate::network::gateway_delivery`). `bud_storageUploadStatus` counts
-//!   the shares delivered. Longer content is coded on the client.
+//!   `bud_storageUploadFinish`) codes the content and queues it for
+//!   delivery; the owner signs its `RegisterObject` naming this gateway, and
+//!   once the registration is on chain the node pushes every share to its
+//!   holder (`crate::network::gateway_delivery`). `bud_storageUploadStatus`
+//!   counts the shares delivered. Content above `MAX_BUFFERED_UPLOAD_BYTES`
+//!   runs on an upload ticket, waits on disk and is coded in the background
+//!   ([`super::gateway_spool`]); the status then names its objects.
 //! * Node-local doors, not served on the public RPC: `bud_storageFetchBundle`
 //!   and `bud_storageAuditRepairSymbol`.
 //!
@@ -40,8 +41,10 @@ use super::content_gateway::BudContentGateway;
 use super::content_ref::ContentRef;
 use super::delivery::{DeliveryQueue, Push};
 use super::fountain::Symbol;
+use super::gateway_spool::{GatewaySettings, SegmentJob, SpoolDone, SpoolJob};
 use super::limits::{BudLimits, Profile};
 use super::maintenance::BudStorageMetrics;
+use super::placement::Durability;
 use super::registry::{Address, BudQuery, BudRegistry, NftId, ObjectKey};
 use super::repair::verify_repaired_symbol;
 
@@ -63,8 +66,12 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetNftObject",
     "bud_storageGetPartyRecords",
     "bud_storageGetCatalog",
+    "bud_storageGetPointer",
+    "bud_storageSince",
     "bud_storageGetBoard",
     "bud_storageFindBase",
+    "bud_storageFindRoot",
+    "bud_storageOfferTraces",
     "bud_storageGetRetirement",
     "bud_storageResolveLink",
     "bud_storageGetSale",
@@ -78,6 +85,10 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageUploadAppend",
     "bud_storageUploadFinish",
     "bud_storageUploadStatus",
+    "bud_storageGetTicket",
+    "bud_storagePutMember",
+    "bud_storageGetMember",
+    "bud_storageFindMember",
 ];
 
 /// Node-local methods of the same service, for the custody streams; the
@@ -97,6 +108,9 @@ pub struct BudRpcView<'a> {
     pub nfts: Option<&'a crate::socialfi::NftRegistry>,
     /// The chain's current epoch.
     pub epoch: u64,
+    /// The accounts and the chain id, for a ticket's signature; absent in a
+    /// store-only context.
+    pub accounts: Option<(&'a crate::core::account::AccountState, u64)>,
 }
 
 fn parse_hex32(val: Option<&Value>, field: &str) -> Result<[u8; 32], String> {
@@ -111,6 +125,56 @@ fn parse_hex32(val: Option<&Value>, field: &str) -> Result<[u8; 32], String> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+/// `traces` (16 hex digits each) and `looks` (528 hex digits each) of a
+/// request, no more than one question may send.
+fn parse_traces(params: &Value) -> Result<(Vec<u64>, Vec<bud_codec::jpeg::copy::Look>), String> {
+    use super::reference::traces::{ASKED, LOOKS};
+    use bud_codec::jpeg::copy::Look;
+    let list = |name: &str, most: usize| -> Result<Vec<&str>, String> {
+        let Some(items) = params.get(name) else {
+            return Ok(Vec::new());
+        };
+        let items = items
+            .as_array()
+            .ok_or_else(|| format!("invalid `{name}`: expected a list"))?;
+        if items.len() > most {
+            return Err(format!("invalid `{name}`: at most {most}"));
+        }
+        items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| format!("invalid `{name}`: expected hex strings"))
+            })
+            .collect()
+    };
+    let traces = list("traces", ASKED)?
+        .into_iter()
+        .map(|t| {
+            Some(t)
+                .filter(|t| t.len() == 16)
+                .and_then(|t| u64::from_str_radix(t, 16).ok())
+                .ok_or_else(|| "invalid `traces`: expected 16 hex digits each".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let looks = list("looks", LOOKS)?
+        .into_iter()
+        .map(|l| {
+            hex::decode(l)
+                .ok()
+                .and_then(|b| <[u8; Look::BYTES]>::try_from(b).ok())
+                .and_then(|b| Look::from_bytes(&b))
+                .ok_or_else(|| {
+                    format!(
+                        "invalid `looks`: expected {} hex digits each",
+                        Look::BYTES * 2
+                    )
+                })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((traces, looks))
 }
 
 fn parse_hex_bytes(val: Option<&Value>, field: &str) -> Result<Vec<u8>, String> {
@@ -155,35 +219,356 @@ fn upload_client_bucket(params: &Value, account: &Address) -> Result<[u8; 16], S
 pub struct BudRpcService {
     uploads: UploadSessionManager,
     delivery: DeliveryQueue,
+    desk: super::volume_desk::VolumeDesk,
     tiers: AccessTierTracker,
     limiter: SymbolPeerLimiter,
+    /// What public contents left behind, as their uploaders told it.
+    traces: super::reference::traces::TraceIndex,
     metrics: BudStorageMetrics,
     consumed_paid_views: BTreeSet<[u8; 32]>,
+    /// When the spool was last cleared of files nobody names.
+    swept_at: u64,
 }
+
+/// How long a caller waits before it asks a full spool again.
+const SPOOL_RETRY_SECS: u64 = 60;
+
+/// Seconds between two looks for left-over spool files.
+const SWEEP_SECS: u64 = 60;
 
 impl Default for BudRpcService {
     fn default() -> Self {
         Self {
             uploads: UploadSessionManager::new(BudLimits::default()),
             delivery: DeliveryQueue::default(),
+            desk: super::volume_desk::VolumeDesk::default(),
             tiers: AccessTierTracker::default(),
             limiter: SymbolPeerLimiter::default(),
+            traces: super::reference::traces::TraceIndex::default(),
             metrics: BudStorageMetrics::default(),
             consumed_paid_views: BTreeSet::new(),
+            swept_at: 0,
         }
     }
 }
 
+/// Whether the content of an object is sealed.
+fn is_sealed(entry: &super::registry::ObjectEntry) -> bool {
+    entry.record.content_id.kind == super::content_id::ContentIdKind::Sealed
+}
+
 impl BudRpcService {
+    /// What this node counted of the reads it served.
+    #[must_use]
+    pub const fn access(&self) -> &AccessTierTracker {
+        &self.tiers
+    }
+
+    /// Follow the operator's gateway settings, and take up what a former
+    /// run left in the spool.
+    pub fn set_gateway(&mut self, settings: GatewaySettings) {
+        if let Some(dir) = settings.spool_dir.clone() {
+            self.delivery.set_spool(dir);
+        }
+        self.uploads.set_settings(settings);
+    }
+
+    /// Whether a session of `declared_len` bytes has to wait for room.
+    fn must_wait(&self, declared_len: u64) -> bool {
+        if !self.delivery.has_room() {
+            return true;
+        }
+        let settings = self.uploads.settings();
+        let held = self
+            .uploads
+            .reserved_bytes()
+            .saturating_add(self.delivery.bytes());
+        settings.spool_dir.is_some()
+            && declared_len <= settings.spool_max_bytes
+            && held.saturating_add(declared_len) > settings.spool_max_bytes
+    }
+
+    /// One round of the spool's worker: `done` is what the last round's job
+    /// gave. Returns the next session to code while the worker is `free`.
+    pub fn spool_work(
+        &mut self,
+        registry: &BudRegistry,
+        epoch: u64,
+        (done, free): (Option<SpoolDone>, bool),
+        now_sec: u64,
+    ) -> Option<SpoolJob> {
+        self.uploads.set_params(registry.params());
+        self.uploads.purge_expired(now_sec);
+        if let Some(done) = done {
+            let (objects, ticket) = self.uploads.coded(done, registry, now_sec);
+            for object in objects {
+                let key = object.record.commitment;
+                if let Err(e) = self.delivery.enqueue_stored(object, ticket, now_sec) {
+                    // A sealed object's name is written into no log.
+                    if registry.object(&key).is_none_or(is_sealed) {
+                        tracing::error!("an upload is not queued: {e:?}");
+                    } else {
+                        tracing::error!("{} is not queued: {e:?}", hex::encode(key));
+                    }
+                }
+            }
+        }
+        if !free {
+            return None;
+        }
+        // No job is under way, so every file nobody names is left over.
+        if let Some(dir) = self.uploads.settings().spool_dir.as_deref() {
+            if self.swept_at.saturating_add(SWEEP_SECS) <= now_sec {
+                self.swept_at = now_sec;
+                super::gateway_spool::sweep(
+                    dir,
+                    self.uploads.files().chain(self.delivery.files()),
+                    self.delivery.stored(),
+                );
+            }
+        }
+        self.uploads.next_job(registry.params(), epoch)
+    }
+
+    /// Take an object this node coded on its own into the delivery queue.
+    ///
+    /// # Errors
+    ///
+    /// The node has no spool, the object's file is not whole in it, or the
+    /// queue does not take it.
+    pub fn keep_object(
+        &mut self,
+        object: super::gateway_spool::StoredObject,
+        now_sec: u64,
+    ) -> Result<(), String> {
+        let settings = self.uploads.settings();
+        let dir = settings
+            .spool_dir
+            .as_deref()
+            .ok_or("this node has no spool")?;
+        if !object.is_whole(dir) {
+            return Err("the object's file is not in the spool".into());
+        }
+        self.delivery
+            .enqueue_stored(object, None, now_sec)
+            .map_err(|e| format!("{e:?}"))
+    }
+
     /// The pushes due now from the delivery queue
-    /// ([`DeliveryQueue::due`]).
-    pub fn take_deliveries(&mut self, registry: &BudRegistry, now_sec: u64) -> Vec<Push> {
-        self.delivery.due(registry, now_sec)
+    /// ([`DeliveryQueue::due`]), and the stored segments to code and send
+    /// ([`DeliveryQueue::due_segments`]).
+    pub fn take_deliveries(
+        &mut self,
+        registry: &BudRegistry,
+        now_sec: u64,
+    ) -> (Vec<Push>, Vec<SegmentJob>) {
+        (
+            self.delivery.due(registry, now_sec),
+            self.delivery.due_segments(registry, now_sec),
+        )
+    }
+
+    /// A stored object that does not code ([`DeliveryQueue::fail`]).
+    pub fn fail_delivery(&mut self, object: &ObjectKey, reason: String, now_sec: u64) {
+        self.delivery.fail(object, reason, now_sec);
     }
 
     /// The outcome of one push ([`DeliveryQueue::report`]).
     pub fn report_delivery(&mut self, push: &Push, outcome: Result<usize, String>, now_sec: u64) {
         self.delivery.report(push, outcome, now_sec);
+    }
+
+    /// One round of the volume worker ([`super::volume_desk::VolumeDesk::work`]);
+    /// a coded volume enters the delivery queue.
+    pub fn volume_work<N: NetworkSymbolSource>(
+        &mut self,
+        accounts: &crate::core::account::AccountState,
+        gateway: Address,
+        done: (Option<super::volume_desk::VolumeDone>, bool),
+        network: &N,
+        now_sec: u64,
+    ) -> super::volume_desk::VolumeWork {
+        self.desk.hold(
+            self.uploads
+                .tickets()
+                .chain(self.delivery.waiting_tickets(&accounts.bud))
+                .collect(),
+        );
+        let delivery = &mut self.delivery;
+        self.desk.work(accounts, gateway, done, network, |upload| {
+            let key = upload.record.commitment;
+            if delivery
+                .enqueue(
+                    super::upload::FinishedUploadSession::volume(upload),
+                    now_sec,
+                )
+                .is_err()
+            {
+                tracing::error!(
+                    "the delivery queue is full: volume {} is not delivered",
+                    hex::encode(key)
+                );
+            }
+        })
+    }
+
+    /// `bud_storageFindBase` by traces and looks: at most sixteen live
+    /// public objects a QR video may lean on, the nearest first.
+    fn near_by_traces(&mut self, params: &Value, registry: &BudRegistry) -> Result<Value, String> {
+        let (traces, looks) = parse_traces(params)?;
+        let mut candidates = Vec::new();
+        for key in self.traces.near(traces, &looks) {
+            if registry.object(&key).is_none() {
+                self.traces.remove(&key);
+                continue;
+            }
+            if let Some(found) = registry.source_candidate(&key) {
+                candidates.push(found);
+            }
+            if candidates.len() == super::film::MAX_SOURCES {
+                break;
+            }
+        }
+        Ok(json!({ "candidates": candidates }))
+    }
+
+    /// `bud_storageGetTicket`, `bud_storagePutMember`,
+    /// `bud_storageGetMember` and `bud_storageFindMember`.
+    fn handle_members<N: NetworkSymbolSource>(
+        &mut self,
+        method: &str,
+        params: &Value,
+        view: BudRpcView<'_>,
+        network: &N,
+        now_sec: u64,
+    ) -> Result<Value, String> {
+        let registry = view.registry;
+        let number = |name: &str| params.get(name).and_then(Value::as_u64);
+        match method {
+            "bud_storageGetTicket" => {
+                let id = parse_hex32(params.get("ticket"), "ticket")?;
+                let Some(ticket) = registry.ticket(&id) else {
+                    return Ok(Value::Null);
+                };
+                // With `len` and `lifetime_epochs`, the next member's price
+                // and the total its uploader has to sign for it.
+                let price = match (number("len"), number("lifetime_epochs")) {
+                    (Some(len), Some(epochs)) => Some(super::volume_desk::member_price(
+                        registry,
+                        ticket.terms.class,
+                        len,
+                        view.epoch,
+                        epochs,
+                    )?),
+                    _ => None,
+                };
+                let signed = self.desk.signed_total(&id);
+                Ok(json!({
+                    "ticket": hex::encode(id),
+                    "owner": hex::encode(ticket.owner),
+                    "gateway": hex::encode(ticket.terms.gateway),
+                    "class": ticket.terms.class.name(),
+                    "max_bytes": ticket.terms.max_bytes,
+                    "lifetime_epochs": ticket.terms.lifetime_epochs,
+                    "atoms_left": ticket.left,
+                    "bytes_registered": ticket.registered,
+                    "ends_epoch": ticket.ends,
+                    "signed_total": signed,
+                    "price": price,
+                    "next_total": price.map(|p| signed.saturating_add(p)),
+                }))
+            }
+            "bud_storagePutMember" => {
+                let (accounts, chain_id) = view
+                    .accounts
+                    .ok_or_else(|| String::from("this node takes no volume members"))?;
+                let ticket = parse_hex32(params.get("ticket"), "ticket")?;
+                let owner = match params.get("owner") {
+                    None | Some(Value::Null) => {
+                        registry
+                            .ticket(&ticket)
+                            .ok_or_else(|| String::from("no such ticket"))?
+                            .owner
+                    }
+                    some => parse_hex32(some, "owner")?,
+                };
+                let content = parse_hex_bytes(params.get("content_hex"), "content_hex")?;
+                let taken = self.desk.put(
+                    accounts,
+                    chain_id,
+                    super::volume_desk::MemberOffer {
+                        ticket,
+                        owner,
+                        content: &content,
+                        lifetime_epochs: number("lifetime_epochs")
+                            .ok_or_else(|| String::from("missing `lifetime_epochs`"))?,
+                        total: number("signed_total")
+                            .ok_or_else(|| String::from("missing `signed_total`"))?,
+                        keys: parse_hex_bytes(params.get("keys_hex"), "keys_hex")?,
+                        signature: parse_hex_bytes(params.get("signature_hex"), "signature_hex")?,
+                    },
+                )?;
+                Ok(json!({
+                    "content_digest": hex::encode(taken.content),
+                    "price": taken.price,
+                    "signed_total": taken.total,
+                    "ends_epoch": taken.ends,
+                }))
+            }
+            "bud_storageGetMember" => {
+                let volume: ObjectKey = parse_hex32(params.get("volume"), "volume")?;
+                let index = number("index")
+                    .and_then(|i| u32::try_from(i).ok())
+                    .ok_or_else(|| String::from("missing `index`"))?;
+                self.member_answer(registry, &volume, index, network, now_sec)
+            }
+            _ => {
+                let content = parse_hex32(params.get("content_id"), "content_id")?;
+                // An NFT names its member's place on the chain itself.
+                let place = self.desk.find(&content).or_else(|| {
+                    registry
+                        .bound_members()
+                        .find(|(_, b)| b.content == content)
+                        .map(|(_, b)| (b.volume, b.index))
+                });
+                let Some((volume, index)) = place else {
+                    return Ok(Value::Null);
+                };
+                if self.desk.is_waiting(&volume) {
+                    return Ok(json!({
+                        "volume": hex::encode(volume),
+                        "index": index,
+                        "status": "registering",
+                    }));
+                }
+                self.member_answer(registry, &volume, index, network, now_sec)
+            }
+        }
+    }
+
+    fn member_answer<N: NetworkSymbolSource>(
+        &mut self,
+        registry: &BudRegistry,
+        volume: &ObjectKey,
+        index: u32,
+        network: &N,
+        now_sec: u64,
+    ) -> Result<Value, String> {
+        // One bucket a volume, as symbol reads have one a holder.
+        self.limiter
+            .check_symbol_request(
+                volume,
+                &super::symbol_protocol::SymbolRangeRequest {
+                    object: *volume,
+                    segment: 0,
+                    first_esi: 0,
+                    count: 1,
+                },
+                now_sec,
+            )
+            .map_err(|e| format!("symbol request rate limit: {e:?}"))?;
+        let answer = self.desk.member(registry, volume, index, network)?;
+        serde_json::to_value(answer).map_err(|e| e.to_string())
     }
 
     /// [`Self::handle_in`] against `registry` alone, at the paid-view epoch
@@ -205,6 +590,7 @@ impl BudRpcService {
             registry,
             nfts: None,
             epoch: registry.observed_paid_view_epoch(),
+            accounts: None,
         };
         self.handle_in(method, params, view, network, now_sec)
     }
@@ -228,16 +614,19 @@ impl BudRpcService {
             "bud_storageUploadOpen" => {
                 self.uploads.set_params(registry.params());
                 self.delivery.purge_expired(registry, now_sec);
-                if !self.delivery.has_room() {
-                    return Err(String::from(
-                        "the delivery queue is full: try again later or through another gateway",
-                    ));
-                }
                 let account: Address = parse_hex32(params.get("account"), "account")?;
                 let declared_len = params
                     .get("declared_len")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| String::from("missing `declared_len`"))?;
+                if self.must_wait(declared_len) {
+                    // Not a refusal: the same call succeeds once objects
+                    // ahead of it reached their holders.
+                    return Ok(json!({
+                        "status": "wait",
+                        "retry_after_secs": SPOOL_RETRY_SECS,
+                    }));
+                }
                 let raw_flags =
                     u8::try_from(params.get("flags").and_then(Value::as_u64).unwrap_or(0))
                         .map_err(|_| String::from("invalid `flags`"))?;
@@ -250,37 +639,50 @@ impl BudRpcService {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let ip_bucket = upload_client_bucket(params, &account)?;
-                let sid =
-                    if let Some(days_u64) = params.get("lifetime_days").and_then(Value::as_u64) {
-                        let days = u32::try_from(days_u64)
-                            .map_err(|_| String::from("invalid `lifetime_days`"))?;
-                        self.uploads
-                            .open_session_for_days(
-                                (account, ip_bucket),
-                                declared_len,
-                                raw_flags,
-                                days,
-                                pre_sealed,
-                                (now_sec, registry.params()),
-                            )
-                            .map_err(|e| format!("{e:?}"))?
-                    } else {
-                        self.uploads
-                            .open_session(
-                                (account, ip_bucket),
-                                declared_len,
-                                raw_flags,
-                                lifetime_epochs,
-                                pre_sealed,
-                                now_sec,
-                            )
-                            .map_err(|e| format!("{e:?}"))?
-                    };
-                // The gateway codes small objects only, and says so.
+                let mut class = requested_class(params, registry, view.epoch)?;
+                let lifetime_epochs = match params.get("lifetime_days").and_then(Value::as_u64) {
+                    Some(days) => registry.params().lifetime_epochs(
+                        u32::try_from(days).map_err(|_| String::from("invalid `lifetime_days`"))?,
+                    ),
+                    None => lifetime_epochs,
+                };
+                let ticket = match params.get("ticket") {
+                    None | Some(Value::Null) => None,
+                    some => {
+                        let id = parse_hex32(some, "ticket")?;
+                        let terms = self.desk.session_ticket(
+                            registry,
+                            &id,
+                            view.epoch,
+                            (&account, declared_len, lifetime_epochs),
+                        )?;
+                        if params.get("class").is_some() && terms.class != class {
+                            return Err(String::from("the ticket is for another class"));
+                        }
+                        class = terms.class;
+                        Some(id)
+                    }
+                };
+                let sid = self
+                    .uploads
+                    .open_with_ticket(
+                        (account, ip_bucket),
+                        declared_len,
+                        raw_flags,
+                        lifetime_epochs,
+                        pre_sealed,
+                        (now_sec, ticket),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                self.uploads
+                    .set_class(sid, class)
+                    .map_err(|e| format!("{e:?}"))?;
                 Ok(json!({
+                    "status": "open",
                     "session_id": sid,
-                    "max_upload_bytes": super::upload::MAX_BUFFERED_UPLOAD_BYTES,
-                    "composite": false,
+                    "max_upload_bytes": self.uploads.max_session_bytes(),
+                    "free_upload_bytes": super::upload::MAX_BUFFERED_UPLOAD_BYTES,
+                    "composite": self.uploads.settings().spool_dir.is_some(),
                 }))
             }
             "bud_storageUploadAppend" => {
@@ -289,9 +691,33 @@ impl BudRpcService {
                     .and_then(Value::as_u64)
                     .ok_or_else(|| String::from("missing `session_id`"))?;
                 let chunk = parse_hex_bytes(params.get("chunk_hex"), "chunk_hex")?;
+                let offset = params.get("offset").and_then(Value::as_u64);
+                let (ticket, fresh) = self
+                    .uploads
+                    .fresh(sid, offset, chunk.len() as u64)
+                    .map_err(|e| format!("{e:?}"))?;
+                if let Some(ticket) = ticket.filter(|_| fresh > 0) {
+                    let (accounts, chain_id) = view
+                        .accounts
+                        .ok_or_else(|| String::from("this node takes no ticketed sessions"))?;
+                    self.desk.sign_bytes(
+                        accounts,
+                        chain_id,
+                        &ticket,
+                        fresh,
+                        params
+                            .get("signed_total")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| String::from("missing `signed_total`"))?,
+                        (
+                            parse_hex_bytes(params.get("keys_hex"), "keys_hex")?,
+                            parse_hex_bytes(params.get("signature_hex"), "signature_hex")?,
+                        ),
+                    )?;
+                }
                 let received = self
                     .uploads
-                    .append_chunk(sid, &chunk, now_sec)
+                    .append_at(sid, offset, &chunk, now_sec)
                     .map_err(|e| format!("{e:?}"))?;
                 Ok(json!({ "session_id": sid, "received_len": received }))
             }
@@ -300,6 +726,17 @@ impl BudRpcService {
                     .get("session_id")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| String::from("missing `session_id`"))?;
+                if self.uploads.is_spooled(sid) {
+                    // Coded in the background; the status names the objects
+                    // to register once they are ready.
+                    self.uploads
+                        .close_spooled(sid, now_sec)
+                        .map_err(|e| format!("{e:?}"))?;
+                    return self
+                        .uploads
+                        .status(sid)
+                        .ok_or_else(|| String::from("no such session"));
+                }
                 let done = self
                     .uploads
                     .finish_session(sid, &Profile::P0, registry, now_sec)
@@ -317,9 +754,14 @@ impl BudRpcService {
                 }
                 // The shares go out once the owner's registration is on
                 // chain and its placement is drawn.
-                self.delivery
-                    .enqueue(done, now_sec)
-                    .map_err(|_| String::from("the delivery queue is full: nothing was kept"))?;
+                self.delivery.enqueue(done, now_sec).map_err(|e| match e {
+                    super::delivery::DeliveryError::Full => {
+                        String::from("the delivery queue is full: nothing was kept")
+                    }
+                    super::delivery::DeliveryError::Disk(why) => {
+                        format!("the spool did not take the object: {why}")
+                    }
+                })?;
                 let mut answer = base;
                 if let Some(map) = answer.as_object_mut() {
                     map.insert("delivery".to_string(), json!("pending"));
@@ -327,12 +769,27 @@ impl BudRpcService {
                 Ok(answer)
             }
             "bud_storageUploadStatus" => {
+                if let Some(sid) = params.get("session_id").and_then(Value::as_u64) {
+                    self.uploads.purge_expired(now_sec);
+                    return Ok(self.uploads.status(sid).unwrap_or(Value::Null));
+                }
                 let object: ObjectKey = parse_hex32(params.get("object"), "object")?;
                 Ok(self.delivery.status(&object, registry))
             }
             "bud_storageGetObject" => {
                 let key: ObjectKey = parse_hex32(params.get("object"), "object")?;
-                Ok(registry.query_json(&BudQuery::Object(key)))
+                let mut answer = registry.query_json(&BudQuery::Object(key));
+                // What a volume was recorded with: who is given an NFT born
+                // in it checks the proof of that birth against this.
+                let meta = registry.object(&key).and_then(|entry| {
+                    let nfts = view.nfts?;
+                    let ids = nfts.ids_over_object(&entry.owner.into(), &key);
+                    nfts.get_nft(*ids.first()?).map(|nft| nft.meta_commitment)
+                });
+                if let (Some(meta), Some(map)) = (meta, answer.as_object_mut()) {
+                    map.insert("meta_commitment".to_owned(), json!(hex::encode(meta)));
+                }
+                Ok(answer)
             }
             "bud_storageGetPlacement" => {
                 // The placement is drawn by rule; the read names its holders,
@@ -374,6 +831,11 @@ impl BudRpcService {
                 Ok(val)
             }
             "bud_storageGetCustody" => {
+                // Without a holder, the whole network's: open audits, scores
+                // and the holders lost everywhere.
+                if params.get("validator").is_none_or(Value::is_null) {
+                    return Ok(registry.book_json());
+                }
                 let validator: Address = parse_hex32(params.get("validator"), "validator")?;
                 let cursor = match params.get("cursor") {
                     None | Some(Value::Null) => None,
@@ -428,6 +890,7 @@ impl BudRpcService {
                         json!({
                             "symbol": item.symbol,
                             "proof": item.proof,
+                            "hint": item.hint,
                             "symbol_hex": hex::encode(&item.symbol.data),
                         })
                     })
@@ -437,6 +900,12 @@ impl BudRpcService {
                     .and_then(|(key, _)| registry.object_roots(&key))
                     .map(|r| super::registry::roots_json(&r));
                 let symbol_size = live.map(|(_, entry)| entry.record.profile.symbol_size);
+                if let Some((_, entry)) = live {
+                    if is_sealed(entry) {
+                        let bytes = syms.iter().map(|s| s.data.len() as u64).sum();
+                        self.tiers.record_sealed(entry.record.object_len, bytes);
+                    }
+                }
                 let encoded: Vec<Value> = syms
                     .into_iter()
                     .map(|s| json!({ "segment": s.segment, "esi": s.esi, "data_hex": hex::encode(s.data) }))
@@ -510,24 +979,35 @@ impl BudRpcService {
                     .ok_or_else(|| String::from("missing `object_len`"))?;
                 let lifetime_epochs = requested_lifetime_epochs(params, registry.params())?;
                 let delta_len = params.get("delta_object_len").and_then(Value::as_u64);
+                let class = requested_class(params, registry, view.epoch)?;
+                let uneven = registry.plan_uneven(view.epoch, class);
                 let mut plan = registry
-                    .storage_plan(object_len, lifetime_epochs, view.epoch, delta_len)
+                    .storage_plan(object_len, lifetime_epochs, view.epoch, delta_len, class)
                     .map_err(|e| format!("{e:?}"))?;
                 let sealed = params.get("sealed").and_then(Value::as_bool) == Some(true);
                 // Content longer than one object is priced as its parts and
                 // maps, each at its worst-case length.
                 if let Some(content_len) = params.get("content_len").and_then(Value::as_u64) {
                     let max = registry.params().limits.max_object_bytes;
-                    if crate::bud::composite::needs_parts(content_len, max) {
+                    // A client that writes QR videos cuts shorter parts.
+                    let part_len = params
+                        .get("part_len")
+                        .and_then(Value::as_u64)
+                        .filter(|n| *n >= 1 << 20)
+                        .unwrap_or(u64::MAX);
+                    if crate::bud::composite::needs_parts(content_len, max)
+                        || content_len > part_len
+                    {
                         let span = crate::bud::composite::part_span(max, sealed)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| e.to_string())?
+                            .min(part_len);
                         plan.composite = Some(
                             crate::bud::composite::composite_quote(
                                 content_len,
                                 span,
                                 sealed,
                                 lifetime_epochs,
-                                &registry.params().fee_schedule(),
+                                (&registry.fees_now(), uneven.as_ref()),
                             )
                             .map_err(|e| e.to_string())?,
                         );
@@ -553,11 +1033,77 @@ impl BudRpcService {
                                 (object_len, content_len),
                                 &bases,
                                 lifetime_epochs,
+                                class,
                             )
                             .map_err(|e| format!("{e:?}"))?,
                     );
                 }
-                serde_json::to_value(plan).map_err(|e| e.to_string())
+                // The same three items of a QR video over its sources.
+                if let Some(sources) = params.get("film_sources").and_then(Value::as_array) {
+                    if sources.len() > super::film::MAX_SOURCES {
+                        return Err("a QR video leans on at most 16 contents".into());
+                    }
+                    let sources = sources
+                        .iter()
+                        .map(|b| parse_hex32(Some(b), "film_sources"))
+                        .collect::<Result<Vec<ObjectKey>, _>>()?;
+                    plan.map_fees = Some(
+                        registry
+                            .film_fee_items(object_len, &sources, lifetime_epochs, class)
+                            .map_err(|e| format!("{e:?}"))?,
+                    );
+                }
+                let mut answer = serde_json::to_value(plan).map_err(|e| e.to_string())?;
+                // What the writer of a QR video measured, as scenes and text.
+                if let Some(content) = params.get("content_bytes").and_then(Value::as_u64) {
+                    let read = |field: &str| params.get(field).and_then(Value::as_u64);
+                    let stored = read("stored_bytes").unwrap_or(object_len);
+                    let video = params.get("is_video").and_then(Value::as_bool) == Some(true);
+                    let scene = super::armor::SCENE_BYTES as u64;
+                    let fee = answer
+                        .get("map_fees")
+                        .filter(|m| !m.is_null())
+                        .map(|m| {
+                            ["storage", "extensions", "reference_share"]
+                                .iter()
+                                .filter_map(|f| m.get(*f)?.as_u64())
+                                .fold(0u64, u64::saturating_add)
+                        })
+                        .or_else(|| answer.pointer("/standalone/fee_atoms")?.as_u64());
+                    let scenes = json!({
+                        "content_bytes": content,
+                        "content_scenes": content.div_ceil(scene),
+                        "stored_bytes": stored,
+                        "stored_scenes": stored.div_ceil(scene),
+                        "text_characters": super::armor::Armor::B94.length(stored, video),
+                        "held_bytes": read("held_bytes").unwrap_or(0),
+                        "fee_atoms": fee,
+                    });
+                    if let Some(map) = answer.as_object_mut() {
+                        map.insert("scenes".to_owned(), scenes);
+                    }
+                }
+                // The same bytes as a volume of `members`.
+                if let Some(members) = params.get("members").and_then(Value::as_u64) {
+                    let members = u32::try_from(members)
+                        .map_err(|_| String::from("invalid `members`: too many"))?;
+                    let fee = registry
+                        .planned_volume_fee(
+                            (object_len, members),
+                            class,
+                            view.epoch,
+                            lifetime_epochs,
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                    if let Some(map) = answer.as_object_mut() {
+                        map.insert("volume_fee_atoms".to_owned(), json!(fee));
+                        let ends = registry
+                            .volume_end(view.epoch, lifetime_epochs)
+                            .map_err(|e| format!("{e:?}"))?;
+                        map.insert("volume_ends_epoch".to_owned(), json!(ends));
+                    }
+                }
+                Ok(answer)
             }
             "bud_storageGetLineage" => {
                 let nfts = view
@@ -602,6 +1148,39 @@ impl BudRpcService {
                 let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
                 Ok(registry.query_json(&BudQuery::Catalog(tag)))
             }
+            "bud_storageGetPointer" => {
+                let owner: Address = parse_hex32(params.get("owner"), "owner")?;
+                let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
+                Ok(registry.pointer(&owner, &tag).map_or(Value::Null, |p| {
+                    json!({
+                        "object": p.row.last().map(hex::encode),
+                        "serial": p.serial,
+                        "epoch": p.epoch,
+                    })
+                }))
+            }
+            "bud_storageSince" => {
+                let owner: Address = parse_hex32(params.get("owner"), "owner")?;
+                let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
+                let have = params
+                    .get("have")
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_hex32(Some(v), "have"))
+                    .transpose()?;
+                Ok(registry.since(&owner, &tag, have.as_ref()).map_or(
+                    Value::Null,
+                    |(p, values)| {
+                        json!({
+                            "object": p.row.last().map(hex::encode),
+                            "serial": p.serial,
+                            "epoch": p.epoch,
+                            // Whether the row starts over from a whole value.
+                            "whole": values.len() == p.row.len(),
+                            "values": values.iter().map(hex::encode).collect::<Vec<_>>(),
+                        })
+                    },
+                ))
+            }
             "bud_storageGetBoard" => {
                 // The members a board capsule for this tag must name under
                 // the current epoch seed, with the keys a wallet seals the
@@ -642,6 +1221,9 @@ impl BudRpcService {
                 // Bases for a near copy: public, standalone, live objects
                 // sharing a super-feature with the sketch. The index is
                 // this node's own, rebuilt from the records.
+                if params.get("traces").is_some() || params.get("looks").is_some() {
+                    return self.near_by_traces(params, registry);
+                }
                 let sketch = params
                     .get("sketch")
                     .and_then(Value::as_str)
@@ -664,6 +1246,31 @@ impl BudRpcService {
                     })
                     .collect();
                 Ok(json!({ "candidates": candidates }))
+            }
+            "bud_storageFindRoot" => {
+                // The public contents a QR video calls by this name.
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|h| hex::decode(h.strip_prefix("0x").unwrap_or(h)).ok())
+                    .and_then(|b| super::film::FilmName::try_from(b).ok())
+                    .ok_or_else(|| "invalid `name`: expected 16 hex digits".to_string())?;
+                let objects: Vec<String> =
+                    registry.find_root(&name).iter().map(hex::encode).collect();
+                Ok(json!({ "objects": objects }))
+            }
+            "bud_storageOfferTraces" => {
+                let object = parse_hex32(params.get("object"), "object")?;
+                let entry = registry
+                    .object(&object)
+                    .ok_or_else(|| "the object is not live".to_string())?;
+                if entry.record.content_id.kind != super::content_id::ContentIdKind::Public
+                    || entry.record.reference.name.is_none()
+                {
+                    return Err("only a public content with a name is found by traces".into());
+                }
+                let (traces, looks) = parse_traces(params)?;
+                Ok(json!({ "taken": self.traces.add(object, traces, looks) }))
             }
             "bud_storageGetSale" => {
                 // A Polen listing or sale by id, or the listing and sale
@@ -831,6 +1438,12 @@ impl BudRpcService {
             | "bud_storageFetchBundle"
             | "bud_storageAuditRepairSymbol" => {
                 self.handle_builders_and_local(method, params, view, network)
+            }
+            "bud_storageGetTicket"
+            | "bud_storagePutMember"
+            | "bud_storageGetMember"
+            | "bud_storageFindMember" => {
+                self.handle_members(method, params, view, network, now_sec)
             }
             other => Err(format!("unknown B.U.D. RPC method `{other}`")),
         }
@@ -1056,6 +1669,10 @@ impl BudRpcService {
                 let tx = BudTx::RenewObject {
                     object,
                     extra_epochs,
+                    max_fee: registry
+                        .renewal_fee(&object, extra_epochs)
+                        .ok()
+                        .map(super::fees::fee_bound),
                 };
                 Ok(serde_json::to_value(tx).map_err(|e| e.to_string())?)
             }
@@ -1116,6 +1733,26 @@ impl BudRpcService {
             other => Err(format!("unknown B.U.D. RPC method `{other}`")),
         }
     }
+}
+
+/// The durability class a request names, the strongest when it names none.
+/// Another class before custody rule 2 opens is refused, not ignored.
+fn requested_class(
+    params: &Value,
+    registry: &BudRegistry,
+    epoch: u64,
+) -> Result<Durability, String> {
+    let Some(name) = params.get("class") else {
+        return Ok(Durability::Kale);
+    };
+    let class = name
+        .as_str()
+        .and_then(Durability::by_name)
+        .ok_or_else(|| String::from("`class` is one of kale, denge, yalin"))?;
+    if class != Durability::Kale && !registry.params().custody_rule_2_at(epoch) {
+        return Err(String::from("durability classes open with custody rule 2"));
+    }
+    Ok(class)
 }
 
 /// The fields a plan request may name its lifetime in, exactly one of them.
@@ -1244,7 +1881,8 @@ mod upload_delivery_tests {
             )
             .unwrap();
         assert_eq!(status["delivery"], "awaiting_registration");
-        assert!(service.take_deliveries(&registry, 104).is_empty());
+        let (pushes, segments) = service.take_deliveries(&registry, 104);
+        assert!(pushes.is_empty() && segments.is_empty());
     }
 
     #[test]
@@ -1454,6 +2092,9 @@ mod upload_delivery_tests {
             symbols_per_segment: crate::bud::pipeline::test_space(&profile),
             segments_root: crate::bud::custody::segments_root(&[symbol_root(&leaves_new)]),
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
 
         let validators = [[10u8; 32], [11u8; 32], [12u8; 32]];

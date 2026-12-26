@@ -11,7 +11,7 @@
 //! as a public object, which many small objects of one kind code against.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 
 use crate::{decode, CodecError, CodecId, MAX_BLOCK_BYTES, STORE_LEVEL, ZSTD, ZSTD_WINDOW_LOG};
 
@@ -44,19 +44,15 @@ const fn tag_byte(codec: CodecId) -> u8 {
 }
 
 fn zstd_compress_with(bytes: &[u8], level: i32, long_range: bool) -> Result<Vec<u8>, CodecError> {
-    let mut enc = zstd::stream::Encoder::new(Vec::new(), level)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    if long_range {
-        enc.long_distance_matching(true)
-            .map_err(|e| CodecError::Encode(e.to_string()))?;
-        enc.window_log(ZSTD_WINDOW_LOG)
-            .map_err(|e| CodecError::Encode(e.to_string()))?;
-    }
-    enc.include_checksum(false)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.write_all(bytes)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.finish().map_err(|e| CodecError::Encode(e.to_string()))
+    crate::zstd_enc::encode(
+        bytes,
+        crate::zstd_enc::Plan {
+            level,
+            window_log: long_range.then_some(ZSTD_WINDOW_LOG),
+            long_distance: long_range,
+            ..crate::zstd_enc::Plan::default()
+        },
+    )
 }
 
 fn wrap_tagged_zstd(
@@ -475,17 +471,14 @@ fn zstd_with_dictionary(
     content: &[u8],
     dictionary: &[u8],
 ) -> Result<Vec<u8>, CodecError> {
-    let mut enc = zstd::stream::Encoder::with_dictionary(Vec::new(), STORE_LEVEL, dictionary)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.include_checksum(false)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.include_dictid(true)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    enc.write_all(content)
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
-    let frame = enc
-        .finish()
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
+    let frame = crate::zstd_enc::encode(
+        content,
+        crate::zstd_enc::Plan {
+            level: STORE_LEVEL,
+            dictionary: Some(dictionary),
+            ..crate::zstd_enc::Plan::default()
+        },
+    )?;
     let mut out = Vec::with_capacity(frame.len() + 1);
     out.push(tag_byte(codec));
     out.extend_from_slice(&frame);
@@ -778,8 +771,7 @@ pub fn is_shared_dictionary(bytes: &[u8]) -> bool {
 /// [`CodecError::Encode`] when the samples are too few or too small to
 /// train on.
 pub fn train_shared_dictionary(samples: &[&[u8]], max_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    let dictionary = zstd::dict::from_samples(samples, max_bytes.min(SHARED_DICTIONARY_MAX_BYTES))
-        .map_err(|e| CodecError::Encode(e.to_string()))?;
+    let dictionary = crate::zstd_enc::train(samples, max_bytes.min(SHARED_DICTIONARY_MAX_BYTES))?;
     if !is_shared_dictionary(&dictionary) {
         return Err(CodecError::Encode(String::from(
             "the trainer wrote no shared dictionary",
@@ -941,6 +933,7 @@ pub fn encode_codec(codec: CodecId, content: &[u8]) -> Result<Vec<u8>, CodecErro
         DERIVATION | VERSION_DELTA | SHARED_DICTIONARY | crate::map::REFERENCE_MAP => {
             Err(CodecError::NeedsBase(codec))
         }
+        crate::QRV => Err(CodecError::NeedsMachine),
         other => Err(CodecError::Unknown(other)),
     }
 }
@@ -990,6 +983,7 @@ pub fn decode_codec(
         DERIVATION | VERSION_DELTA | SHARED_DICTIONARY | crate::map::REFERENCE_MAP => {
             Err(CodecError::NeedsBase(codec))
         }
+        crate::QRV => Err(CodecError::NeedsMachine),
         other => Err(CodecError::Unknown(other)),
     }
 }

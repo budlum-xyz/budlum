@@ -512,6 +512,9 @@ jobs:
         run: |
           set -euo pipefail
           export RUSTFLAGS="-Zsanitizer=address -Cdebug-assertions=on -Copt-level=1"
+          # gcc 13's half of the sanitizer reports a constant table of libzstd
+          # as a stack variable out of scope; clang's does not.
+          export CC=clang CXX=clang++
           export ASAN_OPTIONS="detect_leaks=0"
           # `| tee` is safe here and only here: the job runs under
           # `set -euo pipefail`, so a non-zero cargo exit still fails the step.

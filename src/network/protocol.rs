@@ -9,14 +9,37 @@ pub const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
 /// which is stricter in both value and encoding. See that constant for the
 /// comparison and for why this one must stay the looser of the two.
 pub const MAX_BLOCK_SIZE: usize = 1024 * 1024;
+/// The block with its lane section, whose words have a budget beside the
+/// block's own.
+const MAX_BLOCK_WIRE_SIZE: usize = MAX_BLOCK_SIZE + crate::bud::lane::WORD_WIRE_BYTES;
 pub const MAX_TX_SIZE: usize = crate::consensus::budget::MAX_TX_BYTES;
 /// Maximum number of full blocks returned in one range-sync response.
 ///
 /// This is derived from the transport frame ceiling instead of being an
 /// Independent large number: a peer can request worst-case `MAX_BLOCK_SIZE`
 /// Blocks, and the response still must fit under `MAX_MESSAGE_SIZE` with
-/// Headroom for protobuf framing.
+/// Headroom for protobuf framing. Blocks full of lane words are larger: the
+/// node that answers stops before the frame is full ([`fits_one_frame`]).
 pub const MAX_CHAIN_SYNC_BLOCKS: usize = (MAX_MESSAGE_SIZE / MAX_BLOCK_SIZE).saturating_sub(1);
+/// How many of `blocks` one answer holds: at least one.
+#[must_use]
+pub fn fits_one_frame(blocks: &[Block]) -> usize {
+    use prost::Message;
+    let mut left = MAX_MESSAGE_SIZE - MAX_BLOCK_SIZE;
+    blocks
+        .iter()
+        .take_while(|block| {
+            let size = crate::network::proto_conversions::pb::ProtoBlock::from(*block)
+                .encoded_len()
+                .saturating_add(16);
+            let fits = size <= left;
+            left = left.saturating_sub(size);
+            fits
+        })
+        .count()
+        .max(1)
+}
+
 pub const MAX_HEADERS_PER_REQUEST: u32 = 2000;
 pub const MAX_HEADER_LOCATOR_HASHES: usize = 64;
 
@@ -49,7 +72,7 @@ pub enum NetworkMessage {
         supported_schemes: Vec<String>,
     },
 
-    Block(Block),
+    Block(Box<Block>),
     Transaction(Transaction),
 
     GetHeaders {
@@ -187,7 +210,13 @@ pub enum NetworkMessage {
     },
     /// `agg/frame`: a claim frame in its canonical encoding.
     AggFrame(Vec<u8>),
+    /// `lanes`: lane messages a peer has checked, at most
+    /// [`crate::bud::lane::pool::BATCH`] of them.
+    Lanes(Vec<crate::bud::lane::Message>),
 }
+
+/// Topic of the lane messages.
+pub const TOPIC_LANES: &str = "lanes";
 
 /// Topic of the heavy objects on their way to the aggregators.
 pub const TOPIC_AGG_OBJECT: &str = "agg/object";
@@ -331,7 +360,11 @@ impl NetworkMessage {
         use prost::Message;
         let proto_block = crate::network::proto_conversions::pb::ProtoBlock::from(block);
         let size = proto_block.encoded_len();
-        if size > MAX_BLOCK_SIZE {
+        let words = block
+            .lane_section
+            .as_ref()
+            .map_or(0, crate::bud::lane::LaneSection::word_wire_bytes);
+        if size.saturating_sub(words) > MAX_BLOCK_SIZE || size > MAX_BLOCK_WIRE_SIZE {
             return Err(MessageError::TooLarge(size));
         }
         Ok(())
@@ -809,7 +842,7 @@ fn scan_proto_block(
     frame_evidence_total: &mut usize,
     frame_item_budget: &mut usize,
 ) -> Result<(), MessageError> {
-    if slice.len() > MAX_BLOCK_SIZE {
+    if slice.len() > MAX_BLOCK_WIRE_SIZE {
         return Err(MessageError::TooLarge(slice.len()));
     }
     let mut evidence_count = 0usize;
@@ -819,7 +852,7 @@ fn scan_proto_block(
     while !slice.is_empty() {
         let (tag, wire_type) = prost::encoding::decode_key(&mut slice)
             .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
-        if (1..=32).contains(&tag) && !matches!(tag, 5 | 11 | 22) {
+        if (1..=33).contains(&tag) && !matches!(tag, 5 | 11 | 22) {
             mark_unique_tag(&mut seen_singular, tag, "Duplicate singular block field")?;
         }
         match tag {

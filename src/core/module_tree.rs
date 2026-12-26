@@ -3,7 +3,7 @@
 //! Every module of the account state produces exactly one 32-byte root. The
 //! Module Root Tree places those roots as leaves `(tag, root)`, ordered by
 //! tag, in a binary Merkle tree. An odd node moves up unchanged; it is never
-//! paired with itself (the rule `src/bud/segment.rs` uses for the object
+//! paired with itself (the rule `crates/bud-core/src/segment.rs` uses for the object
 //! commitment). The tree root is `module_tree_root`: the global header V12
 //! carries it, and the state root is `H(accounts root || module_tree_root)`
 //! (see [`crate::core::account::AccountState::state_root_body`]). One module

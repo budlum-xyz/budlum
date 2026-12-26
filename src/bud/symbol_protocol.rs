@@ -1,40 +1,33 @@
-//! B.U.D. request-response symbol protocols (`/budlum/bud/symbols/1` and
-//! `/budlum/bud/custody/1`) and Mobile Wi-Fi-by-default serving policy.
+//! B.U.D. request-response symbol protocols (`/budlum/bud/symbols/2` and
+//! `/budlum/bud/custody/2`) and Mobile Wi-Fi-by-default serving policy.
 //! `src/bud/rpc.rs`, `src/bud/delivery.rs` and `src/bud/duty/repair.rs` use it.
 //!
 //! Protocols and bounds:
-//! * `/budlum/bud/symbols/1`: client requests an ESI range from a segment
+//! * `/budlum/bud/symbols/2`: client requests an ESI range from a segment
 //!   (capped at `64` symbols per request and `16` requests/second per peer);
 //!   holder responds with symbols and sub-block/root Merkle proofs.
-//! * `/budlum/bud/custody/1`: gateway or repairer pushes a share's symbols to
+//! * `/budlum/bud/custody/2`: gateway or repairer pushes a share's symbols to
 //!   a new holder (`1` stream per share, at most `4` concurrent streams per peer).
 //! * Mobile validators serve symbols only on unmetered networks (Wi-Fi) by
 //!   default; operators may opt into a bounded daily cellular byte ceiling.
 
-use super::custody::{
-    prove, sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext,
-};
-#[cfg(test)]
-use super::fountain::verify::{self, VerifiedSymbol};
-use super::fountain::Symbol;
-use super::registry::{Address, BudRegistry, ObjectKey, ObjectRoots, SymbolRoot, View};
+pub use bud_core::symbol_items::*;
+
+use super::registry::{Address, BudRegistry, ObjectKey, SymbolRoot, View};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// libp2p protocol identifier for client symbol reads.
-pub const SYMBOLS_PROTOCOL_ID: &str = "/budlum/bud/symbols/1";
+pub const SYMBOLS_PROTOCOL_ID: &str = "/budlum/bud/symbols/2";
 
 /// libp2p protocol identifier for pushing custody shares to holders.
-pub const CUSTODY_PROTOCOL_ID: &str = "/budlum/bud/custody/1";
-
-/// Maximum symbols a peer may request in one `/budlum/bud/symbols/1` message.
-pub const MAX_SYMBOLS_PER_REQUEST: u32 = 64;
+pub const CUSTODY_PROTOCOL_ID: &str = "/budlum/bud/custody/2";
 
 test_visible! {
-    /// Maximum `/budlum/bud/symbols/1` requests permitted per peer per second.
+    /// Maximum `/budlum/bud/symbols/2` requests permitted per peer per second.
     const MAX_SYMBOL_REQUESTS_PER_SEC: u32 = 16;
 }
 
-/// Maximum concurrent `/budlum/bud/custody/1` streams per peer.
+/// Maximum concurrent `/budlum/bud/custody/2` streams per peer.
 const MAX_CUSTODY_STREAMS_PER_PEER: u32 = 4;
 
 /// Maximum distinct peer identifiers tracked concurrently in [`SymbolPeerLimiter`].
@@ -82,50 +75,6 @@ impl MobileServePolicy {
     }
 }
 
-/// Request message on `/budlum/bud/symbols/1`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SymbolRangeRequest {
-    /// Target object commitment.
-    pub object: ObjectKey,
-    /// Segment index.
-    pub segment: u64,
-    /// First requested ESI.
-    pub first_esi: u32,
-    /// Number of symbols requested (`1..=64`).
-    pub count: u32,
-}
-
-/// One symbol accompanied by its sub-block-0 custody proof anchoring it to `symbol_root`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct VerifiedSymbolItem {
-    /// Coded RFC 6330 symbol.
-    pub symbol: Symbol,
-    /// Merkle proof of sub-block 0 under the segment's symbol root.
-    pub proof: CustodyProof,
-}
-
-/// Response message on `/budlum/bud/symbols/1`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SymbolRangeResponse {
-    /// Returned symbols and Merkle proofs.
-    pub items: Vec<VerifiedSymbolItem>,
-}
-
-/// Protocol limit or verification failure on `/budlum/bud/{symbols,custody}/1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SymbolProtocolError {
-    /// `count == 0` or `count > MAX_SYMBOLS_PER_REQUEST` (64).
-    InvalidSymbolCount,
-    /// Peer exceeded `MAX_SYMBOL_REQUESTS_PER_SEC` (16 req/s).
-    RateLimited,
-    /// Mobile validator is on metered cellular without available daily allowance.
-    MeteredNetworkBlocked,
-    /// Peer exceeded `MAX_CUSTODY_STREAMS_PER_PEER` (4) or per-share stream cap (1).
-    TooManyCustodyStreams,
-    /// Returned symbol failed Merkle proof verification against `symbol_root`.
-    BadMerkleProof,
-}
-
 /// Per-peer rate and stream limiter enforcing the symbol protocol bounds.
 #[derive(Debug, Default)]
 pub struct SymbolPeerLimiter {
@@ -134,7 +83,7 @@ pub struct SymbolPeerLimiter {
 }
 
 impl SymbolPeerLimiter {
-    /// Check and record one `/budlum/bud/symbols/1` request from `peer` at `now_sec`.
+    /// Check and record one `/budlum/bud/symbols/2` request from `peer` at `now_sec`.
     ///
     /// # Errors
     ///
@@ -166,7 +115,7 @@ impl SymbolPeerLimiter {
         Ok(())
     }
 
-    /// Open a `/budlum/bud/custody/1` stream from `peer` (capped at 4 per peer).
+    /// Open a `/budlum/bud/custody/2` stream from `peer` (capped at 4 per peer).
     ///
     /// # Errors
     ///
@@ -188,7 +137,7 @@ impl SymbolPeerLimiter {
         Ok(())
     }
 
-    /// Close one `/budlum/bud/custody/1` stream from `peer`.
+    /// Close one `/budlum/bud/custody/2` stream from `peer`.
     pub fn close_custody_stream(&mut self, peer: &[u8; 32]) {
         if let Some(count) = self.active_custody_streams.get_mut(peer) {
             *count = count.saturating_sub(1);
@@ -197,128 +146,6 @@ impl SymbolPeerLimiter {
             }
         }
     }
-}
-
-/// Build a verified `/budlum/bud/symbols/1` response for `req` from `placed_leaves`
-/// (`(esi, symbol_leaf)` in root order) and the holder's local symbols, for
-/// an object of one segment or a space opened later (no segment path).
-///
-/// # Errors
-///
-/// [`SymbolProtocolError::InvalidSymbolCount`] if `req.count` is outside `1..=64`.
-#[cfg(test)]
-pub fn build_symbol_range_response(
-    req: &SymbolRangeRequest,
-    placed_leaves: &[(u32, [u8; 32])],
-    held_symbols: &[Symbol],
-) -> Result<SymbolRangeResponse, SymbolProtocolError> {
-    build_symbol_range_response_with_path(req, placed_leaves, &[], held_symbols)
-}
-
-/// Build a verified `/budlum/bud/symbols/1` response whose proofs carry the
-/// segment root's `segment_path` to the record's segments root, so a reader
-/// checks them against consensus without the per-segment root on chain.
-///
-/// # Errors
-///
-/// [`SymbolProtocolError::InvalidSymbolCount`] if `req.count` is outside `1..=64`.
-pub fn build_symbol_range_response_with_path(
-    req: &SymbolRangeRequest,
-    placed_leaves: &[(u32, [u8; 32])],
-    segment_path: &[super::custody::PathStep],
-    held_symbols: &[Symbol],
-) -> Result<SymbolRangeResponse, SymbolProtocolError> {
-    if req.count == 0 || req.count > MAX_SYMBOLS_PER_REQUEST {
-        return Err(SymbolProtocolError::InvalidSymbolCount);
-    }
-    let last_esi = req.first_esi.saturating_add(req.count);
-    let mut items = Vec::new();
-    for sym in held_symbols {
-        if sym.segment != req.segment || sym.esi < req.first_esi || sym.esi >= last_esi {
-            continue;
-        }
-        if let Some(pos) = placed_leaves.iter().position(|(esi, _)| *esi == sym.esi) {
-            if let Some(proof) = prove(req.segment, placed_leaves, pos, &sym.data, 0) {
-                items.push(VerifiedSymbolItem {
-                    symbol: sym.clone(),
-                    proof: proof.with_segment_path(segment_path.to_vec()),
-                });
-            }
-        }
-    }
-    Ok(SymbolRangeResponse { items })
-}
-
-/// Verify every item in `resp` against the segment's on-chain `symbol_root`.
-///
-/// Authenticates the full symbol payload (`symbol_leaf(&item.symbol.data)` via
-/// `verify_symbol_root_path`), exact `symbol_size` byte length, matching
-/// `(segment, esi)` metadata, bounded item count, duplicate-ESI rejection, and
-/// sub-block-0 custody proof consistency.
-///
-/// # Errors
-///
-/// [`SymbolProtocolError::InvalidSymbolCount`] if `resp.items` exceeds `MAX_SYMBOLS_PER_REQUEST`,
-/// or [`SymbolProtocolError::BadMerkleProof`] if any item fails size, metadata,
-/// sub-block 0, or full-symbol Merkle root verification.
-pub fn verify_symbol_range_response(
-    segment: u64,
-    symbol_root: [u8; 32],
-    symbol_count: u64,
-    symbol_size: u16,
-    resp: &SymbolRangeResponse,
-) -> Result<(), SymbolProtocolError> {
-    if symbol_size == 0 {
-        return Err(SymbolProtocolError::BadMerkleProof);
-    }
-    if usize::try_from(MAX_SYMBOLS_PER_REQUEST).is_ok_and(|max| resp.items.len() > max) {
-        return Err(SymbolProtocolError::InvalidSymbolCount);
-    }
-    let expected_len = usize::from(symbol_size);
-    let ctx = ProofContext {
-        symbol_root,
-        symbol_count,
-        sub_blocks: sub_block_count(expected_len),
-    };
-    let mut seen_esis = BTreeSet::new();
-    for item in &resp.items {
-        if item.symbol.segment != segment
-            || item.symbol.esi != item.proof.esi
-            || item.symbol.data.len() != expected_len
-            || !seen_esis.insert(item.symbol.esi)
-        {
-            return Err(SymbolProtocolError::BadMerkleProof);
-        }
-        let audit = super::custody::Audit {
-            segment,
-            position: item.proof.position,
-            sub_block: 0,
-        };
-        item.proof
-            .verify(&audit, &ctx)
-            .map_err(|_| SymbolProtocolError::BadMerkleProof)?;
-        let prefix_len = expected_len.min(super::custody::SUB_BLOCK);
-        let Some(sym_prefix) = item.symbol.data.get(..prefix_len) else {
-            return Err(SymbolProtocolError::BadMerkleProof);
-        };
-        let Some(proof_prefix) = item.proof.bytes.get(..prefix_len) else {
-            return Err(SymbolProtocolError::BadMerkleProof);
-        };
-        if sym_prefix != proof_prefix {
-            return Err(SymbolProtocolError::BadMerkleProof);
-        }
-        if !verify_symbol_root_path(
-            symbol_root,
-            symbol_count,
-            item.proof.position,
-            item.proof.esi,
-            symbol_leaf(&item.symbol.data),
-            &item.proof.root_path,
-        ) {
-            return Err(SymbolProtocolError::BadMerkleProof);
-        }
-    }
-    Ok(())
 }
 
 /// Maximum verified symbol items retained in node-local memory cache.
@@ -349,74 +176,6 @@ pub fn verify_item_against_entry(
         segment,
         item,
     )
-}
-
-/// Verify one [`VerifiedSymbolItem`] of `segment` against an object's
-/// consensus roots: the root covering its ESI resolves (the committed
-/// segment root through its path to the segments root, or a later space),
-/// its position matches, and the full symbol and its sub-block 0 prove
-/// under that root. Returns the root.
-///
-/// # Errors
-///
-/// [`SymbolProtocolError::BadMerkleProof`] if any check fails.
-pub fn verify_item(
-    roots: &ObjectRoots,
-    symbol_size: u16,
-    segment: u64,
-    item: &VerifiedSymbolItem,
-) -> Result<SymbolRoot, SymbolProtocolError> {
-    if item.symbol.segment != segment || item.proof.segment != segment {
-        return Err(SymbolProtocolError::BadMerkleProof);
-    }
-    let sym_root = roots
-        .resolve(
-            segment,
-            item.symbol.esi,
-            &item.proof.segment_root,
-            &item.proof.segment_path,
-        )
-        .ok_or(SymbolProtocolError::BadMerkleProof)?;
-    let expected_pos = u64::from(item.symbol.esi - sym_root.first_esi);
-    if item.proof.position != expected_pos {
-        return Err(SymbolProtocolError::BadMerkleProof);
-    }
-    let single = SymbolRangeResponse {
-        items: vec![item.clone()],
-    };
-    verify_symbol_range_response(
-        segment,
-        sym_root.root,
-        u64::from(sym_root.count),
-        symbol_size,
-        &single,
-    )?;
-    Ok(sym_root)
-}
-
-/// [`verify_item`], and the item's symbol as a [`VerifiedSymbol`] a decoder
-/// takes: the symbol's leaf folds through the item's root path to the root
-/// the object's roots resolve.
-///
-/// # Errors
-///
-/// [`SymbolProtocolError::BadMerkleProof`] if any check fails.
-#[cfg(test)]
-pub fn verify_item_symbol(
-    roots: &ObjectRoots,
-    symbol_size: u16,
-    segment: u64,
-    item: &VerifiedSymbolItem,
-) -> Result<VerifiedSymbol, SymbolProtocolError> {
-    let sym_root = verify_item(roots, symbol_size, segment, item)?;
-    verify::verify_proven(
-        item.symbol.clone(),
-        &sym_root.root,
-        u64::from(sym_root.count),
-        item.proof.position,
-        &item.proof.root_path,
-    )
-    .ok_or(SymbolProtocolError::BadMerkleProof)
 }
 
 /// Bounded node-local store of verified [`VerifiedSymbolItem`]s indexed by
@@ -461,6 +220,13 @@ impl BudSymbolStore {
                 return Err(SymbolProtocolError::BadMerkleProof);
             }
             verify_item_against_entry(&view, holder, segment, item)?;
+            if item
+                .hint
+                .as_ref()
+                .is_some_and(|h| !h.proves(&view.record.commitment, segment, view.segments()))
+            {
+                return Err(SymbolProtocolError::BadMerkleProof);
+            }
         }
         let slot = self.slots.entry((*holder, live_key, segment)).or_default();
         for item in items {
@@ -820,6 +586,9 @@ mod tests {
             symbols_per_segment: new_up.record.symbols_per_segment,
             segments_root: new_up.record.segments_root,
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
         let vkeys: BTreeMap<Address, Vec<u8>> = [10u8, 11, 12]
             .into_iter()

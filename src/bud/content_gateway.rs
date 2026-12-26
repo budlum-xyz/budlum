@@ -141,7 +141,7 @@ impl BudContentGateway {
     }
 
     /// Enforce peer symbol-request rate limits, Mobile Wi-Fi/cellular link policy,
-    /// and Merkle range verification on `/budlum/bud/symbols/1`.
+    /// and Merkle range verification on `/budlum/bud/symbols/2`.
     ///
     /// # Errors
     ///
@@ -341,6 +341,9 @@ mod tests {
             symbols_per_segment: space(),
             segments_root: segments_root(&[root_new]),
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
 
         let mut reg = BudRegistry::with_full_custodians(4);

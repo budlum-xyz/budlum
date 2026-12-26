@@ -273,6 +273,25 @@ pub fn content_headers_with_csp(
     headers
 }
 
+/// The headers of a page the gateway wrote itself, under the page's own
+/// policy. The floor of [`content_headers_with_csp`] is for bytes somebody
+/// else published; this policy is a constant of this program, which its
+/// `'static` holds it to.
+#[must_use]
+pub fn own_page_headers(
+    mime: &str,
+    cache_control: &str,
+    csp: &'static str,
+) -> Vec<(String, String)> {
+    let mut headers = content_headers(mime, cache_control);
+    for (name, value) in &mut headers {
+        if name == "content-security-policy" {
+            csp.clone_into(value);
+        }
+    }
+    headers
+}
+
 /// Most clients the limiter remembers at once.
 ///
 /// One entry is a short key and two integers, so the table stays within a few

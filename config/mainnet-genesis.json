@@ -118,11 +118,9 @@
   "bud": {
     "limits": {
       "max_object_bytes": 17179869184,
-      "volume_bytes": 4194304,
+      "volume_bytes": 11923456,
+      "volume_member_max_bytes": 1048576,
       "upload_session_secs": 21600,
-      "sessions_per_account": 4,
-      "daily_upload_bytes_per_account": 68719476736,
-      "sessions_per_gateway": 64,
       "mobile_quota_min_bytes": 1073741824,
       "mobile_quota_max_bytes": 68719476736
     },
@@ -130,15 +128,28 @@
       "price_per_gib_year": 1000000,
       "min_fee": 1000,
       "epochs_per_day": 144,
-      "reference_share_ppm": 100000
+      "reference_share_ppm": 100000,
+      "volume_member_min_fee": 10,
+      "surge_start_ppm": 600000,
+      "surge_max_x100": 400
     },
     "audit": {
-      "full_window_secs": 7200,
+      "full_window_secs": 1200,
       "mobile_window_secs": 86400,
       "full_loss_secs": 86400,
       "mobile_loss_secs": 604800,
       "full_ppm": 20000,
-      "mobile_ppm": 10000
+      "mobile_ppm": 10000,
+      "segments_per_epoch": 4,
+      "mobile_sample_ppm": 125000,
+      "request_fee": 1000,
+      "score_window_secs": 86400,
+      "escalation_audits": 8,
+      "score_min_asked": 64,
+      "score_floor_ppm": 900000,
+      "reclaim_challenges": 16,
+      "miss_weight": 10,
+      "loss_penalty_ppm": 0
     },
     "placement": {
       "min_full_holders": 4,
@@ -146,11 +157,18 @@
       "max_mobile_holders": 1024,
       "seed_lag_epochs": 3,
       "ack_deadline_secs": 1800,
-      "capacity_fill_ppm": 800000
+      "capacity_fill_ppm": 950000,
+      "class_fault_ppm": [
+        333333,
+        200000,
+        125000
+      ],
+      "mobile_extra_ppm": 500000
     },
     "repair": {
       "space_multiplier": 4,
-      "repair_audit_ppm": 10000
+      "repair_audit_ppm": 10000,
+      "sweep_objects_per_epoch": 1000
     },
     "retention": {
       "paid_view_secs": 2592000,
@@ -162,11 +180,44 @@
       "retire_mode": "Handover",
       "max_dependents": 65536
     },
+    "refs": {
+      "max_refs": 16,
+      "read_budget_x": 4,
+      "read_budget_min": 67108864,
+      "chain_max_differences": 63
+    },
+    "reencode": {
+      "split_ppm": [
+        500000,
+        400000,
+        100000
+      ],
+      "committee_size": 8,
+      "committee_quorum": 6,
+      "committee_domains": 3,
+      "bond_x": 2,
+      "challenge_epochs": 576,
+      "probation_epochs": 4032
+    },
     "party": {
       "max_parties": 8,
       "max_records_per_account": 4096,
       "pending_secs": 86400
     },
-    "epoch_secs": 600
+    "tickets": {
+      "carry_tb": 23200000,
+      "keep_tb_month": 116000000,
+      "lane_places": 7999800
+    },
+    "epoch_secs": 600,
+    "activation": {
+      "custody_rule_2": 0,
+      "qrv_rule_1": 0,
+      "pointer_1": 0,
+      "sealed_tickets": 0,
+      "sealed_moves": 0,
+      "data_lanes": 0,
+      "lane_owners": 0
+    }
   }
 }

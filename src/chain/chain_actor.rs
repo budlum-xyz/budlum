@@ -45,8 +45,72 @@ pub type AccountProofReply = (
     u64,
 );
 
+/// What the volume worker is told in one round.
+#[derive(Debug)]
+pub struct VolumeRound {
+    /// The next job and the next transaction.
+    pub work: crate::bud::volume_desk::VolumeWork,
+    /// The chain.
+    pub chain_id: u64,
+    /// The gateway account's nonce at the head.
+    pub nonce: u64,
+    /// The head's height.
+    pub height: u64,
+    /// The fee a transaction pays now.
+    pub base_fee: u64,
+}
+
+/// What the gateway sends now: pushes, and stored segments to code first.
+pub type Deliveries = (
+    Vec<crate::bud::delivery::Push>,
+    Vec<crate::bud::gateway_spool::SegmentJob>,
+);
+
+/// A look into the B.U.D. registry that answers its asker itself.
+pub struct BudReader(Box<dyn FnOnce(&crate::bud::registry::BudRegistry) + Send>);
+
+impl std::fmt::Debug for BudReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BudReader")
+    }
+}
+
+/// A look at the chain that answers its asker itself.
+pub struct ChainReader(Box<dyn FnOnce(&Blockchain) + Send>);
+
+impl std::fmt::Debug for ChainReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChainReader")
+    }
+}
+
 #[derive(Debug)]
 pub enum ChainCommand {
+    /// Read the chain on the actor's turn, as [`Self::BudRead`] does the
+    /// registry.
+    ChainRead(ChainReader),
+    /// Read the B.U.D. registry on the actor's turn. Node-local workers ask
+    /// with it; the closure sends its own answer.
+    BudRead(BudReader),
+    /// Lane messages from a peer; answers whether one of them was false.
+    SubmitLanes(
+        Vec<crate::bud::lane::Message>,
+        crate::bud::lane::pool::Source,
+        oneshot::Sender<bool>,
+    ),
+    /// Check the tickets that wait and hand out what may be relayed.
+    CheckLanes(oneshot::Sender<crate::bud::lane::pool::Checked>),
+    /// One of [`crate::bud::lane::rpc::LANE_METHODS`].
+    LaneRpc(
+        &'static str,
+        serde_json::Value,
+        oneshot::Sender<Result<serde_json::Value, String>>,
+    ),
+    /// Take a coded object of this node into the delivery queue.
+    BudKeepObject {
+        object: Box<crate::bud::gateway_spool::StoredObject>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     GetHeight(oneshot::Sender<u64>),
     GetFinalizedHeight(oneshot::Sender<u64>),
     GetBlock(u64, oneshot::Sender<Option<Block>>),
@@ -221,7 +285,20 @@ pub enum ChainCommand {
         reply: oneshot::Sender<Result<serde_json::Value, String>>,
     },
     /// The gateway delivery queue's pushes due now.
-    BudTakeDeliveries(oneshot::Sender<Vec<crate::bud::delivery::Push>>),
+    BudTakeDeliveries(oneshot::Sender<Deliveries>),
+    /// A stored object the gateway cannot code any more.
+    BudFailDelivery {
+        object: [u8; 32],
+        reason: String,
+    },
+    /// One round of the gateway's spool worker.
+    BudSpoolWork {
+        done: Option<Box<crate::bud::gateway_spool::SpoolDone>>,
+        free: bool,
+        reply: oneshot::Sender<Option<crate::bud::gateway_spool::SpoolJob>>,
+    },
+    /// The gateway settings of this node.
+    BudSetGateway(crate::bud::gateway_spool::GatewaySettings),
     /// The outcome of one gateway push.
     BudReportDelivery {
         push: Box<crate::bud::delivery::Push>,
@@ -244,11 +321,18 @@ pub enum ChainCommand {
         reply: oneshot::Sender<Result<BudSymbolPage, String>>,
     },
     /// The custody duties of one account at the head.
+    BudVolumeWork {
+        gateway: Address,
+        done: Option<Box<crate::bud::volume_desk::VolumeDone>>,
+        free: bool,
+        reply: oneshot::Sender<VolumeRound>,
+    },
     BudDutyView {
         node: Address,
         reply: oneshot::Sender<crate::chain::blockchain::DutyView>,
     },
     ValidatorPeerId([u8; 32], oneshot::Sender<Option<[u8; 32]>>),
+    RelayOffers(oneshot::Sender<Vec<([u8; 32], Vec<String>)>>),
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
     GetAggregatorState(oneshot::Sender<crate::chain::finality::AggregatorState>),
     GetStateRoot(u64, oneshot::Sender<Option<String>>),
@@ -1387,6 +1471,101 @@ impl ChainHandle {
         rx.await.ok().flatten()
     }
 
+    /// Hands lane messages to the pool. Whether one of them was false, so
+    /// that its sender loses the connection.
+    pub async fn submit_lanes(
+        &self,
+        messages: Vec<crate::bud::lane::Message>,
+        from: crate::bud::lane::pool::Source,
+    ) -> bool {
+        let (reply, rx) = oneshot::channel();
+        let sent = self
+            .tx
+            .send(ChainCommand::SubmitLanes(messages, from, reply))
+            .await;
+        sent.is_ok() && rx.await.unwrap_or(false)
+    }
+
+    /// One round of the lane pool. `None` when the actor is gone.
+    pub async fn check_lanes(&self) -> Option<crate::bud::lane::pool::Checked> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(ChainCommand::CheckLanes(reply)).await.ok()?;
+        rx.await.ok()
+    }
+
+    /// Answers one of [`crate::bud::lane::rpc::LANE_METHODS`].
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the request, or an actor that is gone.
+    pub async fn lane_rpc(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let gone = |_| "the chain actor is gone".to_string();
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::LaneRpc(method, params, reply))
+            .await
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(gone)?
+    }
+
+    /// What `read` finds in the chain. It runs on the actor's turn, so it
+    /// looks and does no work.
+    pub async fn chain_read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Blockchain) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (reply, rx) = oneshot::channel();
+        let reader = ChainReader(Box::new(move |chain| {
+            let _ = reply.send(read(chain));
+        }));
+        self.tx.send(ChainCommand::ChainRead(reader)).await.ok()?;
+        rx.await.ok()
+    }
+
+    /// What `read` finds in the B.U.D. registry. It runs on the actor's
+    /// turn, so it only looks things up. `None` when the actor is gone.
+    pub async fn bud_read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&crate::bud::registry::BudRegistry) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudRead(BudReader(Box::new(
+                move |registry| {
+                    let _ = reply.send(read(registry));
+                },
+            ))))
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
+    /// Deliver `object`, whose bytes wait in this node's spool, once its
+    /// registration is on chain.
+    ///
+    /// # Errors
+    ///
+    /// The queue's refusal, or an actor that is gone.
+    pub async fn bud_keep_object(
+        &self,
+        object: crate::bud::gateway_spool::StoredObject,
+    ) -> Result<(), String> {
+        let gone = || String::from("B.U.D. chain actor is unavailable");
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudKeepObject {
+                object: Box::new(object),
+                reply,
+            })
+            .await
+            .map_err(|_| gone())?;
+        rx.await.map_err(|_| gone())?
+    }
+
     /// Answer one `bud_storage*` request through the node's B.U.D. RPC
     /// service. The outer error means the actor is gone; the inner one is
     /// the service's refusal.
@@ -1422,7 +1601,7 @@ impl ChainHandle {
 
     /// The pushes the gateway delivery queue has due now: shares of objects
     /// whose registration is on chain and whose placement is drawn.
-    pub async fn bud_take_deliveries(&self) -> Vec<crate::bud::delivery::Push> {
+    pub async fn bud_take_deliveries(&self) -> Deliveries {
         let (tx, rx) = oneshot::channel();
         if self
             .tx
@@ -1430,9 +1609,59 @@ impl ChainHandle {
             .await
             .is_err()
         {
-            return Vec::new();
+            return Deliveries::default();
         }
         rx.await.unwrap_or_default()
+    }
+
+    /// A stored object that does not code any more: it is not sent again.
+    pub async fn bud_fail_delivery(&self, object: [u8; 32], reason: String) {
+        let _ = self
+            .tx
+            .send(ChainCommand::BudFailDelivery { object, reason })
+            .await;
+    }
+
+    /// One round of the gateway's spool worker: hand back a finished job,
+    /// take the next one while `free`.
+    pub async fn bud_spool_work(
+        &self,
+        done: Option<Box<crate::bud::gateway_spool::SpoolDone>>,
+        free: bool,
+    ) -> Option<crate::bud::gateway_spool::SpoolJob> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudSpoolWork { done, free, reply })
+            .await
+            .ok()?;
+        rx.await.ok().flatten()
+    }
+
+    /// Set this node's gateway settings.
+    pub async fn bud_set_gateway(&self, settings: crate::bud::gateway_spool::GatewaySettings) {
+        let _ = self.tx.send(ChainCommand::BudSetGateway(settings)).await;
+    }
+
+    /// One round of the gateway's volume worker: hand back a finished job,
+    /// take the next one and the next transaction to sign. `None` when the
+    /// actor is gone.
+    pub async fn bud_volume_work(
+        &self,
+        gateway: Address,
+        done: Option<Box<crate::bud::volume_desk::VolumeDone>>,
+        free: bool,
+    ) -> Option<VolumeRound> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudVolumeWork {
+                gateway,
+                done,
+                free,
+                reply,
+            })
+            .await
+            .ok()?;
+        rx.await.ok()
     }
 
     /// Report the outcome of one gateway push to the delivery queue.
@@ -1532,6 +1761,21 @@ impl ChainHandle {
             .await
             .map_err(|_| "B.U.D. chain actor is unavailable")?;
         rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
+    }
+
+    /// The relays the validators offer: each one's transport key and
+    /// addresses.
+    pub async fn relay_offers(&self) -> Vec<([u8; 32], Vec<String>)> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(ChainCommand::RelayOffers(reply))
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
     }
 
     /// The quantum alarm and the observed crypto facts of the native domains.
@@ -3340,6 +3584,32 @@ impl ChainActor {
                 ChainCommand::GetQuantumView(tx) => {
                     let _ = tx.send(self.blockchain.quantum_view());
                 }
+                ChainCommand::ChainRead(ChainReader(read)) => read(&self.blockchain),
+                ChainCommand::BudRead(BudReader(read)) => read(&self.blockchain.state.bud),
+                ChainCommand::SubmitLanes(messages, from, reply) => {
+                    let became = self.blockchain.submit_lane_messages(&messages, from);
+                    let _ = reply.send(
+                        became
+                            .iter()
+                            .any(crate::bud::lane::pool::Admission::is_false),
+                    );
+                }
+                ChainCommand::CheckLanes(reply) => {
+                    let _ = reply.send(self.blockchain.check_lane_pool());
+                }
+                ChainCommand::LaneRpc(method, params, reply) => {
+                    let _ = reply.send(crate::bud::lane::rpc::answer(
+                        &mut self.blockchain,
+                        method,
+                        &params,
+                    ));
+                }
+                ChainCommand::BudKeepObject { object, reply } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let _ = reply.send(self.bud_rpc.keep_object(*object, now_sec));
+                }
                 ChainCommand::GetBudObjectRecord(key, tx) => {
                     // A shared borrow: the lookup cannot write the registry.
                     let registry = &self.blockchain.state.bud;
@@ -3370,6 +3640,7 @@ impl ChainActor {
                         registry: &self.blockchain.state.bud,
                         nfts: Some(&self.blockchain.state.nft_registry),
                         epoch: self.blockchain.state.epoch_index,
+                        accounts: Some((&self.blockchain.state, self.blockchain.chain_id)),
                     };
                     // The handle is the RPC server's door: only the methods
                     // the public RPC serves pass. The upload sessions and the
@@ -3405,6 +3676,51 @@ impl ChainActor {
                         .bud_rpc
                         .take_deliveries(&self.blockchain.state.bud, now_sec);
                     let _ = reply.send(due);
+                }
+                ChainCommand::BudFailDelivery { object, reason } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    self.bud_rpc.fail_delivery(&object, reason, now_sec);
+                }
+                ChainCommand::BudSpoolWork { done, free, reply } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let state = &self.blockchain.state;
+                    let job = self.bud_rpc.spool_work(
+                        &state.bud,
+                        state.epoch_index,
+                        (done.map(|d| *d), free),
+                        now_sec,
+                    );
+                    let _ = reply.send(job);
+                }
+                ChainCommand::BudSetGateway(settings) => self.bud_rpc.set_gateway(settings),
+                ChainCommand::BudVolumeWork {
+                    gateway,
+                    done,
+                    free,
+                    reply,
+                } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let source = self.blockchain.bud_symbol_source();
+                    let work = self.bud_rpc.volume_work(
+                        &self.blockchain.state,
+                        *gateway.as_bytes(),
+                        (done.map(|d| *d), free),
+                        &source,
+                        now_sec,
+                    );
+                    let _ = reply.send(VolumeRound {
+                        work,
+                        chain_id: self.blockchain.chain_id,
+                        nonce: self.blockchain.state.get_nonce(&gateway),
+                        height: self.blockchain.chain.len().saturating_sub(1) as u64,
+                        base_fee: self.blockchain.state.base_fee,
+                    });
                 }
                 ChainCommand::BudReportDelivery { push, outcome } => {
                     let now_sec = std::time::SystemTime::now()
@@ -3453,6 +3769,18 @@ impl ChainActor {
                         .validator_directory
                         .get(&Address(owner));
                     let _ = reply.send(record.map(|r| r.peer_id));
+                }
+                ChainCommand::RelayOffers(reply) => {
+                    let offers = self
+                        .blockchain
+                        .state
+                        .validator_directory
+                        .relays()
+                        .filter_map(|r| {
+                            Some((r.peer_id, r.relay_offer.as_ref()?.multiaddrs.clone()))
+                        })
+                        .collect();
+                    let _ = reply.send(offers);
                 }
                 ChainCommand::GetValidatorDirectory(query, tx) => {
                     let state = &self.blockchain.state;

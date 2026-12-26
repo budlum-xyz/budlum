@@ -5,20 +5,26 @@
 //! audits to answer, which lost shares to reclaim, which shares to
 //! acknowledge and which renewals to rebuild. [`DutyWorker`] turns the plan
 //! into transactions under the pool's rule for duty: one pending duty
-//! transaction per validator. It sends the first transaction of the plan,
-//! and sends nothing more until the chain's nonce shows that transaction in
-//! a block, or until `PENDING_TIMEOUT_BLOCKS` pass without it and the pool
+//! transaction for a Mobile validator, four for a Full one
+//! ([`DutyAt::batches`]). It sends the first transactions of the plan at
+//! consecutive nonces, and nothing more until the chain's nonce shows the
+//! last of them in a block, or until `PENDING_TIMEOUT_BLOCKS` pass without it and the pool
 //! is taken to have dropped it. The node runs the worker once per new block
 //! (`crate::network::custody_duty`).
 
+pub mod group;
 pub mod plan;
+pub mod read;
 pub mod repair;
 
+pub use group::{GroupJob, GroupRebuild, MemberSource};
 #[cfg(test)]
 pub use plan::repairer_at;
 pub use plan::{plan, DutyAt, DutyPlan, DutyTask, ShareStore};
-pub use repair::{rebuild_renewal, repair_job, RepairJob};
+pub use read::{read_plan, ReadObject};
+pub use repair::{rebuild_renewal, repair_job, RebuiltSegment, RepairJob};
 
+use super::custody::CustodyProof;
 use super::tx::BudTx;
 
 /// Bytes kept free in the lane's share for the signature and the account
@@ -29,10 +35,10 @@ const SIGNATURE_ROOM_BYTES: usize = 64 * 1024;
 /// worker stops waiting for it and plans again at the chain's nonce.
 const PENDING_TIMEOUT_BLOCKS: u64 = 20;
 
-/// A duty transaction sent and not seen in a block yet.
+/// Duty transactions sent together and not seen in a block yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingDuty {
-    /// The nonce it was signed at.
+    /// The nonce the last of them was signed at.
     pub nonce: u64,
     /// The height it was sent at.
     pub sent_height: u64,
@@ -45,13 +51,26 @@ pub enum DutyStep {
     Idle,
     /// A duty transaction is pending: wait for it.
     Wait,
-    /// Sign `tx` at `nonce` and send it.
+    /// Sign `txs` at `nonce` and the nonces after it and send them.
     Send {
-        /// The transaction.
-        tx: Box<BudTx>,
-        /// The nonce to sign at: the chain's next nonce of the node.
+        /// The transactions, never empty.
+        txs: Vec<DutySend>,
+        /// The first nonce: the chain's next nonce of the node.
         nonce: u64,
     },
+}
+
+/// One duty transaction to sign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DutySend {
+    /// The body.
+    pub tx: BudTx,
+    /// The custody proofs of its witness.
+    pub proofs: Vec<CustodyProof>,
+    /// Shares it acknowledges.
+    pub acks: u64,
+    /// Audits and challenges it answers.
+    pub answers: u64,
 }
 
 /// The one-pending-duty discipline, per block.
@@ -79,9 +98,15 @@ impl DutyWorker {
     }
 
     /// The step at block `height`, where the chain's next nonce of the node
-    /// is `chain_nonce` and `plan` is the node's duty at this block. Runs at
-    /// most once per height.
-    pub fn step(&mut self, height: u64, chain_nonce: u64, plan: &DutyPlan) -> DutyStep {
+    /// is `chain_nonce` and `plan` is the node's duty at this block, of which
+    /// it sends at most `batches` transactions. Runs at most once per height.
+    pub fn step(
+        &mut self,
+        height: u64,
+        chain_nonce: u64,
+        plan: &DutyPlan,
+        batches: usize,
+    ) -> DutyStep {
         if self.last_height.is_some_and(|h| h >= height) {
             return DutyStep::Idle;
         }
@@ -94,17 +119,23 @@ impl DutyWorker {
             }
             self.pending = None;
         }
-        match plan.tasks.iter().find_map(DutyTask::transaction) {
-            Some(tx) => DutyStep::Send {
-                tx: Box::new(tx),
-                nonce: chain_nonce,
-            },
-            None => DutyStep::Idle,
+        let txs: Vec<DutySend> = plan
+            .tasks
+            .iter()
+            .filter_map(DutyTask::send)
+            .take(batches.max(1))
+            .collect();
+        if txs.is_empty() {
+            return DutyStep::Idle;
+        }
+        DutyStep::Send {
+            txs,
+            nonce: chain_nonce,
         }
     }
 
-    /// Record that the transaction of the last [`DutyStep::Send`] entered
-    /// the pool at `nonce`.
+    /// Record that a transaction of the last [`DutyStep::Send`] entered the
+    /// pool at `nonce`.
     pub const fn sent(&mut self, nonce: u64, height: u64) {
         self.pending = Some(PendingDuty {
             nonce,

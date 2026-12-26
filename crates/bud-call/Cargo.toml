@@ -1,0 +1,40 @@
+[package]
+name = "bud-call"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "B.U.D.: calls as live QR film, sealed device to device, and voice messages made of the same packets"
+
+[dependencies]
+bud-core = { path = "../bud-core", default-features = false }
+opusic-c = { version = "=1.6.1", optional = true }
+rand = "0.10.1"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2"
+zeroize = "=1.9.2"
+
+[features]
+# The Opus encoder of a phone or a desktop; a browser has its own.
+opus = ["dep:opusic-c"]
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_import_braces = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+
+[profile.test]
+opt-level = 1

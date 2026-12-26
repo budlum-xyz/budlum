@@ -1640,6 +1640,9 @@ mod tests {
             symbols_per_segment: 12,
             segments_root: [0x5B; 32],
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
         let matching_manifest = record(b"anchored-manifest");
         let wrong_manifest = record(b"other-manifest");

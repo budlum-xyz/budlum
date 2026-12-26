@@ -28,6 +28,8 @@ pub struct SegmentRisk {
     pub max_lost_shares: u64,
     /// Currently lost, declined or released shares of the segment.
     pub lost_shares: u64,
+    /// Whether other objects lean on this one: its loss would take them too.
+    pub leaned_on: bool,
 }
 
 impl SegmentRisk {
@@ -47,7 +49,8 @@ impl SegmentRisk {
 /// This function is exposed for library users through the re-export in `src/bud/mod.rs`.
 ///
 /// Order due repairs so segments closest to their fault ceiling `f` (smallest
-/// `remaining_margin`) are repaired first during network shrink.
+/// `remaining_margin`) are repaired first during network shrink. Of two as
+/// close, the one others lean on goes first.
 #[must_use]
 pub fn prioritize_shrink_repairs(segments: &[SegmentRisk]) -> Vec<SegmentRisk> {
     let mut due: Vec<SegmentRisk> = segments
@@ -58,6 +61,7 @@ pub fn prioritize_shrink_repairs(segments: &[SegmentRisk]) -> Vec<SegmentRisk> {
     due.sort_by(|a, b| {
         a.remaining_margin()
             .cmp(&b.remaining_margin())
+            .then_with(|| b.leaned_on.cmp(&a.leaned_on))
             .then_with(|| b.lost_shares.cmp(&a.lost_shares))
             .then_with(|| a.object.cmp(&b.object))
             .then_with(|| a.segment.cmp(&b.segment))
@@ -118,24 +122,28 @@ mod tests {
                 segment: 0,
                 max_lost_shares: 10,
                 lost_shares: 5, // margin 5
+                leaned_on: false,
             },
             SegmentRisk {
                 object: [2; 32],
                 segment: 0,
                 max_lost_shares: 6,
                 lost_shares: 5, // margin 1 -> urgent!
+                leaned_on: false,
             },
             SegmentRisk {
                 object: [3; 32],
                 segment: 0,
                 max_lost_shares: 10,
                 lost_shares: 1, // margin 9: one loss is already due
+                leaned_on: false,
             },
             SegmentRisk {
                 object: [4; 32],
                 segment: 0,
                 max_lost_shares: 10,
                 lost_shares: 0, // nothing lost
+                leaned_on: false,
             },
         ];
         let ordered = prioritize_shrink_repairs(&risks);
@@ -143,6 +151,19 @@ mod tests {
         assert_eq!(ordered[0].object, [2; 32]);
         assert_eq!(ordered[1].object, [1; 32]);
         assert_eq!(ordered[2].object, [3; 32]);
+    }
+
+    #[test]
+    fn of_two_as_close_the_one_others_lean_on_is_repaired_first() {
+        let risk = |object, leaned_on| SegmentRisk {
+            object: [object; 32],
+            segment: 0,
+            max_lost_shares: 9,
+            lost_shares: 4,
+            leaned_on,
+        };
+        let ordered = prioritize_shrink_repairs(&[risk(1, false), risk(2, true)]);
+        assert_eq!(ordered[0].object, [2; 32]);
     }
 
     #[test]

@@ -12,4 +12,5 @@ pub mod map_keys;
 pub mod metrics;
 pub mod module_tree;
 pub mod money;
+pub mod radix;
 pub mod transaction;

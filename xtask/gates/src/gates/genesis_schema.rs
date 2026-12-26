@@ -41,15 +41,14 @@ const REQUIRED_TOP: &[&str] = &[
 
 /// Every numeric field of the `bud` set, by group.
 const BUD_GROUPS: &[(&str, &[&str])] = &[
+    ("tickets", &["carry_tb", "keep_tb_month", "lane_places"]),
     (
         "limits",
         &[
             "max_object_bytes",
             "volume_bytes",
+            "volume_member_max_bytes",
             "upload_session_secs",
-            "sessions_per_account",
-            "daily_upload_bytes_per_account",
-            "sessions_per_gateway",
             "mobile_quota_min_bytes",
             "mobile_quota_max_bytes",
         ],
@@ -61,6 +60,9 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
             "min_fee",
             "epochs_per_day",
             "reference_share_ppm",
+            "volume_member_min_fee",
+            "surge_start_ppm",
+            "surge_max_x100",
         ],
     ),
     (
@@ -72,6 +74,16 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
             "mobile_loss_secs",
             "full_ppm",
             "mobile_ppm",
+            "segments_per_epoch",
+            "mobile_sample_ppm",
+            "request_fee",
+            "score_window_secs",
+            "escalation_audits",
+            "score_min_asked",
+            "score_floor_ppm",
+            "reclaim_challenges",
+            "miss_weight",
+            "loss_penalty_ppm",
         ],
     ),
     (
@@ -83,9 +95,17 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
             "seed_lag_epochs",
             "ack_deadline_secs",
             "capacity_fill_ppm",
+            "mobile_extra_ppm",
         ],
     ),
-    ("repair", &["space_multiplier", "repair_audit_ppm"]),
+    (
+        "repair",
+        &[
+            "space_multiplier",
+            "repair_audit_ppm",
+            "sweep_objects_per_epoch",
+        ],
+    ),
     (
         "retention",
         &[
@@ -97,6 +117,26 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
     ),
     ("reference", &["max_dependents"]),
     (
+        "refs",
+        &[
+            "max_refs",
+            "read_budget_x",
+            "read_budget_min",
+            "chain_max_differences",
+        ],
+    ),
+    (
+        "reencode",
+        &[
+            "committee_size",
+            "committee_quorum",
+            "committee_domains",
+            "bond_x",
+            "challenge_epochs",
+            "probation_epochs",
+        ],
+    ),
+    (
         "party",
         &["max_parties", "max_records_per_account", "pending_secs"],
     ),
@@ -106,6 +146,7 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
 const BUD_POSITIVE: &[&str] = &[
     "max_object_bytes",
     "volume_bytes",
+    "volume_member_max_bytes",
     "upload_session_secs",
     "min_full_holders",
     "max_full_holders",
@@ -113,7 +154,18 @@ const BUD_POSITIVE: &[&str] = &[
     "ack_deadline_secs",
     "space_multiplier",
     "max_dependents",
+    "max_refs",
+    "read_budget_x",
+    "read_budget_min",
+    "chain_max_differences",
+    "committee_size",
+    "committee_quorum",
+    "committee_domains",
+    "bond_x",
+    "challenge_epochs",
+    "probation_epochs",
     "max_parties",
+    "lane_places",
 ];
 
 /// The `bud` set: every group, every field an integer, the positive ones
@@ -156,11 +208,57 @@ fn check_bud(bud: &Value, errs: &mut Vec<String>) {
             "bud.reference.retire_mode: must be \"Handover\" or \"Rebase\"",
         )),
     }
+    // The durability classes, strongest first: each lets fewer holders go
+    // than the one before it.
+    let faults: Option<Vec<u64>> = map
+        .get("placement")
+        .and_then(|p| p.get("class_fault_ppm"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(as_u64).collect());
+    match faults.as_deref() {
+        Some([kale, denge, yalin])
+            if 1_000_000 > *kale && kale > denge && denge > yalin && *yalin > 0 => {}
+        _ => errs.push(String::from(
+            "bud.placement.class_fault_ppm: must be three falling integers in ppm",
+        )),
+    }
+    // An activation is the epoch a rule opens at; a null keeps it closed.
+    match map.get("activation").and_then(Value::as_object) {
+        None => errs.push(String::from("bud.activation is missing")),
+        Some(keys) => {
+            for name in BUD_ACTIVATIONS {
+                match keys.get(*name) {
+                    None => errs.push(format!("bud.activation.{name} is missing")),
+                    Some(Value::Null) => {}
+                    Some(v) if as_u64(v).is_some() => {}
+                    Some(_) => {
+                        errs.push(format!("bud.activation.{name}: must be an epoch or null"));
+                    }
+                }
+            }
+            for name in keys.keys() {
+                if !BUD_ACTIVATIONS.contains(&name.as_str()) {
+                    errs.push(format!("bud.activation.{name}: no such rule"));
+                }
+            }
+        }
+    }
     match map.get("epoch_secs").and_then(as_u64) {
         Some(0) | None => errs.push(String::from("bud.epoch_secs: must be an integer > 0")),
         Some(_) => {}
     }
 }
+
+/// The rules a chain opens by epoch.
+const BUD_ACTIVATIONS: &[&str] = &[
+    "custody_rule_2",
+    "qrv_rule_1",
+    "pointer_1",
+    "sealed_tickets",
+    "sealed_moves",
+    "data_lanes",
+    "lane_owners",
+];
 
 const INT_TOP: &[&str] = &["chain_id", "block_reward", "base_fee", "timestamp"];
 
@@ -387,6 +485,15 @@ pub fn self_test() -> Result<String, String> {
         }),
         ("an unknown retire_mode", |g| {
             g["bud"]["reference"]["retire_mode"] = Value::from("Burn");
+        }),
+        ("durability classes that do not fall", |g| {
+            g["bud"]["placement"]["class_fault_ppm"] = serde_json::json!([200, 200, 100]);
+        }),
+        ("an activation nobody defined", |g| {
+            g["bud"]["activation"]["custody_rule_9"] = Value::from(0);
+        }),
+        ("an activation that is no epoch", |g| {
+            g["bud"]["activation"]["custody_rule_2"] = Value::from("now");
         }),
     ];
     for (name, mutate) in variants {

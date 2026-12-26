@@ -61,7 +61,7 @@ const EXEMPT_TOKENS: &[&str] = &["WIRING:", "Convenience:", "exposed for"];
 const LOOKBACK: usize = 14;
 /// Where a note must be the item's own doc line and name a file the tree
 /// holds: a header sentence above the first item settles nothing there.
-const STRICT_EXEMPT_PREFIX: &str = "src/bud/";
+const STRICT_EXEMPT_PREFIXES: &[&str] = &["src/bud/", "crates/bud-core/src/"];
 const MAX_REPORTED: usize = 40;
 
 /// The name a line declares, if it declares one this gate cares about.
@@ -271,7 +271,7 @@ fn note_paragraph(lines: &[String]) -> String {
 fn dead_entries(surface: &Surface, root: &Path) -> BTreeSet<String> {
     let mut findings: BTreeSet<String> = BTreeSet::new();
     for (rel, body) in &surface.bodies {
-        let strict = rel.starts_with(STRICT_EXEMPT_PREFIX);
+        let strict = STRICT_EXEMPT_PREFIXES.iter().any(|p| rel.starts_with(p));
         let empty = BTreeMap::new();
         let own = surface.declarations.get(rel).unwrap_or(&empty);
         for (index, line) in body.iter().enumerate() {

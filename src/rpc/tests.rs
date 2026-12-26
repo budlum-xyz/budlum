@@ -19,6 +19,13 @@ mod rpc_tests {
         value.is_object() || value.is_array() || value.is_null()
     }
 
+    /// What an uploader commits for `profile` on a new chain.
+    fn open_space(profile: &crate::bud::limits::Profile) -> crate::bud::pipeline::SpacePlan {
+        let params = crate::bud::params::BudParams::NEW_CHAIN;
+        let class = crate::bud::placement::Durability::Kale;
+        crate::bud::pipeline::SpacePlan::of(profile, &params, 0, class).unwrap()
+    }
+
     async fn setup() -> (RpcServer, ChainHandle) {
         let consensus = Arc::new(PoWEngine::new(0));
         let blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -2030,7 +2037,7 @@ mod rpc_tests {
             &payload,
             &profile,
             &BudLimits::default(),
-            crate::bud::pipeline::test_space(&profile),
+            open_space(&profile),
         )
         .unwrap();
         let pub_key = pub_up.record.commitment;
@@ -2041,7 +2048,7 @@ mod rpc_tests {
             [0x66u8; SEAL_SALT_LEN],
             &profile,
             &BudLimits::default(),
-            crate::bud::pipeline::test_space(&profile),
+            open_space(&profile),
         )
         .unwrap();
         let sealed_key = sealed_up.record.commitment;
@@ -2636,7 +2643,7 @@ mod rpc_tests {
             [0x42u8; SEAL_SALT_LEN],
             &profile,
             &BudLimits::default(),
-            crate::bud::pipeline::test_space(&profile),
+            open_space(&profile),
         )
         .unwrap();
         let sealed_key = sealed_up.record.commitment;
@@ -2704,6 +2711,7 @@ mod rpc_tests {
             capsule: &capsule,
             policy: GrantPolicy::DIRECT,
             expires_at_epoch: 25,
+            opens_at_epoch: 0,
         };
         let (grant_row, capsule_bytes) = build_grant(&bud_nft, &grant_nonce, &terms, 10).unwrap();
         bc.state
@@ -3039,6 +3047,45 @@ mod rpc_tests {
             record_answered(&server.list_gateways().await.unwrap()),
             "bud_listGateways"
         );
+        let season = server.ticket_season(serde_json::json!({})).await.unwrap();
+        assert!(season.is_null() || season.get("season").is_some());
+        let none = serde_json::json!({ "owner": 0 });
+        assert!(server.lane_owner(none).await.unwrap().is_null());
+        let empty = serde_json::json!({});
+        assert!(server.lane_owner(empty).await.is_err());
+        let unsaid = serde_json::json!({ "height": 9, "leaf": "00".repeat(32) });
+        assert!(server.lane_receipt(unsaid).await.is_err());
+        let open_hour = serde_json::json!({ "hour": 9 });
+        assert!(server.lane_hour(open_hour).await.is_err());
+        assert!(server
+            .lane_submit(serde_json::json!({ "messages": [] }))
+            .await
+            .is_err());
+        let basket = serde_json::json!({ "prefix": "abcde" });
+        assert_eq!(
+            server.public_digest_prefix(basket).await.unwrap(),
+            serde_json::json!([])
+        );
+        let odd = serde_json::json!({ "prefix": "abc" });
+        assert!(server.public_digest_prefix(odd).await.is_err());
+        let far = serde_json::json!({ "season": 70_000 });
+        assert!(server.ticket_season(far).await.is_err());
+        assert!(server.relayed_servers().await.unwrap().is_array());
+        // A node that offers no relay carries nothing and seals no hour.
+        let meter = serde_json::json!({ "owner": 0, "at": 2, "key": "00".repeat(32) });
+        assert!(server.meter_open(meter.clone()).await.is_err());
+        assert!(server.meter_pay(meter).await.is_err());
+        let hour = serde_json::json!({ "hour": 0, "root": "00".repeat(32) });
+        assert!(server.shared_lane_give(hour.clone()).await.is_err());
+        assert!(server.shared_lane_place(hour).await.is_err());
+        let envelope = serde_json::json!({
+            "tag": "00".repeat(32),
+            "envelope": "00".repeat(crate::bud::mailbox::ENVELOPE_SIZES[0]),
+            "meter": 0,
+        });
+        assert!(server.mailbox_put(envelope).await.is_err());
+        let question = serde_json::json!({ "server": "00".repeat(32), "sealed": "00" });
+        assert!(server.relayed(question).await.is_err());
         assert!(
             record_answered(&server.market_get_offers(None, None).await.unwrap()),
             "bud_marketGetOffers"
@@ -4518,6 +4565,9 @@ mod rpc_tests {
             symbols_per_segment: crate::bud::pipeline::test_space(&profile),
             segments_root: crate::bud::custody::segments_root(&[symbol_root(&leaves_new)]),
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
         let vkeys: BTreeMap<[u8; 32], Vec<u8>> = [holder_a, holder_b, holder_c]
             .into_iter()
@@ -4529,6 +4579,10 @@ mod rpc_tests {
             .collect();
 
         let setup_chain = |bc: &mut Blockchain| -> [u8; 32] {
+            // An attested replacement is of the first placement rule.
+            bc.state
+                .bud
+                .set_params(crate::bud::params::BudParams::TESTNET);
             register_vals(bc);
             bc.state
                 .bud
@@ -4670,7 +4724,7 @@ mod rpc_tests {
             payload,
             &profile,
             &BudLimits::default(),
-            crate::bud::pipeline::test_space(&profile),
+            open_space(&profile),
         )
         .unwrap();
         let obj_key = up.record.commitment;

@@ -62,6 +62,19 @@ gates = [
 ]
 
 [[feature]]
+id = "bridge"
+state = "open"
+evidence = "bridge_is_open_on_testnet"
+gates = [
+    "bridge_e2e_lock_mint_burn_unlock",
+    "a_mint_lands_only_once_the_domain_is_priced_backed_and_bonded",
+    "a_bonded_prover_pins_once_and_a_double_root_report_slashes_it",
+    "a_lock_or_burn_the_message_registry_refuses_changes_nothing",
+    "a_full_table_of_marks_empties_and_takes_new_senders",
+    "a_dropped_counter_never_gives_a_nonce_twice",
+]
+
+[[feature]]
 id = "custody_duty_worker"
 state = "open"
 evidence = "custody_duty_worker_is_open_on_testnet"
@@ -135,6 +148,8 @@ state = "open"
 evidence = "site_publishing_is_open_on_testnet"
 gates = [
     "a_published_site_is_served_by_the_gateway_from_its_manifest",
+    "a_site_file_longer_than_one_object_is_published_as_a_composite",
+    "the_gateway_serves_a_composite_site_file_by_range",
     "publish_site_delivers_every_share_before_it_returns",
     "a_second_publish_uploads_only_changed_files",
     "a_site_the_gateway_cannot_serve_is_refused_before_anything_is_paid",
@@ -207,6 +222,20 @@ gates = [
     "an_optimistic_sale_settles_and_its_object_stays_until_the_lock_ends",
     "a_seller_who_posts_a_wrong_key_is_slashed_and_the_buyer_refunded",
     "a_board_sale_opens_only_for_its_buyer_and_pays_on_release",
+]
+
+[[feature]]
+id = "pointers"
+state = "open"
+evidence = "pointers_is_open_on_testnet"
+gates = [
+    "a_pointer_moves_only_onto_an_object_that_names_its_previous",
+    "a_cold_reader_starts_from_the_last_whole_version",
+    "a_reader_with_the_pointer_alone_finds_every_row",
+    "a_collection_reads_back_after_a_thousand_appends",
+    "a_follower_applies_only_the_new_difference",
+    "a_shared_catalog_opens_for_each_member_grant",
+    "a_camera_sync_plays_only_the_scenes_after_have",
 ]
 
 [[feature]]
@@ -318,8 +347,15 @@ evidence = "foreign_sui_is_closed_on_testnet"
 
 [[feature]]
 id = "live_stream"
-state = "closed"
-evidence = "live_stream_is_closed_on_testnet"
+state = "open"
+evidence = "live_stream_is_open_on_testnet"
+gates = [
+    "a_live_stream_reaches_a_bounded_set_of_viewers",
+    "a_hub_takes_only_the_next_slice_of_a_chain",
+    "a_stream_crosses_from_node_to_node",
+    "a_finished_stream_reads_back_as_one_content",
+    "a_stream_past_one_map_ends_under_maps_of_maps",
+]
 
 [[feature]]
 id = "move_sui"
@@ -449,6 +485,8 @@ gates = [
     "a_self_contained_directory_plays_without_the_network",
 ]
 
+# Beside the door test, `crates/bud-camera` reads glyph pictures and reference
+# sessions back through a modelled screen and camera. Phones decide the row.
 [[feature]]
 id = "optical_camera"
 state = "closed"
@@ -478,23 +516,25 @@ gates = [
     "a_promoted_nft_moves_from_the_record_to_the_object",
 ]
 
-# Opens when libp2p relay, dcutr and autonat are in (behind the dependency
-# gates), a Full validator offering a relay serves a bounded relay, a party
-# node dials through one, and the rehearsal stack shows two nodes whose
-# listen addresses are not reachable completing a session through a relay.
-# The relay carries the encrypted stream only and keeps no link.
 [[feature]]
 id = "party_relay"
-state = "closed"
-evidence = "party_relay_is_closed_on_testnet"
+state = "open"
+evidence = "party_relay_is_open_on_testnet"
+gates = [
+    "two_unreachable_nodes_complete_a_session_through_a_relay",
+    "a_party_is_looked_for_where_it_waits",
+    "a_relay_gives_no_more_than_it_offered",
+]
 
-# Opens when the mobile core has a peer-to-peer connection and a store, and
-# `mobile/ffi` exposes open, send, call_push, call_next and close; and two
-# phone emulators complete a voice message through a relay.
 [[feature]]
 id = "party_mobile"
-state = "closed"
-evidence = "party_mobile_is_closed_on_testnet"
+state = "open"
+evidence = "party_mobile_is_open_on_testnet"
+gates = [
+    "two_phone_emulators_complete_a_voice_message",
+    "a_phone_that_restarts_finds_what_it_put",
+    "a_stopped_phone_answers_that_it_is_stopped",
+]
 
 [[feature]]
 id = "storage_mirror"
@@ -503,5 +543,87 @@ evidence = "storage_mirror_is_closed_on_testnet"
 
 [[feature]]
 id = "small_object_volumes"
-state = "closed"
-evidence = "small_object_volumes_is_closed_on_testnet"
+state = "open"
+evidence = "small_object_volumes_is_open_on_testnet"
+
+# The outer code follows custody rule 2 and has no switch of its own. Its
+# evidence beside the door test: a segment of a 1 GiB object that lost every
+# share is rebuilt through its group, and the time that takes is printed, in
+# the nightly run of `a_one_gib_object_survives_the_loss_of_a_whole_segment`.
+[[feature]]
+id = "outer_code"
+state = "open"
+evidence = "outer_code_is_open_on_testnet"
+
+# Beside the door test, `crates/bud-qrv/tests/objects.rs` stores contents as
+# videos and reads them back from their symbols with the helper process, and
+# `src/tests/bud_film.rs` holds the registration's rules.
+[[feature]]
+id = "qr_video"
+state = "open"
+evidence = "qr_video_is_open_on_testnet"
+
+# Beside the door test, `crates/bud-qrv/tests/collection.rs` writes a folder
+# beside its nearest files and reads each back.
+[[feature]]
+id = "collections"
+state = "open"
+evidence = "collections_is_open_on_testnet"
+
+# Beside the door test, `src/tests/bud_reencode.rs` holds the committee, the
+# probation and the settlement.
+[[feature]]
+id = "self_shrinking_network"
+state = "open"
+evidence = "self_shrinking_network_is_open_on_testnet"
+
+# Beside the door test, `src/tests/bud_reencode_sealed.rs` holds the seal and
+# the owner's way back, and `crates/bud-core/src/source_life.rs` the order in
+# which sources leave.
+[[feature]]
+id = "sealed_difference"
+state = "open"
+evidence = "sealed_difference_is_open_on_testnet"
+
+# Beside the door test, `crates/bud-client` puts and gets against a chain in
+# memory, natively, on a 32-bit target and in WebAssembly (CI, `bud-client`).
+[[feature]]
+id = "bud_client"
+state = "open"
+evidence = "bud_client_is_open_on_testnet"
+
+[[feature]]
+id = "sealed_volumes"
+state = "open"
+evidence = "sealed_volumes_is_open_on_testnet"
+gates = [
+    "spent_tickets_never_exceed_sold_ones",
+    "a_ticket_is_spent_only_by_the_owner_it_names",
+    "two_records_of_one_class_differ_only_in_random_fields",
+    "a_sealed_nft_moves_once_per_address",
+    "a_private_month_leaves_only_volumes_on_chain",
+]
+
+[[feature]]
+id = "data_lanes"
+state = "open"
+evidence = "data_lanes_is_open_on_testnet"
+gates = [
+    "a_block_carries_thirteen_thousand_words",
+    "a_pruned_node_replays_without_the_words",
+    "a_false_key_costs_the_sender_its_connection",
+    "a_receipt_outlives_the_pruned_block",
+    "a_thousand_devices_live_a_day_without_a_transaction",
+]
+
+[[feature]]
+id = "relayed_questions"
+state = "open"
+evidence = "relayed_questions_is_open_on_testnet"
+gates = [
+    "the_relay_sees_no_object_and_the_server_sees_no_reader",
+    "an_upload_hides_its_sender_from_the_server",
+    "a_sealed_object_leaves_no_access_times",
+    "an_envelope_waits_thirty_days_for_an_absent_device",
+    "a_report_the_volume_does_not_hold_is_not_kept",
+]

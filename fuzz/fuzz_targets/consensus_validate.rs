@@ -99,6 +99,7 @@ fuzz_target!(|data: &[u8]| {
         next_validator_set_hash: optional(2, 506),
         next_lane_set_root: optional(4, 538),
         ldf_certificate_digest: optional(8, 570),
+        lanes: None,
         slashing_evidence: None,
         slashing_reports: None,
         shards_root,
@@ -155,6 +156,7 @@ fuzz_target!(|data: &[u8]| {
     block.next_validator_set_hash = header.next_validator_set_hash;
     block.next_lane_set_root = header.next_lane_set_root;
     block.ldf_certificate_digest = header.ldf_certificate_digest;
+    block.lanes = header.lanes;
     block.shards_root = header.shards_root;
     block.witness_root = header.witness_root;
     block.producer_public_key = header.producer_public_key.clone();

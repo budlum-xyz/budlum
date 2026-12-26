@@ -24,7 +24,7 @@ pub mod quota;
 pub mod relay;
 pub mod store;
 
-pub use custody::{Audit, CustodyProof, CustodyProofBatch, ProofContext};
+pub use custody::{custody_proofs_digest, Audit, CustodyProof, CustodyProofBatch, ProofContext};
 pub use duty::{
     batch_acks, Connection, CoreStatus, DutyTx, LastAudit, MobileCore, MAX_ACK_BATCH,
     TESTNET_CHAIN_ID,
@@ -70,6 +70,7 @@ mod tests {
         let leaf = symbol_leaf(symbol);
         let placed = vec![(esi, leaf)];
         let assigned = AssignedShare {
+            segment_path: Vec::new(),
             object: [3u8; 32],
             segment: 1,
             esi,

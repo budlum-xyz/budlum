@@ -131,7 +131,7 @@ const EXEMPT_TOKENS: &[&str] = &["WIRING:", "Convenience:", "exposed for"];
 /// own doc line and names a file the tree holds. The storage layer once
 /// carried the same blanket sentence at the top of thirteen files, and every
 /// unwired item under it passed.
-const STRICT_EXEMPT_PREFIX: &str = "src/bud/";
+const STRICT_EXEMPT_PREFIXES: &[&str] = &["src/bud/", "crates/bud-core/src/"];
 
 /// Whether `line` names a file that exists under `root`: a path-shaped word
 /// such as `src/bin/support/storage_qr.rs`, backticks allowed around it.
@@ -212,7 +212,52 @@ fn strip_cfg_test(src: &str) -> String {
 }
 
 /// Attribute openers that mark an item as compiled only under test.
-const TEST_ATTRS: &[&str] = &["#[cfg(test)]", "#[cfg(all(test))]", "#[cfg(all(test,"];
+///
+/// The `testing` feature is the test build of a library crate: only the
+/// `[dev-dependencies]` of another crate may turn it on, which
+/// [`testing_outside_tests`] holds them to.
+const TEST_ATTRS: &[&str] = &[
+    "#[cfg(test)]",
+    "#[cfg(all(test))]",
+    "#[cfg(all(test,",
+    "#[cfg(any(test, feature = \"testing\"))]",
+];
+
+/// The manifests that turn a `testing` feature on for a shipped build.
+fn testing_outside_tests(root: &Path, dir: &Path, found: &mut Vec<String>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if path.is_dir() {
+            if !path.is_symlink() && !matches!(&*name, ".git" | "target" | "node_modules") {
+                testing_outside_tests(root, &path, found)?;
+            }
+            continue;
+        }
+        if name != "Cargo.toml" {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut section = "";
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                section = line;
+            }
+            let dependency = section.contains("dependencies") && !section.contains("dev-");
+            let default = section == "[features]" && line.starts_with("default");
+            if (dependency || default) && line.contains("\"testing\"") {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                found.push(format!("{}: {line}", rel.display()));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The earliest test-only attribute at or after `from`: its start and the
 /// offset just past the marker text.
@@ -826,7 +871,7 @@ fn has_reasoned_token(line: &str) -> bool {
 /// approximation in this reader can only exempt an item the scan itself
 /// reported.
 fn exemptions_in(text: &str, rel: &str, root: &Path) -> Exempt {
-    let strict = rel.starts_with(STRICT_EXEMPT_PREFIX);
+    let strict = STRICT_EXEMPT_PREFIXES.iter().any(|p| rel.starts_with(p));
     let lines: Vec<&str> = text.lines().collect();
     let mut module = false;
     for line in &lines {
@@ -1103,6 +1148,15 @@ pub fn run(root: &Path) -> Result<String, String> {
             "only {} public items found under {}; the gate would be vacuous",
             scan_result.total_items,
             root.display()
+        ));
+    }
+
+    let mut shipped = Vec::new();
+    testing_outside_tests(root, root, &mut shipped)?;
+    if !shipped.is_empty() {
+        return Err(format!(
+            "the `testing` feature belongs to [dev-dependencies]:\n  {}",
+            shipped.join("\n  ")
         ));
     }
 
@@ -1895,6 +1949,30 @@ const WIRING_CANARIES: &[WiringCanary] = &[
     },
 ];
 
+/// The control group.
+fn called_canary(clean: &Path, tmp: &Path) -> Result<(), String> {
+    // The control group: a real caller must clear the finding, or the gate is
+    // simply always red and teaches nothing.
+    if !accepts_with(
+        clean,
+        tmp,
+        "wired",
+        &[
+            ("src/idle.rs", "pub fn genuinely_called() -> u32 { 4 }\n"),
+            (
+                "src/caller.rs",
+                "fn c() -> u32 { crate::idle::genuinely_called() }\n",
+            ),
+        ],
+    )? {
+        let _ = fs::remove_dir_all(tmp);
+        return Err(String::from(
+            "canary: a genuinely called item was reported idle; the gate is too wide",
+        ));
+    }
+    Ok(())
+}
+
 pub fn self_test() -> Result<String, String> {
     let tmp = scratch_dir()?;
     let clean = tmp.join("clean");
@@ -1918,6 +1996,21 @@ pub fn self_test() -> Result<String, String> {
         return Err(String::from("canary: an idle pub fn was not detected"));
     }
 
+    // The `testing` feature hides an item from this gate, so a shipped build
+    // may not have it.
+    if accepts_with(
+        &clean,
+        &tmp,
+        "testing_shipped",
+        &[(
+            "crates/one/Cargo.toml",
+            "[dependencies]\ntwo = { path = \"../two\", features = [\"testing\"] }\n",
+        )],
+    )? {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(String::from("canary: a shipped `testing` feature passed"));
+    }
+
     // Idle types and constants count too, or a dead struct hides behind the
     // function rule.
     for (tag, body) in [
@@ -1938,25 +2031,7 @@ pub fn self_test() -> Result<String, String> {
     import_canaries(&clean, &tmp)?;
     wiring_exemption_canaries(&clean, &tmp)?;
 
-    // The control group: a real caller must clear the finding, or the gate is
-    // simply always red and teaches nothing.
-    if !accepts_with(
-        &clean,
-        &tmp,
-        "wired",
-        &[
-            ("src/idle.rs", "pub fn genuinely_called() -> u32 { 4 }\n"),
-            (
-                "src/caller.rs",
-                "fn c() -> u32 { crate::idle::genuinely_called() }\n",
-            ),
-        ],
-    )? {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(String::from(
-            "canary: a genuinely called item was reported idle; the gate is too wide",
-        ));
-    }
+    called_canary(&clean, &tmp)?;
 
     cfg_test_canaries(&clean, &tmp)?;
 
