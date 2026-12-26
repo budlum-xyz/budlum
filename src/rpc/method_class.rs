@@ -870,7 +870,7 @@ mod tests {
         let mut i = 0;
         while i < lines.len() {
             let head = lines[i].trim();
-            if head == "#[test]" || head == "#[tokio::test]" {
+            if ["#[test]", "#[tokio::test]"].contains(&head) || head.starts_with("#[tokio::test(") {
                 let mut j = i + 1;
                 while j < lines.len()
                     && !lines[j].trim().starts_with("fn ")

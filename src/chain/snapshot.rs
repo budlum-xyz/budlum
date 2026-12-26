@@ -2925,6 +2925,8 @@ mod tests {
     const SCHEMA17_KEYS: &[&str] = &["pool_deposit_escrow", "pool_deposit_rows"];
     /// Account policies: the schema-18 change.
     const SCHEMA18_KEYS: &[&str] = &["auth_policies"];
+    /// Schema-19 fields.
+    const SCHEMA19_KEYS: &[&str] = &["lanes"];
 
     /// Fields rooted in schema-2: known to the old release too, and not a single byte
     /// the fields it must not lose. `snapshot_hash` is deliberately outside:
@@ -3093,6 +3095,8 @@ mod tests {
             "pool_deposit_rows",
             // account policies (schema-18 bump: default-filled AND digested)
             "auth_policies",
+            // the lanes, owners, meters and hours (schema-19 bump: digested)
+            "lanes",
             // identity registry (schema-5 bump: default-filled AND digested)
             "identity",
             // vault folder registry (schema-6 bump: same discipline)
@@ -3140,6 +3144,7 @@ mod tests {
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
                 SCHEMA18_KEYS,
+                SCHEMA19_KEYS,
             ]
             .concat(),
             2,
@@ -3162,6 +3167,7 @@ mod tests {
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
             SCHEMA18_KEYS,
+            SCHEMA19_KEYS,
         ]
         .concat()
         {
@@ -3281,6 +3287,7 @@ mod tests {
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
                 SCHEMA18_KEYS,
+                SCHEMA19_KEYS,
             ]
             .concat(),
             3,
@@ -3301,6 +3308,7 @@ mod tests {
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
             SCHEMA18_KEYS,
+            SCHEMA19_KEYS,
         ]
         .concat()
         {
@@ -3396,6 +3404,7 @@ mod tests {
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
                 SCHEMA18_KEYS,
+                SCHEMA19_KEYS,
             ]
             .concat(),
             4,
@@ -3415,6 +3424,7 @@ mod tests {
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
             SCHEMA18_KEYS,
+            SCHEMA19_KEYS,
         ]
         .concat()
         {

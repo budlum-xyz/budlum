@@ -68,7 +68,7 @@ fn a_sealed_object_carries_its_difference_video_inside_its_seal() {
     let film = video(&content(1), &[near]);
     let (record, bytes) = sealed(&content(1), &film, 3);
     assert_eq!(record.content_id.kind, ContentIdKind::Sealed);
-    assert_eq!(record.content_id.len, 60_000);
+    assert_eq!(record.content_id.len, 0, "the length is not told");
     assert!(record.object_len < 8_192, "the seal is around the video");
     // Neither the video's mark nor the name it leans on is seen outside.
     for hidden in [&b"BQV3"[..], &near] {

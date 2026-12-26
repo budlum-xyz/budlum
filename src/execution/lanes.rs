@@ -354,12 +354,12 @@ pub fn build_section(
     let body = loop {
         state.lanes.enter(place);
         let (mut body, mut tickets, mut room) = (Vec::new(), Vec::new(), offer.room);
-        for message in &offered {
+        for (at, message) in offered.iter().enumerate() {
             let Some(left) = room.checked_sub(bytes_of(std::slice::from_ref(message))) else {
                 continue;
             };
             if let Ok(shown) = apply_message(state, message, place, Trust::Check) {
-                tickets.extend(shown.map(|s| (body.len(), s)));
+                tickets.extend(shown.map(|s| (at, s)));
                 body.push(*message);
                 room = left;
             }
@@ -374,12 +374,13 @@ pub fn build_section(
             .into_iter()
             .filter_map(|at| tickets.get(at).map(|(place, _)| *place))
             .collect();
-        // Every round leaves at least one message out.
+        // Every round leaves at least one message out. The others are all
+        // tried again: a false ticket may have taken the place of a true one.
         offered = if wrong.is_empty() {
             Vec::new()
         } else {
             let keep = |(at, m): (usize, &Message)| (!wrong.contains(&at)).then_some(*m);
-            body.iter().enumerate().filter_map(keep).collect()
+            offered.iter().enumerate().filter_map(keep).collect()
         };
         if let Some(before) = &before {
             state.clone_from(before);

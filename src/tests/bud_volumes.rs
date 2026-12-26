@@ -3,6 +3,7 @@
 
 use crate::bud::fees::custody_endowment_account;
 use crate::bud::limits::BudLimits;
+use crate::bud::params::BudParams;
 use crate::bud::pipeline::{prepare_volume, PreparedUpload, SpacePlan};
 use crate::bud::placement::Durability;
 use crate::bud::registry::{
@@ -31,7 +32,7 @@ fn owner(n: u32) -> [u8; 32] {
     a
 }
 
-fn body(n: u32, len: usize) -> Vec<u8> {
+pub(super) fn body(n: u32, len: usize) -> Vec<u8> {
     format!("{{\"post\":{n},\"text\":\"a short post, number {n}\"}}")
         .into_bytes()
         .into_iter()
@@ -40,7 +41,7 @@ fn body(n: u32, len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn build(members: u32, len: usize, own: Option<[u8; 32]>) -> BuiltVolume {
+pub(super) fn build(members: u32, len: usize, own: Option<[u8; 32]>) -> BuiltVolume {
     let by = own.unwrap_or(GATEWAY);
     let mut b = VolumeBuilder::new(
         by,
@@ -56,7 +57,9 @@ fn build(members: u32, len: usize, own: Option<[u8; 32]>) -> BuiltVolume {
 }
 
 fn registry() -> BudRegistry {
-    BudRegistry::with_full_custodians(4)
+    let mut r = BudRegistry::with_full_custodians(4);
+    r.set_params(BudParams::NEW_CHAIN);
+    r
 }
 
 fn code(r: &BudRegistry, built: &BuiltVolume) -> PreparedUpload {
@@ -71,7 +74,7 @@ fn code(r: &BudRegistry, built: &BuiltVolume) -> PreparedUpload {
 }
 
 /// `built` registered by the gateway and placed, every holder acknowledged.
-fn registered(
+pub(super) fn registered(
     r: &mut BudRegistry,
     built: &BuiltVolume,
     by: [u8; 32],
@@ -415,6 +418,7 @@ pub fn payer_ticket_keys(p: &Payer, digest: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
 
 pub fn chain() -> (AccountState, Payer, [u8; 32]) {
     let mut state = AccountState::new();
+    state.bud.set_params(BudParams::NEW_CHAIN);
     let payer = payer();
     state.add_balance(&payer.address, 10_000_000);
     state.add_balance(&Address::from(GATEWAY), 10_000_000);

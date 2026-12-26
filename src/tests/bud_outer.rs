@@ -39,9 +39,10 @@ const SMALL: Profile = Profile {
 };
 const OWNER: Address = [1; 32];
 const LIFETIME: u64 = 100_000;
-/// Holders that place the objects, and those there after the loss.
-const FIRST: u8 = 12;
-const LATER: u8 = 24;
+/// Holders that place the objects, four to a segment, and those there after
+/// the loss.
+const FIRST: u8 = 200;
+const LATER: u8 = 220;
 
 /// An object as its holders keep it: its bytes, from which any segment's
 /// symbols are coded again.
@@ -80,13 +81,20 @@ fn holders(n: u8) -> Directory {
     BudRegistry::full_directory(n)
 }
 
+/// Few holders a segment, so losing one leaves the others standing.
+fn params() -> BudParams {
+    let mut params = BudParams::NEW_CHAIN;
+    params.placement.max_full_holders = 4;
+    params
+}
+
 fn plan(profile: &Profile) -> SpacePlan {
-    SpacePlan::of(profile, &BudParams::NEW_CHAIN, 0, Durability::Kale).unwrap()
+    SpacePlan::of(profile, &params(), 0, Durability::Kale).unwrap()
 }
 
 fn registry() -> BudRegistry {
     let mut reg = BudRegistry::with_full_custodians(FIRST);
-    reg.set_params(BudParams::NEW_CHAIN);
+    reg.set_params(params());
     reg
 }
 
@@ -155,8 +163,9 @@ impl Net {
             Ok(Registered::New(parity_key))
         );
         let epoch = reg.place_pending(0);
+        // A holder drawn for neither object has nothing to acknowledge.
         for h in holders(FIRST).holders() {
-            assert_eq!(reg.ack_epoch(&h.address, epoch, Vec::new()), Ok(2));
+            let _ = reg.ack_epoch(&h.address, epoch, Vec::new());
         }
         Self {
             reg,
@@ -169,12 +178,21 @@ impl Net {
         }
     }
 
-    /// Every first holder is lost in `object`, and the shares of `segment`
-    /// are gone; newcomers take the renewals.
+    /// Every holder of `segment` is lost in `object`, its shares with it;
+    /// others take the renewals.
     fn lose_segment(&mut self, object: ObjectKey, segment: u64) {
         self.wiped.push((object, segment));
-        for h in holders(FIRST).holders() {
-            self.reg.mark_lost(&object, h.address, self.epoch);
+        let gone: Vec<Address> = self
+            .reg
+            .object_view(&object)
+            .unwrap()
+            .live_shares(segment)
+            .iter()
+            .map(|s| s.share.validator)
+            .collect();
+        assert_eq!(gone.len(), 4);
+        for h in gone {
+            self.reg.mark_lost(&object, h, self.epoch);
         }
         for _ in 0..50 {
             if self
@@ -450,6 +468,9 @@ fn an_outer_parity_object_lives_and_dies_with_its_data_object() {
     }
     assert!(gone(&expired));
     assert!(expired.outer(&key).is_none() && expired.outer_of(&parity_key).is_none());
+    // Only what its holders confirmed leaves a tombstone.
+    reg.confirm_for_tests(&key);
+    reg.confirm_for_tests(&parity_key);
     reg.delete_object(&key, &OWNER, 2).unwrap();
     for epoch in 3..200 {
         if gone(&reg) {

@@ -36,7 +36,7 @@ fn answers(keys: &KeyPair, nonce: u64, proofs: Vec<CustodyProof>) -> Transaction
         Address::from(keys.public_key_bytes()),
         Address::zero(),
         0,
-        0,
+        1,
         nonce,
         Vec::new(),
         DEFAULT_CHAIN_ID,
@@ -69,7 +69,8 @@ fn a_proof_batch_commits_to_the_proofs_in_its_witness() {
 fn a_proof_batch_without_its_witness_is_refused() {
     let keys = KeyPair::from_seed(&[42; 32]).unwrap();
     let mut tx = answers(&keys, 0, vec![proof(1)]);
-    let state = AccountState::new();
+    let mut state = AccountState::new();
+    state.add_balance(&tx.from, 1);
     state.validate_transaction(&tx).expect("whole, it is valid");
     tx.custody_proofs.clear();
     assert!(!tx.custody_proofs_are_bound());

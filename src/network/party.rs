@@ -153,6 +153,18 @@ pub(crate) mod tests {
 
     /// [`chain_with`], where one validator offers a relay at an address.
     fn chain_of(ids: &[u8], relay: Option<(u8, String)>) -> ChainHandle {
+        actor_of(blockchain_of(ids, relay))
+    }
+
+    /// An actor that runs `bc`.
+    pub(crate) fn actor_of(bc: Blockchain) -> ChainHandle {
+        let (actor, handle) = ChainActor::new(bc);
+        tokio::spawn(async move { actor.run().await });
+        handle
+    }
+
+    /// The chain of [`chain_of`], before an actor has it.
+    pub(crate) fn blockchain_of(ids: &[u8], relay: Option<(u8, String)>) -> Blockchain {
         let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         for &i in ids {
             let owner = crate::core::address::Address(addr(i));
@@ -179,9 +191,7 @@ pub(crate) mod tests {
                 .register(&reg, 100_000, 1, 0)
                 .unwrap();
         }
-        let (actor, handle) = ChainActor::new(bc);
-        tokio::spawn(async move { actor.run().await });
-        handle
+        bc
     }
 
     /// A running test node.
@@ -203,7 +213,17 @@ pub(crate) mod tests {
 
     /// Start validator `i` of `ids` over `kv`, dialing `dial`.
     pub(crate) fn up(i: u8, ids: &[u8], kv: &SharedKv, config: &PartyConfig, dial: &[&str]) -> Up {
-        let chain = chain_with(ids);
+        up_on(i, chain_with(ids), kv, config, dial)
+    }
+
+    /// [`up`], over a chain that is there.
+    pub(crate) fn up_on(
+        i: u8,
+        chain: ChainHandle,
+        kv: &SharedKv,
+        config: &PartyConfig,
+        dial: &[&str],
+    ) -> Up {
         let kp = libp2p::identity::Keypair::ed25519_from_bytes(seed(i)).unwrap();
         let mut node = Node::with_key(chain.clone(), kp, false, false).unwrap();
         node.enable_party(Box::new(kv.clone()), addr(i), &[i; 32], config)

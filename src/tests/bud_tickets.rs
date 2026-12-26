@@ -23,7 +23,7 @@ fn record(n: u64) -> VolumeRecord {
 }
 
 /// Opens an owner of `class` in block `height` whose first word is `first`.
-fn opened(
+pub(super) fn opened(
     state: &mut AccountState,
     board: &mut Board,
     (class, n, len): (Ticket, u64, u16),
@@ -152,19 +152,12 @@ fn a_sold_ticket_is_honoured_on_a_full_network() {
     let (mut state, mut board) = network();
     let registers = Act::Register(record(4));
     let (number, chain, _) = opened(&mut state, &mut board, (Ticket::L, 4, 5), &registers, 5);
-    // The network shrinks to what is held.
-    let few = BudRegistry::full_directory(40);
-    let small = few
-        .holders()
-        .iter()
-        .map(|h| crate::bud::placement::Holder {
-            quota_bytes: 1 << 20,
-            ..*h
-        })
-        .collect();
-    state
-        .bud
-        .set_directory(crate::bud::placement::Directory::new(small));
+    // The network shrinks: four holders, that fill a millionth of a disk.
+    let few = BudRegistry::full_directory(4);
+    let mut params = *state.bud.params();
+    params.placement.capacity_fill_ppm = 1;
+    state.bud.set_params(params);
+    state.bud.set_directory(few);
     assert!(matches!(
         state.bud.ticket_quote(Ticket::L, 1),
         Err(RegistryError::CapacityExceeded { .. })
@@ -359,7 +352,7 @@ fn one_owner_address_registers_one_volume() {
 // ---------------------------------------------------------------- the meters
 
 /// A meter bound to `relay`: its number, its chain, its name, what it holds.
-fn meter(
+pub(super) fn meter(
     state: &mut AccountState,
     board: &mut Board,
     n: u64,
@@ -711,9 +704,14 @@ fn relayed_questions_is_open_on_testnet() {
         .copied()
         .collect();
     // What a person asks through a relay is what the door of every node
-    // answers, and three things only the node behind the relay does.
+    // answers, and four things only the node behind the relay does.
     for method in METHODS {
-        let by_the_node = ["bud_mailboxWait", "bud_boardRelease", "bud_reportContent"];
+        let by_the_node = [
+            "bud_storagePutSymbols",
+            "bud_mailboxWait",
+            "bud_boardRelease",
+            "bud_reportContent",
+        ];
         let alone = ["bud_publicDigestPrefix", "bud_sealedMove"];
         assert!(
             served.contains(method) || by_the_node.contains(method) || alone.contains(method),

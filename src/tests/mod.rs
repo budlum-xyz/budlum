@@ -327,6 +327,9 @@ pub mod bitcoin_spv;
 #[cfg(test)]
 pub mod rpc_ai_coverage;
 
+// The doors of lanes, tickets, relays and volumes, answered and refused.
+#[cfg(test)]
+pub mod rpc_door_people;
 // The Solana compatibility door: every row answered and refused on the real wire.
 #[cfg(test)]
 pub mod rpc_door_solana;

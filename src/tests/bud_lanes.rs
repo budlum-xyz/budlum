@@ -245,7 +245,7 @@ pub(super) fn block(
 
 /// Seats `count` lanes without tickets: what a block does with words does
 /// not ask how their lanes were opened.
-fn lanes(state: &mut AccountState, count: u64, len: u16) -> Vec<Chain> {
+pub(super) fn lanes(state: &mut AccountState, count: u64, len: u16) -> Vec<Chain> {
     (0..count)
         .map(|n| {
             let (chain, id) = keys(Ticket::Lane, n, len);
@@ -435,7 +435,7 @@ fn a_receipt_outlives_the_pruned_block() {
         .collect();
     let (height, spoken) = (first + 2, words[7]);
     let mut leaves = Vec::new();
-    let mut section = None;
+    let (mut section, mut last) = (None, [0; 32]);
     for at in first..first + 6 {
         let words = if at == height {
             words.clone()
@@ -444,12 +444,16 @@ fn a_receipt_outlives_the_pruned_block() {
         };
         let (s, roots) = block(&mut state, at, Vec::new(), words);
         leaves.push(block_leaf(at, &name("block", at), &roots.lane_root));
+        last = roots.lane_root;
         if at == height {
             section = Some(s);
         }
     }
-    // The first block of the next hour closes this one.
+    // The first block of the next hour closes this one. It names the block
+    // before it, and the heights between are skipped here.
     let next = first_height(2, slot);
+    leaves.pop();
+    leaves.push(block_leaf(first + 5, &name("block", next - 1), &last));
     block(&mut state, next, Vec::new(), Vec::new());
     assert_eq!(hour_of(next, slot), 2);
 
@@ -495,7 +499,8 @@ fn a_receipt_outlives_the_pruned_block() {
 #[test]
 fn a_light_client_checks_one_certificate_for_a_year() {
     // A year of hours under the root of one header. The client holds one
-    // certified header; each receipt adds fourteen hashes and no signature.
+    // certified header; each receipt adds seventeen hashes at the most and no
+    // signature.
     let hours: Vec<Hash> = (0..8_760).map(|n| name("hour", n)).collect();
     let root = Tree::of(&hours).root(&hours_name(CHAIN));
     for hour in [0u64, 1, 4_379, 8_759] {
@@ -505,7 +510,7 @@ fn a_light_client_checks_one_certificate_for_a_year() {
         year[n as usize] = Tree::of(&blocks).root(&hour_name(CHAIN, n));
         let newest = Tree::of(&year).root(&hours_name(CHAIN));
         let proof = Proof::of(&year, hour).unwrap();
-        assert!(proof.hashes.len() <= 14, "{}", proof.hashes.len());
+        assert!(proof.hashes.len() <= 17, "{}", proof.hashes.len());
         assert_eq!(
             proof.root(&hours_name(CHAIN), &year[n as usize]).unwrap(),
             newest

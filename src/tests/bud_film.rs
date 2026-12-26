@@ -57,7 +57,7 @@ pub(super) fn video(content: &[u8], names: &[FilmName]) -> Vec<u8> {
         n >>= 7;
     }
     out.push(n as u8);
-    out.extend_from_slice(&own[..4]);
+    out.extend_from_slice(&own[..if content.len() > 64 << 10 { 8 } else { 4 }]);
     if names.len() > 1 {
         out.push(names.len() as u8);
     }

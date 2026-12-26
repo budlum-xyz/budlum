@@ -16173,7 +16173,13 @@ mod bond_and_reorg_tests {
             payload,
             &profile,
             &BudLimits::default(),
-            crate::bud::pipeline::test_space(&profile),
+            crate::bud::pipeline::SpacePlan::of(
+                &profile,
+                &crate::bud::params::BudParams::NEW_CHAIN,
+                0,
+                crate::bud::placement::Durability::Kale,
+            )
+            .unwrap(),
         )
         .unwrap();
         let obj = up.record.commitment;
@@ -16318,7 +16324,13 @@ mod bond_and_reorg_tests {
             &payload,
             &p,
             &crate::bud::limits::BudLimits::default(),
-            crate::bud::pipeline::test_space(&p),
+            crate::bud::pipeline::SpacePlan::of(
+                &p,
+                &crate::bud::params::BudParams::NEW_CHAIN,
+                0,
+                crate::bud::placement::Durability::Kale,
+            )
+            .unwrap(),
         )
         .expect("prepare upload");
         let obj = up.record.commitment;

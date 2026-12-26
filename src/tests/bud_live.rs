@@ -168,6 +168,13 @@ async fn a_stream_crosses_from_node_to_node() {
         .live_follow(hex_id.clone(), peer.clone())
         .await
         .is_err());
+    // A slice that is no slice, the end of no stream, a viewer with no name.
+    let odd = "0b".to_owned();
+    assert!(rpc_a.live_push(hex_id.clone(), 0, odd).await.is_err());
+    let none = "5a".repeat(32);
+    assert!(rpc_a.live_end(hex_id.clone(), none).await.is_err());
+    let nobody = "zz".to_owned();
+    assert!(rpc_a.live_next(hex_id.clone(), nobody, None).await.is_err());
     let (cut, _) = film(3);
     let mut stream = LiveStream::begin(id);
     let mut shown = Vec::new();

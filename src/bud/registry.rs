@@ -7811,6 +7811,12 @@ impl BudRegistry {
             .unwrap_or_default();
         for h in holders {
             let _ = self.ack(key, &h);
+            // The second placement rule acknowledges an epoch, not an object.
+            for (epoch, _, said) in self.epochs_to_ack(&h) {
+                if said.is_none() {
+                    let _ = self.ack_epoch(&h, epoch, Vec::new());
+                }
+            }
         }
     }
 }

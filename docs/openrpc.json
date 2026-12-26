@@ -2522,6 +2522,134 @@
       "x-listener": "operator"
     },
     {
+      "description": "Operator-only: hand out the next slice of a stream this operator\npublishes: the bytes of its object (`slice_hex`) at place `index`.",
+      "name": "bud_livePush",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "stream",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "index",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "slice_hex",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: hand out the next slice of a stream this operator publishes: the bytes of its object (`slice_hex`) at place `index`.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: the stream ended and became the object `content`.",
+      "name": "bud_liveEnd",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "stream",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "content",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: the stream ended and became the object `content`.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
+      "description": "Operator-only: take a stream from the node `peer` (its libp2p id) and\nhand it out here until it ends.",
+      "name": "bud_liveFollow",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "stream",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "peer",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Operator-only: take a stream from the node `peer` (its libp2p id) and hand it out here until it ends.",
+      "x-effect": "local-admin",
+      "x-listener": "operator"
+    },
+    {
+      "description": "The slices of a stream after the one at place `after`, oldest first;\nwithout `after`, the newest. `viewer` is a 16-byte token (hex) the\nviewer picked and keeps while it watches: this node takes a bounded\nnumber of viewers a stream.",
+      "name": "bud_liveNext",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "stream",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "viewer",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "after",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The slices of a stream after the one at place `after`, oldest first; without `after`, the newest.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "Resolve a human-readable name to an address.",
       "name": "bud_bnsResolve",
       "paramStructure": "by-position",
@@ -5128,6 +5256,44 @@
       "x-listener": "public"
     },
     {
+      "description": "Where the pointer `{\"owner\", \"tag\"}` stands: its latest object, how\nmany values came before, and the epoch it moved; null for none.",
+      "name": "bud_storageGetPointer",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Where the pointer `{\"owner\", \"tag\"}` stands: its latest object, how many values came before, and the epoch it moved; null for none.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The values of the pointer `{\"owner\", \"tag\"}` after `have`, oldest\nfirst. Without `have`, or when the row no longer holds it, the answer\nstarts at the last whole value.",
+      "name": "bud_storageSince",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The values of the pointer `{\"owner\", \"tag\"}` after `have`, oldest first.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
       "description": "The Key Release Board for one grant: `{\"grant_tag\"}` answers the\nmembers a board capsule must name under the current epoch seed, their\nreceive keys, and the consumption once the grant was claimed.",
       "name": "bud_storageGetBoard",
       "paramStructure": "by-position",
@@ -5147,7 +5313,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Bases for a near copy: `{\"sketch\"}` (48 hex digits) answers the\npublic, standalone, live objects sharing a super-feature with it,\nfrom this node's own similarity index.",
+      "description": "Bases for a near copy: `{\"sketch\"}` (48 hex digits) answers the\npublic, standalone, live objects sharing a super-feature with it,\nfrom this node's own similarity index. `{\"traces\"?, \"looks\"?}` (at\nmost 4 096 of 16 and 4 of 528 hex digits) answers up to sixteen\npublic objects a QR video may lean on, the nearest first.",
       "name": "bud_storageFindBase",
       "paramStructure": "by-position",
       "params": [
@@ -5163,6 +5329,44 @@
       },
       "summary": "Bases for a near copy: `{\"sketch\"}` (48 hex digits) answers the public, standalone, live objects sharing a super-feature with it, from this node's own similarity index.",
       "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The sources a QR video names: `{\"name\"}` (16 hex digits) answers the\nlive public objects whose content's video root starts with it. More\nthan one may; the video's own check tells them apart.",
+      "name": "bud_storageFindRoot",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The sources a QR video names: `{\"name\"}` (16 hex digits) answers the live public objects whose content's video root starts with it.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "What a public content leaves to be found by: `{\"object\", \"traces\",\n\"looks\"}`, computed where the content is open. Kept in this node's\nown index as a hint; the first offer of an object stands.",
+      "name": "bud_storageOfferTraces",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "What a public content leaves to be found by: `{\"object\", \"traces\", \"looks\"}`, computed where the content is open.",
+      "x-effect": "local-admin",
       "x-listener": "public"
     },
     {
@@ -5447,6 +5651,285 @@
         "schema": {}
       },
       "summary": "[`BudlumApi::storage_get_member`] by `{\"content_id\"}`, from this gateway's own index; null when it does not know the member.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "Hand in lane messages: `{\"messages\": [hex]}`, at most 1024. Answers\nwhat became of each; a ticket is checked with others within a second.",
+      "name": "bud_laneSubmit",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Hand in lane messages: `{\"messages\": [hex]}`, at most 1024.",
+      "x-effect": "tx-submit",
+      "x-listener": "public"
+    },
+    {
+      "description": "One lane, volume owner or meter, by `{\"owner\"}`, its number, or by\n`{\"id\"}`, the name its ticket was written to; null when none stands.",
+      "name": "bud_laneOwner",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "One lane, volume owner or meter, by `{\"owner\"}`, its number, or by `{\"id\"}`, the name its ticket was written to; null when none stands.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The network half of a receipt, once its hour has closed: `{\"height\",\n\"leaf\"}`. A node that pruned the words of the block has it no more.",
+      "name": "bud_laneReceipt",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The network half of a receipt, once its hour has closed: `{\"height\", \"leaf\"}`.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The way from `{\"hour\"}` to the newest root of the network's hours: an\nold receipt is carried to it.",
+      "name": "bud_laneHour",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The way from `{\"hour\"}` to the newest root of the network's hours: an old receipt is carried to it.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The board, keys and prices of the running ticket season, or of\n`{\"season\"}`.",
+      "name": "bud_ticketSeason",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The board, keys and prices of the running ticket season, or of `{\"season\"}`.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "A ticket purchase, `{\"purchase\"}`, with the board's answers so far.",
+      "name": "bud_ticketPurchase",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "A ticket purchase, `{\"purchase\"}`, with the board's answers so far.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The state the owner of a sealed NFT, `{\"owner\"}`, gave it on to; null\nwhile it did not.",
+      "name": "bud_sealedMove",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The state the owner of a sealed NFT, `{\"owner\"}`, gave it on to; null while it did not.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The public contents whose digest begins with `{\"prefix\"}` (hex of the\nfirst 20 bits, the last digit alone in its byte): a wallet finds out\nthat a file is public already without saying which file it has.",
+      "name": "bud_publicDigestPrefix",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The public contents whose digest begins with `{\"prefix\"}` (hex of the first 20 bits, the last digit alone in its byte): a wallet finds out that a file is public already without saying which file it has.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The validators that answer sealed questions and keep envelopes, each\nwith the key a question is sealed to.",
+      "name": "bud_relayedServers",
+      "paramStructure": "by-position",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The validators that answer sealed questions and keep envelopes, each with the key a question is sealed to.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "Passes a sealed question on, `{\"server\", \"sealed\", \"meter\"?}`, and\ngives the sealed answer back. One scene with a short answer is free;\nmore is counted on the meter.",
+      "name": "bud_relayed",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Passes a sealed question on, `{\"server\", \"sealed\", \"meter\"?}`, and gives the sealed answer back.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "Leaves an envelope, `{\"tag\", \"envelope\", \"meter\"}`, with the five\nvalidators nearest to its tag.",
+      "name": "bud_mailboxPut",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Leaves an envelope, `{\"tag\", \"envelope\", \"meter\"}`, with the five validators nearest to its tag.",
+      "x-effect": "tx-submit",
+      "x-listener": "public"
+    },
+    {
+      "description": "Tells a relay of a meter, `{\"owner\"}`; whether it is bound to it for\ngood, and what it has carried and been paid.",
+      "name": "bud_meterOpen",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Tells a relay of a meter, `{\"owner\"}`; whether it is bound to it for good, and what it has carried and been paid.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "Pays a relay the steps of a meter up to `{\"owner\", \"at\", \"key\"}`.",
+      "name": "bud_meterPay",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Pays a relay the steps of a meter up to `{\"owner\", \"at\", \"key\"}`.",
+      "x-effect": "tx-submit",
+      "x-listener": "public"
+    },
+    {
+      "description": "Gives a relay the blinded root of a device's last hour,\n`{\"hour\", \"root\"}`.",
+      "name": "bud_sharedLaneGive",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Gives a relay the blinded root of a device's last hour, `{\"hour\", \"root\"}`.",
+      "x-effect": "tx-submit",
+      "x-listener": "public"
+    },
+    {
+      "description": "The way from a root that was given, `{\"hour\", \"root\"}`, to the word\nof the relay's lane, with the word and its mark; null before it.",
+      "name": "bud_sharedLanePlace",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "request",
+          "required": true,
+          "schema": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The way from a root that was given, `{\"hour\", \"root\"}`, to the word of the relay's lane, with the word and its mark; null before it.",
       "x-effect": "read",
       "x-listener": "public"
     },

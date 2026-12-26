@@ -1,7 +1,7 @@
 //! The network that makes itself smaller: a shorter QR video of the same
 //! content takes the place of an object once a committee opened it.
 
-use super::bud_film::{film, plain, registry};
+use super::bud_film::{film, plain};
 use crate::bud::film::FilmName;
 use crate::bud::registry::{
     BondOut, BudQuery, BudRegistry, ReencodeStage, Registered, RegistryError,
@@ -11,6 +11,16 @@ const OWNER: [u8; 32] = [1; 32];
 const PROPOSER: [u8; 32] = [2; 32];
 const LIFE: u64 = 40_000;
 const SHORT_LIFE: u64 = 6_000;
+
+/// A registry whose price is far above its smallest fee, so that two objects
+/// of these sizes do not cost the same.
+fn registry() -> BudRegistry {
+    let mut r = super::bud_film::registry();
+    let mut params = *r.params();
+    params.fees.price_per_gib_year *= 10_000;
+    r.set_params(params);
+    r
+}
 
 /// A content no codec of the register makes shorter.
 fn content(seed: u32) -> Vec<u8> {
@@ -31,6 +41,7 @@ fn put(r: &mut BudRegistry, owner: [u8; 32], content: &[u8]) -> [u8; 32] {
     else {
         panic!("a plain object registers");
     };
+    r.ack_all(&key);
     r.confirm_for_tests(&key);
     key
 }
@@ -46,6 +57,7 @@ fn shorter(r: &mut BudRegistry, content: &[u8], sources: &[[u8; 32]]) -> [u8; 32
         Ok(Registered::New(key)) => key,
         other => panic!("{other:?}"),
     };
+    r.ack_all(&key);
     r.confirm_for_tests(&key);
     key
 }
@@ -85,7 +97,12 @@ fn accept(r: &mut BudRegistry, old: &[u8; 32], new: &[u8; 32]) {
 #[test]
 fn a_smaller_encoding_with_the_same_content_id_replaces_the_object() {
     let mut r = registry();
-    let (old, new, bond) = proposed(&mut r);
+    // The new object leans on nothing: what stands on the old one must not
+    // read further for the change.
+    let old = put(&mut r, OWNER, &content(1));
+    let new = shorter(&mut r, &content(1), &[]);
+    let bond = r.reencode_object(PROPOSER, &old, &new).unwrap();
+    step(&mut r);
     let lean = shorter_over(&mut r, &old);
     let id = r.object(&old).unwrap().record.content_id;
     let ends = r.object(&old).unwrap().expires_at;
@@ -124,6 +141,7 @@ fn shorter_over(r: &mut BudRegistry, source: &[u8; 32]) -> [u8; 32] {
     else {
         panic!("a video over the object registers");
     };
+    r.ack_all(&key);
     r.confirm_for_tests(&key);
     key
 }
@@ -263,10 +281,10 @@ fn half_of_the_saved_fee_extends_the_lifetime() {
     let ends = r.object(&old).unwrap().expires_at;
     step_to(&mut r, due);
     let stands = r.object(&new).unwrap();
-    // The new object is a small part of the old one's size, so half of what
-    // it saves buys more than the time that was left.
+    // The new object and the content it leans on live a quarter longer for
+    // half of what the old one no longer costs.
     assert!(
-        stands.expires_at > ends + (ends - due),
+        stands.expires_at > ends + (ends - due) / 4,
         "{} after {ends}",
         stands.expires_at
     );

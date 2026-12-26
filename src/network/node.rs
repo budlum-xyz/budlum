@@ -3863,13 +3863,18 @@ impl Node {
         if capacity_kbps == 0 || addrs.is_empty() {
             return Err("a relay needs a capacity and its public addresses".into());
         }
-        for addr in addrs {
-            let at: Multiaddr = addr.parse().map_err(|e| format!("relay `{addr}`: {e}"))?;
-            self.swarm.add_external_address(at);
-        }
+        let at = addrs
+            .iter()
+            .map(|addr| addr.parse().map_err(|e| format!("relay `{addr}`: {e}")))
+            .collect::<Result<Vec<Multiaddr>, _>>()?;
         let config = bud_party::relay::server_config(capacity_kbps, MAX_RELAY_RESERVATIONS);
         self.swarm.behaviour_mut().relay =
             Some(libp2p::relay::Behaviour::new(self.peer_id, config)).into();
+        // The relay takes reservations once it hears of a public address, so
+        // it has to stand before one is named.
+        for addr in at {
+            self.swarm.add_external_address(addr);
+        }
         Ok(())
     }
 
