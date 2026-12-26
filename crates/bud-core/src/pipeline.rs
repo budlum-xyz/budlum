@@ -429,7 +429,6 @@ impl From<Bof1Error> for PipelineError {
 ///
 /// [`PipelineError`] for a refused length, a too-small placement or a coding
 /// error.
-#[cfg(any(test, feature = "testing"))]
 pub fn prepare_public_upload(
     content: &[u8],
     profile: &Profile,
@@ -452,7 +451,6 @@ pub fn prepare_public_upload(
 
 /// Prepare public content with the codec already selected: selection
 /// runs once per upload, however many paths check the object.
-#[cfg(any(test, feature = "testing"))]
 fn prepare_public_upload_selected(
     content: &[u8],
     selected: bud_codec::Selected,
