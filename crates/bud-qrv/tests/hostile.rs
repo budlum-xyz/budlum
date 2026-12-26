@@ -27,7 +27,7 @@ fn rounds() -> usize {
 }
 
 fn geometry(r: &mut Random) -> Geometry {
-    match r.below(6) {
+    match r.below(7) {
         0 => Geometry::Table {
             sep: r.next() as u8,
         },
@@ -51,6 +51,9 @@ fn geometry(r: &mut Random) -> Geometry {
         4 => Geometry::Index {
             row: 1 + r.next() % [8, 700, 65_535][r.below(3)],
             back: r.next() % [1, 9_000, 1 << 28][r.below(3)],
+        },
+        5 => Geometry::Ink {
+            width: 1 + r.below(3_000) as u32,
         },
         _ => Geometry::Code,
     }

@@ -17,6 +17,7 @@
 //! * [`zlib`]: deflate streams packed again the way they were;
 //! * [`letters`]: bytes written as letters;
 //! * [`lzw`]: the pixels of a GIF picture;
+//! * [`fax`]: scanned pages of a PDF or a TIFF;
 //! * [`font`]: the glyphs of a Type 1 font;
 //! * [`branch`]: branch addresses of machine code;
 //! * [`text`]: the object as the text under an NFT;
@@ -25,6 +26,7 @@
 
 pub mod branch;
 pub mod colour;
+pub mod fax;
 pub mod font;
 pub mod found;
 pub mod gif;

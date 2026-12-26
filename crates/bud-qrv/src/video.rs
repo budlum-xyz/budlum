@@ -736,7 +736,12 @@ const TEXTS: fn(Geometry) -> bool = |g| {
 };
 /// Planes whose bytes are read by their places in rows, which no address may
 /// tear apart.
-const ROWS: fn(Geometry) -> bool = |g| matches!(g, Geometry::Number(_) | Geometry::Index { .. });
+const ROWS: fn(Geometry) -> bool = |g| {
+    matches!(
+        g,
+        Geometry::Number(_) | Geometry::Index { .. } | Geometry::Ink { .. }
+    )
+};
 
 /// `plane` of a section that starts at `at`, for a lane that starts at
 /// `from`.
@@ -1272,6 +1277,10 @@ fn put_plane(out: &mut Vec<u8>, lane: Lane) {
             put_varint(out, u64::from(row));
             put_varint(out, u64::from(back));
         }
+        Geometry::Ink { width } => {
+            out.push(plane(6));
+            put_varint(out, u64::from(width));
+        }
     }
 }
 
@@ -1308,6 +1317,9 @@ fn read_plane(rest: &mut &[u8]) -> Option<Lane> {
         5 => Geometry::Index {
             row: small(take_varint(rest)?)?,
             back: small(take_varint(rest)?)?,
+        },
+        6 => Geometry::Ink {
+            width: small(take_varint(rest)?)?,
         },
         _ => return None,
     };

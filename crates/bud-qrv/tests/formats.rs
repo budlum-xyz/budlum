@@ -1,6 +1,7 @@
 //! Packed files: the video shows what is inside, and the file comes back
 //! byte for byte.
 
+use bud_qrv::fax;
 use bud_qrv::letters::{self, Way};
 use bud_qrv::machine::{Blind, Geometry, SCENE_BYTES};
 use bud_qrv::unpack::{self, Wish};
@@ -8,6 +9,7 @@ use bud_qrv::video::{name, video_root, Care, Object, VideoError, Writing};
 
 const ZIP: &[u8] = include_bytes!("data/archive.zip");
 const GZIP: &[u8] = include_bytes!("data/note.gz");
+const SCAN: &[u8] = include_bytes!("data/scan.tif");
 const PDF: &[u8] = include_bytes!("data/document.pdf");
 const COLOUR: &[u8] = include_bytes!("data/colour.png");
 const INDEXED: &[u8] = include_bytes!("data/indexed.png");
@@ -47,6 +49,55 @@ fn every_packed_file_comes_back_and_is_smaller() {
             content.len()
         );
     }
+}
+
+/// The page of [`SCAN`] in a document.
+fn faxed(stream: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "%PDF-1.4\n5 0 obj\n<</Type/XObject/Subtype/Image/Width 1240/Height 1754\
+         /BitsPerComponent 1/ColorSpace/DeviceGray/Filter/CCITTFaxDecode\
+         /DecodeParms<</K -1/Columns 1240/Rows 1754>>/Length {}>>\nstream\r\n",
+        stream.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(stream);
+    out.extend_from_slice(b"\r\nendstream\nendobj\n");
+    out
+}
+
+#[test]
+fn every_fax_page_in_the_corpus_gives_its_own_bytes_back() {
+    let mut files = vec![("scan.tif".to_owned(), SCAN.to_vec())];
+    let page = fax::places(SCAN)[0];
+    files.push(("page.pdf".into(), faxed(&SCAN[page.0..page.0 + page.1])));
+    if let Some(dir) = std::env::var_os("BUD_QRV_CORPUS") {
+        for file in std::fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_file() {
+                let name = path.display().to_string();
+                files.push((name, std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    for (name, content) in files {
+        for (from, used, width) in fax::places(&content) {
+            let held = &content[from..from + used];
+            let shown = fax::open(held, width).unwrap_or_else(|| panic!("{name} at {from}"));
+            assert!(fax::close(&shown, used as u64).unwrap() == held, "{name}");
+        }
+    }
+    // The whole way: a page is a plane of the one machine, and a document
+    // with the page of a known one is an address.
+    let object = there_and_back(SCAN).unwrap();
+    let bytes = object.to_bytes().len();
+    assert!(
+        object.opened && bytes * 100 < SCAN.len() * 75,
+        "{bytes} of {}",
+        SCAN.len()
+    );
+    let document = faxed(&SCAN[page.0..page.0 + page.1]);
+    let leaning = Object::make(&document, &[SCAN], &mut Blind).unwrap();
+    assert!(leaning.to_bytes().len() * 10 < document.len());
 }
 
 #[test]

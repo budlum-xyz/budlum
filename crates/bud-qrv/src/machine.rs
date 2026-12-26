@@ -115,6 +115,11 @@ pub enum Geometry {
         /// How far back the same pixel of the picture before is; 0 for none.
         back: u32,
     },
+    /// Pixels of one bit, eight in a byte, every row filled up to a whole one.
+    Ink {
+        /// Pixels in a row.
+        width: u32,
+    },
 }
 
 /// The layout of a stream of numbers.
@@ -172,6 +177,7 @@ impl Geometry {
         let ok = match *self {
             Self::Text | Self::Table { .. } | Self::Code => true,
             Self::Record { step, band } => (1..=65_535).contains(&step) && band <= 65_535,
+            Self::Ink { width } => (1..=65_535).contains(&width),
             Self::Index { row, back } => (1..=65_535).contains(&row) && back <= 1 << 28,
             Self::Number(n) => {
                 (1..=4).contains(&n.width)
@@ -1571,6 +1577,27 @@ impl<const K: usize> Machine<K> {
                 c[9] = mix(up | one << 8 | right_up << 16 | left_up << 24, west(1));
                 c[10] = mix(near, past1);
             }
+            Geometry::Ink { width } => {
+                let row = width.div_ceil(8) as usize;
+                // The three bytes above, and the three above those.
+                let over = |n: usize| {
+                    let (up, right) = (self.back(n), self.back(n - 1));
+                    (up, up | right << 8 | self.back(n + 1) << 16)
+                };
+                let ((up, three), (up2, three2)) = (over(row), over(2 * row));
+                let edges = (three >> 14 & 3) | (three >> 14 & 12);
+                c[0] = up | one << 8;
+                c[1] = mix(up | (three >> 12 & 15) << 8 | (three >> 16 & 15) << 12, one);
+                c[2] = mix(up | up2 << 8 | one << 16, 1);
+                c[3] = mix(three | one << 24, 2);
+                c[4] = mix(three | one << 24, up2);
+                c[5] = mix(up | edges << 8 | (one & 7) << 12, 3);
+                c[6] = mix(up | edges << 8 | (one & 7) << 12, up2 | 256);
+                c[7] = mix(near, up | one << 8);
+                c[8] = mix(t.c4 & 0xFFFF, up | 512);
+                c[9] = mix(three | one << 24, three2);
+                c[10] = mix(near, past & 255);
+            }
             Geometry::Code => {
                 let i = &self.code;
                 let stage = i.stage | (i.done << 3) | (i.left << 6);
@@ -1991,7 +2018,7 @@ impl<const K: usize> Machine<K> {
         match self.geometry {
             Geometry::Text | Geometry::Table { .. } => self.lines.read(b, t.c4 & 255, pos),
             Geometry::Code => self.code.step(b),
-            Geometry::Record { .. } | Geometry::Index { .. } => {}
+            Geometry::Record { .. } | Geometry::Index { .. } | Geometry::Ink { .. } => {}
             Geometry::Number(n) => {
                 repeats = n.row > 0;
                 self.read_number(pos);

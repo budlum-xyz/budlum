@@ -22,7 +22,7 @@ impl Plane {
     pub fn beside(self) -> Self {
         let n = match self.geometry {
             Geometry::Number(n) => n,
-            Geometry::Index { .. } => {
+            Geometry::Index { .. } | Geometry::Ink { .. } => {
                 let geometry = Geometry::Record { step: 1, band: 0 };
                 return Self { geometry };
             }

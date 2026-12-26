@@ -10,6 +10,7 @@
 //! nothing of the others ([`Spot::open`]), so every processor takes its own.
 //! A place that does not pack again to the same bytes stays closed.
 
+use crate::fax;
 use crate::font;
 use crate::letters::{self, Way};
 use crate::machine::{Geometry, Number};
@@ -40,6 +41,9 @@ pub enum Kind {
     /// A Type 1 font, shown without its ciphers. Its place reads as a
     /// photograph's; its first byte tells them apart.
     Font,
+    /// A scanned page in Group 4 codes, shown as its pixels. Its place reads as
+    /// a photograph's, too.
+    Fax,
     /// A film, its slices written by the film model. Its place reads as a
     /// photograph's, too.
     Film,
@@ -55,7 +59,7 @@ impl Kind {
     pub(crate) const fn mark(self, packed: bool) -> u64 {
         let kind = match self {
             Self::Bytes | Self::Letters => 0,
-            Self::Photo | Self::Font | Self::Film => 1,
+            Self::Photo | Self::Font | Self::Fax | Self::Film => 1,
             Self::Picture => 2,
             Self::Package | Self::Frame => 3,
         };
@@ -556,7 +560,7 @@ fn settle(found: Vec<Place0>, inside: bool, photos: &mut usize) -> Vec<Spot> {
         // What stands there already is found by its own bytes; the pixels of
         // a picture stand in opened contents.
         let there = match (inside, spot.kind) {
-            (true, Kind::Picture | Kind::Frame | Kind::Font) => false,
+            (true, Kind::Picture | Kind::Frame | Kind::Font | Kind::Fax) => false,
             _ => p.stands.of(inside) * 2 > ALL,
         };
         let kind = match spot.kind {
@@ -566,7 +570,7 @@ fn settle(found: Vec<Place0>, inside: bool, photos: &mut usize) -> Vec<Spot> {
                 Some(Kind::Photo)
             }
             Kind::Photo => None,
-            Kind::Picture | Kind::Frame | Kind::Font | Kind::Film => Some(spot.kind),
+            Kind::Picture | Kind::Frame | Kind::Font | Kind::Fax | Kind::Film => Some(spot.kind),
             Kind::Letters => {
                 spot.inner = settle(p.inner, inside, photos);
                 Some(Kind::Letters)
@@ -610,6 +614,7 @@ impl Finder<'_> {
             Vec::new()
         };
         let mut written = written.into_iter().peekable();
+        let mut pages = fax::places(content).into_iter().peekable();
         let mut i = 0;
         while i + 32 < content.len() && found.len() < MOST_SPOTS {
             let step = content[i..].iter().position(|b| STARTS[usize::from(*b)]);
@@ -620,6 +625,12 @@ impl Finder<'_> {
             if let Some((from, used, bytes)) = near {
                 found.extend(self.letters((from, used), &content[from..from + used], bytes, deep));
                 i = from + used;
+                continue;
+            }
+            while pages.next_if(|p| p.0 < i).is_some() {}
+            if let Some(page) = pages.next_if(|p| step.is_none_or(|s| p.0 <= i + s)) {
+                found.extend(self.page(content, page));
+                i = page.0 + page.1;
                 continue;
             }
             let Some(step) = step else {
@@ -711,6 +722,36 @@ impl Finder<'_> {
             stands: self.stands.map_or_else(Stands::default, |s| s(held)),
             dense: false,
             inner,
+        })
+    }
+
+    /// The scanned page at `at.0`, of `at.1` bytes, with rows of `at.2`
+    /// pixels.
+    fn page(&mut self, content: &[u8], at: (usize, usize, u32)) -> Option<Place0> {
+        let (from, used, width) = at;
+        let held = content.get(from..from + used)?;
+        // Only its rows say how much it opens to.
+        let page = fax::read(held, width)?.0;
+        self.room = self.room.checked_sub(page.bits.len())?;
+        let stands = self.stands.map_or_else(Stands::default, |there| Stands {
+            whole: there(held).whole,
+            inside: there(&page.bits).inside,
+        });
+        let geometry = Geometry::Ink { width };
+        Some(Place0 {
+            spot: Spot {
+                from,
+                used,
+                packed: false,
+                kind: Kind::Fax,
+                inner: Vec::new(),
+                plane: Some(Plane { geometry }),
+                original: None,
+            },
+            held: used,
+            stands,
+            dense: false,
+            inner: Vec::new(),
         })
     }
 
@@ -955,7 +996,18 @@ impl Spot {
                 plane,
             }]
         };
+        // A worker is told of a page by its plane alone.
+        let ink = self.plane.and_then(|p| match p.geometry {
+            Geometry::Ink { width } => Some(width),
+            _ => None,
+        });
         let (bytes, sections) = match self.kind {
+            Kind::Photo | Kind::Fax if ink.is_some() => {
+                let page = fax::open(inner, ink?)?;
+                let len = page.len();
+                (page, whole(self.plane, len))
+            }
+            Kind::Fax => return None,
             Kind::Bytes => (inner.to_vec(), whole(None, inner.len())),
             Kind::Photo | Kind::Font if font::is(inner) => {
                 let font = font::open(inner)?;
@@ -1110,7 +1162,7 @@ impl Spot {
     /// The place in pieces, where it is a film or a photograph by itself.
     #[must_use]
     pub fn pieces(&self, held: &[u8]) -> Option<Pieces> {
-        if self.packed || self.original.is_some() || font::is(held) {
+        if self.packed || self.plane.is_some() || self.original.is_some() || font::is(held) {
             return None;
         }
         match self.kind {
@@ -1211,8 +1263,22 @@ pub fn shelf(content: &[u8]) -> Vec<u8> {
 
 fn lay_out(content: &[u8], deep: u8, out: &mut Vec<u8>) {
     let (mut i, mut end) = (0, 0);
+    let mut pages = fax::places(content).into_iter().peekable();
     while i + 32 < content.len() {
-        let Some(step) = content[i..].iter().position(|b| STARTS[usize::from(*b)]) else {
+        let step = content[i..].iter().position(|b| STARTS[usize::from(*b)]);
+        while pages.next_if(|p| p.0 < i).is_some() {}
+        if let Some((from, used, width)) = pages.next_if(|p| step.is_none_or(|s| p.0 <= i + s)) {
+            i = from + used;
+            if let Some((page, _)) = fax::read(&content[from..i], width) {
+                if out.len() + page.bits.len() <= MOST_PLAIN {
+                    out.extend_from_slice(&content[end..from]);
+                    out.extend_from_slice(&page.bits);
+                    end = i;
+                }
+            }
+            continue;
+        }
+        let Some(step) = step else {
             break;
         };
         i += step;
@@ -1328,6 +1394,8 @@ impl Place<'_> {
             Kind::Photo | Kind::Font if shown.first() == Some(&font::FIRST) => {
                 font::close(shown)?.into()
             }
+            Kind::Photo | Kind::Fax if fax::is(shown) => fax::close(shown, self.held)?.into(),
+            Kind::Fax => return None,
             Kind::Photo | Kind::Font | Kind::Film => self.photo(threads)?.into(),
             Kind::Picture => close_pixels(shown)?.into(),
             Kind::Package => self.inside(shown, threads)?.into(),
