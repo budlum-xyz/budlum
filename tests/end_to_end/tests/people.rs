@@ -1,0 +1,304 @@
+//! What a month of one person's life leaves behind.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use bud_circle::circle::DELAY_SECS;
+use bud_core::content_id::ContentId;
+use bud_core::lane::LEAF_CALL_SECOND;
+use bud_core::ticket::Ticket;
+use bud_core::wallet_data::{Catalog, DataRoot};
+use bud_end_to_end::{Hash, Town, CHAIN, EPOCH};
+use bud_home::deeds;
+use bud_home::home::Home;
+use budlum_core::crypto::primitives::KeyPair;
+use serde_json::Value;
+use std::path::Path;
+
+const ME: u8 = 0x61;
+const FRIEND: u8 = 0x62;
+
+fn home(town: &Town, name: &str, seed: u8) -> Home {
+    let root = DataRoot::from_seed(&[seed; 32]);
+    let mut home = Home::make(&town.room(name), (CHAIN, town.route()), &root).unwrap();
+    home.found(true, "home", &Catalog::new()).unwrap();
+    home
+}
+
+/// Buys what a home asked for with a person's main account, and waits for
+/// the board and for the tickets to rest.
+fn buy(town: &Town, home: &mut Home, key: &KeyPair, class: Ticket, count: usize) {
+    let order = home
+        .online(town, |w| deeds::ask_tickets(w, class, count))
+        .unwrap();
+    paid(town, home, key, &order);
+}
+
+fn paid(town: &Town, home: &mut Home, key: &KeyPair, order: &Value) {
+    let id = town.buy(key, order).unwrap();
+    deeds::bought(home, Some(id));
+    home.save().unwrap();
+    town.blocks(10).unwrap();
+    home.online(town, |w| w.round()).unwrap();
+    town.blocks(2 * EPOCH).unwrap();
+}
+
+/// The rounds a phone does by itself until nothing is on its way.
+fn settled(town: &Town, home: &mut Home) {
+    for _ in 0..20 {
+        let upkeep = home.online(town, |w| w.round()).unwrap();
+        assert!(upkeep.later.is_empty(), "{:?}", upkeep.later);
+        if upkeep.on_the_way == 0 {
+            return;
+        }
+        town.blocks(20).unwrap();
+    }
+    panic!("a volume is still on its way");
+}
+
+fn write(dir: &Path, name: &str, content: &[u8]) {
+    std::fs::write(dir.join(name), content).unwrap();
+}
+
+/// What must stand nowhere: names and digests of files, raw and as hex.
+struct Secret {
+    what: String,
+    forms: Vec<Vec<u8>>,
+}
+
+impl Secret {
+    fn new(what: &str, bytes: &[u8]) -> Self {
+        Self {
+            what: what.to_owned(),
+            forms: vec![
+                bytes.to_vec(),
+                hex::encode(bytes).into_bytes(),
+                hex::encode_upper(bytes).into_bytes(),
+            ],
+        }
+    }
+}
+
+fn contains(all: &[u8], one: &[u8]) -> bool {
+    let Some(first) = one.first() else {
+        return false;
+    };
+    all.iter()
+        .enumerate()
+        .filter(|(_, b)| *b == first)
+        .any(|(at, _)| all[at..].starts_with(one))
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_private_month_leaves_only_volumes_on_chain() {
+    let town = Town::new(12, 3).unwrap();
+    let (mine, theirs) = (town.account(ME).unwrap(), town.account(FRIEND).unwrap());
+    let mut me = home(&town, "me", ME);
+    let mut friend = home(&town, "friend", FRIEND);
+    for (home, key) in [(&mut me, &mine), (&mut friend, &theirs)] {
+        buy(&town, home, key, Ticket::Carry64M, 16);
+        buy(&town, home, key, Ticket::S, 32);
+        buy(&town, home, key, Ticket::M, 16);
+    }
+
+    // Forty files.
+    let files = town.room("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let names: Vec<String> = (0..40)
+        .map(|n| format!("private-paper-{n:02}-of-the-month.txt"))
+        .collect();
+    let mut contents = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let line = format!("line of paper {n}, written on day {}\n", n % 30);
+        let mut content = line.repeat(20 + n * 7).into_bytes();
+        // A part nothing can shorten, as a photo has it.
+        content.extend((0..200).flat_map(|_| bud_end_to_end::random()));
+        write(&files, name, &content);
+        contents.push(content);
+    }
+    me.online(&town, |w| {
+        for name in &names {
+            deeds::put(w, None, &files.join(name), name)?;
+        }
+        deeds::flush(w, None)
+    })
+    .unwrap();
+    settled(&town, &mut me);
+    let mut digests = Vec::new();
+    for (name, content) in names.iter().zip(&contents) {
+        let back = me.online(&town, |w| deeds::get(w, None, name)).unwrap();
+        assert_eq!(&back, content, "{name}");
+        digests.push(ContentId::public(content).digest);
+    }
+
+    // A circle with a friend, and one file for it.
+    me.found(false, "family", &Catalog::new()).unwrap();
+    let wish = deeds::wish(&friend).unwrap();
+    let invitation = me
+        .online(&town, |w| deeds::invite(w, Some("family"), &wish, true))
+        .unwrap();
+    assert_eq!(deeds::enter(&mut friend, &invitation).unwrap(), "family");
+    me.online(&town, |w| deeds::grant(w, None, &names[3], "family"))
+        .unwrap();
+    me.online(&town, |w| deeds::flush(w, Some("family")))
+        .unwrap();
+    settled(&town, &mut me);
+    let read = friend
+        .online(&town, |w| deeds::get(w, Some("family"), &names[3]))
+        .unwrap();
+    assert_eq!(read, contents[3]);
+
+    // The NFT of another file goes to the friend.
+    let sold = &names[7];
+    let order = me
+        .online(&town, |w| deeds::ask_holder(w, None, sold))
+        .unwrap();
+    paid(&town, &mut me, &mine, &order);
+    let to = deeds::taker(&friend).unwrap();
+    let letter = me
+        .online(&town, |w| deeds::hand_over(w, None, (sold, &to)))
+        .unwrap()
+        .expect("the network takes the move");
+    let name = friend
+        .online(&town, |w| deeds::take_over(w, None, &letter))
+        .unwrap();
+    assert_eq!(&name, sold);
+    let again = me.online(&town, |w| deeds::hand_over(w, None, (sold, &to)));
+    assert!(again.is_err(), "an NFT is handed over once");
+    let twice = friend.online(&town, |w| deeds::take_over(w, None, &letter));
+    assert!(twice.is_err(), "a letter brings its NFT once");
+    settled(&town, &mut friend);
+    let read = friend.online(&town, |w| deeds::get(w, None, sold)).unwrap();
+    assert_eq!(read, contents[7]);
+
+    let sounds = call(&town, &mut me, &mut friend);
+
+    // Three files go for good.
+    for name in &names[..3] {
+        me.online(&town, |w| deeds::fate(w, None, name, deeds::Fates::Gone))
+            .unwrap();
+    }
+    assert!(DELAY_SECS > 0, "a deletion shows at a drawn hour, not now");
+    settled(&town, &mut me);
+    let gone = me.online(&town, |w| deeds::get(w, None, &names[0]));
+    assert!(gone.is_err(), "a deleted file is not read");
+
+    // Now everything that anybody but the two could have written down.
+    let mut secrets: Vec<Secret> = names
+        .iter()
+        .zip(&digests)
+        .flat_map(|(name, digest)| {
+            [
+                Secret::new(name, name.as_bytes()),
+                Secret::new(&format!("digest of {name}"), digest),
+            ]
+        })
+        .collect();
+    secrets.push(Secret::new("a file's words", b"line of paper"));
+    secrets.push(Secret::new("a circle's name", b"family"));
+    secrets.push(Secret::new("a voice", &sounds));
+
+    let parts = town.parts();
+    let state = &parts.chain.state;
+    let mut written: Vec<(&str, Vec<u8>)> = vec![
+        ("the registry", postcard::to_allocvec(&state.bud).unwrap()),
+        (
+            "the NFTs",
+            postcard::to_allocvec(&state.nft_registry).unwrap(),
+        ),
+    ];
+    for block in &parts.chain.chain {
+        written.push(("a block", serde_json::to_vec(block).unwrap()));
+    }
+    written.push(("a node's log", parts.heard.join("\n").into_bytes()));
+    written.push(("a relay's log", parts.carried.join("\n").into_bytes()));
+    for (place, bytes) in &written {
+        for secret in &secrets {
+            for form in &secret.forms {
+                assert!(!contains(bytes, form), "{place} holds {}", secret.what);
+            }
+        }
+    }
+
+    // The main accounts paid for tickets: nothing says for which volume.
+    let volumes: Vec<Hash> = state.bud.volumes().map(|(key, _)| *key).collect();
+    assert!(volumes.len() >= 3, "{} volumes", volumes.len());
+    for key in [&mine, &theirs] {
+        let who = key.public_key_bytes();
+        for volume in &volumes {
+            let entry = state.bud.object(volume).unwrap();
+            assert_ne!(entry.owner, who, "{} has an owner", hex::encode(volume));
+        }
+        let forms = Secret::new("a main account", &who).forms;
+        let named = |text: &[u8]| forms.iter().any(|f| contains(text, f));
+        let with_volume = |text: &[u8]| {
+            volumes
+                .iter()
+                .flat_map(|v| Secret::new("", v).forms)
+                .any(|f| contains(text, &f))
+        };
+        let mut paid = 0;
+        for tx in parts.chain.chain.iter().flat_map(|b| &b.transactions) {
+            let text = serde_json::to_vec(tx).unwrap();
+            if named(&text) {
+                paid += 1;
+                assert!(!with_volume(&text), "a payment names a volume");
+            }
+        }
+        assert!(paid >= 3, "the tickets were paid by it");
+        for line in parts.heard.iter().chain(&parts.carried) {
+            assert!(!named(line.as_bytes()), "a node or relay saw the account");
+        }
+    }
+}
+
+/// A minute of voice between the two through a relay's room. Returns a
+/// piece of what was said.
+fn call(town: &Town, me: &mut Home, friend: &mut Home) -> Vec<u8> {
+    use bud_call::listen::{Listener, Out};
+    use bud_call::room::Rooms;
+    use bud_call::talk::{CallSecret, Talker};
+    use bud_call::wire::Unit;
+    use bud_core::call::VOICE;
+
+    let secret = |home: &Home| {
+        let circle = home.circles.iter().find(|c| c.called() == "family");
+        CallSecret::new(&circle.unwrap().call_key().unwrap(), &[7; 16])
+    };
+    let mut talker = Talker::new(&secret(me), 0);
+    let mut listener = Listener::new(secret(friend), vec![0, 1]);
+    let room = secret(me).room();
+    let mut rooms: Rooms<u8> = Rooms::default();
+    rooms.join(room, 0, 1, 0).unwrap();
+    rooms.join(room, 1, 2, 0).unwrap();
+    let sound = [0x5a_u8, 0xc3, 0x17, 0x99].repeat(VOICE / 4 + 1);
+    let sound: [u8; VOICE] = sound[..VOICE].try_into().unwrap();
+    let hour = town.parts().chain.state.lanes.hours.hour();
+    let (mut heard, mut second) = (0, ContentId::public(b"").digest);
+    for packet in 0..1_000_u64 {
+        let now = packet * 60;
+        rooms.join(room, 1, 2, now).unwrap();
+        let bytes = talker.voice(&sound).unwrap().encode();
+        second = bud_lane::line::second_digest(&second, &bytes);
+        let copies = rooms.pass(&room, &0, now).unwrap();
+        assert_eq!(copies.to, [1]);
+        let line = format!("room {} {}", hex::encode(room), hex::encode(&bytes));
+        town.parts().carried.push(line);
+        listener.take(&Unit::decode(&bytes).unwrap(), now).unwrap();
+        for (seat, out) in listener.play(now) {
+            if let Out::Voice(voice) = out {
+                assert_eq!((seat, &voice[..]), (0, &sound[..]));
+                heard += 1;
+            }
+        }
+    }
+    assert!(heard > 950, "{heard} of 1000 packets were heard");
+    let listed = me.kept.borrow_mut().hours.list(
+        hour,
+        LEAF_CALL_SECOND,
+        [7; 16],
+        (VOICE * 1_000) as u64,
+        second,
+    );
+    assert!(listed.is_some(), "the call is under a leaf of its hour");
+    sound[..16].to_vec()
+}

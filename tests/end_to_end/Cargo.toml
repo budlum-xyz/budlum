@@ -1,0 +1,53 @@
+[package]
+name = "bud-end-to-end"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "People's homes, relays and validators in one process: what the parts of B.U.D. do together"
+publish = false
+
+# A crate of its own: a person's home brings the group encryption of circles
+# and the machine of QR videos with it, and neither is a part of a node.
+[dependencies]
+bud-circle = { path = "../../crates/bud-circle" }
+bud-core = { path = "../../crates/bud-core", default-features = false, features = ["link"] }
+bud-home = { path = "../../crates/bud-home" }
+bud-lane = { path = "../../crates/bud-lane" }
+budlum-core = { path = "../.." }
+hex = "0.4"
+rand = "0.10"
+serde_json = "1.0"
+tempfile = "3.10"
+
+[dev-dependencies]
+bud-call = { path = "../../crates/bud-call" }
+bud-client = { path = "../../crates/bud-client", features = ["machine"] }
+bud-camera = { path = "../../crates/bud-camera" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+postcard = { version = "1.0", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.dev]
+opt-level = 1
+debug = false
+
+[profile.test]
+opt-level = 1
+debug = false
+
+# Coding, hashing and pairings of a month do not end without it.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.raptorq]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false

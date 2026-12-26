@@ -1419,6 +1419,37 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: cargo run --release --manifest-path xtask/gates/Cargo.toml -- explorer-patchset
 
+  # ============================ People, relays and validators together ============================
+  end-to-end:
+    # A crate of its own: homes, relays and validators in one process. A month
+    # of one person, a day of a thousand devices, a printed receipt. Real
+    # folders and phones are not here; the rig says which run was one.
+    if: github.actor != 'dependabot[bot]'
+    name: End to end (bud-end-to-end)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: "1.97.1"
+          components: clippy, rustfmt
+      - name: Install protoc
+        run: python3 .github/scripts/install_protoc.py
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: end-to-end
+          workspaces: tests/end_to_end
+      - name: Format (bud-end-to-end)
+        run: cargo fmt --manifest-path tests/end_to_end/Cargo.toml --all -- --check
+      - name: Clippy (bud-end-to-end)
+        run: cargo clippy --manifest-path tests/end_to_end/Cargo.toml --all-targets -- -D warnings
+      - name: Tests (bud-end-to-end)
+        run: cargo test --manifest-path tests/end_to_end/Cargo.toml -- --nocapture
+
   # ============================ Standalone crates: budl and note-packing ============================
   standalone-crates:
     # Not on a dependency-bot pull request. A bot PR changes a version string

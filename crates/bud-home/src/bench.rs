@@ -658,7 +658,7 @@ impl<'h, 'n> Bench<'h, 'n> {
                 let card = kept
                     .deck
                     .holder(n, self.tick.epoch)
-                    .ok_or_else(|| shelf("its ticket is not here yet, or rests until tomorrow"))?;
+                    .ok_or_else(|| shelf("its ticket is not here yet, or still rests: try again in an hour"))?;
                 let signed = card.signed().map_err(shelf)?;
                 let message = kept
                     .owners

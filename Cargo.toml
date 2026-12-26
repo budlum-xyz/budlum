@@ -315,6 +315,12 @@ name = "bud_measure"
 path = "benches/bud_measure.rs"
 harness = false
 
+# What the lane costs: words, blind tickets, a relay's tree and receipts.
+[[bench]]
+name = "lane"
+path = "benches/lane.rs"
+harness = false
+
 # Aggregation Phase 0 baseline: what a post-quantum witness costs today, per
 # scheme and per block of 100 and 1000 transfers. A plain `main` like the
 # bench above; `cargo bench --bench agg_baseline` runs it in CI and its
