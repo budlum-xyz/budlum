@@ -58,7 +58,7 @@ pub(crate) fn fallback_location(link: &str, suffix: &str) -> Option<String> {
         Some((authority, path)) => (authority, path),
         None => (rest, ""),
     };
-    if path.contains("..") || path.contains('\\') {
+    if path.contains("..") || path.contains('\\') || path.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
     if let Some(commitment) = parse_bud_path(&format!("{BUD_PATH_PREFIX}{authority}")) {
@@ -72,9 +72,25 @@ pub(crate) fn fallback_location(link: &str, suffix: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "https://{label}.{}/{path}",
-        suffix.trim_matches('.').to_ascii_lowercase()
+        "https://{label}.{}/{}",
+        suffix.trim_matches('.').to_ascii_lowercase(),
+        header_path(path)
     ))
+}
+
+/// `path` as a `Location` header may carry it: a header takes no byte outside
+/// printable ASCII, so a link with a space or a letter beyond ASCII would
+/// answer a redirect that names no target. Escapes the link already has stand.
+fn header_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_graphic() {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// The redirect target of an `/open` request: the `uri` query value,
@@ -339,6 +355,23 @@ mod tests {
         );
         assert_eq!(fallback_location("bud://NO NAME.bud", "budlum.xyz"), None);
         assert_eq!(open_redirect(Some("uri=%zz"), "budlum.xyz"), None);
+        // A page name beyond ASCII still names its target in the header, and
+        // a line break never reaches one.
+        assert_eq!(
+            open_redirect(
+                Some("uri=bud%3A%2F%2Fayaz.bud%2Fcaf%C3%A9%20a%2520b.html"),
+                "budlum.xyz"
+            )
+            .as_deref(),
+            Some("https://ayaz.budlum.xyz/caf%C3%A9%20a%20b.html"),
+        );
+        assert_eq!(
+            open_redirect(
+                Some("uri=bud%3A%2F%2Fayaz.bud%2Fx%0D%0ASet-Cookie:a"),
+                "budlum.xyz"
+            ),
+            None
+        );
         assert_eq!(open_redirect(None, "budlum.xyz"), None);
     }
 
