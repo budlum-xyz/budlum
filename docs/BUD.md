@@ -1288,7 +1288,8 @@ paid. A second publish uploads only what changed: a file live under the wallet
 with confirmed custody is kept, and an unconfirmed one is delivered again.
 Every object of the site is brought to the same end, so no file lapses before
 its manifest; `--prune` deletes the objects the previous manifest named and
-this one does not. `bud bns renew-site` extends every object to one new end,
+this one does not, except those the wallet's drive, its other names or a
+subdomain still stand on. `bud bns renew-site` extends every object to one new end,
 and `bud bns site-status` lists each object and the first epoch one lapses.
 
 The gateway (`budlum-gateway`) resolves the name against its checkpoints,

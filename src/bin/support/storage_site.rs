@@ -164,6 +164,9 @@ struct NameState {
     pub(super) content: Option<ContentRef>,
     /// That reference read as a site manifest, when it is one.
     pub(super) manifest: Option<SiteManifest>,
+    /// Why the name's content could not be read, when it is live and may be a
+    /// manifest: what it names is then unknown.
+    pub(super) unread: Option<String>,
 }
 
 /// The chain and the network, as a publish uses them.
@@ -184,6 +187,8 @@ trait SiteBackend {
     fn align(&mut self, objects: &[ObjectKey]) -> Result<(), String>;
     /// What `name` points at now. Refuses a name this wallet does not own.
     fn name_state(&mut self, name: &str) -> Result<NameState, String>;
+    /// Every object the wallet's drive or another of its names stands on.
+    fn used_elsewhere(&mut self, name: &str) -> Result<BTreeSet<ObjectKey>, String>;
     /// Point `name` at `manifest` and wait for the block.
     fn bind(&mut self, name: &str, manifest: &ContentRef) -> Result<(), String>;
     /// Delete an object this wallet owns.
@@ -223,6 +228,18 @@ fn publish<B: SiteBackend>(
         return Err(format!("`{name}` is not a <label>.bud name"));
     }
     let before = b.name_state(name)?;
+    // What else the wallet stands on is read before anything is paid for:
+    // equal files are one object, whatever names or drive entries hold them.
+    let elsewhere = if prune {
+        if let Some(why) = &before.unread {
+            return Err(format!(
+                "what {name} names now cannot be read, so nothing can be pruned: {why}"
+            ));
+        }
+        b.used_elsewhere(name)?
+    } else {
+        BTreeSet::new()
+    };
     let max = b.max_object_bytes()?;
     let mut routes = BTreeMap::new();
     let mut by_route = BTreeMap::new();
@@ -338,7 +355,7 @@ fn publish<B: SiteBackend>(
             old.extend(prev.routes.values().map(|r| r.content.object_commitment));
         }
         for object in old {
-            if objects.contains_key(&object) {
+            if objects.contains_key(&object) || elsewhere.contains(&object) {
                 continue;
             }
             let content = before
@@ -387,6 +404,22 @@ fn site_objects(manifest_ref: &ContentRef, manifest: &SiteManifest) -> Vec<Objec
     out
 }
 
+/// What a `bud_bnsResolveFull` answer points at: its subdomains' contents, and
+/// the name's own when `whole`.
+fn contents_of(full: &Value, whole: bool) -> Result<Vec<ContentRef>, String> {
+    let subdomains = full
+        .get("subdomains")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|subs| subs.values());
+    subdomains
+        .chain(whole.then_some(full))
+        .filter_map(|row| row.get("content"))
+        .filter(|content| !content.is_null())
+        .map(budlum_core::bns::types::content_ref_from_json)
+        .collect()
+}
+
 /// A publish run against the node: the wallet session and the lifetime it
 /// pays for.
 struct SessionSite<'a> {
@@ -408,6 +441,22 @@ impl<'a> SessionSite<'a> {
         self.coded
             .get(path)
             .ok_or_else(|| format!("{} was not coded", path.display()))
+    }
+
+    /// The manifest at `content`: `None` for one that is not live or is no
+    /// manifest.
+    fn manifest_at(&self, content: &ContentRef) -> Result<Option<SiteManifest>, String> {
+        let short =
+            content.content_id.len <= budlum_core::web_gateway::manifest::MAX_MANIFEST_BYTES as u64;
+        if content.content_id.kind != budlum_core::bud::content_id::ContentIdKind::Public || !short
+        {
+            return Ok(None);
+        }
+        if self.expiry(&content.object_commitment)?.is_none() {
+            return Ok(None);
+        }
+        let bytes = self.s.open_with(&content.object_commitment, None)?;
+        Ok(SiteManifest::from_json_bytes(&bytes).ok())
     }
 
     fn expiry(&self, object: &ObjectKey) -> Result<Option<u64>, String> {
@@ -558,15 +607,49 @@ impl SiteBackend for SessionSite<'_> {
             ),
             _ => None,
         };
-        let manifest = content
-            .filter(|c| {
-                c.content_id.kind == budlum_core::bud::content_id::ContentIdKind::Public
-                    && c.content_id.len
-                        <= budlum_core::web_gateway::manifest::MAX_MANIFEST_BYTES as u64
-            })
-            .and_then(|c| self.s.open_with(&c.object_commitment, None).ok())
-            .and_then(|bytes| SiteManifest::from_json_bytes(&bytes).ok());
-        Ok(NameState { content, manifest })
+        let (manifest, unread) = match content.map(|c| self.manifest_at(&c)) {
+            Some(Ok(manifest)) => (manifest, None),
+            Some(Err(why)) => (None, Some(why)),
+            None => (None, None),
+        };
+        Ok(NameState {
+            content,
+            manifest,
+            unread,
+        })
+    }
+
+    fn used_elsewhere(&mut self, name: &str) -> Result<BTreeSet<ObjectKey>, String> {
+        let (cat, _) = self.s.load_catalog()?;
+        let mut used: BTreeSet<ObjectKey> = cat.view().entries.into_keys().collect();
+        let me = self.s.address_hex();
+        let answer = rpc_call(&self.s.rpc, "bud_bnsListNamesByOwner", json!([me]))?;
+        let names = answer
+            .get("names")
+            .and_then(Value::as_array)
+            .ok_or("bud_bnsListNamesByOwner answered no names")?;
+        for row in names {
+            let other = row
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("bud_bnsListNamesByOwner answered a row without a name")?;
+            let full = rpc_call(&self.s.rpc, "bud_bnsResolveFull", json!([other]))?;
+            for content in contents_of(&full, other != name)? {
+                used.insert(content.object_commitment);
+                let manifest = self.manifest_at(&content).map_err(|why| {
+                    format!("what {other} names cannot be read, so nothing can be pruned: {why}")
+                })?;
+                if let Some(manifest) = manifest {
+                    used.extend(
+                        manifest
+                            .routes
+                            .values()
+                            .map(|r| r.content.object_commitment),
+                    );
+                }
+            }
+        }
+        Ok(used)
     }
 
     fn bind(&mut self, name: &str, manifest: &ContentRef) -> Result<(), String> {
@@ -746,6 +829,10 @@ mod tests {
         max: u64,
         /// The object another account registers just before this wallet.
         raced: Option<ObjectKey>,
+        /// What the wallet's drive and its other names stand on.
+        elsewhere: BTreeSet<ObjectKey>,
+        /// The name's content does not read.
+        unread: bool,
     }
 
     fn reference(bytes: &[u8]) -> ContentRef {
@@ -814,7 +901,11 @@ mod tests {
             Ok(NameState {
                 content: self.name,
                 manifest,
+                unread: self.unread.then(|| "no holder answered".to_owned()),
             })
+        }
+        fn used_elsewhere(&mut self, _name: &str) -> Result<BTreeSet<ObjectKey>, String> {
+            Ok(self.elsewhere.clone())
         }
         fn bind(&mut self, _name: &str, manifest: &ContentRef) -> Result<(), String> {
             let pending = self
@@ -990,6 +1081,62 @@ mod tests {
             .log
             .iter()
             .any(|l| l.starts_with("register") || l.starts_with("bind")));
+    }
+
+    #[test]
+    fn prune_leaves_what_the_wallet_stands_on_elsewhere() {
+        let dir = site_dir(&[
+            ("index.html", b"<p>v1</p>"),
+            ("logo.svg", b"<svg/>"),
+            ("gone.txt", b"old"),
+        ]);
+        let mut fake = fake();
+        run(&mut fake, dir.path(), false);
+        let logo = reference(b"<svg/>").object_commitment;
+        fake.elsewhere.insert(logo);
+        std::fs::remove_file(dir.path().join("logo.svg")).expect("remove");
+        std::fs::remove_file(dir.path().join("gone.txt")).expect("remove");
+        // A name whose content does not read is not pruned, and nothing is
+        // paid for before that is said.
+        fake.unread = true;
+        fake.log.clear();
+        let (index, files) = walk(dir.path()).expect("walk");
+        let manifest = tempfile::NamedTempFile::new().expect("manifest file");
+        publish(
+            &mut fake,
+            "alice.bud",
+            &index,
+            &files,
+            None,
+            true,
+            manifest.path(),
+        )
+        .expect_err("what the name holds is unknown");
+        assert!(fake.log.is_empty());
+        fake.unread = false;
+        let done = run(&mut fake, dir.path(), true);
+        assert!(fake.live.contains_key(&logo) && !done.pruned.contains(&logo));
+        assert!(done.pruned.contains(&reference(b"old").object_commitment));
+    }
+
+    #[test]
+    fn a_names_answer_yields_its_own_and_its_subdomains_contents() {
+        let json = |bytes| budlum_core::bns::types::content_ref_to_json(&reference(bytes));
+        let full = json!({
+            "content": json(&b"site"[..]),
+            "subdomains": { "a": { "content": json(&b"sub"[..]) }, "b": { "content": null } },
+        });
+        let keys = |whole| -> Vec<ObjectKey> {
+            contents_of(&full, whole)
+                .expect("contents")
+                .iter()
+                .map(|c| c.object_commitment)
+                .collect()
+        };
+        let sub = reference(b"sub").object_commitment;
+        assert_eq!(keys(false), vec![sub]);
+        assert_eq!(keys(true), vec![sub, reference(b"site").object_commitment]);
+        assert!(contents_of(&json!({ "content": "x" }), true).is_err());
     }
 
     #[test]

@@ -130,6 +130,7 @@ impl Session {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
+        let mut left = budget;
         for key in within_budget(&answer, budget) {
             let held = self.call(
                 "bud_storageGetObject",
@@ -137,7 +138,14 @@ impl Session {
             )?;
             let live = held.get("status").and_then(Value::as_str) == Some("live");
             let confirmed = held.get("custody_confirmed").and_then(Value::as_bool) == Some(true);
-            if live && confirmed {
+            if !(live && confirmed) {
+                continue;
+            }
+            // The index only claims a length; the record names the one that
+            // will be downloaded.
+            let len = self.record_of(&key)?.0.content_id.len;
+            if len <= left {
+                left -= len;
                 out.push(key);
             }
         }

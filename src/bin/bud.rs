@@ -1782,7 +1782,8 @@ enum BnsAction {
         /// stricter of it and its own.
         #[arg(long)]
         csp: Option<String>,
-        /// Delete the objects the previous manifest named and this one does not.
+        /// Delete the objects the previous manifest named and this one does
+        /// not. What the drive or another name of the wallet uses is kept.
         #[arg(long)]
         prune: bool,
         /// Seconds to wait for placements and blocks.
