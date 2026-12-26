@@ -373,6 +373,21 @@ console.log("a_page_plays_and_reads_twenty_four_at_once: ok");
 }
 console.log("a_worker_that_falls_is_replaced: ok");
 
+for (const { address, word, volume } of answers.links) {
+  // What the page of a link does, with the module alone and no wallet.
+  const sealed = new Uint8Array(Buffer.from(volume, "hex"));
+  const whole = `https://bud.example${address}`;
+  const inside = wasm.openLink(whole, sealed, word, 1);
+  assert.equal(inside.film, false);
+  const file = wasm.linkFile(inside.bytes);
+  assert.equal(file.name, "letter.txt");
+  assert.equal(Buffer.from(file.content).toString(), "dear friend");
+  if (word) assert.throws(() => wasm.openLink(whole, sealed, "another", 1), /does not open/);
+  assert.throws(() => wasm.openLink(whole.split("#")[0], sealed, word, 1), /key is missing/);
+}
+assert.equal(answers.links.length, 2);
+console.log("a_link_opens_in_a_browser_without_a_wallet: ok");
+
 {
   // Four segments and a 1 GiB file leave the module's memory the same size,
   // up to the page's rounding: what grows with the file is not in it.

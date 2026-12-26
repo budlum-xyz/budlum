@@ -11,6 +11,7 @@ use crate::shelf::{Found, Kit, Put};
 use bud_core::content_id::ContentKey;
 use bud_core::hash::hash_fields_bytes;
 use bud_core::hpke::{HpkeEnvelope, HpkeKeyPair};
+use bud_core::link::stretched;
 use bud_core::sealed_volume::{
     circle_tag, decode_items, item_kind, open, Class, Frame, Hash, SYMBOL,
 };
@@ -229,16 +230,6 @@ const SALT: usize = 16;
 /// Argon2id: 256 MiB, three passes, one lane.
 const MEMORY_KIB: u32 = 256 * 1_024;
 
-pub(crate) fn passphrase_key(passphrase: &str, salt: &[u8]) -> Option<Zeroizing<Hash>> {
-    let params = argon2::Params::new(MEMORY_KIB, 3, 1, Some(32)).ok()?;
-    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut key = Zeroizing::new([0; 32]);
-    argon
-        .hash_password_into(passphrase.as_bytes(), salt, &mut *key)
-        .ok()?;
-    Some(key)
-}
-
 /// The recovery sheet: the Data Root sealed under a passphrase, one scene
 /// that prints as one QR frame.
 ///
@@ -253,7 +244,7 @@ pub fn sheet(root: &DataRoot, passphrase: &str) -> Result<Vec<u8>, CircleError> 
     }
     let salt: [u8; SALT] = rand::random();
     let failed = || CircleError::State("the sheet does not seal".into());
-    let key = passphrase_key(passphrase, &salt).ok_or_else(failed)?;
+    let key = stretched(passphrase, &salt, MEMORY_KIB).ok_or_else(failed)?;
     let sealed = crate::keep::lock(&key, SHEET_TAG, &*root.to_bytes()).ok_or_else(failed)?;
     let mut out = b"BRS1".to_vec();
     out.extend_from_slice(&salt);
@@ -273,7 +264,7 @@ pub fn open_sheet(sheet: &[u8], passphrase: &str) -> Option<DataRoot> {
         return None;
     }
     let (salt, sealed) = body.strip_prefix(b"BRS1")?.split_at_checked(SALT)?;
-    let key = passphrase_key(passphrase, salt)?;
+    let key = stretched(passphrase, salt, MEMORY_KIB)?;
     let root = crate::keep::unlock(&key, SHEET_TAG, sealed)?;
     Some(DataRoot::from_bytes(root.as_slice().try_into().ok()?))
 }

@@ -22,6 +22,8 @@ hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
+# The passphrase of a link, for whoever writes or opens one.
+argon2 = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
 # Blind tickets. Its RFC 9380 interface takes digest 0.10.
 bls12_381 = { version = "0.9.0", features = ["experimental"] }
 sha2_010 = { package = "sha2", version = "0.10" }
@@ -51,6 +53,8 @@ tempfile = "3.10"
 default = ["zstd-c"]
 # The node's zstd encoder. Without it the pure-Rust one codes.
 zstd-c = ["bud-codec/zstd-c"]
+# Links for people without a wallet (`link`).
+link = ["dep:argon2"]
 # Items only tests reach, for the tests of the node that stand on them.
 testing = []
 

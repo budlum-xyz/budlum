@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use bud_circle::circle::{Circle, CircleError, New, AWAY_SECS, DELAY_SECS, LAST_TAGS};
-use bud_circle::link::{Given, Link};
+use bud_circle::link::{Given, Inside, Link, LinkError};
 use bud_circle::memory::{Lines, Network, TERM};
 use bud_circle::nft::{next_state, Handover, HandoverError};
 use bud_circle::recovery::{open_sheet, restore, sheet, RecoveryBox};
@@ -1000,33 +1000,55 @@ fn a_link_opens_one_file_and_no_other() {
     let mut net = network();
     let (one, two) = (Link::new(false, 0), Link::new(true, net.now + DAY));
     let first = net
-        .with(&M, |kit| one.write(kit, &given(), ""))
+        .with(&M, |kit| bud_circle::link::write(kit, &one, &given(), ""))
         .unwrap()
         .object;
     let second = net
-        .with(&M, |kit| two.write(kit, &given(), "a passphrase"))
+        .with(&M, |kit| {
+            bud_circle::link::write(kit, &two, &given(), "a passphrase")
+        })
         .unwrap()
         .object;
-    let play = |film: &[u8]| bud_circle::shelf::Machine::play(&M, film, &[]);
-    let volume = |o| net.volumes[o].bytes.clone();
+    let open = |link: &Link, object: &[u8; 32], passphrase: &str, now: u64| {
+        let items = match link.open(&net.volumes[object].bytes, passphrase, now)? {
+            Inside::Items(items) => items,
+            Inside::Film(film) => bud_circle::shelf::Machine::play(&M, &film, &[]).unwrap(),
+        };
+        bud_core::link::given(&items)
+    };
     let one = Link::parse(&format!("https://gate.example{}", one.path())).unwrap();
-    assert_eq!(
-        one.read(&volume(&first), "", net.now, play).unwrap(),
-        given()
-    );
-    assert!(one.read(&volume(&second), "", net.now, play).is_err());
+    assert_eq!(open(&one, &first, "", net.now), Ok(given()));
+    assert!(open(&one, &second, "", net.now).is_err());
     let two = Link::parse(&two.path()).unwrap();
     assert!(two.locked);
-    assert!(two.read(&volume(&second), "wrong", net.now, play).is_err());
+    assert!(open(&two, &second, "wrong", net.now).is_err());
+    assert_eq!(open(&two, &second, "a passphrase", net.now), Ok(given()));
     assert_eq!(
-        two.read(&volume(&second), "a passphrase", net.now, play)
-            .unwrap(),
-        given()
+        open(&two, &second, "a passphrase", net.now + 2 * DAY),
+        Err(LinkError::Ended)
     );
-    assert_eq!(
-        two.read(&volume(&second), "a passphrase", net.now + 2 * DAY, play),
-        Err(CircleError::Deleted)
-    );
+    // Its last day is part of the key: it cannot be taken off the address.
+    let longer = two.path().replace(&format!("p{:x}", two.until), "p0");
+    let longer = Link::parse(&longer).unwrap();
+    assert!(open(&longer, &second, "a passphrase", net.now + 2 * DAY).is_err());
+}
+
+#[test]
+fn a_revoked_link_opens_nothing() {
+    let mut net = network();
+    let link = Link::new(false, 0);
+    let object = net
+        .with(&M, |kit| bud_circle::link::write(kit, &link, &given(), ""))
+        .unwrap()
+        .object;
+    let find = |net: &mut Network| bud_circle::shelf::Shelf::find(net, &link.tag()).unwrap();
+    assert!(matches!(
+        find(&mut net),
+        bud_circle::shelf::Found::Volume(_)
+    ));
+    // Taking it back closes the volume; nobody renews it.
+    net.volumes.remove(&object);
+    assert_eq!(find(&mut net), bud_circle::shelf::Found::Lapsed);
 }
 
 #[test]

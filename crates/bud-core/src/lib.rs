@@ -47,6 +47,8 @@ pub mod ids;
 pub mod keys;
 pub mod lane;
 pub mod limits;
+#[cfg(feature = "link")]
+pub mod link;
 pub mod mailbox;
 pub mod meter;
 pub mod outer;

@@ -21,4 +21,3 @@ pub mod tree;
 
 pub use bud_core::sealed_volume::Hash;
 pub use circle::{Circle, CircleError};
-pub(crate) use recovery::passphrase_key as recovery_key;

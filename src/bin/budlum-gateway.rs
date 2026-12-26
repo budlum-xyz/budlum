@@ -71,9 +71,9 @@ use budlum_core::web_gateway::derived;
 use budlum_core::web_gateway::host::DEFAULT_GATEWAY_SUFFIX;
 use budlum_core::web_gateway::manifest::{RouteError as RouteErrorKind, SiteManifest};
 use budlum_core::web_gateway::object_views::{
-    machine_file, parse_object_view, qr_page, qr_script, route_host, HostRoute, ObjectView,
-    CONTENT_LENGTH_HEADER, FILM_PAGE_CSP, FRAMES_REPAIR, MACHINE_MODULE_PATH, QR_PAGE_CSP,
-    QR_SCRIPT_PATH, SOURCES_HEADER,
+    link_page, machine_file, parse_link_path, parse_object_view, qr_page, qr_script, route_host,
+    HostRoute, ObjectView, CLIENT_MODULE_PATH, CLIENT_SCRIPT_PATH, CONTENT_LENGTH_HEADER,
+    FILM_PAGE_CSP, FRAMES_REPAIR, MACHINE_MODULE_PATH, QR_PAGE_CSP, QR_SCRIPT_PATH, SOURCES_HEADER,
 };
 use budlum_core::web_gateway::policy::{
     content_headers_with_csp, own_page_headers, BlockList, LimitDecision, RateLimiter,
@@ -130,7 +130,8 @@ struct GatewayConfig {
     bud: Option<BudSourceConfig>,
     /// `bud_web.wasm`, the machine a page plays QR videos with
     /// (`crates/bud-web/build.sh`). Without it `/o/<object>/qr` draws the
-    /// frame stream of every object.
+    /// frame stream of every object. With the files of
+    /// `crates/bud-client/build-web.sh` beside it, `/c/<tag>` opens links.
     #[serde(default)]
     machine_module: Option<PathBuf>,
     /// How long a cached name resolution is trusted, in seconds.
@@ -309,6 +310,8 @@ struct GatewayState {
     objects: Option<Arc<BudRpcSource>>,
     /// The machine's module, for the page of a QR video.
     machine: Option<Bytes>,
+    /// The client's module and its script, for the page of a link.
+    client: Option<(Bytes, Bytes)>,
     streams: Arc<Semaphore>,
     /// Thumbnails being made.
     pictures: Semaphore,
@@ -1184,6 +1187,55 @@ impl BudRpcSource {
         }
     }
 
+    /// The sealed volume every configured node names under `tag`; `None` when
+    /// the tag is free, its object is no volume, or it stands no more.
+    fn link_volume(source: &Arc<Self>, tag: &[u8; 32]) -> Result<Option<ViewBody>, String> {
+        let mut agreed: Option<ObjectKey> = None;
+        for url in &source.endpoints {
+            let answer = source.call_rpc(
+                url,
+                "bud_storageGetCatalog",
+                &serde_json::json!([{ "tag": hex::encode(tag) }]),
+            )?;
+            let Some(object) = answer.get("object").and_then(serde_json::Value::as_str) else {
+                return Ok(None);
+            };
+            let object = hex32(object).map_err(|e| format!("{url}: {e}"))?;
+            if agreed.is_some_and(|seen| seen != object) {
+                return Err("the configured nodes disagree on the link".into());
+            }
+            agreed = Some(object);
+        }
+        let object = agreed.ok_or("no rpc endpoint is configured")?;
+        let Ok(record) = source.agreed_record(&object) else {
+            return Ok(None);
+        };
+        let len = record.object_len;
+        if usize::try_from(len)
+            .ok()
+            .and_then(budlum_core::bud::sealed_volume::Class::of_object)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let fetch = Self::segment_fetch(Arc::clone(source), &record)?;
+        let mut reader = VerifiedObjectReader::new(record, fetch).map_err(|e| format!("{e:?}"))?;
+        if !reader.header().map_err(|e| format!("{e:?}"))?.is_sealed() {
+            return Ok(None);
+        }
+        Ok(Some(ViewBody {
+            len,
+            write: Box::new(move |out| {
+                let wrote = std::io::copy(&mut reader, out).map_err(|e| e.to_string())?;
+                if wrote == len {
+                    Ok(())
+                } else {
+                    Err("the volume ended early".into())
+                }
+            }),
+        }))
+    }
+
     /// The QR video `commitment` stores, from its proven source symbols, and
     /// the objects it leans on in the chain's order. `None` for any other
     /// object, a sealed one included.
@@ -1977,6 +2029,22 @@ fn answer_object_view(
             return static_answer(&method, script, mime, FILM_PAGE_CSP);
         }
     }
+    if let Some((module, script)) = &state.client {
+        if path == CLIENT_MODULE_PATH {
+            return static_answer(&method, module.clone(), "application/wasm", FILM_PAGE_CSP);
+        }
+        if path == CLIENT_SCRIPT_PATH {
+            let mime = "text/javascript; charset=utf-8";
+            return static_answer(&method, script.clone(), mime, FILM_PAGE_CSP);
+        }
+        if let Some((tag, volume)) = parse_link_path(path) {
+            if volume {
+                return answer_link_volume(&method, state, &client, now, &tag);
+            }
+            let mime = "text/html; charset=utf-8";
+            return static_answer(&method, link_page(), mime, FILM_PAGE_CSP);
+        }
+    }
     let Some((commitment, view)) = parse_object_view(path) else {
         return plain(StatusCode::NOT_FOUND, "no such object view");
     };
@@ -2050,6 +2118,45 @@ fn answer_object_view(
         body,
         hex::encode(commitment),
     )
+}
+
+/// `GET /c/<tag>/volume`: the sealed volume that stands under a tag, as its
+/// symbols are proven. The gateway cannot open it.
+fn answer_link_volume(
+    method: &hyper::Method,
+    state: &GatewayState,
+    client: &str,
+    now: u64,
+    tag: &[u8; 32],
+) -> Response<BoxBody> {
+    let Some(objects) = state.objects.as_ref() else {
+        return plain(StatusCode::NOT_FOUND, "this gateway serves no object");
+    };
+    {
+        let mut fills = match state.fill_limiter.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if fills.check(client, now) == LimitDecision::Refused {
+            return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+        }
+    }
+    let body = match BudRpcSource::link_volume(objects, tag) {
+        Ok(Some(body)) => body,
+        Ok(None) => return plain(StatusCode::NOT_FOUND, "no volume stands under this link"),
+        Err(e) => {
+            tracing::debug!("a link's volume was refused: {e}");
+            return plain(StatusCode::BAD_GATEWAY, "content unavailable");
+        }
+    };
+    let mut headers = content_headers_with_csp("application/octet-stream", "no-store", None);
+    headers.push(("content-length".to_owned(), body.len.to_string()));
+    if method == hyper::Method::HEAD {
+        let mut response = Response::new(BoxBody::from(Bytes::new()));
+        apply_headers(&mut response, headers);
+        return response;
+    }
+    stream_answer(state, StatusCode::OK, headers, body, "a link".to_owned())
 }
 
 /// How long making a thumbnail may take, its content's collection included.
@@ -2600,6 +2707,14 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
             }
         })
         .transpose()?;
+    let client = config.machine_module.as_ref().and_then(|path| {
+        let read = |name: &str| std::fs::read(path.with_file_name(name)).ok();
+        let module = read("bud_client_bg.wasm").filter(|m| m.starts_with(b"\0asm"))?;
+        Some((Bytes::from(module), Bytes::from(read("bud_client.js")?)))
+    });
+    if client.is_none() {
+        tracing::info!("no client module beside the machine's: links are not opened here");
+    }
     let pinned = checkpoint_table(&config.checkpoints)?;
     let followed = config
         .checkpoints_file
@@ -2622,6 +2737,7 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
         content,
         objects,
         machine,
+        client,
         streams: Arc::new(Semaphore::new(MAX_STREAMS)),
         pictures: Semaphore::new(2),
         blocklist,

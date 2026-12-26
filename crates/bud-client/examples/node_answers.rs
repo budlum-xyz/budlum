@@ -33,8 +33,46 @@ fn main() {
         .collect();
     println!(
         "{}",
-        json!({ "plans": plans, "records": records, "films": films() })
+        json!({ "plans": plans, "records": records, "films": films(), "links": links() })
     );
+}
+
+/// Two links and the sealed volumes they lead to, one with a passphrase.
+fn links() -> Vec<Value> {
+    use bud_core::content_id::ContentId;
+    use bud_core::link::Link;
+    use bud_core::sealed_volume::{encode_items, item_kind, seal, Class, Frame, Item};
+    ["", "a passphrase"]
+        .into_iter()
+        .map(|word| {
+            let link = Link::new(!word.is_empty(), 0);
+            let body = b"dear friend".to_vec();
+            let items = encode_items(&[Item {
+                slot: 7,
+                salt: [1; 16],
+                kind: item_kind::FILE,
+                part: 0,
+                parts: 1,
+                digest: ContentId::public(&body).digest,
+                content_len: body.len() as u64,
+                owner: [2; 32],
+                owner_blind: [3; 16],
+                meta: br#"{"name":"letter.txt","kind":"text/plain"}"#.to_vec(),
+                body,
+            }]);
+            let frame = Frame {
+                volume_no: 1,
+                blind: [4; 32],
+                refs: Vec::new(),
+                codec: 0,
+                raw_len: items.len() as u64,
+                payload: items,
+            };
+            let key = link.key(word).unwrap();
+            let volume = seal(Class::S, &frame.encode(), &key, &[5; 32]).unwrap();
+            json!({ "address": link.path(), "word": word, "volume": hex::encode(volume) })
+        })
+        .collect()
 }
 
 /// The videos this processor's own build writes: a page writes the same

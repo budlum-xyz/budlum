@@ -11,6 +11,9 @@
 //!   the content from the scenes it drew. Any other object it draws as its
 //!   frame stream; [`QR_SCRIPT_PATH`] is that script. The server draws no
 //!   picture and runs no machine.
+//! - `GET /c/<tag>`: the page of a link. The key stands behind `#` and stays
+//!   in the browser; the page fetches `GET /c/<tag>/volume`, the sealed
+//!   bytes of whatever stands under the tag, and opens them itself.
 //!
 //! `bud` is a reserved label: the registry sells it to no one but the
 //! primary seller and [`super::host::parse_host`] never resolves it, so no
@@ -29,6 +32,15 @@ const OBJECT_HOST_LABEL: &str = "bud";
 
 /// Where an object's views start: `/o/<commitment>/<view>`.
 const OBJECT_VIEW_PREFIX: &str = "/o/";
+
+/// Where a link starts: `/c/<tag>`.
+const LINK_PREFIX: &str = "/c/";
+
+/// The client's module, which `crates/bud-client/build-web.sh` writes beside
+/// the machine's: it opens a link's volume in the browser.
+pub const CLIENT_MODULE_PATH: &str = "/machine/bud_client_bg.wasm";
+/// The script that runs it, from the same build.
+pub const CLIENT_SCRIPT_PATH: &str = "/machine/bud_client.js";
 
 /// The canvas page's script, the same for every object.
 pub const QR_SCRIPT_PATH: &str = "/qr.js";
@@ -70,8 +82,42 @@ pub fn machine_file(path: &str) -> Option<&'static str> {
             include_str!("../../crates/bud-client/js/machine-worker.js")
         }
         "/machine/page.js" => include_str!("film_page.js"),
+        "/machine/link.js" => include_str!("link_page.js"),
         _ => return None,
     })
+}
+
+/// The tag a `/c/<tag>` or `/c/<tag>/volume` path names, and whether it
+/// asks for the volume.
+#[must_use]
+pub fn parse_link_path(path: &str) -> Option<([u8; 32], bool)> {
+    let rest = path.strip_prefix(LINK_PREFIX)?;
+    let (tag, volume) = match rest.split_once('/') {
+        Some((tag, "volume")) => (tag, true),
+        Some(_) => return None,
+        None => (rest, false),
+    };
+    let mut out = [0; 32];
+    hex::decode_to_slice(tag, &mut out).ok()?;
+    Some((out, volume))
+}
+
+/// The page of a link, the same bytes for every one of them.
+#[must_use]
+pub const fn link_page() -> &'static str {
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+     <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
+     <meta name=\"robots\" content=\"noindex\">\n\
+     <title>A file for you</title>\n</head>\n<body>\n\
+     <p id=\"status\" role=\"status\">opening the link</p>\n\
+     <form id=\"ask\" hidden><label>Passphrase \
+     <input id=\"passphrase\" type=\"password\" autocomplete=\"off\"></label> \
+     <button>Open</button></form>\n\
+     <p><a id=\"save\" hidden>Save the file</a></p>\n\
+     <p>The file opens on this device. This gateway sees that somebody asked \
+     for the link, and nothing of what is in it. Whoever has saved the file \
+     keeps it when the link is taken back.</p>\n\
+     <script type=\"module\" src=\"/machine/link.js\"></script>\n</body>\n</html>\n"
 }
 
 /// What a host is to the gateway.
@@ -298,11 +344,15 @@ mod tests {
         assert!(page.contains("src=\"/machine/page.js\""));
         assert!(!page.contains("<img") && !page.contains("style"));
         // Every script it reaches is served, and each names only the others.
-        for path in ["desk", "film", "machine", "machine-worker", "page"] {
+        for path in ["desk", "film", "machine", "machine-worker", "page", "link"] {
             let script = machine_file(&format!("/machine/{path}.js")).unwrap();
             for part in script.split("from \"").skip(1) {
                 let name = part.split('"').next().unwrap_or_default();
                 let name = name.strip_prefix("./").unwrap();
+                if CLIENT_SCRIPT_PATH.ends_with(name) {
+                    // The build's own, served from where the module lies.
+                    continue;
+                }
                 assert!(
                     machine_file(&format!("/machine/{name}")).is_some(),
                     "{name}"
@@ -323,5 +373,28 @@ mod tests {
             FILM_PAGE_CSP,
         );
         assert!(own.iter().any(|(_, v)| v == FILM_PAGE_CSP));
+    }
+
+    #[test]
+    fn a_link_page_is_one_page_and_asks_for_the_volume_by_its_tag() {
+        let tag = "ab".repeat(32);
+        assert_eq!(
+            parse_link_path(&format!("/c/{tag}")),
+            Some(([0xab; 32], false))
+        );
+        assert_eq!(
+            parse_link_path(&format!("/c/{tag}/volume")),
+            Some(([0xab; 32], true))
+        );
+        for bad in ["/c/", "/c/ab", "/o/", &format!("/c/{tag}/x")] {
+            assert_eq!(parse_link_path(bad), None, "{bad}");
+        }
+        assert!(link_page().contains("src=\"/machine/link.js\""));
+        let script = machine_file("/machine/link.js").unwrap();
+        // The key is read from the address and goes into the module alone:
+        // the one request the page makes names the path.
+        assert_eq!(script.matches("fetch(").count(), 1);
+        assert!(script.contains("fetch(`${location.pathname}/volume`)"));
+        assert!(!script.contains("innerHTML"));
     }
 }

@@ -454,3 +454,86 @@ pub async fn read_range(
     .await
     .map_err(|e| thrown(&e))
 }
+
+/// What an opened link holds: the items of its volume, or the QR video that
+/// plays back into them.
+#[wasm_bindgen]
+pub struct LinkInside {
+    film: bool,
+    bytes: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl LinkInside {
+    /// Whether the bytes are a QR video.
+    #[wasm_bindgen(getter)]
+    pub fn film(&self) -> bool {
+        self.film
+    }
+
+    /// The bytes.
+    #[wasm_bindgen(getter)]
+    pub fn bytes(&self) -> Vec<u8> {
+        self.bytes.clone()
+    }
+}
+
+/// The file a link leads to.
+#[wasm_bindgen]
+pub struct LinkFile(bud_core::link::Given);
+
+#[wasm_bindgen]
+impl LinkFile {
+    /// Its name.
+    #[wasm_bindgen(getter)]
+    pub fn name(&self) -> String {
+        self.0.name.clone()
+    }
+
+    /// Its media type, as its giver named it.
+    #[wasm_bindgen(getter)]
+    pub fn kind(&self) -> String {
+        self.0.kind.clone()
+    }
+
+    /// Its bytes.
+    #[wasm_bindgen(getter)]
+    pub fn content(&self) -> Vec<u8> {
+        self.0.content.clone()
+    }
+}
+
+/// Open the sealed volume of the link in `address` at `now`, in seconds.
+///
+/// # Errors
+///
+/// Why it stays closed, as a JavaScript `Error`.
+#[wasm_bindgen(js_name = openLink)]
+pub fn open_link(
+    address: &str,
+    volume: &[u8],
+    passphrase: &str,
+    now: f64,
+) -> Result<LinkInside, JsValue> {
+    let link = bud_core::link::Link::parse(address)
+        .ok_or_else(|| refused("this is no whole link: its key is missing"))?;
+    let inside = link
+        .open(volume, passphrase, whole(now)?)
+        .map_err(|e| refused(&e.to_string()))?;
+    Ok(match inside {
+        bud_core::link::Inside::Items(bytes) => LinkInside { film: false, bytes },
+        bud_core::link::Inside::Film(bytes) => LinkInside { film: true, bytes },
+    })
+}
+
+/// The file in the items of an opened link.
+///
+/// # Errors
+///
+/// The items hold no single file, as a JavaScript `Error`.
+#[wasm_bindgen(js_name = linkFile)]
+pub fn link_file(items: &[u8]) -> Result<LinkFile, JsValue> {
+    bud_core::link::given(items)
+        .map(LinkFile)
+        .map_err(|e| refused(&e.to_string()))
+}
