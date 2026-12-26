@@ -578,3 +578,39 @@ evidence = "self_shrinking_network_is_open_on_testnet"
 id = "bud_client"
 state = "open"
 evidence = "bud_client_is_open_on_testnet"
+
+[[feature]]
+id = "sealed_volumes"
+state = "open"
+evidence = "sealed_volumes_is_open_on_testnet"
+gates = [
+    "spent_tickets_never_exceed_sold_ones",
+    "a_ticket_is_spent_only_by_the_owner_it_names",
+    "two_records_of_one_class_differ_only_in_random_fields",
+    "a_sealed_nft_moves_once_per_address",
+    "a_private_month_leaves_only_volumes_on_chain",
+]
+
+[[feature]]
+id = "data_lanes"
+state = "open"
+evidence = "data_lanes_is_open_on_testnet"
+gates = [
+    "a_block_carries_thirteen_thousand_words",
+    "a_pruned_node_replays_without_the_words",
+    "a_false_key_costs_the_sender_its_connection",
+    "a_receipt_outlives_the_pruned_block",
+    "a_thousand_devices_live_a_day_without_a_transaction",
+]
+
+[[feature]]
+id = "relayed_questions"
+state = "open"
+evidence = "relayed_questions_is_open_on_testnet"
+gates = [
+    "the_relay_sees_no_object_and_the_server_sees_no_reader",
+    "an_upload_hides_its_sender_from_the_server",
+    "a_sealed_object_leaves_no_access_times",
+    "an_envelope_waits_thirty_days_for_an_absent_device",
+    "a_report_the_volume_does_not_hold_is_not_kept",
+]

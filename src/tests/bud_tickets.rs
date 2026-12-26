@@ -1,7 +1,7 @@
 //! Blind tickets and what they pay for: sealed volumes, their NFTs, and the
 //! bytes a relay carries.
 
-use super::bud_lanes::{act, block, keys, name, network, opening, Board, EPOCH};
+use super::bud_lanes::{act, block, keys, name, network, opening, word, Board, EPOCH};
 use crate::bud::lane::{renewal_id, Act, Chain, Hash, LaneSection, Message, VolumeRecord};
 use crate::bud::registry::{BudRegistry, RegistryError};
 use crate::bud::sealed_volume::{
@@ -660,4 +660,64 @@ fn a_block_of_a_ticket_the_board_did_not_sign_is_refused_whole() {
         &super::bud_lanes::place(5)
     )
     .is_err());
+}
+
+/// The testnet's own genesis file, as a node starts with it.
+fn testnet_params() -> crate::bud::params::BudParams {
+    let genesis: crate::chain::genesis::GenesisConfig =
+        serde_json::from_str(include_str!("../../config/testnet-genesis.json")).unwrap();
+    genesis.bud_params()
+}
+
+#[test]
+fn sealed_volumes_is_open_on_testnet() {
+    let params = testnet_params();
+    assert!(params.sealed_tickets_at(0) && params.sealed_moves_at(0));
+    // A ticket bought in the open, a volume of an owner without an account,
+    // and its NFT moved by one hash.
+    let (mut state, mut board) = network();
+    state.bud.set_params(params);
+    let registers = Act::Register(record(31));
+    let (number, chain, id) = opened(&mut state, &mut board, (Ticket::S, 31, 9), &registers, 5);
+    let acts = vec![act(number, &chain, 1, registers)];
+    let (section, _) = block(&mut state, 9, acts, Vec::new());
+    assert_eq!(section.body.len(), 1);
+    assert_eq!(state.bud.object(&record(31).commitment).unwrap().owner, id);
+}
+
+#[test]
+fn data_lanes_is_open_on_testnet() {
+    let params = testnet_params();
+    assert!(params.data_lanes_at(0) && params.lane_owners_at(0));
+    let (mut state, mut board) = network();
+    state.bud.set_params(params);
+    let (chain, id) = keys(Ticket::Lane, 32, 9);
+    let shown = board.sell(&mut state.bud, Ticket::Lane, &[id])[0];
+    let open = opening(32, &chain, &shown, b"the first hour");
+    block(&mut state, 5, vec![open], Vec::new());
+    let number = state.lanes.number(&id).unwrap();
+    let said = word(number, &chain, 1, b"the second hour");
+    let (section, roots) = block(&mut state, 9, Vec::new(), vec![said]);
+    assert_eq!(section.words, Some(vec![said]));
+    assert!(section.matches(&roots));
+}
+
+#[test]
+fn relayed_questions_is_open_on_testnet() {
+    use crate::bud::relayed::METHODS;
+    let served: Vec<&str> = crate::bud::rpc::BUD_RPC_METHODS
+        .iter()
+        .chain(crate::bud::lane::rpc::LANE_METHODS)
+        .copied()
+        .collect();
+    // What a person asks through a relay is what the door of every node
+    // answers, and three things only the node behind the relay does.
+    for method in METHODS {
+        let by_the_node = ["bud_mailboxWait", "bud_boardRelease", "bud_reportContent"];
+        let alone = ["bud_publicDigestPrefix", "bud_sealedMove"];
+        assert!(
+            served.contains(method) || by_the_node.contains(method) || alone.contains(method),
+            "{method} is answered by nobody"
+        );
+    }
 }
