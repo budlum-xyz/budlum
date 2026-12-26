@@ -82,6 +82,10 @@ pub fn build_symbol_range_response(
 /// segment root's `segment_path` to the record's segments root, so a reader
 /// checks them against consensus without the per-segment root on chain.
 ///
+/// Convenience: what a holder answers, for the readers' tests in
+/// `src/tests/bud_custody_acceptance.rs`; an upload cuts its shares with
+/// `Cutter`, which keeps the tree.
+///
 /// # Errors
 ///
 /// [`SymbolProtocolError::InvalidSymbolCount`] if `req.count` is outside `1..=64`.

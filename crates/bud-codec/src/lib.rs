@@ -341,7 +341,7 @@ fn window_for(len: usize, ceiling: u32) -> u32 {
 /// Encode with zstd. `long_range` turns on long distance matching and the
 /// fixed window: the stored candidate uses it, the quick probe does not. The
 /// encoder is told the source length, so it sizes its tables by the input.
-pub(crate) fn zstd_encode(
+fn zstd_encode(
     content: &[u8],
     level: i32,
     long_range: bool,
