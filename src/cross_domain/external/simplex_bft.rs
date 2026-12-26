@@ -291,7 +291,8 @@ pub enum SimplexSlashingProof {
 pub struct VerifiedSimplexSlash {
     /// Canonical domain-separated digest of the proven safety fault.
     pub evidence_digest: Hash32,
-    /// Reported block height of the safety violation.
+    /// Block height the submitter names. The votes sign the view, not the
+    /// height, so nothing here is keyed by it.
     pub fault_height: u64,
     /// Sorted unique Ed25519 keys of proven equivocating validators.
     pub offenders: Vec<[u8; 32]>,
@@ -301,7 +302,7 @@ pub struct VerifiedSimplexSlash {
 
 /// Canonical commitment hash over an ordered validator committee for `epoch`.
 #[must_use]
-pub fn simplex_committee_hash(
+pub(crate) fn simplex_committee_hash(
     network: &str,
     epoch: u64,
     validators: &[SimplexValidator],
@@ -334,7 +335,12 @@ pub fn simplex_committee_hash(
 
 /// Canonical signing root for first-round `Notarize(epoch, view, block_digest)`.
 #[must_use]
-pub fn notarize_sign_bytes(network: &str, epoch: u64, view: u64, block_digest: &Hash32) -> Hash32 {
+pub(crate) fn notarize_sign_bytes(
+    network: &str,
+    epoch: u64,
+    view: u64,
+    block_digest: &Hash32,
+) -> Hash32 {
     crate::core::hash::hash_fields_bytes(&[
         b"BDLM_SIMPLEX_NOTARIZE_V1",
         network.as_bytes(),
@@ -346,7 +352,12 @@ pub fn notarize_sign_bytes(network: &str, epoch: u64, view: u64, block_digest: &
 
 /// Canonical signing root for second-round `Finalize(epoch, view, block_digest)`.
 #[must_use]
-pub fn finalize_sign_bytes(network: &str, epoch: u64, view: u64, block_digest: &Hash32) -> Hash32 {
+pub(crate) fn finalize_sign_bytes(
+    network: &str,
+    epoch: u64,
+    view: u64,
+    block_digest: &Hash32,
+) -> Hash32 {
     crate::core::hash::hash_fields_bytes(&[
         b"BDLM_SIMPLEX_FINALIZE_V1",
         network.as_bytes(),
@@ -358,7 +369,7 @@ pub fn finalize_sign_bytes(network: &str, epoch: u64, view: u64, block_digest: &
 
 /// Canonical signing root for stalled-view `Skip(epoch, view)`.
 #[must_use]
-pub fn skip_sign_bytes(network: &str, epoch: u64, view: u64) -> Hash32 {
+pub(crate) fn skip_sign_bytes(network: &str, epoch: u64, view: u64) -> Hash32 {
     crate::core::hash::hash_fields_bytes(&[
         b"BDLM_SIMPLEX_SKIP_V1",
         network.as_bytes(),
@@ -369,7 +380,7 @@ pub fn skip_sign_bytes(network: &str, epoch: u64, view: u64) -> Hash32 {
 
 /// Canonical signing root for `MonadBFT` `NoEndorsementCertificate`.
 #[must_use]
-pub fn nec_sign_bytes(
+pub(crate) fn nec_sign_bytes(
     network: &str,
     epoch: u64,
     from_view: u64,
@@ -388,13 +399,13 @@ pub fn nec_sign_bytes(
 
 /// Encode a [`SimplexBftEvidence`] bundle with its 8-byte magic header.
 ///
-/// WIRING: used by Simplex/`MonadBFT` relayers and
-/// [`crate::cross_domain::economic_guard`] verification tests.
-///
 /// # Errors
 ///
 /// Returns [`AdapterError::Malformed`] when serialization fails or exceeds the
 /// payload byte ceiling.
+///
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 pub fn encode_simplex_evidence(bundle: &SimplexBftEvidence) -> Result<Vec<u8>, AdapterError> {
     let body = bincode::serialize(bundle).map_err(|e| AdapterError::Malformed {
         offset: 0,
@@ -454,10 +465,6 @@ fn decode_simplex_evidence(payload: &[u8]) -> Result<SimplexBftEvidence, Adapter
         });
     }
     Ok(decoded)
-}
-
-const fn min_simplex_supermajority(total: u128) -> u128 {
-    (total.saturating_mul(2) / 3).saturating_add(1)
 }
 
 type IndexedSimplexSet<'a> = BTreeMap<[u8; 32], (u64, &'a [u8])>;
@@ -582,7 +589,7 @@ fn verify_simplex_quorum(
                     rule: format!("{label} signed stake overflow"),
                 })?;
     }
-    let required = min_simplex_supermajority(total_weight);
+    let required = crate::consensus::quorum_math::strict_two_thirds_threshold(total_weight);
     if signed < required {
         return Err(AdapterError::ConsensusRule {
             rule: format!("{label} signed stake {signed} below required >2/3 threshold {required}"),
@@ -678,7 +685,6 @@ pub fn verify_simplex_slashing(
             }
             let epoch_le = epoch.to_le_bytes();
             let view_le = view.to_le_bytes();
-            let height_le = height.to_le_bytes();
             let (lo_block, hi_block) = if block_digest_a <= block_digest_b {
                 (block_digest_a, block_digest_b)
             } else {
@@ -693,7 +699,6 @@ pub fn verify_simplex_slashing(
             fields.push(network.as_bytes());
             fields.push(&epoch_le);
             fields.push(&view_le);
-            fields.push(&height_le);
             fields.push(lo_block);
             fields.push(hi_block);
             fields.push(&count_le);
@@ -745,7 +750,6 @@ pub fn verify_simplex_slashing(
             }
             let epoch_le = epoch.to_le_bytes();
             let view_le = view.to_le_bytes();
-            let height_le = height.to_le_bytes();
             let count_le = u64::try_from(offenders.len())
                 .unwrap_or(u64::MAX)
                 .to_le_bytes();
@@ -755,7 +759,6 @@ pub fn verify_simplex_slashing(
             fields.push(network.as_bytes());
             fields.push(&epoch_le);
             fields.push(&view_le);
-            fields.push(&height_le);
             fields.push(block_digest);
             fields.push(&count_le);
             for pk in &offenders {
@@ -1117,7 +1120,8 @@ impl SimplexBftAdapter {
             return Err(AdapterError::UnslashableBacking);
         }
         let min_signed = notarize_signers.min(finalize_signers);
-        let required_weight = min_simplex_supermajority(active_total);
+        let required_weight =
+            crate::consensus::quorum_math::strict_two_thirds_threshold(active_total);
         let shift = 128u32
             .saturating_sub(active_total.leading_zeros())
             .saturating_sub(64);
@@ -1271,7 +1275,7 @@ impl ExternalFinalityAdapter for SimplexBftAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::selftest::admit_observed;
     use crate::cross_domain::external::spec::SecurityBacking;
@@ -1414,7 +1418,7 @@ mod tests {
     #[test]
     fn simplex_bft_admits_fault_probes_and_verifies_nec_and_epoch_rotation() {
         let (vals, pinned, _, raw) = build_gap_fixture();
-        let adapter = SimplexBftAdapter::new(NET, Some(pinned.clone())).with_golden(raw.clone());
+        let adapter = SimplexBftAdapter::new(NET, Some(pinned)).with_golden(raw.clone());
         let policy = VerificationPolicy {
             min_depth: 1,
             max_age: 500,
@@ -1546,7 +1550,7 @@ mod tests {
         // 1. Missing intermediate skip certificate -> ConsensusRule.
         let mut missing_skip = bundle.clone();
         missing_skip.skip_certs.pop();
-        let mut r = raw.clone();
+        let mut r = raw;
         r.payload = encode_simplex_evidence(&missing_skip).unwrap();
         let err = adapter
             .verify(&r, &policy)
@@ -1638,5 +1642,25 @@ mod tests {
             &raw,
             bundle.block.parent_hash,
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (_, pinned, _, golden) = build_gap_fixture();
+        let policy = VerificationPolicy {
+            min_depth: 1,
+            require_declared_match: true,
+            max_age: 500,
+            now: 1_600,
+            require_slashable: false,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::SimplexBft {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

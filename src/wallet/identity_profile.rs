@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub const MAX_PASSPORT_EVIDENCE_ITEMS: usize = 64;
+pub(crate) const MAX_PASSPORT_EVIDENCE_ITEMS: usize = 64;
 
 /// Performs the requested operation.
 ///
@@ -128,7 +128,7 @@ pub struct IdentitySocialSummary {
 
 impl IdentitySocialSummary {
     #[must_use]
-    pub fn from_records(records: &BTreeMap<String, String>) -> Self {
+    fn from_records(records: &BTreeMap<String, String>) -> Self {
         Self {
             avatar: records.get("avatar").cloned(),
             bio: records.get("bio").cloned(),
@@ -212,7 +212,7 @@ impl DwebPassportProfile {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn validate_public(&self) -> Result<(), String> {
+    pub(crate) fn validate_public(&self) -> Result<(), String> {
         validate_passport_name(&self.name)?;
         if let Some(primary) = &self.primary_name {
             if !BnsRegistry::is_valid_name(primary) {
@@ -268,7 +268,10 @@ impl PassportProofBundle {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn validate_against_profile(&self, profile: &DwebPassportProfile) -> Result<(), String> {
+    pub(crate) fn validate_against_profile(
+        &self,
+        profile: &DwebPassportProfile,
+    ) -> Result<(), String> {
         profile.validate_public()?;
         validate_passport_name(&self.name)?;
         if self.name != profile.name || self.exists != profile.exists || self.owner != profile.owner
@@ -324,7 +327,7 @@ fn warning_hash(warning: &Option<String>) -> Option<[u8; 32]> {
 }
 
 #[must_use]
-pub fn build_passport_proof_bundle(
+pub(crate) fn build_passport_proof_bundle(
     profile: &DwebPassportProfile,
     generated_at_block: u64,
 ) -> PassportProofBundle {
@@ -846,13 +849,13 @@ fn evaluate_bns_evidence(
 /// Registered PQ-hybrid signing context for identity-to-address ownership
 /// binding. The signing facade refuses any context outside the registry, so
 /// the binding digest keeps its own domain tag below.
-pub const IDENTITY_ADDR_LINK_CTX: &[u8] = crate::crypto::ctx::IDENTITY_ADDR_LINK_V1;
+pub(crate) const IDENTITY_ADDR_LINK_CTX: &[u8] = crate::crypto::ctx::IDENTITY_ADDR_LINK_V1;
 
 /// Domain separation tag of the ownership binding digest.
 const IDENTITY_ADDR_LINK_TAG: &[u8] = b"BDLM_IDENTITY_ADDR_LINK_V1";
 
 /// Domain separation tag for external-domain identity / attestation Merkle proofs.
-pub const IDENTITY_EXT_ATTEST_TAG: &[u8] = b"BDLM_IDENTITY_EXT_ATTEST_V1";
+const IDENTITY_EXT_ATTEST_TAG: &[u8] = b"BDLM_IDENTITY_EXT_ATTEST_V1";
 
 /// Claim that a Budlum identity (`subject_name`, e.g. `alice.bud`) controls an
 /// address or holds an attestation on `target_domain`.
@@ -891,10 +894,11 @@ pub enum AccountOwnershipProof {
     /// Unproven text record (e.g., raw `addr.eth` / `addr.sol` record without
     /// cryptographic ownership proof). Always evaluates to `Unverified`.
     UnprovenTextRecord,
-    /// An account policy signature by the keys that open the Budlum address
-    /// (`PolicyKeys::opening_address() == linked_address_bytes`): Ed25519,
-    /// ML-DSA-87 and the opening device's hash key, all required.
+    /// A `FULL` account policy witness by the policy that opens the Budlum
+    /// address (`PolicyOpening::address() == linked_address_bytes`), bound to
+    /// `chain_id`: every leg the policy names, all required.
     BudlumPolicySignature {
+        chain_id: u64,
         policy_keys: Vec<u8>,
         signature: Vec<u8>,
     },
@@ -912,10 +916,8 @@ pub enum AccountOwnershipProof {
 
 /// Compute the deterministic Merkle leaf anchoring an external-domain identity
 /// or attestation claim inside `domain_id`'s finalized state root.
-///
-/// Convenience: shared by external-domain attestation provers and profile verifiers.
 #[must_use]
-pub fn external_attestation_leaf(
+pub(crate) fn external_attestation_leaf(
     claim: &LinkedAccountClaim,
     attestation_digest: &[u8; 32],
 ) -> [u8; 32] {
@@ -956,11 +958,13 @@ pub fn build_external_attestation_proof(
 /// - Invalid `subject_name`, `account_label`, or empty `linked_address_bytes` -> `Unverified`.
 /// - [`AccountOwnershipProof::UnprovenTextRecord`] -> ALWAYS `Unverified`.
 /// - [`AccountOwnershipProof::BudlumPolicySignature`] -> `Verified` only when
-///   `linked_address_bytes` equals the Address V4 the policy keys open AND
-///   `auth_policy::verify` succeeds over `claim.binding_digest()`.
+///   `linked_address_bytes` equals the Address V5 the opening derives AND
+///   the `FULL` witness verifies over `claim.binding_digest()`.
 /// - [`AccountOwnershipProof::ExternalDomainAttestation`] -> `Verified` only when
-///   `domain_id == claim.target_domain`, `finalized_state_root` and
-///   `attestation_digest` are non-zero, and the Merkle inclusion proof verifies.
+///   `domain_id == claim.target_domain`, `attestation_digest` is non-zero,
+///   `finalized_state_root` is the root the caller holds for that domain in
+///   `finalized_roots`, and the Merkle inclusion proof verifies. The root in
+///   the proof is the prover's word: anyone can build a tree over any claim.
 ///
 /// Convenience: ensures identity profiles only mark linked accounts and
 /// cross-chain attestations as `Verified` when backed by cryptographic proof.
@@ -969,6 +973,7 @@ pub fn evaluate_linked_account_evidence(
     claim: &LinkedAccountClaim,
     proof: &AccountOwnershipProof,
     registry: &crate::crypto::scheme::SchemeStatusRegistry,
+    finalized_roots: &std::collections::BTreeMap<u32, [u8; 32]>,
 ) -> EvidenceCard {
     let subject = format!("linked:{}", claim.account_label);
     if validate_passport_name(&claim.subject_name).is_err()
@@ -997,6 +1002,7 @@ pub fn evaluate_linked_account_evidence(
             ),
         },
         AccountOwnershipProof::BudlumPolicySignature {
+            chain_id,
             policy_keys,
             signature,
         } => {
@@ -1007,22 +1013,21 @@ pub fn evaluate_linked_account_evidence(
                 root: None,
                 warning: Some(warning.into()),
             };
-            let Ok(keys) = crate::crypto::auth_policy::PolicyKeys::decode(policy_keys) else {
+            let Ok(opening) = crate::crypto::auth_policy::PolicyOpening::decode(policy_keys)
+            else {
                 return refuse("Malformed policy keys");
             };
-            if claim.linked_address_bytes.as_slice() != keys.opening_address().as_slice() {
+            if claim.linked_address_bytes.as_slice() != opening.address().as_slice() {
                 return refuse("Policy keys do not open the claimed linked address");
             }
-            let Ok(sig) = crate::crypto::auth_policy::PolicySignature::decode(signature) else {
-                return refuse("Malformed policy signature");
-            };
             let digest = claim.binding_digest();
-            if crate::crypto::auth_policy::verify_in(
+            if crate::crypto::auth_policy::verify_opening_statement(
                 registry,
-                &keys,
+                policy_keys,
                 IDENTITY_ADDR_LINK_CTX,
+                *chain_id,
                 &digest,
-                &sig,
+                signature,
             )
             .is_err()
             {
@@ -1056,6 +1061,17 @@ pub fn evaluate_linked_account_evidence(
                     warning: Some(
                         "External domain attestation domain mismatch or zero commitment root"
                             .into(),
+                    ),
+                };
+            }
+            if finalized_roots.get(domain_id) != Some(finalized_state_root) {
+                return EvidenceCard {
+                    subject,
+                    status: EvidenceStatus::Unverified,
+                    source: "External domain attestation".into(),
+                    root: Some(hex32(finalized_state_root)),
+                    warning: Some(
+                        "External domain root is not one this verifier knows as finalized".into(),
                     ),
                 };
             }
@@ -1171,7 +1187,7 @@ mod tests {
         let profile = build_passport_profile("missing.bud".into(), None, None, &[], &[], &[]);
         let bundle = try_build_passport_proof_bundle(&profile, 77).unwrap();
         assert!(bundle.validate_against_profile(&profile).is_ok());
-        let mut tampered = bundle.clone();
+        let mut tampered = bundle;
         tampered.generated_at_block = 78;
         assert!(tampered.validate_against_profile(&profile).is_err());
     }

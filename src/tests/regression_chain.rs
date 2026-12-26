@@ -152,34 +152,18 @@ fn state_update_is_retired_for_every_sender() {
     assert_eq!(node.state.get_nonce(&victim), 0, "victim nonce untouched");
 }
 
-/// The block producer executes every candidate transaction against a
-/// disposable copy and publishes it only on success, so a transaction that
-/// fails halfway cannot leave partial writes in the selection prefix.
-/// Source-level lock (the failing-halfway fixture needs a bespoke executor
-/// arm). The nonce gap this comment used to call open is closed:
-/// `apply_block_candidate_checked` runs `check_block_transaction_nonce`
-/// before every transaction, and that check demands exact equality with the
-/// account nonce (`invalid_nonce`). The signature side stays where it was,
-/// in the admission gate, because a pruned witness is trusted by the
-/// validators that finalized the segment and the state root still checks the
-/// execution.
+/// The block producer executes candidate transactions through
+/// `chain::block_selection`, which undoes a refused one
+/// (`a_refused_transaction_leaves_nothing_behind` proves that): executing one
+/// beside it would leave its partial writes in the selection.
 #[test]
-fn producer_executes_on_a_disposable_candidate_state() {
+fn producer_executes_candidates_through_the_selection_alone() {
     let src = production_part(include_str!("../chain/blockchain.rs"));
     let body = fn_body(src, "fn collect_block_transactions(");
-    let clone_at = body
-        .find("let mut candidate_state = temp_state.clone();")
-        .expect("candidate copy");
-    let apply_at = body
-        .find("Executor::apply_transaction_checked(&mut candidate_state, tx)")
-        .expect("apply on the candidate, not on temp_state");
-    let publish_at = body
-        .find("temp_state = candidate_state;")
-        .expect("publish only after success");
-    assert!(clone_at < apply_at && apply_at < publish_at);
+    assert!(body.contains("selection.execute("));
     assert!(
-        !body.contains("Executor::apply_transaction_checked(&mut temp_state"),
-        "the producer must never execute straight on the selection prefix"
+        !body.contains("Executor::apply"),
+        "the producer must not execute beside the selection"
     );
 }
 
@@ -376,7 +360,7 @@ fn actor_commands_do_not_mutate_state_between_blocks() {
     }
     // The remaining direct credit path is devnet-only.
     let chain = production_part(include_str!("../chain/blockchain.rs"));
-    let credit = window(chain, "pub fn credit_development_account(", 1600);
+    let credit = window(chain, "fn credit_development_account(", 1600);
     assert!(credit.contains("self.mainnet_chain_id()"));
     assert!(credit.contains("self.devnet_chain_id()"));
 }
@@ -522,7 +506,7 @@ fn interrupted_commit_recovery_errors_propagate() {
         db.matches("recover_interrupted_commit()?;").count() >= 2,
         "both open paths must propagate a recovery error"
     );
-    let body = window(db, "pub fn recover_interrupted_commit(", 900);
+    let body = window(db, "fn recover_interrupted_commit(", 900);
     assert!(
         body.contains("IN_PROGRESS_HEIGHT holds"),
         "a corrupt marker is an error, not height 0"

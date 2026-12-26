@@ -158,6 +158,10 @@ fn contains_unmasked_secret(text: &str) -> bool {
         "-----begin ",
         "bearer ",
     ];
+    // What the index masks before it stores a document, a trainer may not learn.
+    if ai_knowledge::redact::redact_text(text).report().changed() {
+        return true;
+    }
     if contains_google_api_key(text) {
         return true;
     }
@@ -375,6 +379,12 @@ mod tests {
             "api_key: supersecret123",
             "api_key: <SECRET:MASKED>leaked_suffix",
             "password = hunter2_value",
+            "db_password=hunter2_value",
+            "client_secret: abcdef",
+            "private key: 5f1e2d3c",
+            "walletPrivateKey: 5f1e2d3c",
+            "seed phrase: abandon ability able",
+            "the session is eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
             r#"{"api_key": "json_secret_val"}"#,
             "mnemonic: alpha bravo charlie delta",
             "token: eyJhbGciOiJIUzI1NiJ9",

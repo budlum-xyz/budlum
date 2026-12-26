@@ -12,8 +12,8 @@ mod byzantine_settlement_tests {
     }
 
     use crate::core::block::Block;
+    use crate::domain::default_domain;
     use crate::domain::finality_adapter::{hash_finality_proof, FinalityProof};
-    use crate::domain::plugin::default_domain;
     use crate::domain::{ConsensusKind, DomainCommitment, DomainStatus};
     use std::sync::Arc;
     use tokio::sync::RwLock;
@@ -732,7 +732,7 @@ mod byzantine_settlement_tests {
         let commitments = make_non_conflicting_commitments(&nodes[0], &accounts, 30);
         let order_a = commitments.clone();
         let mut order_b = commitments.clone();
-        let mut order_c = commitments.clone();
+        let mut order_c = commitments;
         order_b.reverse();
         order_c.rotate_left(7);
         for com in order_a {

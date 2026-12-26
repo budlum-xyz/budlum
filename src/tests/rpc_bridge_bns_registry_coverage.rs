@@ -378,7 +378,7 @@ async fn encoding_evm_planner_relayer_and_probe_replay_endpoints_succeed_and_ref
             bc.state
                 .settlement
                 .domains
-                .register(crate::domain::plugin::default_domain(
+                .register(crate::domain::default_domain(
                     id,
                     crate::domain::ConsensusKind::Bft,
                     4_000 + u64::from(id),
@@ -497,6 +497,25 @@ async fn encoding_evm_planner_relayer_and_probe_replay_endpoints_succeed_and_ref
         .await
         .unwrap_err();
     assert_eq!(relayer_bad.code(), -32602);
+    // On a public network nobody carries the request: no template to sign.
+    let testnet = crate::core::chain_config::Network::Testnet.chain_id();
+    let (testnet, _) = setup_with_blockchain(Blockchain::new(
+        Arc::new(PoWEngine::new(0)),
+        None,
+        testnet.value(),
+        None,
+    ));
+    let closed = testnet
+        .relayer_prepare_external_tx(
+            format!("0x{}", Address::from([0x51; 32]).to_hex()),
+            ExternalChain::Ethereum,
+            "0x1111111111111111111111111111111111111111".to_string(),
+            "0xabcdef01".to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(closed.code(), -32004);
+    assert!(closed.message().contains("closed on this chain"));
 
     // 5. bud_replayExternalProbes: success on registered domain + refusal on unknown key.
     let key_hex = format!("0x{}", hex::encode(domain_key.0));

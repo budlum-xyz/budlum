@@ -19,6 +19,11 @@ REPOSITORY = Path(__file__).resolve().parents[3]
 SCRIPT = REPOSITORY / "ops/rehearsal/genesis_rehearsal.py"
 TEMPLATE = REPOSITORY / "config/ceremony-rehearsal-template.json"
 BLS_SCHEME = "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_"
+HEIR = {
+    "--heir-ledger": "0x" + "0b" * 20,
+    "--heir-period": "1300",
+    "--heir-committee": "0x" + "cd" * 32,
+}
 
 
 FAKE_BUD = textwrap.dedent(
@@ -48,33 +53,56 @@ FAKE_BUD = textwrap.dedent(
     template = json.loads(Path("config/ceremony-rehearsal-template.json").read_text(encoding="utf-8"))
     paths = sorted(operators.glob("*.json"))
     records = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+    members = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(Path(option("--work-members")).glob("*.json"))
+    ]
+    echoes = [
+        json.loads(Path(args[place + 1]).read_text(encoding="utf-8"))
+        for place, name in enumerate(args)
+        if name == "--echo-domain-record"
+    ]
     Path(os.environ["BUD_TEST_CALLS"]).write_text(
         json.dumps(
             {
                 "args": args,
                 "staged_names": [path.name for path in paths],
                 "staged_records": records,
+                "staged_members": members,
             }
         ),
         encoding="utf-8",
     )
     for record in records:
-        if set(record) - {"peer_key"} != {"validator", "registration"}:
+        if set(record) - {"peer_key", "lane_standby_key"} != {"validator", "registration"}:
             raise SystemExit("staged record contains non-public metadata")
 
     genesis = {
         field: template[field]
         for field in (
             "chain_id", "allocations", "block_reward", "base_fee", "gas_schedule",
-            "timestamp", "bud_tokenomics",
+            "timestamp", "bud_tokenomics", "bud",
         )
     }
     genesis["timestamp"] = int(option("--timestamp-ms"))
     genesis["validators"] = [record["validator"] for record in records]
-    genesis["validator_consensus_keys"] = [
-        {"validator": record["validator"], "registration": record["registration"]}
-        for record in records
+    genesis["validator_consensus_keys"] = [dict(record) for record in records]
+    genesis["work_lane"] = members
+    genesis["bootstrap_domains"] = [
+        {"id": 3, "bft_validator_keys": [
+            entry for echo in echoes for entry in echo.get("bft_validators", [])
+        ]},
+        {"id": 4, "poa_authority_keys": [
+            key for echo in echoes for key in echo.get("poa_authority_keys", [])
+        ]},
     ]
+    genesis["heir"] = {
+        "ledger_address": option("--heir-ledger"),
+        "checkpoint": {
+            "period": int(option("--heir-period")),
+            "sync_committee_root": option("--heir-committee"),
+        },
+    }
     genesis["tokenomics_addresses"] = {
         name: "b0d0" + f"{tag:02x}" + "0" * 58
         for name, tag in (
@@ -90,7 +118,17 @@ FAKE_BUD = textwrap.dedent(
     elif mutation == "key":
         genesis["validator_consensus_keys"][0]["registration"]["bls_public_key"][0] ^= 1
     elif mutation == "bool-byte":
-        genesis["validator_consensus_keys"][0]["registration"]["vrf_public_key"][0] = True
+        genesis["validator_consensus_keys"][0]["registration"]["hcle_commitment"][0] = True
+    elif mutation == "standby":
+        del genesis["validator_consensus_keys"][0]["lane_standby_key"]
+    elif mutation == "member":
+        genesis["work_lane"][0]["lane_key"] = "ff" * 76
+    elif mutation == "authority":
+        genesis["bootstrap_domains"][1]["poa_authority_keys"].pop()
+    elif mutation == "echo-validator":
+        genesis["bootstrap_domains"][0]["bft_validator_keys"][0]["lane_key"] = "ff" * 72
+    elif mutation == "heir":
+        genesis["heir"]["checkpoint"]["period"] += 1
     elif mutation == "reorder":
         genesis["validators"].reverse()
         genesis["validator_consensus_keys"].reverse()
@@ -106,13 +144,45 @@ def public_record(index):
         "validator": f"{index + 1:064x}",
         "registration": {
             "scheme_id": BLS_SCHEME,
-            "vrf_public_key": [byte] * 32,
             "bls_public_key": [byte] * 96,
             "pop_signature": [byte] * 48,
-            "lane_key": [byte] * 56,
+            "lane_key": [byte] * 72,
+            "hcle_commitment": [byte] * 32,
+            "hcle_length": 1 << 20,
         },
         "moniker": f"operator-{index}",
+        "lane_standby_key": f"{byte + 0x80:02x}" * 76,
     }
+
+
+def work_record(index):
+    byte = index + 1
+    return {
+        "address": f"{index + 0x100:064x}",
+        "lane_key": f"{byte:02x}" * 76,
+        "hcle_commitment": f"{byte:02x}" * 32,
+        "standby_key": f"{byte + 0x80:02x}" * 72,
+        "moniker": f"member-{index}",
+    }
+
+
+def echo_records():
+    """One record of four authorities, and one record for each BFT validator."""
+    authorities = [f"{index + 1:02x}" * (32 + 2592) for index in range(4)]
+    return [{"chain_id": 45261, "poa_authority_keys": authorities}] + [
+        {
+            "chain_id": 45261,
+            "bft_validators": [
+                {
+                    "address": f"{index + 0x200:064x}",
+                    "bls_public_key": f"{index + 1:02x}" * 96,
+                    "pop_signature": f"{index + 1:02x}" * 48,
+                    "lane_key": f"{index + 1:02x}" * 72,
+                }
+            ],
+        }
+        for index in range(4)
+    ]
 
 
 class GenesisRehearsalTests(unittest.TestCase):
@@ -124,6 +194,11 @@ class GenesisRehearsalTests(unittest.TestCase):
         shutil.copyfile(TEMPLATE, self.root / "config/ceremony-rehearsal-template.json")
         self.records = self.root / "records"
         self.records.mkdir()
+        self.members = self.root / "members"
+        self.members.mkdir()
+        self.work = [work_record(index) for index in range(8)]
+        self.echoes = echo_records()
+        self.heir = dict(HEIR)
         self.output = self.root / "output"
         self.fake_bud = self.root / "fake-bud"
         self.fake_bud.write_text(FAKE_BUD, encoding="utf-8")
@@ -133,6 +208,15 @@ class GenesisRehearsalTests(unittest.TestCase):
     def run_ceremony(self, records, fail_assembly=False, mutation=None):
         for filename, record in records:
             (self.records / filename).write_text(json.dumps(record), encoding="utf-8")
+        for index, record in enumerate(self.work):
+            (self.members / f"member-{index}.json").write_text(json.dumps(record), encoding="utf-8")
+        options = ["--work-members", str(self.members)]
+        for index, record in enumerate(self.echoes):
+            path = self.root / f"echo-{index}.json"
+            path.write_text(json.dumps(record), encoding="utf-8")
+            options += ["--echo-domain-record", str(path)]
+        for name, value in self.heir.items():
+            options += [name, value]
         env = os.environ.copy()
         env["BUD_BIN"] = str(self.fake_bud)
         env["BUD_TEST_CALLS"] = str(self.call_log)
@@ -141,7 +225,7 @@ class GenesisRehearsalTests(unittest.TestCase):
         if mutation:
             env["BUD_TEST_MUTATION"] = mutation
         return subprocess.run(
-            [sys.executable, str(SCRIPT), str(self.records), str(self.output)],
+            [sys.executable, str(SCRIPT), str(self.records), str(self.output), *options],
             cwd=self.root,
             env=env,
             text=True,
@@ -189,6 +273,71 @@ class GenesisRehearsalTests(unittest.TestCase):
         self.assert_refused_before_assembly(result)
         self.assertNotIn("SENTINEL-PRIVATE-KEY", result.stdout + result.stderr)
 
+    def test_private_material_of_a_member_or_an_echo_signer_is_refused(self):
+        operators = [(f"operator-{index}.json", public_record(index)) for index in range(8)]
+        for place in ("member", "echo", "echo validator"):
+            with self.subTest(place=place):
+                self.work = [work_record(index) for index in range(8)]
+                self.echoes = echo_records()
+                holder = {
+                    "member": self.work[0],
+                    "echo": self.echoes[0],
+                    "echo validator": self.echoes[1]["bft_validators"][0],
+                }[place]
+                holder["secret_seed"] = "SENTINEL-PRIVATE-KEY"
+                result = self.run_ceremony(operators)
+                self.assert_refused_before_assembly(result)
+                self.assertIn("private or secret field", result.stderr)
+                self.assertNotIn("SENTINEL-PRIVATE-KEY", result.stdout + result.stderr)
+
+    def test_too_few_or_repeated_members_and_echo_signers_are_refused(self):
+        operators = [(f"operator-{index}.json", public_record(index)) for index in range(8)]
+
+        def seven_members():
+            (self.members / "member-7.json").unlink(missing_ok=True)
+            self.work.pop()
+
+        def one_member_key_twice():
+            self.work[1]["lane_key"] = "0x" + self.work[0]["lane_key"].upper()
+
+        def too_few_authorities():
+            self.echoes[0]["poa_authority_keys"].pop()
+
+        def one_authority_twice():
+            self.echoes[0]["poa_authority_keys"][1] = self.echoes[0]["poa_authority_keys"][0]
+
+        def another_chain():
+            self.echoes[1]["chain_id"] = 45260
+
+        def short_ledger():
+            self.heir["--heir-ledger"] = "0x0b"
+
+        for change, said in (
+            (seven_members, "at least 8 work member"),
+            (one_member_key_twice, "duplicate lane_key"),
+            (too_few_authorities, "at least 4 poa_authority_keys"),
+            (one_authority_twice, "duplicate authority key"),
+            (another_chain, "chain id 45261"),
+            (short_ledger, "20-byte"),
+        ):
+            with self.subTest(change=change.__name__):
+                self.work = [work_record(index) for index in range(8)]
+                self.echoes = echo_records()
+                self.heir = dict(HEIR)
+                change()
+                result = self.run_ceremony(operators)
+                self.assert_refused_before_assembly(result)
+                self.assertIn(said, result.stderr)
+
+    def test_an_input_the_assembler_needs_cannot_be_left_out(self):
+        operators = [(f"operator-{index}.json", public_record(index)) for index in range(8)]
+        for name in HEIR:
+            with self.subTest(name=name):
+                self.heir = {key: value for key, value in HEIR.items() if key != name}
+                result = self.run_ceremony(operators)
+                self.assert_refused_before_assembly(result)
+                self.assertIn(name, result.stderr)
+
     def test_fewer_than_eight_complete_records_are_refused(self):
         result = self.run_ceremony(
             [(f"operator-{index}.json", public_record(index)) for index in range(7)]
@@ -230,6 +379,11 @@ class GenesisRehearsalTests(unittest.TestCase):
             {entry["validator"] for entry in genesis["validator_consensus_keys"]},
             set(genesis["validators"]),
         )
+        self.assertEqual(
+            [entry["lane_standby_key"] for entry in genesis["validator_consensus_keys"]],
+            [public_record(index)["lane_standby_key"] for index in range(8)],
+        )
+        self.assertEqual(len(genesis["work_lane"]), 8)
         self.assertNotIn("moniker", genesis_text)
         self.assertNotIn("class", genesis_text)
         self.assertEqual(genesis["ceremony_status"], "rehearsal")
@@ -277,7 +431,10 @@ class GenesisRehearsalTests(unittest.TestCase):
         self.assertFalse((self.output / "rehearsal-genesis.sha256").exists())
 
     def test_assembler_cannot_replace_validated_operator_records(self):
-        for mutation in ("address", "key", "bool-byte"):
+        for mutation in (
+            "address", "key", "bool-byte", "standby", "member", "authority",
+            "echo-validator", "heir",
+        ):
             with self.subTest(mutation=mutation):
                 records = [(f"operator-{index}.json", public_record(index)) for index in range(8)]
                 result = self.run_ceremony(records, mutation=mutation)
@@ -323,12 +480,19 @@ class GenesisRehearsalTests(unittest.TestCase):
 
     def test_invalid_public_key_shape_is_refused(self):
         records = [public_record(index) for index in range(8)]
-        records[3]["registration"]["lane_key"] = [1, 2, 3]
+        records[3]["registration"]["hcle_commitment"] = [1, 2, 3]
         result = self.run_ceremony(
             [(f"operator-{index}.json", record) for index, record in enumerate(records)]
         )
         self.assert_refused_before_assembly(result)
-        self.assertIn("56-byte", result.stderr)
+        self.assertIn("32-byte", result.stderr)
+        records = [public_record(index) for index in range(8)]
+        records[3]["registration"]["lane_key"] = [1] * 129
+        result = self.run_ceremony(
+            [(f"operator-{index}.json", record) for index, record in enumerate(records)]
+        )
+        self.assert_refused_before_assembly(result)
+        self.assertIn("at most 128 bytes", result.stderr)
 
 
 class LocalTestnetConfigTests(unittest.TestCase):

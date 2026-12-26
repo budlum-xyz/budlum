@@ -31,7 +31,7 @@ use super::content_id::{ContentId, ContentIdKind, ContentKey, PublicHasher, Seal
 use super::custody::{symbol_leaf, symbol_root, verify_segment_root, PathStep};
 use super::fountain::verify::verify_segment;
 use super::fountain::{FountainError, SegmentEncoder, Symbol};
-use super::limits::{BudLimits, Profile};
+use super::limits::{BudLimits, LimitError, Profile};
 use super::pipeline::{ObjectRecord, PipelineError, MAX_SYMBOLS_PER_SEGMENT};
 use super::reference::{ReferenceFields, Sketch, SketchBuilder};
 use super::seal::{
@@ -1001,6 +1001,29 @@ struct ContentSink {
     blocks_done: u64,
 }
 
+/// Refuse a content length no upload could have had: past the highest object
+/// ceiling governance can set and past the object that carries it. A few
+/// coded bytes decode to megabytes, so without this bound a small object
+/// writes until the reader's disk is full. The ceiling of the day would not
+/// do: a view may run with no node, and an object outlives a lowered limit.
+const fn check_content_len(content_len: u64, object_len: u64) -> Result<(), PipelineError> {
+    // The daily upload limit bounds `max_object_bytes`, and no governance
+    // key moves it.
+    let ceiling = BudLimits::TESTNET.daily_upload_bytes_per_account;
+    let max = if object_len > ceiling {
+        object_len
+    } else {
+        ceiling
+    };
+    if content_len > max {
+        return Err(PipelineError::Limit(LimitError::ObjectTooLarge {
+            len: content_len,
+            max,
+        }));
+    }
+    Ok(())
+}
+
 /// The most a single-stream payload (not raw, not a frame) may carry: one
 /// block of content and the codec's overhead.
 const MAX_SINGLE_STREAM_PAYLOAD: u64 = bud_codec::MAX_BLOCK_BYTES * 2;
@@ -1165,6 +1188,7 @@ impl ContentSink {
 /// zero padding.
 struct InnerFrame {
     key: ContentKey,
+    object_len: u64,
     head: Vec<u8>,
     sink: Option<ContentSink>,
     payload_left: u64,
@@ -1188,6 +1212,7 @@ impl InnerFrame {
                 }
                 return Ok(());
             };
+            check_content_len(content_len, self.object_len)?;
             // What the head did not use goes back to the payload.
             let extra = self.head.len() - used;
             plain = plain.get(take - extra..).ok_or_else(bad)?;
@@ -1301,6 +1326,7 @@ impl<'k> ObjectParser<'k> {
                 if h.is_sealed() || h.content_len != self.record_id.len {
                     return Err(PipelineError::ContentMismatch);
                 }
+                check_content_len(h.content_len, self.object_len)?;
                 self.public = Some(ContentSink::new(
                     h.codec,
                     h.content_len,
@@ -1334,6 +1360,7 @@ impl<'k> ObjectParser<'k> {
                 let salt = self.salt_array()?;
                 self.inner = Some(InnerFrame {
                     key: sealed_id_key(key, &salt),
+                    object_len: self.object_len,
                     head: Vec::new(),
                     sink: None,
                     payload_left: 0,
@@ -1664,5 +1691,100 @@ mod tests {
         )
         .unwrap();
         assert!(stream.record().is_err());
+    }
+
+    /// A block of zeros codes to a few bytes, so an object of some megabytes
+    /// can name petabytes of content, and a sealed one names its length only
+    /// inside. The view wrote until the disk was full. It writes nothing now
+    /// for a length no upload could have had.
+    #[test]
+    fn a_view_refuses_a_content_length_past_the_ceiling_before_it_writes() {
+        let ceiling = BudLimits::TESTNET.daily_upload_bytes_per_account;
+        // The highest object limit governance can set still views.
+        let params = super::super::params::BudParams::TESTNET;
+        let key_name = "bud.limits.max_object_bytes";
+        params.with_update(key_name, &ceiling.to_string()).unwrap();
+        assert!(params
+            .with_update(key_name, &(ceiling + 1).to_string())
+            .is_err());
+        let zeros = vec![0u8; usize::try_from(bud_codec::MAX_BLOCK_BYTES).unwrap()];
+        let coded = bud_codec::select(&zeros);
+        let mut payload = vec![bud_codec::BLOCK_FRAME as u8, bud_codec::FRAME_VERSION];
+        payload.extend_from_slice(&(zeros.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&coded.codec.to_le_bytes());
+        payload.extend_from_slice(&(coded.payload.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&coded.payload);
+
+        // The object somebody makes by hand around that payload, as sealed
+        // under the reader's key or as public.
+        let k = key();
+        let salt = [0x21; SEAL_SALT_LEN];
+        let digest = [0x33; 32];
+        let view = |content_len: u64, sealed: bool| {
+            let mut body = payload.clone();
+            if sealed {
+                let mut inner =
+                    sealed_inner_prefix(content_len, bud_codec::BLOCK_FRAME, body.len() as u64);
+                inner.append(&mut body);
+                let bucket = padme_padded_len(inner.len() as u64);
+                inner.resize(usize::try_from(bucket).unwrap(), 0);
+                body = salt.to_vec();
+                let mut sealer = ChunkSealer::new(&k, &salt, &digest, bucket).unwrap();
+                for chunk in inner.chunks(SEAL_CHUNK_LEN) {
+                    body.extend(sealer.seal_next(chunk).unwrap());
+                }
+            }
+            let header = Header {
+                flags: Flags::from_byte(if sealed { Flags::SEALED } else { 0 }).unwrap(),
+                profile: Profile::P0.id,
+                codec: if sealed {
+                    CODEC_RAW
+                } else {
+                    bud_codec::BLOCK_FRAME
+                },
+                dictionary: 0,
+                base: None,
+                content_len: if sealed { 0 } else { content_len },
+                content_digest: digest,
+                payload_len: body.len() as u64,
+                prev_object: None,
+                context_manifest: None,
+            };
+            let mut object = header.encode_prefix();
+            object.extend_from_slice(&body);
+            let record = ObjectRecord {
+                content_id: ContentId {
+                    kind: if sealed {
+                        ContentIdKind::Sealed
+                    } else {
+                        ContentIdKind::Public
+                    },
+                    digest,
+                    len: header.content_len,
+                },
+                object_len: object.len() as u64,
+                commitment: super::super::segment::commit_object(&object, &SMALL).unwrap(),
+                profile: SMALL,
+                codec: header.codec,
+                symbols_per_segment: test_space(&SMALL),
+                segments_root: [0; 32],
+                reference: ReferenceFields::default(),
+            };
+            let mut out = Vec::new();
+            let err = view_object_reader(
+                &record,
+                sealed.then_some(&k),
+                &mut object.as_slice(),
+                &mut out,
+            )
+            .expect_err("no content has that digest");
+            (matches!(err, PipelineError::Limit(_)), out.len())
+        };
+        for sealed in [true, false] {
+            assert_eq!(view(ceiling + 1, sealed), (true, 0), "sealed: {sealed}");
+            assert_eq!(view(u64::MAX >> 1, sealed), (true, 0), "sealed: {sealed}");
+            // The ceiling itself is a length an upload can have.
+            assert_eq!(view(ceiling, sealed), (false, zeros.len()));
+        }
     }
 }

@@ -9,25 +9,11 @@
 //! Economic behaviour.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use crate::chain::fee_market::PPM_DENOMINATOR;
 use crate::core::chain_config::FIXED_POINT_SCALE;
 use serde::{Deserialize, Serialize};
 
-/// How many epochs a liveness offender stays jailed.
-///
-/// A liveness offence is absence, and absence is what a healthy validator
-/// looks like during a partition, a disk failure or a datacentre reboot.
-/// Making that permanent punishes an outage the way it punishes abandonment,
-/// so the penalty carries a term: stake is cut once, the validator is barred
-/// for this many epochs, and `AccountState::advance_epoch` then releases it.
-///
-/// A constant rather than a `RegistryParams` field on purpose. That struct is
-/// serialised into the state root, so adding to it changes the shape every
-/// stored snapshot was written with, which is a migration rather than a fix.
-/// The number was already hardcoded in `AccountState::slash_validator`; this
-/// gives the two slashing sites one place to read it from without touching a
-/// consensus-critical layout.
-pub const LIVENESS_JAIL_EPOCHS: u64 = 7;
+/// Parts-per-million denominator. A rate equal to this is 100%.
+pub const PPM_DENOMINATOR: u64 = 1_000_000;
 
 /// Reserved `.bud` labels and `budlum.xyz` infrastructure subdomains.
 ///
@@ -303,7 +289,7 @@ impl RegistryParams {
     /// amount above roughly 18 trillion at a 1% rate, and the whole point of
     /// this function is that large amounts pay proportionally.
     #[must_use]
-    pub fn proportional_fee(&self, amount: u64, rate_ppm: u64) -> u64 {
+    pub(crate) fn proportional_fee(&self, amount: u64, rate_ppm: u64) -> u64 {
         if rate_ppm == 0 || amount == 0 {
             return 0;
         }
@@ -542,7 +528,7 @@ impl Default for RegistryParams {
             // Aligned with `PoSConfig::min_stake` and `ConsensusParams.min_stake`
             // (1000) so the registry and the validator set share one stake
             // Floor and never disagree.
-            min_stake: 1_000,
+            min_stake: crate::registry::permissionless::MIN_REGISTRATION_STAKE,
             // The testnet window; a genesis sets its own network's
             // ([`Self::for_chain`]).
             unbonding_epochs: crate::core::chain_config::Network::Testnet

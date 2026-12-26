@@ -810,6 +810,18 @@ pub struct AptosRestResponse {
     pub body: serde_json::Value,
 }
 
+impl AptosRestResponse {
+    fn unavailable(door: &'static str) -> Self {
+        Self {
+            status: 503,
+            body: serde_json::json!({
+                "message": format!("not served on this REST surface; use {door}"),
+                "door": door,
+            }),
+        }
+    }
+}
+
 /// Aptos `/v1` REST compatibility gateway (`state` is read-only).
 #[derive(Debug, Clone)]
 pub struct AptosCompatGateway {
@@ -828,7 +840,7 @@ impl AptosCompatGateway {
         }
     }
 
-    pub fn handle_rest(
+    pub(crate) fn handle_rest(
         &mut self,
         method: &str,
         path: &str,
@@ -852,10 +864,7 @@ impl AptosCompatGateway {
                 status: 200,
                 body: serde_json::json!({ "message": "aptos-node:ok" }),
             },
-            ("GET", "/v1/estimate_gas_price") => AptosRestResponse {
-                status: 200,
-                body: serde_json::json!({ "gas_estimate": 100 }),
-            },
+            ("GET", "/v1/estimate_gas_price") => AptosRestResponse::unavailable("bud_gasPrice"),
             ("POST", "/v1/transactions") => {
                 let Some(raw) = body else {
                     return AptosRestResponse {
@@ -880,13 +889,9 @@ impl AptosCompatGateway {
                     .foreign_lane
                     .validate_envelope_readonly(&state.execution_state, &env, self.now_secs)
                 {
-                    Ok(tx_hash) => {
-                        let tx_hex = format!("0x{}", hex::encode(tx_hash));
-                        AptosRestResponse {
-                            status: 202,
-                            body: serde_json::json!({ "hash": tx_hex }),
-                        }
-                    }
+                    // The envelope is good, but this gateway hands it to no
+                    // mempool: `202` would tell a wallet it was sent.
+                    Ok(_) => AptosRestResponse::unavailable("bud_sendRawTransaction"),
                     Err(e) => AptosRestResponse {
                         status: 400,
                         body: serde_json::json!({ "message": e.to_string() }),
@@ -904,10 +909,7 @@ impl AptosCompatGateway {
                         }),
                     };
                 }
-                AptosRestResponse {
-                    status: 200,
-                    body: serde_json::json!([]),
-                }
+                AptosRestResponse::unavailable("bud_txPrecheck")
             }
             ("GET", p) if p.starts_with("/v1/accounts/") => {
                 let rest = p.trim_start_matches("/v1/accounts/");

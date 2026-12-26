@@ -477,7 +477,7 @@ pub fn compute_vote_commitment(
 /// Offense recorded during commit-reveal committee attestation .
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SlashOffense {
-    /// Member submitted a commitment hash identical to another member's commit.
+    /// Member submitted a commitment hash that another member then opened.
     CopiedCommitment,
     /// Member revealed a value that could not have generated its own bound
     /// commitment, or copied another member's reveal without salt knowledge.
@@ -575,10 +575,11 @@ impl CommitRevealSession {
 
     /// Submit a salted vote commitment before `commit_deadline_block`.
     ///
-    /// Commitments are strictly write-once per member, barred for already
-    /// slashed members, and copying another member's commitment bytes is
-    /// immediately flagged and penalized because honest commitments bind
-    /// `member.as_bytes()`.
+    /// Commitments are strictly write-once per member and barred for already
+    /// slashed members. Two members may arrive with the same bytes: which of
+    /// them copied is not known yet, for a copy read in the mempool can land
+    /// before the original. A commitment binds `member.as_bytes()`, so only
+    /// the author can open it, and its reveal names the copies.
     ///
     /// # Errors
     ///
@@ -605,14 +606,6 @@ impl CommitRevealSession {
             || self.commits.contains_key(&member)
         {
             return Err(VerificationLayerError::PhaseClosed);
-        }
-        let copied = self
-            .commits
-            .iter()
-            .any(|(other, hash)| *other != member && *hash == commitment);
-        if copied {
-            self.record_slash(member, SlashOffense::CopiedCommitment);
-            return Ok(());
         }
         self.commits.insert(member, commitment);
         Ok(())
@@ -656,6 +649,16 @@ impl CommitRevealSession {
             return Err(VerificationLayerError::RevealHashMismatch);
         }
         self.reveals.insert(member, result_digest);
+        // The opening proves whose commitment this is.
+        let copies: Vec<Address> = self
+            .commits
+            .iter()
+            .filter(|(other, hash)| **other != member && **hash == committed)
+            .map(|(other, _)| *other)
+            .collect();
+        for copier in copies {
+            self.record_slash(copier, SlashOffense::CopiedCommitment);
+        }
         Ok(())
     }
 
@@ -1194,6 +1197,9 @@ pub struct InferenceAssumption {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InferenceAssumptionPool {
     pending: BTreeSet<InferenceAssumption>,
+    /// Set once [`Self::record_assumption`] could not keep an assumption.
+    /// Nothing can discharge it, so the pool never reads as discharged again.
+    refused: bool,
 }
 
 impl InferenceAssumptionPool {
@@ -1227,10 +1233,11 @@ impl InferenceAssumptionPool {
         Ok(())
     }
 
-    /// Record an assumption emitted by a guest execution.
+    /// Record an assumption emitted by a guest execution. One the pool
+    /// cannot keep stays an open assumption: see [`Self::is_fully_discharged`].
     /// Convenience: exposed for AI optimistic assumption recorder.
     pub fn record_assumption(&mut self, assumption: InferenceAssumption) {
-        let _ = self.try_record_assumption(assumption);
+        self.refused |= self.try_record_assumption(assumption).is_err();
     }
 
     /// Discharge a matching assumption using a verified [`SmallModelBoundProof`].
@@ -1255,11 +1262,12 @@ impl InferenceAssumptionPool {
         self.pending.remove(&target)
     }
 
-    /// True iff all recorded inference assumptions have been discharged.
+    /// True iff every inference assumption handed to
+    /// [`Self::record_assumption`] was kept and has been discharged.
     #[must_use]
     /// Convenience: exposed for AI assumption discharge query.
     pub fn is_fully_discharged(&self) -> bool {
-        self.pending.is_empty()
+        !self.refused && self.pending.is_empty()
     }
 }
 
@@ -1369,6 +1377,31 @@ mod tests {
         assert!(session
             .slashed
             .contains(&(members[3], SlashOffense::MissedReveal)));
+    }
+
+    /// A copy of a commitment that lands before the original costs the copier,
+    /// not the author.
+    #[test]
+    fn a_copied_commitment_that_lands_first_does_not_slash_its_author() {
+        let req_id = AiRequestId([0xBC; 32]);
+        let [author, copier, third] = [1u8, 2, 3].map(|n| Address([n; 32]));
+        let members = vec![author, copier, third];
+        let mut session = CommitRevealSession::new(req_id, members, 2, 100, 10, 10, 10);
+        let (answer, salt) = ([0x77; 32], [0x09; 32]);
+        let commitment = compute_vote_commitment(&req_id, &author, &answer, &salt);
+        session.submit_commit(copier, commitment, 105).unwrap();
+        session.submit_commit(author, commitment, 106).unwrap();
+        let other = compute_vote_commitment(&req_id, &third, &answer, &salt);
+        session.submit_commit(third, other, 106).unwrap();
+
+        session.submit_reveal(author, answer, salt, 115).unwrap();
+        assert!(session.submit_reveal(copier, answer, salt, 116).is_err());
+        session.submit_reveal(third, answer, salt, 116).unwrap();
+        assert_eq!(session.finalize_reveal_phase(121), Ok(Some(answer)));
+        assert_eq!(
+            session.slashed,
+            vec![(copier, SlashOffense::CopiedCommitment)]
+        );
     }
 
     /// reference DIP evaluation produces identical bits across pure
@@ -1765,7 +1798,11 @@ mod tests {
             input_commit: [1u8; 32],
             output_commit: [2u8; 32],
         });
-        assert!(pool.is_fully_discharged());
+        assert!(pool.pending.is_empty());
+        assert!(
+            !pool.is_fully_discharged(),
+            "a refused assumption is still an open one"
+        );
         for i in 0u64..4_150 {
             let mut rid = [0u8; 32];
             if let Some(prefix) = rid.get_mut(..8) {
@@ -1780,5 +1817,33 @@ mod tests {
             });
         }
         assert!(pool.pending.len() <= 4_096);
+    }
+
+    #[test]
+    fn a_full_pool_never_reads_as_discharged_after_it_dropped_an_assumption() {
+        let numbered = |i: usize| {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            InferenceAssumption {
+                request_id: AiRequestId(id),
+                model_id: AiModelId([1u8; 32]),
+                weights_root: [1u8; 32],
+                input_commit: [2u8; 32],
+                output_commit: [3u8; 32],
+            }
+        };
+        let mut pool = InferenceAssumptionPool::default();
+        for i in 0..MAX_PENDING_INFERENCE_ASSUMPTIONS {
+            pool.record_assumption(numbered(i));
+        }
+        let mut kept = pool.clone();
+        // One already held is no new assumption, full pool or not.
+        kept.record_assumption(numbered(0));
+        kept.pending.clear();
+        assert!(kept.is_fully_discharged());
+
+        pool.record_assumption(numbered(MAX_PENDING_INFERENCE_ASSUMPTIONS));
+        pool.pending.clear();
+        assert!(!pool.is_fully_discharged());
     }
 }

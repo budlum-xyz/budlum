@@ -14,7 +14,7 @@
 mod tests {
     use crate::core::address::Address;
 
-    use crate::registry::poa_onboarding::{OnboardingDecision, PoAOnboarding, DEFAULT_KYC_HORIZON};
+    use crate::registry::poa_onboarding::{OnboardingDecision, PoAOnboarding};
 
     const DOMAIN: u32 = 3;
 
@@ -226,21 +226,180 @@ mod tests {
 
         let baseline = poa.audit_log().len();
 
-        // Nobody approve edemez
+        // Nobody can approve
         assert!(poa.approve(DOMAIN, nobody, member, 0, 100).is_err());
         assert!(poa.reject(DOMAIN, nobody, member, 0, "x").is_err());
         assert!(poa.revoke(DOMAIN, nobody, member, 0, "y").is_err());
 
         // No audit event was added.
         assert_eq!(poa.audit_log().len(), baseline);
-        // Hâlâ yetkisiz
+        // Still unauthorized
         assert!(!poa.whitelist(DOMAIN, 0).contains(&member));
     }
+}
 
-    /// 8. The default horizon is finite, so an open-ended approval cannot break
-    ///    the re-KYC discipline. We confirm the in-module test once more here.
+/// What an application costs whoever sends it, through the executor.
+mod application_deposit {
+    use crate::core::account::AccountState;
+    use crate::core::address::Address;
+    use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
+    use crate::execution::executor::Executor;
+    use crate::registry::poa_onboarding::PoAOnboardingTx;
+    use crate::tokenomics::pool_deposit::{policy_of, SharedPool};
+    use crate::tokenomics::BUD_UNIT;
+
+    const DOMAIN: u32 = 9;
+    const HELD: u64 = 10 * BUD_UNIT;
+    const ADMIN: Address = Address([0xAD; 32]);
+    const APPLICANT: Address = Address([0x11; 32]);
+
+    fn deposit() -> u64 {
+        policy_of(SharedPool::MembershipApplication).deposit
+    }
+
+    fn hub() -> AccountState {
+        let mut state = AccountState::new();
+        state.add_balance(&ADMIN, HELD);
+        state.add_balance(&APPLICANT, HELD);
+        state.poa_onboarding.add_admin(DOMAIN, ADMIN);
+        state
+    }
+
+    fn send(state: &mut AccountState, from: Address, body: PoAOnboardingTx) -> Result<(), String> {
+        let tx = Transaction::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            1,
+            state.get_nonce(&from),
+            vec![],
+            DEFAULT_CHAIN_ID,
+            TransactionType::PoaOnboarding(body),
+        );
+        Executor::apply_transaction_checked(state, &tx).map_err(|e| e.code().to_string())
+    }
+
+    fn apply_for(state: &mut AccountState, dossier: u8) -> Result<(), String> {
+        let body = PoAOnboardingTx::SubmitApplication {
+            domain: DOMAIN,
+            kyc_commitment: [dossier; 32],
+        };
+        send(state, APPLICANT, body)
+    }
+
+    /// What the applicant holds beside the fees of its transactions.
+    fn holds(state: &AccountState) -> u64 {
+        state.get_balance(&APPLICANT) + state.get_nonce(&APPLICANT)
+    }
+
     #[test]
-    fn default_horizon_is_finite_and_positive() {
-        const _: () = assert!(DEFAULT_KYC_HORIZON > 0 && DEFAULT_KYC_HORIZON < u64::MAX);
+    fn a_waiting_application_locks_a_deposit_until_it_is_decided_or_taken_back() {
+        let approve = PoAOnboardingTx::Approve {
+            domain: DOMAIN,
+            member: APPLICANT,
+            validity_horizon: 100,
+        };
+        let reject = PoAOnboardingTx::Reject {
+            domain: DOMAIN,
+            member: APPLICANT,
+            reason: "late".into(),
+        };
+        let withdraw = PoAOnboardingTx::Withdraw { domain: DOMAIN };
+        for (who, ends) in [(ADMIN, approve), (ADMIN, reject), (APPLICANT, withdraw)] {
+            let mut state = hub();
+            let committed = state.total_bud_committed();
+            apply_for(&mut state, 1).expect("an application");
+            assert_eq!(holds(&state), HELD - deposit());
+            assert_eq!(state.total_pool_deposit_supply(), u128::from(deposit()));
+
+            send(&mut state, who, ends.clone()).expect("the application ends");
+            assert_eq!(holds(&state), HELD, "{ends:?}");
+            assert_eq!(state.total_pool_deposit_supply(), 0);
+            let fees = u128::from(state.get_nonce(&APPLICANT) + state.get_nonce(&ADMIN));
+            assert_eq!(state.total_bud_committed() + fees, committed);
+        }
+    }
+
+    /// 4,096 applications close a domain's table to everybody else. At a flat
+    /// price that costs 4,096 BUD, and all of it comes back.
+    #[test]
+    fn a_crowded_domain_asks_each_new_applicant_for_more() {
+        let mut state = hub();
+        state.add_balance(&APPLICANT, 1_000 * BUD_UNIT);
+        let held = holds(&state);
+        for n in 0..4_000u32 {
+            let mut crowd = [0x22; 32];
+            crowd[..4].copy_from_slice(&n.to_le_bytes());
+            state
+                .poa_onboarding
+                .submit_application(DOMAIN, Address(crowd), [1; 32], 0)
+                .expect("a waiting application");
+        }
+        apply_for(&mut state, 1).expect("there is room left");
+        let locked = held - holds(&state);
+        assert!(locked > 100 * deposit(), "{locked}");
+        // What it locked is what it gets back, whatever the table asks now.
+        send(
+            &mut state,
+            APPLICANT,
+            PoAOnboardingTx::Withdraw { domain: DOMAIN },
+        )
+        .expect("taken back");
+        assert_eq!(holds(&state), held);
+    }
+
+    #[test]
+    fn an_application_nobody_can_pay_for_takes_no_place() {
+        let mut state = hub();
+        state.get_or_create(&APPLICANT).balance = deposit();
+        assert_eq!(
+            apply_for(&mut state, 1),
+            Err("poa_application_deposit".to_string()),
+            "the deposit fits, the fee beside it does not"
+        );
+    }
+
+    #[test]
+    fn only_a_waiting_application_can_be_taken_back() {
+        let withdraw = PoAOnboardingTx::Withdraw { domain: DOMAIN };
+        let refused = Err("poa_onboarding_tx_failed".to_string());
+        let mut state = hub();
+        assert_eq!(send(&mut state, APPLICANT, withdraw.clone()), refused);
+
+        apply_for(&mut state, 1).expect("an application");
+        let approve = PoAOnboardingTx::Approve {
+            domain: DOMAIN,
+            member: APPLICANT,
+            validity_horizon: 100,
+        };
+        send(&mut state, ADMIN, approve).expect("approved");
+        assert_eq!(send(&mut state, APPLICANT, withdraw.clone()), refused);
+
+        // The new dossier of a revoked account takes no new place: it locks
+        // nothing, and taking it back would wipe the revocation.
+        let revoke = PoAOnboardingTx::Revoke {
+            domain: DOMAIN,
+            member: APPLICANT,
+            reason: "left".into(),
+        };
+        send(&mut state, ADMIN, revoke).expect("revoked");
+        apply_for(&mut state, 2).expect("a new dossier");
+        assert_eq!(holds(&state), HELD);
+        assert_eq!(send(&mut state, APPLICANT, withdraw), refused);
+    }
+
+    /// An application stands in one domain: its deposit does not leave with
+    /// another domain whose number begins the same way.
+    #[test]
+    fn a_domain_that_leaves_gives_back_the_deposits_of_its_own_applications() {
+        let mut state = hub();
+        apply_for(&mut state, 1).expect("an application");
+        for gone in [DOMAIN + 1, 90, 91] {
+            state.release_application_deposits(gone);
+        }
+        assert_eq!(holds(&state), HELD - deposit());
+        state.poa_onboarding.forget_domain(DOMAIN);
+        state.release_application_deposits(DOMAIN);
+        assert_eq!(holds(&state), HELD);
     }
 }

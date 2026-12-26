@@ -90,11 +90,17 @@ jobs:
           # `tests::bud_door` match the filter by name only: they scan the
           # source tree or open storage, and under Miri the first of them did
           # not finish in ten minutes.
+          # `the_device_nonce_salts_the_device_key_only` derives whole
+          # hash-signature device keys. Run 51345640176 spent its last 3 h 24 min
+          # inside it and was cut. Natively it costs 0.50 s of CPU against
+          # 0.018 s for `authority_pair_skips_dead_half`, which took 4,146 s
+          # here: about 32 hours, so no hosted job can finish it. It still runs
+          # natively and under ASan on every pull request.
           cargo +nightly-2026-07-19 test -p budlum-core --lib -- crypto --list \
             > /tmp/miri-crypto-list.txt
           mapfile -t selected < <(
             sed -n 's/: test$//p' /tmp/miri-crypto-list.txt \
-            | grep -vE '^(crypto::pq::vector_tests::|crypto::tls::tests::|crypto::hpke::tests::(kat_seed_expands|modified_ciphertext|round_trip_opens|wire_encoding_round_trips|wrong_info_or_aad|wrong_recipient)|crypto::auth_policy::tests::|crypto::authority::tests::(an_authority_signature|each_half_is_required)|crypto::pq::tests::(ml_dsa_87_round_trips|the_two_ml_dsa|a_wrong_context|a_disabled_scheme|slh_dsa_256s_round_trips|empty_long_and_unregistered)|crypto::key_derivation::tests::every_device_of_an_account|crypto::signer::tests::(a_signer_backend_makes|keypair_signer_advertises)|crypto::primitives::(bls_|test_bls_|test_mainnet_disk|keypair_generate_does_not_leak)|crypto::primitives::tests::(bls_|pq_from_bytes|validator_key_file|test_keypair_generation|test_sign_and_verify|test_deterministic_signature|test_standalone_verification|test_save_and_load)|crypto::service_key::tests::|domain::finality_adapter::tests::|registry::identity::tests::|tests::(regression_ops_crypto|bud_door)::)'
+            | grep -vE '^(crypto::pq::vector_tests::|crypto::tls::tests::|crypto::hpke::tests::(kat_seed_expands|modified_ciphertext|round_trip_opens|wire_encoding_round_trips|wrong_info_or_aad|wrong_recipient)|crypto::auth_policy::tests::|crypto::authority::tests::(an_authority_signature|each_half_is_required)|crypto::pq::tests::(ml_dsa_87_round_trips|the_two_ml_dsa|a_wrong_context|a_disabled_scheme|slh_dsa_256s_round_trips|empty_long_and_unregistered)|crypto::key_derivation::tests::(every_device_of_an_account|the_device_nonce_salts_the_device_key_only)|crypto::signer::tests::(a_signer_backend_makes|keypair_signer_advertises)|crypto::primitives::(bls_|test_bls_|test_mainnet_disk|keypair_generate_does_not_leak)|crypto::primitives::tests::(bls_|pq_from_bytes|validator_key_file|test_keypair_generation|test_sign_and_verify|test_deterministic_signature|test_standalone_verification|test_save_and_load)|crypto::service_key::tests::|domain::finality_adapter::tests::|registry::identity::tests::|tests::(regression_ops_crypto|bud_door)::)'
           )
           echo "Selected ${#selected[@]} crypto tests for Miri UB inspection"
           if [ "${#selected[@]}" -lt 80 ]; then

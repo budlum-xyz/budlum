@@ -3,10 +3,10 @@
 //! Usage:
 //!
 //! ```text
-//! cargo run --manifest-path xtask/tools/Cargo.toml -- <arac> [arg...]
+//! cargo run --manifest-path xtask/tools/Cargo.toml -- <tool> [arg...]
 //! ```
 //!
-//! Araclar:
+//! Tools:
 //!
 //! | Tool | The script it replaces |
 //! |---|---|
@@ -26,7 +26,7 @@
 //! | `fsf-project-fit [--write] [--check] [--self-test]` | `tools/fsf_project_fit.py` |
 //! | `stark-soundness [--write] [--check] [--search] [--self-test]` | |
 //! | `pq-measure [--write] [--check] [--timings] [--self-test]` | |
-//! | `testnet-rehearsal [--compose]` | local four-validator testnet preflight |
+//! | `testnet-rehearsal [--prepare D \| --compose \| --local [--large \| --network]]` | local testnet preflight or run |
 //! | `propagation-sim [--write] [--check]` | |
 //! | `ai-test-verifier --port P --key-file K` | |
 //! | `resource-sample --pid P --data-dir D [--seconds N]` | |
@@ -44,7 +44,7 @@ use budlum_tools::{
 };
 
 fn usage() -> String {
-    "budlum-tools <arac> [arg...]\n\
+    "budlum-tools <tool> [arg...]\n\
      \n\
      Tools:\n\
      \x20 pre-push              cargo fmt + clippy (both run)\n\
@@ -65,7 +65,7 @@ fn usage() -> String {
      \x20 stark-soundness       BudZero STARK security bits (assumed, provable, quantum)\n\
      \x20 pq-measure           post-quantum sizes (checked) and timings (artifact)\n\
      \x20 testnet-genesis       assemble and check the testnet ceremony genesis\n\
-     \x20 testnet-rehearsal     preflight or run the local four-validator testnet\n\
+     \x20 testnet-rehearsal     preflight or run the local testnet\n\
      \x20 contracts             forge build, test or deploy of the Ethereum contracts\n\
      \x20 ai-test-verifier      answer open AI requests, attestation only\n\
      \x20 resource-sample       CPU, memory, disk, network of a running node\n\

@@ -8,6 +8,7 @@ import {
     FinalityMode,
     LaneAMember,
     LaneBMember,
+    LaneBSignature,
     LdfProof,
     Rotation
 } from "../external-domain/BudlumFinalityVerifier.sol";
@@ -32,12 +33,24 @@ contract LdfVerifierProbe is BudlumFinalityVerifier {
         return _committedRoot(fields, blockHash);
     }
 
+    function previousHashOf(bytes[] calldata fields, bytes32 blockHash) external pure returns (bytes32) {
+        return _previousHash(fields, blockHash);
+    }
+
+    function subjectDigestOf(BudlumLaneSet.Subject calldata s) external pure returns (bytes32) {
+        return BudlumLaneSet.subjectDigest(s);
+    }
+
     function laneBMessageOf(BudlumLaneSet.Subject calldata s) external pure returns (bytes memory) {
         return BudlumLaneSet.laneBMessage(BudlumLaneSet.subjectDigest(s));
     }
 
-    function lmsVerifies(bytes calldata pk, bytes calldata message, bytes calldata sig) external view returns (bool) {
-        return BudlumLms.verify(pk, message, sig);
+    function lmsVerifies(bytes calldata pk, uint256 leaf, bytes calldata message, bytes calldata sig)
+        external
+        view
+        returns (bool)
+    {
+        return BudlumLms.verify(pk, leaf, message, sig);
     }
 }
 
@@ -121,7 +134,7 @@ contract EvmLdfVerifierTest is Harness {
     }
 
     function test_ldf_the_lane_b_message_is_the_nodes() public view {
-        (,bytes memory message,) = LdfFixture.lmsVector();
+        (,, bytes memory message,) = LdfFixture.lmsVector();
         assertTrue(
             keccak256(probe.laneBMessageOf(LdfFixture.checkpoint().subject)) == keccak256(message),
             "the subject digest and the lane B message match the node"
@@ -129,18 +142,19 @@ contract EvmLdfVerifierTest is Harness {
     }
 
     function test_ldf_an_lms_signature_of_the_node_verifies_and_a_flipped_one_does_not() public view {
-        (bytes memory pk, bytes memory message, bytes memory sig) = LdfFixture.lmsVector();
-        assertTrue(probe.lmsVerifies(pk, message, sig), "the node's LMS signature verifies");
+        (bytes memory pk, uint256 leaf, bytes memory message, bytes memory sig) = LdfFixture.lmsVector();
+        assertTrue(probe.lmsVerifies(pk, leaf, message, sig), "the node's LMS signature verifies");
+        assertTrue(!probe.lmsVerifies(pk, leaf + 1, message, sig), "another leaf does not verify");
         bytes memory otherMessage = bytes.concat(message);
         otherMessage[otherMessage.length - 1] ^= 0x01;
-        assertTrue(!probe.lmsVerifies(pk, otherMessage, sig), "another message does not verify");
+        assertTrue(!probe.lmsVerifies(pk, leaf, otherMessage, sig), "another message does not verify");
         bytes memory flipped = bytes.concat(sig);
         flipped[100] ^= 0x01;
-        assertTrue(!probe.lmsVerifies(pk, message, flipped), "a flipped chain value does not verify");
+        assertTrue(!probe.lmsVerifies(pk, leaf, message, flipped), "a flipped chain value does not verify");
         bytes memory flippedPath = bytes.concat(sig);
         flippedPath[flippedPath.length - 1] ^= 0x01;
-        assertTrue(!probe.lmsVerifies(pk, message, flippedPath), "a flipped path does not verify");
-        assertTrue(!probe.lmsVerifies(pk, message, hex""), "an empty signature does not verify");
+        assertTrue(!probe.lmsVerifies(pk, leaf, message, flippedPath), "a flipped path does not verify");
+        assertTrue(!probe.lmsVerifies(pk, leaf, message, hex""), "an empty signature does not verify");
     }
 
     function test_ldf_a_checkpoint_of_another_chain_is_refused() public {
@@ -186,6 +200,69 @@ contract EvmLdfVerifierTest is Harness {
         p.laneB[1].publicKey = p.laneB[0].publicKey;
         vm.expectRevert(abi.encodeWithSelector(BudlumFinalityVerifier.SetRootMismatch.selector, uint8(1)));
         verifier.submit(p);
+    }
+
+    function test_ldf_a_committee_key_of_another_era_is_refused() public {
+        // The era and the coming key are part of the certified set: a proof
+        // cannot name others to make a signature of an old era count.
+        LdfProof memory p = LdfFixture.checkpoint();
+        p.laneB[0].eraStart += 1;
+        vm.expectRevert(abi.encodeWithSelector(BudlumFinalityVerifier.SetRootMismatch.selector, uint8(1)));
+        verifier.submit(p);
+        p = LdfFixture.checkpoint();
+        p.laneB[1].nextPublicKey = p.laneB[0].nextPublicKey;
+        vm.expectRevert(abi.encodeWithSelector(BudlumFinalityVerifier.SetRootMismatch.selector, uint8(1)));
+        verifier.submit(p);
+        p = LdfFixture.checkpoint();
+        p.laneB[0].standbyDigest = bytes32(0);
+        vm.expectRevert(abi.encodeWithSelector(BudlumFinalityVerifier.SetRootMismatch.selector, uint8(1)));
+        verifier.submit(p);
+    }
+
+    function test_ldf_committee_signatures_are_kept_and_make_nothing_final() public {
+        LdfProof memory p = LdfFixture.checkpoint();
+        bytes32 digest = probe.subjectDigestOf(p.subject);
+        LaneBSignature[] memory one = new LaneBSignature[](1);
+        one[0] = p.laneBSignatures[0];
+        verifier.attestLaneB(p.subject, p.laneB, one);
+        assertEq(verifier.laneBAttested(digest), 1, "the first member");
+        one[0] = p.laneBSignatures[2];
+        verifier.attestLaneB(p.subject, p.laneB, one);
+        assertEq(verifier.laneBAttested(digest), 5, "the first and the third member");
+        assertTrue(!verifier.heightFinal(p.subject.height), "committee signatures alone are not finality");
+
+        one[0].signature[100] ^= 0x01;
+        vm.expectPartialRevert(BudlumFinalityVerifier.BadLaneBSignature.selector);
+        verifier.attestLaneB(p.subject, p.laneB, one);
+        LdfProof memory other = LdfFixture.afterRotation();
+        vm.expectPartialRevert(BudlumFinalityVerifier.SetsNotTrusted.selector);
+        verifier.attestLaneB(other.subject, other.laneB, other.laneBSignatures);
+        p.laneB[0].weight += 1;
+        vm.expectRevert(abi.encodeWithSelector(BudlumFinalityVerifier.SetRootMismatch.selector, uint8(1)));
+        verifier.attestLaneB(p.subject, p.laneB, p.laneBSignatures);
+    }
+
+    function test_ldf_a_missed_checkpoints_rotation_is_read_through_the_headers() public {
+        Rotation memory r = LdfFixture.lateRotation();
+        bytes32 at = LdfFixture.lateRotationCheckpoint().subject.blockHash;
+        for (uint256 i = 0; i < r.links.length; i++) {
+            at = probe.previousHashOf(r.links[i], at);
+        }
+        assertEq(at, LdfFixture.rotationCheckpoint().subject.blockHash, "the headers lead to the committing block");
+        vm.expectPartialRevert(BudlumFinalityVerifier.NotARotation.selector);
+        probe.previousHashOf(r.links[1], LdfFixture.lateRotationCheckpoint().subject.blockHash);
+    }
+
+    function test_ldf_no_header_walk_leads_past_a_newer_commitment() public {
+        // A header that commits lane sets of its own is where the walk ends: past
+        // it lie the sets of an epoch that is over.
+        Rotation memory r = LdfFixture.rotation();
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                BudlumFinalityVerifier.NotARotation.selector, "a header above the commitment commits newer lane sets"
+            )
+        );
+        probe.previousHashOf(r.headerFields, LdfFixture.rotationCheckpoint().subject.blockHash);
     }
 
     function test_ldf_a_lane_list_out_of_id_order_is_refused() public {
@@ -316,6 +393,49 @@ contract EvmLdfVerifierTest is Harness {
         LdfProof memory old = LdfFixture.checkpoint();
         vm.expectPartialRevert(BudlumFinalityVerifier.SetsNotTrusted.selector);
         verifier.submit(old);
+    }
+
+    function test_prague_a_missed_checkpoint_does_not_end_the_verifier() public {
+        // The last checkpoint of the epoch has no certificate; the next one
+        // the same sets certified leads back to its block.
+        LdfProof memory p = LdfFixture.lateRotationCheckpoint();
+        Rotation memory r = LdfFixture.lateRotation();
+        bytes[][] memory all = r.links;
+        r.links = new bytes[][](1);
+        r.links[0] = all[0];
+        vm.expectPartialRevert(BudlumFinalityVerifier.NotARotation.selector);
+        verifier.rotate(p, r);
+        r.links = all;
+        verifier.rotate(p, r);
+        assertEq(verifier.laneBRoot(), LdfFixture.NEXT_LANE_B_ROOT, "the committee moved");
+        verifier.submit(LdfFixture.afterRotation());
+    }
+
+    function test_prague_signatures_attested_ahead_count_toward_the_quorum() public {
+        LdfProof memory p = LdfFixture.checkpoint();
+        LaneBSignature[] memory all = p.laneBSignatures;
+        LaneBSignature[] memory first = new LaneBSignature[](2);
+        (first[0], first[1]) = (all[0], all[1]);
+        LaneBSignature[] memory last = new LaneBSignature[](1);
+        last[0] = all[2];
+        p.laneBSignatures = last;
+        vm.expectRevert(abi.encodeWithSelector(BudlumFinalityVerifier.NoQuorum.selector, uint8(1)));
+        verifier.submit(p);
+        verifier.attestLaneB(p.subject, p.laneB, first);
+        verifier.submit(p);
+        assertTrue(verifier.heightFinal(p.subject.height), "two attested ahead and one with the proof");
+    }
+
+    /// The largest committee has 32 members, 22 of them needed. Six signatures
+    /// and the set they are checked against stay under half a block, and under
+    /// the 2^24 gas one transaction may use (EIP-7825).
+    function test_prague_gas_of_one_committee_signature() public {
+        LdfProof memory p = LdfFixture.checkpoint();
+        uint256 n = p.laneBSignatures.length;
+        uint256 before = gasleft();
+        verifier.attestLaneB(p.subject, p.laneB, p.laneBSignatures);
+        uint256 each = (before - gasleft()) / n;
+        assertTrue(each * 6 < LDF_UPDATE_GAS_BUDGET, "six signatures fit the budget");
     }
 
     function test_prague_a_rotation_to_sets_the_block_did_not_commit_is_refused() public {

@@ -16,8 +16,36 @@ use crate::consensus::universal_finality::{
     FinalityBucket, FinalityGuarantee, FinalityPendingReason, FinalityVerdict,
     GlobalFinalityCertificate, JoinWork, RouteFinalityBound,
 };
-use crate::cross_domain::external::phase_a_dual::{classify_root_proof_status, RootProofStatus};
 use crate::settlement::registries::SettlementRegistries;
+
+/// How many blocks the aggregate proof may lag the tip before a header reads
+/// `DelayExceeded`.
+const MAX_BATCH_PROOF_DELAY_BLOCKS: u64 = 8;
+
+/// Where a block stands against the height the aggregate proof covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootProofStatus {
+    /// Covered by an anchored aggregate proof (`block_height <= proven_height`).
+    Proven,
+    /// Not proven yet, within `MAX_BATCH_PROOF_DELAY_BLOCKS`.
+    PendingProof { blocks_behind: u64 },
+    /// The proof lags further than `MAX_BATCH_PROOF_DELAY_BLOCKS`.
+    DelayExceeded { blocks_behind: u64 },
+}
+
+/// Classify `block_height` against `proven_height`.
+#[must_use]
+pub const fn classify_root_proof_status(block_height: u64, proven_height: u64) -> RootProofStatus {
+    if block_height <= proven_height {
+        return RootProofStatus::Proven;
+    }
+    let lag = block_height - proven_height;
+    if lag <= MAX_BATCH_PROOF_DELAY_BLOCKS {
+        RootProofStatus::PendingProof { blocks_behind: lag }
+    } else {
+        RootProofStatus::DelayExceeded { blocks_behind: lag }
+    }
+}
 
 /// Minimum batch-proof liveness level required by a value gate.
 ///
@@ -465,9 +493,7 @@ pub fn check_certificate_value_gate(
 /// Returns [`ValueGateRefusal::RequiredBindMissing`] naming both bit sets when
 /// the row is present and under-bound, and [`ValueGateRefusal::DomainMissing`]
 /// when it is absent.
-/// WIRING: production path is `check_certificate_value_gate` (CLI `bud` and the
-/// RPC value gate call it; this helper is the binds half of that door).
-pub fn enforce_required_binds(
+pub(crate) fn enforce_required_binds(
     cert: &GlobalFinalityCertificate,
     domain_id: u32,
     required_binds: FinalityBinds,
@@ -508,9 +534,7 @@ pub fn enforce_required_binds(
 ///
 /// Returns [`ValueGateRefusal::QuantumPostureUnfit`] when the alarm is active and
 /// the watched domain's posture does not `survive_crqc`.
-/// WIRING: production path is `check_certificate_value_gate` (CLI `bud` and the
-/// RPC value gate call it; this helper is the posture half of that door).
-pub fn enforce_quantum_posture(
+pub(crate) fn enforce_quantum_posture(
     sentry: &crate::cross_domain::external::sentry::ConsensusSentry,
     domain_id: u32,
 ) -> Result<(), ValueGateRefusal> {
@@ -650,6 +674,47 @@ pub fn enforce_sentry_circuit_clear(
         }
     }
     Ok(())
+}
+
+/// Halt the circuit of `domain_id` for a test: a stall past its bound.
+#[cfg(test)]
+pub(crate) fn halt_sentry_circuit(state: &mut crate::core::account::AccountState, domain_id: u32) {
+    use crate::cross_domain::external::sentry::{
+        ConsensusSentry, DomainQuantumPosture, SentryCircuitState, SentryDomainPolicy,
+        SentryObservation, DEFAULT_MAX_RESTAKE_SHARE_PPM,
+    };
+    let key = ConsensusSentry::domain_key_for_id(domain_id);
+    let sentry = &mut state.bridge_state.consensus_sentry;
+    if sentry.domain(&key).is_none() {
+        let policy = SentryDomainPolicy {
+            consensus_family: "test-domain".into(),
+            quantum_posture: DomainQuantumPosture::ClassicalOnly,
+            max_finality_stall_secs: 60,
+            min_trusting_window_secs: 30,
+            max_reorg_blocks: 0,
+            max_consecutive_proof_failures: 2,
+            max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
+            recovery_cooldown_secs: 300,
+        };
+        sentry
+            .register_domain(key.clone(), policy)
+            .expect("register sentry domain");
+    }
+    sentry
+        .observe(&SentryObservation {
+            domain_id: key.clone(),
+            height: 100,
+            state_root: [0x22; 32],
+            observed_at_secs: 1_000,
+            remaining_trust_window_secs: Some(600),
+            restake_share_ppm: 100_000,
+        })
+        .expect("initial observation");
+    sentry.check_liveness(1_000 + 3_600 * 24);
+    assert_ne!(
+        sentry.domain(&key).expect("watched").circuit,
+        SentryCircuitState::Open
+    );
 }
 
 #[cfg(test)]
@@ -926,7 +991,7 @@ mod tests {
     #[test]
     fn refresh_consensus_sentry_indexes_domain_id_key_and_blocks_stalled_domain() {
         use crate::core::account::AccountState;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::types::ConsensusKind;
 
         let mut state = AccountState::new();
@@ -970,9 +1035,328 @@ mod tests {
         ));
     }
 
+    fn mint_door(
+        state: &crate::core::account::AccountState,
+        domain_id: u32,
+    ) -> Result<(), ValueGateRefusal> {
+        enforce_sentry_circuit_clear(
+            &state.bridge_state.consensus_sentry,
+            ValueGate::BridgeMint,
+            domain_id,
+        )
+    }
+
+    fn domain_at(id: u32, height: u64) -> crate::domain::ConsensusDomain {
+        let mut domain = crate::domain::default_domain(
+            id,
+            crate::domain::types::ConsensusKind::PoS,
+            u64::from(id),
+            "pos",
+            0,
+        );
+        domain.last_committed_height = height;
+        domain.last_committed_hash = [u8::try_from(height).expect("small"); 32];
+        domain
+    }
+
+    /// [`domain_at`] under a finality that attests its state root, so the
+    /// certificate settles on the commitment of its tip.
+    fn mined_at(id: u32, height: u64) -> crate::domain::ConsensusDomain {
+        let mut domain = crate::domain::default_domain(
+            id,
+            crate::domain::types::ConsensusKind::PoW,
+            u64::from(id),
+            crate::domain::POW_HEADER_CHAIN_ADAPTER,
+            6,
+        );
+        domain.last_committed_height = height;
+        domain.last_committed_hash = [u8::try_from(height).expect("small"); 32];
+        domain
+    }
+
+    /// The commitment of the block [`domain_at`] puts at `height`.
+    fn commitment_at(id: u32, height: u8) -> crate::domain::types::DomainCommitment {
+        crate::domain::types::DomainCommitment {
+            domain_id: id,
+            domain_height: u64::from(height),
+            domain_block_hash: [height; 32],
+            parent_domain_block_hash: [0; 32],
+            state_root: [0xB1; 32],
+            tx_root: [0xC1; 32],
+            event_root: [0xE5; 32],
+            finality_proof_hash: [0xD1; 32],
+            consensus_kind: crate::domain::types::ConsensusKind::PoW,
+            validator_set_hash: [0; 32],
+            timestamp_ms: 1_000,
+            sequence: u64::from(height),
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+            hub_echo: None,
+            echo_opening: None,
+            delivered: Vec::new(),
+        }
+    }
+
+    /// An outage closes the value doors of a domain and its next finalized
+    /// block opens them. They used to stay closed for the life of the chain.
+    #[test]
+    fn the_doors_of_a_domain_open_again_after_an_outage() {
+        let mut state = crate::core::account::AccountState::new();
+        state
+            .settlement
+            .domains
+            .register(domain_at(42, 5))
+            .expect("register");
+        state.refresh_consensus_sentry(1_000);
+        state.refresh_consensus_sentry(10_000);
+        assert!(mint_door(&state, 42).is_err());
+        let domain = state.settlement.domains.get_mut(42).expect("domain 42");
+        domain.last_committed_height = 6;
+        domain.last_committed_hash = [6; 32];
+        state.refresh_consensus_sentry(10_003);
+        assert_eq!(mint_door(&state, 42), Ok(()));
+    }
+
+    /// A closed circuit refuses a solver as a frozen record does, so it stops
+    /// the clock of the intents on the domain as well, and the clock runs again
+    /// once the circuit is open.
+    #[test]
+    fn a_closed_circuit_stops_the_clock_of_the_open_intents() {
+        use crate::core::address::Address;
+        use crate::relayer::{PolicyEnvelope, RelayerActionKind, SolverBid, UserIntent};
+
+        let (owner, solver) = (Address([1; 32]), Address([2; 32]));
+        let mut state = crate::core::account::AccountState::new();
+        for id in [41, 42] {
+            let domain = mined_at(id, 5);
+            state.settlement.domains.register(domain).expect("register");
+        }
+        let show = |state: &mut crate::core::account::AccountState, domain: u32, height: u8| {
+            let row = state.settlement.domains.get_mut(domain).expect("domain");
+            row.last_committed_height = u64::from(height);
+            row.last_committed_hash = [height; 32];
+            let shown = commitment_at(domain, height);
+            let at = state.current_block_height;
+            let commitments = &mut state.settlement.commitments;
+            commitments.insert_at_height(shown, at).expect("evidence");
+        };
+        state.current_block_height = 1;
+        show(&mut state, 41, 5);
+        show(&mut state, 42, 5);
+        state.refresh_consensus_sentry(1_000);
+        assert!(state.settlement.relayer_policy.frozen_domains.is_empty());
+
+        let policy = PolicyEnvelope {
+            owner,
+            session_key: None,
+            spending_cap: 100,
+            allowed_domains: vec![],
+            requires_multisig: false,
+            requires_hsm: false,
+            expires_at_block: 1_000,
+        };
+        let action = RelayerActionKind::ExternalTransaction {
+            chain: crate::core::transaction::ExternalChain::Custom(42),
+            target_address: "0x00000000000000000000000000000000000000B2".into(),
+            payload_hash: [0x51; 32],
+        };
+        let hash = policy.policy_hash();
+        let intent = UserIntent::new(owner, 41, 42, action, 50, 60, 7, hash, Address([9; 32]));
+        let registry = &mut state.settlement.relayer_policy;
+        let id = registry.submit_intent(intent, &policy, 1).expect("intent");
+        registry.lock_escrow(id, 40).expect("escrow");
+        let bid = SolverBid {
+            intent_id: id,
+            relayer: solver,
+            quoted_fee: 10,
+            proof_commitment: [1; 32],
+            bond: 1,
+            expires_at_block: 61,
+        };
+        registry.submit_bid(bid, 1).expect("bid");
+        registry.award_intent(id, owner, solver, 1).expect("award");
+
+        // Domain 42 falls silent; 41 goes on. The doors are shut from block 20
+        // to block 58, two blocks before the deadline.
+        state.current_block_height = 20;
+        show(&mut state, 41, 6);
+        state.refresh_consensus_sentry(10_000);
+        assert!(mint_door(&state, 42).is_err());
+        let suspended = |state: &crate::core::account::AccountState| {
+            let marks = &state.settlement.relayer_policy.frozen_domains;
+            marks
+                .iter()
+                .map(|(id, since)| (*id, *since))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(suspended(&state), [(42, 20)]);
+        state.current_block_height = 30;
+        state.refresh_consensus_sentry(10_003);
+        assert_eq!(suspended(&state), [(42, 20)], "one suspension, one start");
+        state.current_block_height = 58;
+        show(&mut state, 42, 6);
+        state.refresh_consensus_sentry(10_006);
+        assert_eq!(mint_door(&state, 42), Ok(()));
+        assert!(suspended(&state).is_empty());
+
+        // 38 closed blocks carry the deadline from 60 to 98.
+        let registry = &mut state.settlement.relayer_policy;
+        let early = registry
+            .expire_intent(id, 97)
+            .expect_err("the solver still has its blocks");
+        assert!(early.contains("not expired"), "{early}");
+        let (_, escrow, unhonoured) = registry.expire_intent(id, 98).expect("overdue");
+        assert_eq!((escrow, unhonoured.len()), (40, 1));
+    }
+
+    /// The certificate drops a domain whose last evidence is older than the
+    /// trust period, however little time the block clock says went by. No
+    /// delivery passes from that block on, and the clock stops with it.
+    #[test]
+    fn a_domain_the_certificate_drops_stops_the_clock_of_the_open_intents() {
+        use crate::consensus::universal_finality::FINALITY_TRUST_PERIOD_BLOCKS;
+        use crate::core::address::Address;
+        use crate::relayer::{PolicyEnvelope, RelayerActionKind, UserIntent};
+
+        let mut state = crate::core::account::AccountState::new();
+        for id in [41, 42] {
+            let domain = mined_at(id, 5);
+            state.settlement.domains.register(domain).expect("register");
+            let shown = commitment_at(id, 5);
+            let commitments = &mut state.settlement.commitments;
+            commitments.insert_at_height(shown, 1).expect("evidence");
+        }
+        let last = 1 + FINALITY_TRUST_PERIOD_BLOCKS;
+        let at = |state: &mut crate::core::account::AccountState, height: u64| {
+            state.current_block_height = height;
+            state.refresh_consensus_sentry(1_000);
+            state.settlement.relayer_policy.frozen_domains.clone()
+        };
+        // Nobody works on either: there is no clock to stop.
+        assert!(at(&mut state, last).is_empty());
+
+        let owner = Address([1; 32]);
+        let policy = PolicyEnvelope {
+            owner,
+            session_key: None,
+            spending_cap: 100,
+            allowed_domains: vec![],
+            requires_multisig: false,
+            requires_hsm: false,
+            expires_at_block: last + 1_000,
+        };
+        let action = RelayerActionKind::ExternalTransaction {
+            chain: crate::core::transaction::ExternalChain::Custom(42),
+            target_address: "0x00000000000000000000000000000000000000B2".into(),
+            payload_hash: [0x51; 32],
+        };
+        let hash = policy.policy_hash();
+        let end = last + 500;
+        let intent = UserIntent::new(owner, 41, 42, action, 50, end, 7, hash, Address([9; 32]));
+        let registry = &mut state.settlement.relayer_policy;
+        let id = registry
+            .submit_intent(intent, &policy, last)
+            .expect("intent");
+        registry.lock_escrow(id, 40).expect("escrow");
+        assert!(at(&mut state, last - 1).is_empty());
+        let door = |state: &crate::core::account::AccountState, height: u64| {
+            enforce_domain_not_refuted(
+                &state.settlement,
+                height,
+                ValueGate::RelayerIntentSettle,
+                42,
+            )
+        };
+        assert_eq!(door(&state, last), Ok(()));
+        assert_eq!(at(&mut state, last), [(41, last), (42, last)].into());
+        assert!(door(&state, last + 1).is_err());
+        assert_eq!(mint_door(&state, 42), Ok(()));
+
+        // Both come back with fresh evidence, 20 and 30 blocks later.
+        for (domain, height) in [(41, last + 20), (42, last + 30)] {
+            let row = state.settlement.domains.get_mut(domain).expect("domain");
+            row.last_committed_height = 6;
+            row.last_committed_hash = [6; 32];
+            let shown = commitment_at(domain, 6);
+            let commitments = &mut state.settlement.commitments;
+            commitments
+                .insert_at_height(shown, height)
+                .expect("evidence");
+            at(&mut state, height);
+        }
+        let registry = &mut state.settlement.relayer_policy;
+        assert!(registry.frozen_domains.is_empty());
+        assert!(registry.expire_intent(id, end + 29).is_err());
+        registry.expire_intent(id, end + 30).expect("overdue");
+    }
+
+    /// The canary book holds the quantum alarm. It never reached the Sentry:
+    /// the posture question was asked of a flag nothing set, and the health
+    /// surface answered "no alarm" under one.
+    #[test]
+    fn the_canary_alarm_reaches_the_sentry_and_leaves_it() {
+        use crate::security::quantum_canary::{AlarmLevel, CanaryClaim, CanaryId};
+        let mut state = crate::core::account::AccountState::new();
+        state
+            .settlement
+            .domains
+            .register(domain_at(42, 5))
+            .expect("register");
+        state.refresh_consensus_sentry(1_000);
+        assert_eq!(
+            enforce_quantum_posture(&state.bridge_state.consensus_sentry, 42),
+            Ok(())
+        );
+        state.settlement.quantum.force_solved(
+            CanaryId::EccK1,
+            CanaryClaim {
+                commit_height: 1,
+                claimer: crate::core::address::Address::from([1; 32]),
+                accepted_height: 2,
+            },
+        );
+        state.refresh_consensus_sentry(1_003);
+        assert!(state.bridge_state.consensus_sentry.crqc_alarm_active());
+        assert!(matches!(
+            enforce_quantum_posture(&state.bridge_state.consensus_sentry, 42),
+            Err(ValueGateRefusal::QuantumPostureUnfit { domain_id: 42, .. })
+        ));
+        assert!(mint_door(&state, 42).is_err());
+
+        state
+            .settlement
+            .quantum
+            .lift(AlarmLevel::Clear, 3)
+            .expect("the alarm is lowered");
+        state.refresh_consensus_sentry(1_006);
+        assert!(!state.bridge_state.consensus_sentry.crqc_alarm_active());
+        assert_eq!(mint_door(&state, 42), Ok(()));
+    }
+
+    /// The Sentry watches the domains the registries hold, and no others.
+    #[test]
+    fn the_sentry_forgets_a_domain_that_left_the_registry() {
+        let mut state = crate::core::account::AccountState::new();
+        state
+            .settlement
+            .domains
+            .register(domain_at(42, 0))
+            .expect("register");
+        state.settlement.domains.open_lease(42, 0);
+        state.refresh_consensus_sentry(1_000);
+        assert_eq!(state.bridge_state.consensus_sentry.domain_count(), 1);
+        state
+            .settlement
+            .domains
+            .reclaim_domain(42)
+            .expect("reclaim");
+        state.refresh_consensus_sentry(1_003);
+        assert_eq!(state.bridge_state.consensus_sentry.domain_count(), 0);
+    }
+
     #[test]
     fn enforce_domain_not_refuted_rejects_pending_retired_and_unbound_domains() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::types::{ConsensusKind, DomainStatus};
         use crate::settlement::registries::SettlementRegistries;
 
@@ -1010,7 +1394,7 @@ mod tests {
     /// `Refuted`, so every door refuses it, whatever its commitment shows.
     #[test]
     fn a_frozen_domain_cannot_anchor_value() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::types::{ConsensusKind, DomainStatus};
         use crate::settlement::registries::SettlementRegistries;
 
@@ -1080,6 +1464,52 @@ mod tests {
             evaluate_route_guarantee(&strong_source, &hub, &attested_target).is_some(),
             "established slashable source and target must pass evaluate_route_guarantee"
         );
+    }
+
+    /// A route moves value when each of its two legs alone would, and the bar
+    /// of a work leg is six confirmations. The meet of the legs does not
+    /// answer this: deep work met with a quorum that has nothing at stake
+    /// reads as deep work.
+    #[test]
+    fn a_route_moves_value_only_when_each_leg_alone_would() {
+        use FinalityReversibility::{
+            CryptographicValidity, DataAvailabilitySampled, DeterministicQuorum, ProbabilisticWork,
+        };
+        let leg = |reversibility, slashable_backing| FinalityGuarantee {
+            reversibility,
+            quantum_posture: QuantumClass::Hash,
+            attestation: FINALITY_BINDS_ALL,
+            slashable_backing,
+            data_availability: false,
+            fault_tolerance_bps: 2_500,
+        };
+        let work = |confirmations| leg(ProbabilisticWork { confirmations }, false);
+        let legs = [
+            (work(5), false),
+            (work(6), true),
+            (work(7), true),
+            (leg(DeterministicQuorum, false), false),
+            (leg(DeterministicQuorum, true), true),
+            (
+                leg(DataAvailabilitySampled { min_samples: 64 }, false),
+                false,
+            ),
+            (leg(CryptographicValidity, false), true),
+        ];
+        let hub = FinalityGuarantee::settlement_hub();
+        for (source, out) in &legs {
+            assert_eq!(source.admits_cross_domain_value(), *out);
+            for (target, into) in &legs {
+                assert_eq!(
+                    evaluate_route_guarantee(source, &hub, target).is_some(),
+                    *out && *into,
+                    "{source:?} to {target:?}"
+                );
+            }
+        }
+        let quorum = leg(DeterministicQuorum, false);
+        assert!(work(6).meet(&quorum).admits_cross_domain_value());
+        assert!(evaluate_route_guarantee(&work(6), &hub, &quorum).is_none());
     }
 
     // -- Gate 1: certificate origin ----------------------------------------
@@ -1440,7 +1870,7 @@ mod tests {
         use crate::consensus::universal_finality::FinalityBinds;
         // The row says "fully bound" but only carries the state root. If `compose`
         // accepts that, the `binds` field has no force left.
-        let eksik = DomainFinalityEntry {
+        let missing = DomainFinalityEntry {
             binds: FinalityBinds::STATE_ROOT,
             ..entry(
                 24,
@@ -1451,7 +1881,7 @@ mod tests {
             )
         };
         assert_eq!(
-            compose(&[eksik]),
+            compose(&[missing]),
             Err(FinalityComposeError::AttestationUnbound { domain_id: 24 })
         );
     }
@@ -1490,7 +1920,7 @@ mod tests {
             .expect("the demanded binding is present");
     }
 
-    /// Two value-admitting quorum rows with a 10_000 atom bond each, in the
+    /// Two value-admitting quorum rows with a `10_000` atom bond each, in the
     /// given independence groups.
     fn grouped_cert(source: Option<u32>, target: Option<u32>) -> GlobalFinalityCertificate {
         let row = |id: u32, group: Option<u32>| DomainFinalityEntry {

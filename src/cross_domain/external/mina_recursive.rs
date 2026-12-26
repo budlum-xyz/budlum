@@ -34,14 +34,15 @@
 //! 5. **Transparent hash-STARK verification**: `step_program` is non-trivial,
 //!    matches `pinned.step_program_hash`, and `bud_proof::DefaultAdapter`
 //!    verifies `envelope` against `inputs` with `exit_code == 0`,
-//!    `block_height == tip.blockchain_length`, `final_state_root ==
-//!    tip.snarked_ledger_root`, and `state_writes_digest ==
-//!    tip.protocol_state_hash`.
+//!    `block_height == tip.blockchain_length`, and the four caller words equal
+//!    to a domain-separated hash of `(protocol_state_hash,
+//!    snarked_ledger_root)`. A step program that never reads those words is
+//!    refused: its proof would say nothing about the tip.
 //! 6. **Aggregator binding (Ed25519)**: `pinned.aggregator_ed25519_pubkey`
 //!    signs the domain-separated binding of `(network, genesis_state_hash,
-//!    protocol_state_hash, public_inputs_hash)`. The step proof binds only
-//!    63-bit tags of the tip, so this signature is what ties the whole tip to
-//!    the proof. The post-quantum co-signature profile it once used is
+//!    protocol_state_hash, public_inputs_hash, epoch transitions)`. The caller words are chosen
+//!    by whoever proves, so this signature stands beside the step program's
+//!    own check of them. The post-quantum co-signature profile it once used is
 //!    retired, so the binding is classical and the domain is quantum-isolated
 //!    on a quantum alarm like every other classical domain.
 //!
@@ -56,6 +57,34 @@ use crate::domain::types::Hash32;
 use bud_proof::{ExecutionPublicInputs, ProofEnvelope, ProverAdapter};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
+
+/// Domain tag of the tip binding a recursive step proof carries.
+const TAG_RECURSIVE_TIP_BINDING: &[u8] = b"BDLM_MINA_RECURSIVE_TIP_BINDING_V1";
+
+/// The four caller words a recursive step proof must state for `tip`:
+/// SHA-256 over the protocol state hash and the snarked ledger root, eight
+/// little-endian bytes per word, reduced into the Goldilocks field.
+///
+/// The statement used to carry the first 63 bits of each hash in the
+/// `sender` and `nonce` slots, so a second tip sharing those prefixes
+/// carried the same proof. All 256 bits of the digest are bound now.
+#[must_use]
+fn recursive_tip_binding_words(tip: &SuccinctProtocolState) -> [u64; 4] {
+    use sha2::{Digest as _, Sha256};
+    const P: u64 = 0xFFFF_FFFF_0000_0001;
+    let mut h = Sha256::new();
+    h.update(TAG_RECURSIVE_TIP_BINDING);
+    h.update(tip.protocol_state_hash);
+    h.update(tip.snarked_ledger_root);
+    let digest: [u8; 32] = h.finalize().into();
+    let mut words = [0u64; 4];
+    for (word, chunk) in words.iter_mut().zip(digest.chunks_exact(8)) {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(chunk);
+        *word = u64::from_le_bytes(bytes) % P;
+    }
+    words
+}
 
 use super::selftest::{BytePatch, ExpectedRefusal, FaultProbe, RefusalKind};
 use super::spec::{
@@ -94,29 +123,6 @@ pub struct PinnedSuccinctGenesis {
     /// Ed25519 key of the relay aggregator that binds each recursive proof to
     /// its network, genesis and tip. Must be non-zero.
     pub aggregator_ed25519_pubkey: [u8; 32],
-}
-
-impl PinnedSuccinctGenesis {
-    /// Canonical length-prefixed SHA3-256 commitment over the pinned genesis
-    /// protocol state hash, initial staking ledger root, verified recursive
-    /// step-program hash, Samasika window density parameters, and Ed25519
-    /// aggregator public key.
-    ///
-    /// WIRING: checked in constant time by `crate::cross_domain::economic_guard`
-    /// when refreshing succinct recursive backing attestations.
-    #[must_use]
-    pub fn canonical_pin_digest(&self) -> Hash32 {
-        crate::core::hash::hash_fields_bytes(&[
-            b"BDLM_MINA_PIN_V1",
-            &self.genesis_state_hash,
-            &self.genesis_staking_ledger_root,
-            &self.step_program_hash,
-            &self.slots_per_sub_window.to_le_bytes(),
-            &self.slots_per_epoch.to_le_bytes(),
-            &self.min_window_density_slots.to_le_bytes(),
-            &self.aggregator_ed25519_pubkey,
-        ])
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,13 +210,25 @@ fn recursive_attest_sign_bytes(
     genesis_state_hash: &Hash32,
     protocol_state_hash: &Hash32,
     public_inputs_hash: &Hash32,
+    epoch_chain: &[EpochLedgerStep],
 ) -> Hash32 {
+    // Of the chain only its two ends are known elsewhere (the pinned genesis
+    // ledger and the tip's); the ledgers and seeds between them have no other
+    // witness than this signature.
+    let epochs = epoch_chain.iter().fold([0u8; 32], |acc, step| {
+        crate::core::hash::hash_fields_bytes(&[
+            b"BDLM_MINA_EPOCH_V1",
+            &acc,
+            &step.compute_digest(genesis_state_hash),
+        ])
+    });
     crate::core::hash::hash_fields_bytes(&[
         b"BDLM_MINA_ATTEST_V1",
         network.as_bytes(),
         genesis_state_hash,
         protocol_state_hash,
         public_inputs_hash,
+        &epochs,
     ])
 }
 
@@ -594,22 +612,26 @@ impl SuccinctRecursiveAdapter {
                 rule: "recursive STARK step program does not match pinned step_program_hash".into(),
             });
         }
-        let expected_state_tag = tip
-            .protocol_state_hash
-            .get(0..8)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .map_or(0, u64::from_le_bytes)
-            & 0x7FFF_FFFF_FFFF_FFFF;
-        let expected_root_tag = tip
-            .snarked_ledger_root
-            .get(0..8)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .map_or(0, u64::from_le_bytes)
-            & 0x7FFF_FFFF_FFFF_FFFF;
+        if !super::stark_admission::program_reads_every_caller_word(&decoded.step_program) {
+            return Err(AdapterError::ConsensusRule {
+                rule:
+                    "pinned recursive step program never reads the caller words that carry the tip"
+                        .into(),
+            });
+        }
+        let expected_words = recursive_tip_binding_words(tip);
+        let mut words_ok = subtle::Choice::from(1u8);
+        for (got, want) in decoded
+            .inputs
+            .sender_words
+            .iter()
+            .zip(expected_words.iter())
+        {
+            words_ok &= got.to_le_bytes().ct_eq(&want.to_le_bytes());
+        }
         if decoded.inputs.exit_code != 0
             || decoded.inputs.block_height != tip.blockchain_length
-            || decoded.inputs.sender != expected_state_tag
-            || decoded.inputs.nonce != expected_root_tag
+            || !bool::from(words_ok)
         {
             return Err(AdapterError::ConsensusRule {
                 rule: "recursive STARK public inputs do not bind tip height, snarked_ledger_root, and protocol_state_hash".into(),
@@ -631,6 +653,7 @@ impl SuccinctRecursiveAdapter {
             &pinned.genesis_state_hash,
             &tip.protocol_state_hash,
             &decoded.envelope.public_inputs_hash,
+            &decoded.epoch_chain,
         );
         crate::crypto::primitives::verify_signature(
             &attest_msg,
@@ -773,7 +796,7 @@ impl ExternalFinalityAdapter for SuccinctRecursiveAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -782,8 +805,12 @@ mod tests {
     use bud_proof::ProverAdapter;
 
     fn recursive_step_program() -> Vec<u64> {
-        bud_vm::syscall_context::build_syscall_context_check_program()
-            .expect("canonical recursive step program")
+        let mut program = super::super::stark_admission::caller_word_reads_for_test();
+        program.extend(
+            bud_vm::syscall_context::build_syscall_context_check_program()
+                .expect("canonical context program"),
+        );
+        program
     }
 
     fn build_succinct_fixture(
@@ -840,13 +867,9 @@ mod tests {
         };
         tip.protocol_state_hash = tip.compute_hash(net);
 
-        let state_tag = u64::from_le_bytes(tip.protocol_state_hash[0..8].try_into().unwrap())
-            & 0x7FFF_FFFF_FFFF_FFFF;
-        let root_tag = u64::from_le_bytes(tip.snarked_ledger_root[0..8].try_into().unwrap())
-            & 0x7FFF_FFFF_FFFF_FFFF;
         let mut vm = bud_vm::Vm::new(1024);
-        vm.context.sender = state_tag;
-        vm.context.nonce = root_tag;
+        vm.context
+            .set_sender_words(recursive_tip_binding_words(&tip));
         vm.context.block_height = tip.blockchain_length;
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success);
@@ -854,22 +877,20 @@ mod tests {
             chain_id: 1,
             program_hash: prog_hash,
             initial_state_root: bud_proof::initial_state_root_of(
-                bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                    &vm.trace,
-                )),
-                bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                    &vm.trace,
-                )),
+                &bud_proof::initial_memory_reads(&vm.trace),
+                &bud_proof::initial_register_reads(&vm.trace),
             ),
             final_state_root: [0; 32],
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: tip.blockchain_length,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0; 32],
         };
         let envelope = bud_proof::DefaultAdapter::prove(&vm.trace, &inputs, &program).unwrap();
@@ -878,6 +899,7 @@ mod tests {
             &genesis_hash,
             &tip.protocol_state_hash,
             &envelope.public_inputs_hash,
+            std::slice::from_ref(&step1),
         );
         let aggregator_sig = aggregator.sign(&attest_msg).to_vec();
 
@@ -1001,6 +1023,42 @@ mod tests {
         ));
     }
 
+    /// The seed and the ledgers between genesis and tip appear nowhere else in
+    /// the evidence: only the aggregator's signature can vouch for them.
+    #[test]
+    fn an_epoch_transition_the_aggregator_did_not_sign_is_refused() {
+        let (pinned, _, mut bundle, mut ev) = build_succinct_fixture([0x77; 32], None);
+        let genesis = pinned.genesis_state_hash;
+        let adapter = SuccinctRecursiveAdapter::new("mina-stark-1", Some(pinned));
+        let policy = VerificationPolicy::proven(130);
+        assert!(adapter.verify(&ev, &policy).is_ok());
+        let step = &mut bundle.epoch_chain[0];
+        step.epoch_seed = [0x45; 32];
+        step.transition_digest = step.compute_digest(&genesis);
+        ev.payload = encode_recursive_evidence(&bundle).unwrap();
+        assert!(matches!(
+            adapter.verify(&ev, &policy),
+            Err(AdapterError::Crypto { ref what }) if what.contains("aggregator")
+        ));
+    }
+
+    /// The tip travels in words the prover picks; a step program that never
+    /// reads them proves nothing about it.
+    #[test]
+    fn a_step_program_blind_to_the_tip_is_refused() {
+        let (mut pinned, _, mut bundle, mut ev) = build_succinct_fixture([0x77; 32], None);
+        bundle.step_program.remove(3);
+        let blind = bud_proof::canonical_set::program_hash_of(&bundle.step_program);
+        bundle.inputs.program_hash = blind;
+        pinned.step_program_hash = blind;
+        ev.payload = encode_recursive_evidence(&bundle).unwrap();
+        let adapter = SuccinctRecursiveAdapter::new("mina-stark-1", Some(pinned));
+        assert!(matches!(
+            adapter.verify(&ev, &VerificationPolicy::proven(130)),
+            Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("never reads")
+        ));
+    }
+
     #[test]
     fn registry_lifecycle_contradiction_slash_and_classical_quantum_isolation() {
         use crate::cross_domain::external::{
@@ -1119,5 +1177,20 @@ mod tests {
             &golden,
             bundle.tip.previous_state_hash,
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let aggregator = KeyPair::from_seed(&[0x61; 32]).expect("key");
+        let (pinned, _, _, golden) = build_succinct_fixture([0x77; 32], Some(aggregator));
+        let policy = VerificationPolicy::proven(130);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::MinaSuccinctRecursive {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

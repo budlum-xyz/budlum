@@ -1,21 +1,20 @@
 //! Instant Task Handover, 40-block finality stall disaster
 //! recovery mode, and multi-validator churn simulation.
-//! exposed for consensus proposer rotation, checkpoint seat handover, storage
-//! task schedulers, and the standalone rehearsal harness. The node's live
-//! recovery metric and `PoS` round path use `validators::handover`; this
-//! coordinator remains a separate drill model, not a second chain-state
-//! authority.
+//!
+//! WIRING: library - the in-process drill of `tests/rehearsal/main.rs` drives
+//! it. A drill model, not a second chain-state authority: the node's own stall
+//! reading is `src/validators/handover.rs`, and no block, RPC or network path
+//! calls anything here.
 //!
 //! # Risk R-03
 //!
-//! When more than one third of active seats vanish simultaneously, BFT finality
-//! halts while available-chain block production continues. After
-//! [`FINALITY_STALL_RECOVERY_BLOCKS`] (40 blocks = 8 checkpoint intervals), the
-//! node raises `budlum_finality_stalled = 1` and enters recovery mode. Once one
-//! full epoch elapses in recovery mode, the next epoch's committee is derived
-//! from available-chain [`PresenceTracker`] records. During a network partition
-//! lasting longer than one epoch, both sides of the partition could derive
-//! fork-local recovery committees (Ethereum inactivity-leak risk class).
+//! When more than one third of the seats vanish at once, finality halts while
+//! blocks go on. This model answers after `FINALITY_STALL_CHECKPOINTS` with a
+//! recovery mode, and after one more epoch with a committee derived from
+//! [`PresenceTracker`] records. During a partition longer than an epoch both
+//! sides would derive their own committee and could finalize two histories (the
+//! inactivity-leak risk class). That is why the node does none of it: it raises
+//! `budlum_finality_stalled` and changes no committee and no quorum.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,38 +27,19 @@ use crate::bud::repair::assign_repairer;
 use crate::core::address::Address;
 use crate::core::metrics::Metrics;
 use crate::registry::presence::{PresenceAggregate, PresenceClass, PresenceTracker};
+use crate::validators::handover::FINALITY_STALL_CHECKPOINTS;
 
 /// Consecutive finalized `SeatParticipation` absences triggering seat handover.
-pub const SEAT_ABSENCE_HANDOVER_CHECKPOINTS: u64 = 2;
+pub(crate) const SEAT_ABSENCE_HANDOVER_CHECKPOINTS: u64 = 2;
 
 /// Client custody-share read timeout in milliseconds before switching holder.
 pub const CUSTODY_READ_TIMEOUT_MS: u64 = 2_000;
 
 /// Checkpoint interval in blocks on testnet (5 blocks = 15 seconds).
-pub const CHECKPOINT_INTERVAL_BLOCKS: u64 = 5;
-
-/// Blocks without finality before entering disaster recovery mode (8 checkpoints = 40 blocks).
-pub const FINALITY_STALL_RECOVERY_BLOCKS: u64 = 40;
-
-/// Maximum per-validator seat share cap (`floor(S / 4)`, 25%).
-pub const MAX_VALIDATOR_SEAT_FRACTION_DENOM: usize = 4;
+pub(crate) const CHECKPOINT_INTERVAL_BLOCKS: u64 = 5;
 
 /// Maximum queued omitted presence aggregates retained before evicting oldest.
 const MAX_PENDING_PRESENCE_AGGREGATES: usize = 1_024;
-
-/// Every duty governed by Instant Task Handover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum HandoverDutyKind {
-    BlockProposal,
-    FinalitySeat,
-    CustodyRead,
-    CustodyDurability,
-    NewShareAssignment,
-    RepairTask,
-    UploadGateway,
-    CircuitRelay,
-    PresenceAggregation,
-}
 
 /// Disaster recovery mode state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,21 +150,6 @@ impl HandoverCoordinator {
         handovers
     }
 
-    /// Row 3 (Custody share read): switch immediately to the next holder once a
-    /// holder exceeds [`CUSTODY_READ_TIMEOUT_MS`] (2,000 ms).
-    /// Convenience: exposed for client-side symbol retrieval failover.
-    #[must_use]
-    pub fn select_read_holder_after_timeout(
-        holders: &[[u8; 32]],
-        timed_out: &BTreeSet<[u8; 32]>,
-        elapsed_ms: u64,
-    ) -> Option<[u8; 32]> {
-        if elapsed_ms < CUSTODY_READ_TIMEOUT_MS {
-            return holders.first().copied();
-        }
-        holders.iter().copied().find(|h| !timed_out.contains(h))
-    }
-
     /// Row 4 (Custody durability): identify shares held by suspended validators so
     /// lazy repair writes replacement symbols to a fresh candidate.
     /// Convenience: exposed for maintenance durability sweep.
@@ -240,26 +205,6 @@ impl HandoverCoordinator {
         elapsed_blocks: u64,
     ) -> Option<[u8; 32]> {
         assign_repairer(object, segment, full_holders, elapsed_blocks)
-    }
-
-    /// Row 7 (Upload gateway): immediate client failover to the next responsive gateway.
-    /// Convenience: exposed for upload client gateway failover.
-    #[must_use]
-    pub fn select_next_upload_gateway(
-        gateways: &[Address],
-        failed: &BTreeSet<Address>,
-    ) -> Option<Address> {
-        gateways.iter().copied().find(|g| !failed.contains(g))
-    }
-
-    /// Row 8 (Circuit relay): immediate mobile validator failover to the next relay offer.
-    /// Convenience: exposed for mobile libp2p relay manager.
-    #[must_use]
-    pub fn select_next_relay_offer(
-        relay_offers: &[Address],
-        dropped: &BTreeSet<Address>,
-    ) -> Option<Address> {
-        relay_offers.iter().copied().find(|r| !dropped.contains(r))
     }
 
     /// Row 9 (Presence aggregation): if the proposer of block `h` omits a
@@ -327,7 +272,7 @@ impl HandoverCoordinator {
         }
         self.latest_height = height;
         self.current_epoch = epoch;
-        let stall_blocks = 8u64.saturating_mul(checkpoint_interval.max(1));
+        let stall_blocks = FINALITY_STALL_CHECKPOINTS.saturating_mul(checkpoint_interval.max(1));
         if let Some(fin) = new_finalized_height {
             if fin <= height {
                 if fin > self.finalized_height {
@@ -346,56 +291,6 @@ impl HandoverCoordinator {
                 entered_at_height: height,
                 entered_at_epoch: epoch,
             };
-        }
-    }
-
-    /// True once a full epoch has elapsed inside disaster recovery mode so the
-    /// next epoch's committee can be derived from available-chain presence.
-    /// Convenience: exposed for epoch boundary committee builder.
-    #[must_use]
-    pub const fn can_recompute_recovery_committee(&self, next_epoch: u64) -> bool {
-        match self.recovery_mode {
-            RecoveryMode::Normal => false,
-            RecoveryMode::Recovery {
-                entered_at_epoch, ..
-            } => next_epoch.saturating_sub(entered_at_epoch) >= 1,
-        }
-    }
-
-    /// Derive the recovery committee eligible Full validators from available-chain
-    /// [`PresenceTracker`] records once one full recovery epoch has passed.
-    /// Convenience: exposed for disaster recovery committee election.
-    #[must_use]
-    pub fn compute_recovery_committee(
-        &self,
-        next_epoch: u64,
-        candidates: &[Address],
-        presence: &PresenceTracker,
-        recent_horizon_epochs: u64,
-    ) -> Option<Vec<Address>> {
-        if !self.can_recompute_recovery_committee(next_epoch) {
-            return None;
-        }
-        let mut seen = BTreeSet::new();
-        let eligible: Vec<Address> = candidates
-            .iter()
-            .copied()
-            .filter(|addr| {
-                *addr != Address::zero()
-                    && seen.insert(*addr)
-                    && presence.state_of(addr).is_some_and(|st| {
-                        st.class == PresenceClass::Full
-                            && !st.suspended
-                            && !st.slashed_double_sign
-                            && next_epoch.saturating_sub(st.last_seen_epoch)
-                                <= recent_horizon_epochs
-                    })
-            })
-            .collect();
-        if eligible.is_empty() {
-            None
-        } else {
-            Some(eligible)
         }
     }
 }
@@ -590,18 +485,6 @@ impl ChurnSimulator {
                 RecoveryMode::Recovery { .. }
             ) {
                 entered_recovery_mode = true;
-                let mut pool = self.full_validators.clone();
-                pool.extend(self.standby_full.iter().copied());
-                pool.sort();
-                pool.dedup();
-                if let Some(recovered) = self.coordinator.compute_recovery_committee(
-                    epoch.saturating_add(1),
-                    &pool,
-                    &self.presence,
-                    2,
-                ) {
-                    self.full_validators = recovered;
-                }
             }
 
             let gap = h.saturating_sub(self.coordinator.finalized_height);
@@ -801,15 +684,20 @@ mod tests {
         sim.coordinator.sync_metrics(&metrics);
         assert_eq!(metrics.finality_stalled.get(), 1);
 
-        // Run 25 more blocks (> 1 full recovery epoch): available-chain presence derives
-        // the 5 surviving Full validators as the recovery committee and finality resumes!
+        // No committee is derived from the available chain's presence: the
+        // stall holds until the offline seats return (one-lane mode, not a
+        // presence committee, answers a silent lane).
+        let still = sim.run_blocks(25);
+        assert_eq!(still.checkpoints_finalized, 0);
+        assert_eq!(sim.coordinator.budlum_finality_stalled(), 1);
+        sim.set_online(&offline);
         let recovered = sim.run_blocks(25);
         assert!(recovered.checkpoints_finalized > 0);
         assert_eq!(sim.coordinator.budlum_finality_stalled(), 0);
     }
 
     #[test]
-    fn handover_rejects_slashed_duplicate_and_zero_validators_in_recovery_committee() {
+    fn handover_flags_slashed_validator_shares_for_durability_handover() {
         let mut presence = PresenceTracker::new(3, 10);
         let v1 = Address::from([0x11; 32]);
         let v2 = Address::from([0x22; 32]);
@@ -833,23 +721,6 @@ mod tests {
         let presence: PresenceTracker = serde_json::from_value(raw).unwrap();
         assert!(presence.state_of(&v2).unwrap().slashed_double_sign);
         assert!(!presence.state_of(&v2).unwrap().suspended);
-
-        let mut coord = HandoverCoordinator::new();
-        coord.observe_block_at_interval(40, 0, None, 5);
-        assert!(matches!(coord.recovery_mode, RecoveryMode::Recovery { .. }));
-
-        let poisoned_candidates = [Address::zero(), v1, v1, v1, v2];
-        assert_eq!(
-            coord.compute_recovery_committee(1, &poisoned_candidates, &presence, 2),
-            Some(vec![v1]),
-            "recovery committee must deduplicate and exclude slashed and zero-address candidates"
-        );
-        assert!(
-            coord
-                .compute_recovery_committee(1, &[Address::zero(), v2], &presence, 2)
-                .is_none(),
-            "recovery committee must return None when only slashed or zero candidates exist"
-        );
 
         let shares = [Share {
             validator: [0x22; 32],

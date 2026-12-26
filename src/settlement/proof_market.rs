@@ -10,7 +10,7 @@ use crate::core::hash::hash_fields_bytes;
 use crate::domain::{DomainId, Hash32};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_PROOF_MARKET_ACTIVE_TASKS: usize = 10_000;
+pub(crate) const MAX_PROOF_MARKET_ACTIVE_TASKS: usize = 10_000;
 /// Maximum number of active tasks a single creator may hold simultaneously in
 /// `ProofMarketState`, preventing one funded account from saturating the global
 /// queue ceiling and denying proof-market admission to every other creator.
@@ -39,7 +39,7 @@ const fn is_zero_u64(v: &u64) -> bool {
 ///
 /// The bound is a span rather than an absolute epoch so it stays correct as
 /// the chain advances.
-pub const MAX_PROOF_TASK_EPOCH_SPAN: u64 = 10_000;
+pub(crate) const MAX_PROOF_TASK_EPOCH_SPAN: u64 = 10_000;
 
 fn nonzero_hash(value: &Hash32) -> bool {
     *value != [0u8; 32]
@@ -65,7 +65,8 @@ pub enum ProofTaskKind {
     /// for every signature the window carried. The window is only worth
     /// proving when the aggregate is smaller than half the raw witness an
     /// archive would otherwise keep, so the task carries both sizes and
-    /// [`pul_proof_is_warranted`] decides at creation time.
+    /// `pul_proof_is_warranted` compares them. No transaction settles such
+    /// a proof yet, so the block transition opens no task of this kind.
     PulAggregate {
         window_start: u64,
         window_end: u64,
@@ -77,8 +78,7 @@ pub enum ProofTaskKind {
 /// PUL-Full is produced only when the aggregate is smaller than this fraction
 /// of the archived witness. The rule is economic, not cryptographic: below it
 /// the proof costs more than the bytes it replaces.
-/// Read by [`pul_proof_is_warranted`], which `SettlementTx::ProofMarket` consults in
-/// the block transition (`settlement::domains::execute_settlement_tx`).
+/// Read by [`pul_proof_is_warranted`], which `ProofTask` validation consults.
 const PUL_FULL_COST_NUMERATOR: u64 = 1;
 /// See `PUL_FULL_COST_NUMERATOR`.
 const PUL_FULL_COST_DENOMINATOR: u64 = 2;
@@ -87,7 +87,7 @@ const PUL_FULL_COST_DENOMINATOR: u64 = 2;
 /// be smaller than half the witness it lets an archive drop. An empty window
 /// has nothing to aggregate and never warrants a proof.
 #[must_use]
-pub fn pul_proof_is_warranted(archive_witness_bytes: u64, pul_full_bytes: u64) -> bool {
+fn pul_proof_is_warranted(archive_witness_bytes: u64, pul_full_bytes: u64) -> bool {
     if archive_witness_bytes == 0 {
         return false;
     }
@@ -284,6 +284,9 @@ pub enum ProofTaskStatus {
     Assigned {
         prover: Address,
         assigned_at_epoch: u64,
+        /// The block of the assignment. A claim that was accepted later is one
+        /// this task waited for, whoever carried it.
+        assigned_at_height: u64,
     },
     /// Complete: the proof verified.
     Completed,
@@ -306,10 +309,12 @@ impl ProofTaskStatus {
             Self::Assigned {
                 prover,
                 assigned_at_epoch,
+                assigned_at_height,
             } => {
                 let mut v = vec![1];
                 v.extend_from_slice(prover.as_bytes());
                 v.extend_from_slice(&assigned_at_epoch.to_le_bytes());
+                v.extend_from_slice(&assigned_at_height.to_le_bytes());
                 v
             }
             Self::Completed => vec![2],
@@ -534,11 +539,12 @@ impl ProofTask {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn assign(
+    pub(crate) fn assign(
         &mut self,
         prover: Address,
         prover_stake: u64,
         current_epoch: u64,
+        current_height: u64,
     ) -> Result<(), String> {
         self.validate_shape()?;
         if prover == Address::zero() {
@@ -567,6 +573,7 @@ impl ProofTask {
         self.status = ProofTaskStatus::Assigned {
             prover,
             assigned_at_epoch: current_epoch,
+            assigned_at_height: current_height,
         };
         Ok(())
     }
@@ -627,6 +634,8 @@ pub struct ProofReceipt {
     pub status: ReceiptStatus,
 }
 
+/// This type is exposed for the callers of `ProofReceipt::status`.
+///
 /// The status of a receipt.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ReceiptStatus {
@@ -634,8 +643,6 @@ pub enum ReceiptStatus {
     Pending,
     /// Paid: the reward went to the prover.
     Paid,
-    /// Revoked: the proof was found invalid.
-    Revoked { reason: String },
 }
 
 impl ReceiptStatus {
@@ -646,11 +653,6 @@ impl ReceiptStatus {
         match self {
             Self::Pending => vec![0],
             Self::Paid => vec![1],
-            Self::Revoked { reason } => {
-                let mut v = vec![2];
-                v.extend_from_slice(reason.as_bytes());
-                v
-            }
         }
     }
 }
@@ -680,7 +682,7 @@ impl ProofReceipt {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn validate_for_task(&self, task: &ProofTask) -> Result<(), String> {
+    pub(crate) fn validate_for_task(&self, task: &ProofTask) -> Result<(), String> {
         task.validate_shape()?;
         if self.task_id != task.task_id {
             return Err("ProofReceipt task_id mismatch".into());
@@ -691,6 +693,7 @@ impl ProofReceipt {
         let ProofTaskStatus::Assigned {
             prover,
             assigned_at_epoch,
+            ..
         } = &task.status
         else {
             return Err("ProofReceipt requires assigned task".into());
@@ -718,7 +721,7 @@ impl ProofReceipt {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn mark_paid(&mut self) -> Result<(), String> {
+    pub(crate) fn mark_paid(&mut self) -> Result<(), String> {
         if self.status != ReceiptStatus::Pending {
             return Err("Receipt is not pending".to_string());
         }
@@ -726,50 +729,16 @@ impl ProofReceipt {
         Ok(())
     }
 
-    /// Marks an unpaid receipt revoked.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn revoke(&mut self, reason: String) -> Result<(), String> {
-        if reason.is_empty() || reason.len() > 256 {
-            return Err("Receipt revoke reason invalid".into());
-        }
-        if matches!(self.status, ReceiptStatus::Paid) {
-            return Err("Paid receipt cannot be revoked".to_string());
-        }
-        if matches!(self.status, ReceiptStatus::Revoked { .. }) {
-            return Err("Receipt is already revoked".to_string());
-        }
-        self.status = ReceiptStatus::Revoked { reason };
-        Ok(())
-    }
-
     /// Is the receipt payable?
     #[must_use]
-    pub fn is_payable(&self) -> bool {
+    pub(crate) fn is_payable(&self) -> bool {
         self.status == ReceiptStatus::Pending
     }
 
     /// Check if receipt has been paid (for pruning).
     #[must_use]
-    pub const fn is_paid(&self) -> bool {
+    pub(crate) const fn is_paid(&self) -> bool {
         matches!(self.status, ReceiptStatus::Paid)
-    }
-
-    /// Revoked receipts can never be paid and must be clearable.
-    ///
-    /// The epoch-close sweep clears revoked receipts after a verifier has
-    /// settled them; the receipt-submission and payment doors remain
-    /// deliberately separate from funding and assignment.
-    const fn is_revoked(&self) -> bool {
-        matches!(self.status, ReceiptStatus::Revoked { .. })
-    }
-
-    /// Settled means nothing more will happen: paid or revoked.
-    #[must_use]
-    pub fn is_settled(&self) -> bool {
-        self.is_paid() || self.is_revoked()
     }
 }
 
@@ -949,11 +918,8 @@ impl ProofMarketState {
     }
 
     /// The escrow a creator holds.
-    ///
-    /// WIRING: the read an operator surface will expose; the settlement tests
-    /// in `settlement::domains` are the only reader today.
     #[must_use]
-    pub fn escrow_balance(&self, creator: &Address) -> u64 {
+    pub(crate) fn escrow_balance(&self, creator: &Address) -> u64 {
         self.escrowed.get(creator).copied().unwrap_or(0)
     }
 
@@ -1041,6 +1007,18 @@ impl ProofMarketState {
         if self.active_tasks.len() >= MAX_PROOF_MARKET_ACTIVE_TASKS {
             return Err("ProofMarketState active task limit exceeded".into());
         }
+        // The per-creator ceiling below costs an attacker forty accounts. The
+        // reward is the creator's own locked money, so a crowded queue asks
+        // for more of it.
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(
+            self.active_tasks.len(),
+            MAX_PROOF_MARKET_ACTIVE_TASKS,
+        );
+        if task.reward < floor {
+            return Err(format!(
+                "ProofMarketState is crowded: a task must offer at least {floor} atoms"
+            ));
+        }
         let creator_active = self
             .active_tasks
             .iter()
@@ -1113,6 +1091,7 @@ impl ProofMarketState {
         prover: Address,
         prover_stake: u64,
         current_epoch: u64,
+        current_height: u64,
     ) -> Result<(), String> {
         let idx = self
             .active_tasks
@@ -1164,7 +1143,7 @@ impl ProofMarketState {
         self.active_tasks
             .get_mut(idx)
             .ok_or("ProofMarketState task not found")?
-            .assign(prover, prover_stake, current_epoch)
+            .assign(prover, prover_stake, current_epoch, current_height)
     }
 
     /// On completion, produces a receipt and removes the task.
@@ -1214,7 +1193,7 @@ impl ProofMarketState {
         // back, since `apply_block_checked` propagates with `?`.
         if self.pending_receipts.len() >= MAX_PROOF_MARKET_PENDING_RECEIPTS {
             // Settle what can be settled before refusing; the cap
-            // must not jam forever behind paid or revoked receipts.
+            // must not jam forever behind paid receipts.
             self.prune_paid_receipts();
         }
         if self.pending_receipts.len() >= MAX_PROOF_MARKET_PENDING_RECEIPTS {
@@ -1279,7 +1258,7 @@ impl ProofMarketState {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn pay_receipt(&mut self, receipt_idx: usize) -> Result<u64, String> {
+    pub(crate) fn pay_receipt(&mut self, receipt_idx: usize) -> Result<u64, String> {
         let receipt = self
             .pending_receipts
             .get_mut(receipt_idx)
@@ -1314,60 +1293,6 @@ impl ProofMarketState {
         let prover = self.pending_receipts[index].prover;
         let reward = self.pay_receipt(index)?;
         Ok((prover, reward))
-    }
-
-    /// Revokes an unpaid pending receipt after fraud/dispute invalidation and
-    /// atomically returns `receipt.reward_claimed` into `creator`'s unassigned
-    /// market escrow so `total_locked_supply` is conserved to the exact atom.
-    ///
-    /// WIRING: settlement dispute handler invokes this after receipt invalidation.
-    /// Convenience: kept for the CLI and settlement dispute handler.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `creator` is zero, `reason` is invalid, the receipt
-    /// is missing/settled, or crediting `creator` escrow overflows `u64::MAX`.
-    pub fn revoke_receipt_for_task(
-        &mut self,
-        task_id: [u8; 32],
-        creator: Address,
-        reason: &str,
-    ) -> Result<u64, String> {
-        if creator == Address::zero() {
-            return Err("ProofMarketState creator cannot be zero".into());
-        }
-        if reason.is_empty() || reason.len() > 256 {
-            return Err("ProofMarketState revoke reason invalid".into());
-        }
-        if let Some((rooted_creator, _)) = self
-            .retired_tasks_by_creator
-            .iter()
-            .find(|(_, tasks)| tasks.iter().any(|(id, _)| *id == task_id))
-        {
-            if *rooted_creator != creator {
-                return Err("ProofMarketState revoke creator does not match task creator".into());
-            }
-        }
-        let receipt = self
-            .pending_receipts
-            .iter_mut()
-            .find(|receipt| receipt.task_id == task_id)
-            .ok_or("ProofMarketState receipt not found")?;
-        if !receipt.is_payable() {
-            return Err("ProofMarketState receipt is already settled".into());
-        }
-        let refund = receipt.reward_claimed;
-        let current = self.escrowed.get(&creator).copied().unwrap_or(0);
-        let updated = current
-            .checked_add(refund)
-            .ok_or_else(|| "ProofMarketState creator escrow refund overflow".to_string())?;
-        receipt.status = ReceiptStatus::Revoked {
-            reason: reason.to_string(),
-        };
-        if refund > 0 {
-            self.escrowed.insert(creator, updated);
-        }
-        Ok(refund)
     }
 
     /// Refunds a task whose deadline has passed. The reward was reserved when
@@ -1488,14 +1413,11 @@ impl ProofMarketState {
         before - self.active_tasks.len()
     }
 
-    /// Prune settled receipts (paid **and** revoked) from `pending_receipts`.
-    ///
-    /// Revoked receipts can never be paid, so keeping them jammed
-    /// the market at `MAX_PROOF_MARKET_PENDING_RECEIPTS` for good. Only
-    /// genuinely unpaid receipts may hold the queue.
-    pub fn prune_paid_receipts(&mut self) -> usize {
+    /// Prune paid receipts from `pending_receipts`: only unpaid ones may hold
+    /// the queue.
+    pub(crate) fn prune_paid_receipts(&mut self) -> usize {
         let before = self.pending_receipts.len();
-        self.pending_receipts.retain(|r| !r.is_settled());
+        self.pending_receipts.retain(|r| !r.is_paid());
         before - self.pending_receipts.len()
     }
 
@@ -1519,7 +1441,7 @@ impl ProofMarketState {
     ///
     /// `prune_expired` already took `current_epoch` and compared against it, so
     /// the two pruning paths disagreed about what expired meant.
-    pub fn enforce_max_sizes(&mut self, current_epoch: u64) {
+    pub(crate) fn enforce_max_sizes(&mut self, current_epoch: u64) {
         if self.active_tasks.len() > MAX_PROOF_MARKET_ACTIVE_TASKS {
             // Route expiry through `prune_expired` so every expired task's
             // reserved reward is refunded into `escrowed` and its `task_id` is
@@ -1538,7 +1460,7 @@ impl ProofMarketState {
             }
         }
         if self.pending_receipts.len() > MAX_PROOF_MARKET_PENDING_RECEIPTS {
-            // Prune only settled (paid or revoked) receipts; NEVER drain
+            // Prune only paid receipts; NEVER drain
             // unpaid `Pending` receipts, which hold live escrowed BUD owed to
             // provers whose proofs already passed verification.
             let pruned = self.prune_paid_receipts();
@@ -1554,6 +1476,14 @@ impl ProofMarketState {
                 );
             }
         }
+    }
+
+    /// Whether every open task is the one its id names. The root binds the id
+    /// and leaves out what the id already covers.
+    pub(crate) fn tasks_open(&self) -> bool {
+        self.active_tasks.iter().all(|task| {
+            task.verify_id() && task.difficulty == ProofTask::default_difficulty(&task.kind)
+        })
     }
 
     pub fn root(&self) -> Hash32 {
@@ -1687,7 +1617,7 @@ mod tests {
 
     fn assigned_task() -> ProofTask {
         let mut task = task_with(task_kind(), test_address(1), 10, 100, 5_000);
-        task.assign(test_address(2), 0, 15).unwrap();
+        task.assign(test_address(2), 0, 15, 0).unwrap();
         task
     }
 
@@ -1698,7 +1628,7 @@ mod tests {
         assert_eq!(task.status, ProofTaskStatus::Pending);
         task.validate_shape().unwrap();
 
-        task.assign(test_address(2), 0, 15).unwrap();
+        task.assign(test_address(2), 0, 15, 0).unwrap();
         assert!(matches!(task.status, ProofTaskStatus::Assigned { .. }));
 
         task.complete().unwrap();
@@ -1737,15 +1667,15 @@ mod tests {
     fn proof_task_assignment_guards() {
         let mut task = task_with(task_kind(), test_address(1), 10, 100, 5_000);
         assert!(task
-            .assign(Address::zero(), 0, 15)
+            .assign(Address::zero(), 0, 15, 0)
             .unwrap_err()
             .contains("prover"));
         assert!(task
-            .assign(test_address(2), 0, 9)
+            .assign(test_address(2), 0, 9, 0)
             .unwrap_err()
             .contains("created_epoch"));
         assert!(task
-            .assign(test_address(2), 0, 101)
+            .assign(test_address(2), 0, 101, 0)
             .unwrap_err()
             .contains("expired"));
     }
@@ -1784,14 +1714,6 @@ mod tests {
     }
 
     #[test]
-    fn proof_receipt_cannot_revoke_twice_or_with_empty_reason() {
-        let mut receipt = ProofReceipt::new([1u8; 32], test_address(2), 20, [3u8; 32], 5_000);
-        assert!(receipt.revoke(String::new()).is_err());
-        receipt.revoke("bad proof".to_string()).unwrap();
-        assert!(receipt.revoke("again".to_string()).is_err());
-    }
-
-    #[test]
     fn proof_market_state_workflow() {
         let mut market = ProofMarketState::new();
         let mut task = task_with(
@@ -1805,7 +1727,7 @@ mod tests {
             3_000,
         );
         let task_id = task.task_id;
-        task.assign(test_address(2), 0, 15).unwrap();
+        task.assign(test_address(2), 0, 15, 0).unwrap();
         push_assigned(&mut market, task);
         assert_eq!(market.active_tasks.len(), 1);
 
@@ -1875,7 +1797,7 @@ mod tests {
         let mut task = task_with(task_kind(), test_address(1), 1, 100, 1_000);
         let again = task.clone();
         let task_id = task.task_id;
-        task.assign(test_address(2), 0, 10).unwrap();
+        task.assign(test_address(2), 0, 10, 0).unwrap();
         push_assigned(&mut market, task);
         let receipt = ProofReceipt::new(task_id, test_address(2), 20, [5u8; 32], 1_000);
         market.complete_task(task_id, receipt, |_| Ok(())).unwrap();
@@ -1891,7 +1813,7 @@ mod tests {
         let mut market = ProofMarketState::new();
         let mut task = task_with(task_kind(), test_address(1), 1, 100, 1_000);
         let task_id = task.task_id;
-        task.assign(test_address(2), 0, 10).unwrap();
+        task.assign(test_address(2), 0, 10, 0).unwrap();
         push_assigned(&mut market, task);
         let bad_receipt = ProofReceipt::new(task_id, test_address(9), 20, [5u8; 32], 1_000);
         assert!(market
@@ -1916,8 +1838,8 @@ mod tests {
             100,
             100,
         );
-        t1.assign(test_address(2), 0, 2).unwrap();
-        t2.assign(test_address(3), 0, 2).unwrap();
+        t1.assign(test_address(2), 0, 2, 0).unwrap();
+        t2.assign(test_address(3), 0, 2, 0).unwrap();
         push_assigned(&mut market, t1);
         push_assigned(&mut market, t2);
 
@@ -2028,7 +1950,7 @@ mod tests {
         );
 
         let err = task
-            .assign(test_address(2), 9_999, 15)
+            .assign(test_address(2), 9_999, 15, 0)
             .expect_err("a prover one unit short of the floor must be refused");
         assert!(
             err.contains("10000") && err.contains("9999"),
@@ -2040,7 +1962,7 @@ mod tests {
             "a refused assignment must leave the task assignable"
         );
 
-        task.assign(test_address(2), 10_000, 15)
+        task.assign(test_address(2), 10_000, 15, 0)
             .expect("a prover exactly at the floor must be accepted");
         assert!(matches!(task.status, ProofTaskStatus::Assigned { .. }));
     }
@@ -2052,7 +1974,7 @@ mod tests {
         let mut strict = ProofMarketState::new();
 
         let mut cheap = task_with(task_kind(), test_address(1), 1, 100, 1_000);
-        cheap.assign(test_address(2), 0, 10).unwrap();
+        cheap.assign(test_address(2), 0, 10, 0).unwrap();
         let mut dear = ProofTask::new(
             task_kind(),
             test_address(1),
@@ -2062,7 +1984,7 @@ mod tests {
             slash_condition(),
             50_000,
         );
-        dear.assign(test_address(2), 50_000, 10).unwrap();
+        dear.assign(test_address(2), 50_000, 10, 0).unwrap();
 
         push_assigned(&mut lenient, cheap);
         push_assigned(&mut strict, dear);
@@ -2087,7 +2009,7 @@ mod tests {
         let mut market = ProofMarketState::new();
 
         let mut stale = task_with(task_kind(), test_address(1), 1, 5, 100);
-        stale.assign(test_address(2), 0, 2).unwrap();
+        stale.assign(test_address(2), 0, 2, 0).unwrap();
         let mut live = task_with(
             ProofTaskKind::DomainCommitment {
                 domain_id: 2,
@@ -2099,7 +2021,7 @@ mod tests {
             900,
             100,
         );
-        live.assign(test_address(3), 0, 2).unwrap();
+        live.assign(test_address(3), 0, 2, 0).unwrap();
         push_assigned(&mut market, stale);
         push_assigned(&mut market, live);
 
@@ -2140,7 +2062,7 @@ mod tests {
     fn closing_an_epoch_keeps_assigned_work_that_still_has_time() {
         let mut market = ProofMarketState::new();
         let mut running = task_with(task_kind(), test_address(1), 1, 900, 100);
-        running.assign(test_address(2), 0, 2).unwrap();
+        running.assign(test_address(2), 0, 2, 0).unwrap();
         push_assigned(&mut market, running);
 
         let (expired, _) = market.close_epoch(500);
@@ -2164,7 +2086,7 @@ mod tests {
         assert!(market.is_empty(), "a fresh market has recorded nothing");
 
         let mut task = task_with(task_kind(), test_address(1), 1, 100, 1_000);
-        task.assign(test_address(2), 0, 2).unwrap();
+        task.assign(test_address(2), 0, 2, 0).unwrap();
         push_assigned(&mut market, task);
         assert!(
             !market.is_empty(),
@@ -2322,7 +2244,7 @@ mod tests {
         market.fund_escrow(task.creator, task.reward).unwrap();
         market.add_task(task.clone(), task.created_epoch).unwrap();
         market.active_tasks[0]
-            .assign(Address::from([9u8; 32]), 1, 1)
+            .assign(Address::from([9u8; 32]), 1, 1, 0)
             .unwrap();
         let receipt = ProofReceipt::new(id, Address::from([9u8; 32]), 2, [3u8; 32], 5);
         market.complete_task(id, receipt, |_| Ok(())).unwrap();
@@ -2381,7 +2303,7 @@ mod tests {
         market.close_epoch(2);
         let task = task_with(task_kind(), creator, 2, 10, 1);
         market.add_task(task.clone(), 2).unwrap();
-        market.assign_task(task.task_id, prover, 0, 2).unwrap();
+        market.assign_task(task.task_id, prover, 0, 2, 0).unwrap();
         market
             .fail_task(task.task_id, "invalid proof".into())
             .unwrap();
@@ -2410,23 +2332,6 @@ mod tests {
             .expect("fresh work remains admissible after the real boundary");
     }
 
-    #[test]
-    fn revoked_receipts_are_pruned_so_the_queue_cannot_jam() {
-        let mut market = ProofMarketState::new();
-        let task = sample_task();
-        let id = task.task_id;
-        market.fund_escrow(task.creator, task.reward).unwrap();
-        let epoch = task.created_epoch;
-        market.add_task(task, epoch).unwrap();
-        market.active_tasks[0]
-            .assign(Address::from([9u8; 32]), 1, 1)
-            .unwrap();
-        let mut receipt = ProofReceipt::new(id, Address::from([9u8; 32]), 2, [3u8; 32], 5);
-        receipt.revoke("bad proof".into()).unwrap();
-        market.pending_receipts.push(receipt);
-        assert_eq!(market.prune_paid_receipts(), 1);
-        assert!(market.pending_receipts.is_empty());
-    }
     // ----escrow ----
 
     #[test]
@@ -2589,7 +2494,7 @@ mod tests {
                 first_spammer_task = Some(task.clone());
             }
             market.add_task(task, 1).unwrap();
-            market.assign_task(tid, prover, 0, 2).unwrap();
+            market.assign_task(tid, prover, 0, 2, 0).unwrap();
             market
                 .fail_task(tid, "spammer induced failure".into())
                 .unwrap();
@@ -2650,11 +2555,11 @@ mod tests {
         };
         let mut hoarder_task = task_with(kind(4), test_address(1), 1, 100, 3_000);
         let hoarder_id = hoarder_task.task_id;
-        hoarder_task.assign(hoarder, 0, 15).unwrap();
+        hoarder_task.assign(hoarder, 0, 15, 0).unwrap();
         push_assigned(&mut market, hoarder_task);
         let mut other_task = task_with(kind(6), test_address(1), 1, 100, 3_000);
         let other_id = other_task.task_id;
-        other_task.assign(other, 0, 15).unwrap();
+        other_task.assign(other, 0, 15, 0).unwrap();
         push_assigned(&mut market, other_task);
 
         // At its ceiling the prover is refused, and the task it was working on
@@ -2712,9 +2617,9 @@ mod tests {
         market.add_task(t1, 0).unwrap();
         market.add_task(t2, 0).unwrap();
 
-        market.assign_task(id1, incumbent, 600, 1).unwrap();
+        market.assign_task(id1, incumbent, 600, 1, 0).unwrap();
         assert!(
-            market.assign_task(id2, incumbent, 600, 1).is_err(),
+            market.assign_task(id2, incumbent, 600, 1, 0).is_err(),
             "cumulative committed stake (500 + 500 > 600) must refuse second concurrent assignment"
         );
 
@@ -2722,7 +2627,7 @@ mod tests {
         // not early, not late, and not in the last epochs before the deadline.
         for epoch in [2, 5, 12, 19, 20] {
             assert!(
-                market.assign_task(id1, rival, 1_000, epoch).is_err(),
+                market.assign_task(id1, rival, 1_000, epoch, 0).is_err(),
                 "an assigned task must stay with its prover at epoch {epoch}"
             );
         }
@@ -2737,7 +2642,38 @@ mod tests {
         ));
 
         // The rival is free to take the task nobody holds.
-        market.assign_task(id2, rival, 1_000, 5).unwrap();
+        market.assign_task(id2, rival, 1_000, 5, 0).unwrap();
+    }
+
+    #[test]
+    fn dust_tasks_do_not_crowd_the_market_shut() {
+        let task_for = |creator: Address, height: u64, reward: u64| {
+            let kind = ProofTaskKind::DomainCommitment {
+                domain_id: 1,
+                domain_height: height,
+                sequence: height,
+            };
+            task_with(kind, creator, 1, 50, reward)
+        };
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+        let mut market = ProofMarketState::default();
+        let crowd = Address::from([0x71; 32]);
+        let honest = Address::from([0x72; 32]);
+        market.fund_escrow(honest, 3 * floor).unwrap();
+        for height in 1..MAX_PROOF_MARKET_ACTIVE_TASKS as u64 / 2 {
+            market.active_tasks.push(task_for(crowd, height, 1));
+        }
+        market
+            .add_task(task_for(honest, 1, 1), 1)
+            .expect("a queue less than half full asks nothing");
+        let refused = market
+            .add_task(task_for(honest, 2, floor - 1), 1)
+            .unwrap_err();
+        assert!(refused.contains("crowded"), "{refused}");
+        assert_eq!(market.escrow_balance(&honest), 3 * floor - 1);
+        market
+            .add_task(task_for(honest, 2, floor), 1)
+            .expect("whoever pays for the room still gets in");
     }
 
     #[test]
@@ -2845,7 +2781,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_completion_and_dispute_revocation_conserve_total_locked_supply() {
+    fn partial_completion_conserves_total_locked_supply() {
         let creator = test_address(0x61);
         let prover = test_address(0x62);
         let mut market = ProofMarketState::new();
@@ -2856,7 +2792,7 @@ mod tests {
         let task = ProofTask::new(task_kind(), creator, 1, 20, 700, [0x71; 32], 100);
         let task_id = task.task_id;
         market.add_task(task, 1).unwrap();
-        market.assign_task(task_id, prover, 500, 2).unwrap();
+        market.assign_task(task_id, prover, 500, 2, 0).unwrap();
         assert_eq!(market.escrowed.get(&creator).copied(), Some(300));
         assert_eq!(market.total_locked_supply(), initial_supply);
 
@@ -2864,20 +2800,6 @@ mod tests {
         let receipt = ProofReceipt::new(task_id, prover, 3, [0x72; 32], 450);
         market.complete_task(task_id, receipt, |_| Ok(())).unwrap();
         assert_eq!(market.escrowed.get(&creator).copied(), Some(550));
-        assert_eq!(market.total_locked_supply(), initial_supply);
-
-        // Fraud dispute invalidates the unpaid receipt: remaining 450 returns to creator escrow.
-        let refunded = market
-            .revoke_receipt_for_task(task_id, creator, "invalid proof under dispute")
-            .unwrap();
-        assert_eq!(refunded, 450);
-        assert_eq!(market.escrowed.get(&creator).copied(), Some(1_000));
-        assert_eq!(market.total_locked_supply(), initial_supply);
-
-        // Second revocation is refused so escrow cannot be credited twice.
-        assert!(market
-            .revoke_receipt_for_task(task_id, creator, "duplicate dispute")
-            .is_err());
         assert_eq!(market.total_locked_supply(), initial_supply);
     }
 
@@ -2890,7 +2812,7 @@ mod tests {
         let task = ProofTask::new(task_kind(), creator, 1, 20, 500, [0x71; 32], 10);
         let task_id = task.task_id;
         market.add_task(task, 1).unwrap();
-        market.assign_task(task_id, prover, 100, 2).unwrap();
+        market.assign_task(task_id, prover, 100, 2, 0).unwrap();
         assert_eq!(market.total_locked_supply(), 500);
 
         let mut paid_receipt = ProofReceipt::new(task_id, prover, 3, [0x72; 32], 500);
@@ -2921,7 +2843,7 @@ mod tests {
         let task = task_with(task_kind(), creator, 2, 10, 100);
         let task_id = task.task_id;
         market.add_task(task.clone(), 2).unwrap();
-        market.assign_task(task_id, prover, 0, 2).unwrap();
+        market.assign_task(task_id, prover, 0, 2, 0).unwrap();
         market.fail_task(task_id, "invalid proof".into()).unwrap();
         assert!(market.is_task_retired(&creator, &task_id));
 
@@ -2957,9 +2879,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tampered_difficulty_u64_stake_saturation_and_wrong_revoke_creator() {
+    fn rejects_tampered_difficulty_and_u64_stake_saturation() {
         let creator = test_address(0x76);
-        let attacker = test_address(0x77);
         let prover = test_address(0x78);
 
         // (a) Unbound difficulty override must fail validate_shape.
@@ -2975,9 +2896,9 @@ mod tests {
         let mut market = ProofMarketState::new();
         let half_plus = (u64::MAX / 2) + 100;
         let mut t1 = ProofTask::new(task_kind(), creator, 1, 20, 10, [0x71; 32], half_plus);
-        t1.assign(prover, u64::MAX, 1).unwrap();
+        t1.assign(prover, u64::MAX, 1, 0).unwrap();
         let mut t2 = ProofTask::new(task_kind(), creator, 1, 21, 10, [0x71; 32], half_plus);
-        t2.assign(prover, u64::MAX, 1).unwrap();
+        t2.assign(prover, u64::MAX, 1, 0).unwrap();
         push_assigned(&mut market, t1);
         push_assigned(&mut market, t2);
         market.fund_escrow(creator, 10).unwrap();
@@ -2985,27 +2906,8 @@ mod tests {
         let t3_id = t3.task_id;
         market.add_task(t3, 1).unwrap();
         assert!(
-            market.assign_task(t3_id, prover, u64::MAX, 1).is_err(),
+            market.assign_task(t3_id, prover, u64::MAX, 1, 0).is_err(),
             "overleveraged prover whose committed stake exceeds u64::MAX must be refused"
         );
-
-        // (c) Dispute revocation must refuse redirecting escrowed funds to a non-creator address.
-        let mut revoke_market = ProofMarketState::new();
-        revoke_market.fund_escrow(creator, 300).unwrap();
-        let rt = ProofTask::new(task_kind(), creator, 1, 20, 300, [0x71; 32], 0);
-        let rt_id = rt.task_id;
-        revoke_market.add_task(rt, 1).unwrap();
-        revoke_market.assign_task(rt_id, prover, 0, 2).unwrap();
-        let receipt = ProofReceipt::new(rt_id, prover, 3, [0x79; 32], 300);
-        revoke_market
-            .complete_task(rt_id, receipt, |_| Ok(()))
-            .unwrap();
-        assert!(
-            revoke_market
-                .revoke_receipt_for_task(rt_id, attacker, "forged dispute recipient")
-                .is_err(),
-            "revoke_receipt_for_task must not credit a different address than the rooted task creator"
-        );
-        assert_eq!(revoke_market.escrow_balance(&attacker), 0);
     }
 }

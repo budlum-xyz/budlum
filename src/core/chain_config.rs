@@ -1,7 +1,6 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use serde::{Deserialize, Serialize};
-pub const PROTOCOL_VERSION: u32 = 1;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum, Default,
@@ -17,6 +16,17 @@ pub enum Network {
 /// until complete proof verification is wired. Devnet remains available for testing.
 pub(crate) const fn privacy_transfers_enabled(chain_id: u64) -> bool {
     chain_id == Network::Devnet.chain_id().value()
+}
+
+/// Whether a transaction may ask for an action on another chain
+/// (`UniversalRelay`). No relayer of this build carries such a request out, so
+/// on a public network it would cost its fee for nothing. Devnet and test
+/// chains keep the door for the relayer's own tests.
+pub(crate) const fn relay_requests_enabled(chain_id: u64) -> bool {
+    match Network::from_chain_id(chain_id) {
+        Some(network) => !network.is_public_network(),
+        None => true,
+    }
 }
 
 impl Network {
@@ -142,7 +152,7 @@ impl Network {
 
     /// The bond floor of a mobile validator (Android or iOS opportunistic).
     #[must_use]
-    pub const fn min_stake_mobile(&self) -> u64 {
+    pub(crate) const fn min_stake_mobile(&self) -> u64 {
         self.consensus_params().min_stake_mobile
     }
 
@@ -244,7 +254,7 @@ impl Network {
     /// Enabled only on Devnet (`45262`). Public Testnet (`45261`) and Mainnet
     /// (`45260`) remain closed until explicit activation.
     #[must_use]
-    pub const fn app_binding_enabled(&self) -> bool {
+    pub(crate) const fn app_binding_enabled(&self) -> bool {
         matches!(self, Self::Devnet)
     }
 
@@ -336,7 +346,7 @@ impl std::fmt::Display for Network {
     }
 }
 
-pub const EPOCH_LEN: u64 = 100;
+pub(crate) const EPOCH_LEN: u64 = 100;
 
 /// The shared-security parameters of the profile `chain_id` names; an unknown
 /// chain has the feature off.
@@ -499,7 +509,6 @@ pub fn slash_penalty(stake: u64, slash_ratio_fixed: u64) -> u64 {
         narrow
     }
 }
-pub const MAX_VOTES_PER_MSG: usize = 128;
 
 // Empty until the mainnet genesis ceremony fills in real multiaddrs.
 // Q7 dummy bootnodes - NOT production; ceremony must replace.
@@ -571,6 +580,7 @@ pub fn first_placeholder_peer(entries: &[String]) -> Option<String> {
         .cloned()
 }
 
+/// This type is exposed for the callers of `Network::consensus_params`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsensusParams {
     pub epoch_len: u64,
@@ -673,6 +683,13 @@ mod tests {
             );
         }
         assert_eq!(unbonding_epochs_for_chain_id(1_337), 120);
+        // The guides an operator plans an exit with name the same window.
+        for guide in [
+            include_str!("../../docs/VALIDATOR_GUIDE.md"),
+            include_str!("../../docs/DELEGATION.md"),
+        ] {
+            assert!(guide.contains("| 1,152 epochs (48 hours)"));
+        }
     }
 
     #[test]

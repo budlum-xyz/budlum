@@ -11,13 +11,15 @@
 
 use crate::core::account::{AccountState, BudEnvUnit};
 use crate::core::address::Address;
+use crate::execution::coordinator::alias::ALIAS_NAMESPACE;
 use crate::execution::coordinator::state::{ExecutionState, RootGroup};
 use budlum_uel_abi::{EeId, EeLog, HostError};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum cross-environment `UniversalCall` nesting depth.
-pub const MAX_UNIVERSAL_CALL_DEPTH: usize = 8;
+const MAX_UNIVERSAL_CALL_DEPTH: usize = 8;
 
 /// Block-scoped read cache in front of committed `ExecutionState`.
 type ReadCacheMap = BTreeMap<(String, String), Option<Vec<u8>>>;
@@ -58,7 +60,7 @@ impl BlockReadCache {
     }
 
     /// Invalidates every cached `(ns, hex_key)` in `keys`.
-    pub fn invalidate<'a, I>(&self, keys: I)
+    fn invalidate<'a, I>(&self, keys: I)
     where
         I: IntoIterator<Item = &'a (String, String)>,
     {
@@ -69,24 +71,35 @@ impl BlockReadCache {
     }
 }
 
+/// A key of the staged-write map: namespace and hex key.
+type WriteKey = (String, String);
+
+/// Lengths of the undo journals at the moment a frame or checkpoint opened.
+///
+/// Opening one is constant work. It used to copy the whole account table and
+/// every staged write, and a contract opens one per `CALL`: a few BGU bought a
+/// copy of the chain's accounts, and a recursive contract held a thousand of
+/// those copies at once.
+#[derive(Debug, Clone, Copy, Default)]
+struct JournalMark {
+    accounts: usize,
+    writes: usize,
+    aliases: usize,
+    logs: usize,
+}
+
 #[derive(Debug, Clone)]
 struct FrameCheckpoint {
     id: u64,
     frame_idx: usize,
-    writes: BTreeMap<(String, String), Option<Vec<u8>>>,
-    touched_keys: BTreeSet<(String, String)>,
-    accounts_snapshot: BTreeMap<Address, (u64, u64)>,
-    logs_len: usize,
+    mark: JournalMark,
 }
 
 #[derive(Debug, Clone)]
 struct FrameSnapshot {
     ee: EeId,
     is_static: bool,
-    writes: BTreeMap<(String, String), Option<Vec<u8>>>,
-    touched_keys: BTreeSet<(String, String)>,
-    accounts_snapshot: BTreeMap<Address, (u64, u64)>,
-    logs_len: usize,
+    mark: JournalMark,
     frame_gas_limit_bgu: Option<u64>,
     frame_gas_used_bgu: u64,
 }
@@ -94,43 +107,107 @@ struct FrameSnapshot {
 /// Nested overlay for a single UEL transaction and its `UniversalCall` stack.
 pub struct TxOverlay {
     frames: Vec<FrameSnapshot>,
+    /// Every write staged by the frames that are still open or committed.
+    writes: BTreeMap<WriteKey, Option<Vec<u8>>>,
+    /// Every key any frame staged, rolled back or not.
+    touched_keys: BTreeSet<WriteKey>,
+    /// What each staged write replaced: `None` when the key was not staged.
+    write_journal: Vec<(WriteKey, Option<Option<Vec<u8>>>)>,
+    /// What each account held before a transfer changed it: `None` when the
+    /// transfer created the account.
+    account_journal: Vec<(Address, Option<(u64, u64)>)>,
+    /// Alias rows a universal call registered in the committed state.
+    alias_journal: Vec<[u8; 33]>,
     logs: Vec<(EeId, EeLog)>,
     gas_limit_bgu: u64,
     gas_used_bgu: u64,
+    /// Price of the rows read since the last charge, which the next one pays.
+    /// Atomic because reads borrow the overlay shared and the type is `Sync`.
+    unpaid_reads_bgu: AtomicU64,
     next_checkpoint_id: u64,
     checkpoints: Vec<FrameCheckpoint>,
-}
-
-fn snapshot_accounts(state: &AccountState) -> BTreeMap<Address, (u64, u64)> {
-    state
-        .accounts
-        .iter()
-        .map(|(addr, a)| (*addr, (a.balance, a.frac_attos)))
-        .collect()
 }
 
 impl TxOverlay {
     /// Opens a root transaction overlay for `root_ee` with `gas_limit_bgu`.
     #[must_use]
-    pub fn new(state: &AccountState, root_ee: EeId, gas_limit_bgu: u64) -> Self {
-        let accounts_snapshot = snapshot_accounts(state);
+    pub fn new(_state: &AccountState, root_ee: EeId, gas_limit_bgu: u64) -> Self {
         Self {
             frames: vec![FrameSnapshot {
                 ee: root_ee,
                 is_static: false,
-                writes: BTreeMap::new(),
-                touched_keys: BTreeSet::new(),
-                accounts_snapshot,
-                logs_len: 0,
+                mark: JournalMark::default(),
                 frame_gas_limit_bgu: None,
                 frame_gas_used_bgu: 0,
             }],
+            writes: BTreeMap::new(),
+            touched_keys: BTreeSet::new(),
+            write_journal: Vec::new(),
+            account_journal: Vec::new(),
+            alias_journal: Vec::new(),
             logs: Vec::new(),
             gas_limit_bgu,
             gas_used_bgu: 0,
+            unpaid_reads_bgu: AtomicU64::new(0),
             next_checkpoint_id: 1,
             checkpoints: Vec::new(),
         }
+    }
+
+    const fn mark(&self) -> JournalMark {
+        JournalMark {
+            accounts: self.account_journal.len(),
+            writes: self.write_journal.len(),
+            aliases: self.alias_journal.len(),
+            logs: self.logs.len(),
+        }
+    }
+
+    /// Undoes, newest first, everything recorded after `mark`.
+    fn undo_to(&mut self, state: &mut AccountState, mark: JournalMark) {
+        while self.write_journal.len() > mark.writes {
+            let Some((key, before)) = self.write_journal.pop() else {
+                break;
+            };
+            match before {
+                Some(staged) => {
+                    self.writes.insert(key, staged);
+                }
+                None => {
+                    self.writes.remove(&key);
+                }
+            }
+        }
+        while self.account_journal.len() > mark.accounts {
+            let Some((address, before)) = self.account_journal.pop() else {
+                break;
+            };
+            match before {
+                Some((balance, frac_attos)) => {
+                    if let Some(acct) = state.accounts.get_mut(&address) {
+                        acct.balance = balance;
+                        acct.frac_attos = frac_attos;
+                    }
+                }
+                None => {
+                    state.accounts.remove(&address);
+                    state.keys_dirty = true;
+                }
+            }
+        }
+        while self.alias_journal.len() > mark.aliases {
+            let Some(key) = self.alias_journal.pop() else {
+                break;
+            };
+            let _ = state.execution_state.write(ALIAS_NAMESPACE, &key, None);
+        }
+        self.logs.truncate(mark.logs);
+    }
+
+    /// Records an alias row the active frame registered, so that undoing the
+    /// frame, or anything around it, removes the row again.
+    pub(crate) fn record_alias(&mut self, alias_key: [u8; 33]) {
+        self.alias_journal.push(alias_key);
     }
 
     /// Current cross-EE universal-call depth (`0` in the root frame).
@@ -166,7 +243,29 @@ impl TxOverlay {
                 rem = rem.min(limit.saturating_sub(frame.frame_gas_used_bgu));
             }
         }
-        rem
+        rem.saturating_sub(self.unpaid_reads_bgu.load(Ordering::Relaxed))
+    }
+
+    /// Owes `bgu` for a row the active frame read. A host reads through a
+    /// shared reference, so the next charge collects it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the remaining budget cannot cover it.
+    pub(crate) fn owe_read(&self, bgu: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
+        if bgu > self.remaining_bgu() {
+            return Err(budlum_uel_abi::OutOfGas);
+        }
+        let owed = self.unpaid_reads_bgu.load(Ordering::Relaxed);
+        self.unpaid_reads_bgu
+            .store(owed.saturating_add(bgu), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Charges the reads still owed. [`Self::owe_read`] left room for them.
+    pub(crate) fn settle_reads(&mut self) {
+        let owed = std::mem::take(self.unpaid_reads_bgu.get_mut());
+        let _ = self.charge_bgu(owed);
     }
 
     /// Charges `bgu` against the transaction and every active frame budget.
@@ -175,6 +274,7 @@ impl TxOverlay {
     ///
     /// Returns an error if the operation fails.
     pub fn charge_bgu(&mut self, bgu: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
+        let bgu = bgu.saturating_add(std::mem::take(self.unpaid_reads_bgu.get_mut()));
         let avail = self.remaining_bgu();
         if bgu > avail {
             for frame in &mut self.frames {
@@ -218,7 +318,7 @@ impl TxOverlay {
     /// Returns an error if the operation fails.
     pub(crate) fn push_universal_frame_with_budget(
         &mut self,
-        state: &AccountState,
+        _state: &AccountState,
         target_ee: EeId,
         call_static: bool,
         budget_bgu: Option<u64>,
@@ -229,23 +329,14 @@ impl TxOverlay {
         if self.frames.iter().any(|f| f.ee == target_ee) {
             return Err(HostError::Denied(String::from("ReentrancyForbidden")));
         }
-        let parent_writes = self
-            .frames
-            .last()
-            .map_or_else(BTreeMap::new, |f| f.writes.clone());
+        // The caller owes what it read, not the frame it opens.
+        self.settle_reads();
         let inherited_static = self.is_static() || call_static;
-        let accounts_snapshot = state
-            .accounts
-            .iter()
-            .map(|(addr, a)| (*addr, (a.balance, a.frac_attos)))
-            .collect();
+        let mark = self.mark();
         self.frames.push(FrameSnapshot {
             ee: target_ee,
             is_static: inherited_static,
-            writes: parent_writes,
-            touched_keys: BTreeSet::new(),
-            accounts_snapshot,
-            logs_len: self.logs.len(),
+            mark,
             frame_gas_limit_bgu: budget_bgu,
             frame_gas_used_bgu: 0,
         });
@@ -261,11 +352,13 @@ impl TxOverlay {
         let popped_idx = self.frames.len() - 1;
         self.checkpoints.retain(|cp| cp.frame_idx < popped_idx);
         if let Some(child) = self.frames.pop() {
-            cache.invalidate(&child.touched_keys);
-            if let Some(parent) = self.frames.last_mut() {
-                parent.writes = child.writes;
-                parent.touched_keys.extend(child.touched_keys);
-            }
+            cache.invalidate(
+                self.write_journal
+                    .get(child.mark.writes..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|(key, _)| key),
+            );
         }
     }
 
@@ -278,8 +371,7 @@ impl TxOverlay {
         let popped_idx = self.frames.len() - 1;
         self.checkpoints.retain(|cp| cp.frame_idx < popped_idx);
         if let Some(child) = self.frames.pop() {
-            restore_accounts(state, &child.accounts_snapshot);
-            self.logs.truncate(child.logs_len);
+            self.undo_to(state, child.mark);
         }
     }
 
@@ -289,14 +381,8 @@ impl TxOverlay {
             let _ = self.frames.pop();
         }
         self.checkpoints.clear();
-        if let Some(root) = self.frames.first() {
-            restore_accounts(state, &root.accounts_snapshot);
-        }
-        if let Some(root) = self.frames.first_mut() {
-            root.writes.clear();
-            root.touched_keys.clear();
-        }
-        self.logs.clear();
+        self.undo_to(state, JournalMark::default());
+        self.touched_keys.clear();
     }
 
     /// Opens a LIFO checkpoint inside the active frame for sub-call rollback.
@@ -304,10 +390,10 @@ impl TxOverlay {
     /// # Errors
     ///
     /// Returns an error if the frame stack is empty or checkpoint IDs overflow.
-    pub fn begin_checkpoint(&mut self, state: &AccountState) -> Result<u64, HostError> {
-        let Some(top) = self.frames.last() else {
+    pub fn begin_checkpoint(&mut self, _state: &AccountState) -> Result<u64, HostError> {
+        if self.frames.is_empty() {
             return Err(HostError::Invalid(String::from("no active overlay frame")));
-        };
+        }
         let id = self.next_checkpoint_id;
         self.next_checkpoint_id = self
             .next_checkpoint_id
@@ -316,10 +402,7 @@ impl TxOverlay {
         self.checkpoints.push(FrameCheckpoint {
             id,
             frame_idx: self.frames.len() - 1,
-            writes: top.writes.clone(),
-            touched_keys: top.touched_keys.clone(),
-            accounts_snapshot: snapshot_accounts(state),
-            logs_len: self.logs.len(),
+            mark: self.mark(),
         });
         Ok(id)
     }
@@ -344,7 +427,7 @@ impl TxOverlay {
     }
 
     /// Rolls back checkpoint `id` inside the active overlay frame, restoring
-    /// writes, touched keys, account balances, and emitted logs.
+    /// writes, account balances, and emitted logs.
     ///
     /// # Errors
     ///
@@ -366,12 +449,7 @@ impl TxOverlay {
         let Some(cp) = self.checkpoints.pop() else {
             return Err(HostError::Invalid(String::from("missing checkpoint")));
         };
-        if let Some(frame) = self.frames.last_mut() {
-            frame.writes = cp.writes;
-            frame.touched_keys = cp.touched_keys;
-        }
-        restore_accounts(state, &cp.accounts_snapshot);
-        self.logs.truncate(cp.logs_len);
+        self.undo_to(state, cp.mark);
         Ok(())
     }
 
@@ -391,10 +469,8 @@ impl TxOverlay {
             return Err(HostError::Denied(format!("unknown UEL namespace `{ns}`")));
         }
         let lookup = (ns.to_string(), hex::encode(key));
-        if let Some(top) = self.frames.last() {
-            if let Some(staged) = top.writes.get(&lookup) {
-                return Ok(staged.clone());
-            }
+        if let Some(staged) = self.writes.get(&lookup) {
+            return Ok(staged.clone());
         }
         cache.read(committed, ns, key)
     }
@@ -423,21 +499,24 @@ impl TxOverlay {
             )));
         }
         let entry_key = (ns.to_string(), hex::encode(key));
-        if let Some(top) = self.frames.last_mut() {
-            top.writes
-                .insert(entry_key.clone(), value.map(<[u8]>::to_vec));
-            top.touched_keys.insert(entry_key);
-        }
+        let before = self
+            .writes
+            .insert(entry_key.clone(), value.map(<[u8]>::to_vec));
+        self.touched_keys.insert(entry_key.clone());
+        self.write_journal.push((entry_key, before));
         Ok(())
     }
 
     /// Moves `attos` attoBUD in `state` under `unit`, guarded against static frames.
     ///
+    /// Every balance change made while the overlay is open has to go through
+    /// here: the journal it writes is all a rollback has to restore from.
+    ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub fn transfer_attos(
-        &self,
+        &mut self,
         state: &mut AccountState,
         from: &Address,
         to: &Address,
@@ -449,9 +528,20 @@ impl TxOverlay {
                 "static call cannot transfer BUD",
             )));
         }
+        let held = |state: &AccountState, address: &Address| {
+            state
+                .accounts
+                .get(address)
+                .map(|acct| (acct.balance, acct.frac_attos))
+        };
+        let before = [(*from, held(state, from)), (*to, held(state, to))];
         state
             .transfer_attos_in_unit(from, to, attos, unit)
-            .map_err(HostError::Denied)
+            .map_err(HostError::Denied)?;
+        if attos > 0 && from != to {
+            self.account_journal.extend(before);
+        }
+        Ok(())
     }
 
     /// Appends a log tagged with the emitting environment.
@@ -484,13 +574,11 @@ impl TxOverlay {
         while self.frames.len() > 1 {
             self.commit_universal_frame(cache);
         }
-        if let Some(root) = self.frames.pop() {
-            cache.invalidate(&root.touched_keys);
-            for ((ns, hex_key), val) in root.writes {
-                let raw_key = hex::decode(&hex_key)
-                    .map_err(|e| format!("corrupt overlay key hex `{hex_key}`: {e}"))?;
-                committed.write(&ns, &raw_key, val.as_deref())?;
-            }
+        cache.invalidate(&self.touched_keys);
+        for ((ns, hex_key), val) in self.writes {
+            let raw_key = hex::decode(&hex_key)
+                .map_err(|e| format!("corrupt overlay key hex `{hex_key}`: {e}"))?;
+            committed.write(&ns, &raw_key, val.as_deref())?;
         }
         Ok(self.logs)
     }
@@ -503,9 +591,9 @@ impl TxOverlay {
     /// [`Self::commit_root`] is called (checked at the call site against
     /// `AccountState::spendable_attos`).
     ///
-    /// The quote reads the top frame, which after the EE call returned holds
-    /// every surviving write of the universal-call stack (child frames merge
-    /// into their parent on commit and are discarded on rollback).
+    /// The quote reads the staged writes, which after the EE call returned are
+    /// every surviving write of the universal-call stack (a rolled-back frame
+    /// undoes its own).
     #[must_use]
     pub fn storage_deposit_quote(&self, committed: &ExecutionState) -> StorageDepositQuote {
         let rate = committed.storage_deposit_attos_per_byte;
@@ -513,16 +601,16 @@ impl TxOverlay {
         if rate == 0 {
             return quote;
         }
-        let Some(top) = self.frames.last() else {
-            return quote;
-        };
-        for ((ns, hex_key), val) in &top.writes {
+        for ((ns, hex_key), val) in &self.writes {
+            // A row costs its key and its value, as `namespace_bytes` counts
+            // it: a long key over an empty value is state too.
+            let row_len = |value: usize| (hex_key.len() / 2).saturating_add(value);
             let old_len = committed
                 .namespaces
                 .get(ns)
                 .and_then(|bucket| bucket.get(hex_key))
-                .map_or(0, Vec::len);
-            let new_len = val.as_ref().map_or(0, Vec::len);
+                .map_or(0, |value| row_len(value.len()));
+            let new_len = val.as_ref().map_or(0, |value| row_len(value.len()));
             let delta = new_len as i128 - old_len as i128;
             if delta == 0 {
                 continue;
@@ -598,20 +686,17 @@ impl StorageDepositQuote {
     }
 }
 
-fn restore_accounts(state: &mut AccountState, snap: &BTreeMap<Address, (u64, u64)>) {
-    state.accounts.retain(|addr, _| snap.contains_key(addr));
-    for (addr, (bal, frac)) in snap {
-        if let Some(acct) = state.accounts.get_mut(addr) {
-            acct.balance = *bal;
-            acct.frac_attos = *frac;
-        }
-    }
-    state.keys_dirty = true;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both are promises of the public type, and a `Cell` field breaks them
+    /// without an error anywhere in this crate.
+    #[test]
+    fn the_overlay_can_be_shared_between_threads_and_across_an_unwind() {
+        fn shared<T: Sync + std::panic::RefUnwindSafe>() {}
+        shared::<TxOverlay>();
+    }
 
     #[test]
     fn nested_frame_oog_debits_parent_frame_budget_and_burns_on_u64_max() {
@@ -651,5 +736,90 @@ mod tests {
         // Once parent rolls back, root caller still holds its unspent 900 BGU.
         overlay.rollback_universal_frame(&mut state);
         assert_eq!(overlay.remaining_bgu(), 900);
+    }
+
+    /// Every balance and staged write comes back exactly as it was, through
+    /// nested checkpoints and frames, and an account the undone part created
+    /// is gone.
+    #[test]
+    fn undo_restores_balances_writes_and_logs_through_nested_scopes() {
+        let ns = crate::execution::coordinator::state::NS_EVM_STORAGE;
+        let [a, b, fresh] = [[1u8; 32], [2; 32], [3; 32]].map(Address::from);
+        let mut state = AccountState::default();
+        state.add_balance(&a, 100);
+        state.add_balance(&b, 50);
+        let atom = u128::from(crate::core::account::ATTOS_PER_ATOM);
+        let held = |state: &AccountState| [a, b, fresh].map(|x| state.get_attos_balance(&x) / atom);
+        let cache = BlockReadCache::new();
+        let mut overlay = TxOverlay::new(&state, EeId::EVM, 1_000);
+        let unit = BudEnvUnit::EvmWei;
+
+        overlay.write(ns, b"k", Some(b"outer")).unwrap();
+        overlay
+            .transfer_attos(&mut state, &a, &b, 10 * atom, unit)
+            .unwrap();
+        let outer = overlay.begin_checkpoint(&state).unwrap();
+        overlay.write(ns, b"k", None).unwrap();
+        overlay
+            .transfer_attos(&mut state, &b, &fresh, 60 * atom, unit)
+            .unwrap();
+        let inner = overlay.begin_checkpoint(&state).unwrap();
+        overlay.write(ns, b"k", Some(b"inner")).unwrap();
+        overlay.write(ns, b"new", Some(b"x")).unwrap();
+        overlay
+            .transfer_attos(&mut state, &fresh, &a, 5 * atom, unit)
+            .unwrap();
+        assert_eq!(held(&state), [95, 0, 55]);
+
+        // A committed inner scope is still undone with the one around it.
+        overlay.commit_checkpoint(inner).unwrap();
+        overlay.rollback_checkpoint(&mut state, outer).unwrap();
+        assert_eq!(held(&state), [90, 60, 0]);
+        assert!(!state.accounts.contains_key(&fresh));
+        let read = |overlay: &TxOverlay, state: &AccountState, key: &[u8]| {
+            overlay
+                .read(&state.execution_state, &cache, ns, key)
+                .unwrap()
+        };
+        assert_eq!(read(&overlay, &state, b"k"), Some(b"outer".to_vec()));
+        assert_eq!(read(&overlay, &state, b"new"), None);
+
+        overlay
+            .push_universal_frame(&state, EeId::WASM, false)
+            .unwrap();
+        overlay
+            .transfer_attos(&mut state, &a, &fresh, atom, BudEnvUnit::EvmWei)
+            .unwrap();
+        overlay.commit_universal_frame(&cache);
+        overlay.rollback_root(&mut state);
+        assert_eq!(held(&state), [100, 50, 0]);
+        assert!(!state.accounts.contains_key(&fresh));
+        assert_eq!(read(&overlay, &state, b"k"), None);
+    }
+
+    /// A row is priced by its key and its value, and deleting it refunds what
+    /// writing it cost.
+    #[test]
+    fn the_storage_deposit_counts_the_key_of_a_row() {
+        let ns = crate::execution::coordinator::state::NS_EVM_STORAGE;
+        let mut state = AccountState::default();
+        state.execution_state.set_storage_deposit_rate(2);
+        let cache = BlockReadCache::new();
+        let quote = |state: &AccountState, value: Option<&[u8]>| {
+            let mut overlay = TxOverlay::new(state, EeId::EVM, 1_000);
+            overlay.write(ns, &[7; 40], value).unwrap();
+            overlay.storage_deposit_quote(&state.execution_state)
+        };
+        assert_eq!(quote(&state, Some(b"")).net_charge_attos, 80);
+        assert_eq!(quote(&state, Some(b"abc")).net_charge_attos, 86);
+        assert_eq!(quote(&state, None), StorageDepositQuote::default());
+
+        let mut overlay = TxOverlay::new(&state, EeId::EVM, 1_000);
+        overlay.write(ns, &[7; 40], Some(b"abc")).unwrap();
+        overlay
+            .commit_root(&mut state.execution_state, &cache)
+            .unwrap();
+        assert_eq!(quote(&state, Some(b"abcd")).net_charge_attos, 2);
+        assert_eq!(quote(&state, None).net_refund_attos, 86);
     }
 }

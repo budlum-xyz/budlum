@@ -243,7 +243,7 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    // ── Deyim lowering ────────────────────────────────────────────────────
+    // ── Statement lowering ────────────────────────────────────────────────────
 
     fn lower_stmt(&mut self, stmt: &Stmt, ctx: &mut FnCtx) -> Result<(), LoweringError> {
         // Emitting into a terminated block.
@@ -977,8 +977,8 @@ mod tests {
         .expect("lowering failed");
         assert_eq!(prog.functions.len(), 1);
         let f = &prog.functions[0];
-        // entry block'ta Const 10, WriteLocal, Const 20, WriteLocal, ReadLocal, ReadLocal, Add,
-        // ReadLocal (ret), Return gibi instruction'lar bekleniyor.
+        // The entry block is expected to hold Const 10, WriteLocal, Const 20,
+        // WriteLocal, ReadLocal, ReadLocal, Add, ReadLocal (ret) and Return.
         let bb0 = &f.blocks[0];
         let has_add = bb0
             .instrs
@@ -1021,7 +1021,7 @@ mod tests {
         )
         .expect("lowering failed");
         let f = &prog.functions[0];
-        // En az 3 blok: entry (branch), then, else + merge (opsiyonel)
+        // At least 3 blocks: entry (branch), then, else, plus an optional merge.
         assert!(
             f.blocks.len() >= 3,
             "expected at least 3 blocks, got {}",
@@ -1116,7 +1116,7 @@ mod tests {
         assert!(has_assert, "Assert instruction missing");
     }
 
-    // ── 8. Deterministik IR dump ──────────────────────────────────────────
+    // ── 8. Deterministic IR dump ──────────────────────────────────────────
     #[test]
     fn test_deterministic_dump() {
         let src = "contract T { pub fn main() -> u64 { let a = 1; return a; } }";
@@ -1151,7 +1151,7 @@ mod tests {
         );
     }
 
-    // ── 10. emit deyimi ──────────────────────────────────────────────────
+    // ── 10. emit statement ──────────────────────────────────────────────────
     #[test]
     fn test_emit_lowering() {
         let prog = lower_source("contract T { pub fn main() { let x = 42; emit Transfer(x); } }")

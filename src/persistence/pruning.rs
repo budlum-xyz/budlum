@@ -1,14 +1,12 @@
 //! Node classification and pruning policy.
 //!
-//! This is a pure policy layer. It lets CLI/config/RPC code share one
-//! Fail-closed interpretation of full/archive node roles before deeper pruning
-//! Mechanics are wired into storage.
+//! This is a pure policy layer: the configuration builds a [`PruningPolicy`]
+//! and validates it before the node starts. It deletes nothing itself.
 //!
-//! The hard-prune worker in `src/network/node.rs` reads
-//! [`PruningPolicy::should_prune_historical_state`] before deleting anything,
-//! so an archive node refuses the deletion rather than performing it. A node
-//! with no policy set keeps the previous behaviour, which is what tests and
-//! ephemeral devnet nodes rely on.
+//! What a running node gives up is decided in `src/chain`:
+//! `Blockchain::prune_old_bodies` reduces old blocks to their headers and
+//! removes old state snapshots, with the `PruningManager` of
+//! `src/chain/snapshot.rs` holding the retention and the archive switch.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use serde::{Deserialize, Serialize};
@@ -47,8 +45,12 @@ impl FromStr for NodeMode {
     }
 }
 
+/// Block bodies a node started with pruning keeps behind its tip. The policy
+/// used to report 100 000 while the node was started with 1 000.
+pub const PRUNED_NODE_RETENTION_BLOCKS: u64 = 1_000;
+
 /// Minimum finalized checkpoint retention window for pruned full nodes.
-pub const MIN_PRUNING_RETENTION_BLOCKS: u64 = 64;
+pub(crate) const MIN_PRUNING_RETENTION_BLOCKS: u64 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PruningPolicy {
@@ -61,30 +63,6 @@ pub struct PruningPolicy {
 }
 
 impl PruningPolicy {
-    #[must_use]
-    pub const fn full_node_default() -> Self {
-        Self {
-            mode: NodeMode::Full,
-            pruning_enabled: true,
-            finalized_snapshot_retention: true,
-            retention_blocks: 100_000,
-            backups_enabled: true,
-            backup_dir_configured: true,
-        }
-    }
-
-    #[must_use]
-    pub const fn archive_node_default() -> Self {
-        Self {
-            mode: NodeMode::Archive,
-            pruning_enabled: false,
-            finalized_snapshot_retention: true,
-            retention_blocks: u64::MAX,
-            backups_enabled: true,
-            backup_dir_configured: true,
-        }
-    }
-
     /// # Errors
     ///
     /// Propagates `String` from the step that failed; its variants name the refused conditions.
@@ -110,8 +88,7 @@ impl PruningPolicy {
         Ok(())
     }
 
-    /// Whether the hard-prune worker may delete historical state under this
-    /// policy.
+    /// Whether a node may give up historical blocks under this policy.
     ///
     /// Fails closed: a policy that `validate` refuses (pruning without
     /// finalized snapshot retention, or with `retention_blocks == 0`) never
@@ -124,14 +101,39 @@ impl PruningPolicy {
 }
 
 #[cfg(test)]
+impl PruningPolicy {
+    #[must_use]
+    pub(crate) const fn full_node_default() -> Self {
+        Self {
+            mode: NodeMode::Full,
+            pruning_enabled: true,
+            finalized_snapshot_retention: true,
+            retention_blocks: PRUNED_NODE_RETENTION_BLOCKS,
+            backups_enabled: true,
+            backup_dir_configured: true,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn archive_node_default() -> Self {
+        Self {
+            mode: NodeMode::Archive,
+            pruning_enabled: false,
+            finalized_snapshot_retention: true,
+            retention_blocks: u64::MAX,
+            backups_enabled: true,
+            backup_dir_configured: true,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// The policy has to answer the question the deletion path asks.
     ///
-    /// `should_prune_historical_state` is what the hard-prune worker reads.
-    /// Before this was wired, the worker deleted on any node and the policy
-    /// was a description nobody consulted.
+    /// An archive node is the copy the others are rebuilt from.
     #[test]
     fn an_archive_node_never_permits_pruning() {
         let policy = PruningPolicy::archive_node_default();

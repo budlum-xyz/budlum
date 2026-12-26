@@ -432,7 +432,7 @@ fn run_pipeline(config: ExecutionConfig) -> Result<ExecutionOutput, Box<dyn std:
     // The AIR binds an additive u32-limb accumulator, not a hash of the event
     // list. Hashing here produced proofs that always failed verification with
     // OodEvaluationMismatch, which made `prove` and `run` unusable.
-    let event_digest = bud_proof::event_digest_from_events(&receipt.events);
+    let event_digest = receipt.event_digest;
 
     // `initial_state_root` is the AIR's commitment to the state the program
     // started from, not the state tree root. It carries the memory image in
@@ -442,10 +442,8 @@ fn run_pipeline(config: ExecutionConfig) -> Result<ExecutionOutput, Box<dyn std:
     // memory or registers was unprovable and any run that seeded neither
     // happened to work because both sides were zero.
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
 
     let pi = ExecutionPublicInputs {
@@ -462,6 +460,8 @@ fn run_pipeline(config: ExecutionConfig) -> Result<ExecutionOutput, Box<dyn std:
         sender: vm.context.sender,
         nonce: vm.context.nonce,
         block_height: vm.context.block_height,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: vm.gas_used,
         exit_code: 0,
@@ -637,10 +637,13 @@ fn alarm_kind_of(code: bud_proof::relayer::AlarmCode) -> bud_proof::alarm_log::A
         bud_proof::relayer::AlarmCode::InvalidEnvelope => AlarmKind::InvalidEnvelope,
         bud_proof::relayer::AlarmCode::DeserializationError => AlarmKind::DeserializationError,
         bud_proof::relayer::AlarmCode::TransferViolation => AlarmKind::TransferViolation,
+        bud_proof::relayer::AlarmCode::NullifierRefused => AlarmKind::NullifierRefused,
     }
 }
 
-/// The alarm kinds that also quarantine the offending program.
+/// The alarm kinds that also quarantine the offending program. An alarm on one
+/// transfer is not among them: every transfer runs the same canonical program,
+/// and whoever replays a spent one would ban it for everybody.
 fn quarantine_reason_of(
     kind: bud_proof::alarm_log::AlarmKind,
 ) -> Option<bud_proof::quarantine::QuarantineReason> {
@@ -859,6 +862,7 @@ fn write_signed_relay_report(req: &RelayRequest<'_>) -> Result<String, Box<dyn s
                     AlarmCode::InvalidEnvelope => "invalid envelope",
                     AlarmCode::DeserializationError => "deserialization error",
                     AlarmCode::TransferViolation => "transfer violation",
+                    AlarmCode::NullifierRefused => "nullifier refused",
                 }
             ),
             None => String::from("no alarm code recorded"),
@@ -1251,10 +1255,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_alarm_is_recorded_and_the_program_is_banned() {
+    /// The ledger after a relay run that raised `code` on program `[7; 32]`.
+    fn ledger_after(code: bud_proof::relayer::AlarmCode) -> NodeLedger {
         use bud_proof::relayer::{
-            AlarmCode, AlarmDetail, CanonicalRelayReport, ProofFingerprint, RelayStatus,
+            AlarmDetail, CanonicalRelayReport, ProofFingerprint, RelayStatus,
         };
         let report = CanonicalRelayReport {
             schema_version: 1,
@@ -1273,7 +1277,7 @@ mod tests {
                 proof_bytes_len: 0,
             },
             alarm: Some(AlarmDetail {
-                code: AlarmCode::InvalidProof,
+                code,
                 detail: "bad".to_string(),
             }),
             report_sig: [1u8; 32],
@@ -1282,8 +1286,24 @@ mod tests {
             alarms: bud_proof::alarm_log::AlarmLog::new(),
             quarantine: bud_proof::quarantine::QuarantineLedger::new(),
         };
-        assert!(record_relay_outcome(&mut ledger, &report, [7u8; 32]).is_ok());
-        assert!(!ledger.alarms.is_empty());
+        record_relay_outcome(&mut ledger, &report, [7u8; 32]).unwrap();
+        ledger
+    }
+
+    #[test]
+    fn an_alarm_bans_a_program_only_for_what_the_program_did() {
+        use bud_proof::relayer::AlarmCode;
+        for (code, banned) in [
+            (AlarmCode::NonCanonicalProgram, true),
+            (AlarmCode::TransferViolation, true),
+            (AlarmCode::NullifierRefused, false),
+            (AlarmCode::InvalidProof, false),
+            (AlarmCode::PublicInputsMismatch, false),
+        ] {
+            let ledger = ledger_after(code);
+            assert_eq!(ledger.alarms.len(), 1, "{code:?} is recorded");
+            assert_eq!(ledger.quarantine.is_banned(&[7u8; 32]), banned, "{code:?}");
+        }
     }
 
     #[test]

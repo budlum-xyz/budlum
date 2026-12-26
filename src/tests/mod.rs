@@ -7,13 +7,18 @@ pub mod block_door_harness;
 #[cfg(test)]
 pub mod block_reward;
 #[cfg(test)]
+pub mod body_pruning;
+#[cfg(test)]
 pub mod bridge_lifecycle;
 #[cfg(test)]
+pub mod canary_commit_door;
 pub mod conformance_locks;
 #[cfg(test)]
 pub mod finality_write_path;
 #[cfg(test)]
 pub mod global_header_sequence;
+#[cfg(test)]
+pub mod kani_mirror;
 pub mod regression_canaries;
 // State-machine sharding (Whitepaper v1.3): block-level shards commitment
 // production/validation and atomic cross-shard transfers.
@@ -30,6 +35,7 @@ pub mod ai_verification_status_locks;
 #[cfg(test)]
 pub mod auth_policy_door;
 #[cfg(test)]
+pub mod avalanche_warp_finality;
 #[cfg(test)]
 pub mod block_clock;
 pub mod blockchair_fixture_locks;
@@ -51,6 +57,8 @@ pub mod byzantine_settlement;
 pub mod chain_id_registry_locks;
 #[cfg(test)]
 pub mod chaos;
+#[cfg(test)]
+pub mod chaos_values;
 pub mod consensus_bypass_locks;
 pub mod consensus_digest;
 #[cfg(test)]
@@ -79,13 +87,21 @@ pub mod ethereum_real_finality;
 #[cfg(test)]
 pub mod evm_ldf_fixture;
 #[cfg(test)]
+pub mod execution_chaos;
+pub mod external_vectors;
+#[cfg(test)]
 pub mod finality_adversarial;
 #[cfg(test)]
 pub mod finality_live_path;
 #[cfg(test)]
 pub mod fork_choice_locks;
+pub mod fuzz_entry_seeds;
 #[cfg(test)]
 pub mod genesis_repro;
+#[cfg(test)]
+pub mod governance_decisions;
+#[cfg(test)]
+pub mod governance_door;
 #[cfg(test)]
 pub mod hardening;
 #[cfg(test)]
@@ -114,6 +130,10 @@ pub mod migration_v2;
 #[cfg(test)]
 pub mod multi_consensus_locks;
 pub mod network_hardening_locks;
+#[cfg(test)]
+pub mod node_chaos;
+#[cfg(test)]
+pub mod payload_chaos;
 #[cfg(test)]
 pub mod permissionless;
 #[cfg(test)]
@@ -155,6 +175,8 @@ pub mod relayer_worker_locks;
 #[cfg(test)]
 pub mod replay_audit;
 #[cfg(test)]
+pub mod seat_history;
+#[cfg(test)]
 pub mod security_auditor;
 pub mod security_invariant_tests;
 #[cfg(test)]
@@ -183,6 +205,8 @@ pub mod tokenomics_proptest;
 pub mod vault_tx_door;
 #[cfg(test)]
 pub mod wall_clock_locks;
+#[cfg(test)]
+pub mod zk_work_chain;
 #[cfg(test)]
 pub mod zkvm;
 // Effect-asserting locks for the slashing matrix and the overflow rule.
@@ -214,6 +238,13 @@ pub mod content_facts;
 // Atomic bundles across domains, decided under LDF finality.
 #[cfg(test)]
 pub mod atomic_bundle;
+pub mod bridge_history;
+pub mod bundle_history;
+pub mod domain_history;
+#[cfg(test)]
+pub mod intent_history;
+pub mod small_doors_history;
+pub mod swap_history;
 
 // Accounts on other chains bound through the identity door.
 #[cfg(test)]
@@ -240,8 +271,6 @@ pub mod alerts_have_runbook_entries;
 
 // Derived object-layer measurement rings and counters.
 #[cfg(test)]
-pub mod object_layer_metrics;
-
 // Readiness series and the operational surfaces that scrape and alert on them.
 #[cfg(test)]
 pub mod backup_covers_persisted_paths;
@@ -250,6 +279,7 @@ pub mod caddy_edges_match_the_services;
 #[cfg(test)]
 pub mod compose_topology_matches_services;
 #[cfg(test)]
+pub mod random_history;
 pub mod readiness_metrics;
 #[cfg(test)]
 pub mod scrape_topology_covers_the_rules;
@@ -316,6 +346,10 @@ pub mod rpc_door_solana;
 #[cfg(test)]
 pub mod rpc_party_and_upload_doors;
 
+// Every RPC method called with the extreme values of its argument types.
+#[cfg(test)]
+pub mod rpc_extreme_arguments;
+
 // Success and refusal RPC coverage for BNS, bridge, encoding/relayer, and role registry.
 #[cfg(test)]
 pub mod rpc_bridge_bns_registry_coverage;
@@ -335,3 +369,22 @@ pub mod universal_finality_properties;
 pub mod block_lock_chain;
 #[cfg(test)]
 pub mod ldf_scenarios;
+// One-lane mode: the heir ledger, the witnessed leak, succession, return.
+#[cfg(test)]
+pub mod heir_succession;
+#[cfg(test)]
+pub mod lane_floor;
+
+// The launch echo domains: genesis set, producer, settlement door, grade.
+#[cfg(test)]
+pub mod echo_domains;
+
+// A quorum domain hands over to its next signer set.
+#[cfg(test)]
+pub mod domain_set_change;
+
+// Every external family sits the same exam.
+#[cfg(test)]
+pub mod external_adapter_cards;
+#[cfg(test)]
+pub mod polkadot_grandpa_finality;

@@ -291,8 +291,8 @@ fn name_hit<V: ChainView>(view: &V, name: &str, suffix: &str) -> SearchResult {
         Claim::new(
             "bns-resolution",
             Strength::RpcClaimOnly,
-            "the resolution carries no proof; BnsRegistry::root() does not produce \
-             per-name proofs today",
+            "the search answer carries no proof; the name's Merkle path is checked \
+             when the page is opened",
         )
     } else {
         Claim::new(

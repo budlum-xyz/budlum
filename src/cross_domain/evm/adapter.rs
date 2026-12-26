@@ -54,12 +54,6 @@ use bincode::Options;
 /// small fraction of this; an observation larger than it is not a proof.
 const MAX_DEPOSIT_PACKAGE_BYTES: u64 = 1024 * 1024;
 
-/// The Ethereum bridge contract deposit event signature (`topic0`).
-///
-/// `Keccak256("Deposit(address,uint256,bytes32,uint256)")` - the real value is
-/// set with the chain config during the ceremony; zero is the CI test sentinel.
-pub const DEFAULT_DEPOSIT_TOPIC0: [u8; 32] = [0u8; 32];
-
 /// `EvmChainAdapter` - the `ChainAdapter` for Ethereum.
 ///
 /// `verify_receipt_proof` is deterministic in Budlum consensus. The off-chain
@@ -183,12 +177,6 @@ impl EvmChainAdapter {
             );
         }
         Ok(())
-    }
-
-    /// Default (test/devnet) - placeholder bridge address + topic0.
-    #[must_use]
-    pub fn test_default() -> Self {
-        Self::new(vec![0u8; 20], DEFAULT_DEPOSIT_TOPIC0)
     }
 }
 
@@ -466,7 +454,7 @@ impl EvmChainAdapter {
     ///
     /// `VerifyError::Header` when the proof demands fewer confirmations than
     /// this adapter requires; otherwise whatever `verify_evm_receipt` returns.
-    pub fn verify_deposit(
+    pub(crate) fn verify_deposit(
         &self,
         proof: &EvmDepositProof<'_>,
     ) -> Result<VerifiedDeposit, VerifyError> {
@@ -481,7 +469,7 @@ impl EvmChainAdapter {
         verify_evm_receipt(proof, self.trusted_checkpoint.as_ref())
     }
 
-    /// [`Self::verify_deposit`], naming the schemes the proven deposit rests
+    /// `Self::verify_deposit`, naming the schemes the proven deposit rests
     /// on.
     ///
     /// A deposit that verified is a receipt in a chain whose transactions are
@@ -494,7 +482,7 @@ impl EvmChainAdapter {
     ///
     /// # Errors
     ///
-    /// Whatever [`Self::verify_deposit`] refuses with; nothing is observed
+    /// Whatever `Self::verify_deposit` refuses with; nothing is observed
     /// then.
     pub fn verify_deposit_observed(
         &self,
@@ -531,6 +519,22 @@ fn derive_receipt_leaf(tx_hash: &str, bridge_address: &[u8]) -> Hash32 {
         tx_hash.as_bytes(),
         bridge_address,
     ])
+}
+
+/// The Ethereum bridge contract deposit event signature (`topic0`).
+///
+/// `Keccak256("Deposit(address,uint256,bytes32,uint256)")` - the real value is
+/// set with the chain config during the ceremony; zero is the CI test sentinel.
+#[cfg(test)]
+pub(crate) const DEFAULT_DEPOSIT_TOPIC0: [u8; 32] = [0u8; 32];
+
+#[cfg(test)]
+impl EvmChainAdapter {
+    /// Default (test/devnet) - placeholder bridge address + topic0.
+    #[must_use]
+    pub(crate) fn test_default() -> Self {
+        Self::new(vec![0u8; 20], DEFAULT_DEPOSIT_TOPIC0)
+    }
 }
 
 #[cfg(test)]
@@ -872,7 +876,7 @@ mod tests {
         let leaf_a = derive_receipt_leaf(tx_hash, &bridge_a);
         let leaf_b = derive_receipt_leaf(tx_hash, &bridge_b);
         assert_ne!(leaf_a, leaf_b);
-        let adapter_a = EvmChainAdapter::new(bridge_a.clone(), TEST_DEPOSIT_TOPIC0);
+        let adapter_a = EvmChainAdapter::new(bridge_a, TEST_DEPOSIT_TOPIC0);
         let (proof, root) = proof_with_sibling(leaf_a);
         // Bridge A -> the leaf_a context is correct; it passes with adapter_a.
         assert!(adapter_a

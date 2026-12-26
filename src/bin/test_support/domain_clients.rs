@@ -7,7 +7,7 @@ use budlum_core::core::transaction::Transaction;
 use budlum_core::domain::{
     hash_finality_proof, ConsensusKind, DomainCommitment, FinalityProof, VerifiedDomainCommitment,
 };
-use jsonrpsee::{server::ServerHandle, RpcModule};
+use jsonrpsee::{server::ServerHandle, types::ErrorObjectOwned, RpcModule};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -55,6 +55,9 @@ impl Files {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // The wallet refuses a key file or a password file another user
+            // can read (`wallet::open_key_file`).
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
             std::fs::set_permissions(&password_path, std::fs::Permissions::from_mode(0o600))
                 .unwrap();
         }
@@ -71,6 +74,10 @@ impl Files {
 pub struct Calls {
     pub methods: Mutex<Vec<&'static str>>,
     pub transactions: Mutex<Vec<Transaction>>,
+    /// The refusals the next transactions get, in turn.
+    pub refusals: Mutex<std::collections::VecDeque<&'static str>>,
+    /// Why a block would refuse every transaction, as `bud_txPrecheck` says.
+    pub verdict: Mutex<Option<&'static str>>,
 }
 
 pub async fn rpc(chain_id: u64) -> (String, Arc<Calls>, ServerHandle) {
@@ -94,11 +101,30 @@ pub async fn rpc(chain_id: u64) -> (String, Arc<Calls>, ServerHandle) {
         })
         .unwrap();
     module
+        .register_method("bud_getAuthPolicy", |_, _, _| serde_json::Value::Null)
+        .unwrap();
+    module
+        .register_method("bud_txPrecheck", |_, state, _| {
+            let refused = state
+                .verdict
+                .lock()
+                .unwrap()
+                .map(|why| format!("refused: {why}"));
+            serde_json::json!({
+                "accepted": refused.is_none(),
+                "reasons": refused.into_iter().collect::<Vec<_>>(),
+            })
+        })
+        .unwrap();
+    module
         .register_method("bud_sendRawTransaction", |params, state, _| {
             state.methods.lock().unwrap().push("bud_sendRawTransaction");
             let tx: Transaction = params.one().unwrap();
             state.transactions.lock().unwrap().push(tx);
-            "0xaccepted"
+            match state.refusals.lock().unwrap().pop_front() {
+                Some(why) => Err(ErrorObjectOwned::owned(-32602, why, None::<()>)),
+                None => Ok("0xaccepted"),
+            }
         })
         .unwrap();
     (url, calls, server.start(module))

@@ -24,16 +24,14 @@ fn is_software_token(value: &str) -> bool {
 /// or an anchor keystore until a release fills this in, which is the
 /// fail-closed direction: an unpinned module is an unknown module, not a
 /// probably-hardware one.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const SANCTIONED_MODULE_DIGESTS: &[[u8; 32]] = &[];
+const SANCTIONED_MODULE_DIGESTS: &[[u8; 32]] = &[];
 
 /// Whether `digest` is one of the module digests the release sanctions.
 ///
 /// Split from `is_sanctioned_module_path` so the membership rule can be
 /// tested without a module file on disk.
 #[must_use]
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub fn module_digest_is_sanctioned(digest: &[u8; 32], sanctioned: &[[u8; 32]]) -> bool {
+pub(crate) fn module_digest_is_sanctioned(digest: &[u8; 32], sanctioned: &[[u8; 32]]) -> bool {
     sanctioned.iter().any(|pinned| pinned == digest)
 }
 
@@ -43,8 +41,7 @@ pub fn module_digest_is_sanctioned(digest: &[u8; 32], sanctioned: &[[u8; 32]]) -
 /// The digest is taken over the *resolved* file so a symlink, a copy or a
 /// renamed module is judged by its bytes and not by its name.
 #[must_use]
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub fn module_digest(path: &str) -> Option<[u8; 32]> {
+fn module_digest(path: &str) -> Option<[u8; 32]> {
     use sha3::Digest;
     let resolved = std::fs::canonicalize(path).ok()?;
     let bytes = std::fs::read(resolved).ok()?;
@@ -217,6 +214,98 @@ pub fn check_mainnet_validator_key_policy(
     // only name the software tokens somebody thought of.
     if !is_sanctioned_module_path(module) {
         return Err(MainnetKeyPolicyViolation::UnsignedPkcs11Module);
+    }
+    Ok(())
+}
+
+/// The role a key plays on a mainnet genesis, for [`check_mainnet_scheme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainnetKeyRole {
+    /// Lane A primary key: BUDL-2 L5 W8.
+    LaneAPrimary,
+    /// Lane A spare key: LMS W8 (the other hash family).
+    LaneASpare,
+    /// Lane B primary key: LMS W8.
+    LaneBPrimary,
+    /// Lane B spare key: BUDL-2 L5 W8.
+    LaneBSpare,
+    /// A device key of an account policy.
+    Device,
+    /// The root key of an account policy, a release or a service key.
+    Root,
+}
+
+/// Why a scheme is refused for a role on mainnet.
+///
+/// exposed for: the error of the mainnet scheme check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainnetSchemeViolation {
+    /// The 16-leaf test row, or another row no network genesis carries.
+    TestRow(crate::crypto::scheme::SchemeId),
+    /// The scheme does not fill this role.
+    WrongRole(crate::crypto::scheme::SchemeId, MainnetKeyRole),
+    /// The registry does not let a new key register under the scheme.
+    NotActive(crate::crypto::scheme::SchemeId),
+}
+
+impl std::fmt::Display for MainnetSchemeViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TestRow(id) => {
+                write!(f, "scheme 0x{:04x} is a test row; mainnet refuses it", id.0)
+            }
+            Self::WrongRole(id, role) => {
+                write!(f, "scheme 0x{:04x} does not fill the {role:?} role", id.0)
+            }
+            Self::NotActive(id) => write!(f, "scheme 0x{:04x} is not active", id.0),
+        }
+    }
+}
+
+impl std::error::Error for MainnetSchemeViolation {}
+
+/// Whether a mainnet genesis may register a key of scheme `id` in `role`.
+///
+/// The two lanes stand on two hash families: lane A's primary is BUDL-2 and
+/// its spare is LMS, lane B the other way round. A device key is a BUDL-2
+/// device row (or the LMS device spare once the canary opened it). The test
+/// row never reaches mainnet, and a reserved or retired row never registers.
+///
+/// # Errors
+///
+/// The first [`MainnetSchemeViolation`].
+pub fn check_mainnet_scheme(
+    registry: &crate::crypto::scheme::SchemeStatusRegistry,
+    role: MainnetKeyRole,
+    id: crate::crypto::scheme::SchemeId,
+) -> Result<(), MainnetSchemeViolation> {
+    use crate::crypto::scheme::SchemeId;
+    if id == SchemeId::BUDL2_TEST {
+        return Err(MainnetSchemeViolation::TestRow(id));
+    }
+    let fits = match role {
+        MainnetKeyRole::LaneAPrimary | MainnetKeyRole::LaneBSpare => {
+            matches!(id, SchemeId::BUDL2_L5_W8 | SchemeId::BUDL2_L5)
+        }
+        MainnetKeyRole::LaneBPrimary | MainnetKeyRole::LaneASpare => {
+            matches!(id, SchemeId::LMS_SHA256_W8 | SchemeId::LMS_SHA256)
+        }
+        MainnetKeyRole::Device => matches!(
+            id,
+            SchemeId::BUDL2_L3_DEVICE_W8
+                | SchemeId::BUDL2_L5_DEVICE_W8
+                | SchemeId::BUDL2_L5_DEVICE
+                | SchemeId::LMS_SHA256_W8_DEVICE
+        ),
+        MainnetKeyRole::Root => {
+            matches!(id, SchemeId::SLH_DSA_SHAKE_256S | SchemeId::SLH_DSA_LIMITED)
+        }
+    };
+    if !fits {
+        return Err(MainnetSchemeViolation::WrongRole(id, role));
+    }
+    if !registry.scheme_signs(id) {
+        return Err(MainnetSchemeViolation::NotActive(id));
     }
     Ok(())
 }
@@ -470,6 +559,47 @@ mod tests {
         assert_eq!(
             check_mainnet_validator_key_policy(&c),
             Err(MainnetKeyPolicyViolation::SoftwareHsmBackend)
+        );
+    }
+
+    #[test]
+    fn mainnet_schemes_follow_the_directive_roles() {
+        use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+        let reg = SchemeStatusRegistry::genesis();
+        for (role, id) in [
+            (MainnetKeyRole::LaneAPrimary, SchemeId::BUDL2_L5_W8),
+            (MainnetKeyRole::LaneBSpare, SchemeId::BUDL2_L5_W8),
+            (MainnetKeyRole::LaneBPrimary, SchemeId::LMS_SHA256_W8),
+            (MainnetKeyRole::LaneASpare, SchemeId::LMS_SHA256_W8),
+            (MainnetKeyRole::Device, SchemeId::BUDL2_L3_DEVICE_W8),
+            (MainnetKeyRole::Device, SchemeId::BUDL2_L5_DEVICE_W8),
+            (MainnetKeyRole::Root, SchemeId::SLH_DSA_SHAKE_256S),
+        ] {
+            assert_eq!(check_mainnet_scheme(&reg, role, id), Ok(()), "{role:?}");
+        }
+        assert_eq!(
+            check_mainnet_scheme(&reg, MainnetKeyRole::LaneAPrimary, SchemeId::BUDL2_TEST),
+            Err(MainnetSchemeViolation::TestRow(SchemeId::BUDL2_TEST))
+        );
+        // Lane A never stands on LMS alone, lane B never on BUDL-2 alone.
+        assert!(
+            check_mainnet_scheme(&reg, MainnetKeyRole::LaneAPrimary, SchemeId::LMS_SHA256_W8)
+                .is_err()
+        );
+        assert!(
+            check_mainnet_scheme(&reg, MainnetKeyRole::LaneBPrimary, SchemeId::BUDL2_L5_W8)
+                .is_err()
+        );
+        // Reserved W16 and W4 rows do not register until a decision opens them.
+        assert_eq!(
+            check_mainnet_scheme(&reg, MainnetKeyRole::LaneAPrimary, SchemeId::BUDL2_L5),
+            Err(MainnetSchemeViolation::NotActive(SchemeId::BUDL2_L5))
+        );
+        assert_eq!(
+            check_mainnet_scheme(&reg, MainnetKeyRole::Device, SchemeId::LMS_SHA256_W8_DEVICE),
+            Err(MainnetSchemeViolation::NotActive(
+                SchemeId::LMS_SHA256_W8_DEVICE
+            ))
         );
     }
 }

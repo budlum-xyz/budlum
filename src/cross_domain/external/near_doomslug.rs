@@ -59,9 +59,9 @@ pub const ADAPTER_VERSION: u32 = 1;
 /// Accepted wire evidence version.
 pub const EVIDENCE_VERSION: u32 = 1;
 /// Finality depth of the consecutive `(B, B_1, B_2)` + `approvals_after_next` rule.
-pub const DOOMSLUG_BFT_DEPTH: u64 = 3;
+pub(crate) const DOOMSLUG_BFT_DEPTH: u64 = 3;
 /// Hard ceiling on active block producers per NEAR epoch.
-pub const MAX_NEAR_BLOCK_PRODUCERS: usize = 256;
+const MAX_NEAR_BLOCK_PRODUCERS: usize = 256;
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"NEARDSV1";
 const MAX_NEAR_PAYLOAD_BYTES: usize = 512 * 1024;
@@ -113,7 +113,7 @@ impl PinnedNearEpoch {
 /// Canonical commitment `next_bp_hash` over an ordered NEAR block-producer list,
 /// binding account IDs, Ed25519 keys, `u128` stakes, and PQ key commitments.
 #[must_use]
-pub fn compute_near_bp_hash(producers: &[NearBlockProducer]) -> Hash32 {
+pub(crate) fn compute_near_bp_hash(producers: &[NearBlockProducer]) -> Hash32 {
     let mut parts: Vec<Vec<u8>> = Vec::with_capacity(producers.len().saturating_mul(4) + 2);
     parts.push(BP_SET_TAG.to_vec());
     parts.push((producers.len() as u64).to_le_bytes().to_vec());
@@ -161,7 +161,7 @@ pub struct NearLightHeader {
 impl NearLightHeader {
     /// Derive the canonical NEAR light-client `block_hash` bound to `network`.
     #[must_use]
-    pub fn compute_block_hash(&self, network: &str) -> Hash32 {
+    pub(crate) fn compute_block_hash(&self, network: &str) -> Hash32 {
         let inner_lite = crate::core::hash::hash_fields_bytes(&[
             INNER_LITE_TAG,
             network.as_bytes(),
@@ -382,32 +382,6 @@ fn validate_bp_table(
     Ok((by_key, total_stake))
 }
 
-/// Overflow-free strict `signed_stake * 3 > total_stake * 2` check across `u128`.
-const fn min_two_thirds_stake(total_stake: u128) -> Option<u128> {
-    if total_stake == 0 {
-        return None;
-    }
-    let q = total_stake / 3;
-    let r = total_stake % 3;
-    match q.checked_mul(2) {
-        Some(v) => match v.checked_add((r * 2) / 3) {
-            Some(floor_val) => floor_val.checked_add(1),
-            None => None,
-        },
-        None => None,
-    }
-}
-
-const fn exceeds_two_thirds(signed_stake: u128, total_stake: u128) -> bool {
-    if total_stake == 0 || signed_stake > total_stake {
-        return false;
-    }
-    match min_two_thirds_stake(total_stake) {
-        Some(req) => signed_stake >= req,
-        None => false,
-    }
-}
-
 fn verify_doomslug_bundle(
     network: &str,
     pinned: &PinnedNearEpoch,
@@ -590,7 +564,7 @@ fn verify_doomslug_bundle(
                 })?;
     }
 
-    if !exceeds_two_thirds(signed_stake, total_stake) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(signed_stake, total_stake) {
         return Err(AdapterError::ConsensusRule {
             rule: format!(
                 "NEAR approvals_after_next stake {signed_stake}/{total_stake} does not exceed 2/3"
@@ -598,7 +572,7 @@ fn verify_doomslug_bundle(
         });
     }
 
-    let required_stake = min_two_thirds_stake(total_stake).unwrap_or(1);
+    let required_stake = crate::consensus::quorum_math::strict_two_thirds_threshold(total_stake);
     let shift = 128u32
         .saturating_sub(total_stake.leading_zeros())
         .saturating_sub(64);
@@ -1021,9 +995,10 @@ impl ExternalFinalityAdapter for NearDoomslugAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
+    use crate::cross_domain::external::external_tx::ObjectiveFaultProof;
     use crate::cross_domain::external::selftest;
     use crate::crypto::primitives::KeyPair;
 
@@ -1082,7 +1057,9 @@ mod tests {
     }
 
     fn build_near_fixture() -> NearFixture {
-        let ed_keys: Vec<KeyPair> = (0..4).map(|_| KeyPair::generate().unwrap()).collect();
+        let ed_keys: Vec<KeyPair> = (0x4E..0x52)
+            .map(|seed| KeyPair::from_seed(&[seed; 32]).unwrap())
+            .collect();
         let stakes = [300u128, 250, 250, 200]; // total = 1000; first 3 = 800 > 666
 
         let bps: Vec<NearBlockProducer> = (0..4)
@@ -1095,7 +1072,7 @@ mod tests {
             })
             .collect();
 
-        let next_ed = KeyPair::generate().unwrap();
+        let next_ed = KeyPair::from_seed(&[0x52; 32]).unwrap();
         let next_bps = vec![NearBlockProducer {
             account_id: "next0.poolv1.near".into(),
             ed25519_pubkey: next_ed.public_key_bytes(),
@@ -1392,6 +1369,20 @@ mod tests {
         };
         let (acct2, stake2, kind2) =
             verify_near_approval_slash(NET, &fx.pinned, &surround_proof).expect("surround slash");
+        let (mut state, key) = crate::tests::external_adapter_cards::seat(&card());
+        for proof in [&double_proof, &surround_proof] {
+            crate::tests::external_adapter_cards::fault_exam(
+                &state.settlement.external_intake,
+                &key,
+                &ObjectiveFaultProof::NearDoomslugSlash(Box::new(proof.clone())),
+                0,
+            );
+        }
+        state
+            .settlement
+            .external_intake
+            .adjudicate_near_doomslug_slash(&key, &double_proof)
+            .expect("a double approval freezes the domain");
         assert_eq!(acct2, "bp2.poolv1.near");
         assert_eq!(stake2, 250);
         assert_eq!(kind2, NearSlashKind::SurroundApproval);
@@ -1494,5 +1485,25 @@ mod tests {
             &fx.golden,
             fx.b0.prev_hash,
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let NearFixture { pinned, golden, .. } = build_near_fixture();
+        let policy = VerificationPolicy {
+            min_depth: DOOMSLUG_BFT_DEPTH,
+            require_declared_match: true,
+            max_age: 100,
+            now: 130_000_010,
+            require_slashable: false,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::NearDoomslugBft {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

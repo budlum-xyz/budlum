@@ -8,7 +8,7 @@
 //! root, and every fresh symbol leaves with its proof to the root the
 //! renewal's range is under. A repairer that cannot decode sends nothing.
 
-use super::super::custody::{prove, symbol_leaf, symbol_root};
+use super::super::custody::{symbol_leaf, SpaceTree};
 use super::super::fountain::verify::{self, VerifiedSymbol};
 use super::super::holdings::{ObjectRoots, Renewal};
 use super::super::limits::Profile;
@@ -171,7 +171,10 @@ pub fn rebuild_renewal(
             (s.esi, symbol_leaf(&s.data))
         })
         .collect();
-    if symbol_root(&placed) != target.root {
+    // One tree for the space: every fresh symbol's proof reads its path
+    // from it, where a proof built alone hashed the whole space again.
+    let tree = SpaceTree::new(&placed);
+    if tree.root() != target.root {
         return Err(RepairError::RootMismatch);
     }
     let in_committed = target.first_esi == 0;
@@ -183,7 +186,8 @@ pub fn rebuild_renewal(
             .get(position)
             .map(|s| s.symbol().clone())
             .ok_or(RepairError::InvalidFreshEsi)?;
-        let proof = prove(job.segment, &placed, position, &symbol.data, 0)
+        let proof = tree
+            .prove(job.segment, position, &symbol.data, 0)
             .ok_or(RepairError::InvalidFreshEsi)?;
         let proof = if in_committed {
             proof.with_segment_path(segment_path.clone())

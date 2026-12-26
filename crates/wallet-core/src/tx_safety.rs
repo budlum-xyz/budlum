@@ -541,7 +541,10 @@ pub fn enforce_execution_floor(
         });
     }
     let keep_bps = 10_000u128.saturating_sub(u128::from(floor.max_slippage_bps));
-    let required_floor = floor.simulated_expected_out.saturating_mul(keep_bps) / 10_000u128;
+    // Whole parts and rest apart: a product cut off at the type would lower the
+    // floor of a large amount.
+    let expected = floor.simulated_expected_out;
+    let required_floor = (expected / 10_000) * keep_bps + (expected % 10_000) * keep_bps / 10_000;
     if floor.onchain_enforced_min_out < required_floor.max(1) {
         return Err(TxSafetyError::UnenforcedExecutionFloor {
             simulated_expected_out: floor.simulated_expected_out,
@@ -924,6 +927,24 @@ mod tests {
         assert!(matches!(
             enforce_execution_floor(&good_floor, 51),
             Err(TxSafetyError::ExpiredExecutionDeadline { .. })
+        ));
+
+        // An amount whose product with the kept share passes 128 bits keeps
+        // its floor whole.
+        let huge = EnforcedExecutionFloor {
+            simulated_expected_out: u128::MAX,
+            onchain_enforced_min_out: u128::MAX,
+            max_slippage_bps: 0,
+            ..good_floor
+        };
+        assert!(enforce_execution_floor(&huge, 40).is_ok());
+        let short = EnforcedExecutionFloor {
+            onchain_enforced_min_out: u128::MAX / 100,
+            ..huge
+        };
+        assert!(matches!(
+            enforce_execution_floor(&short, 40),
+            Err(TxSafetyError::UnenforcedExecutionFloor { .. })
         ));
 
         let mut drifted_hook = good_hook;

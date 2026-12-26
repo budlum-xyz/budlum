@@ -189,18 +189,6 @@ const BUDGETS: &[Budget] = &[
         reason: "an integration test or bench whose helpers sit outside a `#[test]` body, so `allow-unwrap-in-tests` in clippy.toml does not reach them; a panic here fails the test run, which is the reporting channel a test is supposed to use",
     },
     Budget {
-        file: "benches/domain_throughput.rs",
-        lint: "clippy::unwrap_used",
-        count: 1,
-        reason: "a benchmark harness where a panic aborts the measurement and nothing else; criterion has no error channel to return into",
-    },
-    Budget {
-        file: "benches/domain_throughput.rs",
-        lint: "clippy::expect_used",
-        count: 1,
-        reason: "a benchmark harness where a panic aborts the measurement and nothing else; criterion has no error channel to return into",
-    },
-    Budget {
         file: "benches/micro/sig_verify.rs",
         lint: "clippy::unwrap_used",
         count: 1,
@@ -254,12 +242,6 @@ const BUDGETS: &[Budget] = &[
         count: 1,
         reason: "the SDK constructor for a transfer to a verified `.bud` recipient; every argument is a field the host signs over, and the browser and mobile bindings pass them positionally",
     },
-    Budget {
-        file: "src/ai/registry.rs",
-        lint: "clippy::too_many_arguments",
-        count: 1,
-        reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply",
-    },
             Budget {
         file: "src/chain/blockchain.rs",
         lint: "clippy::too_many_arguments",
@@ -291,22 +273,10 @@ const BUDGETS: &[Budget] = &[
         reason: "the governance-pinned inline family specs are one data table, a spec literal per family; splitting it would scatter the pins a reviewer compares side by side",
     },
     Budget {
-        file: "src/registry/mobile_runtime.rs",
-        lint: "clippy::cast_possible_truncation",
-        count: 2,
-        reason: "two `const` thresholds read from the validator class table, whose hours are far below u32::MAX; `u32::try_from` is not usable in a const item",
-    },
-    Budget {
         file: "src/cross_domain/bridge.rs",
         lint: "clippy::too_many_arguments",
         count: 1,
         reason: "the lock arguments are the transfer's parameter set (route, indices, parties, amount, expiry); a struct would mirror them one for one",
-    },
-    Budget {
-        file: "src/cross_domain/bridge_relayer.rs",
-        lint: "clippy::too_many_arguments",
-        count: 1,
-        reason: "the pipeline lock mirrors the bridge lock parameter set one for one",
     },
     Budget {
         file: "src/cross_domain/external/registry.rs",
@@ -331,18 +301,6 @@ const BUDGETS: &[Budget] = &[
         lint: "dead_code",
         count: 1,
         reason: "fields or helpers read only under a feature or by a subset of tests; kept beside their siblings rather than deleted and rewritten",
-    },
-    Budget {
-        file: "src/ai_inference/executor.rs",
-        lint: "clippy::too_many_arguments",
-        count: 1,
-        reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply",
-    },
-    Budget {
-        file: "src/ai_inference/mod.rs",
-        lint: "clippy::too_many_arguments",
-        count: 1,
-        reason: "a consensus or storage entry point whose arguments are all required and none of which groups into a meaningful struct; bundling them would hide which fields a caller must supply",
     },
     Budget {
         file: "src/network/node.rs",
@@ -399,12 +357,6 @@ const BUDGETS: &[Budget] = &[
         reason: "fields or helpers read only under a feature or by a subset of tests; kept beside their siblings rather than deleted and rewritten",
     },
     Budget {
-        file: "src/ai_inference/inference.rs",
-        lint: "clippy::too_many_arguments",
-        count: 1,
-        reason: "build_ai_request is a closed-circuit inference entry point whose eight parameters are all required request fields (requester, model, input, fee, timing x2, grant, perception) and none of which groups into a meaningful struct without hiding which fields a caller must supply",
-    },
-    Budget {
         file: "src/light_client/mod.rs",
         lint: "clippy::missing_const_for_fn",
         count: 1,
@@ -431,8 +383,26 @@ const BUDGETS: &[Budget] = &[
     Budget {
         file: "crates/wallet-core/src/lib.rs",
         lint: "clippy::too_many_arguments",
+        count: 2,
+        reason: "the two WebAssembly exports of the policy wallet, its constructor and a transfer, take their fields as flat arguments because wasm-bindgen cannot take a Rust struct from the page; a struct would need its own JS binding for one call",
+    },
+    Budget {
+        file: "src/account_abstraction/auth_policy.rs",
+        lint: "clippy::too_many_arguments",
         count: 1,
-        reason: "the WebAssembly export for a policy transfer takes the transaction fields as flat arguments because wasm-bindgen cannot take a Rust struct from the page; a struct would need its own JS binding for one call",
+        reason: "the door for a signed statement names every value the signature binds (account, opening, context, chain id, payload, witness); a struct with a default would let a caller leave one out",
+    },
+    Budget {
+        file: "src/crypto/auth_policy.rs",
+        lint: "clippy::too_many_arguments",
+        count: 1,
+        reason: "a full signature takes the four values its message binds, the leaf, whether it opens the account, and the caller's randomness; each is required and none has a safe default",
+    },
+    Budget {
+        file: "src/crypto/key_derivation.rs",
+        lint: "clippy::too_many_arguments",
+        count: 2,
+        reason: "the derivation path of a device key (account, index, device, nonce, row, era, next leaf); leaving one out would derive another key without an error",
     },
     Budget {
         file: "crates/budlum-explorer/src/query.rs",

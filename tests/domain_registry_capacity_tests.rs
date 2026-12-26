@@ -4,7 +4,7 @@
 
 use budlum_core::core::account::AccountState;
 use budlum_core::core::address::Address;
-use budlum_core::domain::plugin::default_domain;
+use budlum_core::domain::default_domain;
 use budlum_core::domain::registry::{
     ConsensusDomainRegistry, DOMAIN_INACTIVITY_RETIREMENT_BLOCKS, MAX_ACTIVE_DOMAINS_PER_OPERATOR,
 };
@@ -15,6 +15,20 @@ fn test_domain(id: u32, operator: Address) -> ConsensusDomain {
     let mut d = default_domain(id, ConsensusKind::PoS, u64::from(id) + 1000, "pos", 0);
     d.operator = Some(operator);
     d
+}
+
+/// Reclaims every domain the registry names as reclaimable at `height`, as the
+/// registration door does, and returns their ids.
+fn reclaim_idle(registry: &mut ConsensusDomainRegistry, height: u64) -> Vec<u32> {
+    let idle = registry.reclaimable_domains(height, DOMAIN_INACTIVITY_RETIREMENT_BLOCKS);
+    for id in &idle {
+        let gone = registry.reclaim_domain(*id).map(|domain| domain.id);
+        assert!(
+            gone.as_ref().is_ok_and(|gone| gone == id),
+            "a domain named as reclaimable is reclaimed: {gone:?}"
+        );
+    }
+    idle
 }
 
 #[test]
@@ -28,19 +42,16 @@ fn reclaim_inactive_domains_protects_root_domain_and_frozen_domains() {
     reg.register(root_dom).expect("register root domain 0");
     reg.register(frozen_dom).expect("register domain 10");
     reg.register(idle_dom).expect("register domain 11");
-    reg.note_activity(0, 10);
-    reg.note_activity(10, 10);
-    reg.note_activity(11, 10);
+    reg.open_lease(0, 10);
+    reg.open_lease(10, 10);
+    reg.open_lease(11, 10);
 
     // Freeze domain 10 (fraud/contradiction investigation pending).
     reg.transition_status_checked(10, DomainStatus::Frozen)
         .expect("freeze domain 10");
 
     // Advance past the full inactivity window.
-    let reclaimed = reg.reclaim_inactive_domains(
-        10 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS + 1,
-        DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
-    );
+    let reclaimed = reclaim_idle(&mut reg, 10 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS + 1);
 
     // Root domain 0 and Frozen domain 10 MUST NEVER be deleted by inactivity reclamation.
     assert!(
@@ -67,7 +78,7 @@ fn single_operator_cannot_bypass_quota_by_retiring_leaves_without_reclamation() 
         let id = u32::try_from(100 + i).expect("fits u32");
         reg.register(test_domain(id, attacker))
             .expect("within operator quota");
-        reg.note_activity(id, 50);
+        reg.open_lease(id, 50);
     }
 
     // Freeze and retire one domain: its leaf STILL occupies self.domains and counts
@@ -87,10 +98,7 @@ fn single_operator_cannot_bypass_quota_by_retiring_leaves_without_reclamation() 
     assert_eq!(reg.len(), MAX_ACTIVE_DOMAINS_PER_OPERATOR);
 
     // Once the retired leaf is actually reclaimed and removed from the tree, the slot reopens.
-    let reclaimed = reg.reclaim_inactive_domains(
-        50 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
-        DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
-    );
+    let reclaimed = reclaim_idle(&mut reg, 50 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS);
     assert!(!reclaimed.is_empty());
     reg.register(extra)
         .expect("registration must succeed once leaves are reclaimed and removed");
@@ -106,10 +114,10 @@ fn a_domain_without_a_liveness_lease_is_never_reclaimed() {
     reg.register(test_domain(50, op))
         .expect("register leaseless domain 50");
 
-    let reclaimed = reg.reclaim_inactive_domains(
-        10 * DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
-        DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
-    );
+    // Progress alone does not hand out a lease either.
+    reg.note_activity(50, 10);
+
+    let reclaimed = reclaim_idle(&mut reg, 10 * DOMAIN_INACTIVITY_RETIREMENT_BLOCKS);
     assert!(reclaimed.is_empty());
     assert!(reg.get(50).is_some());
 }
@@ -125,7 +133,7 @@ fn universal_domain_catalog_reflects_live_caip2_bindings_and_excludes_reclaimed_
         .domains
         .register_with_caip2(eth, "eip155:1")
         .expect("register domain 77 with eip155:1");
-    state.settlement.domains.note_activity(77, 10);
+    state.settlement.domains.open_lease(77, 10);
 
     let catalog_live = UniversalDomainCatalog::from_chain_state(&state);
     let rec = catalog_live.get(77).expect("live domain 77 present");
@@ -137,9 +145,9 @@ fn universal_domain_catalog_reflects_live_caip2_bindings_and_excludes_reclaimed_
 
     // After inactivity reclamation removes domain 77, from_chain_state must drop it immediately
     // and its CAIP-2 slot must become re-registrable cleanly.
-    let reclaimed = state.settlement.domains.reclaim_inactive_domains(
+    let reclaimed = reclaim_idle(
+        &mut state.settlement.domains,
         10 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
-        DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
     );
     assert_eq!(reclaimed, vec![77]);
     let catalog_after = UniversalDomainCatalog::from_chain_state(&state);

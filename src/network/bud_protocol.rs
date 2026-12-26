@@ -88,12 +88,6 @@ pub fn custody_receipt_digest(
     ])
 }
 
-/// Convert a validator's 32-byte Ed25519 transport public key (`ValidatorRecord::peer_id`)
-/// into its libp2p [`PeerId`].
-///
-/// # Errors
-///
-/// Returns an error if `key` is zero or not a valid Ed25519 public key.
 /// The 32-byte Ed25519 public key of a node identity: what a validator's
 /// directory record names as its peer ([`ed25519_key_to_peer_id`] turns it
 /// back into the node's `PeerId`). `None` for a key of another type.
@@ -106,6 +100,12 @@ pub fn identity_peer_key(keypair: &identity::Keypair) -> Option<[u8; 32]> {
         .map(|key| key.to_bytes())
 }
 
+/// Convert a validator's 32-byte Ed25519 transport public key (`ValidatorRecord::peer_id`)
+/// into its libp2p [`PeerId`].
+///
+/// # Errors
+///
+/// Returns an error if `key` is zero or not a valid Ed25519 public key.
 pub fn ed25519_key_to_peer_id(key: &[u8; 32]) -> Result<PeerId, String> {
     if *key == [0u8; 32] {
         return Err(String::from("validator peer_id is zero"));

@@ -4,9 +4,11 @@
 //! Every stored object is priced strictly from its placed physical bytes
 //! (`object_bytes * redundancy`), never from a zero-held-bytes
 //! exemption. At registration (or lifetime renewal), 95% of the storage fee
-//! enters the keyless Custody Endowment and 5% credits the upload gateway.
+//! enters the keyless Custody Endowment and 5% credits the gateway that served
+//! the upload; without a gateway the Endowment takes it all.
 //! Across the paid lifetime of the object, each epoch unlocks
-//! `remaining_endowment / remaining_epochs` and distributes it across confirmed,
+//! `remaining_endowment / remaining_epochs` and pays it out of the Endowment
+//! account at the epoch boundary, across confirmed,
 //! passing custody shares in proportion to audited symbol bytes scaled by the
 //! holder's presence ratio. Missed audit windows or declined content forfeit
 //! that window's payout to the Network Security Pool without slashing stake and
@@ -217,6 +219,18 @@ pub const fn split_storage_fee(total_fee: u64) -> FeeSplit {
         total_fee,
         endowment_share,
         gateway_share,
+    }
+}
+
+impl FeeSplit {
+    /// A fee of an upload no gateway served: all of it is the endowment's.
+    #[must_use]
+    pub const fn without_gateway(total_fee: u64) -> Self {
+        Self {
+            total_fee,
+            endowment_share: total_fee,
+            gateway_share: 0,
+        }
     }
 }
 

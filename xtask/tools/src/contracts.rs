@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! contracts build             forge build in contracts/
-//! contracts test [args...]    forge test in contracts/ (args pass through)
+//! contracts test              forge test in contracts/, once per EVM version
+//! contracts test <args...>    one forge test run (args pass through)
 //! contracts deploy            deploy every contract whose parameters are set
 //! ```
 //!
@@ -28,16 +29,41 @@ const CONFIG: &str = "config/testnet-ethereum.toml";
 /// A missing tool, a failed forge run, or a config that cannot be read.
 pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
     match args.split_first() {
-        Some((&"build", rest)) => forge(root, "build", rest),
-        Some((&"test", rest)) => forge(root, "test", rest),
+        Some((&"build", rest)) => forge(root, None, "build", rest),
+        Some((&"test", [])) => test_every_profile(root),
+        Some((&"test", rest)) => forge(root, None, "test", rest),
         Some((&"deploy", _)) => deploy(root),
         Some((other, _)) => Err(format!("contracts: unknown subcommand `{other}`")),
         None => Err("contracts: name a subcommand: build, test or deploy".into()),
     }
 }
 
-fn forge(root: &Path, action: &str, rest: &[&str]) -> Result<String, String> {
-    let status = Command::new("forge")
+/// The name prefix of the tests that need the EIP-2537 precompiles.
+const PRAGUE_TESTS: &str = "test_prague_";
+
+/// Every test under the EVM version it is written for: the default profile
+/// has no BLS precompile and cannot run the lane A tests.
+fn test_every_profile(root: &Path) -> Result<String, String> {
+    forge(root, None, "test", &["--no-match-test", PRAGUE_TESTS])?;
+    forge(
+        root,
+        Some("prague"),
+        "test",
+        &["--match-test", PRAGUE_TESTS],
+    )
+}
+
+fn forge(
+    root: &Path,
+    profile: Option<&str>,
+    action: &str,
+    rest: &[&str],
+) -> Result<String, String> {
+    let mut command = Command::new("forge");
+    if let Some(profile) = profile {
+        command.env("FOUNDRY_PROFILE", profile);
+    }
+    let status = command
         .arg(action)
         .arg("--root")
         .arg(root.join("contracts"))

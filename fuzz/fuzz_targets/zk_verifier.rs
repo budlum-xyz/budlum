@@ -8,13 +8,14 @@
 
 use bud_proof::adapter::{VerifyError, PROOF_FORMAT_VERSION};
 use bud_proof::canonical_set::program_hash_of;
+use bud_proof::plonky3_air::bud_air_rows_for;
 use bud_proof::{DefaultAdapter as Prover, ExecutionPublicInputs, ProofEnvelope, ProverAdapter};
 use libfuzzer_sys::fuzz_target;
 
 // The exact strings `Plonky3Adapter::verify` requires.
 const BACKEND: &str = "Plonky3-Keccak-Goldilocks";
-const P3_VERSION: &str = "0.5.2";
-const FRI_ID: &str = "test_fri_params";
+const P3_VERSION: &str = "0.8.0";
+const FRI_ID: &str = "fri-blowup8-q76-pow16";
 
 fn take(data: &[u8], i: &mut usize) -> u8 {
     let b = data.get(*i).copied().unwrap_or(0);
@@ -57,6 +58,42 @@ fn take_u32(data: &[u8], i: &mut usize) -> u32 {
         *slot = take(data, i);
     }
     u32::from_le_bytes(b)
+}
+
+const GOLDILOCKS_P: u64 = 0xFFFF_FFFF_0000_0001;
+const MAX_MEMORY_WORDS: u64 = (1 << 32) / 8;
+
+/// Bring every field of a statement into the range the verifier accepts, so
+/// that a refusal after this comes from a later stage. The ranges are written
+/// out here and not read from the verifier: a new statement rule there makes
+/// the check at the end of this target fail until it is added here.
+fn into_statement_range(inputs: &mut ExecutionPublicInputs) {
+    for scalar in [
+        &mut inputs.chain_id,
+        &mut inputs.sender,
+        &mut inputs.nonce,
+        &mut inputs.block_height,
+        &mut inputs.gas_limit,
+        &mut inputs.gas_used,
+    ] {
+        *scalar %= GOLDILOCKS_P;
+    }
+    inputs.gas_used = inputs.gas_used.min(inputs.gas_limit);
+    inputs.memory_words %= MAX_MEMORY_WORDS + 1;
+    inputs.exit_code %= 2;
+    inputs.trace_len = inputs.trace_len.max(1);
+    for digest in [
+        &mut inputs.initial_state_root,
+        &mut inputs.event_digest,
+        &mut inputs.state_writes_digest,
+    ] {
+        for lane in digest.chunks_exact_mut(8) {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(lane);
+            let canonical = u64::from_le_bytes(word) % GOLDILOCKS_P;
+            lane.copy_from_slice(&canonical.to_le_bytes());
+        }
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -127,6 +164,8 @@ fuzz_target!(|data: &[u8]| {
         sender: take_u64(data, &mut i),
         nonce: take_u64(data, &mut i),
         block_height: take_u64(data, &mut i),
+        sender_words: [0; 4],
+        memory_words: take_u64(data, &mut i),
         gas_limit: take_u64(data, &mut i),
         gas_used: take_u64(data, &mut i),
         exit_code: take_u64(data, &mut i),
@@ -143,6 +182,16 @@ fuzz_target!(|data: &[u8]| {
     if corrupt & 16 == 0 {
         inputs.program_hash = program_hash_of(&program);
     }
+    if corrupt & 64 == 0 {
+        into_statement_range(&mut inputs);
+    }
+    if corrupt & 128 == 0 {
+        // The verifier derives the height from the statement and refuses an
+        // envelope that names another one before it decodes the proof.
+        if let Some(rows) = bud_air_rows_for(inputs.trace_len as usize, false) {
+            envelope.degree_bits = rows.trailing_zeros();
+        }
+    }
     envelope.public_inputs_hash = if corrupt & 32 != 0 {
         fuzz_hash
     } else {
@@ -158,31 +207,16 @@ fuzz_target!(|data: &[u8]| {
     // Verify: expect Err on garbage; Ok only if somehow valid (still fine).
     let result = Prover::verify(&envelope, &inputs, &program);
     // A fully well-formed envelope must get past the metadata, public inputs
-    // hash and program hash checks. If it does not, this target has stopped
-    // reaching the proof decoder and the STARK verifier.
-    // The verifier refuses non-canonical Goldilocks scalars before any hash
-    // check, so a well-formed envelope is one whose scalars are canonical.
-    const GOLDILOCKS_P: u64 = 0xFFFF_FFFF_0000_0001;
-    let canonical = [
-        inputs.chain_id,
-        inputs.sender,
-        inputs.nonce,
-        inputs.block_height,
-        inputs.gas_limit,
-        inputs.gas_used,
-        inputs.exit_code,
-        inputs.trace_len,
-    ]
-    .iter()
-    .all(|&v| v < GOLDILOCKS_P);
-    if corrupt & 0x3f == 0 && canonical {
+    // hash, program hash, statement and height checks. If it does not, this
+    // target has stopped reaching the proof decoder and the STARK verifier.
+    if corrupt == 0 {
         match &result {
             Err(VerifyError::PublicInputsMismatch) => {
                 panic!("well-formed envelope stopped at a hash check")
             }
             Err(VerifyError::InvalidEnvelope(msg)) => assert!(
-                !msg.starts_with("Unsupported"),
-                "well-formed envelope stopped at the metadata check: {msg}"
+                !msg.starts_with("Unsupported") && !msg.starts_with("envelope degree_bits"),
+                "well-formed envelope stopped before the proof was read: {msg}"
             ),
             _ => {}
         }

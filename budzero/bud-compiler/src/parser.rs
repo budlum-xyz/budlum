@@ -59,7 +59,7 @@ const MAX_EXPR_TREE_HEIGHT: u32 = 128;
 /// It is a parser limit rather than a language limit. A contract that needs
 /// more nesting than this is not rejected by the chain, it is rejected by the
 /// front end, and the message says so.
-pub const MAX_NESTING_DEPTH: u32 = 32;
+const MAX_NESTING_DEPTH: u32 = 32;
 
 /// The largest source the front end accepts (2 MiB).
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;

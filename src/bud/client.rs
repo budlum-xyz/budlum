@@ -22,7 +22,7 @@
 
 use super::bof1::Object;
 use super::content_id::{ContentIdKind, ContentKey};
-use super::custody::{symbol_leaf, PathStep};
+use super::custody::{symbol_leaf, PathStep, SpaceTree};
 use super::fountain::Symbol;
 use super::grants::{
     build_grant, compute_grant_tag, Capsule, GrantBudError, GrantPolicy, GrantRow,
@@ -39,8 +39,7 @@ use super::pipeline::{
 use super::registry::{Address, NftId, ObjectKey};
 use super::stream::{view_stream, Reopen, SegmentFetch, StreamUpload};
 use super::symbol_protocol::{
-    build_symbol_range_response_with_path, SymbolRangeRequest, VerifiedSymbolItem,
-    MAX_SYMBOLS_PER_REQUEST,
+    build_symbol_range_response_in, SymbolRangeRequest, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
 };
 use super::tx::BudTx;
 use super::wallet_data::DataRoot;
@@ -143,8 +142,31 @@ pub fn record_from_answer(answer: &Value) -> Result<ObjectRecord, ClientError> {
 /// fountain decodes from `k` with a small overhead.
 const FETCH_SLACK: u64 = 4;
 
-/// Retries of one symbol read the node's rate limit refused.
+/// Retries of one symbol read refused for its rate: by the holder's
+/// per-second limit, or by the door's per-address budget (HTTP 429). The
+/// pause doubles from [`RATE_LIMIT_PAUSE`] up to [`RATE_LIMIT_PAUSE_MAX`],
+/// so the retries outlast a door's one-minute window; a fixed quarter of a
+/// second gave up after five seconds and left the segment short.
 const RATE_LIMIT_RETRIES: u32 = 20;
+
+/// The first pause before a rate-limited read is asked again.
+const RATE_LIMIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The longest pause between two asks of one rate-limited read.
+const RATE_LIMIT_PAUSE_MAX: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Whether a read failed for its rate, not for what it asked: worth asking
+/// again after a pause.
+fn rate_limited(err: &str) -> bool {
+    err.contains("rate limit") || err.starts_with("RPC HTTP 429")
+}
+
+/// The pause before the retry after `tries` rate-limited asks.
+fn rate_limit_pause(tries: u32) -> std::time::Duration {
+    RATE_LIMIT_PAUSE
+        .saturating_mul(1 << tries.min(5))
+        .min(RATE_LIMIT_PAUSE_MAX)
+}
 
 /// Enough symbols of one segment of `object` to decode it, Full holders
 /// first, and the roots the holders claim for it, read through `call` (a
@@ -187,9 +209,9 @@ pub fn fetch_segment_via(
             let mut tries = 0;
             let answer = loop {
                 match call("bud_storageGetSymbols", request.clone()) {
-                    Err(e) if e.contains("rate limit") && tries < RATE_LIMIT_RETRIES => {
+                    Err(e) if rate_limited(&e) && tries < RATE_LIMIT_RETRIES => {
+                        std::thread::sleep(rate_limit_pause(tries));
                         tries += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(250));
                     }
                     other => break other,
                 }
@@ -486,6 +508,9 @@ fn share_items(
 /// committed symbols in ESI order and the path from its root to the
 /// record's segments root.
 ///
+/// One share alone: a caller that cuts every share of a segment builds one
+/// [`SegmentCut`] and cuts each share from it.
+///
 /// # Errors
 ///
 /// [`ClientError::ShareOutOfRange`] for a range past the segment's
@@ -496,36 +521,79 @@ pub fn cut_share(
     path: &[PathStep],
     share: &Share,
 ) -> Result<Vec<Vec<VerifiedSymbolItem>>, ClientError> {
-    let end = share
-        .first_esi
-        .checked_add(share.symbols)
-        .ok_or(ClientError::ShareOutOfRange)?;
-    if u64::from(end) > symbols.len() as u64 {
-        return Err(ClientError::ShareOutOfRange);
-    }
-    let leaves: Vec<(u32, [u8; 32])> = symbols
-        .iter()
-        .map(|s| (s.esi, symbol_leaf(&s.data)))
-        .collect();
-    let mut batches = Vec::new();
-    let mut first = share.first_esi;
-    while first < end {
-        let count = (end - first).min(MAX_SYMBOLS_PER_REQUEST);
-        let req = SymbolRangeRequest {
+    SegmentCut::new(object, symbols, path).share(share)
+}
+
+/// One segment's committed symbols with their leaves and segment tree,
+/// hashed once, to cut every holder's share from. Cutting a share hashes
+/// only the symbols it carries.
+pub struct SegmentCut<'a> {
+    object: ObjectKey,
+    symbols: &'a [Symbol],
+    path: &'a [PathStep],
+    leaves: Vec<(u32, [u8; 32])>,
+    tree: SpaceTree,
+}
+
+impl<'a> SegmentCut<'a> {
+    /// The cut of `symbols`, the segment's committed symbols in ESI order,
+    /// whose root `path` proves up to the record's segments root.
+    #[must_use]
+    pub fn new(object: &ObjectKey, symbols: &'a [Symbol], path: &'a [PathStep]) -> Self {
+        let leaves: Vec<(u32, [u8; 32])> = symbols
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        let tree = SpaceTree::new(&leaves);
+        Self {
             object: *object,
-            segment: share.segment,
-            first_esi: first,
-            count,
-        };
-        let resp = build_symbol_range_response_with_path(&req, &leaves, path, symbols)
-            .map_err(|_| ClientError::ShareOutOfRange)?;
-        if u64::from(count) != resp.items.len() as u64 {
+            symbols,
+            path,
+            leaves,
+            tree,
+        }
+    }
+
+    /// The items of `share` in batches of at most
+    /// [`MAX_SYMBOLS_PER_REQUEST`], as [`cut_share`].
+    ///
+    /// # Errors
+    ///
+    /// As [`cut_share`].
+    pub fn share(&self, share: &Share) -> Result<Vec<Vec<VerifiedSymbolItem>>, ClientError> {
+        let end = share
+            .first_esi
+            .checked_add(share.symbols)
+            .ok_or(ClientError::ShareOutOfRange)?;
+        if u64::from(end) > self.symbols.len() as u64 {
             return Err(ClientError::ShareOutOfRange);
         }
-        batches.push(resp.items);
-        first = first.saturating_add(count);
+        let mut batches = Vec::new();
+        let mut first = share.first_esi;
+        while first < end {
+            let count = (end - first).min(MAX_SYMBOLS_PER_REQUEST);
+            let req = SymbolRangeRequest {
+                object: self.object,
+                segment: share.segment,
+                first_esi: first,
+                count,
+            };
+            let resp = build_symbol_range_response_in(
+                &req,
+                &self.leaves,
+                &self.tree,
+                self.path,
+                self.symbols,
+            )
+            .map_err(|_| ClientError::ShareOutOfRange)?;
+            if u64::from(count) != resp.items.len() as u64 {
+                return Err(ClientError::ShareOutOfRange);
+            }
+            batches.push(resp.items);
+            first = first.saturating_add(count);
+        }
+        Ok(batches)
     }
-    Ok(batches)
 }
 
 /// Check fetched `symbols` against `record` and decode them: a public
@@ -699,6 +767,95 @@ mod tests {
 
     fn space() -> u32 {
         committed_symbols(&Profile::P0, &BudParams::default()).unwrap()
+    }
+
+    /// A door over its per-address budget answers a read with HTTP 429 and
+    /// keeps the budget for a minute. That read is asked again, as one the
+    /// holder's limit refused is, and the pauses add up past the minute: a
+    /// large view reads tens of thousands of pages through one door.
+    #[test]
+    fn a_read_over_the_doors_budget_is_asked_again_past_its_minute() {
+        assert!(rate_limited("RPC HTTP 429: \"Too many requests\""));
+        assert!(rate_limited("JSON-RPC error: symbol rate limit reached"));
+        assert!(!rate_limited("JSON-RPC error: invalid params"));
+        assert!(!rate_limited("connection error (127.0.0.1:1): refused"));
+        let waited: std::time::Duration = (0..RATE_LIMIT_RETRIES).map(rate_limit_pause).sum();
+        assert!(
+            waited > std::time::Duration::from_secs(60),
+            "the retries of one read wait {waited:?} in all"
+        );
+        assert_eq!(rate_limit_pause(0), RATE_LIMIT_PAUSE);
+        assert_eq!(rate_limit_pause(RATE_LIMIT_RETRIES), RATE_LIMIT_PAUSE_MAX);
+    }
+
+    /// A delivery cuts every holder's share of a segment. Each proof used
+    /// to hash the segment's whole tree again, and each share hashed every
+    /// symbol of the segment again: the 4 GiB nightly upload spent its time
+    /// there. One cut hashes the segment once, and gives each share the
+    /// same items a cut of that share alone gives.
+    #[test]
+    fn cutting_every_share_of_a_segment_hashes_the_segment_once() {
+        let n = 400u32;
+        let symbols: Vec<Symbol> = (0..n)
+            .map(|esi| Symbol {
+                segment: 0,
+                esi,
+                data: (0..128u32).map(|i| (i ^ esi) as u8).collect(),
+            })
+            .collect();
+        let shares: Vec<Share> = (0..4u8)
+            .map(|i| Share {
+                mobile: false,
+                segment: 0,
+                first_esi: u32::from(i) * 100,
+                symbols: 100,
+                holder: [i; 32],
+            })
+            .collect();
+        let object = [9u8; 32];
+        let before = crate::bud::custody::space_hashes();
+        let cut = SegmentCut::new(&object, &symbols, &[]);
+        let cuts: Vec<Vec<Vec<VerifiedSymbolItem>>> = shares
+            .iter()
+            .map(|share| cut.share(share).expect("the share is in range"))
+            .collect();
+        let spent = crate::bud::custody::space_hashes() - before;
+        assert!(
+            spent < u64::from(n),
+            "cutting {} shares of {n} symbols made {spent} segment-tree hashes; one tree takes {}",
+            shares.len(),
+            n - 1
+        );
+        let root = crate::bud::custody::symbol_root(
+            &symbols
+                .iter()
+                .map(|s| (s.esi, symbol_leaf(&s.data)))
+                .collect::<Vec<_>>(),
+        );
+        for (share, batches) in shares.iter().zip(&cuts) {
+            assert!(batches.iter().all(|b| b.len() <= 64));
+            let esis: Vec<u32> = batches.iter().flatten().map(|i| i.symbol.esi).collect();
+            let want: Vec<u32> = (share.first_esi..share.first_esi + share.symbols).collect();
+            assert_eq!(esis, want);
+            assert!(batches
+                .iter()
+                .flatten()
+                .all(|item| item.proof.segment_root == root));
+            assert_eq!(
+                *batches,
+                cut_share(&object, &symbols, &[], share).expect("in range"),
+                "a share cut from the segment is the share cut alone"
+            );
+        }
+        let past = Share {
+            first_esi: n - 10,
+            symbols: 11,
+            ..shares[0]
+        };
+        assert!(matches!(
+            cut.share(&past),
+            Err(ClientError::ShareOutOfRange)
+        ));
     }
 
     #[test]

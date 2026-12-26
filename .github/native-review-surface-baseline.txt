@@ -2,8 +2,8 @@
 # The surface is enumerated from the tree; growth and silent removal
 # both fail the gate. Re-measure in the same change that moves it:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- native-security-review --print-surface
-digest: da7502fbc45157ce7161003d035cf3d8509191ab4b578e119f3f3f2c7a07027d
-entries: 109
+digest: 377010a02c4725226bff1caf095e2124d584dd8f9b0287f4761f5f5e9567a8ba
+entries: 121
 bin	src/bin/bud-migrate.rs
 bin	src/bin/bud.rs
 bin	src/bin/budlum-domain-producer.rs
@@ -13,16 +13,29 @@ bin	src/bin/budlum-gateway.rs
 bin	src/bin/budlum-indexer.rs
 bin	src/bin/budlum-light.rs
 bin	src/bin/budlum-relayer.rs
+bin	src/bin/support/bridge_cli.rs
+bin	src/bin/support/domain_follow.rs
+bin	src/bin/support/door_signer.rs
+bin	src/bin/support/external_cli.rs
 bin	src/bin/support/faucet_client.rs
+bin	src/bin/support/governance_draft.rs
 bin	src/bin/support/http.rs
+bin	src/bin/support/identity_cli.rs
+bin	src/bin/support/light_follow.rs
+bin	src/bin/support/outbox_dir.rs
 bin	src/bin/support/party_cli.rs
+bin	src/bin/support/poa_cli.rs
+bin	src/bin/support/settlement_cli.rs
 bin	src/bin/support/storage_cli.rs
 bin	src/bin/support/storage_composite.rs
 bin	src/bin/support/storage_qr.rs
 bin	src/bin/support/storage_refs.rs
 bin	src/bin/support/storage_site.rs
 bin	src/bin/support/storage_text.rs
+bin	src/bin/support/validator_cli.rs
+bin	src/bin/support/work_cli.rs
 bin	src/bin/test_support/domain_clients.rs
+bin	src/bin/test_support/echo_hub.rs
 manifest	Cargo.toml
 manifest	budzero/Cargo.toml
 manifest	budzero/bud-cli/Cargo.toml
@@ -32,7 +45,6 @@ manifest	budzero/bud-proof/Cargo.toml
 manifest	budzero/bud-pul/Cargo.toml
 manifest	budzero/bud-state/Cargo.toml
 manifest	budzero/bud-vm/Cargo.toml
-manifest	budzero/verifier-registry/Cargo.toml
 manifest	contracts/object-layer/cosmwasm/Cargo.toml
 manifest	contracts/object-layer/svm/Cargo.toml
 manifest	crates/ai-inference/Cargo.toml

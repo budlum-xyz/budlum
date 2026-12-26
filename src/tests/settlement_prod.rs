@@ -23,10 +23,10 @@ mod settlement_prod_tests {
     use crate::cross_domain::{
         CrossDomainMessage, DomainEvent, DomainEventKind, DomainEventTree, MessageKind,
     };
+    use crate::domain::default_domain;
     use crate::domain::finality_adapter::{
         hash_finality_proof, hash_pow_header, leading_zero_bits, FinalityProof, PoWHeader,
     };
-    use crate::domain::plugin::default_domain;
     use crate::domain::{
         ConsensusKind, DomainCommitment, DomainStatus, PoWDomainParameters,
         POW_HEADER_CHAIN_ADAPTER,
@@ -48,7 +48,7 @@ mod settlement_prod_tests {
         default_domain(id, kind, 45262 + u64::from(id), adapter, 0)
     }
 
-    /// A PoW source domain lock-and-mint is open for: deep enough that its
+    /// A `PoW` source domain lock-and-mint is open for: deep enough that its
     /// finality admits cross-domain value, with its ceiling installed (the
     /// state an `InstallBridgeCeiling` decision leaves).
     fn open_mint_source(bc: &mut Blockchain, id: u32) -> crate::domain::ConsensusDomain {
@@ -161,7 +161,7 @@ mod settlement_prod_tests {
             chain_id: domain_chain_id,
             epoch: 1,
             checkpoint_height: commitment.domain_height,
-            checkpoint_hash: checkpoint_hash.clone(),
+            checkpoint_hash,
             agg_sig_bls: vec![],
             bitmap: vec![0u8],
             set_hash: snapshot.set_hash.clone(),
@@ -287,7 +287,7 @@ mod settlement_prod_tests {
                     for writes_accounts in [false, true] {
                         let mut bc = test_chain();
                         let attacker =
-                            Address::from(crate::crypto::auth_policy::address_v4(&[0x31; 32]));
+                            Address::from(crate::crypto::auth_policy::address_v5(&[0x31; 32]));
                         let victim = Address::from([0xD8; 32]);
                         let unknown = Address::from([0xD9; 32]);
                         let mut domain = poa_domain(9001, 1);
@@ -452,7 +452,7 @@ mod settlement_prod_tests {
         let pow = domain(1, ConsensusKind::PoW);
         let pos = domain(2, ConsensusKind::PoS);
         blockchain.register_consensus_domain(pow.clone()).unwrap();
-        blockchain.register_consensus_domain(pos.clone()).unwrap();
+        blockchain.register_consensus_domain(pos).unwrap();
         blockchain
             .submit_domain_commitment(commitment_for(&pow, 1, 0, 1))
             .unwrap();
@@ -819,9 +819,7 @@ mod settlement_prod_tests {
         let mut blockchain = test_chain();
         let mut pow = domain(1, ConsensusKind::PoW);
         pow.finality_adapter = "poa-authority-quorum".into();
-        let err = blockchain
-            .register_consensus_domain(pow.clone())
-            .unwrap_err();
+        let err = blockchain.register_consensus_domain(pow).unwrap_err();
         assert!(err.contains("incompatible finality adapter"));
     }
 
@@ -860,7 +858,7 @@ mod settlement_prod_tests {
         let pow = domain(1, ConsensusKind::PoW);
         let pos = domain(2, ConsensusKind::PoS);
         blockchain.register_consensus_domain(pow.clone()).unwrap();
-        blockchain.register_consensus_domain(pos.clone()).unwrap();
+        blockchain.register_consensus_domain(pos).unwrap();
 
         let mut event_tree = DomainEventTree::new();
         for index in 0..3u32 {
@@ -891,9 +889,7 @@ mod settlement_prod_tests {
         let mut commitment = commitment_for(&pow, 44, 0, 9);
         commitment.event_root = event_tree.root();
         let expected_block_hash = commitment.domain_block_hash;
-        blockchain
-            .submit_domain_commitment(commitment.clone())
-            .unwrap();
+        blockchain.submit_domain_commitment(commitment).unwrap();
 
         let event = event_tree.events()[1].clone();
         let proof = event_tree.proof(1).unwrap();
@@ -906,7 +902,7 @@ mod settlement_prod_tests {
             .verify_domain_event_proof(pow.id, 44, 0, [0u8; 32], event.clone(), &proof)
             .is_err());
 
-        let mut wrong_index = proof.clone();
+        let mut wrong_index = proof;
         wrong_index.index = 2;
         assert!(blockchain
             .verify_domain_event_proof(pow.id, 44, 0, expected_block_hash, event, &wrong_index)
@@ -986,7 +982,7 @@ mod settlement_prod_tests {
         );
 
         let burn_event = blockchain
-            .burn_bridge_transfer_with_event(message_id, poa.id, 56, 0, 2_000, [7u8; 20])
+            .burn_bridge_transfer_with_event(message_id, poa.id, 56, 0, 2_000, [0; 20])
             .unwrap();
         let mut burn_tree = DomainEventTree::new();
         burn_tree.push(burn_event.clone());
@@ -1078,7 +1074,7 @@ mod settlement_prod_tests {
             .lock_bridge_transfer(pow.id, 2, 77, 0, asset_id, owner, recipient, 500, 2_000)
             .unwrap();
 
-        let mut mutated_event = lock_event.clone();
+        let mut mutated_event = lock_event;
         mutated_event.payload_hash = hash_fields_bytes(&[b"mutated-payload"]);
 
         let mut tree = DomainEventTree::new();
@@ -1471,7 +1467,7 @@ mod settlement_prod_tests {
         let c1 = commitment_for(&pow, 10, 0, 1);
         bc.submit_domain_commitment(c1.clone()).unwrap();
 
-        let mut c2 = c1.clone();
+        let mut c2 = c1;
         c2.sequence = 1;
         bc.submit_domain_commitment(c2).unwrap();
     }
@@ -1492,11 +1488,14 @@ mod settlement_prod_tests {
         assert!(err.contains("not active"));
     }
 
+    /// A lock holds the units its owner paid, not the asset: a second holder
+    /// locks beside it, and neither can lock the asset on a domain it is not
+    /// registered for.
     #[test]
-    fn attack_bridge_double_lock_same_asset() {
+    fn attack_bridge_lock_of_one_unit_cannot_close_an_asset() {
         let mut bc = test_chain();
         let pow = domain(1, ConsensusKind::PoW);
-        bc.register_consensus_domain(pow.clone()).unwrap();
+        bc.register_consensus_domain(pow).unwrap();
 
         let asset = AssetId(hash_fields_bytes(&[b"double-lock-asset"]));
         let owner = test_addr_from_byte(10u8);
@@ -1504,14 +1503,18 @@ mod settlement_prod_tests {
         bc.state.bridge_state.register_asset(asset, 1).unwrap();
         bc.state
             .bridge_state
-            .lock(1, 2, 1, 0, asset, owner, recipient, 100, 500)
+            .lock(1, 2, 1, 0, asset, owner, recipient, 1, 500)
+            .unwrap();
+        bc.state
+            .bridge_state
+            .lock(1, 3, 2, 0, asset, recipient, owner, 100, 500)
             .unwrap();
         let err = bc
             .state
             .bridge_state
-            .lock(1, 3, 2, 0, asset, owner, recipient, 100, 500)
+            .lock(3, 1, 2, 0, asset, owner, recipient, 100, 500)
             .unwrap_err();
-        assert!(err.to_string().contains("not active"));
+        assert!(err.to_string().contains("not registered for"));
     }
 
     #[test]
@@ -1651,7 +1654,7 @@ mod settlement_prod_tests {
                 Address::zero(),
             )
             .unwrap_err();
-        assert!(err.contains("already processed") || err.contains("replay"));
+        assert!(err.contains("fact was consumed already"), "{err}");
     }
 
     #[test]
@@ -1818,36 +1821,6 @@ mod settlement_prod_tests {
         assert_eq!(window.len(), 50);
     }
 
-    /// A plugin cannot be replaced without a record.
-    ///
-    /// The test used to expect `get(1).is_none()` after `remove`, which
-    /// **verified** that a plugin could be removed without a trace. A plugin is
-    /// the code that writes the finality decision of a Custom domain; changing
-    /// it is a consensus change, and a consensus change has to be visible.
-    #[test]
-    fn plugin_registry_prevents_duplicate_and_records_replacement() {
-        use crate::domain::{DomainPluginRegistry, PoWDomainPlugin};
-
-        let mut reg = DomainPluginRegistry::new();
-        let engine = Arc::new(PoWEngine::new(0));
-        let p1 = Arc::new(PoWDomainPlugin::new(engine.clone()));
-        let p2 = Arc::new(PoWDomainPlugin::new(engine));
-        reg.register(1, p1).unwrap();
-        assert!(reg.register(1, p2.clone()).is_err());
-        assert!(reg.get(1).is_some());
-
-        // Replacement is possible, but it leaves a trace.
-        let record = reg
-            .replace(1, p2)
-            .expect("the replacement has to be accepted");
-        assert_eq!(record.domain_id, 1);
-        assert_eq!(reg.replacements().len(), 1);
-        assert!(
-            reg.get(1).is_some(),
-            "the plugin is still there after the replacement"
-        );
-    }
-
     #[test]
     fn message_registry_rejects_tampered_message_id() {
         use crate::cross_domain::CrossDomainMessageRegistry;
@@ -1946,7 +1919,7 @@ mod settlement_prod_tests {
         .unwrap();
 
         let burn_event = bc
-            .burn_bridge_transfer_with_event(transfer.message_id, poa.id, 101, 0, 5000, [7u8; 20])
+            .burn_bridge_transfer_with_event(transfer.message_id, poa.id, 101, 0, 5000, [0; 20])
             .unwrap();
 
         let mut burn_tree = DomainEventTree::new();
@@ -2036,7 +2009,7 @@ mod settlement_prod_tests {
         .unwrap();
 
         let burn_event = bc
-            .burn_bridge_transfer_with_event(transfer.message_id, poa.id, 201, 0, 9000, [7u8; 20])
+            .burn_bridge_transfer_with_event(transfer.message_id, poa.id, 201, 0, 9000, [0; 20])
             .unwrap();
         let mut burn_tree = DomainEventTree::new();
         burn_tree.push(burn_event.clone());
@@ -2124,8 +2097,8 @@ mod zk_finality_real_proof {
     use crate::core::address::Address;
     use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
     use crate::cross_domain::MessageKind;
+    use crate::domain::default_domain;
     use crate::domain::finality_adapter::{hash_finality_proof, FinalityProof};
-    use crate::domain::plugin::default_domain;
     use crate::domain::{ConsensusKind, DomainCommitment};
     use crate::execution::zkvm::{prove_bytecode, DEFAULT_CONTRACT_GAS_LIMIT};
     use crate::prover::ZkProofSubmission;
@@ -2229,6 +2202,9 @@ mod zk_finality_real_proof {
             proof: proof.clone(),
             public_inputs: pi.clone(),
             program: program.to_vec(),
+            parent_state: Vec::new(),
+            state: Vec::new(),
+            proof_parts: Vec::new(),
         }
     }
 

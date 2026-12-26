@@ -36,11 +36,17 @@ pub enum MembershipStatus {
     /// Approved and currently authorized to act in the `PoA` domain.
     Approved,
     /// Approval revoked (compliance action, offboarding, ...).
+    ///
+    /// Only an admin's approval ends it. A revoked account may hand in a new
+    /// dossier, and the record then names no decider until an admin answers,
+    /// but it stays revoked.
     Revoked,
     /// Application rejected.
     Rejected,
 }
 
+/// This type is exposed for the callers of `PoaMembershipRegistry::get`.
+///
 /// A KYC-gated membership record for one authorized party in one `PoA` domain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoaMember {
@@ -292,11 +298,66 @@ impl PoaMembershipRegistry {
         Ok(())
     }
 
+    /// Whether governance may seat `admin`: a name that is seated already, or
+    /// one more than the tables hold, would be a decision without an effect.
+    ///
+    /// # Errors
+    ///
+    /// The reason `admin` is not seated.
+    pub(crate) fn check_new_admin(&self, domain: DomainId, admin: &Address) -> Result<(), String> {
+        if self.is_admin(domain, admin) {
+            return Err(format!("{admin} is an admin already"));
+        }
+        if !self.can_add_admin(domain, admin) {
+            return Err("the admin table is full".into());
+        }
+        Ok(())
+    }
+
+    /// Whether governance may unseat `admin`. The last admin of a domain that
+    /// revoked somebody stays until the next one sits: without an admin the
+    /// domain has no admission gate, and the revoked key would count again.
+    ///
+    /// # Errors
+    ///
+    /// The reason `admin` stays.
+    pub(crate) fn check_admin_leaves(
+        &self,
+        domain: DomainId,
+        admin: &Address,
+    ) -> Result<(), String> {
+        if !self.is_admin(domain, admin) {
+            return Err(format!("{admin} is no admin of the domain"));
+        }
+        if self.domain_admin_count(domain) > 1 {
+            return Ok(());
+        }
+        match self
+            .members_of(domain)
+            .into_iter()
+            .find(|member| member.status == MembershipStatus::Revoked)
+        {
+            Some(member) => Err(format!(
+                "the last admin leaves a domain that revoked {}, whose key would count again: \
+                 seat the next admin first",
+                member.account
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// The governance override for [`Self::remove_admin`]: may take the last
     /// admin too. Only the governance execution arm calls this, where the
     /// decision to unpermission the domain is recorded as a proposal.
     pub fn force_remove_admin(&mut self, domain: DomainId, admin: Address) {
         self.admins.remove(&(domain, admin));
+    }
+
+    /// Drop the admins and members of `domain`, a domain that left the
+    /// registry.
+    pub fn forget_domain(&mut self, domain: DomainId) {
+        self.admins.retain(|key, ()| key.0 != domain);
+        self.members.retain(|key, _| key.0 != domain);
     }
 
     /// Write the refreshed KYC commitment into the
@@ -386,8 +447,30 @@ impl PoaMembershipRegistry {
         hasher.finalize().into()
     }
 
+    /// Remove the first rejected record, of `domain` alone when one is named.
+    fn drop_one_rejected(&mut self, domain: Option<DomainId>) -> Result<(), PoaMembershipError> {
+        let rejected = self
+            .members
+            .iter()
+            .find(|((held, _), member)| {
+                domain.is_none_or(|wanted| *held == wanted)
+                    && member.status == MembershipStatus::Rejected
+            })
+            .map(|(key, _)| *key)
+            .ok_or(PoaMembershipError::InvalidTransition {
+                from: MembershipStatus::Pending,
+            })?;
+        self.members.remove(&rejected);
+        Ok(())
+    }
+
     /// Step 1 of admission: a candidate submits a KYC commitment. This does NOT
     /// Grant any authority - it only creates a `Pending` record.
+    ///
+    /// A revoked account stays revoked while it waits. Turning it back into
+    /// an ordinary applicant let whoever held a revoked key wipe the
+    /// revocation with one transaction, and the last admin could then leave
+    /// (`check_admin_leaves`) and give that key its vote back.
     ///
     /// # Errors
     ///
@@ -401,23 +484,30 @@ impl PoaMembershipRegistry {
         if kyc_commitment == [0u8; 32] {
             return Err(PoaMembershipError::MissingKyc);
         }
-        if let Some(existing) = self.members.get(&(domain, account)) {
-            if matches!(
-                existing.status,
-                MembershipStatus::Pending | MembershipStatus::Approved
-            ) {
+        if let Some(existing) = self.members.get_mut(&(domain, account)) {
+            let waits =
+                existing.status == MembershipStatus::Revoked && existing.decided_by.is_none();
+            if waits
+                || matches!(
+                    existing.status,
+                    MembershipStatus::Pending | MembershipStatus::Approved
+                )
+            {
                 return Err(PoaMembershipError::AlreadyApplied { account, domain });
             }
-        } else {
-            if self.members.len() >= MAX_POA_MEMBERS_TOTAL {
-                return Err(PoaMembershipError::InvalidTransition {
-                    from: MembershipStatus::Pending,
-                });
+            if existing.status == MembershipStatus::Revoked {
+                existing.kyc_commitment = kyc_commitment;
+                existing.decided_by = None;
+                return Ok(());
             }
+        } else {
+            // A rejected record says nothing the audit trail does not, and
+            // its account may apply again. It makes room, else applications
+            // nobody wants would close a full domain for good.
             if self.domain_member_count(domain) >= MAX_POA_MEMBERS_PER_DOMAIN {
-                return Err(PoaMembershipError::InvalidTransition {
-                    from: MembershipStatus::Pending,
-                });
+                self.drop_one_rejected(Some(domain))?;
+            } else if self.members.len() >= MAX_POA_MEMBERS_TOTAL {
+                self.drop_one_rejected(None)?;
             }
         }
         self.members.insert(
@@ -431,6 +521,55 @@ impl PoaMembershipRegistry {
             },
         );
         Ok(())
+    }
+
+    /// The applicant takes back an application nobody decided. The record goes
+    /// and with it the place it held. The new dossier of a revoked account
+    /// stays: its record is the revocation.
+    ///
+    /// # Errors
+    ///
+    /// No pending application of `account` stands in `domain`.
+    pub(crate) fn withdraw(
+        &mut self,
+        domain: DomainId,
+        account: Address,
+    ) -> Result<(), PoaMembershipError> {
+        let member = self
+            .members
+            .get(&(domain, account))
+            .ok_or(PoaMembershipError::NotFound { account, domain })?;
+        if member.status != MembershipStatus::Pending {
+            return Err(PoaMembershipError::InvalidTransition {
+                from: member.status,
+            });
+        }
+        self.members.remove(&(domain, account));
+        Ok(())
+    }
+
+    /// What the table of `domain` asks of its latest application for crowding.
+    /// A rejected record makes room for the next one, so it counts for none.
+    #[must_use]
+    pub(crate) fn crowding_floor(&self, domain: DomainId) -> u64 {
+        let standing = self
+            .members_of(domain)
+            .into_iter()
+            .filter(|member| member.status != MembershipStatus::Rejected)
+            .count();
+        // The application the deposit is for already stands in the table.
+        crate::tokenomics::pool_deposit::crowding_floor(
+            standing.saturating_sub(1),
+            MAX_POA_MEMBERS_PER_DOMAIN,
+        )
+    }
+
+    /// Whether an application of `account` that takes a place in the table of
+    /// `domain` waits for a decision.
+    #[must_use]
+    pub(crate) fn awaits_decision(&self, domain: DomainId, account: &Address) -> bool {
+        self.get(domain, account)
+            .is_some_and(|member| member.status == MembershipStatus::Pending)
     }
 
     /// Step 2: an authorized admin approves a pending application. This is the
@@ -460,7 +599,8 @@ impl PoaMembershipRegistry {
         }
     }
 
-    /// Reject a pending application (admin only).
+    /// Reject a pending application (admin only). The new dossier of a
+    /// revoked account is rejected back to its revocation.
     ///
     /// # Errors
     ///
@@ -479,6 +619,10 @@ impl PoaMembershipRegistry {
         match member.status {
             MembershipStatus::Pending => {
                 member.status = MembershipStatus::Rejected;
+                member.decided_by = Some(admin);
+                Ok(())
+            }
+            MembershipStatus::Revoked if member.decided_by.is_none() => {
                 member.decided_by = Some(admin);
                 Ok(())
             }
@@ -532,6 +676,27 @@ impl PoaMembershipRegistry {
             .take_while(|((d, _), _)| *d == domain)
             .map(|(_, m)| m)
             .filter(|m| m.is_authorized())
+            .collect()
+    }
+
+    /// Every admin of `domain`, in address order.
+    #[must_use]
+    pub fn admins_of(&self, domain: DomainId) -> Vec<Address> {
+        self.admins
+            .range((domain, Address::zero())..)
+            .take_while(|((d, _), ())| *d == domain)
+            .map(|((_, admin), ())| *admin)
+            .collect()
+    }
+
+    /// Every membership record of `domain`, whatever its status, in address
+    /// order.
+    #[must_use]
+    pub fn members_of(&self, domain: DomainId) -> Vec<&PoaMember> {
+        self.members
+            .range((domain, Address::zero())..)
+            .take_while(|((d, _), _)| *d == domain)
+            .map(|(_, m)| m)
             .collect()
     }
 
@@ -688,5 +853,33 @@ mod tests {
             serde_json::from_value::<PoaMembershipRegistry>(zero_admin_val).is_err(),
             "deserialization must refuse zero-address PoA admins"
         );
+    }
+
+    /// A domain full of applications takes a new one again as soon as its
+    /// admin rejected one of them, and never at another member's cost.
+    #[test]
+    fn a_rejected_application_makes_room_in_a_full_domain() {
+        let mut registry = PoaMembershipRegistry::new();
+        let admin = Address::from([0xAD; 32]);
+        registry.add_admin(3, admin);
+        let applicant = |n: usize| {
+            let mut bytes = [1u8; 32];
+            bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            Address::from(bytes)
+        };
+        for n in 0..MAX_POA_MEMBERS_PER_DOMAIN {
+            registry
+                .submit_application(3, applicant(n), [7u8; 32])
+                .unwrap();
+        }
+        let late = applicant(MAX_POA_MEMBERS_PER_DOMAIN);
+        assert!(registry.submit_application(3, late, [7u8; 32]).is_err());
+        registry.approve(3, admin, applicant(0)).unwrap();
+        registry.reject(3, admin, applicant(9)).unwrap();
+        registry.submit_application(3, late, [7u8; 32]).unwrap();
+        assert!(registry.get(3, &applicant(9)).is_none());
+        assert!(registry.is_authorized(3, &applicant(0)));
+        assert_eq!(registry.member_count(), MAX_POA_MEMBERS_PER_DOMAIN);
+        assert!(registry.validate().is_ok());
     }
 }

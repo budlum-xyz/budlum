@@ -16,7 +16,7 @@ same document must agree on every vector, and must reject every negative vector.
 |---|---|---|---|
 | 1 | Assurance bundle (reversibility, `quantum_posture`, attestation, slashability, fault tolerance) | [01-assurance-bundle.md](01-assurance-bundle.md) | `docs/standards/vectors/assurance-bundle-v1.json` |
 | 3 | Finality certificate and inclusion proof | [03-finality-certificate-and-inclusion-proof.md](03-finality-certificate-and-inclusion-proof.md) | `docs/standards/vectors/finality-certificate-v1.json` |
-| 4 | EVM dual-seal finality proof (`evm-ldf`) and the `IBudlumFinality` read surface | [04-evm-dual-seal-finality.md](04-evm-dual-seal-finality.md) | `docs/standards/vectors/dual-seal-v1.json` |
+| 4 | EVM dual-seal finality proof (`evm-ldf`) and the `IBudlumFinality` read surface | [04-evm-dual-seal-finality.md](04-evm-dual-seal-finality.md) | `docs/standards/vectors/dual-seal-v2.json` |
 
 The executable form of all three is [`check_vectors.py`](check_vectors.py): it recomputes
 every published number from the document's rules alone, with no dependency beyond the

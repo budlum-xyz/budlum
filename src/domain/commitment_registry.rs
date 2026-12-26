@@ -18,8 +18,6 @@ pub struct DomainCommitmentRegistry {
     seen_blocks: BTreeSet<(DomainId, u64, Hash32)>,
     #[serde(default, with = "crate::core::map_keys")]
     accepted_at_height: BTreeMap<(DomainId, u64, u64), u64>,
-    #[serde(default)]
-    unavailable_quarantined: BTreeSet<(DomainId, u64, Hash32)>,
 }
 
 impl DomainCommitmentRegistry {
@@ -29,7 +27,6 @@ impl DomainCommitmentRegistry {
             commitments: BTreeMap::new(),
             seen_blocks: BTreeSet::new(),
             accepted_at_height: BTreeMap::new(),
-            unavailable_quarantined: BTreeSet::new(),
         }
     }
 
@@ -67,13 +64,6 @@ impl DomainCommitmentRegistry {
             return Err(format!(
                 "Duplicate commitment for domain={}, height={}, sequence={}",
                 commitment.domain_id, commitment.domain_height, commitment.sequence
-            ));
-        }
-
-        if self.unavailable_quarantined.contains(&block_key) {
-            return Err(format!(
-                "Commitment quarantined for unavailable DA payload: domain={}, height={}",
-                commitment.domain_id, commitment.domain_height
             ));
         }
 
@@ -115,29 +105,26 @@ impl DomainCommitmentRegistry {
         self.commitments.values().cloned().collect()
     }
 
-    /// Commitments accepted at or before `checkpoint_height`.
+    /// The commitment of block `hash` at `height` of `domain_id`, if it was
+    /// accepted at or before `checkpoint_height`.
     ///
     /// A finality certificate for height `H` must not stand on a commitment
     /// that only arrived after `H`: the checkpoint would be described as final
     /// before the evidence that made it final existed, and its digest would
     /// change afterwards. A row whose acceptance height is unknown (persisted
-    /// before the field existed) is kept: a missing record is not proof of
+    /// before the field existed) counts: a missing record is not proof of
     /// lateness.
-    #[must_use]
-    pub fn commitments_accepted_at_or_before(
+    pub(crate) fn evidence_by(
         &self,
+        (domain_id, height, hash): (DomainId, u64, [u8; 32]),
         checkpoint_height: u64,
-    ) -> Vec<DomainCommitment> {
-        self.commitments
-            .iter()
-            .filter(|(key, _)| {
-                !matches!(
-                    self.accepted_at_height.get(*key),
-                    Some(&accepted) if accepted > checkpoint_height
-                )
-            })
-            .map(|(_, c)| c.clone())
-            .collect()
+    ) -> Option<&DomainCommitment> {
+        self.at_height(domain_id, height).find(|c| {
+            c.domain_block_hash == hash
+                && self
+                    .accepted_height(domain_id, height, c.sequence)
+                    .is_none_or(|accepted| accepted <= checkpoint_height)
+        })
     }
 
     #[must_use]
@@ -155,20 +142,9 @@ impl DomainCommitmentRegistry {
         self.at_height(domain_id, height).next().cloned()
     }
 
-    #[must_use]
-    pub fn get_by_block_hash(
-        &self,
-        domain_id: DomainId,
-        domain_height: u64,
-        block_hash: Hash32,
-    ) -> Option<&DomainCommitment> {
-        self.at_height(domain_id, domain_height)
-            .find(|commitment| commitment.domain_block_hash == block_hash)
-    }
-
     /// The commitments of one domain at one height, in sequence order. The key order of the
     /// map makes this a range read, not a scan of every commitment.
-    fn at_height(
+    pub(crate) fn at_height(
         &self,
         domain_id: DomainId,
         height: u64,
@@ -204,36 +180,6 @@ impl DomainCommitmentRegistry {
     /// WIRING: Checked by `settlement::domains::accept_commitment` before
     /// queueing out-of-order commitments above a domain's committed tip.
     #[must_use]
-    /// Quarantine a stored commitment whose underlying data-availability payload
-    /// proved unavailable after submission, removing it from active lookup
-    /// queues and blocking re-admission of the same `(domain_id, height, block_hash)`.
-    ///
-    /// WIRING: DA-availability quarantine control alongside [`Self::remove`].
-    pub fn quarantine_unavailable_commitment(
-        &mut self,
-        domain_id: DomainId,
-        domain_height: u64,
-        sequence: u64,
-    ) -> Option<DomainCommitment> {
-        let removed = self.remove(domain_id, domain_height, sequence)?;
-        self.unavailable_quarantined
-            .insert((domain_id, domain_height, removed.domain_block_hash));
-        Some(removed)
-    }
-
-    /// Return `true` if `(domain_id, domain_height, domain_block_hash)` was
-    /// quarantined for unavailable DA payload.
-    #[must_use]
-    pub fn is_quarantined(
-        &self,
-        domain_id: DomainId,
-        domain_height: u64,
-        domain_block_hash: Hash32,
-    ) -> bool {
-        self.unavailable_quarantined
-            .contains(&(domain_id, domain_height, domain_block_hash))
-    }
-
     pub fn pending_count_above(&self, domain_id: DomainId, committed_height: u64) -> usize {
         let start = committed_height.saturating_add(1);
         self.commitments
@@ -293,6 +239,29 @@ impl DomainCommitmentRegistry {
         dropped
     }
 
+    /// The hub messages that the commitments of `domain_id` strictly above
+    /// `target_height` took in.
+    pub(crate) fn delivered_above(
+        &self,
+        domain_id: DomainId,
+        target_height: u64,
+    ) -> Vec<crate::cross_domain::message::MessageId> {
+        self.commitments
+            .range((domain_id, target_height, u64::MAX)..=(domain_id, u64::MAX, u64::MAX))
+            .filter(|((_, height, _), _)| *height > target_height)
+            .flat_map(|(_, commitment)| commitment.delivered.iter().copied())
+            .collect()
+    }
+
+    /// Drop every row of `domain_id`: its commitments, their block markers and
+    /// acceptance heights. For a domain that left the registry; its id is
+    /// never given out again.
+    pub fn forget_domain(&mut self, domain_id: DomainId) {
+        self.commitments.retain(|key, _| key.0 != domain_id);
+        self.accepted_at_height.retain(|key, _| key.0 != domain_id);
+        self.seen_blocks.retain(|key| key.0 != domain_id);
+    }
+
     /// Compute the canonical content-addressed SHA3-256 locator digest for a
     /// `DomainCommitment`, domain-separated from any Merkle leaf encoding.
     ///
@@ -329,6 +298,47 @@ impl DomainCommitmentRegistry {
         self.commitments.is_empty()
     }
 
+    /// What the state root commits: [`Self::root`], which headers carry and
+    /// light clients open, and the hub height every commitment was accepted
+    /// at. The height decides which commitments a finality certificate stands
+    /// on and which waiting ones are overdue.
+    #[must_use]
+    pub(crate) fn state_root(&self) -> Hash32 {
+        let root = self.root();
+        if self.accepted_at_height.is_empty() {
+            return root;
+        }
+        let mut heights = Vec::with_capacity(self.accepted_at_height.len().saturating_mul(28));
+        for ((domain, height, sequence), accepted) in &self.accepted_at_height {
+            heights.extend_from_slice(&domain.to_le_bytes());
+            heights.extend_from_slice(&height.to_le_bytes());
+            heights.extend_from_slice(&sequence.to_le_bytes());
+            heights.extend_from_slice(&accepted.to_le_bytes());
+        }
+        crate::core::hash::hash_fields_bytes(&[
+            b"BDLM_DOMAIN_COMMITMENTS_ACCEPTED_V1",
+            &root,
+            &heights,
+        ])
+    }
+
+    /// Whether every commitment is filed under its own place and the block
+    /// markers are those of the commitments. A marker with no commitment
+    /// behind it would close its block for good.
+    pub(crate) fn rows_agree(&self) -> bool {
+        self.commitments
+            .iter()
+            .all(|(key, row)| (row.domain_id, row.domain_height, row.sequence) == *key)
+            && self.commitments.len() == self.seen_blocks.len()
+            && self.commitments.values().all(|row| {
+                self.seen_blocks.contains(&(
+                    row.domain_id,
+                    row.domain_height,
+                    row.domain_block_hash,
+                ))
+            })
+    }
+
     pub fn root(&self) -> Hash32 {
         crate::settlement::commitment_tree::merkle_root(&self.leaves())
     }
@@ -360,22 +370,12 @@ impl DomainCommitmentRegistry {
     }
 
     /// The leaves of [`Self::root`]: every commitment's leaf hash in key
-    /// order, then a tagged leaf per quarantined unavailable block.
+    /// order.
     fn leaves(&self) -> Vec<Hash32> {
-        let mut leaves: Vec<Hash32> = self
-            .commitments
+        self.commitments
             .values()
             .map(DomainCommitment::leaf_hash)
-            .collect();
-        for (domain_id, domain_height, block_hash) in &self.unavailable_quarantined {
-            let mut h = Sha3_256::new();
-            h.update(b"BDLM_DA_QUARANTINE_LEAF_V1");
-            h.update(domain_id.to_le_bytes());
-            h.update(domain_height.to_le_bytes());
-            h.update(block_hash);
-            leaves.push(h.finalize().into());
-        }
-        leaves
+            .collect()
     }
 }
 
@@ -409,6 +409,20 @@ impl CommitmentInclusionProof {
             crate::settlement::commitment_tree::merkle_odd_promote_hash,
         )
         .is_some_and(|rebuilt| rebuilt == *root)
+    }
+}
+
+#[cfg(test)]
+impl DomainCommitmentRegistry {
+    #[must_use]
+    pub(crate) fn get_by_block_hash(
+        &self,
+        domain_id: DomainId,
+        domain_height: u64,
+        block_hash: Hash32,
+    ) -> Option<&DomainCommitment> {
+        self.at_height(domain_id, domain_height)
+            .find(|commitment| commitment.domain_block_hash == block_hash)
     }
 }
 
@@ -468,8 +482,13 @@ mod tests {
         registry
             .insert_at_height(commitment(0, [1u8; 32]), 9)
             .expect("late commitment stored");
-        assert!(registry.commitments_accepted_at_or_before(5).is_empty());
-        assert_eq!(registry.commitments_accepted_at_or_before(9).len(), 1);
+        let row = commitment(0, [1u8; 32]);
+        let block = (row.domain_id, row.domain_height, row.domain_block_hash);
+        assert!(registry.evidence_by(block, 8).is_none());
+        assert_eq!(registry.evidence_by(block, 9), Some(&row));
+        assert!(registry
+            .evidence_by((block.0, block.1, [2; 32]), 9)
+            .is_none());
         // The registry still holds the row; only the view is filtered.
         assert_eq!(registry.commitments_for_global_block().len(), 1);
     }
@@ -563,28 +582,5 @@ mod tests {
         assert!(registry.get(1, 12, 2).is_none());
         assert!(registry.get(1, 13, 3).is_none());
         assert!(registry.get(1, 11, 1).is_some());
-    }
-
-    #[test]
-    fn quarantine_unavailable_commitment_drops_row_and_blocks_readmission() {
-        let mut registry = DomainCommitmentRegistry::new();
-        let com = commitment(0, [0x44; 32]);
-        registry.insert(com.clone()).unwrap();
-        assert_eq!(registry.len(), 1);
-
-        let removed = registry
-            .quarantine_unavailable_commitment(1, 10, 0)
-            .expect("present commitment should be quarantined");
-        assert_eq!(removed.domain_block_hash, [0x44; 32]);
-        assert!(registry.is_empty());
-        assert!(registry.is_quarantined(1, 10, [0x44; 32]));
-
-        // Same block hash cannot be re-inserted under a new sequence number.
-        let mut retry = commitment(1, [0x44; 32]);
-        retry.sequence = 1;
-        let err = registry
-            .insert(retry)
-            .expect_err("quarantined unavailable commitment must remain blocked");
-        assert!(err.contains("quarantined"), "unexpected err: {err}");
     }
 }

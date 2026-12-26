@@ -1,4 +1,4 @@
-//! The OpenRPC document of the node's JSON-RPC surface.
+//! The `OpenRPC` document of the node's JSON-RPC surface.
 //!
 //! The document is read from the trait declaration in `api.rs` when the node
 //! is built (`include_str!`), so it cannot drift from what the node serves:
@@ -8,7 +8,7 @@
 //! `method_class::METHOD_CLASSES` as `x-listener` and `x-effect`. A
 //! subscription also lists its notification method and its unsubscribe door.
 //!
-//! The node answers `rpc.discover` (the OpenRPC service discovery method)
+//! The node answers `rpc.discover` (the `OpenRPC` service discovery method)
 //! with this document, `budlum-core --print-openrpc` prints it, and
 //! `docs/openrpc.json` is the committed copy SDK generators read. A test holds
 //! the copy to the generated document.
@@ -18,9 +18,8 @@ use serde_json::{json, Map, Value};
 /// The trait declaration the document is read from.
 const API_SOURCE: &str = include_str!("api.rs");
 
-/// The OpenRPC specification version the document follows.
-/// exposed for: clients and tests that check which version a node answers.
-pub const OPENRPC_VERSION: &str = "1.3.2";
+/// The `OpenRPC` specification version the document follows.
+pub(crate) const OPENRPC_VERSION: &str = "1.3.2";
 
 /// Where the committed copy of the document lives, from the repository root.
 /// exposed for: the test that holds the copy to the generated document and
@@ -243,7 +242,7 @@ fn summary_of(docs: &[String]) -> Option<String> {
     (!sentence.is_empty()).then_some(sentence)
 }
 
-/// The OpenRPC method objects one declaration yields: the method, and for a
+/// The `OpenRPC` method objects one declaration yields: the method, and for a
 /// subscription its unsubscribe door too.
 fn method_objects(declared: Declared) -> Vec<Value> {
     let params: Vec<Value> = declared
@@ -310,7 +309,7 @@ fn method_objects(declared: Declared) -> Vec<Value> {
     out
 }
 
-/// The OpenRPC document of every method the node declares.
+/// The `OpenRPC` document of every method the node declares.
 #[must_use]
 pub fn document() -> Value {
     let methods: Vec<Value> = declarations(API_SOURCE)

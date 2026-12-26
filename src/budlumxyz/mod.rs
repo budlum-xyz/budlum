@@ -5,39 +5,23 @@ use crate::core::address::Address;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// M5: the anti-sybil minimum app registration fee, consistent with the BNS
-/// `base_cost`. On hub app-registration transactions the executor REQUIRES
-/// this amount through `tx.amount` and deducts exactly this much, symmetrically
-/// with the H1 "exact cost" pattern.
-pub const BUDLUMXYZ_REGISTER_MIN_FEE: u64 = 100;
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BudlumxyzRegistry {
     /// `App_id` -> record
     pub apps: BTreeMap<u64, AppRecord>,
     pub next_app_id: u64,
-    /// Authorized governors who can mark apps as governance-verified.
-    ///
-    /// Empty set = nobody is a governor. No governance action populates this
-    /// yet, so on a real network the set is empty and
-    /// [`Self::mark_verified_by_governance`] refuses every
-    /// caller. The badge itself still moves, through
-    /// [`Self::mark_verified_by_proposal`], on the authority of
-    /// a counted vote rather than an address.
+    /// A committed but unused set: no transaction or governance action
+    /// writes it, so it is empty on every network and grants nothing. The
+    /// field stays because the registry root and the snapshot carry it. The
+    /// badge moves only through [`Self::mark_verified_by_proposal`].
     #[serde(default)]
     pub authorized_governors: std::collections::BTreeSet<Address>,
 }
 
 /// Longest app name in bytes.
-///
-/// Convenience: pub so an app registration caller can refuse past
-/// the same bound the registry validates in this module.
-pub const MAX_APP_NAME_BYTES: usize = 64;
+pub(crate) const MAX_APP_NAME_BYTES: usize = 64;
 /// Longest app URL in bytes.
-///
-/// Convenience: pub so an app registration caller can refuse past
-/// the same bound the registry validates in this module.
-pub const MAX_APP_URL_BYTES: usize = 256;
+pub(crate) const MAX_APP_URL_BYTES: usize = 256;
 /// Hard ceiling on total registered hub apps so consensus state and snapshot
 /// encoding stay deterministically bounded.
 const MAX_HUB_APPS: usize = 65_536;
@@ -143,6 +127,13 @@ impl BudlumxyzRegistry {
         Self::default()
     }
 
+    /// What the next app locks beside its fee. No app leaves the directory
+    /// and an account is free, so the cap per developer holds nobody back:
+    /// seven BUD of fees filled it for good.
+    pub(crate) fn app_deposit(&self) -> u64 {
+        crate::tokenomics::pool_deposit::crowding_floor(self.apps.len(), MAX_HUB_APPS)
+    }
+
     /// Performs the requested operation.
     ///
     /// # Errors
@@ -208,42 +199,6 @@ impl BudlumxyzRegistry {
         Ok(id)
     }
 
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn update_app(
-        &mut self,
-        id: u64,
-        caller: &Address,
-        new_url: Option<String>,
-        new_manifest: Option<crate::bud::ContentId>,
-    ) -> Result<(), BudlumxyzError> {
-        if let Some(ref url) = new_url {
-            if !is_valid_app_url(url) {
-                return Err(BudlumxyzError::InvalidData);
-            }
-        }
-        let app = self.apps.get_mut(&id).ok_or(BudlumxyzError::NotFound)?;
-        if &app.developer != caller {
-            return Err(BudlumxyzError::NotDeveloper);
-        }
-        if new_url.is_some() || new_manifest.is_some() {
-            // The badges refer to the content that was reviewed; changed
-            // content has to earn them again.
-            app.verified = false;
-            app.developer_attested = false;
-        }
-        if let Some(url) = new_url {
-            app.website_url = url;
-        }
-        if let Some(manifest) = new_manifest {
-            app.manifest_id = Some(manifest);
-        }
-        Ok(())
-    }
-
     /// Developer self-attestation (ownership proof only).
     ///
     /// This does **not** set `verified` (DAO/governance badge).
@@ -265,50 +220,11 @@ impl BudlumxyzRegistry {
         Ok(())
     }
 
-    /// Award the `verified` badge to an explicitly configured governor.
-    ///
-    /// # The empty set now denies
-    ///
-    /// It used to admit. The check read
-    /// `if !set.is_empty() && !set.contains(caller)`, so an empty set skipped
-    /// the membership test and accepted everyone. Since no governance action
-    /// populates `authorized_governors`, the set is empty on every real
-    /// network and the gate stood open; it was harmless only because nothing
-    /// in production called this.
-    ///
-    /// Relying on unreachability to contain a fail-open check means the
-    /// hazard arrives with whoever wires the first caller, and it arrives
-    /// silently, because an open gate returns `Ok`. The default is inverted
-    /// here instead: with no governor configured, nobody is a governor.
-    ///
-    /// Turning this back on takes populating the set, which is the same work
-    /// as before, minus the trap.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn mark_verified_by_governance(
-        &mut self,
-        id: u64,
-        caller: &Address,
-    ) -> Result<(), BudlumxyzError> {
-        if !self.authorized_governors.contains(caller) {
-            return Err(BudlumxyzError::NotAuthorized);
-        }
-        let app = self.apps.get_mut(&id).ok_or(BudlumxyzError::NotFound)?;
-        app.verified = true;
-        Ok(())
-    }
-
     /// Award the badge on the authority of a passed governance proposal.
     ///
-    /// Separate entry point from [`Self::mark_verified_by_governance`],
-    /// which takes a caller and checks it against `authorized_governors`.
-    /// There is no caller here: the authority is the vote itself, already
-    /// counted, already delayed by the activation window, and already
-    /// recorded as a `Proposal` in the state root. Reusing the caller-checked
-    /// path would mean inventing an address to satisfy a check that a passed
-    /// proposal has no way to fail.
+    /// There is no caller to check: the authority is the vote itself,
+    /// already counted, already delayed by the activation window, and
+    /// already recorded as a `Proposal` in the state root.
     ///
     /// # Errors
     ///
@@ -324,12 +240,9 @@ impl BudlumxyzRegistry {
     ) -> Result<(), BudlumxyzError> {
         use sha2::{Digest, Sha256};
         let app = self.apps.get_mut(&id).ok_or(BudlumxyzError::NotFound)?;
-        // Refuse to award `verified` unless the current record still matches
-        // the app snapshot the vote reviewed. The developer could have
-        // changed `website_url` or `manifest_id` after the proposal passed;
-        // awarding the badge to different content would make the governance
-        // approval attach to something the voters never evaluated (HIGH,
-        // CWE-345).
+        // Refuse to award `verified` unless the record is the one the vote
+        // reviewed. The proposal names an id, and a proposer who describes
+        // another app under it must not get that app the badge (CWE-345).
         let current_url_hash: [u8; 32] = Sha256::digest(app.website_url.as_bytes()).into();
         if &app.developer != expected_developer
             || app.manifest_id != expected_manifest_id
@@ -339,11 +252,6 @@ impl BudlumxyzRegistry {
         }
         app.verified = true;
         Ok(())
-    }
-
-    #[must_use]
-    pub fn list_apps(&self) -> Vec<AppRecord> {
-        self.apps.values().cloned().collect()
     }
 }
 
@@ -357,10 +265,11 @@ impl BudlumxyzRegistry {
     pub fn root(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        // V3: the app map and the governor set carry their counts and a
+        // V4: the whole manifest id is committed, its kind and length with
+        // the digest. V3: the app map and the governor set carry their counts and a
         // boundary between the two sections, so an app row cannot be read
         // as a governor entry or the other way round.
-        hasher.update(b"BDLM_HUB_REGISTRY_V3");
+        hasher.update(b"BDLM_HUB_REGISTRY_V4");
         hasher.update(self.next_app_id.to_le_bytes());
         hasher.update((self.apps.len() as u64).to_le_bytes());
         for (id, app) in &self.apps {
@@ -389,7 +298,7 @@ impl BudlumxyzRegistry {
             match app.manifest_id {
                 Some(manifest_id) => {
                     hasher.update([1u8]);
-                    hasher.update(manifest_id.digest);
+                    hasher.update(manifest_id.canonical_bytes());
                 }
                 None => hasher.update([0u8]),
             }
@@ -436,20 +345,8 @@ mod tests {
             reg.attest_app_as_developer(id, &other),
             Err(BudlumxyzError::NotDeveloper)
         ));
-        // Authorized_governors is empty → anyone can verify.
-        // Add a different governor so dev is NOT authorized.
-        let gov = Address::from([7u8; 32]);
-        reg.authorized_governors.insert(gov);
-        assert!(matches!(
-            reg.mark_verified_by_governance(id, &dev),
-            Err(BudlumxyzError::NotAuthorized)
-        ));
         assert!(!reg.apps[&id].verified);
-        assert!(matches!(
-            reg.update_app(id, &other, Some("https://x.bud".into()), None),
-            Err(BudlumxyzError::NotDeveloper)
-        ));
-        assert_eq!(reg.list_apps().len(), 1);
+        assert_eq!(reg.apps.len(), 1);
     }
 
     /// The two badges must stay two badges.
@@ -517,61 +414,8 @@ mod tests {
             Err(BudlumxyzError::NotFound)
         ));
         assert!(
-            reg.list_apps().is_empty(),
+            reg.apps.is_empty(),
             "a refused proposal must not leave a record behind"
-        );
-    }
-
-    #[test]
-    fn governance_verify_requires_authorized_governor() {
-        let mut reg = BudlumxyzRegistry::new();
-        let dev = Address::from([1u8; 32]);
-        let gov = Address::from([5u8; 32]);
-        let id = reg
-            .register_app(
-                "G".into(),
-                dev,
-                AppCategory::Other,
-                "https://g.bud".into(),
-                None,
-                1,
-            )
-            .expect("a fresh registry has no id to collide with");
-        reg.authorized_governors.insert(gov);
-        assert!(reg.mark_verified_by_governance(id, &gov).is_ok());
-        assert!(reg.apps[&id].verified);
-        assert!(matches!(
-            reg.mark_verified_by_governance(id, &dev),
-            Err(BudlumxyzError::NotAuthorized)
-        ));
-    }
-
-    #[test]
-    fn update_by_developer_succeeds() {
-        let mut reg = BudlumxyzRegistry::new();
-        let dev = Address::from([1u8; 32]);
-        let id = reg
-            .register_app(
-                "U".into(),
-                dev,
-                AppCategory::DeFi,
-                "https://u.bud".into(),
-                None,
-                1,
-            )
-            .expect("a fresh registry has no id to collide with");
-        assert!(reg
-            .update_app(
-                id,
-                &dev,
-                Some("https://new.bud".into()),
-                Some(ContentId::from_public_digest([3u8; 32], 0))
-            )
-            .is_ok());
-        assert_eq!(reg.apps[&id].website_url, "https://new.bud");
-        assert_eq!(
-            reg.apps[&id].manifest_id,
-            Some(ContentId::from_public_digest([3u8; 32], 0))
         );
     }
 
@@ -591,53 +435,6 @@ mod tests {
                 .is_err());
         }
         assert!(reg.apps.is_empty());
-    }
-
-    #[test]
-    fn update_clears_the_badges() {
-        let mut reg = BudlumxyzRegistry::new();
-        let dev = Address::from([1u8; 32]);
-        let id = reg
-            .register_app(
-                "B".into(),
-                dev,
-                AppCategory::DeFi,
-                "https://b.bud".into(),
-                None,
-                1,
-            )
-            .expect("a fresh registry has no id to collide with");
-        reg.attest_app_as_developer(id, &dev).unwrap();
-        reg.apps.get_mut(&id).unwrap().verified = true;
-        reg.update_app(id, &dev, Some("https://new.bud".into()), None)
-            .unwrap();
-        assert!(!reg.apps[&id].verified);
-        assert!(!reg.apps[&id].developer_attested);
-    }
-
-    #[test]
-    fn root_changes_when_mutable_metadata_changes() {
-        let mut reg = BudlumxyzRegistry::new();
-        let dev = Address::from([1u8; 32]);
-        let id = reg
-            .register_app(
-                "Rooted".into(),
-                dev,
-                AppCategory::Infrastructure,
-                "https://old.example".into(),
-                None,
-                1,
-            )
-            .expect("a fresh registry has no id to collide with");
-        let root_before = reg.root();
-        reg.update_app(
-            id,
-            &dev,
-            Some("https://new.example".into()),
-            Some(ContentId::from_public_digest([4u8; 32], 0)),
-        )
-        .unwrap();
-        assert_ne!(root_before, reg.root());
     }
 
     #[test]
@@ -683,59 +480,6 @@ mod tests {
             both.root(),
             "the app count is committed"
         );
-    }
-
-    /// An unconfigured governor set must deny, not admit.
-    ///
-    /// The check used to read `!set.is_empty() && !set.contains(caller)`, so
-    /// an empty set skipped the membership test entirely. No governance
-    /// action populates the set, so on every real network it was empty and
-    /// the gate was open; the only thing containing it was that nothing
-    /// called the function.
-    ///
-    /// Containment by unreachability fails the moment someone wires a
-    /// caller, and it fails quietly, because an open gate returns `Ok`. The
-    /// default now denies, and this pins that.
-    #[test]
-    fn an_unconfigured_governor_set_denies_everyone() {
-        let mut reg = BudlumxyzRegistry::new();
-        let id = reg
-            .register_app(
-                "app".into(),
-                Address::from([1u8; 32]),
-                AppCategory::Other,
-                "https://example.invalid".into(),
-                None,
-                0,
-            )
-            .expect("a fresh registry has no id to collide with");
-
-        assert!(reg.authorized_governors.is_empty());
-        let stranger = Address::from([0xEE; 32]);
-        assert!(
-            matches!(
-                reg.mark_verified_by_governance(id, &stranger),
-                Err(BudlumxyzError::NotAuthorized)
-            ),
-            "with no governor configured there is no governor, so the badge \
-             must not move"
-        );
-        assert!(
-            !reg.apps[&id].verified,
-            "a refused authorization must leave no trace in the state root"
-        );
-
-        // Configuring a governor is what grants the authority, and it grants
-        // it to that address alone.
-        let gov = Address::from([7u8; 32]);
-        reg.authorized_governors.insert(gov);
-        assert!(matches!(
-            reg.mark_verified_by_governance(id, &stranger),
-            Err(BudlumxyzError::NotAuthorized)
-        ));
-        reg.mark_verified_by_governance(id, &gov)
-            .expect("the configured governor is authorized");
-        assert!(reg.apps[&id].verified);
     }
 
     #[test]
@@ -815,7 +559,7 @@ mod tests {
     /// `bud_hubGetApps`. Only an absolute URL on `https://`, `bud://` or `ipfs://` with a target
     /// is accepted, and the whole string is judged.
     #[test]
-    fn app_registry_rejects_xss_schemes_and_overlong_updates() {
+    fn app_registry_rejects_xss_schemes_and_overlong_urls() {
         let mut reg = BudlumxyzRegistry::new();
         let dev = Address::from([4u8; 32]);
         for bad in [
@@ -857,39 +601,26 @@ mod tests {
                 "{bad:?} must be refused on register_app"
             );
         }
-        let id = reg
-            .register_app(
-                "Clean".into(),
-                dev,
-                AppCategory::Other,
-                "https://clean.bud".into(),
-                None,
-                1,
-            )
-            .unwrap();
-        assert!(reg
-            .update_app(id, &dev, Some("javascript:alert(1)".into()), None)
-            .is_err());
         let overlong = format!("https://{}", "a".repeat(MAX_APP_URL_BYTES));
-        assert!(reg.update_app(id, &dev, Some(overlong), None).is_err());
-        assert_eq!(reg.apps[&id].website_url, "https://clean.bud");
+        assert!(reg
+            .register_app("App".into(), dev, AppCategory::Other, overlong, None, 1)
+            .is_err());
         assert!(
-            reg.apps.len() == 1,
+            reg.apps.is_empty(),
             "a refused registration leaves no record"
         );
 
         // The refusals are narrow: the three schemes, in any case, with a path, a query or a
-        // fragment, are accepted on update.
+        // fragment, are accepted.
         for good in [
             "https://a.example",
             "HTTPS://A.EXAMPLE/Path?x=1&y=2#frag",
             "bud://name.bud",
             "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
         ] {
-            assert!(
-                reg.update_app(id, &dev, Some(good.into()), None).is_ok(),
-                "{good:?} must be accepted on update_app"
-            );
+            let id = reg
+                .register_app("App".into(), dev, AppCategory::Other, good.into(), None, 1)
+                .unwrap_or_else(|e| panic!("{good:?} must be accepted: {e:?}"));
             assert_eq!(reg.apps[&id].website_url, good);
         }
     }

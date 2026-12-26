@@ -25,8 +25,9 @@ VERDICT_EST = {"kind": "Established"}
 # publishes `keccak256(signature)` hex strings asks the reader to trust whoever typed them,
 # so nothing here is typed by hand: the signature text, the file and the line are read out of
 # the repo's own .sol sources, and the selector is the hash of the canonical form derived from
-# that declaration. A struct parameter is expanded into `tuple(...)` over its members, which
-# is what Solidity does and is therefore the one thing a hand-written table gets wrong.
+# that declaration. A struct parameter is expanded into the parenthesised list of its member
+# types, without a name in front: the word `tuple` belongs to the JSON ABI, never to the
+# text a selector hashes.
 
 SURFACE_FILES = ("contracts/external-domain/BudlumFinalityVerifier.sol",
                  "contracts/object-layer/BudlumFinalityVerifier.sol",
@@ -66,7 +67,7 @@ def _canonical_type(token: str, structs: dict) -> str:
         return base + array
     if base in structs:
         inner = ",".join(_canonical_type(t, structs) for t in structs[base])
-        return f"tuple({inner})" + array
+        return f"({inner})" + array
     raise ValueError(f"unresolvable solidity parameter type {token!r}")
 
 
@@ -403,18 +404,29 @@ def h(i: int) -> str:
 
 
 def dual_seal_vectors(root: pathlib.Path) -> dict:
+    # The rows a public network signs with: a slot is one height, a lane A tree and an LMS
+    # tree hold 2^20 leaves, so an era is 2^19 slots.
+    era = 1 << 19
+
+    def budl(i: int, start: int) -> dict:
+        return {"row": 2, "param": f"{i:032x}", "root": h(0x1000 + i), "window": 1,
+                "era_start": start}
+
+    def lms(i: int, start: int) -> dict:
+        return {"public_key": "00000008" + "00000004" + f"{i:02x}" * 48, "era_start": start}
+
     lane_a = [
-        {"id": h(0xA1), "weight": 40, "export_key": "a1" * 96,
-         "key": {"row": 0, "root": h(0x1A1), "window": 64, "era_start": 0}},
-        {"id": h(0xA2), "weight": 35, "export_key": "a2" * 96,
-         "key": {"row": 0, "root": h(0x1A2), "window": 64, "era_start": 0}},
-        {"id": h(0xA3), "weight": 25, "export_key": "",
-         "key": {"row": 0, "root": h(0x1A3), "window": 64, "era_start": 2}},
+        {"id": h(0xA1), "weight": 40, "export_key": "a1" * 96, "key": budl(0xA1, 0),
+         "next": budl(0xA4, era - 64), "standby": lms(0xA5, 0)},
+        {"id": h(0xA2), "weight": 35, "export_key": "a2" * 96, "key": budl(0xA2, 0)},
+        {"id": h(0xA3), "weight": 25, "export_key": "", "key": budl(0xA3, 128),
+         "standby": lms(0xA6, 128)},
     ]
     lane_b = [
-        {"id": h(0xB1), "weight": 10, "public_key": "00000006" + "00000003" + "b1" * 48},
-        {"id": h(0xB2), "weight": 10, "public_key": "00000006" + "00000003" + "b2" * 48},
-        {"id": h(0xB3), "weight": 10, "public_key": "00000006" + "00000003" + "b3" * 48},
+        {"id": h(0xB1), "weight": 10, "key": lms(0xB1, 0), "next": lms(0xB4, era)},
+        {"id": h(0xB2), "weight": 10, "key": lms(0xB2, 512), "standby": budl(0xB5, 512)},
+        {"id": h(0xB3), "weight": 10, "key": lms(0xB3, 0), "next": lms(0xB6, era),
+         "standby": budl(0xB7, 0)},
     ]
     root_a = spec.lane_a_root(lane_a).hex()
     root_b = spec.lane_b_root(lane_b).hex()
@@ -425,10 +437,15 @@ def dual_seal_vectors(root: pathlib.Path) -> dict:
     }
     epoch = 10
     seats = h(0x5EA7)
-    one_more = lane_a + [{"id": h(0xA4), "weight": 1, "export_key": "",
-                          "key": {"row": 0, "root": h(0x1A4), "window": 64, "era_start": 0}}]
+    one_more = lane_a + [{"id": h(0xA4), "weight": 1, "export_key": "", "key": budl(0xA7, 0)}]
     heavier = [dict(m) for m in lane_b]
     heavier[0]["weight"] = 11
+    other_era = [dict(m) for m in lane_b]
+    other_era[0]["key"] = lms(0xB1, 1)
+    without_next = [dict(m) for m in lane_b]
+    del without_next[0]["next"]
+    without_standby = [dict(m) for m in lane_a]
+    del without_standby[2]["standby"]
     other_chain = {**subject, "chain_id": 45261}
     return {
         "hash": "SHA-256 over fields, each prefixed by its u64 little-endian length; "
@@ -438,8 +455,7 @@ def dual_seal_vectors(root: pathlib.Path) -> dict:
                   "seats_root": seats},
         "expected": {
             "lane_a_key_digests": [spec.lane_a_key_digest(m["key"]).hex() for m in lane_a],
-            "lane_b_key_digests": [spec.lane_b_key_digest(bytes.fromhex(m["public_key"])).hex()
-                                   for m in lane_b],
+            "lane_b_key_digests": [spec.lane_b_key_digest(m["key"]).hex() for m in lane_b],
             "lane_a_root": root_a,
             "lane_b_root": root_b,
             "empty_lane_root": spec.keyed_root(spec.LANE_SET_DOMAIN, []).hex(),
@@ -449,6 +465,16 @@ def dual_seal_vectors(root: pathlib.Path) -> dict:
             "next_lane_set_root": spec.next_lane_set_root(
                 bytes.fromhex(root_a), bytes.fromhex(root_b), bytes.fromhex(seats)).hex(),
         },
+        # `leaf` is null where the member holds no key for the slot: it cannot sign there.
+        "lane_b_leaves": [
+            {"name": name, "member": member, "height": height,
+             "leaf": spec.lane_b_signing_leaf(lane_b[member], height)}
+            for name, member, height in (
+                ("the_first_slot_of_a_key", 0, 0), ("a_slot_inside_the_era", 0, 640),
+                ("the_last_slot_of_the_era", 0, era - 1), ("the_next_key_takes_over", 0, era),
+                ("past_both_eras", 0, 2 * era), ("before_the_first_era", 1, 511),
+                ("an_era_that_starts_later", 1, 640), ("past_the_era_without_a_next", 1, era + 512))
+        ],
         "quorum": [
             {"name": "lane_a_two_of_three_by_weight", "signed": 75, "total": 100,
              "expected": True},
@@ -466,6 +492,17 @@ def dual_seal_vectors(root: pathlib.Path) -> dict:
              "why_rejected": "weights are committed: a lane cannot be re-weighted to manufacture "
                              "a quorum",
              "a": root_b, "b": spec.lane_b_root(heavier).hex()},
+            {"name": "the_era_start_moves_the_lane_b_root",
+             "why_rejected": "the slot leaf 0 signs is committed: a signature of an earlier era "
+                             "cannot be presented as one of this era",
+             "a": root_b, "b": spec.lane_b_root(other_era).hex()},
+            {"name": "a_next_key_moves_the_lane_b_root",
+             "why_rejected": "the key a member signs with after its era is committed, never "
+                             "supplied by the proof alone",
+             "a": root_b, "b": spec.lane_b_root(without_next).hex()},
+            {"name": "a_standby_key_moves_the_lane_a_root",
+             "why_rejected": "a standby key is committed with its member",
+             "a": root_a, "b": spec.lane_a_root(without_standby).hex()},
             {"name": "the_chain_id_moves_both_seals",
              "why_rejected": "a seal produced on one chain does not verify on another",
              "a": [spec.subject_digest(subject).hex(), spec.bls_message(subject, epoch).hex()],
@@ -485,7 +522,8 @@ def dual_seal_vectors(root: pathlib.Path) -> dict:
              "expect": "refused"},
             {"name": "a_short_lms_key_is_refused",
              "why_rejected": "an RFC 8554 LMS public key is 56 bytes",
-             "lane": "b", "members": [{**lane_b[0], "public_key": "b1" * 32}],
+             "lane": "b", "members": [{**lane_b[0], "key": {**lane_b[0]["key"],
+                                                                "public_key": "b1" * 32}}],
              "expect": "refused"},
             {"name": "a_bitmap_bit_past_the_last_member_is_refused",
              "why_rejected": "a bit with no member behind it is not a signer",
@@ -515,7 +553,7 @@ def main() -> int:
     out = root / "docs" / "standards" / "vectors"
     dump(out / "finality-certificate-v1.json", cert_vectors())
     dump(out / "assurance-bundle-v1.json", bundle_vectors())
-    dump(out / "dual-seal-v1.json", dual_seal_vectors(root))
+    dump(out / "dual-seal-v2.json", dual_seal_vectors(root))
     return 0
 
 

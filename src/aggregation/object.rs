@@ -125,6 +125,13 @@ pub fn derive_claim(
         ObjectKind::Signature => {
             let scheme =
                 agg_scheme(envelope.scheme).ok_or(ObjectError::UnknownScheme(envelope.scheme.0))?;
+            // Guardrail 4: a proof states only the lattice leg of an account
+            // policy.
+            crate::core::constitution::guard::check_proof_statement(
+                scheme.id,
+                crate::core::constitution::guard::SignatureRole::AccountPolicyLattice,
+            )
+            .map_err(|_| ObjectError::Invalid)?;
             let signer = scheme
                 .verify_object(registry, &envelope.payload, &envelope.tx_hash)
                 .ok_or(ObjectError::Invalid)?;

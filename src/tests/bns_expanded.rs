@@ -415,7 +415,12 @@ fn bns_marketplace_primary_resale_cancel_expiry_and_governance() {
         )
         .unwrap();
     state.governance.find_proposal_mut(prop_id).unwrap().status = ProposalStatus::Passed;
-    let actions = state.governance.execute_passed_proposals(u64::MAX);
+    let actions: Vec<crate::core::governance::GovernanceAction> = state
+        .governance
+        .take_passed_actions(u64::MAX, |_| true)
+        .into_iter()
+        .map(|(_, action)| action)
+        .collect();
     assert_eq!(
         actions,
         vec![GovernanceAction::BnsSetPrimarySellers {
@@ -1050,6 +1055,10 @@ fn bns_v3_text_and_multichain_records_commit_to_root_and_reject_unsafe_schemes()
         "0x1111111111111111111111111111111111111111"
     );
 
+    // A browser drops the newline and runs the rest, so it hides no scheme.
+    assert!(!BnsRegistry::is_safe_record_value("java\nscript:alert(1)"));
+    assert!(!BnsRegistry::is_safe_record_value("\n data:text/html,x"));
+    assert!(BnsRegistry::is_safe_record_value("one line\nanother"));
     // Unsafe `javascript:` URI rejected without mutating existing records.
     let mut bad_updates = BTreeMap::new();
     bad_updates.insert("url".to_string(), Some("javascript:alert(1)".to_string()));
@@ -1869,7 +1878,7 @@ fn bns_expiry_index_tracks_renewal_prune_and_rebuild() {
     let grace_end_before = reg.names()["keep.bud"].expires_at + crate::bns::GRACE_PERIOD;
     assert!(reg
         .expired_by_grace_end
-        .contains(&(grace_end_before, "keep.bud".to_string())));
+        .contains_key(&(grace_end_before, "keep.bud".to_string())));
 
     // Renewal moves the row.
     reg.renew("keep.bud", &owner, 0, duration).unwrap();
@@ -1877,7 +1886,7 @@ fn bns_expiry_index_tracks_renewal_prune_and_rebuild() {
     assert!(grace_end_after > grace_end_before);
     assert!(
         !reg.expired_by_grace_end
-            .contains(&(grace_end_before, "keep.bud".to_string())),
+            .contains_key(&(grace_end_before, "keep.bud".to_string())),
         "the stale row is gone"
     );
     assert_eq!(reg.expired_by_grace_end.len(), 1, "one name, one row");
@@ -1895,7 +1904,7 @@ fn bns_expiry_index_tracks_renewal_prune_and_rebuild() {
     // and the derived rebuild is idempotent.
     reg.register_primary_sale(&seller, "again.bud".into(), owner, 0, duration)
         .unwrap();
-    reg.expired_by_grace_end.clear();
+    reg.expired_by_grace_end = Default::default();
     assert!(reg.expired_by_grace_end.is_empty());
     reg.rebuild_expiry_index();
     assert_eq!(reg.expired_by_grace_end.len(), 1);
@@ -1923,7 +1932,7 @@ fn bns_expiry_index_is_not_committed_to_the_root() {
     .unwrap();
 
     let root_with_index = reg.root();
-    reg.expired_by_grace_end.clear();
+    reg.expired_by_grace_end = Default::default();
     assert_eq!(
         reg.root(),
         root_with_index,
@@ -2130,6 +2139,26 @@ fn bns_set_storage_refuses_an_unknown_root_a_stranger_and_an_expired_name() {
         &set_storage(alice, &key, 0, [0x5B; 32], domain),
     )
     .unwrap_err();
+    assert_eq!(err.code(), "bns_storage_unknown");
+
+    // A frozen domain vouches for nothing, its last root included.
+    let mut frozen = state.clone();
+    frozen
+        .settlement
+        .domains
+        .register(crate::domain::default_domain(
+            domain,
+            crate::domain::ConsensusKind::PoA,
+            7_007,
+            "adapter",
+            0,
+        ))
+        .unwrap();
+    let mut active = frozen.clone();
+    let bind = set_storage(alice, &key, 0, root, domain);
+    Executor::apply_transaction_checked(&mut active, &bind).unwrap();
+    let _ = crate::settlement::domains::freeze_domain(&mut frozen, domain, "contradiction".into());
+    let err = Executor::apply_transaction_checked(&mut frozen, &bind).unwrap_err();
     assert_eq!(err.code(), "bns_storage_unknown");
 
     // The right root under the wrong domain is also unknown.

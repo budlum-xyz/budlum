@@ -1,39 +1,14 @@
+use crate::chain::finality::FinalityCert;
 use crate::consensus::global_block::GlobalBlockHeader;
-use crate::core::account::Account;
 use crate::core::address::Address;
-use crate::core::block::Block;
+use crate::core::block::{Block, BlockHeader};
 use crate::core::transaction::Transaction;
-use crate::cross_domain::message::CrossDomainMessage;
-use crate::cross_domain::BridgeState;
-use crate::domain::{ConsensusDomain, DomainCommitment};
-use crate::persistence::traits::{BlockchainStorage, DurableCommitBatch, SeenBlockMap};
 use serde::{de::DeserializeOwned, Serialize};
 use sled::Db;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::str::from_utf8;
 use tracing::info;
-
-/// On-disk `ConsensusDomain` shape used appended
-/// `pow_parameters`. Bincode is positional, so serde defaults alone cannot
-/// Recover an older record that ends before the new field.
-#[derive(serde::Deserialize)]
-struct LegacyConsensusDomainV1 {
-    id: crate::domain::DomainId,
-    kind: crate::domain::ConsensusKind,
-    status: crate::domain::DomainStatus,
-    domain_chain_id: u64,
-    operator: Option<Address>,
-    operator_bond: u64,
-    config_hash: crate::domain::Hash32,
-    validator_set_hash: crate::domain::Hash32,
-    finality_adapter: String,
-    min_confirmations: u64,
-    bridge_enabled: bool,
-    block_hash_scheme: crate::domain::types::RootScheme,
-    state_root_scheme: crate::domain::types::RootScheme,
-    tx_root_scheme: crate::domain::types::RootScheme,
-    last_committed_height: u64,
-    last_committed_hash: crate::domain::Hash32,
-}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DatabaseBackupV1 {
@@ -110,37 +85,6 @@ fn decode_database_backup(bytes: &[u8]) -> std::io::Result<DatabaseBackupV1> {
     Ok(backup)
 }
 
-impl From<LegacyConsensusDomainV1> for ConsensusDomain {
-    fn from(domain: LegacyConsensusDomainV1) -> Self {
-        Self {
-            id: domain.id,
-            kind: domain.kind,
-            status: domain.status,
-            domain_chain_id: domain.domain_chain_id,
-            operator: domain.operator,
-            operator_bond: domain.operator_bond,
-            config_hash: domain.config_hash,
-            validator_set_hash: domain.validator_set_hash,
-            finality_adapter: domain.finality_adapter,
-            min_confirmations: domain.min_confirmations,
-            bridge_enabled: domain.bridge_enabled,
-            block_hash_scheme: domain.block_hash_scheme,
-            state_root_scheme: domain.state_root_scheme,
-            tx_root_scheme: domain.tx_root_scheme,
-            last_committed_height: domain.last_committed_height,
-            last_committed_hash: domain.last_committed_hash,
-            pow_parameters: None,
-            // The migrated legacy record had no such field, so which programs
-            // this domain permits is unknown. An unknown
-            // Allow = no allowance: the list is left empty, and the domain cannot
-            // be advanced by zk until a program list is given.
-            zk_program_allowlist: Vec::new(),
-            plugin_code_hash: None,
-            genesis_state_root: [0u8; 32],
-        }
-    }
-}
-
 fn encode<T: Serialize>(value: &T) -> std::io::Result<Vec<u8>> {
     bincode::serialize(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
@@ -163,18 +107,55 @@ fn decode<T: DeserializeOwned>(value: &[u8]) -> std::io::Result<T> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
+/// The last header each producer signed per height, with its signature.
+type SeenBlockMap = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
+
+/// Everything one block changes in the store, written in one batch.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DurableCommitBatch {
+    pub block: Block,
+    pub state_root: String,
+    pub finality_cert: Option<FinalityCert>,
+    pub global_headers: Vec<GlobalBlockHeader>,
+}
+
 #[derive(Debug)]
 pub struct Storage {
     db: Db,
+    /// Where [`TIP_NOTE`] lies.
+    tip_note: PathBuf,
+    /// Blocks an earlier run committed and this one did not find.
+    lost_blocks: u64,
 }
+
+/// The height of the last commit, in a file beside sled's own.
+///
+/// sled reads its log up to the first record that fails its checksum. After a
+/// power cut that record is the unfinished end. When the disk damaged an older
+/// one, everything behind it is gone too, and sled says nothing: the store
+/// opens with a shorter chain, or with none. The note tells the two apart.
+const TIP_NOTE: &str = "tip_height";
 
 impl Clone for Storage {
     fn clone(&self) -> Self {
         Self {
             db: self.db.clone(),
+            tip_note: self.tip_note.clone(),
+            lost_blocks: self.lost_blocks,
         }
     }
 }
+
+/// The most memory sled's page cache may take in one node.
+///
+/// Sled's own default is 1 GiB, and it fills: every page a node writes stays
+/// resident until the cache reaches it. A holder writes every symbol of its
+/// share, so on the B.U.D. nightly each of nine nodes on one runner held
+/// about 830 MiB after a 4 GiB upload, the runner swapped, and the holders
+/// answered custody pushes too late. A read that misses this cache is served
+/// by the operating system's page cache, which gives memory back under
+/// pressure; this one does not.
+const SLED_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Sled's file-lock release is not synchronous with `Db::drop`: the flusher
 /// Thread can still hold the lock briefly after the last handle is gone, and
@@ -187,7 +168,11 @@ impl Clone for Storage {
 fn sled_open_with_retry<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Db> {
     const MAX_ATTEMPTS: u32 = 40;
     for attempt in 1..=MAX_ATTEMPTS {
-        match sled::open(path.as_ref()) {
+        match sled::Config::new()
+            .path(path.as_ref())
+            .cache_capacity(SLED_CACHE_BYTES)
+            .open()
+        {
             Ok(db) => return Ok(db),
             Err(e) => {
                 // `sled::open` returns `sled::Error`; normalize through the
@@ -216,6 +201,20 @@ const BUD_SYMBOL_PREFIX: &[u8; 8] = b"BUD_SYM:";
 const BUD_SYMBOL_OBJECT_END: usize = BUD_SYMBOL_PREFIX.len() + 32;
 /// The length of a verified symbol key.
 const BUD_SYMBOL_KEY_LEN: usize = BUD_SYMBOL_OBJECT_END + 32 + 8 + 4;
+/// The key prefix of the held-symbol index: one row with an empty value per
+/// persisted symbol, under the same object, holder, segment and index as the
+/// symbol's own row. The custody duty asks every slot which symbols of its
+/// share a node keeps; reading that from the symbol rows loaded every stored
+/// symbol's bytes, so a holder of a large object re-read its whole share from
+/// disk each slot. The index answers from rows that carry no symbol bytes.
+const BUD_ESI_PREFIX: &[u8; 8] = b"BUD_ESI:";
+const _: () = assert!(BUD_ESI_PREFIX.len() == BUD_SYMBOL_PREFIX.len());
+/// The height through which stored blocks are headers only.
+const BODIES_PRUNED_THROUGH: &[u8] = b"BODIES_PRUNED_THROUGH";
+/// Blocks one atomic step of a body prune rewrites.
+const BODY_PRUNE_STEP: u64 = 128;
+/// Set once the held-symbol index covers every persisted symbol.
+const BUD_ESI_INDEX_MARKER: &[u8] = b"BUD_ESI_INDEX_V1";
 
 impl Storage {
     /// # Errors
@@ -224,10 +223,65 @@ impl Storage {
     /// conditions.
     pub fn new(path: &str) -> std::io::Result<Self> {
         let db = sled_open_with_retry(path)?;
-        let storage = Self { db };
+        let mut storage = Self::over(db, std::path::Path::new(path));
         storage.apply_migrations()?;
         storage.recover_interrupted_commit()?;
+        storage.count_lost_blocks()?;
+        storage.backfill_bud_esi_index()?;
         Ok(storage)
+    }
+
+    fn over(db: Db, path: &std::path::Path) -> Self {
+        Self {
+            db,
+            tip_note: path.join(TIP_NOTE),
+            lost_blocks: 0,
+        }
+    }
+
+    /// Compare the tip with the one the last run noted. The blocks left are
+    /// sound and the node fetches the others from its peers, so a loss does
+    /// not stop the start. It is the disk that needs a look.
+    fn count_lost_blocks(&mut self) -> std::io::Result<()> {
+        let noted = std::fs::read_to_string(&self.tip_note)
+            .ok()
+            .and_then(|note| note.parse::<u64>().ok());
+        let Some(noted) = noted else {
+            return Ok(());
+        };
+        let held = match self.get_last_hash()? {
+            Some(hash) => self.get_block(&hash)?.map(|block| block.index),
+            None => None,
+        };
+        // Heights start at 0, so a tip at `h` stands for `h + 1` blocks.
+        let blocks = |tip: Option<u64>| tip.map_or(0, |height| height.saturating_add(1));
+        self.lost_blocks = blocks(Some(noted)).saturating_sub(blocks(held));
+        if self.lost_blocks > 0 {
+            tracing::error!(
+                "the database lost its last {} blocks: the last run committed height {noted}, \
+                 and it now ends at {}. Records of it no longer read back, so check the disk. \
+                 The node fetches the blocks again from its peers",
+                self.lost_blocks,
+                held.map_or_else(|| "nothing".to_string(), |height| height.to_string()),
+            );
+        }
+        Ok(())
+    }
+
+    /// Blocks an earlier run committed and this one did not find, for the
+    /// `storage_lost_blocks` gauge.
+    #[must_use]
+    pub const fn lost_blocks(&self) -> u64 {
+        self.lost_blocks
+    }
+
+    /// Note `height` as the tip, after its commit is on the disk. The note
+    /// itself waits for no disk: one that is old or torn hides a loss and
+    /// never reports one that did not happen.
+    fn note_tip(&self, height: u64) {
+        if let Err(error) = std::fs::write(&self.tip_note, height.to_string()) {
+            tracing::warn!("cannot write {}: {error}", self.tip_note.display());
+        }
     }
 
     /// Approximate on-disk size of the sled database, for the
@@ -247,7 +301,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn apply_migrations(&self) -> std::io::Result<()> {
+    pub(crate) fn apply_migrations(&self) -> std::io::Result<()> {
         const CURRENT_SCHEMA_VERSION: u64 = 1;
         let current = self.schema_version()?;
         // An older binary must not open a newer database: it would decode
@@ -376,10 +430,18 @@ impl Storage {
         let partial = std::path::PathBuf::from(partial);
         // Never truncate an existing partial file or follow a pre-existing
         // symlink. A stale partial needs operator inspection before retrying.
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&partial)?;
+        //
+        // The database holds session secrets of the party store, so its copy
+        // is readable by this account alone, whatever the umask says. The
+        // link below names the same inode and keeps the mode.
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&partial)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
@@ -494,7 +556,7 @@ impl Storage {
             // Reopen races with it and flakes (tur13_5, 2026-07-18). The
             // Semantics are unchanged - the checks run on the freshly
             // Restored data exactly as `Storage::new` would run them.
-            let restored = Self { db };
+            let restored = Self::over(db, target_db_path);
             restored.apply_migrations()?;
             restored.recover_interrupted_commit()?;
             let errors = restored.check_integrity().map_err(std::io::Error::other)?;
@@ -507,57 +569,12 @@ impl Storage {
         }
         Ok(())
     }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn insert_block(&self, block: &Block) -> std::io::Result<()> {
-        let key = block.hash.clone();
-        let val = encode(block)?;
-        let height_key = format!("HEIGHT:{}", block.index);
-        let mut batch = sled::Batch::default();
-        batch.insert(key.as_bytes(), val.as_slice());
-        batch.insert(height_key.as_bytes(), block.hash.as_bytes());
-        self.db.apply_batch(batch)?;
-        self.db.flush()?;
-        Ok(())
-    }
 
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn commit_block(&self, block: &Block, state_root: &str) -> std::io::Result<()> {
-        let mut batch = sled::Batch::default();
-
-        let block_bytes = encode(block)?;
-        batch.insert(block.hash.as_bytes(), block_bytes.as_slice());
-
-        let height_key = format!("HEIGHT:{}", block.index);
-        batch.insert(height_key.as_bytes(), block.hash.as_bytes());
-
-        batch.insert(b"LAST", block.hash.as_bytes());
-
-        let state_key = format!("STATE_ROOT:{}", block.index);
-        batch.insert(state_key.as_bytes(), state_root.as_bytes());
-
-        batch.insert(b"CANONICAL_HEIGHT", block.index.to_string().as_bytes());
-
-        for tx in &block.transactions {
-            let tx_idx_key = format!("TX_IDX:{}", tx.hash);
-            batch.insert(tx_idx_key.as_bytes(), block.index.to_string().as_bytes());
-        }
-
-        self.db.apply_batch(batch)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn recover_interrupted_commit(&self) -> std::io::Result<()> {
+    pub(crate) fn recover_interrupted_commit(&self) -> std::io::Result<()> {
         if let Some(height_bytes) = self.db.get(b"IN_PROGRESS_HEIGHT")? {
             let height_str = from_utf8(&height_bytes)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -608,23 +625,7 @@ impl Storage {
                 batch.remove(b"CANONICAL_HEIGHT");
             }
 
-            // 4. Roll bridge state back to the previous durable tip.
-            // Durable commits store BRIDGE_STATE_AT:{h}. On interrupt at H we
-            // must not leave a newer BRIDGE_STATE than the restored tip (H-1).
-            batch.remove(format!("BRIDGE_STATE_AT:{height}").as_bytes());
-            if height > 0 {
-                let prev = height - 1;
-                let prev_key = format!("BRIDGE_STATE_AT:{prev}");
-                if let Some(prev_bridge) = self.db.get(prev_key.as_bytes())? {
-                    batch.insert(b"BRIDGE_STATE", prev_bridge);
-                } else {
-                    batch.remove(b"BRIDGE_STATE");
-                }
-            } else {
-                batch.remove(b"BRIDGE_STATE");
-            }
-
-            // 5. Remove the IN_PROGRESS_HEIGHT marker
+            // 4. Remove the IN_PROGRESS_HEIGHT marker
             batch.remove(b"IN_PROGRESS_HEIGHT");
 
             // Apply rollback batch atomically
@@ -641,8 +642,8 @@ impl Storage {
     /// The marker lets recovery delete a half written new height. The batch is
     /// atomic, so a commit that replaces a height that already holds a block
     /// leaves either the old rows or the new ones. A marker there would make
-    /// recovery delete the old, committed block, drop the tip to `height - 1`
-    /// and leave the account rows of `height` behind.
+    /// recovery delete the old, committed block and drop the tip to
+    /// `height - 1`.
     fn needs_progress_marker(&self, height: u64) -> std::io::Result<bool> {
         let height_key = format!("HEIGHT:{height}");
         Ok(self.db.get(height_key.as_bytes())?.is_none())
@@ -663,45 +664,96 @@ impl Storage {
         }
 
         let mut b = sled::Batch::default();
+        Self::stage_commit(&mut b, batch)?;
+        // The marker goes in the same batch that makes the height complete.
+        b.remove(b"IN_PROGRESS_HEIGHT");
 
-        // 1. Block
-        let block_bytes = encode(&batch.block)?;
-        b.insert(batch.block.hash.as_bytes(), block_bytes.as_slice());
+        // Apply batch atomically and flush
+        self.db.apply_batch(b)?;
+        self.db.flush()?;
+        self.note_tip(batch.block.index);
 
-        // 2. Height mapping
-        let height_key = format!("HEIGHT:{}", batch.block.index);
-        b.insert(height_key.as_bytes(), batch.block.hash.as_bytes());
+        Ok(())
+    }
 
-        // 3. LAST tip hash
+    /// Replace the end of the stored chain in one atomic write.
+    ///
+    /// `orphaned` are the blocks that leave, `adopted` the ones that take
+    /// their place below the new tip, and `tip` is the commit of the new tip.
+    ///
+    /// The rows used to be deleted block by block, each with its own flush,
+    /// before the new ones were written. A stop in between left `LAST` naming
+    /// a deleted block, and the next start found no chain and began a new one.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `std::io::Error` from the step that failed. The stored
+    /// chain is then the one it was before the call.
+    pub fn commit_reorg(
+        &self,
+        orphaned: &[Block],
+        adopted: &[Block],
+        tip: &DurableCommitBatch,
+    ) -> std::io::Result<()> {
+        let mut batch = sled::Batch::default();
+        for block in orphaned {
+            self.stage_block_removal(&mut batch, block.index)?;
+        }
+        // The removals come first: a row both forks own is written again.
+        for block in adopted {
+            Self::stage_block(&mut batch, block, &block.state_root)?;
+        }
+        Self::stage_commit(&mut batch, tip)?;
+        // A lower tip is noted first: a stop between the two writes would
+        // read as a loss otherwise.
+        let height = tip.block.index;
+        if orphaned.iter().any(|block| block.index > height) {
+            self.note_tip(height);
+        }
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        self.note_tip(height);
+        Ok(())
+    }
+
+    /// Stage the rows a block owns: its record, its height index, its state
+    /// root and its transaction index.
+    fn stage_block(b: &mut sled::Batch, block: &Block, state_root: &str) -> std::io::Result<()> {
+        b.insert(block.hash.as_bytes(), encode(block)?);
+        let height = block.index.to_string();
+        b.insert(format!("HEIGHT:{height}").as_bytes(), block.hash.as_bytes());
+        b.insert(
+            format!("STATE_ROOT:{height}").as_bytes(),
+            state_root.as_bytes(),
+        );
+        for tx in &block.transactions {
+            b.insert(format!("TX_IDX:{}", tx.hash).as_bytes(), height.as_bytes());
+        }
+        Ok(())
+    }
+
+    /// Stage every row a commit writes: the block, the tip markers, the
+    /// certificate and the checkpoint headers. The state itself is not in the
+    /// store: a start takes it from a snapshot file and replays the rest.
+    fn stage_commit(b: &mut sled::Batch, batch: &DurableCommitBatch) -> std::io::Result<()> {
+        // 1. Block, height mapping, state root and transaction indexes
+        Self::stage_block(b, &batch.block, &batch.state_root)?;
+
+        // 2. The tip and its height
         b.insert(b"LAST", batch.block.hash.as_bytes());
-
-        // 4. State root
-        let state_key = format!("STATE_ROOT:{}", batch.block.index);
-        b.insert(state_key.as_bytes(), batch.state_root.as_bytes());
-
-        // 5. Canonical height
         b.insert(
             b"CANONICAL_HEIGHT",
             batch.block.index.to_string().as_bytes(),
         );
 
-        // 6. Transaction indexes
-        for tx in &batch.block.transactions {
-            let tx_idx_key = format!("TX_IDX:{}", tx.hash);
-            b.insert(
-                tx_idx_key.as_bytes(),
-                batch.block.index.to_string().as_bytes(),
-            );
-        }
-
-        // 7. Finality Certificate
+        // 3. Finality Certificate
         if let Some(ref cert) = batch.finality_cert {
             let cert_key = format!("FINALITY_CERT:{}", batch.block.index);
             let cert_val = encode(cert)?;
             b.insert(cert_key.as_bytes(), cert_val.as_slice());
         }
 
-        // 8. Global headers
+        // 4. Global headers
         for header in &batch.global_headers {
             let key = format!("GLOBAL_HEADER:{}", header.global_height);
             let hash_key = format!("GLOBAL_HEADER_HASH:{}", header.calculate_hash());
@@ -716,35 +768,6 @@ impl Storage {
                 header.global_height.to_string().as_bytes(),
             );
         }
-
-        // 9. Bridge state. Every durable height gets a snapshot: a commit
-        // that carries no new bridge state carries the live one forward, so
-        // that a rollback from the next height finds the state that was valid
-        // here. Without it, an interrupted commit at H+1 read the missing
-        // `BRIDGE_STATE_AT:H` as "no bridge state" and deleted the live
-        // `BRIDGE_STATE` that a commit at H had never touched.
-        let at = format!("BRIDGE_STATE_AT:{}", batch.block.index);
-        if let Some(ref bridge_state) = batch.bridge_state {
-            let val = encode(bridge_state)?;
-            b.insert(b"BRIDGE_STATE", val.as_slice());
-            b.insert(at.as_bytes(), val.as_slice());
-        } else if let Some(live) = self.db.get(b"BRIDGE_STATE")? {
-            b.insert(at.as_bytes(), live);
-        }
-
-        // 10. Accounts
-        for (pubkey, account) in &batch.accounts {
-            let key = format!("ACCT:{pubkey}");
-            let val = encode(account)?;
-            b.insert(key.as_bytes(), val.as_slice());
-        }
-
-        // 11. Remove IN_PROGRESS_HEIGHT marker
-        b.remove(b"IN_PROGRESS_HEIGHT");
-
-        // Apply batch atomically and flush
-        self.db.apply_batch(b)?;
-        self.db.flush()?;
 
         Ok(())
     }
@@ -761,11 +784,13 @@ impl Storage {
             Ok(None)
         }
     }
+    /// This function is exposed for the tests in `src/tests/hardening.rs`.
+    ///
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn get_block_by_height(&self, height: u64) -> std::io::Result<Option<Block>> {
+    fn get_block_by_height(&self, height: u64) -> std::io::Result<Option<Block>> {
         let height_key = format!("HEIGHT:{height}");
         if let Some(hash_bytes) = self.db.get(height_key.as_bytes())? {
             let hash = from_utf8(&hash_bytes)
@@ -780,7 +805,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn get_canonical_height(&self) -> std::io::Result<u64> {
+    fn get_canonical_height(&self) -> std::io::Result<u64> {
         if let Some(val) = self.db.get("CANONICAL_HEIGHT")? {
             let s = from_utf8(&val)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -838,36 +863,120 @@ impl Storage {
             .is_some())
     }
 
-    /// Deletes the stored block at `height` and its index entry.
+    /// The height through which block bodies were pruned. `0` is none: the
+    /// genesis block is always kept whole.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if deleting from the database fails.
-    pub fn delete_block(&self, height: u64) -> std::io::Result<()> {
-        let key = format!("HEIGHT:{height}");
-        if let Some(hash_val) = self.db.get(key.as_bytes())? {
+    /// The row cannot be read, or holds something else than a height.
+    pub fn bodies_pruned_through(&self) -> std::io::Result<u64> {
+        let Some(row) = self.db.get(BODIES_PRUNED_THROUGH)? else {
+            return Ok(0);
+        };
+        let text =
+            from_utf8(&row).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        text.parse().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("BODIES_PRUNED_THROUGH holds {text:?}, not a height: {e}"),
+            )
+        })
+    }
+
+    /// Drop the bodies of the blocks up to and including `through` and keep
+    /// their headers. Returns how many blocks were reduced now.
+    ///
+    /// The records used to be deleted whole. `load_chain` then found a chain
+    /// that does not begin at genesis, and a node that had pruned once never
+    /// started again. A header keeps its hash and its place, so the chain
+    /// still links back to genesis; what a pruned node gives up is the
+    /// transactions, their index rows and the certificates of those heights.
+    /// The caller decides how far, and only behind a state snapshot a start
+    /// can use.
+    ///
+    /// The work goes in steps, each one atomic with the height it reached: a
+    /// stop in between leaves a shorter pruned range, never half a block.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `std::io::Error` from the read, the encode or the write. A
+    /// height with no stored block is an error, not something to skip.
+    pub fn prune_block_bodies(&self, through: u64) -> std::io::Result<u64> {
+        let first = self.bodies_pruned_through()?;
+        let mut done = first;
+        while done < through {
+            let last = done.saturating_add(BODY_PRUNE_STEP).min(through);
             let mut batch = sled::Batch::default();
-            // The index rows of this block go with it. A row that already
-            // points at another height was rewritten by a later block and
-            // stays.
-            let hash = from_utf8(&hash_val)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            if let Some(block) = self.get_block(hash)? {
-                for tx in &block.transactions {
-                    if self.get_tx_block_height(&tx.hash)? == Some(height) {
-                        batch.remove(format!("TX_IDX:{}", tx.hash).as_bytes());
-                    }
-                }
+            for height in done.saturating_add(1)..=last {
+                self.stage_body_removal(&mut batch, height)?;
             }
-            batch.remove(&hash_val);
-            batch.remove(key.as_bytes());
-            batch.remove(format!("STATE_ROOT:{height}").as_bytes());
-            batch.remove(format!("FINALITY_CERT:{height}").as_bytes());
-            batch.remove(format!("LDF_CERT:{height}").as_bytes());
-            batch.remove(format!("WITNESS_PRUNED:{height}").as_bytes());
+            batch.insert(BODIES_PRUNED_THROUGH, last.to_string().as_bytes());
             self.db.apply_batch(batch)?;
+            done = last;
+        }
+        if done > first {
             self.db.flush()?;
         }
+        Ok(done - first)
+    }
+
+    /// Stage the rewrite of the block at `height` as its header, and the
+    /// removal of the rows that described its body.
+    fn stage_body_removal(&self, batch: &mut sled::Batch, height: u64) -> std::io::Result<()> {
+        let mut block = self.get_block_by_height(height)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no block is stored at height {height}, so its body cannot be pruned"),
+            )
+        })?;
+        for tx in &block.transactions {
+            if self.get_tx_block_height(&tx.hash)? == Some(height) {
+                batch.remove(format!("TX_IDX:{}", tx.hash).as_bytes());
+            }
+        }
+        block.strip_body();
+        batch.insert(block.hash.as_bytes(), encode(&block)?);
+        batch.remove(format!("LDF_CERT:{height}").as_bytes());
+        batch.remove(format!("LANE_ROTATION:{height}").as_bytes());
+        batch.remove(format!("WITNESS_PRUNED:{height}").as_bytes());
+        Ok(())
+    }
+
+    /// Remove every row the block at `height` owns, which leaves a gap: the
+    /// tests of the damage reports need one.
+    #[cfg(test)]
+    fn delete_block(&self, height: u64) -> std::io::Result<()> {
+        let mut batch = sled::Batch::default();
+        self.stage_block_removal(&mut batch, height)?;
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    /// Stage the removal of every row the block at `height` owns.
+    fn stage_block_removal(&self, batch: &mut sled::Batch, height: u64) -> std::io::Result<()> {
+        let key = format!("HEIGHT:{height}");
+        let Some(hash_val) = self.db.get(key.as_bytes())? else {
+            return Ok(());
+        };
+        // The index rows of this block go with it. A row that already points
+        // at another height was rewritten by a later block and stays.
+        let hash = from_utf8(&hash_val)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if let Some(block) = self.get_block(hash)? {
+            for tx in &block.transactions {
+                if self.get_tx_block_height(&tx.hash)? == Some(height) {
+                    batch.remove(format!("TX_IDX:{}", tx.hash).as_bytes());
+                }
+            }
+        }
+        batch.remove(&hash_val);
+        batch.remove(key.as_bytes());
+        batch.remove(format!("STATE_ROOT:{height}").as_bytes());
+        batch.remove(format!("FINALITY_CERT:{height}").as_bytes());
+        batch.remove(format!("LDF_CERT:{height}").as_bytes());
+        batch.remove(format!("LANE_ROTATION:{height}").as_bytes());
+        batch.remove(format!("WITNESS_PRUNED:{height}").as_bytes());
         Ok(())
     }
     /// Persist a verified LDF certificate under its checkpoint height.
@@ -939,6 +1048,79 @@ impl Storage {
         self.db.flush()?;
         Ok(())
     }
+    /// Persist a lane set under its root: what the certificates it signed
+    /// are checked against by a client that comes later. A set already held is
+    /// not written again.
+    ///
+    /// # Errors
+    ///
+    /// The set does not encode, or the database error.
+    pub fn save_lane_set(
+        &self,
+        set: &crate::consensus::ldf::lanes::LaneSet,
+    ) -> std::io::Result<()> {
+        let key = format!("LANE_SET:{}", hex::encode(set.root()));
+        if !self.db.contains_key(key.as_bytes())? {
+            self.db.insert(key.as_bytes(), encode(set)?)?;
+        }
+        Ok(())
+    }
+
+    /// The stored lane set with this root, if any.
+    ///
+    /// # Errors
+    ///
+    /// A row that does not decode or is another set.
+    pub fn get_lane_set(
+        &self,
+        root: &[u8; 32],
+    ) -> std::io::Result<Option<crate::consensus::ldf::lanes::LaneSet>> {
+        let key = format!("LANE_SET:{}", hex::encode(root));
+        let Some(row) = self.db.get(key.as_bytes())? else {
+            return Ok(None);
+        };
+        let set: crate::consensus::ldf::lanes::LaneSet = decode(&row)?;
+        if set.root() != *root {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stored lane set has another root",
+            ));
+        }
+        Ok(Some(set))
+    }
+
+    /// Persist the next lane sets the checkpoint block at `height` committed.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub fn save_lane_rotation(
+        &self,
+        height: u64,
+        rotation: &crate::chain::client_proofs::LaneRotation,
+    ) -> std::io::Result<()> {
+        let key = format!("LANE_ROTATION:{height}");
+        self.db.insert(key.as_bytes(), encode(rotation)?)?;
+        Ok(())
+    }
+
+    /// The stored rotation of the checkpoint block at `height`, if any. The
+    /// caller checks it against the root the block commits.
+    ///
+    /// # Errors
+    ///
+    /// A row that does not decode.
+    pub fn get_lane_rotation(
+        &self,
+        height: u64,
+    ) -> std::io::Result<Option<crate::chain::client_proofs::LaneRotation>> {
+        let key = format!("LANE_ROTATION:{height}");
+        self.db
+            .get(key.as_bytes())?
+            .map(|row| decode(&row))
+            .transpose()
+    }
+
     /// Persist the validator set for `epoch`.
     ///
     /// `Blockchain::validator_snapshots` keeps the last 100 epochs in memory
@@ -1051,16 +1233,6 @@ impl Storage {
         self.db.flush()?;
         Ok(())
     }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_canonical_height(&self, height: u64) -> std::io::Result<()> {
-        self.db
-            .insert("CANONICAL_HEIGHT", height.to_string().as_bytes())?;
-        self.db.flush()?;
-        Ok(())
-    }
 
     pub(crate) fn save_round_price_sightings(
         &self,
@@ -1077,112 +1249,6 @@ impl Storage {
             Some(bytes) => decode(&bytes),
             None => Ok(Vec::new()),
         }
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_state_root(&self, height: u64, state_root: &str) -> std::io::Result<()> {
-        let key = format!("STATE_ROOT:{height}");
-        self.db.insert(key.as_bytes(), state_root.as_bytes())?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_consensus_domain(&self, domain: &ConsensusDomain) -> std::io::Result<()> {
-        let key = format!("DOMAIN:{}", domain.id);
-        let val = encode(domain)?;
-        self.db.insert(key.as_bytes(), val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_consensus_domains(&self) -> std::io::Result<Vec<ConsensusDomain>> {
-        let mut domains: Vec<ConsensusDomain> = Vec::new();
-        for item in self.db.scan_prefix(b"DOMAIN:") {
-            let (_key, val) = item?;
-            let domain = decode::<ConsensusDomain>(&val).or_else(|_| {
-                bincode::deserialize::<LegacyConsensusDomainV1>(&val)
-                    .map(ConsensusDomain::from)
-                    .map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-                    })
-            })?;
-            domains.push(domain);
-        }
-        domains.sort_by_key(|domain| domain.id);
-        Ok(domains)
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_domain_commitment(&self, commitment: &DomainCommitment) -> std::io::Result<()> {
-        let key = format!(
-            "DOMAIN_COMMITMENT:{}:{}:{}",
-            commitment.domain_id, commitment.domain_height, commitment.sequence
-        );
-        let val = encode(commitment)?;
-        self.db.insert(key.as_bytes(), val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_domain_commitment_batch(
-        &self,
-        commitment: &DomainCommitment,
-        domains: &[ConsensusDomain],
-    ) -> std::io::Result<()> {
-        let commitment_key = format!(
-            "DOMAIN_COMMITMENT:{}:{}:{}",
-            commitment.domain_id, commitment.domain_height, commitment.sequence
-        );
-        let commitment_val = encode(commitment)?;
-        let mut batch = sled::Batch::default();
-        batch.insert(commitment_key.as_bytes(), commitment_val.as_slice());
-
-        for domain in domains {
-            let domain_key = format!("DOMAIN:{}", domain.id);
-            let domain_val = encode(domain)?;
-            batch.insert(domain_key.as_bytes(), domain_val.as_slice());
-        }
-
-        self.db.apply_batch(batch)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_domain_commitments(&self) -> std::io::Result<Vec<DomainCommitment>> {
-        let mut commitments: Vec<DomainCommitment> = Vec::new();
-        for item in self.db.scan_prefix(b"DOMAIN_COMMITMENT:") {
-            let (_key, val) = item?;
-            commitments.push(decode(&val)?);
-        }
-        commitments.sort_by_key(|commitment| {
-            (
-                commitment.domain_id,
-                commitment.domain_height,
-                commitment.sequence,
-            )
-        });
-        Ok(commitments)
     }
 
     /// # Errors
@@ -1206,6 +1272,41 @@ impl Storage {
         );
         self.db.apply_batch(batch)?;
         self.db.flush()?;
+        Ok(())
+    }
+
+    /// Remove persisted global headers with `global_height >= from_height` when
+    /// a chain reorganization replaces or truncates uncommitted checkpoint
+    /// headers.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `std::io::Error` from the underlying store.
+    pub fn prune_global_headers_from(&self, from_height: u64) -> std::io::Result<()> {
+        let mut batch = sled::Batch::default();
+        let mut removed_any = false;
+        let mut max_kept: Option<u64> = None;
+        for item in self.db.scan_prefix(b"GLOBAL_HEADER:") {
+            let (key, val) = item?;
+            let header: GlobalBlockHeader = decode(&val)?;
+            if header.global_height >= from_height {
+                let hash_key = format!("GLOBAL_HEADER_HASH:{}", header.calculate_hash());
+                batch.remove(key.as_ref());
+                batch.remove(hash_key.as_bytes());
+                removed_any = true;
+            } else {
+                max_kept =
+                    Some(max_kept.map_or(header.global_height, |m| m.max(header.global_height)));
+            }
+        }
+        if removed_any {
+            match max_kept {
+                Some(h) => batch.insert(b"LAST_GLOBAL_HEIGHT", h.to_string().as_bytes()),
+                None => batch.remove(b"LAST_GLOBAL_HEIGHT"),
+            }
+            self.db.apply_batch(batch)?;
+            self.db.flush()?;
+        }
         Ok(())
     }
 
@@ -1318,158 +1419,6 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_bridge_state(&self, bridge_state: &BridgeState) -> std::io::Result<()> {
-        let val = encode(bridge_state)?;
-        self.db.insert(b"BRIDGE_STATE", val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_bridge_state(&self) -> std::io::Result<Option<BridgeState>> {
-        if let Some(val) = self.db.get(b"BRIDGE_STATE")? {
-            // One shape only. Two shorter shapes used to be accepted here
-            // and filled in with empty maps: one without the settled queue,
-            // one without the replay heights as well. Both maps feed a
-            // committed root (`bridge_state_root`, `replay_nonce_root`), so
-            // a node that loaded a shorter row committed roots its peers
-            // could not reproduce. A row this shape does not decode is
-            // reported, not repaired.
-            let decoded = decode::<BridgeState>(&val).map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "BRIDGE_STATE row does not decode as the current BridgeState shape; \
-                         a row from an older build cannot be loaded without changing the \
-                         committed bridge and replay roots, so it is refused: {error}"
-                    ),
-                )
-            })?;
-            Ok(Some(decoded))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_universal_relayer(
-        &self,
-        relayer: &crate::cross_domain::relayer::UniversalRelayer,
-    ) -> std::io::Result<()> {
-        let val = encode(relayer)?;
-        self.db.insert(b"UNIVERSAL_RELAYER", val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_universal_relayer(
-        &self,
-    ) -> std::io::Result<Option<crate::cross_domain::relayer::UniversalRelayer>> {
-        if let Some(val) = self.db.get(b"UNIVERSAL_RELAYER")? {
-            let decoded = decode(&val)?;
-            Ok(Some(decoded))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_external_intake(
-        &self,
-        intake: &crate::cross_domain::external::IntakeState,
-    ) -> std::io::Result<()> {
-        let val = encode(intake)?;
-        self.db.insert(b"EXTERNAL_INTAKE", val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_external_intake(
-        &self,
-    ) -> std::io::Result<Option<crate::cross_domain::external::IntakeState>> {
-        if let Some(val) = self.db.get(b"EXTERNAL_INTAKE")? {
-            let decoded = decode(&val)?;
-            Ok(Some(decoded))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_proof_claim_registry(
-        &self,
-        registry: &crate::prover::ProofClaimRegistry,
-    ) -> std::io::Result<()> {
-        let val = encode(registry)?;
-        self.db.insert(b"PROOF_CLAIM_REGISTRY", val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_proof_claim_registry(
-        &self,
-    ) -> std::io::Result<Option<crate::prover::ProofClaimRegistry>> {
-        if let Some(val) = self.db.get(b"PROOF_CLAIM_REGISTRY")? {
-            let decoded = decode(&val)?;
-            Ok(Some(decoded))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_cross_domain_message(&self, message: &CrossDomainMessage) -> std::io::Result<()> {
-        let key = format!("XDOMAIN_MSG:{}", hex::encode(message.message_id));
-        let val = encode(message)?;
-        self.db.insert(key.as_bytes(), val)?;
-        self.db.flush()?;
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_cross_domain_messages(&self) -> std::io::Result<Vec<CrossDomainMessage>> {
-        let mut messages: Vec<CrossDomainMessage> = Vec::new();
-        for item in self.db.scan_prefix(b"XDOMAIN_MSG:") {
-            let (_key, val) = item?;
-            messages.push(decode(&val)?);
-        }
-        Ok(messages)
-    }
-
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
     pub fn get_state_root(&self, height: u64) -> std::io::Result<Option<String>> {
         let key = format!("STATE_ROOT:{height}");
         if let Some(val) = self.db.get(key.as_bytes())? {
@@ -1485,16 +1434,7 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_last_hash(&self, hash: &str) -> std::io::Result<()> {
-        self.db.insert("LAST", hash.as_bytes())?;
-        self.db.flush()?;
-        Ok(())
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn get_last_hash(&self) -> std::io::Result<Option<String>> {
+    fn get_last_hash(&self) -> std::io::Result<Option<String>> {
         if let Some(val) = self.db.get("LAST")? {
             let hash = from_utf8(&val)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
@@ -1537,7 +1477,17 @@ impl Storage {
     /// conditions.
     pub fn load_chain(&self) -> std::io::Result<Vec<Block>> {
         let mut chain: Vec<Block> = Vec::new();
-        if let Some(mut current_hash) = self.get_last_hash()? {
+        let last_hash = self.get_last_hash()?;
+        // A store that recorded a height and names no tip is damaged, not new.
+        // Read as an empty chain, it made the caller write a new genesis over
+        // the blocks it still holds.
+        if last_hash.is_none() && self.db.get(b"CANONICAL_HEIGHT")?.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the store has a canonical height but names no tip block",
+            ));
+        }
+        if let Some(mut current_hash) = last_hash {
             // A read error is not the end of the chain. `while let Ok(Some)`
             // ended the walk on `Err` the same way as on `Ok(None)`, so one
             // unreadable record brought the node up on a silently short chain.
@@ -1548,6 +1498,15 @@ impl Storage {
                     break;
                 }
                 current_hash = block.previous_hash;
+            }
+            // The first record the walk asks for is the tip's own. Without it
+            // the store holds a chain nobody can read, which is not the same
+            // as holding none.
+            if chain.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("the tip block {current_hash} is named but its record is missing"),
+                ));
             }
             // The walk ends at a missing parent. On a pruned node the heights
             // below the oldest kept block are gone too, so that is the end of
@@ -1579,16 +1538,6 @@ impl Storage {
     ///
     /// Propagates `std::io::Error` from the step that failed; its variants name the refused
     /// conditions.
-    pub fn save_tx_index(&self, tx_hash: &str, block_height: u64) -> std::io::Result<()> {
-        let key = format!("TX_IDX:{tx_hash}");
-        self.db
-            .insert(key.as_bytes(), block_height.to_string().as_bytes())?;
-        Ok(())
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
     pub fn get_tx_block_height(&self, tx_hash: &str) -> std::io::Result<Option<u64>> {
         let key = format!("TX_IDX:{tx_hash}");
         if let Some(val) = self.db.get(key.as_bytes())? {
@@ -1605,45 +1554,6 @@ impl Storage {
         } else {
             Ok(None)
         }
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn delete_tx_index(&self, tx_hash: &str) -> std::io::Result<()> {
-        let key = format!("TX_IDX:{tx_hash}");
-        self.db.remove(key.as_bytes())?;
-        Ok(())
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn save_account(&self, pubkey: &Address, account: &Account) -> std::io::Result<()> {
-        let key = format!("ACCT:{pubkey}");
-        let val = encode(account)?;
-        self.db.insert(key.as_bytes(), val)?;
-        Ok(())
-    }
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn load_all_accounts(
-        &self,
-    ) -> std::io::Result<std::collections::HashMap<Address, Account>> {
-        let mut accounts = std::collections::HashMap::new();
-        for item in self.db.scan_prefix(b"ACCT:") {
-            let (key, val) = item?;
-            let key_str = from_utf8(&key)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let pubkey_str = key_str.strip_prefix("ACCT:").unwrap_or(key_str);
-            let pubkey = Address::from_hex(pubkey_str)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let account: Account = decode(&val)?;
-            accounts.insert(pubkey, account);
-        }
-        Ok(accounts)
     }
     /// # Errors
     ///
@@ -1837,7 +1747,29 @@ impl Storage {
     /// Propagates `String` from the step that failed; its variants name the refused conditions.
     pub fn check_integrity(&self) -> Result<Vec<String>, String> {
         let mut errors = Vec::new();
-        let height = self.get_canonical_height().map_err(|e| e.to_string())?;
+        // The audit reads up to the higher of the tip and the canonical
+        // height. The canonical height alone is not enough: an older build
+        // also wrote the finalized height there, and a repair left it at 0,
+        // so the audit passed without reading a single block above it.
+        let mut height = self.get_canonical_height().map_err(|e| e.to_string())?;
+        if let Some(last_hash) = self.get_last_hash().map_err(|e| e.to_string())? {
+            match self.get_block(&last_hash) {
+                Ok(Some(tip)) => {
+                    height = height.max(tip.index);
+                    if !matches!(
+                        self.get_block_by_height(tip.index),
+                        Ok(Some(indexed)) if indexed.hash == last_hash
+                    ) {
+                        errors.push(format!(
+                            "Tip {last_hash}: height {} does not lead back to it",
+                            tip.index
+                        ));
+                    }
+                }
+                Ok(None) => errors.push(format!("Tip {last_hash}: record is missing")),
+                Err(e) => errors.push(format!("Tip {last_hash}: read error: {e}")),
+            }
+        }
 
         info!("Starting integrity audit up to height {height}");
 
@@ -1889,6 +1821,11 @@ impl Storage {
     /// # Errors
     ///
     /// Propagates `String` from the step that failed; its variants name the refused conditions.
+    ///
+    /// The rows are written in one batch after the whole walk succeeded, so a
+    /// chain with a gap leaves the indexes as they were. The canonical height
+    /// is the tip's: it used to be set to 0 when the walk reached genesis,
+    /// after which `--check-db` audited one block and reported success.
     pub fn repair_index(&self) -> Result<(), String> {
         tracing::info!("Starting database index repair...");
         let last_hash = match self.get_last_hash() {
@@ -1896,6 +1833,7 @@ impl Storage {
             _ => return Err("Cannot repair: No tip found in DB".into()),
         };
 
+        let mut rows = sled::Batch::default();
         let mut current_hash = last_hash;
         let mut count = 0;
         let mut child_index: Option<u64> = None;
@@ -1906,34 +1844,20 @@ impl Storage {
                 .ok_or_else(|| format!("Cannot repair: block {current_hash} is missing"))?;
             Self::check_walk_step(&current_hash, &block, child_index)
                 .map_err(|e| format!("Cannot repair: {e}"))?;
-            child_index = Some(block.index);
-            let height_key = format!("HEIGHT:{}", block.index);
-            self.db
-                .insert(height_key.as_bytes(), block.hash.as_bytes())
-                .map_err(|e| e.to_string())?;
-
-            let state_key = format!("STATE_ROOT:{}", block.index);
-            self.db
-                .insert(state_key.as_bytes(), block.state_root.as_bytes())
-                .map_err(|e| e.to_string())?;
-
-            for tx in &block.transactions {
-                let tx_idx_key = format!("TX_IDX:{}", tx.hash);
-                self.db
-                    .insert(tx_idx_key.as_bytes(), block.index.to_string().as_bytes())
+            if child_index.is_none() {
+                rows.insert(b"CANONICAL_HEIGHT", block.index.to_string().as_bytes());
+                self.stage_rows_above_tip_removal(&mut rows, block.index)
                     .map_err(|e| e.to_string())?;
             }
-
-            if block.index == 0 {
-                self.db
-                    .insert(b"CANONICAL_HEIGHT", b"0")
-                    .map_err(|e| e.to_string())?;
-            } else {
-                let current_canonical = self.get_canonical_height().unwrap_or(0);
-                if block.index > current_canonical {
-                    self.save_canonical_height(block.index)
-                        .map_err(|e| e.to_string())?;
-                }
+            child_index = Some(block.index);
+            let height = block.index.to_string();
+            rows.insert(format!("HEIGHT:{height}").as_bytes(), block.hash.as_bytes());
+            rows.insert(
+                format!("STATE_ROOT:{height}").as_bytes(),
+                block.state_root.as_bytes(),
+            );
+            for tx in &block.transactions {
+                rows.insert(format!("TX_IDX:{}", tx.hash).as_bytes(), height.as_bytes());
             }
 
             count += 1;
@@ -1942,58 +1866,35 @@ impl Storage {
             }
             current_hash = block.previous_hash;
         }
+        self.db.apply_batch(rows).map_err(|e| e.to_string())?;
+        // The caller may leave through `std::process::exit`, which runs no
+        // destructor: without this flush the repair could stay in memory.
+        self.db.flush().map_err(|e| e.to_string())?;
         tracing::info!("Repair complete. Re-indexed {count} blocks");
         Ok(())
     }
 
-    fn content_key(cid: &crate::bud::ContentId) -> String {
-        format!("CONTENT:{}", hex::encode(cid.digest))
-    }
-
-    /// Store raw content bytes by their canonical `ContentId`.
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    pub fn put_content(&self, cid: &crate::bud::ContentId, bytes: &[u8]) -> std::io::Result<()> {
-        let expected = crate::bud::ContentId::public(bytes);
-        if &expected != cid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "content bytes do not match ContentId",
-            ));
+    /// Stage the removal of height rows above the tip. Such a row names a
+    /// block of a fork this store left, and a lookup by height would answer
+    /// with it.
+    fn stage_rows_above_tip_removal(
+        &self,
+        rows: &mut sled::Batch,
+        tip_index: u64,
+    ) -> std::io::Result<()> {
+        for prefix in [&b"HEIGHT:"[..], &b"STATE_ROOT:"[..]] {
+            for key in self.db.scan_prefix(prefix).keys() {
+                let key = key?;
+                let height = key
+                    .strip_prefix(prefix)
+                    .and_then(|digits| from_utf8(digits).ok())
+                    .and_then(|digits| digits.parse::<u64>().ok());
+                if height.is_some_and(|height| height > tip_index) {
+                    rows.remove(key);
+                }
+            }
         }
-        self.db.insert(Self::content_key(cid).as_bytes(), bytes)?;
-        self.db.flush()?;
         Ok(())
-    }
-
-    /// Retrieve raw content bytes by `ContentId`.
-    /// # Errors
-    ///
-    /// Propagates `std::io::Error` from the step that failed; its variants name the refused
-    /// conditions.
-    #[cfg(test)]
-    pub(crate) fn get_content(&self, cid: &crate::bud::ContentId) -> std::io::Result<Vec<u8>> {
-        let bytes = self
-            .db
-            .get(Self::content_key(cid).as_bytes())?
-            .map(|value| value.to_vec())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("content {cid} not found"),
-                )
-            })?;
-        // The row is addressed by its hash; a row that no longer hashes to its
-        // key is damage and must not be served as that content.
-        if &crate::bud::ContentId::public(&bytes) != cid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("content {cid} does not match its stored bytes"),
-            ));
-        }
-        Ok(bytes)
     }
 
     const fn bud_symbol_object_prefix(object: &[u8; 32]) -> [u8; BUD_SYMBOL_OBJECT_END] {
@@ -2027,6 +1928,35 @@ impl Storage {
         key
     }
 
+    /// The held-symbol index row of a symbol key: the same key under
+    /// [`BUD_ESI_PREFIX`].
+    fn bud_esi_key(symbol_key: &[u8]) -> Vec<u8> {
+        let mut key = symbol_key.to_vec();
+        if let Some(tag) = key.get_mut(..BUD_ESI_PREFIX.len()) {
+            tag.copy_from_slice(BUD_ESI_PREFIX);
+        }
+        key
+    }
+
+    /// Build the held-symbol index once for a database written before it
+    /// existed, so a node that restarts on such a database still knows which
+    /// symbols it keeps. Runs one full pass over the symbol keys, then marks
+    /// the index complete; later opens skip it.
+    fn backfill_bud_esi_index(&self) -> std::io::Result<()> {
+        if self.db.get(BUD_ESI_INDEX_MARKER)?.is_some() {
+            return Ok(());
+        }
+        let mut batch = sled::Batch::default();
+        for row in self.db.scan_prefix(BUD_SYMBOL_PREFIX) {
+            let (key, _) = row?;
+            batch.insert(Self::bud_esi_key(&key), sled::IVec::default());
+        }
+        batch.insert(BUD_ESI_INDEX_MARKER, sled::IVec::default());
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
     /// Persist B.U.D. verified symbol items (`VerifiedSymbolItem`) atomically under
     /// `(object, holder, segment, esi)` for node-local retrieval across restarts.
     ///
@@ -2047,6 +1977,7 @@ impl Storage {
         for item in items {
             let key = Self::bud_symbol_key(object, holder, segment, item.symbol.esi);
             let encoded = encode(item)?;
+            batch.insert(Self::bud_esi_key(&key), sled::IVec::default());
             batch.insert(key.as_slice(), encoded);
         }
         self.db.apply_batch(batch)?;
@@ -2085,6 +2016,46 @@ impl Storage {
         Ok(out)
     }
 
+    /// The ESIs of `first_esi ..= last_esi` stored for `(holder, object,
+    /// segment)`, read from the held-symbol index: no symbol row is read, so
+    /// no item is loaded, decoded or checked.
+    /// For a node asking which symbols of its own share it keeps; anything
+    /// served to a reader goes through [`Self::get_bud_verified_symbols`]
+    /// and is verified again.
+    ///
+    /// # Errors
+    ///
+    /// `sled` I/O errors.
+    pub fn bud_symbol_esis(
+        &self,
+        holder: &[u8; 32],
+        object: &[u8; 32],
+        segment: u64,
+        first_esi: u32,
+        last_esi: u32,
+    ) -> std::io::Result<Vec<u32>> {
+        if last_esi < first_esi {
+            return Ok(Vec::new());
+        }
+        let start = Self::bud_esi_key(&Self::bud_symbol_key(object, holder, segment, first_esi));
+        let end = Self::bud_esi_key(&Self::bud_symbol_key(object, holder, segment, last_esi));
+        let mut out = Vec::new();
+        for row in self.db.range(start.as_slice()..=end.as_slice()) {
+            let (key, _) = row?;
+            let tail: [u8; 4] = key
+                .get(BUD_SYMBOL_KEY_LEN - 4..BUD_SYMBOL_KEY_LEN)
+                .and_then(|t| t.try_into().ok())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "B.U.D. symbol key of the wrong length",
+                    )
+                })?;
+            out.push(u32::from_be_bytes(tail));
+        }
+        Ok(out)
+    }
+
     /// Delete all locally persisted B.U.D. symbols for `object` (for example after
     /// tombstone/expiry cleanup) and return the number of keys removed.
     ///
@@ -2097,6 +2068,7 @@ impl Storage {
         let mut deleted = 0usize;
         for row in self.db.scan_prefix(prefix) {
             let (key, _) = row?;
+            batch.remove(Self::bud_esi_key(&key));
             batch.remove(key);
             deleted = deleted.saturating_add(1);
         }
@@ -2133,287 +2105,6 @@ impl Storage {
     }
 }
 
-impl BlockchainStorage for Storage {
-    fn insert_block(&self, block: &Block) -> std::io::Result<()> {
-        Self::insert_block(self, block)
-    }
-
-    fn commit_block(&self, block: &Block, state_root: &str) -> std::io::Result<()> {
-        Self::commit_block(self, block, state_root)
-    }
-
-    fn get_block(&self, hash: &str) -> std::io::Result<Option<Block>> {
-        Self::get_block(self, hash)
-    }
-
-    fn get_block_by_height(&self, height: u64) -> std::io::Result<Option<Block>> {
-        Self::get_block_by_height(self, height)
-    }
-
-    fn get_canonical_height(&self) -> std::io::Result<u64> {
-        Self::get_canonical_height(self)
-    }
-
-    fn save_canonical_height(&self, height: u64) -> std::io::Result<()> {
-        Self::save_canonical_height(self, height)
-    }
-
-    fn save_state_root(&self, height: u64, state_root: &str) -> std::io::Result<()> {
-        Self::save_state_root(self, height, state_root)
-    }
-
-    fn get_state_root(&self, height: u64) -> std::io::Result<Option<String>> {
-        Self::get_state_root(self, height)
-    }
-
-    fn save_last_hash(&self, hash: &str) -> std::io::Result<()> {
-        Self::save_last_hash(self, hash)
-    }
-
-    fn get_last_hash(&self) -> std::io::Result<Option<String>> {
-        Self::get_last_hash(self)
-    }
-
-    fn load_chain(&self) -> std::io::Result<Vec<Block>> {
-        Self::load_chain(self)
-    }
-
-    fn delete_block(&self, height: u64) -> std::io::Result<()> {
-        Self::delete_block(self, height)
-    }
-
-    fn save_ldf_certificate(
-        &self,
-        height: u64,
-        cert: &crate::consensus::ldf::certificate::LdfCertificate,
-    ) -> std::io::Result<()> {
-        Self::save_ldf_certificate(self, height, cert)
-    }
-
-    fn get_ldf_certificate(
-        &self,
-        height: u64,
-    ) -> std::io::Result<Option<crate::consensus::ldf::certificate::LdfCertificate>> {
-        Self::get_ldf_certificate(self, height)
-    }
-
-    fn delete_ldf_certificate(&self, height: u64) -> std::io::Result<()> {
-        Self::delete_ldf_certificate(self, height)
-    }
-
-    fn save_finality_cert(
-        &self,
-        height: u64,
-        cert: &crate::chain::finality::FinalityCert,
-    ) -> std::io::Result<()> {
-        Self::save_finality_cert(self, height, cert)
-    }
-
-    fn get_finality_cert(
-        &self,
-        height: u64,
-    ) -> std::io::Result<Option<crate::chain::finality::FinalityCert>> {
-        Self::get_finality_cert(self, height)
-    }
-
-    fn delete_finality_cert(&self, height: u64) -> std::io::Result<()> {
-        Self::delete_finality_cert(self, height)
-    }
-
-    fn save_consensus_domain(&self, domain: &ConsensusDomain) -> std::io::Result<()> {
-        Self::save_consensus_domain(self, domain)
-    }
-
-    fn load_consensus_domains(&self) -> std::io::Result<Vec<ConsensusDomain>> {
-        Self::load_consensus_domains(self)
-    }
-
-    fn save_domain_commitment(&self, commitment: &DomainCommitment) -> std::io::Result<()> {
-        Self::save_domain_commitment(self, commitment)
-    }
-
-    fn save_domain_commitment_batch(
-        &self,
-        commitment: &DomainCommitment,
-        domains: &[ConsensusDomain],
-    ) -> std::io::Result<()> {
-        Self::save_domain_commitment_batch(self, commitment, domains)
-    }
-
-    fn load_domain_commitments(&self) -> std::io::Result<Vec<DomainCommitment>> {
-        Self::load_domain_commitments(self)
-    }
-
-    fn save_global_header(&self, header: &GlobalBlockHeader) -> std::io::Result<()> {
-        Self::save_global_header(self, header)
-    }
-
-    fn get_global_header(&self, height: u64) -> std::io::Result<Option<GlobalBlockHeader>> {
-        Self::get_global_header(self, height)
-    }
-
-    fn load_global_headers(&self) -> std::io::Result<Vec<GlobalBlockHeader>> {
-        Self::load_global_headers(self)
-    }
-
-    fn prune_global_headers_from(&self, from_height: u64) -> std::io::Result<()> {
-        let mut batch = sled::Batch::default();
-        let mut removed_any = false;
-        let mut max_kept: Option<u64> = None;
-        for item in self.db.scan_prefix(b"GLOBAL_HEADER:") {
-            let (key, val) = item?;
-            let header: GlobalBlockHeader = decode(&val)?;
-            if header.global_height >= from_height {
-                let hash_key = format!("GLOBAL_HEADER_HASH:{}", header.calculate_hash());
-                batch.remove(key.as_ref());
-                batch.remove(hash_key.as_bytes());
-                removed_any = true;
-            } else {
-                max_kept =
-                    Some(max_kept.map_or(header.global_height, |m| m.max(header.global_height)));
-            }
-        }
-        if removed_any {
-            match max_kept {
-                Some(h) => batch.insert(b"LAST_GLOBAL_HEIGHT", h.to_string().as_bytes()),
-                None => batch.remove(b"LAST_GLOBAL_HEIGHT"),
-            }
-            self.db.apply_batch(batch)?;
-            self.db.flush()?;
-        }
-        Ok(())
-    }
-
-    fn save_bridge_state(&self, bridge_state: &BridgeState) -> std::io::Result<()> {
-        Self::save_bridge_state(self, bridge_state)
-    }
-
-    fn load_bridge_state(&self) -> std::io::Result<Option<BridgeState>> {
-        Self::load_bridge_state(self)
-    }
-
-    fn save_universal_relayer(
-        &self,
-        relayer: &crate::cross_domain::relayer::UniversalRelayer,
-    ) -> std::io::Result<()> {
-        Self::save_universal_relayer(self, relayer)
-    }
-
-    fn load_universal_relayer(
-        &self,
-    ) -> std::io::Result<Option<crate::cross_domain::relayer::UniversalRelayer>> {
-        Self::load_universal_relayer(self)
-    }
-
-    fn save_proof_claim_registry(
-        &self,
-        registry: &crate::prover::ProofClaimRegistry,
-    ) -> std::io::Result<()> {
-        Self::save_proof_claim_registry(self, registry)
-    }
-
-    fn load_proof_claim_registry(
-        &self,
-    ) -> std::io::Result<Option<crate::prover::ProofClaimRegistry>> {
-        Self::load_proof_claim_registry(self)
-    }
-
-    fn save_quarantine_ledger(
-        &self,
-        ledger: &crate::registry::QuarantineLedger,
-    ) -> std::io::Result<()> {
-        Self::save_quarantine_ledger(self, ledger)
-    }
-
-    fn save_external_intake(
-        &self,
-        intake: &crate::cross_domain::external::IntakeState,
-    ) -> std::io::Result<()> {
-        Self::save_external_intake(self, intake)
-    }
-
-    fn load_external_intake(
-        &self,
-    ) -> std::io::Result<Option<crate::cross_domain::external::IntakeState>> {
-        Self::load_external_intake(self)
-    }
-
-    fn load_quarantine_ledger(&self) -> std::io::Result<Option<crate::registry::QuarantineLedger>> {
-        Self::load_quarantine_ledger(self)
-    }
-
-    fn save_cross_domain_message(&self, message: &CrossDomainMessage) -> std::io::Result<()> {
-        Self::save_cross_domain_message(self, message)
-    }
-
-    fn load_cross_domain_messages(&self) -> std::io::Result<Vec<CrossDomainMessage>> {
-        Self::load_cross_domain_messages(self)
-    }
-
-    fn save_tx_index(&self, tx_hash: &str, block_height: u64) -> std::io::Result<()> {
-        Self::save_tx_index(self, tx_hash, block_height)
-    }
-
-    fn get_tx_block_height(&self, tx_hash: &str) -> std::io::Result<Option<u64>> {
-        Self::get_tx_block_height(self, tx_hash)
-    }
-
-    fn delete_tx_index(&self, tx_hash: &str) -> std::io::Result<()> {
-        Self::delete_tx_index(self, tx_hash)
-    }
-
-    fn save_account(&self, pubkey: &Address, account: &Account) -> std::io::Result<()> {
-        Self::save_account(self, pubkey, account)
-    }
-
-    fn load_all_accounts(&self) -> std::io::Result<std::collections::HashMap<Address, Account>> {
-        Self::load_all_accounts(self)
-    }
-
-    fn save_mempool_tx(&self, tx: &Transaction) -> std::io::Result<()> {
-        Self::save_mempool_tx(self, tx)
-    }
-
-    fn remove_mempool_tx(&self, tx_hash: &str) -> std::io::Result<()> {
-        Self::remove_mempool_tx(self, tx_hash)
-    }
-
-    fn load_mempool_txs(&self) -> std::io::Result<Vec<Transaction>> {
-        Self::load_mempool_txs(self)
-    }
-
-    fn save_checkpoint(
-        &self,
-        checkpoint: &crate::consensus::pos::Checkpoint,
-    ) -> std::io::Result<()> {
-        Self::save_checkpoint(self, checkpoint)
-    }
-
-    fn load_checkpoints(&self) -> std::io::Result<Vec<crate::consensus::pos::Checkpoint>> {
-        Self::load_checkpoints(self)
-    }
-
-    fn save_seen_block(
-        &self,
-        header: &crate::core::block::BlockHeader,
-        sig: &[u8],
-    ) -> std::io::Result<()> {
-        Self::save_seen_block(self, header, sig)
-    }
-
-    fn load_all_seen_blocks(&self) -> std::io::Result<SeenBlockMap> {
-        Self::load_all_seen_blocks(self)
-    }
-
-    fn flush_batch(&self) -> std::io::Result<usize> {
-        Self::flush_batch(self)
-    }
-
-    fn commit_durable_batch(&self, batch: &DurableCommitBatch) -> std::io::Result<()> {
-        Self::commit_durable_batch(self, batch)
-    }
-}
-
 /// The party store lives in the node's database under `BUD_PARTY:`; the
 /// store writes every key with that prefix itself.
 impl crate::bud::party::store::PartyKv for Storage {
@@ -2442,13 +2133,139 @@ impl crate::bud::party::store::PartyKv for Storage {
     }
 }
 
+/// Single rows, written outside a commit: what a test needs to build a store.
+#[cfg(test)]
+impl Storage {
+    pub(crate) fn insert_block(&self, block: &Block) -> std::io::Result<()> {
+        let key = block.hash.clone();
+        let val = encode(block)?;
+        let height_key = format!("HEIGHT:{}", block.index);
+        let mut batch = sled::Batch::default();
+        batch.insert(key.as_bytes(), val.as_slice());
+        batch.insert(height_key.as_bytes(), block.hash.as_bytes());
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn commit_block(&self, block: &Block, state_root: &str) -> std::io::Result<()> {
+        let mut batch = sled::Batch::default();
+
+        let block_bytes = encode(block)?;
+        batch.insert(block.hash.as_bytes(), block_bytes.as_slice());
+
+        let height_key = format!("HEIGHT:{}", block.index);
+        batch.insert(height_key.as_bytes(), block.hash.as_bytes());
+
+        batch.insert(b"LAST", block.hash.as_bytes());
+
+        let state_key = format!("STATE_ROOT:{}", block.index);
+        batch.insert(state_key.as_bytes(), state_root.as_bytes());
+
+        batch.insert(b"CANONICAL_HEIGHT", block.index.to_string().as_bytes());
+
+        for tx in &block.transactions {
+            let tx_idx_key = format!("TX_IDX:{}", tx.hash);
+            batch.insert(tx_idx_key.as_bytes(), block.index.to_string().as_bytes());
+        }
+
+        self.db.apply_batch(batch)?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_canonical_height(&self, height: u64) -> std::io::Result<()> {
+        self.db
+            .insert("CANONICAL_HEIGHT", height.to_string().as_bytes())?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_last_hash(&self, hash: &str) -> std::io::Result<()> {
+        self.db.insert("LAST", hash.as_bytes())?;
+        self.db.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_tx_index(&self, tx_hash: &str, block_height: u64) -> std::io::Result<()> {
+        let key = format!("TX_IDX:{tx_hash}");
+        self.db
+            .insert(key.as_bytes(), block_height.to_string().as_bytes())?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::account::Account;
     use crate::core::address::Address;
     use crate::core::block::Block;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
     use tempfile::tempdir;
+
+    #[test]
+    fn test_db_repair_index() {
+        use crate::core::block::Block;
+        use crate::persistence::db::Storage;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("test_repair.db");
+        let storage = Storage::new(db_path.to_str().unwrap()).unwrap();
+
+        // Create a linked chain: the repair walk reaches genesis.
+        let genesis = Block::genesis();
+        storage.commit_block(&genesis, "state_root_0").unwrap();
+        let mut block = Block::new(1, genesis.hash, vec![]);
+        block.hash = block.calculate_hash();
+        storage.commit_block(&block, "state_root_1").unwrap();
+
+        // Verify we can read it
+        assert!(storage.get_block_by_height(1).unwrap().is_some());
+
+        // Corrupt the height index by removing it
+        let height_key = "HEIGHT:1".to_string();
+        storage.db().remove(height_key.as_bytes()).unwrap();
+        storage.db().flush().unwrap();
+
+        // Verify reading by height returns None now
+        assert!(storage.get_block_by_height(1).unwrap().is_none());
+
+        // Repair the index
+        storage.repair_index().unwrap();
+
+        // Verify reading by height works again
+        assert!(storage.get_block_by_height(1).unwrap().is_some());
+        assert_eq!(
+            storage.get_block_by_height(1).unwrap().unwrap().hash,
+            block.hash
+        );
+    }
+
+    /// A member without a next or a standby key is the common one. Its optional
+    /// keys were left out of the row, a row says nothing about what it leaves
+    /// out, and no set with such a member could be read back: after a restart a
+    /// node had no proof for a client that trusts an earlier set.
+    #[test]
+    fn a_lane_set_reads_back_with_and_without_the_optional_keys() {
+        use crate::consensus::ldf::certificate::tests::lanes;
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let bare = lanes(3).b;
+        let next = bare.members.values().next().unwrap().key.clone();
+        for (with_next, with_standby) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut set = bare.clone();
+            for member in set.members.values_mut() {
+                member.next = with_next.then(|| next.clone());
+                member.standby = with_standby.then(|| next.clone());
+            }
+            storage.save_lane_set(&set).unwrap();
+            assert_eq!(storage.get_lane_set(&set.root()).unwrap(), Some(set));
+        }
+        assert_eq!(storage.get_lane_set(&[7; 32]).unwrap(), None);
+    }
 
     #[test]
     fn the_party_store_keeps_its_sessions_across_a_restart() {
@@ -2503,7 +2320,7 @@ mod tests {
         let cert = certify(&mut l, s, 3, 3);
         assert!(storage.save_ldf_certificate(20, &cert).is_err());
         storage.save_ldf_certificate(10, &cert).unwrap();
-        assert_eq!(storage.get_ldf_certificate(10).unwrap(), Some(cert.clone()));
+        assert_eq!(storage.get_ldf_certificate(10).unwrap(), Some(cert));
         assert_eq!(storage.get_ldf_certificate(20).unwrap(), None);
         // A row moved under another height key is refused on read.
         let row = storage.db().get(b"LDF_CERT:10").unwrap().unwrap();
@@ -2520,26 +2337,17 @@ mod tests {
     }
 
     #[test]
-    fn get_content_refuses_a_row_that_no_longer_hashes_to_its_key() {
-        let dir = tempdir().unwrap();
-        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
-        let cid = crate::bud::ContentId::public(b"hello");
-        storage.put_content(&cid, b"hello").unwrap();
-        assert_eq!(storage.get_content(&cid).unwrap(), b"hello");
-        storage
-            .db()
-            .insert(Storage::content_key(&cid).as_bytes(), b"tampered")
-            .unwrap();
-        let err = storage.get_content(&cid).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    }
-
-    #[test]
     fn snapshot_is_refused_while_a_commit_is_in_flight() {
         let dir = tempdir().unwrap();
         let storage = Storage::new(dir.path().join("db").to_str().unwrap()).unwrap();
         let out = dir.path().join("backup.bin");
         storage.create_snapshot(&out).expect("quiet db snapshots");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "a backup is its owner's alone");
+        }
         storage.db().insert(b"IN_PROGRESS_HEIGHT", b"5").unwrap();
         let err = storage
             .create_snapshot(dir.path().join("b2.bin"))
@@ -2615,20 +2423,15 @@ mod tests {
         // 1. Create a storage instance
         let storage = Storage::new(path).unwrap();
 
-        // 2. Form a block and some accounts
+        // 2. Form a block
         let mut block = Block::new(1, "0".repeat(64), vec![]);
         block.hash = block.calculate_hash();
-
-        let addr = Address::from_hex(&"01".repeat(32)).unwrap();
-        let account = Account::with_balance(addr, 500);
 
         let batch = DurableCommitBatch {
             block: block.clone(),
             state_root: "dummy_state_root".to_string(),
             finality_cert: None,
             global_headers: vec![],
-            bridge_state: None,
-            accounts: vec![(addr, account)],
         };
 
         // 3. Commit it!
@@ -2638,27 +2441,7 @@ mod tests {
         let loaded_block = storage.get_block_by_height(1).unwrap().unwrap();
         assert_eq!(loaded_block.hash, block.hash);
 
-        let accounts = storage.load_all_accounts().unwrap();
-        assert_eq!(accounts.get(&addr).unwrap().balance, 500);
-
-        // 5a. Durable tip-1 bridge snapshot (as commit_durable_batch would write).
-        use crate::cross_domain::{AssetId, BridgeState};
-        let mut bridge_h1 = BridgeState::new();
-        let asset = AssetId([0x11u8; 32]);
-        bridge_h1.register_asset(asset, 1).unwrap();
-        let bridge_h1_root = bridge_h1.root();
-        let bridge_h1_bytes = encode(&bridge_h1).unwrap();
-        storage
-            .db
-            .insert(b"BRIDGE_STATE", bridge_h1_bytes.as_slice())
-            .unwrap();
-        storage
-            .db
-            .insert(b"BRIDGE_STATE_AT:1", bridge_h1_bytes.as_slice())
-            .unwrap();
-
-        // 5b. Simulate an interrupted commit at height 2 with a poisoned
-        // bridge state, so the rollback has something to undo.
+        // 5. Simulate an interrupted commit at height 2.
         storage.db.insert(b"IN_PROGRESS_HEIGHT", b"2").unwrap();
         let mut block2 = Block::new(2, block.hash.clone(), vec![]);
         block2.hash = block2.calculate_hash();
@@ -2673,20 +2456,6 @@ mod tests {
         storage.db.insert(b"STATE_ROOT:2", b"half_state").unwrap();
         storage.db.insert(b"LAST", block2.hash.as_bytes()).unwrap();
         storage.db.insert(b"CANONICAL_HEIGHT", b"2").unwrap();
-        let mut bridge_poison = BridgeState::new();
-        let poison_asset = AssetId([0xFFu8; 32]);
-        bridge_poison.register_asset(poison_asset, 9).unwrap();
-        let poison_root = bridge_poison.root();
-        assert_ne!(bridge_h1_root, poison_root);
-        let poison_bytes = encode(&bridge_poison).unwrap();
-        storage
-            .db
-            .insert(b"BRIDGE_STATE", poison_bytes.as_slice())
-            .unwrap();
-        storage
-            .db
-            .insert(b"BRIDGE_STATE_AT:2", poison_bytes.as_slice())
-            .unwrap();
         storage.db.flush().unwrap();
 
         // Drop the first storage handle to release the file lock
@@ -2700,115 +2469,6 @@ mod tests {
         assert!(storage2.get_block_by_height(2).unwrap().is_none());
         assert_eq!(storage2.get_canonical_height().unwrap(), 1);
         assert_eq!(storage2.get_last_hash().unwrap().unwrap(), block.hash);
-        // Live BRIDGE_STATE must match tip-1 snapshot, not poison.
-        let restored = storage2
-            .load_bridge_state()
-            .unwrap()
-            .expect("bridge state restored");
-        assert_eq!(
-            restored.root(),
-            bridge_h1_root,
-            "bridge must roll back to tip-1 after interrupted H=2"
-        );
-        assert!(storage2.db.get(b"BRIDGE_STATE_AT:2").unwrap().is_none());
-    }
-
-    /// An account with no authorization program must survive the exact write
-    /// and read pair the durable commit uses. `bincode` is not self describing,
-    /// so a `skip_serializing_if` on `Account::auth_program_hash` wrote a
-    /// shorter row than the decoder expects and every persisted account failed
-    /// to load with `unexpected end of file`. Reverting the attribute makes this
-    /// test fail at the decode step, not at the assertion.
-    #[test]
-    fn a_program_free_account_survives_the_durable_encode_decode_pair() {
-        let dir = tempdir().unwrap();
-        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
-        let addr = Address::from_hex(&"02".repeat(32)).unwrap();
-        let account = Account::with_balance(addr, 42);
-
-        storage.save_account(&addr, &account).unwrap();
-        let loaded = storage.load_all_accounts().unwrap();
-        let stored = loaded.get(&addr).expect("account row decodes");
-        assert_eq!(stored.balance, 42);
-        assert_eq!(stored.nonce, 0);
-        assert_eq!(stored.frac_attos, 0);
-        assert_eq!(stored.auth_program_hash, None);
-    }
-
-    /// The program-authorized shape round trips through the same path, so the
-    /// fix is not a "drop the field" answer: both `Some` and `None` decode.
-    #[test]
-    fn a_program_authorized_account_survives_the_durable_encode_decode_pair() {
-        let dir = tempdir().unwrap();
-        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
-        let addr = Address::from_hex(&"03".repeat(32)).unwrap();
-        let program = [0x5Au8; 32];
-        let account = Account::with_auth_program(addr, 7, program);
-
-        storage.save_account(&addr, &account).unwrap();
-        let loaded = storage.load_all_accounts().unwrap();
-        let stored = loaded.get(&addr).expect("account row decodes");
-        assert_eq!(stored.balance, 7);
-        assert_eq!(stored.auth_program_hash, Some(program));
-    }
-
-    /// A commit that carries no bridge state still leaves a snapshot at its
-    /// height, so a rollback from the next height restores the live state
-    /// instead of deleting it. Measured before the fix: commit H=1 with
-    /// bridge state, commit H=2 with `None`, interrupt at H=3, and the
-    /// recovery removed `BRIDGE_STATE` outright.
-    #[test]
-    fn a_commit_without_bridge_state_carries_the_live_snapshot_forward() {
-        use crate::cross_domain::{AssetId, BridgeState};
-        let dir = tempdir().unwrap();
-        let path = dir.path().to_str().unwrap();
-        let storage = Storage::new(path).unwrap();
-
-        let mut block1 = Block::new(1, "0".repeat(64), vec![]);
-        block1.hash = block1.calculate_hash();
-        let mut bridge = BridgeState::new();
-        bridge.register_asset(AssetId([0x22u8; 32]), 1).unwrap();
-        let root = bridge.root();
-        storage
-            .commit_durable_batch(&DurableCommitBatch {
-                block: block1.clone(),
-                state_root: "s1".into(),
-                finality_cert: None,
-                global_headers: vec![],
-                bridge_state: Some(bridge),
-                accounts: vec![],
-            })
-            .unwrap();
-
-        let mut block2 = Block::new(2, block1.hash.clone(), vec![]);
-        block2.hash = block2.calculate_hash();
-        storage
-            .commit_durable_batch(&DurableCommitBatch {
-                block: block2.clone(),
-                state_root: "s2".into(),
-                finality_cert: None,
-                global_headers: vec![],
-                bridge_state: None,
-                accounts: vec![],
-            })
-            .unwrap();
-        assert!(
-            storage.db.get(b"BRIDGE_STATE_AT:2").unwrap().is_some(),
-            "height 2 carries the live snapshot forward"
-        );
-
-        // Interrupt at height 3 with nothing else written.
-        storage.db.insert(b"IN_PROGRESS_HEIGHT", b"3").unwrap();
-        storage.db.flush().unwrap();
-        drop(storage);
-
-        let storage2 = Storage::new(path).unwrap();
-        let restored = storage2
-            .load_bridge_state()
-            .unwrap()
-            .expect("the bridge state valid at height 2 survives the rollback");
-        assert_eq!(restored.root(), root);
-        assert_eq!(storage2.get_canonical_height().unwrap(), 2);
     }
 
     /// Present-but-unreadable height markers are errors, not height 0.
@@ -3013,21 +2673,6 @@ mod tests {
     }
 
     #[test]
-    fn content_store_roundtrip_and_rejects_wrong_cid() {
-        let dir = tempdir().unwrap();
-        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
-        let bytes = b"B.U.D. local blob";
-        let cid = crate::bud::ContentId::public(bytes);
-
-        storage.put_content(&cid, bytes).unwrap();
-        assert_eq!(storage.get_content(&cid).unwrap(), bytes);
-
-        let wrong = crate::bud::ContentId::from_public_digest([0xFF; 32], 0);
-        let error = storage.put_content(&wrong, bytes).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
     fn sled_open_with_retry_waits_for_lock_release() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("contended.db");
@@ -3131,8 +2776,6 @@ mod tests {
             state_root: "root".to_string(),
             finality_cert: None,
             global_headers: vec![],
-            bridge_state: None,
-            accounts: vec![],
         };
         storage.commit_durable_batch(&batch).unwrap();
         assert!(!storage.needs_progress_marker(1).unwrap());
@@ -3172,6 +2815,85 @@ mod tests {
         storage.db.insert(b"LAST", wrong.as_bytes()).unwrap();
 
         assert!(storage.load_chain().is_err());
+    }
+
+    /// A pruned store loads as one linked chain from genesis, and gives up
+    /// exactly the rows that described the bodies.
+    #[test]
+    fn a_body_prune_keeps_every_header_and_the_chain_loads() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let (blocks, tx_hash) = commit_chain_with_tx(&storage, 5);
+        assert_eq!(storage.bodies_pruned_through().unwrap(), 0);
+
+        assert_eq!(storage.prune_block_bodies(3).unwrap(), 3);
+        assert_eq!(storage.bodies_pruned_through().unwrap(), 3);
+        assert_eq!(storage.get_tx_block_height(&tx_hash).unwrap(), None);
+
+        let loaded = storage.load_chain().unwrap();
+        assert_eq!(loaded.len(), blocks.len());
+        for (held, original) in loaded.iter().zip(&blocks) {
+            assert_eq!(held.hash, original.hash);
+            assert_eq!(held.calculate_hash(), original.hash);
+            assert_eq!(held.tx_root, original.tx_root);
+            if held.index > 3 {
+                assert_eq!(held, original, "a kept block is untouched");
+            } else {
+                assert!(held.transactions.is_empty());
+            }
+        }
+        let carrier = loaded.iter().find(|b| b.index == 1).unwrap();
+        assert!(carrier.body_is_pruned());
+        for height in 0..5 {
+            assert!(storage.get_state_root(height).unwrap().is_some());
+        }
+        assert_eq!(storage.check_integrity().unwrap(), Vec::<String>::new());
+        storage.repair_index().unwrap();
+        assert_eq!(storage.bodies_pruned_through().unwrap(), 3);
+    }
+
+    /// A second prune goes on where the first stopped, and a bound at or below
+    /// the reached height changes nothing.
+    #[test]
+    fn a_body_prune_continues_and_never_goes_back() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let _ = commit_chain_with_tx(&storage, 6);
+        assert_eq!(storage.prune_block_bodies(2).unwrap(), 2);
+        assert_eq!(storage.prune_block_bodies(2).unwrap(), 0);
+        assert_eq!(storage.prune_block_bodies(1).unwrap(), 0);
+        assert_eq!(storage.prune_block_bodies(4).unwrap(), 2);
+        assert_eq!(storage.bodies_pruned_through().unwrap(), 4);
+    }
+
+    /// A height with no block is damage. Skipping it would record bodies as
+    /// pruned that were never there.
+    #[test]
+    fn a_body_prune_stops_at_a_missing_block() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let _ = commit_chain_with_tx(&storage, 4);
+        assert!(storage.prune_block_bodies(9).is_err());
+        assert_eq!(storage.bodies_pruned_through().unwrap(), 0);
+        assert!(!storage
+            .get_block_by_height(1)
+            .unwrap()
+            .unwrap()
+            .body_is_pruned());
+    }
+
+    /// An unreadable watermark is not "nothing was pruned": a start that
+    /// believed that would replay headers as if they were empty blocks.
+    #[test]
+    fn an_unreadable_prune_height_is_reported() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        storage
+            .db
+            .insert(BODIES_PRUNED_THROUGH, &b"twelve"[..])
+            .unwrap();
+        assert!(storage.bodies_pruned_through().is_err());
+        assert!(storage.prune_block_bodies(1).is_err());
     }
 
     /// `delete_block` left the `TX_IDX` row pointing at a deleted block.
@@ -3248,6 +2970,366 @@ mod tests {
             None,
             "the orphaned row is really gone, not just filtered on read"
         );
+    }
+
+    /// A tip whose record is gone is damage. Read as an empty chain it made
+    /// the node start over from a new genesis on top of the stored blocks.
+    #[test]
+    fn load_chain_refuses_a_tip_without_a_record() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        assert!(storage.load_chain().unwrap().is_empty(), "a new store");
+        let blocks = commit_chain(&storage, 3);
+        storage.db.remove(blocks[2].hash.as_bytes()).unwrap();
+
+        let error = storage.load_chain().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains(&blocks[2].hash), "{error}");
+        assert!(!storage.check_integrity().unwrap().is_empty());
+    }
+
+    /// A store that recorded blocks and names no tip is not a new store.
+    #[test]
+    fn load_chain_refuses_a_store_that_names_no_tip() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        commit_chain(&storage, 3);
+        storage.db.remove(b"LAST").unwrap();
+        assert!(storage.load_chain().is_err());
+    }
+
+    /// The batch a commit of `block` writes.
+    fn plain_batch(block: &Block) -> DurableCommitBatch {
+        DurableCommitBatch {
+            block: block.clone(),
+            state_root: "root".to_string(),
+            finality_cert: None,
+            global_headers: vec![],
+        }
+    }
+
+    /// A child of `parent` told apart from its siblings by `nonce`.
+    fn child_of(parent: &Block, nonce: u64, txs: Vec<Transaction>) -> Block {
+        let mut block = Block::new(parent.index + 1, parent.hash.clone(), txs);
+        block.nonce = nonce;
+        block.hash = block.calculate_hash();
+        block
+    }
+
+    /// One write takes the orphaned blocks out with every row they own and
+    /// puts the new ones in, down to the transaction index.
+    #[test]
+    fn commit_reorg_replaces_the_suffix_and_every_row_it_owns() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let storage = Storage::new(path).unwrap();
+        let from = Address::from([1u8; 32]);
+        let to = Address::from([2u8; 32]);
+        let gone = Transaction::new(from, to, 5, vec![]);
+        let moved = Transaction::new(from, to, 6, vec![]);
+
+        let genesis = Block::genesis();
+        let shared = child_of(&genesis, 0, vec![]);
+        let old_a = child_of(&shared, 1, vec![gone.clone(), moved.clone()]);
+        let old_b = child_of(&old_a, 1, vec![]);
+        let old_c = child_of(&old_b, 1, vec![]);
+        for block in [&genesis, &shared, &old_a, &old_b, &old_c] {
+            storage.commit_durable_batch(&plain_batch(block)).unwrap();
+        }
+
+        // The new fork is one block shorter and carries `moved` one higher.
+        let new_a = child_of(&shared, 2, vec![]);
+        let new_b = child_of(&new_a, 2, vec![moved.clone()]);
+        let tip = plain_batch(&new_b);
+        storage
+            .commit_reorg(
+                &[old_a.clone(), old_b.clone(), old_c.clone()],
+                std::slice::from_ref(&new_a),
+                &tip,
+            )
+            .unwrap();
+        drop(storage);
+
+        let storage = Storage::new(path).unwrap();
+        assert_eq!(storage.lost_blocks(), 0, "a shorter fork is no loss");
+        let hashes: Vec<String> = storage
+            .load_chain()
+            .unwrap()
+            .into_iter()
+            .map(|block| block.hash)
+            .collect();
+        assert_eq!(
+            hashes,
+            [&genesis, &shared, &new_a, &new_b].map(|block| block.hash.clone())
+        );
+        assert!(storage.check_integrity().unwrap().is_empty());
+        assert_eq!(storage.get_canonical_height().unwrap(), 3);
+        for block in [&old_a, &old_b, &old_c] {
+            assert!(storage.get_block(&block.hash).unwrap().is_none());
+        }
+        for row in ["HEIGHT:4", "STATE_ROOT:4"] {
+            assert!(storage.db.get(row).unwrap().is_none(), "{row} stayed");
+        }
+        assert_eq!(storage.get_tx_block_height(&gone.hash).unwrap(), None);
+        assert_eq!(storage.get_tx_block_height(&moved.hash).unwrap(), Some(3));
+    }
+
+    /// The files of a stopped store.
+    fn files_of(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut folders = vec![dir.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let name = path.strip_prefix(dir).unwrap().to_path_buf();
+                    files.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    /// Every row of a store.
+    fn rows_of(storage: &Storage) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        storage
+            .db
+            .iter()
+            .map(|row| row.map(|(key, value)| (key.to_vec(), value.to_vec())))
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Do `write` on a store and stop the machine at every point of it: the
+    /// log is written front to back, so the disk holds the new bytes up to a
+    /// cut and the old ones behind it. Returns how many cuts came back as the
+    /// store before the write and how many as the one after it. No cut comes
+    /// back as anything else, and none that lies further back loses the write
+    /// again.
+    fn stop_at_every_point(dir: &Path, write: impl FnOnce(&Storage)) -> (usize, usize) {
+        let open = |dir: &Path| Storage::new(dir.to_str().unwrap()).unwrap();
+        let old_rows = rows_of(&open(dir));
+        let old = files_of(dir);
+        {
+            let storage = open(dir);
+            write(&storage);
+        }
+        let new = files_of(dir);
+        let new_rows = rows_of(&open(dir));
+        assert_ne!(old_rows, new_rows);
+
+        let log = Path::new("db");
+        let (before, after) = (&old[log], &new[log]);
+        let was = |at: usize| before.get(at).copied().unwrap_or(0);
+        let changed: Vec<usize> = (0..after.len())
+            .filter(|at| after[*at] != was(*at))
+            .collect();
+        // Every edge of a changed run, and points spread over the inside.
+        let step = (changed.len() / 40).max(1);
+        let cuts: BTreeSet<usize> = changed
+            .iter()
+            .enumerate()
+            .filter(|(nth, at)| nth % step == 0 || *nth == 0 || changed[nth - 1] + 1 != **at)
+            .map(|(_, at)| *at)
+            .chain([after.len()])
+            .collect();
+        let (mut kept_old, mut kept_new) = (0, 0);
+        for cut in cuts {
+            let torn = tempdir().unwrap();
+            for (name, bytes) in &old {
+                let path = torn.path().join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            }
+            let image: Vec<u8> = (0..after.len())
+                .map(|at| if at < cut { after[at] } else { was(at) })
+                .collect();
+            std::fs::write(torn.path().join(log), image).unwrap();
+            let storage = open(torn.path());
+            let rows = rows_of(&storage);
+            if rows == new_rows {
+                kept_new += 1;
+            } else {
+                assert!(rows == old_rows, "half a write came back at byte {cut}");
+                assert_eq!(kept_new, 0, "the write was lost again at byte {cut}");
+                kept_old += 1;
+            }
+            assert!(storage.check_integrity().unwrap().is_empty(), "byte {cut}");
+            assert_eq!(storage.lost_blocks(), 0, "byte {cut}: a stop is no loss");
+        }
+        (kept_old, kept_new)
+    }
+
+    /// A node that stops at any point of a write starts with all of it or none
+    /// of it: the commit of a block, and the replacement of a fork.
+    #[test]
+    fn a_stop_at_any_point_of_a_write_leaves_all_of_it_or_none() {
+        let dir = tempdir().unwrap();
+        let [from, to] = [1u8, 2].map(|byte| Address::from([byte; 32]));
+        let genesis = Block::genesis();
+        let mut blocks = vec![genesis];
+        for height in 1..=4u64 {
+            let txs = (0..3)
+                .map(|n| Transaction::new(from, to, height * 10 + n, vec![7; 200]))
+                .collect();
+            let parent = blocks.last().unwrap();
+            blocks.push(child_of(parent, 1, txs));
+        }
+        {
+            let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+            for block in &blocks[..3] {
+                storage.commit_durable_batch(&plain_batch(block)).unwrap();
+            }
+        }
+        for block in &blocks[3..] {
+            let (old, new) = stop_at_every_point(dir.path(), |storage| {
+                storage.commit_durable_batch(&plain_batch(block)).unwrap();
+            });
+            assert!(old > 10 && new > 0, "{old} before, {new} after");
+        }
+
+        let fork = child_of(&blocks[2], 2, vec![Transaction::new(from, to, 99, vec![])]);
+        let tip = child_of(&fork, 2, vec![]);
+        let batch = plain_batch(&tip);
+        let (old, new) = stop_at_every_point(dir.path(), |storage| {
+            storage
+                .commit_reorg(&blocks[3..], std::slice::from_ref(&fork), &batch)
+                .unwrap();
+        });
+        assert!(old > 10 && new > 0, "{old} before, {new} after");
+    }
+
+    /// The check above sees a write that is not one write.
+    #[test]
+    #[should_panic(expected = "half a write came back")]
+    fn two_writes_are_told_from_one() {
+        let dir = tempdir().unwrap();
+        stop_at_every_point(dir.path(), |storage| {
+            for row in [b"ONE", b"TWO"] {
+                storage.db.insert(row, vec![7u8; 64]).unwrap();
+                storage.db.flush().unwrap();
+            }
+        });
+    }
+
+    /// A bit that rots on the disk never changes a block. The store refuses to
+    /// open, the chain refuses to load, or it loads as far as it is whole, and
+    /// then the store tells how many blocks are gone.
+    #[test]
+    fn a_rotten_bit_never_loads_as_another_chain() {
+        let dir = tempdir().unwrap();
+        let mut hashes = Vec::new();
+        {
+            let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+            let mut block = Block::genesis();
+            for nonce in 0..6 {
+                storage.commit_durable_batch(&plain_batch(&block)).unwrap();
+                hashes.push(block.hash.clone());
+                block = child_of(&block, nonce, vec![]);
+            }
+        }
+        let files = files_of(dir.path());
+        let used = files[Path::new("db")]
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .unwrap();
+        let (mut refused, mut shorter, mut whole) = (0, 0, 0);
+        for at in (0..160).map(|nth| Some(used * nth / 160)).chain([None]) {
+            let rotten = tempdir().unwrap();
+            for (name, bytes) in &files {
+                let mut bytes = bytes.clone();
+                if let Some(at) = at.filter(|_| name == Path::new("db")) {
+                    bytes[at] ^= 0x10;
+                }
+                std::fs::write(rotten.path().join(name), bytes).unwrap();
+            }
+            // sled answers some damage with a panic, which ends the node.
+            let loaded = std::panic::catch_unwind(|| {
+                let storage = Storage::new(rotten.path().to_str().unwrap())?;
+                Ok::<_, std::io::Error>((storage.load_chain()?, storage.lost_blocks()))
+            });
+            match loaded {
+                Ok(Ok((chain, lost))) => {
+                    let found: Vec<&String> = chain.iter().map(|block| &block.hash).collect();
+                    assert!(
+                        found.len() <= hashes.len()
+                            && found.iter().zip(&hashes).all(|(a, b)| *a == b),
+                        "byte {at:?} loads another chain"
+                    );
+                    assert_eq!(
+                        lost,
+                        (hashes.len() - found.len()) as u64,
+                        "byte {at:?}: the loss is not told"
+                    );
+                    if found.len() == hashes.len() {
+                        whole += 1;
+                    } else {
+                        shorter += 1;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => refused += 1,
+            }
+        }
+        assert!(
+            shorter > 100 && whole > 0,
+            "{refused} refused, {shorter} shorter, {whole} whole"
+        );
+    }
+
+    /// The audit after a repair reads the whole chain again. The repair left
+    /// the canonical height at 0 and the audit then passed on one block.
+    #[test]
+    fn a_repair_leaves_the_canonical_height_at_the_tip() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let blocks = commit_chain(&storage, 6);
+        storage.db.remove(b"HEIGHT:3").unwrap();
+        // Rows of a fork this store left.
+        for row in ["HEIGHT:6", "HEIGHT:7", "STATE_ROOT:7"] {
+            storage.db.insert(row, b"stale").unwrap();
+        }
+
+        storage.repair_index().unwrap();
+        assert_eq!(storage.get_canonical_height().unwrap(), 5);
+        assert_eq!(
+            storage.get_block_by_height(3).unwrap().unwrap().hash,
+            blocks[3].hash
+        );
+        for row in ["HEIGHT:6", "HEIGHT:7", "STATE_ROOT:7"] {
+            assert!(storage.db.get(row).unwrap().is_none(), "{row} stayed");
+        }
+        assert!(storage.check_integrity().unwrap().is_empty());
+    }
+
+    /// A repair that meets a gap changes nothing.
+    #[test]
+    fn a_repair_that_fails_changes_no_row() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let blocks = commit_chain(&storage, 5);
+        storage.db.remove(b"HEIGHT:3").unwrap();
+        storage.db.remove(blocks[1].hash.as_bytes()).unwrap();
+        let before: Vec<_> = storage.db.iter().map(Result::unwrap).collect();
+
+        assert!(storage.repair_index().is_err());
+        let after: Vec<_> = storage.db.iter().map(Result::unwrap).collect();
+        assert_eq!(before, after);
+    }
+
+    /// Damage above the canonical height is reported. Finality used to write
+    /// its own height there, so the blocks above it were never read.
+    #[test]
+    fn check_integrity_reads_up_to_the_tip() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let blocks = commit_chain(&storage, 6);
+        storage.db.insert(b"CANONICAL_HEIGHT", b"2").unwrap();
+        assert!(storage.check_integrity().unwrap().is_empty());
+
+        storage.db.remove(blocks[4].hash.as_bytes()).unwrap();
+        assert!(!storage.check_integrity().unwrap().is_empty());
     }
 
     /// A pruned prefix is not reported as damage by the audit.
@@ -3505,6 +3587,66 @@ mod storage_decode_locks {
                 .unwrap()
                 .len(),
             4
+        );
+        held_symbols_are_read_from_an_index_that_carries_no_symbol_bytes(
+            reopened, path, &holder, &obj_a, &obj_b,
+        );
+    }
+
+    /// The custody duty reads which symbols a node keeps from the held-symbol
+    /// index, never from the symbol rows: a holder of a large object used to
+    /// re-read its whole share from disk on every slot. The index rows carry
+    /// no bytes, leave with their object, and a database written before the
+    /// index existed rebuilds it on open.
+    fn held_symbols_are_read_from_an_index_that_carries_no_symbol_bytes(
+        storage: super::Storage,
+        path: &str,
+        holder: &[u8; 32],
+        deleted: &[u8; 32],
+        kept: &[u8; 32],
+    ) {
+        assert!(storage
+            .bud_symbol_esis(holder, deleted, 0, 0, 3)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            storage.bud_symbol_esis(holder, kept, 0, 0, 3).unwrap(),
+            vec![0, 1, 2, 3]
+        );
+        let mut index_rows = 0;
+        for row in storage.db.scan_prefix(super::BUD_ESI_PREFIX) {
+            let (_, value) = row.unwrap();
+            assert!(value.is_empty(), "an index row carries no symbol bytes");
+            index_rows += 1;
+        }
+        assert_eq!(index_rows, 4, "only the kept object's symbols are indexed");
+
+        // The scan does not touch the symbol rows: with them gone, the index
+        // still answers.
+        for row in storage.db.scan_prefix(super::BUD_SYMBOL_PREFIX) {
+            let (key, value) = row.unwrap();
+            storage.db.insert(key, &value[..1]).unwrap();
+        }
+        assert_eq!(
+            storage.bud_symbol_esis(holder, kept, 0, 0, 3).unwrap(),
+            vec![0, 1, 2, 3]
+        );
+
+        // A database from before the index: no index rows and no marker.
+        for row in storage.db.scan_prefix(super::BUD_ESI_PREFIX) {
+            storage.db.remove(row.unwrap().0).unwrap();
+        }
+        storage.db.remove(super::BUD_ESI_INDEX_MARKER).unwrap();
+        storage.db.flush().unwrap();
+        assert!(storage
+            .bud_symbol_esis(holder, kept, 0, 0, 3)
+            .unwrap()
+            .is_empty());
+        drop(storage);
+        let rebuilt = super::Storage::new(path).expect("storage reopens");
+        assert_eq!(
+            rebuilt.bud_symbol_esis(holder, kept, 0, 0, 3).unwrap(),
+            vec![0, 1, 2, 3]
         );
     }
 }

@@ -7,6 +7,7 @@
 
 use crate::bud::ContentId;
 use crate::core::address::Address;
+use crate::tokenomics::pool_deposit::crowding_floor;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -212,14 +213,11 @@ impl PollenPurchaseReceipt {
 }
 
 /// Most offers the registry holds. Closed offers are pruned first when full.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_OFFERS: usize = 100_000;
+pub(crate) const MAX_OFFERS: usize = 100_000;
 
 /// Live `.bud` listings one seller may hold at once: the table is shared,
 /// and without a per-seller ceiling one funded account fills it for good.
-pub const MAX_NAME_OFFERS_PER_SELLER: usize = 64;
+pub(crate) const MAX_NAME_OFFERS_PER_SELLER: usize = 64;
 
 /// Live data-offer listings one seller may hold at once, so one funded
 /// account cannot exhaust [`MAX_OFFERS`] across the shared marketplace.
@@ -248,37 +246,19 @@ const MAX_DATA_OFFER_PRICE: u64 = crate::tokenomics::BUD_TOTAL_SUPPLY;
 /// the table space it occupies. The bound is the longest registration a
 /// settled offer could grant: a listing has no reason to outlive the
 /// longest life its own product can have.
-pub const MAX_NAME_OFFER_TTL_EPOCHS: u64 = crate::registry::params::MAX_DURATION;
+pub(crate) const MAX_NAME_OFFER_TTL_EPOCHS: u64 = crate::registry::params::MAX_DURATION;
 /// Most data assets the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_DATA_ASSETS: usize = 100_000;
+pub(crate) const MAX_DATA_ASSETS: usize = 100_000;
 /// Most access grants the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_ACCESS_GRANTS: usize = 100_000;
+pub(crate) const MAX_ACCESS_GRANTS: usize = 100_000;
 /// Most sale authorizations the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_SALE_AUTHORIZATIONS: usize = 100_000;
+pub(crate) const MAX_SALE_AUTHORIZATIONS: usize = 100_000;
 /// Most purchase receipts the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_PURCHASE_RECEIPTS: usize = 100_000;
+const MAX_PURCHASE_RECEIPTS: usize = 100_000;
 /// Most encryption policy versions the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_ENCRYPTION_POLICIES: usize = 1_024;
+pub(crate) const MAX_ENCRYPTION_POLICIES: usize = 1_024;
 /// Most protected-content bindings the registry holds.
-///
-/// Convenience: pub so marketplace callers can refuse past the
-/// same bound the registry enforces in this module.
-pub const MAX_PROTECTED_CONTENT: usize = 100_000;
+const MAX_PROTECTED_CONTENT: usize = 100_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MarketplaceRegistry {
@@ -319,6 +299,57 @@ pub struct MarketplaceRegistry {
     /// class where its existence could be confirmed without payment.
     #[serde(default)]
     pub protected_content: crate::data_market::content_gate::ProtectedContent,
+    /// Who holds which rows. Derived from the tables above.
+    #[serde(skip)]
+    pub(super) index: super::index::MarketIndex,
+}
+
+/// Whether `grant` can still authorize a read at height `now`.
+pub(super) fn grant_can_read(grant: &AccessGrant, now: u64) -> bool {
+    grant.status == super::data_rights::AccessGrantStatus::Active
+        && now <= grant.expires_at_block
+        && grant.reads_used < grant.max_reads
+}
+
+/// Whether `authorization` can still sell a grant at height `now`.
+pub(super) const fn authorization_can_sell(authorization: &SaleAuthorization, now: u64) -> bool {
+    now <= authorization.expires_at_block && authorization.grants_issued < authorization.max_grants
+}
+
+/// What a new row must lock while the shared tables are crowded. The ceilings
+/// per owner count one account, and accounts are free: rows that live as long
+/// as their writer likes closed a whole table for the base fee of each.
+impl MarketplaceRegistry {
+    /// The deposit of the next data asset. It never comes back: the content
+    /// stays bound to its asset for good, so the row never frees its place.
+    pub(crate) fn data_asset_deposit(&self) -> u64 {
+        let rows = self.data_assets.len().max(self.protected_content.len());
+        crowding_floor(rows, MAX_DATA_ASSETS.min(MAX_PROTECTED_CONTENT))
+    }
+
+    /// The deposit of the next sale authorization at height `now`.
+    pub(crate) fn sale_authorization_deposit(&self, now: u64) -> u64 {
+        crowding_floor(self.live_sales(now), MAX_SALE_AUTHORIZATIONS)
+    }
+
+    /// The deposit of the next access grant at height `now`.
+    pub(crate) fn access_grant_deposit(&self, now: u64) -> u64 {
+        crowding_floor(self.live_grants(now), MAX_ACCESS_GRANTS)
+    }
+
+    /// Whether the sale authorization `id` still holds its place at `now`.
+    pub(crate) fn holds_sale_authorization(&self, id: &SaleAuthorizationId, now: u64) -> bool {
+        self.sale_authorizations
+            .get(id)
+            .is_some_and(|row| authorization_can_sell(row, now))
+    }
+
+    /// Whether the access grant `id` still holds its place at `now`.
+    pub(crate) fn holds_access_grant(&self, id: &GrantId, now: u64) -> bool {
+        self.access_grants
+            .get(id)
+            .is_some_and(|row| grant_can_read(row, now))
+    }
 }
 
 impl MarketplaceRegistry {
@@ -338,7 +369,7 @@ impl MarketplaceRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn purchase_signing_hash(
+    pub(crate) fn purchase_signing_hash(
         authorization: &SaleAuthorization,
         buyer: Address,
         grantee: Address,
@@ -388,11 +419,8 @@ impl MarketplaceRegistry {
                 "Price {price} exceeds maximum supply ceiling ({MAX_DATA_OFFER_PRICE})"
             ));
         }
-        let seller_live = self
-            .offers
-            .values()
-            .filter(|offer| offer.active && offer.seller == seller)
-            .count();
+        self.index_mut();
+        let seller_live = self.active_offers_of(seller);
         if seller_live >= MAX_DATA_OFFERS_PER_SELLER {
             return Err(format!(
                 "seller reached maximum active data offers ({MAX_DATA_OFFERS_PER_SELLER})"
@@ -413,20 +441,15 @@ impl MarketplaceRegistry {
                 }
             }
         }
-        for asset in self.data_assets.values() {
-            if asset.manifest_id == cid && asset.owner != seller {
-                return Err("Content is registered as another account's data asset".into());
-            }
+        if self.registered_by_another(cid.digest, seller) {
+            return Err("Content is registered as another account's data asset".into());
         }
         if self.offers.len() >= MAX_OFFERS {
-            self.offers.retain(|_, o| o.active);
-            if self.offers.len() >= MAX_OFFERS {
-                return Err("offer registry is full".into());
-            }
+            return Err("offer registry is full".into());
         }
         let id = self.next_offer_id;
         // Third instance of the same shape, after `NftRegistry::mint` and
-        // `BudlumxyzRegistry::register_app`: `insert` overwrites, and the
+        // the hub's `register_app`: `insert` overwrites, and the
         // record it replaces is another seller's offer. Theirs vanishes from
         // `offers` while the id keeps resolving, now to this seller's price
         // and content.
@@ -461,6 +484,7 @@ impl MarketplaceRegistry {
             created_at_block: current_block,
         };
         self.offers.insert(id, offer);
+        self.reindex_offer(id);
         self.next_offer_id = next_offer_id;
         Ok(id)
     }
@@ -476,6 +500,7 @@ impl MarketplaceRegistry {
             return Err("Not the seller".into());
         }
         offer.active = false;
+        self.reindex_offer(id);
         Ok(())
     }
 
@@ -491,14 +516,16 @@ impl MarketplaceRegistry {
     /// Returns an error if the operation fails.
     pub fn register_data_asset(&mut self, asset: DataAsset) -> Result<AssetId, String> {
         asset.validate()?;
+        // The per-owner ceiling counts active rows, so a row that arrives
+        // already revoked would take table space no ceiling sees.
+        if !asset.is_active() {
+            return Err("DataAsset must be registered active".into());
+        }
         if self.data_assets.contains_key(&asset.asset_id) {
             return Err("DataAsset already registered".into());
         }
-        let owner_active = self
-            .data_assets
-            .values()
-            .filter(|existing| existing.is_active() && existing.owner == asset.owner)
-            .count();
+        self.index_mut();
+        let owner_active = self.active_assets_of(asset.owner);
         if owner_active >= MAX_DATA_ASSETS_PER_OWNER {
             return Err(format!(
                 "owner reached maximum active data assets ({MAX_DATA_ASSETS_PER_OWNER})"
@@ -509,6 +536,7 @@ impl MarketplaceRegistry {
         }
         let id = asset.asset_id;
         self.data_assets.insert(id, asset);
+        self.reindex_asset(id);
         Ok(id)
     }
 
@@ -530,10 +558,10 @@ impl MarketplaceRegistry {
             return Err("Only DataAsset owner can revoke".into());
         }
         asset.status = DataAssetStatus::Revoked;
+        self.reindex_asset(*asset_id);
         Ok(())
     }
 
-    /// exposed for: polen surface - offer/data-rights readers land with the polen rollout.
     ///
     /// # Errors
     ///
@@ -553,8 +581,14 @@ impl MarketplaceRegistry {
     /// # Errors
     ///
     /// Every check of [`Self::create_access_grant`] but the embedded
-    /// signature.
+    /// signature, and a record that is already used or revoked.
     pub fn create_access_grant_by_owner(&mut self, grant: AccessGrant) -> Result<GrantId, String> {
+        // The record comes from the transaction as the sender wrote it. One
+        // that is already spent or revoked passes under the per-owner
+        // ceiling, which counts live rows only.
+        if grant.status != super::data_rights::AccessGrantStatus::Active || grant.reads_used != 0 {
+            return Err("AccessGrant must be recorded active and unused".into());
+        }
         self.create_access_grant_checked(grant, false)
     }
 
@@ -589,7 +623,7 @@ impl MarketplaceRegistry {
         if self.access_grants.contains_key(&grant.grant_id) {
             return Err("AccessGrant already registered".into());
         }
-        self.check_access_grant_capacity(&grant.owner)?;
+        self.check_access_grant_capacity(&grant.owner, grant.issued_at_block)?;
         // DAO policy is applied here. Until now `encryption_policies` was a
         // record that was only written and read: `set_encryption_policy`
         // validated and stored it, `active_encryption_policies` listed it, and
@@ -602,26 +636,30 @@ impl MarketplaceRegistry {
         self.check_dao_grant_duration_ceiling(grant.issued_at_block, grant.expires_at_block)?;
         let id = grant.grant_id;
         self.access_grants.insert(id, grant);
+        self.reindex_grant(id);
         Ok(id)
     }
 
     /// Single capacity gate shared by every path that inserts into `access_grants`.
-    fn check_access_grant_capacity(&self, owner: &Address) -> Result<(), String> {
-        let owner_active = self
-            .access_grants
-            .values()
-            .filter(|existing| {
-                existing.owner == *owner
-                    && existing.status == super::data_rights::AccessGrantStatus::Active
-            })
-            .count();
-        if owner_active >= MAX_ACCESS_GRANTS_PER_OWNER {
+    ///
+    /// `now` is a height the chain has reached. A grant that can no longer
+    /// authorize a read (revoked, expired or used up) takes no owner slot,
+    /// and a full table drops those rows before it refuses: they would
+    /// otherwise hold the shared table for good.
+    fn check_access_grant_capacity(&mut self, owner: &Address, now: u64) -> Result<(), String> {
+        self.index_mut();
+        let owner_live = self.live_grants_of(*owner, now);
+        if owner_live >= MAX_ACCESS_GRANTS_PER_OWNER {
             return Err(format!(
                 "owner reached maximum active access grants ({MAX_ACCESS_GRANTS_PER_OWNER})"
             ));
         }
         if self.access_grants.len() >= MAX_ACCESS_GRANTS {
-            return Err("access grant registry is full".into());
+            if self.live_grants(now) >= MAX_ACCESS_GRANTS {
+                return Err("access grant registry is full".into());
+            }
+            self.access_grants
+                .retain(|_, grant| grant_can_read(grant, now));
         }
         Ok(())
     }
@@ -695,6 +733,7 @@ impl MarketplaceRegistry {
             return Err("Only AccessGrant owner can revoke".into());
         }
         grant.status = super::AccessGrantStatus::Revoked;
+        self.reindex_grant(*grant_id);
         Ok(())
     }
 
@@ -714,19 +753,6 @@ impl MarketplaceRegistry {
         Ok(())
     }
 
-    #[must_use]
-    pub fn get_encryption_policy(&self, version: u32) -> Option<&EncryptionPolicy> {
-        self.encryption_policies.get(&version)
-    }
-
-    #[must_use]
-    pub fn active_encryption_policies(&self) -> Vec<&EncryptionPolicy> {
-        self.encryption_policies
-            .values()
-            .filter(|policy| policy.active)
-            .collect()
-    }
-
     /// Performs the requested operation.
     ///
     /// # Errors
@@ -736,7 +762,8 @@ impl MarketplaceRegistry {
         &mut self,
         authorization: SaleAuthorization,
     ) -> Result<SaleAuthorizationId, String> {
-        self.create_sale_authorization_checked(authorization, true)
+        // No height is known here, so no row counts as expired.
+        self.create_sale_authorization_checked(authorization, true, 0)
     }
 
     /// Record a sale authorization whose seller signed the carrying
@@ -745,18 +772,28 @@ impl MarketplaceRegistry {
     /// # Errors
     ///
     /// Every check of [`Self::create_sale_authorization`] but the embedded
-    /// signature.
+    /// signature, and a record that is already used up or expired.
     pub fn create_sale_authorization_by_seller(
         &mut self,
         authorization: SaleAuthorization,
+        current_block: u64,
     ) -> Result<SaleAuthorizationId, String> {
-        self.create_sale_authorization_checked(authorization, false)
+        // As with grants, the counter is what the sender wrote: a record that
+        // arrives used up or expired escapes the per-seller ceiling.
+        if authorization.grants_issued != 0 {
+            return Err("SaleAuthorization must be recorded with no grants issued".into());
+        }
+        if authorization.expires_at_block < current_block {
+            return Err("SaleAuthorization is already expired".into());
+        }
+        self.create_sale_authorization_checked(authorization, false, current_block)
     }
 
     fn create_sale_authorization_checked(
         &mut self,
         authorization: SaleAuthorization,
         check_embedded_signature: bool,
+        now: u64,
     ) -> Result<SaleAuthorizationId, String> {
         authorization.validate_shape()?;
         let asset = self
@@ -788,24 +825,25 @@ impl MarketplaceRegistry {
         {
             return Err("SaleAuthorization already registered".into());
         }
-        let seller_live = self
-            .sale_authorizations
-            .values()
-            .filter(|existing| {
-                existing.seller == authorization.seller
-                    && existing.grants_issued < existing.max_grants
-            })
-            .count();
+        // An expired authorization can sell nothing, so it takes no seller
+        // slot, and a full table drops such rows before it refuses.
+        self.index_mut();
+        let seller_live = self.live_sales_of(authorization.seller, now);
         if seller_live >= MAX_SALE_AUTHORIZATIONS_PER_SELLER {
             return Err(format!(
                 "seller reached maximum active sale authorizations ({MAX_SALE_AUTHORIZATIONS_PER_SELLER})"
             ));
         }
         if self.sale_authorizations.len() >= MAX_SALE_AUTHORIZATIONS {
-            return Err("sale authorization registry is full".into());
+            if self.live_sales(now) >= MAX_SALE_AUTHORIZATIONS {
+                return Err("sale authorization registry is full".into());
+            }
+            self.sale_authorizations
+                .retain(|_, existing| authorization_can_sell(existing, now));
         }
         let id = authorization.authorization_id;
         self.sale_authorizations.insert(id, authorization);
+        self.reindex_sale(id);
         Ok(id)
     }
 
@@ -913,7 +951,7 @@ impl MarketplaceRegistry {
         if self.access_grants.contains_key(&grant.grant_id) {
             return Err("AccessGrant already registered".into());
         }
-        self.check_access_grant_capacity(&grant.owner)?;
+        self.check_access_grant_capacity(&grant.owner, current_block)?;
         // The seller's authorization window is not a SECURITY ceiling: the
         // seller sets it. The DAO's ceiling is applied identically on both
         // paths, or a marketplace purchase would be a side door around it.
@@ -938,6 +976,16 @@ impl MarketplaceRegistry {
             return Err("PollenPurchaseReceipt already registered".into());
         }
         if self.purchase_receipts.len() >= MAX_PURCHASE_RECEIPTS {
+            // A receipt stands as long as the grant it paid for can read. Kept
+            // for good, the first hundred thousand purchases were the last.
+            let grants = &self.access_grants;
+            self.purchase_receipts.retain(|_, receipt| {
+                grants
+                    .get(&receipt.grant_id)
+                    .is_some_and(|grant| grant_can_read(grant, current_block))
+            });
+        }
+        if self.purchase_receipts.len() >= MAX_PURCHASE_RECEIPTS {
             return Err("purchase receipt registry is full".into());
         }
 
@@ -947,17 +995,11 @@ impl MarketplaceRegistry {
             .record_issued_grant()?;
         let grant_id = grant.grant_id;
         self.access_grants.insert(grant_id, grant);
+        self.reindex_grant(grant_id);
+        self.reindex_sale(authorization_id);
         self.purchase_receipts
             .insert(receipt.receipt_id, receipt.clone());
         Ok((grant_id, receipt))
-    }
-
-    #[must_use]
-    pub fn get_sale_authorization(
-        &self,
-        authorization_id: &SaleAuthorizationId,
-    ) -> Option<&SaleAuthorization> {
-        self.sale_authorizations.get(authorization_id)
     }
 
     /// Strict AI gate. Returns `Ok(None)` for non-Polen `input_ref` payloads
@@ -1006,33 +1048,57 @@ impl MarketplaceRegistry {
     /// Polen reference must not point at an asset another account owns.
     /// Without a grant only the owner may name its own asset.
     ///
+    /// With a reference the declaration names the asset of the grant: a grant
+    /// for one asset opens no other. Either way the declared content is the
+    /// asset's own, and content sold under another account's asset cannot be
+    /// read under an asset id that says something else.
+    ///
     /// # Errors
     ///
-    /// The declared asset exists and belongs to another account.
+    /// The declared asset is not the granted one, belongs to another account
+    /// without a grant, or does not hold the declared content.
     pub fn validate_ai_declared_asset(
         &self,
         input_ref: &[u8],
         declared_asset: &AssetId,
+        declared_content: &ContentId,
         requester: &Address,
     ) -> Result<(), String> {
-        if AiDataInputRef::decode(input_ref)?.is_some() {
-            return Ok(());
+        let reference = AiDataInputRef::decode(input_ref)?;
+        if reference
+            .as_ref()
+            .is_some_and(|reference| reference.asset_id != *declared_asset)
+        {
+            return Err(
+                "AI data read denied: the grant is for another asset than the declared one".into(),
+            );
         }
-        match self.data_assets.get(declared_asset) {
-            Some(asset) if asset.owner != *requester => Err(
-                "AI data read denied: declared asset belongs to another account and no grant was given"
+        if let Some(asset) = self.data_assets.get(declared_asset) {
+            if reference.is_none() && asset.owner != *requester {
+                return Err(
+                    "AI data read denied: declared asset belongs to another account and no grant was given"
+                        .into(),
+                );
+            }
+            if !asset.manifest_id.names_same_bytes(declared_content) {
+                return Err(
+                    "AI data read denied: the declared content is not the asset's content".into(),
+                );
+            }
+        }
+        let sold_by_another = self
+            .protected_content
+            .asset_for(declared_content)
+            .filter(|bound| bound != declared_asset)
+            .and_then(|bound| self.data_assets.get(&bound))
+            .is_some_and(|asset| asset.owner != *requester);
+        if sold_by_another {
+            return Err(
+                "AI data read denied: the declared content is sold under another account's asset"
                     .into(),
-            ),
-            _ => Ok(()),
+            );
         }
-    }
-
-    /// Owner of the paid `DataAsset` bound to `manifest_id`, if any.
-    #[must_use]
-    /// Convenience: exposed for marketplace content ownership query.
-    pub fn bound_asset_owner(&self, manifest_id: &ContentId) -> Option<Address> {
-        let asset_id = self.protected_content.asset_for(manifest_id)?;
-        self.data_assets.get(&asset_id).map(|a| a.owner)
+        Ok(())
     }
 
     /// Put stored content behind an asset's paywall.
@@ -1077,66 +1143,6 @@ impl MarketplaceRegistry {
         self.protected_content
             .bind(manifest_id, asset_id, owner, caller)
             .map_err(|e| e.to_string())
-    }
-
-    /// Whether `reader` may read the bytes behind `manifest_id` right now.
-    ///
-    /// This is the storage layer's question, answered with Polen's rules.
-    /// Unlisted content is free, which is the common case. Listed content
-    /// needs a grant that is live *for this reader* and covers *this asset*,
-    /// and both halves are checked against the same `AccessGrant` state the
-    /// AI path uses, rather than a second copy that could drift from it.
-    ///
-    /// # Errors
-    ///
-    /// A string describing which condition failed, so a gateway can tell a
-    /// caller whether to buy access or to renew it.
-    pub fn authorize_content_read(
-        &self,
-        manifest_id: &ContentId,
-        reader: &Address,
-        grant_id: Option<&GrantId>,
-        current_block: u64,
-    ) -> Result<(), String> {
-        let Some(required) = self.protected_content.asset_for(manifest_id) else {
-            return Ok(());
-        };
-        let Some(grant_id) = grant_id else {
-            return Err(format!(
-                "content {manifest_id} is sold as Pollen asset {} and needs an access grant",
-                hex::encode(required.0)
-            ));
-        };
-        let grant = self
-            .access_grants
-            .get(grant_id)
-            .ok_or("access denied: AccessGrant not found")?;
-        // The asset check comes before the liveness check on purpose: a
-        // reader presenting a valid grant for the wrong asset should be told
-        // it is the wrong asset, not that their grant expired.
-        if grant.asset_id != required {
-            return Err(format!(
-                "access denied: grant covers asset {} but the content belongs to {}",
-                hex::encode(grant.asset_id.0),
-                hex::encode(required.0)
-            ));
-        }
-        let asset = self
-            .data_assets
-            .get(&required)
-            .ok_or("access denied: DataAsset not found")?;
-        if !asset.is_active() {
-            return Err("access denied: DataAsset revoked".into());
-        }
-        if grant.owner != asset.owner {
-            return Err("access denied: grant owner mismatch".into());
-        }
-        if !grant.is_active_for(reader, current_block) {
-            return Err(
-                "access denied: AccessGrant inactive, expired, exhausted, or wrong grantee".into(),
-            );
-        }
-        Ok(())
     }
 
     /// Refuse to let sold content enter the deduplicated public class.
@@ -1191,20 +1197,22 @@ impl MarketplaceRegistry {
         if !grant.is_active_for(requester, current_block) {
             return Err("AccessGrant cannot be consumed".into());
         }
-        grant.record_read()
+        grant.record_read()?;
+        self.reindex_grant(*grant_id);
+        Ok(())
     }
 
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_MARKETPLACE_REGISTRY_V2");
+        hasher.update(b"BDLM_MARKETPLACE_REGISTRY_V3");
         hasher.update(self.next_offer_id.to_le_bytes());
         for (id, offer) in &self.offers {
             hasher.update(b"offer");
             hasher.update(id.to_le_bytes());
             hasher.update(offer.seller.0);
-            hasher.update(offer.cid.digest);
+            hasher.update(offer.cid.canonical_bytes());
             hasher.update(offer.price.to_le_bytes());
             hasher.update([u8::from(offer.active)]);
             // Folded only when known: a pre-field row carries 0, adds no
@@ -1300,13 +1308,8 @@ impl MarketplaceRegistry {
         }
         // One seller cannot hold the shared table: the per-seller ceiling
         // counts its live rows before the global one is even consulted.
-        let live_rows = self
-            .name_offers
-            .values()
-            .filter(|offer| {
-                offer.seller == seller && offer.active && current_epoch < offer.expires_at_epoch
-            })
-            .count();
+        self.forget_ended_name_offers(current_epoch);
+        let live_rows = self.live_name_offers_of(seller, current_epoch);
         if live_rows >= MAX_NAME_OFFERS_PER_SELLER {
             return Err(format!(
                 "Name offer seller reached {MAX_NAME_OFFERS_PER_SELLER} live listings"
@@ -1326,11 +1329,11 @@ impl MarketplaceRegistry {
         }
 
         if self.name_offers.len() >= MAX_OFFERS {
-            self.name_offers
-                .retain(|_, o| o.active && current_epoch < o.expires_at_epoch);
-            if self.name_offers.len() >= MAX_OFFERS {
+            if self.live_name_offers(current_epoch) >= MAX_OFFERS {
                 return Err(format!("Name offer table full (max {MAX_OFFERS})"));
             }
+            self.name_offers
+                .retain(|_, o| o.active && current_epoch < o.expires_at_epoch);
         }
 
         let id = self.next_name_offer_id;
@@ -1355,6 +1358,7 @@ impl MarketplaceRegistry {
                 active: true,
             },
         );
+        self.reindex_name_offer(id);
         Ok(id)
     }
 
@@ -1375,6 +1379,7 @@ impl MarketplaceRegistry {
             return Err("Only the seller can cancel this name offer".into());
         }
         offer.active = false;
+        self.reindex_name_offer(offer_id);
         Ok(())
     }
 
@@ -1392,16 +1397,19 @@ impl MarketplaceRegistry {
             return Err("Name offer is already closed".into());
         }
         offer.active = false;
+        self.reindex_name_offer(offer_id);
         Ok(())
     }
 
     /// Close any open `Resale` listings for `name` (e.g. when `name` is
     /// transferred directly or purchased via another listing).
     pub fn invalidate_resale_offers_for_name(&mut self, name: &str) {
-        for offer in self.name_offers.values_mut() {
-            if offer.active && offer.kind == OfferKind::Resale && offer.name == name {
+        self.index_mut();
+        for id in self.resales_of(name) {
+            if let Some(offer) = self.name_offers.get_mut(&id) {
                 offer.active = false;
             }
+            self.reindex_name_offer(id);
         }
     }
 
@@ -1425,6 +1433,30 @@ impl MarketplaceRegistry {
             })
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+impl MarketplaceRegistry {
+    #[must_use]
+    pub(crate) fn get_encryption_policy(&self, version: u32) -> Option<&EncryptionPolicy> {
+        self.encryption_policies.get(&version)
+    }
+
+    #[must_use]
+    pub(crate) fn active_encryption_policies(&self) -> Vec<&EncryptionPolicy> {
+        self.encryption_policies
+            .values()
+            .filter(|policy| policy.active)
+            .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn get_sale_authorization(
+        &self,
+        authorization_id: &SaleAuthorizationId,
+    ) -> Option<&SaleAuthorization> {
+        self.sale_authorizations.get(authorization_id)
     }
 }
 
@@ -1620,12 +1652,12 @@ mod tests {
         );
         registry.next_offer_id = 4;
         let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_MARKETPLACE_REGISTRY_V2");
+        hasher.update(b"BDLM_MARKETPLACE_REGISTRY_V3");
         hasher.update(4u64.to_le_bytes());
         hasher.update(b"offer");
         hasher.update(3u64.to_le_bytes());
         hasher.update(addr(1).0);
-        hasher.update(ContentId::public(b"x").digest);
+        hasher.update(ContentId::public(b"x").canonical_bytes());
         hasher.update(9u64.to_le_bytes());
         hasher.update([1u8]);
         hasher.update(b"protected_content");
@@ -1702,7 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn offer_registry_is_capped_and_prunes_closed_offers() {
+    fn offer_registry_is_capped_and_a_closed_offer_gives_its_place_back() {
         let mut registry = MarketplaceRegistry::new();
         for i in 0..MAX_OFFERS as u64 {
             registry.offers.insert(
@@ -1721,7 +1753,14 @@ mod tests {
         assert!(registry
             .create_offer(addr(2), ContentId::public(b"y"), 5, 7)
             .is_err());
+        // The closed offer still holds its place, and the deposit behind it,
+        // until the sweep of a new listing takes both.
         registry.close_offer(0, &addr(1)).unwrap();
+        assert!(registry
+            .create_offer(addr(2), ContentId::public(b"y"), 5, 7)
+            .is_err());
+        assert_eq!(registry.ended_offers(0, 16), [0]);
+        registry.remove_offer(0);
         registry
             .create_offer(addr(2), ContentId::public(b"y"), 5, 7)
             .unwrap();
@@ -1931,6 +1970,56 @@ mod tests {
         assert!(registry.access_grants.contains_key(&grant_id));
     }
 
+    /// A purchase leaves a receipt behind, and nothing took one out: after the
+    /// hundred thousandth, no data could be bought any more.
+    #[test]
+    fn a_full_receipt_table_lets_go_of_the_ones_whose_grant_ended() {
+        let mut registry = MarketplaceRegistry::new();
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
+        registry.register_data_asset(asset.clone()).unwrap();
+        let authorization_id = registry
+            .create_sale_authorization(signed_sale_authorization(&asset))
+            .unwrap();
+        let buy = |registry: &mut MarketplaceRegistry, at: u64, payment: u8| {
+            let buyer = addr(2);
+            let payment = [payment; 32];
+            let signature = signed_purchase(
+                registry,
+                authorization_id,
+                buyer,
+                buyer,
+                at,
+                1,
+                2,
+                payment,
+                2,
+            );
+            registry.issue_grant_from_sale_authorization(
+                authorization_id,
+                buyer,
+                buyer,
+                at,
+                1,
+                2,
+                payment,
+                signature,
+            )
+        };
+        let (_, live) = buy(&mut registry, 10, 0x91).expect("the first purchase");
+        for n in 1..MAX_PURCHASE_RECEIPTS as u64 {
+            let mut old = live.clone();
+            old.receipt_id.0[..8].copy_from_slice(&n.to_le_bytes());
+            old.grant_id.0[..8].copy_from_slice(&n.to_le_bytes());
+            registry.purchase_receipts.insert(old.receipt_id, old);
+        }
+        assert_eq!(registry.purchase_receipts.len(), MAX_PURCHASE_RECEIPTS);
+
+        let (_, next) = buy(&mut registry, 11, 0x92).expect("a purchase of a full table");
+        let kept: Vec<_> = registry.purchase_receipts.keys().copied().collect();
+        assert_eq!(kept.len(), 2, "the live receipt and the new one");
+        assert!(kept.contains(&live.receipt_id) && kept.contains(&next.receipt_id));
+    }
+
     #[test]
     fn sale_authorization_grant_limit_is_enforced() {
         let mut registry = MarketplaceRegistry::new();
@@ -2113,55 +2202,73 @@ mod tests {
     }
 
     #[test]
-    fn bound_content_needs_a_live_grant_for_the_reader() {
-        let mut registry = MarketplaceRegistry::new();
-        let manifest = ContentId::public(b"asset");
-        let asset = DataAsset::new(addr(1), manifest, [1u8; 32], true);
-        let asset_id = registry.register_data_asset(asset.clone()).unwrap();
-        registry
-            .bind_content_to_asset(manifest, asset_id, addr(1))
-            .unwrap();
-        let grant_id = registry
-            .create_access_grant(signed_grant(&asset, addr(2), 1))
-            .unwrap();
-        let free = ContentId::public(b"free content");
-        assert!(registry
-            .authorize_content_read(&free, &addr(3), None, 15)
-            .is_ok());
-        assert!(registry
-            .authorize_content_read(&manifest, &addr(2), None, 15)
-            .is_err());
-        assert!(registry
-            .authorize_content_read(&manifest, &addr(2), Some(&grant_id), 15)
-            .is_ok());
-        assert!(registry
-            .authorize_content_read(&manifest, &addr(3), Some(&grant_id), 15)
-            .is_err());
-        assert!(registry
-            .authorize_content_read(&manifest, &addr(2), Some(&grant_id), 25)
-            .is_err());
-        registry.revoke_data_asset(&asset_id, &addr(1)).unwrap();
-        let err = registry
-            .authorize_content_read(&manifest, &addr(2), Some(&grant_id), 15)
-            .unwrap_err();
-        assert!(err.contains("revoked"), "{err}");
-    }
-
-    #[test]
     fn declared_foreign_asset_without_reference_is_denied() {
         let mut registry = MarketplaceRegistry::new();
         let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
         registry.register_data_asset(asset.clone()).unwrap();
         let err = registry
-            .validate_ai_declared_asset(b"opaque", &asset.asset_id, &addr(2))
+            .validate_ai_declared_asset(b"opaque", &asset.asset_id, &asset.manifest_id, &addr(2))
             .unwrap_err();
         assert!(err.contains("another account"), "{err}");
         registry
-            .validate_ai_declared_asset(b"opaque", &asset.asset_id, &addr(1))
+            .validate_ai_declared_asset(b"opaque", &asset.asset_id, &asset.manifest_id, &addr(1))
             .unwrap();
         registry
-            .validate_ai_declared_asset(b"opaque", &AssetId([9; 32]), &addr(2))
+            .validate_ai_declared_asset(
+                b"opaque",
+                &AssetId([9; 32]),
+                &ContentId::public(b"free"),
+                &addr(2),
+            )
             .unwrap();
+    }
+
+    /// A grant for one asset opens that asset and its content, nothing else.
+    #[test]
+    fn a_grant_for_one_asset_does_not_open_another() {
+        let mut registry = MarketplaceRegistry::new();
+        let cheap = DataAsset::new(addr(1), ContentId::public(b"cheap"), [1u8; 32], true);
+        let dear = DataAsset::new(addr(3), ContentId::public(b"dear"), [2u8; 32], true);
+        for asset in [&cheap, &dear] {
+            registry.register_data_asset(asset.clone()).unwrap();
+            registry
+                .bind_content_to_asset(asset.manifest_id, asset.asset_id, asset.owner)
+                .unwrap();
+        }
+        let grant = AiDataInputRef {
+            asset_id: cheap.asset_id,
+            grant_id: AssetId([7; 32]),
+        }
+        .encode();
+        let check = |input: &[u8], asset: AssetId, content| {
+            registry.validate_ai_declared_asset(input, &asset, &content, &addr(2))
+        };
+        check(&grant, cheap.asset_id, cheap.manifest_id).unwrap();
+        assert!(check(&grant, dear.asset_id, dear.manifest_id).is_err());
+        assert!(check(&grant, cheap.asset_id, dear.manifest_id).is_err());
+        // An asset id nobody registered does not hide what is sold, not even
+        // under another length.
+        let mut twin = dear.manifest_id;
+        twin.len += 1;
+        assert!(check(b"opaque", AssetId([9; 32]), dear.manifest_id).is_err());
+        assert!(check(b"opaque", AssetId([9; 32]), twin).is_err());
+    }
+
+    /// Sold bytes stay sold when an offer names them with another length.
+    #[test]
+    fn an_offer_cannot_relabel_sold_content() {
+        let mut registry = MarketplaceRegistry::new();
+        let asset = DataAsset::new(addr(1), ContentId::public(b"asset"), [1u8; 32], true);
+        registry.register_data_asset(asset.clone()).unwrap();
+        let mut twin = asset.manifest_id;
+        twin.len += 1;
+        assert!(registry.create_offer(addr(2), twin, 5, 1).is_err());
+        assert!(registry.create_offer(addr(1), twin, 5, 1).is_ok());
+        registry
+            .bind_content_to_asset(asset.manifest_id, asset.asset_id, addr(1))
+            .unwrap();
+        assert!(registry.create_offer(addr(2), twin, 5, 1).is_err());
+        assert!(registry.check_content_may_be_public(&twin).is_err());
     }
 
     #[test]
@@ -2178,7 +2285,7 @@ mod tests {
     /// A counter behind its own contents must not overwrite an offer.
     ///
     /// Third instance of the shape fixed in `NftRegistry::mint` and
-    /// `BudlumxyzRegistry::register_app`. The overwritten record is another
+    /// the hub's `register_app`. The overwritten record is another
     /// seller's: theirs disappears from `offers` while the id keeps
     /// resolving, now to this seller's price and content, so a buyer paying
     /// against that id pays the wrong party for the wrong thing.
@@ -2238,10 +2345,12 @@ mod tests {
         reg.bind_content_to_asset(manifest_id, asset_id, seller)
             .unwrap();
 
-        // Reading protected content without a grant is refused.
-        assert!(reg
-            .authorize_content_read(&manifest_id, &buyer, None, 12)
-            .is_err());
+        let read = |reg: &MarketplaceRegistry, reader: &Address, grant_id, block| {
+            let reference = AiDataInputRef { asset_id, grant_id };
+            reg.validate_ai_read_ref(&reference.encode(), reader, block)
+        };
+        // Naming the asset without a grant is refused.
+        assert!(read(&reg, &buyer, crate::data_market::AssetId([0; 32]), 12).is_err());
 
         // Seller authorizes bounded sale; buyer purchases an AccessGrant.
         let auth = signed_sale_authorization(&asset);
@@ -2254,15 +2363,9 @@ mod tests {
         assert_eq!(reg.data_assets.get(&asset_id).unwrap().owner, seller);
 
         // Stranger cannot read with buyer's grant; buyer can read within window.
-        assert!(reg
-            .authorize_content_read(&manifest_id, &stranger, Some(&grant_id), 12)
-            .is_err());
-        assert!(reg
-            .authorize_content_read(&manifest_id, &buyer, Some(&grant_id), 12)
-            .is_ok());
-        assert!(reg
-            .authorize_content_read(&manifest_id, &buyer, Some(&grant_id), 25)
-            .is_err());
+        assert!(read(&reg, &stranger, grant_id, 12).is_err());
+        assert_eq!(read(&reg, &buyer, grant_id, 12), Ok(Some(grant_id)));
+        assert!(read(&reg, &buyer, grant_id, 25).is_err());
     }
 
     #[test]
@@ -2469,5 +2572,106 @@ mod tests {
             true,
         );
         reg.register_data_asset(honest).unwrap();
+    }
+
+    /// A dead row takes no slot and no table space: expired authorizations
+    /// used to count against their seller for good, and with no way to spend
+    /// them on chain a seller had 256 authorizations in a lifetime.
+    #[test]
+    fn a_dead_row_holds_neither_a_slot_nor_the_table() {
+        let asset = DataAsset::new(addr(1), ContentId::public(b"dead rows"), [1u8; 32], true);
+        let mut reg = MarketplaceRegistry::new();
+        reg.register_data_asset(asset.clone()).unwrap();
+        let sale = |price: u64, from: u64, until: u64| {
+            let mut a = SaleAuthorization::new_unsigned(
+                asset.asset_id,
+                asset.owner,
+                price,
+                from,
+                until,
+                1,
+                [2u8; 32],
+            );
+            a.seller_signature = Signature64::from([9u8; 64]);
+            a
+        };
+        let slots = MAX_SALE_AUTHORIZATIONS_PER_SELLER as u64;
+        for price in 1..=slots {
+            reg.create_sale_authorization_by_seller(sale(price, 1, 20), 10)
+                .unwrap();
+        }
+        let next = sale(slots + 1, 1, 90);
+        assert!(reg
+            .create_sale_authorization_by_seller(next.clone(), 20)
+            .is_err());
+        reg.create_sale_authorization_by_seller(next, 21).unwrap();
+
+        // The full shared table drops what can no longer sell.
+        let filler = sale(1, 1, 20);
+        for n in 0..MAX_SALE_AUTHORIZATIONS {
+            let mut id = [0xEE; 32];
+            id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            reg.sale_authorizations.insert(AssetId(id), filler.clone());
+        }
+        reg.forget_index();
+        reg.create_sale_authorization_by_seller(sale(slots + 2, 1, 90), 21)
+            .unwrap();
+        assert_eq!(reg.sale_authorizations.len(), 2);
+
+        let grant = |purpose: u8, from: u64, until: u64| {
+            let mut g = AccessGrant::new_unsigned(
+                asset.asset_id,
+                asset.owner,
+                addr(2),
+                addr(2),
+                1,
+                from,
+                until,
+                1,
+                [purpose; 32],
+            );
+            g.owner_signature = Signature64::from([9u8; 64]);
+            g
+        };
+        let filler = grant(1, 10, 20);
+        for n in 0..MAX_ACCESS_GRANTS {
+            let mut id = [0xEE; 32];
+            id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            reg.access_grants.insert(AssetId(id), filler.clone());
+        }
+        reg.forget_index();
+        assert!(reg.create_access_grant_by_owner(grant(2, 20, 90)).is_err());
+        reg.create_access_grant_by_owner(grant(2, 21, 90)).unwrap();
+        assert_eq!(reg.access_grants.len(), 1);
+    }
+
+    /// The ceilings count live rows, so a row the sender wrote as already
+    /// dead would fill the shared table past all of them.
+    #[test]
+    fn a_row_that_arrives_dead_is_refused() {
+        let asset = DataAsset::new(addr(1), ContentId::public(b"born dead"), [1u8; 32], true);
+        let mut reg = MarketplaceRegistry::new();
+        let mut revoked = asset.clone();
+        revoked.status = DataAssetStatus::Revoked;
+        assert!(reg.register_data_asset(revoked).is_err());
+        reg.register_data_asset(asset.clone()).unwrap();
+
+        let mut spent = signed_sale_authorization(&asset);
+        spent.grants_issued = spent.max_grants;
+        assert!(reg.create_sale_authorization_by_seller(spent, 15).is_err());
+        let sale = signed_sale_authorization(&asset);
+        assert!(reg
+            .create_sale_authorization_by_seller(sale.clone(), 21)
+            .is_err());
+        reg.create_sale_authorization_by_seller(sale, 20).unwrap();
+
+        let mut used = signed_grant(&asset, addr(2), 1);
+        used.reads_used = 1;
+        assert!(reg.create_access_grant_by_owner(used).is_err());
+        let mut revoked = signed_grant(&asset, addr(2), 1);
+        revoked.status = AccessGrantStatus::Revoked;
+        assert!(reg.create_access_grant_by_owner(revoked).is_err());
+        reg.create_access_grant_by_owner(signed_grant(&asset, addr(2), 1))
+            .unwrap();
     }
 }

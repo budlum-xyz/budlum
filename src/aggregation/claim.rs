@@ -2,7 +2,7 @@
 //!
 //! A claim carries only hashes and field elements. Its encoding is canonical:
 //! one kind byte, then fixed-width fields, so a claim has exactly one byte
-//! form and that form is 67, 97 or 81 bytes long.
+//! form and that form is 67, 97, 81 or 99 bytes long.
 
 use super::hash::{h, TAG_CLAIM};
 use crate::core::address::Address;
@@ -23,6 +23,8 @@ const KIND_SIG: u8 = 1;
 const KIND_PROG: u8 = 2;
 /// Kind byte of a polynomial claim.
 const KIND_POLY: u8 = 3;
+/// Kind byte of an account-leg claim: the only claim a stamp proves.
+const KIND_LEG: u8 = 4;
 
 /// The first bytes of the encoding of an ML-DSA-87 signature claim: the
 /// kind byte and the scheme id. The tick program writes them as constants.
@@ -34,6 +36,7 @@ pub(super) const SIG_CLAIM_PREFIX: [u8; 3] = {
 const SIG_LEN: usize = 1 + 2 + 32 + 32;
 const PROG_LEN: usize = 1 + 32 + 32 + 32;
 const POLY_LEN: usize = 1 + 32 + EXT_BYTES + EXT_BYTES;
+const LEG_LEN: usize = 1 + 2 + 32 + 32 + 32;
 
 /// Why claim bytes were refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +153,19 @@ pub enum Claim {
         /// The value at the point.
         value: Ext,
     },
+    /// The account-policy leg statement of the stamp (`BUDLUM.md`, "The stamp"): the `scheme` key whose digest is `key_digest` signed
+    /// `msg` under the context `ctx`. Only the lattice leg (`ML_DSA_87`) is
+    /// ever provable; see `stamp::provable`.
+    Leg {
+        /// The leg's scheme.
+        scheme: SchemeId,
+        /// The signing context.
+        ctx: Hash32,
+        /// The digest of the leg's public key.
+        key_digest: Hash32,
+        /// The signed message digest.
+        msg: Hash32,
+    },
 }
 
 impl Claim {
@@ -160,6 +176,7 @@ impl Claim {
             Self::Sig { .. } => KIND_SIG,
             Self::Prog { .. } => KIND_PROG,
             Self::Poly { .. } => KIND_POLY,
+            Self::Leg { .. } => KIND_LEG,
         }
     }
 
@@ -170,6 +187,7 @@ impl Claim {
             Self::Sig { .. } => SIG_LEN,
             Self::Prog { .. } => PROG_LEN,
             Self::Poly { .. } => POLY_LEN,
+            Self::Leg { .. } => LEG_LEN,
         }
     }
 
@@ -212,6 +230,17 @@ impl Claim {
                 point.write(out);
                 value.write(out);
             }
+            Self::Leg {
+                scheme,
+                ctx,
+                key_digest,
+                msg,
+            } => {
+                out.extend_from_slice(&scheme.to_be_bytes());
+                out.extend_from_slice(ctx);
+                out.extend_from_slice(key_digest);
+                out.extend_from_slice(msg);
+            }
         }
     }
 
@@ -243,6 +272,12 @@ impl Claim {
                 poly_hash: reader.array()?,
                 point: Ext::read(&mut reader)?,
                 value: Ext::read(&mut reader)?,
+            },
+            KIND_LEG => Self::Leg {
+                scheme: SchemeId(u16::from_be_bytes(reader.array()?)),
+                ctx: reader.array()?,
+                key_digest: reader.array()?,
+                msg: reader.array()?,
             },
             other => return Err(ClaimError::UnknownKind(other)),
         };

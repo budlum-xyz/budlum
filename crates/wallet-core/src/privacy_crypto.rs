@@ -20,7 +20,7 @@ pub const DOMAIN_NULLIFIER: u64 = 0x4e55_4c4c_4946_4552;
 /// Lane 0 of the permutation of a 12-lane state: the value the VM `Poseidon`
 /// opcode writes. It keeps its historical name so call sites do not churn.
 #[must_use]
-pub fn poseidon4_hash_state(state: [u64; poseidon::WIDTH]) -> u64 {
+fn poseidon4_hash_state(state: [u64; poseidon::WIDTH]) -> u64 {
     poseidon::permute(state)[0]
 }
 
@@ -40,7 +40,7 @@ pub fn poseidon4_hash(a: u64, b: u64) -> u64 {
 
 /// PrivacyCommit absorption: Poseidon3(amount, blinding, recipient).
 #[must_use]
-pub fn poseidon4_hash3(a: u64, b: u64, c: u64) -> u64 {
+fn poseidon4_hash3(a: u64, b: u64, c: u64) -> u64 {
     poseidon4_hash_state(lanes(&[a, b, c]))
 }
 
@@ -65,29 +65,6 @@ pub fn privacy_nullifier(secret: u64) -> u64 {
 // rule: a one-byte divergence produces a nullifier the chain never recorded,
 // and the spend it was meant to prevent goes through.
 pub use budlum_note_packing::{field_from_hash, hash_from_field, is_packed};
-
-/// Map a 32-byte Budlum address into a Goldilocks field tag (first 8 LE bytes
-/// Reduced mod P). Used as PrivacyCommit recipient limb when full address
-/// Does not fit in one field element.
-#[must_use]
-pub fn address_to_recipient_tag(addr: &[u8; 32]) -> u64 {
-    // Destructured rather than sliced-and-`try_into`-ed. Both express "take
-    // the first eight bytes", but slicing leaves a panic branch that the
-    // compiler cannot see is dead, so the honest `.expect()` on it is a claim
-    // a reader has to verify. A pattern on a fixed-size array is checked when
-    // the crate is built: there is no branch left to reason about.
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *addr;
-    let raw = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-    // (accepted with documentation): `%` is not a
-    // constant-time modular reduction and this fold consumes secret note
-    // material. Accepted because wallet-core is unwired to any network or
-    // consensus path (the node's own fold lives in bud-state, matching this
-    // one byte-for-byte), so there is no remote observer to time against.
-    // A constant-time rewrite happens in BOTH places together, if this ever
-    // joins a hot path - changing one alone would split the two folds,
-    // which is the worse bug.
-    raw % budlum_note_packing::GOLDILOCKS_P
-}
 
 #[cfg(test)]
 mod tests {

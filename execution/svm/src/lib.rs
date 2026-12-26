@@ -42,6 +42,8 @@ use crate::programs::{
 
 /// Maximum deployed sBPF binary size (`2 MiB`).
 pub const MAX_SBPF_CODE_BYTES: usize = 2 * 1024 * 1024;
+/// Price in compute units of each byte of a program a call loads.
+const SBPF_LOAD_BYTE_CU: u64 = 1;
 /// Maximum sBPF heap per invocation (`32 KiB`).
 pub const SBPF_HEAP_BYTES: usize = 32 * 1024;
 /// Read-only `query` CU ceiling (`1_400_000 CU`).
@@ -160,6 +162,31 @@ fn map_svm_read_err(err: HostError) -> (OutcomeStatus, String) {
 fn svm_account_exists(host: &dyn HostRead, pubkey: &[u8; 32]) -> Result<bool, HostError> {
     let ns = Namespace::new(NS_SVM_ACCOUNT).map_err(|e| HostError::Invalid(e.to_string()))?;
     Ok(host.read(&ns, pubkey)?.is_some())
+}
+
+/// Whether BUD held by `pubkey` could ever leave it again. Only the account a
+/// call comes from pays here, and a program, a mint or a token account makes
+/// no calls.
+fn can_spend(host: &dyn HostRead, pubkey: &[u8; 32]) -> Result<bool, HostError> {
+    let built_in = [
+        SYSTEM_PROGRAM_ID,
+        SPL_TOKEN_PROGRAM_ID,
+        SPL_TOKEN_2022_PROGRAM_ID,
+        ASSOCIATED_TOKEN_PROGRAM_ID,
+        MEMO_PROGRAM_ID,
+        BPF_LOADER_UPGRADEABLE_ID,
+        UNIVERSAL_CALL_PROGRAM_ID,
+        VOTE_PROGRAM_ID,
+        STAKE_PROGRAM_ID,
+    ];
+    if built_in.contains(pubkey) {
+        return Ok(false);
+    }
+    Ok(read_svm_account_checked(host, pubkey)?.is_none_or(|acct| {
+        !acct.executable
+            && acct.owner != SPL_TOKEN_PROGRAM_ID
+            && acct.owner != SPL_TOKEN_2022_PROGRAM_ID
+    }))
 }
 
 fn write_svm_account(
@@ -394,6 +421,12 @@ fn handle_system_program(
                     .unwrap_or([0; 8]),
             );
             let to_pk = to.pubkey;
+            if lamports > 0 && !can_spend(host, &to_pk).map_err(map_svm_host_err)? {
+                return Err((
+                    OutcomeStatus::Revert,
+                    String::from("Transfer destination cannot spend BUD"),
+                ));
+            }
             if lamports > 0 {
                 let attos = u128::from(lamports).saturating_mul(ATTOS_PER_LAMPORT);
                 host.bud_transfer(
@@ -720,22 +753,23 @@ impl SvmWorker {
             };
         };
 
+        // Whatever a call reaches here is a program, and no program of this
+        // worker can pay BUD out: what the host moved to it would stay there.
+        // A revert gives it back.
+        if call.value.0 > 0 {
+            return EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"VALUE_NOT_ACCEPTED".to_vec(),
+                gas_used: 0,
+            };
+        }
+
         if target_pk == VOTE_PROGRAM_ID || target_pk == STAKE_PROGRAM_ID {
             return EeOutcome {
                 status: OutcomeStatus::Revert,
                 output: b"Solana Vote and Stake programs are disabled on Budlum".to_vec(),
                 gas_used: 0,
             };
-        }
-
-        if call.value.0 > 0 {
-            if let Err(e) = host.bud_transfer(&call.caller, &call.target, call.value.0) {
-                return EeOutcome {
-                    status: OutcomeStatus::Revert,
-                    output: e.to_string().into_bytes(),
-                    gas_used: 0,
-                };
-            }
         }
 
         if call.kind == EeCallKind::Deploy {
@@ -747,14 +781,6 @@ impl SvmWorker {
                         call.input.len()
                     )
                     .into_bytes(),
-                    gas_used: 0,
-                };
-            }
-            let loader = Arc::new(BuiltinProgram::new_loader(deterministic_sbpf_config()));
-            if let Err(msg) = load_and_verify_sbpf(&call.input, loader) {
-                return EeOutcome {
-                    status: OutcomeStatus::InvalidCode,
-                    output: msg.into_bytes(),
                     gas_used: 0,
                 };
             }
@@ -777,7 +803,8 @@ impl SvmWorker {
             }
             // Published code is permanent state every validator keeps:
             // the deploy pays the shared per-byte publication rate on top
-            // of the flat entry fee.
+            // of the flat entry fee. It pays before the code is verified,
+            // which is the same work for code that turns out to be invalid.
             let deploy_gas = 2_000u64.saturating_add(
                 u64::try_from(call.input.len())
                     .unwrap_or(u64::MAX)
@@ -790,6 +817,14 @@ impl SvmWorker {
                     gas_used: call.gas_limit,
                 };
             }
+            let loader = Arc::new(BuiltinProgram::new_loader(deterministic_sbpf_config()));
+            if let Err(msg) = load_and_verify_sbpf(&call.input, loader) {
+                return EeOutcome {
+                    status: OutcomeStatus::InvalidCode,
+                    output: msg.into_bytes(),
+                    gas_used: deploy_gas,
+                };
+            }
             let rec = SvmAccountRecord {
                 owner: BPF_LOADER_UPGRADEABLE_ID,
                 executable: true,
@@ -800,7 +835,7 @@ impl SvmWorker {
                 return EeOutcome {
                     status: OutcomeStatus::Revert,
                     output: e.to_string().into_bytes(),
-                    gas_used: 0,
+                    gas_used: deploy_gas,
                 };
             }
             return EeOutcome {
@@ -846,13 +881,7 @@ impl SvmWorker {
             };
             return match host.universal_call(ucall) {
                 Ok(ures) => {
-                    if host.charge(ures.gas_used).is_err() {
-                        return EeOutcome {
-                            status: OutcomeStatus::OutOfGas,
-                            output: Vec::new(),
-                            gas_used: call.gas_limit,
-                        };
-                    }
+                    // The host has charged the callee's gas.
                     EeOutcome {
                         status: if ures.success {
                             OutcomeStatus::Success
@@ -893,11 +922,20 @@ impl SvmWorker {
                     gas_used: call.gas_limit,
                 };
             }
-            let _ = host.emit_log(EeLog {
-                emitter: call.target.clone(),
-                topics: vec![b"spl-memo".to_vec()],
-                data: raw_memo.clone(),
-            });
+            if host
+                .emit_log(EeLog {
+                    emitter: call.target.clone(),
+                    topics: vec![b"spl-memo".to_vec()],
+                    data: raw_memo.clone(),
+                })
+                .is_err()
+            {
+                return EeOutcome {
+                    status: OutcomeStatus::Revert,
+                    output: b"memo log refused".to_vec(),
+                    gas_used: 500,
+                };
+            }
             return EeOutcome {
                 status: OutcomeStatus::Success,
                 output: raw_memo,
@@ -1093,8 +1131,20 @@ impl SvmWorker {
                 gas_used: 0,
             };
         }
-        match execute_sbpf_bytecode(&prog_rec.data, &call.input, call.gas_limit) {
+        // Every call parses and verifies the whole program again, however few
+        // instructions it then runs.
+        let load_cu = (prog_rec.data.len() as u64).saturating_mul(SBPF_LOAD_BYTE_CU);
+        let Some(cu_limit) = call.gas_limit.checked_sub(load_cu) else {
+            let _ = host.charge(call.gas_limit);
+            return EeOutcome {
+                status: OutcomeStatus::OutOfGas,
+                output: Vec::new(),
+                gas_used: call.gas_limit,
+            };
+        };
+        match execute_sbpf_bytecode(&prog_rec.data, &call.input, cu_limit) {
             Ok((_, cu_used, out_buf)) => {
+                let cu_used = cu_used.saturating_add(load_cu);
                 if host.charge(cu_used).is_err() {
                     return EeOutcome {
                         status: OutcomeStatus::OutOfGas,
@@ -1109,6 +1159,7 @@ impl SvmWorker {
                 }
             }
             Err((st, msg, cu_used)) => {
+                let cu_used = cu_used.saturating_add(load_cu);
                 let _ = host.charge(cu_used);
                 EeOutcome {
                     status: st,
@@ -2034,6 +2085,77 @@ mod tests {
         assert_eq!(run_out.status, OutcomeStatus::Success);
     }
 
+    /// The host moves the value of a call before the worker runs. No program
+    /// here can pay it out again, so a call that carries some is refused, and
+    /// the worker itself moves nothing.
+    #[test]
+    fn a_call_or_deployment_with_value_is_refused() {
+        let id = |byte: u8| EeIdentity {
+            ee: EeId::SVM,
+            id: vec![byte; 32],
+        };
+        let mut host = MemoryHost::new(1_000_000);
+        host.balances.insert(id(0x11), 1_000);
+        let before = host.balances.clone();
+        for (kind, input) in [
+            (EeCallKind::Deploy, minimal_sbpf_ok_program()),
+            (EeCallKind::Call, b"paid".to_vec()),
+        ] {
+            let mut call = EeCall {
+                kind,
+                caller: id(0x11),
+                target: id(0x77),
+                value: BudAmount(400),
+                input,
+                gas_limit: 100_000,
+                depth: 0,
+                tx_hash: [0x08; 32],
+            };
+            let out = SvmWorker.execute(&test_ctx(), &call, &mut host).unwrap();
+            assert_eq!(out.status, OutcomeStatus::Revert);
+            assert_eq!(out.output, b"VALUE_NOT_ACCEPTED");
+            call.value = BudAmount(0);
+            let out = SvmWorker.execute(&test_ctx(), &call, &mut host).unwrap();
+            assert_eq!(out.status, OutcomeStatus::Success);
+            assert_eq!(host.balances, before);
+        }
+
+        // A transfer to the program, or to a built-in one, is refused as well.
+        for (to, status) in [
+            ([0x77; 32], OutcomeStatus::Revert),
+            (SPL_TOKEN_PROGRAM_ID, OutcomeStatus::Revert),
+            ([0x78; 32], OutcomeStatus::Success),
+        ] {
+            let mut data = 2u32.to_le_bytes().to_vec();
+            data.extend_from_slice(&1u64.to_le_bytes());
+            let meta = |pubkey, is_signer| SvmAccountMeta {
+                pubkey,
+                is_signer,
+                is_writable: true,
+            };
+            let ix = SvmInstructionEnvelope {
+                accounts: vec![meta([0x11; 32], true), meta(to, false)],
+                data,
+            };
+            host.balances.insert(id(0x11), ATTOS_PER_LAMPORT);
+            let call = EeCall {
+                kind: EeCallKind::Call,
+                caller: id(0x11),
+                target: EeIdentity {
+                    ee: EeId::SVM,
+                    id: SYSTEM_PROGRAM_ID.to_vec(),
+                },
+                value: BudAmount(0),
+                input: serde_json::to_vec(&ix).unwrap(),
+                gas_limit: 100_000,
+                depth: 0,
+                tx_hash: [0x08; 32],
+            };
+            let out = SvmWorker.execute(&test_ctx(), &call, &mut host).unwrap();
+            assert_eq!(out.status, status, "{to:?}");
+        }
+    }
+
     #[test]
     fn svm_universal_call_program_borsh_cpi_dispatches() {
         let mut host = MemoryHost::new(2_000_000).with_universal_handler(Box::new(|uc| {
@@ -2146,8 +2268,9 @@ mod tests {
         fn charge(&mut self, gas: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
             self.inner.charge(gas)
         }
-        fn emit_log(&mut self, log: budlum_uel_abi::EeLog) -> Result<(), HostError> {
-            self.inner.emit_log(log)
+        /// Refused, as inside a static call.
+        fn emit_log(&mut self, _log: budlum_uel_abi::EeLog) -> Result<(), HostError> {
+            Err(HostError::Denied("static call cannot emit logs".into()))
         }
         fn bud_transfer(
             &mut self,
@@ -2435,5 +2558,86 @@ mod tests {
                 "malformed-length InitializeMint must revert"
             );
         }
+    }
+
+    /// Verifying a program is the work, so an invalid one is paid for, and so
+    /// is every call that loads one.
+    #[test]
+    fn verifying_and_loading_a_program_is_paid_for() {
+        let mut worker = SvmWorker;
+        let mut host = MemoryHost::new(100_000_000);
+        let ctx = BlockContext {
+            height: 1,
+            timestamp_ms: 1_000,
+            chain_id: 45_261,
+        };
+        let mut call = EeCall {
+            kind: EeCallKind::Deploy,
+            caller: EeIdentity {
+                ee: EeId::SVM,
+                id: vec![0x11; 32],
+            },
+            target: EeIdentity {
+                ee: EeId::SVM,
+                id: vec![0x22; 32],
+            },
+            value: BudAmount(0),
+            input: vec![0x7f; 10_000],
+            gas_limit: 1_000_000,
+            depth: 0,
+            tx_hash: [0x33; 32],
+        };
+        let mut run = |call: &EeCall| {
+            let before = host.gas_charged;
+            let Ok(out) = worker.execute(&ctx, call, &mut host) else {
+                panic!("faulted");
+            };
+            assert_eq!(host.gas_charged - before, out.gas_used);
+            (out.status, out.gas_used)
+        };
+        assert_eq!(run(&call), (OutcomeStatus::InvalidCode, 252_000));
+
+        call.input = minimal_sbpf_ok_program();
+        let load = call.input.len() as u64 * SBPF_LOAD_BYTE_CU;
+        assert_eq!(run(&call).0, OutcomeStatus::Success);
+        call.kind = EeCallKind::Call;
+        call.input = Vec::new();
+        let (status, used) = run(&call);
+        assert_eq!(status, OutcomeStatus::Success);
+        assert!(used > load);
+        call.gas_limit = load - 1;
+        assert_eq!(run(&call), (OutcomeStatus::OutOfGas, load - 1));
+    }
+
+    /// A memo is its log: one the host does not take is not a success.
+    #[test]
+    fn a_memo_whose_log_is_refused_reverts() {
+        let caller = EeIdentity {
+            ee: EeId::SVM,
+            id: vec![0x51; 32],
+        };
+        let call = EeCall {
+            kind: EeCallKind::Call,
+            caller: caller.clone(),
+            target: EeIdentity {
+                ee: EeId::SVM,
+                id: MEMO_PROGRAM_ID.to_vec(),
+            },
+            value: BudAmount(0),
+            input: b"paid".to_vec(),
+            gas_limit: 100_000,
+            depth: 1,
+            tx_hash: [0x52; 32],
+        };
+        let mut host = MemoryHost::new(100_000);
+        let taken = SvmWorker.execute(&test_ctx(), &call, &mut host).unwrap();
+        assert_eq!(taken.status, OutcomeStatus::Success);
+        let mut deaf = FailingReadHost {
+            inner: MemoryHost::new(100_000),
+            fail_with_oog: false,
+        };
+        let refused = SvmWorker.execute(&test_ctx(), &call, &mut deaf).unwrap();
+        assert_eq!(refused.status, OutcomeStatus::Revert);
+        assert_eq!(refused.output, b"memo log refused");
     }
 }

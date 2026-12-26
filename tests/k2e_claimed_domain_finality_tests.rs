@@ -188,9 +188,12 @@ fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_pro
     let mut state = AccountState::new();
     let relayer = Address::from([0x22; 32]);
     must(
-        state
-            .registry
-            .register_relayer(relayer, budlum_core::registry::MIN_REGISTRATION_STAKE, 0),
+        state.registry.register(
+            relayer,
+            budlum_core::registry::roles::RELAYER,
+            budlum_core::registry::RegistryParams::default().min_stake,
+            0,
+        ),
         "register relayer",
     );
     let agg_floor = budlum_core::core::chain_config::Network::Devnet
@@ -199,11 +202,9 @@ fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_pro
     for seg in &frame.segments {
         state.add_validator_with_floor(seg.aggregator, agg_floor, agg_floor);
     }
-    must(
-        state.settlement.domains.restore_persisted(domain),
-        "register domain",
-    );
-    state.settlement.claimed_domain_finality = ClaimedDomainFinalityAdapter::new(claim_domain);
+    must(state.settlement.domains.register(domain), "register domain");
+    state.settlement.claimed_domain_finality =
+        ClaimedDomainFinalityAdapter::new(claim_domain).into();
     state
         .settlement
         .claimed_domain_finality
@@ -222,10 +223,8 @@ fn k2e_claimed_domain_finality_certifies_proven_row_only_with_verified_claim_pro
         fee: 0,
         bls: IntakeState::production_bls,
     };
-    let submit_tx = SettlementTx::SubmitCommitment(Box::new(VerifiedDomainCommitment {
-        commitment: commitment.clone(),
-        proof,
-    }));
+    let submit_tx =
+        SettlementTx::SubmitCommitment(Box::new(VerifiedDomainCommitment { commitment, proof }));
     assert!(
         execute_settlement_tx(&mut state, &ctx, &submit_tx).is_err(),
         "AggregatedProg without admitted MasterProof Claim::Prog must fail closed"

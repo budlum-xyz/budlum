@@ -21,11 +21,11 @@ use crate::bud_stark::{
 pub use p3_air::symbolic::AirLayout;
 
 /// Canonical BudAir main trace width pinned against silent circuit narrowing.
-const CANONICAL_BUD_AIR_TRACE_WIDTH: usize = 1073;
+const CANONICAL_BUD_AIR_TRACE_WIDTH: usize = 1242;
 /// Canonical BudAir preprocessed trace width.
-const CANONICAL_BUD_AIR_PREPROCESSED_WIDTH: usize = 8;
+const CANONICAL_BUD_AIR_PREPROCESSED_WIDTH: usize = 9;
 /// Canonical BudAir public-input slot count (`ExecutionPublicInputs`).
-const CANONICAL_BUD_AIR_PUBLIC_VALUES: usize = 56;
+const CANONICAL_BUD_AIR_PUBLIC_VALUES: usize = 66;
 /// Minimum FRI blowup log factor required for BudAir 128-bit PQ soundness.
 const CANONICAL_BUD_AIR_MIN_LOG_BLOWUP: usize = 3;
 /// Minimum FRI query count required alongside `log_blowup = 3`.
@@ -130,7 +130,7 @@ where
 ///
 /// The check is stated here so that the answer to "what if these disagree?"
 /// is in the same place as the code that would be wrong.
-pub fn recompose_quotient_from_chunks<SC>(
+fn recompose_quotient_from_chunks<SC>(
     quotient_chunks_domains: &[Domain<SC>],
     quotient_chunks: &[Vec<SC::Challenge>],
     zeta: SC::Challenge,
@@ -193,7 +193,7 @@ where
 /// This evaluates the [`Air`] constraints at the out-of-domain point and checks
 /// That constraints(zeta) / Z_H(zeta) = quotient(zeta).
 #[allow(clippy::too_many_arguments)]
-pub fn verify_constraints<SC, A, PcsErr>(
+fn verify_constraints<SC, A, PcsErr>(
     air: &A,
     trace_local: &[SC::Challenge],
     trace_next: &[SC::Challenge],
@@ -358,13 +358,13 @@ where
 /// The answer comes from the AIR itself, never from the proof. The proof
 /// decides only whether it carries an aux commitment, and a prover that drops
 /// it would switch every constraint behind the aux guard off.
-fn air_requires_aux<F, A>(air: &A, layout: AirLayout) -> bool
+fn air_requires_aux<F, A>(air: &A, layout: AirLayout, aux_width: usize) -> bool
 where
     F: Field,
     A: Air<SymbolicAirBuilder<F>>,
 {
     let with_aux = AirLayout {
-        permutation_width: 3,
+        permutation_width: aux_width,
         num_permutation_challenges: 3,
         ..layout
     };
@@ -544,11 +544,11 @@ where
             num_public_values: air.num_public_values(),
             ..Default::default()
         };
-        if air_requires_aux::<Val<SC>, A>(air, base_layout) {
+        if air_requires_aux::<Val<SC>, A>(air, base_layout, config.aux_width()) {
             return Err(VerificationError::InvalidProofShape);
         }
     }
-    let permutation_width = if has_aux_trace { 3 } else { 0 };
+    let permutation_width = if has_aux_trace { config.aux_width() } else { 0 };
     let layout = AirLayout {
         preprocessed_width,
         main_width: air.width(),
@@ -651,7 +651,11 @@ where
     } else {
         opened_values.trace_next.is_none()
     };
-    let permutation_width = if shape.has_aux_trace { 3 } else { 0 };
+    let permutation_width = if shape.has_aux_trace {
+        config.aux_width()
+    } else {
+        0
+    };
     let expected_aux_base_width = permutation_width * SC::Challenge::DIMENSION;
     let aux_shape_ok = aux_openings_match(
         shape.has_aux_trace,
@@ -1064,6 +1068,7 @@ where
     verify_algebra_with_transcript::<SC, A>(air, opened_values, public_values, &transcript)
 }
 
+/// This type is exposed for the callers of `verify`.
 #[derive(Debug)]
 pub enum VerificationError<PcsErr>
 where
@@ -1137,6 +1142,7 @@ mod tests {
     #[test]
     fn bud_air_requires_the_aux_trace() {
         let air = BudAir {
+            hiding: false,
             num_steps: 1,
             program: vec![0],
         };
@@ -1146,7 +1152,11 @@ mod tests {
             num_public_values: <BudAir as p3_air::BaseAir<Goldilocks>>::num_public_values(&air),
             ..Default::default()
         };
-        assert!(air_requires_aux::<Goldilocks, BudAir>(&air, layout));
+        assert!(air_requires_aux::<Goldilocks, BudAir>(
+            &air,
+            layout,
+            crate::plonky3_air::AUX_WIDTH
+        ));
     }
 
     #[test]
@@ -1313,6 +1323,7 @@ mod tests {
         // 3. process_preprocessed_trace must refuse a VK whose width disagrees with the AIR's
         // declared preprocessed_trace() width.
         let air = BudAir {
+            hiding: false,
             num_steps: 1,
             program: vec![bud_isa::Instruction {
                 opcode: bud_isa::Opcode::Halt,
@@ -1325,7 +1336,7 @@ mod tests {
         };
         let bad_vk = PreprocessedVerifierKey::<SC> {
             commitment: dummy_commit.clone(),
-            degree_bits: 4,
+            degree_bits: 6,
             width: PREPROCESSED_WIDTH.saturating_sub(1).max(1),
         };
         assert_ne!(bad_vk.width, PREPROCESSED_WIDTH);
@@ -1356,10 +1367,10 @@ mod tests {
             <<SC as StarkGenericConfig>::Challenge as BasedVectorSpace<Val<SC>>>::DIMENSION;
         let good_vk = PreprocessedVerifierKey::<SC> {
             commitment: dummy_commit.clone(),
-            degree_bits: 4,
+            degree_bits: 6,
             width: PREPROCESSED_WIDTH,
         };
-        let Ok(shape) = shape_for_air::<SC, BudAir>(&config, &air, 4, true, PREPROCESSED_WIDTH)
+        let Ok(shape) = shape_for_air::<SC, BudAir>(&config, &air, 6, true, PREPROCESSED_WIDTH)
         else {
             panic!("shape_for_air for canonical BudAir must succeed");
         };
@@ -1375,9 +1386,11 @@ mod tests {
             trace_next: shape.main_next.then(|| vec![ext_zero; shape.air_width]),
             quotient_chunks: vec![vec![ext_zero; ext_dim]; num_quotient_chunks],
             random: None,
-            aux_trace_local: shape.has_aux_trace.then(|| vec![ext_zero; 3 * ext_dim]),
+            aux_trace_local: shape
+                .has_aux_trace
+                .then(|| vec![ext_zero; crate::plonky3_air::AUX_WIDTH * ext_dim]),
             aux_trace_next: (shape.has_aux_trace && shape.main_next)
-                .then(|| vec![ext_zero; 3 * ext_dim]),
+                .then(|| vec![ext_zero; crate::plonky3_air::AUX_WIDTH * ext_dim]),
             preprocessed_local: Some(vec![ext_zero; shape.preprocessed_width]),
             preprocessed_next: pre_next,
         };
@@ -1393,7 +1406,7 @@ mod tests {
         let valid_shape_stmt = AlgebraStatement {
             commitments: &aux_commitments,
             opened_values: &good_openings,
-            degree_bits: 4,
+            degree_bits: 6,
             public_values: &valid_pvs,
             preprocessed_vk: Some(&good_vk),
         };
@@ -1407,7 +1420,7 @@ mod tests {
         let bad_pv_stmt = AlgebraStatement {
             commitments: &aux_commitments,
             opened_values: &good_openings,
-            degree_bits: 4,
+            degree_bits: 6,
             public_values: &[], // BudAir expects > 0 public values
             preprocessed_vk: Some(&good_vk),
         };
@@ -1425,6 +1438,7 @@ mod tests {
         type SC = crate::plonky3_prover::ChipStarkConfig;
         let config = crate::plonky3_prover::build_config();
         let air = BudAir {
+            hiding: false,
             num_steps: 2,
             program: vec![0u64],
         };
@@ -1433,7 +1447,7 @@ mod tests {
         let dummy_commit = crate::plonky3_prover::chip_commitment_from_bytes([0u8; 32]);
         let dummy_vk = PreprocessedVerifierKey::<SC> {
             commitment: dummy_commit,
-            degree_bits: 4,
+            degree_bits: 6,
             width: CANONICAL_BUD_AIR_PREPROCESSED_WIDTH,
         };
         assert!(verify_bud_air_vk_pin::<SC, BudAir>(

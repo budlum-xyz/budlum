@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 /// Maximum allowed byte size for `input_ref` or `output_ref` payloads (`64 KiB`).
 /// Prevents state/mempool/snapshot `DoS` vectors via oversize inference references.
-pub const MAX_INFERENCE_REF_BYTES: usize = 65_536;
+pub(crate) const MAX_INFERENCE_REF_BYTES: usize = 65_536;
 
 /// Highest whitelisted execution class id (1 = `FixedPointMlpV1`, 0 = none).
 const MAX_EXECUTION_CLASS: u8 = 1;
@@ -24,7 +24,7 @@ const MAX_EXECUTION_CLASS: u8 = 1;
 /// reorders a ranking. The integer score is now the ordering key and the
 /// value that crosses the actor/RPC boundary; the `f64` stays as a display
 /// column derived from the same counters.
-pub const TRUST_SCORE_BASIS_POINTS: u64 = 10_000;
+pub(crate) const TRUST_SCORE_BASIS_POINTS: u64 = 10_000;
 
 /// Equivocation penalty per event, in permyriad of the score.
 /// Mirrors the `0.1` and `0.15` factors the display scores use.
@@ -432,7 +432,7 @@ pub struct AiInferenceRequest {
 /// `input_commitment` equals this value. Without that check, an attacker can
 /// submit the same content under arbitrarily many distinct commitments -
 /// each yielding a distinct request id - and multiply operator work without
-/// paying for new content. The builder (`ai_inference::inference`) uses the same
+/// paying for new content. A client uses the same
 /// function, so honest requests pass unchanged.
 #[must_use]
 pub fn canonical_input_commitment(input_ref: &[u8]) -> [u8; 32] {
@@ -531,44 +531,10 @@ pub struct AiInferenceResult {
 }
 
 impl AiInferenceResult {
-    /// Digest an AI verifier would sign over its result.
-    ///
-    /// # Nothing calls this
-    ///
-    /// Zero call sites outside this file. The result reaches consensus wrapped
-    /// In a `TransactionType::AiInferenceResult`, and it is the *transaction*
-    /// Signature that is checked - `Transaction::signing_hash` commits to
-    /// `chain_id`, so the envelope is bound to one network even though this
-    /// Digest is not.
-    ///
-    /// That matters if this ever becomes load-bearing. The preimage below
-    /// Commits to `request_id`, the verifier, the output and a nonce, and
-    /// `AiInferenceRequest::calculate_id` does not fold in `chain_id` either -
-    /// So an identical request submitted on testnet and mainnet derives the
-    /// Same `request_id`, and a signature over this digest would verify on
-    /// Both. Today the transaction envelope is what stops that.
-    ///
-    /// Anyone wiring this into verification must add `chain_id` to the
-    /// Preimage first, or the inner signature will be replayable between
-    /// Networks in a way the outer one is not.
-    /// Convenience: exposed for envelope-verified AI result digest inspection once `chain_id` is folded in.
-    #[must_use]
-    pub fn calculate_signing_hash(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_AI_RESULT_SIG_V1");
-        hasher.update(self.request_id.0);
-        hasher.update(self.verifier.as_bytes());
-        hasher.update(self.output_commitment);
-        hasher.update(self.output_ref.as_slice());
-        hasher.update(self.result_nonce.to_le_bytes());
-        hasher.update(self.submitted_at_block.to_le_bytes());
-        hasher.finalize().into()
-    }
-
     #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_AI_RESULT_LEAF_V1");
+        hasher.update(b"BDLM_AI_RESULT_LEAF_V2");
         hasher.update(self.request_id.0);
         hasher.update(self.verifier.as_bytes());
         hasher.update(self.output_commitment);
@@ -576,6 +542,8 @@ impl AiInferenceResult {
         hasher.update(self.output_ref.as_slice());
         hasher.update(self.result_nonce.to_le_bytes());
         hasher.update(self.submitted_at_block.to_le_bytes());
+        hasher.update((self.signature.len() as u64).to_le_bytes());
+        hasher.update(&self.signature);
         hasher.finalize().into()
     }
 }
@@ -702,6 +670,30 @@ pub struct AiExecutionProof {
     /// structurally verifiable but cannot reach STARK verification.
     #[serde(default)]
     pub public_inputs: Option<AiExecutionPublicInputs>,
+    /// The weights and biases the guest ran on, in registration order.
+    ///
+    /// The chain registers a digest of the weights, not the weights. A
+    /// verifier that holds only the digest cannot rebuild the memory image the
+    /// guest started from, so it cannot derive the initial-image public input
+    /// itself and would have to take the prover's value. Carrying the weights
+    /// here closes that: the verifier checks them against
+    /// `AiModelSpec::execution_weights_digest`, rebuilds the image from them
+    /// and the request input, and compares its own initial-image value with
+    /// the proof's.
+    ///
+    /// Not part of `calculate_leaf`: the leaf already binds `weights_digest`,
+    /// and these are accepted only when they hash to the registered digest.
+    #[serde(default)]
+    pub model_weights: Option<AiExecutionWeights>,
+}
+
+/// The weights and biases of a fixed-point MLP, as a proof carries them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AiExecutionWeights {
+    /// Row-major weights, layer by layer.
+    pub weights: Vec<i32>,
+    /// Biases, layer by layer.
+    pub biases: Vec<i32>,
 }
 
 /// `bud_proof::ExecutionPublicInputs` in a form that crosses the wire.
@@ -726,6 +718,10 @@ pub struct AiExecutionPublicInputs {
     pub trace_len: u64,
     pub event_digest: [u8; 32],
     pub state_writes_digest: [u8; 32],
+    /// Size of the guest VM memory in 8-byte words; see
+    /// `bud_proof::ExecutionPublicInputs::memory_words`.
+    #[serde(default)]
+    pub memory_words: u64,
 }
 
 impl AiExecutionPublicInputs {
@@ -739,6 +735,7 @@ impl AiExecutionPublicInputs {
             sender: pi.sender,
             nonce: pi.nonce,
             block_height: pi.block_height,
+            memory_words: pi.memory_words,
             gas_limit: pi.gas_limit,
             gas_used: pi.gas_used,
             exit_code: pi.exit_code,
@@ -748,8 +745,15 @@ impl AiExecutionPublicInputs {
         }
     }
 
+    /// The statement the proof is checked against. `sender_words` are the four
+    /// words of the sender the proof has to be for; they are not carried here,
+    /// so the caller names them: the chain passes the attaching transaction's
+    /// sender, never a value from the prover.
     #[must_use]
-    pub const fn to_execution_inputs(&self) -> bud_proof::ExecutionPublicInputs {
+    pub const fn to_execution_inputs(
+        &self,
+        sender_words: [u64; 4],
+    ) -> bud_proof::ExecutionPublicInputs {
         bud_proof::ExecutionPublicInputs {
             chain_id: self.chain_id,
             program_hash: self.program_hash,
@@ -758,6 +762,8 @@ impl AiExecutionPublicInputs {
             sender: self.sender,
             nonce: self.nonce,
             block_height: self.block_height,
+            sender_words,
+            memory_words: self.memory_words,
             gas_limit: self.gas_limit,
             gas_used: self.gas_used,
             exit_code: self.exit_code,
@@ -787,7 +793,7 @@ impl AiExecutionProof {
     #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_AI_EXEC_PROOF_V2");
+        hasher.update(b"BDLM_AI_EXEC_PROOF_V3");
         hasher.update(self.model_id.0);
         hasher.update(self.input_commitment);
         hasher.update(self.output_commitment);
@@ -817,6 +823,7 @@ impl AiExecutionProof {
                 hasher.update(pi.trace_len.to_le_bytes());
                 hasher.update(pi.event_digest);
                 hasher.update(pi.state_writes_digest);
+                hasher.update(pi.memory_words.to_le_bytes());
             }
             None => hasher.update([0u8]),
         }
@@ -1138,8 +1145,26 @@ impl AiAgentReputation {
         self.update_activity(current_block);
     }
 
+    /// Record a submitted inference result.
+    pub fn record_result(&mut self, current_block: u64) {
+        self.results_submitted = self.results_submitted.saturating_add(1);
+        self.update_activity(current_block);
+    }
+
+    /// Record a result that contributed to a finalized outcome.
+    pub fn record_finalization(&mut self, current_block: u64) {
+        self.results_finalized = self.results_finalized.saturating_add(1);
+        self.update_activity(current_block);
+    }
+
+    /// Record a pair of conflicting results for one request.
+    pub fn record_equivocation(&mut self, current_block: u64) {
+        self.equivocations = self.equivocations.saturating_add(1);
+        self.update_activity(current_block);
+    }
+
     /// Update activity tracking.
-    pub(crate) const fn update_activity(&mut self, current_block: u64) {
+    const fn update_activity(&mut self, current_block: u64) {
         if self.first_active_block == 0 {
             self.first_active_block = current_block;
         }
@@ -1150,7 +1175,7 @@ impl AiAgentReputation {
     /// The trust score in permyriad (`0..=10_000`), integer only.
     ///
     /// The ordering key behind `AiRegistry::agents_by_trust_score*` and the
-    /// value the actor/RPC boundary carries ( / ). Weights and
+    /// value the actor/RPC boundary carries. Weights and
     /// penalties match [`Self::trust_score`]: 40% payment reliability, 60%
     /// inference quality, a saturating equivocation penalty, and a neutral
     /// full score for a dimension with no data. An agent with neither
@@ -1257,7 +1282,8 @@ pub enum AiPaymentEscrowStatus {
 }
 
 /// Immutable settlement receipt kept after a payment leaves the live escrow map.
-/// Prevents `payment_id` reuse and preserves audit/root inclusion.
+/// Keeps the `payment_id` taken and the settlement in the root until
+/// `AiRegistry::prune_expired` retires it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiAgentPaymentSettlement {
     pub payment_id: [u8; 32],
@@ -1328,119 +1354,6 @@ impl AiAgentPaymentSettlement {
         hasher.update([self.status.tag()]);
         hasher.finalize().into()
     }
-
-    /// Build the public accountability receipt for this terminal settlement.
-    #[must_use]
-    pub fn accountability_receipt(&self) -> AiAgentPaymentReceipt {
-        AiAgentPaymentReceipt::from_settlement(self)
-    }
-}
-
-/// Public accountability receipt for an agent payment settlement.
-///
-/// The settled map remains the full on-chain audit trail. This receipt is the
-/// portable view a wallet, explorer or off-chain bridge can hand around: it binds
-/// the terminal settlement facts and the payer by a domain-separated commitment,
-/// without requiring every consumer of the receipt to restate the raw payer
-/// address in its transport format.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AiAgentPaymentReceipt {
-    /// Domain-separated receipt id over every field below.
-    pub receipt_id: [u8; 32],
-    /// Payment id whose live entry can never be reused after settlement.
-    pub payment_id: [u8; 32],
-    /// Commitment to `(payment_id, payer)` for portable accountability views.
-    pub payer_commitment: [u8; 32],
-    /// Recipient / operator paid by the settlement.
-    pub payee: Address,
-    /// Settled amount in base units.
-    pub amount: u64,
-    /// Commitment to `(payment_id, request_id)` when the payment was request-bound.
-    pub request_commitment: Option<[u8; 32]>,
-    /// Whether an execution proof was required for release.
-    pub require_proof: bool,
-    /// Block when the payment entered the registry.
-    pub submitted_at_block: u64,
-    /// Expiry block copied from the payment terms.
-    pub expiry_block: u64,
-    /// Block when the terminal status was recorded.
-    pub settled_at_block: u64,
-    /// Terminal settlement status.
-    pub status: AiPaymentEscrowStatus,
-}
-
-impl AiAgentPaymentReceipt {
-    /// Build a public receipt from the canonical settlement record.
-    ///
-    /// Convenience: exposed for the RPC/CLI read path alongside
-    /// `RegistryState::get_agent_payment_receipt`. Reached in-file through
-    /// `AiAgentPaymentSettlement::accountability_receipt`; no other file
-    /// names it yet, which is what the idle-code gate is reporting.
-    #[must_use]
-    pub fn from_settlement(settlement: &AiAgentPaymentSettlement) -> Self {
-        let payer_commitment = payer_commitment(settlement.payment_id, settlement.from_agent);
-        let request_commitment = settlement
-            .request_id
-            .map(|rid| request_commitment(settlement.payment_id, rid));
-        let mut receipt = Self {
-            receipt_id: [0u8; 32],
-            payment_id: settlement.payment_id,
-            payer_commitment,
-            payee: settlement.to_agent,
-            amount: settlement.amount,
-            request_commitment,
-            require_proof: settlement.require_proof,
-            submitted_at_block: settlement.submitted_at_block,
-            expiry_block: settlement.expiry_block,
-            settled_at_block: settlement.settled_at_block,
-            status: settlement.status.clone(),
-        };
-        receipt.receipt_id = receipt.calculate_receipt_id();
-        receipt
-    }
-
-    /// Recompute the receipt id.
-    ///
-    /// Convenience: exposed so a consumer of a receipt can re-derive the id
-    /// and compare, rather than trusting the field it was handed. The writer
-    /// calls it in-file; a cross-file caller arrives with the RPC surface.
-    #[must_use]
-    pub fn calculate_receipt_id(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_AI_AGENT_PAYMENT_RECEIPT_V1");
-        hasher.update(self.payment_id);
-        hasher.update(self.payer_commitment);
-        hasher.update(self.payee.as_bytes());
-        hasher.update(self.amount.to_le_bytes());
-        if let Some(commitment) = self.request_commitment {
-            hasher.update(b"request");
-            hasher.update(commitment);
-        } else {
-            hasher.update(b"no_request");
-        }
-        hasher.update([u8::from(self.require_proof)]);
-        hasher.update(self.submitted_at_block.to_le_bytes());
-        hasher.update(self.expiry_block.to_le_bytes());
-        hasher.update(self.settled_at_block.to_le_bytes());
-        hasher.update([self.status.tag()]);
-        hasher.finalize().into()
-    }
-}
-
-fn payer_commitment(payment_id: [u8; 32], payer: Address) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"BDLM_AI_AGENT_PAYMENT_PAYER_COMMITMENT_V1");
-    hasher.update(payment_id);
-    hasher.update(payer.as_bytes());
-    hasher.finalize().into()
-}
-
-fn request_commitment(payment_id: [u8; 32], request_id: AiRequestId) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"BDLM_AI_AGENT_PAYMENT_REQUEST_COMMITMENT_V1");
-    hasher.update(payment_id);
-    hasher.update(request_id.0);
-    hasher.finalize().into()
 }
 
 #[cfg(test)]
@@ -1533,71 +1446,6 @@ mod tests {
         Address([b; 32])
     }
 
-    fn settlement(status: AiPaymentEscrowStatus) -> AiAgentPaymentSettlement {
-        AiAgentPaymentSettlement {
-            payment_id: [9u8; 32],
-            from_agent: addr(1),
-            to_agent: addr(2),
-            amount: 123,
-            request_id: Some(AiRequestId([3u8; 32])),
-            require_proof: true,
-            submitted_at_block: 10,
-            expiry_block: 99,
-            settled_at_block: 40,
-            status,
-        }
-    }
-
-    #[test]
-    fn payment_receipt_binds_terminal_settlement_fields() {
-        let base = settlement(AiPaymentEscrowStatus::Released).accountability_receipt();
-        assert_eq!(base.receipt_id, base.calculate_receipt_id());
-        assert_eq!(base.payment_id, [9u8; 32]);
-        assert_eq!(base.payee, addr(2));
-        assert_eq!(base.amount, 123);
-        assert!(base.request_commitment.is_some());
-        assert_eq!(base.status, AiPaymentEscrowStatus::Released);
-
-        let mut changed = settlement(AiPaymentEscrowStatus::Released);
-        changed.amount += 1;
-        assert_ne!(base.receipt_id, changed.accountability_receipt().receipt_id);
-
-        let mut changed = settlement(AiPaymentEscrowStatus::Released);
-        changed.to_agent = addr(7);
-        assert_ne!(base.receipt_id, changed.accountability_receipt().receipt_id);
-
-        let changed = settlement(AiPaymentEscrowStatus::Reclaimed);
-        assert_ne!(base.receipt_id, changed.accountability_receipt().receipt_id);
-    }
-
-    #[test]
-    fn payment_receipt_commits_to_payer_without_using_raw_address_as_id() {
-        let base = settlement(AiPaymentEscrowStatus::Released).accountability_receipt();
-        assert_ne!(base.payer_commitment, [1u8; 32]);
-
-        let mut changed = settlement(AiPaymentEscrowStatus::Released);
-        changed.from_agent = addr(4);
-        let changed = changed.accountability_receipt();
-        assert_ne!(base.payer_commitment, changed.payer_commitment);
-        assert_ne!(base.receipt_id, changed.receipt_id);
-    }
-
-    #[test]
-    fn payment_receipt_separates_missing_request_from_zero_request() {
-        let mut no_request = settlement(AiPaymentEscrowStatus::SettledImmediate);
-        no_request.request_id = None;
-        no_request.require_proof = false;
-        let no_request = no_request.accountability_receipt();
-
-        let mut zero_request = settlement(AiPaymentEscrowStatus::Released);
-        zero_request.request_id = Some(AiRequestId([0u8; 32]));
-        let zero_request = zero_request.accountability_receipt();
-
-        assert!(no_request.request_commitment.is_none());
-        assert!(zero_request.request_commitment.is_some());
-        assert_ne!(no_request.receipt_id, zero_request.receipt_id);
-    }
-
     #[test]
     fn spec_rejects_unbounded_verifier_count() {
         let mut spec = valid_spec();
@@ -1620,6 +1468,7 @@ mod tests {
             gas_used: 6,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         }
     }
 

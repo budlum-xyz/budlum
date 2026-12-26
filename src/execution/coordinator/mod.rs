@@ -16,6 +16,7 @@ pub mod foreign;
 pub mod gas;
 pub mod migration;
 pub mod move_ee;
+pub mod namespaces;
 pub mod overlay;
 pub mod scheduler;
 pub mod state;
@@ -39,7 +40,7 @@ use crate::execution::coordinator::foreign::{
     ForeignAdmissionError, ForeignTx, VerifiedForeignOutcome,
 };
 use crate::execution::coordinator::gas::{
-    effective_priority_fee_attos, next_uel_base_fee_attos, settle_uel_fee_attos, BlockBguMeter,
+    effective_priority_fee_attos, settle_uel_fee_attos, uel_fee_charge_attos, BlockBguMeter,
     UelFeeSettlement, MIN_UEL_BASE_FEE_ATTOS,
 };
 use crate::execution::coordinator::move_ee::MoveEe;
@@ -60,9 +61,10 @@ use budlum_uel_abi::{
     OutOfGas, OutcomeStatus, RefusalCode, UniversalCall, UniversalResult,
 };
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 
 /// Maximum `BudZero` contract bytecode size accepted at deployment (256 KiB).
-pub const MAX_BUDZERO_CODE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_BUDZERO_CODE_BYTES: usize = 256 * 1024;
 
 /// Typed UEL call payload submitted to the coordinator.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,15 +75,17 @@ pub enum UelAction {
     Call { target: Vec<u8>, input: Vec<u8> },
 }
 
-/// The sender's account-policy authentication of a [`UelTx`]: one signature
-/// in each of the Ed25519, ML-DSA-87 and device hash domains, all required.
+/// The sender's account-policy authentication of a [`UelTx`]: a `FULL`
+/// policy witness, every live leg of the sender's policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UelTxAuth {
-    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of the signing
-    /// device; they open or belong to the policy of `UelTx::sender`.
+    /// The sender's encoded [`crate::crypto::auth_policy::PolicyOpening`]:
+    /// it opens the policy of an account that has none, and otherwise only
+    /// carries the lattice key the policy names. Empty when the account is
+    /// open and the witness carries the lattice key itself.
     pub policy_keys: Vec<u8>,
-    /// Encoded [`crate::crypto::auth_policy::PolicySignature`] over
-    /// [`UelTx::signing_message`] under `BDLM/UEL_TX/V1`.
+    /// The `FULL` witness over [`UelTx::signing_message`] under
+    /// `BDLM/UEL_TX/V1`.
     pub signature: Vec<u8>,
 }
 
@@ -107,6 +111,23 @@ pub const UEL_TX_WIRE_MAGIC: &[u8; 14] = b"BDLM_UEL_TX_V1";
 #[must_use]
 pub fn is_uel_tx_payload(data: &[u8]) -> bool {
     data.starts_with(UEL_TX_WIRE_MAGIC)
+}
+
+/// Whether `data` has the shape of a contract call: an envelope that decodes,
+/// or `BudZKVM` bytecode, whose words are eight bytes long.
+///
+/// Every door asks this one question. They asked the bytecode rule of the
+/// envelopes too, whose length is what their contents make it: a UEL envelope
+/// got in when its length happened to divide by eight, a stateful call never.
+#[must_use]
+pub fn is_contract_call_data(data: &[u8]) -> bool {
+    if is_uel_tx_payload(data) {
+        UelTx::decode(data).is_ok()
+    } else if stateful_contract::is_stateful_contract_payload(data) {
+        stateful_contract::StatefulContractEnvelope::decode(data).is_ok()
+    } else {
+        !data.is_empty() && data.len().is_multiple_of(8)
+    }
 }
 
 impl UelTx {
@@ -238,8 +259,13 @@ impl UelTx {
     pub fn signed_with_seed(mut self, chain_id: u64, seed: &[u8; 32]) -> Result<Self, String> {
         let leaf = u32::try_from(self.nonce).map_err(|_| String::from("nonce past the device"))?;
         let digest = self.signing_message(chain_id);
-        let (keys, signature) =
-            seed_policy_sign(seed, crate::crypto::ctx::UEL_TX_V1, Some(leaf), &digest)?;
+        let (keys, signature) = seed_policy_sign(
+            seed,
+            crate::crypto::ctx::UEL_TX_V1,
+            chain_id,
+            Some(leaf),
+            &digest,
+        )?;
         self.auth = UelTxAuth {
             policy_keys: keys,
             signature,
@@ -247,72 +273,62 @@ impl UelTx {
         Ok(self)
     }
 
-    /// The policy keys and the device leaf of this envelope, `None` for a
-    /// malformed witness.
-    #[must_use]
-    pub fn policy_witness(&self) -> Option<(crate::crypto::auth_policy::PolicyKeys, u32)> {
-        use crate::crypto::auth_policy::{PolicyKeys, PolicySignature};
-        let keys = PolicyKeys::decode(&self.auth.policy_keys).ok()?;
-        let signature = PolicySignature::decode(&self.auth.signature).ok()?;
-        Some((keys, signature.leaf))
-    }
-
-    /// Verify that `self.auth` is a policy signature of `self.sender` over
-    /// every transaction field plus `chain_id`, whose leaf the account has
-    /// not spent. Nothing is spent here; [`Self::spend_sender_leaf`] does it.
+    /// Verify that `self.auth` is a policy witness of `self.sender` over
+    /// every transaction field plus `chain_id`, against the sender's policy
+    /// in `policies`, whose leaves the account has not spent. Nothing is
+    /// spent here; [`Self::spend_sender_leaf`] does it.
     ///
     /// # Errors
     ///
     /// Returns a deterministic rejection reason when authentication is
     /// missing, belongs to another account, reuses a spent leaf, or fails
-    /// verification in any domain.
-    pub fn verify_sender_auth(
+    /// verification in any live leg.
+    fn verify_sender_auth(
         &self,
         registry: &crate::crypto::scheme::SchemeStatusRegistry,
         policies: &crate::account_abstraction::auth_policy::AuthPolicyRegistry,
         chain_id: u64,
-    ) -> Result<(), String> {
-        use crate::crypto::auth_policy::{verify_in, PolicyKeys, PolicySignature};
-        if self.auth.policy_keys.is_empty() || self.auth.signature.is_empty() {
+    ) -> Result<crate::account_abstraction::auth_policy::Authorized, String> {
+        if self.auth.signature.is_empty() {
             return Err(String::from("UEL transaction missing sender signature"));
         }
-        let keys = PolicyKeys::decode(&self.auth.policy_keys)
-            .map_err(|e| format!("invalid UEL sender policy keys: {e}"))?;
-        let signature = PolicySignature::decode(&self.auth.signature)
-            .map_err(|e| format!("invalid UEL sender signature: {e}"))?;
         policies
-            .check(&self.sender, &keys, signature.leaf, chain_id)
-            .map_err(|e| format!("UEL sender policy refused: {e}"))?;
-        verify_in(
-            registry,
-            &keys,
-            crate::crypto::ctx::UEL_TX_V1,
-            &self.signing_message(chain_id),
-            &signature,
-        )
-        .map_err(|e| format!("invalid UEL sender signature: {e}"))
+            .verify_statement(
+                registry,
+                &self.sender,
+                &self.auth.policy_keys,
+                crate::crypto::ctx::UEL_TX_V1,
+                chain_id,
+                &self.signing_message(chain_id),
+                &self.auth.signature,
+            )
+            .map_err(|e| format!("UEL sender policy refused: {e}"))
     }
 
-    /// Spend the device leaf of a verified envelope: the policy opens on the
-    /// account's first signature and the device counter moves past the leaf.
+    /// Verify the envelope and spend its device leaves: the policy opens on
+    /// the account's first signature and each signing device moves past its
+    /// leaf.
     ///
     /// # Errors
     ///
-    /// Returns a deterministic rejection reason for a malformed witness or a
-    /// leaf the account already spent.
-    pub fn spend_sender_leaf(
+    /// As [`Self::verify_sender_auth`], or a counter at its end.
+    fn spend_sender_leaf(
         &self,
+        registry: &crate::crypto::scheme::SchemeStatusRegistry,
         policies: &mut crate::account_abstraction::auth_policy::AuthPolicyRegistry,
         chain_id: u64,
     ) -> Result<(), String> {
-        let (keys, leaf) = self
-            .policy_witness()
-            .ok_or_else(|| String::from("UEL transaction missing sender signature"))?;
+        let authorized = self.verify_sender_auth(registry, policies, chain_id)?;
         policies
-            .authorize(&self.sender, &keys, leaf, chain_id)
+            .commit_tx(&self.sender, &authorized)
             .map_err(|e| format!("UEL sender policy refused: {e}"))
     }
 }
+
+/// The device nonce of a seed-held signer. A seed signer is the device: it
+/// has nowhere else to keep a nonce, so its device key is a function of the
+/// seed alone (a wallet with a device of its own keeps a random nonce).
+const SEED_DEVICE_NONCE: [u8; 32] = [0; 32];
 
 /// Device 0 of account 0, index 0 of the root secret `seed` derives, resumed
 /// at `next_leaf`.
@@ -326,7 +342,8 @@ fn seed_policy_account(
                 0,
                 0,
                 0,
-                crate::crypto::auth_policy::DeviceRow::L5,
+                &SEED_DEVICE_NONCE,
+                crate::crypto::auth_policy::DeviceRow::D3W8,
                 next_leaf,
             )
         })
@@ -334,21 +351,25 @@ fn seed_policy_account(
 }
 
 /// Sign `digest` under `ctx` with leaf `leaf` of the account `seed` opens,
-/// returning the encoded keys and signature.
+/// returning the encoded opening keys and the `FULL` witness. The opening
+/// rides along on every statement: it opens the account on its first one and
+/// carries the lattice key afterwards.
 #[cfg(not(test))]
 fn seed_policy_sign(
     seed: &[u8; 32],
     ctx: &[u8],
+    chain_id: u64,
     leaf: Option<u32>,
     digest: &[u8; 32],
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     let leaf = leaf.unwrap_or(0);
     let mut account = seed_policy_account(seed, leaf)?;
-    let signature = account
+    let address = account.address;
+    let witness = account
         .signer
-        .sign(ctx, digest, leaf, &[0u8; 32])
+        .sign_full(ctx, chain_id, &address, digest, leaf, true, &[0u8; 32])
         .map_err(|e| format!("policy signing failed: {e}"))?;
-    Ok((account.signer.keys().encode(), signature.encode()))
+    Ok((account.signer.keys().encode(), witness))
 }
 
 /// The test build keeps one signer per seed: deriving a production device
@@ -359,6 +380,7 @@ fn seed_policy_sign(
 fn seed_policy_sign(
     seed: &[u8; 32],
     ctx: &[u8],
+    chain_id: u64,
     leaf: Option<u32>,
     digest: &[u8; 32],
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -378,25 +400,27 @@ fn seed_policy_sign(
         let (next, account) = signers
             .get_mut(seed)
             .ok_or_else(|| String::from("UEL test signer missing"))?;
-        let signature = account
+        let address = account.address;
+        let witness = account
             .signer
-            .sign(ctx, digest, leaf, &[0u8; 32])
+            .sign_full(ctx, chain_id, &address, digest, leaf, true, &[0u8; 32])
             .map_err(|e| format!("policy signing failed: {e}"))?;
         *next = leaf.saturating_add(1);
-        Ok((account.signer.keys().encode(), signature.encode()))
+        Ok((account.signer.keys().encode(), witness))
     })
 }
 
 /// A test account's policy statement: `digest` signed under `ctx` with the
-/// next unspent leaf of the account `seed` opens. Returns the encoded keys
-/// and signature.
+/// next unspent leaf of the account `seed` opens, bound to `chain_id`.
+/// Returns the encoded opening keys and the witness.
 #[cfg(test)]
 pub(crate) fn test_policy_statement(
     seed: &[u8; 32],
     ctx: &[u8],
+    chain_id: u64,
     digest: &[u8; 32],
 ) -> (Vec<u8>, Vec<u8>) {
-    seed_policy_sign(seed, ctx, None, digest).expect("test policy statement")
+    seed_policy_sign(seed, ctx, chain_id, None, digest).expect("test policy statement")
 }
 
 #[cfg(test)]
@@ -488,7 +512,7 @@ struct CallerRegistration {
     alias_key: [u8; 33],
     /// Whether this attempt wrote the alias entry (it was absent before).
     wrote_alias: bool,
-    /// Whether this attempt registered the sender in the foreign lane.
+    /// Whether this attempt recorded the sender as a post-quantum account.
     registered_lane: bool,
 }
 
@@ -503,11 +527,10 @@ impl CallerRegistration {
                 .execution_state
                 .read(ALIAS_NAMESPACE, &alias_key)?
                 .is_none(),
-            registered_lane: !state
-                .execution_state
-                .foreign_lane
-                .accounts
-                .contains_key(&sender),
+            registered_lane: {
+                let lane = &state.execution_state.foreign_lane;
+                !lane.accounts.contains_key(&sender) && !lane.native_pq_accounts.contains(&sender)
+            },
         })
     }
 
@@ -523,7 +546,7 @@ impl CallerRegistration {
             state
                 .execution_state
                 .foreign_lane
-                .accounts
+                .native_pq_accounts
                 .remove(&self.sender);
         }
     }
@@ -532,7 +555,7 @@ impl CallerRegistration {
 /// Stateful `BudZero` execution adapter closing  (deploy, contract address,
 /// and persistent key-value storage in `ee/budzero/{program,storage}`).
 #[derive(Debug, Default, Clone)]
-pub struct StatefulBudZeroEe;
+pub(crate) struct StatefulBudZeroEe;
 
 impl StatefulBudZeroEe {
     /// Creates the stateful `BudZero` execution environment adapter.
@@ -549,6 +572,16 @@ fn budzero_owner_key(id: &[u8]) -> Vec<u8> {
     k.extend_from_slice(b"owner:");
     k.extend_from_slice(id);
     k
+}
+
+/// The sender a program sees, as the worker (`execution/budzero`) shows it: a
+/// `BudZero` address is itself, and an identity of any other environment is a
+/// digest, so it never reads as an account it is not.
+fn budzero_sender(caller: &EeIdentity) -> [u8; 32] {
+    match (caller.ee, <[u8; 32]>::try_from(caller.id.as_slice())) {
+        (EeId::BUDZERO, Ok(address)) => address,
+        _ => hash_fields_bytes(&[b"bud-ee-budzero-caller-v1", &[caller.ee.0], &caller.id]),
+    }
 }
 
 impl ExecutionEnvironment for StatefulBudZeroEe {
@@ -603,6 +636,16 @@ impl ExecutionEnvironment for StatefulBudZeroEe {
             });
         };
 
+        // A program here cannot spend BUD: what the coordinator moved to the
+        // contract would stay there. A revert gives it back.
+        if call.value.0 > 0 {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"BudZero takes no value".to_vec(),
+                gas_used: call.gas_limit.min(1_000),
+            });
+        }
+
         match call.kind {
             EeCallKind::Deploy => {
                 if self.validate_deploy(&call.input).is_err() {
@@ -655,14 +698,7 @@ impl ExecutionEnvironment for StatefulBudZeroEe {
                         });
                     }
                 };
-                let mut caller_addr = [0u8; 32];
-                let copy_len = call.caller.id.len().min(32);
-                if let (Some(dst), Some(src)) = (
-                    caller_addr.get_mut(..copy_len),
-                    call.caller.id.get(..copy_len),
-                ) {
-                    dst.copy_from_slice(src);
-                }
+                let caller_addr = budzero_sender(&call.caller);
                 let sender_words =
                     crate::execution::zkvm::address_to_four_words(&Address::from(caller_addr));
                 let [w0, ..] = sender_words;
@@ -672,13 +708,10 @@ impl ExecutionEnvironment for StatefulBudZeroEe {
                     nonce: 0,
                     block_height: ctx.height,
                 };
-                // The transaction supplies `call.gas_limit`, and the proving
-                // wrapper turns gas into trace rows: an uncapped limit lets
-                // one call demand a whole block of proving work. The
-                // per-contract ceiling is the bound every other BudZero
-                // entry point already applies.
+                // The transaction supplies `call.gas_limit`. The per-contract
+                // ceiling is the bound the bare contract call applies.
                 let gas_limit = call.gas_limit.min(DEFAULT_CONTRACT_GAS_LIMIT);
-                let Ok(receipt) = ZkVmExecutor::execute_bytecode(&code, gas_limit, vm_ctx) else {
+                let Ok(receipt) = ZkVmExecutor::execute_for_block(&code, gas_limit, vm_ctx) else {
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,
                         output: Vec::new(),
@@ -693,11 +726,14 @@ impl ExecutionEnvironment for StatefulBudZeroEe {
                         gas_used: call.gas_limit,
                     });
                 }
-                let is_owner_or_self = call.caller.id == call.target.id
-                    || matches!(
-                        host.read(&prog_ns, &budzero_owner_key(&call.target.id)),
-                        Ok(Some(ref owner)) if owner.as_slice() == call.caller.id.as_slice()
-                    );
+                // The owner record holds the id of a `BudZero` account. The same
+                // bytes from another environment are somebody else.
+                let is_owner_or_self = call.caller.ee == EeId::BUDZERO
+                    && (call.caller.id == call.target.id
+                        || matches!(
+                            host.read(&prog_ns, &budzero_owner_key(&call.target.id)),
+                            Ok(Some(ref owner)) if owner.as_slice() == call.caller.id.as_slice()
+                        ));
                 if call.input.first().copied() == Some(BUDZERO_SYSCALL_UNIVERSAL_CALL) {
                     if !is_owner_or_self {
                         return Ok(EeOutcome {
@@ -876,11 +912,8 @@ impl ExecutionCoordinator {
     }
 
     /// Engine class answering `ee`, or `None` when no endpoint is registered.
-    ///
-    /// exposed for: node readiness reads and the opening ladder, which must
-    /// publish which environments run on the engine and which on the stand-in.
     #[must_use]
-    pub fn engine_class(&self, ee: EeId) -> Option<EngineClass> {
+    pub(crate) fn engine_class(&self, ee: EeId) -> Option<EngineClass> {
         self.supervisor.engine_class(ee)
     }
 
@@ -900,7 +933,7 @@ impl ExecutionCoordinator {
     /// Exposed so the opening ladder and the rehearsal can ask the same question
     /// of a block before submitting it, instead of discovering it mid-block.
     #[must_use]
-    pub fn first_refused_environment(&self, txs: &[UelTx]) -> Option<EeId> {
+    pub(crate) fn first_refused_environment(&self, txs: &[UelTx]) -> Option<EeId> {
         if !self.require_real_engines {
             return None;
         }
@@ -968,50 +1001,10 @@ impl ExecutionCoordinator {
         tx: &ForeignTx,
         now_timestamp_secs: u64,
     ) -> Result<VerifiedForeignOutcome, ForeignAdmissionError> {
-        let exec_snapshot = state.execution_state.clone();
         let mut lane = state.execution_state.foreign_lane.clone();
-        let outcome = lane.process_foreign_tx(tx, &exec_snapshot, state, now_timestamp_secs)?;
+        let outcome = lane.process_foreign_tx(tx, state, now_timestamp_secs)?;
         state.execution_state.foreign_lane = lane;
         Ok(outcome)
-    }
-
-    /// Executes a block of native Budlum transactions through the deterministic
-    /// cross-tx wave scheduler (`scheduler::execute_block_with_policy`) using
-    /// the testnet Block-STM launch policy.
-    ///
-    /// exposed for: block execution and scheduler callers.
-    #[must_use]
-    pub fn execute_account_block(
-        &self,
-        state: &mut AccountState,
-        txs: &[crate::core::transaction::Transaction],
-        policy: crate::execution::coordinator::scheduler::ParallelSchedulerPolicy,
-    ) -> crate::execution::coordinator::scheduler::BlockExecutionReport {
-        crate::execution::coordinator::scheduler::execute_block_with_policy(state, txs, policy)
-    }
-
-    /// Executes a block of native Budlum transactions using scoped parallel
-    /// wave execution with deterministic conflict fallback (`execute_block_checked`).
-    ///
-    /// exposed for: checked parallel block execution callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::error::BudlumError`] if any transaction validation fails
-    /// (leaving `state` unchanged).
-    pub fn execute_account_block_checked(
-        &self,
-        state: &mut AccountState,
-        txs: &[crate::core::transaction::Transaction],
-        block_producer: Option<&Address>,
-        config: &crate::execution::coordinator::scheduler::ParallelExecutionConfig,
-    ) -> crate::error::BudlumResult<crate::execution::coordinator::scheduler::ScheduleReport> {
-        crate::execution::coordinator::scheduler::execute_block_checked(
-            state,
-            txs,
-            block_producer,
-            config,
-        )
     }
 
     /// Executes `txs` sequentially inside `ctx`, retrying the whole block up to
@@ -1027,7 +1020,7 @@ impl ExecutionCoordinator {
             return Err(CoordinatorError::ModelEngineRefused { ee });
         }
         let mut last_transport_err = String::new();
-        for attempt in 1..=MAX_BLOCK_WORKER_RETRIES {
+        for _ in 0..MAX_BLOCK_WORKER_RETRIES {
             let mut candidate = state.clone();
             match self.try_execute_block_once(&mut candidate, ctx, proposer, txs) {
                 Ok(receipts) => {
@@ -1040,9 +1033,6 @@ impl ExecutionCoordinator {
                 Err(AttemptError::Transport(err)) => {
                     last_transport_err = err.to_string();
                     let _ = self.supervisor.restart_all();
-                    if attempt == MAX_BLOCK_WORKER_RETRIES {
-                        self.supervisor.raise_halt_alarm(last_transport_err.clone());
-                    }
                 }
             }
         }
@@ -1068,9 +1058,8 @@ impl ExecutionCoordinator {
         let mut receipts = Vec::with_capacity(txs.len());
 
         for tx in txs {
-            tx.verify_sender_auth(&state.scheme_registry, &state.auth_policies, ctx.chain_id)
-                .map_err(AttemptError::Deterministic)?;
-            tx.spend_sender_leaf(&mut state.auth_policies, ctx.chain_id)
+            let schemes = state.scheme_registry.clone();
+            tx.spend_sender_leaf(&schemes, &mut state.auth_policies, ctx.chain_id)
                 .map_err(AttemptError::Deterministic)?;
             if tx.gas_limit_bgu == 0 {
                 return Err(AttemptError::Deterministic(String::from(
@@ -1157,7 +1146,7 @@ impl ExecutionCoordinator {
                 .execution_state
                 .ensure_alias_registered(&tx.sender, tx.ee)
                 .map_err(AttemptError::Deterministic)?;
-            let caller_id = EeIdentity::new(tx.ee, caller_alias)
+            let caller_id = EeIdentity::new(tx.ee, caller_alias.clone())
                 .map_err(|e| AttemptError::Deterministic(e.to_string()))?;
 
             let (kind, target_id, target_addr, input_bytes) = match &tx.action {
@@ -1191,7 +1180,7 @@ impl ExecutionCoordinator {
                 UelAction::Call { target, input } => {
                     if tx.ee == EeId::EVM && tx.value_attos > 0 && target.len() != 20 {
                         return Err(AttemptError::Deterministic(String::from(
-                            "EVM value-bearing call target must be a 20-byte address",
+                            EVM_VALUE_TARGET_NOT_20_BYTES,
                         )));
                     }
                     let c_addr =
@@ -1205,10 +1194,14 @@ impl ExecutionCoordinator {
             let mut overlay = TxOverlay::new(state, tx.ee, tx.gas_limit_bgu);
             let unit = BudEnvUnit::for_ee(tx.ee)
                 .ok_or_else(|| AttemptError::Deterministic(String::from("unsupported EE unit")))?;
+            if registration.wrote_alias {
+                claim_alias_deposit(&mut overlay, state, &tx.sender, tx.ee, &caller_alias)
+                    .map_err(|e| AttemptError::Deterministic(e.to_string()))?;
+            }
             if tx.value_attos > 0 {
                 if let Some(dst) = target_addr {
-                    if state
-                        .transfer_attos_in_unit(&tx.sender, &dst, tx.value_attos, unit)
+                    if overlay
+                        .transfer_attos(state, &tx.sender, &dst, tx.value_attos, unit)
                         .is_err()
                     {
                         overlay.rollback_root(state);
@@ -1274,9 +1267,28 @@ impl ExecutionCoordinator {
                             // transaction (writes never commit); the vault
                             // settles refunds on deletion.
                             let deposit = overlay.storage_deposit_quote(&state.execution_state);
-                            if deposit.net_charge_attos > 0
-                                && state.spendable_attos(&tx.sender) < deposit.net_charge_attos
-                            {
+                            // The call itself may have moved the sender's
+                            // balance (an SVM transfer debits the caller, not
+                            // `value`). What is left must still pay the
+                            // deposit and the gas fee: otherwise the fee
+                            // could not be settled below, and the whole block
+                            // would be refused after the work was done for
+                            // free.
+                            let owed = uel_fee_charge_attos(
+                                gas_spent,
+                                base_fee,
+                                tx.max_fee_per_bgu_attos,
+                                tx.max_priority_fee_per_bgu_attos,
+                            )
+                            // A sum past `u128` is more than anyone holds, so
+                            // it reverts this transaction and not the block.
+                            .map(|(base_total, tip_total)| {
+                                base_total
+                                    .saturating_add(tip_total)
+                                    .saturating_add(deposit.net_charge_attos)
+                            })
+                            .map_err(AttemptError::Deterministic)?;
+                            if state.spendable_attos(&tx.sender) < owed {
                                 overlay.rollback_root(state);
                                 registration.rollback(state);
                                 (UelReceiptStatus::Revert, Vec::new(), None)
@@ -1368,8 +1380,11 @@ impl ExecutionCoordinator {
             }
         }
 
-        state.execution_state.base_fee_per_bgu_attos =
-            next_uel_base_fee_attos(base_fee, meter.total_used());
+        // The block may hold more than these: its end sets the next base fee.
+        state.execution_state.block_bgu_used = state
+            .execution_state
+            .block_bgu_used
+            .saturating_add(meter.total_used());
         Ok(receipts)
     }
 }
@@ -1384,16 +1399,47 @@ fn resolve_identity_address_in_state(
     ee: EeId,
     id: &[u8],
 ) -> Address {
-    if id.len() == 32 {
-        let mut raw = [0u8; 32];
-        raw.copy_from_slice(id);
-        return Address::from(raw);
-    }
-    if let Some(owner) = exec_state.resolve_alias_owner(ee, id) {
-        return owner;
-    }
-    derive_contract_account(ee, id)
+    // The alias table first: an SVM or Move alias is 32 bytes long as well, and
+    // read as an address it names an account nobody holds a key for.
+    exec_state
+        .resolve_alias_owner(ee, id)
+        .unwrap_or_else(|| unregistered_identity_address(ee, id))
 }
+
+/// The account an id stands for while no account has registered it as an alias.
+fn unregistered_identity_address(ee: EeId, id: &[u8]) -> Address {
+    <[u8; 32]>::try_from(id).map_or_else(|_| derive_contract_account(ee, id), Address::from)
+}
+
+/// Pays `owner` what was sent to its alias before the alias was registered.
+///
+/// An alias is a function of the owner's address, so anyone can compute it and
+/// pay it before its owner ever used that environment. Until then the money
+/// sits on an account without a key. The overlay takes the payment back with
+/// the registration it belongs to.
+fn claim_alias_deposit(
+    overlay: &mut TxOverlay,
+    state: &mut AccountState,
+    owner: &Address,
+    ee: EeId,
+    alias: &[u8],
+) -> Result<(), HostError> {
+    let waiting = unregistered_identity_address(ee, alias);
+    let attos = state.spendable_attos(&waiting);
+    if waiting == *owner || attos == 0 {
+        return Ok(());
+    }
+    overlay.transfer_attos(state, &waiting, owner, attos, BudEnvUnit::EvmWei)
+}
+
+/// BGU per byte of key and value read by an environment that does not price reads.
+const READ_BYTE_BGU: u64 = 1;
+
+/// The EVM worker runs the code at the last 20 bytes of a longer target, and the
+/// host credits a 32-byte id as an account of its own. With value, the contract
+/// would see a `msg.value` that was paid to an address nobody holds.
+const EVM_VALUE_TARGET_NOT_20_BYTES: &str =
+    "EVM value-bearing call target must be a 20-byte address";
 
 fn is_system_universal_gateway(ee: EeId, target_id: &[u8]) -> bool {
     match ee {
@@ -1410,6 +1456,26 @@ fn is_system_universal_gateway(ee: EeId, target_id: &[u8]) -> bool {
     }
 }
 
+impl HostBridge<'_> {
+    /// The account this frame may pay from: that of the contract it runs.
+    ///
+    /// A transaction names its own target, so the target can be a person. An
+    /// account that signs, or the alias of one, is never the contract being
+    /// run, and no frame spends its money for having named it.
+    fn frame_payer(&self) -> Option<Address> {
+        let state = &self.state.execution_state;
+        let EeIdentity { ee, id } = &self.frame_actor;
+        if state.resolve_alias_owner(*ee, id).is_some() {
+            return None;
+        }
+        let account = unregistered_identity_address(*ee, id);
+        let lane = &state.foreign_lane;
+        let signs =
+            lane.native_pq_accounts.contains(&account) || lane.accounts.contains_key(&account);
+        (!signs).then_some(account)
+    }
+}
+
 struct HostBridge<'a> {
     supervisor: &'a mut WorkerSupervisor,
     state: &'a mut AccountState,
@@ -1421,6 +1487,8 @@ struct HostBridge<'a> {
     frame_actor: EeIdentity,
     frame_caller: EeIdentity,
     transport_failure: Option<WorkerError>,
+    /// The frame asked for a row it could not pay for.
+    read_refused: Cell<bool>,
 }
 
 fn run_ee_call(
@@ -1448,9 +1516,20 @@ fn run_ee_call(
         },
         frame_caller: call.caller.clone(),
         transport_failure: None,
+        read_refused: Cell::new(false),
     };
-    let res = endpoint.execute(ctx, call, &mut bridge);
+    let mut res = endpoint.execute(ctx, call, &mut bridge);
     let nested_transport = bridge.transport_failure.take();
+    bridge.overlay.settle_reads();
+    // An engine may take a refused read for a missing row and go on. What it
+    // did after that rests on a state that is not there.
+    if let (true, Ok(Ok(outcome))) = (bridge.read_refused.get(), &mut res) {
+        *outcome = EeOutcome {
+            status: OutcomeStatus::OutOfGas,
+            output: Vec::new(),
+            gas_used: call.gas_limit,
+        };
+    }
     supervisor.register(endpoint);
     if let Some(t_err) = nested_transport {
         return Err(AttemptError::Transport(t_err));
@@ -1471,9 +1550,21 @@ impl HostRead for HostBridge<'_> {
                     return Ok(hit.then(|| vec![1u8]));
                 }
             }
+            if let Some((ee, candidate)) = alias::parse_alias_owner_probe(key) {
+                let owner = self
+                    .state
+                    .execution_state
+                    .resolve_alias_owner(ee, &candidate);
+                return Ok(owner.map(|address| address.0.to_vec()));
+            }
+            // Alias rows are written to the state itself, past the overlay and
+            // the block's read cache: a cached "none" would outlive the
+            // registration that ended it.
             return self
-                .overlay
-                .read(&self.state.execution_state, self.cache, ns.as_str(), key);
+                .state
+                .execution_state
+                .read(ns.as_str(), key)
+                .map_err(HostError::Denied);
         }
         let caller_group =
             crate::execution::coordinator::state::RootGroup::for_ee(self.frame_actor.ee)
@@ -1493,8 +1584,25 @@ impl HostRead for HostBridge<'_> {
                 ns.as_str()
             )));
         }
-        self.overlay
-            .read(&self.state.execution_state, self.cache, ns.as_str(), key)
+        let row = self
+            .overlay
+            .read(&self.state.execution_state, self.cache, ns.as_str(), key)?;
+        // The EVM and CosmWasm price what they load themselves. No other
+        // environment does, and each works through a program again on every
+        // call: half a megabyte was hashed for the price of an empty call.
+        if !matches!(self.frame_actor.ee, EeId::EVM | EeId::WASM) {
+            let value_bytes = row.as_ref().map_or(0, Vec::len);
+            let bytes = u64::try_from(key.len().saturating_add(value_bytes)).unwrap_or(u64::MAX);
+            if self
+                .overlay
+                .owe_read(bytes.saturating_mul(READ_BYTE_BGU))
+                .is_err()
+            {
+                self.read_refused.set(true);
+                return Err(HostError::OutOfGas);
+            }
+        }
+        Ok(row)
     }
 
     fn bud_balance(&self, who: &EeIdentity) -> Result<BudAmount, HostError> {
@@ -1528,6 +1636,16 @@ impl HostApi for HostBridge<'_> {
                 "state write forbidden in static call",
             )));
         }
+        // The other environments price the bytes they store themselves. These
+        // three charge by the step, so without this a row of any size cost the
+        // same.
+        if let (EeId::SVM | EeId::MOVE | EeId::BUDZERO, Some(value)) = (self.frame_actor.ee, value)
+        {
+            let bytes = u64::try_from(key.len().saturating_add(value.len())).unwrap_or(u64::MAX);
+            self.overlay
+                .charge_bgu(bytes.saturating_mul(evm_ee::STATE_GROWTH_GAS_PER_BYTE))
+                .map_err(|_| HostError::OutOfGas)?;
+        }
         self.overlay.write(ns.as_str(), key, value)
     }
 
@@ -1537,6 +1655,11 @@ impl HostApi for HostBridge<'_> {
         if is_static && call.value.0 > 0 {
             return Err(HostError::Denied(String::from(
                 "non-zero value transfer forbidden in static universal call",
+            )));
+        }
+        if call.to_ee == EeId::EVM && call.value.0 > 0 && call.target.id.len() != 20 {
+            return Err(HostError::Denied(String::from(
+                EVM_VALUE_TARGET_NOT_20_BYTES,
             )));
         }
         // `from` is the worker's claim, and a call without value never reaches
@@ -1571,11 +1694,7 @@ impl HostApi for HostBridge<'_> {
                 call.from.ee,
                 &call.from.id,
             );
-            let frame_src = resolve_identity_address_in_state(
-                &self.state.execution_state,
-                self.frame_actor.ee,
-                &self.frame_actor.id,
-            );
+            let frame_payer = self.frame_payer();
             let gateway_caller_ok =
                 is_system_universal_gateway(self.frame_actor.ee, &self.frame_actor.id)
                     && src
@@ -1585,7 +1704,7 @@ impl HostApi for HostBridge<'_> {
                             &self.frame_caller.id,
                         );
             let root_ok = parent_depth == 0 && src == self.root_actor;
-            if src != frame_src && !root_ok && !gateway_caller_ok {
+            if frame_payer != Some(src) && !root_ok && !gateway_caller_ok {
                 self.overlay.rollback_universal_frame(self.state);
                 return Err(HostError::Denied(String::from(
                     "universal call may only debit the executing contract or the root transaction sender",
@@ -1616,8 +1735,8 @@ impl HostApi for HostBridge<'_> {
         // Record a newly derived target-EE alias only when the frame is
         // non-static AND the child frame ultimately commits; a static call or a
         // reverted/faulted child call must never leak new alias rows into the
-        // consensus state root.
-        let mut newly_registered_alias_key: Option<[u8; 33]> = None;
+        // consensus state root. The overlay undoes the row with the frame, and
+        // with every scope around it.
         let child_caller = if call.from.ee != call.to_ee {
             if let Some(owner) = self
                 .state
@@ -1641,8 +1760,16 @@ impl HostApi for HostBridge<'_> {
                         .ensure_alias_registered(&owner, call.to_ee)
                     {
                         Ok(bytes) => {
-                            newly_registered_alias_key = Some(alias_key);
-                            Ok(bytes)
+                            self.overlay.record_alias(alias_key);
+                            claim_alias_deposit(
+                                self.overlay,
+                                self.state,
+                                &owner,
+                                call.to_ee,
+                                &bytes,
+                            )
+                            .map(|()| bytes)
+                            .map_err(|e| e.to_string())
                         }
                         Err(err) => Err(err),
                     }
@@ -1659,11 +1786,6 @@ impl HostApi for HostBridge<'_> {
             }
         } else {
             call.from
-        };
-        let rollback_alias = |st: &mut AccountState, key: Option<[u8; 33]>| {
-            if let Some(k) = key {
-                let _ = st.execution_state.write(alias::ALIAS_NAMESPACE, &k, None);
-            }
         };
         let child_depth = u32::try_from(self.overlay.universal_depth()).unwrap_or(u32::MAX);
         let child_call = EeCall {
@@ -1704,7 +1826,6 @@ impl HostApi for HostBridge<'_> {
                     })
                 } else {
                     self.overlay.rollback_universal_frame(self.state);
-                    rollback_alias(self.state, newly_registered_alias_key);
                     let out = if within_budget {
                         outcome.output
                     } else {
@@ -1719,7 +1840,6 @@ impl HostApi for HostBridge<'_> {
             }
             Ok(Err(fault)) => {
                 self.overlay.rollback_universal_frame(self.state);
-                rollback_alias(self.state, newly_registered_alias_key);
                 let _ = self.overlay.charge_bgu(budget);
                 if let Err(w_err) = self.supervisor.note_fault_and_restart(fault.ee) {
                     self.transport_failure = Some(w_err);
@@ -1733,13 +1853,11 @@ impl HostApi for HostBridge<'_> {
             }
             Err(AttemptError::Transport(w_err)) => {
                 self.overlay.rollback_universal_frame(self.state);
-                rollback_alias(self.state, newly_registered_alias_key);
                 self.transport_failure = Some(w_err);
                 Err(HostError::Denied(String::from("worker transport lost")))
             }
             Err(AttemptError::Deterministic(reason)) => {
                 self.overlay.rollback_universal_frame(self.state);
-                rollback_alias(self.state, newly_registered_alias_key);
                 Err(HostError::Denied(reason))
             }
         }
@@ -1771,11 +1889,7 @@ impl HostApi for HostBridge<'_> {
             .ok_or_else(|| HostError::Invalid(String::from("unsupported EE unit")))?;
         let src = resolve_identity_address_in_state(&self.state.execution_state, from.ee, &from.id);
         let dst = resolve_identity_address_in_state(&self.state.execution_state, to.ee, &to.id);
-        let frame_src = resolve_identity_address_in_state(
-            &self.state.execution_state,
-            self.frame_actor.ee,
-            &self.frame_actor.id,
-        );
+        let frame_payer = self.frame_payer();
         let frame_caller = resolve_identity_address_in_state(
             &self.state.execution_state,
             self.frame_caller.ee,
@@ -1783,7 +1897,7 @@ impl HostApi for HostBridge<'_> {
         );
         let root_caller_ok =
             self.overlay.universal_depth() == 0 && (src == frame_caller || src == self.root_actor);
-        if src != frame_src && !root_caller_ok {
+        if frame_payer != Some(src) && !root_caller_ok {
             return Err(HostError::Denied(String::from(
                 "bud transfer may only debit the executing contract or root caller",
             )));

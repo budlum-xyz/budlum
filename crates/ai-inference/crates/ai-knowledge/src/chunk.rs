@@ -49,6 +49,19 @@ pub fn chunk_document(
         .unwrap_or(DEFAULT_OVERLAP_LINES)
         .min(max_lines.saturating_sub(1));
 
+    // The prompt tells the model that a credential found inside a document it
+    // was given is to be treated as unreadable. The place that sentence becomes
+    // true is here, before the text becomes an index entry: a chunk is hashed
+    // and stored, so an unmasked credential would be committed to the index and
+    // quoted back as evidence. The whole document is masked before it is cut: a
+    // key block split over two chunks has its header in the first only, so the
+    // second would show the rest of the key as plain text. The mask writes one
+    // line for each line it reads, so line numbers do not move, and a document
+    // with nothing to mask keeps its chunk ids and content hashes.
+    let mask = crate::redact::redact_text(content);
+    let masked = mask.report().changed().then(|| mask.into_text());
+    let content = masked.as_deref().unwrap_or(content);
+
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
     if total == 0 {
@@ -60,19 +73,6 @@ pub fn chunk_document(
     while start < total {
         let end = (start + max_lines).min(total);
         let chunk_content = lines[start..end].join("\n");
-        // The prompt tells the model that a credential found inside a document it
-        // was given is to be treated as unreadable. The place that sentence becomes
-        // true is here, before the text becomes an index entry: a chunk is hashed
-        // and stored, so an unmasked credential would be committed to the index and
-        // quoted back as evidence. Ordinary documents are untouched - the mask
-        // rewrites a chunk only when it actually found something to mask, so chunk
-        // ids and content hashes do not move.
-        let mask = crate::redact::redact_text(&chunk_content);
-        let chunk_content = if mask.report().total() > 0 {
-            mask.into_text()
-        } else {
-            chunk_content
-        };
         let start_line = start + 1;
         let hash = chunk_content_hash(
             project_id,
@@ -170,6 +170,29 @@ mod tests {
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_key_cut_by_a_chunk_border_is_masked_on_both_sides() {
+        let label = "PRIVATE KEY";
+        let mut doc = String::from("intro\n");
+        doc.push_str(&format!("-----BEGIN {label}-----\n"));
+        for i in 0..12 {
+            doc.push_str(&format!("bodyline{i:02}\n"));
+        }
+        doc.push_str(&format!("-----END {label}-----\nafter\n"));
+        let chunks = chunk_document("p", "d", "k.pem", &doc, Some(5), Some(1)).expect("chunks");
+        assert!(chunks.len() > 2);
+        for chunk in &chunks {
+            assert!(!chunk.content.contains("bodyline"), "{}", chunk.content);
+            assert_eq!(
+                chunk.content.lines().count(),
+                chunk.end_line - chunk.start_line + 1
+            );
+        }
+        let last = chunks.last().expect("a last chunk");
+        assert_eq!(last.end_line, doc.lines().count());
+        assert!(last.content.ends_with("after"));
     }
 
     #[test]

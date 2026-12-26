@@ -11,8 +11,10 @@ pub mod chips;
 pub mod hiding;
 pub mod plonky3_air;
 pub mod plonky3_prover;
+pub mod pq;
 pub mod predicates;
 pub mod quarantine;
+pub mod recursion;
 pub mod relayer;
 pub mod sigagg;
 pub mod transfer_verdict;
@@ -26,8 +28,9 @@ pub mod transfer_verdict;
 pub mod trace_layout_tests;
 
 pub use adapter::{
-    event_digest_from_events, initial_state_root_of, memory_image_commitment_of_reads,
-    register_image_commitment_of_reads, ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
+    event_digest_from_events, initial_state_root_of, initial_state_root_salted,
+    memory_image_commitment_of_reads, register_image_commitment_of_reads, ExecutionPublicInputs,
+    ProofEnvelope, ProverAdapter,
 };
 pub use plonky3_prover::Plonky3Adapter;
 pub use plonky3_prover::Plonky3Adapter as DefaultAdapter;

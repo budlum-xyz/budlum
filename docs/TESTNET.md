@@ -40,7 +40,7 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
 
 | Parameter | Value |
 |---|---|
-| Slot | 3 s |
+| Slot | 3 s: no block comes before its slot, and a height nobody wins is drawn again after 3 s. A block carries the time it was made at |
 | Epoch | 50 slots (150 s) |
 | Checkpoint | every 5 blocks |
 | Finality | LDF certificate: two thirds of lane A weight and two thirds of lane B committee seats, each counted separately |
@@ -51,6 +51,7 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
 | Provisional blocks | after round 2 without a lock |
 | Deep lock | every 3,600 s (1,200 blocks) |
 | Echo domains at genesis | PoW (work), BFT (stake quorum), PoA (authority) |
+| PoW echo domain | 20 leading zero bits, bridge off: it echoes and carries no value |
 | Echo counted | BFT and PoA after their own finality; PoW after 6 confirmations; a domain silent for 8 checkpoints is stale |
 | Minimum validator stake | 1,000 BUD in either lane |
 | Work lane share | 25% of net fees and 25% of the consensus share of the epoch reward |
@@ -95,45 +96,69 @@ and the indexer speak plain HTTP on loopback. The explorer API contract is
    transaction `in_block` (lane A proposed, lane B locked; `provisional` when
    the block was accepted without a lock), then `final` (both lanes signed the
    checkpoint). After that its `grade` rises as echo domains confirm it:
-   `dual`, `dual_family`, `triple`, `triple_family`. Value is settled at
-   `final`.
-5. **Add a device.** `bud wallet device add` registers this device's own hash
+   `dual`, `dual_family`, `triple`, `triple_family`. The echo domains are the
+   ones the genesis seeds (ids 1 to 7, which no block can register); a domain
+   registered later may carry an echo in its blocks, but its echo does not
+   raise a grade. Value is settled at `final`.
+5. **Add a device.** A device signs 1,024 transactions; list the next one
+   before that (another funded wallet can do it afterwards,
+   `--carrier-key-file`). `bud wallet device add` registers this device's own hash
    signature key in your account policy. Each device keeps its own counter.
 6. **Store content.** `bud storage put --key-file ./secrets/wallet.json <file>`
    seals it on your machine and stores it.
    `bud storage get --key-file ./secrets/wallet.json <commitment> --out <file>`
    brings it back. See `docs/BUD.md`.
 7. **Become a validator.** Choose a lane and follow `docs/VALIDATOR_GUIDE.md`.
+   `bud validator exit` takes the stake out again, and `bud validator status`
+   shows a seat's stake, jail and slash record.
 8. **Delegate.** `bud --rpc-url http://127.0.0.1:18545 --signing-chain-id 45261
    delegate --key-file ./secrets/wallet.json --validator <validator>
    --amount-bud <amount>` signs from that wallet; `bud undelegate` starts the
    exit and `bud withdraw-delegation` pays it out after the unbonding period
    (see the [delegation guide](DELEGATION.md)).
-9. **Back a bridged domain.** On the public testnet a bridge flow from an
-   external domain is refused until governance installs a ceiling for it.
-   A prover backs that ceiling with `bud --rpc-url http://127.0.0.1:18545
-   --signing-chain-id 45261 bridge post-bond --key-file
-   ./secrets/wallet.json --domain <id> --bond-bud <amount>` and pins the
-   key its state statements are signed with by `bud ... bridge pin-prover
-   --domain <id> --prover-ed25519-pubkey 0x<32 bytes>`. Anyone holding two
-   of that key's signatures over different roots for one height sends
-   `bud ... bridge report-double-root --domain <id> --domain-height <h>
-   --state-root-a 0x<32> --ed25519-sig-a <hex> --state-root-b 0x<32>
-   --ed25519-sig-b <hex>`: the node checks both signatures, slashes the
-   bond, pays the sender the finder's share and freezes the domain.
+9. **Prove who you are.** The hub binds accounts on other chains and `.bud`
+   names to your account; DIDs and credentials live on an institution's own
+   chain. `docs/IDENTITY.md` has the commands.
+10. **Back a bridged domain.** On the public testnet a bridge flow from an
+    external domain is refused until governance installs a ceiling for it.
+    The domain's operator backs that ceiling with `bud --rpc-url
+    http://127.0.0.1:18545 --signing-chain-id 45261 bridge post-bond --key-file
+    ./secrets/wallet.json --domain <id> --bond-bud <amount>` and pins the
+    key its state statements are signed with by `bud ... bridge pin-prover
+    --domain <id> --prover-ed25519-pubkey 0x<32 bytes>`. Anyone holding two
+    of that key's signatures over different roots for one height sends
+    `bud ... bridge report-double-root --domain <id> --domain-height <h>
+    --state-root-a 0x<32> --ed25519-sig-a <hex> --state-root-b 0x<32>
+    --ed25519-sig-b <hex>`: the node checks both signatures, slashes the
+    bond, pays the sender the finder's share and freezes the domain.
+    The bond comes back in two steps: `bud ... bridge unbond-prover
+    --domain <id>`, from which moment it backs no transfer but still answers
+    for a double root, and `bud ... bridge withdraw-bond --domain <id>` once
+    the unbonding window has passed (1,152 epochs, about two days).
 
 ## What is open
 
-Everything is open from the first block: locked blocks, LDF finality, deep
+The testnet opens with the rows that are open in
+`.quality/testnet-feature-matrix.toml`; a closed row opens closed, refuses on
+every entry point, and opens when its exit test passes. Open from the first
+block: locked blocks, LDF finality, deep
 locks and echo grades; the in-tree PoW, BFT and PoA domains; B.U.D. sealed and
 public storage, custody, repair and deletion; direct grants; text, QR and
 single-frame codes; enshrined, user-carried and pull carriage and the
 settlement registry; the key release board; Polen; the wallet catalog,
 guardian recovery and per-device keys; the reference fabric, successor
 assignment and lineage proofs; embedded links; outbound data facts and
-external echoes; live content; shared dictionaries for public content. Private transfers open with real zero-knowledge
-masking; there is no unmasked private transfer. Cross-owner deduplication of
-sealed content is off by design. Each verdict is proved by a test named in
+external echoes; live content; shared dictionaries for public content.
+Private transfers and the note registry are closed on the testnet (open on a
+devnet only); there is no unmasked private transfer on any network.
+Closed at launch, among the 34 closed rows: the object layer and object
+replacement, the parallel scheduler, the Cairo, Move on Sui, NEAR WASM,
+Plutus, PolkaVM, TVM and UTXO environments, AI execution proofs and
+`VerifyInference`, Ethereum sync committee finality, shared security and app
+binding, relay requests to another chain (`UniversalRelay`, which would cost a
+fee nobody earns), live streams, optical camera capture and the party relay.
+Cross-owner deduplication of sealed content is off by design. Each verdict,
+open or closed, is proved by a test named in
 `.quality/testnet-feature-matrix.toml`.
 
 ## Network shape
@@ -141,13 +166,22 @@ sealed content is off by design. Each verdict is proved by a test named in
 The testnet is a multi-device network. There is no single-device mode, and
 Garden also needs more than one device. The smallest healthy network is eight
 lane A validators, eight lane B validators, four PoA authorities, four BFT
-validators and at least one PoW miner, each on its own machine.
+validators and at least one PoW miner, each on its own machine. Eight per lane
+is also the least a certificate counts, so a network of that size has nobody to
+spare: a member that leaves or is suspended keeps its seat and its stake until
+another one joins. Start with more than eight in each lane.
 
 ## Known limits
 
 - No independent audit yet. Locked Dual Finality is new.
-- Finality needs both lanes. If either lane loses quorum, blocks continue as
-  provisional and finality pauses until the lane returns; silent weight leaks.
+- Finality needs both lanes. If either lane loses quorum, blocks continue and
+  finality pauses until two thirds of the lane sign again. Lane A proposes the
+  blocks; when it is silent for a minute, the lock leaders of lane B propose in
+  its place, one block a minute. A lane that loses more than a third of its
+  weight for good becomes final again only through the one-lane mode of
+  `BUDLUM.md`, and that needs people who relay the heir chain's headers and pay
+  for the surviving lane's anchors there. Until they do, no weight melts and
+  finality waits.
 - BudZero proofs start as open blobs; proof compression gains authority only
   after its soundness and recursion criteria pass. A proof is never the only
   safeguard.
@@ -220,13 +254,28 @@ together with the funding key, following
 this file to clear a cooldown or daily cap. Verify the node's chain ID and
 funding balance before exposing the service.
 
-Two local rehearsals use the same image:
+Local rehearsals:
 
 - `ops/testnet-local.yml`: the testnet profile end to end on one machine,
   for rehearsal only: ceremony, validators, an RPC node (`127.0.0.1:28545`),
   the faucet (`127.0.0.1:28600`), the explorer API (`127.0.0.1:28700`),
   Prometheus and Grafana (`127.0.0.1:23000`).
   `docker compose -f ops/testnet-local.yml up -d --build`
+- `budlum-tools testnet-rehearsal --local`: the same profile as native
+  processes, driven through the chain, module and storage steps and written
+  up as a report. With `--network` it drives the network steps instead: a
+  node that syncs from nothing, three echo domains with their producers, one
+  of them stopped, crashes and a restored backup, two seats cut off, an even
+  split, each lane below its quorum, each lane away as a whole, load on the
+  public listener, a proof checked without a node and the genesis assembled
+  again. After each step every node has to hold one finalized history. A
+  Prometheus with the rules of `ops/monitoring/alerts.yml` (`--prometheus`)
+  watches: the alarms of a drill have to ring, and none on a network that is
+  well. `--doors` drives every open door of the chain from its own client:
+  ballots, a bank domain with its bridge round, identities, external and zk
+  domains and the life of a validator. `--soak` lets the chain run until a
+  thousand checkpoints in a row are final on both lanes, more than four
+  hours. `churn-nightly.yml` runs all three.
 - `ops/docker-compose.yml`: the devnet the CI smoke drives
   (`cargo run --manifest-path xtask/tools/Cargo.toml -- devnet-multinode-smoke`).
 

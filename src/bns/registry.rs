@@ -5,6 +5,7 @@ use crate::bns::types::{
 };
 use crate::bud::content_ref::ContentRef;
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::registry::params::{
     BNS_BASE_COST_MAX_STEP_FACTOR, GRACE_PERIOD, MAX_BNS_BASE_COST, MAX_DURATION,
     MAX_NAMES_PER_OWNER, MAX_RECORDS_PER_NAME, MAX_RECORD_KEY_LEN, MAX_RECORD_VALUE_BYTES,
@@ -60,11 +61,30 @@ fn default_reserved_labels() -> BTreeSet<String> {
     RESERVED_LABELS.iter().map(|s| (*s).to_string()).collect()
 }
 
+/// Records as they were before a write, by name: `None` for a name that was
+/// not held.
+pub type NameJournal = BTreeMap<String, Option<NameRecord>>;
+
+/// The committed names at one moment, for the proofs asked for later.
+///
+/// The tree shares its nodes with the live one, so a view costs the paths
+/// written since, not a copy of the registry. The records stay in the
+/// registry: a proof takes one from the journals of the views after this one
+/// when it was written since, and from the registry when it was not.
+#[derive(Debug, Clone)]
+pub struct NamesView {
+    tree: smt::Tree,
+    meta_digest: [u8; 32],
+}
+
 #[derive(Debug, Clone, Default)]
 struct NameTreeState {
     built: bool,
     tree: smt::Tree,
     stale: BTreeSet<String>,
+    /// What the names written since the last [`BnsRegistry::take_view`] held
+    /// at that view.
+    journal: NameJournal,
 }
 
 /// The sparse tree behind the names root, kept in step with the name table.
@@ -89,8 +109,9 @@ impl Clone for NameTree {
 }
 
 impl NameTree {
-    /// Mark `name` as written. Every write to the name table calls this.
-    fn touch(&mut self, name: &str) {
+    /// Mark `name` as written, with the record it held before the write.
+    /// Every write to the name table calls this.
+    fn touch(&mut self, name: &str, before: Option<&NameRecord>) {
         let state = self
             .0
             .get_mut()
@@ -98,12 +119,34 @@ impl NameTree {
         if state.built {
             state.stale.insert(name.to_string());
         }
+        if !state.journal.contains_key(name) {
+            state.journal.insert(name.to_string(), before.cloned());
+        }
+    }
+
+    /// The records written since the last call, as they were then.
+    fn take_journal(&mut self) -> NameJournal {
+        let state = self
+            .0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut state.journal)
+    }
+
+    /// What `name` held at the last [`Self::take_journal`], when it was
+    /// written since.
+    fn journaled(&self, name: &str) -> Option<Option<NameRecord>> {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.journal.get(name).cloned()
     }
 
     /// Bring the tree up to date with `names` and read it.
     fn read<R>(
         &self,
-        names: &BTreeMap<String, NameRecord>,
+        names: &ChunkMap<String, NameRecord>,
         read: impl FnOnce(&smt::Tree) -> R,
     ) -> R {
         let mut state = self
@@ -122,7 +165,7 @@ impl NameTree {
             }
         } else {
             let mut tree = smt::Tree::default();
-            for (name, record) in names {
+            for (name, record) in names.iter() {
                 tree.insert(smt::key_of(name), BnsRegistry::record_leaf_digest(record));
             }
             state.tree = tree;
@@ -135,7 +178,7 @@ impl NameTree {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BnsRegistry {
-    names: BTreeMap<String, NameRecord>,
+    names: ChunkMap<String, NameRecord>,
     /// B13: the ceiling this registry enforces. Seeded from
     /// [`crate::registry::params::DEFAULT_MAX_NAMES`] and stored, not read from
     /// the constant, so a snapshot written under a different ceiling still
@@ -159,7 +202,12 @@ pub struct BnsRegistry {
     /// application all agree on consensus state even though only the live one
     /// carries the index in memory, and the rebuild on load costs one pass.
     #[serde(skip)]
-    pub expired_by_grace_end: BTreeSet<(u64, String)>,
+    pub expired_by_grace_end: ChunkMap<(u64, String), ()>,
+    /// `(owner, name)` for every record. Derived, like the expiry index: a
+    /// sale and a registration ask how many names an account holds, and the
+    /// answer must not cost a walk over everybody's.
+    #[serde(skip)]
+    by_owner: ChunkMap<(Address, String), ()>,
     /// The sparse tree over `names`. Derived, like the expiry index: it is
     /// rebuilt on first use after a load and then follows each write.
     #[serde(skip)]
@@ -187,7 +235,7 @@ impl BnsRegistry {
     pub const GRACE_PERIOD: u64 = GRACE_PERIOD;
 
     /// Maximum subdomains per name.
-    pub const MAX_SUBDOMAINS_PER_NAME: usize = 1_000;
+    pub(crate) const MAX_SUBDOMAINS_PER_NAME: usize = 1_000;
 
     /// Required top-level suffix for every registrable BNS name.
     const SUFFIX: &'static str = ".bud";
@@ -233,9 +281,10 @@ impl BnsRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            names: BTreeMap::new(),
+            names: ChunkMap::default(),
             max_names: default_max_names(),
-            expired_by_grace_end: BTreeSet::new(),
+            expired_by_grace_end: ChunkMap::default(),
+            by_owner: ChunkMap::default(),
             name_tree: NameTree::default(),
             base_cost: 100,
             primary_sellers: default_primary_sellers(),
@@ -252,20 +301,23 @@ impl BnsRegistry {
     /// leave a stale row that breaks `max_names` enforcement and causes live
     /// nodes to diverge from snapshot-rebuilt nodes.
     fn insert_record(&mut self, name: String, record: NameRecord) {
-        self.name_tree.touch(&name);
+        self.name_tree.touch(&name, self.names.get(&name));
         let new_grace_end = grace_end_of(&record);
+        let owner = record.owner;
         if let Some(old) = self.names.insert(name.clone(), record) {
+            self.by_owner.remove(&(old.owner, name.clone()));
             self.expired_by_grace_end
                 .remove(&(grace_end_of(&old), name.clone()));
             self.clear_primary_names_for_record(&name, &old);
         }
-        self.expired_by_grace_end.insert((new_grace_end, name));
+        self.by_owner.insert((owner, name.clone()), ());
+        self.expired_by_grace_end.insert((new_grace_end, name), ());
     }
 
     /// The name table, read-only. Writes go through the registry so the
     /// tree and the expiry index follow them.
     #[must_use]
-    pub const fn names(&self) -> &BTreeMap<String, NameRecord> {
+    pub const fn names(&self) -> &ChunkMap<String, NameRecord> {
         &self.names
     }
 
@@ -274,12 +326,21 @@ impl BnsRegistry {
     /// re-hashed. It takes the two fields apart so a caller can keep using
     /// the rest of the registry while it holds the record.
     fn slot_mut<'a>(
-        names: &'a mut BTreeMap<String, NameRecord>,
+        names: &'a mut ChunkMap<String, NameRecord>,
         tree: &mut NameTree,
         name: &str,
     ) -> Option<&'a mut NameRecord> {
-        tree.touch(name);
+        tree.touch(name, names.get(name));
         names.get_mut(name)
+    }
+
+    /// Hold `name` for `owner` until `expires_at`, whatever it held before.
+    #[cfg(test)]
+    pub(crate) fn force_record_for_tests(&mut self, name: &str, owner: Address, expires_at: u64) {
+        self.insert_record(
+            name.to_string(),
+            NameRecord::new(name.to_string(), owner, expires_at),
+        );
     }
 
     /// A record a test edits in place, with the tree told about the write.
@@ -306,9 +367,10 @@ impl BnsRegistry {
     /// B13: delete `name` and its index row together.
     fn remove_record(&mut self, name: &str) -> Option<NameRecord> {
         let removed = self.names.remove(name)?;
-        self.name_tree.touch(name);
+        self.name_tree.touch(name, Some(&removed));
         self.expired_by_grace_end
             .remove(&(grace_end_of(&removed), name.to_string()));
+        self.by_owner.remove(&(removed.owner, name.to_string()));
         self.clear_primary_names_for_record(name, &removed);
         Some(removed)
     }
@@ -342,7 +404,7 @@ impl BnsRegistry {
     pub fn prune_expired(&mut self, current_epoch: u64) -> usize {
         let due: Vec<(u64, String)> = self
             .expired_by_grace_end
-            .iter()
+            .keys()
             .take_while(|(grace_end, _)| *grace_end <= current_epoch)
             .cloned()
             .collect();
@@ -353,9 +415,10 @@ impl BnsRegistry {
             });
             if expired_match {
                 if let Some(record) = self.names.remove(&name) {
+                    self.name_tree.touch(&name, Some(&record));
+                    self.by_owner.remove(&(record.owner, name.clone()));
                     self.clear_primary_names_for_record(&name, &record);
                 }
-                self.name_tree.touch(&name);
                 removed += 1;
                 self.expired_by_grace_end.remove(&(grace_end, name));
             } else if !self
@@ -369,9 +432,9 @@ impl BnsRegistry {
         removed
     }
 
-    /// B13: rebuild the expiry index from `names`.
+    /// B13: rebuild the expiry index, and the one by owner, from `names`.
     ///
-    /// The index is skipped by serde because it is derived state. A registry
+    /// They are skipped by serde because they are derived state. A registry
     /// that arrives from a snapshot, a clone of a snapshot, or a fresh genesis
     /// load therefore has an empty index until this runs; the load path calls
     /// it, and so does any test that builds a registry by hand.
@@ -379,7 +442,12 @@ impl BnsRegistry {
         self.expired_by_grace_end = self
             .names
             .iter()
-            .map(|(name, record)| (grace_end_of(record), name.clone()))
+            .map(|(name, record)| ((grace_end_of(record), name.clone()), ()))
+            .collect();
+        self.by_owner = self
+            .names
+            .iter()
+            .map(|(name, record)| ((record.owner, name.clone()), ()))
             .collect();
     }
 
@@ -419,10 +487,35 @@ impl BnsRegistry {
     /// Count of live or grace-period names currently held by `owner`.
     #[must_use]
     pub fn active_name_count_for_owner(&self, owner: &Address, current_epoch: u64) -> usize {
-        self.names
-            .values()
-            .filter(|r| &r.owner == owner && !is_past_grace(r, current_epoch))
+        self.names_of(owner)
+            .iter()
+            .filter(|(_, record)| !is_past_grace(record, current_epoch))
             .count()
+    }
+
+    /// How many names are past their end and may still be renewed.
+    pub(crate) fn names_in_grace(&self, current_epoch: u64) -> usize {
+        let first = (current_epoch.saturating_add(1), String::new());
+        let last = current_epoch.saturating_add(Self::GRACE_PERIOD);
+        self.expired_by_grace_end
+            .iter_from(&first)
+            .take_while(|((grace_end, _), ())| *grace_end <= last)
+            .count()
+    }
+
+    /// The records `owner` holds, by name.
+    fn names_of(&self, owner: &Address) -> Vec<(&String, &NameRecord)> {
+        if self.by_owner.len() != self.names.len() {
+            // Decoded, and its indexes not built yet.
+            let held = self.names.iter();
+            return held.filter(|(_, r)| &r.owner == owner).collect();
+        }
+        let first = (*owner, String::new());
+        self.by_owner
+            .iter_from(&first)
+            .take_while(|((holder, _), ())| holder == owner)
+            .filter_map(|((_, name), ())| Some((name, self.names.get(name)?)))
+            .collect()
     }
 
     /// Whether `duration` satisfies `[MIN_DURATION, MAX_DURATION]`.
@@ -663,7 +756,7 @@ impl BnsRegistry {
             // boundary as `reclaim_expired` and `prune_expired`.
             let Some((_, expired_key)) = self
                 .expired_by_grace_end
-                .iter()
+                .keys()
                 .next()
                 .filter(|(grace_end, _)| *grace_end <= current_epoch)
             else {
@@ -733,7 +826,7 @@ impl BnsRegistry {
             let key = name.to_string();
             self.expired_by_grace_end
                 .remove(&(old_grace_end, key.clone()));
-            self.expired_by_grace_end.insert((new_grace_end, key));
+            self.expired_by_grace_end.insert((new_grace_end, key), ());
         }
         Ok(())
     }
@@ -774,6 +867,8 @@ impl BnsRegistry {
         let record = Self::slot_mut(&mut self.names, &mut self.name_tree, name)
             .ok_or(BnsError::InvalidName)?;
         record.owner = new_owner;
+        self.by_owner.remove(&(current_owner, name.to_string()));
+        self.by_owner.insert((new_owner, name.to_string()), ());
         record.address = Some(new_owner);
         record.consensus_domain_id = None;
         record.storage_root = None;
@@ -1233,7 +1328,9 @@ impl BnsRegistry {
         if value.chars().any(|c| c.is_control() && c != '\n') {
             return false;
         }
-        let lower = value.trim_start().to_ascii_lowercase();
+        // A browser drops the newlines of a URL before it reads the scheme, so
+        // they must not split one here either.
+        let lower = value.replace('\n', "").trim_start().to_ascii_lowercase();
         for forbidden in ["javascript:", "vbscript:", "data:", "file:"] {
             if lower.starts_with(forbidden) {
                 return false;
@@ -1351,15 +1448,10 @@ impl BnsRegistry {
     /// expired post-grace tombstones).
     #[must_use]
     pub fn list_names_by_owner(&self, owner: &Address, current_epoch: u64) -> Vec<BnsResolved> {
-        self.names
-            .keys()
-            .filter_map(|name| {
-                let rec = self.names.get(name)?;
-                if &rec.owner != owner || is_past_grace(rec, current_epoch) {
-                    return None;
-                }
-                self.resolve_full(name, current_epoch)
-            })
+        self.names_of(owner)
+            .into_iter()
+            .filter(|(_, record)| !is_past_grace(record, current_epoch))
+            .filter_map(|(name, _)| self.resolve_full(name, current_epoch))
             .collect()
     }
 
@@ -1641,21 +1733,31 @@ impl BnsRegistry {
     #[must_use]
     pub fn prove_name(&self, name: &str, current_epoch: u64) -> BnsStateProof {
         let meta_digest = self.meta_digest();
-        let key = smt::key_of(name);
-        let (names_root, path) = self
-            .name_tree
-            .read(&self.names, |tree| (tree.root(), tree.prove(&key)));
+        self.name_tree.read(&self.names, |tree| {
+            Self::proof_in(tree, meta_digest, name, self.names.get(name), current_epoch)
+        })
+    }
+
+    /// The state proof of `name` in `tree`, whose record there is `record`.
+    fn proof_in(
+        tree: &smt::Tree,
+        meta_digest: [u8; 32],
+        name: &str,
+        record: Option<&NameRecord>,
+        epoch: u64,
+    ) -> BnsStateProof {
+        let path = tree.prove(&smt::key_of(name));
         let mut proof = BnsStateProof {
             name: name.to_string(),
             included: false,
-            bns_root: Self::root_from_parts(meta_digest, names_root),
+            bns_root: Self::root_from_parts(meta_digest, tree.root()),
             meta_digest,
-            names_count: self.names.len() as u64,
-            epoch: current_epoch,
+            names_count: tree.len() as u64,
+            epoch,
             entry: None,
             absence: None,
         };
-        match (path.terminal, self.names.get(name)) {
+        match (path.terminal, record) {
             (smt::Terminal::Leaf(leaf), Some(rec)) => {
                 proof.included = true;
                 proof.entry = Some(BnsMerkleBranch {
@@ -1685,6 +1787,52 @@ impl BnsRegistry {
             }
         }
         proof
+    }
+
+    /// The committed names as they are now, with the records written since
+    /// the last call as they were at that call: what a caller that keeps the
+    /// view before this one needs to prove a name against it.
+    pub fn take_view(&mut self) -> (NamesView, NameJournal) {
+        let meta_digest = self.meta_digest();
+        let tree = self.name_tree.read(&self.names, Clone::clone);
+        (
+            NamesView { tree, meta_digest },
+            self.name_tree.take_journal(),
+        )
+    }
+
+    /// The state proof of `name` against `view`, a view this registry gave.
+    /// `later` are the journals of the views taken after it, oldest first.
+    /// `None` when the record of that view is no longer known, so no proof of
+    /// another record is ever given in its place.
+    #[must_use]
+    pub fn prove_name_in<'a>(
+        &self,
+        view: &NamesView,
+        later: impl IntoIterator<Item = &'a NameJournal>,
+        name: &str,
+        epoch: u64,
+    ) -> Option<BnsStateProof> {
+        let written = later
+            .into_iter()
+            .find_map(|journal| journal.get(name).cloned())
+            .or_else(|| self.name_tree.journaled(name));
+        let record = match written {
+            Some(record) => record,
+            None => self.names.get(name).cloned(),
+        };
+        if let smt::Terminal::Leaf(leaf) = view.tree.prove(&smt::key_of(name)).terminal {
+            if record.as_ref().map(Self::record_leaf_digest) != Some(leaf) {
+                return None;
+            }
+        }
+        Some(Self::proof_in(
+            &view.tree,
+            view.meta_digest,
+            name,
+            record.as_ref(),
+            epoch,
+        ))
     }
 
     /// Verify a [`BnsStateProof`] against `expected_bns_root` at `current_epoch`,
@@ -1803,6 +1951,46 @@ impl BnsRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Names come, are renewed, change hands and end: the index by owner
+    /// stays the one a node builds that loads the same names.
+    #[test]
+    fn the_names_of_an_owner_are_found_without_a_walk() {
+        let owner = |n: u64| Address::from([n as u8 + 1; 32]);
+        let mut reg = BnsRegistry::new();
+        for step in 0..400u64 {
+            let (epoch, name) = (step * 2, format!("name-{}.bud", step * 7 % 60));
+            let (from, to) = (owner(step % 5), owner(step % 3));
+            match step % 4 {
+                0 | 1 => drop(reg.register(name, from, epoch, 20 + step % 90)),
+                2 => drop(reg.transfer(&name, &from, to, epoch)),
+                _ => {
+                    let _ = reg.renew(&name, &from, epoch, 30);
+                    reg.prune_expired(epoch);
+                }
+            }
+            let mut loaded: BnsRegistry =
+                bincode::deserialize(&bincode::serialize(&reg).unwrap()).unwrap();
+            let walked: Vec<usize> = (0..5)
+                .map(|n| loaded.active_name_count_for_owner(&owner(n), epoch))
+                .collect();
+            loaded.rebuild_expiry_index();
+            assert_eq!(reg.by_owner, loaded.by_owner, "step {step}");
+            for n in 0..5 {
+                let count = reg.active_name_count_for_owner(&owner(n), epoch);
+                assert_eq!(count, walked[n as usize]);
+                assert_eq!(count, reg.list_names_by_owner(&owner(n), epoch).len());
+            }
+            let grace = |r: &&NameRecord| r.expires_at <= epoch && epoch < grace_end_of(r);
+            let in_grace = reg.names.values().filter(grace).count();
+            assert_eq!(reg.names_in_grace(epoch), in_grace);
+        }
+        assert!(
+            reg.names.len() > 5,
+            "the run kept names: {}",
+            reg.names.len()
+        );
+    }
 
     /// Case and look-alike variants, separators and control
     /// characters are not registrable names.

@@ -11,7 +11,6 @@
 //!
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use crate::core::account::ATTOS_PER_ATOM;
 use crate::execution::coordinator::alias::is_ed25519_on_curve;
 use crate::execution::coordinator::assets::{
     is_pointer_bytecode_prefixed, resolve_pointer_party_for_home,
@@ -39,13 +38,13 @@ pub const MAX_SBPF_PROGRAM_BYTES: usize = 512 * 1024;
 pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 
 /// Built-in System Program ID (`11111111111111111111111111111111`).
-pub const SVM_SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
+pub(crate) const SVM_SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 /// Built-in SPL Token Program ID tag.
-pub const SVM_SPL_TOKEN_PROGRAM_ID: [u8; 32] = [0x06u8; 32];
+pub(crate) const SVM_SPL_TOKEN_PROGRAM_ID: [u8; 32] = [0x06u8; 32];
 /// Built-in SPL Token-2022 Program ID tag.
-pub const SVM_TOKEN_2022_PROGRAM_ID: [u8; 32] = [0x22u8; 32];
+const SVM_TOKEN_2022_PROGRAM_ID: [u8; 32] = [0x22u8; 32];
 /// Built-in Associated Token Account Program ID tag.
-pub const SVM_ATA_PROGRAM_ID: [u8; 32] = [0xA7u8; 32];
+const SVM_ATA_PROGRAM_ID: [u8; 32] = [0xA7u8; 32];
 /// Built-in Memo Program ID tag.
 pub const SVM_MEMO_PROGRAM_ID: [u8; 32] = [0x4Du8; 32];
 /// Built-in BPF Loader Program ID tag.
@@ -82,7 +81,7 @@ impl Default for SvmRuntimeConfig {
 
 impl SvmRuntimeConfig {
     /// Validates that JIT compilation is disabled.
-    pub fn ensure_deterministic(&self) -> Result<(), String> {
+    fn ensure_deterministic(&self) -> Result<(), String> {
         if self.jit_enabled {
             return Err(String::from(
                 "SVM SBPF JIT compilation is forbidden; interpreter mode is mandatory",
@@ -168,8 +167,28 @@ pub enum SvmInstructionEnvelope {
     },
 }
 
+impl SvmInstructionEnvelope {
+    /// The mint or program the instruction is for, if it is for one.
+    const fn subject(&self) -> Option<&[u8; 32]> {
+        match self {
+            Self::SplMintTo { mint, .. }
+            | Self::SplTransfer { mint, .. }
+            | Self::SplApprove { mint, .. }
+            | Self::SplTransferFrom { mint, .. }
+            | Self::SplBalanceOf { mint, .. }
+            | Self::SplAllowance { mint, .. }
+            | Self::CreateAssociatedTokenAccount { mint, .. } => Some(mint),
+            Self::InvokeProgram { program_id, .. } => Some(program_id),
+            Self::SystemTransfer { .. }
+            | Self::SplInitializeMint { .. }
+            | Self::Memo { .. }
+            | Self::UniversalCpi { .. } => None,
+        }
+    }
+}
+
 /// Domain tag of the address a mint lives at. The out-of-process SVM worker derives with the same one.
-pub const SVM_SPL_MINT_DOMAIN: &[u8] = b"BDLM_SVM_SPL_MINT_V1";
+const SVM_SPL_MINT_DOMAIN: &[u8] = b"BDLM_SVM_SPL_MINT_V1";
 
 /// The address of the mint that `caller` initializes with `seed`: the first off-curve candidate of
 /// `SHA-256(domain || caller || seed || bump)` for `bump` from 255 down to 0.
@@ -265,7 +284,7 @@ fn execute_svm_pointer(
     is_static: bool,
     gas_budget: u64,
     host: &mut dyn HostApi,
-) -> Result<EeOutcome, EeFault> {
+) -> Result<EeOutcome, String> {
     let Ok(op) = serde_json::from_slice::<SplPointerOp>(raw_input) else {
         return Ok(EeOutcome {
             status: OutcomeStatus::Revert,
@@ -404,7 +423,7 @@ fn execute_svm_pointer(
                     })
                 }
             };
-            serde_json::to_vec(&val).map_err(|e| refused(&e.to_string()))?
+            serde_json::to_vec(&val).map_err(|e| e.to_string())?
         }
         EeId::MOVE => {
             let move_op = match &op {
@@ -442,7 +461,7 @@ fn execute_svm_pointer(
                     )),
                 },
             };
-            serde_json::to_vec(&move_op).map_err(|e| refused(&e.to_string()))?
+            serde_json::to_vec(&move_op).map_err(|e| e.to_string())?
         }
         _ => {
             return Ok(EeOutcome {
@@ -557,20 +576,52 @@ fn write_svm_account(
     host.write(&ns, pk, Some(&raw)).map_err(|e| e.to_string())
 }
 
-/// The fault an SVM step raises when the host refuses a write or a log, an
-/// account does not decode, or a value does not encode.
+/// The outcome of an SVM step the host refused (a write or a log), whose
+/// account does not decode, or whose value does not encode.
 ///
 /// A refused write used to be dropped with `let _ =`, so a mint could raise the
 /// supply and report success without crediting the holder, or credit the
 /// holder without raising the supply. An account that did not decode read as
 /// an empty one, so a mint that could not be read could be initialized again
-/// under a new authority. A fault ends the call, and the coordinator discards
-/// every write the call staged before it.
-fn refused(e: &str) -> EeFault {
-    EeFault {
-        ee: EeId::SVM,
-        panic_digest: budlum_uel_abi::panic_digest(EeId::SVM, e),
+/// under a new authority. The step ends here instead, and the coordinator
+/// discards every write the call staged before it.
+///
+/// It is not a fault: a fault says the engine broke, counts against it and
+/// restarts it, and a caller can run out of gas in a write whenever it likes.
+fn refused(reason: String, gas_limit: u64) -> EeOutcome {
+    if reason == budlum_uel_abi::HostError::OutOfGas.to_string() {
+        return EeOutcome {
+            status: OutcomeStatus::OutOfGas,
+            output: Vec::new(),
+            gas_used: gas_limit,
+        };
     }
+    EeOutcome {
+        status: OutcomeStatus::Revert,
+        output: reason.into_bytes(),
+        gas_used: 5_000,
+    }
+}
+
+/// Whether BUD held by the account at `pk` could ever leave it again.
+///
+/// Nothing in this runtime debits a program, a mint, a token account or a
+/// pointer: only the account a call comes from pays, and none of them makes
+/// one. What is paid to them would be lost.
+fn can_spend(host: &dyn HostRead, pk: &[u8; 32]) -> bool {
+    let built_in = [
+        SVM_SYSTEM_PROGRAM_ID,
+        SVM_SPL_TOKEN_PROGRAM_ID,
+        SVM_TOKEN_2022_PROGRAM_ID,
+        SVM_ATA_PROGRAM_ID,
+        SVM_MEMO_PROGRAM_ID,
+        SVM_BPF_LOADER_ID,
+        FORBIDDEN_SVM_VOTE_PROGRAM_ID,
+        FORBIDDEN_SVM_STAKE_PROGRAM_ID,
+        svm_universal_program_id(),
+    ];
+    !built_in.contains(pk)
+        && read_svm_account(host, pk).is_ok_and(|acct| !acct.executable && acct.data.is_empty())
 }
 
 fn coerce_pk32(raw: &[u8]) -> [u8; 32] {
@@ -580,49 +631,8 @@ fn coerce_pk32(raw: &[u8]) -> [u8; 32] {
     Sha256::digest(raw).into()
 }
 
-impl ExecutionEnvironment for SvmEe {
-    fn id(&self) -> EeId {
-        EeId::SVM
-    }
-
-    fn validate_deploy(&self, code: &[u8]) -> Result<CodeInfo, EeRefusal> {
-        self.config
-            .ensure_deterministic()
-            .map_err(|message| EeRefusal {
-                code: RefusalCode::Denied,
-                message,
-            })?;
-        if is_pointer_bytecode_prefixed(code) {
-            return Err(EeRefusal {
-                code: RefusalCode::InvalidCode,
-                message: String::from("system pointer bytecode prefix is reserved for uel/assets"),
-            });
-        }
-        if code.len() < 4 || code.get(..4) != Some(&ELF_MAGIC) {
-            return Err(EeRefusal {
-                code: RefusalCode::InvalidCode,
-                message: String::from("SBPF deploy payload must carry ELF magic \\x7fELF"),
-            });
-        }
-        if code.len() > MAX_SBPF_PROGRAM_BYTES {
-            return Err(EeRefusal {
-                code: RefusalCode::TooLarge,
-                message: String::from("SBPF program exceeds 512 KiB limit"),
-            });
-        }
-        let _ = ATTOS_PER_ATOM;
-        Ok(CodeInfo {
-            code_hash: Sha256::digest(code).into(),
-            abi_tag: String::from("sbpf-interp-v1"),
-        })
-    }
-
-    fn execute(
-        &mut self,
-        _ctx: &BlockContext,
-        call: &EeCall,
-        host: &mut dyn HostApi,
-    ) -> Result<EeOutcome, EeFault> {
+impl SvmEe {
+    fn run(&self, call: &EeCall, host: &mut dyn HostApi) -> Result<EeOutcome, String> {
         if let Err(msg) = self.config.ensure_deterministic() {
             return Ok(EeOutcome {
                 status: OutcomeStatus::Revert,
@@ -640,6 +650,13 @@ impl ExecutionEnvironment for SvmEe {
 
         let caller_pk = coerce_pk32(&call.caller.id);
         let target_pk = coerce_pk32(&call.target.id);
+        if call.value.0 > 0 && (call.kind == EeCallKind::Deploy || !can_spend(host, &target_pk)) {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"SVM program account rejects value".to_vec(),
+                gas_used: 5_000,
+            });
+        }
 
         match call.kind {
             EeCallKind::Deploy => {
@@ -698,7 +715,9 @@ impl ExecutionEnvironment for SvmEe {
                     });
                 }
                 let (is_static, clean_input) = unwrap_static_universal_input(&call.input);
+                let mut target_in_use = false;
                 if let Ok(target_acc) = read_svm_account(host, &target_pk) {
+                    target_in_use = target_acc.executable || !target_acc.data.is_empty();
                     match verify_canonical_pointer_bytecode(&target_acc.data, EeId::SVM, &target_pk)
                     {
                         Err(reason) => {
@@ -721,12 +740,12 @@ impl ExecutionEnvironment for SvmEe {
                         Ok(None) => {}
                     }
                 }
-                let (ix, from_pointer_op) = if let Ok(parsed) =
+                let ix = if let Ok(parsed) =
                     serde_json::from_slice::<SvmInstructionEnvelope>(clean_input)
                 {
-                    (parsed, false)
+                    parsed
                 } else if let Ok(ptr_op) = serde_json::from_slice::<SplPointerOp>(clean_input) {
-                    let env = match ptr_op {
+                    match ptr_op {
                         SplPointerOp::Transfer { to, amount } => {
                             let Ok(amt) = u64::try_from(amount) else {
                                 return Ok(EeOutcome {
@@ -781,8 +800,7 @@ impl ExecutionEnvironment for SvmEe {
                                 delegate,
                             }
                         }
-                    };
-                    (env, true)
+                    }
                 } else {
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,
@@ -803,8 +821,26 @@ impl ExecutionEnvironment for SvmEe {
                         gas_used: 5_000,
                     });
                 }
+                // A call to a mint or a program is a message for it. An
+                // instruction about anything else would let a user pass one to
+                // a contract that forwards messages to a fixed target, and
+                // spend that contract's tokens or act as it.
+                if target_in_use && ix.subject() != Some(&target_pk) {
+                    return Ok(EeOutcome {
+                        status: OutcomeStatus::Revert,
+                        output: b"SVM instruction is not for the called account".to_vec(),
+                        gas_used: 5_000,
+                    });
+                }
                 match ix {
                     SvmInstructionEnvelope::SystemTransfer { to, lamports } => {
+                        if lamports > 0 && !can_spend(host, &to) {
+                            return Ok(EeOutcome {
+                                status: OutcomeStatus::Revert,
+                                output: b"SVM program account rejects value".to_vec(),
+                                gas_used: 5_000,
+                            });
+                        }
                         let attos = u128::from(lamports).saturating_mul(ATTOS_PER_LAMPORT);
                         if let Err(e) = host.bud_transfer(
                             &EeIdentity {
@@ -853,7 +889,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 8_000,
                             });
                         };
-                        let existing = read_svm_account(host, &mint).map_err(|e| refused(&e))?;
+                        let existing = read_svm_account(host, &mint)?;
                         if existing.lamports != 0 || existing.owner != SVM_SYSTEM_PROGRAM_ID {
                             return Ok(EeOutcome {
                                 status: OutcomeStatus::Revert,
@@ -875,12 +911,9 @@ impl ExecutionEnvironment for SvmEe {
                             },
                             executable: false,
                             rent_epoch: 0,
-                            data: serde_json::to_vec(&meta).map_err(|e| refused(&e.to_string()))?,
+                            data: serde_json::to_vec(&meta).map_err(|e| e.to_string())?,
                         };
-                        write_svm_account(host, &mint, &acct).map_err(|e| EeFault {
-                            ee: EeId::SVM,
-                            panic_digest: budlum_uel_abi::panic_digest(EeId::SVM, &e),
-                        })?;
+                        write_svm_account(host, &mint, &acct)?;
                         Ok(EeOutcome {
                             status: OutcomeStatus::Success,
                             output: mint.to_vec(),
@@ -936,7 +969,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 5_000,
                             });
                         };
-                        let mut acc = read_svm_account(host, &ata).map_err(|e| refused(&e))?;
+                        let mut acc = read_svm_account(host, &ata)?;
                         if acc.lamports != 0
                             && acc.owner != SVM_SPL_TOKEN_PROGRAM_ID
                             && acc.owner != SVM_TOKEN_2022_PROGRAM_ID
@@ -974,12 +1007,12 @@ impl ExecutionEnvironment for SvmEe {
                             obj.insert(String::from("supply"), serde_json::json!(new_supply));
                         }
                         mint_acc.data =
-                            serde_json::to_vec(&mint_meta).map_err(|e| refused(&e.to_string()))?;
-                        write_svm_account(host, &mint, &mint_acc).map_err(|e| refused(&e))?;
+                            serde_json::to_vec(&mint_meta).map_err(|e| e.to_string())?;
+                        write_svm_account(host, &mint, &mint_acc)?;
                         acc.lamports = acc.lamports.max(1);
                         acc.owner = mint_acc.owner;
                         acc.data = new_bal.to_le_bytes().to_vec();
-                        write_svm_account(host, &ata, &acc).map_err(|e| refused(&e))?;
+                        write_svm_account(host, &ata, &acc)?;
                         Ok(EeOutcome {
                             status: OutcomeStatus::Success,
                             output: ata.to_vec(),
@@ -1043,7 +1076,6 @@ impl ExecutionEnvironment for SvmEe {
                                 });
                             }
                         };
-                        let _ = from_pointer_op;
                         if dst_acc.lamports == 0
                             && dst_acc.owner == SVM_SYSTEM_PROGRAM_ID
                             && dst_acc.data.is_empty()
@@ -1081,16 +1113,10 @@ impl ExecutionEnvironment for SvmEe {
                         };
 
                         src_acc.data = (src_bal - amount).to_le_bytes().to_vec();
-                        write_svm_account(host, &src_ata, &src_acc).map_err(|e| EeFault {
-                            ee: EeId::SVM,
-                            panic_digest: budlum_uel_abi::panic_digest(EeId::SVM, &e),
-                        })?;
+                        write_svm_account(host, &src_ata, &src_acc)?;
 
                         dst_acc.data = new_dst_bal.to_le_bytes().to_vec();
-                        write_svm_account(host, &dst_ata, &dst_acc).map_err(|e| EeFault {
-                            ee: EeId::SVM,
-                            panic_digest: budlum_uel_abi::panic_digest(EeId::SVM, &e),
-                        })?;
+                        write_svm_account(host, &dst_ata, &dst_acc)?;
                         Ok(EeOutcome {
                             status: OutcomeStatus::Success,
                             output: dst_ata.to_vec(),
@@ -1110,7 +1136,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 5_000,
                             });
                         };
-                        let mint_acc = read_svm_account(host, &mint).map_err(|e| refused(&e))?;
+                        let mint_acc = read_svm_account(host, &mint)?;
                         if mint_acc.lamports == 0
                             || (mint_acc.owner != SVM_SPL_TOKEN_PROGRAM_ID
                                 && mint_acc.owner != SVM_TOKEN_2022_PROGRAM_ID)
@@ -1128,10 +1154,7 @@ impl ExecutionEnvironment for SvmEe {
                             rent_epoch: 0,
                             data: amount.to_le_bytes().to_vec(),
                         };
-                        write_svm_account(host, &alw_pda, &alw_acc).map_err(|e| EeFault {
-                            ee: EeId::SVM,
-                            panic_digest: budlum_uel_abi::panic_digest(EeId::SVM, &e),
-                        })?;
+                        write_svm_account(host, &alw_pda, &alw_acc)?;
                         Ok(EeOutcome {
                             status: OutcomeStatus::Success,
                             output: u128::from(amount).to_le_bytes().to_vec(),
@@ -1155,8 +1178,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 5_000,
                             });
                         };
-                        let mut alw_acc =
-                            read_svm_account(host, &alw_pda).map_err(|e| refused(&e))?;
+                        let mut alw_acc = read_svm_account(host, &alw_pda)?;
                         let cur_alw = alw_acc
                             .data
                             .get(..8)
@@ -1169,8 +1191,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 7_000,
                             });
                         }
-                        let mut src_acc =
-                            read_svm_account(host, &src_ata).map_err(|e| refused(&e))?;
+                        let mut src_acc = read_svm_account(host, &src_ata)?;
                         let src_bal = src_acc
                             .data
                             .get(..8)
@@ -1186,8 +1207,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 7_000,
                             });
                         }
-                        let mut dst_acc =
-                            read_svm_account(host, &dst_ata).map_err(|e| refused(&e))?;
+                        let mut dst_acc = read_svm_account(host, &dst_ata)?;
                         if dst_acc.lamports == 0
                             && dst_acc.owner == SVM_SYSTEM_PROGRAM_ID
                             && dst_acc.data.is_empty()
@@ -1206,7 +1226,7 @@ impl ExecutionEnvironment for SvmEe {
                         }
                         if src_ata == dst_ata {
                             alw_acc.data = (cur_alw - amount).to_le_bytes().to_vec();
-                            write_svm_account(host, &alw_pda, &alw_acc).map_err(|e| refused(&e))?;
+                            write_svm_account(host, &alw_pda, &alw_acc)?;
                             return Ok(EeOutcome {
                                 status: OutcomeStatus::Success,
                                 output: dst_ata.to_vec(),
@@ -1226,11 +1246,11 @@ impl ExecutionEnvironment for SvmEe {
                             });
                         };
                         alw_acc.data = (cur_alw - amount).to_le_bytes().to_vec();
-                        write_svm_account(host, &alw_pda, &alw_acc).map_err(|e| refused(&e))?;
+                        write_svm_account(host, &alw_pda, &alw_acc)?;
                         src_acc.data = (src_bal - amount).to_le_bytes().to_vec();
-                        write_svm_account(host, &src_ata, &src_acc).map_err(|e| refused(&e))?;
+                        write_svm_account(host, &src_ata, &src_acc)?;
                         dst_acc.data = new_dst_bal.to_le_bytes().to_vec();
-                        write_svm_account(host, &dst_ata, &dst_acc).map_err(|e| refused(&e))?;
+                        write_svm_account(host, &dst_ata, &dst_acc)?;
                         Ok(EeOutcome {
                             status: OutcomeStatus::Success,
                             output: dst_ata.to_vec(),
@@ -1245,7 +1265,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 5_000,
                             });
                         };
-                        let acc = read_svm_account(host, &ata).map_err(|e| refused(&e))?;
+                        let acc = read_svm_account(host, &ata)?;
                         let bal = acc
                             .data
                             .get(..8)
@@ -1269,7 +1289,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 5_000,
                             });
                         };
-                        let acc = read_svm_account(host, &alw_pda).map_err(|e| refused(&e))?;
+                        let acc = read_svm_account(host, &alw_pda)?;
                         let alw = acc
                             .data
                             .get(..8)
@@ -1289,7 +1309,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 5_000,
                             });
                         };
-                        let mint_acc = read_svm_account(host, &mint).map_err(|e| refused(&e))?;
+                        let mint_acc = read_svm_account(host, &mint)?;
                         if mint_acc.lamports == 0
                             || (mint_acc.owner != SVM_SPL_TOKEN_PROGRAM_ID
                                 && mint_acc.owner != SVM_TOKEN_2022_PROGRAM_ID)
@@ -1300,7 +1320,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 5_000,
                             });
                         }
-                        let existing = read_svm_account(host, &ata).map_err(|e| refused(&e))?;
+                        let existing = read_svm_account(host, &ata)?;
                         if existing.lamports != 0 || existing.owner != SVM_SYSTEM_PROGRAM_ID {
                             return Ok(EeOutcome {
                                 status: OutcomeStatus::Revert,
@@ -1315,10 +1335,7 @@ impl ExecutionEnvironment for SvmEe {
                             rent_epoch: 0,
                             data: 0u64.to_le_bytes().to_vec(),
                         };
-                        write_svm_account(host, &ata, &acc).map_err(|e| EeFault {
-                            ee: EeId::SVM,
-                            panic_digest: budlum_uel_abi::panic_digest(EeId::SVM, &e),
-                        })?;
+                        write_svm_account(host, &ata, &acc)?;
                         Ok(EeOutcome {
                             status: OutcomeStatus::Success,
                             output: ata.to_vec(),
@@ -1335,7 +1352,7 @@ impl ExecutionEnvironment for SvmEe {
                             topics: vec![topic_arr.to_vec()],
                             data: utf8_memo.clone().into_bytes(),
                         })
-                        .map_err(|e| refused(&e.to_string()))?;
+                        .map_err(|e| e.to_string())?;
                         Ok(EeOutcome {
                             status: OutcomeStatus::Success,
                             output: utf8_memo.into_bytes(),
@@ -1352,7 +1369,7 @@ impl ExecutionEnvironment for SvmEe {
                                 gas_used: 5_000,
                             });
                         }
-                        let prog = read_svm_account(host, &program_id).map_err(|e| refused(&e))?;
+                        let prog = read_svm_account(host, &program_id)?;
                         if !prog.executable && program_id != SVM_SYSTEM_PROGRAM_ID {
                             return Ok(EeOutcome {
                                 status: OutcomeStatus::Revert,
@@ -1414,6 +1431,54 @@ impl ExecutionEnvironment for SvmEe {
                 }
             }
         }
+    }
+}
+
+impl ExecutionEnvironment for SvmEe {
+    fn id(&self) -> EeId {
+        EeId::SVM
+    }
+
+    fn validate_deploy(&self, code: &[u8]) -> Result<CodeInfo, EeRefusal> {
+        self.config
+            .ensure_deterministic()
+            .map_err(|message| EeRefusal {
+                code: RefusalCode::Denied,
+                message,
+            })?;
+        if is_pointer_bytecode_prefixed(code) {
+            return Err(EeRefusal {
+                code: RefusalCode::InvalidCode,
+                message: String::from("system pointer bytecode prefix is reserved for uel/assets"),
+            });
+        }
+        if code.len() < 4 || code.get(..4) != Some(&ELF_MAGIC) {
+            return Err(EeRefusal {
+                code: RefusalCode::InvalidCode,
+                message: String::from("SBPF deploy payload must carry ELF magic \\x7fELF"),
+            });
+        }
+        if code.len() > MAX_SBPF_PROGRAM_BYTES {
+            return Err(EeRefusal {
+                code: RefusalCode::TooLarge,
+                message: String::from("SBPF program exceeds 512 KiB limit"),
+            });
+        }
+        Ok(CodeInfo {
+            code_hash: Sha256::digest(code).into(),
+            abi_tag: String::from("sbpf-interp-v1"),
+        })
+    }
+
+    fn execute(
+        &mut self,
+        _ctx: &BlockContext,
+        call: &EeCall,
+        host: &mut dyn HostApi,
+    ) -> Result<EeOutcome, EeFault> {
+        Ok(self
+            .run(call, host)
+            .unwrap_or_else(|reason| refused(reason, call.gas_limit)))
     }
 
     fn query(

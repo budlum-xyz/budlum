@@ -183,7 +183,9 @@ const fn backend_available() -> bool {
 ///
 /// Only a program account (`auth_program_hash == Some(h)`) is authorized by
 /// a claim: `Claim::Prog { program_hash: h, input_hash: tx.signing_hash(),
-/// output_hash: AUTH_OK }`. Every other account signs with its account
+/// output_hash: AUTH_OK }`. The program decides by that input alone: one that
+/// asks for the caller, the nonce or the block height stands for no claim,
+/// because the claim could not say what it was told. Every other account signs with its account
 /// policy (Ed25519, ML-DSA-87 and a device hash key, all three), and that
 /// signature travels inline: no single domain of it may stand for the
 /// account, so no signature claim does either.
@@ -434,6 +436,12 @@ pub fn validate_params(params: &AggParams, chain_id: u64) -> Result<(), String> 
         Some(Network::Mainnet) => {
             return Err("aggregation: the main network does not turn the layer on yet".into());
         }
+        Some(Network::Testnet) if !crate::aggregation::stamp::gate_recorded(Network::Testnet) => {
+            return Err(
+                "aggregation: the public testnet rejects mode `on` until the stamp activation gate is recorded (use `off` or `shadow`)"
+                    .into(),
+            );
+        }
         Some(Network::Testnet) if !params.testnet_ladder_ready() => {
             return Err(
                 "aggregation: the public testnet rejects mode `on` until rung-4 conditions (positive activation_height and require_proven_ticks) are set (use `off` or `shadow`)"
@@ -553,6 +561,14 @@ pub fn check_block_with_backend_and_airs<B: AggBackend>(
                 );
             }
             Some(Network::Testnet) => {
+                // The activation gate (`BUDLUM.md`, "The stamp"): the
+                // four conditions measured and recorded for this network.
+                if !crate::aggregation::stamp::gate_recorded(Network::Testnet) {
+                    return Err(
+                        "aggregation: mode `on` is closed on Testnet until the stamp activation gate is recorded"
+                            .into(),
+                    );
+                }
                 if !params.testnet_ladder_ready() {
                     return Err(
                         "aggregation: mode `on` is closed on Testnet until rung-4 conditions (positive activation_height and require_proven_ticks) are set"
@@ -576,6 +592,26 @@ pub fn check_block_with_backend_and_airs<B: AggBackend>(
             }
         }
     }
+    // The quantum alarm closes the stamp: a broken proof system or lattice
+    // leg, or the alarm at Restrict, counts the layer as off from the block
+    // after the alarm (`BUDLUM.md`, "Canaries").
+    if effective_params.mode == AggMode::On
+        && accounts.is_some_and(|state| {
+            crate::security::alarm_effects::stamp_closed(state.settlement.quantum.alarm())
+        })
+    {
+        effective_params.mode = AggMode::Off;
+    }
+    // The stamp's block door (`BUDLUM.md`, "The stamp"): stamped
+    // transactions and an annex root only while the stamp is open, never in
+    // one-lane mode, and never without a frame.
+    let one_lane = accounts.is_some_and(|state| state.settlement.ldf.succession.one_lane_mode());
+    crate::aggregation::stamp::admit_stamped_block(
+        block,
+        one_lane,
+        effective_params.mode == AggMode::On,
+    )
+    .map_err(|e| format!("aggregation: stamp refused: {e}"))?;
     if effective_params.mode == AggMode::On && backend.requires_bonded_aggregators() {
         if let Some(frame) = block.claim_frame.as_ref() {
             let state = accounts.ok_or_else(|| {
@@ -675,7 +711,7 @@ pub fn check_block_with_accounts(
 /// # Errors
 ///
 /// A message naming the rule the block breaks.
-pub fn check_block(
+pub(crate) fn check_block(
     params: &AggParams,
     registry: &SchemeStatusRegistry,
     block: &Block,
@@ -719,14 +755,14 @@ pub fn settlement_of_with_accounts(
 /// The claim fees of a block: what every paying transaction is charged,
 /// which transactions fail and who is paid.
 ///
-/// This checks no proof. The caller either ran [`check_block`] on the block
+/// This checks no proof. The caller either ran `check_block` on the block
 /// or replays a block the chain accepted earlier. A block without a frame,
 /// and every block while the layer is not on, settles nothing.
 ///
 /// # Errors
 ///
 /// A message when the transactions and the frame do not fit each other; a
-/// block that passed [`check_block`] never does that.
+/// block that passed `check_block` never does that.
 pub fn settlement_of(params: &AggParams, block: &Block) -> Result<ClaimSettlement, String> {
     settlement_of_with_accounts(params, None, block)
 }

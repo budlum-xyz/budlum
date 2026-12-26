@@ -1,6 +1,6 @@
 //! Shared-pool occupancy deposits: the single K/TTL table.
 //!
-//! Four registries share one failure shape: a fixed-capacity pool with a
+//! Five registries share one failure shape: a fixed-capacity pool with a
 //! cheap, non-expiring entry. Per-owner quotas bound one KEY, but addresses
 //! are free, so `capacity / per_owner_quota` addresses fill a pool for
 //! everyone (the privacy note pool needs only
@@ -44,6 +44,10 @@ pub enum SharedPool {
     ContentOffer,
     /// Live note commitments in the L1 privacy pool.
     PrivacyNote,
+    /// NFT folders: one table for every owner, a row per folder NFT.
+    NftFolder,
+    /// Applications to a `PoA` domain nobody decided yet.
+    MembershipApplication,
 }
 
 /// How a locked deposit comes back - the type IS the policy.
@@ -158,13 +162,71 @@ pub const fn policy_of(pool: SharedPool) -> PoolDepositPolicy {
             class: PoolDepositClass::ShieldedBalance,
             deposit: 10 * POOL_DEPOSIT_ATOM,
         },
+        SharedPool::NftFolder | SharedPool::MembershipApplication => PoolDepositPolicy {
+            class: PoolDepositClass::OwnerRefundable {
+                ttl_blocks: crate::registry::params::MAX_DURATION,
+            },
+            deposit: 100 * POOL_DEPOSIT_ATOM,
+        },
+    }
+}
+
+/// The least value a new row must carry in a shared table that holds `rows`
+/// of `capacity`, for tables whose rows hold their opener's own money (a
+/// bridge lock) and so need no deposit beside it.
+///
+/// Nothing while the table is less than half full, so nobody pays for room
+/// nobody contends for. From there every further sixteenth asks four times
+/// the one before, from one atom up: whoever wants to shut the table must
+/// lock ever more, and whoever has something to move still gets in.
+#[must_use]
+pub const fn crowding_floor(rows: usize, capacity: usize) -> u64 {
+    let step = if capacity == 0 {
+        16
+    } else {
+        (rows as u128 * 16) / capacity as u128
+    };
+    if step < 8 {
+        return 0;
+    }
+    let over = if step > 15 { 7 } else { step as u32 - 8 };
+    POOL_DEPOSIT_ATOM << (2 * over)
+}
+
+/// [`crowding_floor`] for a large table that costs every block that writes to
+/// it a pass over its rows: the first `free` rows cost nothing, and each one
+/// after them at least one atom, long before the table is half full.
+#[must_use]
+pub const fn occupancy_floor(rows: usize, free: usize, capacity: usize) -> u64 {
+    let crowding = crowding_floor(rows, capacity);
+    if rows >= free && crowding < POOL_DEPOSIT_ATOM {
+        POOL_DEPOSIT_ATOM
+    } else {
+        crowding
+    }
+}
+
+/// The accounts the chain carries before opening another one costs extra.
+const FREE_ACCOUNTS: usize = 1_000_000;
+
+/// What a transaction pays for each account it opens, beside its base fee,
+/// when the chain already holds `accounts`. An account never closes and every
+/// block that opens one hashes the whole table again, so past
+/// `FREE_ACCOUNTS` a new one costs a tenth of a deposit atom.
+#[must_use]
+pub const fn account_opening_fee(accounts: usize) -> u64 {
+    if accounts < FREE_ACCOUNTS {
+        0
+    } else {
+        POOL_DEPOSIT_ATOM / 10
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::privacy::{MAX_LIVE_COMMITMENTS, MAX_LIVE_COMMITMENTS_PER_OWNER};
+    use crate::privacy::note_registry::MAX_LIVE_COMMITMENTS;
+    use crate::privacy::note_registry::MAX_LIVE_COMMITMENTS_PER_OWNER;
 
     #[test]
     fn the_privacy_note_row_is_shielded_and_carries_no_ttl() {
@@ -179,6 +241,8 @@ mod tests {
             SharedPool::IdentityRecord,
             SharedPool::IssuedCredential,
             SharedPool::ContentOffer,
+            SharedPool::NftFolder,
+            SharedPool::MembershipApplication,
         ] {
             match policy_of(pool).class {
                 PoolDepositClass::OwnerRefundable { ttl_blocks } => {
@@ -189,6 +253,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_crowded_table_asks_ever_more_and_an_empty_one_nothing() {
+        let cap = 32_768;
+        assert_eq!(crowding_floor(0, cap), 0);
+        assert_eq!(crowding_floor(cap / 2 - 1, cap), 0);
+        assert_eq!(crowding_floor(cap / 2, cap), POOL_DEPOSIT_ATOM);
+        assert_eq!(crowding_floor(cap / 16 * 9, cap), 4 * POOL_DEPOSIT_ATOM);
+        let last = POOL_DEPOSIT_ATOM << 14;
+        assert_eq!(crowding_floor(cap - 1, cap), last);
+        assert_eq!(crowding_floor(usize::MAX, cap), last);
+        assert_eq!(crowding_floor(0, 0), last);
+        // Closing the smallest table that asks this takes over 400,000 BUD.
+        let price: u64 = (0..cap).map(|rows| crowding_floor(rows, cap)).sum();
+        assert!(price > 400_000 * BUD_UNIT, "{price}");
+    }
+
+    #[test]
+    fn a_large_table_is_held_by_money_long_before_it_is_half_full() {
+        let (free, cap) = (100_000, 10_000_000);
+        assert_eq!(occupancy_floor(free - 1, free, cap), 0);
+        assert_eq!(occupancy_floor(free, free, cap), POOL_DEPOSIT_ATOM);
+        assert_eq!(
+            occupancy_floor(cap - 1, free, cap),
+            crowding_floor(cap - 1, cap)
+        );
+        assert_eq!(account_opening_fee(FREE_ACCOUNTS - 1), 0);
+        // Ten million more accounts cost 10,000 BUD in fees.
+        assert_eq!(
+            account_opening_fee(FREE_ACCOUNTS) * 10_000_000,
+            10_000 * BUD_UNIT
+        );
     }
 
     /// The occupancy arithmetic the K values price: the per-owner quota
@@ -262,6 +359,8 @@ mod tests {
             SharedPool::IssuedCredential,
             SharedPool::ContentOffer,
             SharedPool::PrivacyNote,
+            SharedPool::NftFolder,
+            SharedPool::MembershipApplication,
         ] {
             let p = policy_of(pool);
             assert!(p.deposit > 0, "{pool:?} locks nothing");

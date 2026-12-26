@@ -66,6 +66,10 @@ pub trait HostApi: HostRead {
     /// Calls into another environment; the coordinator opens a frame, runs the
     /// callee, and merges or discards the frame.
     ///
+    /// The callee's gas ([`UniversalResult::gas_used`]) is charged by the time
+    /// this returns. The caller counts it against its own limit, but does not
+    /// [`charge`](Self::charge) it a second time.
+    ///
     /// # Errors
     ///
     /// A [`HostError`] when the call cannot be made (depth, policy, gas).

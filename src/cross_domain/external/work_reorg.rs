@@ -403,6 +403,9 @@ impl IntakeState {
         self.registry
             .withdraw_outworked(key, &verdict.withdrawn)
             .map_err(IntakeError::Registry)?;
+        for (height, _) in &verdict.withdrawn {
+            self.forget_withdrawn(key, *height);
+        }
         self.registry
             .mark_faulted(key, &reason)
             .map_err(IntakeError::Registry)?;
@@ -935,12 +938,15 @@ mod tests {
 
         // The witness at the margin freezes the domain through the signed
         // fault-proof door. Nobody is paid and nobody is charged.
-        execute_external_domain_tx(
-            &mut state,
-            &ctx,
-            &fault(witness_for(906, 5, &accepted, &rival)),
-        )
-        .expect("the fault-proof door takes the witness on the public testnet");
+        let witness = witness_for(906, 5, &accepted, &rival);
+        crate::tests::external_adapter_cards::fault_exam(
+            &before,
+            &key,
+            &ObjectiveFaultProof::WorkReorg(Box::new(witness.clone())),
+            NOW,
+        );
+        execute_external_domain_tx(&mut state, &ctx, &fault(witness))
+            .expect("the fault-proof door takes the witness on the public testnet");
         let intake = &state.settlement.external_intake;
         let registration = intake
             .registry

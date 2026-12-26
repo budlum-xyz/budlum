@@ -25,7 +25,8 @@ use revm::context_interface::result::{ExecutionResult, HaltReason};
 use revm::context_interface::JournalTr;
 use revm::interpreter::interpreter::EthInterpreter;
 use revm::interpreter::{
-    CallInputs, CallOutcome, CreateInputs, CreateOutcome, Gas, InstructionResult, InterpreterResult,
+    CallInputs, CallOutcome, CreateInputs, CreateOutcome, CreateScheme, Gas, InstructionResult,
+    InterpreterResult,
 };
 use revm::primitives::eip3860::MAX_INITCODE_SIZE;
 use revm::primitives::hardfork::SpecId;
@@ -34,7 +35,7 @@ use revm::{InspectEvm, Inspector, MainBuilder};
 use sha2::{Digest, Sha256};
 
 use crate::abi::{MAX_PRECOMPILE_BYTES, UNIVERSAL_CALL_PRECOMPILE, UOL_PRECOMPILE};
-use crate::db::{commit_evm_state, HostDb, ReadOnlyHostDb};
+use crate::db::{commit_evm_state, HostDb, PrepaidValue, ReadOnlyHostDb};
 use crate::precompile_universal::{handle_universal_precompile_call, PrecompileValueDebit};
 
 /// Default Budlum EVM chain ID (`EIP-155`).
@@ -56,6 +57,8 @@ pub struct BudlumEvmInspector {
     call_checkpoints: Vec<Option<u64>>,
     create_checkpoints: Vec<Option<u64>>,
     frame_value_debits: Vec<Vec<PrecompileValueDebit>>,
+    /// Where the contract of a deploy goes; taken by its first create.
+    deploy_at: Option<Address>,
 }
 
 impl BudlumEvmInspector {
@@ -67,7 +70,14 @@ impl BudlumEvmInspector {
             call_checkpoints: Vec::new(),
             create_checkpoints: Vec::new(),
             frame_value_debits: vec![Vec::new()],
+            deploy_at: None,
         }
+    }
+
+    /// Create the contract of a deploy at the address the call names.
+    const fn deploying_at(mut self, address: Option<Address>) -> Self {
+        self.deploy_at = address;
+        self
     }
 
     fn committed_debits(&self) -> std::collections::BTreeMap<Address, U256> {
@@ -95,9 +105,11 @@ impl BudlumEvmInspector {
         } else {
             // Host checkpoint_rollback undoes the cross-VM host transfer; restore the
             // direct caller balance deduction on the reverting sub-frame.
+            // revm already took back what the frame had been paid, so a balance
+            // that was sent on is below zero here: the sum has to come round.
             for d in debits.into_iter().rev() {
                 if let Some(acc) = context.journaled_state.evm_state_mut().get_mut(&d.caller) {
-                    acc.info.balance = acc.info.balance.saturating_add(d.amount);
+                    acc.info.balance = acc.info.balance.wrapping_add(d.amount);
                 }
             }
         }
@@ -123,6 +135,11 @@ impl<'a> Inspector<EvmHostCtx<'a>, EthInterpreter> for BudlumEvmInspector {
             ));
         };
         let nonce = caller_acc.data.info.nonce;
+        // The first create of a deploy is the deploy itself: its address, its
+        // value and its receipt were fixed by the host.
+        if let Some(address) = self.deploy_at.take() {
+            inputs.set_scheme(CreateScheme::Custom { address });
+        }
         let candidate = inputs.created_address(nonce);
         let reserved_precompile =
             candidate == UNIVERSAL_CALL_PRECOMPILE || candidate == UOL_PRECOMPILE;
@@ -381,6 +398,7 @@ impl EvmWorker {
             };
         };
 
+        let mut deploy_at = None;
         let tx_kind = match call.kind {
             EeCallKind::Deploy => {
                 if !call.target.id.is_empty() && call.target.ee != EeId::EVM {
@@ -418,6 +436,13 @@ impl EvmWorker {
                             gas_used: call.gas_limit,
                         };
                     }
+                    deploy_at = Some(target_addr);
+                } else if call.value.0 > 0 {
+                    return EeOutcome {
+                        status: OutcomeStatus::Revert,
+                        output: b"a deploy with value must name its address".to_vec(),
+                        gas_used: 0,
+                    };
                 }
                 TxKind::Create
             }
@@ -439,6 +464,12 @@ impl EvmWorker {
                 TxKind::Call(target_addr)
             }
         };
+
+        let paid_to = match tx_kind {
+            TxKind::Call(target) => Some(target),
+            TxKind::Create => deploy_at,
+        };
+        let prepaid = paid_to.and_then(|to| PrepaidValue::new(caller_addr, to, call.value.0));
 
         let chain_id = if ctx.chain_id == 0 {
             BUDLUM_EVM_CHAIN_ID
@@ -480,18 +511,20 @@ impl EvmWorker {
         };
         let child_gas_charged = Rc::new(Cell::new(0u64));
         let (exec_out, settled_debits, checkpoint_error) = {
-            let host_db = HostDb::with_child_gas_tracker(host, chain_id, child_gas_charged.clone());
+            let host_db = HostDb::with_child_gas_tracker(host, chain_id, child_gas_charged.clone())
+                .with_prepaid(prepaid);
             let evm_ctx = Context::<BlockEnv, _, _, _, _, _>::new(host_db, SpecId::OSAKA)
                 .with_cfg(cfg)
                 .with_block(block_env);
-            let mut evm = evm_ctx.build_mainnet_with_inspector(BudlumEvmInspector::new());
+            let mut evm = evm_ctx
+                .build_mainnet_with_inspector(BudlumEvmInspector::new().deploying_at(deploy_at));
             let out = evm.inspect_tx(tx_env);
             let debits = evm.inspector.committed_debits();
             let cp_err = evm.inspector.checkpoint_error;
             (out, debits, cp_err)
         };
 
-        let Ok(result_and_state) = exec_out else {
+        let Ok(mut result_and_state) = exec_out else {
             let _ = host.checkpoint_rollback(top_cp);
             let _ = host.charge(call.gas_limit.saturating_sub(child_gas_charged.get()));
             return EeOutcome {
@@ -530,9 +563,27 @@ impl EvmWorker {
             };
         }
 
+        // revm counts every execution as a transaction of its caller. A call
+        // from another environment is not one, and the count is a write a
+        // static call may not make: every read-only call failed on it.
+        if call.depth > 0 {
+            if let Some(caller) = result_and_state.state.get_mut(&caller_addr) {
+                if caller.info.is_empty_code_hash() {
+                    caller.info.nonce = caller.info.nonce.saturating_sub(1);
+                }
+            }
+        }
+
         match result_and_state.result {
             ExecutionResult::Success { logs, output, .. } => {
-                if commit_evm_state(host, &result_and_state.state, &logs, &settled_debits).is_err()
+                if commit_evm_state(
+                    host,
+                    &result_and_state.state,
+                    &logs,
+                    &settled_debits,
+                    prepaid,
+                )
+                .is_err()
                 {
                     let _ = host.checkpoint_rollback(top_cp);
                     return EeOutcome {
@@ -1147,6 +1198,96 @@ mod tests {
         assert_eq!(run1.logs, run2.logs);
     }
 
+    /// The host moves the value of a call before the worker runs. The worker
+    /// moved it again, so a caller paid twice, and a deploy landed at another
+    /// address than the one its value and its receipt name.
+    #[test]
+    fn the_value_of_a_call_is_paid_once_and_a_deploy_lands_where_it_was_sent() {
+        let id = |byte: u8| EeIdentity {
+            ee: EeId::EVM,
+            id: vec![byte; 20],
+        };
+        let (payer, contract, friend) = (id(0x51), id(0x52), id(0x53));
+        let ctx = BlockContext {
+            chain_id: BUDLUM_EVM_CHAIN_ID,
+            height: 9,
+            timestamp_ms: 1_762_000_000_000,
+        };
+        let held =
+            |host: &MemoryHost, who: &EeIdentity| host.balances.get(who).copied().unwrap_or(0);
+        // What the coordinator does: move the value, run, undo on failure.
+        let send = |host: &mut MemoryHost, kind, target: &EeIdentity, attos, input| {
+            let before = host.checkpoint_begin().unwrap();
+            host.bud_transfer(&payer, target, attos).unwrap();
+            let call = EeCall {
+                kind,
+                caller: payer.clone(),
+                target: target.clone(),
+                value: BudAmount(attos),
+                input,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0x51; 32],
+            };
+            let out = EvmWorker.execute(&ctx, &call, host).unwrap();
+            if out.status == OutcomeStatus::Success {
+                host.checkpoint_commit(before).unwrap();
+            } else {
+                host.checkpoint_rollback(before).unwrap();
+            }
+            out
+        };
+        let mut host = MemoryHost::new(50_000_000);
+        host.balances.insert(payer.clone(), 1_000);
+
+        // Sends 5 on to a friend, then returns CALLVALUE and SELFBALANCE.
+        let mut code = Asm::default();
+        for _ in 0..4 {
+            code.push1(0);
+        }
+        code.push1(5)
+            .push20([0x53; 20])
+            .op(opcode::GAS)
+            .op(opcode::CALL)
+            .op(opcode::POP)
+            .op(opcode::CALLVALUE)
+            .push1(0)
+            .op(opcode::MSTORE)
+            .op(opcode::SELFBALANCE)
+            .push1(0x20)
+            .op(opcode::MSTORE)
+            .push1(0x40)
+            .push1(0)
+            .op(opcode::RETURN);
+        let init = wrap_initcode(&[], &code.finish());
+        let out = send(&mut host, EeCallKind::Deploy, &contract, 100, init.clone());
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!(
+            out.output, contract.id,
+            "the contract is where the call said"
+        );
+        assert_eq!((held(&host, &payer), held(&host, &contract)), (900, 100));
+
+        let out = send(&mut host, EeCallKind::Call, &contract, 40, Vec::new());
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!((out.output[31], out.output[63]), (40, 135));
+        assert_eq!(
+            [&payer, &contract, &friend].map(|who| held(&host, who)),
+            [860, 135, 5]
+        );
+
+        // The whole balance: the payer has nothing left once the host moved it.
+        let out = send(&mut host, EeCallKind::Call, &friend, 860, Vec::new());
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!((held(&host, &payer), held(&host, &friend)), (0, 865));
+
+        // An occupied address is refused, and the value goes back.
+        host.balances.insert(payer.clone(), 10);
+        let out = send(&mut host, EeCallKind::Deploy, &contract, 10, init);
+        assert_ne!(out.status, OutcomeStatus::Success);
+        assert_eq!((held(&host, &payer), held(&host, &contract)), (10, 135));
+    }
+
     #[test]
     fn create_and_create2_refuse_pq_alias_collision() {
         let mut host = MemoryHost::new(10_000_000);
@@ -1192,80 +1333,16 @@ mod tests {
         assert_ne!(res.status, OutcomeStatus::Success);
     }
 
-    // Emulate the production coordinator: the child is charged when universal_call
-    // executes, before the EVM worker reports its own (inclusive) tx gas total.
-    struct ChargingUniversalHost(MemoryHost);
-
-    impl HostRead for ChargingUniversalHost {
-        fn read(&self, ns: &Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
-            self.0.read(ns, key)
-        }
-
-        fn bud_balance(&self, who: &EeIdentity) -> Result<BudAmount, HostError> {
-            self.0.bud_balance(who)
-        }
-    }
-
-    impl HostApi for ChargingUniversalHost {
-        fn write(
-            &mut self,
-            ns: &Namespace,
-            key: &[u8],
-            value: Option<&[u8]>,
-        ) -> Result<(), HostError> {
-            self.0.write(ns, key, value)
-        }
-
-        fn universal_call(&mut self, call: UniversalCall) -> Result<UniversalResult, HostError> {
-            let result = self.0.universal_call(call)?;
-            self.0
-                .charge(result.gas_used)
-                .map_err(|_| HostError::OutOfGas)?;
-            Ok(result)
-        }
-
-        fn emit_log(&mut self, log: EeLog) -> Result<(), HostError> {
-            self.0.emit_log(log)
-        }
-
-        fn charge(&mut self, bgu: u64) -> Result<(), OutOfGas> {
-            self.0.charge(bgu)
-        }
-
-        fn bud_transfer(
-            &mut self,
-            from: &EeIdentity,
-            to: &EeIdentity,
-            attos: u128,
-        ) -> Result<(), HostError> {
-            self.0.bud_transfer(from, to, attos)
-        }
-
-        fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
-            self.0.checkpoint_begin()
-        }
-
-        fn checkpoint_commit(&mut self, id: u64) -> Result<(), HostError> {
-            self.0.checkpoint_commit(id)
-        }
-
-        fn checkpoint_rollback(&mut self, id: u64) -> Result<(), HostError> {
-            self.0.checkpoint_rollback(id)
-        }
-    }
-
     #[test]
     fn evm_universal_child_gas_is_charged_once() {
         for child_success in [true, false] {
-            let mut host = ChargingUniversalHost(MemoryHost::new(200_000).with_universal_handler(
-                Box::new(move |_| {
-                    Ok(UniversalResult {
-                        success: child_success,
-                        output: Vec::new(),
-                        gas_used: 1_200,
-                    })
-                }),
-            ));
+            let mut host = MemoryHost::new(200_000).with_universal_handler(Box::new(move |_| {
+                Ok(UniversalResult {
+                    success: child_success,
+                    output: Vec::new(),
+                    gas_used: 1_200,
+                })
+            }));
             let call = EeCall {
                 kind: EeCallKind::Call,
                 caller: EeIdentity {
@@ -1293,9 +1370,9 @@ mod tests {
             };
             assert_eq!(outcome.status, OutcomeStatus::Success);
             assert_eq!(outcome.output.get(31) == Some(&1), child_success);
-            assert_eq!(host.0.universal_calls.len(), 1);
+            assert_eq!(host.universal_calls.len(), 1);
             assert_eq!(
-                host.0.gas_charged, outcome.gas_used,
+                host.gas_charged, outcome.gas_used,
                 "child gas must not be charged twice"
             );
         }
@@ -1359,6 +1436,97 @@ mod tests {
             host.logs[0].topics[0].as_slice(),
             crate::precompile_universal::UNIVERSAL_CALL_EXECUTED_TOPIC0.as_slice()
         );
+    }
+
+    /// A sub-call that was paid, sent the money on to another environment and
+    /// then failed. revm takes the payment back before the debit is given
+    /// back, so the balance is below zero in between. The refund stopped at
+    /// the largest number instead of coming round, the callee held it all, and
+    /// a caller that had caught the failure lost its whole transaction.
+    #[test]
+    fn a_caught_failure_after_forwarding_received_value_leaves_the_balances() {
+        use revm::primitives::U256;
+        let id = |byte: u8| EeIdentity {
+            ee: EeId::EVM,
+            id: vec![byte; 20],
+        };
+        let (payer, router, forwarder) = (id(0x61), id(0x62), id(0x63));
+        let mut host = MemoryHost::new(50_000_000);
+        host.balances.insert(payer.clone(), 1_000);
+        let ctx = BlockContext {
+            chain_id: BUDLUM_EVM_CHAIN_ID,
+            height: 9,
+            timestamp_ms: 1_762_000_000_000,
+        };
+
+        // Passes its input on to `to` with `value`.
+        let pass_on = |to: [u8; 20], value: u8| {
+            let mut code = Asm::default();
+            code.op(opcode::CALLDATASIZE)
+                .push1(0)
+                .push1(0)
+                .op(opcode::CALLDATACOPY)
+                .push1(0)
+                .push1(0)
+                .op(opcode::CALLDATASIZE)
+                .push1(0)
+                .push1(value)
+                .push20(to)
+                .op(opcode::GAS)
+                .op(opcode::CALL);
+            code
+        };
+        let mut forward = pass_on(UNIVERSAL_CALL_PRECOMPILE.into_array(), 0);
+        forward.push1(0).push1(0).op(opcode::REVERT);
+        // Returns whether the sub-call held, and what each of the two holds.
+        let mut route = pass_on([0x63; 20], 5);
+        route
+            .push1(0)
+            .op(opcode::MSTORE)
+            .op(opcode::SELFBALANCE)
+            .push1(0x20)
+            .op(opcode::MSTORE)
+            .push20([0x63; 20])
+            .op(opcode::BALANCE)
+            .push1(0x40)
+            .op(opcode::MSTORE)
+            .push1(0x60)
+            .push1(0)
+            .op(opcode::RETURN);
+
+        let mut send = |kind, target: &EeIdentity, attos, input| {
+            host.bud_transfer(&payer, target, attos).unwrap();
+            let call = EeCall {
+                kind,
+                caller: payer.clone(),
+                target: target.clone(),
+                value: BudAmount(attos),
+                input,
+                gas_limit: 900_000,
+                depth: 0,
+                tx_hash: [0x61; 32],
+            };
+            EvmWorker.execute(&ctx, &call, &mut host).unwrap()
+        };
+        for (target, code) in [(&router, &route), (&forwarder, &forward)] {
+            let out = send(
+                EeCallKind::Deploy,
+                target,
+                0,
+                wrap_initcode(&[], &code.finish()),
+            );
+            assert_eq!(out.status, OutcomeStatus::Success);
+        }
+        let input = encode_universal_call_input(EeId::WASM.0, b"cosmos1contract", b"x", 5, 50_000);
+        let out = send(EeCallKind::Call, &router, 5, input);
+        assert_eq!(out.status, OutcomeStatus::Success);
+        let word = |at: usize| U256::from_be_slice(&out.output[at..at + 32]);
+        assert_eq!(word(0), U256::ZERO, "the sub-call failed");
+        assert_eq!(word(32), U256::from(5), "the router has its money back");
+        assert_eq!(word(64), U256::ZERO, "the forwarder holds none of it");
+        assert_eq!(host.universal_calls.len(), 1, "the money was sent on");
+        assert_eq!(host.balances.get(&router).copied(), Some(5));
+        assert_eq!(host.balances.get(&payer).copied(), Some(995));
     }
 
     #[test]
@@ -1907,5 +2075,114 @@ mod tests {
             OutcomeStatus::InvalidCode,
             "0xEF initcode deploy must return InvalidCode"
         );
+    }
+
+    /// A host in a static frame: it reads and refuses every change.
+    struct StaticHost(MemoryHost);
+
+    impl HostRead for StaticHost {
+        fn read(&self, ns: &Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
+            self.0.read(ns, key)
+        }
+        fn bud_balance(&self, who: &EeIdentity) -> Result<BudAmount, HostError> {
+            self.0.bud_balance(who)
+        }
+    }
+
+    impl HostApi for StaticHost {
+        fn write(&mut self, _: &Namespace, _: &[u8], _: Option<&[u8]>) -> Result<(), HostError> {
+            Err(HostError::Denied(String::from("static")))
+        }
+        fn universal_call(&mut self, call: UniversalCall) -> Result<UniversalResult, HostError> {
+            self.0.universal_call(call)
+        }
+        fn emit_log(&mut self, _: EeLog) -> Result<(), HostError> {
+            Err(HostError::Denied(String::from("static")))
+        }
+        fn charge(&mut self, bgu: u64) -> Result<(), OutOfGas> {
+            self.0.charge(bgu)
+        }
+        fn bud_transfer(
+            &mut self,
+            _: &EeIdentity,
+            _: &EeIdentity,
+            _: u128,
+        ) -> Result<(), HostError> {
+            Err(HostError::Denied(String::from("static")))
+        }
+        fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
+            self.0.checkpoint_begin()
+        }
+        fn checkpoint_commit(&mut self, id: u64) -> Result<(), HostError> {
+            self.0.checkpoint_commit(id)
+        }
+        fn checkpoint_rollback(&mut self, id: u64) -> Result<(), HostError> {
+            self.0.checkpoint_rollback(id)
+        }
+    }
+
+    /// Every static call into this worker reverted: the count of the caller's
+    /// transactions was written back even when the contract only read.
+    #[test]
+    fn a_static_call_from_another_environment_can_read_and_not_write() {
+        let ctx = BlockContext {
+            chain_id: BUDLUM_EVM_CHAIN_ID,
+            height: 40,
+            timestamp_ms: 1_762_000_000_000,
+        };
+        let run = |host: &mut dyn HostApi, kind, target: Vec<u8>, input: Vec<u8>, depth| {
+            let call = EeCall {
+                kind,
+                caller: EeIdentity {
+                    ee: EeId::EVM,
+                    id: vec![0x55; 20],
+                },
+                target: EeIdentity {
+                    ee: EeId::EVM,
+                    id: target,
+                },
+                value: BudAmount(0),
+                input,
+                gas_limit: 1_000_000,
+                depth,
+                tx_hash: [0x77; 32],
+            };
+            let Ok(out) = EvmWorker.execute(&ctx, &call, host) else {
+                panic!("worker fault");
+            };
+            out
+        };
+        // Writes the first word of the calldata to slot 0 when there is one,
+        // and returns slot 0.
+        let mut asm = Asm::default();
+        asm.op(opcode::CALLDATASIZE).jumpi_to("write");
+        asm.push1(0).op(opcode::SLOAD).push1(0).op(opcode::MSTORE);
+        asm.push1(32).push1(0).op(opcode::RETURN);
+        asm.label("write");
+        asm.push1(0)
+            .op(opcode::CALLDATALOAD)
+            .push1(0)
+            .op(opcode::SSTORE)
+            .op(opcode::STOP);
+        let mut base = MemoryHost::new(50_000_000);
+        let init = wrap_initcode(&[], &asm.finish());
+        let deployed = run(&mut base, EeCallKind::Deploy, vec![0; 20], init, 0);
+        assert_eq!(deployed.status, OutcomeStatus::Success);
+        let contract = deployed.output;
+        let word = vec![0x2A; 32];
+        let wrote = run(
+            &mut base,
+            EeCallKind::Call,
+            contract.clone(),
+            word.clone(),
+            1,
+        );
+        assert_eq!(wrote.status, OutcomeStatus::Success);
+
+        let mut host = StaticHost(base);
+        let read = run(&mut host, EeCallKind::Call, contract.clone(), Vec::new(), 1);
+        assert_eq!((read.status, read.output), (OutcomeStatus::Success, word));
+        let write = run(&mut host, EeCallKind::Call, contract, vec![0x2B; 32], 1);
+        assert_eq!(write.status, OutcomeStatus::Revert);
     }
 }

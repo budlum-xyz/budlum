@@ -1,14 +1,15 @@
 use super::{
     affordable_leader_round, now_millis, ConsensusEngine, ConsensusError, RoundPriceBook,
-    MAX_LEADER_ROUNDS, MIN_BLOCK_INTERVAL_MS, ROUND_TIMEOUT_MS,
+    MAX_LEADER_ROUNDS, MIN_BLOCK_INTERVAL_MS, NOT_ELECTED, ROUND_TIMEOUT_MS,
 };
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 
+use crate::consensus::hash_chain_election::{HcleChains, HcleError};
 use crate::consensus::split_resolver::{resolve_split_tie, SplitCandidate, SplitDecision};
 use crate::core::block::Block;
 use sha3::{Digest, Sha3_256};
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 
 #[derive(Debug, Clone)]
 pub struct PoSConfig {
@@ -93,12 +94,30 @@ use tracing::{info, warn};
 type SeenBlocks = HashMap<(Address, u64), (BlockHeader, Vec<u8>)>;
 type SignedRounds = HashMap<(u64, u64, u64, u64, String), String>;
 
-/// The lane B signer of a node that is also a work-lane member, with its
-/// member id; `None` on a node outside the work lane.
-type LaneBSeat = Option<([u8; 32], crate::consensus::ldf::sig::LaneSigner)>;
+/// The lane B half of a node that is also a work-lane member.
+struct LaneBSeat {
+    /// The member id: its work-lane account.
+    member: [u8; 32],
+    /// The signer of the key the chain holds for the member now
+    /// ([`PoSEngine::sync_lane_b`]); `None` until it is derived.
+    signer: Option<crate::consensus::ldf::sig::LaneSigner>,
+    /// The signer of the member's next era, ready before its first slot.
+    coming: Option<crate::consensus::ldf::sig::LaneSigner>,
+    /// One above the highest leaf this node signed with, along the lane.
+    next_leaf: u64,
+    /// The first leaf this process may sign with: every leaf below it was
+    /// spent before it started, or may have been.
+    floor: u64,
+}
 
-/// The answer a lane A derivation gives while its thread still runs.
-const LANE_A_STILL_DERIVING: &str = "the lane A signer is still being derived off the event loop";
+/// The key file that holds the lane B leaf counter, and the lock on it.
+type LaneBStore = (
+    std::path::PathBuf,
+    Option<crate::consensus::ldf::work_key::SigningLock>,
+);
+
+/// The answer a derivation gives while its thread still runs.
+const STILL_DERIVING: &str = "the lane signer is still being derived off the event loop";
 
 /// What a lane A signer is derived for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,21 +128,47 @@ enum LaneAWant {
     Registered(crate::consensus::ldf::sig::LaneKey, Option<u32>),
     /// The key of the era starting at a chain epoch, for the handover.
     Era { chain_id: u64, era_start: u64 },
+    /// The standby key that goes with it.
+    EraStandby { chain_id: u64, era_start: u64 },
+}
+
+/// Whether the tree of `key` is one of a public network.
+fn is_heavy(key: &crate::consensus::ldf::sig::LaneKey) -> bool {
+    use crate::consensus::ldf::sig::LaneKey;
+    match key {
+        LaneKey::Budl { row, .. } => row.is_production(),
+        LaneKey::Lms { .. } => key.is_production(),
+    }
 }
 
 impl LaneAWant {
-    /// The BUDL row the derivation builds.
-    fn row(&self) -> crate::consensus::ldf::sig::BudlRow {
+    /// Whether the derivation builds a tree of a public network: minutes of
+    /// hashing, a second when its leaves are stored.
+    fn is_heavy(&self) -> bool {
         use crate::consensus::ldf::params::LdfParams;
         match self {
-            Self::Canonical(chain_id) | Self::Era { chain_id, .. } => {
-                LdfParams::lane_a_row(*chain_id)
+            Self::Canonical(chain_id)
+            | Self::Era { chain_id, .. }
+            | Self::EraStandby { chain_id, .. } => LdfParams::lane_a_row(*chain_id).is_production(),
+            Self::Registered(key, _) => is_heavy(key),
+        }
+    }
+
+    /// The next era to derive under `plan`: the one already `running` while
+    /// the chain still takes its start, so that a derivation is never thrown
+    /// away for a start that is no better.
+    fn era_under(
+        running: Option<&Self>,
+        chain_id: u64,
+        plan: &crate::consensus::ldf::lane_era::EraPlan,
+    ) -> Self {
+        match running {
+            Some(want @ Self::Era { era_start, .. }) if plan.usable.contains(era_start) => {
+                want.clone()
             }
-            Self::Registered(key, _) => match key {
-                crate::consensus::ldf::sig::LaneKey::Budl { row, .. } => *row,
-                crate::consensus::ldf::sig::LaneKey::Lms { .. } => {
-                    crate::consensus::ldf::sig::BudlRow::TestFast
-                }
+            _ => Self::Era {
+                chain_id,
+                era_start: plan.start,
             },
         }
     }
@@ -139,14 +184,18 @@ impl LaneAWant {
                 chain_id,
                 era_start,
             } => keys.lane_signer_in_era(*chain_id, *era_start, None),
+            Self::EraStandby {
+                chain_id,
+                era_start,
+            } => keys.lane_standby_signer(*chain_id, *era_start),
         }
         .map_err(|e| e.to_string())
     }
 }
 
 /// One expensive derivation run on its own thread, so the caller never
-/// waits for it. A production lane A tree is `2^16` one-time keys: about
-/// 20 seconds of hashing on one core, and far longer on a loaded host. Run
+/// waits for it. A production lane A tree whose leaves are not stored yet is
+/// minutes of hashing on one core, and far longer on a loaded host. Run
 /// where the node's event loop holds the chain, that stalled every task of
 /// the node, the network included, for that long: in the testnet rehearsal
 /// every validator froze for 90 seconds at its first checkpoint, missed
@@ -164,8 +213,13 @@ impl<W: PartialEq, T: Send + 'static> OffLoopDerivation<W, T> {
         Self { running: None }
     }
 
+    /// What the derivation in flight is for.
+    fn wanted(&self) -> Option<&W> {
+        self.running.as_ref().map(|(want, _)| want)
+    }
+
     /// The result for `want` once its thread is done; until then
-    /// [`LANE_A_STILL_DERIVING`], with the thread started on the first
+    /// [`STILL_DERIVING`], with the thread started on the first
     /// call. A failed derivation is reported once and started again on the
     /// next call.
     fn poll_or_start(
@@ -180,30 +234,48 @@ impl<W: PartialEq, T: Send + 'static> OffLoopDerivation<W, T> {
                         self.running = None;
                         result
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => Err(LANE_A_STILL_DERIVING.into()),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Err(STILL_DERIVING.into()),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.running = None;
-                        Err("the lane A derivation thread stopped without a result".into())
+                        Err("the lane key derivation thread stopped without a result".into())
                     }
                 };
             }
         }
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::Builder::new()
-            .name("lane-a-derive".into())
+            .name("lane-derive".into())
             .spawn(move || {
                 // The receiver is gone when a newer request replaced this
                 // one; the result is then of no use to anyone.
                 let _ = sender.send(build());
             })
-            .map_err(|e| format!("cannot start the lane A derivation thread: {e}"))?;
+            .map_err(|e| format!("cannot start the lane key derivation thread: {e}"))?;
         self.running = Some((want, receiver));
-        Err(LANE_A_STILL_DERIVING.into())
+        Err(STILL_DERIVING.into())
     }
 }
 
+/// The next era's lane A key and, once derived, its standby.
+type LaneAHandover = Arc<
+    std::sync::Mutex<
+        Option<(
+            crate::consensus::ldf::sig::LaneKey,
+            Option<crate::consensus::ldf::sig::LaneKey>,
+        )>,
+    >,
+>;
 type LaneADerivation =
     Arc<std::sync::Mutex<OffLoopDerivation<LaneAWant, crate::consensus::ldf::sig::LaneSigner>>>;
+
+type LaneBDerivation = Arc<
+    std::sync::Mutex<
+        OffLoopDerivation<
+            crate::consensus::ldf::sig::LaneKey,
+            crate::consensus::ldf::sig::LaneSigner,
+        >,
+    >,
+>;
 
 pub struct PoSEngine {
     pub config: PoSConfig,
@@ -223,29 +295,50 @@ pub struct PoSEngine {
     signer: Option<Arc<dyn ConsensusSigner>>,
     epoch_seed: RwLock<[u8; 32]>,
     /// This node's HCLE Chain, when it produces with one.
-    hcle_chain: Option<Arc<crate::consensus::hash_chain_election::HcleChain>>,
+    /// The HCLE chains this node opens, a store for each seed it holds; the
+    /// one that opened a block last comes first.
+    hcle_chains: Arc<std::sync::Mutex<Vec<HcleChains>>>,
     round_prices: RoundPriceBook,
     /// The lane A signer (BUDL), built from the validator keys' lane seed:
     /// at start-up by the node ([`PoSEngine::with_lane_a_signer`]), else on
     /// first use. The key generation is the expensive step.
     lane_a: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneSigner>>>,
+    /// The mark of the leaves this key signed, written before every lane A
+    /// signature. `None` keeps none, which is for tests and a devnet.
+    lane_a_mark: Option<Arc<std::sync::Mutex<crate::consensus::ldf::leaf_mark::LeafMark>>>,
     /// A production-row lane A signer being derived off the event loop.
     lane_a_deriving: LaneADerivation,
-    /// The key of the era handover this node last computed, kept so the
-    /// handover notice does not rebuild a tree on every checkpoint.
-    lane_a_handover: Arc<std::sync::Mutex<Option<crate::consensus::ldf::sig::LaneKey>>>,
+    /// The keys of the era handover this node last computed, kept so the
+    /// handover notice does not rebuild a tree on every checkpoint: the next
+    /// era's key and, once derived, its standby.
+    lane_a_handover: LaneAHandover,
     /// The next-era signer being derived off the event loop for that notice.
     lane_a_handover_deriving: LaneADerivation,
-    /// The lane B signer (LMS) of a node that is also a work-lane member,
-    /// with its member id.
-    lane_b: Arc<std::sync::Mutex<LaneBSeat>>,
+    /// The work-lane seat of a node that is also a work-lane member.
+    lane_b: Arc<std::sync::Mutex<Option<LaneBSeat>>>,
+    /// The secret its signers of every era come from; `None` for a signer
+    /// given as it is ([`Self::with_lane_b_signer`]).
+    lane_b_secret: Option<crate::consensus::ldf::work_key::WorkKeySecret>,
+    /// A production-height lane B signer being derived off the event loop.
+    lane_b_deriving: LaneBDerivation,
     /// The work-lane HCLE chain of that member: each lock it leads opens one
     /// link.
-    lane_b_hcle: Option<Arc<crate::consensus::ldf::lanes::WorkHcleChain>>,
+    lane_b_hcle: Option<Arc<std::sync::Mutex<crate::consensus::ldf::work_key::WorkHcleChains>>>,
     /// The sign-once store of the lane B leaf counter, written before every
-    /// lane B signature.
-    lane_b_store: Option<std::path::PathBuf>,
+    /// lane B signature, and the lock that keeps a second process from
+    /// signing with it for as long as this engine lives.
+    lane_b_store: Option<LaneBStore>,
 }
+
+/// How many slots above the chain's highest leaf a lane B signer resumes when
+/// the chain took a leaf it has no record of signing with.
+///
+/// The chain knows the leaves of the signatures blocks carried. The key can
+/// have spent more on locks and attestations no block took, so the signer
+/// passes over some slots instead of guessing which ones are free. A small
+/// test key passes over a sixteenth of its slots, or it would have none left.
+const LANE_B_RESUME_GAP: u64 = 32;
+
 impl PoSEngine {
     /// `PoSConfig::epoch_length` is a public field and nothing rejects zero
     /// at construction; the division paths below must refuse it explicitly
@@ -269,13 +362,16 @@ impl PoSEngine {
             validator_keys,
             signer: None,
             epoch_seed: RwLock::new([0u8; 32]),
-            hcle_chain: None,
+            hcle_chains: Arc::default(),
             round_prices: RoundPriceBook::new(),
             lane_a: Arc::new(std::sync::Mutex::new(None)),
+            lane_a_mark: None,
             lane_a_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
             lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
             lane_a_handover_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
             lane_b: Arc::new(std::sync::Mutex::new(None)),
+            lane_b_secret: None,
+            lane_b_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
             lane_b_hcle: None,
             lane_b_store: None,
         }
@@ -287,24 +383,8 @@ impl PoSEngine {
         signer: Arc<dyn ConsensusSigner>,
     ) -> Self {
         Self {
-            config,
-            seen_blocks: RwLock::new(HashMap::new()),
-            signed_rounds: RwLock::new(HashMap::new()),
-            slashing_evidence: RwLock::new(Vec::new()),
-            checkpoints: RwLock::new(Vec::new()),
-            pending_checkpoints: RwLock::new(Vec::new()),
-            validator_keys,
             signer: Some(signer),
-            epoch_seed: RwLock::new([0u8; 32]),
-            hcle_chain: None,
-            round_prices: RoundPriceBook::new(),
-            lane_a: Arc::new(std::sync::Mutex::new(None)),
-            lane_a_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
-            lane_a_handover: Arc::new(std::sync::Mutex::new(None)),
-            lane_a_handover_deriving: Arc::new(std::sync::Mutex::new(OffLoopDerivation::new())),
-            lane_b: Arc::new(std::sync::Mutex::new(None)),
-            lane_b_hcle: None,
-            lane_b_store: None,
+            ..Self::new(config, validator_keys)
         }
     }
 
@@ -320,17 +400,58 @@ impl PoSEngine {
         signer: crate::consensus::ldf::sig::LaneSigner,
         hcle: crate::consensus::ldf::lanes::WorkHcleChain,
     ) -> Self {
-        if let Ok(mut slot) = self.lane_b.lock() {
-            *slot = Some((member, signer));
-        }
-        self.lane_b_hcle = Some(Arc::new(hcle));
+        let spent = u64::from(signer.next_leaf().unwrap_or_default());
+        let first = signer
+            .key()
+            .era_start()
+            .saturating_mul(crate::consensus::ldf::sig::LANE_ROLES);
+        let next_leaf = first.saturating_add(spent);
+        self.seat_lane_b(LaneBSeat {
+            member,
+            signer: Some(signer),
+            coming: None,
+            next_leaf,
+            floor: next_leaf,
+        });
+        self.lane_b_hcle = Some(Arc::new(std::sync::Mutex::new(hcle.into())));
         self
     }
 
+    fn seat_lane_b(&self, seat: LaneBSeat) {
+        if let Ok(mut slot) = self.lane_b.lock() {
+            *slot = Some(seat);
+        }
+    }
+
+    /// The signer of `key`, a key the chain holds for this node's work-lane
+    /// member, above every leaf below `next_leaf`. A tree of a public network
+    /// is derived on its own thread, and the call answers [`STILL_DERIVING`]
+    /// until that is done.
+    fn derive_lane_b(
+        &self,
+        key: &crate::consensus::ldf::sig::LaneKey,
+        next_leaf: u64,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, String> {
+        let secret = self
+            .lane_b_secret
+            .as_ref()
+            .ok_or("this node's lane B signer is not the key the chain holds for the member")?;
+        if !is_heavy(key) {
+            return secret.signer_of(key, next_leaf);
+        }
+        let secret = secret.clone().on_one_core();
+        let job = key.clone();
+        self.lane_b_deriving
+            .lock()
+            .map_err(|_| "lane B derivation lock is poisoned")?
+            .poll_or_start(key.clone(), move || secret.signer_of(&job, next_leaf))
+    }
+
     /// Sign for lane A with `signer`, derived from these validator keys
-    /// before the node starts: a production-row tree takes seconds to
-    /// derive, and the node should not meet that cost at its first
-    /// checkpoint. [`ValidatorKeys::lane_signer`] derives it.
+    /// before the node starts: a production-row tree takes minutes to
+    /// derive when its leaves are not stored beside the key file, and the
+    /// node should not meet that cost at its first checkpoint.
+    /// [`ValidatorKeys::lane_signer`] gives it.
     #[must_use]
     pub fn with_lane_a_signer(self, signer: crate::consensus::ldf::sig::LaneSigner) -> Self {
         if let Ok(mut slot) = self.lane_a.lock() {
@@ -339,10 +460,17 @@ impl PoSEngine {
         self
     }
 
+    /// Sign for lane A above `mark` only, and keep it.
+    #[must_use]
+    pub fn with_lane_a_mark(mut self, mark: crate::consensus::ldf::leaf_mark::LeafMark) -> Self {
+        self.lane_a_mark = Some(Arc::new(std::sync::Mutex::new(mark)));
+        self
+    }
+
     /// The lane A signer `want` names. The test row is derived in place: it
     /// is sixteen one-time keys. The production row is derived on its own
-    /// thread through `deriving`, and the call answers
-    /// [`LANE_A_STILL_DERIVING`] until the thread is done.
+    /// thread through `deriving`, and the call answers [`STILL_DERIVING`]
+    /// until the thread is done.
     fn derive_lane_a(
         &self,
         deriving: &LaneADerivation,
@@ -352,10 +480,10 @@ impl PoSEngine {
             .validator_keys
             .as_ref()
             .ok_or("no validator keys on this node")?;
-        if want.row() == crate::consensus::ldf::sig::BudlRow::TestFast {
+        if !want.is_heavy() {
             return want.build(keys);
         }
-        let keys = keys.clone();
+        let keys = keys.clone().deriving_on_one_core();
         let job = want.clone();
         deriving
             .lock()
@@ -363,25 +491,33 @@ impl PoSEngine {
             .poll_or_start(want, move || job.build(&keys))
     }
 
-    /// Lock and attest for the work lane with a loaded work-lane key; its
+    /// Lock and attest for the work lane with a loaded work-lane key. The
+    /// signer is the one the chain asks for, derived when it first does; the
     /// leaf counter is written to the key's sign-once store before every
-    /// signature.
+    /// signature, and the key file stays locked for this process.
     #[must_use]
-    pub fn with_work_lane_key(self, key: crate::consensus::ldf::work_key::WorkLaneKey) -> Self {
-        let store = key.counter_path.clone();
-        let mut engine = self.with_lane_b_signer(key.member, key.signer, key.hcle);
-        engine.lane_b_store = Some(store);
-        engine
+    pub fn with_work_lane_key(mut self, key: crate::consensus::ldf::work_key::WorkLaneKey) -> Self {
+        self.seat_lane_b(LaneBSeat {
+            member: key.member,
+            signer: None,
+            coming: None,
+            next_leaf: key.next_leaf,
+            floor: key.next_leaf,
+        });
+        self.lane_b_secret = Some(key.secret);
+        self.lane_b_hcle = Some(Arc::new(std::sync::Mutex::new(key.hcle)));
+        self.lane_b_store = Some((key.counter_path, key.lock));
+        self
     }
 
-    /// Produce with `chain` once its commitment is registered and active.
-    /// A validator without one cannot lead a slot.
+    /// Produce with whichever of `chains` the state names as the validator's
+    /// registered one, beside those of another seed given before. A validator
+    /// without one cannot lead a slot.
     #[must_use]
-    pub fn with_hcle_chain(
-        mut self,
-        chain: crate::consensus::hash_chain_election::HcleChain,
-    ) -> Self {
-        self.hcle_chain = Some(Arc::new(chain));
+    pub fn with_hcle_chains(self, chains: HcleChains) -> Self {
+        if let Ok(mut held) = self.hcle_chains.lock() {
+            held.push(chains);
+        }
         self
     }
 
@@ -400,22 +536,55 @@ impl PoSEngine {
         let Some(commitment) = validator.hcle.as_ref().and_then(|r| r.at_epoch(epoch)) else {
             return Ok(None);
         };
-        let chain = self.hcle_chain.as_ref().ok_or_else(|| {
-            ConsensusError("The validator registered a HCLE Chain this node does not hold".into())
-        })?;
-        let reveal = chain
-            .reveal_for_remaining(commitment.remaining())
-            .map_err(|e| ConsensusError(format!("HCLE reveal unavailable: {e:?}")))?;
-        if !commitment.accepts(&reveal) {
-            return Err(ConsensusError(
-                "This node's HCLE Chain does not open the registered commitment".into(),
-            ));
+        let mut stores = self
+            .hcle_chains
+            .lock()
+            .map_err(|_| ConsensusError("The HCLE chains are poisoned".into()))?;
+        for at in 0..stores.len() {
+            match stores.get_mut(at).map(|store| store.reveal_for(commitment)) {
+                Some(Err(HcleError::NotHeld)) | None => {}
+                Some(Err(e)) => {
+                    return Err(ConsensusError(format!("HCLE reveal unavailable: {e:?}")))
+                }
+                Some(Ok(reveal)) => {
+                    stores.swap(0, at);
+                    return Ok(Some(reveal));
+                }
+            }
         }
-        Ok(Some(reveal))
+        Err(ConsensusError(
+            "The validator registered a HCLE Chain this node does not hold".into(),
+        ))
     }
 
-    pub fn verify_evidence(&self, evidence: &SlashingEvidence) -> bool {
+    pub(crate) fn verify_evidence(&self, evidence: &SlashingEvidence) -> bool {
         slashing_evidence_is_valid(evidence)
+    }
+
+    /// Put double-sign evidence into the pool: one piece per producer, and
+    /// none that no block can carry.
+    ///
+    /// The first piece slashes the producer, and nothing can be slashed twice.
+    /// Every rival block a producer signed used to add an entry, so whoever
+    /// signed ten thousand of them for one height made every node that heard
+    /// them hold ten thousand pairs of headers.
+    fn keep_evidence(&self, evidence: SlashingEvidence) -> Result<(), ConsensusError> {
+        let bytes = serde_json::to_vec(&evidence).map_or(usize::MAX, |bytes| bytes.len());
+        if bytes > crate::consensus::MAX_SLASHING_EVIDENCE_BYTES {
+            warn!("Double-sign evidence of {bytes} bytes dropped: no block can carry it");
+            return Ok(());
+        }
+        let mut pool = self
+            .slashing_evidence
+            .write()
+            .map_err(|_| ConsensusError("Lock error on slashing_evidence".into()))?;
+        if pool
+            .iter()
+            .all(|held| held.header1.producer != evidence.header1.producer)
+        {
+            pool.push(evidence);
+        }
+        Ok(())
     }
 
     /// Prune old slashing evidence to prevent unbounded growth.
@@ -441,24 +610,6 @@ impl PoSEngine {
             .read()
             .map(|guard| guard.clone())
             .map_err(|_| ConsensusError("Failed to acquire read lock on checkpoints".into()))
-    }
-
-    /// Record `block` as a committed `PoS` checkpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConsensusError`] when persisting the checkpoint fails.
-    pub fn add_checkpoint(
-        &self,
-        block: &Block,
-        storage: Option<&crate::persistence::db::Storage>,
-    ) -> Result<(), ConsensusError> {
-        let checkpoint = Checkpoint {
-            block_index: block.index,
-            block_hash: block.hash.clone(),
-            timestamp: block.timestamp,
-        };
-        self.commit_checkpoint(&checkpoint, storage)
     }
 
     /// Durably record one checkpoint. Called by `add_checkpoint` and by the
@@ -515,7 +666,7 @@ impl PoSEngine {
     /// exactly like an empty one - and the caller below treats an empty one as
     /// "nothing to violate". `get_checkpoints` next door has always reported
     /// the poisoning; this now matches it.
-    pub fn last_checkpoint(&self) -> Result<Option<(u64, String)>, ConsensusError> {
+    pub(crate) fn last_checkpoint(&self) -> Result<Option<(u64, String)>, ConsensusError> {
         self.checkpoints
             .read()
             .map(|guard| guard.last().map(|c| (c.block_index, c.block_hash.clone())))
@@ -530,7 +681,7 @@ impl PoSEngine {
     /// cannot be changed, so a fork that departs earlier is invalid *as a
     /// matter of mechanism design*, whatever its length. A candidate that
     /// does not contain the checkpoint is such a fork.
-    pub fn chain_honours_checkpoint(&self, chain: &[Block]) -> bool {
+    pub(crate) fn chain_honours_checkpoint(&self, chain: &[Block]) -> bool {
         let checkpoint = match self.last_checkpoint() {
             Ok(found) => found,
             Err(err) => {
@@ -576,7 +727,7 @@ impl PoSEngine {
     ///
     /// Returns [`ConsensusError`] when the epoch length is zero, the chain has no genesis
     /// anchor, or the anchor is not height 0 on `chain_id`.
-    pub fn epoch_randomness_from_chain(
+    pub(crate) fn epoch_randomness_from_chain(
         &self,
         chain_id: u64,
         target_epoch: u64,
@@ -670,7 +821,7 @@ impl PoSEngine {
     /// Returns [`ConsensusError`] when the epoch length is zero, the slot/epoch pair is
     /// non-canonical, the round exceeds `MAX_LEADER_ROUNDS`, or the epoch randomness cannot
     /// be derived (see [`Self::epoch_randomness_from_chain`]).
-    pub fn calculate_seed_with_chain(
+    pub(crate) fn calculate_seed_with_chain(
         &self,
         chain_id: u64,
         epoch: u64,
@@ -783,6 +934,73 @@ impl PoSEngine {
             .is_some_and(|v| v.active && !v.slashed && v.stake >= self.config.min_stake)
     }
 
+    /// Check the double-sign evidence a block carries.
+    fn check_slashing_evidence(
+        &self,
+        block: &Block,
+        state: &AccountState,
+    ) -> Result<(), ConsensusError> {
+        if let Some(evidences) = &block.slashing_evidence {
+            for (i, evidence) in evidences.iter().enumerate() {
+                if !self.verify_evidence(evidence)
+                    || !crate::consensus::ldf::seals_prove_double_sign(
+                        evidence,
+                        &state.settlement.ldf,
+                    )
+                {
+                    return Err(ConsensusError(format!("Invalid slashing evidence #{i}")));
+                }
+
+                if let Some(producer) = &evidence.header1.producer {
+                    if state.get_validator(producer).is_none() {
+                        warn!("Slashing evidence for unknown validator {producer}");
+                    } else {
+                        info!("Valid slashing evidence found for validator {producer}");
+                    }
+                } else {
+                    return Err(ConsensusError("Evidence header missing producer".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a block a lane B lock leader proposed in lane A's place
+    /// ([`crate::consensus::ldf::fallback`]).
+    fn validate_fallback_block(
+        &self,
+        block: &Block,
+        chain: &[Block],
+        state: &AccountState,
+    ) -> Result<(), ConsensusError> {
+        let parent = chain
+            .last()
+            .ok_or_else(|| ConsensusError("A fallback block needs its parent".into()))?;
+        if block.hash != block.calculate_hash() {
+            return Err(ConsensusError("Invalid block hash".into()));
+        }
+        let expected = state
+            .consensus_validator_set_hash(block.chain_id)
+            .map_err(ConsensusError)?;
+        if block.validator_set_hash != expected {
+            return Err(ConsensusError(format!(
+                "Validator set hash mismatch: expected {expected}, got {}",
+                block.validator_set_hash
+            )));
+        }
+        if !block.domain_digest.is_empty() || !block.domain_witness.is_empty() {
+            return Err(ConsensusError(
+                "A hub block carries no domain digest or witness".into(),
+            ));
+        }
+        check_round_price(block, chain)?;
+        crate::consensus::ldf::fallback::check(block, parent, state)
+            .map_err(|e| ConsensusError(format!("Invalid fallback block: {e}")))?;
+        self.check_slashing_evidence(block, state)?;
+        info!("PoS: fallback block {} validated", block.index);
+        Ok(())
+    }
+
     /// Lock-order fixture: the `POS_STATE` writer is gone; this
     /// stays only so `consensus_lock_order_loom` can pin the checkpoints ->
     /// `slashing_evidence` lock order.
@@ -816,6 +1034,11 @@ impl PoSEngine {
         let epoch = slot / self.epoch_length_checked()?;
         block.epoch = epoch;
         block.slot = slot;
+        // A fallback block is nobody's elected slot: its leader, time, round
+        // and HCLE link come from the lane B lock order.
+        if block.is_fallback() {
+            return Ok(());
+        }
 
         let active_validators = state.get_active_validators();
         // Stake plus shared security restaked weight; equal to the stake on
@@ -855,10 +1078,9 @@ impl PoSEngine {
                     && validator.stake >= self.config.min_stake
                 {
                     if block.hcle_reveal == [0u8; 32] {
-                        // Leader rounds. A stalled slot widens the
-                        // threshold and re-rolls the seed as wall time
-                        // advances, instead of retrying the same losing draw
-                        // forever. The round a producer may claim is priced by
+                        // Leader rounds. A stalled slot re-rolls the seed as
+                        // wall time advances, instead of retrying the same
+                        // losing draw forever. The round a producer may claim is priced by
                         // wall time since the parent landed - one round per
                         // `ROUND_TIMEOUT_MS` - and validation re-prices the
                         // claim against the block timestamp floor
@@ -932,7 +1154,7 @@ impl PoSEngine {
                             }
                         }
                         if !elected {
-                            return Err(ConsensusError("Not elected to lead this slot".into()));
+                            return Err(ConsensusError(NOT_ELECTED.into()));
                         }
                     }
 
@@ -952,18 +1174,37 @@ impl PoSEngine {
                             let mut remaining = crate::consensus::MAX_BLOCK_SIZE
                                 .saturating_sub(BLOCK_HEADER_JSON_ALLOWANCE)
                                 .saturating_sub(
-                                    serde_json::to_vec(&block.transactions)
-                                        .map_or(usize::MAX, |bytes| bytes.len()),
+                                    serde_json::to_vec(&(
+                                        &block.transactions,
+                                        &block.slashing_reports,
+                                        &block.claim_frame,
+                                    ))
+                                    .map_or(usize::MAX, |bytes| bytes.len()),
                                 );
                             let mut taken = Vec::new();
                             let mut used = 0usize;
-                            for evidence in evidences.iter() {
+                            let slashable = |evidence: &&SlashingEvidence| {
+                                evidence.header1.producer.is_some_and(|producer| {
+                                    state
+                                        .get_validator(&producer)
+                                        .is_some_and(|validator| !validator.slashed)
+                                })
+                            };
+                            for evidence in evidences.iter().filter(slashable) {
                                 let encoded = serde_json::to_vec(evidence)
                                     .map_or(usize::MAX, |bytes| bytes.len());
+                                // The signatures come last: they are the
+                                // costly part, and an entry they refuse would
+                                // make this node refuse its own block.
                                 if encoded <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES
                                     && used.saturating_add(encoded)
                                         <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES
                                     && encoded <= remaining
+                                    && self.verify_evidence(evidence)
+                                    && crate::consensus::ldf::seals_prove_double_sign(
+                                        evidence,
+                                        &state.settlement.ldf,
+                                    )
                                 {
                                     used = used.saturating_add(encoded);
                                     remaining = remaining.saturating_sub(encoded);
@@ -981,9 +1222,65 @@ impl PoSEngine {
             }
         }
 
-        Err(ConsensusError("Not elected to lead this slot".into()))
+        Err(ConsensusError(NOT_ELECTED.into()))
     }
 }
+/// The price of the leader round `block` claims in its nonce. Every producer's
+/// round is capped and priced: a round that skipped the price would let a
+/// producer re-roll the seed until it wins.
+fn check_round_price(block: &Block, chain: &[Block]) -> Result<(), ConsensusError> {
+    let round = block.nonce;
+    // The round is capped and time-priced: a block claiming round
+    // `r` must sit at least `MIN_BLOCK_INTERVAL_MS + r *
+    // ROUND_TIMEOUT_MS` after its parent, so a later, wider round
+    // cannot be claimed on the cheap.
+    if round > MAX_LEADER_ROUNDS {
+        return Err(ConsensusError(format!(
+            "PoS leader round {round} exceeds the cap {MAX_LEADER_ROUNDS}"
+        )));
+    }
+    if round > 0 {
+        if let Some(prev) = chain.last() {
+            let floor = prev
+                .timestamp
+                .saturating_add(MIN_BLOCK_INTERVAL_MS)
+                .saturating_add(ROUND_TIMEOUT_MS.saturating_mul(u128::from(round)));
+            if block.timestamp < floor {
+                return Err(ConsensusError(format!(
+                    "PoS leader round {round} claimed too early: block timestamp {} < floor {}",
+                    block.timestamp, floor
+                )));
+            }
+            // The floor compares two values the producer writes,
+            // so it does not price the round on its own: a
+            // timestamp up to `MAX_FUTURE_BLOCK_TIME_MS` ahead makes
+            // rounds 0..=5 affordable at once, and every validator
+            // elected in one of those rounds could publish a valid
+            // competing block for the slot (CWE-807).
+            //
+            // The price is therefore the shared parent stamp against
+            // this node's clock, and *only* those two: a claim priced
+            // from when this node adopted the parent split an
+            // eight-validator network permanently (RT-001), because
+            // the same block cleared the gate on the node that
+            // committed the parent and was refused on the next one.
+            // `affordable_leader_round` has no local input at all;
+            // see its documentation for how the ladder is still
+            // priced, and how the future bound keeps one producer
+            // from running the ladder open.
+            let now_ms = now_millis();
+            let affordable = affordable_leader_round(prev.timestamp, now_ms);
+            if round > affordable {
+                return Err(ConsensusError(format!(
+                    "PoS leader round {round} claimed before it elapsed: only \
+                     round {affordable} has been reached since the parent"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The one structural check for double-sign evidence.
 ///
 /// `Blockchain::verify_slashing_evidence` and `PoSEngine::verify_evidence`
@@ -1003,21 +1300,19 @@ pub fn slashing_evidence_is_valid(evidence: &SlashingEvidence) -> bool {
     if evidence.header1.hash == evidence.header2.hash {
         return false;
     }
-    // Two headers at one height are only an equivocation when they claim the
-    // same leader round on the same parent. The round is folded into `nonce`
-    // (and priced into `timestamp`), so a producer that re-proposes a height
-    // whose earlier block was orphaned signs a different hash without
-    // equivocating; treating that pair as double signing burns an honest
-    // validator's bond.
-    if evidence.header1.nonce != evidence.header2.nonce
-        || evidence.header1.previous_hash != evidence.header2.previous_hash
-        || evidence.header1.epoch != evidence.header2.epoch
-        || evidence.header1.slot != evidence.header2.slot
-    {
-        return false;
-    }
-    evidence.header1.verify_signature(&evidence.signature1)
-        && evidence.header2.verify_signature(&evidence.signature2)
+    // Neither the leader round nor the parent matters. A height has one leaf
+    // of the producer's lane A key, and its signer refuses a second message
+    // for it ([`crate::consensus::ldf::sig::LaneSigner::sign_role`]): a
+    // producer whose block was orphaned leaves the height to others, in every
+    // later round. Two seals at one height are two holders of one key, or a
+    // changed client.
+    //
+    // The proof is two seals of the producer's lane A key
+    // ([`crate::consensus::ldf::seals_prove_double_sign`], which needs the
+    // chain's lane record): an Ed25519 signature alone proves nothing, so a
+    // broken classical key cannot burn a bond. The identity signatures the
+    // evidence carries are not checked.
+    !evidence.header1.seal.is_empty() && !evidence.header2.seal.is_empty()
 }
 
 impl ConsensusEngine for PoSEngine {
@@ -1057,6 +1352,12 @@ impl ConsensusEngine for PoSEngine {
         chain: &[Block],
     ) -> Result<(), ConsensusError> {
         self.preview_common(block, state, chain)?;
+        if block.is_fallback() {
+            // Its one signature is the leader's lock, which the node adds.
+            block.signature = None;
+            block.hash = block.calculate_hash();
+            return Ok(());
+        }
 
         // Producer-side double-sign guard: never sign a second distinct block
         // for an `(index, round, previous_hash)` position already signed or
@@ -1162,6 +1463,10 @@ impl ConsensusEngine for PoSEngine {
             )));
         }
 
+        if block.is_fallback() {
+            return self.validate_fallback_block(block, chain, state);
+        }
+
         let active_validators = state.get_active_validators();
         if !active_validators.is_empty() {
             let producer = block
@@ -1174,6 +1479,16 @@ impl ConsensusEngine for PoSEngine {
             if !block.verify_signature_in(&state.scheme_registry) {
                 return Err(ConsensusError("Invalid block signature".into()));
             }
+            // The post-quantum producer signature: a producer whose lane A
+            // key moves one slot per block seals every block it makes.
+            crate::consensus::ldf::check_block_seal(
+                block,
+                &state.settlement.ldf,
+                state
+                    .scheme_registry
+                    .scheme_verifies(crate::crypto::scheme::SchemeId::ED25519),
+            )
+            .map_err(|e| ConsensusError(format!("Invalid block seal: {e}")))?;
             let expected_set_hash = state
                 .consensus_validator_set_hash(block.chain_id)
                 .map_err(ConsensusError)?;
@@ -1195,60 +1510,8 @@ impl ConsensusEngine for PoSEngine {
             {
                 return Err(ConsensusError("Producer is not an active validator".into()));
             }
-            // The block nonce carries the leader round. Every producer's
-            // round is capped and priced: a round that skipped the price
-            // would let a producer re-roll the seed until it wins.
+            check_round_price(block, chain)?;
             let round = block.nonce;
-            {
-                // The round is capped and time-priced: a block claiming round
-                // `r` must sit at least `MIN_BLOCK_INTERVAL_MS + r *
-                // ROUND_TIMEOUT_MS` after its parent, so a later, wider round
-                // cannot be claimed on the cheap.
-                if round > MAX_LEADER_ROUNDS {
-                    return Err(ConsensusError(format!(
-                        "PoS leader round {round} exceeds the cap {MAX_LEADER_ROUNDS}"
-                    )));
-                }
-                if round > 0 {
-                    if let Some(prev) = chain.last() {
-                        let floor = prev
-                            .timestamp
-                            .saturating_add(MIN_BLOCK_INTERVAL_MS)
-                            .saturating_add(ROUND_TIMEOUT_MS.saturating_mul(u128::from(round)));
-                        if block.timestamp < floor {
-                            return Err(ConsensusError(format!(
-                                "PoS leader round {round} claimed too early: block timestamp {} < floor {}",
-                                block.timestamp, floor
-                            )));
-                        }
-                        // The floor compares two values the producer writes,
-                        // so it does not price the round on its own: a
-                        // timestamp up to `MAX_FUTURE_BLOCK_TIME_MS` ahead makes
-                        // rounds 0..=5 affordable at once, and every validator
-                        // elected in one of those rounds could publish a valid
-                        // competing block for the slot (CWE-807).
-                        //
-                        // The price is therefore the shared parent stamp against
-                        // this node's clock, and *only* those two: a claim priced
-                        // from when this node adopted the parent split an
-                        // eight-validator network permanently (RT-001), because
-                        // the same block cleared the gate on the node that
-                        // committed the parent and was refused on the next one.
-                        // `affordable_leader_round` has no local input at all;
-                        // see its documentation for how the ladder is still
-                        // priced, and how the future bound keeps one producer
-                        // from running the ladder open.
-                        let now_ms = now_millis();
-                        let affordable = affordable_leader_round(prev.timestamp, now_ms);
-                        if round > affordable {
-                            return Err(ConsensusError(format!(
-                                "PoS leader round {round} claimed before it elapsed: only \
-                                 round {affordable} has been reached since the parent"
-                            )));
-                        }
-                    }
-                }
-            }
             let seed = self.calculate_seed_with_chain(
                 block.chain_id,
                 block.epoch,
@@ -1298,23 +1561,7 @@ impl ConsensusEngine for PoSEngine {
                 ));
             }
 
-            if let Some(evidences) = &block.slashing_evidence {
-                for (i, evidence) in evidences.iter().enumerate() {
-                    if !self.verify_evidence(evidence) {
-                        return Err(ConsensusError(format!("Invalid slashing evidence #{i}")));
-                    }
-
-                    if let Some(producer) = &evidence.header1.producer {
-                        if state.get_validator(producer).is_none() {
-                            warn!("Slashing evidence for unknown validator {producer}");
-                        } else {
-                            info!("Valid slashing evidence found for validator {producer}");
-                        }
-                    } else {
-                        return Err(ConsensusError("Evidence header missing producer".into()));
-                    }
-                }
-            }
+            self.check_slashing_evidence(block, state)?;
 
             info!(
                 "PoS: Block {} validated (producer: {}, stake: {})",
@@ -1371,6 +1618,7 @@ impl ConsensusEngine for PoSEngine {
     fn lane_sign(
         &self,
         lane: crate::consensus::ldf::sig::Lane,
+        role: crate::consensus::ldf::sig::LaneRole,
         chain_id: u64,
         height: u64,
         msg: &[u8],
@@ -1392,7 +1640,18 @@ impl ConsensusEngine for PoSEngine {
                     );
                 }
                 let signer = slot.as_mut().ok_or("no lane A signer")?;
-                let signature = signer.sign(height, msg)?;
+                if let Some(mark) = &self.lane_a_mark {
+                    signer.leaf_for(height, role)?;
+                    let leaf = signer
+                        .key()
+                        .lane_leaf(height, role)
+                        .ok_or("the lane A key has no slot")?;
+                    mark.lock()
+                        .map_err(|_| "lane A mark lock is poisoned")?
+                        .spend(leaf)
+                        .map_err(|e| format!("lane A: {e}"))?;
+                }
+                let signature = signer.sign_role(height, role, msg)?;
                 Ok((keys.address().0, signature))
             }
             Lane::B => {
@@ -1400,24 +1659,100 @@ impl ConsensusEngine for PoSEngine {
                     .lane_b
                     .lock()
                     .map_err(|_| "lane B signer lock is poisoned")?;
-                let (member, signer) = slot.as_mut().ok_or("no lane B signer on this node")?;
-                // Write-ahead: the leaf is marked spent on disk before it
-                // signs, so a crash between the two loses a leaf, never
-                // reuses one.
-                if let (Some(store), Some(next)) = (&self.lane_b_store, signer.next_leaf()) {
-                    crate::consensus::ldf::work_key::write_next_leaf(store, next.saturating_add(1))
+                let seat = slot.as_mut().ok_or("no lane B key on this node")?;
+                let signer = seat.signer.as_mut().ok_or("no lane B signer yet")?;
+                signer.leaf_for(height, role)?;
+                let leaf = signer
+                    .key()
+                    .lane_leaf(height, role)
+                    .ok_or("the lane B key has no slot")?;
+                if leaf < seat.floor {
+                    return Err(format!(
+                        "lane B leaf {leaf} may have signed before: this node signs from leaf {}",
+                        seat.floor
+                    ));
+                }
+                // Write-ahead: the leaf the slot rule gives is marked spent
+                // on disk before it signs, so a crash between the two loses
+                // a leaf, never reuses one. A restart resumes above it and
+                // so waits for the next slot.
+                let next_leaf = leaf.saturating_add(1).max(seat.next_leaf);
+                if let Some((store, _)) = &self.lane_b_store {
+                    crate::consensus::ldf::work_key::write_next_leaf(store, next_leaf)
                         .map_err(|e| format!("cannot record the lane B leaf: {e}"))?;
                 }
-                let signature = signer.sign(height, msg)?;
-                Ok((*member, signature))
+                seat.next_leaf = next_leaf;
+                let signature = signer.sign_role(height, role, msg)?;
+                Ok((seat.member, signature))
             }
         }
+    }
+    fn lane_b_leaves(&self) -> Option<(u32, u32)> {
+        self.lane_b
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref()?.signer.as_ref()?.lms_leaves())
     }
     fn lane_b_member(&self) -> Option<[u8; 32]> {
         self.lane_b
             .lock()
             .ok()
-            .and_then(|slot| slot.as_ref().map(|(member, _)| *member))
+            .and_then(|slot| slot.as_ref().map(|seat| seat.member))
+    }
+    fn sync_lane_b(
+        &self,
+        key: &crate::consensus::ldf::sig::LaneKey,
+        spent: Option<u64>,
+    ) -> Result<(), String> {
+        use crate::consensus::ldf::sig::LANE_ROLES;
+        let mut slot = self
+            .lane_b
+            .lock()
+            .map_err(|_| "lane B signer lock is poisoned")?;
+        let seat = slot.as_mut().ok_or("no lane B key on this node")?;
+        // The chain took a leaf this node never signed with, so another copy
+        // of the key did. A signature of its own that a block carried is no
+        // sign of that: the signer once took every one of them for one, and
+        // was silent for the gap after each checkpoint it had attested.
+        if let Some(spent) = spent.filter(|spent| *spent >= seat.next_leaf) {
+            let slots = key.leaves() / LANE_ROLES;
+            let first_free = (spent / LANE_ROLES)
+                .saturating_add(1)
+                .saturating_add(LANE_B_RESUME_GAP.min(slots / 16))
+                .saturating_mul(LANE_ROLES);
+            warn!(
+                "The work-lane key stands at leaf {}, but the chain took leaf {spent} from it: \
+                 the key file is an old copy, or another node signs with one. Resuming at leaf \
+                 {first_free}",
+                seat.next_leaf
+            );
+            seat.next_leaf = first_free;
+            seat.floor = first_free;
+        }
+        if seat.signer.as_ref().is_some_and(|held| held.key() == *key) {
+            return Ok(());
+        }
+        let signer = match seat.coming.take_if(|coming| coming.key() == *key) {
+            Some(signer) => signer,
+            None => self.derive_lane_b(key, seat.next_leaf)?,
+        };
+        seat.signer = Some(signer);
+        Ok(())
+    }
+    fn prepare_lane_b(&self, next: &crate::consensus::ldf::sig::LaneKey) -> Result<(), String> {
+        let mut slot = self
+            .lane_b
+            .lock()
+            .map_err(|_| "lane B signer lock is poisoned")?;
+        let seat = slot.as_mut().ok_or("no lane B key on this node")?;
+        let held = [&seat.signer, &seat.coming]
+            .into_iter()
+            .flatten()
+            .any(|signer| signer.key() == *next);
+        if !held {
+            seat.coming = Some(self.derive_lane_b(next, seat.next_leaf)?);
+        }
+        Ok(())
     }
     fn lane_a_member(&self) -> Option<[u8; 32]> {
         self.validator_keys.as_ref().map(|keys| keys.address().0)
@@ -1441,27 +1776,40 @@ impl ConsensusEngine for PoSEngine {
         *slot = Some(signer);
         Ok(())
     }
-    fn lane_a_handover_key(
+    fn lane_a_handover_keys(
         &self,
         chain_id: u64,
-        era_start: u64,
-    ) -> Option<crate::consensus::ldf::sig::LaneKey> {
+        plan: &crate::consensus::ldf::lane_era::EraPlan,
+    ) -> Option<(
+        crate::consensus::ldf::sig::LaneKey,
+        Option<crate::consensus::ldf::sig::LaneKey>,
+    )> {
         let mut cached = self.lane_a_handover.lock().ok()?;
-        let fresh = cached
+        if cached
             .as_ref()
-            .and_then(crate::consensus::ldf::sig::LaneKey::leaf_map)
-            .is_some_and(|map| map.era_start == era_start);
-        if !fresh {
+            .is_none_or(|(key, _)| !plan.usable.contains(&key.era_start()))
+        {
+            let want = {
+                let deriving = self.lane_a_handover_deriving.lock().ok()?;
+                LaneAWant::era_under(deriving.wanted(), chain_id, plan)
+            };
             let signer = self
-                .derive_lane_a(
-                    &self.lane_a_handover_deriving,
-                    LaneAWant::Era {
-                        chain_id,
-                        era_start,
-                    },
-                )
+                .derive_lane_a(&self.lane_a_handover_deriving, want)
                 .ok()?;
-            *cached = Some(signer.key());
+            *cached = Some((signer.key(), None));
+        }
+        let (key, standby) = cached.as_mut()?;
+        if standby.is_none() {
+            let want = LaneAWant::EraStandby {
+                chain_id,
+                era_start: key.era_start(),
+            };
+            match self.derive_lane_a(&self.lane_a_handover_deriving, want) {
+                Ok(signer) => *standby = Some(signer.key()),
+                Err(e) if e == STILL_DERIVING => return None,
+                // An era without a new standby is better than no era.
+                Err(e) => warn!("no standby key for the next lane A era: {e}"),
+            }
         }
         cached.clone()
     }
@@ -1479,12 +1827,27 @@ impl ConsensusEngine for PoSEngine {
         tx.sign(&keys.sig_key);
         Ok(())
     }
+    fn next_hcle_registration(
+        &self,
+        in_force: &crate::consensus::hash_chain_election::HcleCommitment,
+    ) -> Option<([u8; 32], u64)> {
+        let mut stores = self.hcle_chains.lock().ok()?;
+        // The next chain is of the seed the validator already uses.
+        let store = stores
+            .iter_mut()
+            .find_map(|store| store.find(in_force).is_some().then_some(store))?;
+        store.registration_after(Some(in_force))
+    }
     fn lane_b_hcle_reveal(&self, head: &[u8; 32]) -> Option<[u8; 32]> {
-        let chain = self.lane_b_hcle.as_ref()?;
-        if Some(*chain.member()) != self.lane_b_member() {
+        let mut chains = self.lane_b_hcle.as_ref()?.lock().ok()?;
+        if Some(*chains.member()) != self.lane_b_member() {
             return None;
         }
-        chain.reveal_for(head)
+        chains.reveal_for(head)
+    }
+    fn lane_b_hcle_links(&self, head: &[u8; 32]) -> Option<usize> {
+        let mut chains = self.lane_b_hcle.as_ref()?.lock().ok()?;
+        chains.find(head).map(|(_, left)| left)
     }
     fn info(&self) -> String {
         format!(
@@ -1568,59 +1931,55 @@ impl ConsensusEngine for PoSEngine {
             .write()
             .map_err(|_| ConsensusError("Lock error on seen_blocks".into()))?;
 
-        let same_round_conflict = seen_blocks.get(&key).and_then(|existing| {
-            (existing.0.hash != header.hash
-                && existing.0.nonce == header.nonce
-                && existing.0.previous_hash == header.previous_hash
-                && existing.0.epoch == header.epoch
-                && existing.0.slot == header.slot)
-                .then(|| existing.clone())
-        });
-        let identical_seen = seen_blocks
+        // A proof that does not hold would take the one place its producer
+        // has in the pool, and blocks without a seal prove nothing.
+        let evidence = seen_blocks
             .get(&key)
-            .is_some_and(|existing| existing.0.hash == header.hash);
-
-        if let Some(existing) = same_round_conflict {
+            .cloned()
+            .map(|(seen, seen_signature)| {
+                SlashingEvidence::new(seen, header.clone(), seen_signature, signature.clone())
+            })
+            .filter(|evidence| self.verify_evidence(evidence));
+        let proven = evidence.is_some();
+        if let Some(evidence) = evidence {
             warn!(
-                "DOUBLE-SIGN: {} signed two blocks for slot {} round {}!",
-                producer, header.index, header.nonce
+                "DOUBLE-SIGN: {} signed two blocks for height {}",
+                producer, header.index
             );
-            // The persisted seen-block record is the double-sign
-            // evidence across restarts, so the FIRST header must stay
-            // the durable one.
-            let evidence = SlashingEvidence::new(existing.0, header, existing.1, signature);
-            let mut slashing_evidence = self
-                .slashing_evidence
+            self.keep_evidence(evidence)?;
+        }
+
+        // Parked whether or not the block was seen before: one that came first
+        // as a rival and won its height later is the boundary all the same.
+        if block.index > 0 && block.index.is_multiple_of(epoch_length) {
+            // The boundary block is parked, not checkpointed.
+            // A checkpoint written at local commit time splits the net
+            // whenever two leaders exist at the boundary: each node
+            // commits the block it saw first and then refuses the other
+            // chain forever. The checkpoint is promoted only when the
+            // chain reports the height as quorum-finalised
+            // (`note_finalized_height`). The pending entry is pure
+            // memory, so a crash before promotion simply re-parks it on
+            // the replay of this same block.
+            let checkpoint = Checkpoint {
+                block_index: block.index,
+                block_hash: block.hash.clone(),
+                timestamp: block.timestamp,
+            };
+            let mut pending = self
+                .pending_checkpoints
                 .write()
-                .map_err(|_| ConsensusError("Lock error on slashing_evidence".into()))?;
-            slashing_evidence.push(evidence);
-        } else if !identical_seen {
-            if block.index > 0 && block.index.is_multiple_of(epoch_length) {
-                // The boundary block is parked, not checkpointed.
-                // A checkpoint written at local commit time splits the net
-                // whenever two leaders exist at the boundary: each node
-                // commits the block it saw first and then refuses the other
-                // chain forever. The checkpoint is promoted only when the
-                // chain reports the height as quorum-finalised
-                // (`note_finalized_height`). The pending entry is pure
-                // memory, so a crash before promotion simply re-parks it on
-                // the replay of this same block.
-                let checkpoint = Checkpoint {
-                    block_index: block.index,
-                    block_hash: block.hash.clone(),
-                    timestamp: block.timestamp,
-                };
-                let mut pending = self
-                    .pending_checkpoints
-                    .write()
-                    .map_err(|_| ConsensusError("Lock error on pending_checkpoints".to_string()))?;
-                if !pending.iter().any(|c| {
-                    c.block_index == checkpoint.block_index && c.block_hash == checkpoint.block_hash
-                }) {
-                    pending.retain(|c| c.block_index != checkpoint.block_index);
-                    pending.push(checkpoint);
-                }
+                .map_err(|_| ConsensusError("Lock error on pending_checkpoints".to_string()))?;
+            if !pending.iter().any(|c| {
+                c.block_index == checkpoint.block_index && c.block_hash == checkpoint.block_hash
+            }) {
+                pending.retain(|c| c.block_index != checkpoint.block_index);
+                pending.push(checkpoint);
             }
+        }
+        // The persisted seen-block record is the double-sign evidence across
+        // restarts, so the FIRST of two sealed headers stays the durable one.
+        if !proven {
             if let Some(store) = storage {
                 // Not `let _ =`: the seen-block record is the double-sign
                 // evidence. A record that fails to persist means a restart
@@ -1714,32 +2073,29 @@ impl ConsensusEngine for PoSEngine {
         let producer = block
             .producer
             .ok_or(ConsensusError("Block has no producer".into()))?;
+        let header = BlockHeader::from_block(block);
+        // The proof is the seal. The identity signature goes along when it is
+        // one: a block carries none once Ed25519 is disabled, and whoever
+        // relays a sealed rival can put anything in its place.
         let signature = block
             .signature
             .clone()
-            .ok_or(ConsensusError("Block has no signature".into()))?;
-        let header = BlockHeader::from_block(block);
-        // Only a verified signature may produce evidence. Otherwise anyone
-        // could frame a producer with a forged rival block.
-        if !header.verify_signature(&signature) {
-            return Err(ConsensusError("Invalid block signature".into()));
-        }
+            .filter(|signature| header.verify_signature(signature))
+            .unwrap_or_default();
         let existing = {
-            let seen_blocks = self
+            let mut seen_blocks = self
                 .seen_blocks
-                .read()
+                .write()
                 .map_err(|_| ConsensusError("Lock error on seen_blocks".into()))?;
-            match seen_blocks.get(&(producer, header.index)) {
-                Some(entry)
-                    if entry.0.hash != header.hash
-                        && entry.0.nonce == header.nonce
-                        && entry.0.previous_hash == header.previous_hash
-                        && entry.0.epoch == header.epoch
-                        && entry.0.slot == header.slot =>
-                {
-                    entry.clone()
+            match seen_blocks.entry((producer, header.index)) {
+                Entry::Occupied(seen) if seen.get().0.hash != header.hash => seen.get().clone(),
+                Entry::Occupied(_) => return Ok(()),
+                // Neither of two rivals has to win the height: another
+                // producer's block often does. The first one is remembered.
+                Entry::Vacant(place) => {
+                    place.insert((header, signature));
+                    return Ok(());
                 }
-                _ => return Ok(()),
             }
         };
         let evidence = SlashingEvidence::new(existing.0, header, existing.1, signature);
@@ -1750,14 +2106,7 @@ impl ConsensusEngine for PoSEngine {
             "DOUBLE-SIGN: {} signed two blocks for height {}",
             producer, evidence.header2.index
         );
-        let mut pool = self
-            .slashing_evidence
-            .write()
-            .map_err(|_| ConsensusError("Lock error on slashing_evidence".into()))?;
-        if !pool.contains(&evidence) {
-            pool.push(evidence);
-        }
-        Ok(())
+        self.keep_evidence(evidence)
     }
 
     fn record_block_with_chain(
@@ -1904,6 +2253,28 @@ impl ConsensusEngine for PoSEngine {
         self.prune_slashing_evidence(min_height)
     }
 }
+
+#[cfg(test)]
+impl PoSEngine {
+    /// Record `block` as a committed `PoS` checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConsensusError`] when persisting the checkpoint fails.
+    pub(crate) fn add_checkpoint(
+        &self,
+        block: &Block,
+        storage: Option<&crate::persistence::db::Storage>,
+    ) -> Result<(), ConsensusError> {
+        let checkpoint = Checkpoint {
+            block_index: block.index,
+            block_hash: block.hash.clone(),
+            timestamp: block.timestamp,
+        };
+        self.commit_checkpoint(&checkpoint, storage)
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1976,6 +2347,14 @@ mod tests {
     use crate::crypto::primitives::{KeyPair, ValidatorKeys};
     use crate::execution::executor::Executor;
 
+    /// Sign `block` and give it a seal. The engine pairs two sealed blocks of
+    /// one slot; whether the seals verify is the chain's question
+    /// (`a_rival_counts_when_its_producer_sealed_it`).
+    fn sign_and_seal(block: &mut Block, keys: &KeyPair) {
+        block.sign(keys);
+        block.seal = vec![1; 8];
+    }
+
     fn create_stake_tx(keypair: &KeyPair, amount: u64, nonce: u64) -> Transaction {
         let from = Address::from(keypair.public_key_bytes());
         let mut tx = Transaction::new_stake(from, amount, nonce);
@@ -2015,6 +2394,36 @@ mod tests {
         assert_eq!(threshold, u64::MAX);
     }
 
+    /// A validator is eligible in the share of the turns its stake is of the
+    /// whole: the draw of the slot and round against the threshold, exactly as
+    /// production and validation run it. Eight validators of one to eight
+    /// parts, 12,000 turns each; the bound is five standard deviations.
+    #[test]
+    fn turns_are_proportional_to_stake() {
+        use crate::consensus::hash_chain_election::eligibility_output;
+        const TURNS: u64 = 12_000;
+        const PARTS: u64 = 36;
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        for part in 1..=8u64 {
+            let address = Address::from([u8::try_from(part).unwrap(); 32]);
+            let threshold = engine.calculate_threshold_for_round(part * 10_000, PARTS * 10_000, 0);
+            let won = (0..TURNS)
+                .filter(|turn| {
+                    let reveal: [u8; 32] = Sha3_256::digest(turn.to_le_bytes()).into();
+                    let draw = eligibility_output(&address.0, &[7; 32], &reveal, 45_261, *turn);
+                    engine.meets_threshold(&draw, threshold)
+                })
+                .count() as u64;
+            let expected = TURNS * part / PARTS;
+            // Five standard deviations of a binomial count, squared.
+            let off = won.abs_diff(expected);
+            assert!(
+                off * off <= 25 * expected,
+                "{part} of {PARTS} parts: {won} turns, {expected} expected"
+            );
+        }
+    }
+
     #[test]
     fn test_double_sign_detection() {
         let engine = PoSEngine::new(PoSConfig::default(), None);
@@ -2024,13 +2433,13 @@ mod tests {
         let mut block1 = Block::new(10, "prev".into(), vec![]);
         block1.producer = Some(alice_addr);
         block1.hash = "hash1".to_string();
-        block1.sign(&alice);
+        sign_and_seal(&mut block1, &alice);
 
         let mut block2 = Block::new(10, "prev".into(), vec![]);
         block2.timestamp += 1000;
         block2.producer = Some(alice_addr);
         block2.hash = "hash2".to_string();
-        block2.sign(&alice);
+        sign_and_seal(&mut block2, &alice);
 
         engine.record_block(&block1, None).unwrap();
         engine.record_block(&block2, None).unwrap();
@@ -2041,38 +2450,113 @@ mod tests {
         assert!(engine.verify_evidence(&evidence));
     }
 
-    /// A signed rival block seen on the receive path (it never
-    /// commits) must still produce double-sign evidence, and a forged one must
-    /// not.
+    /// A sealed rival block seen on the receive path (it never commits) must
+    /// still produce double-sign evidence. A block without a seal proves
+    /// nothing, and an identity signature that is none stays out of the
+    /// evidence.
     #[test]
-    fn observe_received_block_turns_a_signed_rival_into_evidence() {
+    fn observe_received_block_turns_a_sealed_rival_into_evidence() {
         let engine = PoSEngine::new(PoSConfig::default(), None);
         let alice = KeyPair::generate().unwrap();
 
         let mut committed = Block::new(10, "prev".into(), vec![]);
-        committed.sign(&alice);
+        sign_and_seal(&mut committed, &alice);
         engine.record_block(&committed, None).unwrap();
 
         // The same block again is not a rival.
         engine.observe_received_block(&committed).unwrap();
         assert!(engine.slashing_evidence.read().unwrap().is_empty());
 
+        // A rival with nothing but the identity signature is refused and adds
+        // nothing.
+        let mut unsealed = Block::new(10, "prev".into(), vec![]);
+        unsealed.timestamp += 2000;
+        unsealed.sign(&alice);
+        assert!(engine.observe_received_block(&unsealed).is_err());
+        assert!(engine.slashing_evidence.read().unwrap().is_empty());
+
+        // A chain that closed Ed25519 carries no identity signature, and a
+        // relay can put anything in its place: the seal is the proof.
         let mut rival = Block::new(10, "prev".into(), vec![]);
         rival.timestamp += 1000;
-        rival.sign(&alice);
+        sign_and_seal(&mut rival, &alice);
+        rival.signature = Some(vec![0u8; 64]);
         engine.observe_received_block(&rival).unwrap();
+        rival.signature = None;
         engine.observe_received_block(&rival).unwrap();
         let pool = engine.slashing_evidence.read().unwrap().clone();
         assert_eq!(pool.len(), 1, "one rival gives one evidence record");
         assert!(engine.verify_evidence(&pool[0]));
+        assert!(pool[0].signature2.is_empty());
+    }
 
-        // A rival with a bad signature is refused and adds nothing.
-        let mut forged = Block::new(10, "prev".into(), vec![]);
-        forged.timestamp += 2000;
-        forged.sign(&alice);
-        forged.signature = Some(vec![0u8; 64]);
-        assert!(engine.observe_received_block(&forged).is_err());
-        assert_eq!(engine.slashing_evidence.read().unwrap().len(), 1);
+    /// Two machines with one key can both lose the height to another producer.
+    /// Neither block is ever committed here, and the pair is the proof.
+    #[test]
+    fn two_rivals_are_evidence_when_neither_is_committed() {
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        let alice = KeyPair::generate().unwrap();
+        let rival = |delay: u128| {
+            let mut block = Block::new(10, "prev".into(), vec![]);
+            block.timestamp = 1_000 + delay;
+            sign_and_seal(&mut block, &alice);
+            block
+        };
+        engine.observe_received_block(&rival(0)).unwrap();
+        engine.observe_received_block(&rival(0)).unwrap();
+        assert!(engine.slashing_evidence.read().unwrap().is_empty());
+        engine.observe_received_block(&rival(1)).unwrap();
+        let pool = engine.slashing_evidence.read().unwrap().clone();
+        assert_eq!(pool.len(), 1);
+        assert!(engine.verify_evidence(&pool[0]));
+    }
+
+    /// The last block of an epoch can come as a rival first and win its height
+    /// later. Its checkpoint is parked then, and its record is kept on disk.
+    #[test]
+    fn a_rival_that_wins_its_height_is_recorded_like_any_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::persistence::db::Storage::new(dir.path().to_str().unwrap()).unwrap();
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        let mut block = Block::new(engine.config.epoch_length, "prev".into(), vec![]);
+        sign_and_seal(&mut block, &KeyPair::generate().unwrap());
+        engine.observe_received_block(&block).unwrap();
+        engine.record_block(&block, Some(&storage)).unwrap();
+        let parked = engine.pending_checkpoints.read().unwrap().clone();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].block_hash, block.hash);
+        assert_eq!(storage.load_all_seen_blocks().unwrap().len(), 1);
+    }
+
+    /// However many rival blocks one producer signs, the pool keeps one pair
+    /// of them: the first slashes it, and nothing is slashed twice. Another
+    /// producer has a place of its own.
+    #[test]
+    fn a_producer_of_many_rivals_takes_one_place_in_the_pool() {
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        let signed = |keys: &KeyPair, index: u64, delay: u128| {
+            let mut block = Block::new(index, "prev".into(), vec![]);
+            block.timestamp = 1_000 + delay;
+            sign_and_seal(&mut block, keys);
+            block
+        };
+        let (alice, bob) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
+        for keys in [&alice, &bob] {
+            for index in [10, 11] {
+                engine.record_block(&signed(keys, index, 0), None).unwrap();
+                for delay in 1..20 {
+                    engine
+                        .observe_received_block(&signed(keys, index, delay))
+                        .unwrap();
+                }
+                // The same conflict found while committing a block.
+                engine.record_block(&signed(keys, index, 50), None).unwrap();
+            }
+        }
+        let pool = engine.slashing_evidence.read().unwrap().clone();
+        assert_eq!(pool.len(), 2);
+        assert_ne!(pool[0].header1.producer, pool[1].header1.producer);
+        assert!(pool.iter().all(|evidence| engine.verify_evidence(evidence)));
     }
 
     /// An unsigned block must fail on the cheap signature check,
@@ -2136,11 +2620,11 @@ mod tests {
         let engine = PoSEngine::new(PoSConfig::default(), None);
         let alice = KeyPair::generate().unwrap();
         let mut first = Block::new(10, "prev".into(), vec![]);
-        first.sign(&alice);
+        sign_and_seal(&mut first, &alice);
         engine.record_block(&first, None).unwrap();
         let mut rival = Block::new(10, "prev".into(), vec![]);
         rival.timestamp += 1000;
-        rival.sign(&alice);
+        sign_and_seal(&mut rival, &alice);
         engine.observe_received_block(&rival).unwrap();
         assert_eq!(engine.slashing_evidence.read().unwrap().len(), 1);
 
@@ -2336,7 +2820,7 @@ mod tests {
 
         // The two transcripts below have the same byte-wise XOR (1^2 == 4^7),
         // but their ordered HCLE reveals must produce different randomness.
-        let mut same_xor_variant = chain.clone();
+        let mut same_xor_variant = chain;
         same_xor_variant[1].hcle_reveal = [4; 32];
         same_xor_variant[2].hcle_reveal = [7; 32];
         assert_ne!(
@@ -2363,7 +2847,7 @@ mod tests {
             .unwrap();
         assert_eq!(before_restart, after_restart);
 
-        let mut recent_epoch_variant = chain.clone();
+        let mut recent_epoch_variant = chain;
         for block in &mut recent_epoch_variant[4..8] {
             block.hcle_reveal = [0xEE; 32];
             block.hash = format!("alternate-recent-epoch-{}", block.index);
@@ -2422,40 +2906,80 @@ mod tests {
         );
     }
 
+    /// A height has one block leaf of a lane A key, so no honest producer
+    /// seals it twice: not in a later round, and not on another parent after
+    /// its block was orphaned. Whoever does pays for it. Blocks without a
+    /// seal prove nothing, and the later one is the one to remember.
     #[test]
-    fn later_round_or_different_parent_reproposal_is_not_double_signing() {
-        let engine = PoSEngine::new(PoSConfig::default(), None);
+    fn two_seals_at_one_height_are_a_double_sign_in_any_round_on_any_parent() {
         let alice = KeyPair::generate().unwrap();
-        let mut first = Block::new(10, "parent-a".into(), vec![]);
-        first.nonce = 0;
-        first.sign(&alice);
-        engine.record_block(&first, None).unwrap();
-
-        let mut next_round = Block::new(10, "parent-a".into(), vec![]);
-        next_round.nonce = 1;
-        next_round.timestamp = first.timestamp + 4_000;
-        next_round.sign(&alice);
-        let ev_round = SlashingEvidence::new(
-            BlockHeader::from_block(&first),
-            BlockHeader::from_block(&next_round),
-            first.signature.clone().unwrap(),
-            next_round.signature.clone().unwrap(),
-        );
-        assert!(!slashing_evidence_is_valid(&ev_round));
-        engine.observe_received_block(&next_round).unwrap();
-        engine.record_block(&next_round, None).unwrap();
+        let block = |parent: &str, round: u64, sealed: bool| {
+            let mut block = Block::new(10, parent.into(), vec![]);
+            block.nonce = round;
+            block.timestamp = 1_000 + 3_000 * u128::from(round);
+            sign_and_seal(&mut block, &alice);
+            if !sealed {
+                block.seal.clear();
+            }
+            block
+        };
+        let first = block("parent-a", 0, true);
+        for rival in [block("parent-a", 1, true), block("parent-b", 1, true)] {
+            for committed in [false, true] {
+                let engine = PoSEngine::new(PoSConfig::default(), None);
+                engine.record_block(&first, None).unwrap();
+                if committed {
+                    engine.record_block(&rival, None).unwrap();
+                } else {
+                    engine.observe_received_block(&rival).unwrap();
+                }
+                let pool = engine.slashing_evidence.read().unwrap().clone();
+                assert_eq!(pool.len(), 1);
+                assert!(slashing_evidence_is_valid(&pool[0]));
+                let seen = engine.seen_blocks.read().unwrap();
+                let (kept, _) = seen.values().next().unwrap();
+                assert_eq!(kept.hash, first.hash, "the first header is the proof");
+            }
+        }
+        let engine = PoSEngine::new(PoSConfig::default(), None);
+        let later = block("parent-b", 1, false);
+        engine
+            .record_block(&block("parent-a", 0, false), None)
+            .unwrap();
+        engine.record_block(&later, None).unwrap();
         assert!(engine.slashing_evidence.read().unwrap().is_empty());
+        let seen = engine.seen_blocks.read().unwrap();
+        assert_eq!(seen.values().next().unwrap().0.hash, later.hash);
+    }
 
-        let mut other_parent = Block::new(10, "parent-b".into(), vec![]);
-        other_parent.nonce = 1;
-        other_parent.sign(&alice);
-        let ev_parent = SlashingEvidence::new(
-            BlockHeader::from_block(&next_round),
-            BlockHeader::from_block(&other_parent),
-            next_round.signature.clone().unwrap(),
-            other_parent.signature.clone().unwrap(),
-        );
-        assert!(!slashing_evidence_is_valid(&ev_parent));
+    /// A validator whose database came back from a backup is at an older
+    /// height than its last seal, and neither its chain nor its new process
+    /// knows of that seal. The mark beside the key file does.
+    #[test]
+    fn a_validator_restored_from_a_backup_seals_no_height_twice() {
+        use crate::consensus::ldf::leaf_mark::LeafMark;
+        use crate::consensus::ldf::sig::{Lane, LaneRole, LaneSigner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("validator.key");
+        let keys = ValidatorKeys::generate().unwrap();
+        let start = || {
+            PoSEngine::new(PoSConfig::default(), Some(keys.clone()))
+                .with_lane_a_signer(LaneSigner::budl_test([1; 32], 1).unwrap())
+                .with_lane_a_mark(LeafMark::beside(&key_file).unwrap())
+        };
+        let seal = |engine: &PoSEngine, height, message: &[u8]| {
+            engine.lane_sign(Lane::A, LaneRole::Block, 45_261, height, message)
+        };
+        let engine = start();
+        seal(&engine, 3, b"the block the network has").unwrap();
+        drop(engine);
+        let restored = start();
+        for height in [2, 3] {
+            let refused = seal(&restored, height, b"another block").unwrap_err();
+            assert!(refused.contains("may have signed before"), "{refused}");
+        }
+        seal(&restored, 4, b"the next block").unwrap();
     }
 
     /// The build below waits on a gate the test holds shut: a derivation
@@ -2470,9 +2994,9 @@ mod tests {
             let _ = gate.recv();
             Ok(7)
         });
-        assert_eq!(first, Err(LANE_A_STILL_DERIVING.to_string()));
+        assert_eq!(first, Err(STILL_DERIVING.to_string()));
         let again = deriving.poll_or_start(1, || Err("a second thread for one key".into()));
-        assert_eq!(again, Err(LANE_A_STILL_DERIVING.to_string()));
+        assert_eq!(again, Err(STILL_DERIVING.to_string()));
         assert!(
             asked.elapsed() < std::time::Duration::from_secs(1),
             "the caller waited {:?} on a build it does not run",
@@ -2487,7 +3011,7 @@ mod tests {
                     break;
                 }
                 Err(e) => {
-                    assert_eq!(e, LANE_A_STILL_DERIVING);
+                    assert_eq!(e, STILL_DERIVING);
                     assert!(std::time::Instant::now() < deadline, "no result after 30 s");
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -2504,7 +3028,7 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 match deriving.poll_or_start(want, || Err("restarted".into())) {
-                    Err(e) if e == LANE_A_STILL_DERIVING => {
+                    Err(e) if e == STILL_DERIVING => {
                         assert!(std::time::Instant::now() < deadline, "no result after 30 s");
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
@@ -2531,22 +3055,88 @@ mod tests {
     /// derived in place, so a devnet signs at its first checkpoint.
     #[test]
     fn the_production_lane_a_row_is_derived_off_the_event_loop() {
-        use crate::consensus::ldf::sig::BudlRow;
+        use crate::consensus::ldf::sig::LaneKey;
         use crate::core::chain_config::Network;
+        use budlum_budl::lms::{LmotsType, LmsHeight, LmsPublicKey};
+        let lms = |height| LaneKey::Lms {
+            public_key: LmsPublicKey {
+                height,
+                ots: LmotsType::W8,
+                identifier: [1; 16],
+                root: [2; 32],
+            }
+            .to_bytes()
+            .to_vec(),
+            era_start: 0,
+        };
         for network in [Network::Testnet, Network::Mainnet] {
             let chain_id = network.chain_id().value();
-            assert_eq!(LaneAWant::Canonical(chain_id).row(), BudlRow::L5);
-            assert_eq!(
+            let era_start = 1 << 16;
+            for want in [
+                LaneAWant::Canonical(chain_id),
                 LaneAWant::Era {
                     chain_id,
-                    era_start: 1 << 16
-                }
-                .row(),
-                BudlRow::L5
-            );
+                    era_start,
+                },
+                LaneAWant::EraStandby {
+                    chain_id,
+                    era_start,
+                },
+                // The standby takes over in one block: its tree was once
+                // derived where the chain is held.
+                LaneAWant::Registered(lms(LmsHeight::H20), None),
+            ] {
+                assert!(want.is_heavy(), "{want:?}");
+            }
         }
         let devnet = Network::Devnet.chain_id().value();
-        assert_eq!(LaneAWant::Canonical(devnet).row(), BudlRow::TestFast);
+        assert!(!LaneAWant::Canonical(devnet).is_heavy());
+        assert!(!LaneAWant::Registered(lms(LmsHeight::H5), None).is_heavy());
+    }
+
+    /// The next era's key is derived once: a running or a finished derivation
+    /// serves every later plan that still takes its start.
+    #[test]
+    fn a_next_era_in_the_making_outlives_a_plan_that_moves() {
+        use crate::consensus::ldf::lane_era::EraPlan;
+        let plan = |start, usable| EraPlan { start, usable };
+        let testnet = 45_261;
+        let first = LaneAWant::era_under(None, testnet, &plan(100, 41..=180));
+        assert_eq!(
+            first,
+            LaneAWant::Era {
+                chain_id: testnet,
+                era_start: 100
+            }
+        );
+        let kept = LaneAWant::era_under(Some(&first), testnet, &plan(150, 91..=230));
+        assert_eq!(kept, first);
+        let next = LaneAWant::era_under(Some(&first), testnet, &plan(200, 101..=280));
+        assert_eq!(
+            next,
+            LaneAWant::Era {
+                chain_id: testnet,
+                era_start: 200
+            }
+        );
+
+        let engine = PoSEngine::new(
+            PoSConfig::default(),
+            Some(ValidatorKeys::generate().unwrap()),
+        );
+        let made = |start, usable| {
+            let (key, standby) = engine
+                .lane_a_handover_keys(45_262, &plan(start, usable))
+                .expect("the test row is derived in place");
+            // The standby comes for the same era, on a tree of its own.
+            let standby = standby.expect("the standby goes with the key");
+            assert_eq!(standby.era_start(), key.era_start());
+            assert_ne!(standby.lane(), key.lane());
+            key.era_start()
+        };
+        assert_eq!(made(10, 5..=20), 10);
+        assert_eq!(made(11, 6..=20), 10, "the key that is there is used");
+        assert_eq!(made(15, 11..=30), 15, "its start has passed");
     }
 
     /// A testnet validator pointing its signer at the key the chain holds
@@ -2557,22 +3147,24 @@ mod tests {
     /// it to run out.
     #[test]
     fn a_testnet_lane_a_signer_is_never_derived_on_the_caller() {
-        use crate::consensus::ldf::sig::{BudlRow, LaneKey};
-        let engine = PoSEngine::new(
-            PoSConfig::default(),
-            Some(ValidatorKeys::generate().unwrap()),
-        );
+        use crate::consensus::ldf::sig::{budl_param, BudlRow, LaneKey};
+        let keys = ValidatorKeys::generate().unwrap();
+        // The identifier is the seed's own: a foreign one is refused before
+        // the tree is derived, and the answer would race the calls below.
+        let param = budl_param(keys.lane_seed.as_ref().expect("a generated lane seed"));
+        let engine = PoSEngine::new(PoSConfig::default(), Some(keys));
         let registered = LaneKey::Budl {
-            row: BudlRow::L5,
+            row: BudlRow::L5W8,
+            param,
             root: [3; 32],
-            window: 5,
+            window: 1,
             era_start: 0,
         };
         let asked = std::time::Instant::now();
         for _ in 0..3 {
             assert_eq!(
                 engine.sync_lane_a(&registered, None),
-                Err(LANE_A_STILL_DERIVING.to_string())
+                Err(STILL_DERIVING.to_string())
             );
         }
         assert!(

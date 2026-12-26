@@ -1,17 +1,35 @@
 // Copyright budlum-xyz (https://github.com/budlum-xyz)
 // Licensed under PolyForm Shield License 1.0.0.
 
+import { trustRefusal } from "./light_client.js";
+
 const rpcsEl = document.getElementById("rpcs");
-const headersEl = document.getElementById("headers");
+const trustEl = document.getElementById("trust");
 const namesEl = document.getElementById("names");
 const saveBtn = document.getElementById("save");
 const savedEl = document.getElementById("saved");
 
 async function load() {
-  const data = await chrome.storage.local.get(["rpcEndpoints", "trustedHeaders", "trustedNames"]);
+  const data = await chrome.storage.local.get(["rpcEndpoints", "ldfTrust", "trustedNames"]);
   rpcsEl.value = (data.rpcEndpoints || []).join("\n");
   namesEl.value = (data.trustedNames || []).join("\n");
-  headersEl.value = JSON.stringify(data.trustedHeaders || [], null, 2);
+  trustEl.value = data.ldfTrust || "";
+}
+
+// Endpoints are fetched with POST; only http(s) URLs are kept.
+function checkEndpoints(endpoints) {
+  for (const ep of endpoints) {
+    let url;
+    try {
+      url = new URL(ep);
+    } catch {
+      return `${ep} is not a URL`;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return `${ep} is not an http(s) URL`;
+    }
+  }
+  return null;
 }
 
 saveBtn.addEventListener("click", async () => {
@@ -19,15 +37,16 @@ saveBtn.addEventListener("click", async () => {
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
+  const endpointError = checkEndpoints(rpcEndpoints);
+  if (endpointError) {
+    savedEl.textContent = "Not saved: " + endpointError;
+    return;
+  }
 
-  let trustedHeaders;
-  try {
-    trustedHeaders = JSON.parse(headersEl.value || "[]");
-    if (!Array.isArray(trustedHeaders)) {
-      throw new Error("trustedHeaders must be a JSON array");
-    }
-  } catch (err) {
-    savedEl.textContent = "Invalid JSON: " + err.message;
+  const ldfTrust = trustEl.value.trim();
+  const trustError = ldfTrust === "" ? null : trustRefusal(ldfTrust);
+  if (trustError) {
+    savedEl.textContent = "Not saved: " + trustError;
     return;
   }
 
@@ -36,7 +55,7 @@ saveBtn.addEventListener("click", async () => {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
-  await chrome.storage.local.set({ rpcEndpoints, trustedHeaders, trustedNames });
+  await chrome.storage.local.set({ rpcEndpoints, ldfTrust, trustedNames });
   savedEl.textContent = "Saved";
 });
 

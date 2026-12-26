@@ -30,7 +30,7 @@ fn opt(value: Option<usize>) -> String {
     value.map_or_else(|| "n/a".to_string(), |v| v.to_string())
 }
 
-fn sizes_table(out: &mut String) {
+fn sizes_table(out: &mut String) -> Result<(), String> {
     out.push_str("### Scheme sizes (read from `SCHEMES`)\n\n");
     out.push_str(
         "| Scheme | Id | Family | NIST category | Genesis status | Public key | Signature |\n",
@@ -43,15 +43,26 @@ fn sizes_table(out: &mut String) {
     out.push_str("| Form | Public key bytes | Signature bytes |\n");
     out.push_str("|---|---|---|\n");
     for (name, row) in [
-        ("account policy, device row", DeviceRow::L5),
-        ("account policy, test row", DeviceRow::TestFast),
+        ("BUDL2_L3_DEVICE_W8", DeviceRow::D3W8),
+        ("BUDL2_L5_DEVICE_W8", DeviceRow::D5W8),
     ] {
+        let w = witness_lens(row)?;
         let _ = writeln!(
             out,
-            "| {name} | {} | {} |",
-            auth_policy::POLICY_KEYS_LEN,
-            policy_signature_len(row),
+            "| TxV10 opening, {name} | {} | {} |",
+            w.opening_keys, w.opening
         );
+        let _ = writeln!(
+            out,
+            "| TxV10 FULL, lattice key pinned, {name} | 0 | {} |",
+            w.pinned
+        );
+        let _ = writeln!(
+            out,
+            "| TxV10 FULL, lattice key carried, {name} | 0 | {} |",
+            w.carried
+        );
+        let _ = writeln!(out, "| TxV10 SESSION, {name} | 0 | {} |", w.session);
     }
     let _ = writeln!(
         out,
@@ -60,15 +71,52 @@ fn sizes_table(out: &mut String) {
         authority::SIGNATURE_LEN,
     );
     out.push('\n');
+    Ok(())
 }
 
-/// The encoded length of a policy signature of `row`: version, Ed25519,
-/// ML-DSA-87, leaf, device signature.
-fn policy_signature_len(row: DeviceRow) -> usize {
-    1 + auth_policy::ED25519_SIGNATURE_LEN
-        + auth_policy::ML_DSA_87_SIGNATURE_LEN
-        + 4
-        + row.signature_len()
+/// The encoded lengths of the `TxV10` witnesses of a policy whose device is
+/// on `row`, measured by signing.
+struct WitnessLens {
+    opening_keys: usize,
+    opening: usize,
+    pinned: usize,
+    carried: usize,
+    session: usize,
+}
+
+fn witness_lens(row: DeviceRow) -> Result<WitnessLens, String> {
+    let mut signer = PolicySigner::fresh(&[4u8; 32], &[3u8; 32], [6u8; 32], row, [8u8; 32])
+        .map_err(|e| format!("policy signer: {e}"))?;
+    let address = signer.address();
+    let full = |signer: &mut PolicySigner, leaf, opening| -> Result<usize, String> {
+        Ok(signer
+            .sign_full(
+                ctx::TX_V10,
+                1,
+                &address,
+                &[0u8; 32],
+                leaf,
+                opening,
+                &[0u8; 32],
+            )
+            .map_err(|e| format!("full witness: {e}"))?
+            .len())
+    };
+    let opening = full(&mut signer, 0, true)?;
+    let carried = full(&mut signer, 1, false)?;
+    signer.set_pinned(true);
+    let pinned = full(&mut signer, 2, false)?;
+    let session = signer
+        .sign_session(ctx::TX_V10, 1, &address, &[0u8; 32], 3, 1)
+        .map_err(|e| format!("session witness: {e}"))?
+        .len();
+    Ok(WitnessLens {
+        opening_keys: signer.keys().encode().len(),
+        opening,
+        pinned,
+        carried,
+        session,
+    })
 }
 
 fn write_scheme_row(out: &mut String, s: &SchemeInfo) {
@@ -85,7 +133,7 @@ fn write_scheme_row(out: &mut String, s: &SchemeInfo) {
     );
 }
 
-fn signature_capacity_table(out: &mut String) {
+fn signature_capacity_table(out: &mut String) -> Result<(), String> {
     out.push_str("### Signature material per transaction\n\n");
     let _ = writeln!(
         out,
@@ -94,13 +142,16 @@ fn signature_capacity_table(out: &mut String) {
     out.push_str(
         "| Form | Key + signature bytes | Upper bound of transactions per body |\n|---|---|---|\n",
     );
-    let total = auth_policy::POLICY_KEYS_LEN + policy_signature_len(DeviceRow::L5);
-    let _ = writeln!(
-        out,
-        "| account policy (version 9) | {total} | {} |",
-        BODY_BUDGET / total
-    );
+    let w = witness_lens(DeviceRow::D3W8)?;
+    for (name, total) in [
+        ("TxV10 FULL, lattice key pinned (D3W8)", w.pinned),
+        ("TxV10 FULL, lattice key carried (D3W8)", w.carried),
+        ("TxV10 SESSION (D3W8)", w.session),
+    ] {
+        let _ = writeln!(out, "| {name} | {total} | {} |", BODY_BUDGET / total);
+    }
     out.push('\n');
+    Ok(())
 }
 
 fn ldf_table(out: &mut String) {
@@ -216,32 +267,40 @@ fn timings_table(out: &mut String) -> Result<(), String> {
     timing_row(out, "ed25519 verify_strict", 2000, || {
         let _ = ed_vk.verify_strict(message, &ed_sig);
     });
-    let mut policy =
-        PolicySigner::fresh(&[4u8; 32], &[3u8; 32], [6u8; 32], DeviceRow::L5, [8u8; 32])
-            .map_err(|e| e.to_string())?;
-    let keys = policy.keys().clone();
+    let mut policy = PolicySigner::fresh(
+        &[4u8; 32],
+        &[3u8; 32],
+        [6u8; 32],
+        DeviceRow::D3W8,
+        [8u8; 32],
+    )
+    .map_err(|e| e.to_string())?;
+    let address = policy.address();
+    let opening = policy.keys().clone();
     let policy_sig = policy
-        .sign(ctx::TX_V9, message, 0, &rnd)
+        .sign_full(ctx::TX_V10, 1, &address, message, 0, true, &rnd)
         .map_err(|e| e.to_string())?;
     let mut leaf = 1u32;
-    timing_row(out, "account policy sign (device row)", 50, || {
-        let _ = policy.sign(ctx::TX_V9, message, leaf, &rnd);
+    timing_row(out, "TxV10 FULL sign (D3W8)", 50, || {
+        let _ = policy.sign_full(ctx::TX_V10, 1, &address, message, leaf, false, &rnd);
         leaf += 1;
     });
     let genesis = budlum_core::crypto::scheme::SchemeStatusRegistry::genesis();
-    timing_row(out, "account policy verify (device row)", 200, || {
-        let _ = auth_policy::verify_in(&genesis, &keys, ctx::TX_V9, message, &policy_sig);
+    let view = opening.view();
+    timing_row(out, "TxV10 FULL verify (D3W8)", 200, || {
+        let mut req = auth_policy::VerifyRequest::full(ctx::TX_V10, 1, &address, message);
+        req.opening_lattice = Some(&opening.ml_dsa_87);
+        let _ = auth_policy::verify_v5(&genesis, &view, &req, &policy_sig);
     });
     let kp = AuthorityKeypair::from_seeds(&[3u8; 32], &[4u8; 32]).map_err(|e| e.to_string())?;
     let auth_sig = kp
-        .sign(ctx::POA_V2, message, &rnd)
+        .sign_in(&genesis, ctx::POA_V2, message, &rnd)
         .map_err(|e| e.to_string())?;
-    let registry = budlum_core::crypto::scheme::SchemeStatusRegistry::genesis();
     timing_row(out, "PoA authority sign", 50, || {
-        let _ = kp.sign(ctx::POA_V2, message, &rnd);
+        let _ = kp.sign_in(&genesis, ctx::POA_V2, message, &rnd);
     });
     timing_row(out, "PoA authority verify", 200, || {
-        let _ = authority::verify_in(&registry, kp.public_key(), ctx::POA_V2, message, &auth_sig);
+        let _ = authority::verify_in(&genesis, kp.public_key(), ctx::POA_V2, message, &auth_sig);
     });
     out.push('\n');
     Ok(())
@@ -252,8 +311,11 @@ fn main() {
     let mut out = String::new();
     match mode.as_str() {
         "tables" => {
-            sizes_table(&mut out);
-            signature_capacity_table(&mut out);
+            if let Err(e) = sizes_table(&mut out).and_then(|()| signature_capacity_table(&mut out))
+            {
+                eprintln!("pq_measure: {e}");
+                std::process::exit(1);
+            }
             ldf_table(&mut out);
             daily_table(&mut out);
         }

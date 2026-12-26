@@ -283,26 +283,35 @@ pub fn rank(
     directory: &Directory,
     class: Class,
 ) -> Vec<usize> {
-    let mut scored: Vec<(u64, u64, usize)> = directory
+    let mut scored: Vec<Scored> = directory
         .holders
         .iter()
         .enumerate()
         .filter(|(_, h)| h.class == class && h.quota_bytes > 0)
-        .map(|(i, h)| {
-            (
-                neg_log2_unit_q32(draw(seed, commitment, segment, &h.address)),
-                h.quota_bytes,
-                i,
-            )
-        })
+        .map(|(i, h)| score(seed, commitment, segment, (i, h)))
         .collect();
-    // Smaller -ln(u) / quota first: compare l_a * q_b with l_b * q_a.
-    scored.sort_by(|a, b| {
-        let left = u128::from(a.0) * u128::from(b.1);
-        let right = u128::from(b.0) * u128::from(a.1);
-        left.cmp(&right).then(a.2.cmp(&b.2))
-    });
+    scored.sort_by(by_rank);
     scored.into_iter().map(|(_, _, i)| i).collect()
+}
+
+/// A holder's draw, its quota and its place in the snapshot.
+type Scored = (u64, u64, usize);
+
+fn score(
+    seed: &[u8; 32],
+    commitment: &[u8; 32],
+    segment: u64,
+    (index, holder): (usize, &Holder),
+) -> Scored {
+    let drawn = draw(seed, commitment, segment, &holder.address);
+    (neg_log2_unit_q32(drawn), holder.quota_bytes, index)
+}
+
+/// Smaller `-ln(u) / quota` first: compares `l_a * q_b` with `l_b * q_a`.
+fn by_rank(a: &Scored, b: &Scored) -> std::cmp::Ordering {
+    let left = u128::from(a.0) * u128::from(b.1);
+    let right = u128::from(b.0) * u128::from(a.1);
+    left.cmp(&right).then(a.2.cmp(&b.2))
 }
 
 /// The first placement of one segment.
@@ -453,11 +462,18 @@ pub fn renewal_holder(
     class: Class,
     exclude: &[[u8; 32]],
 ) -> Option<Holder> {
+    let exclude: std::collections::BTreeSet<&[u8; 32]> = exclude.iter().collect();
+    // The excluded are left out before anything is drawn: where every holder
+    // has the segment already the answer costs no hash at all.
     let pick = |c: Class| {
-        rank(seed, commitment, segment, directory, c)
-            .into_iter()
-            .filter_map(|i| directory.holders.get(i).copied())
-            .find(|h| !exclude.contains(&h.address))
+        directory
+            .holders
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.class == c && h.quota_bytes > 0 && !exclude.contains(&h.address))
+            .map(|holder| score(seed, commitment, segment, holder))
+            .min_by(by_rank)
+            .and_then(|(_, _, i)| directory.holders.get(i).copied())
     };
     match class {
         Class::Full => pick(Class::Full),
@@ -488,6 +504,48 @@ mod tests {
         max_mobile: 1024,
         space: 16_384,
     };
+
+    #[test]
+    fn a_renewal_goes_to_the_best_ranked_holder_left() {
+        let mut holders: Vec<Holder> = (1..=40u8)
+            .map(|b| {
+                holder(
+                    b,
+                    if b % 4 == 0 {
+                        Class::Mobile
+                    } else {
+                        Class::Full
+                    },
+                    0,
+                )
+            })
+            .collect();
+        for (n, h) in holders.iter_mut().enumerate() {
+            h.quota_bytes = n as u64 % 7;
+        }
+        let directory = Directory::new(holders);
+        let (seed, commitment) = ([3; 32], [4; 32]);
+        for segment in 0..20u64 {
+            for class in [Class::Full, Class::Mobile] {
+                let mut exclude = Vec::new();
+                let mut order = rank(&seed, &commitment, segment, &directory, class);
+                if class == Class::Mobile {
+                    order.extend(rank(&seed, &commitment, segment, &directory, Class::Full));
+                }
+                for i in order {
+                    let best = directory.holders[i];
+                    let picked =
+                        renewal_holder(&seed, &commitment, segment, &directory, class, &exclude);
+                    assert_eq!(picked, Some(best));
+                    exclude.push(best.address);
+                }
+                assert_eq!(
+                    renewal_holder(&seed, &commitment, segment, &directory, class, &exclude),
+                    None
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_fault_base_matches_the_table() {
@@ -562,7 +620,7 @@ mod tests {
     fn placement_is_the_same_everywhere_and_depends_on_the_seed() {
         let dir = Directory::new((1..=200).map(|b| holder(b, Class::Full, 0)).collect());
         let a = place_segment(&[5; 32], &[6; 32], 3, 4096, &dir, &RULE).unwrap();
-        let b = place_segment(&[5; 32], &[6; 32], 3, 4096, &dir.clone(), &RULE).unwrap();
+        let b = place_segment(&[5; 32], &[6; 32], 3, 4096, &dir, &RULE).unwrap();
         assert_eq!(a, b);
         assert_eq!(a.full, 128);
         let c = place_segment(&[7; 32], &[6; 32], 3, 4096, &dir, &RULE).unwrap();
@@ -628,7 +686,7 @@ mod tests {
         assert_eq!(h.address, [5; 32]);
         let m = renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Mobile, &exclude).unwrap();
         assert_eq!(m.address, [9; 32]);
-        let mut all = exclude.clone();
+        let mut all = exclude;
         all.push([5; 32]);
         all.push([9; 32]);
         assert!(renewal_holder(&[1; 32], &[2; 32], 0, &dir, Class::Mobile, &all).is_none());

@@ -137,7 +137,7 @@ fn the_shipped_node_profiles_agree_with_the_code() {
         ("config/mainnet.toml", Network::Mainnet),
         ("config/testnet.toml", Network::Testnet),
         ("config/devnet.toml", Network::Devnet),
-        ("config/personas/enterprise-poa.toml", Network::Mainnet),
+        ("config/personas/enterprise-poa.toml", Network::Devnet),
         ("config/personas/developer.toml", Network::Devnet),
         ("config/personas/user-devnet.toml", Network::Devnet),
     ] {

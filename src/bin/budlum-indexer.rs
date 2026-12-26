@@ -42,6 +42,10 @@ const BLOCKS_PER_STEP: u64 = 100;
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
 /// The largest page a list endpoint returns.
 const MAX_PAGE: usize = 100;
+/// The bytes after which a list endpoint ends its page. A block can hold a
+/// megabyte, so a page counted in entries alone would let one cheap request
+/// build an answer of a hundred.
+const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Leave capacity on a 600/minute node for the index follower and other local services.
 const PUBLIC_NODE_CALLS_PER_MINUTE: usize = 120;
 const PUBLIC_NODE_CONCURRENCY: usize = 8;
@@ -57,6 +61,12 @@ const CLIENT_REQUESTS_PER_MINUTE: usize = 60;
 /// eighth of the budget per client leaves room for eight callers at their own
 /// ceiling, and the sum of their ceilings (8 x 15) is exactly the shared one.
 const CLIENT_NODE_CALLS_PER_MINUTE: usize = PUBLIC_NODE_CALLS_PER_MINUTE / 8;
+/// How many times one client's requests an IPv6 site (a `/48`, 65,536 client
+/// prefixes) may make in a minute. It also bounds the rows it can take.
+const SITE_REQUEST_FACTOR: usize = 16;
+/// How many times one client's node calls an IPv6 site may spend: half the
+/// shared budget.
+const SITE_NODE_FACTOR: usize = 4;
 const MAX_CLIENTS: usize = 10_000;
 const RATE_WINDOW_SECS: u64 = 60;
 /// At most 300 follower RPCs/minute, independently of the public budget.
@@ -119,21 +129,43 @@ struct ClientRates {
 }
 
 impl ClientRates {
-    fn take(&mut self, raw_ip: IpAddr, now: u64) -> bool {
-        let ip = budlum_core::rpc::rate_limit_bucket_key(raw_ip);
-        if !self.clients.contains_key(&ip) && self.clients.len() >= MAX_CLIENTS {
-            self.clients.retain(|_, window| {
-                window.expire(now);
-                !window.requests.is_empty()
-            });
-            if self.clients.len() >= MAX_CLIENTS {
+    fn take(&mut self, ip: IpAddr, now: u64) -> bool {
+        Self::charge(
+            &mut self.clients,
+            ip,
+            now,
+            CLIENT_REQUESTS_PER_MINUTE,
+            SITE_REQUEST_FACTOR,
+        )
+    }
+
+    /// Charge the site of `ip`, then `ip` itself. A site at its limit is
+    /// refused before it takes another row of the table.
+    fn charge(
+        rows: &mut BTreeMap<IpAddr, RateWindow>,
+        ip: IpAddr,
+        now: u64,
+        limit: usize,
+        site_factor: usize,
+    ) -> bool {
+        let client = budlum_core::rpc::rate_limit_bucket_key(ip);
+        let site = budlum_core::rpc::site_bucket_key(ip);
+        let site_limit = (site != client).then_some((site, limit.saturating_mul(site_factor)));
+        for (key, limit) in site_limit.into_iter().chain([(client, limit)]) {
+            if !rows.contains_key(&key) && rows.len() >= MAX_CLIENTS {
+                rows.retain(|_, window| {
+                    window.expire(now);
+                    !window.requests.is_empty()
+                });
+                if rows.len() >= MAX_CLIENTS {
+                    return false;
+                }
+            }
+            if !rows.entry(key).or_default().take(now, limit) {
                 return false;
             }
         }
-        self.clients
-            .entry(ip)
-            .or_default()
-            .take(now, CLIENT_REQUESTS_PER_MINUTE)
+        true
     }
 
     /// Charge one node-backed request to the caller's own share of the node
@@ -142,21 +174,14 @@ impl ClientRates {
     /// The share is what keeps a caller inside the *shared* budget from being
     /// able to spend all of it: the per-client request limit alone permitted
     /// exactly two callers to consume every node call the service makes.
-    fn take_node(&mut self, raw_ip: IpAddr, now: u64) -> bool {
-        let ip = budlum_core::rpc::rate_limit_bucket_key(raw_ip);
-        if !self.node_calls.contains_key(&ip) && self.node_calls.len() >= MAX_CLIENTS {
-            self.node_calls.retain(|_, window| {
-                window.expire(now);
-                !window.requests.is_empty()
-            });
-            if self.node_calls.len() >= MAX_CLIENTS {
-                return false;
-            }
-        }
-        self.node_calls
-            .entry(ip)
-            .or_default()
-            .take(now, CLIENT_NODE_CALLS_PER_MINUTE)
+    fn take_node(&mut self, ip: IpAddr, now: u64) -> bool {
+        Self::charge(
+            &mut self.node_calls,
+            ip,
+            now,
+            CLIENT_NODE_CALLS_PER_MINUTE,
+            SITE_NODE_FACTOR,
+        )
     }
 }
 
@@ -253,6 +278,27 @@ impl Node {
     }
 }
 
+/// The entries of `raws` up to `limit`, ending early once the page holds
+/// [`MAX_PAGE_BYTES`]. The first entry is always in it, whatever its size.
+fn page(raws: impl Iterator<Item = sled::IVec>, limit: usize) -> Vec<serde_json::Value> {
+    let mut held = 0usize;
+    raws.take(limit)
+        .take_while(|raw| {
+            let first = held == 0;
+            held = held.saturating_add(raw.len());
+            first || held <= MAX_PAGE_BYTES
+        })
+        .filter_map(|raw| serde_json::from_slice(&raw).ok())
+        .collect()
+}
+
+/// An address as the index keys it, or `None` for anything else: a shorter
+/// key would read the histories of every address it is a prefix of.
+fn address_key(address: &str) -> Option<String> {
+    let key = normalize(address);
+    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+}
+
 /// A hex id without a `0x` prefix, lower case.
 fn normalize(id: &str) -> String {
     id.strip_prefix("0x").unwrap_or(id).to_ascii_lowercase()
@@ -312,7 +358,32 @@ impl Index {
 
     /// Store one finalized block and everything derived from it, then move
     /// the cursor past it.
+    ///
+    /// A block without a transaction list is refused: the node pruned its
+    /// body, and an index that passed over it would answer "no such
+    /// transaction" for good. So is a block that does not follow the indexed
+    /// one: the node is on another chain than the one this index holds, and
+    /// one index over two chains would answer for neither.
     fn add_block(&self, height: u64, block: &serde_json::Value) -> Result<(), String> {
+        let parent = height.checked_sub(1).and_then(|below| self.block(below));
+        if let Some(indexed) = parent.as_ref().and_then(|b| b.get("hash")?.as_str()) {
+            let named = block.get("parentHash").and_then(|h| h.as_str());
+            if named.map(normalize) != Some(normalize(indexed)) {
+                return Err(format!(
+                    "block {height} of the node does not follow the indexed block {indexed}: \
+                     the node is on another chain; index it into an empty --db"
+                ));
+            }
+        }
+        let txs = block
+            .get("transactions")
+            .and_then(|t| t.as_array())
+            .ok_or_else(|| {
+                format!(
+                    "the node holds no transactions for block {height}: \
+                     index from a node that did not prune it"
+                )
+            })?;
         let store = |e: sled::Error| format!("index write: {e}");
         let key = height.to_be_bytes();
         if let Some(hash) = block.get("hash").and_then(|h| h.as_str()) {
@@ -320,11 +391,6 @@ impl Index {
                 .insert(normalize(hash).as_bytes(), &key)
                 .map_err(store)?;
         }
-        let empty = Vec::new();
-        let txs = block
-            .get("transactions")
-            .and_then(|t| t.as_array())
-            .unwrap_or(&empty);
         for (index, tx) in txs.iter().enumerate() {
             let Some(hash) = tx.get("hash").and_then(|h| h.as_str()).map(normalize) else {
                 continue;
@@ -367,14 +433,22 @@ impl Index {
                 .get("first")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(height);
-            let record = serde_json::json!({
-                "blocks": blocks.saturating_add(1),
-                "first": first,
-                "last": height,
-            });
-            self.producers
-                .insert(producer.as_bytes(), record.to_string().as_bytes())
-                .map_err(store)?;
+            // A crash before the cursor moved indexes this block again. Its
+            // producer was counted then.
+            let counted = previous
+                .get("last")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|last| last >= height);
+            if !counted {
+                let record = serde_json::json!({
+                    "blocks": blocks.saturating_add(1),
+                    "first": first,
+                    "last": height,
+                });
+                self.producers
+                    .insert(producer.as_bytes(), record.to_string().as_bytes())
+                    .map_err(store)?;
+            }
         }
         self.blocks
             .insert(key, block.to_string().as_bytes())
@@ -398,13 +472,8 @@ impl Index {
     }
 
     fn latest_blocks(&self, limit: usize) -> Vec<serde_json::Value> {
-        self.blocks
-            .iter()
-            .rev()
-            .take(limit)
-            .filter_map(std::result::Result::ok)
-            .filter_map(|(_, raw)| serde_json::from_slice(&raw).ok())
-            .collect()
+        let newest = self.blocks.iter().rev().filter_map(Result::ok);
+        page(newest.map(|(_, raw)| raw), limit)
     }
 
     fn tx(&self, hash: &str) -> Option<serde_json::Value> {
@@ -412,23 +481,29 @@ impl Index {
         serde_json::from_slice(&raw).ok()
     }
 
-    /// An address's transactions, newest first, below `before` when given.
+    /// The transactions of the address `key`, newest first, below the block
+    /// height and the position in it `before` names. The position lets a page
+    /// end inside a block without losing the rest of it.
     fn address_history(
         &self,
-        address: &str,
-        before: Option<u64>,
+        key: &str,
+        before: Option<(u64, u32)>,
         limit: usize,
     ) -> Vec<serde_json::Value> {
-        let prefix = normalize(address).into_bytes();
+        let prefix = key.as_bytes().to_vec();
+        let (height, position) = before.unwrap_or((u64::MAX, 0));
         let mut upper = prefix.clone();
-        upper.extend_from_slice(&before.unwrap_or(u64::MAX).to_be_bytes());
-        self.address_txs
-            .range(prefix.clone()..upper)
+        upper.extend_from_slice(&height.to_be_bytes());
+        upper.extend_from_slice(&position.to_be_bytes());
+        let newest = self
+            .address_txs
+            .range(prefix..upper)
             .rev()
-            .take(limit)
-            .filter_map(std::result::Result::ok)
-            .filter_map(|(_, hash)| std::str::from_utf8(&hash).ok().and_then(|h| self.tx(h)))
-            .collect()
+            .filter_map(Result::ok);
+        page(
+            newest.filter_map(|(_, hash)| self.txs.get(&hash).ok().flatten()),
+            limit,
+        )
     }
 
     fn producers(&self) -> Vec<serde_json::Value> {
@@ -619,10 +694,18 @@ async fn route(
         ["v1", "blocks", height] => found(height.parse().ok().and_then(|h| index.block(h))),
         ["v1", "txs", hash] => found(index.tx(hash)),
         ["v1", "addresses", address, "txs"] => {
-            let before = param(query, "before").and_then(|b| b.parse().ok());
+            let Some(key) = address_key(address) else {
+                return found(None);
+            };
+            let before = param(query, "before")
+                .and_then(|b| b.parse().ok())
+                .map(|height| {
+                    let position = param(query, "beforeIndex").and_then(|p| p.parse().ok());
+                    (height, position.unwrap_or(0))
+                });
             json_response(
                 StatusCode::OK,
-                &serde_json::Value::Array(index.address_history(address, before, limit(query))),
+                &serde_json::Value::Array(index.address_history(&key, before, limit(query))),
             )
         }
         ["v1", "producers"] => {
@@ -732,16 +815,18 @@ async fn serve(cli: Cli) -> Result<(), String> {
         index.next_height(),
         cli.listen
     );
-    let connections = Arc::new(Semaphore::new(http_support::MAX_CONNECTIONS));
+    let connections = clients.identity.connections();
     loop {
         let (stream, peer): (_, SocketAddr) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
                 eprintln!("budlum-indexer: accept failed: {e}");
+                // Out of descriptors, accept fails at once: wait for one.
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
+        let Some(permit) = connections.try_acquire(peer.ip()) else {
             continue;
         };
         let (node, index, clients) = (node.clone(), index.clone(), clients.clone());
@@ -794,6 +879,7 @@ mod tests {
         serde_json::json!({
             "number": format!("0x{height:x}"),
             "hash": format!("0x{:064x}", height + 1),
+            "parentHash": format!("0x{height:064x}"),
             "producer": producer,
             "transactions": txs,
         })
@@ -884,15 +970,111 @@ mod tests {
         assert!(index.block(1).is_some());
         assert!(index.block_by_hash(&format!("{:064x}", 2)).is_some());
         assert_eq!(index.tx("0xt1").expect("indexed")["blockNumber"], 1);
-        assert_eq!(
-            index.address_history(&format!("0x{bob}"), None, 10).len(),
-            1
-        );
-        assert_eq!(index.address_history(&alice, Some(1), 10).len(), 0);
+        let key = address_key(&format!("0x{bob}")).expect("an address");
+        assert_eq!(index.address_history(&key, None, 10).len(), 1);
+        assert_eq!(index.address_history(&alice, Some((1, 0)), 10).len(), 0);
+        assert_eq!(index.address_history(&alice, Some((1, 1)), 10).len(), 1);
         let producers = index.producers();
         assert_eq!(producers.len(), 1);
         assert_eq!(producers[0]["blocks"], 2);
         assert_eq!(index.latest_blocks(1)[0]["number"], "0x1");
+    }
+
+    /// An address with more transactions in one block than a page holds sees
+    /// each of them once, and part of an address is not an address.
+    #[test]
+    fn a_history_pages_through_a_block_without_losing_a_transaction() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = Index::open(dir.path().to_str().expect("utf-8")).expect("opens");
+        let alice = "aa".repeat(32);
+        let txs: Vec<serde_json::Value> = (0..5)
+            .map(|i| serde_json::json!({"hash": format!("0x{i}"), "from": alice, "to": alice}))
+            .collect();
+        index
+            .add_block(0, &block(0, "p1", serde_json::json!(txs)))
+            .expect("indexes");
+        let mut seen = Vec::new();
+        let mut before = None;
+        loop {
+            let page = index.address_history(&alice, before, 2);
+            let Some(last) = page.last() else { break };
+            before = Some((
+                last["blockNumber"].as_u64().expect("a height"),
+                u32::try_from(last["index"].as_u64().expect("a position")).expect("fits"),
+            ));
+            seen.extend(page.iter().map(|tx| tx["index"].as_u64()));
+        }
+        assert_eq!(seen, [4u64, 3, 2, 1, 0].map(Some));
+        assert_eq!(address_key("aa"), None);
+        assert_eq!(address_key(&"zz".repeat(32)), None);
+    }
+
+    /// A page ends at its byte budget, and a block larger than the budget is
+    /// still served.
+    #[test]
+    fn a_page_of_large_blocks_ends_at_its_byte_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = Index::open(dir.path().to_str().expect("utf-8")).expect("opens");
+        for height in 0..4 {
+            let tx = serde_json::json!({
+                "hash": format!("0xt{height}"),
+                "signature": "ab".repeat(MAX_PAGE_BYTES / 5),
+            });
+            index
+                .add_block(height, &block(height, "p1", serde_json::json!([tx])))
+                .expect("indexes");
+        }
+        assert_eq!(index.latest_blocks(MAX_PAGE).len(), 2);
+        let huge = serde_json::json!([{"hash": "0xt4", "signature": "ab".repeat(MAX_PAGE_BYTES)}]);
+        index.add_block(4, &block(4, "p1", huge)).expect("indexes");
+        assert_eq!(index.latest_blocks(MAX_PAGE).len(), 1);
+    }
+
+    /// An index kept over a network reset must not put two chains in one
+    /// history.
+    #[test]
+    fn a_block_of_another_chain_is_not_indexed_over_this_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = Index::open(dir.path().to_str().expect("utf-8")).expect("opens");
+        index
+            .add_block(0, &block(0, "p1", serde_json::json!([])))
+            .expect("indexes");
+        let mut other = block(1, "p1", serde_json::json!([]));
+        other["parentHash"] = serde_json::json!(format!("0x{}", "ee".repeat(32)));
+        let refused = index.add_block(1, &other).expect_err("another chain");
+        assert!(refused.contains("another chain"), "{refused}");
+        assert_eq!(index.next_height(), 1);
+        assert!(index
+            .add_block(1, &block(1, "p1", serde_json::json!([])))
+            .is_ok());
+    }
+
+    /// The cursor is the last write of a block. A crash before it indexes the
+    /// block a second time, which must change nothing.
+    #[test]
+    fn a_block_indexed_twice_counts_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = Index::open(dir.path().to_str().expect("utf-8")).expect("opens");
+        for height in [0, 1, 1] {
+            index
+                .add_block(height, &block(height, "p1", serde_json::json!([])))
+                .expect("indexes");
+        }
+        assert_eq!(index.producers()[0]["blocks"], 2);
+    }
+
+    /// A pruned body is not an empty block: indexed as one, its transactions
+    /// would be missing for good.
+    #[test]
+    fn a_block_without_a_transaction_list_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = Index::open(dir.path().to_str().expect("utf-8")).expect("opens");
+        let refused = index
+            .add_block(0, &block(0, "p1", serde_json::Value::Null))
+            .expect_err("no list");
+        assert!(refused.contains("block 0"), "{refused}");
+        assert_eq!(index.next_height(), 0, "the cursor waits");
+        assert!(index.block(0).is_none());
     }
 
     #[tokio::test]
@@ -969,5 +1151,28 @@ mod tests {
             !clients.take_node(v6_b, 10),
             "rotating interface bits inside the same IPv6 /64 prefix must not bypass CLIENT_NODE_CALLS_PER_MINUTE"
         );
+    }
+
+    /// One site holds prefixes enough for the whole node budget and for every
+    /// row of the table.
+    #[test]
+    fn one_ipv6_site_cannot_spend_the_services_budget() {
+        let mut clients = ClientRates::default();
+        let of = |site: u16, subnet: u16| {
+            IpAddr::V6(std::net::Ipv6Addr::new(
+                0x2001, 0xdb8, site, subnet, 0, 0, 0, 1,
+            ))
+        };
+        let node = (0..1_000)
+            .filter(|n| clients.take_node(of(0xcafe, *n), 10))
+            .count();
+        assert_eq!(node, PUBLIC_NODE_CALLS_PER_MINUTE / 2);
+        let served = (0..20_000)
+            .filter(|n| clients.take(of(0xcafe, *n), 10))
+            .count();
+        assert_eq!(served, CLIENT_REQUESTS_PER_MINUTE * SITE_REQUEST_FACTOR);
+        assert!(clients.clients.len() < MAX_CLIENTS / 2);
+        assert!(clients.take(of(0xbeef, 0), 10));
+        assert!(clients.take_node(of(0xbeef, 0), 10));
     }
 }

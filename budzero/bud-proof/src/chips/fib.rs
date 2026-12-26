@@ -29,7 +29,7 @@ const FIB_NUM_PUBLIC_VALUES: usize = 3;
 /// External 2-column Fibonacci AIR over Goldilocks (`a_{i+1} = b_i`,
 /// `b_{i+1} = a_i + b_i`) with boundary public values `[init_a, init_b, final_b]`.
 #[derive(Clone, Copy, Debug, Default)]
-struct FibonacciAir;
+pub(crate) struct FibonacciAir;
 
 impl<F> BaseAir<F> for FibonacciAir {
     fn width(&self) -> usize {
@@ -80,7 +80,7 @@ impl<AB: AirBuilder> Air<AB> for FibonacciAir {
 /// Computes the deterministic Fibonacci trace and public values
 /// `[init_a, init_b, final_b]` for `1 << degree_bits` rows.
 #[must_use]
-fn build_fibonacci_trace(
+pub(crate) fn build_fibonacci_trace(
     degree_bits: usize,
     init_a: u64,
     init_b: u64,

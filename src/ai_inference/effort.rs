@@ -32,17 +32,20 @@
 //!    answer.
 //!
 //!    The declaration lives in `AiRegistry::verifier_effort_ceilings`
-//!    (`declare_effort_ceiling`), and an operator that never declares defaults
-//!    to `DEFAULT_OPERATOR_CEILING` - baseline `1.0x` - so a machine that has
-//!    said nothing is never treated as eligible for a deeper request.
+//!    (`declare_effort_ceiling`). An operator makes it with its bond: the data
+//!    of `AiOperatorBond` is empty or holds the ceiling as two little-endian
+//!    bytes of tenths ([`EffortTier::from_bond_data`]). An operator that never
+//!    declares defaults to `DEFAULT_OPERATOR_CEILING` - baseline `1.0x` - so a
+//!    machine that has said nothing is never treated as eligible for a deeper
+//!    request.
 //!    `AiRegistry::submit_request` calls `unservable_reason(request.effort)`,
 //!    which applies [`tier_is_servable`] over the *authorized* operators'
 //!    ceilings and refuses a request above every one of them.
 //!
 //!    Two bounds keep the gate sound rather than decorative. Only an operator
-//!    that is authorized (staked past the threshold, and whitelisted when
-//!    whitelist mode is on) may declare, so a zero-stake address cannot pollute
-//!    the ceiling set. And when there is no authorized operator at all the
+//!    staked past the threshold may declare, and only authorized operators are
+//!    counted, so a zero-stake address cannot pollute the ceiling set; the
+//!    ceiling leaves with the bond. And when there is no authorized operator at all the
 //!    request is *not* refused: operators may join after a request arrives, so
 //!    that case is a liveness problem, not an admission one, and what rule 2
 //!    guards is only the case where operators exist and none of them can reach
@@ -50,8 +53,7 @@
 //!
 //! Deliberately *not* decided here: the fee multiplier. AI inference layer costs are paid to
 //! validators the same way consensus rewards are, and the current repository
-//! ratios stand. This module exposes `EffortTier::as_ratio()` so a future fee
-//! schedule can scale against it without this type having to know the price.
+//! ratios stand.
 
 use serde::Serialize;
 
@@ -60,16 +62,16 @@ use serde::Serialize;
 /// `1.0x` is stored as `10`, `0.5x` as `5`, `10.0x` as `100`. Integer storage
 /// keeps the value consensus-safe - no float ever reaches a hash or a
 /// comparison.
-pub const TIER_SCALE: u16 = 10;
+const TIER_SCALE: u16 = 10;
 
 /// Shallowest permitted tier (`0.5x`).
-pub const TIER_MIN_TENTHS: u16 = 5;
+const TIER_MIN_TENTHS: u16 = 5;
 
 /// Baseline tier (`1.0x`).
-pub const TIER_BASELINE_TENTHS: u16 = 10;
+const TIER_BASELINE_TENTHS: u16 = 10;
 
 /// Deepest permitted tier (`10.0x`).
-pub const TIER_MAX_TENTHS: u16 = 100;
+const TIER_MAX_TENTHS: u16 = 100;
 
 /// How hard an operator is asked to work, in tenths of the baseline.
 ///
@@ -80,11 +82,13 @@ pub struct EffortTier(u16);
 
 impl EffortTier {
     /// The `0.5x` floor - fast and rough.
-    pub const FASTEST: Self = Self(TIER_MIN_TENTHS);
+    #[cfg(test)]
+    pub(crate) const FASTEST: Self = Self(TIER_MIN_TENTHS);
     /// The `1.0x` reference point.
     pub const BASELINE: Self = Self(TIER_BASELINE_TENTHS);
     /// The `10.0x` ceiling - dedicated hardware only.
-    pub const DEEPEST: Self = Self(TIER_MAX_TENTHS);
+    #[cfg(test)]
+    pub(crate) const DEEPEST: Self = Self(TIER_MAX_TENTHS);
 
     /// Build a tier from tenths of the baseline (`5` = 0.5x, `10` = 1.0x,
     /// `100` = 10.0x).
@@ -126,6 +130,26 @@ impl EffortTier {
         Ok(Self(tenths))
     }
 
+    /// The ceiling an operator declares in the data of its bond: `None` for
+    /// empty data, which leaves the operator at the baseline, or two
+    /// little-endian bytes of tenths.
+    ///
+    /// # Errors
+    ///
+    /// Data of any other length, or a value outside the tier ladder.
+    pub fn from_bond_data(data: &[u8]) -> Result<Option<Self>, String> {
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let bytes: [u8; 2] = data.try_into().map_err(|_| {
+            format!(
+                "an operator bond carries no data or a two-byte effort ceiling, got {} bytes",
+                data.len()
+            )
+        })?;
+        Self::from_tenths(u16::from_le_bytes(bytes)).map(Some)
+    }
+
     /// The raw tenths value, for hashing and storage.
     #[must_use]
     pub const fn tenths(&self) -> u16 {
@@ -138,18 +162,9 @@ impl EffortTier {
         self.0.to_le_bytes()
     }
 
-    /// The multiplier as a ratio of `(numerator, denominator)`.
-    ///
-    /// Returned as a fraction rather than a float so fee schedules and gas
-    /// accounting stay exact. `2.5x` yields `(25, 10)`.
-    #[must_use]
-    pub const fn as_ratio(&self) -> (u32, u32) {
-        (self.0 as u32, TIER_SCALE as u32)
-    }
-
     /// Whether an operator advertising `ceiling` can serve this tier.
     #[must_use]
-    pub const fn servable_by(&self, ceiling: Self) -> bool {
+    const fn servable_by(&self, ceiling: Self) -> bool {
         self.0 <= ceiling.0
     }
 }
@@ -200,7 +215,6 @@ mod tests {
     fn baseline_is_one_x_and_is_the_default() {
         assert_eq!(EffortTier::default(), EffortTier::BASELINE);
         assert_eq!(EffortTier::BASELINE.to_string(), "1.0x");
-        assert_eq!(EffortTier::BASELINE.as_ratio(), (10, 10));
     }
 
     #[test]
@@ -242,13 +256,6 @@ mod tests {
                 "undocumented tier 0.{tenths}x must be rejected"
             );
         }
-    }
-
-    #[test]
-    fn ratio_is_exact_and_avoids_floats() {
-        assert_eq!(EffortTier::from_tenths(25).unwrap().as_ratio(), (25, 10));
-        assert_eq!(EffortTier::FASTEST.as_ratio(), (5, 10));
-        assert_eq!(EffortTier::DEEPEST.as_ratio(), (100, 10));
     }
 
     #[test]

@@ -15,15 +15,15 @@ use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::{ServerConfig, SupportedProtocolVersion};
 
 /// TLS 1.3 only. TLS 1.2 has no hybrid key exchange.
-/// exposed for: the crypto registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+///
+/// Convenience: exposed for embedders that build their own TLS endpoint beside
+/// the node; every endpoint of the node is built in this file.
 pub static TLS_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 /// The provider with X25519MLKEM768 as its only key-exchange group and only
 /// post-quantum-strength TLS 1.3 256-bit AEAD cipher suites.
-///
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 #[must_use]
-pub fn hybrid_only_provider() -> CryptoProvider {
+pub(crate) fn hybrid_only_provider() -> CryptoProvider {
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
     provider.cipher_suites = vec![
@@ -35,10 +35,8 @@ pub fn hybrid_only_provider() -> CryptoProvider {
 
 /// Returns `true` when `provider` enforces `X25519MLKEM768` exclusively and
 /// restricts cipher suites to 256-bit TLS 1.3 AEAD suites.
-///
-/// Convenience: used to detect classical downgrade of the process-wide default.
 #[must_use]
-pub fn is_hybrid_only_provider(provider: &CryptoProvider) -> bool {
+pub(crate) fn is_hybrid_only_provider(provider: &CryptoProvider) -> bool {
     provider.kx_groups.len() == 1
         && provider
             .kx_groups
@@ -61,9 +59,7 @@ pub fn is_hybrid_only_provider(provider: &CryptoProvider) -> bool {
 ///
 /// Returns an error if an existing default provider allows non-hybrid key
 /// exchange or weak/TLS 1.2 cipher suites.
-///
-/// Convenience: fail-closed check for INV-08 default-provider installation.
-pub fn try_install_default_provider() -> Result<(), String> {
+pub(crate) fn try_install_default_provider() -> Result<(), String> {
     if CryptoProvider::get_default().is_none() {
         let _ = hybrid_only_provider().install_default();
     }
@@ -78,7 +74,7 @@ pub fn try_install_default_provider() -> Result<(), String> {
     }
 }
 
-/// Installs [`hybrid_only_provider`] as the process-wide default. Idempotent:
+/// Installs `hybrid_only_provider` as the process-wide default. Idempotent:
 /// when a hybrid-only default is already installed it is kept.
 pub fn install_default_provider() {
     let _ = try_install_default_provider();

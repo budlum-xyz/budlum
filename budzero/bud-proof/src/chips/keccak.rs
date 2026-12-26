@@ -10,8 +10,10 @@
 //! ExpandA, the message hash `mu`) is the job of the AIR that embeds the chip;
 //! `input_state` and `output_state` read them back from a trace for that.
 
+#[cfg(test)]
+use crate::plonky3_prover::{prove_chip, verify_chip};
 use crate::plonky3_prover::{
-    prove_chip, prove_chip_with_preprocessed, verify_chip, verify_chip_with_preprocessed, ChipProof,
+    prove_chip_with_preprocessed, verify_chip_with_preprocessed, ChipProof,
 };
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{PrimeCharacteristicRing, PrimeField64};
@@ -21,16 +23,10 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_matrix::Matrix;
 
 /// Trace rows used by one permutation.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const ROWS_PER_PERMUTATION: usize = NUM_ROUNDS;
-
-/// Trace columns of the chip.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub const COLUMNS: usize = NUM_KECCAK_COLS;
 
 /// The most permutations one chip trace accepts. A proof over more rows is split by the
 /// caller; the bound keeps a hostile input from sizing the trace.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const MAX_PERMUTATIONS: usize = 1 << 14;
 
 /// Why a chip operation was refused.
@@ -44,16 +40,10 @@ pub enum KeccakChipError {
     ShapeMismatch,
     /// The proof did not verify.
     Rejected(String),
-    /// The proof verified, but it is not bound to what the caller asked it to
-    /// prove: the chip AIR exposes no public inputs, so a proof of any batch of
-    /// permutations stands beside any statement list. Refusing is the only
-    /// honest answer until the binding exists.
-    UnboundProof,
 }
 
 /// Builds the trace of the given permutation inputs (state words in the standard
 /// `x + 5 * y` order).
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn keccak_f_trace(inputs: &[[u64; 25]]) -> Result<RowMajorMatrix<Goldilocks>, KeccakChipError> {
     if inputs.is_empty() {
         return Err(KeccakChipError::Empty);
@@ -65,14 +55,12 @@ pub fn keccak_f_trace(inputs: &[[u64; 25]]) -> Result<RowMajorMatrix<Goldilocks>
 }
 
 /// The input state of permutation `index`, read back from a chip trace.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn input_state(trace: &RowMajorMatrix<Goldilocks>, index: usize) -> [u64; 25] {
     let row = index * ROWS_PER_PERMUTATION;
     read_state(trace, row, cols::preimage)
 }
 
 /// The output state of permutation `index`, read back from a chip trace.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn output_state(trace: &RowMajorMatrix<Goldilocks>, index: usize) -> [u64; 25] {
     let row = index * ROWS_PER_PERMUTATION + (ROWS_PER_PERMUTATION - 1);
     read_state(trace, row, cols::output)
@@ -144,14 +132,18 @@ mod cols {
     }
 }
 
-/// Proves the given permutations with the BudZero STARK parameters.
-pub fn prove_keccak_f(inputs: &[[u64; 25]]) -> Result<ChipProof, KeccakChipError> {
+/// Proves the given permutations and nothing about which ones they are. Only
+/// the bound form below can be verified against a statement, so this pair
+/// exercises the chip in the tests.
+#[cfg(test)]
+fn prove_keccak_f(inputs: &[[u64; 25]]) -> Result<ChipProof, KeccakChipError> {
     let trace = keccak_f_trace(inputs)?;
     Ok(prove_chip(&KeccakAir {}, trace, &[]))
 }
 
 /// Verifies a Keccak-f chip proof.
-pub fn verify_keccak_f(proof: &ChipProof) -> Result<(), KeccakChipError> {
+#[cfg(test)]
+fn verify_keccak_f(proof: &ChipProof) -> Result<(), KeccakChipError> {
     verify_chip(&KeccakAir {}, proof, &[]).map_err(KeccakChipError::Rejected)
 }
 
@@ -400,7 +392,7 @@ mod tests {
         let mut trace = keccak_f_trace(&inputs).expect("trace");
         let column = p3_keccak_air::output_limb(0);
         let row = ROWS_PER_PERMUTATION - 1;
-        let width = COLUMNS;
+        let width = NUM_KECCAK_COLS;
         let cell = &mut trace.values[row * width + column];
         *cell += Goldilocks::new(1);
         let proof = std::panic::catch_unwind(|| prove_chip(&KeccakAir {}, trace, &[]));

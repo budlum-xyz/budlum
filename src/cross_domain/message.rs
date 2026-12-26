@@ -28,6 +28,12 @@ impl MessageKind {
         }
     }
 
+    /// Whether the kind is one the hub's bridge writes for its own transfers.
+    #[must_use]
+    pub const fn is_bridge(&self) -> bool {
+        !matches!(self, Self::Custom(_))
+    }
+
     #[must_use]
     pub fn as_bytes(&self) -> Vec<u8> {
         match self {
@@ -68,7 +74,7 @@ pub struct CrossDomainMessage {
     /// arbitrary messages (or pre-register a predictable lock id).
     ///
     /// IDENTITY: excluded - the key is the envelope that authenticates the
-    /// id, and [`CrossDomainMessage::verify_sender_signature_in`] requires it
+    /// id, and `CrossDomainMessage::verify_sender_signature_in` requires it
     /// to derive the `sender` the id already binds, so a different key
     /// under the same id proves control of nothing new.
     #[serde(default)]
@@ -91,11 +97,6 @@ pub struct CrossDomainMessage {
     #[serde(default)]
     pub source_quantum_class: Option<QuantumClass>,
 }
-
-/// The envelope version: the tag the message id is hashed under. Version 3
-/// added `source_quantum_class`.
-/// WIRING: cross-domain surface - the relayer/bridge doors that read it land with their wiring.
-pub const MESSAGE_ENVELOPE_VERSION: u8 = 3;
 
 /// The byte a class takes in the id and in the signed relay preimage:
 /// `0` for no class, `1` classical, `3` hash. `2` named the retired lattice
@@ -148,7 +149,6 @@ impl CrossDomainMessage {
     /// The message with the source domain's quantum class set and the id
     /// recomputed over it.
     #[must_use]
-    /// WIRING: cross-domain surface - the relayer/bridge doors that read it land with their wiring.
     pub fn with_source_quantum_class(mut self, class: Option<QuantumClass>) -> Self {
         self.source_quantum_class = class;
         self.message_id = self.calculate_message_id();
@@ -163,14 +163,63 @@ impl CrossDomainMessage {
         message
     }
 
+    /// Whether someone else than the bridge may bring this message in. The
+    /// bridge's kinds say that units moved, and the message root commits them:
+    /// only the bridge writes them, with the units.
+    ///
+    /// # Errors
+    ///
+    /// A kind of the bridge.
+    pub(crate) fn check_carried(&self) -> Result<(), String> {
+        if self.kind.is_bridge() {
+            return Err(format!(
+                "a {} message is the bridge's own; a carried message has a custom kind",
+                self.kind.name()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the hub may register this message at hub height `height`: the
+    /// message lives until `expiry_height`, a hub height no further ahead than
+    /// `MAX_MESSAGE_LIFETIME_BLOCKS`. Every door that registers a message
+    /// asks this.
+    ///
+    /// The expiry is what stops a second delivery. The registry forgets a
+    /// message some time after its expiry, and from then on only the expiry
+    /// tells an old proof from a new one; a message without one could be
+    /// delivered again and again. The source height says nothing here: it
+    /// counts the blocks of the source domain.
+    ///
+    /// # Errors
+    ///
+    /// No expiry, one that has passed, or one too far ahead.
+    pub(crate) fn check_live_at(&self, height: u64) -> Result<(), String> {
+        let expiry = self.expiry_height;
+        if expiry == 0 {
+            return Err("a cross-domain message needs an expiry, a hub height: without one it could be delivered again once the hub has forgotten it".into());
+        }
+        if height >= expiry {
+            return Err(format!(
+                "Cross-domain message expired (expiry={expiry}, current={height})"
+            ));
+        }
+        let ceiling = height.saturating_add(super::message_registry::MAX_MESSAGE_LIFETIME_BLOCKS);
+        if expiry > ceiling {
+            return Err(format!(
+                "Cross-domain message expiry {expiry} exceeds the lifetime ceiling {ceiling}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Signs [`CrossDomainMessage::message_id`] with the sender's Ed25519
     /// account key. The V4 derivation makes the key
     /// bytes the address itself, so the envelope is self-identifying.
     ///
-    /// WIRING: exposed for the sender side of the relayed-message door:
-    /// whoever originates a message signs the envelope here before the
-    /// chain verifies it; in-tree origination is chain-built, so tests
-    /// pin this half.
+    /// WIRING: library - the writer half of the envelope, for a relayer that
+    /// carries a message of its own. The chain only verifies it
+    /// (`register_relayed_on_state`).
     pub fn sign_sender_ed25519(&mut self, keypair: &crate::crypto::primitives::KeyPair) {
         self.sender_public_key = keypair.public_key_bytes().to_vec();
         self.sender_signature = keypair.sign(&self.message_id).to_vec();
@@ -187,19 +236,12 @@ impl CrossDomainMessage {
     ///
     /// A message naming what failed: missing envelope, a signer that is
     /// not the sender, or a signature that does not open.
-    /// WIRING: called by `register_relayed_on_state`, the body of the
-    /// `CrossDomainMessage` transaction, and by the relayer suite that asserts
-    /// an unsigned or wrongly signed message is refused.
-    /// Convenience: kept for the CLI and stateless tests; relayed chain ingress
-    /// calls [`Self::verify_sender_signature_in`].
     #[cfg(test)]
     pub fn verify_sender_signature(&self) -> Result<(), String> {
         self.verify_sender_signature_in(&crate::crypto::scheme::SchemeStatusRegistry::genesis())
     }
 
-    /// WIRING: wired into `register_relayed_on_state` so relayed cross-domain
-    /// messages consult the chain's live `SchemeStatusRegistry`.
-    pub fn verify_sender_signature_in(
+    pub(crate) fn verify_sender_signature_in(
         &self,
         scheme_registry: &crate::crypto::scheme::SchemeStatusRegistry,
     ) -> Result<(), String> {
@@ -245,7 +287,7 @@ impl CrossDomainMessage {
     }
 
     #[must_use]
-    pub fn calculate_message_id(&self) -> MessageId {
+    pub(crate) fn calculate_message_id(&self) -> MessageId {
         let kind = self.kind.as_bytes();
         // Presence is folded in through the shared
         // `presence_tagged` helper - `None` and `Some([0; 32])` used to
@@ -304,8 +346,9 @@ pub struct CrossDomainMessageParams {
 /// # Errors
 ///
 /// The message's own refusals: an id that does not match its fields, a message
-/// addressed to its own source domain, one that has already expired, and the
-/// registry's duplicate and size limits.
+/// addressed to its own source domain, one that is not live
+/// (`CrossDomainMessage::check_live_at`), and the registry's duplicate and
+/// size limits.
 pub fn register_cross_domain_on_state(
     state: &mut crate::core::account::AccountState,
     message: &CrossDomainMessage,
@@ -335,15 +378,7 @@ pub fn register_cross_domain_on_state(
             message.source_domain
         ));
     }
-    // Half-open live window `[source_height, expiry_height)` matching bridge
-    // mint, unlock, claim issuance, relay verification, and expiry sweeps.
-    let height = state.current_block_height;
-    if message.expiry_height > 0 && height >= message.expiry_height {
-        return Err(format!(
-            "Cross-domain message expired (expiry={}, current={height})",
-            message.expiry_height
-        ));
-    }
+    message.check_live_at(state.current_block_height)?;
     state.message_registry.insert(message.clone())
 }
 
@@ -415,43 +450,24 @@ pub fn register_relayed_cross_domain_on_state(
             message.source_domain
         ));
     }
-    if let Some(target_domain) = state.settlement.domains.get(message.target_domain) {
-        if target_domain.status != crate::domain::types::DomainStatus::Active {
-            return Err(format!(
-                "target domain {} is not active (status={:?})",
-                message.target_domain, target_domain.status
-            ));
-        }
-        if !target_domain.bridge_enabled {
-            return Err(format!(
-                "target domain {} is not bridge-enabled",
-                message.target_domain
-            ));
-        }
-    }
-    let max_horizon = state
-        .current_block_height
-        .saturating_add(super::message_registry::MAX_MESSAGE_LIFETIME_BLOCKS);
-    if message.expiry_height > max_horizon {
+    let target_domain = state
+        .settlement
+        .domains
+        .get(message.target_domain)
+        .ok_or_else(|| format!("unknown target domain {}", message.target_domain))?;
+    if target_domain.status != crate::domain::types::DomainStatus::Active {
         return Err(format!(
-            "relayed message expiry horizon {} exceeds maximum lifetime ceiling {max_horizon}",
-            message.expiry_height
+            "target domain {} is not active (status={:?})",
+            message.target_domain, target_domain.status
         ));
     }
-    if message.source_height > max_horizon {
+    if !target_domain.bridge_enabled {
         return Err(format!(
-            "relayed message source height {} exceeds maximum lifetime ceiling {max_horizon}",
-            message.source_height
+            "target domain {} is not bridge-enabled",
+            message.target_domain
         ));
     }
-    let derived = Some(
-        state
-            .settlement
-            .domains
-            .observed(message.source_domain)
-            .quantum_class()
-            .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&source_domain.kind)),
-    );
+    let derived = Some(state.settlement.domains.quantum_class(source_domain));
     if message.source_quantum_class != derived {
         return Err(format!(
             "relayed message carries source quantum class {:?}, the chain derives {:?} for source domain {}",
@@ -501,7 +517,7 @@ mod tests {
         assert_eq!(message_a.message_id, message_b.message_id);
         assert!(message_a.verify_id());
 
-        let mut tampered = message_a.clone();
+        let mut tampered = message_a;
         tampered.nonce += 1;
         assert!(!tampered.verify_id());
     }
@@ -558,7 +574,6 @@ mod tests {
             None,
             "the retired lattice code is refused"
         );
-        assert_eq!(MESSAGE_ENVELOPE_VERSION, 3);
     }
 
     /// A `None` correlation and a present one are
@@ -614,7 +629,7 @@ mod tests {
         state
             .settlement
             .domains
-            .register(crate::domain::plugin::default_domain(
+            .register(crate::domain::default_domain(
                 2,
                 crate::domain::ConsensusKind::PoW,
                 2000,
@@ -622,6 +637,17 @@ mod tests {
                 1,
             ))
             .expect("register domain 2");
+        state
+            .settlement
+            .domains
+            .register(crate::domain::default_domain(
+                3,
+                crate::domain::ConsensusKind::PoS,
+                3000,
+                "pos",
+                0,
+            ))
+            .expect("register domain 3");
         let mut facts = CryptoFacts::new();
         facts.record(ObservedScheme::Secp256k1);
         state.settlement.domains.record_observed(2, &facts);
@@ -763,7 +789,7 @@ mod tests {
     #[test]
     fn register_relayed_refuses_disabled_target_and_unbounded_horizon() {
         use crate::crypto::facts::QuantumClass;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::ConsensusKind;
 
         let mut state = crate::core::account::AccountState::new();
@@ -771,8 +797,10 @@ mod tests {
         let d10 = default_domain(10, ConsensusKind::PoS, 46010, "pos-checkpoint-v1", 1);
         let mut d20 = default_domain(20, ConsensusKind::PoS, 46020, "pos-checkpoint-v1", 1);
         d20.bridge_enabled = false;
-        state.settlement.domains.register(d10).unwrap();
-        state.settlement.domains.register(d20).unwrap();
+        let d30 = default_domain(30, ConsensusKind::PoS, 46030, "pos-checkpoint-v1", 1);
+        for row in [d10, d20, d30] {
+            state.settlement.domains.register(row).unwrap();
+        }
 
         let mut to_disabled = CrossDomainMessage::new(CrossDomainMessageParams {
             source_domain: 10,
@@ -792,9 +820,18 @@ mod tests {
             .expect_err("relayed message to bridge-disabled target domain must be refused");
         assert!(derr.contains("target domain"), "got: {derr}");
 
+        // A domain that is not in the registry (it never was, or it retired)
+        // would hold the message for ever.
+        let mut to_nobody = to_disabled;
+        to_nobody.target_domain = 99;
+        to_nobody.message_id = to_nobody.calculate_message_id();
+        let nobody = register_relayed_cross_domain_on_state(&mut state, &to_nobody)
+            .expect_err("a relayed message names a registered target");
+        assert!(nobody.contains("unknown target domain 99"), "got: {nobody}");
+
         let mut far_horizon = CrossDomainMessage::new(CrossDomainMessageParams {
             source_domain: 10,
-            target_domain: 99,
+            target_domain: 30,
             source_height: 50,
             event_index: 1,
             nonce: 2,
@@ -804,13 +841,10 @@ mod tests {
             kind: MessageKind::Custom(b"relayed".to_vec()),
             expiry_height: u64::MAX - 1,
         });
-        far_horizon.source_quantum_class = Some(QuantumClass::Hash);
+        far_horizon.source_quantum_class = Some(QuantumClass::Classical);
         far_horizon.message_id = far_horizon.calculate_message_id();
         let herr = register_relayed_cross_domain_on_state(&mut state, &far_horizon)
             .expect_err("relayed message with immortal expiry horizon must be refused");
-        assert!(
-            herr.contains("lifetime") || herr.contains("horizon") || herr.contains("expiry"),
-            "got: {herr}"
-        );
+        assert!(herr.contains("lifetime ceiling"), "got: {herr}");
     }
 }

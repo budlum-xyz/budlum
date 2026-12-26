@@ -77,14 +77,14 @@ pub enum RegistryError {
     InvalidVersionPolicy,
     #[error("the prover {0} is already leaving; its unbonding window is running")]
     UnbondAlreadyAnnounced(String),
+    #[error("the prover {0} is leaving and carries no new evidence")]
+    ProverLeaving(String),
     #[error("the prover {0} has not begun to leave, so there is nothing to withdraw")]
     NoUnbondPending(String),
     #[error("a bond that began to leave at epoch {began} stays slashable until epoch {matures}")]
     UnbondingWindowOpen { began: u64, matures: u64 },
-    #[error("a bond cannot leave while a quorum round of this domain is open or disputed")]
+    #[error("a bond cannot be withdrawn while a quorum round its prover answered is open")]
     OpenRoundBlocksExit,
-    #[error("a bond cannot leave while the domain is {state}")]
-    StateBlocksExit { state: String },
     #[error("the retirement reason cannot be empty or whitespace")]
     RetireReasonEmpty,
     #[error("the retirement reason is {len} bytes; the limit is {max}")]
@@ -224,9 +224,8 @@ impl ExternalDomainRegistry {
         self.domains.get(key)
     }
 
-    /// Mutable registration handle for intake policy transitions (such as
-    /// withdrawing pre-policy single-prover attestations when a quorum policy
-    /// is installed).
+    /// Mutable registration handle for intake policy transitions and
+    /// for the facts the intake writes beside an accepted attestation.
     pub fn domain_mut(&mut self, key: &DomainKey) -> Option<&mut DomainRegistration> {
         self.domains.get_mut(key)
     }
@@ -243,6 +242,61 @@ impl ExternalDomainRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty()
+    }
+
+    /// What a new domain owes besides a passed exam: a name nobody holds, a
+    /// version policy that fits the adapter and the sample, and the bond.
+    /// Asked before the exam, which costs a verification per probe.
+    pub(crate) fn check_seat(
+        &self,
+        network: &str,
+        descriptor: &AdapterDescriptor,
+        economics: &DomainEconomics,
+        versions: &VersionPolicy,
+        evidence_version: u32,
+        bond_atoms: u128,
+    ) -> Result<DomainKey, RegistryError> {
+        if network.is_empty() {
+            return Err(RegistryError::EmptyNetwork);
+        }
+        if versions.adapter != descriptor.id {
+            return Err(RegistryError::DescriptorMismatch {
+                expected: hex(&descriptor.id.0),
+                found: hex(&versions.adapter.0),
+            });
+        }
+        if !versions.is_consistent() {
+            return Err(RegistryError::InvalidVersionPolicy);
+        }
+        if !descriptor
+            .accepted_evidence_versions
+            .contains(&evidence_version)
+            || versions.window(evidence_version).is_none()
+        {
+            return Err(RegistryError::AdmissionEvidenceVersionMismatch {
+                version: evidence_version,
+            });
+        }
+        let required = economics.required_bond_atoms();
+        if bond_atoms < required {
+            return Err(RegistryError::InsufficientBond {
+                posted: bond_atoms,
+                required,
+            });
+        }
+        let domain = DomainKey::from_parts(&descriptor.id, network);
+        // A retired domain whose last bond was paid out holds its name no
+        // longer. The name is the external chain's own: kept for ever, one
+        // account that registered a chain and retired it would have shut
+        // everybody else out of that chain, at the price of a wait.
+        let is_taken = self
+            .domains
+            .get(&domain)
+            .is_some_and(|reg| reg.record.state != DomainState::Retired || !reg.provers.is_empty());
+        if is_taken {
+            return Err(RegistryError::AlreadyRegistered(hex(domain.as_bytes())));
+        }
+        Ok(domain)
     }
 
     /// Registers a domain. Permissionless: the only requirements are a bond
@@ -266,9 +320,6 @@ impl ExternalDomainRegistry {
         bond_atoms: u128,
         poster: Address,
     ) -> Result<DomainKey, RegistryError> {
-        if network.is_empty() {
-            return Err(RegistryError::EmptyNetwork);
-        }
         if !admission.admitted
             || !admission.golden_verified
             || admission.total() == 0
@@ -281,43 +332,42 @@ impl ExternalDomainRegistry {
                 total: admission.total(),
             });
         }
-        if versions.adapter != descriptor.id {
-            return Err(RegistryError::DescriptorMismatch {
-                expected: hex(&descriptor.id.0),
-                found: hex(&versions.adapter.0),
-            });
-        }
-        if !versions.is_consistent() {
-            return Err(RegistryError::InvalidVersionPolicy);
-        }
         if admission.adapter_version != descriptor.adapter_version {
             return Err(RegistryError::AdmissionAdapterVersionMismatch {
                 expected: descriptor.adapter_version,
                 found: admission.adapter_version,
             });
         }
-        if !descriptor
-            .accepted_evidence_versions
-            .contains(&admission.evidence_version)
-            || versions.window(admission.evidence_version).is_none()
-        {
-            return Err(RegistryError::AdmissionEvidenceVersionMismatch {
-                version: admission.evidence_version,
-            });
-        }
-        let required = economics.required_bond_atoms();
-        if bond_atoms < required {
-            return Err(RegistryError::InsufficientBond {
-                posted: bond_atoms,
-                required,
-            });
-        }
+        let domain = self.check_seat(
+            network,
+            &descriptor,
+            &economics,
+            &versions,
+            admission.evidence_version,
+            bond_atoms,
+        )?;
 
-        let domain = DomainKey::from_parts(&descriptor.id, network);
-        if self.domains.contains_key(&domain) {
-            return Err(RegistryError::AlreadyRegistered(hex(domain.as_bytes())));
-        }
-
+        // What a retired registration of the chain leaves behind: its history,
+        // where the faults judged already are (a fault proof stays valid, and
+        // would freeze the new domain with an old offence), and the schemes it
+        // was seen to use. Its attestations go, since no bond answers for them.
+        let (mut history, crypto_facts, from) = match self.domains.remove(&domain) {
+            Some(retired) => (
+                retired.record.history,
+                retired.record.crypto_facts,
+                DomainState::Retired,
+            ),
+            None => (Vec::new(), CryptoFacts::new(), DomainState::Registered),
+        };
+        history.push(StateEvent {
+            at_height: self.height,
+            from,
+            to: DomainState::Admitted,
+            reason: format!(
+                "admitted with {} probes, bond {bond_atoms}",
+                admission.total()
+            ),
+        });
         let record = DomainRecord {
             domain,
             descriptor: descriptor.clone(),
@@ -325,22 +375,14 @@ impl ExternalDomainRegistry {
             bond_atoms,
             bond_posters: 1,
             evidence_forks: 0,
-            accepted_evidence_versions: descriptor.accepted_evidence_versions.clone(),
+            accepted_evidence_versions: descriptor.accepted_evidence_versions,
             attestations_accepted: 0,
             attestations_refused: 0,
             last_accepted_height: None,
             last_verified_at: None,
             last_backing: None,
-            crypto_facts: CryptoFacts::new(),
-            history: vec![StateEvent {
-                at_height: self.height,
-                from: DomainState::Registered,
-                to: DomainState::Admitted,
-                reason: format!(
-                    "admitted with {} probes, bond {bond_atoms}",
-                    admission.total()
-                ),
-            }],
+            crypto_facts,
+            history,
         };
 
         let mut provers = BTreeMap::new();
@@ -457,15 +499,15 @@ impl ExternalDomainRegistry {
                 found: admission.adapter_version,
             });
         }
-        let version_live = reg
+        // The sample is the one the domain registered with. A fork ends its
+        // format for new evidence, and the adapter still has to verify it: asked
+        // for a format without an end, no domain came back once it had forked.
+        let version_known = reg
             .record
             .accepted_evidence_versions
             .contains(&admission.evidence_version)
-            && reg
-                .versions
-                .window(admission.evidence_version)
-                .is_some_and(|w| w.sunset_height.is_none());
-        if !version_live {
+            && reg.versions.window(admission.evidence_version).is_some();
+        if !version_known {
             return Err(RegistryError::AdmissionEvidenceVersionMismatch {
                 version: admission.evidence_version,
             });
@@ -600,7 +642,7 @@ impl ExternalDomainRegistry {
             prover_bond.as_ref(),
             evidence,
             policy,
-            false,
+            BookedSlot::Taken,
         );
 
         match refusal {
@@ -684,7 +726,7 @@ impl ExternalDomainRegistry {
             prover_bond.as_ref(),
             evidence,
             policy,
-            false,
+            BookedSlot::Confirmable,
         )
         .map(|(attestation, _observed)| attestation)
     }
@@ -722,7 +764,7 @@ impl ExternalDomainRegistry {
             prover_bond.as_ref(),
             evidence,
             policy,
-            true,
+            BookedSlot::Readable,
         )
         .map(|(attestation, _observed)| attestation)
     }
@@ -764,15 +806,25 @@ impl ExternalDomainRegistry {
                 .values()
                 .flat_map(|b| &b.slashings)
                 .any(|s| s.evidence_digest == attestation.evidence_digest);
-        if reg.attestations.contains_key(&slot) || was_slashed {
+        // What one prover carried before the domain asked for a quorum stands
+        // in the book, and its carrier goes on answering for it: the quorum
+        // confirms it and does not replace it.
+        let standing = reg.attestations.get(&slot);
+        let confirms = standing.is_some_and(|carried| {
+            carried.commits_same_roots(attestation)
+                && !reg.is_quorum_decided(slot.0, slot.1, &attestation.state_root)
+        });
+        if (standing.is_some() && !confirms) || was_slashed {
             return Err(RegistryError::DuplicateAttestation {
                 height: attestation.height,
                 version: attestation.evidence_version,
             });
         }
-        reg.attestations.insert(slot, attestation.clone());
-        reg.attestation_provers
-            .insert(attestation.evidence_digest, submitter);
+        if !confirms {
+            reg.attestations.insert(slot, attestation.clone());
+            reg.attestation_provers
+                .insert(attestation.evidence_digest, submitter);
+        }
         reg.attestation_provers.insert(
             quorum_decided_marker(
                 attestation.height,
@@ -828,6 +880,13 @@ impl ExternalDomainRegistry {
         let Some(reg) = self.domains.get_mut(domain) else {
             return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
         };
+        // A retired domain has nothing to carry, and a bond posted on it would
+        // keep the name of its chain taken.
+        if reg.record.state == DomainState::Retired {
+            return Err(RegistryError::NotServing {
+                state: reg.record.state.as_str().to_string(),
+            });
+        }
         let required = reg.economics.required_bond_atoms();
         if bond_atoms < required {
             return Err(RegistryError::InsufficientBond {
@@ -863,26 +922,24 @@ impl ExternalDomainRegistry {
     ///
     /// Nothing is released here: the bond stays escrowed and slashable for the
     /// unbonding window, and [`Self::withdraw_bond`] hands it back afterwards.
-    /// The exit runs through the same door as attestations: a domain that does
-    /// not serve (faulted, quantum-isolated, retired, not yet admitted) refuses
-    /// it, and so does an open or disputed quorum round, which the intake that
-    /// owns the rounds reports as `rounds_blocking`.
+    /// From `epoch` on the prover carries no new evidence, so the window covers
+    /// everything it ever carried. That is what a dispute needs of the bond,
+    /// and no state of the domain asks for more: a faulted domain returns only
+    /// when its registrant readmits it, and an isolated one only by a vote, so
+    /// an exit that waited for either might wait for ever.
     ///
     /// # Errors
     ///
-    /// Unknown domain or prover, an exit already under way, a domain that
-    /// does not serve, or a blocking round.
+    /// Unknown domain or prover, or an exit already under way.
     pub fn request_unbond(
         &mut self,
         domain: &DomainKey,
         prover: Address,
         epoch: u64,
-        rounds_blocking: bool,
     ) -> Result<u64, RegistryError> {
         let Some(reg) = self.domains.get_mut(domain) else {
             return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
         };
-        let state = reg.record.state;
         let Some(bond) = reg.provers.get_mut(&prover) else {
             return Err(RegistryError::UnknownProver(hex(prover.as_bytes())));
         };
@@ -890,14 +947,6 @@ impl ExternalDomainRegistry {
             return Err(RegistryError::UnbondAlreadyAnnounced(
                 hex(prover.as_bytes()),
             ));
-        }
-        if !state.serves() {
-            return Err(RegistryError::StateBlocksExit {
-                state: state.as_str().to_string(),
-            });
-        }
-        if rounds_blocking {
-            return Err(RegistryError::OpenRoundBlocksExit);
         }
         bond.unbonding_epoch = Some(epoch);
         Ok(epoch)
@@ -907,45 +956,39 @@ impl ExternalDomainRegistry {
     /// `window_epochs`, and removes it from the domain's prover table.
     ///
     /// Returns the live atoms (posted minus slashed) the caller must hand
-    /// back from escrow. A domain that serves releases a bond whose exit was
-    /// announced; a retired domain releases every bond, its exit having begun
-    /// at retirement. A faulted or quantum-isolated domain releases nothing:
-    /// a withdrawal during a live dispute is the escape the dispute is about.
+    /// back from escrow. The state of the domain does not matter: a
+    /// contradiction is heard in every state, and it had the whole window to
+    /// be brought. `awaits_decision` says that a round the prover answered is
+    /// still open, which lasts no longer than a round is kept.
     ///
     /// # Errors
     ///
-    /// Unknown domain or prover, no exit under way, a window still open, a
-    /// blocking domain state, or a blocking round.
+    /// Unknown domain or prover, no exit under way, a window still open, or
+    /// an answer that still waits for its round.
     pub fn withdraw_bond(
         &mut self,
         domain: &DomainKey,
         prover: Address,
         epoch: u64,
         window_epochs: u64,
-        rounds_blocking: bool,
+        awaits_decision: bool,
     ) -> Result<u128, RegistryError> {
         let Some(reg) = self.domains.get_mut(domain) else {
             return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
         };
-        let state = reg.record.state;
         let Some(bond) = reg.provers.get(&prover) else {
             return Err(RegistryError::UnknownProver(hex(prover.as_bytes())));
         };
         let Some(began) = bond.unbonding_epoch else {
             return Err(RegistryError::NoUnbondPending(hex(prover.as_bytes())));
         };
-        if !(state.serves() || state == DomainState::Retired) {
-            return Err(RegistryError::StateBlocksExit {
-                state: state.as_str().to_string(),
-            });
-        }
         if !bond.unbonding_matured(epoch, window_epochs) {
             return Err(RegistryError::UnbondingWindowOpen {
                 began,
                 matures: began.saturating_add(window_epochs),
             });
         }
-        if rounds_blocking {
+        if awaits_decision {
             return Err(RegistryError::OpenRoundBlocksExit);
         }
         let freed = reg
@@ -956,18 +999,36 @@ impl ExternalDomainRegistry {
         Ok(freed)
     }
 
-    /// Retires a serving domain at its registrant's request, at `epoch`.
+    /// The bonds of retired domains whose window has passed at `epoch`.
+    pub(crate) fn matured_retired_bonds(
+        &self,
+        epoch: u64,
+        window_epochs: u64,
+    ) -> Vec<(DomainKey, Address, u128)> {
+        self.domains
+            .iter()
+            .filter(|(_, reg)| reg.record.state == DomainState::Retired)
+            .flat_map(|(key, reg)| reg.provers.values().map(move |bond| (*key, bond)))
+            .filter(|(_, bond)| bond.unbonding_matured(epoch, window_epochs))
+            .map(|(key, bond)| (key, bond.prover, bond.live_atoms()))
+            .collect()
+    }
+
+    /// Retires a domain at its registrant's request, at `epoch`.
     ///
-    /// Terminal: the domain never serves again, and the transition is kept in
-    /// its history. Every bond that was not already leaving begins its exit
+    /// Terminal for this registration: it never serves again, and the
+    /// transition is kept in its history. Once every bond is paid out anybody
+    /// may register the chain anew. Every bond that was not already leaving begins its exit
     /// at `epoch`, so the registrant's bond (and every prover's) comes back
-    /// only once the unbonding window after retirement has passed. Moves no
-    /// atoms. The caller checks that the sender is the registrant.
+    /// only once the unbonding window after retirement has passed. A faulted
+    /// or isolated domain retires too, and that is no way out of a dispute:
+    /// its bonds answer for the window like any other. Moves no atoms. The
+    /// caller checks that the sender is the registrant.
     ///
     /// # Errors
     ///
-    /// The two reason checks, an unknown domain, or a domain that does not
-    /// serve: a faulted domain cannot retire its way out of a dispute.
+    /// The two reason checks, an unknown domain, or a domain that is retired
+    /// already.
     pub fn retire(
         &mut self,
         domain: &DomainKey,
@@ -988,7 +1049,7 @@ impl ExternalDomainRegistry {
             return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
         };
         let from = reg.record.state;
-        if !from.serves() {
+        if from == DomainState::Retired {
             return Err(RegistryError::NotServing {
                 state: from.as_str().to_string(),
             });
@@ -1046,7 +1107,7 @@ impl ExternalDomainRegistry {
         prover: Option<&ProverBond>,
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
-        allow_decided_slot: bool,
+        booked: BookedSlot,
     ) -> Result<(FinalityAttestation, CryptoFacts), RegistryError> {
         // 1. The adapter must be the one this domain is bound to. Without this
         //    an adapter could be swapped under a domain that already has a
@@ -1088,11 +1149,23 @@ impl ExternalDomainRegistry {
         );
         if self.domains.get(&domain).is_some_and(|reg| {
             reg.attestation_provers.contains_key(&claim_tombstone)
-                || (!allow_decided_slot
-                    && (reg
-                        .attestations
-                        .contains_key(&(evidence.declared_height, evidence.evidence_version))
-                        || reg.attestation_provers.contains_key(&evidence.digest())))
+                || match booked {
+                    BookedSlot::Readable => false,
+                    BookedSlot::Confirmable
+                        if reg.awaits_quorum(
+                            evidence.declared_height,
+                            evidence.evidence_version,
+                            &evidence.declared_root,
+                        ) =>
+                    {
+                        false
+                    }
+                    BookedSlot::Taken | BookedSlot::Confirmable => {
+                        reg.attestations
+                            .contains_key(&(evidence.declared_height, evidence.evidence_version))
+                            || reg.attestation_provers.contains_key(&evidence.digest())
+                    }
+                }
         }) {
             return Err(RegistryError::DuplicateAttestation {
                 height: evidence.declared_height,
@@ -1119,6 +1192,13 @@ impl ExternalDomainRegistry {
             return Err(RegistryError::ProverUnderbonded {
                 live: bond.live_atoms(),
             });
+        }
+        // What a leaving prover carried on its last day would outlive the
+        // bond that answers for it.
+        if bond.unbonding_epoch.is_some() {
+            return Err(RegistryError::ProverLeaving(hex(evidence
+                .submitter
+                .as_bytes())));
         }
 
         // 6. The adapter itself.
@@ -1232,16 +1312,13 @@ impl ExternalDomainRegistry {
                 found: hex(prover.as_bytes()),
             });
         }
-        let Some(bond) = reg.provers.get_mut(&prover) else {
-            return Err(RegistryError::UnknownProver(hex(prover.as_bytes())));
-        };
         // One piece of evidence is one offence: repeating the call would
         // drain the bond for the same attestation.
-        if bond
-            .slashings
-            .iter()
-            .any(|slashing| slashing.evidence_digest == evidence_digest)
-        {
+        if reg.provers.get(&prover).is_some_and(|bond| {
+            bond.slashings
+                .iter()
+                .any(|slashing| slashing.evidence_digest == evidence_digest)
+        }) {
             return Err(RegistryError::AlreadySlashed {
                 evidence: hex(&evidence_digest),
             });
@@ -1251,9 +1328,19 @@ impl ExternalDomainRegistry {
                 field: "evidence_digest",
             }));
         }
-        let penalty = reg.economics.penalty_for(value_atoms, bond.live_atoms());
-        let reward = reg.economics.challenge.for_slash(penalty);
-        let taken = bond.slash(height, evidence_digest, penalty, challenger, reward);
+        // A carrier that served its window and left has nothing to lose here.
+        // Its claim is false all the same, and it goes from the book.
+        let (taken, reward) = match reg.provers.get_mut(&prover) {
+            Some(bond) => {
+                let penalty = reg.economics.penalty_for(value_atoms, bond.live_atoms());
+                let reward = reg.economics.challenge.for_slash(penalty);
+                (
+                    bond.slash(height, evidence_digest, penalty, challenger, reward),
+                    reward,
+                )
+            }
+            None => (0, 0),
+        };
         // The bond record clamps the reward it *records* to what the slash
         // actually took; the value handed back to the caller has to be the same
         // one, or the escrow seam refuses a reward larger than the slash - and
@@ -1267,14 +1354,22 @@ impl ExternalDomainRegistry {
         // `attestation_provers` so no second prover can replay the contradicted
         // claim under a fresh carrier digest while still letting an honest root
         // claim the freed `(height, version)` slot.
-        let tombstones: Vec<[u8; 32]> = reg
+        // What the withdrawn claim said of its parent goes with it: left
+        // behind, it would go on calling the slot below superseded.
+        let withdrawn: Vec<((u64, u32), [u8; 32])> = reg
             .attestations
-            .values()
-            .filter(|a| a.evidence_digest == evidence_digest)
-            .map(|a| slashed_claim_tombstone(a.height, a.evidence_version, &a.state_root))
+            .iter()
+            .filter(|(_, a)| a.evidence_digest == evidence_digest)
+            .map(|(slot, a)| {
+                (
+                    *slot,
+                    slashed_claim_tombstone(a.height, a.evidence_version, &a.state_root),
+                )
+            })
             .collect();
-        for ts in tombstones {
-            reg.attestation_provers.insert(ts, Address::zero());
+        for (slot, tombstone) in withdrawn {
+            reg.attestation_provers.insert(tombstone, Address::zero());
+            reg.attested_parents.remove(&slot);
         }
         reg.attestations
             .retain(|_, a| a.evidence_digest != evidence_digest);
@@ -1373,13 +1468,22 @@ impl ExternalDomainRegistry {
 }
 
 impl DomainRegistration {
-    fn sync_record_bond_facts(&mut self) {
+    pub(super) fn sync_record_bond_facts(&mut self) {
         self.record.bond_atoms = self
             .provers
             .values()
             .fold(0u128, |acc, b| acc.saturating_add(b.live_atoms()));
         self.record.bond_posters =
             self.provers.values().filter(|b| b.live_atoms() > 0).count() as u64;
+    }
+
+    /// Whether the slot holds `state_root` on the word of one prover, with no
+    /// quorum behind it.
+    fn awaits_quorum(&self, height: u64, version: u32, state_root: &[u8; 32]) -> bool {
+        self.attestations
+            .get(&(height, version))
+            .is_some_and(|att| &att.state_root == state_root)
+            && !self.is_quorum_decided(height, version, state_root)
     }
 
     /// Returns `true` iff `(height, version, state_root)` is currently in the
@@ -1393,6 +1497,18 @@ impl DomainRegistration {
                 .attestation_provers
                 .contains_key(&quorum_decided_marker(height, version, state_root))
     }
+}
+
+/// What an attestation already in the book means to an evidence check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BookedSlot {
+    /// The slot is taken, whatever stands in it.
+    Taken,
+    /// A vote in a quorum round: a slot one prover filled before the domain
+    /// asked for a quorum still takes votes for the same root.
+    Confirmable,
+    /// A read of the evidence against the book: nothing is written.
+    Readable,
 }
 
 fn quorum_decided_marker(height: u64, version: u32, state_root: &[u8; 32]) -> [u8; 32] {
@@ -1575,14 +1691,14 @@ mod tests {
             registry.withdraw_bond(&key, prover, 0, 100, false),
             Err(RegistryError::NoUnbondPending(hex(prover.as_bytes())))
         );
-        assert_eq!(registry.request_unbond(&key, prover, 5, false), Ok(5));
+        assert_eq!(registry.request_unbond(&key, prover, 5), Ok(5));
         assert_eq!(
             registry.domain(&key).expect("domain").record.bond_atoms,
             posted,
             "starting an exit releases nothing"
         );
         assert_eq!(
-            registry.request_unbond(&key, prover, 6, false),
+            registry.request_unbond(&key, prover, 6),
             Err(RegistryError::UnbondAlreadyAnnounced(
                 hex(prover.as_bytes())
             ))
@@ -1614,41 +1730,109 @@ mod tests {
         assert_eq!(reg.record.bond_atoms, 0);
     }
 
+    /// Only a registrant ends a fault and only a vote ends an isolation, so a
+    /// bond that waited for either could wait for ever. The window is what a
+    /// dispute gets, in every state of the domain.
     #[test]
-    fn a_faulted_domain_or_an_open_round_refuses_the_bond_exit() {
-        let (mut registry, key, _) = registered();
+    fn no_state_of_the_domain_holds_a_bond_past_its_window() {
         let prover = Address::from([7u8; 32]);
-        assert_eq!(
-            registry.request_unbond(&key, prover, 0, true),
-            Err(RegistryError::OpenRoundBlocksExit)
-        );
+        for state in [
+            DomainState::Registered,
+            DomainState::Admitted,
+            DomainState::Active,
+            DomainState::Faulted,
+            DomainState::QuantumIsolated,
+        ] {
+            let (mut registry, key, att) = registered();
+            registry.domain_mut(&key).expect("domain").record.state = state;
+            assert_eq!(registry.request_unbond(&key, prover, 3), Ok(3), "{state:?}");
+            assert!(matches!(
+                registry.withdraw_bond(&key, prover, 102, 100, false),
+                Err(RegistryError::UnbondingWindowOpen { .. })
+            ));
+            let mut challenged = registry.clone();
+            let (taken, _) = challenged
+                .slash(
+                    &key,
+                    prover,
+                    att.evidence_digest,
+                    50,
+                    Address::from([9u8; 32]),
+                )
+                .expect("a leaving bond answers in every state");
+            assert!(taken > 0, "{state:?}");
+            assert!(registry
+                .withdraw_bond(&key, prover, 103, 100, false)
+                .is_ok_and(|freed| freed > 0));
+        }
+        let (mut registry, key, _) = registered();
         assert!(matches!(
-            registry.request_unbond(&key, Address::from([3u8; 32]), 0, false),
+            registry.request_unbond(&key, Address::from([3u8; 32]), 0),
             Err(RegistryError::UnknownProver(_))
         ));
-        registry
-            .request_unbond(&key, prover, 0, false)
-            .expect("exit");
+        registry.request_unbond(&key, prover, 0).expect("exit");
         assert_eq!(
             registry.withdraw_bond(&key, prover, 500, 100, true),
             Err(RegistryError::OpenRoundBlocksExit)
         );
-        registry.mark_faulted(&key, "dispute").expect("fault");
-        assert_eq!(
-            registry.withdraw_bond(&key, prover, 500, 100, false),
-            Err(RegistryError::StateBlocksExit {
-                state: "faulted".to_string()
-            }),
-            "a matured exit still waits out a live dispute"
-        );
+    }
+
+    /// A prover that has begun to leave carries nothing new: its window would
+    /// not cover what it brought on the last day.
+    #[test]
+    fn a_leaving_prover_carries_no_new_evidence() {
         let (mut registry, key, _) = registered();
-        registry.mark_faulted(&key, "dispute").expect("fault");
+        let prover = Address::from([7u8; 32]);
+        let reg = registry.domain(&key).expect("domain");
+        let bond = reg.provers[&prover].clone();
+        let mut evidence = Fix.golden_evidence().expect("the fixture has golden");
+        evidence.submitter = prover;
+        let policy = VerificationPolicy::strict(10);
+        let carried = |registry: &ExternalDomainRegistry, bond: &ProverBond| {
+            let reg = registry.domain(&key).expect("domain");
+            registry.check(
+                &Fix,
+                &reg.record.descriptor,
+                &reg.versions,
+                &reg.economics,
+                Some(bond),
+                &evidence,
+                &policy,
+                BookedSlot::Readable,
+            )
+        };
+        carried(&registry, &bond).expect("a standing prover carries it");
+        registry.request_unbond(&key, prover, 4).expect("exit");
+        let leaving = registry.domain(&key).expect("domain").provers[&prover].clone();
         assert_eq!(
-            registry.request_unbond(&key, prover, 0, false),
-            Err(RegistryError::StateBlocksExit {
-                state: "faulted".to_string()
-            })
+            carried(&registry, &leaving).expect_err("a leaving prover is refused"),
+            RegistryError::ProverLeaving(hex(prover.as_bytes()))
         );
+    }
+
+    /// A claim proven false after its carrier left takes no bond, and still
+    /// goes from the book.
+    #[test]
+    fn a_false_claim_leaves_the_book_when_its_carrier_is_gone() {
+        let (mut registry, key, att) = registered();
+        let prover = Address::from([7u8; 32]);
+        registry.request_unbond(&key, prover, 0).expect("exit");
+        registry
+            .withdraw_bond(&key, prover, 100, 100, false)
+            .expect("the window has passed");
+        let refute = |registry: &mut ExternalDomainRegistry| {
+            registry.slash(
+                &key,
+                prover,
+                att.evidence_digest,
+                50,
+                Address::from([9u8; 32]),
+            )
+        };
+        assert_eq!(refute(&mut registry), Ok((0, 0)));
+        let reg = registry.domain(&key).expect("domain");
+        assert!(reg.attestations.is_empty());
+        assert!(refute(&mut registry).is_err(), "once is enough");
     }
 
     #[test]
@@ -1677,7 +1861,7 @@ mod tests {
             Err(RegistryError::NotServing { .. })
         ));
         assert!(matches!(
-            registry.request_unbond(&key, prover, 11, false),
+            registry.request_unbond(&key, prover, 11),
             Err(RegistryError::UnbondAlreadyAnnounced(_))
         ));
         assert!(matches!(
@@ -1688,15 +1872,14 @@ mod tests {
             .withdraw_bond(&key, prover, 110, 100, false)
             .is_ok());
 
+        // Retiring out of a dispute starts the window and nothing more.
         let (mut registry, key, _) = registered();
         registry.mark_faulted(&key, "dispute").expect("fault");
-        assert!(
-            matches!(
-                registry.retire(&key, "leaving", 0),
-                Err(RegistryError::NotServing { .. })
-            ),
-            "a faulted domain cannot retire its way out of a dispute"
-        );
+        registry.retire(&key, "leaving", 0).expect("it retires");
+        assert!(matches!(
+            registry.withdraw_bond(&key, prover, 99, 100, false),
+            Err(RegistryError::UnbondingWindowOpen { .. })
+        ));
     }
 
     #[test]
@@ -2024,9 +2207,12 @@ mod tests {
                 .get_mut(&slot)
                 .expect("slot")
                 .attested_block_hash = Some([0xA1; 32]);
-            let mut next = att.clone();
+            let mut next = att;
             next.height += 1;
             next.attested_block_hash = Some([0xB2; 32]);
+            next.evidence_digest = [0xD1; 32];
+            reg.attestation_provers
+                .insert([0xD1; 32], Address::from([7; 32]));
             reg.attestations.insert(next_slot, next);
             reg.attested_parents.insert(next_slot, [0xA1; 32]);
         }
@@ -2048,6 +2234,20 @@ mod tests {
             }
         );
         assert_eq!(reg.contradicted_slots().len(), 1);
+        // A slashed successor stops speaking about the slot below it.
+        let mut slashed = registry.clone();
+        slashed
+            .slash(
+                &key,
+                Address::from([7; 32]),
+                [0xD1; 32],
+                1,
+                Address::from([8; 32]),
+            )
+            .expect("the successor's claim is withdrawn");
+        let after = slashed.domain(&key).expect("domain");
+        assert_eq!(after.slot_status(slot.0, slot.1), SlotStatus::Live);
+        let reg = registry.domain(&key).expect("domain");
         assert_eq!(reg.slot_status(next_slot.0, next_slot.1), SlotStatus::Live);
 
         registry
@@ -2134,7 +2334,7 @@ mod tests {
             Some(50)
         );
 
-        let mut h10 = att.clone();
+        let mut h10 = att;
         h10.height = 10;
         h10.evidence_digest = [0x10; 32];
         registry

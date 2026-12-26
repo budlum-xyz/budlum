@@ -3,7 +3,9 @@
 //! The measure is the protobuf `encoded_len` of the body and of the witness section, never the
 //! JSON length. The body budget is 1,000,000 bytes and the witness budget 2,000,000 bytes; the
 //! propagation measurement tunes the witness budget, so it is a constant here and not
-//! a consensus fact before then.
+//! a consensus fact before then. The raw annex of stamped transactions (the signatures a
+//! stamp proof replaces in the lean block) has its own budget of 4,000,000 bytes, apart
+//! from both, so a block carries at most [`MAX_STAMPED_TX_PER_BLOCK`] stamped transactions.
 
 /// The body budget in bytes (transactions, evidence, headers).
 /// WIRING: read through `BlockBudget`, which the block door in `chain::blockchain` charges.
@@ -12,6 +14,14 @@ pub const BODY_BUDGET_BYTES: usize = 1_000_000;
 /// The witness budget in bytes (transaction witnesses and the lock record).
 /// WIRING: read through `BlockBudget`, which the block door in `chain::blockchain` charges.
 pub const WITNESS_BUDGET_BYTES: usize = 2_000_000;
+
+/// The annex budget in bytes: the raw signatures of the stamped transactions,
+/// which the lean block replaces with a proof and the annex keeps.
+pub(crate) const ANNEX_BUDGET_BYTES: usize = 4_000_000;
+
+/// The most stamped transactions one block carries (the annex budget over
+/// the raw witness of one stamped transaction, rounded down).
+pub const MAX_STAMPED_TX_PER_BLOCK: usize = 864;
 
 /// The largest single transaction, in binary bytes.
 pub const MAX_TX_BYTES: usize = 160 * 1024;
@@ -24,6 +34,8 @@ pub enum Section {
     Body,
     /// The witness section.
     Witness,
+    /// The raw annex of the stamped transactions.
+    Annex,
 }
 
 /// Why an item was refused.
@@ -41,6 +53,7 @@ pub enum BudgetError {
 pub struct BlockBudget {
     body: usize,
     witness: usize,
+    annex: usize,
 }
 
 impl BlockBudget {
@@ -56,6 +69,7 @@ impl BlockBudget {
         match section {
             Section::Body => self.body,
             Section::Witness => self.witness,
+            Section::Annex => self.annex,
         }
     }
 
@@ -69,6 +83,7 @@ impl BlockBudget {
         let (used, limit) = match section {
             Section::Body => (&mut self.body, BODY_BUDGET_BYTES),
             Section::Witness => (&mut self.witness, WITNESS_BUDGET_BYTES),
+            Section::Annex => (&mut self.annex, ANNEX_BUDGET_BYTES),
         };
         let next = used
             .checked_add(bytes)
@@ -130,6 +145,29 @@ mod tests {
         assert_eq!(
             b.charge(Section::Body, 1),
             Err(BudgetError::OverBudget(Section::Body))
+        );
+    }
+
+    #[test]
+    fn the_annex_budget_stands_apart_and_holds_864_stamped_transactions() {
+        let mut b = BlockBudget::new();
+        b.charge(Section::Witness, WITNESS_BUDGET_BYTES)
+            .expect("the witness section is full");
+        b.charge(Section::Annex, ANNEX_BUDGET_BYTES)
+            .expect("the annex is charged apart");
+        assert_eq!(
+            b.charge(Section::Annex, 1),
+            Err(BudgetError::OverBudget(Section::Annex))
+        );
+        // The count the budget is sized for: 864 stamped transactions fill the annex.
+        let mut annex = BlockBudget::new();
+        let per_stamped = ANNEX_BUDGET_BYTES / MAX_STAMPED_TX_PER_BLOCK;
+        for _ in 0..MAX_STAMPED_TX_PER_BLOCK {
+            annex.charge(Section::Annex, per_stamped).expect("fits");
+        }
+        assert_eq!(
+            annex.charge(Section::Annex, per_stamped),
+            Err(BudgetError::OverBudget(Section::Annex))
         );
     }
 

@@ -9,11 +9,14 @@
 //! This module rebuilds that tree. If the fetched bytes do not produce the
 //! `data_root`, the page is not shown.
 //!
-//! # Why SHA-384
+//! # Why SHA-256 and an empty tail
 //!
-//! It is Arweave's choice and is not being re-chosen here. The leaf and branch
-//! hashes are all SHA-384, and the `note` field is a 32-byte **big-endian**
-//! offset. Change any one of those and the root produced is not Arweave's root.
+//! It is Arweave's choice and is not being re-chosen here. The chunk, leaf and
+//! branch hashes are all SHA-256, the `note` field is a 32-byte **big-endian**
+//! offset, and data that ends on a chunk boundary carries one more leaf over
+//! zero bytes. Change any one of those and the root produced is not Arweave's
+//! root. (SHA-384 is Arweave's signature-data hash, not its Merkle hash.) The
+//! vectors in the tests come from arweave-js itself.
 //!
 //! # What is not verified
 //!
@@ -23,7 +26,7 @@
 //! record is the ENS side's job. Conflating the two would put two separate
 //! claims behind a single "verified" badge.
 
-use sha2::{Digest, Sha384};
+use sha2::{Digest, Sha256};
 
 /// Arweave's maximum chunk size.
 pub const MAX_CHUNK_SIZE: usize = 256 * 1024;
@@ -38,8 +41,8 @@ fn note_bytes(offset: usize) -> [u8; 32] {
     note
 }
 
-fn sha384(parts: &[&[u8]]) -> [u8; 48] {
-    let mut h = Sha384::new();
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
     for p in parts {
         h.update(p);
     }
@@ -48,7 +51,7 @@ fn sha384(parts: &[&[u8]]) -> [u8; 48] {
 
 #[derive(Debug, Clone, Copy)]
 struct Node {
-    id: [u8; 48],
+    id: [u8; 32],
     max_byte_range: usize,
 }
 
@@ -56,10 +59,17 @@ struct Node {
 ///
 /// If the last chunk falls below `MIN_CHUNK_SIZE`, it is rebalanced together
 /// with the one before it. That rule is arweave-js's own; skip it and the last
-/// two chunks land on different boundaries, so the root does not hold.
+/// two chunks land on different boundaries, so the root does not hold. Data
+/// whose length is a multiple of the chunk size (zero included) ends in an
+/// empty chunk, which is not uploaded but is a leaf of the root.
 fn split_chunks(data: &[u8]) -> Vec<(usize, usize)> {
-    if data.is_empty() {
-        return vec![(0, 0)];
+    if data.len().is_multiple_of(MAX_CHUNK_SIZE) {
+        let mut spans: Vec<(usize, usize)> = (0..data.len())
+            .step_by(MAX_CHUNK_SIZE)
+            .map(|start| (start, start + MAX_CHUNK_SIZE))
+            .collect();
+        spans.push((data.len(), data.len()));
+        return spans;
     }
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut start = 0;
@@ -92,10 +102,10 @@ fn build_layers(mut nodes: Vec<Node>) -> Node {
             if i + 1 < nodes.len() {
                 let left = nodes[i];
                 let right = nodes[i + 1];
-                let id = sha384(&[
-                    &sha384(&[&left.id]),
-                    &sha384(&[&right.id]),
-                    &sha384(&[&note_bytes(left.max_byte_range)]),
+                let id = sha256(&[
+                    &sha256(&[&left.id]),
+                    &sha256(&[&right.id]),
+                    &sha256(&[&note_bytes(left.max_byte_range)]),
                 ]);
                 next.push(Node {
                     id,
@@ -113,18 +123,15 @@ fn build_layers(mut nodes: Vec<Node>) -> Node {
 
 /// Computes the `data_root` of the bytes.
 ///
-/// Arweave node ids are 48 bytes, since they are SHA-384. In practice
-/// arweave-js uses the root node's `id` as it is, and that is 48 bytes; the
-/// value written into the transaction field is 48 bytes too. So nothing is
-/// truncated here: the value returned is the full node id.
+/// The root node's 32-byte `id`, as the transaction field carries it.
 #[must_use]
-pub fn data_root(data: &[u8]) -> [u8; 48] {
+pub fn data_root(data: &[u8]) -> [u8; 32] {
     let leaves: Vec<Node> = split_chunks(data)
         .into_iter()
         .map(|(start, end)| {
             let chunk = &data[start..end];
-            let data_hash = sha384(&[chunk]);
-            let id = sha384(&[&sha384(&[&data_hash]), &sha384(&[&note_bytes(end)])]);
+            let data_hash = sha256(&[chunk]);
+            let id = sha256(&[&sha256(&[&data_hash]), &sha256(&[&note_bytes(end)])]);
             Node {
                 id,
                 max_byte_range: end,
@@ -146,7 +153,7 @@ pub enum ArweaveVerdict {
 pub fn verify(expected_root: &[u8], data: &[u8]) -> ArweaveVerdict {
     let produced = data_root(data);
     // HIGH (CWE-354): a short expected root used to be accepted as a
-    // prefix, so an attacker could brute-force content for a prefix of 1 to 47
+    // prefix, so an attacker could brute-force content for a prefix of 1 to 31
     // bytes and raise a truncated root to the strength of full verification. A
     // truncated root is now refused: verification is granted only on exact
     // equality.
@@ -169,8 +176,8 @@ mod tests {
     fn a_single_chunk_root_is_the_leaf_id() {
         let data = b"budlum";
         let root = data_root(data);
-        let data_hash = sha384(&[data.as_slice()]);
-        let leaf = sha384(&[&sha384(&[&data_hash]), &sha384(&[&note_bytes(data.len())])]);
+        let data_hash = sha256(&[data.as_slice()]);
+        let leaf = sha256(&[&sha256(&[&data_hash]), &sha256(&[&note_bytes(data.len())])]);
         assert_eq!(root, leaf);
     }
 
@@ -212,19 +219,59 @@ mod tests {
 
     #[test]
     fn a_truncated_expected_root_is_rejected_not_verified() {
-        // The HIGH (CWE-354) regression: a truncated root of 1 to 47 bytes
+        // The HIGH (CWE-354) regression: a truncated root of 1 to 31 bytes
         // must not be raised to Verified merely for being a prefix of the correct
-        // full-length root. The 32-byte prefix of the 48-byte full root is used
+        // full-length root. The 16-byte prefix of the 32-byte full root is used
         // here, and it must be refused.
         let data = vec![9u8; MAX_CHUNK_SIZE + 1];
         let full_root = data_root(&data);
-        assert_eq!(full_root.len(), 48, "a fixed precondition: a 48-byte root");
-        let truncated = &full_root[..32];
+        assert_eq!(full_root.len(), 32, "a fixed precondition: a 32-byte root");
+        let truncated = &full_root[..16];
         match verify(truncated, &data) {
             ArweaveVerdict::RootMismatch { .. } => {}
             ArweaveVerdict::Verified => {
                 panic!("a truncated root should not have been raised to Verified (CWE-354)")
             }
+        }
+    }
+
+    #[test]
+    fn the_root_is_the_one_arweave_js_computes() {
+        // `generateTransactionChunks` of arweave-js 1.15.7 over bytes `i % 251`:
+        // one chunk, whole chunks (an empty last leaf), a rebalanced tail and an
+        // odd number of leaves.
+        for (len, root) in [
+            (
+                0usize,
+                "c7d6d46ef2f289196c38ea8294d90a5742c0a2115df8f7d77dbfd7a18a2c7d02",
+            ),
+            (
+                6,
+                "6bc8cb50cabbc938ece46698a7fa67cf7afd3dd944fd9a28dea06927711ee2fe",
+            ),
+            (
+                262_144,
+                "82dcbb281d9b68b169ece1b1b95db005e5f7362a694b5b4d56530e66bc88ab9a",
+            ),
+            (
+                262_154,
+                "1b82ac72133f70a0f66c7385350ca9c6bf9df85d75f2cec194d4a0ac1444e9e9",
+            ),
+            (
+                524_288,
+                "1f66cd9af7edcc094841755809eb45b09f5fd2ea02e02d856df8af653452caa2",
+            ),
+            (
+                557_056,
+                "86a89635c4f6aa17a702cfdee09e014cd3d8821a70960136bb68f2d28606923e",
+            ),
+            (
+                900_001,
+                "455789f05995f1e37c0869a60b070ca951d6835fce94e30158bb89df3c9ecd93",
+            ),
+        ] {
+            let data: Vec<u8> = (0..251u8).cycle().take(len).collect();
+            assert_eq!(hex::encode(data_root(&data)), root, "{len} bytes");
         }
     }
 }

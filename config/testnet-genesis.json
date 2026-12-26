@@ -35,7 +35,7 @@
       "id": 1,
       "kind": "pow",
       "finality_adapter": "pow-header-chain-v1",
-      "bridge_enabled": true,
+      "bridge_enabled": false,
       "min_confirmations": 6,
       "poa_authorities": []
     },
@@ -65,7 +65,7 @@
     }
   ],
   "ceremony_status": "template_ready",
-  "ceremony_note": "Ceremony template. The launch file is written by `cargo run --manifest-path xtask/tools/Cargo.toml -- testnet-genesis` from the operators' public records (`bud validator init`), the work-lane member records (`bud work init`, at least eight) and the four PoA authorities and four BFT validators of the echo domains. A node refuses this template: it has no validators.",
+  "ceremony_note": "Ceremony template. The launch file is written by `cargo run --manifest-path xtask/tools/Cargo.toml -- testnet-genesis` from the operators' public records (`bud validator init`), the work-lane member records (`bud work init`, at least eight) and the public records of the echo domains' four PoA authorities and four BFT validators (`bud domain quorum-init`). A node refuses this template: it has no validators.",
   "bud": {
     "limits": {
       "max_object_bytes": 17179869184,
@@ -119,5 +119,6 @@
       "pending_secs": 86400
     },
     "epoch_secs": 150
-  }
+  },
+  "uel_storage_deposit_attos_per_byte": 1000000000000
 }

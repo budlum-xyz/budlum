@@ -30,6 +30,8 @@ async fn main() {
     let tx_count = 10_000;
     let sender_count = 10_000;
     let concurrency = 64;
+    // Each sender is credited 1,000,000 units and sends one transaction.
+    const BENCH_TX_FEE: u64 = 100_000;
 
     // 1. Setup
     // The devnet chain id: the faucet, genesis and network parameters this
@@ -49,13 +51,14 @@ async fn main() {
     // A slot leader reveals the next link of its HCLE chain in every block,
     // so the engine holds the chain and the validator registers its
     // commitment at genesis.
-    let hcle_chain = || {
-        validator_keys
-            .hcle_chain(chain_id)
-            .expect("validator keys carry a lane seed")
-    };
+    let mut hcle_chains = validator_keys
+        .hcle_chains(chain_id)
+        .expect("validator keys carry a lane seed");
+    let (hcle_commitment, hcle_length) = hcle_chains
+        .registration(0)
+        .expect("a seed has a first chain");
     let consensus = Arc::new(
-        PoSEngine::new(pos_config, Some(validator_keys.clone())).with_hcle_chain(hcle_chain()),
+        PoSEngine::new(pos_config, Some(validator_keys.clone())).with_hcle_chains(hcle_chains),
     );
 
     let mut blockchain = Blockchain::new(consensus, None, chain_id, None);
@@ -66,9 +69,7 @@ async fn main() {
     // validator - or `produce_block` returns `None` for the whole run and
     // the harness measures an empty chain.
     let producer_addr = Address::from(validator_keys.sig_key.public_key_bytes());
-    blockchain
-        .fund_development_account(&producer_addr)
-        .expect("benchmark runs on a devnet chain");
+    blockchain.state.add_balance(&producer_addr, 1_000_000);
     blockchain.state.validators.clear();
     {
         let bls = validator_keys
@@ -84,13 +85,26 @@ async fn main() {
         validator.hcle = Some(
             budlum_core::consensus::hash_chain_election::HcleRegistration::genesis(
                 producer_addr.0,
-                hcle_chain().commitment(),
-                hcle_chain().remaining(),
+                hcle_commitment,
+                hcle_length,
             )
             .expect("a fresh HCLE chain registers"),
         );
         validator.active = true;
         blockchain.state.validators.insert(producer_addr, validator);
+    }
+
+    // 2. Pre-generate Transactions & Fund Accounts. The balances go into the
+    // state before the actor owns it: a running node has no door that credits
+    // an account outside a block.
+    println!("Generating {sender_count} unique senders and funding them...");
+    let mut keypairs = Vec::new();
+    for _ in 0..sender_count {
+        let kp = KeyPair::generate().unwrap();
+        blockchain
+            .state
+            .add_balance(&Address::from(kp.public_key_bytes()), 1_000_000);
+        keypairs.push(kp);
     }
     let (chain_actor, chain) = ChainActor::new(blockchain);
 
@@ -98,29 +112,21 @@ async fn main() {
         chain_actor.run().await;
     });
 
-    // 2. Pre-generate Transactions & Fund Accounts
-    println!("Generating {sender_count} unique senders and funding them...");
-    let mut keypairs = Vec::new();
-    for _ in 0..sender_count {
-        let kp = KeyPair::generate().unwrap();
-        chain
-            .credit_development_account(&Address::from(kp.public_key_bytes()), 1_000_000)
-            .await
-            .expect("benchmark runs on a devnet chain");
-        keypairs.push(kp);
-    }
-
     println!("Generating {tx_count} transactions...");
     let start_gen = Instant::now();
 
     let txs: Vec<Transaction> = (0..tx_count)
         .map(|i| {
             let sender_idx = i % sender_count;
+            // The fee leaves room for the base fee to climb: every block
+            // past the target raises it by an eighth (at least one unit), so
+            // a fee of 1 was priced out after the first full block and the
+            // rest of the run produced empty blocks.
             let mut tx = Transaction::new_with_fee(
                 Address::from(keypairs[sender_idx].public_key_bytes()),
                 Address::from(keypairs[(sender_idx + 1) % sender_count].public_key_bytes()),
                 1,
-                1,
+                BENCH_TX_FEE,
                 (i / sender_count) as u64,
                 vec![],
             );
@@ -181,6 +187,11 @@ async fn main() {
 
     while processed < ingested {
         if let Some(block) = chain.produce_block(producer).await {
+            // An empty block means nothing left in the pool can be included
+            // (priced out or refused); producing more would loop forever.
+            if block.transactions.is_empty() {
+                break;
+            }
             processed += block.transactions.len();
             blocks += 1;
             if blocks % 2 == 0 {
@@ -212,7 +223,7 @@ async fn main() {
         // The CI vacuity gate keys on an `Avg per` metric line:
         // it is printed only when blocks were actually produced, so an
         // empty run still has no metric to hide behind.
-        println!("Avg per Block:     {:?}", exec_duration / blocks as u32);
+        println!("Avg per Block:     {:?}", exec_duration / blocks);
     } else {
         println!("Avg Block Build:   N/A");
     }

@@ -8,21 +8,24 @@ use crate::core::address::Address;
 pub use crate::socialfi::types::{
     Nft, NftError, NftMeta, NftMint, NftMintData, NftVisibility, PublicMeta,
 };
+use crate::tokenomics::pool_deposit::{crowding_floor, occupancy_floor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod nft_folders;
-pub mod vault;
-pub use nft_folders::{
-    derive_bud_nft_id, BudNftCommitment, NftFolder, NftFolderRegistry, SocialFiBudError,
-};
-pub use vault::{execute_vault_tx, VaultError, VaultRegistry, VaultTx};
+pub use nft_folders::{execute_vault_tx, VaultError, VaultRegistry, VaultTx};
+
+/// Domain tag deriving the 32-byte B.U.D. NFT id from a `SocialFi` `u64` id.
+const DOMAIN_SOCIALFI_NFT_ID: &[u8] = b"BDLM_BUD_SOCIALFI_NFT_V1";
+
+/// Derive the canonical 32-byte B.U.D. NFT id of a `SocialFi` `u64` NFT id.
+#[must_use]
+pub fn derive_bud_nft_id(socialfi_id: u64) -> crate::bud::registry::NftId {
+    crate::core::hash::hash_fields_bytes(&[DOMAIN_SOCIALFI_NFT_ID, &socialfi_id.to_le_bytes()])
+}
 
 /// Most NFTs one owner can hold.
-///
-/// Convenience: pub so minting callers can refuse past the same
-/// bound the NFT registry enforces in this module.
-pub const MAX_NFTS_PER_OWNER: usize = 100_000;
+pub(crate) const MAX_NFTS_PER_OWNER: usize = 100_000;
 /// Longest tag in bytes.
 pub const MAX_TAG_BYTES: usize = 64;
 /// Most tags one NFT can carry.
@@ -36,6 +39,11 @@ pub const MAX_AUTHOR_NAME_BYTES: usize = 64;
 /// Global ceiling on total live NFTs in [`NftRegistry`] so Sybil wallets cannot
 /// grow consensus snapshot state without limit.
 const MAX_TOTAL_NFTS: usize = 10_000_000;
+
+/// The NFTs the chain carries before a mint locks a deposit. A block that
+/// touches the registry copies and hashes all of it, so the rows past these
+/// are held by money and not by the base fee alone.
+const FREE_NFT_ROWS: usize = 100_000;
 
 const fn is_disallowed_metadata_char(c: char) -> bool {
     c.is_control()
@@ -337,6 +345,33 @@ impl NftRegistry {
         self.nfts.get(&id)
     }
 
+    /// What a mint locks beside its fee. An NFT stays until its holder burns
+    /// it and a mint costs little, so a large table asks for a deposit.
+    pub(crate) fn mint_deposit(&self) -> u64 {
+        occupancy_floor(self.nfts.len(), FREE_NFT_ROWS, MAX_TOTAL_NFTS)
+    }
+
+    /// What a transfer to `to` locks. Nobody agrees to receive, so NFTs sent
+    /// to an account could fill its list and shut it. Past half full the
+    /// sender pays for the place, and whoever burns the NFT takes it out.
+    pub(crate) fn transfer_deposit(&self, to: &Address) -> u64 {
+        crowding_floor(
+            self.ownership.get(to).map_or(0, Vec::len),
+            MAX_NFTS_PER_OWNER,
+        )
+    }
+
+    /// Whether every NFT has the links its head names, and no other id has
+    /// any. The root binds the heads alone.
+    pub(crate) fn lineages_open(&self) -> bool {
+        self.lineages.len() == self.nfts.len()
+            && self.nfts.iter().all(|(id, nft)| {
+                self.lineages.get(id).is_some_and(|links| {
+                    crate::bud::lineage::verify_chain(links, &nft.lineage_head).is_ok()
+                })
+            })
+    }
+
     /// The links of an NFT's lineage chain, mint first.
     #[must_use]
     pub fn lineage(&self, id: u64) -> Option<&[crate::bud::lineage::Transition]> {
@@ -462,8 +497,7 @@ impl NftRegistry {
     ) -> Option<u64> {
         self.ownership.get(signer)?.iter().copied().find(|id| {
             self.nfts.get(id).is_some_and(|nft| {
-                nft.owner == *signer
-                    && crate::socialfi::nft_folders::derive_bud_nft_id(*id) == *bud_nft_id
+                nft.owner == *signer && crate::socialfi::derive_bud_nft_id(*id) == *bud_nft_id
             })
         })
     }
@@ -482,8 +516,7 @@ impl NftRegistry {
         self.ownership.get(signer).is_some_and(|ids| {
             ids.iter().any(|id| {
                 self.nfts.get(id).is_some_and(|nft| {
-                    nft.owner == *signer
-                        && crate::socialfi::nft_folders::derive_bud_nft_id(*id) == *bud_nft_id
+                    nft.owner == *signer && crate::socialfi::derive_bud_nft_id(*id) == *bud_nft_id
                 })
             })
         })
@@ -502,7 +535,7 @@ impl NftRegistry {
                 self.nfts.get(id).is_some_and(|nft| {
                     nft.owner == *signer
                         && nft.object == *object
-                        && crate::socialfi::nft_folders::derive_bud_nft_id(*id) == *bud_nft_id
+                        && crate::socialfi::derive_bud_nft_id(*id) == *bud_nft_id
                 })
             })
         })

@@ -44,10 +44,13 @@ Words that are never used: "unbreakable", "quantum-proof", "100% quantum safe", 
 
 | Layer | Primitive | Assumption family | Floor |
 |---|---|---|---|
-| User signature | Account policy: Ed25519, ML-DSA-87 and a device BUDL key (SHAKE-256), all three; SLH-DSA-SHAKE-256s root key for policy changes | a classical group, module lattices and a hash family; hash-based for the root | Category 5 |
+| User signature | Account policy V5: Ed25519, ML-DSA-87 and a device BUDL-2 key (SHAKE-256, W=256 rows D3 and D5), every live leg required; a session signs with Ed25519 and the device key only, under a budget, an expiry and allowed classes; SLH-DSA-SHAKE-256s root key for policy changes | a classical group, module lattices and a hash family; hash-based for the root | Category 5 (sessions: the device row's category) |
 | Validator signature | Lane A BUDL (SHAKE-256) and BLS12-381 finality peer; Ed25519 block identity | hash family; classical pairing for the peer only | Category 5 |
 | `PoA` authority signature | Ed25519 and ML-DSA-87, both required | a classical group and module lattices | Category 5 |
-| LDF finality | BUDL L5 (SHAKE-256) lane A, LMS (SHA-256) lane B, both lanes at two thirds | two independent hash families, no lattice | Category 5 |
+| LDF finality | Lane A `BUDL2_L5_W8` (SHAKE-256) with an LMS standby key, lane B `LMS_SHA256_W8` (SHA-256) with a BUDL-2 standby key, both lanes at two thirds and at least eight live members each; a disabled family moves its lane to the standby keys | two independent hash families, no lattice | Category 5 |
+| One-lane mode (needs relayed heir headers and hand-written anchors: until then a silent lane pauses finality, see `BUDLUM.md`) | The surviving lane's two-thirds half certificate, anchored in the heir's ledger (an ownerless, non-upgradeable contract on the heir chain); the heir orders, it never signs | the surviving lane's hash family, the heir chain's ordering and its sync committees' BLS signatures (once BLS12-381 is disabled the heir proves nothing) | the surviving lane's floor; bridge exits and governance wait for the return |
+| Stamp | A STARK proof of the ML-DSA-87 legs of a block only; lane, device, Ed25519 and root signatures never enter a proof; `AggMode` opens off and stays off without a recorded activation gate | hash assumption, no pairing | at least 128 bit provable |
+| Canaries | A BUDL-2 key, an LMS key and an always-failing BudISA program published in genesis, with a bounty; a valid break disables the rows it covers | none: they detect a broken assumption | n/a |
 | Transport | TLS 1.3 with X25519MLKEM768 | module lattices and a classical group | Category 3 hybrid |
 | Data sharing | HPKE, KEM 0x647a, HKDF-SHA256, ChaCha20-Poly1305 | module lattices and a classical group; symmetric 256 bit | Category 3 hybrid |
 | Hashes | SHA-256, SHA3-256, Keccak-256 outside the VM | hash assumption | 256 bit output |
@@ -69,7 +72,8 @@ binds only within one proof.
 - FN-DSA has a reserved scheme id and is closed. It opens only when four conditions hold, and it is never described as a
   final standard before then.
 - No pairing-based SNARK (Groth16, KZG-based PLONK, anything over BN254) is on a verification path. Those names stay
-  only as labels for external networks.
+  only as labels for external networks. The EVM worker answers Ethereum's own pairing precompiles to a guest contract;
+  what the guest concludes from them is the guest's, and no rule of the chain reads it as a proof.
 
 ## 6. What this model does not claim
 
@@ -78,5 +82,7 @@ binds only within one proof.
   quantum value is lower; the Fiat-Shamir loss in the quantum random oracle model is quadratic in the number of oracle
   queries (Chiesa, Manohar, Spooner, eprint 2019/834).
 - It does not claim an independent audit before rung I-4.
-- The BudZero proof system does not support recursion today. The size gains that depend on it are tracked in the
-  recursion plan and no claim depends on them.
+- It does not claim the recursion trees are post-quantum at 128 bits. They use the cubic extension and Poseidon
+  commitments of 256 bits; only the post-quantum profile, which the universal light proof uses, reads 128 quantum bits.
+- It does not claim that a frame of signatures is proven. Recursion covers program executions; signature leaves rest on
+  the bonded aggregator and the challenge window.

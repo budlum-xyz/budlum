@@ -65,7 +65,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A [`ConsensusKind::Custom`] label that must be written exactly this way
 /// before a PoA-only write is refused: the gate matches on the constant, not
 /// on a string an operator can mistype into an open door.
-pub const DID_METHOD_NAME: &str = "did:bud";
+pub(crate) const DID_METHOD_NAME: &str = "did:bud";
 
 /// Formats the DID for an address. Lowercase hex over the 32 address bytes,
 /// so a DID survives case-folding in any wallet that stores it as text.
@@ -137,7 +137,7 @@ fn hex_val(c: u8) -> Option<u8> {
 /// that accepts "some key" is a registry that accepts nothing verifiable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MethodKind {
-    /// An account (its Address V4 is the key handle) that speaks with its
+    /// An account (its Address V5 is the key handle) that speaks with its
     /// account-policy signature, checked against the account state's policy
     /// at the doors that consume signatures.
     #[serde(alias = "MlDsa87")]
@@ -173,12 +173,16 @@ impl VerificationMethod {
 
 /// Per-record ceiling on verification methods: the registry root re-folds
 /// every method each block, so the vector length is consensus work.
-pub const MAX_IDENTITY_METHODS: usize = 32;
+pub(crate) const MAX_IDENTITY_METHODS: usize = 32;
 /// Per-record ceiling on guardians, same consensus-work argument.
-pub const MAX_IDENTITY_GUARDIANS: usize = 32;
+const MAX_IDENTITY_GUARDIANS: usize = 32;
 /// Per-credential ceiling on committed fields: `root()` re-hashes every
 /// field each block through the registry fold.
-pub const MAX_CREDENTIAL_FIELDS: usize = 64;
+const MAX_CREDENTIAL_FIELDS: usize = 64;
+/// Records the registry holds. A registration into a full registry retires
+/// the dead records (no guardian, no live method, no live credential naming
+/// them) to make room.
+pub const MAX_IDENTITY_RECORDS: usize = 65_536;
 
 /// The DID side of the registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,12 +323,8 @@ impl IdentityRecord {
         Ok(())
     }
 
-    ///
-    /// WIRING: production entry arrives with the signature-checking doors.
-    /// A method live at `now`; the lookup is by key handle, the same
-    /// `[u8; 32]` a signature envelope carries.
-    #[must_use]
-    pub fn live_method(&self, key_id: &[u8; 32], now: u64) -> Option<&VerificationMethod> {
+    #[cfg(test)]
+    pub(crate) fn live_method(&self, key_id: &[u8; 32], now: u64) -> Option<&VerificationMethod> {
         self.methods
             .iter()
             .find(|m| &m.key_id == key_id && m.is_live_at(now))
@@ -366,7 +366,7 @@ pub fn field_commitment(
 /// the domain tag: the same fields in another order are another root, which
 /// is what lets the read-back check refuse a reordered credential.
 #[must_use]
-pub fn field_pair_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+fn field_pair_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     hash_fields_bytes(&[b"bud-vc-v1-node", left, right])
 }
 
@@ -615,9 +615,65 @@ impl IdentityRegistry {
         self.records.get(subject)
     }
 
+    /// Whether `account` is a live verification method of `subject` in epoch
+    /// `now`.
+    pub(super) fn speaks_for(&self, subject: &Address, account: &Address, now: u64) -> bool {
+        self.record(subject).is_some_and(|record| {
+            record
+                .methods
+                .iter()
+                .any(|m| m.key_id == *account.as_bytes() && m.is_live_at(now))
+        })
+    }
+
+    /// Whether a transaction `sender` signed acts for the DID `issuer`: an
+    /// account that is a live method of its record, or the DID's own address
+    /// while no recovery has replaced its keys. A recovery revokes the lost
+    /// key everywhere: it must not keep issuing and revoking in the name of
+    /// the DID it lost, and the key that replaced it must be able to.
+    fn acts_for(&self, issuer: &Address, sender: &Address, now: u64) -> bool {
+        if self.speaks_for(issuer, sender, now) {
+            return true;
+        }
+        issuer == sender
+            && self.record(issuer).is_none_or(|record| {
+                record.recovery_nonce == 0
+                    && !record
+                        .methods
+                        .iter()
+                        .any(|m| m.key_id == *sender.as_bytes())
+            })
+    }
+
+    /// The subjects that hold a record, in address order.
+    pub fn subjects(&self) -> impl Iterator<Item = &Address> {
+        self.records.keys()
+    }
+
+    /// The credentials an issuance at `now` prunes from the pool: the
+    /// revoked ones and the ones past their expiry, as their hex ids. A
+    /// pruned credential can no longer be revoked, so the issue door's
+    /// caller closes their deposit rows.
+    #[must_use]
+    pub fn prunable_credential_ids(&self, now: u64) -> Vec<String> {
+        self.credentials
+            .iter()
+            .filter(|(cid, cred)| {
+                self.revoked.contains(cid.as_str()) || cred.expires_at.is_some_and(|exp| exp <= now)
+            })
+            .map(|(cid, _)| cid.clone())
+            .collect()
+    }
+
     #[must_use]
     pub fn credential(&self, id: &[u8; 32]) -> Option<&CredentialCommitment> {
         self.credentials.get(hex32(id).as_str())
+    }
+
+    /// Every credential the pool still holds, the revoked ones included.
+    #[cfg(test)]
+    pub(crate) fn credentials(&self) -> impl Iterator<Item = &CredentialCommitment> {
+        self.credentials.values()
     }
 
     #[must_use]
@@ -683,18 +739,23 @@ impl IdentityRegistry {
                 did: did_of(&subject),
             });
         }
-        const MAX_IDENTITY_RECORDS: usize = 65_536;
         let reclaimable: Vec<Address> = if self.records.len() >= MAX_IDENTITY_RECORDS {
+            // The accounts a live credential still names, in one pass over
+            // the credentials. Asking the credentials once per record was
+            // MAX_IDENTITY_RECORDS x 262,144 steps inside a single
+            // registration, on exactly the path a full registry takes.
+            let named: BTreeSet<&Address> = self
+                .credentials
+                .iter()
+                .filter(|(cid, cred)| !self.revoked.contains(cid.as_str()) && cred.is_live_at(now))
+                .flat_map(|(_, cred)| [&cred.subject, &cred.issuer])
+                .collect();
             self.records
                 .iter()
                 .filter(|(addr, rec)| {
                     rec.guardians.is_empty()
                         && rec.methods.iter().all(|m| !m.is_live_at(now))
-                        && !self.credentials.iter().any(|(cid, cred)| {
-                            !self.revoked.contains(cid)
-                                && cred.is_live_at(now)
-                                && (cred.subject == **addr || cred.issuer == **addr)
-                        })
+                        && !named.contains(addr)
                 })
                 .map(|(addr, _)| *addr)
                 .collect()
@@ -844,7 +905,7 @@ impl IdentityRegistry {
     /// Quorum shortfalls, unknown DIDs, all-zero replacement keys, exceeding
     /// [`MAX_IDENTITY_METHODS`], and the new key colliding with any live or
     /// previously revoked method on the record.
-    pub fn guardian_recovery(
+    pub(crate) fn guardian_recovery(
         &mut self,
         subject: Address,
         new_key: [u8; 32],
@@ -907,7 +968,7 @@ impl IdentityRegistry {
 
     /// The recovery nonce the next guardian quorum must sign over.
     #[must_use]
-    pub fn recovery_nonce_of(&self, subject: &Address) -> u64 {
+    pub(crate) fn recovery_nonce_of(&self, subject: &Address) -> u64 {
         self.records
             .get(subject)
             .map_or(0, |record| record.recovery_nonce)
@@ -924,6 +985,13 @@ impl IdentityRegistry {
             && self.revoked.is_empty()
             && self.retired.is_empty()
             && self.bindings.is_empty()
+    }
+
+    /// Whether every record is of the subject it is filed under.
+    pub(crate) fn subjects_agree(&self) -> bool {
+        self.records
+            .iter()
+            .all(|(subject, record)| record.subject == *subject)
     }
 
     /// The deterministic root of the whole registry: every record (subject,
@@ -1137,7 +1205,7 @@ pub fn credential_revoke_digest(
 /// The digest a guardian's recovery approval is signed over. Carries the
 /// DID being rotated, the new key, the epoch it takes effect at (a quorum
 /// gathered at 20 must not be replayable at 21 against different methods),
-/// and the chain. The registry counts quorums ([`IdentityRegistry::guardian_recovery`]);
+/// and the chain. The registry counts quorums (`IdentityRegistry::guardian_recovery`);
 /// the transaction door verifies this digest's signatures before calling in.
 #[must_use]
 pub fn recovery_digest(
@@ -1206,8 +1274,8 @@ pub enum IdentityTx {
 }
 
 /// One guardian's word on a recovery, as bytes at the door: the guardian's
-/// account, the policy keys its signature reveals (`PolicyKeys::encode`) and
-/// its account-policy signature (`PolicySignature::encode`) over
+/// account, its opening keys while it has no policy (`PolicyOpening::encode`,
+/// empty once it has one) and its `FULL` policy witness over
 /// [`recovery_digest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardianApproval {
@@ -1229,43 +1297,62 @@ pub struct SubjectConsent {
 }
 
 /// What the identity door reads from account state to check a signed
-/// statement: the scheme statuses and the account policies.
+/// statement: the scheme statuses, the account policies and the chain it was
+/// signed for.
 #[derive(Clone, Copy)]
 pub struct StatementCheck<'a> {
     /// The chain's scheme statuses.
     pub schemes: &'a crate::crypto::scheme::SchemeStatusRegistry,
     /// The chain's account policies.
     pub policies: &'a crate::account_abstraction::auth_policy::AuthPolicyRegistry,
+    /// The chain id.
+    pub chain_id: u64,
 }
 
 impl StatementCheck<'_> {
-    /// Check that `account` said `digest`: `keys` are keys of the account's
-    /// policy (the keys that open it, for an account that has not signed
-    /// yet) and `signature` is its policy signature under the identity
-    /// context.
+    /// Check that `account` said `digest`: `signature` is a `FULL` witness
+    /// of the account's policy in state under the identity context; `keys`
+    /// is the account's opening while it has no policy (or carries the
+    /// lattice key), and empty otherwise.
     fn verify(
         &self,
         account: &Address,
         keys: &[u8],
         signature: &[u8],
         digest: &[u8],
-        chain_id: u64,
     ) -> Result<(), String> {
-        use crate::crypto::auth_policy::{PolicyKeys, PolicySignature};
-        let keys = PolicyKeys::decode(keys).map_err(|e| format!("keys: {e}"))?;
         self.policies
-            .check_keys(account, &keys, chain_id)
-            .map_err(|e| format!("keys: {e}"))?;
-        let signature =
-            PolicySignature::decode(signature).map_err(|e| format!("signature: {e}"))?;
-        crate::crypto::auth_policy::verify_in(
-            self.schemes,
-            &keys,
+            .verify_statement(
+                self.schemes,
+                account,
+                keys,
+                crate::crypto::ctx::IDENTITY_V2,
+                self.chain_id,
+                digest,
+                signature,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("signature: {e}"))
+    }
+
+    /// As [`Self::verify`], for a statement that stands: the account may have
+    /// signed transactions since, with later leaves of the same device.
+    pub(super) fn verify_standing(
+        &self,
+        account: &Address,
+        keys: &[u8],
+        signature: &[u8],
+        digest: &[u8],
+    ) -> Result<(), String> {
+        let said = crate::crypto::auth_policy::VerifyRequest::full(
             crate::crypto::ctx::IDENTITY_V2,
+            self.chain_id,
+            account.as_bytes(),
             digest,
-            &signature,
-        )
-        .map_err(|e| format!("signature: {e}"))
+        );
+        self.policies
+            .verify_standing_statement(self.schemes, &said, keys, signature)
+            .map_err(|e| format!("signature: {e}"))
     }
 }
 
@@ -1324,36 +1411,55 @@ pub fn issue_consent_digest(credential: &CredentialCommitment, chain_id: u64) ->
 /// takes effect at, this chain. A signature that does not verify is refused
 /// through the same door: recovery is unavailable, never guessable.
 ///
+/// A guardian who sends the transaction approves it by sending: the
+/// transaction's own signature covers the DID and the new key. An approval of
+/// theirs beside it is not read. It could not be: it was signed with an
+/// earlier leaf than the transaction, and the transaction spends every leaf
+/// before its own.
+///
 /// # Errors
 ///
-/// [`IdentityError::BadApproval`] at the first unsound approval, then
-/// whatever [`IdentityRegistry::guardian_recovery`] refuses (unknown DID,
+/// [`IdentityError::TooMany`] for more approvals than a record can have
+/// guardians, [`IdentityError::BadApproval`] at the first unsound approval,
+/// then whatever [`IdentityRegistry::guardian_recovery`] refuses (unknown DID,
 /// no guardians, quorum short, live key collision).
-pub fn authorize_recovery_in(
+pub(crate) fn authorize_recovery_in(
     check: StatementCheck<'_>,
     registry: &mut IdentityRegistry,
+    sender: &Address,
     subject: Address,
     new_key: [u8; 32],
     approvals: &[GuardianApproval],
     epoch: u64,
-    chain_id: u64,
 ) -> Result<(), IdentityError> {
+    // Each approval is verified, and no record has more guardians than this.
+    if approvals.len() > MAX_IDENTITY_GUARDIANS {
+        return Err(IdentityError::TooMany {
+            did: did_of(&subject),
+            what: "guardian approvals",
+            max: MAX_IDENTITY_GUARDIANS,
+        });
+    }
     let digest = recovery_digest(
         &subject,
         &new_key,
         epoch,
-        chain_id,
+        check.chain_id,
         registry.recovery_nonce_of(&subject),
     );
-    let mut guardians = Vec::with_capacity(approvals.len());
+    // `guardian_recovery` counts guardians only: a sender who is none, the
+    // DID's own account, adds nothing.
+    let mut guardians = vec![*sender];
     for approval in approvals {
+        if approval.account == *sender {
+            continue;
+        }
         check
             .verify(
                 &approval.account,
                 &approval.public_key,
                 &approval.signature,
                 &digest,
-                chain_id,
             )
             .map_err(|e| IdentityError::BadApproval(format!("approval {e}")))?;
         guardians.push(approval.account);
@@ -1372,35 +1478,28 @@ pub fn authorize_recovery_in(
 /// [`IdentityError::BadApproval`] for a consent that does not verify or
 /// names an account that is not a live method of the subject;
 /// [`IdentityError::UnknownSubject`] for a subject with no record.
-pub fn authorize_issue_consent_in(
+fn authorize_issue_consent_in(
     check: StatementCheck<'_>,
     registry: &IdentityRegistry,
     credential: &CredentialCommitment,
     consent: &SubjectConsent,
     epoch: u64,
-    chain_id: u64,
 ) -> Result<(), IdentityError> {
-    let digest = issue_consent_digest(credential, chain_id);
+    let digest = issue_consent_digest(credential, check.chain_id);
     check
         .verify(
             &consent.account,
             &consent.public_key,
             &consent.signature,
             &digest,
-            chain_id,
         )
         .map_err(|e| IdentityError::BadApproval(format!("consent {e}")))?;
-    let record =
-        registry
-            .record(&credential.subject)
-            .ok_or_else(|| IdentityError::UnknownSubject {
-                did: did_of(&credential.subject),
-            })?;
-    let key_live = record
-        .methods
-        .iter()
-        .any(|m| m.key_id == *consent.account.as_bytes() && m.is_live_at(epoch));
-    if !key_live {
+    if registry.record(&credential.subject).is_none() {
+        return Err(IdentityError::UnknownSubject {
+            did: did_of(&credential.subject),
+        });
+    }
+    if !registry.speaks_for(&credential.subject, &consent.account, epoch) {
         return Err(IdentityError::BadApproval(format!(
             "consent: {} is not a live method of the subject",
             did_of(&consent.account)
@@ -1430,13 +1529,13 @@ pub fn execute_identity_tx(
         StatementCheck {
             schemes: &schemes,
             policies: &policies,
+            chain_id,
         },
         registry,
         from,
         tx,
         domain,
         epoch,
-        chain_id,
     )
 }
 
@@ -1444,9 +1543,10 @@ pub fn execute_identity_tx(
 /// registry: the executor's `TransactionType::Identity` arm delegates here
 /// with the chain's scheme statuses and account policies. The sender rules are here because
 /// they are identity semantics, not plumbing: `from` must BE the subject
-/// being registered, the issuer revoking, or the DID rotating its own key;
+/// being registered, act for the issuer (the DID itself or a live method of
+/// it, never a key a recovery revoked), or be the DID rotating its own key;
 /// naming somebody else in the payload and hoping for a check is the shape
-/// `BudlumxyzAttestApp` refused for the same reason, in this same tree.
+/// the hub app attestation refused for the same reason, in this same tree.
 ///
 /// The domain this runs on is passed in, not assumed: the registry's `PoA`
 /// gate still decides, so an executor wired to the wrong domain fails at
@@ -1464,7 +1564,6 @@ pub fn execute_identity_tx_in(
     tx: IdentityTx,
     domain: &ConsensusKind,
     epoch: u64,
-    chain_id: u64,
 ) -> Result<(), IdentityError> {
     // An account binding proves both of its halves itself (the sender's hub
     // signature on the transaction, the account key's signature over the
@@ -1476,7 +1575,7 @@ pub fn execute_identity_tx_in(
             remote_account,
             proof,
         } => {
-            let hub = crate::unification::interop::AccountId::hub(chain_id, from);
+            let hub = crate::unification::interop::AccountId::hub(check.chain_id, from);
             return registry
                 .bindings
                 .bind(
@@ -1518,7 +1617,7 @@ pub fn execute_identity_tx_in(
             credential,
             consent,
         } => {
-            if &credential.issuer != from {
+            if !registry.acts_for(&credential.issuer, from, epoch) {
                 return Err(IdentityError::BadApproval(format!(
                     "issue: sender {} is not the issuer {}",
                     did_of(from),
@@ -1533,19 +1632,12 @@ pub fn execute_identity_tx_in(
                         "issue: the subject must consent to a third-party issuance".to_string(),
                     )
                 })?;
-                authorize_issue_consent_in(
-                    check,
-                    registry,
-                    &credential,
-                    &consent,
-                    epoch,
-                    chain_id,
-                )?;
+                authorize_issue_consent_in(check, registry, &credential, &consent, epoch)?;
             }
             registry.apply(domain, IdentityOp::Issue { credential }, epoch)
         }
         IdentityTx::Revoke { credential } => {
-            if &credential.issuer != from {
+            if !registry.acts_for(&credential.issuer, from, epoch) {
                 return Err(IdentityError::BadApproval(format!(
                     "revoke: sender {} is not the issuer {}",
                     did_of(from),
@@ -1576,9 +1668,7 @@ pub fn execute_identity_tx_in(
                     )));
                 }
             }
-            authorize_recovery_in(
-                check, registry, subject, new_key, &approvals, epoch, chain_id,
-            )
+            authorize_recovery_in(check, registry, from, subject, new_key, &approvals, epoch)
         }
         // Applied above, before the PoA gate; never reached.
         IdentityTx::BindAccount { .. } | IdentityTx::UnbindAccount { .. } => Err(
@@ -1981,7 +2071,7 @@ mod tests {
             "a consent for one schema must not authorize another"
         );
 
-        let mut renamed = credential.clone();
+        let mut renamed = credential;
         if let Some(field) = renamed.fields.first_mut() {
             field.name = "different-name".into();
         }
@@ -2173,7 +2263,7 @@ mod tests {
         let future = CredentialCommitment {
             issued_at: 5_000,
             expires_at: None,
-            ..credential.clone()
+            ..credential
         };
         let err = registry.apply(
             &ConsensusKind::PoA,
@@ -2466,13 +2556,14 @@ mod tests {
             StatementCheck {
                 schemes: &schemes,
                 policies: &policies,
+                chain_id,
             },
             registry,
+            &subject,
             subject,
             new_key,
             approvals,
             epoch,
-            chain_id,
         )
     }
 
@@ -2937,22 +3028,39 @@ mod tests {
     fn policy_account(seed: u8) -> crate::crypto::key_derivation::PolicyAccount {
         crate::crypto::key_derivation::RootSecret::derive(&[seed; 32], "")
             .unwrap()
-            .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+            .policy_account(
+                0,
+                0,
+                0,
+                &[0; 32],
+                crate::crypto::auth_policy::DeviceRow::TestFast,
+                0,
+            )
             .unwrap()
     }
 
-    /// `account`'s policy keys and its policy signature over `digest` under
-    /// the identity context, spending `leaf`.
+    /// `account`'s opening keys and its `FULL` policy witness over `digest`
+    /// under the identity context on the test chain (chain id 1), spending
+    /// `leaf`.
     fn policy_says(
         account: &mut crate::crypto::key_derivation::PolicyAccount,
         digest: &[u8],
         leaf: u32,
     ) -> (Vec<u8>, Vec<u8>) {
-        let signature = account
+        let address = account.address;
+        let witness = account
             .signer
-            .sign(crate::crypto::ctx::IDENTITY_V2, digest, leaf, &[0u8; 32])
+            .sign_full(
+                crate::crypto::ctx::IDENTITY_V2,
+                1,
+                &address,
+                digest,
+                leaf,
+                true,
+                &[0u8; 32],
+            )
             .unwrap();
-        (account.signer.keys().encode(), signature.encode())
+        (account.signer.keys().encode(), witness)
     }
 
     fn approval(
@@ -3094,6 +3202,152 @@ mod tests {
         )
         .expect_err("approvals signed over a spent nonce must be refused");
         assert!(matches!(rolled_back, IdentityError::BadApproval(_)));
+    }
+
+    /// The guardian who sends a recovery approves it by sending. Their own
+    /// approval beside it is worthless: the transaction spent the leaf that
+    /// signed it. With every guardian needed and the DID's key lost, no
+    /// recovery would ever pass if it counted that one.
+    #[test]
+    fn a_guardian_who_sends_a_recovery_approves_it() {
+        let mut registry = IdentityRegistry::new();
+        let mut g1 = policy_account(0x52);
+        let mut g2 = policy_account(0x53);
+        let first = Address::from(g1.address);
+        let subject = addr(1);
+        let record = IdentityRecord::new(
+            subject,
+            one_method(),
+            vec![first, Address::from(g2.address)],
+            2,
+        )
+        .unwrap();
+        registry
+            .apply(&ConsensusKind::PoA, IdentityOp::Register { record }, 100)
+            .unwrap();
+        let new_key = [10; 32];
+        let digest = recovery_digest(&subject, &new_key, 200, 1, 0);
+        let other = approval(&mut g2, &digest, 0);
+        let mut spent = approval(&mut g1, &digest, 0);
+        spent.signature.clear();
+        let mut recover = |from: &Address, approvals: Vec<GuardianApproval>| {
+            let recover = IdentityTx::Recover {
+                subject,
+                new_key,
+                approvals,
+            };
+            execute_identity_tx(&mut registry, from, recover, &ConsensusKind::PoA, 200, 1)
+        };
+        for (from, approvals) in [
+            // The DID's own account is no guardian, and one guardian is not
+            // two, however often they are named.
+            (&subject, vec![other.clone()]),
+            (&first, vec![]),
+            (&first, vec![spent.clone()]),
+        ] {
+            assert!(matches!(
+                recover(from, approvals),
+                Err(IdentityError::QuorumShort {
+                    need: 2,
+                    got: 1,
+                    ..
+                })
+            ));
+        }
+        recover(&first, vec![spent, other]).expect("two guardians agree");
+        assert!(registry
+            .record(&subject)
+            .unwrap()
+            .live_method(&new_key, 200)
+            .is_some());
+    }
+
+    /// Every approval is verified, so a list longer than any guardian set is
+    /// refused before the first of them, sound or not.
+    #[test]
+    fn a_recovery_padded_with_copies_of_one_approval_is_refused() {
+        let mut registry = IdentityRegistry::new();
+        let mut guardian = policy_account(0x54);
+        let subject = addr(1);
+        let guardians = vec![Address::from(guardian.address)];
+        let record = IdentityRecord::new(subject, one_method(), guardians, 1).unwrap();
+        registry
+            .apply(&ConsensusKind::PoA, IdentityOp::Register { record }, 100)
+            .unwrap();
+        let new_key = [10; 32];
+        let digest = recovery_digest(&subject, &new_key, 200, 1, 0);
+        let sound = approval(&mut guardian, &digest, 0);
+        let mut recover = |copies: usize| {
+            let recover = IdentityTx::Recover {
+                subject,
+                new_key,
+                approvals: vec![sound.clone(); copies],
+            };
+            let poa = ConsensusKind::PoA;
+            execute_identity_tx(&mut registry, &subject, recover, &poa, 200, 1)
+        };
+        assert!(matches!(
+            recover(MAX_IDENTITY_GUARDIANS + 1).unwrap_err(),
+            IdentityError::TooMany {
+                what: "guardian approvals",
+                ..
+            }
+        ));
+        recover(1).expect("one guardian of one agrees");
+    }
+
+    /// After a guardian recovery the lost key issues and revokes nothing in
+    /// the DID's name, and the key that replaced it does both.
+    #[test]
+    fn a_recovered_did_is_spoken_for_by_its_new_key_alone() {
+        // The DID's own address may or may not be one of its methods.
+        for listed in [true, false] {
+            let mut registry = IdentityRegistry::new();
+            let (subject, guardian, new) = (addr(1), addr(5), addr(7));
+            let methods = if listed {
+                vec![VerificationMethod::new(
+                    *subject.as_bytes(),
+                    MethodKind::AccountPolicy,
+                )]
+            } else {
+                vec![VerificationMethod::new([9; 32], MethodKind::AccountPolicy)]
+            };
+            let record = IdentityRecord::new(subject, methods, vec![guardian], 1).unwrap();
+            registry
+                .apply(&ConsensusKind::PoA, IdentityOp::Register { record }, 100)
+                .unwrap();
+            let own = |issued_at: u64| {
+                let mut c = credential().0;
+                (c.issuer, c.subject, c.issued_at) = (subject, subject, issued_at);
+                c
+            };
+            let mut run = |from: &Address, tx: IdentityTx| {
+                execute_identity_tx(&mut registry, from, tx, &ConsensusKind::PoA, 200, 1)
+            };
+            let issue = |credential| IdentityTx::Issue {
+                credential,
+                consent: None,
+            };
+            run(&subject, issue(own(100))).expect("the DID speaks for itself");
+            assert!(run(&new, issue(own(101))).is_err());
+            let recover = IdentityTx::Recover {
+                subject,
+                new_key: *new.as_bytes(),
+                approvals: vec![],
+            };
+            run(&guardian, recover).expect("one guardian is the quorum");
+            let revoke = IdentityTx::Revoke {
+                credential: own(100),
+            };
+            for refused in [issue(own(101)), revoke.clone()] {
+                assert!(matches!(
+                    run(&subject, refused),
+                    Err(IdentityError::BadApproval(_))
+                ));
+            }
+            run(&new, revoke).expect("the new key revokes what the DID issued");
+            run(&new, issue(own(101))).expect("the new key issues for the DID");
+        }
     }
 
     #[test]

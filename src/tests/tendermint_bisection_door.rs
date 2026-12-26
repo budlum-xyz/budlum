@@ -2,7 +2,7 @@
 //! surface: `IntakeState::rotate_tendermint_anchor_bisection`.
 //!
 //! Door coverage for `intake.rs::rotate_tendermint_anchor_bisection`: these
-//! seven tests verify the production wiring and fail-closed gates around the
+//! tests verify the production wiring and fail-closed gates around the
 //! multi-step bisection verifier (`tendermint_bisection::verify_bisection`).
 //!
 //! Every test that can leave the pin behind asserts the pin is bit-identical
@@ -13,8 +13,8 @@ use crate::cross_domain::external::registry::RegistryError;
 use crate::cross_domain::external::spec::AdapterError;
 use crate::cross_domain::external::tendermint::{
     validator_address_of, validator_set_commitment, validator_set_hash, vote_sign_bytes,
-    PinnedTendermintAnchor, TendermintCommitEvidence, TendermintLightParams, TendermintSignature,
-    TendermintValidator, TrustedTendermintState, MAX_BISECTION_STEPS,
+    PinnedTendermintAnchor, TendermintCommitEvidence, TendermintSignature, TendermintValidator,
+    MAX_BISECTION_STEPS,
 };
 use crate::crypto::primitives::KeyPair;
 use sha2::{Digest, Sha256};
@@ -43,33 +43,6 @@ fn vals(pairs: &[(&KeyPair, u64)]) -> Vec<TendermintValidator> {
             }
         })
         .collect()
-}
-
-fn params(trusting_period_secs: u64) -> TendermintLightParams {
-    let p = TendermintLightParams {
-        trusting_period_secs,
-        unbonding_period_secs: trusting_period_secs + trusting_period_secs / 2 + 1,
-        max_clock_drift_secs: 7_200,
-        max_height_drift: crate::cross_domain::external::tendermint::MAX_HEIGHT_DRIFT,
-    };
-    p.validate().expect("fixture params are valid");
-    p
-}
-
-fn trusted_state(
-    chain_id: &str,
-    validators: Vec<TendermintValidator>,
-    trusting_period_secs: u64,
-) -> TrustedTendermintState {
-    let next_validators_hash = validator_set_hash(&validators);
-    TrustedTendermintState {
-        chain_id: chain_id.to_string(),
-        height: 100,
-        time_secs: T0,
-        trusting_period_secs,
-        validators,
-        next_validators_hash,
-    }
 }
 
 fn pin(intake: &mut IntakeState, chain_id: &str, validators: &[TendermintValidator]) {
@@ -186,8 +159,22 @@ impl Turnover {
         self.b_keys.iter().map(|k| (k, 100)).collect()
     }
 
-    fn trusted(&self) -> TrustedTendermintState {
-        trusted_state(CHAIN, vals(&self.t_pairs()), TRUSTING)
+    /// The commit the walk starts from: height 100, signed by `signers` of
+    /// the pinned set `T`, which stays the next set.
+    fn anchor(&self, time: u64, signers: &[usize]) -> TendermintCommitEvidence {
+        build_signed_tm_commit(
+            CHAIN,
+            100,
+            time,
+            [0x01; 32],
+            validator_set_hash(&vals(&self.t_pairs())),
+            &self.t_pairs(),
+            signers,
+        )
+    }
+
+    fn trusted(&self) -> TendermintCommitEvidence {
+        self.anchor(T0, &[0, 1, 2, 3])
     }
 
     /// `W`-set commit at height 150, fully signed (50% trusted overlap).
@@ -228,9 +215,9 @@ fn a_multi_step_rotation_refuses_an_unpinned_network() {
             intake.rotate_tendermint_anchor_bisection(
                 NET,
                 &turn.trusted(),
-                params(TRUSTING),
                 &steps,
-                T0 + 300,
+                TRUSTING,
+                T0 + 300
             ),
             Err(IntakeError::CommitteeNotPinned)
         ),
@@ -247,37 +234,20 @@ fn a_multi_step_rotation_refuses_chain_id_and_validator_set_mismatches() {
     let before = pin_hash(&intake);
     let steps = [turn.step_w([0x41; 32])];
 
-    // chain-id mismatch: the pin names `CHAIN`, the checkpoint claims another.
-    let wrong_chain = trusted_state("other-chain-9", t_vals.clone(), TRUSTING);
-    assert!(
-        matches!(
-            intake.rotate_tendermint_anchor_bisection(
-                NET,
-                &wrong_chain,
-                params(TRUSTING),
-                &steps,
-                T0 + 300,
-            ),
-            Err(IntakeError::CommitteeNotPinned)
-        ),
-        "a checkpoint from another chain must be refused even when the network is pinned"
-    );
-
-    // validator-set mismatch: right chain, wrong trusted validators.
-    let wrong_vals = trusted_state(CHAIN, vals(&turn.w_pairs()), TRUSTING);
-    assert!(
-        matches!(
-            intake.rotate_tendermint_anchor_bisection(
-                NET,
-                &wrong_vals,
-                params(TRUSTING),
-                &steps,
-                T0 + 300,
-            ),
-            Err(IntakeError::CommitteeNotPinned)
-        ),
-        "a checkpoint whose validator set is not the pinned commitment must be refused"
-    );
+    // Another chain's commit, and this chain's commit by another set.
+    let mut elsewhere = turn.trusted();
+    elsewhere.chain_id = "other-chain-9".to_string();
+    for (anchor, what) in [
+        (elsewhere, "a start from another chain"),
+        (turn.step_w([0x41; 32]), "a start another set signed"),
+    ] {
+        let refused =
+            intake.rotate_tendermint_anchor_bisection(NET, &anchor, &steps, TRUSTING, T0 + 300);
+        assert!(
+            matches!(refused, Err(IntakeError::CommitteeNotPinned)),
+            "{what}: {refused:?}"
+        );
+    }
 
     assert_eq!(
         pin_hash(&intake),
@@ -287,30 +257,68 @@ fn a_multi_step_rotation_refuses_chain_id_and_validator_set_mismatches() {
 }
 
 #[test]
-fn a_multi_step_rotation_refuses_light_params_that_widen_the_trusting_period() {
+fn a_multi_step_rotation_refuses_a_trusting_period_past_the_ceiling() {
     let turn = Turnover::new();
     let mut intake = IntakeState::new();
-    let t_vals = vals(&turn.t_pairs());
-    pin(&mut intake, CHAIN, &t_vals);
+    pin(&mut intake, CHAIN, &vals(&turn.t_pairs()));
     let before = pin_hash(&intake);
     let steps = [turn.step_w([0x41; 32])];
-
-    let widened = params(TRUSTING * 2);
-    let err = intake
-        .rotate_tendermint_anchor_bisection(NET, &turn.trusted(), widened, &steps, T0 + 300)
-        .expect_err("light params that widen the trusting period must be refused");
-    assert!(
-        matches!(
+    for period in [0, IntakeState::MAX_TENDERMINT_TRUSTING_PERIOD_SECS + 1] {
+        let err = intake
+            .rotate_tendermint_anchor_bisection(NET, &turn.trusted(), &steps, period, T0 + 300)
+            .expect_err("the submitter does not choose how long a set is trusted");
+        assert!(matches!(
             err,
             IntakeError::Registry(RegistryError::Adapter(AdapterError::ConsensusRule { .. }))
+        ));
+    }
+    assert_eq!(pin_hash(&intake), before);
+}
+
+/// A hop asks one third of the trusted set, which is safe only while that
+/// set can be punished. So the start of the walk is a commit two thirds of
+/// the set signed, and its age is the age that commit shows.
+#[test]
+fn a_part_of_the_pinned_set_cannot_say_when_it_was_trusted() {
+    let turn = Turnover::new();
+    let mut intake = IntakeState::new();
+    pin(&mut intake, CHAIN, &vals(&turn.t_pairs()));
+    let before = pin_hash(&intake);
+    let later = T0 + 365 * 86_400;
+    let hop = build_signed_tm_commit(
+        CHAIN,
+        150,
+        later - 5,
+        [0xEE; 32],
+        validator_set_hash(&vals(&turn.w_pairs())),
+        &turn.w_pairs(),
+        &[0, 1, 2, 3],
+    );
+    let steps = [hop];
+    // The genuine start is a year old; a fresh one has half the set behind it.
+    let old = intake
+        .rotate_tendermint_anchor_bisection(NET, &turn.trusted(), &steps, TRUSTING, later)
+        .expect_err("the last commit of the set is a year old");
+    assert!(
+        matches!(
+            old,
+            IntakeError::Registry(RegistryError::Adapter(AdapterError::Stale { .. }))
         ),
-        "the refusal is a consensus rule, not a silent clamp: {err:?}"
+        "{old:?}"
     );
-    assert_eq!(
-        pin_hash(&intake),
-        before,
-        "refusals leave the pin bit-identical"
-    );
+    let fresh = turn.anchor(later - 10, &[0, 1]);
+    let half = intake
+        .rotate_tendermint_anchor_bisection(NET, &fresh, &steps, TRUSTING, later)
+        .expect_err("half of the set is no quorum");
+    assert!(half.to_string().contains("power"), "{half}");
+    assert_eq!(pin_hash(&intake), before);
+
+    // The same walk from a quorum's fresh commit moves the pin.
+    let fresh = turn.anchor(later - 10, &[0, 1, 2]);
+    intake
+        .rotate_tendermint_anchor_bisection(NET, &fresh, &steps, TRUSTING, later)
+        .expect("a live quorum starts the walk");
+    assert_ne!(pin_hash(&intake), before);
 }
 
 #[test]
@@ -322,7 +330,7 @@ fn a_multi_step_rotation_refuses_empty_and_oversized_step_lists() {
     let before = pin_hash(&intake);
 
     let err = intake
-        .rotate_tendermint_anchor_bisection(NET, &turn.trusted(), params(TRUSTING), &[], T0 + 300)
+        .rotate_tendermint_anchor_bisection(NET, &turn.trusted(), &[], TRUSTING, T0 + 300)
         .expect_err("an empty bisection proves nothing and must be refused");
     assert!(matches!(
         err,
@@ -332,13 +340,7 @@ fn a_multi_step_rotation_refuses_empty_and_oversized_step_lists() {
     let one = turn.step_w([0x41; 32]);
     let oversized = vec![one; MAX_BISECTION_STEPS + 1];
     let err = intake
-        .rotate_tendermint_anchor_bisection(
-            NET,
-            &turn.trusted(),
-            params(TRUSTING),
-            &oversized,
-            T0 + 300,
-        )
+        .rotate_tendermint_anchor_bisection(NET, &turn.trusted(), &oversized, TRUSTING, T0 + 300)
         .expect_err("a step list past MAX_BISECTION_STEPS must be refused");
     assert!(matches!(
         err,
@@ -366,9 +368,9 @@ fn a_direct_zero_overlap_skip_is_refused_but_the_bisection_path_advances_the_pin
             intake.rotate_tendermint_anchor_bisection(
                 NET,
                 &turn.trusted(),
-                params(TRUSTING),
                 &direct,
-                T0 + 300,
+                TRUSTING,
+                T0 + 300
             ),
             Err(IntakeError::Registry(RegistryError::Adapter(
                 AdapterError::ConsensusRule { .. }
@@ -389,13 +391,7 @@ fn a_direct_zero_overlap_skip_is_refused_but_the_bisection_path_advances_the_pin
         turn.step_b(),
     ];
     let tip = intake
-        .rotate_tendermint_anchor_bisection(
-            NET,
-            &turn.trusted(),
-            params(TRUSTING),
-            &steps,
-            T0 + 300,
-        )
+        .rotate_tendermint_anchor_bisection(NET, &turn.trusted(), &steps, TRUSTING, T0 + 300)
         .expect("the two-hop bisection carries > 1/3 overlap on every hop");
     assert_eq!(tip.height, 300);
     let advanced = tip.next_validators_hash.unwrap_or(tip.validator_set_hash);
@@ -432,13 +428,7 @@ fn a_failing_middle_step_leaves_the_pin_untouched() {
     );
     let steps = [turn.step_w([0x41; 32]), bad, turn.step_b()];
     let err = intake
-        .rotate_tendermint_anchor_bisection(
-            NET,
-            &turn.trusted(),
-            params(TRUSTING),
-            &steps,
-            T0 + 300,
-        )
+        .rotate_tendermint_anchor_bisection(NET, &turn.trusted(), &steps, TRUSTING, T0 + 300)
         .expect_err("a bisection with a failing middle step must be refused");
     assert!(matches!(
         err,
@@ -464,8 +454,8 @@ fn an_expired_trusted_checkpoint_is_refused() {
         .rotate_tendermint_anchor_bisection(
             NET,
             &turn.trusted(),
-            params(TRUSTING),
             &steps,
+            TRUSTING,
             T0 + TRUSTING + 1,
         )
         .expect_err("a checkpoint older than its trusting period must be refused");

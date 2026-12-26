@@ -129,68 +129,57 @@ export function parseBnsHost(rawHost, suffix = DEFAULT_GATEWAY_SUFFIX) {
   return { ok: false, reason: "nested subdomains deeper than one level are not allowed" };
 }
 
+const FOLDED_CHARS = new Map([
+  ["0", "o"],
+  ["1", "l"],
+  ["i", "l"],
+  ["3", "e"],
+  ["5", "s"],
+  ["8", "b"],
+]);
+const FOLDED_PAIRS = new Map([
+  ["rn", "m"],
+  ["vv", "w"],
+  ["cl", "d"],
+]);
+
 /**
  * Fold a lowercase ASCII `.bud` label into its visual lookalike skeleton,
- * mirroring `crates/wallet-core/src/bns.rs::bns_visual_skeleton`.
+ * mirroring `crates/wallet-core/src/bns.rs::bns_visual_skeleton`. Single
+ * characters fold before the pairs do: `c1oud` reads as `cloud`. An `i` makes
+ * no pair: `ciao` is a word, not a drawing of `dao`.
  */
 export function bnsVisualSkeleton(label) {
   let out = "";
-  let i = 0;
-  while (i < label.length) {
-    if (i + 1 < label.length) {
-      const pair = label.slice(i, i + 2);
-      if (pair === "rn") {
-        out += "m";
-        i += 2;
-        continue;
-      }
-      if (pair === "vv") {
-        out += "w";
-        i += 2;
-        continue;
-      }
-      if (pair === "cl") {
-        out += "d";
-        i += 2;
-        continue;
-      }
-    }
-    const ch = label[i];
-    if (ch === "-") {
+  for (const raw of label) {
+    if (raw === "-") {
       // Drop hyphens so pay-pal.bud collides with paypal.bud.
-    } else if (ch === "0") {
-      out += "o";
-    } else if (ch === "1" || ch === "i") {
-      out += "l";
-    } else if (ch === "3") {
-      out += "e";
-    } else if (ch === "5") {
-      out += "s";
-    } else if (ch === "8") {
-      out += "b";
-    } else {
-      out += ch;
+      continue;
     }
-    i += 1;
+    const ch = FOLDED_CHARS.get(raw) ?? raw;
+    const pair = raw === "i" ? undefined : FOLDED_PAIRS.get(out.slice(-1) + ch);
+    out = pair === undefined ? out + ch : out.slice(0, -1) + pair;
   }
   return out;
 }
 
+// One insertion, deletion, substitution or swap of neighbouring characters.
 function editDistanceIsOne(a, b) {
   if (Math.abs(a.length - b.length) > 1) {
     return false;
   }
   if (a.length === b.length) {
-    let diffs = 0;
-    for (let i = 0; i < a.length; i += 1) {
-      if (a[i] !== b[i]) {
-        diffs += 1;
-        if (diffs > 1) {
-          return false;
-        }
-      }
+    let i = 0;
+    while (i < a.length && a[i] === b[i]) {
+      i += 1;
     }
-    return diffs === 1;
+    if (i === a.length) {
+      return false;
+    }
+    return (
+      a.slice(i + 1) === b.slice(i + 1) ||
+      (a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2))
+    );
   }
   const [shortStr, longStr] = a.length < b.length ? [a, b] : [b, a];
   let si = 0;
@@ -225,6 +214,11 @@ function isSyntacticallyValidBudName(name) {
   return false;
 }
 
+/** The label a name is registered under: `shop` of `pay.shop`. */
+function apexLabel(stem) {
+  return stem.slice(stem.lastIndexOf(".") + 1);
+}
+
 /**
  * Inspect `candidate` against `knownNames` and return a warning object if
  * `candidate` is a distinct valid `.bud` name that visually mimics one of
@@ -244,38 +238,27 @@ export function detectConfusableBudName(candidate, knownNames) {
     }
   }
   const candStem = candidate.slice(0, -".bud".length);
-  const candSkel = bnsVisualSkeleton(candStem);
+  const candApex = apexLabel(candStem);
+  const known = knownNames
+    .filter(isSyntacticallyValidBudName)
+    .map((name) => ({ name, stem: name.slice(0, -".bud".length) }));
+  // A subdomain belongs to whoever holds the name under it, so that name is
+  // compared too, unless the user knows it already.
+  const apexIsKnown = known.some(({ stem }) => apexLabel(stem) === candApex);
+  const mimicked = (alike) =>
+    known.find(
+      ({ stem }) =>
+        alike(candStem, stem) || (!apexIsKnown && alike(candApex, apexLabel(stem))),
+    );
 
-  for (const known of knownNames) {
-    if (!isSyntacticallyValidBudName(known)) {
-      continue;
-    }
-    const knownStem = known.slice(0, -".bud".length);
-    if (candSkel === bnsVisualSkeleton(knownStem)) {
-      return {
-        candidate,
-        similarTo: known,
-        reason: "visual_skeleton_match",
-      };
-    }
+  const twin = mimicked((a, b) => bnsVisualSkeleton(a) === bnsVisualSkeleton(b));
+  if (twin) {
+    return { candidate, similarTo: twin.name, reason: "visual_skeleton_match" };
   }
-
-  if (candStem.length >= 4) {
-    for (const known of knownNames) {
-      if (!isSyntacticallyValidBudName(known)) {
-        continue;
-      }
-      const knownStem = known.slice(0, -".bud".length);
-      if (knownStem.length >= 4 && editDistanceIsOne(candStem, knownStem)) {
-        return {
-          candidate,
-          similarTo: known,
-          reason: "near_edit_distance",
-        };
-      }
-    }
+  const near = mimicked((a, b) => a.length >= 4 && b.length >= 4 && editDistanceIsOne(a, b));
+  if (near) {
+    return { candidate, similarTo: near.name, reason: "near_edit_distance" };
   }
-
   return null;
 }
 

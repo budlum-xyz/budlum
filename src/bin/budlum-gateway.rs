@@ -86,7 +86,6 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 
 #[path = "support/http.rs"]
 mod http_support;
@@ -104,7 +103,8 @@ struct GatewayConfig {
     rpc: Vec<String>,
     /// Where the durable content cache lives.
     cache_dir: PathBuf,
-    /// The cache budget in bytes.
+    /// The budget of `cache_dir` in bytes. The bodies kept in memory take at
+    /// most [`MAX_MEMORY_CACHE_BYTES`] of it.
     #[serde(default = "default_cache_bytes")]
     cache_max_bytes: usize,
     /// Requests per minute per client address.
@@ -219,6 +219,12 @@ fn default_suffix() -> String {
 fn default_listen() -> String {
     "0.0.0.0:8080".to_string()
 }
+
+/// What the process keeps in memory of the bodies it served.
+/// `cache_max_bytes` is the budget of the disk: taken as the memory budget
+/// too, its default let the clients of a public gateway fill 10 GB of memory
+/// with the objects they asked for.
+const MAX_MEMORY_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 const fn default_cache_bytes() -> usize {
     10_000_000_000
@@ -421,10 +427,10 @@ fn verified_bundle_digest(
 const APP_BUNDLE_HEADER: &str = "x-bud-app-bundle";
 
 impl NameProver for RpcProver {
-    fn proof_for(&self, name: &str) -> Result<NameProof, String> {
+    fn proof_for(&self, name: &str, height: u64) -> Result<NameProof, String> {
         // The verifier is synchronous and the client is not: `call` drives
         // the request to completion on this worker.
-        let answer = self.call("bud_bnsGetProof", serde_json::json!([name]))?;
+        let answer = self.call("bud_bnsGetProof", serde_json::json!([name, height]))?;
         let parsed = decode_proof_result(&answer)?;
         if parsed.proof.name != name {
             return Err(format!(
@@ -662,6 +668,15 @@ impl FollowedCheckpoints {
     /// heights it used to name are unknown again, which is a 502 and never a
     /// stale root.
     fn at(&self, height: u64) -> Option<([u8; 32], u64)> {
+        self.table().get(&height).copied()
+    }
+
+    /// The newest height of the file, re-read the same way.
+    fn latest(&self) -> Option<u64> {
+        self.table().keys().next_back().copied()
+    }
+
+    fn table(&self) -> RootTable {
         let modified = std::fs::metadata(&self.path)
             .and_then(|meta| meta.modified())
             .ok();
@@ -672,7 +687,7 @@ impl FollowedCheckpoints {
         if modified.is_none() {
             // No file: nothing is followed, and nothing read earlier is kept.
             *seen = (None, RootTable::new());
-            return None;
+            return RootTable::new();
         }
         if seen.0 != modified {
             let table = std::fs::read_to_string(&self.path)
@@ -691,7 +706,7 @@ impl FollowedCheckpoints {
                 }
             };
         }
-        seen.1.get(&height).copied()
+        seen.1.clone()
     }
 }
 
@@ -712,6 +727,12 @@ impl StateRoots for PinnedHeaderRoots {
 
     fn verified_epoch(&self, height: u64) -> Option<u64> {
         self.at(height).map(|(_, epoch)| epoch)
+    }
+
+    fn latest_height(&self) -> Option<u64> {
+        let pinned = self.pinned.keys().next_back().copied();
+        let followed = self.followed.as_ref().and_then(FollowedCheckpoints::latest);
+        pinned.max(followed)
     }
 }
 
@@ -1428,6 +1449,8 @@ enum BoxBody {
     Stream {
         rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
         len: u64,
+        /// Frames the client has taken so far.
+        taken: Arc<AtomicU64>,
     },
 }
 
@@ -1449,9 +1472,10 @@ impl hyper::body::Body for BoxBody {
             Self::Whole(bytes) => {
                 std::task::Poll::Ready(bytes.take().map(|b| Ok(hyper::body::Frame::data(b))))
             }
-            Self::Stream { rx, .. } => rx
-                .poll_recv(cx)
-                .map(|next| next.map(|r| r.map(hyper::body::Frame::data))),
+            Self::Stream { rx, taken, .. } => rx.poll_recv(cx).map(|next| {
+                taken.fetch_add(1, Ordering::Relaxed);
+                next.map(|r| r.map(hyper::body::Frame::data))
+            }),
         }
     }
 
@@ -1464,6 +1488,33 @@ impl hyper::body::Body for BoxBody {
             Self::Whole(Some(bytes)) => hyper::body::SizeHint::with_exact(bytes.len() as u64),
             Self::Whole(None) => hyper::body::SizeHint::with_exact(0),
             Self::Stream { len, .. } => hyper::body::SizeHint::with_exact(*len),
+        }
+    }
+}
+
+/// The slowest a client may read a streamed answer, in bytes a second.
+const MIN_STREAM_RATE: u64 = 64 * 1024;
+
+/// A stream the client takes nothing of for this long is over. It also covers
+/// the time the gateway needs to gather one segment from slow holders.
+const STREAM_STALL: std::time::Duration = std::time::Duration::from_mins(2);
+
+impl BoxBody {
+    /// The seconds a streamed answer gets on top of the lifetime of every
+    /// connection. An object view can be far longer than what a client reads
+    /// in that lifetime; a client slower than [`MIN_STREAM_RATE`] is cut.
+    const fn stream_seconds(&self) -> u64 {
+        match self {
+            Self::Whole(_) => 0,
+            Self::Stream { len, .. } => len.div_ceil(MIN_STREAM_RATE),
+        }
+    }
+
+    /// The count of taken frames, for the watch on a stream that stalls.
+    fn progress(&self) -> Option<Arc<AtomicU64>> {
+        match self {
+            Self::Whole(_) => None,
+            Self::Stream { taken, .. } => Some(Arc::clone(taken)),
         }
     }
 }
@@ -1542,6 +1593,7 @@ fn error_response(error: &GatewayError) -> Response<BoxBody> {
         GatewayError::NoSuchSubdomain(_) => "no such subdomain",
         GatewayError::ProofFailed(_) => "the proof did not verify",
         GatewayError::UnknownHeight(_) => "no verified header at that height",
+        GatewayError::NoVerifiedHeight => "no verified header yet",
         GatewayError::NoProverAnswered => "no proof source answered",
         GatewayError::ProversDisagree => "the proof sources disagree",
         GatewayError::Site(RouteErrorKind::Malformed) => "malformed path",
@@ -1624,7 +1676,7 @@ fn answer(
     // The client is the socket peer, or the address a configured proxy vouches
     // for. A header the client wrote itself is never a source of identity.
     let client = match state.identity.client_ip(peer.ip(), request.headers()) {
-        Ok(ip) => ip.to_string(),
+        Ok(ip) => ip,
         Err(reason) => return plain(StatusCode::BAD_REQUEST, reason),
     };
     let now = std::time::SystemTime::now()
@@ -1635,7 +1687,7 @@ fn answer(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if limiter.check(&client, now) == LimitDecision::Refused {
+        if limiter.check(client, now) == LimitDecision::Refused {
             let response = plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
             return response;
         }
@@ -1650,7 +1702,7 @@ fn answer(
         }
     };
 
-    let manifest = match cached_manifest(state, &resolution.content, &client, now) {
+    let manifest = match cached_manifest(state, &resolution.content, client, now) {
         Ok(manifest) => manifest,
         Err(response) => return *response,
     };
@@ -1679,7 +1731,7 @@ fn answer(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if fills.check(&client, now) == LimitDecision::Refused {
+        if fills.check(client, now) == LimitDecision::Refused {
             return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
         }
     }
@@ -1751,7 +1803,7 @@ fn answer_object_view(
 ) -> Response<BoxBody> {
     let method = request.method().clone();
     let client = match state.identity.client_ip(peer.ip(), request.headers()) {
-        Ok(ip) => ip.to_string(),
+        Ok(ip) => ip,
         Err(reason) => return plain(StatusCode::BAD_REQUEST, reason),
     };
     let now = std::time::SystemTime::now()
@@ -1762,7 +1814,7 @@ fn answer_object_view(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if limiter.check(&client, now) == LimitDecision::Refused {
+        if limiter.check(client, now) == LimitDecision::Refused {
             return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
         }
     }
@@ -1789,7 +1841,7 @@ fn answer_object_view(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if fills.check(&client, now) == LimitDecision::Refused {
+        if fills.check(client, now) == LimitDecision::Refused {
             return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
         }
     }
@@ -1830,7 +1882,11 @@ fn answer_object_view(
             let _ = failed.blocking_send(Err(std::io::Error::other(e)));
         }
     });
-    let mut response = Response::new(BoxBody::Stream { rx, len: body.len });
+    let mut response = Response::new(BoxBody::Stream {
+        rx,
+        len: body.len,
+        taken: Arc::default(),
+    });
     apply_headers(&mut response, headers);
     response
 }
@@ -1844,7 +1900,7 @@ fn answer_bud_path(
     commitment: &budlum_core::bud::registry::ObjectKey,
 ) -> Response<BoxBody> {
     let client = match state.identity.client_ip(peer.ip(), request.headers()) {
-        Ok(ip) => ip.to_string(),
+        Ok(ip) => ip,
         Err(reason) => return plain(StatusCode::BAD_REQUEST, reason),
     };
     let now = std::time::SystemTime::now()
@@ -1855,7 +1911,7 @@ fn answer_bud_path(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if limiter.check(&client, now) == LimitDecision::Refused {
+        if limiter.check(client, now) == LimitDecision::Refused {
             return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
         }
     }
@@ -1903,7 +1959,7 @@ fn answer_bud_path(
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if fills.check(&client, now) == LimitDecision::Refused {
+            if fills.check(client, now) == LimitDecision::Refused {
                 return plain(StatusCode::TOO_MANY_REQUESTS, "too many requests");
             }
         }
@@ -1982,7 +2038,7 @@ fn manifest_footprint(manifest: &SiteManifest) -> usize {
 fn cached_manifest(
     state: &GatewayState,
     content: &budlum_core::bud::content_ref::ContentRef,
-    client: &str,
+    client: std::net::IpAddr,
     now: u64,
 ) -> Result<Arc<SiteManifest>, Box<Response<BoxBody>>> {
     let key = content.content_id.digest;
@@ -2069,7 +2125,10 @@ fn resolve_name(
     let bundle = if target.sub.is_none() {
         state.provers.iter().find_map(|prover| {
             let answer = prover
-                .call("bud_bnsGetAppBundle", serde_json::json!([name]))
+                .call(
+                    "bud_bnsGetAppBundle",
+                    serde_json::json!([name, proved.height]),
+                )
                 .ok()?;
             verified_bundle_digest(&answer, name, &content, state.roots.as_ref())
         })
@@ -2187,7 +2246,7 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
     let suffix = config.suffix.clone();
     let rate = config.rate_per_minute;
     let fill_rate = config.fill_per_minute;
-    let cache_max = config.cache_max_bytes;
+    let cache_max = config.cache_max_bytes.min(MAX_MEMORY_CACHE_BYTES);
     Ok(GatewayState {
         config,
         suffix,
@@ -2204,6 +2263,24 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
         manifests: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         counters: Counters::default(),
     })
+}
+
+/// Drive a long answer for as long as the client takes some of it. Its whole
+/// time is days for the longest object, and a client that stopped reading kept
+/// a connection and a blocking thread for all of it.
+async fn while_it_moves<F: std::future::Future + Unpin>(
+    mut connection: F,
+    taken: &AtomicU64,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    let mut seen = taken.load(Ordering::Relaxed);
+    loop {
+        let ended = tokio::time::timeout(STREAM_STALL, &mut connection).await;
+        let now = taken.load(Ordering::Relaxed);
+        if ended.is_ok() || now == seen {
+            return ended;
+        }
+        seen = now;
+    }
 }
 
 #[tokio::main]
@@ -2225,8 +2302,14 @@ async fn main() -> Result<(), String> {
     tracing::info!(%listen, suffix = %state.suffix, "budlum gateway listening on plain HTTP; a terminator puts TLS in front");
     tracing::info!(
         cache_dir = %state.config.cache_dir.display(),
-        "the content cache is held in memory; nothing is written under cache_dir yet"
+        "bodies read from the network are kept under cache_dir"
     );
+    if state.roots.latest_height().is_none() {
+        tracing::warn!(
+            "no verified header yet: every name answers 502 until the checkpoint file has one \
+             (`budlum-light follow` writes it)"
+        );
+    }
     let counted = Arc::clone(&state);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_mins(1));
@@ -2235,16 +2318,18 @@ async fn main() -> Result<(), String> {
             counted.counters.log();
         }
     });
-    let connections = Arc::new(Semaphore::new(http_support::MAX_CONNECTIONS));
+    let connections = state.identity.connections();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::warn!(error = %e, "accept failed");
+                // Out of descriptors, accept fails at once: wait for one.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             }
         };
-        let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+        let Some(permit) = connections.try_acquire(peer.ip()) else {
             // Over the connection budget: drop the socket instead of queueing it.
             continue;
         };
@@ -2252,9 +2337,23 @@ async fn main() -> Result<(), String> {
         tokio::spawn(async move {
             let _permit = permit;
             let io = TokioIo::new(stream);
+            // Keep-alive is off, so one connection carries one answer.
+            let extra = Arc::new(std::sync::Mutex::new((0u64, None)));
+            let granted = Arc::clone(&extra);
             let service = service_fn(move |request| {
                 let state = Arc::clone(&state);
-                async move { handle(request, state, peer).await }
+                let granted = Arc::clone(&granted);
+                async move {
+                    let answered = handle(request, state, peer).await;
+                    if let Ok(response) = &answered {
+                        let body = response.body();
+                        *granted
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            (body.stream_seconds(), body.progress());
+                    }
+                    answered
+                }
             });
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
@@ -2262,8 +2361,22 @@ async fn main() -> Result<(), String> {
                 .header_read_timeout(http_support::HEADER_TIMEOUT)
                 .max_buf_size(http_support::MAX_HEADER_BYTES)
                 .keep_alive(false);
-            let connection = builder.serve_connection(io, service);
-            match tokio::time::timeout(http_support::CONNECTION_LIFETIME, connection).await {
+            let mut connection = std::pin::pin!(builder.serve_connection(io, service));
+            let lifetime = http_support::CONNECTION_LIFETIME;
+            let mut ended = tokio::time::timeout(lifetime, connection.as_mut()).await;
+            let (extra, progress) = std::mem::take(
+                &mut *extra
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if let (true, Some(taken)) = (ended.is_err(), progress) {
+                let extra = std::time::Duration::from_secs(extra);
+                let watched = while_it_moves(connection, &taken);
+                ended = tokio::time::timeout(extra, watched)
+                    .await
+                    .unwrap_or_else(Err);
+            }
+            match ended {
                 Ok(Err(e)) => tracing::debug!(error = %e, "connection ended"),
                 Err(_) => tracing::debug!(%peer, "connection timed out"),
                 Ok(Ok(())) => {}
@@ -2430,6 +2543,7 @@ mod tests {
         assert_eq!(roots.verified_state_root(1_000_000), None);
         assert_eq!(roots.verified_epoch(0), None);
         assert_eq!(roots.verified_epoch(1_000_000), None);
+        assert_eq!(roots.latest_height(), None);
     }
 
     #[test]
@@ -2450,7 +2564,7 @@ mod tests {
         budlum_core::crypto::tls::install_default_provider();
         let prover = RpcProver::new("http://127.0.0.1:1".into()).unwrap();
         assert!(
-            prover.proof_for("ayaz.bud").is_err(),
+            prover.proof_for("ayaz.bud", 5).is_err(),
             "a failed RPC is an ordinary refused proof, not a runtime panic"
         );
     }
@@ -2638,6 +2752,7 @@ mod tests {
         // No file yet: only the pinned height is known.
         assert_eq!(roots.verified_epoch(7), Some(100));
         assert_eq!(roots.verified_state_root(9), None);
+        assert_eq!(roots.latest_height(), Some(7));
 
         let entry = |height: u64, byte: &str, epoch: u64| {
             format!(
@@ -2648,6 +2763,7 @@ mod tests {
         write(&entry(9, "cd", 120), 1);
         assert_eq!(roots.verified_state_root(9), Some([0xcd; 32]));
         assert_eq!(roots.verified_epoch(9), Some(120));
+        assert_eq!(roots.latest_height(), Some(9));
 
         // The file cannot move a height the operator pinned.
         write(&(entry(7, "ee", 1) + &entry(11, "ef", 130)), 2);
@@ -2659,6 +2775,24 @@ mod tests {
         write("this is not a checkpoint file", 3);
         assert_eq!(roots.verified_state_root(11), None);
         assert_eq!(roots.verified_state_root(7), Some([0xab; 32]));
+    }
+
+    /// A streamed object view longer than the connection lifetime gets the time
+    /// its length needs; every other answer keeps the common lifetime.
+    #[test]
+    fn a_streamed_answer_gets_the_time_its_length_needs() {
+        let stream = |len| {
+            let (_, rx) = tokio::sync::mpsc::channel(1);
+            BoxBody::Stream {
+                rx,
+                len,
+                taken: Arc::default(),
+            }
+        };
+        assert_eq!(BoxBody::from(Bytes::from("page")).stream_seconds(), 0);
+        assert_eq!(stream(0).stream_seconds(), 0);
+        assert_eq!(stream(1).stream_seconds(), 1);
+        assert_eq!(stream(1 << 30).stream_seconds(), 16_384);
     }
 
     #[test]
@@ -3394,10 +3528,20 @@ mod tests {
             manifest_reads: Arc::clone(&reads),
         });
 
-        let first = cached_manifest(&state, &manifest_ref_a, "198.51.100.1", 1000)
-            .expect("first manifest fetch succeeds");
-        let second = cached_manifest(&state, &manifest_ref_a, "198.51.100.1", 1000)
-            .expect("second manifest fetch hits cache");
+        let first = cached_manifest(
+            &state,
+            &manifest_ref_a,
+            std::net::Ipv4Addr::new(198, 51, 100, 1).into(),
+            1000,
+        )
+        .expect("first manifest fetch succeeds");
+        let second = cached_manifest(
+            &state,
+            &manifest_ref_a,
+            std::net::Ipv4Addr::new(198, 51, 100, 1).into(),
+            1000,
+        )
+        .expect("second manifest fetch hits cache");
         assert_eq!(*first, manifest);
         assert_eq!(*second, manifest);
         assert_eq!(
@@ -3407,8 +3551,13 @@ mod tests {
         );
 
         // A miss for a distinct manifest is charged against fill_limiter (limit=1).
-        let refused = cached_manifest(&state, &manifest_ref_b, "198.51.100.1", 1000)
-            .expect_err("second miss in same window must be rate-limited");
+        let refused = cached_manifest(
+            &state,
+            &manifest_ref_b,
+            std::net::Ipv4Addr::new(198, 51, 100, 1).into(),
+            1000,
+        )
+        .expect_err("second miss in same window must be rate-limited");
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
@@ -3473,7 +3622,13 @@ mod tests {
                 None,
             )
             .unwrap();
-            let _ = cached_manifest(&state, &cref, "198.51.100.9", 1000).expect("cached");
+            let _ = cached_manifest(
+                &state,
+                &cref,
+                std::net::Ipv4Addr::new(198, 51, 100, 9).into(),
+                1000,
+            )
+            .expect("cached");
         }
         let held = state.manifests.lock().unwrap();
         assert!(held.len() <= MAX_MANIFEST_CACHE_ENTRIES);
@@ -3680,6 +3835,9 @@ mod tests {
             fn verified_epoch(&self, height: u64) -> Option<u64> {
                 (height == 7).then_some(self.1)
             }
+            fn latest_height(&self) -> Option<u64> {
+                Some(7)
+            }
         }
 
         let profile = budlum_core::bud::limits::Profile::P0;
@@ -3866,5 +4024,22 @@ mod tests {
             secret,
             "write_verified_cache must never clobber outside file via symlink"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_nobody_takes_ends_and_a_slow_one_goes_on() {
+        let taken = AtomicU64::new(0);
+        let never = std::pin::pin!(std::future::pending::<()>());
+        let began = tokio::time::Instant::now();
+        assert!(while_it_moves(never, &taken).await.is_err());
+        assert_eq!(began.elapsed(), STREAM_STALL);
+
+        let slow = std::pin::pin!(async {
+            for _ in 0..10 {
+                tokio::time::sleep(STREAM_STALL / 2).await;
+                taken.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert!(while_it_moves(slow, &taken).await.is_ok());
     }
 }

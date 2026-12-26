@@ -14,19 +14,22 @@ Every execution environment therefore runs in a dedicated worker binary
 (`budlum-ee-budzero`, `budlum-ee-evm`, `budlum-ee-wasm`, `budlum-ee-svm`,
 `budlum-ee-move`) compiled with `[profile.release] panic = "unwind"` (enforced
 by the `ee-workers-build-with-unwind` CI gate) and supervised by
-`src/execution/coordinator/worker_manager.rs` over Unix domain sockets
+`src/execution/coordinator/worker.rs` over Unix domain sockets
 (`crates/uel-abi`):
 
-- Per-request wall-clock watchdog: `2s` (`WORKER_WATCHDOG`).
+- Per-request wall-clock watchdog: `2s` (`WATCHDOG` in `crates/uel-abi/src/transport.rs`).
+ A missed watchdog is a transport failure (below), never a receipt: the
+ wall clock decides whether a block attempt is retried, not what it computes
+ (`uel_abi_watchdog_trips_the_nondeterministic_class`).
 - Per-worker address-space ceiling: `4 GiB` (`WORKER_RLIMIT_AS_BYTES`).
 - Deterministic refusal (`Revert`, `OutOfGas`, `InvalidCode`, `EeRefusal`):
  transaction overlay frame is discarded, gas is charged, block continues.
 - Caught deterministic engine panic (`EeFault { ee, panic_digest }`):
  transaction overlay is discarded, full `gas_limit` is charged, worker
  reconnects/restarts, `budlum_ee_fault_total{ee}` increments, block continues.
-- Non-deterministic worker death (`TransportError`):
+- Non-deterministic worker death (`WorkerError::Transport`):
  the entire block attempt is discarded without committing state, workers are
- restarted, and the block is retried up to `3` times (`MAX_BLOCK_WORKER_ATTEMPTS`).
+ restarted, and the block is retried up to `3` times (`MAX_BLOCK_WORKER_RETRIES`).
  After three consecutive transport failures the node halts fail-closed.
 
 ## 2. Coordinator State Access and Block Read Cache
@@ -56,16 +59,38 @@ All environments share the single Budlum BUD supply:
 - Local post-quantum accounts (`Address` V3) derive deterministic key-free <!-- claim:L-WALLET-01 -->
  aliases in every environment (`uel/alias`), including off-curve PDA-style
  `SVM` aliases (`CompressedEdwardsY::decompress.is_none`).
+- BUD sent to a registered alias reaches its owner at once. BUD sent to an alias
+ its owner has not registered yet waits on a keyless account and is paid out by
+ the transaction that registers the alias
+ (`an_alias_spends_and_receives_for_its_owner`).
+- A frame pays only from the contract it runs, or, in the root frame, from the
+ transaction sender. A target that signs, or the alias of one, is never the
+ payer (`a_frame_never_pays_from_an_account_that_signs`). An EVM contract that is
+ itself called by another contract therefore cannot send BUD: its `CALL`
+ returns `0` and its caller goes on
+ (`a_recipient_the_host_refuses_does_not_undo_its_caller`).
+- A value-bearing call into the EVM names a 20-byte target, from a transaction
+ and from another environment alike.
 
 ## 4. Universal Gas (`BGU`) and Fee Split
 
 - Block limit: `60,000,000 BGU`; EIP-1559 target: `30,000,000 BGU` (`12.5%` max
- per-block base-fee step).
+ per-block base-fee step). The fee stays the same within a block and moves once,
+ when the block ends, by what all of its calls used.
+- State growth: `EVM` and `WASM` price the bytes they store in their own schedules. For
+ `SVM`, `Move` and `BudZero` the host charges `16 BGU` per byte of key and value written
+ and `1 BGU` per byte of key and value read; reads cost the same in the devnet-only
+ environments. A call that cannot pay for a read ends out of gas.
 - Environment soft caps: `EVM = 30M BGU`, `WASM = 24M BGU`, `SVM = 24M BGU`,
  `Move = 24M BGU`, `BudZero = MAX_BLOCK_CONTRACT_GAS`.
-- Fee distribution (`settle_bgu_fee_split`): `10%` of base fee burned, `90%` of
+- Fee distribution (`settle_uel_fee_attos` in `src/execution/coordinator/gas.rs`): `10%` of base fee burned, `90%` of
  base fee routed to `reward_pool`, `100%` of priority tip routed to the block
  proposer.
+
+- A block counts every contract call against the `60,000,000 BGU` limit before it
+ executes: an envelope at the gas limit it names, a BudZero call at 1,000,000.
+- Storage deposit: a row is priced by its key and its value; stateful BudZero
+ calls pay it as UEL transactions do.
 
 ## 5. Sparse-Merkle State Commitment (`execution_root`) and Stateful Contracts
 
@@ -73,7 +98,10 @@ Twelve canonical namespaces (`ee/evm/{account,code,storage}`,
 `ee/wasm/{code,contract,store}`, `ee/svm/account`, `ee/move/state`,
 `ee/budzero/{program,storage}`, `uel/alias`, `uel/assets`) commit into seven
 256-depth sparse binary Merkle sub-trees folded with `u64`-LE length prefixes
-under `BDLM_UEL_ROOT_V1`. Stateful `ContractCall` (`BDLM_UEL_STATEFUL_V1`)
+under `BDLM_UEL_ROOT_V1`. The staged EVM imports, the storage deposit rate and
+a digest of the frozen environments, the base fee and the foreign lane fold in
+after the groups when they are not at their defaults, and a proof from
+`bud_getExecutionProof` carries them. Stateful `ContractCall` (`BDLM_UEL_STATEFUL_V1`)
 deploys persistent BudZero programs to deterministic contract addresses and
 persists contract storage across transactions without running validator-side
 STARK proving on every call.
@@ -91,17 +119,25 @@ STARK proving on every call.
  account holdings; they cannot debit any `QuantumClass::PostQuantum` native
  account. A dual-signed `Adopt` operation (`BDLM_FOREIGN_ADOPT_V1`) sweeps
  foreign holdings into a post-quantum `Address` V3 once and remains open even <!-- claim:L-WALLET-01 -->
- under `QuantumAlertLevel::Isolated`.
+ under `QuantumAlertLevel::Isolated`. What is paid to the adopted account later can be
+ swept again, to the same `Address` only.
+- The lane follows the chain's alarm in the block that raises or lifts it: at
+ Restrict it takes only adoptions and direct transfers to a post-quantum <!-- claim:L-ALARM-01 -->
+ account, at Isolate only adoptions.
 - Universal Call precompile skeleton: `0x000000000000000000000000000000000000B001`
  (`contracts/uel/BudlumUniversal.sol`).
 
 ## 7. Ethereum JSON-RPC Compatibility Gateway
 
-- Public HTTP and WebSocket listener: `127.0.0.1:18547` (`src/rpc/compat/ethereum/`,
- configured under `[compat.ethereum]` in `config/*.toml`).
+- No listener of its own: the methods the node serves are the opening table of
+ `src/rpc/compat/ethereum/opening.rs` on the node's RPC listeners
+ (`docs/RPC_COMPAT.md`). The gateway module `src/rpc/compat/ethereum.rs` is a
+ library the tests drive; no node opens a socket for it.
 - Method classification table: `src/rpc/compat/ethereum/method_class.rs`
- (`ETH_METHOD_CLASSES`). `debug_traceTransaction` and `debug_traceCall` are served
- exclusively on the loopback operator listener (`127.0.0.1:18557`).
+ (`ETH_METHOD_CLASSES`). `debug_traceTransaction` and `debug_traceCall` are
+ classed for the loopback operator listener (`127.0.0.1:18557`) and refuse there:
+ no re-execution trace exists, so the answer names `bud_getTransactionReceipt`
+ and `bud_txPrecheck` instead of an invented gas figure.
 - Block `stateRoot` semantics: the `stateRoot` field
  returned by `eth_getBlockByNumber`, `eth_getBlockByHash`, and `newHeads` is
  Budlum's sparse-Merkle `execution_root` (`BDLM_UEL_ROOT_V1`), **not** an Ethereum
@@ -110,13 +146,20 @@ STARK proving on every call.
 
 ## 8. WASM (CosmWasm ABI) and Cosmos Compatibility Gateway
 
-- Out-of-process worker: `budlum-ee-wasm` (`execution/wasm/`, `wasmi = "=2.0.2"`),
+- Out-of-process worker: `budlum-ee-wasm` (`execution/wasm/`, `wasmi = "=2.0.3"`),
  floating-point instructions forbidden (`floats(false)`), 64 MiB linear-memory limit,
  IBC entry points and `StakingMsg` / `DistributionMsg` / `GovMsg` / `IbcMsg` refused.
+- What the worker charges beside `1 fuel = 1 BGU`: `1 BGU` per byte of module and
+ storage a call loads, `200 BGU` per byte of key and value stored, `100 BGU` plus
+ `1 BGU` per byte for each memory region a host function copies, and `8 BGU` per
+ logged byte. A query a contract makes runs on that contract's own fuel, at most
+ `8` contracts deep.
+- The coordinator charges a callee's gas while the callee runs. A worker counts it
+ against its own limit and does not charge it again.
 - Foreign transaction lane: `Foreign::Cosmos` (`src/execution/coordinator/foreign/cosmos.rs`),
  `cosmos.tx.v1beta1.TxRaw` under `SIGN_MODE_DIRECT` (`budlum-testnet-1`).
-- Gateways (`src/rpc/compat/cosmos/`): CometBFT JSON-RPC on `127.0.0.1:18550` and
- Cosmos LCD REST on `127.0.0.1:18551` (`[compat.cosmos]`).
+- Gateway (`src/rpc/compat/cosmos.rs`): the CometBFT JSON-RPC and Cosmos LCD REST
+ subsets are a library the tests drive. No node opens a socket for them.
 
 ## 9. Universal Call and Universal Asset Registry
 
@@ -145,10 +188,13 @@ STARK proving on every call.
  `aptos-core` (`81d89f428fe8e4b69d53b4916993e9a930afc37c`), `0x1` staking/governance
  modules disabled, `0x1::randomness` bound to `BlockContext`, and
  `0x1::budlum_universal::call`.
+- A module stores and emits only types it declares, named in full
+ (`0x<64 hex digits>::module::Type`). A script declares none and can do neither. Byte
+ arguments of `0x1::budlum_universal::call` are BCS and nothing else.
 - Foreign envelope (`src/execution/coordinator/foreign/aptos.rs`): BCS `SignedTransaction`
  for chain ID `205` (`45261 mod 256`), verifying `Ed25519`, `MultiEd25519`, and
  `SingleKey` (`Ed25519` / `Secp256k1Ecdsa`) authenticators while refusing OIDC keyless
- accounts, expired timestamps, and sequence-number replays (`uel_foreign_tx_replay_refused_aptos`).
+ accounts, expired timestamps, and sequence-number replays (`uel_foreign_tx_replay_refused`, its Aptos leg).
 
 ## 12. Conformance, Gas Calibration, and Cross-Architecture Determinism
 

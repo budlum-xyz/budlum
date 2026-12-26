@@ -7,7 +7,7 @@
 //! key and a per-device hash key, all three over the same message
 //! ([`crypto::auth_policy`], the node's own file mounted by path). The wallet
 //! is [`wallet_v3::WalletV3`]; a transfer is signed with
-//! [`transfer::signed_transfer_v9_json`] and verified by the node with the same
+//! [`transfer::signed_transfer_v10_json`] and verified by the node with the same
 //! policy code. There is no standalone single-key signature in this crate.
 //!
 //! **Permissionless relayer rule (see README):** this crate is a WALLET,
@@ -22,7 +22,7 @@
 //! // Fixed entropy is suitable only for deterministic examples and tests.
 //! let wallet = WalletV3::from_entropy(&[1u8; 32], "").unwrap();
 //! assert_eq!(wallet.mnemonic().split_whitespace().count(), 24);
-//! assert_eq!(wallet.address_list(0, 1).unwrap().len(), 1);
+//! assert_eq!(wallet.address_list(0, 1, &[7u8; 32]).unwrap().len(), 1);
 //! ```
 
 #[cfg(test)]
@@ -40,22 +40,24 @@ pub mod consent_screen;
 pub mod crypto;
 /// B.U.D. data keys under the Data Root, the same bytes the node derives.
 pub mod data_root;
+/// The walk from a stored trust to the checkpoint a node proves names at.
+pub mod follow;
 /// Dual-lane finality checkpoints and deep locks, verified without a node.
 pub mod ldf;
 mod privacy_crypto;
 /// JSON-RPC bodies and answers for the node's public listener.
 #[cfg(feature = "rpc")]
 pub mod rpc;
-/// V5 transfers the node accepts, and the policy (version 9) transfer.
+/// The policy (`TxV10`) transfer.
 pub mod transfer;
 /// Pre-sign stale simulation guard, agent spending caps, and sender-bound proof nullifiers.
 pub mod tx_safety;
-/// The V3 wallet: 24 words, SHAKE256 branches, Address V4.
+/// The V3 wallet: 24 words, SHAKE256 branches, Address V5.
 pub mod wallet_v3;
 
 pub use privacy_crypto::{
-    address_to_recipient_tag, field_from_hash, hash_from_field, is_packed, poseidon4_hash,
-    poseidon4_hash3, privacy_commit, privacy_nullifier, DOMAIN_NULLIFIER,
+    field_from_hash, hash_from_field, is_packed, poseidon4_hash, privacy_commit, privacy_nullifier,
+    DOMAIN_NULLIFIER,
 };
 
 use sha2::{Digest, Sha256};
@@ -72,22 +74,8 @@ pub enum WalletError {
     InvalidWordCount(usize),
     /// Invalid seed.
     InvalidSeed,
-    /// Invalid multisig policy.
-    InvalidMultisigPolicy(String),
-    /// Invalid social recovery policy.
-    InvalidRecoveryPolicy(String),
-    /// Invalid social recovery proposal.
-    InvalidRecoveryProposal(String),
     /// Production entropy (CSPRNG) unavailable, fail-closed.
     ProductionEntropyUnavailable(String),
-    /// Note privacy / private transfer builder error.
-    InvalidPrivateTransfer(String),
-    /// TEE opt-in is on but no runtime is available - fail-closed (no silent plaintext).
-    TeeUnavailable(String),
-    /// ML-DSA signing was refused because this legacy wallet is outside its approved role.
-    SigningRefused(crypto::pq::PqError),
-    /// A private transfer was requested while note privacy is off.
-    NotePrivacyDisabled,
 }
 
 impl std::fmt::Display for WalletError {
@@ -101,23 +89,9 @@ impl std::fmt::Display for WalletError {
                 write!(f, "invalid mnemonic word count: {n} (expected 24)")
             }
             WalletError::InvalidSeed => write!(f, "invalid seed"),
-            WalletError::InvalidMultisigPolicy(m) => write!(f, "invalid multisig policy: {m}"),
-            WalletError::InvalidRecoveryPolicy(m) => write!(f, "invalid recovery policy: {m}"),
-            WalletError::InvalidRecoveryProposal(m) => {
-                write!(f, "invalid recovery proposal: {m}")
-            }
             WalletError::ProductionEntropyUnavailable(m) => {
                 write!(f, "production entropy unavailable: {m}")
             }
-            WalletError::InvalidPrivateTransfer(m) => {
-                write!(f, "invalid private transfer: {m}")
-            }
-            WalletError::TeeUnavailable(m) => write!(f, "TEE unavailable: {m}"),
-            WalletError::SigningRefused(e) => write!(f, "wallet signing refused: {e}"),
-            WalletError::NotePrivacyDisabled => write!(
-                f,
-                "note privacy disabled - enable WalletPrivacyConfig::note_privacy_enabled"
-            ),
         }
     }
 }
@@ -177,15 +151,22 @@ pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<String, WalletError> {
 #[must_use]
 pub fn normalize_mnemonic_nfkd(mnemonic: &str) -> zeroize::Zeroizing<String> {
     use unicode_normalization::UnicodeNormalization;
-    let mut decomposed: zeroize::Zeroizing<String> =
-        zeroize::Zeroizing::new(mnemonic.nfkd().collect());
-    let canonical = decomposed
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ");
+    // Room for the whole phrase up front: a string that grows leaves the
+    // words it already held behind in freed memory. An ASCII phrase keeps
+    // its length under NFKD.
+    let mut decomposed = zeroize::Zeroizing::new(String::with_capacity(mnemonic.len()));
+    decomposed.extend(mnemonic.nfkd());
+    // Built in place: a lowercase copy per word would leave each secret
+    // word behind in freed memory.
+    let mut canonical = zeroize::Zeroizing::new(String::with_capacity(decomposed.len()));
+    for word in decomposed.split_whitespace() {
+        if !canonical.is_empty() {
+            canonical.push(' ');
+        }
+        canonical.extend(word.chars().map(|c| c.to_ascii_lowercase()));
+    }
     decomposed.zeroize();
-    zeroize::Zeroizing::new(canonical)
+    canonical
 }
 
 /// BIP39 mnemonic → entropy (reverse: checksum validation + entropy extraction).
@@ -203,11 +184,19 @@ pub fn mnemonic_to_entropy(mnemonic: &str) -> Result<Vec<u8>, WalletError> {
     let checksum_bits = entropy_bits / 32; // 4 or 8
     let total_bits = entropy_bits + checksum_bits;
 
-    // Convert words to indices
-    let mut bits: Vec<u8> = Vec::with_capacity(total_bits);
-    for word in &words {
-        let idx = bip39_wordlist::word_to_index(word)
-            .ok_or_else(|| WalletError::InvalidMnemonic(format!("unknown word: {word}")))?;
+    // Convert words to indices. The bits are the entropy, one byte per bit:
+    // they are wiped on drop, the refusals below included.
+    let mut bits: zeroize::Zeroizing<Vec<u8>> =
+        zeroize::Zeroizing::new(Vec::with_capacity(total_bits));
+    for (position, word) in words.iter().enumerate() {
+        // The refusal names the position, never the word: a mistyped word
+        // is most of a secret word, and an error text ends up in logs.
+        let idx = bip39_wordlist::word_to_index(word).ok_or_else(|| {
+            WalletError::InvalidMnemonic(format!(
+                "word {} is not a BIP39 English word",
+                position + 1
+            ))
+        })?;
         for i in (0u8..11).rev() {
             bits.push(((idx >> i) & 1) as u8);
         }
@@ -245,7 +234,7 @@ pub fn mnemonic_to_entropy(mnemonic: &str) -> Result<Vec<u8>, WalletError> {
 }
 
 /// Mobile/browser binding ABI marker.
-pub const WALLET_BINDING_STUB_VERSION: &str = "task11.14-binding-stub-v1";
+const WALLET_BINDING_STUB_VERSION: &str = "binding-stub-v1";
 
 /// What the mobile and browser bindings can actually do today.
 ///
@@ -265,8 +254,10 @@ pub const WALLET_BINDING_STUB_VERSION: &str = "task11.14-binding-stub-v1";
 ///
 /// The flags now say what is true: the feature gates compile, and no operation
 /// crosses them. `bindings_are_wired` is the field to flip when a `.udl` or a
-/// `#[wasm_bindgen]` export actually lands, and
-/// `check-binding-claims-match-reality.sh` fails if it is flipped without one.
+/// `#[wasm_bindgen]` export actually lands, and the gate on binding claims
+/// fails if it is flipped without one.
+///
+/// This type is exposed for the callers of `binding_capabilities`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalletBindingCapabilities {
     pub stub_version: String,
@@ -301,6 +292,7 @@ impl WalletBindingCapabilities {
 pub mod uniffi_bindings {
     use super::WalletBindingCapabilities;
 
+    /// Convenience: exposed for the host.
     #[must_use]
     pub fn binding_capabilities() -> WalletBindingCapabilities {
         WalletBindingCapabilities::current()
@@ -312,7 +304,6 @@ pub mod uniffi_bindings {
     /// # Errors
     ///
     /// Every refusal of [`crate::bns::verify_bns_proof`].
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn verify_bns_proof(
         name: &str,
         proof_json: &str,
@@ -327,7 +318,8 @@ pub mod uniffi_bindings {
     /// # Errors
     ///
     /// Every refusal of [`crate::bns::resolve_bns`].
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
+    ///
+    /// Convenience: the same answer for a wallet that is not a web page.
     pub fn resolve_bns(
         name: &str,
         answers: &[String],
@@ -346,6 +338,16 @@ pub mod uniffi_bindings {
         crate::ldf::verify_ldf_checkpoint_json(trust_json, proof_json)
     }
 
+    /// Verify a checkpoint, move the trust with it and return the trust to
+    /// store in place of the old one.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`crate::ldf::follow_checkpoint_json`].
+    pub fn follow_checkpoint(trust_json: &str, proof_json: &str) -> Result<String, String> {
+        crate::ldf::follow_checkpoint_json(trust_json, proof_json)
+    }
+
     /// Follow a deep lock and return the trust to store in place of the old
     /// one.
     ///
@@ -362,6 +364,7 @@ pub mod wasm_bindings {
     use super::WalletBindingCapabilities;
     use wasm_bindgen::prelude::*;
 
+    /// Convenience: exposed for the host.
     #[must_use]
     pub fn binding_capabilities() -> WalletBindingCapabilities {
         WalletBindingCapabilities::current()
@@ -370,7 +373,7 @@ pub mod wasm_bindings {
     /// This type is exposed for callers of `new`, which name it in their signatures.
     ///
     /// A browser wallet: one account-policy account of a V3 wallet, signing
-    /// policy (version 9) transfers with its three keys.
+    /// policy (`TxV10`) transfers with its three keys.
     #[wasm_bindgen]
     pub struct BrowserWallet {
         account: crate::crypto::key_derivation::PolicyAccount,
@@ -379,30 +382,49 @@ pub mod wasm_bindings {
     #[wasm_bindgen]
     impl BrowserWallet {
         /// Open account `account`, index `index` of the wallet the mnemonic
-        /// and password restore, as device `device` holds it, its device
-        /// key resumed at `next_leaf` (the counter the page keeps).
+        /// and password restore, as device `device` holds it: its device
+        /// nonce (`device_nonce_hex`, 32 bytes the page made on this device
+        /// and keeps, never in the words), the digest of the device that
+        /// opened the account (`opening_device_hex`, empty when this device
+        /// opened it), its device key resumed at `next_leaf`: the larger of
+        /// the counter the page keeps and the device's `next_leaf` in
+        /// `bud_getAuthPolicy`. A leaf signs once.
         ///
         /// # Errors
         ///
-        /// An invalid mnemonic, or a key that cannot be derived.
+        /// An invalid mnemonic, a nonce or opening digest that is not 32
+        /// bytes of hex, or a key that cannot be derived.
         #[wasm_bindgen(constructor)]
+        #[allow(clippy::too_many_arguments)]
         pub fn new(
             mnemonic: &str,
             password: &str,
             account: u32,
             index: u32,
             device: u32,
+            device_nonce_hex: &str,
+            opening_device_hex: &str,
             next_leaf: u32,
         ) -> Result<BrowserWallet, JsError> {
+            let bytes32 = |hex_text: &str, what: &str| {
+                hex::decode(hex_text.trim_start_matches("0x"))
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+                    .ok_or_else(|| JsError::new(&format!("the {what} is not 32 bytes of hex")))
+            };
+            let nonce = bytes32(device_nonce_hex, "device nonce")?;
             let wallet = crate::wallet_v3::WalletV3::from_mnemonic(mnemonic, password)
                 .map_err(|e| JsError::new(&e.to_string()))?;
-            let account = wallet
-                .account(account, index, device, next_leaf)
+            let mut account = wallet
+                .account(account, index, device, &nonce, next_leaf)
                 .map_err(|e| JsError::new(&e.to_string()))?;
+            if !opening_device_hex.is_empty() {
+                account = account.joined(bytes32(opening_device_hex, "opening device")?);
+            }
             Ok(Self { account })
         }
 
-        /// The account's Address V4, 64 hex characters.
+        /// The account's Address V5, 64 hex characters.
         #[must_use]
         pub fn address(&self) -> String {
             hex::encode(self.account.address)
@@ -451,7 +473,7 @@ pub mod wasm_bindings {
                 timestamp_ms: u128::from(timestamp_ms),
                 chain_id,
             };
-            super::transfer::signed_transfer_v9_json(&mut self.account, &transfer, leaf, &rnd)
+            super::transfer::signed_transfer_v10_json(&mut self.account, &transfer, leaf, &rnd)
                 .map_err(|e| JsError::new(&e))
         }
     }
@@ -460,7 +482,6 @@ pub mod wasm_bindings {
     /// proof is checked against these and nothing else.
     #[wasm_bindgen]
     #[derive(Default)]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub struct BrowserHeaderBook {
         inner: crate::bns::BnsHeaderBook,
     }
@@ -470,7 +491,6 @@ pub mod wasm_bindings {
         /// An empty book.
         #[wasm_bindgen(constructor)]
         #[must_use]
-        /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
         pub fn new() -> Self {
             Self::default()
         }
@@ -481,7 +501,6 @@ pub mod wasm_bindings {
         /// # Errors
         ///
         /// A root that is not 32 bytes of hex.
-        /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
         pub fn trust(
             &mut self,
             height: u64,
@@ -501,6 +520,72 @@ pub mod wasm_bindings {
         }
     }
 
+    /// One walk from the trust a page stores to the checkpoint a node proves
+    /// names at. The page sends every `request()` body to the node and hands
+    /// the answer to `answer()` until `request()` is undefined, stores
+    /// `trust()` and calls `trust_header()`.
+    /// exposed for: the browser extension (`browser-extension/light_client.js`).
+    #[wasm_bindgen]
+    pub struct BrowserHeaderFollower {
+        inner: crate::follow::HeaderFollower,
+    }
+
+    #[wasm_bindgen]
+    impl BrowserHeaderFollower {
+        /// Start from the stored trust and the node's `bud_getModuleProof`
+        /// answer for `bns_v1`.
+        ///
+        /// # Errors
+        ///
+        /// Every refusal of [`crate::follow::HeaderFollower::new`].
+        #[wasm_bindgen(constructor)]
+        pub fn new(
+            trust_json: &str,
+            module_answer: &str,
+        ) -> Result<BrowserHeaderFollower, JsError> {
+            crate::follow::HeaderFollower::new(trust_json, module_answer)
+                .map(|inner| Self { inner })
+                .map_err(|e| JsError::new(&e))
+        }
+
+        /// The JSON-RPC body to send next; undefined when the walk is over.
+        #[must_use]
+        pub fn request(&self) -> Option<String> {
+            self.inner.request()
+        }
+
+        /// Take the node's answer to the last request.
+        ///
+        /// # Errors
+        ///
+        /// Every refusal of [`crate::follow::HeaderFollower::answer`].
+        pub fn answer(&mut self, answer: &str) -> Result<(), JsError> {
+            self.inner.answer(answer).map_err(|e| JsError::new(&e))
+        }
+
+        /// The trust to store in place of the old one.
+        ///
+        /// # Errors
+        ///
+        /// The trust does not encode.
+        pub fn trust(&self) -> Result<String, JsError> {
+            self.inner.trust_json().map_err(|e| JsError::new(&e))
+        }
+
+        /// Put the verified registry root into `headers` and return its
+        /// height, the one to ask name proofs at.
+        /// exposed for: the browser extension (`browser-extension/light_client.js`).
+        ///
+        /// # Errors
+        ///
+        /// Every refusal of [`crate::follow::HeaderFollower::header`].
+        pub fn trust_header(&self, headers: &mut BrowserHeaderBook) -> Result<u64, JsError> {
+            let header = self.inner.header().map_err(|e| JsError::new(&e))?;
+            headers.inner.trust(header);
+            Ok(header.height)
+        }
+    }
+
     /// Verify a `bud_bnsProof` answer against `headers` and return what it
     /// proves as JSON: `{"held": false, "height"}` or the record of the name.
     ///
@@ -508,7 +593,6 @@ pub mod wasm_bindings {
     ///
     /// Every refusal of [`crate::bns::verify_bns_proof`].
     #[wasm_bindgen]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn verify_bns_proof(
         name: &str,
         proof_json: &str,
@@ -526,8 +610,9 @@ pub mod wasm_bindings {
     /// # Errors
     ///
     /// Every refusal of [`crate::bns::resolve_bns`].
+    ///
+    /// Convenience: called by `browser-extension/resolver.js`.
     #[wasm_bindgen]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn resolve_bns(
         name: &str,
         answers: Vec<String>,
@@ -563,25 +648,28 @@ pub mod wasm_bindings {
     }
 
     /// The `bud_sendRawTransaction` body of a signed transaction.
+    ///
+    /// Convenience: called by `crates/wallet-core/web/index.html`.
     #[wasm_bindgen]
     #[must_use]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn send_raw_transaction_body(signed_json: &str) -> String {
         super::rpc::send_raw_transaction(signed_json)
     }
 
     /// The `bud_getNonce` body of an address.
+    ///
+    /// Convenience: called by `crates/wallet-core/web/index.html`.
     #[wasm_bindgen]
     #[must_use]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn get_nonce_body(address_hex: &str) -> String {
         super::rpc::get_nonce(address_hex)
     }
 
     /// The `bud_chainId` body.
+    ///
+    /// Convenience: called by `crates/wallet-core/web/index.html`.
     #[wasm_bindgen]
     #[must_use]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn chain_id_body() -> String {
         super::rpc::chain_id()
     }
@@ -591,8 +679,9 @@ pub mod wasm_bindings {
     /// # Errors
     ///
     /// The node's error, or a result that is not a number.
+    ///
+    /// Convenience: called by `crates/wallet-core/web/index.html`.
     #[wasm_bindgen]
-    /// exposed for: the wallet crate's SDK surface - in-tree readers land with the wallet wiring.
     pub fn quantity_result(answer: &str) -> Result<u64, JsError> {
         super::rpc::quantity_result(answer).map_err(|e| JsError::new(&e))
     }
@@ -670,7 +759,7 @@ mod tests {
     #[test]
     fn a_policy_transfer_signs_and_verifies_with_the_node_policy_code() {
         let wallet = wallet_v3::WalletV3::from_entropy(&[9u8; 32], "").unwrap();
-        let mut account = wallet.account(0, 0, 0, 0).unwrap();
+        let mut account = wallet.account(0, 0, 0, &[1; 32], 0).unwrap();
         let transfer = transfer::UnsignedTransfer {
             from: account.address,
             to: [0x22; 32],
@@ -682,17 +771,35 @@ mod tests {
             timestamp_ms: 1,
             chain_id: 45_261,
         };
-        let hash = transfer.signing_hash_v9();
-        let signature = account
+        let hash = transfer.signing_hash_v10();
+        let address = account.address;
+        let witness = account
             .signer
-            .sign(crypto::ctx::TX_V9, &hash, 0, &[7u8; 32])
+            .sign_full(
+                crypto::ctx::TX_V10,
+                45_261,
+                &address,
+                &hash,
+                0,
+                true,
+                &[7u8; 32],
+            )
             .unwrap();
-        let keys = account.signer.keys().clone();
-        assert!(crypto::auth_policy::verify(&keys, crypto::ctx::TX_V9, &hash, &signature).is_ok());
+        let opening = account.signer.keys().clone();
+        let registry = crypto::scheme::SchemeStatusRegistry::genesis();
+        let check = |payload: &[u8; 32]| {
+            let mut req = crypto::auth_policy::VerifyRequest::full(
+                crypto::ctx::TX_V10,
+                45_261,
+                &address,
+                payload,
+            );
+            req.opening_lattice = Some(&opening.ml_dsa_87);
+            crypto::auth_policy::verify_v5(&registry, &opening.view(), &req, &witness)
+        };
+        assert!(check(&hash).is_ok());
         let mut other = hash;
         other[0] ^= 1;
-        assert!(
-            crypto::auth_policy::verify(&keys, crypto::ctx::TX_V9, &other, &signature).is_err()
-        );
+        assert!(check(&other).is_err());
     }
 }

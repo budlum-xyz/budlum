@@ -49,66 +49,59 @@ struct Family {
 const FAMILIES: &[Family] = &[
     Family {
         name: "bridge-mint",
-        why: "every path that mints a bridge transfer must take the same fee split, \
-              the same supply ceiling and the same mint",
-        siblings: &[
-            Sibling {
-                name: "executor-bridge-mint",
-                file: "src/execution/executor.rs",
-                start: "MessageKind::BridgeLock => {",
-            },
-            Sibling {
-                name: "bridge-door-verified-mint",
-                file: "src/cross_domain/bridge_tx.rs",
-                start: "pub fn mint_from_verified_event(",
-            },
-            Sibling {
-                name: "bridge-door-relay-mint",
-                file: "src/cross_domain/bridge_tx.rs",
-                start: "MessageKind::BridgeLock => {",
-            },
-        ],
+        why: "the one body that mints a bridge transfer waits for hub finality, asks \
+              for the domain's ceiling, uses the lock event up and pays the units \
+              the lock took, split in recipient and fee",
+        siblings: &[Sibling {
+            name: "bridge-mint-body",
+            file: "src/cross_domain/bridge_tx.rs",
+            start: "fn mint_from_verified_event(",
+        }],
         guards: &[
+            Guard {
+                name: "hub finality",
+                needles: &["ensure_source_commitment_final("],
+            },
+            Guard {
+                name: "domain ceiling",
+                needles: &["ensure_domain_configured("],
+            },
+            Guard {
+                name: "single use",
+                needles: &["consume_fact("],
+            },
             Guard {
                 name: "fee split",
                 needles: &["split_bridge_fee("],
             },
             Guard {
-                name: "supply ceiling",
-                needles: &["ensure_mint_headroom"],
+                name: "credits fit before the state moves",
+                needles: &["ensure_relay_credits_fit("],
             },
             Guard {
                 name: "bridge-state mint",
                 needles: &[".mint("],
             },
             Guard {
-                name: "ceiling-bound credit",
-                needles: &["try_mint_balance"],
+                name: "overflow-checked credit",
+                needles: &["try_add_balance"],
             },
         ],
     },
     Family {
         name: "bridge-unlock",
-        why: "every path that unlocks a burned bridge transfer must run the same \
-              domain check, the same recorded burn debit check and the same refund",
-        siblings: &[
-            Sibling {
-                name: "executor-bridge-unlock",
-                file: "src/execution/executor.rs",
-                start: "MessageKind::BridgeBurn => {",
-            },
-            Sibling {
-                name: "bridge-door-verified-unlock",
-                file: "src/cross_domain/bridge_tx.rs",
-                start: "pub fn unlock_from_verified_event(",
-            },
-            Sibling {
-                name: "bridge-door-relay-unlock",
-                file: "src/cross_domain/bridge_tx.rs",
-                start: "MessageKind::BridgeBurn => {",
-            },
-        ],
+        why: "the one body that unlocks a burned bridge transfer waits for hub \
+              finality, checks the burn's domain and its recorded debit, and refunds",
+        siblings: &[Sibling {
+            name: "bridge-unlock-body",
+            file: "src/cross_domain/bridge_tx.rs",
+            start: "fn unlock_from_verified_event(",
+        }],
         guards: &[
+            Guard {
+                name: "hub finality",
+                needles: &["ensure_source_commitment_final("],
+            },
             Guard {
                 name: "burn-domain rule",
                 needles: &["check_burn_matches_lock_domain"],
@@ -124,6 +117,26 @@ const FAMILIES: &[Family] = &[
             Guard {
                 name: "overflow-checked refund",
                 needles: &["try_add_balance"],
+            },
+        ],
+    },
+    Family {
+        name: "bridge-relay",
+        why: "the door that names an event by its message moves value through the \
+              bodies of the doors that bring the event, not through a copy of them",
+        siblings: &[Sibling {
+            name: "bridge-door-relay",
+            file: "src/cross_domain/bridge_tx.rs",
+            start: "pub fn submit_relay_proof(",
+        }],
+        guards: &[
+            Guard {
+                name: "shared mint",
+                needles: &["mint_from_verified_event("],
+            },
+            Guard {
+                name: "shared unlock",
+                needles: &["unlock_from_verified_event("],
             },
         ],
     },
@@ -328,8 +341,8 @@ pub fn run(root: &Path) -> Result<String, String> {
         check_family(root, family)?;
     }
     Ok(String::from(
-        "One house rule OK: 5 families checked (bridge-mint, bridge-unlock, \
-         merkle-delegation, merkle-promote, fork-choice-tie); every guard \
+        "One house rule OK: 6 families checked (bridge-mint, bridge-unlock, \
+         bridge-relay, merkle-delegation, merkle-promote, fork-choice-tie); every guard \
          each sibling once carried is carried by all of them.",
     ))
 }
@@ -342,14 +355,13 @@ pub fn self_test() -> Result<String, String> {
         || std::env::current_dir().unwrap_or_default(),
         std::path::PathBuf::from,
     );
-    if !root.join("src/execution/executor.rs").is_file() {
+    if !root.join("src/cross_domain/bridge_tx.rs").is_file() {
         return Err(String::from(
             "canary: real tree not found (run from the repo root)",
         ));
     }
     let tmp = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-ohg")?;
     let files = [
-        "src/execution/executor.rs",
         "src/cross_domain/bridge_tx.rs",
         "src/consensus/pow.rs",
         "src/consensus/poa.rs",
@@ -368,14 +380,14 @@ pub fn self_test() -> Result<String, String> {
         return Err(String::from("canary: an unmodified copy was refused"));
     }
 
-    // Break 1: the mint family loses its supply ceiling in one sibling.
+    // Break 1: the mint body stops asking for the domain's ceiling.
     let rel = "src/cross_domain/bridge_tx.rs";
     let text = std::fs::read_to_string(tmp.join(rel)).map_err(|e| e.to_string())?;
     std::fs::write(
         tmp.join(rel),
         // The replacement must not contain the original needle: the gate scans
         // text, so a `_gone` suffix would still "carry" the guard.
-        text.replace("ensure_mint_headroom", "no_headroom_check"),
+        text.replace("ensure_domain_configured", "no_ceiling_check"),
     )
     .map_err(|e| e.to_string())?;
     let refused = run(&tmp).is_err();
@@ -383,7 +395,7 @@ pub fn self_test() -> Result<String, String> {
     if !refused {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(String::from(
-            "canary: a mint sibling that dropped the supply ceiling passed",
+            "canary: a mint that dropped the domain ceiling passed",
         ));
     }
 

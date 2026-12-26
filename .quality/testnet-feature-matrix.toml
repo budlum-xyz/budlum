@@ -3,11 +3,12 @@
 # these rows and `#[test] fn <id>_is_{open,closed}_on_testnet` in the tree.
 # Changing a state therefore requires changing and running its behavioral test.
 #
-# Everything is open on the first day. An open row names its launch gates:
+# The testnet opens with the open rows. An open row names its launch gates:
 # the acceptance tests the feature passed before it opened (`gates`), each a
 # test the gate finds in the tree. A closed row is a feature whose exit test
-# does not pass yet; it holds the launch rather than open unsafely. Private
-# sealed deduplication is closed by design and is no launch feature.
+# does not pass yet; it opens closed, refuses on every entry point, and opens
+# when its exit test passes. Private sealed deduplication is closed by design
+# and is no launch feature.
 version = 1
 
 [[feature]]
@@ -370,6 +371,15 @@ evidence = "private_dedup_is_closed_on_testnet"
 id = "private_transfer"
 state = "closed"
 evidence = "private_transfer_is_closed_on_testnet"
+
+# `UniversalRelay`: a request for an action on another chain. Opens when a
+# relayer binary holds a signing key and an adapter for the named chain, a
+# request has a deadline after which its fee returns, and the rehearsal
+# carries one out.
+[[feature]]
+id = "relay_request"
+state = "closed"
+evidence = "relay_request_is_closed_on_testnet"
 
 [[feature]]
 id = "shared_security"

@@ -15,11 +15,10 @@
 //!   1. It never writes `self.blockchain.state` directly: no `&mut` borrow,
 //!      no assignment, and every method it calls on the state is a read.
 //!   2. Every `Blockchain` method it calls is classified in [`CALLS`]: a
-//!      read, node-local work outside the state root, a block path (the
-//!      functions that apply blocks), snapshot sync, or a devnet-only credit.
-//!      There is no class for a consensus write, so the set of out-of-block
-//!      consensus writes is empty and cannot grow; a new call fails here
-//!      until a reviewer classifies it.
+//!      read, node-local work outside the state root, or a block path (the
+//!      functions that apply blocks). There is no class for a consensus
+//!      write, so the set of out-of-block consensus writes is empty and cannot
+//!      grow; a new call fails here until a reviewer classifies it.
 //!   3. A method classified as a read or as node-local does not write
 //!      `self.state` in its own body.
 
@@ -37,13 +36,9 @@ enum Class {
     /// Applies a block: production, validation, reorg. The state transition
     /// itself.
     BlockPath,
-    /// Replaces the state with a verified snapshot.
-    Sync,
-    /// Credits a development account; refused outside the devnet chain id.
-    DevnetOnly,
 }
 
-use Class::{BlockPath, DevnetOnly, NodeLocal, Read, Sync};
+use Class::{BlockPath, NodeLocal, Read};
 
 /// Every `Blockchain` method the chain actor's production code calls.
 const CALLS: &[(&str, Class)] = &[
@@ -58,22 +53,24 @@ const CALLS: &[(&str, Class)] = &[
     // `self.state`; what they hold reaches the state only inside a block,
     // through `produce_block` and the block rules.
     ("aggregation_tick", NodeLocal),
-    ("apply_state_snapshot", Sync),
+    // How far this node reduced old blocks to headers: `&self`, a getter the
+    // status answer reports.
+    ("bodies_pruned_through", Read),
+    ("position_of", Read),
     ("bridge_guard_view", Read),
     // The custody duty worker's plan for this node: `&self`. Its duty
     // transactions reach the state only inside a block, as any transaction.
     ("bud_duty_view", Read),
     ("bud_symbol_source", Read),
     ("build_global_header", Read),
+    ("check_vote_lock", Read),
     ("consensus", Read),
-    ("credit_development_account", DevnetOnly),
     ("domain_commitment_view", Read),
     ("drain_local_slashing_evidence", NodeLocal),
     ("enable_aggregator", NodeLocal),
     ("external_domain_profile", Read),
     ("external_domain_profiles", Read),
     ("external_domain_registration", Read),
-    ("validate_and_extract_domain_block", Read),
     ("external_quorum_round", Read),
     ("external_quorum_rounds", Read),
     ("fetch_verified_bud_symbol_page", Read),
@@ -81,7 +78,13 @@ const CALLS: &[(&str, Class)] = &[
     // Light-client proofs and the trust root they start from: `&self`.
     ("ldf_checkpoint_proof", Read),
     ("ldf_export_proof", Read),
+    ("ldf_rotation_proof", Read),
+    ("heir_anchor", Read),
     ("ldf_trust", Read),
+    ("produce_fallback_block", BlockPath),
+    // State module roots and name proofs at a certified checkpoint: `&self`.
+    ("module_proof", Read),
+    ("prove_name_at", Read),
     // The lock and bridge pools: a received lock or equivocation, this
     // node's own lock and the heights it signed, and its deep-lock bridge
     // signature. Each waits in a node-local pool; a block carries it into the
@@ -94,7 +97,6 @@ const CALLS: &[(&str, Class)] = &[
     ("gather_carriage", NodeLocal),
     // `&self`: the finality grade and covering certificate of one height.
     ("finality_status", Read),
-    ("fund_development_account", DevnetOnly),
     ("get_aggregator_state", Read),
     ("global_header", Read),
     ("global_header_proof", Read),
@@ -104,7 +106,6 @@ const CALLS: &[(&str, Class)] = &[
     ("get_state_snapshot", Read),
     ("get_transaction_by_hash", Read),
     ("app_binding_payment_proof", Read),
-    ("import_pruned_segment", Sync),
     ("pq_sealed_heights", Read),
     ("pq_stage_observation", NodeLocal),
     ("quantum_view", Read),
@@ -117,22 +118,33 @@ const CALLS: &[(&str, Class)] = &[
     ("handle_ldf_attestation", NodeLocal),
     ("vote_is_from_registered_validator", Read),
     ("import_ldf_certificate", NodeLocal),
-    ("last_block", Read),
-    ("produce_block", BlockPath),
+    ("produce_block_at", BlockPath),
     ("produce_lane_b_attestation", NodeLocal),
+    // Reduces blocks past the retention to their headers in this node's
+    // store and chain copy, after a snapshot below them restored. Reads
+    // `self.state`, never writes it; every node reaches the same state.
+    ("prune_old_bodies", NodeLocal),
     ("receive_frame", NodeLocal),
     ("receive_object", NodeLocal),
+    // The run of held blocks a peer may be served: `&self`, a slice of the
+    // chain copy.
+    ("servable_blocks", Read),
     ("sign_precommit", NodeLocal),
     ("sign_prevote", NodeLocal),
     ("start_pending_finality_round", NodeLocal),
     // Verifies symbols against `self.state.bud` through a shared borrow and
-    // writes only the node's symbol cache and, with `persist`, its own `sled`
+    // writes only the node's symbol cache or, with `persist`, its own `sled`
     // tree.
     ("admit_bud_symbols", NodeLocal),
+    // The same verification as `admit_bud_symbols` for a share the node keeps,
+    // through a shared borrow and writing nothing: the actor leaves the disk
+    // write to a blocking task.
+    ("admit_bud_symbols_for_store", NodeLocal),
     ("submit_slashing_evidence", NodeLocal),
     ("try_reorg", BlockPath),
     ("tx_precheck", Read),
     ("validate_and_add_block", BlockPath),
+    ("sovereign_audit_roots", Read),
     ("validate_sovereign_audit_export", Read),
 ];
 
@@ -186,6 +198,15 @@ const READ_NAMES: &[&str] = &[
     "prove_name",
     "list_names_by_owner",
     "list_subdomains",
+    // `LdfState::lane_family_shared` takes `&self`: whether the live lane
+    // sets share a signature family at a height, for `bud_getLdfTrust`.
+    "lane_family_shared",
+    // The row pickers of `data_market::rows` take `&self` and clone the rows
+    // the market's RPC answers name.
+    "open_offer_page",
+    "data_asset_rows",
+    "access_grant_rows",
+    "sale_authorization_rows",
 ];
 
 /// Read-only queries reached through an explicit sub-registry. The method
@@ -200,6 +221,8 @@ const READ_CHAINS: &[&str] = &[
     // Owned certificate derived by the settlement registry's `&self` accessor;
     // no exemption for the same method name on other receivers.
     ".settlement.universal_finality_certificate(",
+    // `&self` over the seated lane sets: whether they share a hash family.
+    ".settlement.ldf.lane_family_shared(",
 ];
 
 /// Calls on `self.state` inside a `Blockchain` method body that write it.
@@ -337,10 +360,7 @@ fn check_actor_state_access(actor: &str) -> Result<(), String> {
         }
         if let Some(method) = method {
             let chain = actor[at..].trim_start();
-            let nested_read = matches!(
-                method.as_str(),
-                "query_json" | "clone" | "universal_finality_certificate"
-            ) && READ_CHAINS.iter().any(|allowed| {
+            let nested_read = READ_CHAINS.iter().any(|allowed| {
                 chain.strip_prefix(allowed).is_some_and(|arguments| {
                     // Walk this call's balanced parentheses. A following
                     // method on its result is outside the read exception.
@@ -477,7 +497,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             return Err(format!(
                 "chain_actor.rs calls `Blockchain::{call}`, which is not classified in \
                  no_out_of_block_consensus_writes::CALLS. Classify it (read, node-local, block \
-                 path, sync, devnet-only); a consensus write belongs in a transaction door."
+                 path, sync); a consensus write belongs in a transaction door."
             ));
         };
         if matches!(class, Read | NodeLocal) {

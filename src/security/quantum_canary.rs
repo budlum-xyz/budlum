@@ -10,8 +10,8 @@
 //! # Claim protocol
 //!
 //! 1. `CanaryCommit` publishes `H(canary, proof, claimer)`.
-//! 2. A reveal with a commitment aged at least [`CANARY_REVEAL_DELAY`] and
-//!    at most [`CANARY_REVEAL_WINDOW`] blocks may receive claim credit.
+//! 2. A reveal with a commitment aged at least `CANARY_REVEAL_DELAY` and
+//!    at most `CANARY_REVEAL_WINDOW` blocks may receive claim credit.
 //! 3. Any valid proof raises the alarm immediately, even if the commit book
 //!    is full or the publisher has no eligible commitment. A proof copied from
 //!    the mempool cannot earn claim credit without an earlier commitment.
@@ -32,29 +32,27 @@ use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 
 /// Blocks a commit must age before its reveal counts.
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-pub const CANARY_REVEAL_DELAY: u64 = 100;
+pub(crate) const CANARY_REVEAL_DELAY: u64 = 100;
 /// Blocks after which an unrevealed commit expires.
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-pub const CANARY_REVEAL_WINDOW: u64 = 10_000;
+pub(crate) const CANARY_REVEAL_WINDOW: u64 = 10_000;
 /// Commits the book holds at once.
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-pub const MAX_PENDING_COMMITS: usize = 4096;
+pub(crate) const MAX_PENDING_COMMITS: usize = 4096;
 /// Commits one claimer may hold at once. A flood from one address cannot push
 /// an honest commit out of the book.
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-pub const MAX_PENDING_PER_CLAIMER: usize = 16;
+pub(crate) const MAX_PENDING_PER_CLAIMER: usize = 16;
 /// Longest message of a collision proof.
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-pub const MAX_COLLISION_MESSAGE_LEN: usize = 64 * 1024;
-/// This constant is exposed for the tests in `src/core/transaction.rs`.
-///
-/// Largest proof a `CanaryReveal` carries: two collision messages and their
-/// length prefixes, the largest proof of any puzzle.
-pub const MAX_CANARY_PROOF_BYTES: usize = 2 * MAX_COLLISION_MESSAGE_LEN + 8;
-/// Reward for the first valid claim, in atoms. Zero until governance sets it.
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-pub const QUANTUM_CANARY_BOUNTY_ATOMS: u64 = 0;
+pub(crate) const MAX_COLLISION_MESSAGE_LEN: usize = 64 * 1024;
+/// Largest proof a `CanaryReveal` carries: what fits in one transaction
+/// beside its envelope. It holds two collision messages and their length
+/// prefixes, and a proof-soundness canary's envelope and public inputs.
+pub(crate) const MAX_CANARY_PROOF_BYTES: usize = crate::consensus::budget::MAX_TX_BYTES - 8 * 1024;
+const _: () = assert!(MAX_CANARY_PROOF_BYTES >= 2 * MAX_COLLISION_MESSAGE_LEN + 8);
+/// The keyless account that holds the canary bounties: the genesis funds
+/// it, a credited claim is paid from it, and nothing is minted.
+#[must_use]
+pub fn canary_escrow_address() -> Address {
+    Address(hash_fields_bytes(&[b"BDLM_CANARY_ESCROW_V1"]))
+}
 
 const GENESIS_LABEL: &[u8] = b"BDLM_QUANTUM_CANARY_V1";
 const COMMIT_TAG: &[u8] = b"BDLM_CANARY_COMMIT_V1";
@@ -88,6 +86,14 @@ pub enum CanaryId {
     HashSha256,
     /// A Keccak-256 collision.
     HashKeccak,
+    /// A valid BUDL-2 signature under a key nobody holds, on the smallest
+    /// row (level 3, 192-bit, the D3W8 device row).
+    Budl2,
+    /// A valid LMS-SHA256 (W8) signature under a key nobody holds.
+    LmsSha256,
+    /// A verifying execution proof of a fixed `BudISA` program that always
+    /// fails: proof soundness is broken.
+    Zk,
 }
 
 /// How far the chain reacts to a solved canary.
@@ -117,11 +123,19 @@ pub enum AlarmKind {
     /// A SHA-2 family hash collides: SHA-256 (Hash). The lane B hash
     /// signature, block headers and state roots rest on this family.
     HashBreakSha2,
+    /// A BUDL-2 signature was forged: every BUDL-2 row closes, lane A moves
+    /// to its LMS standby, the device leg dies and the LMS device row opens.
+    Budl2Break,
+    /// An LMS-SHA256 signature was forged: the LMS rows close and lane B
+    /// moves to its BUDL-2 standby.
+    LmsBreak,
+    /// The proof system is unsound: aggregation (the stamp) turns off; the
+    /// scheme registry does not change.
+    ProofSoundness,
 }
 
 /// What a solved canary changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
 pub enum CanaryEffect {
     /// Raises the curve alarm level to at least this.
     Level(AlarmLevel),
@@ -131,8 +145,7 @@ pub enum CanaryEffect {
 
 impl CanaryId {
     /// Every puzzle, in the order genesis lists them.
-    /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::Ecc192,
         Self::Ecc224,
         Self::EccK1,
@@ -144,6 +157,9 @@ impl CanaryId {
         Self::HashSha3,
         Self::HashSha256,
         Self::HashKeccak,
+        Self::Budl2,
+        Self::LmsSha256,
+        Self::Zk,
     ];
 
     /// The wire code of the puzzle, used by the transaction encoding and the
@@ -164,6 +180,9 @@ impl CanaryId {
             Self::HashSha3 => 9,
             Self::HashSha256 => 10,
             Self::HashKeccak => 11,
+            Self::Budl2 => 12,
+            Self::LmsSha256 => 13,
+            Self::Zk => 14,
         }
     }
 
@@ -183,6 +202,9 @@ impl CanaryId {
             9 => Some(Self::HashSha3),
             10 => Some(Self::HashSha256),
             11 => Some(Self::HashKeccak),
+            12 => Some(Self::Budl2),
+            13 => Some(Self::LmsSha256),
+            14 => Some(Self::Zk),
             _ => None,
         }
     }
@@ -202,6 +224,9 @@ impl CanaryId {
             Self::HashSha3 => "C-H-SHA3",
             Self::HashSha256 => "C-H-SHA256",
             Self::HashKeccak => "C-H-KECCAK",
+            Self::Budl2 => "C-BUDL2",
+            Self::LmsSha256 => "C-LMS-SHA256",
+            Self::Zk => "C-ZK",
         }
     }
 
@@ -218,14 +243,16 @@ impl CanaryId {
             Self::Slh256s => CanaryEffect::Kind(AlarmKind::HashSigBreak),
             Self::HashSha3 | Self::HashKeccak => CanaryEffect::Kind(AlarmKind::HashBreakShake),
             Self::HashSha256 => CanaryEffect::Kind(AlarmKind::HashBreakSha2),
+            Self::Budl2 => CanaryEffect::Kind(AlarmKind::Budl2Break),
+            Self::LmsSha256 => CanaryEffect::Kind(AlarmKind::LmsBreak),
+            Self::Zk => CanaryEffect::Kind(AlarmKind::ProofSoundness),
         }
     }
 
     /// The puzzle: a compressed point, a public key, or empty for a collision
     /// puzzle (the hash function is the puzzle).
     #[must_use]
-    /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
-    pub fn puzzle(self) -> Vec<u8> {
+    pub(crate) fn puzzle(self) -> Vec<u8> {
         match self {
             Self::Ecc192 => weierstrass::try_and_increment::<p192::NistP192>(self),
             Self::Ecc224 => weierstrass::try_and_increment::<p224::NistP224>(self),
@@ -236,6 +263,17 @@ impl CanaryId {
             Self::Lat87 => xof_key(self, crate::crypto::scheme::SchemeId::ML_DSA_87),
             Self::Slh256s => xof_key(self, crate::crypto::scheme::SchemeId::SLH_DSA_SHAKE_256S),
             Self::HashSha3 | Self::HashSha256 | Self::HashKeccak => Vec::new(),
+            Self::Budl2 => {
+                let key = budl2_puzzle_key();
+                let mut out = key.param.to_vec();
+                out.extend_from_slice(&key.root);
+                out
+            }
+            Self::LmsSha256 => lms_puzzle_key().to_bytes().to_vec(),
+            Self::Zk => zk_canary_program()
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect(),
         }
     }
 
@@ -264,6 +302,9 @@ impl CanaryId {
             Self::HashSha3 => collision_check(proof, |m| Sha3_256::digest(m).to_vec()),
             Self::HashSha256 => collision_check(proof, |m| sha2::Sha256::digest(m).to_vec()),
             Self::HashKeccak => collision_check(proof, |m| sha3::Keccak256::digest(m).to_vec()),
+            Self::Budl2 => budl2_check(proof),
+            Self::LmsSha256 => lms_check(proof),
+            Self::Zk => zk_check(proof),
         }
     }
 }
@@ -314,6 +355,121 @@ fn signature_check(id: CanaryId, scheme: crate::crypto::scheme::SchemeId, proof:
     .is_ok()
 }
 
+/// `len || message || signature`, the message at most `u16::MAX` bytes.
+fn split_signed(proof: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len_bytes, rest) = proof.split_first_chunk::<2>()?;
+    let message_len = usize::from(u16::from_be_bytes(*len_bytes));
+    (rest.len() >= message_len).then(|| rest.split_at(message_len))
+}
+
+/// SHAKE256 of the puzzle's label, `len` bytes.
+fn label_xof(id: CanaryId, len: usize) -> Vec<u8> {
+    use shake::{ExtendableOutput, Update, XofReader};
+    let lbl = label(id);
+    let mut hasher = shake::Shake256::default();
+    hasher.update(&(lbl.len() as u64).to_le_bytes());
+    hasher.update(&lbl);
+    let mut reader = hasher.finalize_xof();
+    let mut out = vec![0u8; len];
+    reader.read(&mut out);
+    out
+}
+
+/// The BUDL-2 canary key: a D3W8 device key (the smallest row, 192-bit)
+/// whose parameter and root are the label's SHAKE256 output. Nobody holds a
+/// seed whose tree has that root.
+fn budl2_puzzle_key() -> crate::crypto::auth_policy::DeviceKey {
+    use crate::crypto::auth_policy::{DeviceKey, DeviceRow};
+    let xof = label_xof(CanaryId::Budl2, 16 + 32);
+    let mut param = [0u8; 16];
+    param.copy_from_slice(&xof[..16]);
+    let mut root = [0u8; 32];
+    let n = DeviceRow::D3W8.n();
+    root[..n].copy_from_slice(&xof[16..16 + n]);
+    DeviceKey {
+        row: DeviceRow::D3W8,
+        param,
+        root,
+        era_start: 0,
+    }
+}
+
+fn budl2_check(proof: &[u8]) -> bool {
+    let Some((message, signature)) = split_signed(proof) else {
+        return false;
+    };
+    let Ok(leaf) = crate::crypto::auth_policy::DeviceKey::signature_leaf(signature) else {
+        return false;
+    };
+    budl2_puzzle_key().verify(leaf, message, signature).is_ok()
+}
+
+/// The LMS canary key: the production row (H20, W8) with the identifier
+/// and root drawn from the label.
+fn lms_puzzle_key() -> budlum_budl::lms::LmsPublicKey {
+    use budlum_budl::lms::{LmotsType, LmsHeight, LmsPublicKey};
+    let xof = label_xof(CanaryId::LmsSha256, 16 + 32);
+    let mut identifier = [0u8; 16];
+    identifier.copy_from_slice(&xof[..16]);
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&xof[16..]);
+    LmsPublicKey {
+        height: LmsHeight::H20,
+        ots: LmotsType::W8,
+        identifier,
+        root,
+    }
+}
+
+fn lms_check(proof: &[u8]) -> bool {
+    let Some((message, signature)) = split_signed(proof) else {
+        return false;
+    };
+    budlum_budl::lms::verify(&lms_puzzle_key(), message, signature).is_ok()
+}
+
+/// The proof canary's program: `ASSERT r0` on a zeroed register, then
+/// `HALT`. It always fails; a proof that it ran to a zero exit code proves
+/// the proof system unsound.
+#[must_use]
+fn zk_canary_program() -> Vec<u64> {
+    use bud_isa::{Instruction, Opcode};
+    let op = |opcode| {
+        Instruction {
+            opcode,
+            rd: 0,
+            rs1: 0,
+            rs2: 0,
+            imm: 0,
+        }
+        .encode()
+    };
+    vec![op(Opcode::Assert), op(Opcode::Halt)]
+}
+
+/// A proof canary proof: the bincode encoding of the envelope and its
+/// public inputs. The inputs must name the canary program and a zero exit
+/// code, and the envelope must verify against them.
+fn zk_check(proof: &[u8]) -> bool {
+    use crate::execution::proof_verifier::{ExecutionPublicInputs, ProofEnvelope, ProofVerifier};
+    let Ok((envelope, inputs)) =
+        bincode::deserialize::<(ProofEnvelope, ExecutionPublicInputs)>(proof)
+    else {
+        return false;
+    };
+    let program = zk_canary_program();
+    let program_hash: [u8; 32] = {
+        let mut hasher = sha3::Keccak256::new();
+        for word in &program {
+            hasher.update(word.to_le_bytes());
+        }
+        hasher.finalize().into()
+    };
+    inputs.program_hash == program_hash
+        && inputs.exit_code == 0
+        && ProofVerifier::verify(&envelope, &inputs, &program, u64::MAX).is_ok()
+}
+
 fn collision_check(proof: &[u8], digest: impl Fn(&[u8]) -> Vec<u8>) -> bool {
     fn take(input: &[u8]) -> Option<(&[u8], &[u8])> {
         let (len, rest) = input.split_first_chunk::<4>()?;
@@ -357,7 +513,6 @@ mod weierstrass {
     /// `x = SHA3-256(label || counter)` cut to the field size, even `y`, the
     /// counter rises until `x` is on the curve. A cut `x` at or above the
     /// prime is not a field element and simply fails to decode.
-    /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
     pub(super) fn try_and_increment<C>(id: CanaryId) -> Vec<u8>
     where
         C: CurveArithmetic,
@@ -380,7 +535,6 @@ mod weierstrass {
         unreachable!("the counter space is not exhausted")
     }
 
-    /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
     pub(super) fn hash_to_curve_k1() -> Vec<u8> {
         let point = hash2curve::hash_from_bytes::<k256::Secp256k1, ExpandMsgXmd<sha2::Sha256>>(
             &[&label(CanaryId::EccK1)],
@@ -393,7 +547,6 @@ mod weierstrass {
             .to_vec()
     }
 
-    /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
     pub(super) fn hash_to_curve_r1() -> Vec<u8> {
         let point = hash2curve::hash_from_bytes::<p256::NistP256, ExpandMsgXmd<sha2::Sha256>>(
             &[&label(CanaryId::EccR1)],
@@ -503,7 +656,6 @@ fn bls_check(point: &[u8], proof: &[u8]) -> bool {
 
 /// The set digest pinned at genesis: every puzzle, in order, length prefixed.
 #[must_use]
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
 pub fn genesis_digest() -> [u8; 32] {
     let mut hasher = Sha3_256::new();
     absorb(&mut hasher, SET_TAG);
@@ -532,19 +684,18 @@ pub fn commit_hash(id: CanaryId, proof: &[u8], claimer: &Address) -> [u8; 32] {
 
 /// Why a commit or reveal was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
 pub enum CanaryError {
     /// The same commitment is already pending for this claimer.
     DuplicateCommit,
-    /// The claimer already holds [`MAX_PENDING_PER_CLAIMER`] commits.
+    /// The claimer already holds `MAX_PENDING_PER_CLAIMER` commits.
     ClaimerQuota,
     /// Every global slot is occupied by an unexpired commitment.
     BookFull,
     /// No pending commit matches the reveal and its claimer.
     UnknownCommit,
-    /// The reveal came before [`CANARY_REVEAL_DELAY`] blocks passed.
+    /// The reveal came before `CANARY_REVEAL_DELAY` blocks passed.
     RevealTooEarly,
-    /// The reveal came after [`CANARY_REVEAL_WINDOW`] blocks.
+    /// The reveal came after `CANARY_REVEAL_WINDOW` blocks.
     RevealExpired,
     /// The proof does not solve the puzzle.
     InvalidProof,
@@ -597,6 +748,9 @@ impl AlarmKind {
             Self::HashSigBreak => "hash-signature-break",
             Self::HashBreakShake => "hash-break-shake (hash)",
             Self::HashBreakSha2 => "hash-break-sha2 (hash)",
+            Self::Budl2Break => "budl2-break",
+            Self::LmsBreak => "lms-break",
+            Self::ProofSoundness => "proof-soundness",
         }
     }
 }
@@ -608,13 +762,13 @@ type PendingKey = ([u8; 32], [u8; 32]);
 
 /// A solved canary and who solved it first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
 pub struct CanaryClaim {
     /// Height of the winning commit.
     pub commit_height: u64,
     /// The claimer of the winning commit.
     pub claimer: Address,
-    /// Height of the block that accepted the reveal.
+    /// Height of the block that accepted the first valid proof and raised
+    /// the alarm.
     pub accepted_height: u64,
 }
 
@@ -627,6 +781,9 @@ pub struct QuantumAlarmState {
     /// `(level, height)` of every protocol decision that lowered the curve
     /// level, in the order they were adopted.
     lifts: Vec<(AlarmLevel, u64)>,
+    /// Heights of every accepted stamp `ProofFault`: each raises
+    /// `ProofSoundness` as a solved `C-ZK` would.
+    proof_faults: Vec<u64>,
 }
 
 impl QuantumAlarmState {
@@ -695,6 +852,9 @@ pub struct CanaryBook {
     /// Commit height by `(claimer, commitment)`.
     pending: BTreeMap<PendingKey, u64>,
     alarm: QuantumAlarmState,
+    /// The bounty of a credited claim, in atoms, as the genesis set it;
+    /// paid from [`canary_escrow_address`].
+    bounty_atoms: u64,
 }
 
 impl CanaryBook {
@@ -708,6 +868,24 @@ impl CanaryBook {
     #[must_use]
     pub fn alarm(&self) -> &QuantumAlarmState {
         &self.alarm
+    }
+
+    /// The bounty of a credited claim, in atoms.
+    #[must_use]
+    pub const fn bounty_atoms(&self) -> u64 {
+        self.bounty_atoms
+    }
+
+    /// Set the bounty the genesis names.
+    pub fn set_bounty_atoms(&mut self, atoms: u64) {
+        self.bounty_atoms = atoms;
+    }
+
+    /// An accepted stamp `ProofFault` at `height`: the proof system is
+    /// unsound, so `ProofSoundness` stands and the stamp closes.
+    pub fn record_proof_fault(&mut self, height: u64) {
+        self.alarm.proof_faults.push(height);
+        self.alarm.kinds.insert(AlarmKind::ProofSoundness);
     }
 
     /// Commits pending now.
@@ -770,7 +948,7 @@ impl CanaryBook {
         id: CanaryId,
         proof: &[u8],
     ) -> Result<Option<CanaryClaim>, CanaryError> {
-        self.reveal_with_verifier(height, claimer, id, proof, |id, proof| id.verify(proof))
+        self.reveal_with_verifier(height, claimer, id, proof, CanaryId::verify)
     }
 
     // Kept private: production always passes the actual puzzle verifier above.
@@ -816,7 +994,10 @@ impl CanaryBook {
                 let claim = CanaryClaim {
                     commit_height,
                     claimer,
-                    accepted_height: height,
+                    // The height the alarm rose at: the book is read back by
+                    // replaying alarms and lifts in height order, so a claim
+                    // credited later must not move its alarm past a lift.
+                    accepted_height: previous.map_or(height, |alarm| alarm.accepted_height),
                 };
                 if previous.is_none() {
                     self.alarm.apply(id, claim);
@@ -869,8 +1050,25 @@ impl CanaryBook {
         Ok(())
     }
 
+    /// What the next commit at `height` must lock: nothing until half of the
+    /// book is taken, then ever more. The quota per claimer alone lets 256
+    /// throwaway accounts keep every honest solver out of the bounty.
+    pub(crate) fn commit_deposit(&self, height: u64) -> u64 {
+        let live = self
+            .pending
+            .values()
+            .filter(|committed| height.saturating_sub(**committed) <= CANARY_REVEAL_WINDOW)
+            .count();
+        crate::tokenomics::pool_deposit::crowding_floor(live, MAX_PENDING_COMMITS)
+    }
+
+    /// Whether `claimer` still holds a place in the book under `commitment`.
+    pub(crate) fn holds_commit(&self, claimer: &Address, commitment: [u8; 32]) -> bool {
+        self.pending
+            .contains_key(&(*claimer.as_bytes(), commitment))
+    }
+
     /// Drops commits older than the reveal window.
-    /// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
     pub fn prune(&mut self, height: u64) {
         self.pending
             .retain(|_, committed| height.saturating_sub(*committed) <= CANARY_REVEAL_WINDOW);
@@ -879,7 +1077,6 @@ impl CanaryBook {
 
 /// One solved canary as the RPC shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
 pub struct SolvedCanaryView {
     /// The puzzle name.
     pub canary: &'static str,
@@ -887,14 +1084,14 @@ pub struct SolvedCanaryView {
     pub claimer: String,
     /// Height of the winning commit.
     pub commit_height: u64,
-    /// Height of the block that accepted the reveal.
+    /// Height of the block that accepted the first valid proof and raised
+    /// the alarm.
     pub accepted_height: u64,
 }
 
 /// The alarm as the RPC shows it: level, breaks, solved canaries, pending
 /// commits and the rules the level sets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-/// WIRING: the canary surface - the reveal/bounty doors that consume these belong to the guard-execution path, wiring pending.
 pub struct QuantumAlarmView {
     /// The level name.
     pub level: &'static str,
@@ -947,7 +1144,11 @@ impl CanaryBook {
     /// canary transaction keeps its pinned roots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.alarm.solved.is_empty() && self.alarm.lifts.is_empty()
+        self.pending.is_empty()
+            && self.alarm.solved.is_empty()
+            && self.alarm.lifts.is_empty()
+            && self.alarm.proof_faults.is_empty()
+            && self.bounty_atoms == 0
     }
 
     /// The digest of the book: every pending commit and every solved canary in
@@ -955,6 +1156,34 @@ impl CanaryBook {
     /// so they are not hashed twice.
     #[must_use]
     pub fn state_root(&self) -> [u8; 32] {
+        let mut root = self.book_root();
+        // A book with a bounty or a proof fault commits it; a book without
+        // either keeps the digest it always had.
+        if self.bounty_atoms != 0 {
+            root = hash_fields_bytes(&[
+                b"BDLM_CANARY_BOUNTY_V1",
+                &root,
+                &self.bounty_atoms.to_le_bytes(),
+            ]);
+        }
+        if !self.alarm.proof_faults.is_empty() {
+            let faults: Vec<u8> = self
+                .alarm
+                .proof_faults
+                .iter()
+                .flat_map(|h| h.to_le_bytes())
+                .collect();
+            root = hash_fields_bytes(&[
+                b"BDLM_CANARY_PROOF_FAULTS_V1",
+                &root,
+                &(self.alarm.proof_faults.len() as u64).to_le_bytes(),
+                &faults,
+            ]);
+        }
+        root
+    }
+
+    fn book_root(&self) -> [u8; 32] {
         let mut pending = Vec::with_capacity(self.pending.len() * 72);
         for ((claimer, commitment), height) in &self.pending {
             pending.extend_from_slice(claimer);
@@ -1008,6 +1237,12 @@ struct CanaryBookWire {
     /// `(level code, height)` of every lift, in adoption order.
     #[serde(default)]
     lifts: Vec<(u8, u64)>,
+    /// The bounty of a credited claim.
+    #[serde(default)]
+    bounty_atoms: u64,
+    /// Heights of the accepted stamp proof faults.
+    #[serde(default)]
+    proof_faults: Vec<u64>,
 }
 
 impl Serialize for CanaryBook {
@@ -1037,6 +1272,8 @@ impl Serialize for CanaryBook {
                 .iter()
                 .map(|(level, height)| (level.code(), *height))
                 .collect(),
+            bounty_atoms: self.bounty_atoms,
+            proof_faults: self.alarm.proof_faults.clone(),
         }
         .serialize(serializer)
     }
@@ -1051,6 +1288,15 @@ impl<'de> Deserialize<'de> for CanaryBook {
             ));
         }
         let mut book = Self::new();
+        book.bounty_atoms = wire.bounty_atoms;
+        if wire.proof_faults.len() > MAX_PENDING_COMMITS {
+            return Err(serde::de::Error::custom(
+                "canary book over its proof fault bound",
+            ));
+        }
+        for height in wire.proof_faults {
+            book.record_proof_fault(height);
+        }
         for (claimer, commitment, height) in wire.pending {
             book.pending.insert((claimer, commitment), height);
         }
@@ -1199,8 +1445,8 @@ mod tests {
         let keyed: BTreeSet<&Vec<u8>> = first.iter().filter(|p| !p.is_empty()).collect();
         assert_eq!(
             keyed.len(),
-            8,
-            "the eight keyed puzzles are pairwise distinct"
+            11,
+            "the eleven keyed puzzles are pairwise distinct"
         );
         assert_eq!(genesis_digest(), genesis_digest());
     }
@@ -1402,6 +1648,34 @@ mod tests {
         );
     }
 
+    /// The credited claim took the height of its own reveal, so a book whose
+    /// alarm had been lifted in between replayed the lift before the alarm
+    /// and no longer read back: the node could not start again.
+    #[test]
+    fn a_claim_credited_after_a_lift_keeps_the_book_readable() {
+        let proof = b"p".to_vec();
+        let mut book = CanaryBook::new();
+        book.commit(
+            1000,
+            addr(1),
+            commit_hash(CanaryId::Ecc192, &proof, &addr(1)),
+        )
+        .unwrap();
+        book.reveal_with_verifier(1100, addr(9), CanaryId::Ecc192, &proof, |_, _| true)
+            .unwrap();
+        book.lift(AlarmLevel::Clear, 1150).unwrap();
+        let claim = book
+            .reveal_with_verifier(1200, addr(1), CanaryId::Ecc192, &proof, |_, _| true)
+            .unwrap()
+            .expect("the commitment was mature when the proof became public");
+        assert_eq!(claim.accepted_height, 1100);
+        assert_eq!(book.alarm().level(), AlarmLevel::Clear);
+        let saved = serde_json::to_string(&book).unwrap();
+        let restored: CanaryBook = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.alarm().level(), AlarmLevel::Clear);
+        assert_eq!(restored.state_root(), book.state_root());
+    }
+
     #[test]
     fn reveal_timing_window_controls_credit_not_the_alarm() {
         let proof = b"p".to_vec();
@@ -1519,10 +1793,11 @@ mod tests {
 
     /// The puzzles are part of genesis. Any change to the label, the
     /// try-and-increment rule, a DST or a library output moves these digests
-    /// and has to be a deliberate, reviewed change.
+    /// and has to be a deliberate, reviewed change. A hash collision has no
+    /// puzzle text, so the three hash rows pin the digest of nothing.
     #[test]
     fn puzzles_are_pinned() {
-        let pins: [(CanaryId, &str); 8] = [
+        let pins: [(CanaryId, &str); 14] = [
             (
                 CanaryId::Ecc192,
                 "ae67a3a51d598e4b6f925c7323baa6a30b936d2d95cee72e27f65cc8f3a07d3f",
@@ -1555,24 +1830,43 @@ mod tests {
                 CanaryId::Slh256s,
                 "b7deea0b5b5a771b92d515f688a2573fc3637332e9b53312be816b74fcbfbfc9",
             ),
+            (
+                CanaryId::HashSha3,
+                "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+            ),
+            (
+                CanaryId::HashSha256,
+                "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+            ),
+            (
+                CanaryId::HashKeccak,
+                "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+            ),
+            (
+                CanaryId::Budl2,
+                "e73a110dfed26cbb47f4d22595f2f3f06f1ddea9833d6290c0b12677b612c8f4",
+            ),
+            (
+                CanaryId::LmsSha256,
+                "4d0c750e3b36db127d5d75e0182e038ff089468568ca60c7e91e66a12e484bab",
+            ),
+            (
+                CanaryId::Zk,
+                "8c3359862825159d9d33f24804b5f226d4fb9b51b90e861887dbaccb188157e2",
+            ),
         ];
-        for (id, expected) in pins {
-            assert_eq!(
-                hex::encode(Sha3_256::digest(id.puzzle())),
-                expected,
-                "{} puzzle changed",
-                id.name()
-            );
-        }
+        let puzzles = CanaryId::ALL.map(|id| (id, hex::encode(Sha3_256::digest(id.puzzle()))));
+        assert_eq!(puzzles, pins.map(|(id, pin)| (id, pin.to_string())));
         // The label carries its length, so the signature puzzles
         // (`C-LAT-87`, `C-SLH-256S`) and the set digest were
         // re-derived when the XOF started absorbing that length: without it
         // `label` and the bytes after it were not injective, and two puzzle
         // families could be made to share a key.
-        // Re-derived again when the code-6 puzzle was retired from the set.
+        // Re-derived again when the code-6 puzzle was retired from the set,
+        // and when the BUDL-2, LMS and execution proof puzzles joined it.
         assert_eq!(
             hex::encode(genesis_digest()),
-            "ab1f35ddb1d414c3fd70be1e5c45b3340ccd1d15c9c8070bdee064ca3a8c1a73"
+            "895a637d4c08819d2116d12c2684cc39fe200e72847931a63002f33ab1395337"
         );
     }
 }
@@ -1598,8 +1892,52 @@ mod state_tests {
             None,
             "the retired code stays unassigned"
         );
-        assert_eq!(CanaryId::from_code(12), None);
+        assert_eq!(CanaryId::from_code(12), Some(CanaryId::Budl2));
+        assert_eq!(CanaryId::from_code(13), Some(CanaryId::LmsSha256));
+        assert_eq!(CanaryId::from_code(14), Some(CanaryId::Zk));
+        assert_eq!(CanaryId::from_code(15), None);
         assert_eq!(CanaryId::from_code(255), None);
+    }
+
+    /// The three canaries (`BUDLUM.md`, "Canaries"): each
+    /// names its own break, its key is fixed by the label, and a proof that
+    /// is not a forgery is refused.
+    #[test]
+    fn the_hash_signature_and_proof_canaries_refuse_a_non_forgery() {
+        assert_eq!(
+            CanaryId::Budl2.effect(),
+            CanaryEffect::Kind(AlarmKind::Budl2Break)
+        );
+        assert_eq!(
+            CanaryId::LmsSha256.effect(),
+            CanaryEffect::Kind(AlarmKind::LmsBreak)
+        );
+        assert_eq!(
+            CanaryId::Zk.effect(),
+            CanaryEffect::Kind(AlarmKind::ProofSoundness)
+        );
+        // The BUDL-2 key sits on the smallest row, 192-bit.
+        let key = budl2_puzzle_key();
+        assert_eq!(key.row, crate::crypto::auth_policy::DeviceRow::D3W8);
+        assert_eq!(
+            CanaryId::Budl2.puzzle().len(),
+            crate::crypto::auth_policy::DeviceRow::D3W8.public_key_len() + 32
+                - crate::crypto::auth_policy::DeviceRow::D3W8.n()
+        );
+        assert_eq!(
+            lms_puzzle_key().to_bytes().to_vec(),
+            CanaryId::LmsSha256.puzzle()
+        );
+        for id in [CanaryId::Budl2, CanaryId::LmsSha256, CanaryId::Zk] {
+            assert!(!id.verify(&[]), "{} takes an empty proof", id.name());
+            assert!(!id.verify(&[0u8; 4096]), "{} takes zeros", id.name());
+            let mut message = vec![0, 3];
+            message.extend_from_slice(b"abc");
+            message.extend(std::iter::repeat_n(0x5a, 4000));
+            assert!(!id.verify(&message), "{} takes noise", id.name());
+        }
+        // The proof canary's program fails: ASSERT on a zero register.
+        assert_eq!(zk_canary_program().len(), 2);
     }
 
     #[test]

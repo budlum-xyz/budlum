@@ -124,7 +124,12 @@ impl LdfRound {
     /// The certificate once both lanes reached two thirds, `None` before.
     #[must_use]
     pub fn certificate(&self, lane_a: &LaneSet, committee: &LaneSet) -> Option<LdfCertificate> {
-        self.certificate_leaked(lane_a, committee, 0, &super::params::LdfParams::testnet())
+        self.certificate_leaked(
+            lane_a,
+            committee,
+            super::leak::LeakView::none(),
+            &super::params::LdfParams::testnet(),
+        )
     }
 
     /// [`Self::certificate`] with the leak in force after `missed`
@@ -135,20 +140,37 @@ impl LdfRound {
         &self,
         lane_a: &LaneSet,
         committee: &LaneSet,
-        missed: u64,
+        leak: super::leak::LeakView,
         params: &super::params::LdfParams,
     ) -> Option<LdfCertificate> {
-        let reached = |set: &LaneSet, signed: &BTreeMap<[u8; 32], Vec<u8>>| {
+        let reached = |set: &LaneSet, signed: &BTreeMap<[u8; 32], Vec<u8>>, missed: u64| {
             let signers: std::collections::BTreeSet<[u8; 32]> = signed.keys().copied().collect();
             let melted = super::leak::apply_leak(set, &signers, missed, params);
             melted.reaches_two_thirds(melted.weight_of(signers.iter()))
         };
         // Finality needs both lanes: a certificate is assembled only when
         // each lane reached its quorum on its own.
-        let lane_a_quorum = !lane_a.is_empty() && reached(lane_a, &self.lane_a);
-        let lane_b_quorum = !committee.is_empty() && reached(committee, &self.lane_b);
-        if crate::core::constitution::guard::check_finality_lanes(lane_a_quorum, lane_b_quorum)
-            .is_err()
+        let lane_a_quorum = !lane_a.is_empty()
+            && reached(lane_a, &self.lane_a, leak.missed_for(super::sig::Lane::A));
+        let lane_b_quorum = !committee.is_empty()
+            && reached(
+                committee,
+                &self.lane_b,
+                leak.missed_for(super::sig::Lane::B),
+            );
+        let leg = |quorum: bool| {
+            if quorum {
+                crate::core::constitution::guard::Leg::Healthy
+            } else {
+                crate::core::constitution::guard::Leg::Silent
+            }
+        };
+        if crate::core::constitution::guard::check_two_healthy_legs(
+            leg(lane_a_quorum),
+            leg(lane_b_quorum),
+            false,
+        )
+        .is_err()
         {
             return None;
         }
@@ -164,6 +186,39 @@ impl LdfRound {
             subject: self.subject.clone(),
             lane_a: attest(&self.lane_a),
             lane_b: attest(&self.lane_b),
+        })
+    }
+
+    /// The half certificate of `lane` once its gathered signatures carry two
+    /// thirds of the live weight of `set` alone: what one-lane mode anchors in
+    /// the heir's ledger.
+    #[must_use]
+    pub fn half(
+        &self,
+        lane: Lane,
+        set: &LaneSet,
+        dead_schemes: &std::collections::BTreeSet<u16>,
+    ) -> Option<super::succession::HalfCertificate> {
+        let signed = match lane {
+            Lane::A => &self.lane_a,
+            Lane::B => &self.lane_b,
+        };
+        let live = set.live_view(self.subject.height, dead_schemes);
+        let signatures: Vec<LaneAttestation> = signed
+            .iter()
+            .filter(|(member, _)| live.get(member).is_some())
+            .map(|(member, signature)| LaneAttestation {
+                member: *member,
+                signature: signature.clone(),
+            })
+            .collect();
+        let weight = live.weight_of(signatures.iter().map(|a| &a.member));
+        (!live.is_empty() && live.reaches_two_thirds(weight)).then(|| {
+            super::succession::HalfCertificate {
+                subject: self.subject.clone(),
+                lane,
+                signatures,
+            }
         })
     }
 

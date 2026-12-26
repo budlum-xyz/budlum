@@ -90,6 +90,67 @@ fn register_object(
     (key, full, mobile)
 }
 
+/// Every series that is exported moves in the program and not only in a test:
+/// a counter nobody counts reads as "all is well" for ever, and an alert over
+/// it never rings.
+#[test]
+fn every_exported_series_is_moved_by_the_program() {
+    fn sources(dir: &std::path::Path, into: &mut String) {
+        for entry in std::fs::read_dir(dir).expect("source directory") {
+            let path = entry.expect("source entry").path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if path.is_dir() {
+                if name != "tests" && name != "test_support" {
+                    sources(&path, into);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" && name != "metrics.rs" {
+                let text = std::fs::read_to_string(&path).expect("source file");
+                let text = text.split("#[cfg(test)]\nmod ").next().unwrap_or("");
+                into.push_str(text);
+            }
+        }
+    }
+    let mut code = String::new();
+    sources(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut code,
+    );
+    let own = include_str!("../core/metrics.rs");
+    let own = own.split("#[cfg(test)]").next().unwrap_or("");
+    let declared = own
+        .split_once("pub struct Metrics {")
+        .and_then(|(_, rest)| rest.split_once("\n}"))
+        .map(|(fields, _)| fields)
+        .expect("the declaration of the series");
+    let fields: Vec<&str> = declared
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("pub ")?.split_once(": "))
+        .filter(|(_, kind)| !kind.starts_with("Registry"))
+        .map(|(field, _)| field)
+        .collect();
+    assert!(fields.len() > 150, "only {} series found", fields.len());
+    let moved = |text: &str, field: &str| {
+        text.match_indices(&format!(".{field}")).any(|(at, found)| {
+            !text[at + found.len()..]
+                .starts_with(|next: char| next.is_alphanumeric() || next == '_')
+        })
+    };
+    let still: Vec<&str> = fields
+        .into_iter()
+        .filter(|field| !moved(&code, field) && !moved(own, field))
+        .collect();
+    assert_eq!(still, Vec::<&str>::new(), "nothing moves these series");
+    // A series is moved by a function, and a function nobody calls moves
+    // nothing.
+    let idle: Vec<&str> = include_str!("../chain/blockchain.rs")
+        .split("fn emit_")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('(').map(|(name, _)| name))
+        .filter(|name| !code.contains(&format!(".emit_{name}(")))
+        .collect();
+    assert_eq!(idle, Vec::<&str>::new(), "nothing calls these");
+}
+
 /// The recovery trigger is stated in checkpoints, so the export is
 /// in checkpoints, and the stall gauge turns on at the threshold.
 ///
@@ -198,6 +259,24 @@ fn state_root_mismatch_is_counted_at_the_refusal() {
     assert!(metrics
         .encode()
         .contains("budlum_state_root_mismatch_total 1"));
+}
+
+/// The finalized checkpoint is exported as a height and a hash prefix, so a
+/// monitor sees two nodes that finalized different blocks at one height.
+#[test]
+fn nodes_that_finalized_different_blocks_export_different_prefixes() {
+    let exported = |hash: &str| {
+        let (mut bc, metrics) = chain_with_metrics(45_262);
+        bc.finalized_height = 30;
+        bc.finalized_hash = hash.to_string();
+        bc.emit_chain_metrics();
+        assert_eq!(metrics.finalized_height.get(), 30);
+        metrics.finalized_hash_prefix.get()
+    };
+    let hash = format!("0123456789abc{}", "d".repeat(51));
+    assert_eq!(exported(&hash), 0x1234_5678_9abc);
+    assert_eq!(exported(&"f".repeat(64)), (1 << 52) - 1);
+    assert_ne!(exported(&hash), exported(&"a".repeat(64)));
 }
 
 /// The B.U.D. health series read the rooted registry.
@@ -366,4 +445,141 @@ fn parse_labelled(body: &str, name: &str, label: &str) -> i64 {
         .trim()
         .parse()
         .expect("series value is an integer")
+}
+
+/// The LDF health series the launch monitoring reads come from the chain and
+/// from this node's lane B key, and each one moves with what it measures.
+///
+/// A lock that stops shows as a lock lag, a lane under quorum as provisional
+/// blocks and checkpoints without a certificate, leaders that do not deliver
+/// as skipped rounds, a stopped echo domain as a domain missing from the
+/// window, and a lane B key running out as its leaf counter.
+#[test]
+fn ldf_health_gauges_follow_the_chain_and_the_lane_b_key() {
+    use crate::consensus::ldf::echo::EchoAttestation;
+    use crate::consensus::ldf::lanes::WorkHcleChain;
+    use crate::consensus::ldf::lock::LaneFlags;
+    use crate::consensus::ldf::sig::LaneSigner;
+    use crate::consensus::pos::{PoSConfig, PoSEngine};
+    use crate::consensus::universal_finality::{FinalityFamily, FinalityGuarantee};
+    use budlum_budl::lms::LmsHeight;
+
+    const MEMBER: [u8; 32] = [0x4d; 32];
+    // Seven leaves already spent of the 32 an H5 key holds.
+    let signer = LaneSigner::lms_in_era(LmsHeight::H5, [0x11; 32], [0x22; 16], 0, Some(6));
+    let hcle = WorkHcleChain::new(MEMBER, [0x52; 32], 16);
+    let engine =
+        PoSEngine::new(PoSConfig::default(), None).with_lane_b_signer(MEMBER, signer, hcle);
+    let metrics = Arc::new(Metrics::new().expect("metric names are literals in metrics.rs"));
+    let mut bc = Blockchain::new(Arc::new(engine), None, 45262, None).with_metrics(metrics.clone());
+
+    let genesis = bc.chain[0].clone();
+    bc.chain = (0..6u64)
+        .map(|index| {
+            let mut block = genesis.clone();
+            block.index = index;
+            block
+        })
+        .collect();
+    // Two blocks went on without a lane B lock, a lock leader proposed one in
+    // lane A's place, and two blocks were made in a later leader round: 3 and
+    // 2 rounds passed without a block.
+    bc.chain[2].lane_flags = LaneFlags(LaneFlags::FALLBACK | LaneFlags::LOCKED);
+    bc.chain[3].lane_flags = LaneFlags(LaneFlags::PROVISIONAL);
+    bc.chain[4].lane_flags = LaneFlags(LaneFlags::PROVISIONAL);
+    bc.chain[4].nonce = 3;
+    bc.chain[5].nonce = 2;
+    let echo = |checkpoint: u64, domain_id: u32| EchoAttestation {
+        checkpoint,
+        checkpoint_hash: [1; 32],
+        certificate_digest: [2; 32],
+        domain_id,
+        family: FinalityFamily::Work,
+        domain_height: 1,
+        commitment_digest: [3; 32],
+        domain_finality_digest: [4; 32],
+        confirmations: 6,
+        guarantee: FinalityGuarantee::settlement_hub(),
+    };
+    {
+        let ldf = &mut bc.state.settlement.ldf;
+        ldf.committee = lane_b_committee(MEMBER);
+        // The ladder counts locked blocks, and earlier provisional blocks
+        // left it behind the height for good.
+        ldf.ladder = (1, [9; 32]);
+        ldf.locks = [(2, [9; 32])].into();
+        ldf.checkpoints_without_quorum = 2;
+        // Domain 7 echoed two checkpoints, domain 8 one: two domains.
+        ldf.echoes.insert((2, 7), echo(2, 7));
+        ldf.echoes.insert((4, 7), echo(4, 7));
+        ldf.echoes.insert((2, 8), echo(2, 8));
+    }
+    bc.emit_chain_metrics();
+    assert_eq!(metrics.lock_lag_blocks.get(), 3, "head 5, last lock at 2");
+    assert_eq!(metrics.checkpoints_without_quorum.get(), 2);
+    assert_eq!(metrics.provisional_blocks_recent.get(), 2);
+    assert_eq!(metrics.fallback_blocks_recent.get(), 1);
+    assert_eq!(metrics.skipped_leader_rounds_recent.get(), 5);
+    assert_eq!(metrics.echo_domains_in_window.get(), 2);
+    assert_eq!(metrics.lane_b_leaves_left.get(), 25);
+    assert_eq!(metrics.lane_b_leaves_total.get(), 32);
+
+    // Domain 8 stops echoing, then domain 7. Their records stay, because no
+    // newer echo pushes them out: a domain counts until its last echo is
+    // more than eight checkpoints behind finality.
+    let params = crate::consensus::ldf::params::LdfParams::for_chain(45262);
+    let stale_after = params.echo_stale_checkpoints * params.checkpoint_blocks;
+    bc.state.settlement.ldf.final_height = 4 + stale_after + 1;
+    bc.emit_chain_metrics();
+    assert_eq!(metrics.echo_domains_in_window.get(), 0);
+    bc.state.settlement.ldf.final_height = 4 + stale_after;
+    // The lock catches up and the network recovers: the gauges describe the
+    // gap, not a latch.
+    bc.state.settlement.ldf.ladder = (2, [9; 32]);
+    bc.state.settlement.ldf.locks.insert(5, [9; 32]);
+    bc.state.settlement.ldf.checkpoints_without_quorum = 0;
+    for block in &mut bc.chain {
+        block.lane_flags = LaneFlags::default();
+        block.nonce = 0;
+    }
+    bc.emit_chain_metrics();
+    assert_eq!(metrics.echo_domains_in_window.get(), 1);
+    assert_eq!(metrics.lock_lag_blocks.get(), 0);
+    assert_eq!(metrics.checkpoints_without_quorum.get(), 0);
+    assert_eq!(metrics.provisional_blocks_recent.get(), 0);
+    assert_eq!(metrics.fallback_blocks_recent.get(), 0);
+    assert_eq!(metrics.skipped_leader_rounds_recent.get(), 0);
+}
+
+/// A committee of one lane B member.
+fn lane_b_committee(member: [u8; 32]) -> crate::consensus::ldf::lanes::LaneSet {
+    use crate::consensus::ldf::{lanes, sig::Lane, sig::LaneSigner};
+    use budlum_budl::lms::LmsHeight;
+    let mut set = lanes::LaneSet::new(Lane::B);
+    set.insert(lanes::LaneMember {
+        id: member,
+        weight: 1,
+        key: LaneSigner::lms(LmsHeight::H5, [0x11; 32], [0x22; 16]).key(),
+        export_key: Vec::new(),
+        next: None,
+        standby: None,
+    })
+    .unwrap();
+    set
+}
+
+/// A node without a lane B key reads 0 leaves of 0, and a `PoW` nonce is not
+/// read as skipped leader rounds.
+#[test]
+fn ldf_health_gauges_read_zero_without_a_lane_b_key_or_a_round_nonce() {
+    let (mut bc, metrics) = chain_with_metrics(45262);
+    let mut block = bc.chain[0].clone();
+    block.index = 1;
+    block.nonce = 123_456;
+    bc.chain.push(block);
+    bc.emit_chain_metrics();
+    assert_eq!(metrics.skipped_leader_rounds_recent.get(), 0);
+    assert_eq!(metrics.lock_lag_blocks.get(), 0, "no lane B, no lock due");
+    assert_eq!(metrics.lane_b_leaves_left.get(), 0);
+    assert_eq!(metrics.lane_b_leaves_total.get(), 0);
 }

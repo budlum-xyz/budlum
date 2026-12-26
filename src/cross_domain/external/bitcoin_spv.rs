@@ -5,8 +5,8 @@
 //! helper and consensus limits are deliberately exposed for the pinned-mainnet
 //! test corpus and the canonical spec encoding; those callers do not name every
 //! helper in a production `.rs` file yet.
-//! WIRING: standalone SPV tx-inclusion and recursive header-STARK
-//! verifiers land with the BTC bridge redemption transaction door.
+//! WIRING: the standalone SPV tx-inclusion verifier lands with the BTC bridge
+//! redemption transaction door.
 //!
 //! # Why this adapter exists
 //!
@@ -35,8 +35,14 @@
 //! BIP-113 Median-Time-Past (`MTP-11`, exact with 11 known predecessors and a
 //! provable lower bound before that), per-header `+2h` future-time
 //! enforcement, CVE-2012-2459 and CVE-2017-12842-hardened coinbase/transaction
-//! Merkle inclusion with `k`-confirmation depth checks, and 128-bit Plonky3
-//! FRI-STARK `BudVM` (`Claim::Prog`) batch header-chain proving and verification.
+//! Merkle inclusion with `k`-confirmation depth checks.
+//!
+//! There is no succinct proof of a header chain here. A `BudVM` program used
+//! to stand in for one: it chained opaque 64-bit folds of the header hashes
+//! and published an input and an output digest it read from its own memory,
+//! so it proved neither a double-SHA256 nor a proof-of-work inequality, and a
+//! prover could name any tip. It had no consumer and is removed. A header
+//! proof has to start from the `SHA256d` chip in `bud-proof`.
 //!
 //! Bitcoin has no state root. The `state_root` slot of
 //! [`FinalityAttestation`] is therefore bound to the finalized **block hash**,
@@ -63,6 +69,7 @@ use crate::cross_domain::external::spec::{
     FinalityAttestation, FinalityKind, RawConsensusEvidence, SecurityBacking, TimeUnit, TrustModel,
     VerificationPolicy,
 };
+use crate::crypto::facts::{AssumptionClass, CryptoObserver, ObservedScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -82,10 +89,6 @@ pub const MAX_STRIPPED_TX_BYTES: usize = 1_000_000;
 /// Prevents masquerading a `left || right` internal Merkle node as a leaf tx.
 /// WIRING: enforced by [`verify_spv_raw_tx_inclusion`].
 pub const FORBIDDEN_INNER_NODE_TX_BYTES: usize = 64;
-/// Maximum headers proven inside one `BudVM` [`crate::aggregation::claim::Claim::Prog`] batch.
-///
-/// WIRING: enforced by [`compile_bitcoin_header_stark_program`] and [`prove_bitcoin_header_chain_stark`].
-pub const MAX_STARK_BATCH_HEADERS: usize = 64;
 /// This adapter's evidence format. Only this exact value is accepted.
 pub const EVIDENCE_VERSION: u32 = 1;
 /// How many headers the evidence must build on the pinned anchor before the
@@ -212,7 +215,7 @@ pub use payment::verify_spv_raw_tx_inclusion;
 /// floor(2^256 / (target + 1))`.
 ///
 /// WIRING: produced by [`BitcoinSpvAdapter::verify_chain`] and consumed by
-/// [`select_heaviest_bitcoin_chain`] and the `BudVM` `Claim::Prog` STARK verifier.
+/// [`select_heaviest_bitcoin_chain`].
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -300,7 +303,7 @@ impl ChainWork256 {
     /// exposed by [`SecurityBacking::Work`]: e.g. genesis work `0x1_0001_0001`
     /// yields `32` bits.
     #[must_use]
-    pub const fn log2_floor(self) -> u32 {
+    pub(crate) const fn log2_floor(self) -> u32 {
         let [w0, w1, w2, w3] = self.0;
         if w0 != 0 {
             255 - w0.leading_zeros()
@@ -406,7 +409,7 @@ fn u256_div(num: ChainWork256, den: ChainWork256) -> ChainWork256 {
 /// Refuses negative, zero, oversized and sub-3-exponent encodings rather than
 /// truncating them: an unrepresentable target is a refusal, not a smaller
 /// target that happens to fit.
-fn target_from_bits(bits: u32) -> Result<[u8; 32], AdapterError> {
+pub(crate) fn target_from_bits(bits: u32) -> Result<[u8; 32], AdapterError> {
     let exponent = bits >> 24;
     let mantissa = bits & 0x007f_ffff;
     if bits & 0x0080_0000 != 0 {
@@ -573,7 +576,7 @@ fn meets_target(hash: &[u8; 32], target: &[u8; 32]) -> bool {
 /// Bitcoin protocol difficulty adjustment interval (2016 blocks).
 pub const DIFFICULTY_ADJUSTMENT_INTERVAL: u64 = 2_016;
 /// Bitcoin protocol target epoch timespan (14 days in seconds).
-pub const POW_TARGET_TIMESPAN_SECS: u32 = 14 * 24 * 60 * 60;
+pub(crate) const POW_TARGET_TIMESPAN_SECS: u32 = 14 * 24 * 60 * 60;
 /// Minimum clamped retarget timespan (`POW_TARGET_TIMESPAN_SECS / 4`).
 pub const MIN_ACTUAL_TIMESPAN_SECS: u32 = POW_TARGET_TIMESPAN_SECS / 4;
 /// Maximum clamped retarget timespan (`POW_TARGET_TIMESPAN_SECS * 4`).
@@ -586,12 +589,11 @@ pub const MAINNET_POW_LIMIT_BITS: u32 = 0x1d00_ffff;
 /// WIRING: consumed by [`BitcoinSpvAdapter::verify_chain`] and regtest epoch tests.
 pub const REGTEST_POW_LIMIT_BITS: u32 = 0x207f_ffff;
 /// BIP-113 Median-Time-Past sliding window size (11 prior headers).
-pub const MTP_WINDOW_LEN: usize = 11;
+pub(crate) const MTP_WINDOW_LEN: usize = 11;
 
 /// Compute the BIP-113 Median-Time-Past of up to the last 11 block timestamps.
-/// WIRING: Bitcoin SPV BIP-113 timestamp rule consumed by [`BitcoinSpvAdapter::verify`].
 #[must_use]
-pub fn median_time_past(prior_timestamps: &[u32]) -> Option<u32> {
+pub(crate) fn median_time_past(prior_timestamps: &[u32]) -> Option<u32> {
     if prior_timestamps.is_empty() {
         return None;
     }
@@ -740,7 +742,7 @@ pub fn compute_next_work_required(
 
 /// Verified per-header summary inside a [`VerifiedBitcoinChain`].
 ///
-/// WIRING: carried inside [`VerifiedBitcoinChain`] for payment confirmation and STARK proving.
+/// WIRING: carried inside [`VerifiedBitcoinChain`] for payment confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedBitcoinHeader {
     /// Derived consensus block height (`anchor.height + step`).
@@ -764,7 +766,7 @@ pub struct VerifiedBitcoinHeader {
 /// Fully verified Bitcoin SPV header chain with exact 256-bit cumulative work.
 ///
 /// WIRING: returned by [`BitcoinSpvAdapter::verify_chain`] and consumed by
-/// [`select_heaviest_bitcoin_chain`] and [`prove_bitcoin_header_chain_stark`].
+/// [`select_heaviest_bitcoin_chain`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedBitcoinChain {
     /// Shared external-domain finality attestation for the chain tip.
@@ -1196,7 +1198,10 @@ impl BitcoinSpvAdapter {
             return Err(AdapterError::UnslashableBacking);
         }
 
-        let work_bits = min_difficulty_bits.max(cumulative_work.log2_floor());
+        // The work a forger has to redo, which is the work above the anchor.
+        // What the chain had done by the anchor is pinned, not proved here.
+        let proven_work = cumulative_work.wrapping_sub(self.anchor_chainwork);
+        let work_bits = min_difficulty_bits.max(proven_work.log2_floor());
         let attestation = FinalityAttestation {
             adapter: self.descriptor.id,
             domain: DomainKey::from_parts(&self.descriptor.id, &self.network),
@@ -1251,16 +1256,30 @@ impl ExternalFinalityAdapter for BitcoinSpvAdapter {
     /// pointer the submitter chose; hashing it would launder an unverified claim
     /// into a slash. Two headers are the minimum witness that says "this block
     /// exists and the tip descends from it".
+    ///
+    /// The headers are verified again first. The clock is the one check left
+    /// out: it was made when the evidence was accepted, against the block that
+    /// accepted it.
     fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
-        let payload = &evidence.payload;
-        let count =
-            usize::try_from(u32::from_le_bytes(payload.get(0..4)?.try_into().ok()?)).ok()?;
-        if !(2..=MAX_HEADERS).contains(&count) {
-            return None;
-        }
-        let base = 4usize.checked_add(count.checked_sub(2)?.checked_mul(HEADER_LEN)?)?;
-        let raw = payload.get(base..base.checked_add(HEADER_LEN)?)?;
-        Some(sha256d(raw))
+        let policy = VerificationPolicy {
+            now: u64::MAX,
+            ..VerificationPolicy::reverification()
+        };
+        let headers = self.verify_chain(evidence, &policy).ok()?.headers;
+        let parent = headers.len().checked_sub(2)?;
+        headers.get(parent).map(|header| header.hash)
+    }
+
+    /// Bitcoin's own claim rests on double SHA-256 and nothing else.
+    fn verify_observed(
+        &self,
+        evidence: &RawConsensusEvidence,
+        policy: &VerificationPolicy,
+        observer: &mut dyn CryptoObserver,
+    ) -> Result<FinalityAttestation, AdapterError> {
+        let attestation = self.verify(evidence, policy)?;
+        observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
+        Ok(attestation)
     }
 
     fn fault_probes(&self) -> Vec<FaultProbe> {
@@ -1328,648 +1347,6 @@ impl ExternalFinalityAdapter for BitcoinSpvAdapter {
     }
 }
 
-/// Domain-separated `Poseidon4` tag folding a 32-byte Bitcoin header hash.
-const BTC_STARK_HASH_FOLD_TAG: u64 = 0x4254_4353_5056_4831;
-/// Domain-separated `Poseidon4` tag transitioning the header-chain transcript.
-const BTC_STARK_STEP_FOLD_TAG: u64 = 0x4254_4353_5056_5331;
-/// Exact `2^32` radix used inside `BudVM` for carry-checked 256-bit `ChainWork256` limbs.
-const U32_RADIX: u64 = 1u64 << 32;
-/// Number of 32-bit little-endian limbs representing `ChainWork256` in `BudVM`.
-const CHAINWORK_U32_LIMBS: usize = 8;
-
-/// Memory layout of a compiled `BudVM` Bitcoin header-chain `Claim::Prog` circuit.
-#[derive(Debug, Clone, Copy)]
-struct BitcoinStarkCells {
-    input_hash: u64,
-    output_hash: u64,
-    anchor_hash_fold: u64,
-    anchor_height: u64,
-    max_allowed_ts: u64,
-    init_work_limbs: u64,
-    expected_tip_fold: u64,
-    expected_tip_height: u64,
-    expected_total_work_limbs: u64,
-    expected_transcript: u64,
-    /// Per-header stride of `13` cells:
-    /// `[parent_fold, hash_fold, height, ts, bits, work_limb_0..work_limb_7]`.
-    headers_base: u64,
-}
-
-const BTC_STARK_HEADER_STRIDE: u64 = 13;
-
-/// Fold a 32-byte digest into one Goldilocks field element via `poseidon4_hash`.
-fn fold_digest_poseidon(digest: &[u8; 32]) -> u64 {
-    let mut acc = BTC_STARK_HASH_FOLD_TAG;
-    for chunk in digest.as_chunks::<4>().0 {
-        let [b0, b1, b2, b3] = *chunk;
-        let limb = u64::from(u32::from_le_bytes([b0, b1, b2, b3]));
-        acc = bud_vm::poseidon4_hash(acc, limb);
-    }
-    acc
-}
-
-/// Split a [`ChainWork256`] into 8 little-endian `u32` limbs (`[0, 2^32)`).
-const fn chainwork_to_u32_le_limbs(work: ChainWork256) -> [u64; CHAINWORK_U32_LIMBS] {
-    let [w0, w1, w2, w3] = work.to_le_words();
-    let mask = U32_RADIX - 1;
-    [
-        w0 & mask,
-        w0 >> 32,
-        w1 & mask,
-        w1 >> 32,
-        w2 & mask,
-        w2 >> 32,
-        w3 & mask,
-        w3 >> 32,
-    ]
-}
-
-/// Compute the deterministic `BudVM` Poseidon transcript over a verified chain.
-fn compute_header_stark_transcript(
-    anchor_hash_fold: u64,
-    anchor_height: u64,
-    headers: &[VerifiedBitcoinHeader],
-) -> u64 {
-    let mut acc = bud_vm::poseidon4_hash(BTC_STARK_STEP_FOLD_TAG, anchor_hash_fold);
-    acc = bud_vm::poseidon4_hash(acc, anchor_height);
-    for h in headers {
-        let h_fold = fold_digest_poseidon(&h.hash);
-        acc = bud_vm::poseidon4_hash(acc, h_fold);
-        acc = bud_vm::poseidon4_hash(acc, h.height);
-        acc = bud_vm::poseidon4_hash(acc, u64::from(h.timestamp));
-        acc = bud_vm::poseidon4_hash(acc, u64::from(h.bits));
-    }
-    acc
-}
-
-/// Canonical `Claim::Prog::input_hash` binding the pinned Bitcoin anchor,
-/// network name, base chainwork, and batch length.
-///
-/// Convenience: kept for the CLI and aggregation `Claim::Prog` verifiers.
-#[must_use]
-pub fn bitcoin_stark_input_hash(
-    network: &str,
-    anchor: &PinnedBitcoinAnchor,
-    anchor_chainwork: ChainWork256,
-    header_count: u32,
-    max_allowed_ts: u64,
-) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"budlum/bitcoin-spv/stark-input/v1");
-    let net_bytes = network.as_bytes();
-    let net_len = u32::try_from(net_bytes.len()).unwrap_or(u32::MAX);
-    h.update(net_len.to_le_bytes());
-    h.update(net_bytes);
-    h.update(anchor.height.to_le_bytes());
-    h.update(32u32.to_le_bytes());
-    h.update(anchor.block_hash);
-    h.update(anchor.bits.to_le_bytes());
-    h.update(32u32.to_le_bytes());
-    h.update(anchor_chainwork.to_be_bytes());
-    h.update(header_count.to_le_bytes());
-    h.update(max_allowed_ts.to_le_bytes());
-    h.finalize().into()
-}
-
-/// Canonical `Claim::Prog::output_hash` binding the verified Bitcoin tip header,
-/// exact 256-bit cumulative chainwork, and in-VM Poseidon chain transcript.
-///
-/// Convenience: kept for the CLI and aggregation `Claim::Prog` verifiers.
-#[must_use]
-pub fn bitcoin_stark_output_hash(
-    tip_height: u64,
-    tip_hash: &[u8; 32],
-    tip_merkle_root: &[u8; 32],
-    tip_timestamp: u32,
-    tip_bits: u32,
-    total_chainwork: ChainWork256,
-    transcript_commitment: u64,
-) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"budlum/bitcoin-spv/stark-output/v1");
-    h.update(tip_height.to_le_bytes());
-    h.update(32u32.to_le_bytes());
-    h.update(tip_hash);
-    h.update(32u32.to_le_bytes());
-    h.update(tip_merkle_root);
-    h.update(tip_timestamp.to_le_bytes());
-    h.update(tip_bits.to_le_bytes());
-    h.update(32u32.to_le_bytes());
-    h.update(total_chainwork.to_be_bytes());
-    h.update(transcript_commitment.to_le_bytes());
-    h.finalize().into()
-}
-
-/// Compiled canonical `BudVM` (`BudAir`) guest program for an `n`-header
-/// Bitcoin SPV batch proof (`Claim::Prog`).
-///
-/// WIRING: built by [`compile_bitcoin_header_stark_program`] and verified by
-/// [`verify_bitcoin_header_chain_stark`].
-#[derive(Debug, Clone)]
-pub struct BitcoinHeaderStarkProgram {
-    /// Compiled `BudVM` instruction words and step regions.
-    pub program: crate::aggregation::programs::asm::Program,
-    /// Canonical `keccak256(program.code)` bound into [`crate::aggregation::claim::Claim::Prog`].
-    pub program_hash: [u8; 32],
-    /// Exact batch header count enforced by this circuit.
-    pub header_count: usize,
-    cells: BitcoinStarkCells,
-}
-
-/// Verified 128-bit Plonky3 FRI-STARK Bitcoin header-chain batch proof package.
-///
-/// Commits to an authenticated transition from `anchor` to `(tip_height,
-/// tip_hash, tip_merkle_root)` with exact 256-bit `total_chainwork` and settles
-/// as a standard Phase 4 [`crate::aggregation::claim::Claim::Prog`].
-///
-/// WIRING: produced by [`prove_bitcoin_header_chain_stark`] and verified by
-/// [`verify_bitcoin_header_chain_stark`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BitcoinHeaderStarkBatch {
-    /// Target Bitcoin network identifier (e.g. `"mainnet"`).
-    pub network: String,
-    /// Pinned checkpoint anchor where the batch begins.
-    pub anchor: PinnedBitcoinAnchor,
-    /// Cumulative 256-bit chainwork already present at `anchor`.
-    pub anchor_chainwork: ChainWork256,
-    /// Number of contiguous Bitcoin headers verified in this batch.
-    pub header_count: u32,
-    /// Upper Unix-second bound (`policy.now + 7200`) enforced on every header.
-    pub max_allowed_ts: u64,
-    /// Finalized tip block height (`anchor.height + header_count`).
-    pub tip_height: u64,
-    /// Finalized tip `SHA256d` block hash (internal byte order).
-    pub tip_hash: [u8; 32],
-    /// Finalized tip transaction Merkle root (internal byte order).
-    pub tip_merkle_root: [u8; 32],
-    /// Finalized tip Unix timestamp (seconds).
-    pub tip_timestamp: u32,
-    /// Finalized tip compact `nBits` target.
-    pub tip_bits: u32,
-    /// Exact cumulative 256-bit `ChainWork256` through `tip_height`.
-    pub total_chainwork: ChainWork256,
-    /// In-circuit `Poseidon4` transcript commitment across all verified headers.
-    pub transcript_commitment: u64,
-    /// Canonical `BudVM` `program_hash` for `header_count`.
-    pub program_hash: [u8; 32],
-    /// 128-bit Plonky3 FRI-STARK proof object (`ObjectKind::StarkProof`).
-    pub stark_proof: crate::aggregation::programs::prog_claim::StarkProofObject,
-}
-
-/// Compile the canonical `BudVM` Bitcoin SPV header-chain circuit for
-/// `header_count` contiguous headers (`1..=MAX_STARK_BATCH_HEADERS`).
-///
-/// Inside `BudAir`, the guest enforces for every header `0..header_count`:
-/// 1. Parent-hash continuity from `anchor_hash_fold` to `expected_tip_fold`.
-/// 2. Strict sequential height increments `height_i == height_{i-1} + 1`.
-/// 3. Per-header future-clock bound `timestamp_i <= max_allowed_ts` and
-///    non-zero `nBits`.
-/// 4. Strict positive per-header work and exact carry-checked 256-bit
-///    (`8 x u32`) `ChainWork256` accumulation matching `expected_total_work`.
-/// 5. Full `Poseidon4` chain transcript equality with `expected_transcript`.
-/// 6. Publication of `(input_hash, output_hash)` to `SWrite[0..16]`.
-///
-/// # Errors
-///
-/// Returns [`AdapterError::ConsensusRule`] if `header_count` is outside
-/// `1..=MAX_STARK_BATCH_HEADERS` or assembly fails.
-///
-/// WIRING: consumed by [`prove_bitcoin_header_chain_stark`] and [`verify_bitcoin_header_chain_stark`].
-pub fn compile_bitcoin_header_stark_program(
-    header_count: usize,
-) -> Result<BitcoinHeaderStarkProgram, AdapterError> {
-    use crate::aggregation::programs::agg_merge::program_hash_of;
-    use crate::aggregation::programs::asm::{Asm, R};
-    use crate::aggregation::programs::prog_claim::{
-        emit_swrite_digest_cells, DIGEST_LIMBS, DIGEST_LIMBS_U32,
-    };
-
-    if header_count == 0 || header_count > MAX_STARK_BATCH_HEADERS {
-        return Err(AdapterError::ConsensusRule {
-            rule: format!(
-                "Bitcoin STARK batch size {header_count} is outside 1..={MAX_STARK_BATCH_HEADERS}"
-            ),
-        });
-    }
-    let mut a = Asm::new();
-    let digest_cells = DIGEST_LIMBS as u64;
-    let work_cells = CHAINWORK_U32_LIMBS as u64;
-    let count_u64 = header_count as u64;
-
-    let cells = BitcoinStarkCells {
-        input_hash: a.alloc(digest_cells),
-        output_hash: a.alloc(digest_cells),
-        anchor_hash_fold: a.alloc(1),
-        anchor_height: a.alloc(1),
-        max_allowed_ts: a.alloc(1),
-        init_work_limbs: a.alloc(work_cells),
-        expected_tip_fold: a.alloc(1),
-        expected_tip_height: a.alloc(1),
-        expected_total_work_limbs: a.alloc(work_cells),
-        expected_transcript: a.alloc(1),
-        headers_base: a.alloc(count_u64.saturating_mul(BTC_STARK_HEADER_STRIDE)),
-    };
-
-    // Running state registers:
-    // R[2]  = prev_hash_fold
-    // R[3]  = prev_height
-    // R[4]  = max_allowed_ts
-    // R[5]  = transcript_acc
-    // R[6]  = constant 1
-    // R[7]  = constant U32_RADIX (2^32)
-    // R[10..=17] = running 8 x u32 ChainWork256 limbs (little-endian)
-    a.region("init_anchor_and_work");
-    a.load_abs(R[2], cells.anchor_hash_fold);
-    a.load_abs(R[3], cells.anchor_height);
-    a.load_abs(R[4], cells.max_allowed_ts);
-    a.li(R[6], 1);
-    a.li(R[7], U32_RADIX);
-    a.li(R[5], BTC_STARK_STEP_FOLD_TAG);
-    a.poseidon(R[5], R[5], R[2]);
-    a.poseidon(R[5], R[5], R[3]);
-
-    for k in 0..CHAINWORK_U32_LIMBS {
-        let reg = R
-            .get(10 + k)
-            .copied()
-            .ok_or_else(|| AdapterError::ConsensusRule {
-                rule: "register index out of range".to_string(),
-            })?;
-        a.load_abs(reg, cells.init_work_limbs + k as u64);
-        a.lt(R[1], reg, R[7]);
-        a.assert(R[1]);
-    }
-
-    a.region("verify_bitcoin_headers");
-    for i in 0..count_u64 {
-        let base = cells.headers_base + i * BTC_STARK_HEADER_STRIDE;
-        // R[20]=parent_fold, R[21]=hash_fold, R[22]=height, R[23]=ts, R[24]=bits
-        a.load_abs(R[20], base);
-        a.load_abs(R[21], base + 1);
-        a.load_abs(R[22], base + 2);
-        a.load_abs(R[23], base + 3);
-        a.load_abs(R[24], base + 4);
-
-        // 1. Parent hash link must equal previous header hash.
-        a.eq(R[1], R[20], R[2]);
-        a.assert(R[1]);
-
-        // 2. Height must advance by exactly 1.
-        a.add(R[25], R[3], R[6]);
-        a.eq(R[1], R[22], R[25]);
-        a.assert(R[1]);
-
-        // 3. Timestamp <= max_allowed_ts and nBits != 0.
-        a.lte(R[1], R[23], R[4]);
-        a.assert(R[1]);
-        a.li(R[25], 0);
-        a.neq(R[1], R[24], R[25]);
-        a.assert(R[1]);
-
-        // 4. Carry-checked 256-bit ChainWork256 accumulation + non-zero block work.
-        // R[26] = carry (0 or 1), R[27] = work_nonzero_sum.
-        a.li(R[26], 0);
-        a.li(R[27], 0);
-        for k in 0..CHAINWORK_U32_LIMBS {
-            let acc_reg = R
-                .get(10 + k)
-                .copied()
-                .ok_or_else(|| AdapterError::ConsensusRule {
-                    rule: "register index out of range".to_string(),
-                })?;
-            a.load_abs(R[28], base + 5 + k as u64);
-            // Range-check witness limb in [0, 2^32).
-            a.lt(R[1], R[28], R[7]);
-            a.assert(R[1]);
-            a.add(R[27], R[27], R[28]);
-
-            // sum = acc_limb + work_limb + carry (at most 2^33 - 1, safe in Goldilocks).
-            a.add(R[29], acc_reg, R[28]);
-            a.add(R[29], R[29], R[26]);
-            // next_carry = (sum >= 2^32) in {0, 1}.
-            a.gte(R[26], R[29], R[7]);
-            // acc_limb = sum - next_carry * 2^32 in [0, 2^32).
-            a.mul(R[25], R[26], R[7]);
-            a.sub(acc_reg, R[29], R[25]);
-        }
-        // Reject 256-bit overflow and reject zero-work headers.
-        a.li(R[25], 0);
-        a.eq(R[1], R[26], R[25]);
-        a.assert(R[1]);
-        a.gt(R[1], R[27], R[25]);
-        a.assert(R[1]);
-
-        // 5. Advance Poseidon transcript and parent/height cursors.
-        a.poseidon(R[5], R[5], R[21]);
-        a.poseidon(R[5], R[5], R[22]);
-        a.poseidon(R[5], R[5], R[23]);
-        a.poseidon(R[5], R[5], R[24]);
-        a.mov(R[2], R[21]);
-        a.mov(R[3], R[22]);
-    }
-
-    a.region("assert_tip_and_publish_claim");
-    a.load_abs(R[20], cells.expected_tip_fold);
-    a.eq(R[1], R[2], R[20]);
-    a.assert(R[1]);
-
-    a.load_abs(R[20], cells.expected_tip_height);
-    a.eq(R[1], R[3], R[20]);
-    a.assert(R[1]);
-
-    for k in 0..CHAINWORK_U32_LIMBS {
-        let acc_reg = R
-            .get(10 + k)
-            .copied()
-            .ok_or_else(|| AdapterError::ConsensusRule {
-                rule: "register index out of range".to_string(),
-            })?;
-        a.load_abs(R[20], cells.expected_total_work_limbs + k as u64);
-        a.eq(R[1], acc_reg, R[20]);
-        a.assert(R[1]);
-    }
-
-    a.load_abs(R[20], cells.expected_transcript);
-    a.eq(R[1], R[5], R[20]);
-    a.assert(R[1]);
-
-    emit_swrite_digest_cells(&mut a, cells.input_hash, 0);
-    emit_swrite_digest_cells(&mut a, cells.output_hash, DIGEST_LIMBS_U32);
-    a.halt();
-
-    let program = a.finish().map_err(|e| AdapterError::ConsensusRule {
-        rule: format!("failed to assemble BudVM Bitcoin SPV program: {e}"),
-    })?;
-    let program_hash = program_hash_of(&program.code);
-    Ok(BitcoinHeaderStarkProgram {
-        program,
-        program_hash,
-        header_count,
-        cells,
-    })
-}
-
-/// Verify a Bitcoin SPV chain and generate its Plonky3 `Claim::Prog` proof.
-///
-/// Proves the header chain transition and exact 256-bit [`ChainWork256`] bound
-/// to `settlement_domain`.
-///
-/// # Errors
-///
-/// Returns [`AdapterError`] if raw SPV consensus verification fails, the batch
-/// exceeds [`MAX_STARK_BATCH_HEADERS`], or `BudAir` STARK proving fails.
-///
-/// Convenience: kept for the CLI and Bitcoin SPV aggregator prover nodes.
-pub fn prove_bitcoin_header_chain_stark(
-    adapter: &BitcoinSpvAdapter,
-    evidence: &RawConsensusEvidence,
-    policy: &VerificationPolicy,
-    settlement_domain: crate::domain::types::DomainId,
-) -> Result<BitcoinHeaderStarkBatch, AdapterError> {
-    use crate::aggregation::programs::prog_claim::{
-        prove_vm_program, write_cell, write_digest_cells,
-    };
-
-    let verified = adapter.verify_chain(evidence, policy)?;
-    let anchor = adapter
-        .anchor
-        .clone()
-        .ok_or_else(|| AdapterError::Unavailable {
-            reason: "no Bitcoin checkpoint is pinned for this domain".to_string(),
-        })?;
-    let compiled = compile_bitcoin_header_stark_program(verified.headers.len())?;
-    let header_count =
-        u32::try_from(verified.headers.len()).map_err(|_| AdapterError::ConsensusRule {
-            rule: "header count overflows u32".to_string(),
-        })?;
-    let max_allowed_ts = policy.now.saturating_add(MAX_FUTURE_SECONDS);
-    let tip = verified
-        .headers
-        .last()
-        .ok_or_else(|| AdapterError::ConsensusRule {
-            rule: "verified chain cannot be empty".to_string(),
-        })?;
-
-    let anchor_hash_fold = fold_digest_poseidon(&anchor.block_hash);
-    let tip_hash_fold = fold_digest_poseidon(&tip.hash);
-    let transcript_commitment =
-        compute_header_stark_transcript(anchor_hash_fold, anchor.height, &verified.headers);
-    let input_hash = bitcoin_stark_input_hash(
-        &adapter.network,
-        &anchor,
-        adapter.anchor_chainwork,
-        header_count,
-        max_allowed_ts,
-    );
-    let output_hash = bitcoin_stark_output_hash(
-        tip.height,
-        &tip.hash,
-        &tip.merkle_root,
-        tip.timestamp,
-        tip.bits,
-        verified.total_chainwork,
-        transcript_commitment,
-    );
-
-    let mem_bytes = usize::try_from(compiled.program.memory_cells)
-        .unwrap_or(0)
-        .saturating_add(16)
-        .saturating_mul(8);
-    let mut vm = bud_vm::Vm::new(mem_bytes.max(4_096));
-    write_digest_cells(&mut vm, compiled.cells.input_hash, &input_hash);
-    write_digest_cells(&mut vm, compiled.cells.output_hash, &output_hash);
-    write_cell(&mut vm, compiled.cells.anchor_hash_fold, anchor_hash_fold);
-    write_cell(&mut vm, compiled.cells.anchor_height, anchor.height);
-    write_cell(&mut vm, compiled.cells.max_allowed_ts, max_allowed_ts);
-    for (k, limb) in chainwork_to_u32_le_limbs(adapter.anchor_chainwork)
-        .into_iter()
-        .enumerate()
-    {
-        write_cell(&mut vm, compiled.cells.init_work_limbs + k as u64, limb);
-    }
-    write_cell(&mut vm, compiled.cells.expected_tip_fold, tip_hash_fold);
-    write_cell(&mut vm, compiled.cells.expected_tip_height, tip.height);
-    for (k, limb) in chainwork_to_u32_le_limbs(verified.total_chainwork)
-        .into_iter()
-        .enumerate()
-    {
-        write_cell(
-            &mut vm,
-            compiled.cells.expected_total_work_limbs + k as u64,
-            limb,
-        );
-    }
-    write_cell(
-        &mut vm,
-        compiled.cells.expected_transcript,
-        transcript_commitment,
-    );
-
-    for (i, hdr) in verified.headers.iter().enumerate() {
-        let base = compiled.cells.headers_base + (i as u64) * BTC_STARK_HEADER_STRIDE;
-        write_cell(&mut vm, base, fold_digest_poseidon(&hdr.parent_hash));
-        write_cell(&mut vm, base + 1, fold_digest_poseidon(&hdr.hash));
-        write_cell(&mut vm, base + 2, hdr.height);
-        write_cell(&mut vm, base + 3, u64::from(hdr.timestamp));
-        write_cell(&mut vm, base + 4, u64::from(hdr.bits));
-        for (k, limb) in chainwork_to_u32_le_limbs(hdr.block_work)
-            .into_iter()
-            .enumerate()
-        {
-            write_cell(&mut vm, base + 5 + k as u64, limb);
-        }
-    }
-
-    let stark_proof = prove_vm_program(
-        &compiled.program.code,
-        &mut vm,
-        input_hash,
-        output_hash,
-        settlement_domain,
-    )
-    .map_err(|e| AdapterError::Crypto {
-        what: format!("BudVM Bitcoin SPV STARK proving failed: {e}"),
-    })?;
-
-    let batch = BitcoinHeaderStarkBatch {
-        network: adapter.network.clone(),
-        anchor,
-        anchor_chainwork: adapter.anchor_chainwork,
-        header_count,
-        max_allowed_ts,
-        tip_height: tip.height,
-        tip_hash: tip.hash,
-        tip_merkle_root: tip.merkle_root,
-        tip_timestamp: tip.timestamp,
-        tip_bits: tip.bits,
-        total_chainwork: verified.total_chainwork,
-        transcript_commitment,
-        program_hash: compiled.program_hash,
-        stark_proof,
-    };
-    let _ = verify_bitcoin_header_chain_stark(
-        &batch.network,
-        &batch.anchor,
-        batch.anchor_chainwork,
-        settlement_domain,
-        &batch,
-    )?;
-    Ok(batch)
-}
-
-/// Verify a 128-bit Plonky3 FRI-STARK [`BitcoinHeaderStarkBatch`] against a
-/// governance-pinned Bitcoin anchor, returning the verified Phase 4
-/// [`crate::aggregation::claim::Claim::Prog`].
-///
-/// Refuses forged programs, mismatched networks or anchors, lowered/inflated
-/// `ChainWork256`, drifted heights, cross-domain replays, or tampered STARK
-/// traces.
-///
-/// # Errors
-///
-/// Returns [`AdapterError`] if any public-input binding or Plonky3 `BudAir`
-/// proof check fails.
-///
-/// Convenience: kept for the CLI and settlement `Claim::Prog` header consumers.
-pub fn verify_bitcoin_header_chain_stark(
-    expected_network: &str,
-    expected_anchor: &PinnedBitcoinAnchor,
-    expected_anchor_chainwork: ChainWork256,
-    settlement_domain: crate::domain::types::DomainId,
-    batch: &BitcoinHeaderStarkBatch,
-) -> Result<crate::aggregation::claim::Claim, AdapterError> {
-    use crate::aggregation::claim::Claim;
-    use crate::aggregation::programs::prog_claim::verify_vm_proof;
-
-    if batch.network != expected_network {
-        return Err(AdapterError::WrongAdapter {
-            expected: expected_network.to_string(),
-            found: batch.network.clone(),
-        });
-    }
-    if batch.anchor != *expected_anchor || batch.anchor_chainwork != expected_anchor_chainwork {
-        return Err(AdapterError::ConsensusRule {
-            rule: "Bitcoin STARK batch does not start from the pinned anchor".to_string(),
-        });
-    }
-    let count_usize =
-        usize::try_from(batch.header_count).map_err(|_| AdapterError::ConsensusRule {
-            rule: "Bitcoin STARK batch count does not fit usize".to_string(),
-        })?;
-    let expected_program = compile_bitcoin_header_stark_program(count_usize)?;
-    if batch.program_hash != expected_program.program_hash
-        || batch.stark_proof.program != expected_program.program.code
-    {
-        return Err(AdapterError::Crypto {
-            what: "Bitcoin STARK batch program_hash does not match canonical verifier circuit"
-                .to_string(),
-        });
-    }
-    let expected_tip_height = expected_anchor
-        .height
-        .checked_add(u64::from(batch.header_count))
-        .ok_or_else(|| AdapterError::ConsensusRule {
-            rule: "Bitcoin STARK tip height overflows u64".to_string(),
-        })?;
-    if batch.tip_height != expected_tip_height {
-        return Err(AdapterError::DeclarationMismatch { field: "height" });
-    }
-    if batch.total_chainwork <= expected_anchor_chainwork
-        || batch.tip_hash == [0u8; 32]
-        || batch.tip_merkle_root == [0u8; 32]
-        || u64::from(batch.tip_timestamp) > batch.max_allowed_ts
-    {
-        return Err(AdapterError::ConsensusRule {
-            rule: "Bitcoin STARK batch violates chainwork, root, or +2h clock invariant"
-                .to_string(),
-        });
-    }
-
-    let expected_in = bitcoin_stark_input_hash(
-        expected_network,
-        expected_anchor,
-        expected_anchor_chainwork,
-        batch.header_count,
-        batch.max_allowed_ts,
-    );
-    let expected_out = bitcoin_stark_output_hash(
-        batch.tip_height,
-        &batch.tip_hash,
-        &batch.tip_merkle_root,
-        batch.tip_timestamp,
-        batch.tip_bits,
-        batch.total_chainwork,
-        batch.transcript_commitment,
-    );
-    if batch.stark_proof.input_hash != expected_in || batch.stark_proof.output_hash != expected_out
-    {
-        return Err(AdapterError::Crypto {
-            what: "Bitcoin STARK batch I/O digests disagree with declared anchor/tip".to_string(),
-        });
-    }
-
-    let claim = verify_vm_proof(settlement_domain, &batch.stark_proof).map_err(|_| {
-        AdapterError::Crypto {
-            what: "Plonky3 BudAir FRI-STARK proof failed verification".to_string(),
-        }
-    })?;
-    match claim {
-        Claim::Prog {
-            program_hash,
-            input_hash,
-            output_hash,
-        } if program_hash == expected_program.program_hash
-            && input_hash == expected_in
-            && output_hash == expected_out =>
-        {
-            Ok(claim)
-        }
-        _ => Err(AdapterError::Crypto {
-            what: "verified Claim::Prog does not match canonical Bitcoin SPV bindings".to_string(),
-        }),
-    }
-}
-
 /// Builds a canonical SPV evidence envelope. The anchor never travels inside
 /// the payload; it is state the registered adapter holds.
 ///
@@ -2011,7 +1388,7 @@ pub(crate) fn spv_evidence(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain::finality_proof_model::{
         DepthClass, ExternalShapeError, FinalityProofShape, QuorumClass, TrustAnchor,
@@ -2065,24 +1442,21 @@ mod tests {
     fn attested_parent_is_the_parent_header_inside_the_payload_or_none() {
         let headers = header_bytes();
         let adapter = adapter();
-        let refs: Vec<&[u8; HEADER_LEN]> = headers.iter().collect();
-        let submitter = Address::from([0x11; 32]);
-
-        let single = spv_evidence(&adapter, "mainnet", &refs[0..1], submitter);
-        assert_eq!(adapter.attested_parent(&single), None);
-
-        let pair = spv_evidence(&adapter, "mainnet", &refs[0..2], submitter);
+        let mut evidence = golden(&adapter);
         assert_eq!(
-            adapter.attested_parent(&pair),
-            Some(sha256d(headers[0].as_slice()))
-        );
-
-        let triple = spv_evidence(&adapter, "mainnet", &refs[0..3], submitter);
-        assert_eq!(
-            adapter.attested_parent(&triple),
-            Some(sha256d(headers[1].as_slice())),
+            adapter.attested_parent(&evidence),
+            Some(sha256d(headers[headers.len() - 2].as_slice())),
             "the parent is the second-to-last header, never the first and never the tip"
         );
+
+        // Headers the pinned chain does not hold name no parent, however well
+        // they parse: too few of them, or one with a changed nonce.
+        let refs: Vec<&[u8; HEADER_LEN]> = headers.iter().skip(1).take(2).collect();
+        let short = spv_evidence(&adapter, "mainnet", &refs, Address::from([0x11; 32]));
+        assert_eq!(adapter.attested_parent(&short), None);
+        let nonce = 4 + 4 * HEADER_LEN + 76;
+        evidence.payload[nonce] ^= 1;
+        assert_eq!(adapter.attested_parent(&evidence), None);
     }
 
     fn header_bytes() -> Vec<[u8; HEADER_LEN]> {
@@ -2180,6 +1554,18 @@ mod tests {
         assert_eq!(attestation.time_unit, TimeUnit::UnixSeconds);
         assert_eq!(attestation.evidence_digest, evidence.digest());
 
+        // Work the pin says the chain already had is not work this proof shows.
+        let mut rooted = super::BitcoinSpvAdapter::new(&adapter.network, adapter.anchor.clone())
+            .with_anchor_chainwork(ChainWork256::from_be_bytes([0x01; 32]));
+        rooted.anchor_timestamp = adapter.anchor_timestamp;
+        assert_eq!(
+            rooted
+                .verify(&evidence, &policy())
+                .expect("a pin with chainwork verifies the same headers")
+                .security,
+            attestation.security
+        );
+
         // The verified SPV output exposes its canonical proof shape: a
         // work-weighted chain from a pinned checkpoint, counted in
         // confirmations, binding the header's height, roots, time and hash.
@@ -2200,7 +1586,7 @@ mod tests {
             }
         );
         // Authority backing contradicts a proof-of-work family.
-        let mut wrong_backing = attestation.clone();
+        let mut wrong_backing = attestation;
         wrong_backing.security = SecurityBacking::Authority { count: 1 };
         assert!(matches!(
             FinalityProofShape::from_external_attestation(&adapter.descriptor(), &wrong_backing),
@@ -2530,5 +1916,21 @@ mod tests {
             verified.headers.last().expect("tip").bits,
             expected_epoch2_bits
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let adapter = adapter();
+        let golden = golden(&adapter);
+        let pinned = adapter.anchor.expect("the sample is pinned");
+        let policy = policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::BitcoinSpv {
+                network: golden.network.clone(),
+                anchor: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

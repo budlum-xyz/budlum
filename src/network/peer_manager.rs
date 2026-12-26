@@ -2,10 +2,10 @@ use libp2p::PeerId;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
-pub const INVALID_BLOCK_PENALTY: i32 = -10;
-pub const INVALID_TX_PENALTY: i32 = -5;
-pub const OVERSIZED_MESSAGE_PENALTY: i32 = -3;
-pub const RATE_LIMIT_PENALTY: i32 = -3;
+pub(crate) const INVALID_BLOCK_PENALTY: i32 = -10;
+pub(crate) const INVALID_TX_PENALTY: i32 = -5;
+pub(crate) const OVERSIZED_MESSAGE_PENALTY: i32 = -3;
+pub(crate) const RATE_LIMIT_PENALTY: i32 = -3;
 /// A request this node sent came back unanswered. Below the ban threshold by
 /// design: the ask was this node's own choice, so an unanswerable one costs
 /// the peer its place in the sync order, not an hour of silence.
@@ -25,11 +25,11 @@ const SYNC_REST_BASE: Duration = Duration::from_secs(60);
 /// A batch that does not join this chain: a fork signal, priced like an
 /// unanswered request and, like it, floored at `DEMOTION_FLOOR`.
 const UNJOINED_BLOCK_PENALTY: i32 = -5;
-pub const SLOW_SYNC_PENALTY: i32 = -5;
-pub const INVALID_HANDSHAKE_PENALTY: i32 = -20;
-pub const GOOD_BEHAVIOR_REWARD: i32 = 1;
-pub const BAN_THRESHOLD: i32 = -100;
-pub const BAN_DURATION: Duration = Duration::from_secs(3600);
+pub(crate) const SLOW_SYNC_PENALTY: i32 = -5;
+pub(crate) const INVALID_HANDSHAKE_PENALTY: i32 = -20;
+pub(crate) const GOOD_BEHAVIOR_REWARD: i32 = 1;
+pub(crate) const BAN_THRESHOLD: i32 = -100;
+pub(crate) const BAN_DURATION: Duration = Duration::from_secs(3600);
 /// How long an unbanned negative-score record survives without activity.
 ///
 /// One ban-length. A misbehaving id keeps refreshing `last_seen` while it
@@ -41,7 +41,9 @@ const NEGATIVE_RECORD_TTL: Duration = BAN_DURATION;
 /// After a prune that reclaimed nothing, the table is not scanned again for
 /// this long.
 const EMPTY_PRUNE_BACKOFF: Duration = Duration::from_secs(1);
+/// The best score a peer can hold; exposed for the `reputation` fuzz target.
 pub const MAX_SCORE: i32 = 100;
+/// The worst one, where a ban starts; exposed for the `reputation` fuzz target.
 pub const MIN_SCORE: i32 = BAN_THRESHOLD;
 /// The lowest score a penalty that never bans can leave: halfway to the ban.
 ///
@@ -71,10 +73,47 @@ fn charge_rate_overrun(score: &mut PeerScore, penalty: i32, authored_by_peer: bo
     score.last_seen = Some(Instant::now());
     authored_by_peer && score.score <= BAN_THRESHOLD
 }
-pub const MAX_MSG_BURST: f64 = 20.0;
-pub const MSG_REFILL_RATE: f64 = 5.0;
+pub(crate) const MAX_MSG_BURST: f64 = 20.0;
+pub(crate) const MSG_REFILL_RATE: f64 = 5.0;
 
-/// One set of a peer's rate budgets: the general, vote, blob and
+/// The wire bytes one unit of a peer's transaction budget pays for: a wallet's
+/// transaction with its witness is one unit, the largest transaction 21.
+const TX_UNIT_BYTES: usize = 8 * 1024;
+/// The transaction units a peer may send in one second, and at once.
+///
+/// Transactions have a budget of their own. In the general one, of a few
+/// messages a second, a node that offered a burst of its users' payments was
+/// banned for an hour by every peer it had, and anyone who can send payments
+/// can cause the burst. One node must also be able to fill the chain's blocks,
+/// which take about 50 wallet transactions in three seconds. The node that
+/// offers keeps below both numbers (`local_txs`).
+pub(crate) const TX_UNITS_PER_SEC: f64 = 20.0;
+pub(crate) const TX_UNITS_BURST: f64 = 100.0;
+
+/// The finality votes, certificates, attestations and locks a peer may
+/// forward for others in one second, and at once.
+///
+/// Every seat sends a few at a checkpoint, all in the same moment, and a node
+/// with one peer hears all of them from it. A vote dropped here is not
+/// delivered again within the round: gossipsub holds its bytes for a duplicate.
+const RELAYED_BALLOTS_PER_SEC: f64 = 16.0;
+const RELAYED_BALLOTS_BURST: f64 = 256.0;
+/// The same for a peer's own: a prevote and a precommit repeated every two
+/// seconds, a lock over each block and an attestation at each checkpoint, with
+/// room for as much again. Past it the peer is charged and at last banned.
+const OWN_BALLOTS_PER_SEC: f64 = 4.0;
+const OWN_BALLOTS_BURST: f64 = 40.0;
+/// What a forwarded ballot costs on top when the chain refuses it. A useful
+/// one arrives once; without the surcharge the wide budget would pay for
+/// signature checks that lead nowhere.
+const REFUSED_BALLOT_SURCHARGE: f64 = 4.0;
+
+/// What a transaction frame of `bytes` costs of the transaction budget.
+pub(crate) fn transaction_units(bytes: usize) -> f64 {
+    f64::from(u32::try_from(bytes.div_ceil(TX_UNIT_BYTES).max(1)).unwrap_or(u32::MAX))
+}
+
+/// One set of a peer's rate budgets: the general, transaction, vote, blob and
 /// aggregation-frame buckets.
 ///
 /// A peer holds two sets. Messages it authored, and its own `/sync`
@@ -88,10 +127,13 @@ pub const MSG_REFILL_RATE: f64 = 5.0;
 struct TokenBuckets {
     rate_tokens: f64,
     rate_last_refill: Instant,
-    /// Last refill of the vote, blob and frame buckets. Separate from
-    /// `rate_last_refill`, which every general message resets.
+    /// Last refill of the other buckets. Separate from `rate_last_refill`,
+    /// which every general message resets.
     aux_last_refill: Instant,
+    tx_tokens: f64,
     vote_tokens: f64,
+    votes_per_sec: f64,
+    votes_burst: f64,
     blob_tokens: f64,
     agg_frame_tokens: f64,
 }
@@ -101,20 +143,36 @@ impl Default for TokenBuckets {
             rate_tokens: MAX_MSG_BURST,
             rate_last_refill: Instant::now(),
             aux_last_refill: Instant::now(),
-            vote_tokens: 10.0,
+            tx_tokens: TX_UNITS_BURST,
+            vote_tokens: OWN_BALLOTS_BURST / 2.0,
+            votes_per_sec: OWN_BALLOTS_PER_SEC,
+            votes_burst: OWN_BALLOTS_BURST,
             blob_tokens: 5.0,
             agg_frame_tokens: 10.0,
         }
     }
 }
 impl TokenBuckets {
-    /// Refill the vote, blob and frame buckets. The general bucket is
-    /// refilled by `consume_rate`, so its clock is not shared with these.
+    /// The budgets of what a peer forwards.
+    fn relayed() -> Self {
+        Self {
+            vote_tokens: RELAYED_BALLOTS_BURST,
+            votes_per_sec: RELAYED_BALLOTS_PER_SEC,
+            votes_burst: RELAYED_BALLOTS_BURST,
+            ..Self::default()
+        }
+    }
+
+    /// Refill the transaction, vote, blob and frame buckets. The general
+    /// bucket is refilled by `consume_rate`, so its clock is not shared with
+    /// these.
     fn refill(&mut self) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.aux_last_refill).as_secs_f64();
 
-        self.vote_tokens = (self.vote_tokens + elapsed * 2.0).min(20.0);
+        self.tx_tokens = (self.tx_tokens + elapsed * TX_UNITS_PER_SEC).min(TX_UNITS_BURST);
+
+        self.vote_tokens = (self.vote_tokens + elapsed * self.votes_per_sec).min(self.votes_burst);
 
         self.blob_tokens = (self.blob_tokens + elapsed * 0.5).min(10.0);
 
@@ -139,8 +197,8 @@ impl TokenBuckets {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct PeerScore {
+#[derive(Debug, Clone)]
+pub(crate) struct PeerScore {
     pub score: i32,
     pub banned_until: Option<Instant>,
     /// Absolute ban expiry (unix seconds). Survives restart; `banned_until`
@@ -168,11 +226,28 @@ pub struct PeerScore {
     /// sync data in between; the next rest is that much longer.
     pub sync_rests: u32,
 }
-impl PeerScore {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+impl Default for PeerScore {
+    fn default() -> Self {
+        Self {
+            score: 0,
+            banned_until: None,
+            ban_expires_unix: None,
+            invalid_blocks: 0,
+            invalid_txs: 0,
+            valid_contributions: 0,
+            last_seen: None,
+            last_valid_at: None,
+            own: TokenBuckets::default(),
+            relayed: TokenBuckets::relayed(),
+            handshaked: false,
+            unanswered_sync_strikes: 0,
+            sync_rest_until: None,
+            sync_rests: 0,
+        }
     }
+}
+
+impl PeerScore {
     #[must_use]
     pub fn is_banned(&self) -> bool {
         if let Some(until) = self.banned_until {
@@ -191,7 +266,7 @@ impl PeerScore {
         }
     }
     #[must_use]
-    pub fn ban_remaining(&self) -> Option<Duration> {
+    pub(crate) fn ban_remaining(&self) -> Option<Duration> {
         self.banned_until.and_then(|until| {
             let now = Instant::now();
             if now < until {
@@ -204,11 +279,11 @@ impl PeerScore {
 }
 /// The bucket a peer's address is counted in for eclipse protection.
 ///
-/// IPv4 peers share a `/24`. IPv6 peers share a `/64`, the smallest prefix a
-/// single subscriber is normally delegated, so one host cannot buy extra
-/// admission slots by walking its own `/64`. The family is a leading tag byte
-/// so an IPv4 `/24` and an IPv6 `/64` that happen to share their first bytes
-/// never collapse into one bucket.
+/// IPv4 peers share a `/24`. IPv6 peers share a `/48`, the prefix one site is
+/// delegated and a tunnel broker gives away for free: it holds 65,536 `/64`s,
+/// and counted by the `/64` one such site filled the whole peer table. The
+/// family is a leading tag byte so an IPv4 `/24` and an IPv6 `/48` that happen
+/// to share their first bytes never collapse into one bucket.
 ///
 /// An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) *is* the IPv4 address: it is
 /// normalised back to the `/24`. Before this type the mapped form was bucketed
@@ -226,7 +301,7 @@ impl SubnetKey {
 
     /// Tag for an IPv4 `/24` bucket.
     const FAMILY_V4: u8 = 4;
-    /// Tag for an IPv6 `/64` bucket.
+    /// Tag for an IPv6 `/48` bucket.
     const FAMILY_V6: u8 = 6;
 
     /// The `/24` an IPv4 address belongs to, keyed by its first three octets.
@@ -235,9 +310,9 @@ impl SubnetKey {
         Self([Self::FAMILY_V4, a, b, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     }
 
-    /// The `/64` an IPv6 address belongs to, keyed by its first eight octets.
+    /// The `/48` an IPv6 address belongs to, keyed by its first six octets.
     #[must_use]
-    const fn ipv6([p0, p1, p2, p3, p4, p5, p6, p7]: [u8; 8]) -> Self {
+    const fn ipv6([p0, p1, p2, p3, p4, p5]: [u8; 6]) -> Self {
         Self([
             Self::FAMILY_V6,
             p0,
@@ -246,8 +321,8 @@ impl SubnetKey {
             p3,
             p4,
             p5,
-            p6,
-            p7,
+            0,
+            0,
             0,
             0,
             0,
@@ -271,8 +346,8 @@ impl SubnetKey {
                     let [a, b, c, _] = v4.octets();
                     Self::ipv4([a, b, c])
                 } else {
-                    let [p0, p1, p2, p3, p4, p5, p6, p7, ..] = v6.octets();
-                    Self::ipv6([p0, p1, p2, p3, p4, p5, p6, p7])
+                    let [p0, p1, p2, p3, p4, p5, ..] = v6.octets();
+                    Self::ipv6([p0, p1, p2, p3, p4, p5])
                 }
             }
         }
@@ -299,7 +374,7 @@ pub struct PeerManager {
     /// Soft ceiling on tracked peer score entries (memory `DoS` guard).
     pub(crate) max_tracked_peers: usize,
     /// H5.1 eclipse protection: max concurrent connections per subnet bucket
-    /// (IPv4 `/24`, IPv6 `/64`).
+    /// (IPv4 `/24`, IPv6 `/48`).
     pub(crate) max_peers_per_subnet: usize,
     /// Live connection count per subnet bucket.
     subnet_counts: HashMap<SubnetKey, usize>,
@@ -361,11 +436,6 @@ impl PeerManager {
     }
 
     #[must_use]
-    pub const fn msg_refill_rate(&self) -> f64 {
-        self.msg_refill_rate
-    }
-
-    #[must_use]
     pub fn connected_peers(&self) -> Vec<PeerId> {
         self.connected_peers.iter().copied().collect()
     }
@@ -394,24 +464,10 @@ impl PeerManager {
             .count()
     }
 
-    #[must_use]
-    pub fn tracked_peer_count(&self) -> usize {
-        self.peers.len()
-    }
-
-    #[must_use]
-    pub const fn max_tracked_peers(&self) -> usize {
-        self.max_tracked_peers
-    }
-
     /// Maximum admitted connections sharing the same IPv4 /24.
     #[must_use]
     pub const fn max_peers_per_subnet(&self) -> usize {
         self.max_peers_per_subnet
-    }
-
-    pub fn set_max_peers_per_subnet(&mut self, n: usize) {
-        self.max_peers_per_subnet = n.max(1);
     }
 
     /// Outbound subnet diversity bound (0 = no limit).
@@ -522,9 +578,6 @@ impl PeerManager {
         true
     }
 
-    pub fn subnet_connection_count<K: Into<SubnetKey>>(&self, subnet: K) -> usize {
-        self.subnet_counts.get(&subnet.into()).copied().unwrap_or(0)
-    }
     /// Score entry for a peer, creating one if the map has room.
     ///
     /// Returns `None` when the peer is new and the map is at
@@ -698,7 +751,39 @@ impl PeerManager {
         true
     }
 
-    pub fn check_vote_rate_limit(&mut self, peer_id: &PeerId) -> bool {
+    /// Charge a transaction frame of `bytes` to the peer's transaction
+    /// budget. An overrun costs what one of the general budget costs
+    /// ([`Self::check_rate_limit_from`]).
+    pub(crate) fn check_transaction_rate_from(
+        &mut self,
+        peer_id: &PeerId,
+        authored_by_peer: bool,
+        bytes: usize,
+    ) -> bool {
+        if self.protected_peers.contains(peer_id) {
+            if let Some(score) = self.get_or_create(peer_id) {
+                score.last_seen = Some(Instant::now());
+            }
+            return true;
+        }
+        let Some(score) = self.get_or_create(peer_id) else {
+            return false;
+        };
+        let buckets = score.buckets(authored_by_peer);
+        buckets.refill();
+        let units = transaction_units(bytes);
+        if buckets.tx_tokens >= units {
+            buckets.tx_tokens -= units;
+            return true;
+        }
+        if charge_rate_overrun(score, RATE_LIMIT_PENALTY, authored_by_peer) {
+            self.ban_peer(peer_id);
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_vote_rate_limit(&mut self, peer_id: &PeerId) -> bool {
         self.check_vote_rate_limit_from(peer_id, true)
     }
 
@@ -734,7 +819,20 @@ impl PeerManager {
         }
     }
 
-    pub fn check_blob_rate_limit(&mut self, peer_id: &PeerId) -> bool {
+    /// Charge a forwarded ballot the chain refused its surcharge. A ballot
+    /// of the peer's own is held to the narrow budget already.
+    pub(crate) fn charge_refused_ballot(&mut self, peer_id: &PeerId, authored_by_peer: bool) {
+        if authored_by_peer || self.protected_peers.contains(peer_id) {
+            return;
+        }
+        if let Some(score) = self.peers.get_mut(peer_id) {
+            let left = score.relayed.vote_tokens - REFUSED_BALLOT_SURCHARGE;
+            score.relayed.vote_tokens = left.max(-RELAYED_BALLOTS_BURST);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_blob_rate_limit(&mut self, peer_id: &PeerId) -> bool {
         self.check_blob_rate_limit_from(peer_id, true)
     }
 
@@ -814,7 +912,7 @@ impl PeerManager {
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
-        score.invalid_blocks += 1;
+        score.invalid_blocks = score.invalid_blocks.saturating_add(1);
         let floor = if protected { 0 } else { MIN_SCORE };
         score.score = (score.score + INVALID_BLOCK_PENALTY).max(floor);
         score.last_seen = Some(Instant::now());
@@ -827,7 +925,7 @@ impl PeerManager {
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
-        score.invalid_txs += 1;
+        score.invalid_txs = score.invalid_txs.saturating_add(1);
         let floor = if protected { 0 } else { MIN_SCORE };
         score.score = (score.score + INVALID_TX_PENALTY).max(floor);
         score.last_seen = Some(Instant::now());
@@ -864,7 +962,7 @@ impl PeerManager {
             return;
         };
         let now = Instant::now();
-        score.valid_contributions += 1;
+        score.valid_contributions = score.valid_contributions.saturating_add(1);
         score.score = (score.score + GOOD_BEHAVIOR_REWARD).min(MAX_SCORE);
         score.last_seen = Some(now);
         score.last_valid_at = Some(now);
@@ -876,7 +974,7 @@ impl PeerManager {
             return;
         };
         let now = Instant::now();
-        score.valid_contributions += 1;
+        score.valid_contributions = score.valid_contributions.saturating_add(1);
         score.unanswered_sync_strikes = 0;
         score.sync_rest_until = None;
         score.sync_rests = 0;
@@ -914,6 +1012,7 @@ impl PeerManager {
     pub fn is_banned(&self, peer_id: &PeerId) -> bool {
         self.peers.get(peer_id).is_some_and(PeerScore::is_banned)
     }
+    /// The score of a peer, zero for one never seen; exposed for the `reputation` fuzz target.
     #[must_use]
     pub fn get_score(&self, peer_id: &PeerId) -> i32 {
         self.peers.get(peer_id).map_or(0, |s| s.score)
@@ -929,7 +1028,7 @@ impl PeerManager {
         score.handshaked = status;
     }
     #[must_use]
-    pub fn get_peer_info(&self, peer_id: &PeerId) -> Option<&PeerScore> {
+    pub(crate) fn get_peer_info(&self, peer_id: &PeerId) -> Option<&PeerScore> {
         self.peers.get(peer_id)
     }
     /// Test-only: set ban expiry for a peer (simulates ban TTL expiry).
@@ -1178,6 +1277,27 @@ fn unix_now_secs() -> u64 {
 }
 
 #[cfg(test)]
+impl PeerManager {
+    #[must_use]
+    pub(crate) const fn msg_refill_rate(&self) -> f64 {
+        self.msg_refill_rate
+    }
+
+    #[must_use]
+    pub(crate) fn tracked_peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub(crate) fn set_max_peers_per_subnet(&mut self, n: usize) {
+        self.max_peers_per_subnet = n.max(1);
+    }
+
+    pub(crate) fn subnet_connection_count<K: Into<SubnetKey>>(&self, subnet: K) -> usize {
+        self.subnet_counts.get(&subnet.into()).copied().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn test_peer_id() -> PeerId {
@@ -1203,6 +1323,26 @@ mod tests {
         assert!(manager.check_vote_rate_limit(&peer));
         assert!(manager.check_vote_rate_limit(&peer));
     }
+    /// One peer may be the only way a node hears a whole validator set vote.
+    #[test]
+    fn one_relay_carries_the_votes_of_a_whole_set() {
+        let mut manager = PeerManager::new();
+        let relay = test_peer_id();
+        for _ in 0..200 {
+            assert!(manager.check_vote_rate_limit_from(&relay, false));
+        }
+        assert_eq!(manager.get_score(&relay), 0);
+        // Votes that lead nowhere spend the budget five times as fast.
+        let waster = test_peer_id();
+        let mut taken = 0;
+        while manager.check_vote_rate_limit_from(&waster, false) {
+            manager.charge_refused_ballot(&waster, false);
+            taken += 1;
+            assert!(taken <= 60, "the surcharge bounds refused votes");
+        }
+        assert!(!manager.is_banned(&waster));
+    }
+
     #[test]
     fn test_new_peer_has_zero_score() {
         let manager = PeerManager::new();
@@ -1508,6 +1648,32 @@ mod tests {
         assert_eq!(manager.get_score(&relayer), DEMOTION_FLOOR);
     }
 
+    /// A burst of payments spends the transaction budget alone, by the byte.
+    /// What outruns it is dropped, and only the author pays for it.
+    #[test]
+    fn transactions_have_a_budget_of_their_own() {
+        let mut manager = PeerManager::new();
+        let (author, relayer) = (test_peer_id(), test_peer_id());
+        for authored in [true, false] {
+            let peer = if authored { &author } else { &relayer };
+            for _ in 0..TX_UNITS_BURST as u32 {
+                assert!(manager.check_transaction_rate_from(peer, authored, 6_000));
+            }
+            assert_eq!(manager.get_score(peer), 0);
+            assert!(manager.check_rate_limit_from(peer, authored));
+        }
+        for _ in 0..200 {
+            let _ = manager.check_transaction_rate_from(&author, true, 160 * 1024);
+            let _ = manager.check_transaction_rate_from(&relayer, false, 160 * 1024);
+        }
+        assert!(manager.is_banned(&author));
+        assert!(!manager.is_banned(&relayer));
+
+        let largest = crate::network::protocol::MAX_TX_SIZE + 16;
+        assert!(transaction_units(largest) <= TX_UNITS_BURST * 0.25);
+        assert_eq!(transaction_units(0), 1.0);
+    }
+
     /// Eclipse protection - /24 subnet connection bound.
     #[test]
     fn eclipse_subnet_bound_rejects_fifth_peer() {
@@ -1558,21 +1724,21 @@ mod tests {
         pm.set_max_peers_per_subnet(1);
         let first = SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 1)));
         let same_site = SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(
-            0x2001, 0xdb8, 1, 2, 0xffff, 0, 0, 2,
+            0x2001, 0xdb8, 1, 3, 0xffff, 0, 0, 2,
         )));
         let other_site =
-            SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 3, 0, 0, 0, 1)));
-        assert_eq!(first, same_site, "one /64 is one bucket");
-        assert_ne!(first, other_site, "a different /64 is a different bucket");
+            SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 2, 2, 0, 0, 0, 1)));
+        assert_eq!(first, same_site, "one /48 is one bucket");
+        assert_ne!(first, other_site, "a different /48 is a different bucket");
         assert!(pm.can_admit_subnet(Some(first)));
         assert!(pm.note_connected(test_peer_id(), Some(first)));
         assert!(
             !pm.can_admit_subnet(Some(same_site)),
-            "a second peer from the same IPv6 /64 must be refused"
+            "a second peer from the same IPv6 /48 must be refused"
         );
         assert!(
             pm.can_admit_subnet(Some(other_site)),
-            "a peer from another /64 must still be admitted"
+            "a peer from another /48 must still be admitted"
         );
         assert_eq!(pm.subnet_connection_count(first), 1);
     }
@@ -1593,7 +1759,7 @@ mod tests {
         assert!(!pm.can_admit_subnet(Some(mapped)));
     }
 
-    /// The family tag keeps an IPv4 `/24` and an IPv6 `/64` that share their
+    /// The family tag keeps an IPv4 `/24` and an IPv6 `/48` that share their
     /// leading bytes in separate buckets.
     #[test]
     fn subnet_keys_do_not_collapse_across_families() {
@@ -2270,24 +2436,24 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_slash64_and_ipv4_mapped_share_eclipse_ceiling() {
+    fn ipv6_slash48_and_ipv4_mapped_share_eclipse_ceiling() {
         let mut pm = PeerManager::new();
         pm.set_max_peers_per_subnet(2);
         let v6_a: libp2p::Multiaddr = "/ip6/2001:db8:cafe:1::1/tcp/30333".parse().unwrap();
-        let v6_b: libp2p::Multiaddr = "/ip6/2001:db8:cafe:1:ffff::9/tcp/30333".parse().unwrap();
+        let v6_b: libp2p::Multiaddr = "/ip6/2001:db8:cafe:2:ffff::9/tcp/30333".parse().unwrap();
         let v6_other: libp2p::Multiaddr = "/ip6/2001:db8:beef:1::1/tcp/30333".parse().unwrap();
         let key_a = crate::network::node::subnet_bucket(&v6_a);
         let key_b = crate::network::node::subnet_bucket(&v6_b);
-        assert_eq!(key_a, key_b, "two hosts inside the same /64 share one key");
+        assert_eq!(key_a, key_b, "two hosts inside the same /48 share one key");
         assert!(pm.note_connected(test_peer_id(), key_a));
         assert!(pm.note_connected(test_peer_id(), key_b));
         assert!(
             !pm.can_admit_subnet(key_a),
-            "third IPv6 peer from the same /64 must be rejected"
+            "third IPv6 peer from the same /48 must be rejected"
         );
         assert!(
             pm.can_admit_subnet(crate::network::node::subnet_bucket(&v6_other)),
-            "distinct IPv6 /64 remains admissible"
+            "distinct IPv6 /48 remains admissible"
         );
 
         let v4: libp2p::Multiaddr = "/ip4/203.0.113.7/tcp/30333".parse().unwrap();
@@ -2299,6 +2465,29 @@ mod tests {
         );
         let v6_lo: libp2p::Multiaddr = "/ip6/::1/tcp/30333".parse().unwrap();
         assert_eq!(crate::network::node::subnet_bucket(&v6_lo), None);
+    }
+
+    /// The release build stops the node on an overflow, and a protected
+    /// peer's messages are not rate limited: its counters end at their limit.
+    #[test]
+    fn peer_counters_stop_at_their_limit() {
+        let mut pm = PeerManager::new();
+        let peer = test_peer_id();
+        pm.set_protected_peers([peer]);
+        pm.report_good_behavior(&peer);
+        let score = pm.peers.get_mut(&peer).expect("tracked");
+        score.valid_contributions = u32::MAX;
+        score.invalid_blocks = u32::MAX;
+        score.invalid_txs = u32::MAX;
+        pm.report_good_behavior(&peer);
+        pm.report_sync_success(&peer);
+        pm.report_invalid_block(&peer);
+        pm.report_invalid_tx(&peer);
+        let score = pm.get_peer_info(&peer).expect("tracked");
+        assert_eq!(score.valid_contributions, u32::MAX);
+        assert_eq!(score.invalid_blocks, u32::MAX);
+        assert_eq!(score.invalid_txs, u32::MAX);
+        assert!(!pm.is_banned(&peer));
     }
 
     #[test]

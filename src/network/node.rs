@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(feature = "p2p-mdns")]
 use libp2p::{mdns, swarm::behaviour::toggle::Toggle};
@@ -383,6 +383,32 @@ const fn same_round_retry(retry_due: bool, published: Option<&PublishedVote>) ->
 /// double sign: same epoch, same height, same hash.
 const FINALITY_VOTE_RETRY: Duration = Duration::from_secs(2);
 
+/// How long a lane B message stands before the node offers it to the mesh
+/// again while its checkpoint or deep lock still waits.
+///
+/// Gossipsub drops the bytes it carried in the last minute as a duplicate, so
+/// a shorter wait would publish nothing.
+const LANE_B_REPUBLISH: Duration = Duration::from_secs(65);
+
+/// A lane B message the mesh took from this node.
+#[derive(Debug, Clone, Copy)]
+struct PublishedDuty {
+    height: u64,
+    at: std::time::Instant,
+}
+
+/// Whether the beat publishes the lane B message of `height`: at once while
+/// the mesh has not taken it, and again every [`LANE_B_REPUBLISH`] after.
+fn duty_publish_is_due(
+    published: Option<&PublishedDuty>,
+    height: u64,
+    now: std::time::Instant,
+) -> bool {
+    published.is_none_or(|sent| {
+        sent.height != height || now.saturating_duration_since(sent.at) >= LANE_B_REPUBLISH
+    })
+}
+
 /// The vote this node last published, so a message lost in the mesh can be
 /// published again instead of being signed a second time.
 #[derive(Debug, Clone)]
@@ -514,6 +540,19 @@ fn refusal_is_round_scope(error: &str) -> bool {
     .any(|refusal| error.contains(refusal))
 }
 
+/// Whether a precommit was refused only because it came without its lane A
+/// half.
+///
+/// Its two BLS signatures were checked before the refusal, so the voter is
+/// real. The half is missing when the voter cannot attach it: it has not
+/// applied the block that seats it in lane A, or its one-time key gave the
+/// signature to a process that is gone. The vote does not count, and neither
+/// does it say anything against the voter or the peer that relayed it. Ten of
+/// them used to ban an honest validator.
+fn refusal_is_a_missing_lane_half(error: &str) -> bool {
+    error.contains("Missing lane A attestation in precommit")
+}
+
 fn refusal_is_benign_fork_or_lag(error: &str) -> bool {
     [
         "Prevote checkpoint hash mismatch",
@@ -523,6 +562,21 @@ fn refusal_is_benign_fork_or_lag(error: &str) -> bool {
         "No validator snapshot for PQ attestation",
         "PQ attestation signer is not in the validator snapshot",
         "PQ attestation signer has no snapshot index",
+    ]
+    .iter()
+    .any(|refusal| error.contains(refusal))
+}
+
+/// Block refusals whose verdict comes from this node's own clock: a leader
+/// round the parent stamp has not reached yet by this clock, or a stamp
+/// ahead of it. Both change as the clock moves, and the block is fetched
+/// again on sync, so they say nothing about the sender. Scored as invalid
+/// blocks they let a node whose clock lags ban the honest producers it needs
+/// to catch up from; they demote instead, like a fork race.
+fn refusal_depends_on_local_clock(error: &str) -> bool {
+    [
+        "claimed before it elapsed",
+        "Block timestamp too far in the future",
     ]
     .iter()
     .any(|refusal| error.contains(refusal))
@@ -593,31 +647,42 @@ pub(crate) fn subnet_bucket(addr: &Multiaddr) -> Option<crate::network::peer_man
     None
 }
 
-/// Whether a `Blockchain::add_transaction` refusal reflects benign mempool or
-/// block-inclusion ordering rather than a malformed or forged gossip payload.
-fn tx_refusal_is_pool_race(
+/// Whether the transaction `err` refused is one no node could have taken, so
+/// that the peer which passed it on is to blame.
+///
+/// Everything else is a matter of this node's own state: a block it has and
+/// the peer does not, or a rival transaction of the same account in its pool.
+/// Such a refusal says nothing about the peer. An account that puts one
+/// transaction into the peer's pool and its rival into everyone else's could
+/// make every further one of its transactions look unaffordable, and have the
+/// peer banned for passing them on.
+fn tx_refusal_blames_the_peer(
     tx: &crate::core::transaction::Transaction,
     err: &str,
-    expected_chain_id: u64,
+    chain_id: u64,
     registry: &crate::crypto::scheme::SchemeStatusRegistry,
 ) -> bool {
-    if tx.from == crate::core::address::Address::zero()
-        || tx.chain_id != expected_chain_id
-        || !tx.verify_in(registry)
-    {
-        return false;
-    }
-    matches!(
-        err,
-        "Mempool error: DuplicateTransaction"
-            | "Mempool error: PoolFull"
-            | "Mempool error: PoolBytesFull"
-            | "Mempool error: FeeTooLow"
-            | "Mempool error: RbfFeeTooLow"
-            | "Mempool error: SenderLimitReached"
-            | "Mempool error: TransactionExpired"
-            | "Mempool error: InvalidNonce"
-    ) || err.starts_with("Invalid transaction: Invalid nonce:")
+    let misshapen = tx.from == crate::core::address::Address::zero()
+        || tx.chain_id != chain_id
+        || tx.auth_claim.is_some()
+        || (tx.signature.is_none() && tx.authorization.is_none())
+        || tx.hash != tx.calculate_hash()
+        || (tx.max_fee != 0 && tx.max_fee != tx.fee)
+        || tx.priority_fee != 0
+        || crate::execution::executor::check_transaction_features(chain_id, &tx.tx_type).is_err()
+        || crate::network::proto_conversions::check_wire_form(tx).is_err();
+    // The admission compares nonce, fee and balance before it looks at the
+    // signature, and a refusal for one of them needs no signature check here
+    // either: it would make a transaction nobody can pay for the dearest one.
+    let by_state = [
+        "Mempool error: ",
+        "Invalid transaction: Invalid nonce",
+        "Invalid transaction: Fee too low",
+        "Invalid transaction: Insufficient balance",
+    ]
+    .iter()
+    .any(|reason| err.starts_with(reason));
+    misshapen || (!by_state && !tx.verify_in(registry))
 }
 
 /// Whether an address a peer advertised may enter the routing table.
@@ -709,7 +774,7 @@ fn is_globally_routable(ip: std::net::IpAddr) -> bool {
 }
 
 #[derive(NetworkBehaviour)]
-pub struct BudlumBehaviour {
+pub(crate) struct BudlumBehaviour {
     /// Swarm-boundary sentry shield gate: runs before `identify`, `ping`,
     /// `gossipsub`, `kad`, and `/sync` so shielded validators reject
     /// non-sentry peers prior to opening any protocol substream and sentries
@@ -745,6 +810,7 @@ use crate::chain::state_recovery::tick::{
     Checkpoint, CheckpointView, StateRecoveryTick, TickOutcome,
 };
 use crate::network::gossip_dedup::{DedupResult, GossipDedup};
+use crate::network::local_txs::LocalTxs;
 use crate::network::peer_manager::PeerManager;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
@@ -756,7 +822,8 @@ pub enum NodeCommand {
     /// `Node::request_headers_from_peer`). Used by the operator `sync`
     /// command; a `GetHeaders` must not travel over gossip.
     RequestSync,
-    BroadcastTx(crate::core::transaction::Transaction),
+    /// Offer the transactions kept in `LocalTxs` that are due.
+    OfferLocalTxs,
     /// The chain runs the aggregation layer and this node its aggregator:
     /// join `agg/object` and `agg/frame`, and send a signed quantum-safe
     /// transaction as an object from here on.
@@ -805,6 +872,14 @@ pub enum NodeCommand {
         request: crate::network::bud_protocol::BudCustodyRequest,
         response: oneshot::Sender<Result<usize, String>>,
     },
+    /// The answer to an inbound custody push, stored off the event loop.
+    /// The loop sends it on the push's channel and frees the peer's stream.
+    BudCustodyAnswer {
+        channel:
+            request_response::ResponseChannel<crate::network::bud_protocol::BudCustodyResponse>,
+        peer_key: [u8; 32],
+        reply: crate::network::bud_protocol::BudCustodyResponse,
+    },
     /// Send one party request over `/budlum/bud/party/1`.
     PartyRequest {
         peer_id: PeerId,
@@ -819,6 +894,7 @@ pub struct NodeClient {
     pub peer_count: Arc<AtomicUsize>,
     sync_state: Arc<AtomicUsize>,
     party: Option<Arc<crate::network::party::PartyService>>,
+    local_txs: Arc<Mutex<LocalTxs>>,
 }
 impl NodeClient {
     /// The node's party service, when this node is a validator that keeps
@@ -833,15 +909,19 @@ impl NodeClient {
     pub async fn broadcast(&self, topic: String, msg: NetworkMessage) {
         let _ = self.sender.send(NodeCommand::Broadcast(topic, msg)).await;
     }
-    pub async fn broadcast_tx(&self, tx: crate::core::transaction::Transaction) {
-        let _ = self.sender.send(NodeCommand::BroadcastTx(tx)).await;
-    }
     /// Join the two aggregation topics; see [`NodeCommand::EnableAggregation`].
     pub async fn enable_aggregation(&self) {
         let _ = self.sender.send(NodeCommand::EnableAggregation).await;
     }
+    /// Offer a transaction this node's pool admitted to the network, now and
+    /// again until the pool lets it go.
     pub fn broadcast_tx_sync(&self, tx: crate::core::transaction::Transaction) {
-        let _ = self.sender.try_send(NodeCommand::BroadcastTx(tx));
+        self.local_txs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(tx, std::time::Instant::now());
+        // A full queue loses only the haste: the next beat offers it.
+        let _ = self.sender.try_send(NodeCommand::OfferLocalTxs);
     }
     pub async fn list_peers(&self) {
         let _ = self.sender.send(NodeCommand::ListPeers).await;
@@ -851,21 +931,6 @@ impl NodeClient {
     }
     pub fn is_syncing(&self) -> bool {
         self.sync_state.load(Ordering::SeqCst) == 1
-    }
-    pub fn broadcast_domain_commitment_sync(&self, commitment: crate::domain::DomainCommitment) {
-        let _ = self.sender.try_send(NodeCommand::Broadcast(
-            "blocks".into(),
-            NetworkMessage::DomainCommitment(commitment),
-        ));
-    }
-    pub fn broadcast_slashing_evidence_sync(
-        &self,
-        evidence: crate::consensus::pos::SlashingEvidence,
-    ) {
-        let _ = self.sender.try_send(NodeCommand::Broadcast(
-            "blocks".into(),
-            NetworkMessage::SlashingEvidence(Box::new(evidence)),
-        ));
     }
 
     /// Bans a peer by id through the node loop (`bud_adminBanPeer`). The
@@ -1069,8 +1134,18 @@ fn handshake_requires_rfc9380_bls_scheme() {
     assert!(!supports_required_bls_scheme(&legacy));
 }
 
-pub const MAX_PEERS: usize = 50;
-pub const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(5);
+pub(crate) const MAX_PEERS: usize = 50;
+pub(crate) const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(5);
+/// Reconcile beats (four seconds each) in a row without a new block or
+/// without finality after which the lost bootstrap peers are dialled again.
+const LOST_PEER_REDIAL_TICKS: u8 = 8;
+
+/// How long a handshaked peer may stay without naming a gossip topic. Its
+/// list is the first thing on a connection, so it is there within a round
+/// trip or not at all.
+const GOSSIP_HELLO_PATIENCE: Duration = Duration::from_secs(8);
+/// The least time between two reconnects to one such peer.
+const GOSSIP_HELLO_RETRY: Duration = Duration::from_mins(1);
 
 /// Writes the identity key file. On unix the file is created with mode 0600,
 /// so it is never readable by other users, not even briefly, and the write is
@@ -1163,7 +1238,7 @@ fn supports_required_bls_scheme(schemes: &[String]) -> bool {
         .any(|scheme| scheme == crate::chain::finality::BLS_SCHEME_RFC9380_V1)
 }
 
-pub fn resolve_dns_seeds(seeds: &[String], port: u16) -> Vec<String> {
+pub(crate) fn resolve_dns_seeds(seeds: &[String], port: u16) -> Vec<String> {
     let mut addrs = Vec::new();
     for seed in seeds {
         let dns_host = format!("{}:{}", seed, if seed.contains(':') { 0 } else { port });
@@ -1284,11 +1359,15 @@ fn plan_sync_headers(
         let final_to = headers_end
             .min(our_height.saturating_add(1).saturating_add(max_batch))
             .min(from.saturating_add(max_depth));
+        // Every accepted answer holds at least one block of a range no longer
+        // than the reorg depth. A count that assumes full answers ended the
+        // round early when a peer sent shorter ones, with a suffix that could
+        // not win.
         SyncHeaderPlan::Fetch {
             from,
             final_to,
             fork_recovery: true,
-            max_chunks: 12,
+            max_chunks: u32::try_from(max_depth).unwrap_or(1),
         }
     } else {
         let max_chunks = 4u32;
@@ -1332,6 +1411,9 @@ pub struct Node {
     sync_poll_cursor: usize,
     last_observed_tip: u64,
     stale_tip_ticks: u8,
+    /// Reconcile beats in a row on which the chain did not move or did not
+    /// finalize, up to [`LOST_PEER_REDIAL_TICKS`].
+    stalled_ticks: u8,
     pub bootstrap_peers: Vec<String>,
     pub dns_seeds: Vec<String>,
     pub dns_seed_port: u16,
@@ -1346,6 +1428,11 @@ pub struct Node {
     /// sweep passes this deadline, so this is what lets the node tell a
     /// squatter from a peer that is still handshaking.
     peer_connected_at: HashMap<PeerId, std::time::Instant>,
+    /// Peers dropped because they named no gossip topic, and when. Entries
+    /// leave after [`GOSSIP_HELLO_RETRY`].
+    gossip_hello_lost: HashMap<PeerId, std::time::Instant>,
+    /// The transactions this node took itself, until its pool lets them go.
+    local_txs: Arc<Mutex<LocalTxs>>,
     pub sync_state: Arc<AtomicUsize>,
     /// Timestamp when `sync_state` was set to 1.
     pub sync_started_at: Arc<AtomicU64>,
@@ -1380,9 +1467,10 @@ pub struct Node {
     /// because a vote can never be retransmitted by its author.
     deferred_votes: crate::network::deferred_votes::DeferredVotes,
     pub max_peers: usize,
-    pub validator_address: Option<crate::core::address::Address>,
-    /// The last checkpoint height this node attested on lane B.
-    pub last_lane_b_height: u64,
+    /// The lane B checkpoint attestation the mesh last took from this node.
+    lane_b_published: Option<PublishedDuty>,
+    /// The deep lock bridge signature the mesh last took from this node.
+    bridge_published: Option<PublishedDuty>,
     /// The last block height this node published a lane B lock for.
     pub last_block_lock_height: Option<u64>,
     pub last_precommit_height: u64,
@@ -1403,11 +1491,21 @@ pub struct Node {
     prevote_published: Option<PublishedVote>,
     /// The precommit this node last published, for the same retry.
     precommit_published: Option<PublishedVote>,
+    /// When this node last had a precommit due and could not sign it: it asks
+    /// its keys again on the retry cadence, not on every beat.
+    precommit_failed_at: Option<std::time::Instant>,
+    /// The same for a prevote.
+    prevote_failed_at: Option<std::time::Instant>,
     /// Where the vote high-water marks are persisted between runs.
     ///
     /// `None` disables persistence, which is what tests and ephemeral devnet
     /// nodes want. A validator with a bonded stake should set it.
     pub vote_history_db: Option<std::path::PathBuf>,
+    /// The network whose default vote-history path is in use, if the operator
+    /// named no path.
+    vote_history_default: Option<crate::core::chain_config::Network>,
+    /// The address of the key this node votes with, read when it starts.
+    vote_key: Option<String>,
     pub identity_path: Option<std::path::PathBuf>,
     pub banned_peer_db: Option<std::path::PathBuf>,
     pub mdns_enabled: bool,
@@ -1440,16 +1538,8 @@ pub struct Node {
     /// and "not mobile".
     ///
     /// `None` is a mains-powered node and keeps the server budget.
-    /// `--mobile-mode` installs a profile, and [`Self::apply_power_mode`]
-    /// re-derives the budgets from it when the battery moves.
+    /// `--mobile-mode` installs a profile at startup.
     pub mobile_profile: Option<crate::network::mobile::MobileNodeProfile>,
-    /// The peer cap in force before any battery reading lowered it.
-    ///
-    /// Recorded once, when the profile is installed, so recharging restores
-    /// the budget the network profile and the operator agreed on rather than
-    /// leaving the node stuck at whatever its flattest battery earned it. It
-    /// is a ceiling and never a floor: a profile can only ask for fewer.
-    mobile_peer_ceiling: usize,
     /// The reversion ledger the state recovery tick assesses and moves.
     ///
     /// Node-local and in memory: the ledger records what this node verified
@@ -1610,15 +1700,26 @@ struct VoteHistory {
     /// rather than adopting a height some other process may have written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node: Option<String>,
+    /// The validator address whose key signed these votes.
+    ///
+    /// The marks belong to the signing key, not to the P2P identity: an
+    /// operator who replaces the identity file still signs with the same key,
+    /// and marks forgotten with the old identity let that key sign a second
+    /// hash at one height. Absent in files written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    validator: Option<String>,
 }
 
-/// Whether `history` was written by the node called `ours`.
+/// Whether `history` holds the marks of this node's own votes.
 ///
-/// Free function rather than a method so the rule is testable without a live
-/// `Node`: the rule is "an owner we can read and that is not us", and a file
-/// with no owner fails it.
-fn vote_history_was_written_by(history: &VoteHistory, ours: &str) -> bool {
-    history.node.as_deref() == Some(ours)
+/// The signing key decides where the file and this node both name one. A file
+/// without a key is judged by the P2P identity that wrote it, and a file with
+/// no owner at all says nothing about who wrote it.
+fn vote_history_is_ours(history: &VoteHistory, node: &str, validator: Option<&str>) -> bool {
+    match (history.validator.as_deref(), validator) {
+        (Some(signed_by), Some(ours)) => signed_by == ours,
+        _ => history.node.as_deref() == Some(node),
+    }
 }
 
 /// Whether signing `hash` at `height` would be equivocation.
@@ -1990,6 +2091,7 @@ impl Node {
     }
 
     async fn handle_sync_reconcile_tick(&mut self) {
+        self.reconnect_peers_without_topics();
         self.expire_stuck_sync_round();
         let tip = self.chain.get_height().await;
         let finalized = self.chain.get_finalized_height().await;
@@ -2035,6 +2137,17 @@ impl Node {
                 return;
             }
         }
+        let finality_lagging =
+            interval > 0 && tip >= finalized.saturating_add(interval.saturating_mul(2));
+        if self.stale_tip_ticks > 0 || finality_lagging {
+            self.stalled_ticks = self.stalled_ticks.saturating_add(1);
+        } else {
+            self.stalled_ticks = 0;
+        }
+        if self.stalled_ticks >= LOST_PEER_REDIAL_TICKS {
+            self.stalled_ticks = 0;
+            self.redial_lost_bootstrap_peers();
+        }
         if !all_peers.is_empty() {
             let peer = all_peers[self.sync_poll_cursor % all_peers.len()];
             self.sync_poll_cursor = self.sync_poll_cursor.wrapping_add(1);
@@ -2044,8 +2157,6 @@ impl Node {
         }
         if !sync_peers.is_empty() {
             let peer = sync_peers[self.sync_poll_cursor % sync_peers.len()];
-            let finality_lagging =
-                interval > 0 && tip >= finalized.saturating_add(interval.saturating_mul(2));
             if self.sync_state.load(Ordering::SeqCst) == 0
                 && (self.stale_tip_ticks >= 2 || finality_lagging)
             {
@@ -2061,8 +2172,152 @@ impl Node {
         }
     }
 
+    fn local_txs_lock(&self) -> std::sync::MutexGuard<'_, LocalTxs> {
+        self.local_txs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Publish the transactions this node took itself that are due and still
+    /// in its pool, no faster than its peers take them. One no peer took stays
+    /// due for the next beat.
+    async fn offer_local_txs(&mut self) {
+        let topic = gossipsub::IdentTopic::new("transactions");
+        let due = self.local_txs_lock().due(std::time::Instant::now());
+        for offer in due {
+            if !self.chain.mempool_contains(offer.hash.clone()).await {
+                self.local_txs_lock().forget(&offer.hash);
+                continue;
+            }
+            let published = self
+                .swarm
+                .behaviour_mut()
+                .gossipsub
+                .publish(topic.clone(), offer.message);
+            match published {
+                Ok(_) | Err(gossipsub::PublishError::Duplicate) => self
+                    .local_txs_lock()
+                    .sent(&offer.hash, std::time::Instant::now()),
+                Err(e) => {
+                    warn!(
+                        "Transaction {} waits for a peer: {e}",
+                        log_prefix(&offer.hash, 8)
+                    );
+                    // What stops one stops the rest of the beat.
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Reconnect to the peers whose gossip topics this node never learned.
+    ///
+    /// Gossipsub tells a peer its topics once, on the first of the
+    /// connections between the two. While a peer still holds an older
+    /// connection of this node (this node restarted, or both dialed at once),
+    /// the new one gets no list, and none follows when the old one ends.
+    /// This node then reads what the peer forwards and sends it nothing: with
+    /// every peer in that state its transactions, votes and blocks stay here.
+    /// A connection that is the only one starts with the list.
+    fn reconnect_peers_without_topics(&mut self) {
+        use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+
+        let now = std::time::Instant::now();
+        self.gossip_hello_lost
+            .retain(|_, dropped| now.duration_since(*dropped) < GOSSIP_HELLO_RETRY);
+        for peer in self.gossip_hello_lost.keys().copied().collect::<Vec<_>>() {
+            if self.swarm.is_connected(&peer) || self.peer_manager_lock().is_banned(&peer) {
+                continue;
+            }
+            // Kademlia knows the addresses this node reached it at.
+            let dial = DialOpts::peer_id(peer)
+                .condition(PeerCondition::DisconnectedAndNotDialing)
+                .allocate_new_port()
+                .build();
+            if let Err(e) = self.swarm.dial(dial) {
+                tracing::debug!("Redial of {peer} for its gossip topics failed: {e}");
+            }
+        }
+        let silent: Vec<PeerId> = self
+            .swarm
+            .behaviour()
+            .gossipsub
+            .all_peers()
+            .filter(|(_, topics)| topics.is_empty())
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in silent {
+            let waited = self
+                .peer_connected_at
+                .get(&peer)
+                .is_some_and(|since| now.duration_since(*since) >= GOSSIP_HELLO_PATIENCE);
+            if !waited
+                || self.gossip_hello_lost.contains_key(&peer)
+                || !self.peer_manager_lock().is_handshaked(&peer)
+            {
+                continue;
+            }
+            info!("Peer {peer} named no gossip topic; reconnecting to it");
+            self.gossip_hello_lost.insert(peer, now);
+            let _ = self.swarm.disconnect_peer_id(peer);
+        }
+    }
+
+    /// Dial the bootstrap peers this node has lost.
+    ///
+    /// When a network splits, each side keeps the peers on its own side, so
+    /// no node runs out of peers and the retry for an empty peer table never
+    /// starts. Neither side holds a quorum, and the discovery beat that would
+    /// reach across again is minutes apart. A chain that stands still asks
+    /// sooner.
+    fn redial_lost_bootstrap_peers(&mut self) {
+        for addr in self.bootstrap_peers.clone() {
+            let connected = addr
+                .parse::<Multiaddr>()
+                .ok()
+                .and_then(|parsed| crate::network::sentry::peer_id_from_multiaddr(&parsed))
+                .is_some_and(|peer| self.swarm.is_connected(&peer));
+            if connected {
+                continue;
+            }
+            if let Err(e) = self.bootstrap(&addr) {
+                tracing::debug!("Redial of lost peer {addr} failed: {e}");
+            }
+        }
+    }
+
     /// Queue a validated missing LDF certificate, even when all fetch slots are busy.
     fn request_ldf_certificate(&mut self, peer: PeerId, epoch: u64, height: u64, hash: String) {
+        self.request_ldf_certificate_from(Some(peer), epoch, height, hash);
+    }
+
+    /// A finality certificate this node assembled and could not apply waits
+    /// for the LDF certificate of its checkpoint: the lane B attestations
+    /// reached a peer and not this node. Gossip offers them only while the
+    /// peer's own round is open, and the finality certificate the peer
+    /// gossips back is the one this node holds, so nothing else brings the
+    /// LDF certificate here. It is asked for over `/sync`, as for a
+    /// certificate a peer sent.
+    async fn fetch_ldf_behind_own_certificate(
+        &mut self,
+        preferred: Option<PeerId>,
+        epoch: u64,
+        height: u64,
+        hash: String,
+    ) {
+        if self.chain.get_finalized_height().await >= height {
+            return;
+        }
+        self.request_ldf_certificate_from(preferred, epoch, height, hash);
+    }
+
+    fn request_ldf_certificate_from(
+        &mut self,
+        preferred: Option<PeerId>,
+        epoch: u64,
+        height: u64,
+        hash: String,
+    ) {
         if height == 0
             || hash.len() > 128
             || self
@@ -2078,7 +2333,7 @@ impl Node {
                 epoch,
                 height,
                 checkpoint_hash: hash,
-                preferred: Some(peer),
+                preferred,
                 last_peer: None,
                 ready_at: std::time::Instant::now(),
             },
@@ -2309,6 +2564,98 @@ impl Node {
             .behaviour_mut()
             .gossipsub
             .report_message_validation_result(id, source, verdict);
+    }
+
+    /// Let the same bytes be processed again when they are delivered again:
+    /// what refused them now is this node's state, not their content.
+    fn forget_gossip(&self, data: &[u8]) {
+        self.gossip_dedup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget(data);
+    }
+
+    /// The duties of this node's work-lane key, when it holds one: attest the
+    /// open checkpoint, bridge a pending deep lock and lock the tip. In that
+    /// order: the key signs no earlier slot once it signed a later one, and the
+    /// tip is never before the checkpoint.
+    ///
+    /// They belong to the lane B member, whose account is never a
+    /// validator's. The finality beat used to reach them only after it had
+    /// found this node in the validator set, so a node that ran a work-lane
+    /// key alone signed nothing: a chain whose committee sits on such nodes
+    /// had no locks and no finality.
+    async fn lane_b_duties(&mut self) {
+        // The work lane attests the checkpoint subject in a message of its
+        // own, from a node that sits on the work-lane committee. It is signed
+        // once and offered until the mesh takes it, then again for as long as
+        // the round is open: a peer may have missed it.
+        let round = self.chain.get_aggregator_state().await;
+        let height = round.checkpoint_height;
+        let published = self.lane_b_published.as_ref();
+        if round.active && duty_publish_is_due(published, height, std::time::Instant::now()) {
+            if let Some(att) = self.chain.produce_lane_b_attestation(height).await {
+                self.lane_b_published = self.publish_lane_b(att);
+            }
+        }
+        // A member of the previous deep lock's committee signs the hand-over
+        // to the pending deep lock, once. The signature may be older than
+        // this beat: block production makes it too.
+        if let Some(bridge) = self.chain.produce_deep_lock_bridge().await {
+            let published = self.bridge_published.as_ref();
+            let height = bridge.checkpoint_height;
+            if duty_publish_is_due(published, height, std::time::Instant::now()) {
+                self.bridge_published = self.publish_lane_b(bridge);
+            }
+        }
+        // A ranked lock leader locks the tip once per height; the next
+        // producer carries the lock (T0).
+        if let Some(lock) = self.chain.produce_block_lock().await {
+            if self.last_block_lock_height.is_none_or(|h| lock.height > h) {
+                let height = lock.height;
+                let topic = gossipsub::IdentTopic::new("blocks");
+                match self
+                    .swarm
+                    .behaviour_mut()
+                    .gossipsub
+                    .publish(topic, NetworkMessage::BlockLock(lock).to_bytes())
+                {
+                    Ok(_) => self.last_block_lock_height = Some(height),
+                    Err(e) if publish_reached_the_mesh(&e) => {
+                        self.last_block_lock_height = Some(height);
+                    }
+                    Err(e) => {
+                        tracing::debug!("lane B lock for height {height} not gossiped yet: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Offer one of this node's lane B messages to the mesh. The record comes
+    /// back once the mesh took it; `None` leaves the message due, so the next
+    /// beat offers it again.
+    fn publish_lane_b(
+        &mut self,
+        att: crate::consensus::ldf::aggregate::LdfAttestation,
+    ) -> Option<PublishedDuty> {
+        let height = att.checkpoint_height;
+        let topic = gossipsub::IdentTopic::new("blocks");
+        let sent = self
+            .swarm
+            .behaviour_mut()
+            .gossipsub
+            .publish(topic, NetworkMessage::LdfAttestation(att).to_bytes());
+        match sent {
+            Err(e) if !publish_reached_the_mesh(&e) => {
+                tracing::debug!("lane B message for height {height} not gossiped yet: {e}");
+                None
+            }
+            _ => Some(PublishedDuty {
+                height,
+                at: std::time::Instant::now(),
+            }),
+        }
     }
 
     /// Open a sync round: ask one peer for headers over `/sync`.
@@ -2545,18 +2892,10 @@ impl Node {
         for tx in txs {
             if self.chain.add_transaction(tx.clone()).await.is_ok() {
                 accepted += 1;
-                let msg = NetworkMessage::Transaction(tx);
-                let topic = gossipsub::IdentTopic::new("transactions");
-                if let Err(e) = self
-                    .swarm
-                    .behaviour_mut()
-                    .gossipsub
-                    .publish(topic, msg.to_bytes())
-                {
-                    warn!("Failed to gossip a re-offered transaction: {e}");
-                }
+                self.local_txs_lock().note(tx, std::time::Instant::now());
             }
         }
+        self.offer_local_txs().await;
         info!(
             accepted,
             "State recovery: re-offered the stashed transactions after re-growth"
@@ -3159,10 +3498,14 @@ impl Node {
         }
 
         let kademlia = Kademlia::with_config(key.public().to_peer_id(), kad_store, kad_config);
-        let identify = identify::Behaviour::new(identify::Config::new(
-            "/budlum/1.0.0".to_string(),
-            key.public(),
-        ));
+        // The behaviour's own address cache would answer every dial by peer id
+        // with whatever addresses that peer named, past the check that keeps
+        // private ones out of the routing table: a peer could send this node
+        // to `127.0.0.1` or to a host of its private network. The routing
+        // table alone holds the addresses.
+        let identify = identify::Behaviour::new(
+            identify::Config::new("/budlum/1.0.0".to_string(), key.public()).with_cache_size(0),
+        );
         // Request/response timeouts: without one, a peer that opens a
         // request stream and never answers holds the request slot
         // (and the outbound queue budget) indefinitely - a slowloris
@@ -3412,12 +3755,15 @@ impl Node {
             sync_poll_cursor: 0,
             last_observed_tip: 0,
             stale_tip_ticks: 0,
+            stalled_ticks: 0,
             bootstrap_peers: Vec::new(),
             dns_seeds: Vec::new(),
             dns_seed_port: 0,
             dns_transport_available,
             peer_count,
             peer_connected_at: HashMap::new(),
+            gossip_hello_lost: HashMap::new(),
+            local_txs: Arc::default(),
             sync_state,
             sync_started_at,
             sync_round_started_at,
@@ -3434,8 +3780,8 @@ impl Node {
             // rather than from the boolean; deciding it twice is what let a
             // phone at 5% hold the same ten connections as one on mains.
             max_peers: MAX_PEERS,
-            validator_address: None,
-            last_lane_b_height: 0,
+            lane_b_published: None,
+            bridge_published: None,
             last_block_lock_height: None,
             last_precommit_height: 0,
             last_prevote_height: 0,
@@ -3443,7 +3789,11 @@ impl Node {
             last_precommit_hash: None,
             prevote_published: None,
             precommit_published: None,
+            precommit_failed_at: None,
+            prevote_failed_at: None,
             vote_history_db: None,
+            vote_history_default: None,
+            vote_key: None,
             identity_path: None,
             banned_peer_db: None,
             mdns_enabled,
@@ -3454,7 +3804,6 @@ impl Node {
             aggregation: false,
             mobile_mode,
             mobile_profile: None,
-            mobile_peer_ceiling: MAX_PEERS,
             recovery_tick: StateRecoveryTick::default(),
             recovery_mempool: crate::chain::state_recovery::RecoveryMempool::new(),
             recovery_stash_from: None,
@@ -3491,7 +3840,6 @@ impl Node {
         // operator's `--max-peers` have both already spoken by the time a
         // profile is installed, and a battery is a reason to hold fewer
         // connections than they allowed, never more.
-        self.mobile_peer_ceiling = self.max_peers;
         self.max_peers = self
             .max_peers
             .min(crate::network::mobile::ChallengePolicy::peer_budget(
@@ -3503,64 +3851,18 @@ impl Node {
         Ok(self)
     }
 
-    /// Re-read the battery and move every budget with it.
-    ///
-    /// Returns the mode now in force, or `None` on a node with no profile,
-    /// which is every mains-powered one.
-    ///
-    /// The peer cap moves here because it is the largest continuous cost a
-    /// node pays: each connection is a keepalive, a gossip mesh slot and a
-    /// share of every broadcast. Leaving it fixed while the challenge budget
-    /// falls to zero, which is what this file did before, saves the work the
-    /// device was not doing anyway and none of the work it was.
-    pub fn apply_power_mode(
-        &mut self,
-        level_pct: u8,
-        charging: bool,
-        estimated_minutes: u32,
-    ) -> Option<crate::network::mobile::PowerMode> {
-        let ceiling = self.mobile_peer_ceiling;
-        let profile = self.mobile_profile.as_mut()?;
-        // A malformed reading leaves the previous budgets standing. The last
-        // good reading is a better basis than one the profile itself refuses.
-        profile
-            .try_update_battery(level_pct, charging, estimated_minutes)
-            .ok()?;
-        let mode = profile.battery.power_mode();
-        // Same direction as `with_mobile_profile`: charging the phone must
-        // not hand it more connections than the network profile allowed.
-        self.max_peers = ceiling.min(crate::network::mobile::ChallengePolicy::peer_budget(
-            mode, MAX_PEERS,
-        ));
-        self.sync_connection_caps();
-        Some(mode)
-    }
-
     /// Whether this node should take on storage challenge work right now.
     ///
     /// A node with no profile is mains-powered and always may. A node with
     /// one is asked, and the answer is the profile's, not a second opinion
     /// formed here.
     #[must_use]
-    pub fn accepts_storage_work(&self) -> bool {
+    pub(crate) fn accepts_storage_work(&self) -> bool {
         self.mobile_profile
             .as_ref()
             .is_none_or(|p| p.challenge_policy.storage_attestation && p.can_accept_tasks())
     }
 
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn new_with_bootstrap(
-        chain: ChainHandle,
-        bootstrap_peers: Vec<String>,
-    ) -> Result<Self, Box<dyn Error>> {
-        let mut node = Self::new(chain)?;
-        node.bootstrap_peers = bootstrap_peers;
-        Ok(node)
-    }
     pub fn apply_network_security(&mut self, network: crate::core::chain_config::Network) {
         let security = network.security_config();
         self.max_peers = security.max_peers;
@@ -3589,6 +3891,7 @@ impl Node {
                 std::path::Path::new("data"),
                 &self.peer_id.to_base58(),
             ));
+            self.vote_history_default = Some(network);
         }
         // Kademlia poisoning: `Identify` accepts whatever a peer
         // says its listen addresses are, and the routing table used to take
@@ -3855,6 +4158,7 @@ impl Node {
             peer_count: self.peer_count.clone(),
             sync_state: self.sync_state.clone(),
             party: self.party.clone(),
+            local_txs: self.local_txs.clone(),
         }
     }
     /// Listens for TCP and QUIC P2P connections on `0.0.0.0:<port>`.
@@ -4021,6 +4325,48 @@ impl Node {
             .join("vote-history.json")
     }
 
+    /// The default vote-history file of a node that holds a validator key.
+    ///
+    /// Named after the key: a new P2P identity must find the marks the key
+    /// left behind.
+    fn validator_vote_history_path(
+        network: crate::core::chain_config::Network,
+        data_dir: &std::path::Path,
+        validator: &str,
+    ) -> std::path::PathBuf {
+        data_dir
+            .join(network.name().to_lowercase())
+            .join("validators")
+            .join(validator)
+            .join("vote-history.json")
+    }
+
+    /// Bind the vote marks to the key this node votes with, and restore them.
+    ///
+    /// Under the default path the marks move to a file named after the key.
+    /// The file named after the P2P identity is still read when the key has
+    /// none yet; the next vote is written to the new place.
+    fn restore_vote_history(&mut self, vote_key: Option<String>, data_dir: &std::path::Path) {
+        self.vote_key = vote_key;
+        let of_key = match (self.vote_history_default, self.vote_key.as_deref()) {
+            (Some(network), Some(key)) => {
+                Some(Self::validator_vote_history_path(network, data_dir, key))
+            }
+            _ => None,
+        };
+        match of_key {
+            Some(path) if path.exists() => {
+                self.vote_history_db = Some(path);
+                self.load_vote_history();
+            }
+            Some(path) => {
+                self.load_vote_history();
+                self.vote_history_db = Some(path);
+            }
+            None => self.load_vote_history(),
+        }
+    }
+
     /// Restore the vote high-water marks written by a previous run.
     ///
     /// Both marks exist to stop this node signing twice at one checkpoint
@@ -4074,10 +4420,11 @@ impl Node {
         // so once, and start from zero: this node's own mark can only come from
         // this node's own votes.
         let ours = self.peer_id.to_base58();
-        if !vote_history_was_written_by(&restored, &ours) {
+        if !vote_history_is_ours(&restored, &ours, self.vote_key.as_deref()) {
             warn!(
                 path = %path.display(),
                 owner = restored.node.as_deref().unwrap_or("<unowned file>"),
+                validator = restored.validator.as_deref().unwrap_or("<not named>"),
                 ours,
                 "Vote history was not written by this node; ignoring it so a foreign mark cannot stop this validator signing"
             );
@@ -4113,6 +4460,7 @@ impl Node {
                 prevote_hash: self.last_prevote_hash.clone(),
                 precommit_hash: self.last_precommit_hash.clone(),
                 node: Some(self.peer_id.to_base58()),
+                validator: self.vote_key.clone(),
             },
         )
     }
@@ -4235,22 +4583,46 @@ impl Node {
         // every ban recorded in this run was lost on restart. The recovered
         // state still holds the ban list.
         let banned_peers = self.peer_manager_lock().get_persisted_banned_peers();
-        if banned_peers.is_empty() {
+        // No bans is a list too: left unwritten, the file kept the peer whose
+        // ban was lifted, and the next start banned it again.
+        if banned_peers.is_empty() && !db_path.exists() {
             return;
         }
         let json = serde_json::json!({ "banned_peers": banned_peers });
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
-            // Serializing an already-built serde_json::Value cannot fail
-            // In practice, but log if it ever does instead of writing empty.
-            let json_str = serde_json::to_string_pretty(&json).unwrap_or_else(|e| {
-                warn!("Failed to serialize banned peers JSON: {e}");
-                String::new()
-            });
-            if let Err(e) = std::fs::write(db_path, json_str) {
+            // One rename, so a crash in the middle leaves the old list rather
+            // than half of a new one.
+            if let Err(e) = crate::crypto::key_file::write_atomic_owner_only(
+                db_path,
+                format!("{json:#}").as_bytes(),
+            ) {
                 warn!("Failed to persist banned peers: {e}");
             }
         }
+    }
+
+    /// Ban a peer on the operator's word: recorded, on disk and off the wire
+    /// before the answer goes out.
+    fn admin_ban(&mut self, peer_id: &PeerId) -> Result<(), String> {
+        {
+            let mut pm = self.peer_manager_lock();
+            pm.ban_peer(peer_id);
+            if !pm.is_banned(peer_id) {
+                return Err(format!(
+                    "peer {peer_id} was not banned: it is a protected peer, or the peer table is full"
+                ));
+            }
+        }
+        self.save_banned_peers_to_db();
+        let _ = self.swarm.disconnect_peer_id(*peer_id);
+        Ok(())
+    }
+
+    /// Lift a ban on the operator's word, on disk as well.
+    fn admin_unban(&self, peer_id: &PeerId) {
+        self.peer_manager_lock().unban_peer(peer_id);
+        self.save_banned_peers_to_db();
     }
 
     pub async fn run(&mut self) {
@@ -4305,6 +4677,7 @@ impl Node {
         let mut finality_health_interval = tokio::time::interval(Duration::from_secs(30));
         let mut ldf_retry_interval = tokio::time::interval(LDF_RETRY_DELAY);
         let mut sync_reconcile_interval = tokio::time::interval(Duration::from_secs(4));
+        let mut local_txs_interval = tokio::time::interval(Duration::from_secs(1));
         let mut slashing_gossip_interval = tokio::time::interval(Duration::from_secs(5));
         let mut dht_interval = tokio::time::interval(DHT_BOOTSTRAP_INTERVAL);
         let mut banning_interval = tokio::time::interval(Duration::from_mins(1));
@@ -4319,7 +4692,11 @@ impl Node {
         }
         // The prevote high-water mark now lives on `self` so it can be
         // persisted; see `load_vote_history`.
-        self.load_vote_history();
+        let vote_key = self.chain.get_vote_key_address().await;
+        self.restore_vote_history(
+            vote_key.map(|address| address.to_hex()),
+            std::path::Path::new("data"),
+        );
 
         loop {
             tokio::select! {
@@ -4402,6 +4779,9 @@ impl Node {
                     self.pending_ldf_fetches.retain(|pending| pending.height > finalized);
                     self.drain_ldf_fetches();
                 }
+                _ = local_txs_interval.tick() => {
+                    self.offer_local_txs().await;
+                }
                 _ = sync_reconcile_interval.tick() => {
                     self.handle_sync_reconcile_tick().await;
                 }
@@ -4411,14 +4791,9 @@ impl Node {
                     self.state_recovery_tick().await;
                 }
                 _ = finality_interval.tick() => {
-                    // Resolve validator address lazily
-                    if self.validator_address.is_none() {
-                        self.validator_address = self.chain.get_validator_address().await;
-                    }
-
-                    let Some(voter_addr) = self.validator_address else {
-                        continue;
-                    };
+                    // Ahead of the votes and apart from them: the member
+                    // behind a work-lane key is no validator.
+                    self.lane_b_duties().await;
 
                     // --- Check aggregator state for auto-precommit ---
                     //
@@ -4554,6 +4929,13 @@ impl Node {
                     // quorum this beat is about to check, so the state is read
                     // again rather than acted on one beat late.
                     let agg_state = self.chain.get_aggregator_state().await;
+                    // Every node counts votes; from here on the beat casts
+                    // them. Asked again for every round: a node that kept the
+                    // answer of its first beat went on voting after it had
+                    // left the set.
+                    let Some(voter_addr) = agg_state.voter else {
+                        continue;
+                    };
                     let precommit_retry = agg_state.active
                         && agg_state.prevote_quorum_reached
                         && !agg_state.precommit_quorum_reached
@@ -4574,6 +4956,9 @@ impl Node {
                             self.last_precommit_hash.as_deref(),
                             same_round_retry(precommit_retry, self.precommit_published.as_ref()),
                         )
+                        && self
+                            .precommit_failed_at
+                            .is_none_or(|at| at.elapsed() >= FINALITY_VOTE_RETRY)
                     {
                         if precommit_retry {
                             info!(
@@ -4636,6 +5021,7 @@ impl Node {
                                         continue;
                                     }
                                 }
+                                self.precommit_failed_at = None;
                                 self.precommit_published = Some(PublishedVote {
                                     epoch: agg_state.epoch,
                                     checkpoint_height: agg_state.checkpoint_height,
@@ -4662,6 +5048,11 @@ impl Node {
                                         tracing::debug!("own precommit re-published: {e}");
                                     }
                                     Ok(Some(cert)) => {
+                                        let (epoch, height, hash) = (
+                                            cert.epoch,
+                                            cert.checkpoint_height,
+                                            cert.checkpoint_hash.clone(),
+                                        );
                                         let topic = gossipsub::IdentTopic::new("blocks");
                                         let _ = self.swarm.behaviour_mut().gossipsub.publish(
                                             topic,
@@ -4679,6 +5070,8 @@ impl Node {
                                             }
                                             .to_bytes(),
                                         );
+                                        self.fetch_ldf_behind_own_certificate(None, epoch, height, hash)
+                                            .await;
                                     }
                                     Ok(None) => {}
                                     Err(e) => warn!("Own precommit not admitted: {e}"),
@@ -4726,77 +5119,11 @@ impl Node {
                                 }
                             }
                             Err(e) => {
+                                self.precommit_failed_at = Some(std::time::Instant::now());
                                 warn!("Failed to sign precommit: {e}");
                             }
                         }
                     }
-                    // A ranked lock leader locks the tip once per height; the
-                    // next producer carries the lock (T0).
-                    if let Some(lock) = self.chain.produce_block_lock().await {
-                        if self.last_block_lock_height.is_none_or(|h| lock.height > h) {
-                            let height = lock.height;
-                            let topic = gossipsub::IdentTopic::new("blocks");
-                            match self
-                                .swarm
-                                .behaviour_mut()
-                                .gossipsub
-                                .publish(topic, NetworkMessage::BlockLock(lock).to_bytes())
-                            {
-                                Ok(_) => self.last_block_lock_height = Some(height),
-                                Err(e) if publish_reached_the_mesh(&e) => {
-                                    self.last_block_lock_height = Some(height);
-                                }
-                                Err(e) => {
-                                    tracing::debug!(
-                                        "lane B lock for height {height} not gossiped yet: {e}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    // The work lane attests the same checkpoint subject in a
-                    // message of its own: once per checkpoint height, from a
-                    // node that sits on the work-lane committee.
-                    if agg_state.active && agg_state.checkpoint_height > self.last_lane_b_height {
-                        if let Some(att) = self
-                            .chain
-                            .produce_lane_b_attestation(agg_state.checkpoint_height)
-                            .await
-                        {
-                            self.last_lane_b_height = agg_state.checkpoint_height;
-                            let topic = gossipsub::IdentTopic::new("blocks");
-                            if let Err(e) = self
-                                .swarm
-                                .behaviour_mut()
-                                .gossipsub
-                                .publish(topic, NetworkMessage::LdfAttestation(att).to_bytes())
-                            {
-                                if !publish_reached_the_mesh(&e) {
-                                    warn!(
-                                        "Failed to gossip the lane B attestation for height {}: {e}",
-                                        agg_state.checkpoint_height
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    // A member of the previous deep lock's committee signs
-                    // the hand-over to the pending deep lock, once.
-                    if let Some(bridge) = self.chain.produce_deep_lock_bridge().await {
-                        let topic = gossipsub::IdentTopic::new("blocks");
-                        if let Err(e) = self
-                            .swarm
-                            .behaviour_mut()
-                            .gossipsub
-                            .publish(topic, NetworkMessage::LdfAttestation(bridge).to_bytes())
-                        {
-                            if !publish_reached_the_mesh(&e) {
-                                warn!("Failed to gossip the deep lock bridge signature: {e}");
-                            }
-                        }
-                    }
-
                     // --- Periodic prevote ---
                     //
                     // The round named by the aggregator, not this node's own
@@ -4822,6 +5149,9 @@ impl Node {
                             self.last_prevote_hash.as_deref(),
                             same_round_retry(prevote_retry, self.prevote_published.as_ref()),
                         )
+                        && self
+                            .prevote_failed_at
+                            .is_none_or(|at| at.elapsed() >= FINALITY_VOTE_RETRY)
                     {
                         if prevote_retry {
                             info!(
@@ -4844,10 +5174,14 @@ impl Node {
                                 checkpoint_height,
                                 agg_state.checkpoint_hash.clone(),
                                 voter_addr,
+                                self.last_precommit_hash
+                                    .clone()
+                                    .map(|hash| (self.last_precommit_height, hash)),
                             )
                             .await
                         {
                             Ok(prevote) => {
+                                self.prevote_failed_at = None;
                                 info!("Finality: voting for checkpoint height {checkpoint_height} (epoch {epoch})");
                                 // Persist the high-water mark BEFORE admitting
                                 // or gossiping the prevote so neither a mid-round
@@ -4912,7 +5246,8 @@ impl Node {
                                 }
                             }
                             Err(e) => {
-                                warn!("Failed to sign prevote: {e}");
+                                self.prevote_failed_at = Some(std::time::Instant::now());
+                                warn!("No prevote for checkpoint {checkpoint_height}: {e}");
                             }
                         }
                     }
@@ -4922,8 +5257,12 @@ impl Node {
                     for evidence in self.chain.drain_slashing_evidence().await {
                         let topic = gossipsub::IdentTopic::new("blocks");
                         let msg = NetworkMessage::SlashingEvidence(Box::new(evidence));
-                        if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, msg.to_bytes()) {
-                            warn!("Failed to gossip slashing evidence: {e}");
+                        match self.swarm.behaviour_mut().gossipsub.publish(topic, msg.to_bytes()) {
+                            Ok(_) => {}
+                            // The mesh holds it already: this beat sends the
+                            // pending evidence again until a block carries it.
+                            Err(e) if publish_reached_the_mesh(&e) => {}
+                            Err(e) => warn!("Failed to gossip slashing evidence: {e}"),
                         }
                     }
                 }
@@ -4962,10 +5301,13 @@ impl Node {
                             NodeCommand::Broadcast(topic, msg) => {
                                 let topic = gossipsub::IdentTopic::new(topic);
                                 let data = msg.to_bytes();
+                                let size = data.len();
                                 if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic.clone(), data) {
                                     warn!("Failed to publish: {e}");
                                 } else {
-                                    info!("Broadcasted to {}: {:?}", topic, msg);
+                                    // Its size, not the message: a block
+                                    // printed whole is most of a log.
+                                    info!("Broadcasted {size} bytes to {topic}");
                                 }
                             }
                             NodeCommand::RequestSync => {
@@ -4988,13 +5330,7 @@ impl Node {
                                     info!(" - {peer}");
                                 }
                             }
-                            NodeCommand::BroadcastTx(tx) => {
-                                let topic = gossipsub::IdentTopic::new("transactions");
-                                let msg = NetworkMessage::Transaction(tx);
-                                if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, msg.to_bytes()) {
-                                    warn!("Failed to gossip transaction: {e}");
-                                }
-                            }
+                            NodeCommand::OfferLocalTxs => self.offer_local_txs().await,
                             NodeCommand::EnableAggregation => {
                                 self.aggregation = true;
                                 for topic in AGGREGATION_TOPICS {
@@ -5007,20 +5343,11 @@ impl Node {
                                 }
                             }
                             NodeCommand::AdminBanPeer { peer_id, response } => {
-                                let result = self
-                                    .peer_manager
-                                    .lock()
-                                    .map_err(|_| "peer manager lock poisoned".to_string())
-                                    .map(|mut pm| pm.ban_peer(&peer_id));
-                                let _ = response.send(result);
+                                let _ = response.send(self.admin_ban(&peer_id));
                             }
                             NodeCommand::AdminUnbanPeer { peer_id, response } => {
-                                let result = self
-                                    .peer_manager
-                                    .lock()
-                                    .map_err(|_| "peer manager lock poisoned".to_string())
-                                    .map(|mut pm| pm.unban_peer(&peer_id));
-                                let _ = response.send(result);
+                                self.admin_unban(&peer_id);
+                                let _ = response.send(Ok(()));
                             }
                             NodeCommand::AdminListBannedPeers { response } => {
                                 let result = self
@@ -5163,6 +5490,18 @@ impl Node {
                                         },
                                     );
                                 }
+                            }
+                            NodeCommand::BudCustodyAnswer {
+                                channel,
+                                peer_key,
+                                reply,
+                            } => {
+                                self.bud_peer_limiter.close_custody_stream(&peer_key);
+                                let _ = self
+                                    .swarm
+                                    .behaviour_mut()
+                                    .bud_custody
+                                    .send_response(channel, reply);
                             }
                             NodeCommand::BudPushCustody {
                                 peer_id,
@@ -5565,10 +5904,21 @@ impl Node {
 
                             let gossip_authored =
                                 handshake_origin_matches_peer(peer_id, message.source);
-                            if !self
-                                .peer_manager_lock()
-                                .check_rate_limit_from(&peer_id, gossip_authored)
-                            {
+                            let within_budget = {
+                                let mut pm = self.peer_manager_lock();
+                                if NetworkMessage::wire_is_transaction(&message.data) {
+                                    pm.check_transaction_rate_from(
+                                        &peer_id,
+                                        gossip_authored,
+                                        message.data.len(),
+                                    )
+                                } else if NetworkMessage::wire_is_ballot(&message.data) {
+                                    pm.check_vote_rate_limit_from(&peer_id, gossip_authored)
+                                } else {
+                                    pm.check_rate_limit_from(&peer_id, gossip_authored)
+                                }
+                            };
+                            if !within_budget {
                                 warn!("Rate limit exceeded or lock error for peer {peer_id}");
                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                 continue;
@@ -5596,10 +5946,7 @@ impl Node {
                             };
                             if let Some(should_ban) = duplicate_action {
                                 // Event-local: one increment per duplicate
-                                // observation. Setting from
-                                // `total_duplicates()` would require a
-                                // gauge and would hide the rate under a
-                                // cumulative level.
+                                // observation.
                                 if let Some(ref m) = self.metrics {
                                     m.p2p_gossip_duplicates.inc();
                                 }
@@ -5619,7 +5966,7 @@ impl Node {
                                 m.p2p_messages_received.inc();
                             }
 
-                            info!("Received from {peer_id}: id={id}");
+                            tracing::debug!("Received from {peer_id}: id={id}");
                             let is_handshaked = self.peer_manager_lock().is_handshaked(&peer_id);
                             if !is_handshaked
                                 && !NetworkMessage::wire_is_handshake(&message.data)
@@ -5629,10 +5976,7 @@ impl Node {
                                     peer_id,
                                     message.data.len()
                                 );
-                                self.gossip_dedup
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .forget(&message.data);
+                                self.forget_gossip(&message.data);
                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                 continue;
                             }
@@ -5654,10 +5998,7 @@ impl Node {
                                         // content: an honest copy must stay new, and a
                                         // frame racing ahead of `/sync` HandshakeAck must
                                         // be ignored rather than graylisting the peer.
-                                        self.gossip_dedup
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                            .forget(&message.data);
+                                        self.forget_gossip(&message.data);
                                         self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                         continue;
                                     }
@@ -5728,7 +6069,7 @@ impl Node {
                                                     }
                                                 }
                                             }
-                                            match self.chain.validate_and_add_block(block.clone()).await {
+                                            match self.chain.validate_and_add_block((*block).clone()).await {
                                                 Ok(()) => {
                                                     info!("Added block #{} to local chain", block.index);
                                                     {
@@ -5751,6 +6092,7 @@ impl Node {
                                                     // banning verdict.
                                                     let unjoined = e.contains("Previous hash mismatch")
                                                         || e.contains("Block height discontinuity")
+                                                        || refusal_depends_on_local_clock(&e)
                                                         || block.index <= self.chain.get_height().await;
                                                     warn!(
                                                         peer = %peer_id,
@@ -5785,6 +6127,12 @@ impl Node {
                                                 if our_block.hash != block.hash {
                                                     info!("Fork detected at height {} (ours: {}... theirs: {}...)", block.index, log_prefix(&our_block.hash, 8), log_prefix(&block.hash, 8));
 
+                                                    // The chain refuses the block and keeps what it
+                                                    // proves: a producer that sealed two for one
+                                                    // height is slashed, whichever block won.
+                                                    if let Err(refusal) = self.chain.validate_and_add_block((*block).clone()).await {
+                                                        debug!("Rival block #{} not taken: {refusal}", block.index);
+                                                    }
                                                     info!("Fork detected at height {} - initiating sync to resolve fork", block.index);
                                                     if self.sync_state.load(Ordering::SeqCst) == 0 {
                                                         let locator = self.chain.get_locator().await;
@@ -5841,10 +6189,9 @@ impl Node {
                                                 let expected_chain_id =
                                                     self.chain.get_chain_id().await;
                                                 // A chain that does not answer
-                                                // leaves the refusal unexplained,
-                                                // so it is not excused.
-                                                let pool_race = match self.chain.scheme_registry().await {
-                                                    Some(registry) => tx_refusal_is_pool_race(
+                                                // blames nobody.
+                                                let blame = match self.chain.scheme_registry().await {
+                                                    Some(registry) => tx_refusal_blames_the_peer(
                                                         &tx,
                                                         &e,
                                                         expected_chain_id,
@@ -5854,20 +6201,25 @@ impl Node {
                                                 };
                                                 warn!(
                                                     peer = %peer_id,
-                                                    pool_race,
+                                                    blame,
                                                     "Failed to add transaction: {e}"
                                                 );
-                                                if !pool_race {
+                                                if blame {
                                                     let mut pm = self.peer_manager_lock();
                                                     pm.report_invalid_tx(&peer_id);
+                                                } else {
+                                                    // The node that took it offers the same
+                                                    // bytes again, and this pool may have
+                                                    // room or the nonce before it by then.
+                                                    self.forget_gossip(&message.data);
                                                 }
                                                 self.report_gossip(
                                                     &id,
                                                     &peer_id,
-                                                    if pool_race {
-                                                        gossipsub::MessageAcceptance::Ignore
-                                                    } else {
+                                                    if blame {
                                                         gossipsub::MessageAcceptance::Reject
+                                                    } else {
+                                                        gossipsub::MessageAcceptance::Ignore
                                                     },
                                                 );
                                                 continue;
@@ -5972,18 +6324,17 @@ impl Node {
                                         }
                                     }
                                     NetworkMessage::SlashingEvidence(evidence) => {
-                                        match self.chain.submit_slashing_evidence((*evidence).clone()).await {
-                                            Ok(_) => {
+                                        match self.chain.submit_slashing_evidence(*evidence).await {
+                                            Ok(true) => {
                                                 info!("Accepted slashing evidence from {peer_id}");
-                                                {
-                                                    let mut pm = self.peer_manager_lock();
-                                                    pm.report_good_behavior(&peer_id);
-                                                }
-                                                let topic = gossipsub::IdentTopic::new("blocks");
-                                                let _ = self.swarm.behaviour_mut().gossipsub.publish(
-                                                    topic,
-                                                    NetworkMessage::SlashingEvidence(evidence).to_bytes(),
-                                                );
+                                                self.peer_manager_lock().report_good_behavior(&peer_id);
+                                            }
+                                            Ok(false) => {
+                                                // Known, or of no use to this
+                                                // node: the relay did nothing
+                                                // wrong.
+                                                self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                continue;
                                             }
                                             Err(e) => {
                                                 warn!("Rejected slashing evidence from {peer_id}: {e}");
@@ -6034,10 +6385,12 @@ impl Node {
                                                 let _ = self.request_headers_from_peer(Some(peer_id), locator, 500);
                                             }
                                         }
-                                        {
-                                            let mut pm = self.peer_manager_lock();
-                                            pm.report_good_behavior(&peer_id);
-                                        }
+                                        // Self-consistent headers cost nothing to
+                                        // make and prove no block: a batch may start
+                                        // a sync round, and earns neither credit nor
+                                        // a forward to the mesh.
+                                        self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                        continue;
                                     }
 
                                     NetworkMessage::GetBlocksRange { from, to } => {
@@ -6298,20 +6651,6 @@ impl Node {
                                     }
 
                                     NetworkMessage::Prevote { epoch, checkpoint_height, checkpoint_hash, voter_id, sig_bls, auth_sig } => {
-                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
-                                        let rate_limit_ok = {
-                                            let mut pm = self.peer_manager_lock();
-                                            if authored {
-                                                pm.check_vote_rate_limit(&peer_id)
-                                            } else {
-                                                pm.check_vote_rate_limit_from(&peer_id, false)
-                                            }
-                                        };
-                                        if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded vote rate limit or lock error. Ignoring Prevote.");
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
                                         info!("Prevote from {}: epoch={}, height={}, hash={}..., voter={}",
                                             peer_id, epoch, checkpoint_height, log_prefix(&checkpoint_hash, 16), voter_id);
 
@@ -6349,6 +6688,8 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 warn!("Prevote from {peer_id} rejected: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
                                                 if refusal_is_round_scope(&e) {
                                                     // Round-scope refusals are raised before
                                                     // membership and BLS verification, so
@@ -6473,20 +6814,6 @@ impl Node {
                                     }
 
                                     NetworkMessage::Precommit { epoch, checkpoint_height, checkpoint_hash, voter_id, sig_bls, auth_sig, lane_sig } => {
-                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
-                                        let rate_limit_ok = {
-                                            let mut pm = self.peer_manager_lock();
-                                            if authored {
-                                                pm.check_vote_rate_limit(&peer_id)
-                                            } else {
-                                                pm.check_vote_rate_limit_from(&peer_id, false)
-                                            }
-                                        };
-                                        if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded vote rate limit or lock error. Ignoring Precommit.");
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
                                         info!("Precommit from {}: epoch={}, height={}, hash={}..., voter={}",
                                             peer_id, epoch, checkpoint_height, log_prefix(&checkpoint_hash, 16), voter_id);
 
@@ -6518,6 +6845,11 @@ impl Node {
                                                     let mut pm = self.peer_manager_lock();
                                                     pm.report_good_behavior(&peer_id);
                                                 }
+                                                let (epoch, height, hash) = (
+                                                    cert.epoch,
+                                                    cert.checkpoint_height,
+                                                    cert.checkpoint_hash.clone(),
+                                                );
                                                 let topic = gossipsub::IdentTopic::new("blocks");
                                                 let _ = self.swarm.behaviour_mut().gossipsub.publish(
                                                     topic,
@@ -6535,6 +6867,13 @@ impl Node {
                                                     }
                                                     .to_bytes(),
                                                 );
+                                                self.fetch_ldf_behind_own_certificate(
+                                                    Some(peer_id),
+                                                    epoch,
+                                                    height,
+                                                    hash,
+                                                )
+                                                .await;
                                             }
                                             Ok(None) => {
                                                 {
@@ -6544,6 +6883,12 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 warn!("Precommit from {peer_id} rejected: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
+                                                if refusal_is_a_missing_lane_half(&e) {
+                                                    self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                                    continue;
+                                                }
                                                 if refusal_is_round_scope(&e) {
                                                     let authentic = self
                                                         .chain
@@ -6670,20 +7015,6 @@ impl Node {
                                         scheme_id,
                                         seat_table_version,
                                     } => {
-                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
-                                        let rate_limit_ok = {
-                                            let mut pm = self.peer_manager_lock();
-                                            if authored {
-                                                pm.check_vote_rate_limit(&peer_id)
-                                            } else {
-                                                pm.check_vote_rate_limit_from(&peer_id, false)
-                                            }
-                                        };
-                                        if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded vote rate limit or lock error. Ignoring FinalityCert.");
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
                                         if scheme_id
                                             != crate::chain::finality::BLS_SCHEME_RFC9380_V1
                                         {
@@ -6741,6 +7072,8 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 warn!("Failed to apply FinalityCert from {peer_id}: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
                                                 if e.contains("Missing verified LDF certificate") {
                                                     warn!(
                                                         "Missing verified LDF certificate for FinalityCert from {peer_id}; requesting over /sync for epoch={epoch}, height={checkpoint_height}"
@@ -6834,20 +7167,6 @@ impl Node {
                                     }
 
                                     NetworkMessage::BlockLock(lock) => {
-                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
-                                        let rate_limit_ok = {
-                                            let mut pm = self.peer_manager_lock();
-                                            if authored {
-                                                pm.check_blob_rate_limit(&peer_id)
-                                            } else {
-                                                pm.check_blob_rate_limit_from(&peer_id, false)
-                                            }
-                                        };
-                                        if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded the attestation rate limit; ignoring BlockLock.");
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
                                         match self.chain.handle_block_lock(lock).await {
                                             Ok(true) => {
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Accept);
@@ -6857,6 +7176,8 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 tracing::debug!("block lock from {peer_id} refused: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
                                             }
                                         }
@@ -6864,38 +7185,35 @@ impl Node {
                                     }
 
                                     NetworkMessage::LdfAttestation(att) => {
-                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
-                                        let rate_limit_ok = {
-                                            let mut pm = self.peer_manager_lock();
-                                            if authored {
-                                                pm.check_blob_rate_limit(&peer_id)
-                                            } else {
-                                                pm.check_blob_rate_limit_from(&peer_id, false)
-                                            }
-                                        };
-                                        if !rate_limit_ok {
-                                            warn!("Peer {peer_id} exceeded the attestation rate limit; ignoring LdfAttestation.");
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
-                                        if att.checkpoint_height <= self.chain.get_finalized_height().await {
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
+                                        // The chain says which attestations come too
+                                        // late. This node's own finality does not: a
+                                        // deep lock bridge is always over a final
+                                        // checkpoint, and a slower member still joins
+                                        // the certificate until a block carries it.
                                         match self.chain.handle_ldf_attestation(att).await {
                                             Ok(Some(cert)) => {
                                                 info!(height = cert.subject.height, "LDF certificate gathered from gossip");
                                                 self.peer_manager_lock().report_good_behavior(&peer_id);
                                             }
                                             Ok(None) => {}
-                                            Err(e) if e.contains("No checkpoint subject") => {
+                                            Err(e) if crate::chain::blockchain::Blockchain::ldf_refusal_is_a_view_difference(&e) => {
                                                 // This node has not applied the checkpoint
-                                                // yet: information, not misbehaviour.
+                                                // yet, holds another block at it or has its
+                                                // certificate on the chain: a view, not
+                                                // misbehaviour.
+                                                tracing::debug!("LdfAttestation from {peer_id} not taken: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
+                                                // Its author offers the same bytes again;
+                                                // by then this node may have the block.
+                                                self.forget_gossip(&message.data);
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                                 continue;
                                             }
                                             Err(e) => {
                                                 warn!("LdfAttestation from {peer_id} refused: {e}");
+                                                self.peer_manager_lock()
+                                                    .charge_refused_ballot(&peer_id, gossip_authored);
                                                 self.peer_manager_lock().report_bad_behavior(&peer_id);
                                                 self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
                                                 continue;
@@ -6922,7 +7240,11 @@ impl Node {
                                         // next block carries it as a signed
                                         // Settlement transaction. No relayer and
                                         // no bond: the proof decides.
-                                        let rate_limit_ok = self.peer_manager_lock().check_blob_rate_limit(&peer_id);
+                                        // A relay is not charged for what others publish.
+                                        let authored = handshake_origin_matches_peer(peer_id, message.source);
+                                        let rate_limit_ok = self
+                                            .peer_manager_lock()
+                                            .check_blob_rate_limit_from(&peer_id, authored);
                                         if !rate_limit_ok {
                                             self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                             continue;
@@ -7020,7 +7342,8 @@ impl Node {
                                 // private address is only believable on a
                                 // private network.
                                 if !advertised_address_is_allowed(&addr, allow_private_in_dht) {
-                                    warn!("Refusing private address {addr} from {identified}");
+                                    // Any node behind NAT names some.
+                                    tracing::debug!("Refusing private address {addr} from {identified}");
                                     continue;
                                 }
                                 self.swarm.behaviour_mut().kad.add_address(&identified, addr);
@@ -7132,20 +7455,11 @@ impl Node {
                                                             continue;
                                                         }
                                                         let start_idx_opt = self.chain.find_common_height(locator).await;
-                                                        let start_idx = start_idx_opt.map_or(0, |i| i + 1) as usize;
-                                                        let height = self.chain.get_height().await + 1;
-                                                        let end_idx = start_idx
-                                                            .saturating_add(limit as usize)
-                                                            .min(height as usize);
-
-                                                        let mut headers = Vec::new();
-                                                        for h in start_idx..end_idx {
-                                                            if let Some(block) = self.chain.get_block(h as u64).await {
-                                                                headers.push(crate::core::block::BlockHeader::from_block(&block));
-                                                            }
-                                                        }
+                                                        let start_idx = start_idx_opt.map_or(0, |i| i + 1);
+                                                        let headers =
+                                                            self.chain.get_headers_range(start_idx, limit as usize).await;
                                                         let response = NetworkMessage::Headers(headers);
-                                                        let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_bytes());
+                                                        let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_batch_bytes());
                                                     }
                                                     NetworkMessage::GetBlocksRange { from, to } => {
                                                         if from > to {
@@ -7156,24 +7470,12 @@ impl Node {
                                                             let _ = self.swarm.behaviour_mut().sync.send_response(channel, Vec::new());
                                                             continue;
                                                         }
-                                                        let our_height = self.chain.get_height().await + 1;
-                                                        let from_idx = usize::try_from(from).unwrap_or(usize::MAX);
-                                                        let to_idx = usize::try_from(to)
+                                                        let count = usize::try_from(to - from)
                                                             .unwrap_or(usize::MAX)
-                                                            .min(our_height as usize);
-                                                        let max_blocks = crate::network::protocol::MAX_CHAIN_SYNC_BLOCKS;
-                                                        let to_idx = to_idx.min(from_idx.saturating_add(max_blocks));
-
-                                                        let mut blocks = Vec::new();
-                                                        if (from_idx as u64) < our_height {
-                                                            for h in from_idx..to_idx {
-                                                                if let Some(block) = self.chain.get_block(h as u64).await {
-                                                                    blocks.push(block);
-                                                                }
-                                                            }
-                                                        }
+                                                            .min(crate::network::protocol::MAX_CHAIN_SYNC_BLOCKS);
+                                                        let blocks = self.chain.get_blocks_range(from, count).await;
                                                         let response = NetworkMessage::Blocks(blocks);
-                                                        let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_bytes());
+                                                        let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_batch_bytes());
                                                     }
                                                     NetworkMessage::GetFinalityCert {
                                                         checkpoint_height,
@@ -7579,7 +7881,7 @@ impl Node {
                                                                                         fork_retry = true;
                                                                                     } else {
                                                                                         non_fork_refusal = true;
-                                                                                        {
+                                                                                        if !refusal_depends_on_local_clock(&e) {
                                                                                             let mut pm = self.peer_manager_lock();
                                                                                             pm.report_invalid_block(&peer);
                                                                                         }
@@ -7682,7 +7984,7 @@ impl Node {
                                                                                     fork_retry = true;
                                                                                 } else {
                                                                                     non_fork_refusal = true;
-                                                                                    {
+                                                                                    if !refusal_depends_on_local_clock(&e) {
                                                                                         let mut pm = self.peer_manager_lock();
                                                                                         pm.report_invalid_block(&peer);
                                                                                     }
@@ -7939,14 +8241,17 @@ impl Node {
                                         },
                                     ..
                                 } => {
+                                    // The rate budget of a symbol read is the
+                                    // B.U.D. limiter's below, not the general
+                                    // message budget: a large read would drain
+                                    // the budget the peer's blocks and votes
+                                    // travel on, and be cut at its burst.
                                     let allowed = {
-                                        let mut pm = self.peer_manager_lock();
-                                        !pm.is_banned(&peer)
-                                            && pm.is_handshaked(&peer)
-                                            && pm.check_rate_limit(&peer)
+                                        let pm = self.peer_manager_lock();
+                                        !pm.is_banned(&peer) && pm.is_handshaked(&peer)
                                     };
                                     if !allowed {
-                                        warn!("Rejected B.U.D. symbol request from banned/unhandshaked/rate-limited peer {peer}");
+                                        warn!("Rejected B.U.D. symbol request from banned/unhandshaked peer {peer}");
                                         continue;
                                     }
                                     let peer_key = crate::core::hash::calculate_hash_bytes(&peer.to_bytes());
@@ -8031,8 +8336,10 @@ impl Node {
                                         sender,
                                     }) = self.bud_symbol_requests.remove(&request_id)
                                     else {
-                                        warn!("Unsolicited B.U.D. symbol response from {peer}");
-                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        // libp2p hands over only answers to requests
+                                        // this node sent: the caller gave up, and the
+                                        // peer answered late, not out of turn.
+                                        tracing::debug!("Late B.U.D. symbol answer from {peer}");
                                         continue;
                                     };
                                     if asked != peer {
@@ -8118,7 +8425,10 @@ impl Node {
                                     let Some(PendingPartyRequest { peer_id, sender }) =
                                         self.bud_party_requests.remove(&request_id)
                                     else {
-                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        // libp2p hands over only answers to requests
+                                        // this node sent: the caller gave up, and the
+                                        // peer answered late, not out of turn.
+                                        tracing::debug!("Late B.U.D. party answer from {peer}");
                                         continue;
                                     };
                                     if peer_id != peer {
@@ -8148,7 +8458,7 @@ impl Node {
                         }
                         SwarmEvent::Behaviour(BudlumBehaviourEvent::BudCustody(event)) => {
                             use crate::network::bud_protocol::{
-                                custody_receipt_digest, verify_bud_custody_response,
+                                verify_bud_custody_response,
                                 BudCustodyResponse,
                             };
                             match event {
@@ -8160,19 +8470,31 @@ impl Node {
                                         },
                                     ..
                                 } => {
+                                    // A custody push spends the B.U.D.
+                                    // limiter's push budget, not the general
+                                    // message budget: a share of a large
+                                    // object is hundreds of pushes, and the
+                                    // general burst cut it, unanswered, so
+                                    // the holder never held it whole.
                                     let allowed = {
-                                        let mut pm = self.peer_manager_lock();
-                                        !pm.is_banned(&peer)
-                                            && pm.is_handshaked(&peer)
-                                            && pm.check_rate_limit(&peer)
+                                        let pm = self.peer_manager_lock();
+                                        !pm.is_banned(&peer) && pm.is_handshaked(&peer)
                                     };
                                     if !allowed {
-                                        warn!("Rejected B.U.D. custody push from banned/unhandshaked/rate-limited peer {peer}");
+                                        warn!("Rejected B.U.D. custody push from banned/unhandshaked peer {peer}");
                                         continue;
                                     }
                                     let peer_key = crate::core::hash::calculate_hash_bytes(&peer.to_bytes());
-                                    if let Err(err) =
-                                        self.bud_peer_limiter.open_custody_stream(&peer_key)
+                                    let now_sec = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
+                                    if let Err(err) = self
+                                        .bud_peer_limiter
+                                        .check_custody_push(&peer_key, now_sec)
+                                        .and_then(|()| {
+                                            self.bud_peer_limiter.open_custody_stream(&peer_key)
+                                        })
                                     {
                                         let _ = self
                                             .swarm
@@ -8184,49 +8506,31 @@ impl Node {
                                             );
                                         continue;
                                     }
-                                    let holder = request.holder;
-                                    let object = request.object;
-                                    let segment = request.segment;
+                                    // Checking and storing a share waits on
+                                    // the chain actor. Awaited here, it held
+                                    // the whole event loop: on the rehearsal
+                                    // network a holder taking a 4 GiB object
+                                    // stopped answering sync and custody
+                                    // requests for minutes, and the next push
+                                    // timed out. The store runs beside the
+                                    // loop, bounded by the per-peer stream
+                                    // cap opened above, and its answer comes
+                                    // back as a command.
                                     let chain = self.chain.clone();
                                     let local_peer = self.peer_id;
-                                    let is_target_holder = matches!(
-                                        chain.validator_peer_id(holder).await,
-                                        Ok(Some(pk))
-                                            if crate::network::bud_protocol::ed25519_key_to_peer_id(
-                                                &pk,
-                                            ) == Ok(local_peer)
-                                    );
-                                    let res = if is_target_holder {
-                                        chain
-                                            .bud_store_verified_symbols(
-                                                holder,
-                                                object,
-                                                segment,
-                                                request.items,
-                                                true,
-                                            )
-                                            .await
-                                    } else {
-                                        Ok(Err(String::from(
-                                            "node is not the registered custody holder",
-                                        )))
-                                    };
-                                    self.bud_peer_limiter.close_custody_stream(&peer_key);
-                                    let reply = match res {
-                                        Ok(Ok(stored)) => BudCustodyResponse::Accepted {
-                                            stored,
-                                            receipt_digest: custody_receipt_digest(
-                                                &holder, &object, segment, stored,
-                                            ),
-                                        },
-                                        Ok(Err(err)) => BudCustodyResponse::Rejected(err),
-                                        Err(err) => BudCustodyResponse::Rejected(err.to_string()),
-                                    };
-                                    let _ = self
-                                        .swarm
-                                        .behaviour_mut()
-                                        .bud_custody
-                                        .send_response(channel, reply);
+                                    let answers = self.command_tx.clone();
+                                    tokio::spawn(async move {
+                                        let reply =
+                                            Self::answer_custody_push(&chain, local_peer, request)
+                                                .await;
+                                        let _ = answers
+                                            .send(NodeCommand::BudCustodyAnswer {
+                                                channel,
+                                                peer_key,
+                                                reply,
+                                            })
+                                            .await;
+                                    });
                                 }
                                 request_response::Event::Message {
                                     peer,
@@ -8243,8 +8547,16 @@ impl Node {
                                         sender,
                                     }) = self.bud_custody_requests.remove(&request_id)
                                     else {
-                                        warn!("Unsolicited B.U.D. custody response from {peer}");
-                                        self.peer_manager_lock().report_bad_behavior(&peer);
+                                        // libp2p hands over only answers to
+                                        // requests this node sent, so a
+                                        // missing entry is a push whose
+                                        // caller gave up (its 15 s wait ran
+                                        // out) and that a later push cleared.
+                                        // The holder answered late, not out
+                                        // of turn: charging it banned honest
+                                        // holders that a large upload had
+                                        // slowed down.
+                                        tracing::debug!("Late B.U.D. custody answer from {peer} to an abandoned push");
                                         continue;
                                     };
                                     if asked != peer {
@@ -8296,6 +8608,46 @@ impl Node {
     }
 }
 
+impl Node {
+    /// Check and keep one inbound custody push as its holder, and say how it
+    /// went. Takes the chain handle, not `&self`, so it runs beside the
+    /// event loop.
+    async fn answer_custody_push(
+        chain: &ChainHandle,
+        local_peer: PeerId,
+        request: crate::network::bud_protocol::BudCustodyRequest,
+    ) -> crate::network::bud_protocol::BudCustodyResponse {
+        use crate::network::bud_protocol::{custody_receipt_digest, BudCustodyResponse};
+        let crate::network::bud_protocol::BudCustodyRequest {
+            holder,
+            object,
+            segment,
+            items,
+        } = request;
+        let is_target_holder = matches!(
+            chain.validator_peer_id(holder).await,
+            Ok(Some(pk))
+                if crate::network::bud_protocol::ed25519_key_to_peer_id(&pk) == Ok(local_peer)
+        );
+        if !is_target_holder {
+            return BudCustodyResponse::Rejected(String::from(
+                "node is not the registered custody holder",
+            ));
+        }
+        match chain
+            .bud_store_verified_symbols(holder, object, segment, items, true)
+            .await
+        {
+            Ok(Ok(stored)) => BudCustodyResponse::Accepted {
+                stored,
+                receipt_digest: custody_receipt_digest(&holder, &object, segment, stored),
+            },
+            Ok(Err(err)) => BudCustodyResponse::Rejected(err),
+            Err(err) => BudCustodyResponse::Rejected(err.to_string()),
+        }
+    }
+}
+
 /// `Node::run()` must stay spawnable on a multi-threaded runtime.
 ///
 /// `Node` is not `Sync` (the swarm), so any helper that holds `&self` across
@@ -8326,6 +8678,19 @@ fn saturating_atomic_sub(counter: &AtomicUsize) {
         Ordering::SeqCst,
     ) {
         cur = actual;
+    }
+}
+
+#[cfg(test)]
+impl NodeClient {
+    pub(crate) fn broadcast_domain_commitment_sync(
+        &self,
+        commitment: crate::domain::DomainCommitment,
+    ) {
+        let _ = self.sender.try_send(NodeCommand::Broadcast(
+            "blocks".into(),
+            NetworkMessage::DomainCommitment(commitment),
+        ));
     }
 }
 
@@ -8408,6 +8773,121 @@ mod vote_history_wiring_tests {
         assert!(first.ends_with("vote-history.json"));
     }
 
+    fn node_of_chain(tag: u8) -> super::Node {
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::ChainActor;
+        let consensus = std::sync::Arc::new(crate::consensus::pow::PoWEngine::new(1));
+        let chain = Blockchain::new(consensus, None, 45262 + u64::from(tag), None);
+        super::Node::new(ChainActor::new(chain).1).expect("node")
+    }
+
+    /// A validator that replaces its P2P identity keeps signing with the same
+    /// key, so it must keep the marks of that key. Read by the identity alone,
+    /// the marks were dropped and the key could sign a second hash at a height
+    /// it had voted at: half the bond, and the vote lock gone with it.
+    #[tokio::test]
+    async fn a_new_p2p_identity_does_not_forget_the_votes_of_its_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = || Some("aa".repeat(32));
+        for operator_path in [None, Some(dir.path().join("named.json"))] {
+            let start = |vote_key: Option<String>| {
+                let mut node = node_of_chain(0);
+                if let Some(path) = operator_path.clone() {
+                    node.vote_history_db = Some(path);
+                } else {
+                    node.vote_history_default = Some(Network::Testnet);
+                    node.vote_history_db = Some(super::Node::default_vote_history_path(
+                        Network::Testnet,
+                        dir.path(),
+                        &node.peer_id.to_base58(),
+                    ));
+                }
+                node.restore_vote_history(vote_key, dir.path());
+                node
+            };
+            let mut first = start(key());
+            assert_eq!(first.last_precommit_height, 0);
+            first.last_prevote_height = 20;
+            first.last_prevote_hash = Some("h20".into());
+            first.last_precommit_height = 10;
+            first.last_precommit_hash = Some("h10".into());
+            first.save_vote_history().expect("saved");
+
+            let again = start(key());
+            assert_ne!(first.peer_id, again.peer_id, "the identity is a new one");
+            assert_eq!(again.last_prevote_height, 20);
+            assert_eq!(again.last_prevote_hash.as_deref(), Some("h20"));
+            assert_eq!(again.last_precommit_height, 10);
+            assert_eq!(again.last_precommit_hash.as_deref(), Some("h10"));
+
+            // Another key never voted at these heights and is not held by them.
+            let other = start(Some("bb".repeat(32)));
+            assert_eq!(other.last_prevote_height, 0);
+            assert_eq!(other.last_precommit_height, 0);
+        }
+    }
+
+    /// An operator's ban and its end both hold across a restart, and a ban
+    /// that was not recorded is not reported as one.
+    #[tokio::test]
+    async fn an_operator_ban_and_its_end_are_on_disk_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("banned-peers.json");
+        let start = || {
+            let mut node = node_of_chain(0);
+            node.banned_peer_db = Some(file.clone());
+            node.load_banned_peers_from_db();
+            node
+        };
+        let peer = libp2p::PeerId::random();
+        let mut node = start();
+        node.save_banned_peers_to_db();
+        assert!(!file.exists(), "a node that never banned writes no list");
+        node.admin_ban(&peer).expect("banned");
+        assert!(start().peer_manager_lock().is_banned(&peer));
+        node.admin_unban(&peer);
+        assert!(!start().peer_manager_lock().is_banned(&peer));
+
+        let sentry = libp2p::PeerId::random();
+        node.peer_manager_lock().set_protected_peers([sentry]);
+        let refused = node.admin_ban(&sentry).unwrap_err();
+        assert!(refused.contains("not banned"), "{refused}");
+    }
+
+    /// Marks written before the file named its key are found by the identity
+    /// that wrote them, and move to the file of the key with the next vote.
+    #[tokio::test]
+    async fn marks_without_a_key_name_are_carried_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut node = node_of_chain(0);
+        let old = super::Node::default_vote_history_path(
+            Network::Testnet,
+            dir.path(),
+            &node.peer_id.to_base58(),
+        );
+        super::Node::write_vote_history_file_with_hashes(
+            &old,
+            &super::VoteHistory {
+                last_prevote_height: 8,
+                last_precommit_height: 6,
+                prevote_hash: Some("p".into()),
+                precommit_hash: Some("c".into()),
+                node: Some(node.peer_id.to_base58()),
+                validator: None,
+            },
+        )
+        .expect("written");
+        node.vote_history_default = Some(Network::Testnet);
+        node.vote_history_db = Some(old.clone());
+        node.restore_vote_history(Some("cc".repeat(32)), dir.path());
+        assert_eq!(node.last_prevote_height, 8);
+        assert_eq!(node.last_precommit_height, 6);
+        let of_key = node.vote_history_db.clone().expect("a path");
+        assert_ne!(of_key, old);
+        node.save_vote_history().expect("saved");
+        assert!(of_key.exists());
+    }
+
     /// A vote-history file that names another node must not be adopted.
     ///
     /// This is the case the default path created for real: one directory, four
@@ -8427,6 +8907,7 @@ mod vote_history_wiring_tests {
             prevote_hash: Some("aa".to_string()),
             precommit_hash: Some("aa".to_string()),
             node: Some("node-a".to_string()),
+            validator: None,
         };
         let imported = super::VoteHistory {
             last_prevote_height: 66,
@@ -8434,6 +8915,7 @@ mod vote_history_wiring_tests {
             prevote_hash: None,
             precommit_hash: None,
             node: Some("node-b".to_string()),
+            validator: None,
         };
         let legacy = super::VoteHistory {
             last_prevote_height: 66,
@@ -8441,11 +8923,12 @@ mod vote_history_wiring_tests {
             prevote_hash: None,
             precommit_hash: None,
             node: None,
+            validator: None,
         };
-        assert!(super::vote_history_was_written_by(&own_record, "node-a"));
-        assert!(!super::vote_history_was_written_by(&imported, "node-a"));
+        assert!(super::vote_history_is_ours(&own_record, "node-a", None));
+        assert!(!super::vote_history_is_ours(&imported, "node-a", None));
         assert!(
-            !super::vote_history_was_written_by(&legacy, "node-a"),
+            !super::vote_history_is_ours(&legacy, "node-a", None),
             "a file with no owner says nothing about who wrote it"
         );
         // The owner round-trips through the on-disk shape, including absence.
@@ -8990,6 +9473,36 @@ mod sync_handler_order_tests {
             .unwrap_or("")
     }
 
+    /// The B.U.D. symbol and custody arms are rate limited by the B.U.D.
+    /// limiter, not by the general message budget: a large share or read is
+    /// hundreds of requests, which that budget cut at its burst.
+    #[test]
+    fn bud_streams_spend_the_bud_budget_not_the_general_one() {
+        let code = production();
+        for (start, limiter) in [
+            (
+                "BudlumBehaviourEvent::BudSymbols(event)",
+                "check_symbol_request(",
+            ),
+            (
+                "BudlumBehaviourEvent::BudCustody(event)",
+                "check_custody_push(",
+            ),
+        ] {
+            let arm = code
+                .split_once(start)
+                .and_then(|(_, after)| after.split_once("request_response::Message::Response"))
+                .map(|(arm, _)| arm)
+                .unwrap_or("");
+            assert!(arm.contains(limiter), "{start} must call {limiter}");
+            assert!(arm.contains("is_banned(&peer)"), "{start} keeps the ban");
+            assert!(
+                !arm.contains("check_rate_limit("),
+                "{start} must not charge the general message budget"
+            );
+        }
+    }
+
     /// A multi byte character on the cut must not panic.
     #[test]
     fn log_prefix_survives_multibyte_input() {
@@ -9504,14 +10017,14 @@ mod subnet_policy_tests {
         );
     }
 
-    /// Two addresses inside one IPv6 `/64` are one subscriber and one bucket.
+    /// Two addresses inside one IPv6 `/48` are one site and one bucket.
     #[test]
-    fn ipv6_peers_in_one_slash64_share_a_bucket() {
+    fn ipv6_peers_in_one_slash48_share_a_bucket() {
         let first = subnet_bucket(&addr("/ip6/2001:db8:1:2::1/tcp/4001"));
-        let second = subnet_bucket(&addr("/ip6/2001:db8:1:2:ffff::2/tcp/4001"));
-        let other = subnet_bucket(&addr("/ip6/2001:db8:1:3::1/tcp/4001"));
-        assert_eq!(first, second, "one /64 is one bucket");
-        assert_ne!(first, other, "a different /64 is a different bucket");
+        let second = subnet_bucket(&addr("/ip6/2001:db8:1:3:ffff::2/tcp/4001"));
+        let other = subnet_bucket(&addr("/ip6/2001:db8:2:2::1/tcp/4001"));
+        assert_eq!(first, second, "one /48 is one bucket");
+        assert_ne!(first, other, "a different /48 is a different bucket");
         assert!(first.is_some(), "an IPv6 peer must be bucketed at all");
     }
 
@@ -9576,7 +10089,7 @@ mod subnet_policy_tests {
 
 #[cfg(test)]
 mod finality_publish_tests {
-    use super::{publish_reached_the_mesh, subnet_bucket, tx_refusal_is_pool_race};
+    use super::{publish_reached_the_mesh, subnet_bucket, tx_refusal_blames_the_peer};
     use libp2p::gossipsub::PublishError;
     use libp2p::Multiaddr;
 
@@ -9703,6 +10216,7 @@ mod finality_publish_tests {
                 prevote_hash: Some("aa".to_string()),
                 precommit_hash: Some("bb".to_string()),
                 node: Some("node-a".to_string()),
+                validator: None,
             },
         )
         .unwrap();
@@ -9732,6 +10246,7 @@ mod finality_publish_tests {
                 prevote_hash: None,
                 precommit_hash: None,
                 node: Some("node-a".to_string()),
+                validator: None,
             },
         )
         .is_err());
@@ -9752,7 +10267,7 @@ mod finality_publish_tests {
                 from: 8,
                 final_to: 28,
                 fork_recovery: true,
-                max_chunks: 12,
+                max_chunks: 100,
             }
         );
         assert_eq!(
@@ -10117,7 +10632,7 @@ mod finality_publish_tests {
     }
 
     #[test]
-    fn loopback_subnet_exemption_and_signed_tx_pool_race_classification() {
+    fn loopback_is_no_subnet_and_a_refusal_by_state_blames_nobody() {
         let lo: Multiaddr = "/ip4/127.0.0.1/tcp/25001".parse().unwrap();
         let lo6: Multiaddr = "/ip6/::1/tcp/25001".parse().unwrap();
         let pub_addr: Multiaddr = "/ip4/203.0.113.7/tcp/5001".parse().unwrap();
@@ -10134,50 +10649,41 @@ mod finality_publish_tests {
         signed.chain_id = 45261;
         signed.nonce = 7;
         signed.sign(&signer);
-        assert!(tx_refusal_is_pool_race(
-            &signed,
+        for by_state in [
             "Invalid transaction: Invalid nonce: expected 8, got 7",
-            45261,
-            &registry,
-        ));
-        assert!(tx_refusal_is_pool_race(
-            &signed,
+            "Invalid transaction: Fee too low: fee 1 < required 2 (base_fee 2, amount 1)",
+            "Invalid transaction: Insufficient balance: 0 < 1001 (amount: 1000, fee: 1)",
+            "Invalid transaction: account policy: the leaf is spent",
             "Mempool error: DuplicateTransaction",
-            45261,
-            &registry,
+            "Mempool error: PoolFull",
+        ] {
+            assert!(
+                !tx_refusal_blames_the_peer(&signed, by_state, 45261, &registry),
+                "{by_state}"
+            );
+        }
+        // Another chain's transaction, one that names a wrong hash, one with
+        // no witness and one with a bad signature are wrong in every state.
+        let nonce = "Invalid transaction: Invalid nonce: expected 1, got 0";
+        assert!(tx_refusal_blames_the_peer(&signed, nonce, 45262, &registry));
+        let mut renamed = signed.clone();
+        renamed.hash = "00".repeat(32);
+        assert!(tx_refusal_blames_the_peer(
+            &renamed, nonce, 45261, &registry
         ));
-        assert!(!tx_refusal_is_pool_race(
-            &signed,
-            "Invalid transaction: Invalid Chain ID: expected 45261, got 1",
-            45261,
-            &registry,
+        let mut unsigned = signed.clone();
+        unsigned.signature = None;
+        assert!(tx_refusal_blames_the_peer(
+            &unsigned, nonce, 45261, &registry
         ));
-        assert!(!tx_refusal_is_pool_race(
-            &signed,
-            "Mempool error: DuplicateTransaction",
-            45262,
-            &registry,
-        ));
-        assert!(!tx_refusal_is_pool_race(
-            &signed,
-            "custom wrapper mentioning DuplicateTransaction",
+        let mut forged = signed;
+        forged.amount = 2_000;
+        forged.hash = forged.calculate_hash();
+        assert!(tx_refusal_blames_the_peer(
+            &forged,
+            "Invalid transaction: Invalid signature",
             45261,
-            &registry,
-        ));
-
-        let unsigned =
-            crate::core::transaction::Transaction::new(sender, recipient, 1_000, Vec::new());
-        assert!(!tx_refusal_is_pool_race(
-            &unsigned,
-            "Invalid transaction: Invalid nonce: expected 1, got 0",
-            45261,
-            &registry,
-        ));
-        assert!(!tx_refusal_is_pool_race(
-            &unsigned,
-            "Mempool error: DuplicateTransaction",
-            45261,
-            &registry,
+            &registry
         ));
     }
 
@@ -10203,6 +10709,27 @@ mod finality_publish_tests {
             .expect("budlum topic score params must satisfy PeerScoreParams::validate");
     }
 
+    /// A refusal this node's clock decides does not score the sender as a
+    /// producer of invalid blocks; a refusal of the block itself still does.
+    #[test]
+    fn a_refusal_decided_by_this_nodes_clock_does_not_ban_the_sender() {
+        for clock in [
+            "PoS leader round 2 claimed before it elapsed: only round 1 has been reached since the parent",
+            "PoA leader round 1 claimed before it elapsed: only round 0 has been reached since the parent",
+            "Block timestamp too far in the future. Now: 1, Block: 20000, Max drift: 15000 ms",
+        ] {
+            assert!(super::refusal_depends_on_local_clock(clock), "{clock}");
+        }
+        for invalid in [
+            "PoS leader round 2 claimed too early: block timestamp 5 < floor 9",
+            "Block timestamp not monotonic. Prev: 9, Current: 5",
+            "Block produced too fast. Min interval: 3000 ms, Got: 10 ms",
+            "Invalid block signature",
+        ] {
+            assert!(!super::refusal_depends_on_local_clock(invalid), "{invalid}");
+        }
+    }
+
     #[test]
     fn benign_fork_and_lag_refusals_do_not_match_bad_signatures() {
         assert!(super::refusal_is_benign_fork_or_lag(
@@ -10223,6 +10750,39 @@ mod finality_publish_tests {
         assert!(!super::refusal_is_benign_fork_or_lag(
             "Invalid PQ attestation in precommit: forged"
         ));
+    }
+
+    /// Ten precommits without their lane half used to ban the validator that
+    /// sent them. A forged half is another matter.
+    #[test]
+    fn a_missing_lane_half_is_not_held_against_the_voter() {
+        assert!(super::refusal_is_a_missing_lane_half(
+            "Missing lane A attestation in precommit"
+        ));
+        for forged in [
+            "Invalid lane A attestation in precommit: LDF attestation refused: BadSignature",
+            "Invalid precommit signature",
+            "Unauthenticated precommit (vote auth failed)",
+        ] {
+            assert!(!super::refusal_is_a_missing_lane_half(forged), "{forged}");
+        }
+    }
+
+    /// The lane B attestation went out once per height, whether the mesh took
+    /// it or not.
+    #[test]
+    fn a_lane_b_message_is_offered_until_taken_and_then_again() {
+        use super::{duty_publish_is_due, Duration, PublishedDuty, LANE_B_REPUBLISH};
+        let t0 = std::time::Instant::now();
+        assert!(duty_publish_is_due(None, 40, t0), "the mesh took nothing");
+        let taken = PublishedDuty { height: 40, at: t0 };
+        let after = |wait: Duration| duty_publish_is_due(Some(&taken), 40, t0 + wait);
+        assert!(!after(Duration::from_millis(250)));
+        assert!(!after(Duration::from_mins(1)));
+        assert!(after(LANE_B_REPUBLISH));
+        assert!(duty_publish_is_due(Some(&taken), 50, t0), "another height");
+        // Sooner, gossipsub answers the same bytes with `Duplicate`.
+        assert!(LANE_B_REPUBLISH > libp2p::gossipsub::Config::default().duplicate_cache_time());
     }
 
     #[test]
@@ -10421,6 +10981,40 @@ mod identity_file_tests {
     }
 
     #[tokio::test]
+    async fn a_split_node_with_peers_left_dials_the_ones_it_lost_while_the_chain_stands() {
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::ChainActor;
+        use crate::consensus::pow::PoWEngine;
+
+        let blockchain = Blockchain::new(std::sync::Arc::new(PoWEngine::new(1)), None, 45262, None);
+        let (actor, handle) = ChainActor::new(blockchain);
+        tokio::spawn(async move {
+            actor.run().await;
+        });
+        let lost = PeerId::random();
+        let mut node = Node::new(handle)
+            .expect("node")
+            .with_bootstrap_peers(vec![format!("/ip4/127.0.0.1/tcp/1/p2p/{lost}")]);
+        // A peer on this side of the split is still there, so the retry for
+        // a node without any peer does not apply.
+        let near = PeerId::random();
+        node.peer_manager_lock()
+            .note_connected(near, None::<[u8; 3]>);
+        let dials = |node: &Node| {
+            node.swarm
+                .network_info()
+                .connection_counters()
+                .num_pending_outgoing()
+        };
+        for _ in 1..LOST_PEER_REDIAL_TICKS {
+            node.handle_sync_reconcile_tick().await;
+        }
+        assert_eq!(dials(&node), 0, "a short pause dials nobody");
+        node.handle_sync_reconcile_tick().await;
+        assert_eq!(dials(&node), 1, "a chain that stands dials the lost peer");
+    }
+
+    #[tokio::test]
     async fn node_sentry_shield_isolates_validator_discovery_and_scrubs_kademlia() {
         use crate::chain::blockchain::Blockchain;
         use crate::chain::chain_actor::ChainActor;
@@ -10523,6 +11117,245 @@ mod identity_file_tests {
             routed_peers.contains(&stranger_peer),
             "ordinary public peer must remain in sentry's Kademlia routing table"
         );
+    }
+
+    /// What a peer says about its own addresses is no address to dial until
+    /// the node judged it: gossipsub and the sync protocol dial by peer id,
+    /// and the name alone must not lead them to a loopback or private host.
+    #[tokio::test]
+    async fn a_peer_does_not_name_the_address_it_is_dialed_at() {
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::ChainActor;
+        use crate::consensus::pow::PoWEngine;
+        use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+        use libp2p::swarm::DialError;
+
+        let make_node = || {
+            let consensus = std::sync::Arc::new(PoWEngine::new(1));
+            let (_, chain) = ChainActor::new(Blockchain::new(consensus, None, 45262, None));
+            let key = identity::Keypair::generate_ed25519();
+            let mut node = Node::with_key(chain, key, false, false).expect("build node");
+            node.swarm
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("loopback tcp 0"))
+                .expect("listen");
+            node
+        };
+        let (mut node, mut peer) = (make_node(), make_node());
+        let named = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                tokio::select! {
+                    event = node.swarm.select_next_some() => match event {
+                        SwarmEvent::NewListenAddr { address, .. } => {
+                            peer.swarm.dial(address).expect("the peer dials the node");
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Identify(
+                            identify::Event::Received { info, .. },
+                        )) if !info.listen_addrs.is_empty() => break info.listen_addrs,
+                        _ => {}
+                    },
+                    _ = peer.swarm.select_next_some() => {}
+                }
+            }
+        })
+        .await
+        .expect("the peer names itself");
+        assert!(named
+            .iter()
+            .any(|addr| addr.to_string().contains("127.0.0.1")));
+        let again = DialOpts::peer_id(peer.peer_id)
+            .condition(PeerCondition::Always)
+            .build();
+        assert!(
+            matches!(node.swarm.dial(again), Err(DialError::NoAddresses)),
+            "the node would dial {named:?} on the peer's word"
+        );
+    }
+
+    /// Run `node` and join the two topics every node joins.
+    async fn start(node: Node) -> (NodeClient, Arc<Mutex<PeerManager>>, PeerId) {
+        let (client, peers, id) = (node.get_client(), node.peer_manager.clone(), node.peer_id);
+        let mut node = node;
+        tokio::spawn(async move { node.run().await });
+        for topic in ["blocks", "transactions"] {
+            client.subscribe(topic.to_string()).await;
+        }
+        (client, peers, id)
+    }
+    async fn until(what: &str, secs: u64, mut done: impl AsyncFnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while !done().await {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Whether the node behind `peers` finished its handshake with `id`.
+    fn knows(peers: &Arc<Mutex<PeerManager>>, id: &PeerId) -> bool {
+        peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_handshaked(id)
+    }
+
+    /// The payments of many users reach one node at once. Its peer takes all
+    /// of them and does not ban the node for the burst.
+    #[tokio::test]
+    async fn a_burst_of_payments_reaches_the_peer_and_bans_nobody() {
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::ChainActor;
+        use crate::consensus::pow::PoWEngine;
+
+        const EACH: u64 = 60;
+        let senders: Vec<_> = (0..3)
+            .map(|_| crate::crypto::primitives::KeyPair::generate().expect("ed25519 key"))
+            .collect();
+        let make_node = || {
+            let consensus = std::sync::Arc::new(PoWEngine::new(1));
+            let mut blockchain = Blockchain::new(consensus, None, 45262, None);
+            for sender in &senders {
+                let from = crate::core::address::Address::from(sender.public_key_bytes());
+                blockchain.state.add_balance(&from, 1_000);
+            }
+            let (actor, chain) = ChainActor::new(blockchain);
+            tokio::spawn(async move {
+                actor.run().await;
+            });
+            let mut node = Node::with_key(
+                chain.clone(),
+                identity::Keypair::generate_ed25519(),
+                false,
+                false,
+            )
+            .expect("build node");
+            node.swarm
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("loopback tcp 0"))
+                .expect("listen");
+            (node, chain)
+        };
+        let (mut peer, peer_chain) = make_node();
+        let peer_addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = peer.swarm.select_next_some().await {
+                break format!("{address}/p2p/{}", peer.peer_id);
+            }
+        };
+        let (_, peer_sees, _) = start(peer).await;
+        let (mut node, chain) = make_node();
+        node.bootstrap(&peer_addr).expect("dial the peer");
+        let (node, _, node_id) = start(node).await;
+        until("the two connect", 10, async || knows(&peer_sees, &node_id)).await;
+
+        let mut hashes = Vec::new();
+        for nonce in 0..EACH {
+            for sender in &senders {
+                let mut tx = crate::core::transaction::Transaction::new_with_chain_id(
+                    crate::core::address::Address::from(sender.public_key_bytes()),
+                    crate::core::address::Address::from([9; 32]),
+                    1,
+                    1,
+                    nonce,
+                    vec![],
+                    45262,
+                    crate::core::transaction::TransactionType::Transfer,
+                );
+                tx.sign(sender);
+                hashes.push(tx.hash.clone());
+                chain
+                    .add_transaction(tx.clone())
+                    .await
+                    .expect("the node takes the payment");
+                node.broadcast_tx_sync(tx);
+            }
+        }
+        until("the peer hears of every payment", 60, async || {
+            let mut heard = 0;
+            for hash in &hashes {
+                heard += usize::from(peer_chain.mempool_contains(hash.clone()).await);
+            }
+            heard == hashes.len()
+        })
+        .await;
+        let peers = peer_sees
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!peers.is_banned(&node_id) && peers.get_score(&node_id) >= 0);
+    }
+
+    /// A node that restarts while a peer still holds its old connection gets
+    /// no gossip topics from that peer. It has to notice: until it does, the
+    /// peer's blocks arrive and its own go nowhere.
+    #[tokio::test]
+    async fn a_restarted_node_reaches_a_peer_that_still_holds_its_old_connection() {
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::ChainActor;
+        use crate::consensus::pow::PoWEngine;
+
+        let sender = crate::crypto::primitives::KeyPair::generate().expect("ed25519 key");
+        let from = crate::core::address::Address::from(sender.public_key_bytes());
+        let make_node = |key: identity::Keypair, bootstrap: Vec<String>| {
+            let consensus = std::sync::Arc::new(PoWEngine::new(1));
+            let mut blockchain = Blockchain::new(consensus, None, 45262, None);
+            blockchain.state.add_balance(&from, 1_000);
+            let (actor, chain) = ChainActor::new(blockchain);
+            tokio::spawn(async move {
+                actor.run().await;
+            });
+            let mut node = Node::with_key(chain.clone(), key, false, false).expect("build node");
+            node.swarm
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("loopback tcp 0"))
+                .expect("listen");
+            node.bootstrap_peers = bootstrap;
+            (node, chain)
+        };
+
+        let (mut peer, peer_chain) = make_node(identity::Keypair::generate_ed25519(), Vec::new());
+        let peer_addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = peer.swarm.select_next_some().await {
+                break format!("{address}/p2p/{}", peer.peer_id);
+            }
+        };
+        let (_, peer_sees, peer_id) = start(peer).await;
+
+        let key = identity::Keypair::generate_ed25519();
+        let (mut before, _) = make_node(key.clone(), vec![peer_addr.clone()]);
+        let id = before.peer_id;
+        before.bootstrap(&peer_addr).expect("dial the peer");
+        let before_task = tokio::spawn(async move { before.run().await });
+        until("the first run connects", 10, async || {
+            knows(&peer_sees, &id)
+        })
+        .await;
+
+        let (mut after, after_chain) = make_node(key, vec![peer_addr.clone()]);
+        after.bootstrap(&peer_addr).expect("dial the peer again");
+        let (after, after_sees, _) = start(after).await;
+        until("the second run connects", 10, async || {
+            knows(&after_sees, &peer_id)
+        })
+        .await;
+        before_task.abort();
+
+        // Blocks also travel by request; a transaction travels by gossip alone.
+        let mut tx = crate::core::transaction::Transaction::new_with_chain_id(
+            from,
+            crate::core::address::Address::from([9; 32]),
+            1,
+            1,
+            0,
+            vec![],
+            45262,
+            crate::core::transaction::TransactionType::Transfer,
+        );
+        tx.sign(&sender);
+        let hash = tx.hash.clone();
+        after_chain
+            .add_transaction(tx.clone())
+            .await
+            .expect("the restarted node takes the transfer");
+        after.broadcast_tx_sync(tx);
+        until("the peer hears of the transfer", 40, async || {
+            peer_chain.mempool_contains(hash.clone()).await
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -10667,7 +11500,7 @@ mod identity_file_tests {
             .expect("validator produces block 1");
         let expected_hash = block.hash.clone();
         val_client
-            .broadcast("blocks".to_string(), NetworkMessage::Block(block))
+            .broadcast("blocks".to_string(), NetworkMessage::Block(Box::new(block)))
             .await;
 
         // Public follower P receives block #1 via Sentry S without ever connecting to V.
@@ -10899,5 +11732,341 @@ mod identity_file_tests {
         chain_a_task.abort();
         chain_b_task.abort();
         chain_val_task.abort();
+    }
+
+    /// A custody push whose store waits on the chain actor does not hold the
+    /// holder's event loop. The holder's actor is fronted by a proxy that
+    /// never answers the holder lookup of the pushed share; while that push
+    /// waits, the holder still answers a command. Before, the handler awaited
+    /// the actor inside the loop: on the rehearsal network a holder taking a
+    /// 4 GiB object stopped answering sync and custody requests for minutes.
+    #[tokio::test]
+    async fn a_custody_push_waiting_on_the_chain_does_not_hold_the_event_loop() {
+        use crate::bud::custody::{CustodyProof, SUB_BLOCK};
+        use crate::bud::fountain::Symbol;
+        use crate::bud::symbol_protocol::VerifiedSymbolItem;
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::{ChainActor, ChainCommand, ChainHandle};
+        use crate::consensus::pow::PoWEngine;
+        use crate::network::bud_protocol::BudCustodyRequest;
+
+        const HOLDER: [u8; 32] = [7u8; 32];
+
+        let make_actor = || {
+            let consensus = std::sync::Arc::new(PoWEngine::new(1));
+            let blockchain = Blockchain::new(consensus, None, 45262, None);
+            let (actor, handle) = ChainActor::new(blockchain);
+            let task = tokio::spawn(async move {
+                actor.run().await;
+            });
+            (handle, task)
+        };
+
+        let (pusher_chain, pusher_actor) = make_actor();
+        let (holder_actor_handle, holder_actor) = make_actor();
+        let actor_tx = holder_actor_handle.command_sender();
+        let (proxy_tx, mut proxy_rx) = mpsc::channel::<ChainCommand>(1000);
+        let (lookup_seen_tx, mut lookup_seen_rx) = mpsc::channel::<()>(4);
+        let proxy = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(command) = proxy_rx.recv().await {
+                match command {
+                    ChainCommand::ValidatorPeerId(owner, reply) if owner == HOLDER => {
+                        held.push(reply);
+                        let _ = lookup_seen_tx.send(()).await;
+                    }
+                    other => {
+                        if actor_tx.send(other).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let make_node = |chain: ChainHandle| {
+            let mut node =
+                Node::with_key(chain, identity::Keypair::generate_ed25519(), false, false)
+                    .expect("build node");
+            node.swarm
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("loopback tcp 0"))
+                .expect("listen");
+            node
+        };
+        async fn next_listen_addr(node: &mut Node) -> Multiaddr {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    node.swarm.select_next_some().await
+                {
+                    return format!("{address}/p2p/{}", node.peer_id)
+                        .parse()
+                        .expect("full multiaddr");
+                }
+            }
+        }
+
+        let mut pusher = make_node(pusher_chain);
+        let mut holder = make_node(ChainHandle::new(proxy_tx));
+        let holder_addr = next_listen_addr(&mut holder).await;
+        let _ = next_listen_addr(&mut pusher).await;
+        let pusher_id = pusher.peer_id;
+        let holder_id = holder.peer_id;
+        pusher
+            .dial(&holder_addr.to_string())
+            .expect("dial the holder");
+        let pusher_pm = pusher.peer_manager.clone();
+        let holder_pm = holder.peer_manager.clone();
+        let pusher_client = pusher.get_client();
+        let holder_client = holder.get_client();
+        let pusher_task = tokio::spawn(async move { pusher.run().await });
+        let holder_task = tokio::spawn(async move { holder.run().await });
+
+        let handshaked = |pm: &Arc<Mutex<PeerManager>>, peer: &PeerId| {
+            pm.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_handshaked(peer)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !(handshaked(&pusher_pm, &holder_id) && handshaked(&holder_pm, &pusher_id)) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the two nodes never handshaked"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let request = BudCustodyRequest {
+            holder: HOLDER,
+            object: [9u8; 32],
+            segment: 0,
+            items: vec![VerifiedSymbolItem {
+                symbol: Symbol {
+                    segment: 0,
+                    esi: 0,
+                    data: vec![0u8; 8],
+                },
+                proof: CustodyProof {
+                    segment: 0,
+                    esi: 0,
+                    position: 0,
+                    sub_block: 0,
+                    bytes: [0u8; SUB_BLOCK],
+                    symbol_path: Vec::new(),
+                    root_path: Vec::new(),
+                    segment_root: [0u8; 32],
+                    segment_path: Vec::new(),
+                },
+            }],
+        };
+        let push =
+            tokio::spawn(async move { pusher_client.bud_push_custody(holder_id, request).await });
+        tokio::time::timeout(Duration::from_secs(30), lookup_seen_rx.recv())
+            .await
+            .expect("the holder never took up the push")
+            .expect("the proxy is running");
+
+        holder_client
+            .admin_list_banned_peers()
+            .await
+            .expect("the holder's event loop answers while the push waits on its chain");
+
+        push.abort();
+        pusher_task.abort();
+        holder_task.abort();
+        proxy.abort();
+        pusher_actor.abort();
+        holder_actor.abort();
+    }
+
+    /// A holder that answers a push after its caller gave up is not charged
+    /// for it. The pusher's caller waits 15 s; when that runs out, the next
+    /// push clears the entry, and the holder's answer, when it comes, used to
+    /// be read as unsolicited and cost the holder ten points. On the
+    /// rehearsal network a 4 GiB upload slowed every holder, and each late
+    /// answer counted toward a ban.
+    #[tokio::test]
+    async fn a_late_answer_to_an_abandoned_custody_push_does_not_charge_the_holder() {
+        use crate::bud::custody::{CustodyProof, SUB_BLOCK};
+        use crate::bud::fountain::Symbol;
+        use crate::bud::symbol_protocol::VerifiedSymbolItem;
+        use crate::chain::blockchain::Blockchain;
+        use crate::chain::chain_actor::{ChainActor, ChainCommand, ChainHandle};
+        use crate::consensus::pow::PoWEngine;
+        use crate::network::bud_protocol::BudCustodyRequest;
+
+        const HELD: [u8; 32] = [7u8; 32];
+        const ANSWERED: [u8; 32] = [8u8; 32];
+
+        let make_actor = || {
+            let consensus = std::sync::Arc::new(PoWEngine::new(1));
+            let blockchain = Blockchain::new(consensus, None, 45263, None);
+            let (actor, handle) = ChainActor::new(blockchain);
+            let task = tokio::spawn(async move {
+                actor.run().await;
+            });
+            (handle, task)
+        };
+
+        // The holder's actor is fronted by a proxy that keeps the holder
+        // lookup of `HELD` unanswered until the test releases it.
+        let (pusher_chain, pusher_actor) = make_actor();
+        let (holder_actor_handle, holder_actor) = make_actor();
+        let actor_tx = holder_actor_handle.command_sender();
+        let (proxy_tx, mut proxy_rx) = mpsc::channel::<ChainCommand>(1000);
+        let (lookup_seen_tx, mut lookup_seen_rx) = mpsc::channel::<()>(4);
+        let (release_tx, mut release_rx) = mpsc::channel::<()>(1);
+        let proxy = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    command = proxy_rx.recv() => match command {
+                        Some(ChainCommand::ValidatorPeerId(owner, reply)) if owner == HELD => {
+                            held.push(reply);
+                            let _ = lookup_seen_tx.send(()).await;
+                        }
+                        Some(other) => {
+                            if actor_tx.send(other).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    Some(()) = release_rx.recv() => {
+                        for reply in held.drain(..) {
+                            let _ = reply.send(None);
+                        }
+                    }
+                }
+            }
+        });
+
+        let make_node = |chain: ChainHandle| {
+            let mut node =
+                Node::with_key(chain, identity::Keypair::generate_ed25519(), false, false)
+                    .expect("build node");
+            node.swarm
+                .listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("loopback tcp 0"))
+                .expect("listen");
+            node
+        };
+        async fn next_listen_addr(node: &mut Node) -> Multiaddr {
+            loop {
+                if let SwarmEvent::NewListenAddr { address, .. } =
+                    node.swarm.select_next_some().await
+                {
+                    return format!("{address}/p2p/{}", node.peer_id)
+                        .parse()
+                        .expect("full multiaddr");
+                }
+            }
+        }
+
+        let mut pusher = make_node(pusher_chain);
+        let mut holder = make_node(ChainHandle::new(proxy_tx));
+        let holder_addr = next_listen_addr(&mut holder).await;
+        let _ = next_listen_addr(&mut pusher).await;
+        let pusher_id = pusher.peer_id;
+        let holder_id = holder.peer_id;
+        pusher
+            .dial(&holder_addr.to_string())
+            .expect("dial the holder");
+        let pusher_pm = pusher.peer_manager.clone();
+        let holder_pm = holder.peer_manager.clone();
+        let pusher_client = pusher.get_client();
+        let pusher_task = tokio::spawn(async move { pusher.run().await });
+        let holder_task = tokio::spawn(async move { holder.run().await });
+
+        let handshaked = |pm: &Arc<Mutex<PeerManager>>, peer: &PeerId| {
+            pm.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_handshaked(peer)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !(handshaked(&pusher_pm, &holder_id) && handshaked(&holder_pm, &pusher_id)) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the two nodes never handshaked"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let request = |holder: [u8; 32]| BudCustodyRequest {
+            holder,
+            object: [9u8; 32],
+            segment: 0,
+            items: vec![VerifiedSymbolItem {
+                symbol: Symbol {
+                    segment: 0,
+                    esi: 0,
+                    data: vec![0u8; 8],
+                },
+                proof: CustodyProof {
+                    segment: 0,
+                    esi: 0,
+                    position: 0,
+                    sub_block: 0,
+                    bytes: [0u8; SUB_BLOCK],
+                    symbol_path: Vec::new(),
+                    root_path: Vec::new(),
+                    segment_root: [0u8; 32],
+                    segment_path: Vec::new(),
+                },
+            }],
+        };
+        let score = || {
+            pusher_pm
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_score(&holder_id)
+        };
+
+        // The first push waits on the holder; its caller gives up.
+        let abandoned_client = pusher_client.clone();
+        let abandoned = tokio::spawn(async move {
+            abandoned_client
+                .bud_push_custody(holder_id, request(HELD))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(30), lookup_seen_rx.recv())
+            .await
+            .expect("the holder never took up the push")
+            .expect("the proxy is running");
+        abandoned.abort();
+        assert!(abandoned.await.is_err(), "the abandoned caller was dropped");
+
+        // A later push clears the abandoned entry.
+        pusher_client
+            .bud_push_custody(holder_id, request(ANSWERED))
+            .await
+            .expect_err("the holder is not registered for this share");
+        let before = score();
+
+        // The holder now answers the abandoned push; a push behind it on the
+        // same connection marks when that answer has been read.
+        release_tx.send(()).await.expect("release the held lookup");
+        pusher_client
+            .bud_push_custody(holder_id, request(ANSWERED))
+            .await
+            .expect_err("the holder is not registered for this share");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert!(
+            score() >= before,
+            "a late answer to an abandoned push cost the holder {} points",
+            before - score()
+        );
+        assert!(
+            !pusher_pm
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_banned(&holder_id),
+            "the holder must not be banned"
+        );
+
+        pusher_task.abort();
+        holder_task.abort();
+        proxy.abort();
+        pusher_actor.abort();
+        holder_actor.abort();
     }
 }

@@ -46,8 +46,8 @@ leaving matters most exactly then.
 | Validator self-bond floor for accepting delegation | `min_stake` (1,000 BUD) | `RegistryParams::min_stake` |
 | Maximum commission | 200,000 ppm (20 percent), TESTNET-DEFAULT | `max_validator_commission_ppm` |
 | Maximum commission change per epoch | 10,000 ppm (one point), TESTNET-DEFAULT | `max_commission_change_ppm_per_epoch` |
-| Delegation unbonding | 100 epochs, TESTNET-DEFAULT | `delegation_unbonding_epochs` |
-| Positions and exits held in state | 100,000 each | `MAX_DELEGATIONS` |
+| Delegation unbonding | 1,152 epochs (48 hours), as the validator's own stake | `delegation_unbonding_epochs` |
+| Positions held in state | 100,000, and 200,000 together with the exits | `MAX_DELEGATIONS` |
 | Smallest new position | 100 base units, TESTNET-DEFAULT | `min_delegation_amount` |
 | Positions one validator may carry | 1,000, TESTNET-DEFAULT | `max_delegations_per_validator` |
 
@@ -67,6 +67,14 @@ positions a base unit at a time, recover the principal by undelegating, and
 leave every node paying the enlarged per-block work for the life of the
 chain.
 
+The principal comes back, so the fixed minimum alone let a tenth of a BUD take
+every place of a validator. Once half of a validator's places, or half of the
+shared table, is taken, a new position must hold at least 0.01 BUD, and four
+times more with every further sixteenth. A position of that size does not
+shrink below it either: it leaves whole. A part taken out of a position needs a
+row of its own among the exits and has the same least amount when they are
+crowded; a whole exit is never refused for want of room.
+
 ## 4. Rewards
 
 At every epoch boundary the reward pool pays each active, unjailed,
@@ -83,6 +91,8 @@ unslashed validator its stake-weighted share. For one validator:
    balance: `ClaimRewards { validator }` is what moves it to the account, so a
    delegator cannot be paid twice and the payout is an explicit, signed
    transaction. The debt is consensus state and sits in the delegation root.
+   Should the table of unclaimed rewards be full, the shares of a validator
+   without a place in it go to the balances directly.
 
 Nothing is minted. The pool pays from its own balance, and the supply
 invariant tests hold.
@@ -115,9 +125,10 @@ client refuses to sign when the node answers with a different chain id.
 
 | RPC | Returns |
 |---|---|
-| `bud_validatorProfile(address)` | Stake, self stake, delegated stake, delegator count, pending exits, commission, the epoch its current rate starts pricing and when it last changed, jail and slash record, missed checkpoints |
+| `bud_validatorProfile(address)` | Stake, self stake, delegated stake, delegator count, pending exits of delegators and of the validator itself, commission, the epoch its current rate starts pricing and when it last changed, jail and slash record, suspension and the epoch it ends, missed epochs, and the lane A key with its era |
+| `bud_workMemberProfile(address)` | A work-lane member's bond, its current and registered eras, committee seat, HCLE head, or its pending exit |
 | `bud_validatorList()` | Every validator's profile, in address order |
-| `bud_getValidatorDelegations(address)` | The positions and pending exits of one validator |
+| `bud_getValidatorDelegations(address)` | The positions and pending exits of one validator: the totals and counts of all, the first 1000 of each |
 
 The declared region and hardware tier fields are `null`: no transaction
 door records a declaration yet, and the profile does not invent one.

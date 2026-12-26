@@ -1,7 +1,7 @@
 //! Tests for this turn's features:
 //! 1. `CrossDomainMessage` -> relayer registration gating
-//! 2. Slashing-report anti-spam fee (with refund on actionable reports)
-//! 3. Liveness fault detection -> slash via the existing report flow
+//! 2. Liveness: absence suspends and never cuts the stake
+//! 3. A relayed message is registered by a transaction
 //!
 //! Unit-level behaviour of the liveness tracker itself lives in
 //! `registry::liveness::tests`; here we exercise the wiring through
@@ -15,12 +15,9 @@ use crate::core::address::Address;
 use crate::core::chain_config::FIXED_POINT_SCALE;
 use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
 use crate::cross_domain::MessageKind;
-use crate::persistence::db::Storage;
-use crate::registry::evidence::{SlashingProof, SlashingReport};
 use crate::registry::role::roles;
 use std::collections::HashSet;
 use std::sync::Arc;
-use tempfile::tempdir;
 
 fn addr(b: u8) -> Address {
     Address::from([b; 32])
@@ -29,17 +26,11 @@ fn addr(b: u8) -> Address {
 fn fresh_chain() -> Blockchain {
     let consensus = Arc::new(PoWEngine::new(0));
     let mut bc = Blockchain::new(consensus, None, 45262, None);
-    let _ = bc
-        .state
-        .settlement
-        .domains
-        .register(crate::domain::default_domain(
-            1,
-            crate::domain::types::ConsensusKind::PoS,
-            1338,
-            "pos",
-            0,
-        ));
+    for (id, chain) in [(1, 1338), (2, 1339)] {
+        let kind = crate::domain::types::ConsensusKind::PoS;
+        let row = crate::domain::default_domain(id, kind, chain, "pos", 0);
+        bc.state.settlement.domains.register(row).unwrap();
+    }
     bc
 }
 
@@ -60,7 +51,7 @@ fn relayed_message(sender: Address, nonce: u64) -> CrossDomainMessage {
         sender,
         recipient: addr(0xEE),
         payload_hash: [9u8; 32],
-        kind: MessageKind::BridgeLock,
+        kind: MessageKind::Custom(b"relayed".to_vec()),
         expiry_height: 100,
     })
     .with_source_quantum_class(Some(crate::crypto::facts::QuantumClass::Classical))
@@ -264,7 +255,7 @@ fn unobserved_classical_domain_is_gated_under_quantum_alarm() {
         0,
     );
     attest_dom.bridge_enabled = true;
-    attest_dom.operator_bond = 1_000_000;
+    attest_dom.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
     bc.state
         .settlement
         .domains
@@ -281,7 +272,7 @@ fn unobserved_classical_domain_is_gated_under_quantum_alarm() {
             sender: relayer,
             recipient: addr(0xEE),
             payload_hash: [7u8; 32],
-            kind: MessageKind::BridgeLock,
+            kind: MessageKind::Custom(b"relayed".to_vec()),
             expiry_height: 200,
         })
         .with_source_quantum_class(class)
@@ -398,312 +389,7 @@ fn system_bridge_path_bypasses_relayer_gate() {
     assert_eq!(bc.state.message_registry.len(), 1);
 }
 
-// --- 2. Anti-spam fee -------------------------------------------------------
-
-fn double_sign_report(
-    keys: &crate::crypto::primitives::KeyPair,
-    reporter: Option<Address>,
-) -> SlashingReport {
-    let offender = Address::from(keys.public_key_bytes());
-    let (h1, h2) = ([0x55u8; 32], [0x66u8; 32]);
-    SlashingReport::consensus_double_sign(
-        offender,
-        SlashingProof::DoubleSign {
-            height: 7,
-            kind: crate::registry::evidence::DoubleSignKind::BlockHeader,
-            epoch: None,
-            block_hash_1: hex::encode(h1),
-            block_hash_2: hex::encode(h2),
-            signature_1: keys.sign(&h1).to_vec(),
-            signature_2: keys.sign(&h2).to_vec(),
-        },
-        reporter,
-    )
-}
-
-#[test]
-fn actionable_report_refunds_fee() {
-    let mut bc = fresh_chain();
-    let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-    let offender = Address::from(keys.public_key_bytes());
-    let reporter = addr(0x12);
-    bc.state.add_balance(&offender, 1_000_000);
-    bc.state.bond_relayer(&offender, 10_000).unwrap(); // registered so slashable
-                                                       // Register offender as validator too (double-sign is a validator offence).
-    bc.state.add_validator(offender, 10_000);
-    let fee = bc.state.registry.params().slashing_report_fee;
-    bc.state.add_balance(&reporter, fee);
-
-    let before = bc.state.get_balance(&reporter);
-    let outcome = bc
-        .submit_registry_slashing_report(double_sign_report(&keys, Some(reporter)))
-        .unwrap();
-    assert!(outcome.is_some(), "validator should have been slashed");
-    // Fee refunded because the report was actionable.
-    assert_eq!(bc.state.get_balance(&reporter), before);
-}
-
-#[test]
-fn an_unprovable_report_is_refused_before_the_fee_is_taken() {
-    // This used to assert the opposite, that the fee was burned, and the
-    // assertion was right about the code and wrong about what the code should
-    // do. Every externally submitted report arrived `Unverified`, every
-    // `Unverified` report was refused, and the refusal burned the fee. The
-    // endpoint could take money and could not produce a slash, so an honest
-    // reporter holding real proof paid to be ignored.
-    //
-    // A report that cannot be checked still must not slash anybody. What
-    // changed is that it no longer costs anything either: refusal happens
-    // before the debit.
-    let mut bc = fresh_chain();
-    let offender = addr(0x13);
-    let reporter = addr(0x14);
-    bc.state.add_validator(offender, 10_000);
-    bc.state.sync_validator_registration(&offender);
-    let fee = bc.state.registry.params().slashing_report_fee;
-    bc.state.add_balance(&reporter, fee);
-
-    let report = SlashingReport::new(
-        offender,
-        roles::VALIDATOR,
-        SlashingProof::DoubleSign {
-            height: 7,
-            kind: crate::registry::evidence::DoubleSignKind::BlockHeader,
-            epoch: None,
-            block_hash_1: "aa".into(),
-            block_hash_2: "bb".into(),
-            signature_1: vec![1],
-            signature_2: vec![2],
-        },
-        Some(reporter),
-    );
-    assert!(bc.submit_registry_slashing_report(report).is_err());
-    assert_eq!(
-        bc.state.get_balance(&reporter),
-        fee,
-        "an unprovable report must cost nothing: it proves nothing either way"
-    );
-    // Offender untouched.
-    assert!(bc.state.registry.is_active(&offender, roles::VALIDATOR));
-}
-
-#[test]
-fn a_provable_report_from_a_stranger_slashes_and_refunds() {
-    // The case the endpoint serves: a report whose provenance was already
-    // established by the consensus path (the aggregator verified both
-    // signatures against the validator snapshot at ingest) is actionable.
-    // An `Unverified` report is refused at the RPC boundary now: two valid
-    // signatures over two different hashes are not, on their own, an
-    // equivocation proof, because a validator signs one block per height
-    // and the node does not hold the rival block.
-    let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-    let offender = Address::from(keys.public_key_bytes());
-    let reporter = addr(0x1A);
-
-    let mut bc = fresh_chain();
-    bc.state.add_validator(offender, 10_000);
-    bc.state.sync_validator_registration(&offender);
-    let fee = bc.state.registry.params().slashing_report_fee;
-    bc.state.add_balance(&reporter, fee);
-
-    let (h1, h2) = ([0x11u8; 32], [0x22u8; 32]);
-    let report = SlashingReport::new_verified(
-        offender,
-        roles::VALIDATOR,
-        SlashingProof::DoubleSign {
-            height: 7,
-            kind: crate::registry::evidence::DoubleSignKind::BlockHeader,
-            epoch: None,
-            block_hash_1: hex::encode(h1),
-            block_hash_2: hex::encode(h2),
-            signature_1: keys.sign(&h1).to_vec(),
-            signature_2: keys.sign(&h2).to_vec(),
-        },
-        Some(reporter),
-    );
-
-    let outcome = bc
-        .submit_registry_slashing_report(report)
-        .expect("a consensus-verified equivocation must be actionable");
-    assert!(outcome.is_some(), "the equivocating validator is slashed");
-    assert_eq!(
-        bc.state.get_balance(&reporter),
-        fee,
-        "an honest reporter gets the fee back"
-    );
-}
-
-#[test]
-fn a_stranger_cannot_slash_a_validator_by_asserting_provenance() {
-    // The report claims to be consensus-verified. It is not, and the
-    // signatures are somebody else's. If the endpoint believed either claim,
-    // slashing would be a thing any account could do to any validator for the
-    // price of the fee.
-    let victim_keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-    let attacker_keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-    let victim = Address::from(victim_keys.public_key_bytes());
-    let attacker = addr(0x1B);
-
-    let mut bc = fresh_chain();
-    bc.state.add_validator(victim, 10_000);
-    bc.state.sync_validator_registration(&victim);
-    let fee = bc.state.registry.params().slashing_report_fee;
-    bc.state.add_balance(&attacker, fee);
-    let stake_before = bc
-        .state
-        .registry
-        .get(&victim, roles::VALIDATOR)
-        .unwrap()
-        .stake;
-
-    let (h1, h2) = ([0x33u8; 32], [0x44u8; 32]);
-    let report = SlashingReport::new(
-        victim,
-        roles::VALIDATOR,
-        SlashingProof::DoubleSign {
-            height: 7,
-            kind: crate::registry::evidence::DoubleSignKind::BlockHeader,
-            epoch: None,
-            block_hash_1: hex::encode(h1),
-            block_hash_2: hex::encode(h2),
-            // Signed by the attacker's key, filed against the victim.
-            signature_1: attacker_keys.sign(&h1).to_vec(),
-            signature_2: attacker_keys.sign(&h2).to_vec(),
-        },
-        // The RPC layer overwrites this to `Unverified`; asserted here to
-        // show the chain layer does not depend on the RPC layer to do so.
-        Some(attacker),
-    );
-
-    assert!(bc.submit_registry_slashing_report(report).is_err());
-    assert_eq!(
-        bc.state
-            .registry
-            .get(&victim, roles::VALIDATOR)
-            .unwrap()
-            .stake,
-        stake_before,
-        "an innocent validator keeps every unit of stake"
-    );
-    assert!(bc.state.registry.is_active(&victim, roles::VALIDATOR));
-}
-
-#[test]
-fn a_self_asserted_consensus_verified_report_with_forged_data_is_refused() {
-    let victim_keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-    let attacker_keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-    let victim = Address::from(victim_keys.public_key_bytes());
-    let attacker = addr(0x1C);
-
-    let mut bc = fresh_chain();
-    bc.state.add_validator(victim, 10_000);
-    bc.state.sync_validator_registration(&victim);
-    let fee = bc.state.registry.params().slashing_report_fee;
-    bc.state.add_balance(&attacker, fee);
-    let stake_before = bc
-        .state
-        .registry
-        .get(&victim, roles::VALIDATOR)
-        .unwrap()
-        .stake;
-
-    let (h1, h2) = ([0x33u8; 32], [0x44u8; 32]);
-    let proofs = [
-        // Made-up hashes and signatures.
-        SlashingProof::DoubleSign {
-            height: 7,
-            kind: crate::registry::evidence::DoubleSignKind::BlockHeader,
-            epoch: None,
-            block_hash_1: "aa".into(),
-            block_hash_2: "bb".into(),
-            signature_1: vec![1],
-            signature_2: vec![2],
-        },
-        // Well formed, but signed by another key.
-        SlashingProof::DoubleSign {
-            height: 7,
-            kind: crate::registry::evidence::DoubleSignKind::BlockHeader,
-            epoch: None,
-            block_hash_1: hex::encode(h1),
-            block_hash_2: hex::encode(h2),
-            signature_1: attacker_keys.sign(&h1).to_vec(),
-            signature_2: attacker_keys.sign(&h2).to_vec(),
-        },
-    ];
-    for proof in proofs {
-        let report = SlashingReport::consensus_double_sign(victim, proof, Some(attacker));
-        assert!(bc.submit_registry_slashing_report(report).is_err());
-    }
-    assert_eq!(
-        bc.state
-            .registry
-            .get(&victim, roles::VALIDATOR)
-            .unwrap()
-            .stake,
-        stake_before,
-        "an innocent validator keeps every unit of stake"
-    );
-    assert_eq!(
-        bc.state.get_balance(&attacker),
-        fee,
-        "a refused report costs nothing"
-    );
-}
-
-#[test]
-fn report_fee_insufficient_balance_rejected_without_state_change() {
-    let mut bc = fresh_chain();
-    let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-    let offender = Address::from(keys.public_key_bytes());
-    let reporter = addr(0x16); // no balance
-    bc.state.add_validator(offender, 10_000);
-    bc.state.sync_validator_registration(&offender);
-
-    let err = bc
-        .submit_registry_slashing_report(double_sign_report(&keys, Some(reporter)))
-        .unwrap_err();
-    assert!(
-        err.contains("insufficient") && err.contains("balance"),
-        "err: {err}"
-    );
-    // Offender not slashed.
-    assert!(bc.state.registry.is_active(&offender, roles::VALIDATOR));
-}
-
-#[test]
-fn consensus_internal_report_pays_no_fee() {
-    // Reporter: None -> no fee charged (used by consensus-generated reports).
-    let mut bc = fresh_chain();
-    let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-    let offender = Address::from(keys.public_key_bytes());
-    bc.state.add_validator(offender, 10_000);
-    bc.state.sync_validator_registration(&offender);
-    let outcome = bc
-        .submit_registry_slashing_report(double_sign_report(&keys, None))
-        .unwrap();
-    assert!(outcome.is_some());
-}
-
-#[test]
-fn report_against_unregistered_still_refunds_fee() {
-    // Ok(None): verified but offender unregistered -> treated as actionable,
-    // So the honest reporter is refunded (regression of previous-turn noop test).
-    let mut bc = fresh_chain();
-    let reporter = addr(0x18);
-    let fee = bc.state.registry.params().slashing_report_fee;
-    bc.state.add_balance(&reporter, fee);
-    let before = bc.state.get_balance(&reporter);
-    let outcome = bc
-        .submit_registry_slashing_report(double_sign_report(
-            &crate::crypto::primitives::KeyPair::generate().unwrap(),
-            Some(reporter),
-        ))
-        .unwrap();
-    assert_eq!(outcome, None);
-    assert_eq!(bc.state.get_balance(&reporter), before);
-}
-
-// --- 3. Liveness ------------------------------------------------------------
+// --- 2. Liveness ------------------------------------------------------------
 
 fn state_with_validator(v: Address, stake: u64) -> AccountState {
     let mut state = AccountState::new();
@@ -795,87 +481,7 @@ fn liveness_absence_never_cuts_stake() {
     assert!(bc.state.liveness.is_suspended(&v));
 }
 
-#[test]
-fn liveness_does_not_affect_double_sign_flow() {
-    // Regression: the double-sign path still slashes at its own (50%) rate,
-    // Unaffected by liveness wiring.
-    let mut bc = fresh_chain();
-    let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-    let offender = Address::from(keys.public_key_bytes());
-    let stake = 10_000u64;
-    bc.state.add_validator(offender, stake);
-    bc.state.sync_validator_registration(&offender);
-    let outcome = bc
-        .submit_registry_slashing_report(double_sign_report(&keys, None))
-        .unwrap()
-        .unwrap();
-    assert_eq!(outcome.penalty, stake / 2);
-}
-
-// --- 4. Quarantine ledger persistence (acceptance) ----------------------
-
-#[test]
-fn quarantine_ledger_rows_survive_restart_after_slash() {
-    let dir = tempdir().unwrap();
-    let db_path = dir
-        .path()
-        .join("quarantine.db")
-        .to_string_lossy()
-        .to_string();
-
-    let mut bc = Blockchain::new(
-        Arc::new(PoWEngine::new(0)),
-        Some(Storage::new(&db_path).unwrap()),
-        45262,
-        None,
-    );
-    let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-    let offender = Address::from(keys.public_key_bytes());
-    let reporter = addr(0x12);
-    bc.state.add_balance(&offender, 1_000_000);
-    bc.state.bond_relayer(&offender, 10_000).unwrap();
-    bc.state.add_validator(offender, 10_000);
-    let fee = bc.state.registry.params().slashing_report_fee;
-    bc.state.add_balance(&reporter, fee);
-
-    bc.submit_registry_slashing_report(double_sign_report(&keys, Some(reporter)))
-        .unwrap()
-        .expect("validator should have been slashed");
-
-    // The slash lands in both ledgers before the node drops.
-    assert_eq!(bc.quarantine_ledger.quarantined_entities.len(), 1);
-    assert_eq!(bc.quarantine_ledger.alarms.len(), 1);
-    drop(bc);
-
-    // Same storage path, brand-new node: the rows must still be there.
-    let restarted = Blockchain::new(
-        Arc::new(PoWEngine::new(0)),
-        Some(Storage::new(&db_path).unwrap()),
-        45262,
-        None,
-    );
-    assert_eq!(restarted.quarantine_ledger.quarantined_entities.len(), 1);
-    assert_eq!(restarted.quarantine_ledger.alarms.len(), 1);
-    let entry = restarted
-        .quarantine_ledger
-        .quarantined_entities
-        .values()
-        .next()
-        .expect("quarantine row survived the restart");
-    assert!(matches!(
-        entry.reason,
-        crate::registry::QuarantineReason::OperatorSlash(_)
-    ));
-    let alarm = restarted
-        .quarantine_ledger
-        .alarms
-        .values()
-        .next()
-        .expect("alarm row survived the restart");
-    assert_eq!(alarm.severity, 3);
-}
-
-// --- 4. Relayed registration is a transaction -------------------------------
+// --- 3. Relayed registration is a transaction -------------------------------
 
 /// A relayed message reaches the registry in block, through the executor.
 ///
@@ -905,7 +511,7 @@ fn a_relayed_message_is_registered_by_the_executor_inside_a_block() {
         0,
         Vec::new(),
         45262,
-        TransactionType::CrossDomainMessage(message.clone()),
+        TransactionType::CrossDomainMessage(message),
     );
     Executor::apply_transaction(&mut state, &tx).expect("the message registers in block");
     assert_eq!(

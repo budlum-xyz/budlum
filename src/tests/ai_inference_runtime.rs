@@ -313,7 +313,7 @@ fn bonded_ai_operator_can_submit_result() {
         .expect("result must be recorded");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].verifier, operator);
-    assert!(state.ai_registry.get_outcome(&request.request_id).is_none());
+    assert!(!state.ai_registry.outcomes.contains_key(&request.request_id));
     assert_eq!(state.accounts.get(&operator).expect("account").nonce, 2);
     assert_eq!(state.get_balance(&operator), 0);
 }
@@ -626,14 +626,14 @@ fn finalized_ai_output_is_bridged_to_socialfi_nft() {
         "finalized output must be bridged as a requester-owned NFT"
     );
 
-    // Proof of the reverse direction (the Pollen bridge): the same output is
+    // Proof of the reverse direction (the data market bridge): the same output is
     // registered as a DataAsset, the manifest of its owner, readable through the
     // grant mechanism.
     let asset_id =
         crate::data_market::data_rights::DataAsset::derive_id(&requester, &cid, &commitment);
     assert!(
         state.marketplace.data_assets.contains_key(&asset_id),
-        "finalized output must be registered as a Pollen DataAsset"
+        "finalized output must be registered as a data market asset"
     );
 }
 
@@ -657,11 +657,15 @@ fn ai_model_register_charges_governance_fee_exactly() {
         DEFAULT_CHAIN_ID,
         TransactionType::AiModelRegister(spec.clone()),
     );
+    let burned_before = state.burned_total;
     Executor::apply_transaction(&mut state, &tx).expect("paid registration must apply");
 
     assert!(state.ai_registry.models.contains_key(&spec.model_id));
     // Exact cost: reg_fee plus tx.fee is deducted, and nothing else.
     assert_eq!(state.get_balance(&owner), 0);
+    // The fee is paid to no one, so it is recorded as destroyed. Otherwise
+    // it would leave the committed supply and reopen mint headroom.
+    assert_eq!(state.burned_total, burned_before + reg_fee);
 }
 
 #[test]
@@ -707,7 +711,7 @@ fn ai_model_register_below_fee_is_rejected_atomically() {
 // the gate works and that it is not vacuous.
 
 #[test]
-fn tavan_ilan_edilmeden_varsayilan_baseline() {
+fn an_undeclared_ceiling_defaults_to_baseline() {
     use crate::ai::registry::{AiRegistry, DEFAULT_OPERATOR_CEILING};
     use crate::ai_inference::effort::EffortTier;
 
@@ -718,7 +722,7 @@ fn tavan_ilan_edilmeden_varsayilan_baseline() {
 }
 
 #[test]
-fn stakesiz_operator_tavan_ilan_edemez() {
+fn an_operator_without_stake_cannot_declare_a_ceiling() {
     use crate::ai::registry::AiRegistry;
     use crate::ai_inference::effort::EffortTier;
 
@@ -800,7 +804,7 @@ fn a_request_is_not_refused_when_no_operator_is_present() {
 }
 
 #[test]
-fn tavan_state_root_a_girer() {
+fn the_declared_ceiling_enters_the_state_root() {
     use crate::ai::registry::{AiRegistry, MIN_VERIFIER_STAKE};
     use crate::ai_inference::effort::EffortTier;
 
@@ -821,7 +825,7 @@ fn tavan_state_root_a_girer() {
 }
 
 #[test]
-fn slash_tavani_da_kaldirir() {
+fn unseating_an_operator_also_drops_its_ceiling() {
     use crate::ai::registry::{AiRegistry, MIN_VERIFIER_STAKE};
     use crate::ai_inference::effort::EffortTier;
 
@@ -833,9 +837,9 @@ fn slash_tavani_da_kaldirir() {
         .unwrap();
     assert_eq!(reg.effort_ceiling(&operator), EffortTier::DEEPEST);
 
-    // Once the stake is fully withdrawn, the declaration falls with it.
-    reg.withdraw_verifier_stake(&operator, MIN_VERIFIER_STAKE, 0)
-        .unwrap();
+    // Once the bond starts to leave, the declaration falls with it.
+    reg.unseat_operator(&operator);
+    assert_eq!(reg.verifier_stake(&operator), 0);
     assert_eq!(reg.effort_ceiling(&operator), EffortTier::BASELINE);
 }
 
@@ -853,14 +857,35 @@ fn a_request_whose_own_clock_lies_is_refused_at_submission() {
     state.ai_registry.register_model(spec).expect("model");
     // Attacker-chosen clock: u64::MAX would push every derived deadline
     // (pruning, result window) to u64::MAX, i.e. permanent state for a
-    // one-time fee.
-    request.submitted_at_block = u64::MAX;
+    // one-time fee. A date a little further ahead than a wallet's clock can
+    // be is the same lie: it stretches both windows of the request.
+    for clock in [u64::MAX, 101] {
+        let mut lying = request.clone();
+        lying.submitted_at_block = clock;
+        lying.request_id = lying.calculate_id();
+        let err = state
+            .ai_registry
+            .submit_request(lying, 0)
+            .expect_err("a lying submitted_at_block must be refused");
+        assert!(err.contains("ahead of block 0"), "{err}");
+    }
+
+    // The model keeps a request open for 100 blocks, so a requester cannot
+    // hold the bond of whoever answers for longer than that.
+    request.submitted_at_block = 0;
+    request.deadline_block = 101;
     request.request_id = request.calculate_id();
     let err = state
         .ai_registry
+        .submit_request(request.clone(), 0)
+        .expect_err("a deadline past the model's window must be refused");
+    assert!(err.contains("past block 100"), "{err}");
+    request.deadline_block = 100;
+    request.request_id = request.calculate_id();
+    state
+        .ai_registry
         .submit_request(request, 0)
-        .expect_err("a lying submitted_at_block must be refused");
-    assert!(err.contains("outside the"), "{err}");
+        .expect("the model's own window is open");
 }
 
 #[test]
@@ -912,12 +937,20 @@ fn prune_does_not_refund_cancelled_or_reclaimed_requests() {
         .ai_registry
         .submit_request(request.clone(), 0)
         .expect("request");
+    // While the request is open its escrow counts as committed supply: it
+    // left the requester's balance and is in nobody else's.
+    assert_eq!(
+        state.ai_registry.total_escrowed_supply(),
+        u128::from(request.max_fee)
+    );
+    assert_eq!(state.total_bud_committed(), u128::from(request.max_fee));
 
     let (refunded_to, refunded_fee) = state
         .ai_registry
         .cancel_request(&request.request_id, &requester, 0)
         .expect("requester cancels before finalization");
     assert_eq!((refunded_to, refunded_fee), (requester, request.max_fee));
+    assert_eq!(state.ai_registry.total_escrowed_supply(), 0);
 
     let retention = crate::ai::registry::DISPUTE_WINDOW_BLOCKS;
     let past_retention = request.deadline_block + retention + 1;
@@ -936,5 +969,260 @@ fn unsigned_ai_inference_result_transaction_is_not_admitted() {
     assert!(
         !tx.verify(),
         "a result transaction without a valid outer signature must fail verification"
+    );
+}
+
+/// A bond transaction that declares `tenths` as the operator's ceiling.
+fn bond_with_ceiling(
+    operator: Address,
+    amount: u64,
+    fee: u64,
+    nonce: u64,
+    tenths: u16,
+) -> Transaction {
+    let mut tx = Transaction::new_ai_operator_bond(operator, amount, fee, nonce, DEFAULT_CHAIN_ID);
+    tx.data = tenths.to_le_bytes().to_vec();
+    tx
+}
+
+/// No transaction carried a ceiling, so every operator stood at the baseline
+/// for good and a request above it could never be answered.
+#[test]
+fn an_operator_declares_its_ceiling_with_its_bond_and_serves_it() {
+    use crate::ai_inference::effort::EffortTier;
+
+    let mut state = AccountState::new();
+    let operator = Address::from([0x71; 32]);
+    let requester = Address::from([0x72; 32]);
+    let bond_amount = state.required_ai_bond(DEFAULT_CHAIN_ID);
+    let fee = state.base_fee.max(1);
+    state.add_balance(&operator, bond_amount * 2 + fee * 2);
+
+    // A tier outside the ladder and a longer payload are refused whole.
+    let off_ladder = bond_with_ceiling(operator, bond_amount, fee, 0, 7);
+    assert!(Executor::apply_transaction(&mut state, &off_ladder).is_err());
+    let mut long = bond_with_ceiling(operator, bond_amount, fee, 0, 50);
+    long.data.push(0);
+    assert!(Executor::apply_transaction(&mut state, &long).is_err());
+    assert!(state.registry.get(&operator, roles::AI_OPERATOR).is_none());
+    assert!(state.ai_registry.is_empty());
+
+    let bond = bond_with_ceiling(operator, bond_amount, fee, 0, 50);
+    Executor::apply_transaction(&mut state, &bond).expect("a bond with a ceiling");
+    let deep = EffortTier::from_tenths(50).expect("5.0x is on the ladder");
+    assert_eq!(state.ai_registry.effort_ceiling(&operator), deep);
+    assert_eq!(state.ai_registry.verifier_stake(&operator), bond_amount);
+
+    let (spec, mut request) = model_and_request(requester);
+    state.ai_registry.register_model(spec).expect("model");
+    request.effort = deep;
+    request.request_id = request.calculate_id();
+    state
+        .ai_registry
+        .submit_request(request.clone(), 0)
+        .expect("a declared operator serves this tier");
+    let result = result_transaction(operator, request.request_id, fee);
+    Executor::apply_transaction(&mut state, &result).expect("and may answer it");
+
+    request.effort = EffortTier::DEEPEST;
+    request.request_id = request.calculate_id();
+    let refusal = state
+        .ai_registry
+        .submit_request(request, 0)
+        .expect_err("a tier nobody declared stays closed");
+    assert!(refusal.contains("unservable"), "{refusal}");
+}
+
+/// The inference registry kept an operator's stake after its bond was paid
+/// out: the row went on answering for the tiers the layer can serve, and a
+/// second bond was counted on top of it.
+#[test]
+fn an_operator_that_left_leaves_no_authority_behind() {
+    use crate::ai_inference::effort::EffortTier;
+
+    let mut state = AccountState::new();
+    let operator = Address::from([0x73; 32]);
+    let bond_amount = state.required_ai_bond(DEFAULT_CHAIN_ID);
+    let fee = state.base_fee.max(1);
+    state.add_balance(&operator, bond_amount + fee * 4);
+
+    let bond = bond_with_ceiling(operator, bond_amount, fee, 0, 20);
+    Executor::apply_transaction(&mut state, &bond).expect("bond");
+    assert!(state.ai_registry.is_verifier_authorized(&operator));
+    assert!(state
+        .ai_registry
+        .unservable_reason(EffortTier::DEEPEST)
+        .is_some());
+
+    let unbond = Transaction::new_ai_operator_unbond(operator, fee, 1, DEFAULT_CHAIN_ID);
+    Executor::apply_transaction(&mut state, &unbond).expect("begin unbond");
+    assert!(!state.ai_registry.is_verifier_authorized(&operator));
+    assert!(
+        state.ai_registry.is_empty(),
+        "no row may speak for a bond that is leaving"
+    );
+    assert!(
+        state
+            .ai_registry
+            .unservable_reason(EffortTier::DEEPEST)
+            .is_none(),
+        "with no operator left, a request waits for one instead of being refused"
+    );
+
+    state.epoch_index += state.registry.params().unbonding_epochs;
+    let withdraw = Transaction::new_ai_operator_withdraw(operator, fee, 2, DEFAULT_CHAIN_ID);
+    Executor::apply_transaction(&mut state, &withdraw).expect("withdraw");
+    let again = Transaction::new_ai_operator_bond(operator, bond_amount, fee, 3, DEFAULT_CHAIN_ID);
+    Executor::apply_transaction(&mut state, &again).expect("a second bond");
+    assert_eq!(state.ai_registry.verifier_stake(&operator), bond_amount);
+    assert_eq!(
+        state.ai_registry.effort_ceiling(&operator),
+        EffortTier::BASELINE,
+        "the ceiling of the first bond does not come back"
+    );
+}
+
+/// Slashing removed the record of the conflict and left the answer, so the
+/// slashed operator counted toward the quorum again and took a fee share.
+#[test]
+fn the_answer_of_a_slashed_operator_never_reaches_a_quorum() {
+    let mut state = AccountState::new();
+    let slashed = Address::from([0x74; 32]);
+    let honest = Address::from([0x75; 32]);
+    let requester = Address::from([0x76; 32]);
+    let bond_amount = state.required_ai_bond(DEFAULT_CHAIN_ID);
+    let fee = state.base_fee.max(1);
+    for operator in [slashed, honest] {
+        state.add_balance(&operator, bond_amount + fee * 5);
+        let bond =
+            Transaction::new_ai_operator_bond(operator, bond_amount, fee, 0, DEFAULT_CHAIN_ID);
+        Executor::apply_transaction(&mut state, &bond).expect("bond");
+    }
+    let (spec, request) = model_and_request(requester);
+    state.ai_registry.register_model(spec).expect("model");
+    let mut other = request.clone();
+    other.max_fee = 200;
+    other.request_id = other.calculate_id();
+    for open in [&request, &other] {
+        state
+            .ai_registry
+            .submit_request(open.clone(), 0)
+            .expect("request");
+    }
+
+    let answer = |state: &mut AccountState, who, id, body: &[u8], nonce| {
+        let tx = result_transaction_with_commitment(who, id, fee, body, nonce, nonce);
+        Executor::apply_transaction(state, &tx).expect("an answer or its evidence is recorded");
+    };
+    answer(&mut state, slashed, request.request_id, b"yes", 1);
+    answer(&mut state, slashed, other.request_id, b"yes", 2);
+    answer(&mut state, slashed, request.request_id, b"no", 3);
+
+    let penalty = state
+        .slash_ai_equivocator(&request.request_id, &slashed, 0)
+        .expect("the conflict is on chain");
+    assert_eq!(penalty, bond_amount);
+    assert!(state.ai_registry.results.is_empty());
+
+    // The model wants two. One honest answer is one, on both requests.
+    answer(&mut state, honest, request.request_id, b"yes", 1);
+    answer(&mut state, honest, other.request_id, b"yes", 2);
+    assert!(state.ai_registry.outcomes.is_empty());
+    assert_eq!(
+        state
+            .ai_registry
+            .try_finalize_with_proofs(&request.request_id, 1),
+        None
+    );
+    assert!(
+        state
+            .slash_ai_equivocator(&request.request_id, &slashed, 0)
+            .is_err(),
+        "one conflict is settled once"
+    );
+}
+
+/// A conflict that nobody paid to report was dropped at the end of its
+/// window, and the operator walked away with the whole bond.
+#[test]
+fn a_conflict_nobody_reported_burns_the_bond_as_its_window_closes() {
+    let mut state = AccountState::new();
+    let operator = Address::from([0x77; 32]);
+    let bond_amount = state.required_ai_bond(DEFAULT_CHAIN_ID);
+    let fee = state.base_fee.max(1);
+    state.add_balance(&operator, bond_amount + fee * 4);
+    let bond = Transaction::new_ai_operator_bond(operator, bond_amount, fee, 0, DEFAULT_CHAIN_ID);
+    Executor::apply_transaction(&mut state, &bond).expect("bond");
+    let (spec, request) = model_and_request(operator);
+    state.ai_registry.register_model(spec).expect("model");
+    state
+        .ai_registry
+        .submit_request(request.clone(), 0)
+        .expect("request");
+    for (body, nonce) in [(b"yes".as_slice(), 1), (b"no".as_slice(), 2)] {
+        let tx = result_transaction_with_commitment(
+            operator,
+            request.request_id,
+            fee,
+            body,
+            nonce,
+            nonce,
+        );
+        Executor::apply_transaction(&mut state, &tx).expect("recorded");
+    }
+
+    let window = crate::ai::registry::DISPUTE_WINDOW_BLOCKS;
+    let committed = state.total_bud_committed();
+    crate::chain::blockchain::Blockchain::apply_ai_registry_maintenance(&mut state, window - 1);
+    assert!(state.registry.is_active(&operator, roles::AI_OPERATOR));
+    assert_eq!(state.total_bud_committed(), committed);
+
+    crate::chain::blockchain::Blockchain::apply_ai_registry_maintenance(&mut state, window);
+    let left = state
+        .registry
+        .get(&operator, roles::AI_OPERATOR)
+        .expect("the registration stays auditable");
+    assert_eq!(left.stake, 0);
+    assert!(!state.registry.is_active(&operator, roles::AI_OPERATOR));
+    assert!(!state.ai_registry.is_verifier_authorized(&operator));
+    assert_eq!(state.burned_total, bond_amount);
+    assert!(state.ai_registry.equivocation_events.is_empty());
+}
+
+/// The answer travels in the result transaction. A requester that could still
+/// cancel read it, took the whole fee back and left the operator unpaid.
+#[test]
+fn a_request_with_an_answer_cannot_be_cancelled() {
+    let mut state = AccountState::new();
+    let operator = Address::from([0x78; 32]);
+    let requester = Address::from([0x79; 32]);
+    let bond_amount = state.required_ai_bond(DEFAULT_CHAIN_ID);
+    let fee = state.base_fee.max(1);
+    state.add_balance(&operator, bond_amount + fee * 2);
+    let bond = Transaction::new_ai_operator_bond(operator, bond_amount, fee, 0, DEFAULT_CHAIN_ID);
+    Executor::apply_transaction(&mut state, &bond).expect("bond");
+    let (spec, request) = model_and_request(requester);
+    state.ai_registry.register_model(spec).expect("model");
+    state
+        .ai_registry
+        .submit_request(request.clone(), 0)
+        .expect("request");
+    let result = result_transaction(operator, request.request_id, fee);
+    Executor::apply_transaction(&mut state, &result).expect("answer");
+
+    let refusal = state
+        .ai_registry
+        .cancel_request(&request.request_id, &requester, 1)
+        .expect_err("the answer is already public");
+    assert!(refusal.contains("already has an answer"), "{refusal}");
+    assert!(!state.ai_registry.is_cancelled(&request.request_id));
+
+    // Without agreement the deadline still returns the fee.
+    assert_eq!(
+        state
+            .ai_registry
+            .reclaim_fee(&request.request_id, request.deadline_block + 1)
+            .expect("no agreement by the deadline"),
+        (requester, request.max_fee)
     );
 }

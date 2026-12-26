@@ -7,7 +7,7 @@ Budlum, the Consensus of Consensuses.
 From SWIFT to mBridge, from Bitcoin to Ethereum, from PoW to PoA, every financial system, every blockchain and every consensus meets in a single provable ground.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
-[![Tests](https://img.shields.io/badge/tests-6281%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
+[![Tests](https://img.shields.io/badge/tests-6914%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Rust](https://img.shields.io/badge/rust-1.97.1-orange?logo=rust)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-blue)](LICENSE.md)
 
@@ -125,15 +125,17 @@ same way, each through its own adapter.
 | `final` | Both lanes signed the checkpoint (LDF certificate) | about 15 to 30 s |
 | grade | How many independent consensuses echoed that checkpoint: `dual` (LDF), `dual_family` (plus an echo from another family), `triple`, `triple_family` | BFT and PoA echoes about 15 to 30 s more; PoW after its confirmation depth |
 
-There is no single-lane "final". If lane B cannot lock, blocks are marked
-`provisional`: transactions keep flowing, finality pauses, and operations that
-need finality wait. When the lane returns, a catch-up lock closes the
-provisional stretch; a lane that stays silent loses weight until quorum
-returns.
+There is no single-lane "final". If a lane loses its quorum, transactions keep
+flowing, finality pauses until two thirds of the lane sign again, and operations
+that need finality wait. A block that none of its three lane B lock leaders
+locked is marked `provisional`; a catch-up lock closes that stretch when the
+lane returns. If lane A proposes nothing for a minute, the lock leaders propose
+in its place.
 
 Operations that create or release value, delete data or release keys take
-effect only at `final`. High-value releases to other chains also ask for an
-echo from a different consensus family.
+effect only at `final`. Releases of 100,000 BUD or more (a bridge unlock, a
+payment proof for another chain) also ask for an echo from a different
+consensus family; what leaves together is counted together.
 
 Every hour (1,200 blocks on testnet) a **deep lock** keeps the hash signatures
 of both lanes permanently, and each deep lock must be signed by more than a
@@ -187,6 +189,14 @@ flowchart TB
 
 Every block carries one `GlobalBlockHeader` (V12) whose module root commits
 to every module's state. Validator keys can live behind a PKCS#11 signer.
+
+BudZero proofs bind map entries, shielded notes and the 32-byte caller with
+the 256-bit `hash4` machine hash. Private witnesses are proven in the hiding
+class ([`budzero/bud-proof/src/hiding.rs`](budzero/bud-proof/src/hiding.rs)).
+A universal light proof records each domain's `UlpVerificationMode` (today
+every domain is hub-verified) and is proven under the post-quantum profile. <!-- claim:L-PROOF-03 -->
+Recursion ([`budzero/bud-proof/src/recursion/`](budzero/bud-proof/src/recursion))
+covers program executions; frame signatures still rest on bonded aggregators.
 
 On-chain AI inference is not verified end to end: what the AI layer checks
 today, and what it refuses to claim, is in

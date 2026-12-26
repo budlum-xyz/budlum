@@ -279,6 +279,14 @@ impl GlobalHeaderWindow {
         self.headers.values()
     }
 
+    /// Whether every header is filed under its own height, which the root
+    /// takes from the header.
+    pub(crate) fn filed_by_height(&self) -> bool {
+        self.headers
+            .iter()
+            .all(|(height, header)| header.global_height == *height)
+    }
+
     /// Append a header, dropping the oldest past the window.
     ///
     /// # Errors
@@ -424,18 +432,6 @@ impl GlobalBlockHeader {
     #[must_use]
     pub fn calculate_hash(&self) -> String {
         hex::encode(self.calculate_hash_bytes())
-    }
-
-    /// Classify the Phase-A proof status (`Proven`, `PendingProof`, or
-    /// `DelayExceeded` beyond `D = 8` blocks) of this global block header.
-    ///
-    /// Convenience: exposed for header proof-lag inspection callers.
-    #[must_use]
-    pub fn proof_status(&self) -> crate::cross_domain::external::phase_a_dual::RootProofStatus {
-        crate::cross_domain::external::phase_a_dual::classify_root_proof_status(
-            self.global_height,
-            self.proven_height,
-        )
     }
 }
 
@@ -583,7 +579,7 @@ mod tests {
             Err(HeaderChainError::Height { .. })
         ));
 
-        let mut bad = next.clone();
+        let mut bad = next;
         bad.version = 11;
         assert_eq!(
             bad.check_successor(Some(&first)),

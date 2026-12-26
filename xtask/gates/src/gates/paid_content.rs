@@ -1,20 +1,19 @@
-//! Pollen sells permission. B.U.D. serves bytes. They were built separately
-//! and nothing joined them, so the same object could be listed for sale here
-//! and fetched from storage by anyone who knew its content id, with the
-//! second path asking no questions.
+//! Pollen sells permission. B.U.D. serves bytes. An object listed for sale
+//! must not become free through a second path: declared public, published by
+//! an endpoint, or handed to an AI request.
 //!
 //! Ported from `scripts/check-paid-content-cannot-be-read-for-free.sh`.
 //!
 //! # What is checked
 //!
-//! 1. The read path refuses when no grant is presented (`GrantRequired` in
-//!    `authorize_read`).
+//! 1. An AI request that names an asset is refused without a live grant for
+//!    that asset and that requester (`validate_ai_read_ref`), and the executor
+//!    asks before it takes the request.
 //! 2. Protected content can never be declared public
 //!    (`ProtectedCannotBePublic` in `check_may_be_public`).
 //! 3. The binding is one-way: no `bindings.remove/clear/retain` and no
 //!    `fn unbind/unprotect/release_content`.
-//! 4. The registry offers `authorize_content_read` for the storage layer to
-//!    call, and `protected_content` is hashed into the registry root.
+//! 4. `protected_content` is hashed into the registry root.
 //! 5. The declaration path actually calls `check_content_may_be_public`.
 //! 6. Every RPC endpoint that publishes a shard id asks Pollen first.
 //! 7. The AI runtime cannot reach storage bytes except through Pollen.
@@ -264,9 +263,7 @@ fn ai_storage_reach(dir: &Path) -> Vec<String> {
         }
         // A mention in a comment does not make the file go through Pollen.
         let lower = strip_line_comments(&text).to_lowercase();
-        let mentions_pollen = lower.contains("pollen")
-            || lower.contains("data_market")
-            || lower.contains("authorize_content_read");
+        let mentions_pollen = lower.contains("pollen") || lower.contains("data_market");
         if mentions_pollen {
             continue;
         }
@@ -292,17 +289,29 @@ fn gateway_guard_calls(text: &str) -> usize {
 /// must call the guard, and the guard must consult Pollen.
 const GATEWAY_MIN_GUARD_CALLS: usize = 1;
 
-/// `grep -c 'check_content_may_be_public'` over the file with comments
-/// stripped; `0` when the file is absent.
-fn declaration_call_count(door: &Path) -> usize {
+/// Lines that call `name` in the file with comments stripped; `0` when the
+/// file is absent.
+fn call_count(door: &Path, name: &str) -> usize {
     let Ok(text) = std::fs::read_to_string(door) else {
         return 0;
     };
     let stripped = strip_line_comments(&text);
-    stripped
-        .lines()
-        .filter(|l| l.contains("check_content_may_be_public"))
-        .count()
+    stripped.lines().filter(|l| l.contains(name)).count()
+}
+
+/// What `validate_ai_read_ref` has to check of the grant a request names.
+const GRANT_CHECKS: &[&str] = &[
+    "AccessGrant not found",
+    "grant.asset_id != reference.asset_id",
+    "!grant.is_active_for(requester, current_block)",
+];
+
+/// The first of [`GRANT_CHECKS`] the AI read path leaves out, if any.
+fn missing_grant_check(offers_src: &str) -> Option<&'static str> {
+    GRANT_CHECKS
+        .iter()
+        .copied()
+        .find(|check| count_in_range(offers_src, "fn validate_ai_read_ref", "    }", check) == 0)
 }
 
 /// A binding must never be removable.
@@ -355,10 +364,10 @@ fn check_rpc_endpoints(root: &Path) -> Result<(), String> {
 
 /// # Errors
 ///
-/// A fail-open read path, protected content that can be declared public, a
-/// removable binding, a registry that offers no authorisation or hides the
-/// map from its root, an uncalled refusal, an unguarded shard-id endpoint,
-/// or an AI path reaching storage directly.
+/// An AI read that needs no live grant, protected content that can be declared
+/// public, a removable binding, a registry that hides the map from its root,
+/// an uncalled refusal, an unguarded shard-id endpoint, or an AI path reaching
+/// storage directly.
 pub fn run(root: &Path) -> Result<String, String> {
     let gate = root.join("src/data_market/content_gate.rs");
     let offers = root.join("src/data_market/offers.rs");
@@ -378,11 +387,12 @@ pub fn run(root: &Path) -> Result<String, String> {
             .map_err(|e| format!("FAIL: cannot read {}: {e}", offers.display()))?,
     );
 
-    // 1. The authorisation path refuses when no grant is presented.
-    if count_in_range(&gate_src, "fn authorize_read", "    }", "GrantRequired") == 0 {
-        return Err(String::from(
-            "FAIL: authorize_read does not refuse a missing grant: paid content is \
-             readable for free",
+    // 1. An AI request reads an asset with a live grant for that asset and
+    //    that requester, and the executor asks.
+    if let Some(missing) = missing_grant_check(&offers_src) {
+        return Err(format!(
+            "FAIL: validate_ai_read_ref does not check `{missing}`: an AI request \
+             reads paid content without a live grant for it"
         ));
     }
 
@@ -403,19 +413,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     // 3. No unbind.
     check_no_unbind(&gate_src)?;
 
-    // 4. The registry offers the read authorisation and hashes the binding
-    //    map into its root.
-    if offers_src
-        .lines()
-        .filter(|l| l.contains("pub fn authorize_content_read"))
-        .count()
-        == 0
-    {
-        return Err(String::from(
-            "FAIL: MarketplaceRegistry exposes no authorize_content_read for the \
-             storage layer to call",
-        ));
-    }
+    // 4. The registry hashes the binding map into its root.
     if count_in_range(&offers_src, "pub fn root(", "    }", "protected_content") == 0 {
         return Err(String::from(
             "FAIL: protected_content is not hashed into the registry root",
@@ -425,7 +423,13 @@ pub fn run(root: &Path) -> Result<String, String> {
     // 5. The declaration path actually calls the refusal. Registration is the
     //    in-block B.U.D. `RegisterObject` door in the executor.
     let door = root.join("src/execution/executor.rs");
-    if declaration_call_count(&door) == 0 {
+    if call_count(&door, "validate_ai_read_ref(") == 0 {
+        return Err(String::from(
+            "FAIL: nothing in the executor calls validate_ai_read_ref: an AI request \
+             names paid content and nobody asks for its grant",
+        ));
+    }
+    if call_count(&door, "check_content_may_be_public") == 0 {
         return Err(String::from(
             "FAIL: nothing calls check_content_may_be_public on the declaration \
              path: paid content can register as plaintext and be deduplicated, \
@@ -474,11 +478,11 @@ pub fn run(root: &Path) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Self-test: the sixteen canaries of the shell version.
+// Self-test: the canaries.
 // ---------------------------------------------------------------------------
 
-const C1: &str = "    pub fn authorize_read(&self, id: &ContentId, g: Option<AssetId>) -> Result<(), E> {\n        Ok(())\n    }\n";
-const C2: &str = "    pub fn authorize_read(&self, id: &ContentId, g: Option<AssetId>) -> Result<(), E> {\n        let Some(required) = self.asset_for(id) else { return Ok(()); };\n        match g {\n            None => Err(ContentGateError::GrantRequired { manifest_id: *id, asset_id: required }),\n            Some(_) => Ok(()),\n        }\n    }\n";
+const C1: &str = "    pub fn validate_ai_read_ref(&self, r: &[u8], requester: &Address, current_block: u64) -> Result<Option<GrantId>, String> {\n        Ok(None)\n    }\n";
+const C2: &str = "    pub fn validate_ai_read_ref(&self, r: &[u8], requester: &Address, current_block: u64) -> Result<Option<GrantId>, String> {\n        let grant = self.access_grants.get(&reference.grant_id).ok_or(\"AccessGrant not found\")?;\n        if grant.asset_id != reference.asset_id { return Err(e); }\n        if !grant.is_active_for(requester, current_block) { return Err(e); }\n        Ok(Some(reference.grant_id))\n    }\n";
 const C3: &str = "    pub fn check_may_be_public(&self, id: &ContentId) -> Result<(), E> {\n        Ok(())\n    }\n";
 const C4: &str =
     "    pub fn unbind(&mut self, id: &ContentId) {\n        self.bindings.remove(id);\n    }\n";
@@ -497,7 +501,7 @@ const C14: &str = "    fn header_to_json(h: &Header) -> Value {\n        json!({
 /// A serialiser the gate cannot find: it assumes the worst, it does not go quiet.
 const C15: &str = "    async fn unknown_helper(&self, id: String) -> Result<Value, E> {\n        Ok(Self::mystery_to_json(&x))\n    }\n";
 const AI_REACH: &str = "    let record = chain.bud_object_record(key).await;\n";
-const AI_MEDIATED: &str = "    let ok = pollen.authorize_content_read(&id, &who, grant, block)?;\n    let record = chain.bud_object_record(key).await;\n";
+const AI_MEDIATED: &str = "    let ok = pollen.validate_ai_read_ref(&input_ref, &who, block)?;\n    let record = chain.bud_object_record(key).await;\n";
 const AI_CLEAN: &str = "    let out = model.infer(&request.input_ref);\n";
 const AI_VM_AND_TYPES: &str = "use bud_isa::{Instruction, Opcode};\nuse crate::bud::seal::SealedObjectManifest;\n    let mut vm = bud_vm::Vm::with_gas_limit(64, 10_000);\n    validate_gas_budget(&spec, 1024)?;\n";
 const AI_VIEW: &str =
@@ -526,17 +530,25 @@ fn expect_bool(cond: bool, label: &str, canaries: &mut usize) -> Result<(), Stri
 }
 
 fn canaries_strings(canaries: &mut usize) -> Result<(), String> {
-    // 1. A fail-open authorize_read is caught.
+    // 1. An AI read that asks for no grant is caught, and so is one that takes
+    //    a grant for another asset or of another requester.
     expect_bool(
-        count_in_range(C1, "fn authorize_read", "    }", "GrantRequired") == 0,
-        "a fail-open authorize_read was not detected",
+        missing_grant_check(C1).is_some(),
+        "an AI read without a grant was not detected",
         canaries,
     )?;
+    for check in GRANT_CHECKS {
+        expect_bool(
+            missing_grant_check(&C2.replace(check, "true")) == Some(*check),
+            "an AI read that skips one of the grant checks was not detected",
+            canaries,
+        )?;
+    }
 
     // 2. An honest one passes, so the check is not rejecting everything.
     expect_bool(
-        count_in_range(C2, "fn authorize_read", "    }", "GrantRequired") != 0,
-        "an honest authorize_read must pass",
+        missing_grant_check(C2).is_none(),
+        "an honest AI read must pass",
         canaries,
     )?;
 
@@ -685,7 +697,7 @@ fn canaries_files(canaries: &mut usize) -> Result<(), String> {
 
     // 15. The refusal exists but nothing on the declaration path calls it.
     let dir = temp_file("", "uncalled.rs", UNCALLED)?;
-    let count = declaration_call_count(&dir.join("uncalled.rs"));
+    let count = call_count(&dir.join("uncalled.rs"), "check_content_may_be_public");
     let _ = std::fs::remove_dir_all(&dir);
     expect_bool(
         count == 0,
@@ -695,7 +707,7 @@ fn canaries_files(canaries: &mut usize) -> Result<(), String> {
 
     // 16. The healthy shape must pass.
     let dir = temp_file("", "called.rs", CALLED)?;
-    let count = declaration_call_count(&dir.join("called.rs"));
+    let count = call_count(&dir.join("called.rs"), "check_content_may_be_public");
     let _ = std::fs::remove_dir_all(&dir);
     expect_bool(
         count != 0,
@@ -743,10 +755,9 @@ mod tests {
 
     #[test]
     fn a_comment_does_not_satisfy_a_range_count() {
-        let src =
-            strip_line_comments("fn authorize_read() {\n    // GrantRequired\n    ok\n    }\n");
+        let src = strip_line_comments("fn root() {\n    // protected_content\n    ok\n    }\n");
         assert_eq!(
-            count_in_range(&src, "fn authorize_read", "    }", "GrantRequired"),
+            count_in_range(&src, "fn root(", "    }", "protected_content"),
             0
         );
     }

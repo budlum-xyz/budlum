@@ -119,7 +119,7 @@ fn registry_leaves_commit_spec_fields_and_qos_is_overflow_safe() {
 
     let mut weights_a = base.clone();
     weights_a.execution_weights_digest = Some([1u8; 32]);
-    let mut weights_b = base.clone();
+    let mut weights_b = base;
     weights_b.execution_weights_digest = Some([2u8; 32]);
     assert_ne!(base_leaf, weights_a.calculate_leaf());
     assert_ne!(weights_a.calculate_leaf(), weights_b.calculate_leaf());
@@ -151,6 +151,7 @@ fn execution_proof_binds_commitments_and_weights() {
         gas_used: 1,
         weights_digest: Some([7u8; 32]),
         public_inputs: None,
+        model_weights: None,
     };
     let check = |p: &AiExecutionProof| {
         crate::ai::execution::verify_execution_proof_structural_with_model(
@@ -248,6 +249,7 @@ fn attach_after_cancel_is_refused() {
         gas_used: 1,
         weights_digest: None,
         public_inputs: None,
+        model_weights: None,
     };
     let err = state
         .ai_registry
@@ -272,7 +274,7 @@ fn bns_default_cost_and_expiry_overflow_are_safe() {
 }
 
 /// Admission refuses a request without a perception
-/// declaration and one whose declaration names another asset than the Pollen
+/// declaration and one whose declaration names another asset than the data market
 /// reference; a result must commit canonically to its output bytes.
 #[test]
 fn admission_requires_matching_perception() {

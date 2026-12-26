@@ -8,6 +8,7 @@ use crate::network::node::NodeClient;
 use crate::rpc::compat::aptos::{self, AptosGateway};
 use crate::rpc::compat::ethereum::opening as ethereum;
 use crate::rpc::compat::solana;
+use crate::rpc::connection::{Clients, Deadline, HttpConnection, CALL_LIMIT};
 use bincode;
 use futures::future::BoxFuture;
 use hex;
@@ -32,8 +33,17 @@ const MAX_TRACKED_RPC_CLIENTS: usize = 10_000;
 
 /// The most members one `bud_sendTxBundle` call admits.
 const MAX_BUNDLE_TXS: usize = 16;
+/// The most governance proposals one `bud_getProposals` answer carries; a
+/// reader pages back with `before_id`.
+const MAX_PROPOSALS_PER_READ: usize = 100;
 
 /// Retrieval challenges establish only that an operator responded for the
+/// The largest JSON-RPC answer: the largest paid decode in hex, and room for
+/// its envelope. Under the library's 10 MiB a paid read of more than 5 MiB
+/// spent its receipt and answered an oversized-response error.
+const MAX_RPC_RESPONSE_BYTES: u32 =
+    2 * crate::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u32 + 64 * 1024;
+
 /// Upper bound accepted for `max_request_body_size`. A limit large enough to
 /// Exhaust node memory is not a limit; anything above this is treated as a
 /// Misconfiguration rather than silently honoured.
@@ -184,6 +194,8 @@ struct RpcSecurityLayer {
     metrics: Option<Arc<crate::core::metrics::Metrics>>,
     mode: RpcMode,
     remote_addr: Option<SocketAddr>,
+    clients: Arc<Clients>,
+    connection: Option<Arc<HttpConnection>>,
 }
 
 impl RpcSecurityLayer {
@@ -199,12 +211,22 @@ impl RpcSecurityLayer {
             metrics,
             mode,
             remote_addr: None,
+            clients: Arc::new(Clients::default()),
+            connection: None,
         }
     }
 
-    const fn for_remote_addr(mut self, remote_addr: SocketAddr) -> Self {
-        self.remote_addr = Some(remote_addr);
-        self
+    /// The layer of one accepted connection, and that connection.
+    fn for_remote_addr(mut self, remote_addr: SocketAddr) -> (Self, Arc<HttpConnection>) {
+        let connection = HttpConnection::new(self.clients.clone());
+        // A dual-stack listener sees an IPv4 peer as `::ffff:a.b.c.d`; the
+        // allow list and the proxy list name it `a.b.c.d`.
+        self.remote_addr = Some(SocketAddr::new(
+            remote_addr.ip().to_canonical(),
+            remote_addr.port(),
+        ));
+        self.connection = Some(connection.clone());
+        (self, connection)
     }
 }
 
@@ -220,6 +242,7 @@ impl<S> Layer<S> for RpcSecurityLayer {
             metrics: self.metrics.clone(),
             mode: self.mode.clone(),
             remote_addr: self.remote_addr,
+            connection: self.connection.clone(),
         }
     }
 }
@@ -233,6 +256,7 @@ struct RpcSecurityService<S> {
     metrics: Option<Arc<crate::core::metrics::Metrics>>,
     mode: RpcMode,
     remote_addr: Option<SocketAddr>,
+    connection: Option<Arc<HttpConnection>>,
 }
 
 impl<S, B> Service<HttpRequest<B>> for RpcSecurityService<S>
@@ -293,7 +317,12 @@ where
         } else {
             &self.per_ip_rates
         };
-        if !is_per_ip_rate_limited(&self.config, rate_bucket, client_ip) {
+        let within_rate = is_per_ip_rate_limited(&self.config, rate_bucket, client_ip);
+        let call = match &self.connection {
+            Some(connection) if within_rate && authed => connection.begin(client_ip).map(Some),
+            _ => Some(None),
+        };
+        let (true, Some(call)) = (within_rate, call) else {
             if let Some(ref m) = self.metrics {
                 m.rpc_rate_limited_total.inc();
             }
@@ -305,7 +334,7 @@ where
                 }
                 Ok(response)
             });
-        }
+        };
 
         if !authed {
             return Box::pin(async move {
@@ -324,8 +353,23 @@ where
         let start = std::time::Instant::now();
         let metrics = self.metrics.clone();
         let mut inner = self.inner.clone();
+        let operator = self.mode == RpcMode::Operator;
         Box::pin(async move {
-            let mut result = inner.call(req).await;
+            let _call = call;
+            let answer = inner.call(req);
+            let mut result = if operator {
+                answer.await
+            } else {
+                // A body that does not end and a call that does not end look
+                // the same from here.
+                match tokio::time::timeout(CALL_LIMIT, answer).await {
+                    Ok(result) => result,
+                    Err(_) => Ok(text_response(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "The request took too long",
+                    )),
+                }
+            };
             // Without the headers a browser withholds even a successful body
             // from JavaScript; the allow decision only counts if it is visible
             // on the response.
@@ -377,27 +421,64 @@ pub const fn rate_limit_bucket_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The site a client address belongs to: the IPv6 `/48`, which is what one
+/// customer or one free tunnel is handed and holds 65,536 [client
+/// buckets](rate_limit_bucket_key). A limit that others share needs a bound
+/// per site as well. An IPv4 address is its own site.
+///
+/// The last segment is set, so a site is never equal to the bucket of the
+/// first `/64` inside it and both can key one table.
+#[must_use]
+pub const fn site_bucket_key(ip: IpAddr) -> IpAddr {
+    match rate_limit_bucket_key(ip) {
+        IpAddr::V6(v6) if !v6.is_loopback() && !v6.is_unspecified() => {
+            let seg = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(
+                seg[0], seg[1], seg[2], 0, 0, 0, 0, 48,
+            ))
+        }
+        other => other,
+    }
+}
+
+/// How many times one client's requests per minute an IPv6 site may make.
+const SITE_RATE_FACTOR: u64 = 16;
+
+/// The part of a listener's connections one IPv6 site may hold: a quarter.
+const SITE_CONNECTION_SHARE: usize = 4;
+
+/// How many connections one listener holds: in all, for one client address and
+/// for one IPv6 site. The RPC listeners, the gateway, the faucet and the
+/// indexer each keep one.
+///
+/// A loopback peer and a proxy the operator names count against the total
+/// only: every client behind the proxy arrives on its address, so a ceiling
+/// there let one of them take all of it and shut the others out. The limits
+/// kept by the forwarded client address apply to those clients.
 #[derive(Clone)]
-struct ListenerConnectionLimiter {
+pub struct ListenerConnectionLimiter {
     total: Arc<tokio::sync::Semaphore>,
     per_source: Arc<Mutex<HashMap<IpAddr, usize>>>,
     max_per_source: usize,
+    max_per_site: usize,
+    proxies: Arc<[IpAddr]>,
 }
 
-struct ListenerConnectionPermit {
+/// One admitted connection, until it is dropped.
+pub struct ListenerConnectionPermit {
     _total: tokio::sync::OwnedSemaphorePermit,
-    source_bucket: Option<IpAddr>,
+    held: Vec<IpAddr>,
     per_source: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 impl Drop for ListenerConnectionPermit {
     fn drop(&mut self) {
-        if let Some(bucket) = self.source_bucket {
-            if let Ok(mut counts) = self.per_source.lock() {
-                if let Some(count) = counts.get_mut(&bucket) {
+        if let Ok(mut counts) = self.per_source.lock() {
+            for bucket in &self.held {
+                if let Some(count) = counts.get_mut(bucket) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
-                        counts.remove(&bucket);
+                        counts.remove(bucket);
                     }
                 }
             }
@@ -406,34 +487,52 @@ impl Drop for ListenerConnectionPermit {
 }
 
 impl ListenerConnectionLimiter {
-    fn new(max_total: usize, max_per_source: usize) -> Self {
+    #[must_use]
+    pub fn new(
+        max_total: usize,
+        max_per_source: usize,
+        proxies: impl IntoIterator<Item = IpAddr>,
+    ) -> Self {
+        let max_per_source = max_per_source.max(1);
         Self {
             total: Arc::new(tokio::sync::Semaphore::new(max_total)),
             per_source: Arc::new(Mutex::new(HashMap::new())),
-            max_per_source: max_per_source.max(1),
+            max_per_source,
+            max_per_site: (max_total / SITE_CONNECTION_SHARE).max(max_per_source),
+            proxies: proxies.into_iter().map(|ip| ip.to_canonical()).collect(),
         }
     }
 
-    fn try_acquire(&self, remote_ip: IpAddr) -> Option<ListenerConnectionPermit> {
+    /// Admit one connection from `remote_ip`; `None` when a ceiling is reached.
+    #[must_use]
+    pub fn try_acquire(&self, remote_ip: IpAddr) -> Option<ListenerConnectionPermit> {
         let total = self.total.clone().try_acquire_owned().ok()?;
         let normalized = rate_limit_bucket_key(remote_ip);
-        if normalized.is_loopback() {
+        if normalized.is_loopback() || self.proxies.contains(&remote_ip.to_canonical()) {
             return Some(ListenerConnectionPermit {
                 _total: total,
-                source_bucket: None,
+                held: Vec::new(),
                 per_source: self.per_source.clone(),
             });
         }
         let mut counts = self.per_source.lock().ok()?;
-        let current = counts.get(&normalized).copied().unwrap_or(0);
-        if current >= self.max_per_source {
+        let mut held = vec![normalized];
+        let site = site_bucket_key(remote_ip);
+        if site != normalized {
+            held.push(site);
+        }
+        let open = |bucket: &IpAddr| counts.get(bucket).copied().unwrap_or(0);
+        if open(&normalized) >= self.max_per_source || open(&site) >= self.max_per_site {
             return None;
         }
-        counts.insert(normalized, current.saturating_add(1));
+        for bucket in &held {
+            let count = counts.entry(*bucket).or_default();
+            *count = count.saturating_add(1);
+        }
         drop(counts);
         Some(ListenerConnectionPermit {
             _total: total,
-            source_bucket: Some(normalized),
+            held,
             per_source: self.per_source.clone(),
         })
     }
@@ -454,13 +553,15 @@ struct WsFrameGateStream<IO> {
     last_refill: Instant,
     window: VecDeque<Instant>,
     pace_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    deadline: Deadline,
 }
 
 impl<IO> WsFrameGateStream<IO> {
-    fn new(inner: IO) -> Self {
+    fn new(inner: IO, connection: Arc<HttpConnection>) -> Self {
         Self {
             inner,
             upgraded: false,
+            deadline: Deadline::new(connection),
             hdr_buf: [0u8; 14],
             hdr_len: 0,
             frame_payload_left: 0,
@@ -511,7 +612,18 @@ impl<IO: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WsFrameGateStrea
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = &mut *self;
-        if !this.upgraded || buf.remaining() == 0 {
+        if !this.upgraded {
+            let before = buf.filled().len();
+            let read = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+            if read.is_pending() {
+                return this.deadline.poll_over(cx).map(Err);
+            }
+            if buf.filled().len() > before {
+                this.deadline.read();
+            }
+            return read;
+        }
+        if buf.remaining() == 0 {
             return std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
         }
         if let Some(sleep) = this.pace_sleep.as_mut() {
@@ -608,14 +720,27 @@ impl<IO: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WsFrameGateStr
         if !self.upgraded && buf.starts_with(b"HTTP/1.1 101 ") {
             self.upgraded = true;
         }
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        let this = &mut *self;
+        let written = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if this.upgraded {
+            return written;
+        }
+        this.deadline.writes();
+        if written.is_pending() {
+            return this.deadline.poll_over(cx).map(Err);
+        }
+        written
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        let flushed = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        if !self.upgraded && flushed.is_ready() {
+            self.deadline.wrote();
+        }
+        flushed
     }
 
     fn poll_shutdown(
@@ -635,6 +760,7 @@ async fn serve_tls_connection<S, B, P>(
     service: S,
     stopped: impl std::future::Future<Output = ()>,
     _permit: P,
+    connection: Arc<HttpConnection>,
 ) where
     P: Send + 'static,
     S: tower::Service<HttpRequest<hyper::body::Incoming>, Response = hyper::Response<B>>
@@ -650,7 +776,7 @@ async fn serve_tls_connection<S, B, P>(
     let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket));
     match handshake.await {
         Ok(Ok(stream)) => {
-            let gated = WsFrameGateStream::new(stream);
+            let gated = WsFrameGateStream::new(stream, connection);
             let _ = jsonrpsee::server::serve_with_graceful_shutdown(gated, service, stopped).await;
         }
         Ok(Err(error)) => {
@@ -670,6 +796,7 @@ async fn serve_plain_connection<S, B, P>(
     service: S,
     stopped: impl std::future::Future<Output = ()>,
     _permit: P,
+    connection: Arc<HttpConnection>,
 ) where
     P: Send + 'static,
     S: tower::Service<HttpRequest<hyper::body::Incoming>, Response = hyper::Response<B>>
@@ -682,7 +809,7 @@ async fn serve_plain_connection<S, B, P>(
     B: hyper::body::Body<Data = hyper::body::Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let gated = WsFrameGateStream::new(socket);
+    let gated = WsFrameGateStream::new(socket, connection);
     let _ = jsonrpsee::server::serve_with_graceful_shutdown(gated, service, stopped).await;
 }
 
@@ -761,6 +888,25 @@ pub struct RpcServer {
     aptos_upstream: Option<String>,
 }
 
+/// Bind `addr` for `what`. A public node opens three listeners, two of them
+/// at addresses nobody configured, so a failure names the one it is about and
+/// the variable that moves it.
+async fn bind_listener(
+    what: &str,
+    addr: &str,
+    moved_by: Option<&str>,
+) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        let hint = moved_by.map_or_else(String::new, |variable| {
+            format!("; {variable} names another address, or `none`")
+        });
+        std::io::Error::new(
+            e.kind(),
+            format!("the {what} listener cannot bind {addr}: {e}{hint}"),
+        )
+    })
+}
+
 /// One dedicated, loopback-only Aptos HTTP listener. It reuses the RPC
 /// admission layer and TLS acceptor, but it has no JSON-RPC dispatcher.
 struct AptosListener {
@@ -774,14 +920,18 @@ struct AptosListener {
 
 impl AptosListener {
     async fn start(self) -> Result<SocketAddr, Box<dyn std::error::Error + Send + Sync>> {
-        let listener = tokio::net::TcpListener::bind(self.addr.clone()).await?;
+        let listener =
+            bind_listener("Aptos REST", &self.addr, Some("BUDLUM_APTOS_LISTENER")).await?;
         let local_addr = listener.local_addr()?;
         let connection_limit = self
             .security
             .max_connections
             .unwrap_or(RPC_CONNECTION_LIMIT_CEILING) as usize;
-        let connections =
-            ListenerConnectionLimiter::new(connection_limit, MAX_CONNECTIONS_PER_SOURCE);
+        let connections = ListenerConnectionLimiter::new(
+            connection_limit,
+            MAX_CONNECTIONS_PER_SOURCE,
+            named_proxies(&self.security),
+        );
         let security = RpcSecurityLayer::new(self.security, self.metrics, RpcMode::Public);
         let tls = self.tls;
         let gateway = self.gateway;
@@ -808,20 +958,17 @@ impl AptosListener {
                     continue;
                 };
                 let gateway_for_service = gateway.clone();
-                let service =
-                    security
-                        .clone()
-                        .for_remote_addr(remote_addr)
-                        .layer(tower::service_fn(
-                            move |req: HttpRequest<hyper::body::Incoming>| {
-                                let gateway_for_request = gateway_for_service.clone();
-                                async move {
-                                    Ok::<_, std::convert::Infallible>(
-                                        gateway_for_request.handle_request(req, body_limit).await,
-                                    )
-                                }
-                            },
-                        ));
+                let (security, connection) = security.clone().for_remote_addr(remote_addr);
+                let service = security.layer(tower::service_fn(
+                    move |req: HttpRequest<hyper::body::Incoming>| {
+                        let gateway_for_request = gateway_for_service.clone();
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                gateway_for_request.handle_request(req, body_limit).await,
+                            )
+                        }
+                    },
+                ));
                 match tls.clone() {
                     Some(acceptor) => {
                         tokio::spawn(serve_tls_connection(
@@ -831,6 +978,7 @@ impl AptosListener {
                             service,
                             std::future::pending::<()>(),
                             permit,
+                            connection,
                         ));
                     }
                     None => {
@@ -839,6 +987,7 @@ impl AptosListener {
                             service,
                             std::future::pending::<()>(),
                             permit,
+                            connection,
                         ));
                     }
                 }
@@ -877,6 +1026,7 @@ impl SolanaListener {
             .max_subscriptions_per_connection(MAX_SUBSCRIPTIONS_PER_CONNECTION)
             .set_message_buffer_capacity(64)
             .set_batch_request_config(BatchRequestConfig::Limit(100))
+            .enable_ws_ping(jsonrpsee::server::PingConfig::new())
             .build();
         let builder = ServerBuilder::default()
             .set_rpc_middleware(jsonrpsee::core::middleware::RpcServiceBuilder::new().layer(
@@ -884,10 +1034,14 @@ impl SolanaListener {
             ))
             .set_config(config)
             .to_service_builder();
-        let listener = tokio::net::TcpListener::bind(self.addr).await?;
+        let listener =
+            bind_listener("Solana RPC", &self.addr, Some("BUDLUM_SOLANA_LISTENER")).await?;
         let local_addr = listener.local_addr()?;
-        let connections =
-            ListenerConnectionLimiter::new(connection_limit, MAX_CONNECTIONS_PER_SOURCE);
+        let connections = ListenerConnectionLimiter::new(
+            connection_limit,
+            MAX_CONNECTIONS_PER_SOURCE,
+            named_proxies(&self.security),
+        );
         let security = RpcSecurityLayer::new(self.security, self.metrics, RpcMode::Public);
         let (stop_handle, server_handle) = stop_channel();
         let methods = self.methods;
@@ -920,18 +1074,15 @@ impl SolanaListener {
                 let builder_for_service = builder.clone();
                 let methods_for_service = methods.clone();
                 let stop_for_service = stop_handle.clone();
-                let service =
-                    security
-                        .clone()
-                        .for_remote_addr(remote_addr)
-                        .layer(tower::service_fn(
-                            move |req: HttpRequest<hyper::body::Incoming>| {
-                                let mut service = builder_for_service
-                                    .clone()
-                                    .build(methods_for_service.clone(), stop_for_service.clone());
-                                async move { service.call(req).await }
-                            },
-                        ));
+                let (security, connection) = security.clone().for_remote_addr(remote_addr);
+                let service = security.layer(tower::service_fn(
+                    move |req: HttpRequest<hyper::body::Incoming>| {
+                        let mut service = builder_for_service
+                            .clone()
+                            .build(methods_for_service.clone(), stop_for_service.clone());
+                        async move { service.call(req).await }
+                    },
+                ));
                 let stopped = stop_handle.clone().shutdown();
                 match tls.clone() {
                     Some(acceptor) => {
@@ -942,10 +1093,13 @@ impl SolanaListener {
                             service,
                             stopped,
                             permit,
+                            connection,
                         ));
                     }
                     None => {
-                        tokio::spawn(serve_plain_connection(socket, service, stopped, permit));
+                        tokio::spawn(serve_plain_connection(
+                            socket, service, stopped, permit, connection,
+                        ));
                     }
                 }
             }
@@ -1063,7 +1217,11 @@ impl RpcServer {
                 if refusal.contains("InsufficientNetworkSymbols")
                     || refusal.contains("SegmentMissing") =>
             {
-                self.hydrate_bud_object_from_peers(object).await;
+                self.hydrate_bud_object_from_peers(
+                    object,
+                    crate::bud::content_gateway::MAX_GATEWAY_CONTENT_BYTES,
+                )
+                .await;
                 self.chain
                     .bud_rpc(method, request)
                     .await
@@ -1080,26 +1238,6 @@ impl RpcServer {
             chain,
             node,
             security: RpcSecurityConfig::default(),
-            mode: RpcMode::Public,
-            eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
-            metrics: None,
-            tls: None,
-            aptos_listener: None,
-            solana_listener: None,
-            aptos_upstream: None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_security(
-        chain: ChainHandle,
-        node: NodeClient,
-        security: RpcSecurityConfig,
-    ) -> Self {
-        Self {
-            chain,
-            node,
-            security,
             mode: RpcMode::Public,
             eth_filters: Arc::new(Mutex::new(ethereum::filters::FilterPool::new())),
             metrics: None,
@@ -1210,9 +1348,11 @@ impl RpcServer {
         // oversized batches are rejected wholesale instead of partially
         // executed (jsonrpsee drops the whole batch at `Limit`).
         config = config
+            .max_response_body_size(MAX_RPC_RESPONSE_BYTES)
             .max_subscriptions_per_connection(MAX_SUBSCRIPTIONS_PER_CONNECTION)
             .set_message_buffer_capacity(64)
-            .set_batch_request_config(BatchRequestConfig::Limit(100));
+            .set_batch_request_config(BatchRequestConfig::Limit(100))
+            .enable_ws_ping(jsonrpsee::server::PingConfig::new());
         let builder = ServerBuilder::default()
             .set_rpc_middleware(jsonrpsee::core::middleware::RpcServiceBuilder::new().layer(
                 RpcCallRateLimitLayer::new(self.security.clone(), self.metrics.clone()),
@@ -1285,6 +1425,7 @@ impl RpcServer {
             .security
             .max_connections
             .unwrap_or(RPC_DEFAULT_CONNECTION_LIMIT) as usize;
+        let proxies = named_proxies(&self.security);
         // Every served method must be classified (`src/rpc/method_class.rs`).
         let methods: Methods = self.into_rpc().into();
         crate::rpc::method_class::check_served_methods(methods.method_names()).map_err(|e| {
@@ -1301,9 +1442,9 @@ impl RpcServer {
             None
         };
         let connection_permits =
-            ListenerConnectionLimiter::new(connection_cap, MAX_CONNECTIONS_PER_SOURCE);
+            ListenerConnectionLimiter::new(connection_cap, MAX_CONNECTIONS_PER_SOURCE, proxies);
         let svc_builder = builder.to_service_builder();
-        let listener = tokio::net::TcpListener::bind(addr.clone()).await?;
+        let listener = bind_listener("JSON-RPC", &addr, None).await?;
         let (stop_handle, server_handle) = stop_channel();
         info!(
             "RPC Server ({mode_label}) started on {addr} ({})",
@@ -1319,6 +1460,8 @@ impl RpcServer {
                             Ok(value) => value,
                             Err(error) => {
                                 tracing::error!("RPC accept failed: {error}");
+                                // Out of descriptors, accept fails at once.
+                                tokio::time::sleep(Duration::from_millis(100)).await;
                                 continue;
                             }
                         }
@@ -1337,29 +1480,25 @@ impl RpcServer {
                 let svc_builder_for_service = svc_builder.clone();
                 let methods_for_service = methods.clone();
                 let aptos_for_service = aptos_gateway.clone();
-                let svc = security
-                    .clone()
-                    .for_remote_addr(remote_addr)
-                    .layer(tower::service_fn(
-                        move |req: HttpRequest<hyper::body::Incoming>| {
-                            let is_aptos =
-                                serve_aptos_on_primary && aptos::owns_path(req.uri().path());
-                            let aptos_for_request = aptos_for_service.clone();
-                            let mut svc = svc_builder_for_service.clone().build(
-                                methods_for_service.clone(),
-                                stop_handle_for_service.clone(),
-                            );
-                            async move {
-                                if is_aptos {
-                                    Ok(aptos_for_request
-                                        .handle_request(req, aptos_body_limit)
-                                        .await)
-                                } else {
-                                    svc.call(req).await
-                                }
+                let (security, connection) = security.clone().for_remote_addr(remote_addr);
+                let svc = security.layer(tower::service_fn(
+                    move |req: HttpRequest<hyper::body::Incoming>| {
+                        let is_aptos = serve_aptos_on_primary && aptos::owns_path(req.uri().path());
+                        let aptos_for_request = aptos_for_service.clone();
+                        let mut svc = svc_builder_for_service
+                            .clone()
+                            .build(methods_for_service.clone(), stop_handle_for_service.clone());
+                        async move {
+                            if is_aptos {
+                                Ok(aptos_for_request
+                                    .handle_request(req, aptos_body_limit)
+                                    .await)
+                            } else {
+                                svc.call(req).await
                             }
-                        },
-                    ));
+                        }
+                    },
+                ));
 
                 let shutdown = stop_handle.clone().shutdown();
                 match tls.clone() {
@@ -1371,10 +1510,13 @@ impl RpcServer {
                             svc,
                             shutdown,
                             permit,
+                            connection,
                         ));
                     }
                     None => {
-                        tokio::spawn(serve_plain_connection(socket, svc, shutdown, permit));
+                        tokio::spawn(serve_plain_connection(
+                            socket, svc, shutdown, permit, connection,
+                        ));
                     }
                 }
             }
@@ -1522,6 +1664,15 @@ impl RpcServer {
         // a block whose witnesses were pruned says so, so a client
         // does not read an empty signature as an unsigned transaction.
         let witness_pruned = b.witness_is_stripped();
+        // A block held as a header only has no transaction list. `null` says
+        // that; an empty list would say the block had no transactions.
+        let body_pruned = b.body_is_pruned();
+        let transactions = (!body_pruned).then(|| {
+            b.transactions
+                .into_iter()
+                .map(Self::tx_to_json)
+                .collect::<Vec<_>>()
+        });
         // The claim frame of the block, when it carries one: what it proves
         // and who proved it. The proof itself can be a quarter of a megabyte
         // and is not part of this view; its size is.
@@ -1535,15 +1686,26 @@ impl RpcServer {
                 })).collect::<Vec<_>>(),
             })
         });
+        // The certificate of both lanes the block carries, and the checkpoint
+        // it makes final; a pruned block keeps the digest.
+        let ldf_certificate = b.ldf_certificate_digest.map(|digest| {
+            let certificate = b.ldf_certificate.as_deref();
+            serde_json::json!({
+                "digest": format!("0x{}", hex::encode(digest)),
+                "checkpoint": certificate.map(|certificate| certificate.subject.height),
+            })
+        });
         serde_json::json!({
             "number": Self::to_hex(b.index),
+            "ldfCertificate": ldf_certificate,
             "frameHash": b.frame_hash.map(|hash| format!("0x{}", hex::encode(hash))),
             "claimFrame": claim_frame,
             "witnessPruned": witness_pruned,
+            "bodyPruned": body_pruned,
             "hash": Self::to_0x_hash(b.hash),
             "parentHash": Self::to_0x_hash(b.previous_hash),
             "timestamp": Self::to_hex(b.timestamp as u64),
-            "transactions": b.transactions.into_iter().map(Self::tx_to_json).collect::<Vec<_>>(),
+            "transactions": transactions,
             "producer": b.producer.map(|p| p.to_string()),
             "signature": b.signature.map(|s| format!("0x{}", hex::encode(s))),
             "stateRoot": if b.state_root.is_empty() { serde_json::Value::Null } else { serde_json::json!(Self::to_0x_hash(b.state_root)) },
@@ -1763,6 +1925,37 @@ impl RpcServer {
         })
     }
 
+    /// What stands behind a domain, by what can happen to it. The operator
+    /// bond is a deposit for the seat in the table: it comes home when the
+    /// domain retires and no fault takes a part of it. What a contradiction
+    /// takes is the prover bond, and only that opens a bridge window for a
+    /// quorum domain.
+    async fn domain_collateral_json(
+        &self,
+        domain: &crate::domain::ConsensusDomain,
+    ) -> serde_json::Value {
+        let (slashable, ceiling) =
+            self.chain
+                .get_bridge_guard(domain.id)
+                .await
+                .map_or((0, 0), |(record, ceiling, _)| {
+                    let standing = record
+                        .prover_bond
+                        .as_ref()
+                        .filter(|bond| bond.unbonding_epoch.is_none())
+                        .map_or(
+                            0,
+                            crate::cross_domain::external::prover::ProverBond::live_atoms,
+                        );
+                    (standing, ceiling)
+                });
+        serde_json::json!({
+            "operatorBondAtoms": domain.operator_bond.to_string(),
+            "slashableBondAtoms": slashable.to_string(),
+            "bridgeWindowCeilingAtoms": ceiling.to_string(),
+        })
+    }
+
     fn consensus_domain_to_json(d: crate::domain::ConsensusDomain) -> serde_json::Value {
         serde_json::json!({
             "domainId": d.id,
@@ -1773,7 +1966,14 @@ impl RpcServer {
             "validatorSetHash": Self::bytes32_to_0x(d.validator_set_hash),
             "finalityAdapter": d.finality_adapter,
             "minConfirmations": Self::to_hex(d.min_confirmations),
-            "powParameters": d.pow_parameters,
+            // The work floor is any 128-bit number the registrant chose, and
+            // `json!` panics on one that does not fit 64 bits.
+            "powParameters": d.pow_parameters.map(|floor| serde_json::json!({
+                "min_difficulty_bits": floor.min_difficulty_bits,
+                "max_difficulty_bits": floor.max_difficulty_bits,
+                "min_cumulative_work": format!("0x{:x}", floor.min_cumulative_work),
+                "max_headers": floor.max_headers,
+            })),
             "bridgeEnabled": d.bridge_enabled,
             "blockHashScheme": format!("{:?}", d.block_hash_scheme),
             "stateRootScheme": format!("{:?}", d.state_root_scheme),
@@ -1915,6 +2115,47 @@ fn extract_direct_client_ip<B>(req: &HttpRequest<B>) -> Option<IpAddr> {
     req.extensions()
         .get::<SocketAddr>()
         .map(std::net::SocketAddr::ip)
+}
+
+/// The address an upload session is counted against: the one this server
+/// resolved for the caller's connection, never one the caller wrote.
+///
+/// The gateway caps concurrent upload sessions per client address so that
+/// one client cannot hold every session the gateway has. That cap read the
+/// address from the request's own `client_ip` field, so a caller that named
+/// a new address on each call opened as many sessions as it liked, up to
+/// the whole gateway, and every other uploader was refused until they
+/// expired. The caller's field is now dropped and replaced by the address
+/// [`RpcSecurityService`] resolved (behind a trusted proxy, the forwarded
+/// one). With no resolved address the field stays absent and the session
+/// is counted against the stated account, as before.
+fn upload_request_with_caller_ip(
+    ext: &jsonrpsee::Extensions,
+    mut request: serde_json::Value,
+) -> serde_json::Value {
+    let resolved = ext
+        .get::<ResolvedClientIp>()
+        .map(|ip| ip.0)
+        .or_else(|| ext.get::<SocketAddr>().map(SocketAddr::ip));
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("client_ip");
+        if let Some(ip) = resolved {
+            fields.insert(
+                String::from("client_ip"),
+                serde_json::Value::String(ip.to_string()),
+            );
+        }
+    }
+    request
+}
+
+/// The proxies the operator names by address. A `*` names none.
+fn named_proxies(config: &RpcSecurityConfig) -> Vec<IpAddr> {
+    config
+        .trusted_proxies
+        .iter()
+        .filter_map(|proxy| proxy.parse().ok())
+        .collect()
 }
 
 fn request_came_from_trusted_proxy<B>(config: &RpcSecurityConfig, req: &HttpRequest<B>) -> bool {
@@ -2148,10 +2389,16 @@ const MAX_LIST_RESPONSE_ITEMS: usize = 1000;
 /// flat-fee mode requires. The templates used to carry hard-coded fees
 /// (500, 1000, 2000, `MIN_TX_FEE`) and a nonce of 0, so a wallet that
 /// signed one as given was refused, or overpaid.
+///
+/// A transaction kind this chain keeps closed gets no template: the wallet
+/// would sign what every node refuses.
 async fn finish_template(
     chain: &ChainHandle,
     mut tx: crate::core::transaction::Transaction,
 ) -> Result<crate::core::transaction::Transaction, ErrorObjectOwned> {
+    crate::execution::executor::check_transaction_features(tx.chain_id, &tx.tx_type).map_err(
+        |closed| ErrorObjectOwned::owned(-32004, closed.to_string(), Some(closed.code())),
+    )?;
     tx.nonce = chain.get_nonce(&tx.from).await;
     let fee = chain
         .get_required_fee(tx.clone())
@@ -2330,6 +2577,24 @@ fn page_list_response<T>(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<Vec<T>, ErrorObjectOwned> {
+    let (skip, take) = page_bounds(offset, limit)?;
+    Ok(items.drain(skip.min(items.len())..).take(take).collect())
+}
+
+/// One page of a marketplace table, as the chain actor reads it.
+fn market_page(
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<crate::data_market::MarketRows, ErrorObjectOwned> {
+    let (skip, take) = page_bounds(offset, limit)?;
+    Ok(crate::data_market::MarketRows::Slice { skip, take })
+}
+
+/// The rows a page skips and takes.
+fn page_bounds(
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<(usize, usize), ErrorObjectOwned> {
     let take = match limit {
         None => MAX_LIST_RESPONSE_ITEMS,
         Some(0) => {
@@ -2348,8 +2613,7 @@ fn page_list_response<T>(
         }
         Some(n) => n,
     };
-    let skip = offset.unwrap_or(0).min(items.len());
-    Ok(items.drain(skip..).take(take).collect())
+    Ok((offset.unwrap_or(0), take))
 }
 
 fn is_per_ip_rate_limited(
@@ -2364,63 +2628,76 @@ fn is_per_ip_rate_limited(
         return false;
     }
 
-    let ip = match client_ip {
-        Some(ip) => rate_limit_bucket_key(ip),
-        None => return false,
+    let Some(ip) = client_ip else {
+        return false;
     };
+    let client = rate_limit_bucket_key(ip);
+    let site = site_bucket_key(ip);
+    let mut charged = vec![(client, limit)];
+    if site != client {
+        charged.push((site, limit.saturating_mul(SITE_RATE_FACTOR)));
+    }
 
     let now = Instant::now();
-    let cutoff = now - Duration::from_mins(1);
-    let mut rates = match per_ip_rates.lock() {
-        Ok(rates) => rates,
-        Err(_) => return false,
+    let cutoff = now.checked_sub(Duration::from_mins(1)).unwrap_or(now);
+    let Ok(mut rates) = per_ip_rates.lock() else {
+        return false;
     };
-
-    // Opportunistically evict expired clients before admitting a new address.
-    // The retain scan happens only at the ceiling, not on every request.
-    if !rates.contains_key(&ip) && rates.len() >= MAX_TRACKED_RPC_CLIENTS {
-        rates.retain(|_, window| {
+    // A refused request takes no row, so a site at its limit cannot go on
+    // filling the table with new prefixes.
+    for (key, limit) in &charged {
+        if let Some(window) = rates.get_mut(key) {
             while window.front().is_some_and(|instant| *instant < cutoff) {
                 window.pop_front();
             }
-            !window.is_empty()
-        });
-        if rates.len() >= MAX_TRACKED_RPC_CLIENTS {
-            // If every tracked client is still active, evict the least-recently
-            // Seen client instead of globally rejecting all new IPs. This keeps
-            // The map bounded without letting a rotational-IP attacker pin the
-            // Table forever and deny unrelated clients.
-            //
-            // The evicted client is the one with the fewest requests in its
-            // window (oldest first among equals), never a busy one
-            // because evicting a client at its quota resets its window,
-            // so an attacker rotating addresses could buy a fresh quota for
-            // its own saturated address by filling the table.
-            if let Some(quietest) = rates
-                .iter()
-                .filter_map(|(client, window)| {
-                    window.front().map(|first| (*client, window.len(), *first))
-                })
-                .min_by_key(|(_, len, first)| (*len, *first))
-                .map(|(client, _, _)| client)
-            {
-                rates.remove(&quietest);
+            if window.len() as u64 >= *limit {
+                return false;
             }
         }
-        if rates.len() >= MAX_TRACKED_RPC_CLIENTS {
+    }
+    for (key, _) in charged {
+        if !make_room_for_client(&mut rates, key, cutoff) {
             return false;
         }
+        rates.entry(key).or_default().push_back(now);
     }
-
-    let window = rates.entry(ip).or_default();
-    while window.front().is_some_and(|instant| *instant < cutoff) {
-        window.pop_front();
-    }
-    if window.len() >= limit as usize {
-        return false;
-    }
-    window.push_back(now);
     true
+}
+
+/// Keep the table of rate windows under its ceiling before `ip` takes a row.
+///
+/// The scan happens only at the ceiling, not on every request: expired
+/// clients go first. If every tracked client is still active, the one with
+/// the fewest requests in its window goes (oldest first among equals), so an
+/// attacker with many addresses can neither pin the table and deny unrelated
+/// clients, nor buy a fresh quota for a saturated address by filling it.
+fn make_room_for_client(
+    rates: &mut HashMap<IpAddr, VecDeque<Instant>>,
+    ip: IpAddr,
+    cutoff: Instant,
+) -> bool {
+    if rates.contains_key(&ip) || rates.len() < MAX_TRACKED_RPC_CLIENTS {
+        return true;
+    }
+    rates.retain(|_, window| {
+        while window.front().is_some_and(|instant| *instant < cutoff) {
+            window.pop_front();
+        }
+        !window.is_empty()
+    });
+    if rates.len() >= MAX_TRACKED_RPC_CLIENTS {
+        let quietest = rates
+            .iter()
+            .filter_map(|(client, window)| {
+                window.front().map(|first| (*client, window.len(), *first))
+            })
+            .min_by_key(|(_, len, first)| (*len, *first))
+            .map(|(client, _, _)| client);
+        if let Some(quietest) = quietest {
+            rates.remove(&quietest);
+        }
+    }
+    rates.len() < MAX_TRACKED_RPC_CLIENTS
 }
 
 fn text_response(status: StatusCode, body: &'static str) -> HttpResponse {
@@ -2444,6 +2721,7 @@ fn bud_refusal(refusal: String) -> ErrorObjectOwned {
         "SealedFallbackForbidden",
         "UnpaidFallbackView",
         "UnknownObject",
+        "TooLargeToDecode",
         "not UTF-8 text",
     ];
     let invalid = refusal.starts_with("missing")
@@ -2534,7 +2812,11 @@ fn parse_pollen_asset_id(hex_str: &str) -> Result<crate::data_market::AssetId, E
 }
 
 impl RpcServer {
-    async fn hydrate_bud_target_from_peers(&self, target_key: [u8; 32]) {
+    async fn hydrate_bud_target_from_peers(
+        &self,
+        target_key: [u8; 32],
+        scope: Option<HydrationScope>,
+    ) {
         let Ok(placement) = self
             .chain
             .bud(crate::bud::registry::BudQuery::Placement(target_key))
@@ -2546,7 +2828,7 @@ impl RpcServer {
             return;
         }
         let segments = placement["segments"].as_u64().unwrap_or(0);
-        for seg in 0..segments {
+        for seg in HydrationScope::segments(scope, segments) {
             let Ok(page) = self
                 .chain
                 .bud(crate::bud::registry::BudQuery::Segment(target_key, seg))
@@ -2564,9 +2846,13 @@ impl RpcServer {
                 continue;
             };
             for (_, first_esi, symbols, holder) in parse_segment_shares(&page) {
+                let Some(range) = HydrationScope::share_range(scope, holder, first_esi, symbols)
+                else {
+                    continue;
+                };
                 self.hydrate_share_from_peer(
                     (target_key, seg),
-                    (holder, first_esi, symbols),
+                    (holder, range.0, range.1),
                     symbol_size,
                     &roots,
                 )
@@ -2593,7 +2879,11 @@ impl RpcServer {
         }
         let mut cursor = first_esi;
         let mut remaining = symbols;
-        while remaining > 0 {
+        // A holder that is gone is left after two refusals in a row: each
+        // one may take the whole request deadline, and the other holders
+        // are still to be asked inside the caller's.
+        let mut refusals = 0u8;
+        while remaining > 0 && refusals < 2 {
             let chunk = remaining.min(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
             let local_complete = matches!(
                 self.chain
@@ -2602,7 +2892,7 @@ impl RpcServer {
                 Ok(Ok(page)) if u32::try_from(page.items.len()).ok() == Some(chunk)
             );
             if !local_complete {
-                if let Ok(items) = self
+                let fetched = self
                     .node
                     .bud_fetch_symbols(
                         peer_id,
@@ -2618,14 +2908,22 @@ impl RpcServer {
                         symbol_size,
                         roots.clone(),
                     )
-                    .await
-                {
-                    if !items.is_empty() {
-                        let _ = self
-                            .chain
-                            .bud_store_verified_symbols(holder, target_key, seg, items, true)
-                            .await;
+                    .await;
+                match fetched {
+                    Ok(items) => {
+                        refusals = 0;
+                        // Another holder's share: it stays in the bounded
+                        // cache. Written to disk it stayed until the object
+                        // died, so reads by strangers filled the disk of a
+                        // node that holds none of it.
+                        if !items.is_empty() {
+                            let _ = self
+                                .chain
+                                .bud_store_verified_symbols(holder, target_key, seg, items, false)
+                                .await;
+                        }
                     }
+                    Err(_) => refusals = refusals.saturating_add(1),
                 }
             }
             remaining -= chunk;
@@ -2636,7 +2934,29 @@ impl RpcServer {
         }
     }
 
-    async fn hydrate_bud_object_from_peers(&self, object: [u8; 32]) {
+    /// Pull every share of `object` this node lacks, for a decode here. A
+    /// target a node does not decode for this caller (more than
+    /// `max_content` bytes) is not pulled either.
+    async fn hydrate_bud_object_from_peers(&self, object: [u8; 32], max_content: usize) {
+        for target_key in self.bud_hydration_targets(object).await {
+            let takes = self
+                .chain
+                .bud_object_record(target_key)
+                .await
+                .is_some_and(|record| {
+                    crate::bud::view::decode_ceiling(&record, max_content as u64).is_ok()
+                });
+            if !takes {
+                continue;
+            }
+            self.hydrate_bud_target_from_peers(target_key, None).await;
+        }
+    }
+
+    /// The objects a read of `object` hydrates: the live end of its
+    /// replacement chain, the replacement it is waiting on, and its pending
+    /// fallback commitment while custody is unconfirmed.
+    async fn bud_hydration_targets(&self, object: [u8; 32]) -> Vec<[u8; 32]> {
         let mut cur = object;
         let mut seen = std::collections::BTreeSet::from([cur]);
         let mut live_info = serde_json::Value::Null;
@@ -2646,7 +2966,7 @@ impl RpcServer {
                 .bud(crate::bud::registry::BudQuery::Object(cur))
                 .await
             else {
-                return;
+                return Vec::new();
             };
             if info["status"].as_str() == Some("replaced") {
                 let Some(next_key) = info["replaced_by"].as_str().and_then(parse_opt_hex32) else {
@@ -2677,9 +2997,69 @@ impl RpcServer {
                 }
             }
         }
-        for target_key in targets {
-            self.hydrate_bud_target_from_peers(target_key).await;
+        targets
+    }
+}
+
+/// The one symbol range a `bud_storageGetSymbols` call asks for: the only
+/// part of an object that call may pull from peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HydrationScope {
+    holder: [u8; 32],
+    segment: u64,
+    first_esi: u32,
+    count: u32,
+}
+
+impl HydrationScope {
+    /// The range a request names, capped at one protocol page; `None` when a
+    /// field is missing or malformed (the read then answers what is held).
+    fn from_request(request: &serde_json::Value) -> Option<Self> {
+        let holder = parse_opt_hex32(request.get("holder")?.as_str()?)?;
+        let segment = request.get("segment")?.as_u64()?;
+        let first_esi = u32::try_from(request.get("first_esi")?.as_u64()?).ok()?;
+        let count = u32::try_from(request.get("count")?.as_u64()?)
+            .ok()?
+            .min(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
+        (count > 0).then_some(Self {
+            holder,
+            segment,
+            first_esi,
+            count,
+        })
+    }
+
+    /// The segments a hydration under `scope` visits: the scoped one (none
+    /// past the object's end), or every one when unscoped.
+    fn segments(scope: Option<Self>, segments: u64) -> std::ops::Range<u64> {
+        match scope {
+            Some(scope) if scope.segment < segments => scope.segment..scope.segment + 1,
+            Some(_) => 0..0,
+            None => 0..segments,
         }
+    }
+
+    /// The part of `holder`'s share `[first_esi, first_esi + symbols)` a
+    /// hydration under `scope` pulls, as (first esi, count): all of it when
+    /// unscoped, the overlap with the scoped range of the scoped holder
+    /// otherwise, `None` when that is empty.
+    fn share_range(
+        scope: Option<Self>,
+        holder: [u8; 32],
+        first_esi: u32,
+        symbols: u32,
+    ) -> Option<(u32, u32)> {
+        let Some(scope) = scope else {
+            return Some((first_esi, symbols));
+        };
+        if holder != scope.holder {
+            return None;
+        }
+        let start = first_esi.max(scope.first_esi);
+        let end = first_esi
+            .saturating_add(symbols)
+            .min(scope.first_esi.saturating_add(scope.count));
+        (start < end).then(|| (start, end - start))
     }
 }
 
@@ -2776,21 +3156,44 @@ impl BudlumApiServer for RpcServer {
         let devices: Vec<serde_json::Value> = policy
             .devices
             .iter()
-            .map(|(digest, state)| {
+            .map(|state| {
+                let key = state.device.key().ok();
                 serde_json::json!({
-                    "digest": hex::encode(digest),
-                    "row": state.device.row,
-                    "root": hex::encode(state.device.root),
+                    "tag": state.tag,
+                    "digest": key.map(|k| hex::encode(k.digest())),
+                    "scheme": state.device.scheme,
+                    "era_start": state.device.era_start,
                     "next_leaf": state.next_leaf,
                 })
             })
             .collect();
+        let sessions: Vec<serde_json::Value> = policy
+            .sessions
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "device_tag": s.device_tag,
+                    "expires_height": s.expires_height,
+                    "budget": s.budget,
+                    "classes": s.classes,
+                })
+            })
+            .collect();
         Ok(serde_json::json!({
+            "format": "V5",
             "version": policy.version,
-            "ed25519": hex::encode(policy.ed25519),
-            "ml_dsa_87_digest": hex::encode(policy.ml_dsa_87_digest),
+            "classical": hex::encode(policy.classical),
+            "c_scheme": policy.c_scheme,
+            "lattice_digest": hex::encode(policy.lattice_digest),
+            "l_scheme": policy.l_scheme,
+            "lattice_pinned": policy.lattice_pinned.is_some(),
             "root_digest": hex::encode(policy.root_digest),
+            "recovery_lock": hex::encode(policy.recovery_lock),
+            "threshold": policy.threshold,
+            "opening_device": hex::encode(policy.opening_device),
             "devices": devices,
+            "sessions": sessions,
         }))
     }
 
@@ -2813,10 +3216,15 @@ impl BudlumApiServer for RpcServer {
 
         let tx_hash = tx.hash.clone();
         let tx_clone = tx.clone();
-        self.chain.add_transaction(tx).await.map_err(|e| {
+        let taken = self.chain.add_transaction(tx).await;
+        // A sender that hands in what the pool holds has not seen it in a
+        // block: the network is offered it once more.
+        if taken.is_ok() || self.chain.mempool_contains(tx_hash.clone()).await {
+            self.node.broadcast_tx_sync(tx_clone);
+        }
+        taken.map_err(|e| {
             ErrorObjectOwned::owned(-32602, format!("Invalid params: {e}"), None::<()>)
         })?;
-        self.node.broadcast_tx_sync(tx_clone);
         Ok(Self::to_0x_hash(tx_hash))
     }
 
@@ -3106,11 +3514,6 @@ impl BudlumApiServer for RpcServer {
             )
         })?;
         let bucket_root = cert.bucket_root(proof.bucket);
-        let econ = crate::consensus::universal_finality::EconomicSecurityBound::derive(
-            &proof.entry.guarantee,
-            proof.entry.bond_atoms,
-            proof.entry.bond_atoms,
-        );
         // The answer comes from the same door every value move passes: the
         // re-derived certificate, the Sentry's quantum and circuit questions,
         // the event-root floor and the route arithmetic. A per-endpoint
@@ -3138,7 +3541,6 @@ impl BudlumApiServer for RpcServer {
             "guaranteeLabel": proof.entry.guarantee.label(),
             "admitsCrossDomainValue": admits_value,
             "refusalReason": refusal_reason,
-            "corruptionCostAtoms": econ.corruption_cost_atoms.to_string(),
             "safeValueOutflowCeilingAtoms": safe_ceiling.to_string(),
             "entry": proof.entry,
             "proof": proof,
@@ -3256,13 +3658,16 @@ impl BudlumApiServer for RpcServer {
                     None::<()>,
                 ));
             }
-            let circuit_state = watched.map_or("OPEN", |w| w.circuit.label());
+            // The value doors read a domain the Sentry does not watch as clear.
+            let circuit_state = watched.map_or("UNWATCHED", |w| w.circuit.label());
             let accepts_settlement = watched.is_none_or(|w| w.circuit.accepts_settlement());
             return Ok(serde_json::json!({
                 "domainId": id,
                 "sentryKey": key,
                 "watched": watched.is_some(),
                 "circuitState": circuit_state,
+                "circuitHolds": watched.map_or_else(Vec::new, |w| w.hold_labels()),
+                "recoveryApproved": watched.is_some_and(|w| w.recovery_approved),
                 "acceptsSettlement": accepts_settlement,
                 "lastHeight": watched.and_then(|w| w.last_height),
                 "lastStateRoot": watched.and_then(|w| w.last_state_root).map(Self::bytes32_to_0x),
@@ -3283,6 +3688,8 @@ impl BudlumApiServer for RpcServer {
                     "domainKey": k,
                     "consensusFamily": w.policy.consensus_family,
                     "circuitState": w.circuit.label(),
+                    "circuitHolds": w.hold_labels(),
+                    "recoveryApproved": w.recovery_approved,
                     "acceptsSettlement": w.circuit.accepts_settlement(),
                     "lastHeight": w.last_height,
                     "lastStateRoot": w.last_state_root.map(Self::bytes32_to_0x),
@@ -3438,6 +3845,33 @@ impl BudlumApiServer for RpcServer {
             .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
     }
 
+    async fn get_ldf_rotation_proof(
+        &self,
+        after: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let proof = self
+            .chain
+            .get_ldf_rotation_proof(after)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
+        serde_json::to_value(proof)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_module_proof(
+        &self,
+        tag: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let proof = self
+            .chain
+            .get_module_proof(tag, height)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
+        serde_json::to_value(proof)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
     async fn get_ldf_export_proof(
         &self,
         height: u64,
@@ -3456,13 +3890,34 @@ impl BudlumApiServer for RpcServer {
             .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
     }
 
+    async fn get_lane_status(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let status =
+            self.chain.get_lane_status().await.ok_or_else(|| {
+                ErrorObjectOwned::owned(-32603, "chain actor dropped", None::<()>)
+            })?;
+        serde_json::to_value(status)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_heir_anchor(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
+        serde_json::to_value(self.chain.get_heir_anchor().await)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
     async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let trust =
             self.chain.get_ldf_trust().await.ok_or_else(|| {
                 ErrorObjectOwned::owned(-32603, "chain actor dropped", None::<()>)
             })?;
-        serde_json::to_value(trust)
-            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+        let mut value = serde_json::to_value(trust)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))?;
+        // Both lanes on one hash family (after one family's scheme was
+        // disabled): finality carries on, and a client is told.
+        let shared = self.chain.get_lane_family_shared().await.unwrap_or(false);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("lane_family_shared".into(), serde_json::Value::Bool(shared));
+        }
+        Ok(value)
     }
 
     async fn get_pending_deliveries(
@@ -3477,6 +3932,27 @@ impl BudlumApiServer for RpcServer {
             ));
         }
         Ok(self.chain.get_pending_deliveries(domain_id).await)
+    }
+
+    async fn get_domain_events(
+        &self,
+        domain_id: u32,
+        domain_height: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        if domain_id == 0 {
+            return Err(ErrorObjectOwned::owned(
+                -32602,
+                "domain_id 0 is reserved",
+                None::<()>,
+            ));
+        }
+        let events = self
+            .chain
+            .get_domain_events(domain_id, domain_height)
+            .await
+            .ok_or_else(|| ErrorObjectOwned::owned(-32603, "actor_dropped", None::<()>))?;
+        serde_json::to_value(events)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
     }
 
     async fn get_consensus_domains(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
@@ -4134,7 +4610,6 @@ impl BudlumApiServer for RpcServer {
                                .to_string(),
                        },
                        "challenge": to_val("Challenge", serde_json::to_value(economics.challenge))?,
-                       "unbondingHeights": economics.unbonding_heights,
         // The registration-time inequality, re-evaluated live: lying must
         // cost more, net of the challenger's share, than honest fees earn, at
         // the ceiling and across the whole routed range.
@@ -4180,48 +4655,58 @@ impl BudlumApiServer for RpcServer {
                 None::<()>,
             ));
         };
-        // The same construction the intake uses: rebuild the adapter from
-        // the stored spec, with the stored golden, and run the adapter's own
-        // probes. Nothing here mutates the registry - this is the dry run.
-        let bls = matches!(
-            entry.spec,
-            crate::cross_domain::external::AdapterSpec::EthereumSync { .. }
-        )
-        .then(crate::cross_domain::external::IntakeState::production_bls);
-        let adapter = entry.spec.build(bls, Some(entry.golden.clone()));
-        let golden_verified = adapter.verify(&entry.golden, &entry.policy).is_ok();
-        let probes: Vec<serde_json::Value> = adapter
-            .fault_probes()
-            .iter()
-            .map(|probe| {
-                // The corrupted evidence itself, applied by the same patch
-                // engine the harness uses: its digest lets an operator
-                // replay the exact probe bytes against another node.
-                let corrupted_digest = apply_patch(&entry.golden, &probe.patch)
-                    .ok()
-                    .map(|corrupted| format!("0x{}", hex::encode(corrupted.digest())));
-                let outcome = run_probe(adapter.as_ref(), &entry.golden, probe, &entry.policy);
-                let (verdict, detail) = match &outcome {
-                    ProbeOutcome::Refused { kind } => ("refused", kind.as_str().to_string()),
-                    ProbeOutcome::Accepted => (
-                        "ACCEPTED-CORRUPTION",
-                        "the adapter accepted corrupted evidence".to_string(),
-                    ),
-                    ProbeOutcome::WrongRefusal { got, wanted } => (
-                        "wrong-refusal",
-                        format!("got {}, wanted {}", got.as_str(), wanted.as_str()),
-                    ),
-                    ProbeOutcome::NotApplicable { reason } => ("not-applicable", reason.clone()),
-                };
-                serde_json::json!({
-                    "name": probe.name,
-                    "verdict": verdict,
-                    "detail": detail,
-                    "corruptedEvidenceDigest": corrupted_digest,
-                    "passed": matches!(outcome, ProbeOutcome::Refused { .. }),
+        // Every probe is one more run of the adapter's whole verifier (for a
+        // sync committee, a pairing over its keys): they run on the blocking
+        // pool, where they hold no connection's worker.
+        let (golden_verified, probes) = tokio::task::spawn_blocking(move || {
+            // The same construction the intake uses: rebuild the adapter from
+            // the stored spec, with the stored golden, and run the adapter's own
+            // probes. Nothing here mutates the registry - this is the dry run.
+            let bls = matches!(
+                entry.spec,
+                crate::cross_domain::external::AdapterSpec::EthereumSync { .. }
+            )
+            .then(crate::cross_domain::external::IntakeState::production_bls);
+            let adapter = entry.spec.build(bls, Some(entry.golden.clone()));
+            let golden_verified = adapter.verify(&entry.golden, &entry.policy).is_ok();
+            let probes: Vec<serde_json::Value> = adapter
+                .fault_probes()
+                .iter()
+                .map(|probe| {
+                    // The corrupted evidence itself, applied by the same patch
+                    // engine the harness uses: its digest lets an operator
+                    // replay the exact probe bytes against another node.
+                    let corrupted_digest = apply_patch(&entry.golden, &probe.patch)
+                        .ok()
+                        .map(|corrupted| format!("0x{}", hex::encode(corrupted.digest())));
+                    let outcome = run_probe(adapter.as_ref(), &entry.golden, probe, &entry.policy);
+                    let (verdict, detail) = match &outcome {
+                        ProbeOutcome::Refused { kind } => ("refused", kind.as_str().to_string()),
+                        ProbeOutcome::Accepted => (
+                            "ACCEPTED-CORRUPTION",
+                            "the adapter accepted corrupted evidence".to_string(),
+                        ),
+                        ProbeOutcome::WrongRefusal { got, wanted } => (
+                            "wrong-refusal",
+                            format!("got {}, wanted {}", got.as_str(), wanted.as_str()),
+                        ),
+                        ProbeOutcome::NotApplicable { reason } => {
+                            ("not-applicable", reason.clone())
+                        }
+                    };
+                    serde_json::json!({
+                        "name": probe.name,
+                        "verdict": verdict,
+                        "detail": detail,
+                        "corruptedEvidenceDigest": corrupted_digest,
+                        "passed": matches!(outcome, ProbeOutcome::Refused { .. }),
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            (golden_verified, probes)
+        })
+        .await
+        .map_err(|_| ErrorObjectOwned::owned(-32603, "the probe run was lost", None::<()>))?;
         let passed = probes
             .iter()
             .filter(|p| p["passed"].as_bool().unwrap_or(false))
@@ -4346,6 +4831,27 @@ impl BudlumApiServer for RpcServer {
                 None::<()>,
             )
         })
+    }
+
+    async fn get_sovereign_audit_roots(
+        &self,
+        domain_id: crate::domain::types::DomainId,
+        from_height: u64,
+        to_height: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let roots = self
+            .chain
+            .sovereign_audit_roots(domain_id, from_height, to_height)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
+        Ok(serde_json::json!({
+            "domainId": domain_id,
+            "fromHeight": from_height,
+            "toHeight": to_height,
+            "globalHeight": roots.global_height,
+            "globalHeaderRoot": Self::bytes32_to_0x(roots.global_header_root),
+            "commitmentRoot": Self::bytes32_to_0x(roots.commitment_root),
+        }))
     }
 
     async fn validate_sovereign_audit_export(
@@ -4576,7 +5082,7 @@ impl BudlumApiServer for RpcServer {
         relayer: crate::core::address::Address,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         // /: a mint is a signed `Bridge` transaction
-        // (`BridgeTx::Mint`) from a bonded RELAYER, applied in block.
+        // (`BridgeTx::Mint`) from any account, applied in block.
         self.require_operator("bud_mintBridgeTransfer")?;
         let _ = (
             source_domain,
@@ -4589,7 +5095,7 @@ impl BudlumApiServer for RpcServer {
         );
         Err(Self::door_refusal(
             "Out-of-block bridge mints are refused: they wrote the bridge state and balances on \
-             this node alone. A bonded RELAYER sends a signed Bridge transaction \
+             this node alone. Any account sends a signed Bridge transaction \
              (BridgeTx::Mint) carrying the lock event and its inclusion proof through \
              bud_sendRawTransaction.",
         ))
@@ -4644,7 +5150,7 @@ impl BudlumApiServer for RpcServer {
         self.require_operator("bud_unlockBridgeTransfer")?;
         let _ = (message_id, source_domain);
         Err(Self::door_refusal(
-            "Raw bridge unlock is disabled; a bonded RELAYER sends a signed Bridge transaction \
+            "Raw bridge unlock is disabled; any account sends a signed Bridge transaction \
              (BridgeTx::Unlock) carrying the verified burn event through bud_sendRawTransaction.",
         ))
     }
@@ -4659,7 +5165,7 @@ impl BudlumApiServer for RpcServer {
         proof: crate::cross_domain::MerkleProof,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         // /: an unlock is a signed `Bridge` transaction
-        // (`BridgeTx::Unlock`) from a bonded RELAYER, applied in block.
+        // (`BridgeTx::Unlock`) from any account, applied in block.
         self.require_operator("bud_unlockBridgeTransferVerified")?;
         let _ = (
             target_domain,
@@ -4671,7 +5177,7 @@ impl BudlumApiServer for RpcServer {
         );
         Err(Self::door_refusal(
             "Out-of-block bridge unlocks are refused: they wrote the bridge state and balances \
-             on this node alone. A bonded RELAYER sends a signed Bridge transaction \
+             on this node alone. Any account sends a signed Bridge transaction \
              (BridgeTx::Unlock) carrying the burn event and its inclusion proof through \
              bud_sendRawTransaction.",
         ))
@@ -4685,15 +5191,15 @@ impl BudlumApiServer for RpcServer {
         source_domain: crate::domain::types::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         // /: a relay proof is a signed
-        // `Bridge` transaction (`BridgeTx::RelayProof`) from the bonded
-        // RELAYER it pays, applied in block. It used to record the relay and
-        // mint or unlock on this node alone.
+        // `Bridge` transaction (`BridgeTx::RelayProof`) from the account
+        // it pays, applied in block. It used to record the relay and mint or
+        // unlock on this node alone.
         self.require_operator("bud_submitRelayProof")?;
         let _ = (message_id, relayer, proof, source_domain);
         Err(Self::door_refusal(
             "Out-of-block relay proofs are refused: they wrote the relayer ledger, the bridge \
-             state and balances on this node alone. The bonded RELAYER sends a signed Bridge \
-             transaction (BridgeTx::RelayProof) through bud_sendRawTransaction.",
+             state and balances on this node alone. Whoever carries the proof sends a signed \
+             Bridge transaction (BridgeTx::RelayProof) through bud_sendRawTransaction.",
         ))
     }
 
@@ -4891,6 +5397,22 @@ impl BudlumApiServer for RpcServer {
             }))
     }
 
+    async fn work_member_profile(
+        &self,
+        member: Address,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        Ok(self
+            .chain
+            .get_work_member_profile(member)
+            .await
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "address": Self::to_0x_hash(member.to_hex()),
+                    "found": false,
+                })
+            }))
+    }
+
     async fn validator_list(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let profiles = self.chain.get_validator_profiles(None).await;
         let total = profiles.len();
@@ -4913,7 +5435,10 @@ impl BudlumApiServer for RpcServer {
         let pending_total: u64 = exits
             .iter()
             .fold(0u64, |sum, entry| sum.saturating_add(entry.amount));
-        let positions: Vec<serde_json::Value> = positions
+        // One validator's delegators are not bounded: the totals are over all
+        // of them, the lists over the first page.
+        let (position_count, exit_count) = (positions.len(), exits.len());
+        let positions: Vec<serde_json::Value> = cap_list_response(positions)
             .into_iter()
             .map(|position| {
                 serde_json::json!({
@@ -4923,7 +5448,7 @@ impl BudlumApiServer for RpcServer {
                 })
             })
             .collect();
-        let exits: Vec<serde_json::Value> = exits
+        let exits: Vec<serde_json::Value> = cap_list_response(exits)
             .into_iter()
             .map(|entry| {
                 serde_json::json!({
@@ -4938,6 +5463,8 @@ impl BudlumApiServer for RpcServer {
             "validator": Self::to_0x_hash(validator.to_hex()),
             "activeDelegatedStake": total,
             "pendingDelegationExit": pending_total,
+            "positionCount": position_count,
+            "exitCount": exit_count,
             "positions": positions,
             "exits": exits,
         }))
@@ -5255,12 +5782,12 @@ impl BudlumApiServer for RpcServer {
         if let Some(resolved) = self.chain.bns_resolve_full(name.clone()).await {
             // The name answers for its hub address and every account bound
             // to it on other chains.
-            let accounts = self
+            let bound = self
                 .chain
                 .bound_accounts(resolved.address.unwrap_or(resolved.owner))
                 .await;
             Ok(serde_json::json!({
-                "accounts": accounts,
+                "accounts": bound["accounts"].clone(),
                 "name": resolved.name,
                 "owner": Self::to_0x_hash(resolved.owner.to_hex()),
                 "address": resolved.address.map(|a| Self::to_0x_hash(a.to_hex())),
@@ -5309,10 +5836,15 @@ impl BudlumApiServer for RpcServer {
         // object from the symbols it can reach; `view_error` says why.
         let mut content_view = self.chain.bns_resolve_content(name.clone()).await;
         if !needs_grant {
-            if let Some((ref content, Err(_))) = content_view {
-                if content.content_id.kind == crate::bud::content_id::ContentIdKind::Public {
-                    self.hydrate_bud_object_from_peers(content.object_commitment)
-                        .await;
+            if let Some((ref content, Err(ref reason))) = content_view {
+                if reason.contains("InsufficientNetworkSymbols")
+                    && content.content_id.kind == crate::bud::content_id::ContentIdKind::Public
+                {
+                    self.hydrate_bud_object_from_peers(
+                        content.object_commitment,
+                        crate::bud::content_gateway::MAX_FREE_VIEW_BYTES,
+                    )
+                    .await;
                     content_view = self.chain.bns_resolve_content(name.clone()).await;
                 }
             }
@@ -5373,7 +5905,22 @@ impl BudlumApiServer for RpcServer {
                        .map(|guardian| Self::to_0x_hash(guardian.to_hex()))
                        .collect::<Vec<_>>(),
                    "recoveryThreshold": record.recovery_threshold,
+                   // A guardian signs its approval over both numbers, so it
+                   // counts in this epoch and for the next recovery only.
+                   "recoveryNonce": record.recovery_nonce,
+                   "epoch": epoch,
                }))
+    }
+
+    async fn identity_accounts(
+        &self,
+        address: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let clean = address.strip_prefix("0x").unwrap_or(&address);
+        let hub = Address::from_hex(clean).map_err(|e| {
+            ErrorObjectOwned::owned(-32602, format!("Invalid address: {e}"), None::<()>)
+        })?;
+        Ok(self.chain.bound_accounts(hub).await)
     }
 
     async fn identity_credential(
@@ -5464,6 +6011,45 @@ impl BudlumApiServer for RpcServer {
             .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
     }
 
+    async fn get_proposals(
+        &self,
+        before_id: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let proposals = self
+            .chain
+            .governance_proposals(before_id, MAX_PROPOSALS_PER_READ)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
+        serde_json::to_value(proposals)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_proposal(&self, id: u64) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let Some(proposal) = self
+            .chain
+            .governance_proposal(id)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?
+        else {
+            return Ok(serde_json::Value::Null);
+        };
+        serde_json::to_value(proposal)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
+    async fn get_poa_onboarding(
+        &self,
+        domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        let record = self
+            .chain
+            .poa_onboarding_record(domain_id)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e, None::<()>))?;
+        serde_json::to_value(record)
+            .map_err(|e| ErrorObjectOwned::owned(-32603, e.to_string(), None::<()>))
+    }
+
     async fn get_asset_class(
         &self,
         class_id: String,
@@ -5534,9 +6120,9 @@ impl BudlumApiServer for RpcServer {
         let domains = catalog.list();
         let root_bytes = catalog.catalog_root();
         let root = hex::encode(root_bytes);
-        let inclusion_proofs: Vec<crate::unification::UniversalDomainInclusionProof> = domains
-            .iter()
-            .filter_map(|d| catalog.prove_domain_inclusion(d.domain_id))
+        let inclusion_proofs: Vec<crate::unification::UniversalDomainInclusionProof> = catalog
+            .prove_all_domains()
+            .into_iter()
             .filter(|proof| proof.verify(&root_bytes))
             .collect();
         let template_count =
@@ -5651,12 +6237,17 @@ impl BudlumApiServer for RpcServer {
                 .register_object(obj)
                 .map_err(|e| ErrorObjectOwned::owned(-32602, e.to_string(), None::<()>))?;
         }
+        // The node holds no verified root of a storage network, and a root in
+        // the request is the caller's word: only a proof that needs none (the
+        // content itself, or a bare deal) can attach a replica here.
+        let no_roots = std::collections::BTreeSet::new();
         for attachment in req.verified_replicas {
             fabric
                 .verify_and_attach_replica(
                     &attachment.digest,
                     attachment.replica,
                     &attachment.proof,
+                    &no_roots,
                 )
                 .map_err(|e| ErrorObjectOwned::owned(-32602, e.to_string(), None::<()>))?;
         }
@@ -5880,13 +6471,18 @@ impl BudlumApiServer for RpcServer {
         }))
     }
 
-    async fn bns_proof(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned> {
-        self.bns_get_proof(name).await
+    async fn bns_proof(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.bns_get_proof(name, height).await
     }
 
     async fn bns_get_app_bundle(
         &self,
         name: String,
+        height: Option<u64>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         use crate::bud::app_bundle::{AppBundle, AppIsolationPolicy, APP_BUNDLE_VERSION};
         let refuse = |msg: String| ErrorObjectOwned::owned(-32602, msg, None::<()>);
@@ -5897,11 +6493,9 @@ impl BudlumApiServer for RpcServer {
         }
         let anchored = self
             .chain
-            .bns_prove_name_at_tip(name.clone())
+            .bns_prove_name_at(name.clone(), height)
             .await
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(-32000, "Failed to query BNS state proof", None::<()>)
-            })?;
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
         let entry = anchored
             .proof
             .entry
@@ -5955,7 +6549,11 @@ impl BudlumApiServer for RpcServer {
         self.bns_reverse_resolve(address).await
     }
 
-    async fn bns_get_proof(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned> {
+    async fn bns_get_proof(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
         if !crate::bns::BnsRegistry::is_valid_name(&name) {
             return Err(ErrorObjectOwned::owned(
                 -32602,
@@ -5965,11 +6563,9 @@ impl BudlumApiServer for RpcServer {
         }
         let anchored = self
             .chain
-            .bns_prove_name_at_tip(name)
+            .bns_prove_name_at(name, height)
             .await
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(-32000, "Failed to query BNS state proof", None::<()>)
-            })?;
+            .map_err(|e| ErrorObjectOwned::owned(-32004, e, None::<()>))?;
         let proof = anchored.proof;
         let extras_json = |e: &crate::bns::types::BnsBranchExtras| -> serde_json::Value {
             serde_json::json!({
@@ -6007,9 +6603,9 @@ impl BudlumApiServer for RpcServer {
             "meta_digest": format!("0x{}", hex::encode(proof.meta_digest)),
             "names_count": proof.names_count,
             "epoch": proof.epoch,
-            // The block the registry was read at. A client checks the header
-            // at `height` and takes the registry root from a source it
-            // trusts for that header; it never takes `bns_root` from here.
+            // The block the registry was read at. A client takes the
+            // registry root at `height` from a checkpoint it verified and
+            // that checkpoint's module proof, never from `bns_root` here.
             "height": anchored.height,
             "state_root": anchored.state_root,
             "entry": proof.entry.as_ref().map(branch_json),
@@ -7046,7 +7642,7 @@ impl BudlumApiServer for RpcServer {
     async fn social_get_post(&self, id: u64) -> Result<serde_json::Value, ErrorObjectOwned> {
         if let Some(nft) = self.chain.nft_get(id).await {
             let author_bud_name = self.chain.bns_reverse_resolve(nft.owner).await;
-            let bud_nft_id = crate::socialfi::nft_folders::derive_bud_nft_id(nft.id);
+            let bud_nft_id = crate::socialfi::derive_bud_nft_id(nft.id);
             let bud = self
                 .chain
                 .bud(crate::bud::registry::BudQuery::Nft(bud_nft_id))
@@ -7090,7 +7686,7 @@ impl BudlumApiServer for RpcServer {
         let author_bud_name = self.chain.bns_reverse_resolve(addr).await;
         let bud_nft_ids: Vec<[u8; 32]> = page
             .iter()
-            .map(|nft| crate::socialfi::nft_folders::derive_bud_nft_id(nft.id))
+            .map(|nft| crate::socialfi::derive_bud_nft_id(nft.id))
             .collect();
         let bud_bindings = self
             .chain
@@ -7130,7 +7726,7 @@ impl BudlumApiServer for RpcServer {
         }
         let bud_nft_ids: Vec<[u8; 32]> = nfts
             .iter()
-            .map(|nft| crate::socialfi::nft_folders::derive_bud_nft_id(nft.id))
+            .map(|nft| crate::socialfi::derive_bud_nft_id(nft.id))
             .collect();
         let bud_bindings = self
             .chain
@@ -7331,14 +7927,8 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let active: Vec<_> = self
-            .chain
-            .market_get_offers()
-            .await
-            .into_iter()
-            .filter(|offer| offer.active)
-            .collect();
-        let offers = page_list_response(active, offset, limit)?;
+        let (skip, take) = page_bounds(offset, limit)?;
+        let offers = self.chain.market_get_offers(skip, take).await;
         Ok(serde_json::json!(offers))
     }
 
@@ -7450,7 +8040,10 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let assets = page_list_response(self.chain.pollen_get_data_assets().await, offset, limit)?;
+        let assets = self
+            .chain
+            .pollen_get_data_assets(market_page(offset, limit)?)
+            .await;
         Ok(serde_json::json!(assets))
     }
 
@@ -7459,8 +8052,10 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let grants =
-            page_list_response(self.chain.pollen_get_access_grants().await, offset, limit)?;
+        let grants = self
+            .chain
+            .pollen_get_access_grants(market_page(offset, limit)?)
+            .await;
         Ok(serde_json::json!(grants))
     }
 
@@ -7469,11 +8064,10 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let authorizations = page_list_response(
-            self.chain.pollen_get_sale_authorizations().await,
-            offset,
-            limit,
-        )?;
+        let authorizations = self
+            .chain
+            .pollen_get_sale_authorizations(market_page(offset, limit)?)
+            .await;
         Ok(serde_json::json!(authorizations))
     }
 
@@ -7482,11 +8076,10 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let receipts = page_list_response(
-            self.chain.pollen_get_purchase_receipts().await,
-            offset,
-            limit,
-        )?;
+        let receipts = self
+            .chain
+            .pollen_get_purchase_receipts(market_page(offset, limit)?)
+            .await;
         Ok(serde_json::json!(receipts))
     }
 
@@ -7630,14 +8223,20 @@ impl BudlumApiServer for RpcServer {
             ErrorObjectOwned::owned(-32602, format!("Invalid grantee address: {e}"), None::<()>)
         })?;
 
-        let authorizations = self.chain.pollen_get_sale_authorizations().await;
+        let authorizations = self
+            .chain
+            .pollen_get_sale_authorizations(crate::data_market::MarketRows::One(authorization_id))
+            .await;
         let authorization = authorizations
             .into_iter()
             .find(|auth| auth.authorization_id == authorization_id)
             .ok_or_else(|| {
                 ErrorObjectOwned::owned(-32602, "SaleAuthorization not found", None::<()>)
             })?;
-        let data_assets = self.chain.pollen_get_data_assets().await;
+        let data_assets = self
+            .chain
+            .pollen_get_data_assets(crate::data_market::MarketRows::One(authorization.asset_id))
+            .await;
         let asset = data_assets
             .into_iter()
             .find(|asset| asset.asset_id == authorization.asset_id)
@@ -7737,10 +8336,14 @@ impl BudlumApiServer for RpcServer {
             None
         };
 
+        let app_name = name.clone();
         let tx = crate::core::transaction::Transaction {
             from: dev_addr,
             to: Address::zero(),
-            amount: 0,
+            // The registration fee rides in the header amount: the executor
+            // refuses a registration whose amount is below it, so a template
+            // carrying zero could never be admitted.
+            amount: crate::app_registry::REGISTRATION_FEE,
             fee: 500,
             max_fee: 500,
             priority_fee: 0,
@@ -7770,7 +8373,7 @@ impl BudlumApiServer for RpcServer {
 
         Ok(serde_json::json!({
             "developer": developer,
-            "name": tx.from.to_hex(),
+            "name": app_name,
             "tx_template": tx,
         }))
     }
@@ -7902,9 +8505,12 @@ impl BudlumApiServer for RpcServer {
             } else {
                 None
             };
-            let data_assets = self.chain.pollen_get_data_assets().await;
-            let access_grants = self.chain.pollen_get_access_grants().await;
-            let sale_authorizations = self.chain.pollen_get_sale_authorizations().await;
+            let owner_rows = crate::data_market::MarketRows::Of(
+                resolved.as_ref().map_or_else(Address::zero, |r| r.owner),
+            );
+            let data_assets = self.chain.pollen_get_data_assets(owner_rows).await;
+            let access_grants = self.chain.pollen_get_access_grants(owner_rows).await;
+            let sale_authorizations = self.chain.pollen_get_sale_authorizations(owner_rows).await;
             let mut profile = crate::wallet::identity_profile::build_identity_profile_verified(
                 name,
                 resolved,
@@ -7958,9 +8564,12 @@ impl BudlumApiServer for RpcServer {
             } else {
                 None
             };
-            let data_assets = self.chain.pollen_get_data_assets().await;
-            let access_grants = self.chain.pollen_get_access_grants().await;
-            let sale_authorizations = self.chain.pollen_get_sale_authorizations().await;
+            let owner_rows = crate::data_market::MarketRows::Of(
+                resolved.as_ref().map_or_else(Address::zero, |r| r.owner),
+            );
+            let data_assets = self.chain.pollen_get_data_assets(owner_rows).await;
+            let access_grants = self.chain.pollen_get_access_grants(owner_rows).await;
+            let sale_authorizations = self.chain.pollen_get_sale_authorizations(owner_rows).await;
             let mut profile = crate::wallet::identity_profile::build_identity_profile_verified(
                 name,
                 resolved,
@@ -8001,9 +8610,10 @@ impl BudlumApiServer for RpcServer {
         })?;
         let balance = self.chain.get_balance(&address).await;
         let nonce = self.chain.get_nonce(&address).await;
-        let data_assets = self.chain.pollen_get_data_assets().await;
-        let access_grants = self.chain.pollen_get_access_grants().await;
-        let sale_authorizations = self.chain.pollen_get_sale_authorizations().await;
+        let own = crate::data_market::MarketRows::Of(address);
+        let data_assets = self.chain.pollen_get_data_assets(own).await;
+        let access_grants = self.chain.pollen_get_access_grants(own).await;
+        let sale_authorizations = self.chain.pollen_get_sale_authorizations(own).await;
         let context = crate::explorer_evidence::build_wallet_context(
             address,
             balance,
@@ -8969,7 +9579,9 @@ impl BudlumApiServer for RpcServer {
         };
 
         let payments = self.chain.get_ai_agent_payments(addr, dir).await;
-        let payments_json: Vec<serde_json::Value> = payments
+        // Anyone may pay an agent, so the list is one page; the count is all.
+        let payment_count = payments.len();
+        let payments_json: Vec<serde_json::Value> = cap_list_response(payments)
             .iter()
             .map(|p| {
                 serde_json::json!({
@@ -8989,7 +9601,7 @@ impl BudlumApiServer for RpcServer {
         Ok(serde_json::json!({
             "agent": agent,
             "direction": direction,
-            "payment_count": payments_json.len(),
+            "payment_count": payment_count,
             "payments": payments_json,
         }))
     }
@@ -9209,15 +9821,22 @@ impl BudlumApiServer for RpcServer {
         if !empty {
             return Ok(first);
         }
-        // Nothing held here: pull the object from its holders over the
-        // custody protocol, then answer from what arrived.
+        // Nothing held here: pull the requested range from its holder over
+        // the custody protocol, then answer from what arrived. The range
+        // alone: hydrating the whole object made one 64-symbol read of a
+        // 4 GiB object pull and store every share of every segment inside
+        // this call, which outlived the reader's deadline, and let any caller
+        // of this public method make the node fetch an object of any size.
         let object = request
             .get("object")
             .and_then(serde_json::Value::as_str)
             .map(|hex| parse_hex32_field(hex, "object"))
             .transpose()?;
-        if let Some(object) = object {
-            self.hydrate_bud_object_from_peers(object).await;
+        if let (Some(object), Some(scope)) = (object, HydrationScope::from_request(&request)) {
+            for target in self.bud_hydration_targets(object).await {
+                self.hydrate_bud_target_from_peers(target, Some(scope))
+                    .await;
+            }
             return self.forward_bud("bud_storageGetSymbols", request).await;
         }
         Ok(first)
@@ -9324,9 +9943,14 @@ impl BudlumApiServer for RpcServer {
 
     async fn storage_upload_open(
         &self,
+        ext: &jsonrpsee::Extensions,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        self.forward_bud("bud_storageUploadOpen", request).await
+        self.forward_bud(
+            "bud_storageUploadOpen",
+            upload_request_with_caller_ip(ext, request),
+        )
+        .await
     }
 
     async fn storage_upload_append(
@@ -9414,6 +10038,11 @@ impl BudlumApiServer for RpcServer {
             .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))?;
         let mut relayed: Option<usize> = None;
         let mut relay_error: Option<String> = None;
+        if holder_peer.is_none() {
+            // The items stay in this node's cache for readers, but the holder
+            // keeps nothing: say so, or the caller counts the share as handed.
+            relay_error = Some(String::from("the holder names no peer this node can reach"));
+        }
         if let Some(peer_id) = holder_peer.filter(|_| !own) {
             match self
                 .node
@@ -9477,14 +10106,20 @@ impl BudlumApiServer for RpcServer {
                     .cloned()
             })
             .unwrap_or(serde_json::Value::Null);
-        let domain = self
+        // What a producer signs with: a half whose scheme is disabled must be
+        // zero in every signature the hub takes.
+        let disabled_schemes = self
             .chain
-            .get_consensus_domains()
+            .scheme_registry()
             .await
-            .into_iter()
-            .find(|domain| domain.id == domain_id);
-        match domain {
-            Some(domain) => {
+            .map(|registry| registry.disabled());
+        match self.chain.get_consensus_domain(domain_id).await {
+            Some(crate::chain::chain_actor::DomainView {
+                domain,
+                signer_set_changes,
+                admitted,
+                zk_state,
+            }) => {
                 let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
                 let guarantee =
                     crate::consensus::universal_finality::FinalityGuarantee::for_domain(&domain);
@@ -9492,12 +10127,7 @@ impl BudlumApiServer for RpcServer {
                     crate::consensus::universal_finality::compose_cross_domain_route(
                         &guarantee, &hub, &hub,
                     );
-                let economic_security =
-                    crate::consensus::universal_finality::EconomicSecurityBound::derive(
-                        &guarantee,
-                        u128::from(domain.operator_bond),
-                        u128::from(domain.operator_bond),
-                    );
+                let economic_security = self.domain_collateral_json(&domain).await;
                 Ok(serde_json::json!({
                     "domainId": domain.id,
                     "registered": true,
@@ -9512,12 +10142,34 @@ impl BudlumApiServer for RpcServer {
                     "lastCommittedHeight": Self::to_hex(domain.last_committed_height),
                     "lastCommittedHash": Self::bytes32_to_0x(domain.last_committed_hash),
                     "validatorSetHash": Self::bytes32_to_0x(domain.validator_set_hash),
+                    "signerSetChanges": Self::to_hex(signer_set_changes),
+                    // Null: the domain has no admins and its registered set
+                    // counts as a whole. A list: only these authorities count.
+                    "admittedAuthorities": admitted.map(|members| {
+                        members
+                            .into_iter()
+                            .map(|member| Self::to_0x_hash(member.to_hex()))
+                            .collect::<Vec<_>>()
+                    }),
+                    // The writes behind the root of a zk domain, slot and
+                    // value: what a program that opens its old state reads.
+                    // Null: not a zk domain, or its last proof published none.
+                    "zkState": zk_state.map(|writes| {
+                        writes
+                            .into_iter()
+                            .map(|(slot, value)| [Self::to_hex(slot), Self::to_hex(value)])
+                            .collect::<Vec<_>>()
+                    }),
+                    // The record as JSON text, as a producer's job and a set
+                    // change plan carry it (`bud domain record`): a 128-bit
+                    // work floor has no JSON value form.
+                    "record": serde_json::to_string(&domain).ok(),
                     "quantumClass": facts["quantumClass"].clone(),
                     "observedSchemes": facts["observedSchemes"].clone(),
+                    "disabledSchemes": disabled_schemes,
                     "universalFinality": serde_json::to_value(guarantee)
                         .unwrap_or(serde_json::Value::Null),
-                    "economicSecurity": serde_json::to_value(economic_security)
-                        .unwrap_or(serde_json::Value::Null),
+                    "economicSecurity": economic_security,
                     "settlementRouteBound": serde_json::to_value(route_bound)
                         .unwrap_or(serde_json::Value::Null),
                 }))
@@ -10399,10 +11051,36 @@ mod tests {
             .is_none());
     }
 
+    /// An upload session is counted against the address the server resolved,
+    /// whatever address the caller wrote into its request.
+    #[test]
+    fn an_upload_open_is_counted_against_the_resolved_caller_ip() {
+        let stated = serde_json::json!({
+            "account": "00".repeat(32),
+            "declared_len": 1,
+            "client_ip": "203.0.113.7",
+        });
+
+        let mut ext = jsonrpsee::Extensions::new();
+        ext.insert(ResolvedClientIp("198.51.100.4".parse().unwrap()));
+        let forwarded = upload_request_with_caller_ip(&ext, stated.clone());
+        assert_eq!(forwarded["client_ip"], "198.51.100.4");
+        assert_eq!(
+            forwarded["declared_len"], 1,
+            "the other fields pass through"
+        );
+
+        // With no resolved address the caller's claim is still dropped, so
+        // the session falls back to the account bucket instead of a bucket
+        // the caller picked.
+        let unresolved = upload_request_with_caller_ip(&jsonrpsee::Extensions::new(), stated);
+        assert!(unresolved.get("client_ip").is_none());
+    }
+
     #[test]
     fn unlisted_origin_is_denied_and_gets_no_headers() {
         let config = cors_config(&["https://budlum-explorer.example"]);
-        let req = request_from_origin("https://saldirgan.example");
+        let req = request_from_origin("https://attacker.example");
         let outcome = cors_outcome(&config, &req);
         assert_eq!(outcome, CorsOutcome::Deny);
         assert!(!matches!(outcome, CorsOutcome::Allow(_)));
@@ -10421,7 +11099,7 @@ mod tests {
     #[test]
     fn cors_wildcard_does_not_reflect_headers() {
         let config = cors_config(&["*"]);
-        let req = request_from_origin("https://saldirgan.example");
+        let req = request_from_origin("https://attacker.example");
         assert_eq!(cors_outcome(&config, &req), CorsOutcome::Allow("*".into()));
         // A named origin next to `*` still gets its own name back.
         let config = cors_config(&["*", "https://budlum-explorer.example"]);
@@ -10698,6 +11376,28 @@ mod tests {
             good.extensions_mut().insert(addr);
             assert_eq!(svc.call(good).await.unwrap().status(), expected);
         }
+    }
+
+    /// A body whose last byte never comes keeps its call open: the call has an
+    /// end, and with it the connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_public_call_that_does_not_end_is_ended() {
+        let layer = RpcSecurityLayer::new(
+            RpcSecurityConfig {
+                auth_required: false,
+                ..Default::default()
+            },
+            None,
+            RpcMode::Public,
+        );
+        let inner = tower::service_fn(|_req: HttpRequest<()>| {
+            std::future::pending::<Result<HttpResponse, std::convert::Infallible>>()
+        });
+        let mut req = HttpRequest::builder().uri("/").body(()).unwrap();
+        req.extensions_mut()
+            .insert(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000));
+        let answer = layer.layer(inner).call(req).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
     }
 
     #[tokio::test]
@@ -11356,6 +12056,10 @@ mod client_identity_tests {
 
         let mut header = [0u8; 2];
         stream.read_exact(&mut header).await.unwrap();
+        // The server's own pings are not answers.
+        while header == [0x89, 0] {
+            stream.read_exact(&mut header).await.unwrap();
+        }
         let len_code = header[1] & 0x7F;
         let len = match len_code {
             0..=125 => usize::from(len_code),
@@ -11408,6 +12112,7 @@ mod client_identity_tests {
             .max_request_body_size(1024 * 1024)
             .max_connections(16)
             .set_batch_request_config(BatchRequestConfig::Limit(100))
+            .enable_ws_ping(jsonrpsee::server::PingConfig::new())
             .build();
         let svc_builder = ServerBuilder::default()
             .set_rpc_middleware(
@@ -11434,19 +12139,19 @@ mod client_identity_tests {
                 let svc_builder = svc_builder.clone();
                 let methods = methods.clone();
                 let stop_for_svc = stop_handle.clone();
-                let svc = security
-                    .clone()
-                    .for_remote_addr(remote_addr)
-                    .layer(tower::service_fn(
-                        move |req: HttpRequest<hyper::body::Incoming>| {
-                            let mut inner = svc_builder
-                                .clone()
-                                .build(methods.clone(), stop_for_svc.clone());
-                            async move { inner.call(req).await }
-                        },
-                    ));
+                let (security, connection) = security.clone().for_remote_addr(remote_addr);
+                let svc = security.layer(tower::service_fn(
+                    move |req: HttpRequest<hyper::body::Incoming>| {
+                        let mut inner = svc_builder
+                            .clone()
+                            .build(methods.clone(), stop_for_svc.clone());
+                        async move { inner.call(req).await }
+                    },
+                ));
                 let shutdown = stop_handle.clone().shutdown();
-                tokio::spawn(serve_plain_connection(socket, svc, shutdown, permit));
+                tokio::spawn(serve_plain_connection(
+                    socket, svc, shutdown, permit, connection,
+                ));
             }
         });
 
@@ -11564,10 +12269,100 @@ mod rate_limit_tests {
         );
     }
 
+    /// One `/48` holds 65,536 client buckets. It must not be able to make the
+    /// requests of that many clients, nor push everybody else out of the
+    /// table.
+    #[test]
+    fn one_ipv6_site_has_a_bound_on_its_requests() {
+        use super::*;
+        let config = RpcSecurityConfig {
+            rate_limit_per_minute: Some(2),
+            ..RpcSecurityConfig::default()
+        };
+        let rates = Arc::new(Mutex::new(HashMap::new()));
+        let served = (0..1_000u16)
+            .filter(|subnet| {
+                let ip = IpAddr::V6(std::net::Ipv6Addr::new(
+                    0x2001, 0xdb8, 0xcafe, *subnet, 0, 0, 0, 1,
+                ));
+                is_per_ip_rate_limited(&config, &rates, Some(ip))
+            })
+            .count();
+        assert_eq!(served as u64, 2 * SITE_RATE_FACTOR);
+        assert_eq!(
+            rates.lock().unwrap().len(),
+            served + 1,
+            "a refusal takes no row"
+        );
+        for other in ["2001:db8:beef::1", "198.51.100.7"] {
+            assert!(is_per_ip_rate_limited(
+                &config,
+                &rates,
+                Some(other.parse().unwrap())
+            ));
+        }
+    }
+
+    #[test]
+    fn one_ipv6_site_cannot_take_every_connection() {
+        use super::*;
+        let limiter = ListenerConnectionLimiter::new(500, MAX_CONNECTIONS_PER_SOURCE, []);
+        let held: Vec<_> = (0..1_000u16)
+            .filter_map(|n| {
+                limiter.try_acquire(IpAddr::V6(std::net::Ipv6Addr::new(
+                    0x2001,
+                    0xdb8,
+                    0xcafe,
+                    n % 100,
+                    0,
+                    0,
+                    0,
+                    1,
+                )))
+            })
+            .collect();
+        assert_eq!(held.len(), 500 / SITE_CONNECTION_SHARE);
+        assert!(limiter
+            .try_acquire("2001:db8:beef::1".parse().unwrap())
+            .is_some());
+        drop(held);
+        assert!(limiter.per_source.lock().unwrap().is_empty());
+    }
+
+    /// Every client of a proxy on another machine arrives on its address.
+    #[test]
+    fn a_named_proxy_counts_against_the_total_only() {
+        use super::*;
+        let config = RpcSecurityConfig {
+            trusted_proxies: vec!["*".into(), "10.0.0.5".into()],
+            ..RpcSecurityConfig::default()
+        };
+        let limiter = ListenerConnectionLimiter::new(100, 32, named_proxies(&config));
+        let held: Vec<_> = ["10.0.0.5", "::ffff:10.0.0.5"]
+            .iter()
+            .cycle()
+            .map_while(|ip| limiter.try_acquire(ip.parse().unwrap()))
+            .collect();
+        assert_eq!(held.len(), 100);
+        drop(held);
+        let other = (0..100)
+            .filter_map(|_| limiter.try_acquire("10.0.0.6".parse().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(other.len(), 32, "an address nobody named has its share");
+    }
+
+    #[test]
+    fn a_dual_stack_listener_knows_its_ipv4_peers() {
+        use super::*;
+        let layer = RpcSecurityLayer::new(RpcSecurityConfig::default(), None, RpcMode::Public);
+        let (layer, _) = layer.for_remote_addr("[::ffff:10.0.0.5]:9000".parse().unwrap());
+        assert_eq!(layer.remote_addr, "10.0.0.5:9000".parse().ok());
+    }
+
     #[test]
     fn per_source_connection_limiter_isolates_prefix_flood_and_releases_on_drop() {
         use super::*;
-        let limiter = ListenerConnectionLimiter::new(10, 2);
+        let limiter = ListenerConnectionLimiter::new(10, 2, []);
         let a1: IpAddr = "2001:db8:1:2::10".parse().unwrap();
         let a2: IpAddr = "2001:db8:1:2::20".parse().unwrap();
         let a3: IpAddr = "2001:db8:1:2::30".parse().unwrap();
@@ -11595,5 +12390,67 @@ mod rate_limit_tests {
             limiter.per_source.lock().unwrap().is_empty(),
             "released sources must leave zero residual entries"
         );
+    }
+}
+
+#[cfg(test)]
+mod hydration_scope_tests {
+    use super::HydrationScope;
+
+    fn request(segment: u64, first_esi: u64, count: u64) -> serde_json::Value {
+        serde_json::json!({
+            "holder": hex::encode([0xA1u8; 32]),
+            "object": hex::encode([0x0Bu8; 32]),
+            "segment": segment,
+            "first_esi": first_esi,
+            "count": count,
+        })
+    }
+
+    /// A read of one symbol range hydrates that range of that holder's share
+    /// in that segment, and nothing else of the object.
+    #[test]
+    fn a_symbol_read_hydrates_only_the_range_it_asks_for() {
+        let holder = [0xA1u8; 32];
+        let other = [0xB2u8; 32];
+        let scope = HydrationScope::from_request(&request(51, 10, 64));
+        assert!(scope.is_some());
+
+        // One segment of the object's 366, not all of them.
+        assert_eq!(HydrationScope::segments(scope, 366), 51..52);
+        assert_eq!(HydrationScope::segments(None, 366), 0..366);
+        assert!(HydrationScope::segments(scope, 51).is_empty());
+
+        // The asked holder's share, cut to the asked range.
+        assert_eq!(
+            HydrationScope::share_range(scope, holder, 0, 300),
+            Some((10, 64))
+        );
+        assert_eq!(
+            HydrationScope::share_range(scope, holder, 40, 300),
+            Some((40, 34))
+        );
+        assert_eq!(HydrationScope::share_range(scope, holder, 74, 300), None);
+        // Another holder's share is not touched.
+        assert_eq!(HydrationScope::share_range(scope, other, 0, 300), None);
+        // Unscoped (a whole-content read) keeps the whole share.
+        assert_eq!(
+            HydrationScope::share_range(None, other, 0, 300),
+            Some((0, 300))
+        );
+    }
+
+    #[test]
+    fn a_symbol_read_scope_is_one_page_and_needs_every_field() {
+        let capped = HydrationScope::from_request(&request(0, 0, 100_000)).map(|s| s.count);
+        assert_eq!(
+            capped,
+            Some(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST)
+        );
+        assert!(HydrationScope::from_request(&request(0, 0, 0)).is_none());
+        let mut missing = request(0, 0, 8);
+        missing.as_object_mut().map(|m| m.remove("holder"));
+        assert!(HydrationScope::from_request(&missing).is_none());
+        assert!(HydrationScope::from_request(&request(0, u64::MAX, 8)).is_none());
     }
 }

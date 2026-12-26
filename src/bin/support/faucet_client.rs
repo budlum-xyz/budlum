@@ -159,6 +159,14 @@ pub async fn request_funds(url: &str, address: &str) -> Result<(), String> {
     let receipt = read_faucet_json(response)
         .await
         .map_err(|e| format!("invalid receipt: {e}"))?;
+    check_receipt(&receipt, &to)?;
+    println!("{receipt}");
+    Ok(())
+}
+
+/// The faucet's answer names the transfer that was asked for; exposed for the
+/// faucet's own tests.
+pub fn check_receipt(receipt: &serde_json::Value, to: &Address) -> Result<(), String> {
     let returned_to = receipt
         .get("to")
         .and_then(|v| v.as_str())
@@ -167,7 +175,7 @@ pub async fn request_funds(url: &str, address: &str) -> Result<(), String> {
         .get("tx_hash")
         .and_then(|v| v.as_str())
         .ok_or("receipt has no transaction hash")?;
-    if parse_address(returned_to)? != to
+    if parse_address(returned_to)? != *to
         || receipt
             .get("amount_atoms")
             .and_then(serde_json::Value::as_u64)
@@ -178,6 +186,5 @@ pub async fn request_funds(url: &str, address: &str) -> Result<(), String> {
     {
         return Err("faucet receipt mismatches recipient, amount or transaction hash".into());
     }
-    println!("{}", receipt);
     Ok(())
 }

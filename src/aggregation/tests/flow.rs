@@ -329,9 +329,12 @@ fn a_full_pool_drops_the_object_that_pays_the_least_per_byte() {
         })
         .collect();
     let one = envelopes[0].encode().len();
-    // Room for two objects.
+    // Room for the first two objects. Hash-based signatures differ in length
+    // from message to message, so the room is the sum of the two, not twice
+    // the first.
+    let room = one + envelopes[1].encode().len();
     let small = AggParams {
-        pool_max_bytes: 2 * one,
+        pool_max_bytes: room,
         ..params()
     };
     let mut pool = ObjectPool::new(small, DOMAIN);
@@ -345,7 +348,7 @@ fn a_full_pool_drops_the_object_that_pays_the_least_per_byte() {
     // Openings differ in length from account to account, so the pool holds
     // the bytes of the two objects it kept.
     let kept_bytes = one + envelopes[2].encode().len();
-    assert!(kept_bytes <= 2 * one);
+    assert!(kept_bytes <= room);
     assert_eq!((pool.ready_len(), pool.bytes()), (2, kept_bytes));
     let kept: BTreeSet<Hash32> = pool
         .next_items()
@@ -1031,7 +1034,7 @@ fn segment_attestations_bind_every_segment_to_its_aggregator() {
     );
     assert_ne!(stolen.hash(DOMAIN), block.frame.hash(DOMAIN));
 
-    let mut bad_sig = block.frame.clone();
+    let mut bad_sig = block.frame;
     bad_sig.segments[1].attestation.signature[0] ^= 0x01;
     assert_eq!(
         backend().verify(&bad_sig, DOMAIN),

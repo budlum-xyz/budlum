@@ -28,11 +28,10 @@ pub struct BlockHeader {
     pub previous_hash: String,
     pub hash: String,
     pub producer: Option<Address>,
-    /// The producer key of an ML-DSA-87 block signature, as the block
-    /// carries it. Empty for an Ed25519 block. Not part of the hash
+    /// The producer's seal ([`Block::seal`]). Not part of the hash
     /// preimage, like the signature.
     #[serde(default)]
-    pub producer_public_key: Vec<u8>,
+    pub seal: Vec<u8>,
     pub chain_id: u64,
     pub state_root: String,
     pub tx_root: String,
@@ -42,10 +41,10 @@ pub struct BlockHeader {
     pub nonce: u64,
     pub epoch: u64,
     pub slot: u64,
-    /// The digest a domain engine binds its block to (a PoH segment end, a
+    /// The digest a domain engine binds its block to (a `PoH` segment end, a
     /// space-time response). Empty on a hub block.
     pub domain_digest: Vec<u8>,
-    /// The witness a domain engine checks (a PoH segment, a plot opening).
+    /// The witness a domain engine checks (a `PoH` segment, a plot opening).
     /// Empty on a hub block.
     pub domain_witness: Vec<u8>,
     /// The producer's next HCLE link, which elects it for the slot and feeds
@@ -95,6 +94,12 @@ pub struct BlockHeader {
     /// devnet and testnet blocks built before; mainnet requires it.
     #[serde(default)]
     pub witness_root: Option<[u8; 32]>,
+    /// The root of the block's annex, the raw proof material a stamped
+    /// transaction's claim rests on (the aggregation layer). `None` on a
+    /// block without an annex. Folded into the block hash when present, so
+    /// the seal and the lane B lock over the hash bind it.
+    #[serde(default)]
+    pub annex_root: Option<[u8; 32]>,
     /// The seat participation record this checkpoint block carries (section
     /// 7.5.1): the seats whose precommits for the previous checkpoint the
     /// proposer collected. `None` on a block that is not a checkpoint. Folded
@@ -148,6 +153,7 @@ struct BlockPreimage<'a> {
     lock: LockPreimage,
     shards_root: Option<&'a [u8; 32]>,
     witness_root: Option<&'a [u8; 32]>,
+    annex_root: Option<&'a [u8; 32]>,
     seat_participation: Option<&'a crate::validators::committee::SeatParticipation>,
     frame_hash: Option<&'a [u8; 32]>,
     ldf_certificate_digest: Option<&'a [u8; 32]>,
@@ -289,6 +295,12 @@ fn block_preimage_fields(p: &BlockPreimage<'_>) -> Vec<Vec<u8>> {
         fields.push(b"BDLM_WITNESS_ROOT_V1");
         fields.push(witness_root.as_slice());
     }
+    // Tagged and folded only when present: a block without an annex hashes
+    // as it did before the field existed.
+    if let Some(annex_root) = &p.annex_root {
+        fields.push(b"BDLM_ANNEX_ROOT_V1");
+        fields.push(annex_root.as_slice());
+    }
     // Tagged and folded only when present, so a block that carries no record
     // hashes exactly as it did before the field existed.
     if let Some(bytes) = &participation_bytes {
@@ -309,7 +321,27 @@ fn block_preimage_fields(p: &BlockPreimage<'_>) -> Vec<Vec<u8>> {
     fields.iter().map(|f| f.to_vec()).collect()
 }
 
+/// The bytes a producer's seal signs: the `BDLM/LDF/SEAL/V2` context, the
+/// chain, the height and the block hash, which covers every header field,
+/// the witness root and the annex root.
+#[must_use]
+pub fn seal_message(chain_id: u64, height: u64, block_hash: &[u8; 32]) -> Vec<u8> {
+    let ctx = crate::crypto::ctx::LDF_SEAL_V2;
+    let mut m = Vec::with_capacity(ctx.len() + 16 + 32);
+    m.extend_from_slice(ctx);
+    m.extend_from_slice(&chain_id.to_le_bytes());
+    m.extend_from_slice(&height.to_le_bytes());
+    m.extend_from_slice(block_hash);
+    m
+}
+
 impl BlockHeader {
+    /// The bytes the producer's seal of this header signs.
+    #[must_use]
+    pub fn seal_message(&self) -> Vec<u8> {
+        seal_message(self.chain_id, self.index, &self.calculate_hash_bytes())
+    }
+
     #[must_use]
     pub fn from_block(block: &Block) -> Self {
         Self {
@@ -318,7 +350,7 @@ impl BlockHeader {
             previous_hash: block.previous_hash.clone(),
             hash: block.hash.clone(),
             producer: block.producer,
-            producer_public_key: block.producer_public_key.clone(),
+            seal: block.seal.clone(),
             chain_id: block.chain_id,
             state_root: block.state_root.clone(),
             tx_root: block.tx_root.clone(),
@@ -341,6 +373,7 @@ impl BlockHeader {
             next_lane_set_root: block.next_lane_set_root,
             shards_root: block.shards_root,
             witness_root: block.witness_root,
+            annex_root: block.annex_root,
             seat_participation: block.seat_participation.clone(),
             frame_hash: block.frame_hash,
             ldf_certificate_digest: block.ldf_certificate_digest,
@@ -383,6 +416,7 @@ impl BlockHeader {
             },
             shards_root: self.shards_root.as_ref(),
             witness_root: self.witness_root.as_ref(),
+            annex_root: self.annex_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
             ldf_certificate_digest: self.ldf_certificate_digest.as_ref(),
@@ -415,14 +449,15 @@ pub struct Block {
     pub producer: Option<Address>,
     #[serde(default)]
     pub signature: Option<Vec<u8>>,
-    /// ML-DSA-87 public key for a V5 block producer signature.
-    ///
-    /// V5 blocks no longer assume `producer` is itself an Ed25519 public key.
-    /// The 32-byte producer field is the hash of this key; the full 2592-byte
-    /// key must be present so a verifier can check both the signature and the
-    /// address binding.
+    /// The producer's seal: the role 0 (block) signature of its live lane A
+    /// key at the block's slot over [`seal_message`], under
+    /// `BDLM/LDF/SEAL/V2`. A producer whose lane A key moves one slot per
+    /// block (every production key) must seal; a block without the seal is
+    /// invalid ([`crate::consensus::ldf::check_block_seal`]). Empty on a block
+    /// whose producer has no such key. Not part of the hash preimage, like
+    /// the signature: it signs the hash.
     #[serde(default)]
-    pub producer_public_key: Vec<u8>,
+    pub seal: Vec<u8>,
     pub chain_id: u64,
     pub slashing_evidence: Option<Vec<SlashingEvidence>>,
     #[serde(default)]
@@ -431,10 +466,10 @@ pub struct Block {
     pub tx_root: String,
     pub epoch: u64,
     pub slot: u64,
-    /// The digest a domain engine binds its block to (a PoH segment end, a
+    /// The digest a domain engine binds its block to (a `PoH` segment end, a
     /// space-time response). Empty on a hub block.
     pub domain_digest: Vec<u8>,
-    /// The witness a domain engine checks (a PoH segment, a plot opening).
+    /// The witness a domain engine checks (a `PoH` segment, a plot opening).
     /// Empty on a hub block.
     pub domain_witness: Vec<u8>,
     /// The producer's next HCLE link, which elects it for the slot and feeds
@@ -484,6 +519,12 @@ pub struct Block {
     /// devnet and testnet blocks built before; mainnet requires it.
     #[serde(default)]
     pub witness_root: Option<[u8; 32]>,
+    /// The root of the block's annex, the raw proof material a stamped
+    /// transaction's claim rests on (the aggregation layer). `None` on a
+    /// block without an annex. Folded into the block hash when present, so
+    /// the seal and the lane B lock over the hash bind it.
+    #[serde(default)]
+    pub annex_root: Option<[u8; 32]>,
     /// The seat participation record this checkpoint block carries (section
     /// 7.5.1): the seats whose precommits for the previous checkpoint the
     /// proposer collected. `None` on a block that is not a checkpoint. Folded
@@ -547,7 +588,7 @@ impl Block {
             nonce: 0,
             producer: None,
             signature: None,
-            producer_public_key: Vec::new(),
+            seal: Vec::new(),
             chain_id,
             slashing_evidence: None,
             slashing_reports: None,
@@ -569,6 +610,7 @@ impl Block {
             next_lane_set_root: None,
             shards_root: None,
             witness_root: None,
+            annex_root: None,
             seat_participation: None,
             frame_hash: None,
             claim_frame: None,
@@ -598,19 +640,46 @@ impl Block {
             .producer
             .map(|addr| *addr.as_bytes())
             .unwrap_or([0u8; 32]);
-        hash_fields_bytes(&[
+        let witness = presence_tagged(self.witness_root);
+        let (chain_id, index, slot, epoch, timestamp) = (
+            self.chain_id.to_le_bytes(),
+            self.index.to_le_bytes(),
+            self.slot.to_le_bytes(),
+            self.epoch.to_le_bytes(),
+            self.timestamp.to_le_bytes(),
+        );
+        let mut fields: Vec<&[u8]> = vec![
             b"BDLM_PROPOSAL_COMMIT_V1",
-            &self.chain_id.to_le_bytes(),
-            &self.index.to_le_bytes(),
-            &self.slot.to_le_bytes(),
-            &self.epoch.to_le_bytes(),
+            &chain_id,
+            &index,
+            &slot,
+            &epoch,
             self.previous_hash.as_bytes(),
             &producer,
-            &self.timestamp.to_le_bytes(),
+            &timestamp,
             self.tx_root.as_bytes(),
             self.state_root.as_bytes(),
-            &presence_tagged(self.witness_root),
-        ])
+            &witness,
+        ];
+        // The annex root joins only when the block has an annex, so the lane
+        // B lock binds it and a block without one commits as before.
+        if let Some(annex_root) = &self.annex_root {
+            fields.push(b"BDLM_ANNEX_ROOT_V1");
+            fields.push(annex_root.as_slice());
+        }
+        // The lock leader's one signature over a fallback block is its lock,
+        // so the commitment the lock signs binds the whole header: nobody can
+        // make a second block out of one seal.
+        let header = self.is_fallback().then(|| {
+            let mut preimage = self.preimage();
+            preimage.lock.proposal_commit = [0; 32];
+            hash_block_preimage(&preimage)
+        });
+        if let Some(header) = &header {
+            fields.push(b"BDLM_FALLBACK_BLOCK_V1");
+            fields.push(header);
+        }
+        hash_fields_bytes(&fields)
     }
 
     /// The witness root of this block's transactions: each
@@ -634,15 +703,20 @@ impl Block {
     /// Whether the block's witnesses were pruned: every transaction's
     /// witness, or the signature of the lock it carries, is gone and the
     /// body is complete. Such a block is admitted only where this node
-    /// pruned it, or inside a segment that a finality certificate and its QC
-    /// end.
+    /// pruned it itself: in the replay of its own chain.
     #[must_use]
     pub fn witness_is_stripped(&self) -> bool {
-        let transactions = !self.transactions.is_empty()
-            && self
-                .transactions
-                .iter()
-                .all(|tx| tx.witness() == crate::core::transaction::TxWitness::default());
+        // A claimed transaction never carries a witness: its authority is the
+        // block's claim frame. It says nothing about pruning, so a complete
+        // block of claimed transactions is not a pruned block, and the replay
+        // of a node's own chain must not take it for one.
+        let mut signed = self
+            .transactions
+            .iter()
+            .filter(|tx| !tx.is_claimed())
+            .peekable();
+        let transactions = signed.peek().is_some()
+            && signed.all(|tx| tx.witness() == crate::core::transaction::TxWitness::default());
         transactions || self.carries_pruned_lock()
     }
 
@@ -687,6 +761,46 @@ impl Block {
             .as_ref()
             .map(crate::consensus::ldf::lock::BlockLock::without_signature);
         block
+    }
+
+    /// Reduce the block to its header: the transactions, the claim frame, the
+    /// lock of the parent and the checkpoint certificate go, and with them the
+    /// producer's signature and key. The header names each of them (`tx_root`,
+    /// `frame_hash`, `parent_lock_hash`, `ldf_certificate_digest`,
+    /// `producer`), so the hash is unchanged and the chain stays linked. What
+    /// is left cannot be executed and must not be offered to a peer as a
+    /// block: [`Self::body_is_pruned`] tells it apart.
+    ///
+    /// A block that never had a body loses nothing and stays whole.
+    pub fn strip_body(&mut self) {
+        self.transactions = Vec::new();
+        self.claim_frame = None;
+        self.parent_lock = None;
+        self.ldf_certificate = None;
+        if self.body_is_pruned() {
+            self.signature = None;
+            self.seal = Vec::new();
+        }
+    }
+
+    /// Whether the body lacks something its header names. That is what
+    /// [`Self::strip_body`] leaves of a block that had a body; a block that
+    /// never had one loses nothing and is not reported.
+    ///
+    /// No committed block looks like this otherwise: the transaction root,
+    /// the frame hash, the lock flag and the certificate digest are all
+    /// checked against the body before a block joins the chain.
+    #[must_use]
+    pub fn body_is_pruned(&self) -> bool {
+        use crate::consensus::ldf::lock::LaneFlags;
+        if self.index == 0 {
+            return false;
+        }
+        let no_transactions = self.transactions.is_empty();
+        (no_transactions && self.tx_root.bytes().any(|digit| digit != b'0'))
+            || (self.claim_frame.is_none() && self.frame_hash.is_some())
+            || (self.parent_lock.is_none() && self.lane_flags.has(LaneFlags::LOCKED))
+            || (self.ldf_certificate.is_none() && self.ldf_certificate_digest.is_some())
     }
 
     /// Whether the block's witness root is the one its transactions give.
@@ -828,6 +942,7 @@ impl Block {
             },
             shards_root: self.shards_root.as_ref(),
             witness_root: self.witness_root.as_ref(),
+            annex_root: self.annex_root.as_ref(),
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
             ldf_certificate_digest: self.ldf_certificate_digest.as_ref(),
@@ -848,19 +963,18 @@ impl Block {
         block_preimage_fields(&self.preimage())
     }
 
+    /// The bytes the producer's seal of this block signs.
+    #[must_use]
+    pub fn seal_message(&self) -> Vec<u8> {
+        seal_message(self.chain_id, self.index, &self.calculate_hash_bytes())
+    }
+
     pub fn sign(&mut self, keypair: &KeyPair) {
-        // Block producer signatures are intentionally still Ed25519 in V3
-        // block headers. The block producer's authority ultimately comes from
-        // the BLS+PQ hybrid finality set and consensus-key registration, not
-        // this raw block signature. The user-facing wallet/transaction path is
-        // ML-DSA-87; the producer Ed25519 path is a separate compatibility
-        // surface and will be removed only when consensus signing is unified.
-        // For now block signatures remain Ed25519, so the producer field is
-        // the 32-byte Ed25519 public key (not an ML-DSA-87 key hash). The
-        // V5 block format will switch both the signature algorithm and the
-        // producer_address derivation at the same time.
+        // The Ed25519 identity signature; the producer's post-quantum
+        // signature over the same hash is its seal, added afterwards by the
+        // node from its lane A key. Signing anew drops a stale seal.
         self.producer = Some(Address::from(keypair.public_key_bytes()));
-        self.producer_public_key = Vec::new();
+        self.seal = Vec::new();
         let binary_hash = self.calculate_hash_bytes();
         self.hash = hex::encode(binary_hash);
         let signature = keypair.sign(&binary_hash);
@@ -882,8 +996,9 @@ impl Block {
     /// Returns an error if the operation fails.
     pub fn sign_with_signer(&mut self, signer: &dyn ConsensusSigner) -> Result<(), String> {
         // The block carries the classical producer signature; its
-        // post-quantum finality is the checkpoint's LDF certificate.
-        self.producer_public_key = Vec::new();
+        // post-quantum seal is added afterwards by the node from its lane A
+        // key, and its finality is the checkpoint's LDF certificate.
+        self.seal = Vec::new();
         self.producer = Some(signer.address());
         let binary_hash = self.calculate_hash_bytes();
         self.hash = hex::encode(binary_hash);
@@ -921,65 +1036,38 @@ impl Block {
             warn!("Block has no producer");
             return false;
         };
+        let binary_hash = self.calculate_hash_bytes();
+        let calculated_hash = hex::encode(binary_hash);
+        if calculated_hash != self.hash {
+            return false;
+        }
+        // The Ed25519 identity signature is checked while the chain verifies
+        // Ed25519: a deprecated scheme takes no new key, and a registered one
+        // goes on signing. Once it is disabled the field must be empty: the
+        // producer is known by its lane A record and its seal
+        // ([`crate::consensus::ldf::check_block_seal`]), never by a signature
+        // under a broken scheme.
+        if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::ED25519) {
+            return self.signature.as_ref().is_none_or(Vec::is_empty);
+        }
         let signature = if let Some(s) = &self.signature {
             s
         } else {
             warn!("Block has no signature");
             return false;
         };
-        let binary_hash = self.calculate_hash_bytes();
-        let calculated_hash = hex::encode(binary_hash);
-        if calculated_hash != self.hash {
-            return false;
-        }
-        // Blocks continue to validate the existing Ed25519 producer path in
-        // this change. The field is retained for the future V5 block format,
-        // where it will carry the 2592-byte ML-DSA-87 key and producer will
-        // become a hash. For an unsigned/legacy block the producer bytes are
-        // the public key, matching the prior consensus behavior.
-        if self.producer_public_key.is_empty() {
-            match crate::crypto::primitives::verify_signature(
-                &binary_hash,
-                signature,
-                producer_addr.as_bytes(),
-            ) {
-                Ok(()) => {
-                    info!("Block {} signature verified", self.index);
-                    true
-                }
-                Err(e) => {
-                    warn!("Signature verification failed: {e}");
-                    false
-                }
+        match crate::crypto::primitives::verify_signature(
+            &binary_hash,
+            signature,
+            producer_addr.as_bytes(),
+        ) {
+            Ok(()) => {
+                info!("Block {} signature verified", self.index);
+                true
             }
-        } else {
-            let (version, public_key) = match self.producer_public_key.split_first() {
-                Some((v, k)) => (*v, k),
-                None => return false,
-            };
-            if version != 0x05 {
-                warn!("Unsupported block producer signature version: {version:#x}");
-                return false;
-            }
-            match crate::crypto::primitives::wallet_address_from_ml_dsa_87_public_key(public_key) {
-                Ok(addr) if &addr == producer_addr => {}
-                _ => return false,
-            }
-            match crate::crypto::primitives::verify_ml_dsa_87_signature_in(
-                registry,
-                crate::crypto::ctx::BLOCK_V6,
-                &binary_hash,
-                signature,
-                public_key,
-            ) {
-                Ok(()) => {
-                    info!("Block {} signature verified", self.index);
-                    true
-                }
-                Err(e) => {
-                    warn!("Signature verification failed: {e}");
-                    false
-                }
+            Err(e) => {
+                warn!("Signature verification failed: {e}");
+                false
             }
         }
     }
@@ -1211,7 +1299,7 @@ mod tests {
             Box::new(|b| b.next_validator_set_hash = Some([0; 32])),
             Box::new(|b| b.next_lane_set_root = Some([0; 32])),
         ];
-        let mut seen = std::collections::BTreeSet::from([h0.clone()]);
+        let mut seen = std::collections::BTreeSet::from([h0]);
         for change in &changes {
             let mut block = base.clone();
             change(&mut block);
@@ -1397,6 +1485,77 @@ mod merkle_duplicate_leaf_locks {
     }
 
     #[test]
+    fn a_block_of_claimed_transactions_is_not_a_pruned_block() {
+        let mut claimed = Transaction::new(
+            Address::from([1u8; 32]),
+            Address::from([2u8; 32]),
+            5,
+            vec![],
+        );
+        claimed.auth_claim = Some([9u8; 32]);
+        claimed.hash = claimed.calculate_hash();
+        let complete = Block::new(1, "0".repeat(64), vec![claimed.clone()]);
+        assert!(
+            !complete.witness_is_stripped(),
+            "a claimed transaction has no witness to prune"
+        );
+
+        let signed = block_with_signed_transfer(DEFAULT_CHAIN_ID).transactions[0].clone();
+        let mixed = Block::new(1, "0".repeat(64), vec![claimed, signed]);
+        assert!(!mixed.witness_is_stripped());
+        let pruned = mixed.without_witnesses();
+        assert!(
+            pruned.witness_is_stripped(),
+            "the signed transaction lost its witness"
+        );
+    }
+
+    /// A block reduced to its header is the same link of the chain and is
+    /// told apart from a block without transactions.
+    #[test]
+    fn a_stripped_block_keeps_its_hash_and_says_so() {
+        let mut block = block_with_signed_transfer(DEFAULT_CHAIN_ID);
+        block.signature = Some(vec![7; 64]);
+        let hash = block.calculate_hash();
+        assert!(!block.body_is_pruned());
+
+        block.strip_body();
+        assert!(block.body_is_pruned());
+        assert!(block.transactions.is_empty() && block.signature.is_none());
+        assert_eq!(block.calculate_hash(), hash);
+        // It says so after a round trip through the store's encoding too.
+        let bytes = bincode::serialize(&block).expect("encodes");
+        let held: Block = bincode::deserialize(&bytes).expect("decodes");
+        assert!(held.body_is_pruned());
+    }
+
+    #[test]
+    fn a_block_that_never_had_a_body_stays_whole() {
+        let key = KeyPair::generate().expect("key");
+        let mut block = Block::new(4, "ab".repeat(32), vec![]);
+        block.sign(&key);
+        let before = block.clone();
+        block.strip_body();
+        assert_eq!(block, before);
+        assert!(!block.body_is_pruned());
+    }
+
+    /// Each part of the body gives its absence away on its own.
+    #[test]
+    fn every_missing_part_of_a_body_is_seen() {
+        let empty = Block::new(4, "ab".repeat(32), vec![]);
+        let mut without_frame = empty.clone();
+        without_frame.frame_hash = Some([1; 32]);
+        let mut without_lock = empty.clone();
+        without_lock.lane_flags.0 |= crate::consensus::ldf::lock::LaneFlags::LOCKED;
+        let mut without_certificate = empty;
+        without_certificate.ldf_certificate_digest = Some([1; 32]);
+        for block in [without_frame, without_lock, without_certificate] {
+            assert!(block.body_is_pruned());
+        }
+    }
+
+    #[test]
     fn a_changed_witness_changes_the_witness_root_but_not_the_tx_root() {
         let mut block = block_with_signed_transfer(DEFAULT_CHAIN_ID);
         assert!(block.witness_root_is_valid());
@@ -1444,7 +1603,7 @@ mod merkle_duplicate_leaf_locks {
         let mut block = Block::new_with_chain_id(4, "ab".repeat(32), vec![], mainnet);
         block.sign(&key);
         assert!(block.verify_signature());
-        assert!(block.producer_public_key.is_empty());
+        assert!(block.seal.is_empty());
         let header = BlockHeader::from_block(&block);
         let signature = block.signature.clone().expect("signed");
         assert!(header.verify_signature(&signature));

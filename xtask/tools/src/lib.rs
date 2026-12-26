@@ -193,7 +193,7 @@ pub fn run_checked(program: &str, args: &[&str], cwd: &Path) -> Result<(), Strin
 
 /// Say whether a program is on `PATH`.
 ///
-/// Shell'deki `command -v X >/dev/null 2>&1` karsiligi.
+/// The equivalent of the shell's `command -v X >/dev/null 2>&1`.
 #[must_use]
 pub fn has_program(program: &str) -> bool {
     let Ok(path) = std::env::var("PATH") else {
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn has_program_finds_a_shell_builtin_binary() {
-        assert!(has_program("sh"), "`sh` her POSIX sisteminde PATH'te");
+        assert!(has_program("sh"), "`sh` is on PATH on every POSIX system");
         assert!(!has_program("budlum-no-such-program"));
     }
 }

@@ -11,11 +11,9 @@ pub mod verification_layer;
 pub mod verification_level;
 
 pub use execution::{
-    build_fixed_point_mlp_guest, eval_fixed_point_mlp, input_commitment, output_commitment,
-    program_hash_from_words, prove_mlp_inference, verify_execution_proof_full,
+    eval_fixed_point_mlp, input_commitment, output_commitment, verify_execution_proof_full,
     verify_execution_proof_structural, verify_execution_proof_structural_with_model,
-    AiExecutionModelClass, ExecutionVerifyReport, FixedPointMlpSpec, DEFAULT_EXECUTION_CLASS,
-    MLP_GUEST_VERSION,
+    AiExecutionModelClass, ExecutionVerifyReport, FixedPointMlpSpec,
 };
 pub use registry::AiRegistry;
 
@@ -99,7 +97,7 @@ pub use types::{
     AiAgentPayment, AiAgentPaymentSettlement, AiAgentReputation, AiCallbackEvent,
     AiDisputeStatusInfo, AiExecutionProof, AiInferenceOutcome, AiInferenceRequest,
     AiInferenceResult, AiModelId, AiModelSpec, AiPaymentEscrowStatus, AiRequestId, AiVerifierQos,
-    AiVerifierStakeInfo, BoundedBytes, MAX_INFERENCE_REF_BYTES,
+    AiVerifierStakeInfo, BoundedBytes,
 };
 
 #[cfg(test)]
@@ -164,7 +162,7 @@ mod tests {
             modalities: crate::ai_inference::perception::ModalitySet::text_only(),
         };
 
-        assert!(registry.register_model(spec.clone()).is_ok());
+        assert!(registry.register_model(spec).is_ok());
         assert!(!registry.is_empty());
         assert_ne!(registry.state_root(), [0u8; 32]);
     }
@@ -1479,10 +1477,7 @@ mod tests {
         .expect("Should finalize");
 
         assert_eq!(outcome.callback, Some(callback_addr));
-        assert_eq!(
-            registry.get_outcome(&req_id).unwrap().callback,
-            Some(callback_addr)
-        );
+        assert_eq!(registry.outcomes[&req_id].callback, Some(callback_addr));
     }
 
     #[test]
@@ -1573,135 +1568,6 @@ mod tests {
     // ===================== P5 - Update, Transfer, Pruning, MinFee Tests =====================
 
     #[test]
-    fn test_p5_update_model_spec_by_owner() {
-        let mut registry = AiRegistry::new();
-        let owner =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000001")
-                .unwrap();
-        let model_id = AiModelId::of(&owner, &[1u8; 32], 1);
-        registry
-            .register_model(AiModelSpec {
-                model_id,
-                model_hash: [1u8; 32],
-                owner,
-                min_verifier_count: 2,
-                agreement_threshold: 2,
-                max_input_ref_bytes: 1024,
-                max_output_ref_bytes: 2048,
-                request_deadline_blocks: 100,
-                result_deadline_blocks: 50,
-                version: 1,
-                active: true,
-                require_execution_proof: false,
-                execution_program_hash: None,
-                execution_class: 0,
-                execution_dims: None,
-                execution_weights_digest: None,
-                modalities: crate::ai_inference::perception::ModalitySet::text_only(),
-            })
-            .unwrap();
-
-        registry
-            .update_model_spec(
-                &model_id, &owner, 5,    // min_verifier_count: 2 → 5
-                3,    // agreement_threshold: 2 → 3
-                2048, // max_input_ref_bytes
-                4096, // max_output_ref_bytes
-                200,  // request_deadline_blocks
-                100,  // result_deadline_blocks
-            )
-            .unwrap();
-
-        let spec = registry.models.get(&model_id).unwrap();
-        assert_eq!(spec.min_verifier_count, 5);
-        assert_eq!(spec.agreement_threshold, 3);
-        assert_eq!(spec.max_input_ref_bytes, 2048);
-        assert_eq!(spec.result_deadline_blocks, 100);
-    }
-
-    #[test]
-    fn test_p5_update_model_spec_non_owner_rejected() {
-        let mut registry = AiRegistry::new();
-        let owner =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000001")
-                .unwrap();
-        let other =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000002")
-                .unwrap();
-        let model_id = AiModelId::of(&owner, &[1u8; 32], 1);
-        registry
-            .register_model(AiModelSpec {
-                model_id,
-                model_hash: [1u8; 32],
-                owner,
-                min_verifier_count: 2,
-                agreement_threshold: 2,
-                max_input_ref_bytes: 1024,
-                max_output_ref_bytes: 2048,
-                request_deadline_blocks: 100,
-                result_deadline_blocks: 50,
-                version: 1,
-                active: true,
-                require_execution_proof: false,
-                execution_program_hash: None,
-                execution_class: 0,
-                execution_dims: None,
-                execution_weights_digest: None,
-                modalities: crate::ai_inference::perception::ModalitySet::text_only(),
-            })
-            .unwrap();
-
-        let result = registry.update_model_spec(&model_id, &other, 5, 3, 2048, 4096, 200, 100);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("owner"));
-    }
-
-    #[test]
-    fn test_p5_transfer_model_ownership() {
-        let mut registry = AiRegistry::new();
-        let owner =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000001")
-                .unwrap();
-        let new_owner =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000099")
-                .unwrap();
-        let model_id = AiModelId::of(&owner, &[1u8; 32], 1);
-        registry
-            .register_model(AiModelSpec {
-                model_id,
-                model_hash: [1u8; 32],
-                owner,
-                min_verifier_count: 2,
-                agreement_threshold: 2,
-                max_input_ref_bytes: 1024,
-                max_output_ref_bytes: 2048,
-                request_deadline_blocks: 100,
-                result_deadline_blocks: 50,
-                version: 1,
-                active: true,
-                require_execution_proof: false,
-                execution_program_hash: None,
-                execution_class: 0,
-                execution_dims: None,
-                execution_weights_digest: None,
-                modalities: crate::ai_inference::perception::ModalitySet::text_only(),
-            })
-            .unwrap();
-
-        registry
-            .transfer_model_ownership(&model_id, &owner, new_owner)
-            .unwrap();
-        assert_eq!(registry.models.get(&model_id).unwrap().owner, new_owner);
-
-        // Old owner can no longer deactivate
-        let result = registry.deactivate_model(&model_id, &owner);
-        assert!(result.is_err());
-
-        // New owner can deactivate
-        assert!(registry.deactivate_model(&model_id, &new_owner).is_ok());
-    }
-
-    #[test]
     fn test_p5_prune_expired_requests() {
         let mut registry = AiRegistry::new();
         let owner =
@@ -1730,7 +1596,7 @@ mod tests {
             })
             .unwrap();
 
-        // Create a request that expires at block 110 (deadline) + 50 (result_deadline) = 110
+        // The last answer is taken at block 60: 10 + 50 comes before 110.
         let mut req = AiInferenceRequest {
             request_id: AiRequestId::default(),
             requester: owner,
@@ -1748,11 +1614,11 @@ mod tests {
         let req_id = registry.submit_request(req, 5).unwrap();
 
         // Not pruned: within retention window
-        let (pruned, _) = registry.prune_expired(200, 100);
+        let (pruned, _) = registry.prune_expired(160, 100);
         assert_eq!(pruned, 0, "Should not prune within retention window");
 
-        // Pruned: past retention window (effective_deadline=110, retention=100, current=300)
-        let (pruned, _) = registry.prune_expired(300, 100);
+        // Pruned: one block past the last answer (60) plus retention (100)
+        let (pruned, _) = registry.prune_expired(161, 100);
         assert!(pruned > 0, "Should prune expired requests past retention");
         assert!(!registry.requests.contains_key(&req_id));
     }
@@ -1809,19 +1675,19 @@ mod tests {
         let reclaimed = registry.submit_request(request(b"reclaimed"), 5).unwrap();
         let cancelled = registry.submit_request(request(b"cancelled"), 5).unwrap();
         registry
-            .reclaim_fee(&reclaimed, 200)
-            .expect("past the deadline");
+            .reclaim_fee(&reclaimed, 61)
+            .expect("past the last answer");
         registry
             .cancel_request(&cancelled, &owner, 20)
             .expect("the requester cancels");
 
         // Within retention everything stays, markers included.
-        assert_eq!(registry.prune_expired(200, 100).0, 0);
+        assert_eq!(registry.prune_expired(160, 100).0, 0);
         assert!(registry.reclaimed_fees.contains(&reclaimed));
         assert!(registry.cancelled_requests.contains(&cancelled));
 
         // Past retention the rows and their markers retire together.
-        assert_eq!(registry.prune_expired(300, 100).0, 4);
+        assert_eq!(registry.prune_expired(161, 100).0, 4);
         assert!(registry.requests.is_empty());
         assert!(registry.reclaimed_fees.is_empty());
         assert!(registry.cancelled_requests.is_empty());
@@ -2036,90 +1902,6 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("already registered"));
-    }
-
-    #[test]
-    fn test_p5_update_model_spec_invalid_threshold_rejected() {
-        // Agreement_threshold > min_verifier_count must be rejected
-        let mut registry = AiRegistry::new();
-        let owner =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000001")
-                .unwrap();
-        let model_id = AiModelId::of(&owner, &[1u8; 32], 1);
-        registry
-            .register_model(AiModelSpec {
-                model_id,
-                model_hash: [1u8; 32],
-                owner,
-                min_verifier_count: 2,
-                agreement_threshold: 2,
-                max_input_ref_bytes: 1024,
-                max_output_ref_bytes: 2048,
-                request_deadline_blocks: 100,
-                result_deadline_blocks: 50,
-                version: 1,
-                active: true,
-                require_execution_proof: false,
-                execution_program_hash: None,
-                execution_class: 0,
-                execution_dims: None,
-                execution_weights_digest: None,
-                modalities: crate::ai_inference::perception::ModalitySet::text_only(),
-            })
-            .unwrap();
-
-        // Threshold > min_verifier_count
-        let result = registry.update_model_spec(&model_id, &owner, 2, 5, 1024, 2048, 100, 50);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("agreement_threshold"));
-
-        // Ref-byte caps: an update must not exceed what registration refuses.
-        let over = crate::ai::types::MAX_INFERENCE_REF_BYTES as u64 + 1;
-        let err = registry
-            .update_model_spec(&model_id, &owner, 2, 2, over, 2048, 100, 50)
-            .unwrap_err();
-        assert!(err.contains("max_input_ref_bytes"), "{err}");
-        let err = registry
-            .update_model_spec(&model_id, &owner, 2, 2, 1024, over, 100, 50)
-            .unwrap_err();
-        assert!(err.contains("max_output_ref_bytes"), "{err}");
-        // A rejected update leaves the spec (and its version) untouched.
-        let spec = registry.models.get(&model_id).unwrap();
-        assert_eq!((spec.max_input_ref_bytes, spec.version), (1024, 1));
-    }
-
-    #[test]
-    fn test_p5_transfer_to_self_rejected() {
-        let mut registry = AiRegistry::new();
-        let owner =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000001")
-                .unwrap();
-        let model_id = AiModelId::of(&owner, &[1u8; 32], 1);
-        registry
-            .register_model(AiModelSpec {
-                model_id,
-                model_hash: [1u8; 32],
-                owner,
-                min_verifier_count: 2,
-                agreement_threshold: 2,
-                max_input_ref_bytes: 1024,
-                max_output_ref_bytes: 2048,
-                request_deadline_blocks: 100,
-                result_deadline_blocks: 50,
-                version: 1,
-                active: true,
-                require_execution_proof: false,
-                execution_program_hash: None,
-                execution_class: 0,
-                execution_dims: None,
-                execution_weights_digest: None,
-                modalities: crate::ai_inference::perception::ModalitySet::text_only(),
-            })
-            .unwrap();
-
-        let result = registry.transfer_model_ownership(&model_id, &owner, owner);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("different"));
     }
 
     // ===================== Edge-Case Test Matrix =====================
@@ -2394,8 +2176,8 @@ mod tests {
         //   Deadline_block >= current_block (so check #1 is false).
         //
         // Setup: submitted_at=10, result_deadline_blocks=50 → result_deadline=60
-        //        Deadline_block=200 (>= 60, so check #1 never triggers)
-        //        Test at current_block=60 → check #1: 60 > 200 = false ✓
+        //        Deadline_block=110 (>= 60, so check #1 never triggers)
+        //        Test at current_block=60 → check #1: 60 > 110 = false ✓
         //                           → check #2: 60 > 60 = false ✓ (boundary passes)
         let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
         let mut req = AiInferenceRequest {
@@ -2407,7 +2189,7 @@ mod tests {
             max_fee: 100,
             callback: None,
             submitted_at_block: 10,
-            deadline_block: 200, // Must be >= result_deadline so check #1 doesn't fire,
+            deadline_block: 110, // Must be >= result_deadline so check #1 doesn't fire,
             effort: crate::ai_inference::effort::EffortTier::default(),
             perception: Some(text_perception()),
         };
@@ -2522,6 +2304,17 @@ mod tests {
         // Third attempt (also equivocation - compared against first [1u8;32])
         let err2 = submit_ai_result(&mut registry, req_id, v_a, b"three", 3, 17).unwrap_err();
         assert!(err2.contains("EQUIVOCATION"));
+
+        // It is the same offence: the window that burns the bond still closes
+        // where the first conflict put it, and the offence counts once.
+        assert_eq!(
+            registry.closing_equivocations(16 + crate::ai::registry::DISPUTE_WINDOW_BLOCKS),
+            vec![(req_id, v_a)]
+        );
+        assert_eq!(
+            registry.get_verifier_qos(&v_a).unwrap().equivocation_count,
+            1
+        );
     }
 
     // ---- (c) Fee reclaim re-entry protection ----
@@ -2693,7 +2486,7 @@ mod tests {
         // P5 -T1(e): The commitment is the consensus signal AND it names the
         // bytes it is over. Agreement used to be collected on the commitment
         // alone, so a verifier could sign the honest commitment and hand over
-        // different content - the outcome, the output NFT and the Pollen
+        // different content - the outcome, the output NFT and the data market
         // `DataAsset` are all built from `output_ref`. The registry now binds
         // the two, so claiming an agreed commitment over other bytes is
         // refused before it can be counted (CWE-345).
@@ -2826,72 +2619,18 @@ mod tests {
     }
 
     #[test]
-    fn test_transfer_ownership_old_owner_operations_rejected() {
-        // P5 -T1(f): After ownership transfer, old owner can no longer
-        // Deactivate, reactivate, update spec, or transfer again.
-        let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
-        let new_owner =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000099")
-                .unwrap();
-
-        registry
-            .transfer_model_ownership(&model_id, &owner, new_owner)
-            .unwrap();
-
-        // Old owner can't deactivate
-        let err = registry.deactivate_model(&model_id, &owner).unwrap_err();
-        assert!(err.contains("Only the model owner"));
-
-        // Old owner can't update spec
-        let err = registry
-            .update_model_spec(&model_id, &owner, 3, 2, 1024, 2048, 100, 50)
-            .unwrap_err();
-        assert!(err.contains("Only the model owner"));
-
-        // Old owner can't transfer again
-        let err = registry
-            .transfer_model_ownership(&model_id, &owner, new_owner)
-            .unwrap_err();
-        assert!(err.contains("Only the model owner"));
-
-        // New owner CAN deactivate
-        registry.deactivate_model(&model_id, &new_owner).unwrap();
-    }
-
-    #[test]
-    fn test_update_spec_on_inactive_model() {
-        // P5 -T1(f): Spec update on an inactive model should be
-        // Allowed - the owner may want to adjust thresholds before reactivating.
-        let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
-        registry.deactivate_model(&model_id, &owner).unwrap();
-
-        // Spec update on inactive model should succeed
-        let result = registry.update_model_spec(&model_id, &owner, 5, 3, 2048, 4096, 200, 100);
-        assert!(
-            result.is_ok(),
-            "Spec update on inactive model should be allowed"
-        );
-
-        // Verify the update took effect
-        let spec = registry.models.get(&model_id).unwrap();
-        assert_eq!(spec.min_verifier_count, 5);
-        assert_eq!(spec.agreement_threshold, 3);
-        assert_eq!(spec.max_input_ref_bytes, 2048);
-    }
-
-    #[test]
     fn test_prune_then_access_returns_none() {
         // P5 -T1(f): After pruning, get_request returns None.
         let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
         let req_id = submit_ai_request(&mut registry, model_id, owner, 10, 110, 100);
 
-        assert!(registry.get_request(&req_id).is_some());
+        assert!(registry.requests.contains_key(&req_id));
 
         // Prune past retention window (deadline=110, retention=100, current=300)
         registry.prune_expired(300, 100);
 
         assert!(
-            registry.get_request(&req_id).is_none(),
+            !registry.requests.contains_key(&req_id),
             "Pruned request should return None"
         );
     }
@@ -2914,14 +2653,14 @@ mod tests {
             .unwrap();
 
         // Outcome exists
-        assert!(registry.get_outcome(&req_id).is_some());
+        assert!(registry.outcomes.contains_key(&req_id));
 
         // Prune past retention window (finalized_at=16, retention=100, current=200)
         registry.prune_expired(200, 100);
 
         // Outcome pruned
         assert!(
-            registry.get_outcome(&req_id).is_none(),
+            !registry.outcomes.contains_key(&req_id),
             "Pruned outcome should return None"
         );
     }
@@ -2971,7 +2710,7 @@ mod tests {
         submit_ai_result(&mut registry, req_id, v1, b"response", 1, 15).unwrap();
 
         // No finalization occurred
-        assert!(registry.get_outcome(&req_id).is_none());
+        assert!(!registry.outcomes.contains_key(&req_id));
 
         // Reclaim succeeds after deadline
         let (reclaimer, fee) = registry.reclaim_fee(&req_id, 200).unwrap();
@@ -3182,48 +2921,6 @@ mod tests {
     }
 
     #[test]
-    fn test_model_version_auto_increment() {
-        // Update_model_spec should auto-increment the version.
-        let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
-
-        // Initial version = 1
-        let initial_version = registry.models.get(&model_id).unwrap().version;
-        assert_eq!(initial_version, 1);
-
-        // Update spec → version becomes 2
-        registry
-            .update_model_spec(&model_id, &owner, 3, 2, 2048, 4096, 200, 100)
-            .unwrap();
-        let after_first_update = registry.models.get(&model_id).unwrap().version;
-        assert_eq!(after_first_update, 2, "Version should be incremented to 2");
-
-        // Update again → version becomes 3
-        registry
-            .update_model_spec(&model_id, &owner, 5, 3, 4096, 8192, 300, 150)
-            .unwrap();
-        let after_second_update = registry.models.get(&model_id).unwrap().version;
-        assert_eq!(after_second_update, 3, "Version should be incremented to 3");
-    }
-
-    #[test]
-    fn test_model_version_changes_state_root() {
-        // Version increment changes the spec's calculate_leaf,
-        // Which changes the state root.
-        let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
-        let root_before = registry.state_root();
-
-        registry
-            .update_model_spec(&model_id, &owner, 3, 2, 2048, 4096, 200, 100)
-            .unwrap();
-        let root_after = registry.state_root();
-
-        assert_ne!(
-            root_before, root_after,
-            "Version increment must change state root"
-        );
-    }
-
-    #[test]
     fn test_cancel_request_by_requester() {
         // Requester can cancel a pending request.
         let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
@@ -3268,7 +2965,7 @@ mod tests {
         submit_ai_result(&mut registry, req_id, v2, b"response", 2, 16).unwrap();
 
         // Request is finalized now
-        assert!(registry.get_outcome(&req_id).is_some());
+        assert!(registry.outcomes.contains_key(&req_id));
 
         let result = registry.cancel_request(&req_id, &owner, 20);
         assert!(result.is_err());
@@ -3376,39 +3073,6 @@ mod tests {
         assert_eq!(outcome.finalized_at_block, 15);
     }
 
-    /// A model's terms are frozen while it has pending requests: the
-    /// thresholds and windows a requester signed against cannot move under
-    /// them. Once the request settles, the owner may update again.
-    #[test]
-    fn model_terms_do_not_change_while_requests_are_pending() {
-        let (mut registry, model_id, owner) = setup_ai_registry(1, 1);
-        let req_id = submit_ai_request(&mut registry, model_id, owner, 10, 110, 100);
-        let before = registry.models.get(&model_id).unwrap().clone();
-        let err = registry
-            .update_model_spec(&model_id, &owner, 3, 2, 2048, 4096, 200, 100)
-            .unwrap_err();
-        assert!(err.contains("pending request"), "{err}");
-        assert_eq!(
-            registry.models.get(&model_id).unwrap(),
-            &before,
-            "a refused update changes nothing"
-        );
-
-        let v1 =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000011")
-                .unwrap();
-        submit_ai_result(&mut registry, req_id, v1, b"response", 1, 15)
-            .unwrap()
-            .expect("finalized");
-        registry
-            .update_model_spec(&model_id, &owner, 3, 2, 2048, 4096, 200, 100)
-            .expect("no request is pending any more");
-        assert_eq!(
-            registry.models.get(&model_id).unwrap().version,
-            before.version + 1
-        );
-    }
-
     /// A reclaimed fee is terminal on the proof path too: a proof attached
     /// after the refund must not reopen the request, and the re-evaluation
     /// must not emit an outcome for it.
@@ -3436,12 +3100,13 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let err = registry
             .attach_execution_proof(&req_id, &v1, proof, false)
             .unwrap_err();
         assert!(err.contains("reclaimed"), "{err}");
-        assert!(!registry.has_execution_proof(&req_id, &v1));
+        assert!(registry.get_execution_proof(&req_id, &v1).is_none());
 
         let second = AiInferenceResult {
             request_id: req_id,
@@ -3453,7 +3118,7 @@ mod tests {
             submitted_at_block: 25,
         };
         registry.results.entry(req_id).or_default().push(second);
-        assert!(registry.try_finalize_with_proofs(&req_id).is_none());
+        assert!(registry.try_finalize_with_proofs(&req_id, 30).is_none());
         assert!(!registry.outcomes.contains_key(&req_id));
     }
 
@@ -3541,9 +3206,20 @@ mod tests {
         let v2 =
             Address::from_hex("0000000000000000000000000000000000000000000000000000000000000022")
                 .unwrap();
-        // One agreeing result: below the threshold, so nothing finalizes.
-        submit_ai_result(&mut registry, req_id, v1, b"response", 1, 15).unwrap();
         registry.cancel_request(&req_id, &owner, 20).unwrap();
+        // A cancelled request holds no answer: the door refuses one after the
+        // cancellation, and refuses the cancellation after one. The rows are
+        // written here directly, to show that neither path below relies on it.
+        let first = AiInferenceResult {
+            request_id: req_id,
+            verifier: v1,
+            output_commitment: crate::ai::types::canonical_output_commitment(b"response"),
+            output_ref: BoundedBytes::try_new(b"response".to_vec()).unwrap(),
+            result_nonce: 1,
+            signature: vec![1],
+            submitted_at_block: 15,
+        };
+        registry.results.entry(req_id).or_default().push(first);
 
         let proof = AiExecutionProof {
             model_id,
@@ -3555,11 +3231,12 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let attached = registry.attach_execution_proof(&req_id, &v1, proof, false);
         assert!(attached.is_err());
         assert!(attached.unwrap_err().contains("cancelled"));
-        assert!(!registry.has_execution_proof(&req_id, &v1));
+        assert!(registry.get_execution_proof(&req_id, &v1).is_none());
 
         // Even with an agreeing set already in the result table, the
         // re-evaluation must not produce an outcome for a cancelled request.
@@ -3573,7 +3250,7 @@ mod tests {
             submitted_at_block: 25,
         };
         registry.results.entry(req_id).or_default().push(second);
-        assert!(registry.try_finalize_with_proofs(&req_id).is_none());
+        assert!(registry.try_finalize_with_proofs(&req_id, 30).is_none());
         assert!(!registry.outcomes.contains_key(&req_id));
         assert!(registry.is_cancelled(&req_id));
     }
@@ -3698,7 +3375,7 @@ mod tests {
 
         // The request should be pruned and cancellation cleared
         assert!(
-            registry.get_request(&req_id).is_none(),
+            !registry.requests.contains_key(&req_id),
             "Pruned cancelled request should be removed"
         );
         assert!(
@@ -3771,7 +3448,6 @@ mod tests {
     fn test_consensus_kind_ai_inference() {
         use crate::domain::types::ConsensusKind;
         let ai_kind = ConsensusKind::AiInference;
-        assert!(ai_kind.is_ai());
         assert_eq!(ai_kind.as_bytes(), b"ai_inference");
     }
 
@@ -3871,19 +3547,6 @@ mod tests {
     }
 
     #[test]
-    fn test_verifier_stake_withdraw() {
-        // Withdraw verifier stake when no pending disputes
-        let (mut registry, _, _) = setup_ai_registry(2, 2);
-        let v1 =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000011")
-                .unwrap();
-        registry.lock_verifier_stake(&v1, 5000).unwrap();
-        let withdrawn = registry.withdraw_verifier_stake(&v1, 3000, 100).unwrap();
-        assert_eq!(withdrawn, 3000);
-        assert_eq!(registry.verifier_stake(&v1), 2000);
-    }
-
-    #[test]
     fn test_verifier_stake_lock_rejects_overflow() {
         let (mut registry, _, _) = setup_ai_registry(2, 2);
         let v1 = Address::from([0x41; 32]);
@@ -3896,55 +3559,7 @@ mod tests {
     }
 
     #[test]
-    fn test_verifier_stake_withdraw_rejects_zero() {
-        let (mut registry, _, _) = setup_ai_registry(2, 2);
-        let v1 = Address::from([0x42; 32]);
-        registry.lock_verifier_stake(&v1, 5000).unwrap();
-        let err = registry
-            .withdraw_verifier_stake(&v1, 0, 100)
-            .expect_err("zero withdrawal must be refused");
-        assert!(err.contains("> 0"), "unexpected error: {err}");
-        assert_eq!(registry.verifier_stake(&v1), 5000);
-    }
-
-    #[test]
-    fn test_partial_withdraw_below_min_stake_clears_effort_ceiling() {
-        use crate::ai::registry::MIN_VERIFIER_STAKE;
-        use crate::ai_inference::effort::EffortTier;
-
-        let (mut registry, _, _) = setup_ai_registry(2, 2);
-        let v1 = Address::from([0x43; 32]);
-        registry
-            .lock_verifier_stake(&v1, MIN_VERIFIER_STAKE + 500)
-            .unwrap();
-        registry
-            .declare_effort_ceiling(&v1, EffortTier::DEEPEST)
-            .unwrap();
-        assert_eq!(registry.effort_ceiling(&v1), EffortTier::DEEPEST);
-
-        // Staying at or above MIN_VERIFIER_STAKE keeps the declared ceiling.
-        registry.withdraw_verifier_stake(&v1, 500, 10).unwrap();
-        assert!(registry.is_verifier_authorized(&v1));
-        assert_eq!(registry.effort_ceiling(&v1), EffortTier::DEEPEST);
-
-        // Dropping below MIN_VERIFIER_STAKE revokes authorization and prunes the ceiling.
-        registry.withdraw_verifier_stake(&v1, 1, 11).unwrap();
-        assert!(!registry.is_verifier_authorized(&v1));
-        assert_eq!(registry.verifier_stake(&v1), MIN_VERIFIER_STAKE - 1);
-        assert!(!registry.verifier_effort_ceilings.contains_key(&v1));
-        assert_eq!(registry.effort_ceiling(&v1), EffortTier::BASELINE);
-
-        // State root must match a registry with the same sub-threshold stake and no ceiling.
-        let (mut clean, _, _) = setup_ai_registry(2, 2);
-        clean
-            .lock_verifier_stake(&v1, MIN_VERIFIER_STAKE - 1)
-            .unwrap();
-        assert_eq!(registry.state_root(), clean.state_root());
-    }
-
-    #[test]
-    fn test_verifier_stake_withdraw_blocked_by_dispute() {
-        // Cannot withdraw if pending equivocation dispute
+    fn a_recorded_conflict_holds_the_operators_bond() {
         let (mut registry, model_id, owner) = setup_ai_registry(3, 2);
         let req_id = submit_ai_request(&mut registry, model_id, owner, 10, 110, 100);
         let v1 =
@@ -3953,10 +3568,8 @@ mod tests {
         registry.lock_verifier_stake(&v1, 5000).unwrap();
         submit_ai_result(&mut registry, req_id, v1, b"response", 1, 15).unwrap();
         let _ = submit_ai_result(&mut registry, req_id, v1, b"eighty-eight", 2, 16);
-        // Cannot withdraw while disputable
-        let result = registry.withdraw_verifier_stake(&v1, 3000, 50);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("pending equivocation"));
+        // The bond cannot leave while the conflict can still be settled.
+        assert!(registry.operator_has_open_obligations(&v1, 50));
     }
 
     #[test]
@@ -4100,12 +3713,9 @@ mod tests {
 
     /// The per-address callback backlog must be bounded.
     ///
-    /// `callback_queue` is drained by `consume_callback_events`, which nothing
-    /// In production calls - the RPC path only reads it. So an address whose
-    /// Owner never collects grew a vector for the life of the chain, and that
-    /// Vector is hashed into `AiRegistry::root` under
-    /// `BDLM_AI_CALLBACK_QUEUE`: every validator rehashed the entire backlog
-    /// On every block.
+    /// The RPC path only reads the queue, and the queue is hashed into the
+    /// registry root: an unbounded backlog would be rehashed whole by every
+    /// validator on every block.
     ///
     /// Canary: remove the `drain` from `enqueue_callback_event` and the length
     /// Assertion fails.
@@ -4189,41 +3799,6 @@ mod tests {
 
         // Callback queue should be empty (no callback address)
         assert!(registry.callback_queue.is_empty());
-    }
-
-    #[test]
-    fn test_consume_callback_events() {
-        // Consume (drain) callback events after delivery
-        let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
-        let cb_addr =
-            Address::from_hex("00000000000000000000000000000000000000000000000000000000000000CB")
-                .unwrap();
-        let req_id = submit_request_with_callback(
-            &mut registry,
-            model_id,
-            owner,
-            10,
-            110,
-            100,
-            Some(cb_addr),
-        );
-        let v1 =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000011")
-                .unwrap();
-        let v2 =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000022")
-                .unwrap();
-
-        submit_ai_result(&mut registry, req_id, v1, b"response", 1, 15).unwrap();
-        submit_ai_result(&mut registry, req_id, v2, b"response", 2, 20).unwrap();
-
-        // Consume events
-        let count = registry.consume_callback_events(&cb_addr);
-        assert_eq!(count, 1);
-
-        // Queue should now be empty
-        let events = registry.get_callback_queue(&cb_addr);
-        assert!(events.is_empty());
     }
 
     #[test]
@@ -4330,12 +3905,13 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
 
         // Attach proof successfully
-        let result = registry.attach_execution_proof(&req_id, &v1, proof.clone(), false);
+        let result = registry.attach_execution_proof(&req_id, &v1, proof, false);
         assert!(result.is_ok());
-        assert!(registry.has_execution_proof(&req_id, &v1));
+        assert!(registry.get_execution_proof(&req_id, &v1).is_some());
 
         // Verify stored proof matches
         let stored = registry.get_execution_proof(&req_id, &v1).unwrap();
@@ -4363,6 +3939,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
 
         let result = registry.attach_execution_proof(&req_id, &v1, proof, false);
@@ -4390,6 +3967,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
 
         let result = registry.attach_execution_proof(&req_id, &v1, proof, false);
@@ -4492,6 +4070,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         registry
             .attach_execution_proof(&req_id, &v1, proof, false)
@@ -4517,7 +4096,7 @@ mod tests {
         };
         let model_id = AiModelId([7u8; 32]);
         let (mut proof, _) =
-            crate::ai::execution::prove_mlp_inference(&spec, model_id, &[4, 5], 5_000_000)
+            crate::ai::execution::guest::prove_mlp_inference(&spec, model_id, &[4, 5], 5_000_000)
                 .expect("prove MLP inference");
         let words = crate::ai::execution::build_matmul_guest_program(&spec).unwrap();
         let mut forged_pi = proof.public_inputs.clone().unwrap();
@@ -4525,7 +4104,7 @@ mod tests {
         assert!(crate::ai::execution::verify_execution_proof_stark(
             &proof,
             &words,
-            &forged_pi.to_execution_inputs(),
+            &forged_pi.to_execution_inputs([0; 4]),
         )
         .is_err());
 
@@ -4534,7 +4113,7 @@ mod tests {
         assert!(crate::ai::execution::verify_execution_proof_stark(
             &proof,
             &words,
-            &forged_ev.to_execution_inputs(),
+            &forged_ev.to_execution_inputs([0; 4]),
         )
         .is_err());
     }
@@ -4570,6 +4149,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
 
         let payer =
@@ -4593,7 +4173,7 @@ mod tests {
         registry
             .attach_execution_proof(&req_id, &v1, proof.clone(), false)
             .unwrap();
-        assert!(registry.has_execution_proof(&req_id, &v1));
+        assert!(registry.get_execution_proof(&req_id, &v1).is_some());
         let err = registry
             .release_agent_payment(&[7u8; 32], 30)
             .expect_err("structural-only proof must not release a require_proof escrow");
@@ -4860,7 +4440,6 @@ mod tests {
         registry.lock_verifier_stake(&v1, 1_000).unwrap();
 
         // In permissionless mode, staked verifier is authorized
-        assert!(!registry.is_whitelist_mode());
         assert!(registry.is_verifier_authorized(&v1));
     }
 
@@ -4883,7 +4462,6 @@ mod tests {
         registry.whitelist_verifier(v1);
 
         // V1 is authorized, v2 is not
-        assert!(registry.is_whitelist_mode());
         assert!(registry.is_verifier_authorized(&v1));
         assert!(!registry.is_verifier_authorized(&v2));
     }
@@ -4912,7 +4490,6 @@ mod tests {
 
         registry.dewhitelist_verifier(&v1);
         // After dewhitelist, whitelist is empty → permissionless mode
-        assert!(!registry.is_whitelist_mode());
         // Staked verifier still authorized in permissionless mode
         assert!(registry.is_verifier_authorized(&v1));
     }
@@ -4930,139 +4507,112 @@ mod tests {
 
     // ─── Agent Reputation Tests ──────────────────────
 
-    #[test]
-    fn test_reputation_new_agent_starts_at_zero() {
-        let mut registry = AiRegistry::new();
-        let agent =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000090")
-                .unwrap();
-        // No reputation yet
-        assert!(registry.get_agent_reputation(&agent).is_none());
-
-        // Create on first access
-        let rep = registry.get_or_create_reputation(agent);
-        assert_eq!(rep.payments_completed, 0);
-        assert_eq!(rep.payments_defaulted, 0);
-        assert_eq!(rep.requests_submitted, 0);
-        assert_eq!(rep.results_submitted, 0);
-        assert_eq!(rep.results_finalized, 0);
-        assert_eq!(rep.equivocations, 0);
-        assert_eq!(rep.trust_score(), 0.0);
+    fn escrowed_payment(
+        from_agent: Address,
+        to_agent: Address,
+        request_id: Option<AiRequestId>,
+        tag: u8,
+    ) -> AiAgentPayment {
+        AiAgentPayment {
+            payment_id: [tag; 32],
+            from_agent,
+            to_agent,
+            amount: 1_000,
+            request_id,
+            require_proof: false,
+            submitted_at_block: 20,
+            expiry_block: 60,
+        }
     }
 
+    /// The record the RPC publishes is written by the events themselves: a
+    /// request, its results and the finalization, not by a caller that has to
+    /// remember to report them.
     #[test]
-    fn test_reputation_payment_events() {
-        let mut registry = AiRegistry::new();
-        let agent =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000091")
-                .unwrap();
-        registry.record_reputation_payment_completed(&agent, 100);
-        registry.record_reputation_payment_completed(&agent, 110);
-        registry.record_reputation_payment_defaulted(&agent, 120);
-
-        let rep = registry.get_agent_reputation(&agent).unwrap();
-        assert_eq!(rep.payments_completed, 2);
-        assert_eq!(rep.payments_defaulted, 1);
-        // Trust: payment_reliability = 2/3 ≈ 0.667, inference neutral=1.0
-        // Score = 0.667*0.4 + 1.0*0.6 = 0.267 + 0.6 = 0.867
-        let score = rep.trust_score();
-        assert!(score > 0.85 && score < 0.87, "expected ~0.867, got {score}");
-    }
-
-    #[test]
-    fn test_reputation_inference_events() {
-        let mut registry = AiRegistry::new();
-        let verifier =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000092")
-                .unwrap();
-        registry.record_reputation_result_submitted(&verifier, 100);
-        registry.record_reputation_result_submitted(&verifier, 110);
-        registry.record_reputation_result_finalized(&verifier, 110);
-        registry.record_reputation_equivocation(&verifier, 120);
-
-        let rep = registry.get_agent_reputation(&verifier).unwrap();
-        assert_eq!(rep.results_submitted, 2);
-        assert_eq!(rep.results_finalized, 1);
-        assert_eq!(rep.equivocations, 1);
-        // Inference_quality = (1/2) * (1 - 0.15) = 0.5 * 0.85 = 0.425
-        // Payment neutral=1.0, score = 1.0*0.4 + 0.425*0.6 = 0.4 + 0.255 = 0.655
-        let score = rep.trust_score();
-        assert!(score > 0.64 && score < 0.66, "expected ~0.655, got {score}");
-    }
-
-    #[test]
-    fn test_reputation_agents_by_trust_score() {
-        let mut registry = AiRegistry::new();
-        let a1 =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000093")
-                .unwrap();
-        let a2 =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000094")
-                .unwrap();
-
-        // 3 completed, 0 defaulted → payment_reliability = 1.0
-        registry.record_reputation_payment_completed(&a1, 100);
-        registry.record_reputation_payment_completed(&a1, 110);
-        registry.record_reputation_payment_completed(&a1, 120);
-
-        // 1 completed, 1 defaulted → payment_reliability = 0.5
-        registry.record_reputation_payment_completed(&a2, 100);
-        registry.record_reputation_payment_defaulted(&a2, 110);
-
-        let ranking = registry.agents_by_trust_score();
-        assert_eq!(ranking.len(), 2);
-        // Should rank higher (better payment reliability)
-        assert!(
-            ranking[0].0 == a1,
-            "a1 should be first in ranking: got {ranking:?}"
-        );
-        assert!(ranking[0].1 > ranking[1].1);
-    }
-
-    #[test]
-    fn test_reputation_changes_state_root() {
-        let mut registry = AiRegistry::new();
+    fn the_inference_path_writes_the_reputation_it_publishes() {
+        let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
+        let (v1, v2) = (Address::from([0x11; 32]), Address::from([0x22; 32]));
         let root_before = registry.state_root();
-        let agent =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000095")
-                .unwrap();
-        registry.record_reputation_payment_completed(&agent, 100);
-        assert_ne!(
-            root_before,
-            registry.state_root(),
-            "reputation change must alter state root"
+        let req_id = submit_ai_request(&mut registry, model_id, owner, 10, 110, 100);
+        assert_ne!(root_before, registry.state_root());
+        let requester = registry.get_agent_reputation(&owner).unwrap();
+        assert_eq!(requester.requests_submitted, 1);
+        assert_eq!(requester.first_active_block, 10);
+
+        submit_ai_result(&mut registry, req_id, v1, b"response", 1, 15).unwrap();
+        let after_one = registry.get_agent_reputation(&v1).unwrap();
+        assert_eq!(
+            (after_one.results_submitted, after_one.results_finalized),
+            (1, 0)
+        );
+        submit_ai_result(&mut registry, req_id, v2, b"response", 2, 20).unwrap();
+        for verifier in [v1, v2] {
+            let rep = registry.get_agent_reputation(&verifier).unwrap();
+            assert_eq!((rep.results_submitted, rep.results_finalized), (1, 1));
+            assert_eq!(rep.last_active_block, 20);
+        }
+        assert_eq!(
+            registry
+                .get_agent_reputation(&v1)
+                .unwrap()
+                .active_block_span,
+            5
+        );
+
+        // A conflicting answer costs its author, and only its author.
+        submit_ai_result(&mut registry, req_id, v1, b"eighty-eight", 3, 21).unwrap_err();
+        assert_eq!(registry.get_agent_reputation(&v1).unwrap().equivocations, 1);
+        assert_eq!(registry.get_agent_reputation(&v2).unwrap().equivocations, 0);
+        assert_eq!(
+            registry.agents_by_trust_score_permyriad(),
+            vec![(v2, 10_000), (v1, 9_100), (owner, 0)]
         );
     }
 
+    /// A payer is credited for a payment that reached its recipient, and
+    /// charged with a default only for taking back one the recipient earned.
     #[test]
-    fn test_reputation_top_agents() {
-        let mut registry = AiRegistry::new();
-        let a1 =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000096")
+    fn a_default_is_a_payment_the_recipient_had_earned() {
+        let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
+        let (v1, v2) = (Address::from([0x11; 32]), Address::from([0x22; 32]));
+        let idle = Address::from([0x33; 32]);
+        let req_id = submit_ai_request(&mut registry, model_id, owner, 10, 110, 100);
+        submit_ai_result(&mut registry, req_id, v1, b"response", 1, 15).unwrap();
+        submit_ai_result(&mut registry, req_id, v2, b"response", 2, 20).unwrap();
+        for (tag, to) in [(1, v1), (2, v2), (3, idle)] {
+            registry
+                .submit_agent_payment(escrowed_payment(owner, to, Some(req_id), tag), 20)
                 .unwrap();
-        let a2 =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000097")
-                .unwrap();
-        let a3 =
-            Address::from_hex("0000000000000000000000000000000000000000000000000000000000000098")
-                .unwrap();
+        }
+        let payments = |registry: &AiRegistry| {
+            let rep = registry.get_agent_reputation(&owner).unwrap();
+            (rep.payments_completed, rep.payments_defaulted)
+        };
+        assert_eq!(payments(&registry), (0, 0));
 
-        registry.record_reputation_payment_completed(&a1, 100);
-        registry.record_reputation_payment_completed(&a2, 100);
-        registry.record_reputation_payment_defaulted(&a2, 110);
-        registry.record_reputation_payment_completed(&a3, 100);
+        registry.release_agent_payment(&[1; 32], 30).unwrap();
+        assert_eq!(payments(&registry), (1, 0));
 
-        let top2 = registry.top_agents(2);
-        assert_eq!(top2.len(), 2);
-        // a1 and a3 tie at full reliability and keep address order.
-        assert_eq!(top2[0].0, a1);
-        assert_eq!(top2[1].0, a3);
-        assert_eq!(top2[0].1.to_bits(), top2[1].1.to_bits());
+        // Work that was never delivered is not owed.
+        registry
+            .reclaim_agent_payment(&[3; 32], &owner, 61)
+            .unwrap();
+        assert_eq!(payments(&registry), (1, 0));
 
-        let all = registry.top_agents(3);
-        assert_eq!(all.len(), 3);
-        assert_eq!(all[2].0, a2);
-        assert!(all[2].1 < all[1].1);
+        // v2 agreed to the outcome; letting the escrow expire on it counts.
+        registry
+            .reclaim_agent_payment(&[2; 32], &owner, 61)
+            .unwrap();
+        assert_eq!(payments(&registry), (1, 1));
+
+        // A direct payment is complete when it settles.
+        registry
+            .submit_agent_payment(escrowed_payment(owner, v2, None, 4), 30)
+            .unwrap();
+        registry
+            .settle_agent_payment_immediate(&[4; 32], 30)
+            .unwrap();
+        assert_eq!(payments(&registry), (2, 1));
     }
 
     #[test]
@@ -5131,6 +4681,7 @@ mod tests {
             gas_used: 50000,
             weights_digest: Some([0xBB; 32]),
             public_inputs: None,
+            model_weights: None,
         };
         let mut reg_structural = reg.clone();
         let mut reg_verified = reg;
@@ -5142,7 +4693,9 @@ mod tests {
             .unwrap();
 
         assert_ne!(reg_structural.state_root(), reg_verified.state_root());
-        assert!(reg_structural.try_finalize_with_proofs(&req_id).is_none());
-        assert!(reg_verified.try_finalize_with_proofs(&req_id).is_some());
+        assert!(reg_structural
+            .try_finalize_with_proofs(&req_id, 30)
+            .is_none());
+        assert!(reg_verified.try_finalize_with_proofs(&req_id, 30).is_some());
     }
 }

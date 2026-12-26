@@ -12,7 +12,7 @@
 //!   default; operators may opt into a bounded daily cellular byte ceiling.
 
 use super::custody::{
-    prove, sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext,
+    sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext, SpaceTree,
 };
 #[cfg(test)]
 use super::fountain::verify::{self, VerifiedSymbol};
@@ -36,6 +36,15 @@ test_visible! {
 
 /// Maximum concurrent `/budlum/bud/custody/1` streams per peer.
 const MAX_CUSTODY_STREAMS_PER_PEER: u32 = 4;
+
+test_visible! {
+    /// Maximum `/budlum/bud/custody/1` pushes taken from one peer per second:
+    /// one full segment of source symbols ([`MAX_SYMBOLS_PER_REQUEST`] each),
+    /// so a gateway can hand a holder its share of the widest segment within
+    /// one second's budget.
+    const MAX_CUSTODY_PUSHES_PER_SEC: u32 =
+        crate::bud::limits::Profile::P0.k_max / MAX_SYMBOLS_PER_REQUEST;
+}
 
 /// Maximum distinct peer identifiers tracked concurrently in [`SymbolPeerLimiter`].
 const MAX_TRACKED_SYMBOL_PEERS: usize = 4_096;
@@ -116,7 +125,8 @@ pub struct SymbolRangeResponse {
 pub enum SymbolProtocolError {
     /// `count == 0` or `count > MAX_SYMBOLS_PER_REQUEST` (64).
     InvalidSymbolCount,
-    /// Peer exceeded `MAX_SYMBOL_REQUESTS_PER_SEC` (16 req/s).
+    /// Peer exceeded `MAX_SYMBOL_REQUESTS_PER_SEC` (16 req/s) or
+    /// `MAX_CUSTODY_PUSHES_PER_SEC` (64 pushes/s).
     RateLimited,
     /// Mobile validator is on metered cellular without available daily allowance.
     MeteredNetworkBlocked,
@@ -130,7 +140,33 @@ pub enum SymbolProtocolError {
 #[derive(Debug, Default)]
 pub struct SymbolPeerLimiter {
     window_sec: BTreeMap<[u8; 32], (u64, u32)>,
+    custody_window_sec: BTreeMap<[u8; 32], (u64, u32)>,
     active_custody_streams: BTreeMap<[u8; 32], u32>,
+}
+
+/// Count one event of `peer` at `now_sec` in a one-second window capped at
+/// `cap`, tracking at most [`MAX_TRACKED_SYMBOL_PEERS`] peers.
+fn count_in_window(
+    window: &mut BTreeMap<[u8; 32], (u64, u32)>,
+    peer: &[u8; 32],
+    now_sec: u64,
+    cap: u32,
+) -> Result<(), SymbolProtocolError> {
+    if !window.contains_key(peer) && window.len() >= MAX_TRACKED_SYMBOL_PEERS {
+        window.retain(|_, (sec, _)| *sec >= now_sec);
+        if window.len() >= MAX_TRACKED_SYMBOL_PEERS {
+            return Err(SymbolProtocolError::RateLimited);
+        }
+    }
+    let entry = window.entry(*peer).or_insert((now_sec, 0));
+    if now_sec > entry.0 {
+        *entry = (now_sec, 0);
+    }
+    if entry.1 >= cap {
+        return Err(SymbolProtocolError::RateLimited);
+    }
+    entry.1 += 1;
+    Ok(())
 }
 
 impl SymbolPeerLimiter {
@@ -148,22 +184,34 @@ impl SymbolPeerLimiter {
         if req.count == 0 || req.count > MAX_SYMBOLS_PER_REQUEST {
             return Err(SymbolProtocolError::InvalidSymbolCount);
         }
-        if !self.window_sec.contains_key(peer) && self.window_sec.len() >= MAX_TRACKED_SYMBOL_PEERS
-        {
-            self.window_sec.retain(|_, (sec, _)| *sec >= now_sec);
-            if self.window_sec.len() >= MAX_TRACKED_SYMBOL_PEERS {
-                return Err(SymbolProtocolError::RateLimited);
-            }
-        }
-        let entry = self.window_sec.entry(*peer).or_insert((now_sec, 0));
-        if now_sec > entry.0 {
-            *entry = (now_sec, 0);
-        }
-        if entry.1 >= MAX_SYMBOL_REQUESTS_PER_SEC {
-            return Err(SymbolProtocolError::RateLimited);
-        }
-        entry.1 += 1;
-        Ok(())
+        count_in_window(
+            &mut self.window_sec,
+            peer,
+            now_sec,
+            MAX_SYMBOL_REQUESTS_PER_SEC,
+        )
+    }
+
+    /// Check and record one `/budlum/bud/custody/1` push from `peer` at
+    /// `now_sec`. This is the push's rate budget: the general message budget
+    /// of the peer manager is not charged for it, so a large share neither
+    /// drains the budget the sender's blocks and votes travel on nor is cut
+    /// at that budget's burst.
+    ///
+    /// # Errors
+    ///
+    /// [`SymbolProtocolError::RateLimited`].
+    pub fn check_custody_push(
+        &mut self,
+        peer: &[u8; 32],
+        now_sec: u64,
+    ) -> Result<(), SymbolProtocolError> {
+        count_in_window(
+            &mut self.custody_window_sec,
+            peer,
+            now_sec,
+            MAX_CUSTODY_PUSHES_PER_SEC,
+        )
     }
 
     /// Open a `/budlum/bud/custody/1` stream from `peer` (capped at 4 per peer).
@@ -222,9 +270,37 @@ pub fn build_symbol_range_response(
 /// # Errors
 ///
 /// [`SymbolProtocolError::InvalidSymbolCount`] if `req.count` is outside `1..=64`.
+#[cfg(test)]
 pub fn build_symbol_range_response_with_path(
     req: &SymbolRangeRequest,
     placed_leaves: &[(u32, [u8; 32])],
+    segment_path: &[super::custody::PathStep],
+    held_symbols: &[Symbol],
+) -> Result<SymbolRangeResponse, SymbolProtocolError> {
+    if req.count == 0 || req.count > MAX_SYMBOLS_PER_REQUEST {
+        return Err(SymbolProtocolError::InvalidSymbolCount);
+    }
+    build_symbol_range_response_in(
+        req,
+        placed_leaves,
+        &SpaceTree::new(placed_leaves),
+        segment_path,
+        held_symbols,
+    )
+}
+
+/// Build a verified `/budlum/bud/symbols/1` response for `req` whose proofs
+/// carry `segment_path` to the record's segments root, reading each proof
+/// from `tree`: the [`SpaceTree`] of `placed_leaves`, built once by a caller
+/// that answers many ranges of one segment.
+///
+/// # Errors
+///
+/// [`SymbolProtocolError::InvalidSymbolCount`] if `req.count` is outside `1..=64`.
+pub fn build_symbol_range_response_in(
+    req: &SymbolRangeRequest,
+    placed_leaves: &[(u32, [u8; 32])],
+    tree: &SpaceTree,
     segment_path: &[super::custody::PathStep],
     held_symbols: &[Symbol],
 ) -> Result<SymbolRangeResponse, SymbolProtocolError> {
@@ -238,7 +314,7 @@ pub fn build_symbol_range_response_with_path(
             continue;
         }
         if let Some(pos) = placed_leaves.iter().position(|(esi, _)| *esi == sym.esi) {
-            if let Some(proof) = prove(req.segment, placed_leaves, pos, &sym.data, 0) {
+            if let Some(proof) = tree.prove(req.segment, pos, &sym.data, 0) {
                 items.push(VerifiedSymbolItem {
                     symbol: sym.clone(),
                     proof: proof.with_segment_path(segment_path.to_vec()),
@@ -423,8 +499,55 @@ pub fn verify_item_symbol(
 /// `(holder, object, segment, esi)` (kept outside consensus `AccountState`).
 #[derive(Debug, Default, Clone)]
 pub struct BudSymbolStore {
-    slots: BTreeMap<(Address, ObjectKey, u64), BTreeMap<u32, VerifiedSymbolItem>>,
+    slots: BTreeMap<CacheKey, BTreeMap<u32, VerifiedSymbolItem>>,
+    /// The slots in the order they were last written, oldest first: the one
+    /// a full cache gives up. Dropping the lowest key instead kept the holders
+    /// with high addresses for good and lost a share of a low one the moment
+    /// it was written, so an object of theirs could not be read at all.
+    written: BTreeMap<u64, CacheKey>,
+    /// The place of each slot in `written`.
+    turns: BTreeMap<CacheKey, u64>,
+    next_turn: u64,
     total_items: usize,
+}
+
+/// Whose symbols a slot keeps: holder, object, segment.
+type CacheKey = (Address, ObjectKey, u64);
+
+/// Check a batch of items a holder is handed for `segment` of `object`
+/// without keeping it: the batch is `1..=MAX_SYMBOLS_PER_REQUEST` items with
+/// distinct ESIs, and every item verifies for `holder` under the live object
+/// ([`verify_item_against_entry`]). Returns the live object key.
+///
+/// # Errors
+///
+/// [`SymbolProtocolError::InvalidSymbolCount`] or [`SymbolProtocolError::BadMerkleProof`].
+pub fn verify_batch(
+    registry: &BudRegistry,
+    holder: &Address,
+    object: &ObjectKey,
+    segment: u64,
+    items: &[VerifiedSymbolItem],
+) -> Result<ObjectKey, SymbolProtocolError> {
+    if items.is_empty()
+        || usize::try_from(MAX_SYMBOLS_PER_REQUEST).is_ok_and(|max| items.len() > max)
+    {
+        return Err(SymbolProtocolError::InvalidSymbolCount);
+    }
+    let (live_key, _) = registry
+        .resolve_live_object(object)
+        .ok_or(SymbolProtocolError::BadMerkleProof)?;
+    let view = registry
+        .object_view(&live_key)
+        .ok_or(SymbolProtocolError::BadMerkleProof)?;
+    let mut seen = BTreeSet::new();
+    for item in items {
+        if !seen.insert(item.symbol.esi) {
+            return Err(SymbolProtocolError::BadMerkleProof);
+        }
+        verify_item_against_entry(&view, holder, segment, item)?;
+    }
+    Ok(live_key)
 }
 
 impl BudSymbolStore {
@@ -444,25 +567,10 @@ impl BudSymbolStore {
         segment: u64,
         items: &[VerifiedSymbolItem],
     ) -> Result<Vec<VerifiedSymbolItem>, SymbolProtocolError> {
-        if items.is_empty()
-            || usize::try_from(MAX_SYMBOLS_PER_REQUEST).is_ok_and(|max| items.len() > max)
-        {
-            return Err(SymbolProtocolError::InvalidSymbolCount);
-        }
-        let (live_key, _) = registry
-            .resolve_live_object(object)
-            .ok_or(SymbolProtocolError::BadMerkleProof)?;
-        let view = registry
-            .object_view(&live_key)
-            .ok_or(SymbolProtocolError::BadMerkleProof)?;
-        let mut seen = BTreeSet::new();
-        for item in items {
-            if !seen.insert(item.symbol.esi) {
-                return Err(SymbolProtocolError::BadMerkleProof);
-            }
-            verify_item_against_entry(&view, holder, segment, item)?;
-        }
-        let slot = self.slots.entry((*holder, live_key, segment)).or_default();
+        let live_key = verify_batch(registry, holder, object, segment, items)?;
+        let key = (*holder, live_key, segment);
+        self.touch(key);
+        let slot = self.slots.entry(key).or_default();
         for item in items {
             if slot.insert(item.symbol.esi, item.clone()).is_none() {
                 self.total_items = self.total_items.saturating_add(1);
@@ -471,14 +579,60 @@ impl BudSymbolStore {
         if self.total_items > MAX_CACHED_SYMBOL_ITEMS {
             let _ = self.prune_unregistered(registry);
         }
-        while self.total_items > MAX_CACHED_SYMBOL_ITEMS {
-            let Some((_, removed)) = self.slots.pop_first() else {
-                self.total_items = 0;
+        self.evict_to(MAX_CACHED_SYMBOL_ITEMS);
+        Ok(items.to_vec())
+    }
+
+    /// Make `key` the slot written last.
+    fn touch(&mut self, key: CacheKey) {
+        if let Some(turn) = self.turns.insert(key, self.next_turn) {
+            self.written.remove(&turn);
+        }
+        self.written.insert(self.next_turn, key);
+        self.next_turn = self.next_turn.saturating_add(1);
+    }
+
+    /// Drop the slots written longest ago until at most `max` items are
+    /// left. The slot written last stays: it is the share being read.
+    fn evict_to(&mut self, max: usize) {
+        while self.total_items > max && self.written.len() > 1 {
+            let Some((_, key)) = self.written.pop_first() else {
                 break;
             };
-            self.total_items = self.total_items.saturating_sub(removed.len());
+            self.forget(&key);
         }
-        Ok(items.to_vec())
+    }
+
+    /// Remove one slot; whether it was there.
+    fn forget(&mut self, key: &CacheKey) -> bool {
+        if let Some(turn) = self.turns.remove(key) {
+            self.written.remove(&turn);
+        }
+        let Some(removed) = self.slots.remove(key) else {
+            return false;
+        };
+        self.total_items = self.total_items.saturating_sub(removed.len());
+        true
+    }
+
+    /// The ESIs of `first_esi ..= last_esi` cached for `(holder, object,
+    /// segment)`, where `object` is the live key. Nothing is checked again:
+    /// every item was verified when it was admitted, and
+    /// [`Self::verified_range`] verifies it again before it is served.
+    pub fn cached_esis(
+        &self,
+        holder: &Address,
+        object: &ObjectKey,
+        segment: u64,
+        first_esi: u32,
+        last_esi: u32,
+    ) -> impl Iterator<Item = u32> + '_ {
+        self.slots
+            .get(&(*holder, *object, segment))
+            .into_iter()
+            .flat_map(move |slot| slot.range(first_esi..=last_esi.max(first_esi)))
+            .filter(move |(esi, _)| **esi <= last_esi)
+            .map(|(esi, _)| *esi)
     }
 
     /// Return verified items for `(holder, object, segment, first_esi..+count)`,
@@ -529,8 +683,7 @@ impl BudSymbolStore {
             .collect();
         let mut removed_objects = BTreeSet::new();
         for key in stale_keys {
-            if let Some(removed) = self.slots.remove(&key) {
-                self.total_items = self.total_items.saturating_sub(removed.len());
+            if self.forget(&key) {
                 removed_objects.insert(key.1);
             }
         }
@@ -545,6 +698,92 @@ mod tests {
     use super::super::limits::{BudLimits, Profile};
     use super::super::pipeline::prepare_public_upload;
     use super::*;
+
+    /// A full cache gives up what was written longest ago. It gave up the
+    /// lowest holder address, so a share of such a holder was dropped by its
+    /// own insertion and its object never became readable.
+    #[test]
+    fn a_full_cache_gives_up_the_oldest_share_and_keeps_the_newest() {
+        let symbol = |esi: u32| VerifiedSymbolItem {
+            symbol: Symbol {
+                segment: 0,
+                esi,
+                data: vec![0u8; 4],
+            },
+            proof: super::super::custody::CustodyProof {
+                segment: 0,
+                esi,
+                position: u64::from(esi),
+                sub_block: 0,
+                bytes: [0u8; super::super::custody::SUB_BLOCK],
+                symbol_path: Vec::new(),
+                root_path: Vec::new(),
+                segment_root: [0u8; 32],
+                segment_path: Vec::new(),
+            },
+        };
+        let mut store = BudSymbolStore::default();
+        let mut write = |holder: u8, max: usize| {
+            let key = ([holder; 32], [7u8; 32], 0u64);
+            store.touch(key);
+            let slot = store.slots.entry(key).or_default();
+            for esi in 0..4 {
+                if slot.insert(esi, symbol(esi)).is_none() {
+                    store.total_items += 1;
+                }
+            }
+            store.evict_to(max);
+            store.slots.keys().map(|k| k.0[0]).collect::<Vec<_>>()
+        };
+        assert_eq!(write(9, 8), vec![9]);
+        assert_eq!(write(8, 8), vec![8, 9]);
+        // The lowest address, written last, stays; the oldest goes.
+        assert_eq!(write(1, 8), vec![1, 8]);
+        // A slot written again is young again.
+        assert_eq!(write(8, 8), vec![1, 8]);
+        assert_eq!(write(5, 8), vec![5, 8]);
+        // One share larger than the bound is still kept, alone.
+        assert_eq!(write(2, 3), vec![2]);
+        assert_eq!(store.total_items, 4);
+        assert_eq!(store.written.len(), store.slots.len());
+        assert_eq!(store.turns.len(), store.slots.len());
+    }
+
+    /// A holder's share of the widest segment is pushed within one second's
+    /// custody budget, and that budget is per peer. The general message
+    /// budget, which used to charge every push as well, cuts the same share
+    /// at its burst on the testnet profile: the pushes past it were dropped
+    /// unanswered, so a holder of a large object never held its share whole.
+    #[test]
+    fn a_share_of_the_widest_segment_fits_the_push_budget_and_not_the_general_one() {
+        let pushes = Profile::P0.k_max.div_ceil(MAX_SYMBOLS_PER_REQUEST);
+        assert_eq!(pushes, MAX_CUSTODY_PUSHES_PER_SEC);
+        let mut limiter = SymbolPeerLimiter::default();
+        let (gateway, other) = ([9u8; 32], [8u8; 32]);
+        for _ in 0..pushes {
+            assert_eq!(limiter.check_custody_push(&gateway, 1_000), Ok(()));
+        }
+        assert_eq!(
+            limiter.check_custody_push(&gateway, 1_000),
+            Err(SymbolProtocolError::RateLimited),
+            "the budget is bounded"
+        );
+        assert_eq!(limiter.check_custody_push(&other, 1_000), Ok(()));
+        assert_eq!(limiter.check_custody_push(&gateway, 1_001), Ok(()));
+
+        let mut general = crate::network::peer_manager::PeerManager::new();
+        general
+            .apply_security_config(crate::core::chain_config::Network::Testnet.security_config());
+        let sender = libp2p::PeerId::random();
+        let admitted = (0..pushes)
+            .filter(|_| general.check_rate_limit(&sender))
+            .count();
+        assert!(
+            admitted < usize::try_from(pushes).unwrap_or(usize::MAX),
+            "the general budget takes {admitted} of {pushes} pushes: \
+             it is not the budget a share can travel on"
+        );
+    }
 
     #[test]
     fn bud_symbol_store_verifies_on_store_read_loss_and_tombstone() {

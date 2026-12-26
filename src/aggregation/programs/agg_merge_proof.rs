@@ -4,15 +4,16 @@
 //! `src/aggregation/tests/phase3` exercise single-node `BudAir` merge proofs.
 
 use bud_proof::adapter::{
-    initial_state_root_of, memory_image_commitment_of_reads, register_image_commitment_of_reads,
-    ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
+    initial_state_root_of, ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
 };
 use bud_proof::chips::batch::{absorb_states, keccak_f};
 use bud_proof::chips::keccak::{prove_bound_keccak_f, verify_bound_keccak_f, BoundKeccakProof};
 use bud_proof::plonky3_prover::{initial_memory_reads, initial_register_reads, Plonky3Adapter};
 use bud_vm::{Vm, VmError};
 
-use super::agg_merge::{published_writes_digest_many, AggMergeError, AggMergeProgram};
+use super::agg_merge::{
+    digest_limbs, published_writes_digest_many, AggMergeError, AggMergeProgram,
+};
 use crate::aggregation::frame::merge_pi;
 use crate::aggregation::hash::TAG_AGG_MERGE;
 use crate::domain::types::Hash32;
@@ -39,13 +40,15 @@ pub struct AggMergeRun {
     pub steps: usize,
     /// Initial RAM + register image commitment bound by `BudAir`.
     pub initial_state_root: Hash32,
-    /// `receipt.state_writes_digest` committing `(left_pi, right_pi, merge_pi)`.
+    /// `receipt.state_writes_digest` committing
+    /// `(left_pi, right_pi, merge_pi, self_program_hash)`.
     pub state_writes_digest: Hash32,
 }
 
 /// End-to-end hybrid STARK proof of one `AggMerge` step:
 /// - `vm_proof`: `BudAir` `Plonky3Adapter` proof verifying program-hash allowlist
-///   enforcement and publication of `(left_pi, right_pi, merge_pi)`.
+///   enforcement and publication of
+///   `(left_pi, right_pi, merge_pi, self_program_hash)`.
 /// - `keccak_proof`: `BoundKeccakAir` proof binding `Keccak-f[1600]` over
 ///   `TAG_AGG_MERGE || left_pi || right_pi` -> `merge_pi`.
 #[derive(Clone)]
@@ -63,13 +66,10 @@ pub struct AggMergeProof {
 }
 
 fn write_digest_limbs(vm: &mut Vm, base_cell: u64, digest: &Hash32) {
-    for (i, chunk) in digest.as_chunks::<4>().0.iter().enumerate() {
-        let [b0, b1, b2, b3] = *chunk;
-
-        let limb = u32::from_le_bytes([b0, b1, b2, b3]);
+    for (i, limb) in digest_limbs(digest).into_iter().enumerate() {
         let byte_off = ((base_cell as usize) + i) * 8;
         if let Some(slot) = vm.memory.get_mut(byte_off..byte_off + 8) {
-            slot.copy_from_slice(&u64::from(limb).to_le_bytes());
+            slot.copy_from_slice(&limb.to_le_bytes());
         }
     }
 }
@@ -102,11 +102,6 @@ fn seed_vm(
     );
     write_digest_limbs(&mut vm, merge_prog.cells.right_pi, &witness.right_pi);
     write_digest_limbs(&mut vm, merge_prog.cells.merge_pi, computed_merge_pi);
-    write_digest_limbs(
-        &mut vm,
-        merge_prog.cells.tick_prog,
-        &merge_prog.tick_program_hash,
-    );
     write_digest_limbs(
         &mut vm,
         merge_prog.cells.self_prog,
@@ -143,9 +138,10 @@ pub fn run_agg_merge(
             receipt.exit_code
         )));
     }
-    let init_mem = memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace));
-    let init_reg = register_image_commitment_of_reads(&initial_register_reads(&vm.trace));
-    let initial_state_root = initial_state_root_of(init_mem, init_reg);
+    let initial_state_root = initial_state_root_of(
+        &initial_memory_reads(&vm.trace),
+        &initial_register_reads(&vm.trace),
+    );
 
     Ok(AggMergeRun {
         merge_pi: computed_merge_pi,
@@ -169,7 +165,17 @@ pub fn prove_agg_merge(
     chain_id: u64,
 ) -> Result<AggMergeProof, AggMergeError> {
     let computed_merge_pi = merge_pi(&witness.left_pi, &witness.right_pi);
-    let mut vm = seed_vm(merge_prog, witness, &computed_merge_pi);
+    let vm = seed_vm(merge_prog, witness, &computed_merge_pi);
+    prove_seeded(merge_prog, vm, witness, chain_id)
+}
+
+/// Proves the run of `merge_prog` from the memory image already in `vm`.
+fn prove_seeded(
+    merge_prog: &AggMergeProgram,
+    mut vm: Vm,
+    witness: &AggMergeWitness,
+    chain_id: u64,
+) -> Result<AggMergeProof, AggMergeError> {
     let receipt = vm.run(&merge_prog.program.code).map_err(map_vm_err)?;
     if receipt.exit_code != 0 {
         return Err(AggMergeError::VmFailed(format!(
@@ -180,9 +186,10 @@ pub fn prove_agg_merge(
 
     let steps = vm.trace.len();
     let trace_rows = steps.next_power_of_two().max(16);
-    let init_mem = memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace));
-    let init_reg = register_image_commitment_of_reads(&initial_register_reads(&vm.trace));
-    let initial_state_root = initial_state_root_of(init_mem, init_reg);
+    let initial_state_root = initial_state_root_of(
+        &initial_memory_reads(&vm.trace),
+        &initial_register_reads(&vm.trace),
+    );
 
     let public_inputs = ExecutionPublicInputs {
         chain_id,
@@ -192,6 +199,8 @@ pub fn prove_agg_merge(
         sender: 0,
         nonce: 0,
         block_height: 0,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,
         exit_code: receipt.exit_code,
@@ -243,7 +252,12 @@ pub fn verify_agg_merge(
     if proof.public_inputs.event_digest != [0u8; 32] {
         return Err(AggMergeError::VerifyFailed("unexpected events".into()));
     }
-    let expected_writes = published_writes_digest_many(&[left_pi, right_pi, expected_merge_pi]);
+    let expected_writes = published_writes_digest_many(&[
+        left_pi,
+        right_pi,
+        expected_merge_pi,
+        &merge_prog.self_program_hash,
+    ]);
     if proof.public_inputs.state_writes_digest != expected_writes
         || proof.public_inputs.final_state_root != expected_writes
     {
@@ -288,4 +302,56 @@ pub fn verify_agg_merge(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::agg_merge::agg_merge;
+    use super::*;
+
+    const CHAIN: u64 = 43;
+
+    /// A merge of a program outside the allowlist, by a prover who fills the
+    /// guest's memory as it likes: with `own_list` it writes that program over
+    /// the hash the guest compares a merge child with.
+    fn merge_of_a_foreign_child(own_list: bool) -> Result<(), AggMergeError> {
+        let tick = [0x51; 32];
+        let merge = agg_merge(&tick).unwrap();
+        let foreign = [0xEE; 32];
+        let (left_pi, right_pi) = ([0x33; 32], [0x44; 32]);
+        let expected = merge_pi(&left_pi, &right_pi);
+        let witness = AggMergeWitness {
+            left_program_hash: foreign,
+            left_pi,
+            right_program_hash: tick,
+            right_pi,
+        };
+        let mut vm = seed_vm(&merge, &witness, &expected);
+        if own_list {
+            write_digest_limbs(&mut vm, merge.cells.self_prog, &foreign);
+        }
+        let proof = prove_seeded(&merge, vm, &witness, CHAIN)?;
+        verify_agg_merge(&merge, &left_pi, &right_pi, &expected, CHAIN, &proof)
+    }
+
+    #[test]
+    fn a_prover_cannot_write_its_own_child_allowlist() {
+        assert_eq!(
+            merge_of_a_foreign_child(false),
+            Err(AggMergeError::UnauthorizedChildProgram)
+        );
+        assert_eq!(
+            merge_of_a_foreign_child(true),
+            Err(AggMergeError::VerifyFailed(
+                "state_writes_digest mismatch".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_merge_program_commits_to_the_tick_program_it_allows() {
+        let hash_for = |tick: [u8; 32]| agg_merge(&tick).unwrap().self_program_hash;
+        assert_ne!(hash_for([0x51; 32]), hash_for([0x52; 32]));
+        assert_ne!(hash_for([0xFF; 32]), hash_for([0x51; 32]));
+    }
 }

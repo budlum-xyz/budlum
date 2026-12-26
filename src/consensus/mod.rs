@@ -1,6 +1,5 @@
 pub mod authority_signature;
 pub mod budget;
-pub mod dag;
 pub mod epoch_seed;
 pub mod global_block;
 pub mod hash_chain_election;
@@ -12,14 +11,12 @@ pub mod poh;
 pub mod pos;
 pub mod pospace;
 pub mod pow;
+pub mod quorum_math;
 pub mod split_resolver;
 pub mod universal_finality;
 use crate::core::block::Block;
-pub use dag::DagEngine;
 pub use poa::PoAEngine;
-pub use poh::PohEngine;
 pub use pos::PoSEngine;
-pub use pospace::PoSpaceEngine;
 pub use pow::{PoWConfig, PoWEngine};
 use std::error::Error;
 use std::fmt;
@@ -31,16 +28,17 @@ impl fmt::Display for ConsensusError {
     }
 }
 impl Error for ConsensusError {}
-pub const MAX_FUTURE_BLOCK_TIME_MS: u128 = 15 * 1000;
+/// The refusal of a block preview by a node that does not lead the height in
+/// any round open to it.
+pub(crate) const NOT_ELECTED: &str = "Not elected to lead this slot";
+pub(crate) const MAX_FUTURE_BLOCK_TIME_MS: u128 = 15 * 1000;
 pub const MAX_PAST_BLOCK_TIME_MS: u128 = 2 * 60 * 60 * 1000;
 pub const MIN_BLOCK_INTERVAL_MS: u128 = 1000;
 /// How many leader-election rounds one slot may run.
 ///
 /// A slot with no elected leader used to stall forever: the VRF seed had no
 /// retry term, so every retry tick drew the same (empty) result. A round term
-/// in the seed re-rolls the election, and the round threshold multiplier
-/// widens eligibility geometrically, so a slot fills after a bounded number
-/// of rounds even with a minority of the validators online.
+/// in the seed re-rolls the election at the same chance.
 pub const MAX_LEADER_ROUNDS: u64 = 16;
 /// Wall-clock spacing between leader rounds of one slot.
 ///
@@ -78,13 +76,12 @@ pub fn now_millis() -> u128 {
 /// When this node first adopted a block it committed, keyed by hash.
 ///
 /// The round price is "how long ago did the parent land", and a header cannot
-/// answer that: production stamps blocks from the slot schedule
-/// (`genesis_time + index * slot_ms`), so a chain that has fallen behind its
-/// schedule carries parent stamps that are minutes older than the moment the
-/// parent actually landed. Pricing straight off the stamp let the gate
-/// saturate - at 49 s of lag every round up to [`MAX_LEADER_ROUNDS`] was
-/// affordable at once (CWE-807) - while capping the stamp instead froze the
-/// retry ladder for genuinely stalled slots.
+/// answer that: its stamp is its producer's word, and one that lies minutes
+/// before the moment the parent landed saturates the gate - at 49 s every
+/// round up to [`MAX_LEADER_ROUNDS`] is affordable at once (CWE-807) - while
+/// capping the stamp instead froze the retry ladder for genuinely stalled
+/// slots. An honest node stamps a block with the time it was made at
+/// ([`crate::chain::blockchain::Blockchain::produce_block_at`]).
 ///
 /// A node does know when it adopted a block, and that fact cannot be inflated:
 /// a peer can delay delivery, which only makes this node stricter (and
@@ -283,6 +280,9 @@ fn round_affordable_from_anchor(anchor_ms: u128, now_ms: u128) -> u64 {
 /// consensus would reject - but it is a property of the current numbers, not
 /// of the design, and nothing was recording it.
 ///
+/// Neither counts the LDF certificate a checkpoint block carries: both sides
+/// bound it by [`MAX_BLOCK_LDF_ATTESTATIONS`].
+///
 /// If either value moves, keep `protocol::MAX_BLOCK_SIZE` (protobuf) at or
 /// above this one (JSON), or gossip starts admitting blocks every validator
 /// then refuses.
@@ -362,8 +362,10 @@ pub trait ConsensusEngine: Send + Sync {
     /// Look at a block received from the network, before the chain accepts or
     /// rejects it, for proof of producer misbehaviour. It must not change
     /// chain state and must not write checkpoints: the block may never
-    /// commit. The default is a no-op; `PoSEngine` turns a signed rival block
-    /// into double-sign evidence.
+    /// commit. The default is a no-op; `PoSEngine` turns the second block of a
+    /// producer at one height into double-sign evidence, and remembers the
+    /// first. The caller has checked the seal of the block against the chain's
+    /// lane record, which the engine does not hold.
     fn observe_received_block(&self, _block: &Block) -> Result<(), ConsensusError> {
         Ok(())
     }
@@ -443,9 +445,17 @@ pub trait ConsensusEngine: Send + Sync {
     /// Lane A (the stake lane) signs with BUDL over SHAKE-256 inside the
     /// precommit; lane B (the work lane committee) signs with LMS over
     /// SHA-256 in its own attestation. Both halves make the LDF certificate.
+    ///
+    /// `role` picks the leaf of the slot: [`LaneRole::Block`] for a seal or
+    /// a lock, [`LaneRole::Finality`] for an attestation, a deep-lock bridge
+    /// or a liveness beacon (`leaf = 2 * (slot - era_start) + role`).
+    ///
+    /// [`LaneRole::Block`]: crate::consensus::ldf::sig::LaneRole::Block
+    /// [`LaneRole::Finality`]: crate::consensus::ldf::sig::LaneRole::Finality
     fn lane_sign(
         &self,
         _lane: crate::consensus::ldf::sig::Lane,
+        _role: crate::consensus::ldf::sig::LaneRole,
         _chain_id: u64,
         _height: u64,
         _msg: &[u8],
@@ -455,6 +465,37 @@ pub trait ConsensusEngine: Send + Sync {
     /// The work-lane member id of this node, when it holds a lane B key.
     fn lane_b_member(&self) -> Option<[u8; 32]> {
         None
+    }
+    /// `(left, total)` LMS leaves of this node's lane B key, when it holds
+    /// one: the hash signature leaf counter the monitoring reads.
+    fn lane_b_leaves(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Point this node's lane B signer at `key`, the key its work-lane member
+    /// signs with now: its key of the era, or its standby. `spent` is the
+    /// highest leaf the chain took from the member, along the lane; a node
+    /// that never signed with it holds an old copy of the key file and signs
+    /// only from some slots above it.
+    ///
+    /// # Errors
+    ///
+    /// The reason the node cannot sign for `key`.
+    fn sync_lane_b(
+        &self,
+        _key: &crate::consensus::ldf::sig::LaneKey,
+        _spent: Option<u64>,
+    ) -> Result<(), String> {
+        Err("no lane B key on this node".into())
+    }
+    /// Derive the signer of `next`, the work-lane member's key of the next
+    /// era, before its first slot. It takes the signer's place in
+    /// [`Self::sync_lane_b`].
+    ///
+    /// # Errors
+    ///
+    /// The reason the signer is not ready.
+    fn prepare_lane_b(&self, _next: &crate::consensus::ldf::sig::LaneKey) -> Result<(), String> {
+        Err("no lane B key on this node".into())
     }
     /// The lane A member id of this node (its validator address), when it
     /// holds validator keys.
@@ -475,13 +516,18 @@ pub trait ConsensusEngine: Send + Sync {
     ) -> Result<(), String> {
         Ok(())
     }
-    /// The lane A key this node would hand over to for the era starting at
-    /// chain epoch `era_start`, for the operator's handover notice.
-    fn lane_a_handover_key(
+    /// The lane A key this node hands over to under `plan`, with its standby
+    /// for the same era: the key it derived, or is deriving, for a start the
+    /// chain still takes, else the key of the planned start. `None` while a
+    /// tree behind them is not ready.
+    fn lane_a_handover_keys(
         &self,
         _chain_id: u64,
-        _era_start: u64,
-    ) -> Option<crate::consensus::ldf::sig::LaneKey> {
+        _plan: &crate::consensus::ldf::lane_era::EraPlan,
+    ) -> Option<(
+        crate::consensus::ldf::sig::LaneKey,
+        Option<crate::consensus::ldf::sig::LaneKey>,
+    )> {
         None
     }
     /// Sign `tx` with this node's validator account key. The node signs the
@@ -492,10 +538,24 @@ pub trait ConsensusEngine: Send + Sync {
     ) -> Result<(), String> {
         Err("no account key on this node".into())
     }
+    /// What this node's validator registers after the HCLE chain `in_force`:
+    /// the head and the length of the next chain of its seed. `None` when the
+    /// node does not hold `in_force`, or holds none after it.
+    fn next_hcle_registration(
+        &self,
+        _in_force: &crate::consensus::hash_chain_election::HcleCommitment,
+    ) -> Option<([u8; 32], u64)> {
+        None
+    }
     /// The HCLE reveal that opens this node's work-lane chain head `head`,
     /// for a lock it leads. `None` when the node holds no work-lane chain or
     /// `head` is not a link of it.
     fn lane_b_hcle_reveal(&self, _head: &[u8; 32]) -> Option<[u8; 32]> {
+        None
+    }
+    /// How many locks this node's work-lane chain still opens from `head`.
+    /// `None` as in [`Self::lane_b_hcle_reveal`].
+    fn lane_b_hcle_links(&self, _head: &[u8; 32]) -> Option<usize> {
         None
     }
     fn validate_timestamp(

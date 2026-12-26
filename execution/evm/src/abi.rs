@@ -295,6 +295,9 @@ pub enum DecodedUolCall {
     Accept {
         offer_id: [u8; 32],
     },
+    Cancel {
+        offer_id: [u8; 32],
+    },
 }
 
 /// Stored UOL precompile offer record.
@@ -400,6 +403,14 @@ pub fn decode_uol_call(calldata: &[u8]) -> Option<DecodedUolCall> {
         let mut offer_id = [0u8; 32];
         offer_id.copy_from_slice(read_word(args, 0)?);
         return Some(DecodedUolCall::Accept { offer_id });
+    }
+    if sel == uol_selector("cancel(bytes32)") {
+        if args.len() != 32 {
+            return None;
+        }
+        let mut offer_id = [0u8; 32];
+        offer_id.copy_from_slice(read_word(args, 0)?);
+        return Some(DecodedUolCall::Cancel { offer_id });
     }
     None
 }

@@ -6,7 +6,8 @@
 //! [`RegistryParams::liveness_max_missed_epochs`] the validator is
 //! **suspended**: it takes no new duty and its stake is untouched. Only
 //! proven double-signing and proven bad repair slash.
-//! `ResumeValidator` lifts a suspension one epoch later.
+//! `ValidatorTx::Resume` (`bud validator resume`) lifts a suspension one epoch
+//! later.
 //!
 //! ## Counting semantics (consecutive, not cumulative)
 //! The counter is incremented for every epoch a validator misses and **reset to
@@ -19,19 +20,10 @@ use crate::registry::params::RegistryParams;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Non-slashing suspension emitted when a validator exceeds its absence window.
-/// Convenience: exposed for epoch-close suspension handling.
-///
-/// Offline validators are suspended (no new duties, seat eligibility suspended),
-/// never slashed: `stake_slashed_atoms` is structurally zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SuspensionNotice {
-    pub validator: Address,
-    pub window_start_epoch: u64,
-    pub window_end_epoch: u64,
-    pub missed_epochs: u64,
-    pub stake_slashed_atoms: u64,
-}
+/// Epoch closes a resumed validator has before its absence suspends it again:
+/// the one that brings it back, the epoch it waits for its lane seat in, and
+/// two in which it can sign.
+const RESUME_GRACE_EPOCHS: u64 = 4;
 
 /// Per-validator consecutive-miss tracker.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,8 +65,17 @@ impl LivenessTracker {
         self.reported.contains_key(validator)
     }
 
-    /// `ResumeValidator`: lift the suspension one epoch later (section
-    /// 7.8.7). The mobile app sends this by itself.
+    /// The epoch a suspended validator returns at, once it asked for that.
+    #[must_use]
+    pub fn resume_epoch(&self, validator: &Address) -> Option<u64> {
+        self.reported
+            .get(validator)
+            .copied()
+            .filter(|epoch| *epoch != u64::MAX)
+    }
+
+    /// `ValidatorTx::Resume`: lift the suspension one epoch later. The mobile
+    /// app sends this by itself.
     ///
     /// Only an already-suspended non-zero validator may schedule a resume.
     /// Repeated calls preserve the earliest scheduled activation epoch, and
@@ -96,10 +97,14 @@ impl LivenessTracker {
     }
 
     /// Apply resumes whose epoch has come; returns the reactivated
-    /// validators. The accrued miss streak survives until `record_epoch`
-    /// observes genuine on-chain participation, preventing a non-participating
-    /// validator from resetting its streak with control-plane resumes alone.
-    pub fn activate_due_resumes(&mut self, epoch: u64) -> Vec<Address> {
+    /// validators. The miss streak is not forgotten: only on-chain
+    /// participation ends it, so nobody stays in the set by asking again and
+    /// again. It is set back to `RESUME_GRACE_EPOCHS` below `threshold`. At
+    /// the threshold, where the suspension left it, the first epoch without a
+    /// signature suspended the validator again, and that one always came: the
+    /// block that brings it back also closes an epoch it was away in, and its
+    /// lane seat is handed over an epoch later.
+    pub fn activate_due_resumes(&mut self, epoch: u64, threshold: u64) -> Vec<Address> {
         let due: Vec<Address> = self
             .reported
             .iter()
@@ -108,6 +113,9 @@ impl LivenessTracker {
             .collect();
         for addr in &due {
             self.reported.remove(addr);
+            if let Some(missed) = self.missed.get_mut(addr) {
+                *missed = (*missed).min(threshold.saturating_sub(RESUME_GRACE_EPOCHS));
+            }
         }
         due
     }
@@ -171,60 +179,6 @@ impl LivenessTracker {
         }
 
         suspended_now
-    }
-
-    /// Record one epoch's participation; absence suspends and never slashes:
-    /// crossing `threshold` consecutive missed epochs emits a [`SuspensionNotice`]
-    /// with `stake_slashed_atoms == 0` instead of a slashing report.
-    pub fn record_suspension_epoch<F>(
-        &mut self,
-        epoch: u64,
-        expected: &[Address],
-        mut participated: F,
-        threshold: u64,
-    ) -> Vec<SuspensionNotice>
-    where
-        F: FnMut(&Address) -> bool,
-    {
-        let mut suspensions = Vec::new();
-        let expected_set: BTreeSet<Address> = expected.iter().copied().collect();
-
-        for validator in &expected_set {
-            if *validator == Address::zero() {
-                continue;
-            }
-            if participated(validator) {
-                self.missed.remove(validator);
-                self.streak_start_epoch.remove(validator);
-                self.reported.remove(validator);
-                continue;
-            }
-
-            let count = self.missed.entry(*validator).or_insert(0);
-            if *count == 0 {
-                self.streak_start_epoch.insert(*validator, epoch);
-            }
-            *count = count.saturating_add(1);
-            let current = *count;
-
-            if threshold > 0 && current >= threshold && !self.reported.contains_key(validator) {
-                let start = self
-                    .streak_start_epoch
-                    .get(validator)
-                    .copied()
-                    .unwrap_or(epoch);
-                suspensions.push(SuspensionNotice {
-                    validator: *validator,
-                    window_start_epoch: start,
-                    window_end_epoch: epoch,
-                    missed_epochs: current,
-                    stake_slashed_atoms: 0,
-                });
-                self.reported.insert(*validator, u64::MAX);
-            }
-        }
-
-        suspensions
     }
 }
 
@@ -380,8 +334,8 @@ mod tests {
         assert_eq!(t.record_epoch(1, &[v], |_| false, &p), vec![v]);
         assert!(t.is_suspended(&v));
         t.request_resume(&v, 5);
-        assert!(t.activate_due_resumes(5).is_empty());
-        assert_eq!(t.activate_due_resumes(6), vec![v]);
+        assert!(t.activate_due_resumes(5, 20).is_empty());
+        assert_eq!(t.activate_due_resumes(6, 20), vec![v]);
         assert!(!t.is_suspended(&v));
         // Resume keeps the historical streak until real epoch participation.
         assert_eq!(t.missed_count(&v), 1);
@@ -418,7 +372,7 @@ mod tests {
             "zero address must not enter reported map"
         );
         assert_eq!(t.root(), empty_root);
-        assert!(t.activate_due_resumes(11).is_empty());
+        assert!(t.activate_due_resumes(11, 20).is_empty());
 
         // For an actually suspended validator, repeating request_resume later
         // or at u64::MAX must not postpone or cancel an earlier scheduled resume.
@@ -427,8 +381,8 @@ mod tests {
         t.request_resume(&active, 5); // scheduled for epoch 6
         t.request_resume(&active, 100); // must not postpone past 6
         t.request_resume(&active, u64::MAX); // must not overwrite with sentinel
-        assert!(t.activate_due_resumes(5).is_empty());
-        assert_eq!(t.activate_due_resumes(6), vec![active]);
+        assert!(t.activate_due_resumes(5, 20).is_empty());
+        assert_eq!(t.activate_due_resumes(6, 20), vec![active]);
     }
 
     #[test]
@@ -443,7 +397,7 @@ mod tests {
 
         // Even at epoch u64::MAX, a validator that never requested a resume
         // (stored with u64::MAX sentinel) must NOT be reactivated.
-        let due = t.activate_due_resumes(u64::MAX);
+        let due = t.activate_due_resumes(u64::MAX, 20);
         assert!(
             due.is_empty(),
             "never-resumed validator must not activate at u64::MAX sentinel"
@@ -452,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn liveness_rejects_zero_address_in_record_epoch_and_suspension_epoch() {
+    fn liveness_rejects_zero_address_in_record_epoch() {
         let mut t = LivenessTracker::new();
         let p = params(1);
         let zero = Address::zero();
@@ -461,13 +415,6 @@ mod tests {
         assert!(suspended.is_empty(), "zero address must not be suspended");
         assert_eq!(t.missed_count(&zero), 0);
         assert!(!t.is_suspended(&zero));
-        assert!(t.is_empty());
-
-        let notices = t.record_suspension_epoch(2, &[zero], |_| false, 1);
-        assert!(
-            notices.is_empty(),
-            "zero address must not emit a SuspensionNotice"
-        );
         assert!(t.is_empty());
     }
 }

@@ -27,6 +27,8 @@ use crate::object_layer::tx::{
     ObjectLayerActivation, ObjectLayerTx, TxContext, TxRefusal, ACTIVATION,
 };
 
+mod history;
+
 const DOMAIN: DomainId = 42;
 const CANON_ENDPOINT: [u8; 32] = [0xc1; 32];
 const CANON_VERIFIER: [u8; 32] = [0xc2; 32];
@@ -682,6 +684,7 @@ fn offer_accept_runs_both_sides_or_none() {
                 min_amount: 25,
             }],
             100,
+            10,
         )
         .unwrap();
     let before = w.reg.clone();
@@ -717,6 +720,10 @@ fn object_layer_never_mints() {
         .call(alice(), &[w.fungible_call(alice(), bob(), 55)])
         .unwrap();
     let _ = w.reg.call(bob(), &[w.fungible_call(bob(), alice(), 56)]);
+    assert_eq!(
+        w.reg.depart(bob(), class, &[1], 5, w.fx.address(0x33), 1),
+        Err(Refusal::KindMismatch)
+    );
     w.reg
         .depart(bob(), class, &[], 5, w.fx.address(0x33), 1)
         .unwrap();
@@ -742,6 +749,167 @@ fn escape_removes_asset_from_object_layer() {
     assert_eq!(w.reg.record_escape(&p, &YES), Ok(asset));
     assert_eq!(w.reg.unique.get(&asset).unwrap().location, Location::Home);
     assert_eq!(w.reg.unique.get(&asset).unwrap().holder, None);
+}
+
+/// Home events come in the order their submitter likes. A deposit handed in
+/// after the escape that ended it must not place the asset here again.
+#[test]
+fn a_deposit_behind_its_own_escape_is_refused() {
+    let owner = |w: &World| w.fx.address(0x31);
+    let escape = |w: &mut World| {
+        let (to, id) = (owner(w), w.fx.native_id(4));
+        let raw =
+            w.fx.escaped(&w.endpoint, AssetKind::Unique, &w.unique, &id, &to);
+        w.proof(raw)
+    };
+    let deposit = |w: &mut World| {
+        let raw = w.fx.arrive(
+            &w.endpoint,
+            ArriveSpec {
+                kind: AssetKind::Unique,
+                contract: &w.unique,
+                native_id: &w.fx.native_id(4),
+                amount: 1,
+                depositor: &w.fx.address(0x31),
+                recipient: Some(Address([0xa1; 32])),
+            },
+        );
+        w.proof(raw)
+    };
+    let mut w = World::new(HomeVmFamily::Evm);
+    let (first, out, second, out_again) = (
+        deposit(&mut w),
+        escape(&mut w),
+        deposit(&mut w),
+        escape(&mut w),
+    );
+    let asset = w.reg.arrive(&first, &YES).unwrap();
+    // The second stay is over before the hub heard of it.
+    assert_eq!(w.reg.record_escape(&out_again, &YES), Ok(asset));
+    let settled = w.reg.clone();
+    assert_eq!(w.reg.arrive(&second, &YES), Err(Refusal::StaleHomeEvent));
+    // An escape with nothing here to end is kept for when there is.
+    assert_eq!(w.reg.record_escape(&out, &YES), Err(Refusal::AssetNotHere));
+    assert_eq!(w.reg, settled);
+
+    // A deposit in the block of the escape is not known to be the later one.
+    let mut same_block = deposit(&mut w);
+    same_block.home_height = out_again.home_height;
+    assert_eq!(
+        w.reg.arrive(&same_block, &YES),
+        Err(Refusal::StaleHomeEvent)
+    );
+
+    let third = deposit(&mut w);
+    assert_eq!(w.reg.arrive(&third, &YES), Ok(asset));
+    // Nor does the first stay's escape end the third.
+    assert_eq!(
+        w.reg.record_escape(&out, &YES),
+        Err(Refusal::StaleHomeEvent)
+    );
+}
+
+/// An offer is a standing price: its maker takes it back, it has an end, and
+/// after the end it leaves the state.
+#[test]
+fn an_offer_is_cancelled_by_its_maker_and_leaves_when_it_expires() {
+    let longest = crate::object_layer::MAX_OFFER_LIFETIME_BLOCKS;
+    let mut w = World::new(HomeVmFamily::Evm);
+    w.arrive_unique(2, &w.fx.address(0x31), Some(alice()))
+        .unwrap();
+    let calls = vec![w.unique_call(2, alice(), bob())];
+    let offer = |w: &mut World, expiry: u64, height: u64| {
+        w.reg.offer(alice(), calls.clone(), vec![], expiry, height)
+    };
+    assert_eq!(offer(&mut w, 9, 10), Err(Refusal::OfferExpired));
+    assert_eq!(offer(&mut w, 11 + longest, 10), Err(Refusal::OfferTooLong));
+    let id = offer(&mut w, 10 + longest, 10).unwrap();
+    assert_eq!(w.reg.cancel_offer(&bob(), id), Err(Refusal::NotAuthorized));
+    w.reg.cancel_offer(&alice(), id).unwrap();
+    assert_eq!(w.reg.cancel_offer(&alice(), id), Err(Refusal::UnknownOffer));
+    assert_eq!(w.reg.accept(bob(), id, &[], 11), Err(Refusal::UnknownOffer));
+
+    let short = offer(&mut w, 20, 10).unwrap();
+    offer(&mut w, 30, 20).unwrap();
+    assert!(w.reg.offers.contains_key(&short));
+    offer(&mut w, 30, 21).unwrap();
+    assert!(!w.reg.offers.contains_key(&short));
+    assert_eq!(w.reg.offers.len(), 2);
+}
+
+/// The escaped event has a transaction door: without one the asset was out at
+/// home and still for sale here.
+#[test]
+fn an_escape_reaches_the_registry_through_the_departure_door() {
+    let mut w = World::new(HomeVmFamily::Evm);
+    let asset = w
+        .arrive_unique(4, &w.fx.address(0x31), Some(alice()))
+        .unwrap();
+    let raw = w.fx.escaped(
+        &w.endpoint,
+        AssetKind::Unique,
+        &w.unique,
+        &w.fx.native_id(4),
+        &w.fx.address(0x31),
+    );
+    let tx = ObjectLayerTx::ConfirmDeparture(w.proof(raw));
+    let ctx = TxContext {
+        height: 1,
+        signer: Address([0x77; 32]),
+        activation: ACTIVATION,
+        finality: &YES,
+        domain_active: &|_| true,
+        home_state_root: None,
+        require_home_state_proofs: false,
+        home_stipend_verifier: None,
+    };
+    let unproven = TxContext {
+        finality: &Proven(false),
+        ..ctx
+    };
+    assert_eq!(
+        tx.apply(&mut w.reg, &unproven),
+        Err(TxRefusal::Refused(Refusal::UnprovenEvent))
+    );
+    let ctx = TxContext {
+        finality: &YES,
+        ..unproven
+    };
+    tx.apply(&mut w.reg, &ctx).unwrap();
+    assert_eq!(w.reg.unique.get(&asset).unwrap().location, Location::Home);
+    assert_eq!(
+        w.reg.call(alice(), &[w.unique_call(4, alice(), bob())]),
+        Err(Refusal::AssetNotHere)
+    );
+}
+
+/// A home call that can never run holds back the calls after it, not the
+/// adoption that ends the home identity.
+#[test]
+fn an_adoption_passes_a_home_call_that_cannot_run() {
+    let mut w = World::new(HomeVmFamily::Evm);
+    let home = w.fx.address(0x31);
+    let asset = w.arrive_unique(3, &home, None).unwrap();
+    let Holder::Account(alice_addr) = alice() else {
+        unreachable!()
+    };
+    let raw = w.fx.call(&w.endpoint, &home, 0, b"not a call list");
+    let stuck = w.proof(raw);
+    assert_eq!(w.reg.home_call(&stuck, &YES), Err(Refusal::BadCallList));
+    let raw = w.fx.call(&w.endpoint, &home, 1, alice_addr.as_bytes());
+    let adopt = w.proof(raw);
+    assert_eq!(w.reg.adopt_with_proof(alice_addr, &adopt, &YES), Ok(1));
+    assert_eq!(w.reg.unique.get(&asset).unwrap().holder, Some(alice()));
+    // The calls numbered before the adoption are void.
+    let raw = w.fx.call(&w.endpoint, &home, 1, alice_addr.as_bytes());
+    let older = w.proof(raw);
+    assert_eq!(
+        w.reg.adopt_with_proof(alice_addr, &older, &YES),
+        Err(Refusal::HomeNonce {
+            expected: 2,
+            got: 1
+        })
+    );
 }
 
 #[test]
@@ -791,6 +959,13 @@ fn class_registration_refuses_closed_rules_and_wrong_templates() {
         Err(Refusal::TemplateNotForFamily)
     );
     reg.rule = template(TemplateId::FungibleV1);
+    let mut crowded = reg.clone();
+    let one = crowded.samples[0].clone();
+    crowded.samples = vec![one; crate::object_layer::MAX_REFERENCE_SAMPLES + 1];
+    assert_eq!(
+        w.reg.register_class(Address([9; 32]), crowded),
+        Err(Refusal::TooManySamples)
+    );
     reg.samples.truncate(2);
     assert_eq!(
         w.reg.register_class(Address([9; 32]), reg),
@@ -993,10 +1168,10 @@ fn adopt_escape_record_v1_and_challenge_rebut_forgery_paths() {
         Err(Refusal::ChallengeAlreadyOpen)
     );
     assert_eq!(
-        w.reg.rebut(bob_addr, record_class, 60),
+        w.reg.rebut(bob_addr, record_class),
         Err(Refusal::NotAuthorized)
     );
-    w.reg.rebut(alice_addr, record_class, 60).unwrap();
+    w.reg.rebut(alice_addr, record_class).unwrap();
 
     w.reg.challenge(bob_addr, record_class, 100).unwrap();
     assert_eq!(
@@ -1007,13 +1182,7 @@ fn adopt_escape_record_v1_and_challenge_rebut_forgery_paths() {
         ),
         Ok(ClassStatus::Frozen(FreezeReason::UnrebuttedChallenge))
     );
-    w.reg
-        .rebut(
-            alice_addr,
-            record_class,
-            105 + crate::object_layer::DEFAULT_CHALLENGE_WINDOW_BLOCKS,
-        )
-        .unwrap();
+    w.reg.rebut(alice_addr, record_class).unwrap();
     assert_eq!(
         w.reg.classes.get(&record_class).unwrap().status,
         ClassStatus::Active
@@ -1173,7 +1342,7 @@ fn default_min_class_bond_and_charter_home_proof_enforced() {
 fn settlement_charter_requires_domain_operator_and_refresh_requires_state_proof() {
     use crate::core::hash::hash_fields_bytes;
     use crate::cross_domain::event_tree::MerkleProof;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::types::ConsensusKind;
     use crate::settlement::commitment_tree::merkle_root;
 
@@ -1188,7 +1357,7 @@ fn settlement_charter_requires_domain_operator_and_refresh_requires_state_proof(
     assert_ne!(attacker, operator);
     let ctx_attacker = crate::settlement::domains::SettlementTxContext {
         sender: attacker,
-        chain_id: crate::core::chain_config::Network::Testnet
+        chain_id: crate::core::chain_config::Network::Devnet
             .chain_id()
             .value(),
         fee: 0,
@@ -1298,7 +1467,7 @@ fn uol_k2_guest_placement_preserves_custody_and_returns_on_proof() {
     );
     assert_eq!(w.reg.recorded_custody(&class), 1);
 
-    let ret_raw = guest_fx.call(&guest_endpoint, &guest_holder_addr, 1, b"return");
+    let ret_raw = guest_fx.call(&guest_endpoint, &guest_holder_addr, 1, &asset.0);
     let ret_proof = HomeEventProof {
         domain: guest_domain,
         home_height: 55,
@@ -1316,9 +1485,19 @@ fn uol_k2_guest_placement_preserves_custody_and_returns_on_proof() {
     );
     // An unrelated guest sender cannot authorize returning another holder's guest asset.
     let wrong_sender_proof = HomeEventProof {
-        event: guest_fx.call(&guest_endpoint, &guest_fx.address(0xee), 1, b"return"),
+        event: guest_fx.call(&guest_endpoint, &guest_fx.address(0xee), 1, &asset.0),
         ..ret_proof.clone()
     };
+    // Another call of the holder does not ask for this asset.
+    let other_call = HomeEventProof {
+        event: guest_fx.call(&guest_endpoint, &guest_holder_addr, 1, b"something else"),
+        ..ret_proof.clone()
+    };
+    assert_eq!(
+        w.reg
+            .guest_return(bob(), class, &native, guest_home, &other_call, &YES),
+        Err(Refusal::NotAuthorized)
+    );
     assert_eq!(
         w.reg
             .guest_return(bob(), class, &native, guest_home, &wrong_sender_proof, &YES),
@@ -1371,7 +1550,7 @@ fn home_stipend_call_requires_verifier_and_enforces_nonce_and_cap() {
     };
     let auth = HomeKeyStipendAuth {
         scheme: HomeKeyScheme::EthereumSecp256k1,
-        home_address: home_addr.clone(),
+        home_address: home_addr,
         signer_pubkey: Vec::new(),
         signature: vec![0xAA; 65],
         nonce: 0,

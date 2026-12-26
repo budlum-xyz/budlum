@@ -62,17 +62,17 @@ the verifier". Three things were missing, and each was a different kind of
 gap.
 
 **The program hash came from two schemes.** `AiExecutionProof::program_hash`
-carried `program_hash_from_words`: SHA3-256 over a domain tag, the guest
+carried a tagged hash: SHA3-256 over a domain tag, the guest
 version and the words, while `ExecutionPublicInputs::program_hash` carried an
 unlabelled Keccak-256 over the same words. `verify_execution_proof_stark`
 compares the two, so it could never succeed. Measured, with everything else
 already lining up:
 
 ```
-program_hash esit mi -> true      (verifier rebuilt the program)
-pi hash esit mi      -> true      (public inputs matched byte for byte)
-pi.initial_state_root == turetilen -> true
-SONUC: Err("execution proof program_hash != public_inputs.program_hash")
+program_hash equal? -> true      (verifier rebuilt the program)
+pi hash equal?      -> true      (public inputs matched byte for byte)
+pi.initial_state_root == derived -> true
+RESULT: Err("execution proof program_hash != public_inputs.program_hash")
 ```
 
 `stark_program_hash_from_words` is now the one the proof and the registration
@@ -254,13 +254,7 @@ still run for every model; they bind the claim but do **not** prove that the
 claimed computation happened - the STARK is what does that, and only for
 proof-required models.
 
-## Code that is present but unreachable
-
-These functions compile and are unit-tested, but nothing in a production path
-calls them. They are the scaffolding for the feature, not the feature:
-
-- `src/ai_inference/verify.rs::verify_inference_stark`: only its own tests
-- `src/ai_inference/verify.rs::generate_and_verify_proof`: only its own tests
+## One call checks a proof
 
 `src/ai/execution/stark.rs::verify_execution_proof_stark` and
 `src/ai/execution/verify.rs::verify_execution_proof_full` are absent from the
@@ -319,7 +313,8 @@ Every AI inference layer surface was checked against live code with call-site ev
 | Per-IP RPC rate limit | working | `rpc/server.rs` rate_limit_per_minute (default 120); rotating-source-aware |
 | Request input bound | working | `submit_request` enforces `spec.max_input_ref_bytes` |
 | Result output bound | working | `submit_result` enforces `spec.max_output_ref_bytes` |
-| Result deadline (dual) | working | `deadline_block` AND `result_deadline_blocks` both checked |
+| Result deadline (dual) | working | `deadline_block` AND `result_deadline_blocks` both checked; the earlier one closes the request and opens the fee reclaim |
+| Request window | working | `submit_request` refuses a `deadline_block` past `request_deadline_blocks` and a `submitted_at_block` more than 100 blocks ahead |
 | Zero-fee request spam | working | `max_fee >= 1` required |
 | Model registration spam | working | `ai_model_register_fee` (governance-tunable, exact-cost, atomic) |
 | Equivocation slash | working | executor → `slash_equivocator` (call site: executor.rs) |
@@ -330,6 +325,5 @@ Every AI inference layer surface was checked against live code with call-site ev
 | Canonical input commitment | working | `admit_inference_request` (V3) |
 | Execution dims sanity | working | `AiModelSpec::validate` (2-32 layers, non-zero) |
 
-Open items (recorded, not silently closed): callback `consume_callback_events`
-drain has no production caller (queue is bounded; drain is an off-chain
-optimization - documented in `src/ai/registry.rs`).
+A callback event leaves the queue with its outcome or when the per-address
+bound pushes it out; reading the queue over RPC removes nothing.

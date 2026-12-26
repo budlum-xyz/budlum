@@ -17,6 +17,8 @@ interface Vm {
     function prank(address sender) external;
     function deal(address who, uint256 amount) external;
     function chainId(uint256 newChainId) external;
+    function fee(uint256 newBasefee) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
     /// Mock a callee's response: every call to `callee` (any calldata when
     /// `data` is empty) returns `returnData` instead of running code at the
     /// address. The mock places no code at the address, so the verifier's

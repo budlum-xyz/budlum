@@ -9,8 +9,9 @@ use crate::core::transaction::DEFAULT_CHAIN_ID;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub type DeveloperProjectId = [u8; 32];
+pub(crate) type DeveloperProjectId = [u8; 32];
 
+/// This type is exposed for the callers of `ProjectManifest::devnet_topology`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DevnetTopology {
     SingleNode,
@@ -28,6 +29,7 @@ impl DevnetTopology {
     }
 }
 
+/// This type is exposed for the callers of `ProjectManifest::sdk_features`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SdkFeature {
     WalletSigningV4,
@@ -49,6 +51,7 @@ impl SdkFeature {
     }
 }
 
+/// This type is exposed for the callers of `ProjectManifest::budl_package`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudlPackageFixture {
     pub package_name: String,
@@ -99,6 +102,7 @@ impl ProofFixtureStatus {
     }
 }
 
+/// This type is exposed for the callers of `ProjectManifest::proof_fixtures`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProofFixture {
     pub name: String,
@@ -172,6 +176,7 @@ impl ProofFixture {
     }
 }
 
+/// This type is exposed for the callers of `ProjectManifest::pollen_fixtures`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollenFixture {
     pub asset_id: [u8; 32],
@@ -205,6 +210,7 @@ impl PollenFixture {
     }
 }
 
+/// This type is exposed for the callers of `ProjectManifest::relayer_policy_fixtures`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayerPolicyFixture {
     pub intent_kind: String,
@@ -354,6 +360,7 @@ impl ProjectManifest {
     }
 }
 
+/// This type is exposed for the callers of `ProjectManifest::validate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectManifestError {
     InvalidLabel {

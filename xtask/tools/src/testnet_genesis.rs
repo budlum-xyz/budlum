@@ -11,13 +11,16 @@
 //!     --community <faucet account> --liquidity <addr> --ecosystem <addr> \
 //!     --team <addr> --burn-reserve <addr> \
 //!     --work-members <dir of work-member records> \
-//!     --poa-authority <addr> (x4) --bft-validator <addr> (x4) \
+//!     --echo-domain-record <PoA record> --echo-domain-record <BFT record> \
+//!     --heir-ledger <the heir's anchor log address on Sepolia> \
+//!     --heir-period <sync-committee period> \
+//!     --heir-committee <that period's committee, from a trusted beacon node> \
 //!     --out config/testnet-genesis.json
 //! ```
 //!
 //! Each operator writes its record with `bud validator init`, each
-//! work-lane member with `bud work init`; the records hold public keys
-//! only. The genesis seats both lanes of dual-lane finality (at least eight
+//! work-lane member with `bud work init`, and the signers of the echo domains
+//! theirs with `bud domain quorum-init`; the records hold public keys only. The genesis seats both lanes of dual-lane finality (at least eight
 //! members each) and the `PoW`, BFT and `PoA` echo domains. The tool prints
 //! the genesis hash every operator compares before starting its node.
 
@@ -25,18 +28,24 @@ use std::path::Path;
 use std::process::Command;
 
 /// The arguments the tool fixes itself and refuses from the caller.
-fn check_args(args: &[&str]) -> Result<(), String> {
+pub(crate) fn check_args(args: &[&str]) -> Result<(), String> {
     if args.contains(&"--network") {
         return Err("testnet-genesis fixes --network testnet; drop the flag".into());
     }
     if !args.contains(&"--operators")
         || !args.contains(&"--work-members")
+        || !args.contains(&"--echo-domain-record")
+        || !args.contains(&"--heir-ledger")
+        || !args.contains(&"--heir-period")
+        || !args.contains(&"--heir-committee")
         || !args.contains(&"--out")
     {
         return Err(
             "usage: testnet-genesis --operators <dir> --work-members <dir> --community <faucet> \
              --liquidity <addr> --ecosystem <addr> --team <addr> --burn-reserve <addr> \
-             --poa-authority <addr> (x4) --bft-validator <addr> (x4) --out <file>"
+             --echo-domain-record <PoA record> --echo-domain-record <BFT record> \
+             --heir-ledger <anchor log address> --heir-period <period> \
+             --heir-committee <root or file> --out <file>"
                 .into(),
         );
     }
@@ -103,7 +112,41 @@ pub fn self_test() -> Result<String, String> {
     if check_args(&["--operators", "d", "--out", "f"]).is_ok() {
         return Err("a list without --work-members passed".into());
     }
-    check_args(&["--operators", "d", "--work-members", "w", "--out", "f"])?;
+    if check_args(&["--operators", "d", "--work-members", "w", "--out", "f"]).is_ok() {
+        return Err("a list without --echo-domain-record passed".into());
+    }
+    if check_args(&[
+        "--operators",
+        "d",
+        "--work-members",
+        "w",
+        "--echo-domain-record",
+        "e",
+        "--out",
+        "f",
+    ])
+    .is_ok()
+    {
+        return Err("a list without --heir-ledger passed".into());
+    }
+    let named = [
+        "--operators",
+        "d",
+        "--work-members",
+        "w",
+        "--echo-domain-record",
+        "e",
+        "--heir-ledger",
+        "h",
+        "--out",
+        "f",
+    ];
+    if check_args(&named).is_ok() {
+        return Err("a list without the heir's light client start passed".into());
+    }
+    let mut complete = named.to_vec();
+    complete.extend(["--heir-period", "1", "--heir-committee", "c"]);
+    check_args(&complete)?;
     Ok(String::from(
         "testnet-genesis canary OK: the network is fixed and the required flags are checked.",
     ))

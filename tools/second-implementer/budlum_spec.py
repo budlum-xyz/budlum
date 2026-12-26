@@ -396,6 +396,11 @@ PRECOMMIT_DOMAIN = b"BUDLUM_PRECOMMIT_V2"
 BLS_SCHEME = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_"
 BLS_EXPORT_KEY_LEN = 96
 LMS_PUBLIC_KEY_LEN = 56
+# RFC 8554 LMS types 5 to 8 are trees of height 5, 10, 15 and 20.
+LMS_TYPE_BASE = 4
+# A slot spends two leaves: 0 the block message, 1 the finality message.
+LANE_ROLES = 2
+FINALITY_ROLE = 1
 
 
 def hash_fields(fields) -> bytes:
@@ -409,26 +414,52 @@ def hash_fields(fields) -> bytes:
 
 
 def lane_a_key_digest(key: dict) -> bytes:
-    """A lane A hash-based key: row byte, epoch-tree root, window and era start."""
-    return hash_fields([b"BDLM_LANE_KEY_V1", bytes([LANE_A_TAG, int(key["row"])]),
+    """A lane A hash-based key: row byte, parameter, tree root, window and era start."""
+    param = bytes.fromhex(key["param"])
+    if len(param) != 16:
+        raise ValueError("a lane A key parameter is 16 bytes")
+    return hash_fields([b"BDLM_LANE_KEY_V2", bytes([LANE_A_TAG, int(key["row"])]), param,
                         bytes.fromhex(key["root"]), int(key["window"]).to_bytes(8, "little"),
                         int(key["era_start"]).to_bytes(8, "little")])
 
 
-def lane_b_key_digest(public_key: bytes) -> bytes:
-    """A lane B LMS key (RFC 8554 encoding, 56 bytes)."""
+def lane_b_key_digest(key: dict) -> bytes:
+    """A lane B LMS key (RFC 8554 encoding, 56 bytes) and the first slot it signs."""
+    public_key = bytes.fromhex(key["public_key"])
     if len(public_key) != LMS_PUBLIC_KEY_LEN:
         raise ValueError("an LMS public key is 56 bytes")
-    return hash_fields([b"BDLM_LANE_KEY_V1", bytes([LANE_B_TAG]), public_key])
+    return hash_fields([b"BDLM_LANE_KEY_V2", bytes([LANE_B_TAG]), public_key,
+                        int(key["era_start"]).to_bytes(8, "little")])
 
 
-def member_leaf(member_id: bytes, weight: int, key_digest: bytes, export_key: bytes) -> bytes:
+def key_digest(key: dict) -> bytes:
+    """Any lane key: a standby key is of the other lane's family."""
+    return lane_b_key_digest(key) if "public_key" in key else lane_a_key_digest(key)
+
+
+def member_leaf(member: dict, export_key: bytes) -> bytes:
+    weight = int(member["weight"])
     if weight <= 0:
         raise ValueError("a member's weight is positive")
-    fields = [b"BDLM_LANE_MEMBER_V1", member_id, int(weight).to_bytes(16, "little"), key_digest]
+    fields = [b"BDLM_LANE_MEMBER_V1", bytes.fromhex(member["id"]), weight.to_bytes(16, "little"),
+              key_digest(member["key"])]
     if export_key:
         fields.append(export_key)
+    for name in ("next", "standby"):
+        if name in member:
+            fields += [name.encode("ascii"), key_digest(member[name])]
     return hash_fields(fields)
+
+
+def lane_b_signing_leaf(member: dict, height: int) -> int | None:
+    """The LMS leaf a committee member signs a checkpoint at `height` with, if it holds one."""
+    following = member.get("next")
+    key = member["key"]
+    if following is not None and height >= int(following["era_start"]):
+        key = following
+    tree = int.from_bytes(bytes.fromhex(key["public_key"])[:4], "big") - LMS_TYPE_BASE
+    leaf = LANE_ROLES * (height - int(key["era_start"])) + FINALITY_ROLE
+    return leaf if 0 <= leaf < 1 << (5 * tree) else None
 
 
 def keyed_root(domain: bytes, pairs) -> bytes:
@@ -455,22 +486,18 @@ def lane_a_root(members: list[dict]) -> bytes:
         if export and len(export) != BLS_EXPORT_KEY_LEN:
             raise ValueError("a lane A export key is a 96-byte compressed G2 point")
         mid = bytes.fromhex(m["id"])
-        pairs.append((mid, member_leaf(mid, int(m["weight"]), lane_a_key_digest(m["key"]), export)))
+        pairs.append((mid, member_leaf(m, export)))
     return keyed_root(LANE_SET_DOMAIN, pairs)
 
 
 def lane_b_root(members: list[dict]) -> bytes:
-    pairs = []
-    for m in members:
-        mid = bytes.fromhex(m["id"])
-        pk = bytes.fromhex(m["public_key"])
-        pairs.append((mid, member_leaf(mid, int(m["weight"]), lane_b_key_digest(pk), b"")))
-    return keyed_root(LANE_SET_DOMAIN, pairs)
+    return keyed_root(LANE_SET_DOMAIN,
+                      [(bytes.fromhex(m["id"]), member_leaf(m, b"")) for m in members])
 
 
 def subject_digest(s: dict) -> bytes:
     return hash_fields([
-        b"BDLM_LDF_SUBJECT_V1",
+        b"BDLM_LDF_SUBJECT_V2",
         int(s["chain_id"]).to_bytes(8, "little"),
         int(s["height"]).to_bytes(8, "little"),
         bytes.fromhex(s["block_hash"]),

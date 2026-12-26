@@ -76,6 +76,47 @@ pub fn get_with_host(
     exchange(port, &message, max_time)
 }
 
+/// Write `message`, which need not be HTTP, to `127.0.0.1:port` and return
+/// the answer, or `None` when the other side closed without one.
+///
+/// # Errors
+///
+/// If nothing listens there, or the other side neither answers nor closes
+/// within `max_time`.
+pub fn provoke(port: u16, message: &[u8], max_time: Duration) -> Result<Option<Reply>, String> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&addr, max_time)
+        .map_err(|e| format!("connect to {addr} failed: {e}"))?;
+    stream
+        .set_write_timeout(Some(max_time))
+        .and_then(|()| stream.set_read_timeout(Some(max_time)))
+        .map_err(|e| format!("socket setup failed: {e}"))?;
+    let stalled = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    };
+    // A refusal may come before the end of the message: what is there is read
+    // in any case.
+    let mut raw = Vec::new();
+    let sent = stream.write_all(message);
+    let read = stream
+        .take(MAX_REPLY_BYTES as u64)
+        .read_to_end(&mut raw)
+        .map(|_| ());
+    if let Ok(reply) = parse_reply(&raw) {
+        return Ok(Some(reply));
+    }
+    match sent.and(read) {
+        Err(e) if stalled(&e) => Err(format!(
+            "{addr} neither answered nor closed within {} s",
+            max_time.as_secs()
+        )),
+        _ => Ok(None),
+    }
+}
+
 /// Write `message` to `127.0.0.1:port` and read the whole reply.
 fn exchange(port: u16, message: &str, max_time: Duration) -> Result<Reply, String> {
     let deadline = Instant::now() + max_time;

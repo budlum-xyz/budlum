@@ -49,7 +49,7 @@ use sha3::{Digest, Keccak256};
 ///
 /// The depth is generous, twice the longest honest descent - because the
 /// goal is to stop non-termination, not to second-guess a legitimate trie.
-pub const MAX_WALK_DEPTH: usize = 128;
+pub(crate) const MAX_WALK_DEPTH: usize = 128;
 
 /// Maximum number of proof nodes accepted in a single MPT inclusion check.
 pub const MAX_MPT_PROOF_NODES: usize = 128;
@@ -78,7 +78,7 @@ pub enum MptError {
     InvalidNodeRef,
     /// The path does not match (leaf/extension path mismatch).
     PathMismatch,
-    /// Trie descent exceeded [`MAX_WALK_DEPTH`].
+    /// Trie descent exceeded `MAX_WALK_DEPTH`.
     ///
     /// Reached when a proof's nodes do not make progress, an empty-path
     /// extension leaves the remaining nibbles unchanged, so a cycle among
@@ -128,7 +128,7 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
 /// A canonical constant in Ethereum; every empty trie has this root.
 /// The value is CI proved (keccak256(0x80) could not be computed locally; the CI test
 /// `empty_trie_root_constant_correct` is the authority).
-pub const EMPTY_TRIE_ROOT: [u8; 32] = [
+pub(crate) const EMPTY_TRIE_ROOT: [u8; 32] = [
     0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e,
     0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
 ];
@@ -174,7 +174,7 @@ pub fn hp_encode(nibbles: &[u8], is_leaf: bool) -> Vec<u8> {
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub fn hp_decode(bytes: &[u8]) -> Result<(bool, Vec<u8>), MptError> {
+pub(crate) fn hp_decode(bytes: &[u8]) -> Result<(bool, Vec<u8>), MptError> {
     if bytes.is_empty() {
         return Err(MptError::InvalidHpEncoding);
     }

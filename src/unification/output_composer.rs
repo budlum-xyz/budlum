@@ -23,25 +23,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Hard ceiling on steps combined into one [`UnifiedOutputBundle`].
-pub const MAX_COMPOSITION_STEPS: usize = 32;
+const MAX_COMPOSITION_STEPS: usize = 32;
 
 /// Hard ceiling on cross-step bindings inside one [`OutputCompositionPlan`].
-pub const MAX_COMPOSITION_BINDINGS: usize = 128;
+const MAX_COMPOSITION_BINDINGS: usize = 128;
 
 /// Maximum return payload size accepted for a single normalized output (64 KiB).
-pub const MAX_OUTPUT_RETURN_BYTES: usize = 64 * 1024;
+const MAX_OUTPUT_RETURN_BYTES: usize = 64 * 1024;
 
 /// Maximum normalized events accepted per execution step.
-pub const MAX_OUTPUT_EVENTS: usize = 128;
+const MAX_OUTPUT_EVENTS: usize = 128;
 
 /// Maximum normalized state effects accepted per execution step.
-pub const MAX_OUTPUT_EFFECTS: usize = 128;
+const MAX_OUTPUT_EFFECTS: usize = 128;
 
 /// Maximum typed values attached to a single normalized output.
-pub const MAX_OUTPUT_TYPED_VALUES: usize = 64;
+const MAX_OUTPUT_TYPED_VALUES: usize = 64;
 
 /// Maximum total serialized byte budget across all steps in one bundle (512 KiB).
-pub const MAX_COMPOSITION_BUNDLE_BYTES: usize = 512 * 1024;
+const MAX_COMPOSITION_BUNDLE_BYTES: usize = 512 * 1024;
 
 /// Source programming language that produced a machine execution output.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -489,7 +489,7 @@ impl NormalizedMachineOutput {
 
     /// Deterministic SHA3-256 artifact commitment over every field.
     #[must_use]
-    pub fn artifact_hash(&self) -> Hash32 {
+    pub(crate) fn artifact_hash(&self) -> Hash32 {
         let domain_bytes = self.domain_id.to_le_bytes();
         let ee_meta = [self.ee_id, u8::from(self.succeeded)];
         let gas_bytes = self.gas_used_bgu.to_le_bytes();
@@ -608,14 +608,14 @@ pub struct UnifiedOutputBundle {
 impl UnifiedOutputBundle {
     /// Produces a Merkle inclusion proof for `step_index` in `execution_order`.
     #[must_use]
-    pub fn proof_for_step(&self, step_index: usize) -> Option<Vec<Hash32>> {
+    pub(crate) fn proof_for_step(&self, step_index: usize) -> Option<Vec<Hash32>> {
         build_merkle_proof(b"BDLM_UNIFIED_STEPS_V1", &self.step_hashes, step_index)
     }
 
     /// Verifies that `output` is included at `step_index` in a bundle with
     /// `steps_merkle_root` and `step_count` total steps.
     #[must_use]
-    pub fn verify_step_proof(
+    pub(crate) fn verify_step_proof(
         steps_merkle_root: &Hash32,
         step_index: usize,
         step_count: usize,
@@ -863,10 +863,26 @@ impl OutputComposer {
                     binding.to_step, binding.target_input
                 )));
             }
+            // What the pipe delivered is what the bundle reports there.
+            let output = format!("{}.{}", binding.to_step, binding.target_input);
+            if bundle.unified_outputs.get(&output) != Some(&binding.value) {
+                return Err(CompositionError::BundleVerificationFailed(format!(
+                    "unified output `{output}` is not the value its binding delivered"
+                )));
+            }
         }
         for (key, value) in &bundle.unified_outputs {
             validate_safe_label("unified_output_key", key, 129)
                 .map_err(CompositionError::InvalidInput)?;
+            // A step id has no `.`, so the first one ends it.
+            if !key
+                .split_once('.')
+                .is_some_and(|(step_id, _)| step_positions.contains_key(step_id))
+            {
+                return Err(CompositionError::BundleVerificationFailed(format!(
+                    "unified output `{key}` belongs to no step"
+                )));
+            }
             total_bytes = total_bytes.saturating_add(key.len().saturating_add(value.byte_len()));
             if total_bytes > MAX_COMPOSITION_BUNDLE_BYTES {
                 return Err(CompositionError::BundleTooLarge);
@@ -1073,7 +1089,7 @@ fn extract_selector_value(
 }
 
 /// Domain separation tag for external-domain step receipt Merkle proofs.
-pub const EXTERNAL_STEP_RECEIPT_TAG: &[u8] = b"BDLM_EXTERNAL_STEP_RECEIPT_V1";
+pub(crate) const EXTERNAL_STEP_RECEIPT_TAG: &[u8] = b"BDLM_EXTERNAL_STEP_RECEIPT_V1";
 
 /// Explicit atomicity classification for a receipt-attested cross-VM composition.
 ///
@@ -1137,7 +1153,7 @@ pub struct AttestedOutputBundle {
 }
 
 /// Compute the deterministic Merkle root over external-domain normalized step
-/// artifact hashes using [`EXTERNAL_STEP_RECEIPT_TAG`].
+/// artifact hashes using `EXTERNAL_STEP_RECEIPT_TAG`.
 ///
 /// Convenience: external-domain relayers and test suites build step receipt
 /// roots committed into finality proofs.
@@ -1169,6 +1185,11 @@ impl OutputComposer {
     /// verification, any output digest disagrees with the attested UER receipt,
     /// or the declared [`AtomicityClass`] requirements are violated.
     ///
+    /// `known_roots` holds the UER batch and finality roots the caller has
+    /// verified, each with its domain. An attestation that names any other
+    /// root is refused: the root in it is the prover's word, and anyone can
+    /// build a tree over receipts that never ran.
+    ///
     /// Convenience: composes cross-VM outputs only after verifying each step's
     /// cryptographic execution receipt proof and atomicity discipline.
     ///
@@ -1180,6 +1201,7 @@ impl OutputComposer {
         plan: &OutputCompositionPlan,
         atomicity: AtomicityClass,
         attestations: &BTreeMap<String, StepReceiptAttestation>,
+        known_roots: &BTreeSet<(DomainId, Hash32)>,
     ) -> Result<AttestedOutputBundle, CompositionError> {
         if attestations.len() != plan.steps.len() {
             return Err(CompositionError::BundleVerificationFailed(format!(
@@ -1199,6 +1221,20 @@ impl OutputComposer {
                     step.step_id
                 )));
             };
+
+            let (StepReceiptAttestation::UerBatch {
+                batch_root: root, ..
+            }
+            | StepReceiptAttestation::ExternalDomainMerkle {
+                finality_root: root,
+                ..
+            }) = att;
+            if !known_roots.contains(&(step.domain_id, *root)) {
+                return Err(CompositionError::BundleVerificationFailed(format!(
+                    "the receipt root of step `{}` is not a verified root of domain {}",
+                    step.step_id, step.domain_id
+                )));
+            }
 
             let att_hash = match att {
                 StepReceiptAttestation::UerBatch {
@@ -1639,7 +1675,30 @@ mod tests {
             Err(CompositionError::BundleVerificationFailed(_))
         ));
 
-        let mut reversed_order = bundle.clone();
+        // A bundle whose root is honestly computed over a lie: the output says
+        // another value than the binding delivered, or names no step.
+        let binding = bundle.resolved_bindings.first().expect("one binding");
+        let target = format!("{}.{}", binding.to_step, binding.target_input);
+        for (key, value) in [(target, 1u64), (String::from("ghost.out"), 1)] {
+            let mut lying = bundle.clone();
+            lying
+                .unified_outputs
+                .insert(key, CanonicalValue::U64(value));
+            lying.bundle_root = hash_domain_fields(
+                b"BDLM_UNIFIED_OUTPUT_V1",
+                &[
+                    lying.plan_id.as_bytes(),
+                    &compute_execution_order_root(&lying.execution_order),
+                    &lying.steps_merkle_root,
+                    &compute_bindings_root(&lying.resolved_bindings),
+                    &compute_unified_outputs_root(&lying.unified_outputs),
+                    &lying.total_gas_bgu.to_le_bytes(),
+                ],
+            );
+            assert!(OutputComposer::verify_bundle(&lying).is_err());
+        }
+
+        let mut reversed_order = bundle;
         reversed_order.execution_order.reverse();
         assert_eq!(
             OutputComposer::verify_bundle(&reversed_order),

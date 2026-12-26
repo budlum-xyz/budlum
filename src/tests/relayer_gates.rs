@@ -1,11 +1,11 @@
 // (Q-A 2026-07-16) chain relayer proof
-// Cryptographic verification, the M5 budlumxyz anti-sybil fee and the M4 BNS fee
+// Cryptographic verification, the app registry anti-sybil fee and the M4 BNS fee
 // regression.
 //
 // This file encodes the end of the era in which "an emptiness check is enough":
 // - RelayerResult now carries bincode(MerkleProof) plus a result-fact leaf and a root
 //   anchoring (the executor::TransactionType::RelayerResult arm).
-// - BudlumxyzRegisterApp now carries the BUDLUMXYZ_REGISTER_MIN_FEE requirement.
+// - registering a hub app carries the app_registry::REGISTRATION_FEE requirement.
 // - The BnsBuyName exact-price check (H1, executor) is sealed as a regression.
 
 use crate::core::account::AccountState;
@@ -253,7 +253,7 @@ fn budlumxyz_tx(amount: u64, fee: u64) -> Transaction {
 fn test_hub_register_app_below_min_fee_rejected() {
     let mut state = AccountState::new();
     state.add_balance(&relayer_addr(), 10_000);
-    let tx = budlumxyz_tx(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE - 1, 1);
+    let tx = budlumxyz_tx(crate::app_registry::REGISTRATION_FEE - 1, 1);
     let err = Executor::apply_transaction(&mut state, &tx).expect_err("must reject");
     assert!(err.contains("App registration requires"));
     assert!(
@@ -263,10 +263,24 @@ fn test_hub_register_app_below_min_fee_rejected() {
 }
 
 #[test]
+fn test_hub_register_app_above_min_fee_rejected() {
+    // The header amount is the registration fee, exactly: the executor
+    // takes the fee and nothing more, so an amount above it would sign for
+    // a payment that never happens.
+    let mut state = AccountState::new();
+    state.add_balance(&relayer_addr(), 10_000);
+    let tx = budlumxyz_tx(crate::app_registry::REGISTRATION_FEE + 1, 1);
+    let err = Executor::apply_transaction(&mut state, &tx).expect_err("must reject");
+    assert!(err.contains("App registration requires"));
+    assert!(state.budlumxyz.apps.is_empty());
+    assert_eq!(state.get_balance(&relayer_addr()), 10_000);
+}
+
+#[test]
 fn test_hub_register_app_exact_min_fee_deducted_and_registered() {
     let mut state = AccountState::new();
     state.add_balance(&relayer_addr(), 1_000);
-    let tx = budlumxyz_tx(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE, 1);
+    let tx = budlumxyz_tx(crate::app_registry::REGISTRATION_FEE, 1);
     Executor::apply_transaction(&mut state, &tx).expect("min fee must pass");
     assert_eq!(
         state.budlumxyz.apps.len(),
@@ -274,8 +288,57 @@ fn test_hub_register_app_exact_min_fee_deducted_and_registered() {
         "the app has to be registered"
     );
     // The H1 pattern: the exact fee plus the exact registration cost, not an approximation.
-    let expected = 1_000 - 1 - crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE;
+    let expected = 1_000 - 1 - crate::app_registry::REGISTRATION_FEE;
     assert_eq!(state.get_balance(&relayer_addr()), expected);
+}
+
+/// No app leaves the directory, so a crowded one takes a deposit beside the
+/// fee, and only from a developer who can cover both.
+#[test]
+fn a_crowded_app_directory_asks_for_a_deposit() {
+    let deposit = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+    let mut state = AccountState::new();
+    let fee = 1 + crate::app_registry::REGISTRATION_FEE;
+    state.add_balance(&relayer_addr(), 2 * fee + deposit - 1);
+    let tx = budlumxyz_tx(crate::app_registry::REGISTRATION_FEE, 1);
+    Executor::apply_transaction(&mut state, &tx).expect("an empty directory is free");
+    assert_eq!(state.get_balance(&relayer_addr()), fee + deposit - 1);
+
+    let hub = &mut *state.budlumxyz;
+    let mut row = hub.apps[&0].clone();
+    row.developer = Address::from([9; 32]);
+    for id in 1..32_768 {
+        row.id = id;
+        hub.apps.insert(id, row.clone());
+    }
+    hub.next_app_id = 32_768;
+    let mut poor = state.clone();
+    let refused = Executor::apply_transaction(&mut poor, &tx).expect_err("one atom short");
+    assert!(refused.contains("deposit"), "{refused}");
+    state.add_balance(&relayer_addr(), 1);
+    Executor::apply_transaction(&mut state, &tx).expect("covered");
+    assert_eq!(state.get_balance(&relayer_addr()), 0);
+    assert_eq!(state.pool_deposit_rows["hub-app:32768"].1, deposit);
+}
+
+#[test]
+fn the_hub_registration_fee_is_recorded_as_destroyed() {
+    let mut state = AccountState::new();
+    state.add_balance(&relayer_addr(), 1_000);
+    let burned_before = state.burned_total;
+    let headroom_before = state.supply_capacity_remaining();
+    let tx = budlumxyz_tx(crate::app_registry::REGISTRATION_FEE, 1);
+    Executor::apply_transaction(&mut state, &tx).expect("min fee must pass");
+    // The registration fee leaves the developer and enters no account. It
+    // is destroyed, so the counter carries it and the issuance headroom
+    // does not grow by it.
+    assert_eq!(
+        state.burned_total,
+        burned_before + crate::app_registry::REGISTRATION_FEE,
+    );
+    // The transaction fee is still in flight to the block producer here,
+    // so the headroom grows by that one atom alone.
+    assert_eq!(state.supply_capacity_remaining(), headroom_before + 1);
 }
 
 #[test]

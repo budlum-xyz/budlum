@@ -8,9 +8,9 @@
 //! 1. Per scheme: the canonical name, the public key bytes, the signature
 //!    bytes and the time one verification takes, for the scheme a witness
 //!    carries on its own: SLH-DSA-SHAKE-256s (the policy root key).
-//!    ML-DSA-87 signs only as the lattice third of an account policy (V9),
-//!    so it is measured inside the V9 block rows below, never alone.
-//! 2. Per block of 100 and of 1000 transfers in the V9 form: the
+//!    ML-DSA-87 signs only as the lattice third of an account policy (`TxV10`),
+//!    so it is measured inside the V10 block rows below, never alone.
+//! 2. Per block of 100 and of 1000 transfers in the V10 form: the
 //!    protobuf size of the block with and without witnesses, the share of the
 //!    witness section, and the time to verify every transaction.
 //!
@@ -164,30 +164,30 @@ fn hash_row(scheme: SchemeId) -> SchemeRow {
     let signed: Vec<(Vec<u8>, Vec<u8>)> = (0..HASH_SAMPLES)
         .map(|i| {
             let msg = message(i);
-            let sig = pq::slh_dsa_sign(scheme, &seed, &msg, ctx::AUTH_POLICY_V1, None)
+            let sig = pq::slh_dsa_sign(scheme, &seed, &msg, ctx::AUTH_POLICY_V2, None)
                 .unwrap_or_else(|_| fail("SLH-DSA signing failed"));
             (msg, sig)
         })
         .collect();
-    measure_scheme(scheme, ctx::AUTH_POLICY_V1, &public_key, &signed)
+    measure_scheme(scheme, ctx::AUTH_POLICY_V2, &public_key, &signed)
 }
 
 #[derive(Clone, Copy)]
 enum TxForm {
     /// The account policy: Ed25519, ML-DSA-87 and a device BUDL key.
-    V9,
+    V10,
 }
 
 impl TxForm {
     const fn label(self) -> &'static str {
         match self {
-            Self::V9 => "v9 policy ed+mldsa+budl",
+            Self::V10 => "v10 policy ed+mldsa+budl",
         }
     }
 
     const fn key(self) -> &'static str {
         match self {
-            Self::V9 => "v9",
+            Self::V10 => "v10",
         }
     }
 }
@@ -204,7 +204,7 @@ impl Signers {
         let mut accounts = Vec::new();
         for index in 0..SIGNERS {
             accounts.push(
-                root.policy_account(0, index, 0, DeviceRow::L5, 0)
+                root.policy_account(0, index, 0, &[0; 32], DeviceRow::D3W8, 0)
                     .unwrap_or_else(|_| fail("a policy account could not be derived")),
             );
         }
@@ -219,7 +219,7 @@ impl Signers {
         let nonce = u64::try_from(position / self.accounts.len()).unwrap_or(u64::MAX);
         let to = Address::from([0x09_u8; 32]);
         match form {
-            TxForm::V9 => {
+            TxForm::V10 => {
                 let leaf = u32::try_from(nonce).unwrap_or(u32::MAX);
                 let Some(account) = self.accounts.get_mut(slot) else {
                     fail("a signer slot is missing");
@@ -235,10 +235,10 @@ impl Signers {
                     TransactionType::Transfer,
                 );
                 if tx
-                    .sign_v9(&mut account.signer, leaf, &[0x33_u8; 32])
+                    .sign_v10(&mut account.signer, leaf, nonce == 0, &[0x33_u8; 32])
                     .is_err()
                 {
-                    fail("a V9 transfer could not be signed");
+                    fail("a V10 transfer could not be signed");
                 }
                 tx
             }
@@ -366,7 +366,7 @@ fn main() {
     for count in BLOCK_SIZES {
         // Fresh signers per block: a device leaf signs once.
         let mut signers = Signers::new();
-        blocks.push(measure_block(&mut signers, TxForm::V9, count));
+        blocks.push(measure_block(&mut signers, TxForm::V10, count));
     }
     print_blocks(&blocks);
     println!("agg_baseline: done");

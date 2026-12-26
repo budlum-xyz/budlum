@@ -19,7 +19,6 @@
 use super::custody::{
     sub_block_count, verify_segment_root, Audit, CustodyProof, PathStep, ProofContext, ShareRef,
 };
-use super::params::BudParams;
 use super::pipeline::ObjectRecord;
 use super::placement::{
     fault_base, place_segment, Class, Directory, PlacementError, Rule, SegmentPlacement, Share,
@@ -223,6 +222,11 @@ impl ObjectRoots {
 pub struct Custody {
     /// The epoch the placement is drawn in.
     pub due_epoch: u64,
+    /// The holder bounds the object was registered under: how many decisions
+    /// on them the chain had made. Its shares are drawn again on every read,
+    /// so another bound would name holders that never got the bytes.
+    #[serde(default)]
+    pub bounds: u32,
     /// The drawn placement; `None` until `due_epoch`.
     pub placement: Option<Placement>,
     /// One bit per snapshot holder: acknowledged its first-placement shares.
@@ -244,11 +248,13 @@ pub struct Custody {
 }
 
 impl Custody {
-    /// The custody of an object registered to be placed in `due_epoch`.
+    /// The custody of an object registered under `bounds` to be placed in
+    /// `due_epoch`.
     #[must_use]
-    pub fn new(due_epoch: u64) -> Self {
+    pub fn new(due_epoch: u64, bounds: u32) -> Self {
         Self {
             due_epoch,
+            bounds,
             ..Self::default()
         }
     }
@@ -329,8 +335,9 @@ pub struct View<'a> {
     pub custody: &'a Custody,
     /// The directory snapshot the placement read.
     pub directory: &'a Directory,
-    /// The chain parameters.
-    pub params: &'a BudParams,
+    /// The placement rule over the record's committed space, with the bounds
+    /// the object was registered under.
+    pub rule: Rule,
 }
 
 impl View<'_> {
@@ -352,12 +359,6 @@ impl View<'_> {
             .and_then(|k| u32::try_from(k).ok())
     }
 
-    /// The placement rule over the record's committed space.
-    #[must_use]
-    pub const fn rule(&self) -> Rule {
-        Rule::new(&self.params.placement, self.record.symbols_per_segment)
-    }
-
     fn seed(&self) -> Option<[u8; 32]> {
         self.custody.placement.map(|p| p.seed)
     }
@@ -377,7 +378,7 @@ impl View<'_> {
             segment,
             k,
             self.directory,
-            &self.rule(),
+            &self.rule,
         )
     }
 
@@ -385,7 +386,7 @@ impl View<'_> {
     /// share of it: the common case, answered without ranking anyone.
     fn everyone_holds(&self, segment: u64) -> Option<u32> {
         let k = self.k(segment)?;
-        let rule = self.rule();
+        let rule = self.rule;
         let full = u32::try_from(self.directory.full_count()).ok()?;
         let mobile = u32::try_from(self.directory.holders().len()).ok()? - full;
         if full < rule.min_full.max(4) || full > rule.max_full {
@@ -399,6 +400,73 @@ impl View<'_> {
         }
         let room = (half - base) / u64::from(s.max(1));
         (u64::from(mobile) <= room.min(u64::from(rule.max_mobile))).then_some(s)
+    }
+
+    /// Symbols per holder of a segment and of the last one, when every
+    /// snapshot holder holds a share of every segment. All segments but the
+    /// last carry the same `k`, so two of them answer for the object.
+    fn uniform(&self) -> Option<(u32, u32)> {
+        let last = self.segments().checked_sub(1)?;
+        Some((self.everyone_holds(0)?, self.everyone_holds(last)?))
+    }
+
+    /// Whether `holder` can have a share here at all: it stands in the
+    /// placement's directory or a renewal names it. Answered without ranking
+    /// anyone, so a stranger's question does not walk the object.
+    #[must_use]
+    pub fn may_hold(&self, holder: &Address) -> bool {
+        self.directory.index_of(holder).is_some()
+            || self
+                .custody
+                .renewals
+                .iter()
+                .any(|r| r.share.validator == *holder)
+    }
+
+    /// Whether the first placement gave `holder` a share of any segment.
+    #[must_use]
+    pub fn first_holds(&self, holder: &Address) -> bool {
+        self.directory.index_of(holder).is_some()
+            && (self.uniform().is_some()
+                || (0..self.segments()).any(|segment| {
+                    self.first_placement(segment)
+                        .is_ok_and(|p| p.shares.iter().any(|s| s.validator == *holder))
+                }))
+    }
+
+    /// The segments one of `holders` has a live share of.
+    #[must_use]
+    pub fn segments_held_by(&self, holders: &BTreeSet<Address>) -> BTreeSet<u64> {
+        if !holders.iter().any(|h| self.may_hold(h)) {
+            return BTreeSet::new();
+        }
+        if self.uniform().is_none() {
+            return (0..self.segments())
+                .filter(|segment| {
+                    self.live_shares(*segment)
+                        .iter()
+                        .any(|s| holders.contains(&s.share.validator))
+                })
+                .collect();
+        }
+        // Everyone holds everything, so only the renewed segments differ:
+        // who is left of `holders` there, renewal by renewal.
+        let first: BTreeSet<Address> = holders
+            .iter()
+            .filter(|h| self.directory.index_of(h).is_some())
+            .copied()
+            .collect();
+        let mut renewed: BTreeMap<u64, BTreeSet<Address>> = BTreeMap::new();
+        for r in self.custody.renewals.iter().filter(|r| r.acked) {
+            let left = renewed.entry(r.segment).or_insert_with(|| first.clone());
+            left.remove(&r.replaces);
+            if holders.contains(&r.share.validator) {
+                left.insert(r.share.validator);
+            }
+        }
+        (0..self.segments())
+            .filter(|segment| !renewed.get(segment).unwrap_or(&first).is_empty())
+            .collect()
     }
 
     /// The live shares of `segment`: the first placement, with every share an
@@ -462,6 +530,9 @@ impl View<'_> {
     /// Every live share of `holder`, across segments.
     #[must_use]
     pub fn holder_shares(&self, holder: &Address) -> Vec<LiveShare> {
+        if !self.may_hold(holder) {
+            return Vec::new();
+        }
         (0..self.segments())
             .flat_map(|segment| {
                 self.live_shares(segment)
@@ -477,36 +548,40 @@ impl View<'_> {
     #[must_use]
     pub fn holder_symbols(&self) -> BTreeMap<Address, (Class, u64)> {
         let mut out: BTreeMap<Address, (Class, u64)> = BTreeMap::new();
-        let mut replaced: BTreeMap<u64, BTreeSet<Address>> = BTreeMap::new();
-        for r in self.custody.renewals.iter().filter(|r| r.acked) {
-            replaced.entry(r.segment).or_default().insert(r.replaces);
-        }
-        // Every segment but the last carries the same `k`, so when the whole
-        // directory holds every segment and no renewal replaced anyone, the
-        // per-holder sum is a product: the work does not grow with the
-        // segment count.
-        let n = self.segments();
-        if replaced.is_empty() && n > 0 {
-            if let (Some(first), Some(last)) = (self.everyone_holds(0), self.everyone_holds(n - 1))
-            {
-                let per = u64::from(first)
-                    .saturating_mul(n - 1)
-                    .saturating_add(u64::from(last));
-                for h in self.directory.holders() {
-                    out.insert(h.address, (h.class, per));
-                }
-                return out;
+        // When the whole directory holds every segment, the per-holder sum is
+        // a product and each acknowledged renewal moves one share: the work
+        // grows with the renewals, and no segment is ranked.
+        if let Some((first, last)) = self.uniform() {
+            let end = self.segments() - 1;
+            let whole = u64::from(first)
+                .saturating_mul(end)
+                .saturating_add(u64::from(last));
+            for h in self.directory.holders() {
+                out.insert(h.address, (h.class, whole));
             }
+            let mut moved: BTreeMap<(u64, Address), u64> = BTreeMap::new();
+            for r in self.custody.renewals.iter().filter(|r| r.acked) {
+                let held = |moved: &BTreeMap<(u64, Address), u64>, h: Address| {
+                    moved.get(&(r.segment, h)).copied().unwrap_or_else(|| {
+                        let each = if r.segment == end { last } else { first };
+                        self.directory.index_of(&h).map_or(0, |_| u64::from(each))
+                    })
+                };
+                let gone = held(&moved, r.replaces);
+                moved.insert((r.segment, r.replaces), 0);
+                if let Some(e) = out.get_mut(&r.replaces) {
+                    e.1 = e.1.saturating_sub(gone);
+                }
+                let symbols = u64::from(r.share.symbols);
+                let now = held(&moved, r.share.validator).saturating_add(symbols);
+                moved.insert((r.segment, r.share.validator), now);
+                let e = out.entry(r.share.validator).or_insert((r.share.class, 0));
+                e.1 = e.1.saturating_add(symbols);
+            }
+            out.retain(|_, (_, symbols)| *symbols > 0);
+            return out;
         }
         for segment in 0..self.segments() {
-            let gone = replaced.get(&segment);
-            if let (Some(s), None) = (self.everyone_holds(segment), gone) {
-                for h in self.directory.holders() {
-                    let e = out.entry(h.address).or_insert((h.class, 0));
-                    e.1 = e.1.saturating_add(u64::from(s));
-                }
-                continue;
-            }
             for share in self.live_shares(segment) {
                 let e = out
                     .entry(share.share.validator)
@@ -521,8 +596,7 @@ impl View<'_> {
     /// a share of at least one segment.
     #[must_use]
     pub fn first_holders(&self) -> BTreeSet<Address> {
-        let all_hold = (0..self.segments()).all(|s| self.everyone_holds(s).is_some());
-        if all_hold {
+        if self.uniform().is_some() {
             return self.directory.holders().iter().map(|h| h.address).collect();
         }
         let mut out = BTreeSet::new();
@@ -640,7 +714,7 @@ mod tests {
 
     #[test]
     fn the_bitmap_sets_and_reads_one_bit_per_holder() {
-        let mut c = Custody::new(3);
+        let mut c = Custody::new(3, 0);
         assert!(!c.acked(0));
         c.set_acked(0);
         c.set_acked(9);

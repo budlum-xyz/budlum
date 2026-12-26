@@ -15,6 +15,7 @@
 //!    `MIN_PAID_VIEW_FEE_ATOMS` and unconditionally refuses `ContentIdKind::Sealed`
 //!    (`ViewBudError::SealedFallbackForbidden`).
 
+use super::content_gateway::MAX_GATEWAY_CONTENT_BYTES;
 use super::content_id::ContentIdKind;
 #[cfg(test)]
 use super::content_id::ContentKey;
@@ -52,6 +53,15 @@ pub struct PaidViewReceipt {
 /// collect symbols strictly from custody holders (Full first, Mobile second, G3)
 /// rather than caller-supplied content bytes.
 pub trait NetworkSymbolSource {
+    /// Whether every symbol this source hands out passed its custody proof
+    /// against the record. Then no holder can have altered one, and symbols
+    /// that do not rebuild their segment say the uploader committed to
+    /// symbols that are no coding of it: leaving holders out cannot help,
+    /// and trying cost a node one decode per holder.
+    fn proven(&self) -> bool {
+        false
+    }
+
     /// Fetch symbols held by `holder` for `(object, segment, first_esi, count)`.
     fn fetch_holder_symbols(
         &self,
@@ -225,8 +235,21 @@ pub enum ViewBudError {
     SealedFallbackForbidden,
     /// G8 fallback decode requires `fee_paid_atoms >= MIN_PAID_VIEW_FEE_ATOMS` for the target object.
     UnpaidFallbackView,
+    /// The object is larger than a node decodes for a caller: it is read
+    /// through its symbols and decoded by the reader.
+    TooLargeToDecode {
+        /// The content length the record commits to, or the coded length
+        /// when that alone is past the bound.
+        len: u64,
+        /// The most this door decodes.
+        max: u64,
+    },
     /// Network holders did not return `k + 2` valid symbols to rebuild segment `u64`.
     InsufficientNetworkSymbols(u64),
+    /// Proven symbols enough to rebuild this segment do not rebuild it: the
+    /// uploader committed to symbols that are no coding of any segment, so
+    /// the object never opens.
+    InconsistentCoding(u64),
     /// Pipeline commitment or content-id verification failed.
     Pipeline(PipelineError),
 }
@@ -361,14 +384,86 @@ fn isolate_verified_segment_symbols(
     Vec::new()
 }
 
+/// Rebuild a segment from symbols that all passed their custody proof, in at
+/// most two decodes: from the space the uploader committed to, then with the
+/// symbols of later spaces, which others coded. Empty when the symbols are
+/// too few.
+///
+/// # Errors
+///
+/// [`ViewBudError::InconsistentCoding`] when the committed space alone holds
+/// two symbols more than the segment's source and `root_known` says a proven
+/// root was there to compare with: such symbols rebuild a segment but for
+/// one time in a million.
+fn rebuild_proven_segment(
+    seg: u64,
+    seg_len: u64,
+    record: (&ObjectRecord, RootCheck<'_>),
+    root_known: bool,
+    batches: &[Vec<Symbol>],
+) -> Result<Vec<VerifiedSymbol>, ViewBudError> {
+    let space = record.0.symbols_per_segment;
+    let (committed, later): (Vec<Symbol>, Vec<Symbol>) = batches
+        .iter()
+        .flatten()
+        .cloned()
+        .partition(|s| s.esi < space);
+    if let Some(verified) = verify_segment_candidate(seg, seg_len, record, &committed, batches) {
+        return Ok(verified);
+    }
+    let distinct = committed
+        .iter()
+        .map(|s| s.esi)
+        .collect::<BTreeSet<_>>()
+        .len();
+    if !later.is_empty() {
+        let mut all = committed;
+        all.extend(later);
+        if let Some(verified) = verify_segment_candidate(seg, seg_len, record, &all, batches) {
+            return Ok(verified);
+        }
+    }
+    let source = seg_len
+        .div_ceil(u64::from(record.0.profile.symbol_size))
+        .max(1);
+    if root_known && distinct as u64 >= source.saturating_add(2) {
+        return Err(ViewBudError::InconsistentCoding(seg));
+    }
+    Ok(Vec::new())
+}
+
+/// The most coded bytes an object may add over its content and still be
+/// decoded for a caller: its header, its chunk table, a sealed body's tags.
+const CODED_OVERHEAD: u64 = 1 << 20;
+
+/// Whether a door that decodes at most `max` content bytes takes `record`.
+/// Read before a symbol is fetched: fetching, checking and decoding all grow
+/// with the length the record commits to.
+///
+/// # Errors
+///
+/// [`ViewBudError::TooLargeToDecode`].
+pub fn decode_ceiling(record: &ObjectRecord, max: u64) -> Result<(), ViewBudError> {
+    let len = record.content_id.len;
+    if len > max || record.object_len > max.saturating_add(CODED_OVERHEAD) {
+        return Err(ViewBudError::TooLargeToDecode {
+            len: if len > max { len } else { record.object_len },
+            max,
+        });
+    }
+    Ok(())
+}
+
 fn collect_verified_for_live_key<N: NetworkSymbolSource>(
     registry: &BudRegistry,
     resolved_key: &ObjectKey,
     network: &N,
+    max_content: u64,
 ) -> Result<(ObjectRecord, Vec<VerifiedSymbol>, Option<u64>), ViewBudError> {
     let view = registry
         .object_view(resolved_key)
         .ok_or(ViewBudError::UnknownObject)?;
+    decode_ceiling(view.record, max_content)?;
     let record = view.record.clone();
     let roots = view.roots();
     let mut shares_ordered: Vec<(u64, Share)> = (0..view.segments())
@@ -450,7 +545,11 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
             known.is_some_and(|k| k.contains(root))
                 || (roots.segments == 1 && segment_root_proven(&roots, seg, root, &[]))
         };
-        let verified = isolate_verified_segment_symbols(seg, seg_len, (&record, &root_ok), batches);
+        let verified = if network.proven() {
+            rebuild_proven_segment(seg, seg_len, (&record, &root_ok), known.is_some(), batches)?
+        } else {
+            isolate_verified_segment_symbols(seg, seg_len, (&record, &root_ok), batches)
+        };
         if verified.is_empty() {
             first_missing.get_or_insert(seg);
         } else {
@@ -471,13 +570,16 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
 ///
 /// # Errors
 ///
-/// [`ViewBudError::UnknownObject`] if `object` is not registered, or
-/// [`ViewBudError::InsufficientNetworkSymbols`] naming the first segment no
-/// holder's reply rebuilt (after the confirmed predecessor, if any).
+/// [`ViewBudError::UnknownObject`] if `object` is not registered,
+/// [`ViewBudError::TooLargeToDecode`] if its content is longer than
+/// `max_content`, or [`ViewBudError::InsufficientNetworkSymbols`] naming the first segment no
+/// holder's reply rebuilt (after the confirmed predecessor, if any), or
+/// [`ViewBudError::InconsistentCoding`] for one no proven symbols can rebuild.
 pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
     registry: &BudRegistry,
     object: &ObjectKey,
     network: &N,
+    max_content: u64,
 ) -> Result<(ObjectRecord, Vec<VerifiedSymbol>), ViewBudError> {
     let (resolved_key, _) = registry
         .resolve_live_object(object)
@@ -485,25 +587,23 @@ pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
     // A successor whose placement is not drawn yet has no holders to ask:
     // like one whose holders do not serve it yet, it reads through its
     // confirmed predecessor.
-    let missing = match collect_verified_for_live_key(registry, &resolved_key, network) {
+    let missing = match collect_verified_for_live_key(registry, &resolved_key, network, max_content)
+    {
         Ok((record, collected, None)) => return Ok((record, collected)),
-        Ok((_, _, Some(segment))) => Some(segment),
-        Err(ViewBudError::UnknownObject) => None,
+        Ok((_, _, Some(segment))) => ViewBudError::InsufficientNetworkSymbols(segment),
+        Err(e @ (ViewBudError::UnknownObject | ViewBudError::InconsistentCoding(_))) => e,
         Err(e) => return Err(e),
     };
     if let Some(fallback_key) = registry.pending_confirmed_fallback(&resolved_key) {
         if let Ok((fb_record, fb_collected, None)) =
-            collect_verified_for_live_key(registry, &fallback_key, network)
+            collect_verified_for_live_key(registry, &fallback_key, network, max_content)
         {
             return Ok((fb_record, fb_collected));
         }
     }
     // A segment no holder rebuilt cannot be decoded: say which, rather than
     // hand on a set that only fails later.
-    Err(missing.map_or(
-        ViewBudError::UnknownObject,
-        ViewBudError::InsufficientNetworkSymbols,
-    ))
+    Err(missing)
 }
 
 /// Client-side logical view (G4): reconstruct and verify public or grant-authorized
@@ -519,7 +619,12 @@ pub fn view_from_network<N: NetworkSymbolSource>(
     grant_key: Option<&ContentKey>,
     network: &N,
 ) -> Result<Vec<u8>, ViewBudError> {
-    let (record, symbols) = collect_symbols_full_then_mobile(registry, object, network)?;
+    let (record, symbols) = collect_symbols_full_then_mobile(
+        registry,
+        object,
+        network,
+        MAX_GATEWAY_CONTENT_BYTES as u64,
+    )?;
     match record.content_id.kind {
         ContentIdKind::Public => Ok(view_public(&record, symbols)?),
         ContentIdKind::Sealed => {
@@ -557,7 +662,12 @@ pub fn fallback_decode_public<N: NetworkSymbolSource>(
     {
         return Err(ViewBudError::UnpaidFallbackView);
     }
-    let (record, symbols) = collect_symbols_full_then_mobile(registry, object, network)?;
+    let (record, symbols) = collect_symbols_full_then_mobile(
+        registry,
+        object,
+        network,
+        MAX_GATEWAY_CONTENT_BYTES as u64,
+    )?;
     Ok(view_public(&record, symbols)?)
 }
 
@@ -622,6 +732,55 @@ mod tests {
         let mut bad = up.segments[0][start..start + share.share.symbols as usize].to_vec();
         bad[0].data[0] ^= 0xFF;
         net.store_holder_share(*holder, *key, 0, bad);
+    }
+
+    /// What a node decodes for a caller is bounded by the length the record
+    /// commits to, and an object past the bound is refused before a single
+    /// symbol of it is asked for.
+    #[test]
+    fn an_object_past_the_ceiling_is_refused_before_a_symbol_is_fetched() {
+        struct Untouched;
+        impl NetworkSymbolSource for Untouched {
+            fn fetch_holder_symbols(
+                &self,
+                _: &Address,
+                _: &ObjectKey,
+                _: u64,
+                _: u32,
+                _: u32,
+            ) -> Vec<Symbol> {
+                panic!("a symbol of an object past the ceiling was fetched");
+            }
+            fn fetch_segment_path(
+                &self,
+                _: &Address,
+                _: &ObjectKey,
+                _: u64,
+            ) -> Option<([u8; 32], Vec<PathStep>)> {
+                panic!("a path of an object past the ceiling was fetched");
+            }
+        }
+        let mut reg = BudRegistry::with_full_custodians(4);
+        let up = public(b"forty bytes of public content, or nearly");
+        let key = up.record.commitment;
+        let len = up.record.content_id.len;
+        reg.register_placed([1; 32], up.record.clone(), 0, 20)
+            .unwrap();
+        assert_eq!(
+            collect_symbols_full_then_mobile(&reg, &key, &Untouched, len - 1),
+            Err(ViewBudError::TooLargeToDecode { len, max: len - 1 })
+        );
+        // The bound itself is taken: only holders are missing.
+        assert!(matches!(
+            collect_symbols_full_then_mobile(&reg, &key, &MemorySymbolNetwork::default(), len),
+            Err(ViewBudError::InsufficientNetworkSymbols(0))
+        ));
+        // A short content under a long coding is refused as well.
+        let mut padded = up.record;
+        padded.object_len = len + CODED_OVERHEAD + 1;
+        assert!(decode_ceiling(&padded, len).is_err());
+        padded.object_len -= 1;
+        assert_eq!(decode_ceiling(&padded, len), Ok(()));
     }
 
     #[test]
@@ -743,7 +902,8 @@ mod tests {
 
         // The optical path is built on the viewer's device from the same
         // collected symbols: object bytes, then frames, then back.
-        let (record, symbols) = collect_symbols_full_then_mobile(&reg, &key, &net).unwrap();
+        let (record, symbols) =
+            collect_symbols_full_then_mobile(&reg, &key, &net, u64::MAX).unwrap();
         let object_bytes = super::super::pipeline::decode_object(&record, symbols).unwrap();
         let frames =
             super::super::frame::frames_for_object_bytes(&object_bytes, &record.profile, 2)
@@ -789,7 +949,7 @@ mod tests {
         }
         assert!(
             matches!(
-                collect_symbols_full_then_mobile(&reg, &key, &net),
+                collect_symbols_full_then_mobile(&reg, &key, &net, u64::MAX),
                 Err(ViewBudError::InsufficientNetworkSymbols(0))
             ),
             "unverified Byzantine symbols must never leak out of collect_symbols_full_then_mobile"
@@ -834,8 +994,7 @@ mod tests {
         };
 
         let mut reg = BudRegistry::with_full_custodians(4);
-        reg.register_placed([1; 32], up_old.record.clone(), 0, 40)
-            .unwrap();
+        reg.register_placed([1; 32], up_old.record, 0, 40).unwrap();
         let receipt_id = [0xE4; 32];
         reg.record_paid_view([9; 32], old_key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 1)
             .unwrap();
@@ -909,6 +1068,7 @@ mod tests {
         let mut new_bytes = payload.clone();
         new_bytes.push(0x00);
         let new_up = public(&new_bytes);
+        let bad = inconsistent(&new_up);
         let new_record = ObjectRecord {
             content_id: old_up.record.content_id,
             object_len: new_up.record.object_len,
@@ -916,7 +1076,7 @@ mod tests {
             profile: SMALL,
             codec: 0,
             symbols_per_segment: new_up.record.symbols_per_segment,
-            segments_root: new_up.record.segments_root,
+            segments_root: bad.record.segments_root,
             reference: Default::default(),
         };
         let atts: Vec<_> = [10u8, 11, 12]
@@ -952,11 +1112,126 @@ mod tests {
             payload
         );
         let cref = ContentRef::new(old_up.record.content_id, new_key, Some(nft)).unwrap();
-        let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref, &net).unwrap();
+        let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref, &net, u64::MAX).unwrap();
         assert_eq!(
             BudContentGateway::decode_symbol_bundle(&bundle, None).unwrap(),
             payload
         );
+
+        // Placed, and its holders serve symbols that are no coding of any
+        // segment: the confirmed predecessor still answers.
+        reg.place_pending(reg.epoch());
+        assert!(net.push_object(&reg, &new_key, &bad.segments, &bad.segment_roots) >= 4);
+        let proven = Proven(&net);
+        assert!(matches!(
+            collect_verified_for_live_key(&reg, &new_key, &proven, u64::MAX),
+            Err(ViewBudError::InconsistentCoding(0))
+        ));
+        assert_eq!(
+            view_from_network(&reg, &new_key, None, &proven).unwrap(),
+            payload
+        );
+    }
+
+    /// A source whose symbols all passed their custody proof, as a node's
+    /// own store hands them out.
+    struct Proven<'n>(&'n MemorySymbolNetwork);
+
+    impl NetworkSymbolSource for Proven<'_> {
+        fn proven(&self) -> bool {
+            true
+        }
+
+        fn fetch_holder_symbols(
+            &self,
+            holder: &Address,
+            object: &ObjectKey,
+            segment: u64,
+            first_esi: u32,
+            count: u32,
+        ) -> Vec<Symbol> {
+            self.0
+                .fetch_holder_symbols(holder, object, segment, first_esi, count)
+        }
+
+        fn fetch_segment_path(
+            &self,
+            holder: &Address,
+            object: &ObjectKey,
+            segment: u64,
+        ) -> Option<([u8; 32], Vec<PathStep>)> {
+            self.0.fetch_segment_path(holder, object, segment)
+        }
+    }
+
+    /// `up` with one repair symbol changed before the roots were taken: every
+    /// symbol proves under the record, and no segment codes to them all.
+    fn inconsistent(up: &PreparedUpload) -> PreparedUpload {
+        use super::super::custody::{segments_root, symbol_leaf, symbol_root};
+        let mut bad = up.clone();
+        bad.segments[0].last_mut().unwrap().data[0] ^= 1;
+        let leaves: Vec<_> = bad.segments[0]
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        bad.segment_roots[0] = symbol_root(&leaves);
+        bad.record.segments_root = segments_root(&bad.segment_roots);
+        bad
+    }
+
+    /// An uploader commits to symbols that are no coding of any segment.
+    /// Every one of them proves, so no holder is at fault, and the node left
+    /// its holders out one after the other all the same: 80 seconds of the
+    /// chain actor for one 10 MB object of 40 holders, for one call.
+    #[test]
+    fn symbols_that_prove_but_code_no_segment_cost_one_decode() {
+        let bad = inconsistent(&public(&b"no segment codes to these symbols".repeat(8)));
+        let key = bad.record.commitment;
+        let mut reg = BudRegistry::with_full_custodians(40);
+        reg.register_placed([1; 32], bad.record.clone(), 0, 20)
+            .unwrap();
+        let mut net = MemorySymbolNetwork::default();
+        assert!(net.push_object(&reg, &key, &bad.segments, &bad.segment_roots) >= 4);
+        assert_eq!(
+            collect_symbols_full_then_mobile(&reg, &key, &Proven(&net), u64::MAX),
+            Err(ViewBudError::InconsistentCoding(0))
+        );
+
+        // The root is asked once for each decode.
+        let decodes = std::cell::Cell::new(0u32);
+        let root = bad.segment_roots[0];
+        let ask = |r: &[u8; 32]| {
+            decodes.set(decodes.get() + 1);
+            *r == root
+        };
+        let rebuild = |symbols: &[Symbol], root_known: bool| {
+            let batches: Vec<Vec<Symbol>> = symbols.chunks(1).map(<[Symbol]>::to_vec).collect();
+            rebuild_proven_segment(
+                0,
+                bad.record.object_len,
+                (&bad.record, &ask),
+                root_known,
+                &batches,
+            )
+        };
+        let all = &bad.segments[0];
+        assert_eq!(rebuild(all, true), Err(ViewBudError::InconsistentCoding(0)));
+        assert_eq!(decodes.take(), 1);
+        // A later space gets its own attempt, and no more.
+        let mut with_later = all.clone();
+        with_later.push(Symbol {
+            esi: space(),
+            ..all[0].clone()
+        });
+        assert_eq!(
+            rebuild(&with_later, true),
+            Err(ViewBudError::InconsistentCoding(0))
+        );
+        assert_eq!(decodes.take(), 2);
+        // With no proven root to compare with, or with too few symbols, the
+        // object is not called inconsistent: more may still arrive.
+        assert_eq!(rebuild(all, false), Ok(Vec::new()));
+        assert_eq!(rebuild(&all[..1], true), Ok(Vec::new()));
     }
 
     #[test]

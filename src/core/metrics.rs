@@ -3,6 +3,10 @@ use prometheus::{
 };
 use std::sync::Arc;
 
+/// The window, in blocks, of the `*_recent` gauges: long enough to show a
+/// rate, short enough that a recovered network reads clean within minutes.
+pub const RECENT_BLOCKS: usize = 100;
+
 /// Convenience: exposed for integer-only consensus audit latency observation.
 #[must_use]
 pub fn histogram_seconds_from_u64(seconds: u64) -> f64 {
@@ -47,7 +51,10 @@ pub struct Metrics {
     pub blocks_produced: IntCounter,
     pub transactions_processed: IntCounter,
     pub reorgs_total: IntCounter,
+    pub reorged_blocks_total: IntCounter,
     pub finalized_height: IntGauge,
+    /// The leading 52 bits of the finalized checkpoint's block hash.
+    pub finalized_hash_prefix: IntGauge,
     /// Active `PoS` validators in the rooted validator set.
     pub active_validators: IntGauge,
     /// Finality certificates waiting for checkpoint processing.
@@ -82,7 +89,46 @@ pub struct Metrics {
     /// 1 when the recovery tracker is stalled or finality lag reaches the
     /// chain-specific eight-checkpoint recovery threshold.
     pub finality_stalled: IntGauge,
+    /// Blocks between the head and the last block a lane B lock covers.
+    pub lock_lag_blocks: IntGauge,
+    /// Checkpoints in a row that closed without an LDF certificate.
+    pub checkpoints_without_quorum: IntGauge,
+    /// Blocks among the last [`RECENT_BLOCKS`] accepted without a lane B lock.
+    pub provisional_blocks_recent: IntGauge,
+    /// Blocks among the last [`RECENT_BLOCKS`] that a lane B lock leader
+    /// proposed because lane A had been silent for a minute.
+    pub fallback_blocks_recent: IntGauge,
+    /// Leader rounds that passed without a block, summed over the last
+    /// [`RECENT_BLOCKS`] blocks: each block's claimed round is the number of
+    /// earlier rounds of its height that produced nothing.
+    pub skipped_leader_rounds_recent: IntGauge,
+    /// Distinct echo domains with an attestation for a checkpoint of the LDF
+    /// certificate window: a domain that stops echoing drops out of it once
+    /// the window slides past its last echo.
+    pub echo_domains_in_window: IntGauge,
+    /// 1 while the validator of this node is suspended for its missed epochs.
+    pub validator_suspended: IntGauge,
+    /// Live members the shorter finality lane has beyond the ones a
+    /// certificate needs. Below zero no checkpoint can be final.
+    pub lane_spare_members: IntGauge,
+    /// Finality seats of members that left, are suspended or are slashed: a
+    /// lane without a spare member keeps them until others join.
+    pub lane_held_seats: IntGauge,
+    /// Blocks the newest registered HCLE chain of this node's validator still
+    /// opens; below zero without a validator that registered one.
+    pub lane_a_hcle_links_left: IntGauge,
+    /// LMS leaves this node's lane B key has left; 0 without a lane B key.
+    pub lane_b_leaves_left: IntGauge,
+    /// LMS leaves of this node's lane B key; 0 without a lane B key.
+    pub lane_b_leaves_total: IntGauge,
+    /// Eras of lane B keys this node's work-lane member has registered beyond
+    /// the current one; 0 without a lane B key.
+    pub lane_b_eras_ahead: IntGauge,
+    /// Locks this node's work-lane HCLE chain still opens; 0 without a lane B
+    /// key.
+    pub lane_b_hcle_links_left: IntGauge,
     pub storage_db_size_bytes: IntGauge,
+    pub storage_lost_blocks: IntGauge,
     pub storage_write_seconds: Histogram,
     pub storage_read_seconds: Histogram,
     pub settlement_commitments_total: IntCounter,
@@ -121,7 +167,7 @@ pub struct Metrics {
     pub p2p_gossip_duplicates: IntCounter,
     pub p2p_sync_requests: IntCounter,
     pub mempool_evictions: IntCounter,
-    pub mempool_expired_cleanups: IntCounter,
+    pub mempool_expired: IntCounter,
     pub rpc_request_duration_seconds: Histogram,
     pub rpc_requests_total: IntCounter,
     pub rpc_rate_limited_total: IntCounter,
@@ -258,7 +304,7 @@ pub struct Metrics {
     pub pollen_purchase_rows: IntGauge,
     /// Stored objects bound to Pollen paywalls.
     pub pollen_protected_content_rows: IntGauge,
-    /// Budlumxyz app records retained in account state.
+    /// App registry records retained in account state.
     pub budlumxyz_app_rows: IntGauge,
     /// DID identity records retained in account state.
     pub identity_record_rows: IntGauge,
@@ -412,7 +458,15 @@ impl Metrics {
         let transactions_processed =
             IntCounter::new("budlum_transactions_processed", "Total transactions")?;
         let reorgs_total = IntCounter::new("budlum_reorgs_total", "Total chain reorgs")?;
+        let reorged_blocks_total = IntCounter::new(
+            "budlum_reorged_blocks_total",
+            "Blocks of this node's chain that a reorg replaced",
+        )?;
         let finalized_height = IntGauge::new("budlum_finalized_height", "Finalized block height")?;
+        let finalized_hash_prefix = IntGauge::new(
+            "budlum_finalized_hash_prefix",
+            "Leading 52 bits of the finalized checkpoint's block hash; nodes at one finalized height export one value",
+        )?;
         let active_validators = IntGauge::new(
             "budlum_active_validators",
             "Active PoS validators in the rooted validator set",
@@ -485,9 +539,70 @@ impl Metrics {
             "budlum_finality_stalled",
             "1 when recovery is stalled or finality lag reaches eight chain-specific checkpoint intervals",
         )?;
+        let lock_lag_blocks = IntGauge::new(
+            "budlum_lock_lag_blocks",
+            "Head height minus the height of the last block a lane B lock covers",
+        )?;
+        let checkpoints_without_quorum = IntGauge::new(
+            "budlum_checkpoints_without_quorum",
+            "Checkpoints in a row that closed without an LDF certificate",
+        )?;
+        let provisional_blocks_recent = IntGauge::new(
+            "budlum_provisional_blocks_recent",
+            "Blocks among the last 100 accepted without a lane B lock (provisional)",
+        )?;
+        let fallback_blocks_recent = IntGauge::new(
+            "budlum_fallback_blocks_recent",
+            "Blocks among the last 100 that lane B proposed because lane A was silent",
+        )?;
+        let skipped_leader_rounds_recent = IntGauge::new(
+            "budlum_skipped_leader_rounds_recent",
+            "Leader rounds that passed without a block, summed over the last 100 blocks",
+        )?;
+        let echo_domains_in_window = IntGauge::new(
+            "budlum_echo_domains_in_window",
+            "Echo domains that attested one of the last eight final checkpoints",
+        )?;
+        let validator_suspended = IntGauge::new(
+            "budlum_validator_suspended",
+            "1 while this node's validator is suspended for its missed epochs",
+        )?;
+        let lane_spare_members = IntGauge::new(
+            "budlum_lane_spare_members",
+            "Live members of the shorter finality lane beyond the ones a certificate needs",
+        )?;
+        let lane_held_seats = IntGauge::new(
+            "budlum_lane_held_seats",
+            "Finality seats of members that left, are suspended or are slashed",
+        )?;
+        let lane_a_hcle_links_left = IntGauge::new(
+            "budlum_lane_a_hcle_links_left",
+            "Blocks this node's validator can still lead with its newest HCLE chain (-1 without one)",
+        )?;
+        lane_a_hcle_links_left.set(-1);
+        let lane_b_leaves_left = IntGauge::new(
+            "budlum_lane_b_leaves_left",
+            "LMS leaves this node's lane B key has left (0 without a lane B key)",
+        )?;
+        let lane_b_leaves_total = IntGauge::new(
+            "budlum_lane_b_leaves_total",
+            "LMS leaves of this node's lane B key (0 without a lane B key)",
+        )?;
+        let lane_b_eras_ahead = IntGauge::new(
+            "budlum_lane_b_eras_ahead",
+            "Lane B key eras this node's member has registered beyond the current one",
+        )?;
+        let lane_b_hcle_links_left = IntGauge::new(
+            "budlum_lane_b_hcle_links_left",
+            "Locks this node's work-lane HCLE chain still opens (0 without a lane B key)",
+        )?;
         let storage_db_size_bytes = IntGauge::new(
             "budlum_storage_db_size_bytes",
             "Approximate storage size in bytes",
+        )?;
+        let storage_lost_blocks = IntGauge::new(
+            "budlum_storage_lost_blocks",
+            "Blocks the last run committed and this start did not find in the database",
         )?;
         let storage_write_seconds = Histogram::with_opts(HistogramOpts::new(
             "budlum_storage_write_seconds",
@@ -579,11 +694,11 @@ impl Metrics {
         )?;
         let mempool_evictions = IntCounter::new(
             "budlum_mempool_evictions",
-            "Transactions evicted from mempool",
+            "Transactions that had to make room for another sender's",
         )?;
-        let mempool_expired_cleanups = IntCounter::new(
-            "budlum_mempool_expired_cleanups",
-            "Expired mempool cleanup runs",
+        let mempool_expired = IntCounter::new(
+            "budlum_mempool_expired",
+            "Transactions dropped from the mempool after their time to live",
         )?;
         let rpc_request_duration_seconds = Histogram::with_opts(HistogramOpts::new(
             "budlum_rpc_request_duration_seconds",
@@ -982,7 +1097,9 @@ impl Metrics {
         registry.register(Box::new(blocks_produced.clone()))?;
         registry.register(Box::new(transactions_processed.clone()))?;
         registry.register(Box::new(reorgs_total.clone()))?;
+        registry.register(Box::new(reorged_blocks_total.clone()))?;
         registry.register(Box::new(finalized_height.clone()))?;
+        registry.register(Box::new(finalized_hash_prefix.clone()))?;
         registry.register(Box::new(active_validators.clone()))?;
         registry.register(Box::new(pending_finality_certificates.clone()))?;
         registry.register(Box::new(liveness_tracked_validators.clone()))?;
@@ -1002,7 +1119,22 @@ impl Metrics {
         registry.register(Box::new(consensus_round_seconds.clone()))?;
         registry.register(Box::new(finality_lag.clone()))?;
         registry.register(Box::new(finality_stalled.clone()))?;
+        registry.register(Box::new(lock_lag_blocks.clone()))?;
+        registry.register(Box::new(checkpoints_without_quorum.clone()))?;
+        registry.register(Box::new(provisional_blocks_recent.clone()))?;
+        registry.register(Box::new(fallback_blocks_recent.clone()))?;
+        registry.register(Box::new(skipped_leader_rounds_recent.clone()))?;
+        registry.register(Box::new(echo_domains_in_window.clone()))?;
+        registry.register(Box::new(validator_suspended.clone()))?;
+        registry.register(Box::new(lane_spare_members.clone()))?;
+        registry.register(Box::new(lane_held_seats.clone()))?;
+        registry.register(Box::new(lane_a_hcle_links_left.clone()))?;
+        registry.register(Box::new(lane_b_leaves_left.clone()))?;
+        registry.register(Box::new(lane_b_leaves_total.clone()))?;
+        registry.register(Box::new(lane_b_eras_ahead.clone()))?;
+        registry.register(Box::new(lane_b_hcle_links_left.clone()))?;
         registry.register(Box::new(storage_db_size_bytes.clone()))?;
+        registry.register(Box::new(storage_lost_blocks.clone()))?;
         registry.register(Box::new(storage_write_seconds.clone()))?;
         registry.register(Box::new(storage_read_seconds.clone()))?;
         registry.register(Box::new(settlement_commitments_total.clone()))?;
@@ -1026,7 +1158,7 @@ impl Metrics {
         registry.register(Box::new(p2p_gossip_duplicates.clone()))?;
         registry.register(Box::new(p2p_sync_requests.clone()))?;
         registry.register(Box::new(mempool_evictions.clone()))?;
-        registry.register(Box::new(mempool_expired_cleanups.clone()))?;
+        registry.register(Box::new(mempool_expired.clone()))?;
         registry.register(Box::new(rpc_request_duration_seconds.clone()))?;
         registry.register(Box::new(rpc_requests_total.clone()))?;
         registry.register(Box::new(bridge_transfers_total.clone()))?;
@@ -1137,7 +1269,9 @@ impl Metrics {
             blocks_produced,
             transactions_processed,
             reorgs_total,
+            reorged_blocks_total,
             finalized_height,
+            finalized_hash_prefix,
             active_validators,
             pending_finality_certificates,
             liveness_tracked_validators,
@@ -1157,7 +1291,22 @@ impl Metrics {
             consensus_round_seconds,
             finality_lag,
             finality_stalled,
+            lock_lag_blocks,
+            checkpoints_without_quorum,
+            provisional_blocks_recent,
+            fallback_blocks_recent,
+            skipped_leader_rounds_recent,
+            echo_domains_in_window,
+            validator_suspended,
+            lane_spare_members,
+            lane_held_seats,
+            lane_a_hcle_links_left,
+            lane_b_leaves_left,
+            lane_b_leaves_total,
+            lane_b_eras_ahead,
+            lane_b_hcle_links_left,
             storage_db_size_bytes,
+            storage_lost_blocks,
             storage_write_seconds,
             storage_read_seconds,
             settlement_commitments_total,
@@ -1181,7 +1330,7 @@ impl Metrics {
             p2p_gossip_duplicates,
             p2p_sync_requests,
             mempool_evictions,
-            mempool_expired_cleanups,
+            mempool_expired,
             rpc_request_duration_seconds,
             rpc_requests_total,
             rpc_rate_limited_total,
@@ -1376,6 +1525,7 @@ mod tests {
             "budlum_poa_admitted_authorities",
             "budlum_poa_compliance_frozen_accounts",
             "budlum_storage_db_size_bytes",
+            "budlum_storage_lost_blocks",
             "budlum_p2p_peers_connected",
             "budlum_p2p_gossip_duplicates",
             "budlum_p2p_sync_requests",

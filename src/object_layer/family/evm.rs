@@ -36,11 +36,11 @@ use crate::object_layer::ids::DepartureId;
 use crate::object_layer::registry::{HomeSliceProof, Refusal};
 use crate::object_layer::rule::{ClassSlice, TemplateId};
 
-pub const ARRIVE_SIGNATURE: &str = "Arrive(uint8,address,uint256,uint256,address,bytes32)";
-pub const HOME_CALL_SIGNATURE: &str = "HomeCall(address,uint64,bytes)";
-pub const RELEASED_SIGNATURE: &str = "Released(bytes32)";
-pub const ESCAPED_SIGNATURE: &str = "Escaped(uint8,address,uint256,address)";
-pub const UPGRADE_AUTHORITY_FIELD: &str = "eip1967.admin";
+pub(crate) const ARRIVE_SIGNATURE: &str = "Arrive(uint8,address,uint256,uint256,address,bytes32)";
+pub(crate) const HOME_CALL_SIGNATURE: &str = "HomeCall(address,uint64,bytes)";
+pub(crate) const RELEASED_SIGNATURE: &str = "Released(bytes32)";
+pub(crate) const ESCAPED_SIGNATURE: &str = "Escaped(uint8,address,uint256,address)";
+pub(crate) const UPGRADE_AUTHORITY_FIELD: &str = "eip1967.admin";
 
 const ENDPOINT_PATH: &str = "contracts/object-layer/BudlumSettlementEndpoint.sol";
 const VERIFIER_PATH: &str = "contracts/object-layer/BudlumFinalityVerifier.sol";
@@ -75,7 +75,7 @@ fn exact_words(data: &[u8], words: usize) -> Result<(), FamilyError> {
 
 /// Decimal display of a 256-bit big-endian integer.
 #[must_use]
-pub fn uint256_decimal(be: &[u8]) -> String {
+pub(crate) fn uint256_decimal(be: &[u8]) -> String {
     let mut n = be.to_vec();
     let mut digits = Vec::new();
     while n.iter().any(|b| *b != 0) {
@@ -353,7 +353,7 @@ impl FamilyProfile for EvmFamily {
             endpoint_source_digest: source_digest(ENDPOINT_SOURCE),
             verifier_path: VERIFIER_PATH,
             verifier_source_digest: source_digest(VERIFIER_SOURCE),
-            toolchain: "forge build (solc 0.8.28, optimizer 200 runs, bytecode_hash none)",
+            toolchain: "forge build (solc 0.8.26, optimizer 200 runs, bytecode_hash none)",
         }
     }
 

@@ -476,6 +476,10 @@ pub enum CatalogOp {
         /// The grant tag.
         grant_tag: [u8; 32],
     },
+    /// What the device had read of the other logs before its next operation:
+    /// each one's length, for those that grew since the last such line. An
+    /// operation follows everything its device had seen.
+    Seen(BTreeMap<u32, u64>),
 }
 
 ///
@@ -526,17 +530,79 @@ impl Catalog {
         }
     }
 
-    /// Append `op` to `device`'s log.
+    /// Append `op` to `device`'s log, after a [`CatalogOp::Seen`] line when
+    /// another log grew since `device` last wrote.
     ///
     /// # Errors
     ///
     /// [`CatalogError::TooLarge`] past `MAX_CATALOG_OPS`.
     pub fn append(&mut self, device: u32, op: CatalogOp) -> Result<(), CatalogError> {
-        if self.op_count() >= MAX_CATALOG_OPS {
+        let grown = self.unseen(device);
+        let lines = 1 + usize::from(!grown.is_empty());
+        if self.op_count().saturating_add(lines) > MAX_CATALOG_OPS {
             return Err(CatalogError::TooLarge);
         }
-        self.logs.entry(device).or_default().push(op);
+        let log = self.logs.entry(device).or_default();
+        if !grown.is_empty() {
+            log.push(CatalogOp::Seen(grown));
+        }
+        log.push(op);
         Ok(())
+    }
+
+    /// The other logs `device` has not recorded reading to their end, with
+    /// their lengths.
+    fn unseen(&self, device: u32) -> BTreeMap<u32, u64> {
+        let mut seen: BTreeMap<u32, u64> = BTreeMap::new();
+        for op in self.logs.get(&device).into_iter().flatten() {
+            if let CatalogOp::Seen(lens) = op {
+                seen.extend(lens);
+            }
+        }
+        self.logs
+            .iter()
+            .filter(|(d, _)| **d != device)
+            .map(|(d, log)| (*d, log.len() as u64))
+            .filter(|(d, len)| *len > seen.get(d).copied().unwrap_or(0))
+            .collect()
+    }
+
+    /// Every operation, each after all its device had seen when writing it.
+    /// Operations neither of which saw the other go by device number.
+    fn in_order(&self) -> Vec<&CatalogOp> {
+        let mut at: BTreeMap<u32, usize> = self.logs.keys().map(|d| (*d, 0)).collect();
+        let mut out = Vec::with_capacity(self.op_count());
+        // Whether what `op` says was seen has been replayed. A merge of one
+        // device's two diverged logs may leave a length past the log's end.
+        let ready = |op: &CatalogOp, at: &BTreeMap<u32, usize>| match op {
+            CatalogOp::Seen(lens) => lens.iter().all(|(d, len)| {
+                let end = self.logs.get(d).map_or(0, |log| log.len() as u64);
+                at.get(d).map_or(0, |n| *n as u64) >= (*len).min(end)
+            }),
+            _ => true,
+        };
+        // The first device whose next operation is ready; when two logs wait
+        // for each other, which honest writing never makes, the first one
+        // with an operation left.
+        loop {
+            let mut left = self
+                .logs
+                .iter()
+                .filter_map(|(d, log)| Some((*d, log, log.get(*at.get(d)?)?)))
+                .peekable();
+            let first = left.peek().copied();
+            let Some((device, log, op)) = left.find(|(_, _, op)| ready(op, &at)).or(first) else {
+                return out;
+            };
+            // Past this operation, and on to the next one that has to wait.
+            let mut n = at.get(&device).copied().unwrap_or(0).saturating_add(1);
+            out.push(op);
+            while let Some(op) = log.get(n).filter(|op| ready(op, &at)) {
+                out.push(op);
+                n = n.saturating_add(1);
+            }
+            at.insert(device, n);
+        }
     }
 
     fn op_count(&self) -> usize {
@@ -599,8 +665,9 @@ impl Catalog {
     #[must_use]
     pub fn view(&self) -> CatalogView {
         let mut view = CatalogView::default();
-        for op in self.logs.values().flatten() {
+        for op in self.in_order() {
             match op {
+                CatalogOp::Seen(_) => {}
                 CatalogOp::Add(e) => {
                     view.entries.insert(e.object, e.clone());
                 }
@@ -975,5 +1042,79 @@ mod tests {
             Catalog::decode(&other.encode().unwrap()),
             Err(CatalogError::Malformed)
         );
+    }
+
+    /// Device numbers are random: what one machine writes about another's
+    /// object holds whichever of the two numbers is lower.
+    #[test]
+    fn what_one_device_does_to_an_entry_of_another_holds_whichever_number_is_lower() {
+        let grant = CatalogGrant {
+            grant_tag: [6u8; 32],
+            object: [1u8; 32],
+            note: String::new(),
+            until_epoch: 9,
+            origin: None,
+            capsule: None,
+        };
+        for (a, b) in [(1u32, 2u32), (2, 1)] {
+            let mut cat = Catalog::new();
+            cat.append(a, CatalogOp::Add(entry(a, 0, 1))).unwrap();
+            cat.append(a, CatalogOp::GrantGiven(grant.clone())).unwrap();
+            // B records the NFT it minted over A's object, then revokes A's
+            // grant and deletes the object.
+            let mut minted = entry(a, 0, 1);
+            minted.nft = Some(77);
+            let object = minted.object;
+            cat.append(
+                b,
+                CatalogOp::Move {
+                    from: object,
+                    to: minted.clone(),
+                },
+            )
+            .unwrap();
+            assert_eq!(cat.view().entries[&object], minted, "{a} then {b}");
+            cat.append(
+                b,
+                CatalogOp::GrantRevoked {
+                    grant_tag: grant.grant_tag,
+                },
+            )
+            .unwrap();
+            cat.append(b, CatalogOp::Remove { object }).unwrap();
+            assert_eq!(cat.view(), CatalogView::default(), "{a} then {b}");
+            // One line for the three operations: A wrote nothing between.
+            assert_eq!(cat.logs[&b].len(), 4);
+
+            // A, having read that, adds the object again: it is listed.
+            cat.append(a, CatalogOp::Add(entry(a, 0, 1))).unwrap();
+            assert_eq!(cat.view().entries.len(), 1, "{a} then {b}");
+            let bytes = cat.encode().unwrap();
+            assert_eq!(Catalog::decode(&bytes).unwrap().view(), cat.view());
+        }
+    }
+
+    #[test]
+    fn every_operation_is_replayed_once_whatever_the_seen_lines_say() {
+        // Two logs waiting for each other, a length past a log's end and a
+        // log no one wrote: no operation is lost and the replay ends.
+        let mut cat = Catalog::new();
+        cat.logs.insert(
+            1,
+            vec![
+                CatalogOp::Seen(BTreeMap::from([(2, 2), (9, 5)])),
+                CatalogOp::Add(entry(1, 0, 1)),
+            ],
+        );
+        cat.logs.insert(
+            2,
+            vec![
+                CatalogOp::Seen(BTreeMap::from([(1, 2), (2, 40)])),
+                CatalogOp::Add(entry(2, 0, 2)),
+            ],
+        );
+        cat.logs.insert(3, vec![CatalogOp::Add(entry(3, 0, 3))]);
+        assert_eq!(cat.in_order().len(), cat.op_count());
+        assert_eq!(cat.view().entries.len(), 3);
     }
 }

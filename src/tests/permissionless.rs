@@ -736,9 +736,15 @@ fn a_role_with_no_independent_bond_is_rejected() {
 
 #[test]
 fn verifier_family_role_bonds_unbond_and_withdraw_cleanly() {
-    for (idx, role) in [roles::VERIFIER, roles::AI_VERIFIER, roles::ATTESTER]
-        .into_iter()
-        .enumerate()
+    for (idx, role) in [
+        roles::VERIFIER,
+        roles::AI_VERIFIER,
+        roles::ATTESTER,
+        crate::education_domain::ROLE_INDUSTRY_SPONSOR,
+        crate::education_domain::ROLE_RESEARCH_CONTRIBUTOR,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let who = addr(0x70 + idx as u8);
         let mut state = funded_state(who, 1_000_000);
@@ -915,6 +921,61 @@ fn separate_consensus_key_transaction_activates_bonded_validator() {
     assert_ne!(hash_before, hash_after);
 }
 
+/// Governance may vote the bond floor above the network's. The exits already
+/// held a validator to the voted floor; the two doors that seat one, `Stake`
+/// and `RegisterConsensusKeys`, held it to the network constant alone, so one
+/// more unit staked, or the keys sent again, put it back in the active set.
+#[test]
+fn a_voted_bond_floor_binds_the_doors_that_seat_a_validator() {
+    let chain_id = Network::Devnet.chain_id().value();
+    let network_floor = Network::Devnet.min_stake();
+    let voted_floor = network_floor * 4;
+    let mut state = AccountState::new();
+    let mut params = *state.registry.params();
+    params.min_stake = voted_floor;
+    state.registry.set_params(params);
+
+    let keys = ValidatorKeys::generate().expect("validator keys");
+    let validator = Address::from(keys.sig_key.public_key_bytes());
+    let fee = state.base_fee.max(1);
+    state.add_balance(&validator, voted_floor + fee * 10);
+    state.add_validator_with_floor(validator, network_floor, voted_floor);
+    state.get_validator_mut(&validator).unwrap().active = false;
+
+    let mut keys_tx = Transaction::new_consensus_key_registration(
+        validator,
+        fee,
+        0,
+        chain_id,
+        consensus_key_registration(&keys, chain_id, &validator),
+    );
+    keys_tx.sign(&keys.sig_key);
+    Executor::apply_transaction(&mut state, &keys_tx).expect("a bonded validator sets its keys");
+    let seated = state.get_validator(&validator).unwrap();
+    assert!(seated.is_consensus_ready());
+    assert!(
+        !seated.active,
+        "keys at the network floor must not seat a validator below the voted floor"
+    );
+
+    let stake = |state: &mut AccountState, amount: u64, nonce: u64| {
+        let tx = signed_stake_tx(&keys.sig_key, amount, nonce, chain_id, fee);
+        Executor::apply_transaction(state, &tx).expect("the stake applies");
+        state.get_validator(&validator).unwrap().active
+    };
+    assert!(
+        !stake(&mut state, 1, 1),
+        "one more unit at the network floor must not seat it either"
+    );
+    let missing = voted_floor - state.get_validator(&validator).unwrap().stake;
+    assert!(
+        !stake(&mut state, missing - 1, 2),
+        "one unit below the vote"
+    );
+    assert!(stake(&mut state, 1, 3), "the voted floor seats it");
+    assert!(state.registry.is_active(&validator, roles::VALIDATOR));
+}
+
 #[test]
 fn malformed_consensus_key_registration_is_atomic() {
     let mut state = AccountState::new();
@@ -945,6 +1006,88 @@ fn malformed_consensus_key_registration_is_atomic() {
     assert!(unchanged.bls_public_key.is_empty());
     assert_eq!(state.get_balance(&validator), balance_before);
     assert_eq!(state.get_nonce(&validator), 0);
+}
+
+/// A lane A key carries no proof of possession, so the doors keep it with one
+/// validator: a second seat on a public key would be paid for signatures its
+/// owner never made.
+#[test]
+fn a_lane_key_seats_one_validator_and_a_dust_bond_cannot_squat_it() {
+    use crate::consensus::ldf::sig::LaneKey;
+
+    let chain_id = Network::Devnet.chain_id().value();
+    let floor = Network::Devnet.min_stake();
+    let mut state = AccountState::new();
+    let fee = state.base_fee.max(1);
+
+    // Three bonded validators without keys: two at the floor, one that put up
+    // a single unit through the `Stake` door.
+    let honest = ValidatorKeys::generate().expect("validator keys");
+    let copycat = ValidatorKeys::generate().expect("validator keys");
+    let squatter = ValidatorKeys::generate().expect("validator keys");
+    let id = |keys: &ValidatorKeys| Address::from(keys.sig_key.public_key_bytes());
+    for (keys, stake) in [(&honest, floor), (&copycat, floor), (&squatter, 1)] {
+        state.add_balance(&id(keys), fee * 10);
+        state.add_validator_with_floor(id(keys), stake, floor);
+        state.get_validator_mut(&id(keys)).unwrap().active = false;
+    }
+
+    let register = |state: &mut AccountState, keys: &ValidatorKeys, lane_key: &[u8]| {
+        let sender = id(keys);
+        let mut registration = consensus_key_registration(keys, chain_id, &sender);
+        registration.lane_key = lane_key.to_vec();
+        let nonce = state.get_nonce(&sender);
+        let mut tx =
+            Transaction::new_consensus_key_registration(sender, fee, nonce, chain_id, registration);
+        tx.sign(&keys.sig_key);
+        let admitted = state.validate_transaction_with_context(
+            &tx,
+            0,
+            state.get_balance(&sender),
+            crate::core::account::TxAuthority::Inline,
+        );
+        let applied = Executor::apply_transaction(state, &tx);
+        assert_eq!(
+            admitted.is_ok(),
+            applied.is_ok(),
+            "the two doors agree: {admitted:?} / {applied:?}"
+        );
+        applied.is_ok()
+    };
+    let lane = |keys: &ValidatorKeys| keys.lane_key_bytes(chain_id).expect("a lane key");
+
+    // The squatter sees the honest key first. It never reached the floor, so
+    // it cannot hold the key against the validator that did.
+    assert!(register(&mut state, &squatter, &lane(&honest)));
+    assert!(register(&mut state, &honest, &lane(&honest)));
+    assert!(state.get_validator(&id(&honest)).unwrap().active);
+    let squatted = state.get_validator(&id(&squatter)).unwrap();
+    assert!(squatted.lane_key.is_empty() && !squatted.active);
+    assert!(!register(&mut state, &squatter, &lane(&honest)));
+
+    // A validator with a full bond cannot take the key either, not even under
+    // another era of the same tree, and its own key seats it.
+    assert!(!register(&mut state, &copycat, &lane(&honest)));
+    let shifted = match LaneKey::from_bytes(&lane(&honest)).unwrap() {
+        LaneKey::Budl {
+            row,
+            param,
+            root,
+            window,
+            era_start,
+        } => LaneKey::Budl {
+            row,
+            param,
+            root,
+            window,
+            era_start: era_start + 1,
+        },
+        LaneKey::Lms { .. } => unreachable!("a validator key is a lane A key"),
+    };
+    assert!(!register(&mut state, &copycat, &shifted.to_bytes()));
+    assert!(!state.get_validator(&id(&copycat)).unwrap().active);
+    assert!(register(&mut state, &copycat, &lane(&copycat)));
+    assert!(state.get_validator(&id(&copycat)).unwrap().active);
 }
 
 /// Acceptance: empty-ish chain → fund → stake tx → registry Active

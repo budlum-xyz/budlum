@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 /// Default decision: 10% of the fixed 100M supply.
 pub const DEFAULT_VALIDATION_REWARD_POOL: u64 = bud(10_000_000);
 /// Default treasury side-pool (2%) tracked separately from validator rewards.
-pub const DEFAULT_TREASURY_POOL: u64 = bud(2_000_000);
-pub const DEFAULT_VALIDATION_POOL_EPOCHS: u64 = 100_000;
+pub(crate) const DEFAULT_TREASURY_POOL: u64 = bud(2_000_000);
+pub(crate) const DEFAULT_VALIDATION_POOL_EPOCHS: u64 = 100_000;
 
 /// TESTNET-DEFAULT: the epoch budget is split 40 / 50 / 10.
 /// The three parts are whole tenths; the storage part carries the remainder,
@@ -133,6 +133,7 @@ impl Default for RewardPoolSchedule {
     }
 }
 
+/// This type is exposed for the callers of `RewardPoolSchedule::validate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RewardPoolError {
     EmptyEpochSchedule,
@@ -186,6 +187,8 @@ impl RewardPoolSchedule {
 /// active validator stakes. The first address in sorted order receives the
 /// rounding remainder. The storage share and the repair and relay share are
 /// not paid here (see [`RewardPoolSplit`]).
+///
+/// This function is exposed for `tests/tokenomics_message_hardening.rs`.
 #[must_use]
 pub fn reward_for_epoch(
     schedule: RewardPoolSchedule,
@@ -246,8 +249,6 @@ pub fn reward_for_epoch(
 pub const CONSENSUS_SHARE_PPM: u64 = 400_000;
 /// The storage share of one epoch's pool budget, in parts per million.
 pub const STORAGE_SHARE_PPM: u64 = 500_000;
-/// The repair and relay share of one epoch's pool budget, in parts per million.
-pub const REPAIR_SHARE_PPM: u64 = 100_000;
 /// The scale the three shares are expressed in.
 pub const SHARE_SCALE_PPM: u64 = 1_000_000;
 
@@ -281,13 +282,6 @@ fn split_budget(budget: u64) -> PoolSplit {
         storage,
         repair_relay,
     }
-}
-
-#[must_use]
-pub fn total_epoch_payout(payouts: &[(Address, u64)]) -> u64 {
-    payouts
-        .iter()
-        .fold(0u64, |acc, (_, amount)| acc.saturating_add(*amount))
 }
 
 /// The keyless account the validation reward pool lives in. Its address is
@@ -404,8 +398,16 @@ pub fn pay_epoch(
             // account, so a delegator cannot be paid twice and the payout is an
             // explicit, signed transaction. One merge for the whole validator,
             // not one table insert per position.
+            // Rows wait for their claim as long as their owner likes, so the
+            // table can be full: then the shares go to the balances.
             if let Ok(credited) = state.registry.credit_claimable_rewards(address, &shares) {
                 paid = paid.saturating_add(credited);
+            } else {
+                for (delegator, share) in shares {
+                    if state.try_add_balance(&delegator, share).is_ok() {
+                        paid = paid.saturating_add(share);
+                    }
+                }
             }
         }
     }
@@ -527,7 +529,7 @@ mod tests {
         // split rounds to 2 and 1, and the remainder of 1 goes to the first
         // address.
         let payouts = reward_for_epoch(schedule, 0, 100, &[(addr(2), 30), (addr(1), 70)]);
-        assert_eq!(total_epoch_payout(&payouts), 4);
+        assert_eq!(payouts.iter().map(|(_, paid)| *paid).sum::<u64>(), 4);
         assert_eq!(payouts, vec![(addr(1), 3), (addr(2), 1)]);
     }
 
@@ -545,7 +547,7 @@ mod tests {
             100,
             &[(addr(9), 1), (addr(1), 1), (addr(2), 1)],
         );
-        assert_eq!(total_epoch_payout(&payouts), 4);
+        assert_eq!(payouts.iter().map(|(_, paid)| *paid).sum::<u64>(), 4);
         assert_eq!(payouts[0], (addr(1), 2));
         assert_eq!(payouts[1], (addr(2), 1));
         assert_eq!(payouts[2], (addr(9), 1));
@@ -699,6 +701,82 @@ mod tests {
         );
         assert_eq!(state.get_balance(&delegator), 36);
         assert_eq!(state.get_balance(&pool), 660);
+    }
+
+    /// Rewards nobody claims fill the table, and the delegators of a whole
+    /// validator went unpaid for it. Without a place their shares go straight
+    /// to their balances.
+    #[test]
+    fn a_full_claim_table_costs_no_delegator_its_reward() {
+        let (validator, delegator) = (addr(1), addr(2));
+        let mut state = crate::core::account::AccountState::new();
+        state.add_validator(validator, 1_000);
+        state.add_balance(&delegator, 100);
+        state
+            .delegate_to_validator(&delegator, &validator, 100)
+            .unwrap();
+        let unclaimed: Vec<(Address, u64)> = (0..crate::registry::permissionless::MAX_DELEGATIONS)
+            .map(|n| {
+                let mut who = [0xD7; 32];
+                who[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                (Address::from(who), 1)
+            })
+            .collect();
+        state
+            .registry
+            .credit_claimable_rewards(addr(9), &unclaimed)
+            .unwrap();
+        state.epoch_index = 1;
+        state.add_balance(&reward_pool_account(), 1_100);
+        let schedule = RewardPoolSchedule {
+            validation_reward_pool: 1_100,
+            validation_pool_epochs: 1,
+            treasury_pool: 0,
+            reward_pool_start_epoch: 1,
+        };
+        let committed = state.total_bud_committed();
+        assert_eq!(pay_epoch(&mut state, &schedule, 1, TEST_CHAIN_ID), 440);
+        assert_eq!(state.get_balance(&validator), 400);
+        assert_eq!(state.get_balance(&delegator), 40);
+        assert_eq!(state.registry.claimable_reward(delegator, validator), 0);
+        assert_eq!(state.total_bud_committed(), committed);
+    }
+
+    /// A delegator's reward leaves the pool at the epoch close and reaches a
+    /// balance only when claimed. In between it is still issued supply: the
+    /// committed total and the issuance headroom stand still across the
+    /// payout and across the claim.
+    #[test]
+    fn an_unclaimed_delegator_reward_still_counts_against_the_supply_cap() {
+        let validator = addr(1);
+        let delegator = addr(2);
+        let pool = reward_pool_account();
+        let mut state = crate::core::account::AccountState::new();
+        state.add_validator(validator, 1_000);
+        state.set_validator_commission(&validator, 100_000).unwrap();
+        state.add_balance(&delegator, 100);
+        state
+            .delegate_to_validator(&delegator, &validator, 100)
+            .unwrap();
+        state.epoch_index = 1;
+        state.add_balance(&pool, 1_100);
+        let schedule = RewardPoolSchedule {
+            validation_reward_pool: 1_100,
+            validation_pool_epochs: 1,
+            treasury_pool: 0,
+            reward_pool_start_epoch: 1,
+        };
+        let committed = state.total_bud_committed();
+        let headroom = state.supply_capacity_remaining();
+        assert_eq!(pay_epoch(&mut state, &schedule, 1, TEST_CHAIN_ID), 440);
+        assert_eq!(state.registry.claimable_reward(delegator, validator), 36);
+        assert_eq!(state.total_bud_committed(), committed);
+        assert_eq!(state.supply_capacity_remaining(), headroom);
+        state
+            .claim_delegator_rewards(&delegator, &validator)
+            .unwrap();
+        assert_eq!(state.total_bud_committed(), committed);
+        assert_eq!(state.supply_capacity_remaining(), headroom);
     }
 
     /// A reprice is prospective: a commission set in the block that closes an

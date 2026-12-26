@@ -8,7 +8,7 @@ use crate::chain::blockchain::Blockchain;
 use crate::consensus::pow::PoWEngine;
 use crate::core::address::Address;
 
-use crate::domain::plugin::default_domain;
+use crate::domain::default_domain;
 use crate::domain::ConsensusKind;
 use std::sync::Arc;
 
@@ -30,7 +30,7 @@ fn a_refused_lock_leaves_no_bridge_record() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d)
             .expect("domain must register");
@@ -84,7 +84,7 @@ fn bridge_lock_mint_burn_unlock_lifecycle() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d)
             .expect("domain must register");
@@ -153,7 +153,7 @@ fn bridge_lock_mint_burn_unlock_lifecycle() {
         20,
         0,
         Some([0xAAu8; 32]),
-        lock_event.clone(),
+        lock_event,
         &crate::cross_domain::MerkleProof {
             leaf: [0u8; 32],
             index: 0,
@@ -177,7 +177,7 @@ fn bridge_lock_mint_burn_unlock_conserves_supply() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d).expect("domain");
     }
@@ -213,7 +213,7 @@ fn bridge_lock_mint_burn_unlock_conserves_supply() {
     let (_transfer, lock_event) = bc
         .lock_bridge_transfer(1, 2, 20, 0, asset_id(), owner, recipient, 400, 1_000)
         .expect("lock");
-    let lock_message = lock_event.message.clone().expect("lock carries a message");
+    let lock_message = lock_event.message.expect("lock carries a message");
     // The lock debits the owner into escrow: the units leave the
     // live balances and sit in the transfer row until the mint credits them,
     // so conservation counts the escrow.
@@ -244,12 +244,12 @@ fn bridge_lock_mint_burn_unlock_conserves_supply() {
     // units back (what it was credited, not the relayer's fee).
     let message_id = lock_message.message_id;
     let burn_event = bc
-        .burn_bridge_transfer_with_event(message_id, 2, 40, 0, 0, [7u8; 20])
+        .burn_bridge_transfer_with_event(message_id, 2, 40, 0, 1_000, [0; 20])
         .expect("burn the minted transfer");
     assert_eq!(sum(&bc), start - held, "burn must debit the minted units");
 
     // Unlock on the source side: the owner is credited back what was burned.
-    let burn_message = burn_event.message.clone().expect("burn carries a message");
+    let burn_message = burn_event.message.expect("burn carries a message");
     bc.state
         .bridge_state
         .unlock(message_id, 2, 40)
@@ -276,7 +276,7 @@ fn bridge_sweep_is_height_aware_and_idempotent() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d).unwrap();
     }
@@ -288,17 +288,10 @@ fn bridge_sweep_is_height_aware_and_idempotent() {
     bc.fund_development_account(&owner).expect("devnet faucet");
     bc.state.add_balance(&owner, 1_000_000);
 
-    // Two locks: one expiring at 100, one at 500.
+    // Two locks of one asset: one expiring at 100, one at 500.
     bc.lock_bridge_transfer(1, 2, 20, 0, asset_id(), owner, recipient, 100, 100)
         .unwrap();
     bc.lock_bridge_transfer(1, 2, 21, 0, asset_id(), owner, recipient, 50, 500)
-        .expect_err("asset must be Locked → second lock of the same asset must fail");
-
-    // Re-register the asset to get a fresh one for the second lock:
-    // The sweep test is simpler with two distinct assets.
-    let asset_b = crate::cross_domain::AssetId([43u8; 32]);
-    bc.register_bridge_asset(asset_b, 1).unwrap();
-    bc.lock_bridge_transfer(1, 2, 21, 0, asset_b, owner, recipient, 50, 500)
         .unwrap();
 
     // At height 99, neither lock has expired.
@@ -316,11 +309,10 @@ fn bridge_sweep_is_height_aware_and_idempotent() {
     assert_eq!(r[0].0, owner);
     assert_eq!(r[0].1.get(), 100);
 
-    // The 100-expiry lock is now Active and the asset is reusable,
-    // But the second lock (expiry=500) still holds asset_b as Locked.
+    // A third lock of the asset stands beside the one that is still open.
     let r2 = bc
-        .lock_bridge_transfer(1, 2, 22, 0, asset_id(), owner, recipient, 10, 200)
-        .expect("asset_id must be reusable after sweep");
+        .lock_bridge_transfer(1, 2, 22, 0, asset_id(), owner, recipient, 11, 200)
+        .expect("the asset stays open to new locks");
     assert!(matches!(
         r2.1.kind,
         crate::cross_domain::DomainEventKind::BridgeLocked
@@ -330,17 +322,13 @@ fn bridge_sweep_is_height_aware_and_idempotent() {
     let r_dup = bc.apply_bridge_sweep(100);
     assert_eq!(r_dup.len(), 0, "sweep is idempotent at the same height");
 
-    // At height 500, the second lock (expiry=500) releases; the
-    // Re-locked asset_id (expiry=200) is also past its expiry at
-    // Height 500, so it releases too. We assert >= 1 (the asset_b
-    // Release is the contract-bearing observation) and that asset_b
-    // Is among the released set.
+    // At height 500 both open locks are past their expiry and each gives
+    // back its own units.
     let r3 = bc.apply_bridge_sweep(500);
-    // Returns owner addresses; asset_b lock owner is `owner`.
-    assert!(
-        r3.iter().any(|(a, amt)| *a == owner && amt.get() == 50),
-        "owner must be refunded 50 for asset_b lock at height 500: {r3:?}"
-    );
+    let mut released: Vec<u64> = r3.iter().map(|(_, amount)| amount.get()).collect();
+    released.sort_unstable();
+    assert_eq!(released, vec![11, 50]);
+    assert!(r3.iter().all(|(address, _)| *address == owner));
 }
 
 /// (security audit) bridge mint MUST reject calls that pass
@@ -445,7 +433,7 @@ fn bridge_mint_forgery_gate_rejects_none_expected_block_hash() {
 /// transaction, apply it with the executor, and assert the debit landed and the
 /// relay request did not.
 #[test]
-fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
+fn a_bridge_burn_moves_balance_and_queues_its_relay_in_block() {
     use crate::execution::executor::Executor;
 
     // PoW: the node's own consensus key plays no part in a burn. The holder
@@ -454,7 +442,7 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d).expect("domain");
     }
@@ -499,8 +487,8 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
         domain: 2,
         domain_height: 40,
         event_index: 0,
-        expiry_height: 0,
-        recipient_eth: [7u8; 20],
+        expiry_height: 1_000,
+        recipient_eth: [0; 20],
         holder_public_key: Vec::new(),
         holder_signature: Vec::new(),
     };
@@ -552,17 +540,19 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
         )),
         "the row flips inside block execution"
     );
-    assert_eq!(
-        state.pending_bridge_burns.len(),
-        1,
-        "the relay request waits for the node, it is not written by the executor"
-    );
-    // The burn's OWN message is registered by the same body, inside the same
-    // execution - that is the half that must not wait for the node.
-    let burn_message = state
-        .pending_bridge_burns
-        .first()
-        .and_then(|event| event.message.as_ref())
+    // The burn's OWN message is registered and queued for the relayers by the
+    // same body, inside the same execution.
+    let relay = state
+        .settlement
+        .relayer
+        .pending_of(2, 40)
+        .next()
+        .expect("the burn is queued");
+    assert_eq!(relay.created_height, state.current_block_height);
+    let burn_message = relay
+        .source_event
+        .message
+        .as_ref()
         .expect("the burn carries a message");
     assert!(
         state
@@ -576,14 +566,12 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
         "the burn message is its own id, correlated with the lock's"
     );
 
-    // A refund window is measured from a height the chain has reached. A burn
-    // whose declared base sits ahead of every block this node has seen would
-    // place the expiry an attacker's choice away from the real tip, so the
-    // executor refuses it before anything moves - the holder's own signature
-    // over the payload does not make a fabricated base true.
+    // The refund window is measured from this chain's own height. The height
+    // the burn names counts its domain's blocks, so a high one buys no expiry
+    // past the window, and the holder's signature over it changes nothing.
     let mut late = burn_tx.clone();
-    late.domain_height = 9_999;
-    late.expiry_height = 10_000;
+    late.domain_height = 9_999_999;
+    late.expiry_height = 10_000_000;
     late.sign_holder_authorization(&holder_keys, bc.chain_id);
     let mut late_tx = crate::core::transaction::Transaction::new_with_chain_id(
         recipient,
@@ -598,43 +586,27 @@ fn a_bridge_burn_moves_balance_in_block_and_defers_the_relay_enqueue() {
     late_tx.signature_version = crate::core::transaction::SIGNATURE_VERSION_V4;
     late_tx.signature = Some(holder_keys.sign(&late_tx.signing_hash()).to_vec());
     late_tx.hash = late_tx.calculate_hash();
-    let mut refused = state.clone();
-    // The fee payer must be able to reach the door, so the refusal below is
-    // the height rule and nothing before it.
-    refused.get_or_create(&recipient).balance += bc.state.base_fee;
+    let mut refused = bc.state.clone();
     let err = Executor::apply_transaction(&mut refused, &late_tx).unwrap_err();
     assert!(
-        err.clone()
-            .contains("bridge burn domain height is ahead of the executing block")
-            && err
-                .clone()
-                .contains("refund window must be measured from a height the chain has reached"),
-        "an expiry base ahead of the chain must be refused: {err}"
+        err.contains("exceeds the protocol window"),
+        "an expiry no sweep reaches must be refused: {err}"
     );
     assert_eq!(
         refused.get_balance(&recipient),
-        state.get_balance(&recipient) + bc.state.base_fee,
+        before,
         "a refused window must not debit the holder"
     );
     assert_eq!(
-        refused.pending_bridge_burns.len(),
-        state.pending_bridge_burns.len(),
+        refused.settlement.relayer.pending_of(2, 9_999_999).count(),
+        0,
         "a refused window must not enqueue a relay"
     );
+}
 
-    // Draining the queue performs the node-local half and nothing else.
-    let mut bc = bc;
-    bc.state = state;
-    assert_eq!(bc.drain_pending_bridge_burns(), 1);
-    assert!(
-        bc.state.pending_bridge_burns.is_empty(),
-        "the queue is drained once"
-    );
-    assert_eq!(
-        bc.state.get_balance(&recipient),
-        before - held - bc.state.base_fee,
-        "draining the relay queue must not move the balance again"
-    );
+/// How many burns of domain 2 at its height 40 wait for a relayer.
+fn burns_queued(state: &crate::core::account::AccountState) -> usize {
+    state.settlement.relayer.pending_of(2, 40).count()
 }
 
 /// A `BridgeBurn` is the holder's own act.
@@ -655,7 +627,7 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
     for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
         let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
         d.operator = Some(operator);
-        d.operator_bond = 100_000;
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
         d.bridge_enabled = true;
         bc.register_consensus_domain(d).expect("domain");
     }
@@ -688,8 +660,8 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
         domain: 2,
         domain_height: 40,
         event_index: 0,
-        expiry_height: 0,
-        recipient_eth: [7u8; 20],
+        expiry_height: 1_000,
+        recipient_eth: [0; 20],
         holder_public_key: Vec::new(),
         holder_signature: Vec::new(),
     };
@@ -738,8 +710,7 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
     let mut state = bc.state.clone();
     let err = Executor::apply_transaction(&mut state, &theft).unwrap_err();
     assert!(
-        err.clone().contains("not from the transfer's holder")
-            || err.clone().contains("does not verify"),
+        err.contains("not from the transfer's holder") || err.contains("does not verify"),
         "a third party's burn must be refused: {err}"
     );
     assert_eq!(
@@ -747,7 +718,7 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
         start,
         "the holder's balance is untouched"
     );
-    assert_eq!(state.pending_bridge_burns.len(), 0, "no burn was applied");
+    assert_eq!(burns_queued(&state), 0, "no burn was applied");
     assert_eq!(
         state.get_balance(&attacker),
         1_000,
@@ -761,7 +732,7 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
     let mut state = bc.state.clone();
     let err = Executor::apply_transaction(&mut state, &paying(holder, repointed)).unwrap_err();
     assert!(
-        err.clone().contains("does not verify"),
+        err.contains("does not verify"),
         "a rewritten payout address must not ride the holder's signature: {err}"
     );
 
@@ -774,5 +745,105 @@ fn a_bridge_burn_needs_the_holders_own_authorization() {
         0,
         "the holder's units AND the fee are the ones that leave"
     );
-    assert_eq!(state.pending_bridge_burns.len(), 1);
+    assert_eq!(burns_queued(&state), 1);
+}
+
+/// A holder that sends its own burn needs no second signature.
+///
+/// The separate holder authorization only opens for an address that is an
+/// Ed25519 key, and an account-policy address (the only kind mainnet admits)
+/// never is one. Requiring it from a sender that IS the holder left every
+/// policy account unable to burn its bridged units. The transaction signature
+/// already covers every field of the burn payload, so it is the holder's
+/// consent; a third party that names the same transfer without the holder's
+/// authorization is still refused, and nothing moves.
+#[test]
+fn a_holder_that_sends_its_own_burn_needs_no_second_signature() {
+    use crate::core::transaction::{BridgeBurnTx, Transaction, TransactionType};
+    use crate::execution::executor::Executor;
+
+    let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+    for (id, operator) in [(1u32, addr(11)), (2u32, addr(12))] {
+        let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
+        d.operator = Some(operator);
+        d.operator_bond = crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND;
+        d.bridge_enabled = true;
+        bc.register_consensus_domain(d).expect("domain");
+    }
+    bc.register_bridge_asset(asset_id(), 1).expect("asset");
+    let owner = addr(77);
+    let holder_keys = crate::crypto::primitives::KeyPair::generate().expect("holder key");
+    let holder = Address::from(holder_keys.public_key_bytes());
+    bc.state.add_balance(&owner, 1_000);
+
+    let (_transfer, lock_event) = bc
+        .lock_bridge_transfer(1, 2, 20, 0, asset_id(), owner, holder, 400, 1_000)
+        .expect("lock");
+    let lock_message = lock_event.message.as_ref().expect("lock message").clone();
+    let params = *bc.state.registry.params();
+    let (held, _fee) = crate::cross_domain::bridge::split_bridge_fee(
+        crate::core::money::Bud::new(400),
+        params.bridge_relayer_fee_ppm,
+        params.bridge_relayer_min_fee,
+    )
+    .expect("a 400 transfer covers the fee");
+    let held = held.get();
+    bc.state.bridge_state.mint(&lock_message, 20).expect("mint");
+    let start = held + bc.state.base_fee;
+    bc.state.get_or_create(&holder).balance += start;
+
+    // No holder authorization at all: only the transaction's own signature.
+    let burn = BridgeBurnTx {
+        message_id: lock_message.message_id,
+        domain: 2,
+        domain_height: 40,
+        event_index: 0,
+        expiry_height: 1_000,
+        recipient_eth: [0; 20],
+        holder_public_key: Vec::new(),
+        holder_signature: Vec::new(),
+    };
+    let base_fee = bc.state.base_fee;
+    let chain_id = bc.chain_id;
+    let signed_by = |keys: &crate::crypto::primitives::KeyPair, burn: BridgeBurnTx| {
+        let mut tx = Transaction::new_with_chain_id(
+            Address::from(keys.public_key_bytes()),
+            Address::zero(),
+            0,
+            base_fee,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::BridgeBurn(burn),
+        );
+        tx.signature_version = crate::core::transaction::SIGNATURE_VERSION_V4;
+        tx.signature = Some(keys.sign(&tx.signing_hash()).to_vec());
+        tx.hash = tx.calculate_hash();
+        tx
+    };
+
+    // A third party sending the unauthorized burn is refused.
+    let stranger_keys = crate::crypto::primitives::KeyPair::generate().expect("stranger key");
+    let stranger = Address::from(stranger_keys.public_key_bytes());
+    bc.state.add_balance(&stranger, 1_000);
+    let mut state = bc.state.clone();
+    let err = Executor::apply_transaction(&mut state, &signed_by(&stranger_keys, burn.clone()))
+        .unwrap_err();
+    assert!(
+        err.contains("carries no holder authorization"),
+        "a burn the holder did not send needs the holder's authorization: {err}"
+    );
+    assert_eq!(state.get_balance(&holder), start, "nothing moved");
+    assert_eq!(burns_queued(&state), 0, "no burn was applied");
+
+    // The holder sending it is the consent.
+    let mut state = bc.state.clone();
+    Executor::apply_transaction(&mut state, &signed_by(&holder_keys, burn))
+        .expect("the holder's own burn executes on its transaction signature");
+    assert_eq!(
+        state.get_balance(&holder),
+        0,
+        "the minted units and the fee leave the holder"
+    );
+    assert_eq!(burns_queued(&state), 1);
 }

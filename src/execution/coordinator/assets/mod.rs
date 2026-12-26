@@ -15,7 +15,8 @@
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::execution::coordinator::alias::{
-    bech32_contract_addr, derive_evm_alias, derive_wasm_alias, is_ed25519_on_curve, ALIAS_NAMESPACE,
+    alias_owner_probe_key, alias_storage_key, bech32_contract_addr, derive_alias_bytes,
+    derive_evm_alias, derive_wasm_alias, is_ed25519_on_curve, ALIAS_NAMESPACE,
 };
 use crate::execution::coordinator::state::{
     derive_uel_asset_id, NS_CAIRO_STATE, NS_EVM_ACCOUNT, NS_EVM_CODE, NS_MOVE_STATE, NS_NEAR_STATE,
@@ -32,7 +33,7 @@ use std::collections::BTreeMap;
 pub const BUDLUM_TESTNET_CHAIN_ID: u64 = 45_261;
 
 /// Bytecode magic identifying an immutable UEL pointer contract in EVM, WASM, SVM, or Move.
-pub const POINTER_BYTECODE_PREFIX: &[u8] = b"BDLM_UEL_PTR_BYTECODE_V1";
+pub(crate) const POINTER_BYTECODE_PREFIX: &[u8] = b"BDLM_UEL_PTR_BYTECODE_V1";
 
 /// Canonical stateless SPL Token pointer operations (`EeId::SVM = 0x03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +102,10 @@ pub enum MovePointerOp {
 
 /// Resolves a 32-byte recipient/owner argument inside a cross-EE pointer call
 /// to the target `home_ee` identity bytes using `uel/alias` when available.
+///
+/// The argument is an account's address, or its alias in SVM or Move: that is
+/// the address an account goes by where these pointers live. An alias taken
+/// for an address named an account nobody has, and a transfer to it was lost.
 #[must_use]
 pub fn resolve_pointer_party_for_home(
     host: &dyn HostRead,
@@ -123,6 +128,25 @@ pub fn resolve_pointer_party_for_home(
         }
         if let Ok(Some(alias)) = host.read(&ns, &key) {
             return alias;
+        }
+        for ee in [EeId::SVM, EeId::MOVE] {
+            if ee == home_ee {
+                continue;
+            }
+            let probe = alias_owner_probe_key(ee, raw32);
+            let Ok(Some(owner)) = host.read(&ns, &probe) else {
+                continue;
+            };
+            let Ok(owner) = <[u8; 32]>::try_from(owner.as_slice()) else {
+                continue;
+            };
+            let owner = Address::from(owner);
+            if let Ok(Some(alias)) = host.read(&ns, &alias_storage_key(&owner, home_ee)) {
+                return alias;
+            }
+            if let Ok(alias) = derive_alias_bytes(&owner, home_ee) {
+                return alias;
+            }
         }
     }
     match home_ee {
@@ -180,7 +204,7 @@ pub fn encode_pointer_bytecode(desc: &PointerDescriptor) -> Result<Vec<u8>, Stri
     Ok(out)
 }
 
-/// Returns `true` when `code` starts with the reserved [`POINTER_BYTECODE_PREFIX`].
+/// Returns `true` when `code` starts with the reserved `POINTER_BYTECODE_PREFIX`.
 ///
 /// Convenience: checked by EE deploy validators and runtime dispatchers to block unprivileged
 /// contracts from spoofing immutable UEL asset pointers.
@@ -189,14 +213,14 @@ pub fn is_pointer_bytecode_prefixed(code: &[u8]) -> bool {
     code.starts_with(POINTER_BYTECODE_PREFIX)
 }
 
-/// Decodes a `PointerDescriptor` if `code` carries [`POINTER_BYTECODE_PREFIX`].
+/// Decodes a `PointerDescriptor` if `code` carries `POINTER_BYTECODE_PREFIX`.
 #[must_use]
 pub fn decode_pointer_bytecode(code: &[u8]) -> Option<PointerDescriptor> {
     let rest = code.strip_prefix(POINTER_BYTECODE_PREFIX)?;
     serde_json::from_slice(rest).ok()
 }
 
-/// Verifies that `code` either does not carry [`POINTER_BYTECODE_PREFIX`] (`Ok(None)`) or encodes
+/// Verifies that `code` either does not carry `POINTER_BYTECODE_PREFIX` (`Ok(None)`) or encodes
 /// a canonical `PointerDescriptor` bound to `(current_ee, target_addr)` (`Ok(Some(desc))`).
 ///
 /// WIRING: called by EVM, WASM, SVM, and Move runtime dispatchers before executing cross-EE
@@ -204,7 +228,7 @@ pub fn decode_pointer_bytecode(code: &[u8]) -> Option<PointerDescriptor> {
 ///
 /// # Errors
 ///
-/// Returns an error when `code` starts with [`POINTER_BYTECODE_PREFIX`] yet fails JSON decoding,
+/// Returns an error when `code` starts with `POINTER_BYTECODE_PREFIX` yet fails JSON decoding,
 /// sets `home_ee == current_ee`, carries a non-canonical `asset_id`, or is invoked at an address
 /// other than `derive_pointer_address(&desc.asset_id, current_ee)`.
 pub fn verify_canonical_pointer_bytecode(

@@ -72,6 +72,7 @@ impl Session {
         }
         let answer = self.call("bud_storagePlan", request)?;
         let (plan, limits) = parse_plan(&answer)?;
+        lifetime.check_planned(plan.lifetime_epochs)?;
         let _ = self.limits.set(limits);
         let quote = answer
             .get("composite")
@@ -123,17 +124,9 @@ impl Session {
         out: &mut dyn Write,
     ) -> Result<u64, String> {
         let bases = self.map_bases(object)?;
-        let spool = self
-            .state_dir
-            .join(format!(".bud-map-{}", std::process::id()));
+        let spool = map_spool(&self.state_dir, object);
         let guard = super::TempFile::new(&spool);
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&spool)
-            .map_err(|e| format!("{}: {e}", spool.display()))?;
+        let mut file = super::qr::open_spool(&spool)?;
         let seg = Segmentation::new(record.object_len, &record.profile)
             .ok_or("the record names no segmentation")?;
         let fetch = |segment| {
@@ -299,6 +292,8 @@ struct Registered {
 enum Source {
     /// A part: coded again from its file range.
     Part {
+        /// What the range codes to; the child's key is where it stands.
+        commitment: ObjectKey,
         offset: u64,
         len: u64,
         salt: Option<[u8; 32]>,
@@ -384,8 +379,22 @@ struct Laid {
     top: ObjectKey,
 }
 
+/// Where the bytes of map `object` are spooled. A map may stand on maps,
+/// each viewed while the one above it is still read, so every map has a
+/// spool of its own.
+fn map_spool(dir: &Path, object: &ObjectKey) -> std::path::PathBuf {
+    dir.join(format!(
+        ".bud-map-{}-{}",
+        hex::encode(object),
+        std::process::id()
+    ))
+}
+
 /// What laying a composite out reads at every step.
 struct LayCtx<'a> {
+    /// Whether the composite is fixed already: a file that no longer
+    /// rebuilds it is refused, and nothing is registered in its place.
+    fixed: bool,
     file: &'a Path,
     plan: &'a Plan,
     top_key: Option<&'a ContentKey>,
@@ -412,13 +421,17 @@ fn journaled_salt(hexed: &str) -> Option<[u8; 32]> {
 /// Register every part and map of `file` not registered yet, as the journal
 /// says, and lay out what to deliver. Run again after an interruption, it
 /// registers nothing twice: a journaled object that is live is coded again
-/// (with its journaled salt) for delivery and not sent.
+/// (with its journaled salt) for delivery and not sent. The journal knows
+/// the file by its length alone, so a journaled object the file (or the key
+/// of this upload) no longer rebuilds is dropped and registered anew; with
+/// `fixed` it is an error.
 fn lay_composite(
     s: &mut Session,
     file: &Path,
     plan: &Plan,
     top_key: Option<&ContentKey>,
     journal: &mut ResumeJournal,
+    fixed: bool,
 ) -> Result<Laid, String> {
     let shape = CompositeShape::of(journal.content_len, journal.span).map_err(|e| e.to_string())?;
     let (whole_id, ids) = if top_key.is_some() {
@@ -427,6 +440,7 @@ fn lay_composite(
         group_ids(file, &shape, journal.span)?
     };
     let ctx = LayCtx {
+        fixed,
         file,
         plan,
         top_key,
@@ -478,15 +492,37 @@ fn lay_parts(
         let journaled = journal
             .part(i)
             .and_then(|p| Some((parse_key(&p.object).ok()?, journaled_salt(&p.salt))));
-        let (key, salt) = match journaled {
-            Some((key, salt)) if is_live(s, &key)? => (key, salt),
-            _ => {
-                let range = FileRange::open(ctx.file, offset, plen).map_err(|e| e.to_string())?;
+        let range = FileRange::open(ctx.file, offset, plen).map_err(|e| e.to_string())?;
+        let code = |salt| {
+            code_part(
+                &range,
+                part_key.as_ref(),
+                salt,
+                &ctx.limits,
+                sps,
+                &s.state_dir,
+            )?
+            .record()
+            .map(|(record, _)| record)
+            .map_err(|e| format!("coding part {i}: {e:?}"))
+        };
+        let kept = match journaled {
+            Some((key, salt)) if is_live(s, &key)? => {
+                if code(salt)?.commitment == key {
+                    Some((key, salt))
+                } else if ctx.fixed {
+                    return Err("the file no longer rebuilds a part it registered".into());
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let (key, salt) = match kept {
+            Some(kept) => kept,
+            None => {
                 let salt = part_key.as_ref().map(|_| fresh_sealed_salt());
-                let stream = code_part(&range, part_key.as_ref(), salt, &ctx.limits, sps, s)?;
-                let (record, _) = stream
-                    .record()
-                    .map_err(|e| format!("coding part {i}: {e:?}"))?;
+                let record = code(salt)?;
                 let key = record.commitment;
                 s.register_and_wait(BudTx::RegisterObject {
                     record,
@@ -498,6 +534,8 @@ fn lay_parts(
                 (key, salt)
             }
         };
+        let commitment = key;
+        let key = s.settled_key(&commitment)?;
         let answer = s.object_answer(&key)?;
         let owner = answer
             .get("owner")
@@ -521,6 +559,7 @@ fn lay_parts(
             },
             source: if own {
                 Source::Part {
+                    commitment,
                     offset,
                     len: plen,
                     salt,
@@ -556,16 +595,16 @@ fn lay_map(
     let journaled = journal
         .map(depth, g)
         .and_then(|p| Some((parse_key(&p.object).ok()?, journaled_salt(&p.salt))));
-    let reuse = match journaled {
+    let mut reuse = match journaled {
         Some((key, salt)) if is_live(s, &key)? => Some((key, salt)),
         _ => None,
     };
-    let salt = ctx.top_key.map(|_| {
+    let mut salt = ctx.top_key.map(|_| {
         reuse
             .and_then(|(_, salt)| salt)
             .unwrap_or_else(fresh_sealed_salt)
     });
-    let prepared = match (ctx.top_key, salt) {
+    let prepare = |salt: Option<[u8; 32]>| match (ctx.top_key, salt) {
         (Some(top_ck), Some(salt)) => prepare_sealed_map(
             &plan_map.payload,
             &key_at(top_ck, shape, depth, g),
@@ -573,7 +612,8 @@ fn lay_map(
             &plan_map.bases,
             &ctx.limits,
             sps,
-        ),
+        )
+        .map_err(|e| format!("coding a map: {e:?}")),
         _ => {
             let id = if top {
                 ctx.whole_id
@@ -590,13 +630,20 @@ fn lay_map(
                 &Profile::P0,
                 sps,
             )
+            .map_err(|e| format!("coding a map: {e:?}"))
         }
+    };
+    let mut prepared = prepare(salt)?;
+    if reuse.is_some_and(|(k, _)| k != prepared.record.commitment) {
+        if ctx.fixed {
+            return Err("the file no longer rebuilds a map it registered".into());
+        }
+        // Another map than the journaled one: its salt is spent.
+        reuse = None;
+        salt = ctx.top_key.map(|_| fresh_sealed_salt());
+        prepared = prepare(salt)?;
     }
-    .map_err(|e| format!("coding a map: {e:?}"))?;
     let key = prepared.record.commitment;
-    if reuse.is_some_and(|(k, _)| k != key) {
-        return Err("the file no longer rebuilds a map it registered".into());
-    }
     if reuse.is_none() {
         s.register_and_wait(BudTx::RegisterMap {
             record: prepared.record.clone(),
@@ -608,6 +655,7 @@ fn lay_map(
         journal.record_map(depth, g, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
         write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;
     }
+    let key = s.settled_key(&key)?;
     println!(
         "{} {g} over {} children: {}",
         if top { "map" } else { "intermediate map" },
@@ -632,7 +680,7 @@ fn code_part<'a>(
     salt: Option<[u8; 32]>,
     limits: &budlum_core::bud::limits::BudLimits,
     symbols_per_segment: u32,
-    s: &Session,
+    spool_dir: &Path,
 ) -> Result<StreamUpload<'a>, String> {
     match (key, salt) {
         (Some(k), Some(salt)) => StreamUpload::sealed(
@@ -642,15 +690,9 @@ fn code_part<'a>(
             &Profile::P0,
             limits,
             symbols_per_segment,
-            &s.state_dir,
+            spool_dir,
         ),
-        _ => StreamUpload::public(
-            range,
-            &Profile::P0,
-            limits,
-            symbols_per_segment,
-            &s.state_dir,
-        ),
+        _ => StreamUpload::public(range, &Profile::P0, limits, symbols_per_segment, spool_dir),
     }
     .map_err(|e| format!("coding: {e:?}"))
 }
@@ -701,7 +743,7 @@ pub(super) fn put_composite(
     let (mut cat, head) = s.load_catalog()?;
     let index = cat.next_index(s.device);
     let top_key = sealed.then(|| s.root.content_key(s.device, index));
-    let laid = lay_composite(s, file, &plan, top_key.as_ref(), &mut journal)?;
+    let laid = lay_composite(s, file, &plan, top_key.as_ref(), &mut journal, false)?;
     let visibility = if sealed {
         EntryVisibility::Sealed
     } else {
@@ -754,7 +796,7 @@ pub(super) fn deliver_composite(
         .ok_or("no unfinished upload of this file: its journal is gone or for another file")?;
     let (plan, _) = s.plan_composite(entry.len, sealed, Lifetime::Epochs(1))?;
     let top_key = sealed.then(|| s.root.content_key(entry.device, entry.index));
-    let laid = lay_composite(s, file, &plan, top_key.as_ref(), &mut journal)?;
+    let laid = lay_composite(s, file, &plan, top_key.as_ref(), &mut journal, true)?;
     if laid.top != entry.object {
         return Err(format!(
             "{} does not rebuild {}",
@@ -772,10 +814,13 @@ pub(super) fn deliver_composite(
 /// Renew `object` to end at epoch `end`: the maps it stands on first, from
 /// the inside out, since a map base must already outlive the map renewed
 /// over it; the bases that are not maps are extended by the chain with it.
+/// A base outlives what stands on it, so no renewal here is longer than the
+/// `most` epochs `object` itself is extended by.
 pub(super) fn renew_to(
     s: &mut Session,
     object: &ObjectKey,
     end: u64,
+    most: u64,
     depth: u8,
 ) -> Result<(), String> {
     if depth > composite::MAX_LEVELS {
@@ -790,16 +835,23 @@ pub(super) fn renew_to(
         for base in s.map_bases(object)? {
             let inner = s.object_answer(&base)?;
             if inner.get("bases").is_some_and(|b| !b.is_null()) {
-                renew_to(s, &base, end, depth + 1)?;
+                renew_to(s, &base, end, most, depth + 1)?;
             }
         }
     }
     if expires >= end {
         return Ok(());
     }
+    let extra_epochs = end - expires;
+    if extra_epochs > most {
+        return Err(format!(
+            "the node asks {extra_epochs} epochs for {} where {most} were asked for: not signed",
+            hex::encode(object)
+        ));
+    }
     s.register_and_wait(BudTx::RenewObject {
         object: *object,
-        extra_epochs: end - expires,
+        extra_epochs,
     })
 }
 
@@ -812,8 +864,9 @@ fn deliver_one(
 ) -> Result<(), String> {
     match &r.source {
         Source::Foreign => Ok(()),
-        Source::Map(prepared) => s.deliver(prepared),
+        Source::Map(prepared) => s.deliver(prepared, &r.child.key),
         Source::Part {
+            commitment,
             offset,
             len,
             salt,
@@ -821,19 +874,55 @@ fn deliver_one(
         } => {
             let limits = *s.limits()?;
             let range = FileRange::open(file, *offset, *len).map_err(|e| e.to_string())?;
-            let stream = code_part(&range, key.as_ref(), *salt, &limits, symbols_per_segment, s)?;
+            let stream = code_part(
+                &range,
+                key.as_ref(),
+                *salt,
+                &limits,
+                symbols_per_segment,
+                &s.state_dir,
+            )?;
             let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
-            if record.commitment != r.child.key {
+            if record.commitment != *commitment {
                 return Err("the file no longer rebuilds a part it registered".into());
             }
-            s.deliver_stream(&stream, &r.child.key, &roots)
+            s.deliver_stream(&stream, &record.commitment, &r.child.key, &roots)
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::covers;
+    use super::*;
+
+    #[test]
+    fn a_journaled_part_stands_only_for_the_bytes_and_key_that_made_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.bin");
+        let limits = budlum_core::bud::limits::BudLimits::default();
+        let salt = Some([7u8; 32]);
+        let code = |key: u8| {
+            let range = FileRange::open(&file, 0, 4096).unwrap();
+            let key = ContentKey([key; 32]);
+            let stream = code_part(&range, Some(&key), salt, &limits, 64, dir.path()).unwrap();
+            stream.record().unwrap().0.commitment
+        };
+        std::fs::write(&file, vec![1u8; 4096]).unwrap();
+        let journaled = code(1);
+        assert_eq!(code(1), journaled, "an untouched file resumes");
+        // A new catalog index makes another key.
+        assert_ne!(code(2), journaled);
+        // An edit that keeps the length.
+        std::fs::write(&file, vec![2u8; 4096]).unwrap();
+        assert_ne!(code(1), journaled);
+    }
+
+    #[test]
+    fn a_map_over_maps_spools_each_one_apart() {
+        let dir = Path::new("state");
+        assert_ne!(map_spool(dir, &[1; 32]), map_spool(dir, &[2; 32]));
+        assert_eq!(map_spool(dir, &[1; 32]).parent(), Some(dir));
+    }
 
     #[test]
     fn put_refuses_before_registering_when_the_balance_cannot_cover_the_whole() {

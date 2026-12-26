@@ -46,6 +46,10 @@ pub const MAX_NEAR_CONTRACT_BYTES: usize = 1_048_576;
 /// environments charge for stored code.
 pub const NEAR_CODE_LOAD_PER_BYTE_BGU: u64 = 25;
 
+/// Gas charged per byte of a stored value a method reads: the rate the host
+/// charges the environments whose reads it prices itself.
+pub const NEAR_READ_PER_BYTE_BGU: u64 = 1;
+
 /// Declarative NEAR contract method opcodes executed deterministically over `HostApi`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NearOp {
@@ -373,6 +377,13 @@ fn run_near_ops(
                     Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS".to_vec()),
                     Err(_) => return Err(b"storage read refused".to_vec()),
                 };
+                // One stored value can be read by every step of a method.
+                let read_cost = u64::try_from(ret.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(NEAR_READ_PER_BYTE_BGU);
+                if !charge_step(gas_used, scope.gas_limit, read_cost, host) {
+                    return Err(b"OUT_OF_GAS".to_vec());
+                }
             }
             NearOp::EmitEvent { event, data } => {
                 if event.len().saturating_add(data.len()) > 16_384 {
@@ -429,9 +440,12 @@ fn run_near_ops(
                 };
                 match host.universal_call(call) {
                     Ok(res) => {
-                        if !charge_step(gas_used, scope.gas_limit, res.gas_used, host) {
+                        // The host has charged the callee's gas.
+                        let after = gas_used.saturating_add(res.gas_used);
+                        if after > scope.gas_limit {
                             return Err(b"OUT_OF_GAS".to_vec());
                         }
+                        *gas_used = after;
                         if res.success {
                             ret = res.output;
                         } else {
@@ -517,6 +531,11 @@ impl ExecutionEnvironment for NearWasmWorker {
         let ns = Namespace::new(NS_NEAR_STATE).map_err(ee_wire_fault)?;
         if !self.is_active(ctx) {
             return Ok(ee_reverted(b"NEAR_WASM_CLOSED_ON_TESTNET".to_vec(), 0));
+        }
+        // Nothing here can spend BUD: what the host moved to the target would
+        // stay there. A revert gives it back.
+        if call.value.0 > 0 {
+            return Ok(ee_reverted(b"VALUE_NOT_ACCEPTED".to_vec(), 0));
         }
         let mut gas_used: u64 = 1_500;
         if gas_used > call.gas_limit || host.charge(gas_used).is_err() {
@@ -1449,5 +1468,39 @@ mod tests {
             decode_near_blob(&dup).is_err(),
             "duplicate NEAR method names must be refused"
         );
+    }
+
+    /// A large value used to be read again at every step for the price of the
+    /// step alone.
+    #[test]
+    fn a_read_pays_for_the_bytes_it_returns() {
+        let Ok(ns) = Namespace::new(NS_NEAR_STATE) else {
+            panic!("ns");
+        };
+        let mut host = MemoryHost::new(1_000_000);
+        let value = vec![0xAB; 10_000];
+        assert!(host
+            .write(&ns, &state_key("c", "big"), Some(&value))
+            .is_ok());
+        let ops = vec![
+            NearOp::StorageReturn {
+                key: String::from("big"),
+            };
+            3
+        ];
+        let mut run = |gas_limit| {
+            let scope = NearExecScope {
+                ns: &ns,
+                contract_id: "c",
+                caller_id: b"alice",
+                gas_limit,
+                is_view: true,
+            };
+            let mut gas = 0;
+            let out = run_near_ops(&scope, &ops, &BTreeMap::new(), &mut gas, &mut host);
+            (out, gas)
+        };
+        assert_eq!(run(31_200), (Ok(value), 31_200));
+        assert_eq!(run(31_199).0, Err(b"OUT_OF_GAS".to_vec()));
     }
 }

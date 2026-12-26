@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
 /// The headers every response carries.
 ///
@@ -281,9 +282,14 @@ pub fn content_headers_with_csp(
 /// attacker can name.
 const MAX_TRACKED_CLIENTS: usize = 65_536;
 
-/// A fixed-window rate limiter, per client key.
+/// How many times one client's budget an IPv6 site (a `/48`) may spend. A site
+/// holds 65,536 client prefixes: without a bound of its own one of them could
+/// fill the whole table, and every reader who came later was refused.
+const SITE_FACTOR: u32 = 16;
+
+/// A fixed-window rate limiter, per client address.
 ///
-/// Per key, not global: one reader cannot spend another reader's budget. The
+/// Per client, not global: one reader cannot spend another reader's budget. The
 /// window is chosen by the caller in seconds and carried with the state, so a
 /// test can advance a clock instead of sleeping.
 ///
@@ -297,7 +303,7 @@ const MAX_TRACKED_CLIENTS: usize = 65_536;
 pub struct RateLimiter {
     per_window: u32,
     window_secs: u64,
-    counts: BTreeMap<String, (u64, u32)>,
+    counts: BTreeMap<IpAddr, (u64, u32)>,
     /// The window `counts` was last swept for.
     swept_window: Option<u64>,
 }
@@ -325,11 +331,23 @@ impl RateLimiter {
         }
     }
 
-    /// Count one request from `key` at `now_secs`.
+    /// Count one request from `client` at `now_secs`, against its site first: a
+    /// site at its limit takes no more rows.
+    pub fn check(&mut self, client: IpAddr, now_secs: u64) -> LimitDecision {
+        let key = crate::rpc::rate_limit_bucket_key(client);
+        let site = crate::rpc::site_bucket_key(client);
+        let site_limit = self.per_window.saturating_mul(SITE_FACTOR);
+        if site != key && self.count(site, site_limit, now_secs) == LimitDecision::Refused {
+            return LimitDecision::Refused;
+        }
+        self.count(key, self.per_window, now_secs)
+    }
+
+    /// Count one request against `key`.
     ///
     /// A key the table does not hold is refused once the table is full. A key
     /// it holds keeps its own budget whatever the table holds.
-    pub fn check(&mut self, key: &str, now_secs: u64) -> LimitDecision {
+    fn count(&mut self, key: IpAddr, limit: u32, now_secs: u64) -> LimitDecision {
         let window = now_secs / self.window_secs;
         if self.swept_window != Some(window) {
             self.sweep(window);
@@ -337,8 +355,8 @@ impl RateLimiter {
         if self.per_window == 0 {
             return LimitDecision::Refused;
         }
-        if let Some((_, used)) = self.counts.get_mut(key) {
-            return if *used >= self.per_window {
+        if let Some((_, used)) = self.counts.get_mut(&key) {
+            return if *used >= limit {
                 LimitDecision::Refused
             } else {
                 *used = used.saturating_add(1);
@@ -348,7 +366,7 @@ impl RateLimiter {
         if self.counts.len() >= MAX_TRACKED_CLIENTS {
             return LimitDecision::Refused;
         }
-        self.counts.insert(key.to_string(), (window, 1));
+        self.counts.insert(key, (window, 1));
         LimitDecision::Allowed
     }
 
@@ -538,20 +556,44 @@ mod tests {
         assert_eq!(csp.1, "default-src 'none'; frame-ancestors 'none'");
     }
 
+    fn client(n: u32) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::from(0x0A00_0000 + n))
+    }
+
+    #[test]
+    fn one_ipv6_site_cannot_fill_the_rate_limiter() {
+        let mut limiter = RateLimiter::new(2, 60);
+        let of = |site: u16, subnet: u16| {
+            IpAddr::V6(std::net::Ipv6Addr::new(
+                0x2001, 0xdb8, site, subnet, 0, 0, 0, 1,
+            ))
+        };
+        let served = (0..=u16::MAX)
+            .filter(|n| limiter.check(of(0xcafe, *n), 0) != LimitDecision::Refused)
+            .count();
+        assert_eq!(served as u32, 2 * SITE_FACTOR);
+        assert_eq!(limiter.tracked_keys(), served + 1);
+        assert_eq!(limiter.check(of(0xbeef, 0), 0), LimitDecision::Allowed);
+        assert_eq!(limiter.check(client(0), 0), LimitDecision::Allowed);
+    }
+
     #[test]
     fn the_rate_limiter_counts_per_key_and_resets_with_the_window() {
         let mut limiter = RateLimiter::new(2, 60);
-        assert_eq!(limiter.check("a", 0), LimitDecision::Allowed);
-        assert_eq!(limiter.check("a", 10), LimitDecision::AllowedWithinWindow);
-        assert_eq!(limiter.check("a", 20), LimitDecision::Refused);
+        assert_eq!(limiter.check(client(100001), 0), LimitDecision::Allowed);
+        assert_eq!(
+            limiter.check(client(100001), 10),
+            LimitDecision::AllowedWithinWindow
+        );
+        assert_eq!(limiter.check(client(100001), 20), LimitDecision::Refused);
         // Another key is unaffected: one reader cannot spend another's budget.
-        assert_eq!(limiter.check("b", 20), LimitDecision::Allowed);
+        assert_eq!(limiter.check(client(100002), 20), LimitDecision::Allowed);
         // A new window resets the count and forgets the keys of the window
         // that closed: `b` was last seen in window 0.
-        assert_eq!(limiter.check("a", 60), LimitDecision::Allowed);
+        assert_eq!(limiter.check(client(100001), 60), LimitDecision::Allowed);
         assert_eq!(limiter.tracked_keys(), 1);
         // A later window forgets `a` too: the only key left is the new one.
-        assert_eq!(limiter.check("c", 120), LimitDecision::Allowed);
+        assert_eq!(limiter.check(client(100003), 120), LimitDecision::Allowed);
         assert_eq!(limiter.tracked_keys(), 1);
     }
 
@@ -567,7 +609,7 @@ mod tests {
         let mut limiter = RateLimiter::new(2, 60);
         let mut refused = 0usize;
         for i in 0..70_000u32 {
-            if limiter.check(&format!("client-{i}"), 0) == LimitDecision::Refused {
+            if limiter.check(client(i), 0) == LimitDecision::Refused {
                 refused += 1;
             }
         }
@@ -583,7 +625,7 @@ mod tests {
         );
         // A client already in the table keeps its own budget.
         assert_eq!(
-            limiter.check("client-0", 1),
+            limiter.check(client(0), 1),
             LimitDecision::AllowedWithinWindow
         );
     }
@@ -593,10 +635,10 @@ mod tests {
     fn the_rate_limiter_forgets_closed_windows_by_itself() {
         let mut limiter = RateLimiter::new(2, 60);
         for i in 0..1_000u32 {
-            let _ = limiter.check(&format!("client-{i}"), 0);
+            let _ = limiter.check(client(i), 0);
         }
         assert_eq!(limiter.tracked_keys(), 1_000);
-        let _ = limiter.check("later", 60);
+        let _ = limiter.check(client(100004), 60);
         assert_eq!(
             limiter.tracked_keys(),
             1,
@@ -609,9 +651,9 @@ mod tests {
     fn a_full_rate_limiter_admits_new_clients_once_the_window_rolls() {
         let mut limiter = RateLimiter::new(2, 60);
         for i in 0..70_000u32 {
-            let _ = limiter.check(&format!("client-{i}"), 0);
+            let _ = limiter.check(client(i), 0);
         }
-        assert_eq!(limiter.check("fresh", 60), LimitDecision::Allowed);
+        assert_eq!(limiter.check(client(100005), 60), LimitDecision::Allowed);
     }
 
     #[test]
@@ -647,7 +689,7 @@ mod tests {
         }
 
         let mut zero = RateLimiter::new(0, 60);
-        assert_eq!(zero.check("client-a", 0), LimitDecision::Refused);
+        assert_eq!(zero.check(client(0), 0), LimitDecision::Refused);
         assert_eq!(zero.tracked_keys(), 0);
     }
 

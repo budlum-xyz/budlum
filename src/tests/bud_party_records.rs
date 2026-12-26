@@ -13,7 +13,7 @@ use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType};
 use crate::execution::executor::Executor;
-use crate::socialfi::nft_folders::derive_bud_nft_id;
+use crate::socialfi::derive_bud_nft_id;
 use crate::socialfi::{NftMeta, NftMintData};
 use crate::validators::{ValidatorClass, ValidatorRegistration};
 
@@ -295,13 +295,47 @@ fn each_party_binds_one_nft_to_a_confirmed_record() {
     // Leaving takes the party's confirmation and its NFT off the record.
     bud(&mut state, 1, BudTx::LeavePartyRecord { record: key }).unwrap();
     assert!(state.bud.party_nft(&derive_bud_nft_id(first)).is_none());
-    assert!(state.bud.party_nft(&derive_bud_nft_id(theirs)).is_some());
+    // The record every party confirmed outlives its confirmation window for
+    // the others: one party cannot take it from them.
+    let past = state.bud.params().party_pending_epochs() + 2;
+    assert!(past < 1_000);
+    step_to(&mut state, past);
+    assert_eq!(
+        state.bud.party_nft(&derive_bud_nft_id(theirs)),
+        Some((key, addr(2)))
+    );
     bud(&mut state, 2, BudTx::LeavePartyRecord { record: key }).unwrap();
     assert!(
         state.bud.party_record(&key).is_none(),
         "no confirmation is left"
     );
     assert!(state.bud.party_nft(&derive_bud_nft_id(theirs)).is_none());
+}
+
+/// Naming somebody as a party takes none of its room: only what an account
+/// confirmed counts against its limit.
+#[test]
+fn a_record_written_over_somebody_takes_none_of_its_room() {
+    let mut state = state_with(&[1, 2, 3], &[4]);
+    let mut params = *state.bud.params();
+    params.party.max_records_per_account = 1;
+    state.bud.set_params(params);
+    register(&mut state, 1, &[1, 2], 1_000).unwrap();
+    // The registrar is at its limit, the party it named is not.
+    assert!(register(&mut state, 1, &[1, 3], 1_000).is_err());
+    let own = register(&mut state, 2, &[2, 3], 1_000).unwrap();
+    confirm(&mut state, 3, own).unwrap();
+    // Confirming counts as registering does.
+    let more = {
+        let mut params = *state.bud.params();
+        params.party.max_records_per_account = 2;
+        state.bud.set_params(params);
+        register(&mut state, 1, &[1, 3], 1_000).unwrap()
+    };
+    params.party.max_records_per_account = 1;
+    state.bud.set_params(params);
+    let refused = confirm(&mut state, 3, more).unwrap_err();
+    assert!(refused.contains("as many records"), "{refused}");
 }
 
 #[test]
@@ -498,7 +532,7 @@ fn sealed_object(state: &mut AccountState, owner: u8, content: &[u8]) -> [u8; 32
 fn a_promoted_nft_moves_from_the_record_to_the_object() {
     use crate::bud::lineage::{verify_chain, TransitionKind};
     let mut state = state_with(&[1, 2], &[5]);
-    state.bud = crate::bud::registry::BudRegistry::with_full_custodians(4);
+    state.bud = crate::bud::registry::BudRegistry::with_full_custodians(4).into();
     let key = confirmed_pair(&mut state, 1_000);
     let id = mint(&mut state, 1, key).unwrap();
     bind(&mut state, 1, id, key).unwrap();

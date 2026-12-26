@@ -41,14 +41,19 @@
 //! from `--password-file` or `BUD_WALLET_PASSWORD`, never from the command
 //! line. `keygen` creates it owner-only. The file also holds the device's
 //! leaf counter: every grant records its leaf there before it is signed, so
-//! a restart never signs twice with one leaf. A device signs at most as many
-//! grants as its hash key has leaves; the faucet then refuses to sign and
-//! the operator adds a fresh device to the account.
+//! a restart never signs twice with one leaf. A device signs 1024 grants;
+//! before its hash key is spent the faucet lists the next device of the
+//! account and moves the key file to it (`wallet::handover`). Back the key
+//! file up after `keygen` for its entropy, never to put an older copy back.
+//!
+//! A signed grant stays in the state file until the chain counted its nonce,
+//! and is sent again meanwhile: a lost answer or a node that restarted costs
+//! no grant and does not stop the faucet.
 
 use budlum_core::core::address::Address;
 use budlum_core::core::chain_config::Network;
 use budlum_core::core::transaction::{Transaction, TransactionType};
-use budlum_core::wallet::SigningKey;
+use budlum_core::wallet::handover::{ListedDevices, ServiceKey};
 use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -86,6 +91,13 @@ const REQUEST_WINDOW_SECS: u64 = 60;
 const MAX_TRACKED_KEYS: usize = 200_000;
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const CHALLENGE_LIFETIME_SECS: u64 = 120;
+/// Signed transactions that may wait for the chain at once. New requests are
+/// refused above it: the node or the faucet's balance needs the operator.
+const MAX_WAITING: usize = 16;
+/// How often the faucet looks at its waiting transactions and its device.
+const UPKEEP_EVERY: Duration = Duration::from_secs(15);
+/// How long a transaction may wait before it is sent again.
+const SEND_AGAIN_AFTER_SECS: u64 = 60;
 
 #[derive(Parser, Debug)]
 #[command(name = "budlum-faucet", about = "Testnet BUD faucet")]
@@ -128,6 +140,11 @@ enum Command {
         /// Persistent allowances; keep on durable storage, never delete on restart.
         #[arg(long)]
         state_file: PathBuf,
+        /// Go on with a state file that is lost or older than the chain. What
+        /// it forgot counts as today's whole daily cap, so grants start again
+        /// after 00:00 UTC.
+        #[arg(long)]
+        after_restore: bool,
         /// Address the faucet's HTTP endpoint binds.
         #[arg(long, default_value = "127.0.0.1:18600")]
         listen: String,
@@ -204,7 +221,7 @@ impl Refusal {
 }
 
 /// The cooldown and cap bookkeeping, separate from I/O so it can be tested.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Ledger {
     by_address: BTreeMap<Address, u64>,
     #[serde(with = "budlum_core::core::map_keys")]
@@ -217,6 +234,9 @@ struct Ledger {
 
 impl Ledger {
     /// Refuse the request if a limit stands in the way; change nothing.
+    ///
+    /// The IP cooldown is per site ([`budlum_core::rpc::site_bucket_key`]): a
+    /// free IPv6 tunnel holds 65,536 `/64`s, enough for the whole daily cap.
     fn check(
         &mut self,
         policy: &Policy,
@@ -224,7 +244,7 @@ impl Ledger {
         ip: IpAddr,
         now: u64,
     ) -> Result<(), Refusal> {
-        let quota_ip = budlum_core::rpc::rate_limit_bucket_key(ip);
+        let quota_ip = budlum_core::rpc::site_bucket_key(ip);
         self.roll_day(now);
         self.forget_expired(policy, now);
         if let Some(last) = self.by_address.get(to) {
@@ -254,7 +274,7 @@ impl Ledger {
 
     /// Reserve an allowance before submission, even if the RPC response is lost.
     fn record(&mut self, policy: &Policy, to: Address, ip: IpAddr, now: u64) {
-        let quota_ip = budlum_core::rpc::rate_limit_bucket_key(ip);
+        let quota_ip = budlum_core::rpc::site_bucket_key(ip);
         self.roll_day(now);
         self.by_address.insert(to, now);
         self.by_ip.insert(quota_ip, now);
@@ -284,6 +304,16 @@ struct StoredState {
     faucet_address: Address,
     ledger: Ledger,
     next_nonce: u64,
+    /// The signed transactions the chain has not counted yet, by nonce.
+    #[serde(default)]
+    waiting: BTreeMap<u64, Waiting>,
+}
+
+/// A signed transaction and when it was last sent.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Waiting {
+    tx: Transaction,
+    sent_at: u64,
 }
 
 impl StoredState {
@@ -315,7 +345,17 @@ impl StoredState {
             faucet_address,
             ledger: Ledger::default(),
             next_nonce: 0,
+            waiting: BTreeMap::new(),
         }
+    }
+
+    /// Go on from `chain_nonce` with a state that does not know every
+    /// transaction the chain counted. Today's cap counts as spent.
+    fn after_restore(&mut self, policy: &Policy, chain_nonce: u64, now: u64) {
+        self.next_nonce = chain_nonce;
+        self.waiting.clear();
+        self.ledger.day = now / SECONDS_PER_DAY;
+        self.ledger.sent_today = policy.daily_cap;
     }
 
     fn load(
@@ -338,7 +378,7 @@ impl StoredState {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if chain_nonce != 0 {
-                    return Err("faucet state is missing for an account with previous transactions; restore the original state instead of resetting limits".into());
+                    return Err("faucet state is missing for an account with previous transactions; restore the original state, or pass --after-restore to go on tomorrow with fresh limits".into());
                 }
                 let state = Self::new(chain_id, faucet_address);
                 state.save(path)?;
@@ -348,14 +388,31 @@ impl StoredState {
         }
     }
 
-    fn verify_chain_nonce(&self, chain_nonce: u64) -> Result<(), String> {
-        if self.next_nonce != chain_nonce {
+    /// Forget the transactions the chain counted up to `chain_nonce`.
+    ///
+    /// # Errors
+    ///
+    /// A nonce this state does not explain: a transaction the faucet did not
+    /// sign, or one that is missing from the state file.
+    fn confirm(&mut self, chain_nonce: u64) -> Result<(), String> {
+        self.waiting.retain(|nonce, _| *nonce >= chain_nonce);
+        let known = u64::try_from(self.waiting.len()).unwrap_or(u64::MAX);
+        if self.next_nonce.checked_sub(chain_nonce) != Some(known) {
             return Err(format!(
-                "faucet state next nonce {} differs from the confirmed chain nonce {chain_nonce}; wait for a pending submission or investigate other uses of the funding key before restarting",
+                "the chain counts {chain_nonce} transactions of the faucet account, the faucet signed {} and holds {known} of them unconfirmed; use the newest state file and no other program with the funding key, or pass --after-restore",
                 self.next_nonce
             ));
         }
         Ok(())
+    }
+
+    /// The transactions to send again at `now`.
+    fn overdue(&self, now: u64) -> Vec<u64> {
+        self.waiting
+            .iter()
+            .filter(|(_, waiting)| now.saturating_sub(waiting.sent_at) >= SEND_AGAIN_AFTER_SECS)
+            .map(|(nonce, _)| *nonce)
+            .collect()
     }
 
     fn save(&self, path: &Path) -> Result<(), String> {
@@ -414,6 +471,12 @@ struct Challenge {
     token: [u8; 16],
     expires_at: u64,
     difficulty_bits: u8,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Read a node RPC answer that is a decimal or `0x` hex number.
@@ -501,7 +564,8 @@ impl Node {
 
 struct Faucet {
     node: Node,
-    key: SigningKey,
+    /// Locked after `state`, never before it.
+    key: Mutex<ServiceKey>,
     address: Address,
     chain_id: u64,
     policy: Policy,
@@ -518,12 +582,11 @@ struct Faucet {
     state_file: PathBuf,
     /// Hold an exclusive process lock across the entire serving lifetime.
     _state_lock: std::fs::File,
-    /// Stop on a failed write or an ambiguous submission until reconciled.
-    halted: std::sync::atomic::AtomicBool,
 }
 
 impl Faucet {
     async fn limit_requests(&self, ip: IpAddr, now: u64) -> Result<(), String> {
+        let ip = budlum_core::rpc::site_bucket_key(ip);
         let mut window = self.request_window.lock().await;
         if window.len() >= MAX_TRACKED_KEYS {
             window.retain(|_, (start, _)| now.saturating_sub(*start) < REQUEST_WINDOW_SECS);
@@ -622,109 +685,209 @@ impl Faucet {
         to: Address,
         ip: IpAddr,
     ) -> Result<serde_json::Value, (StatusCode, String)> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let now = unix_now();
         let mut state = self.state.lock().await;
-        if self.halted.load(std::sync::atomic::Ordering::Acquire) {
+        let chain_nonce = self
+            .chain_nonce()
+            .await
+            .map_err(|e| upstream_failure("bud_getNonce", &e))?;
+        state.confirm(chain_nonce).map_err(|e| {
+            eprintln!("budlum-faucet: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the faucet's record does not match the chain".to_string(),
+            )
+        })?;
+        if state.waiting.len() >= MAX_WAITING {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
-                "faucet is halted; reconcile the last submission or state write".into(),
+                "earlier grants still wait for the chain; retry later".into(),
             ));
         }
         state
             .ledger
             .check(&self.policy, &to, ip, now)
             .map_err(|refusal| (StatusCode::TOO_MANY_REQUESTS, refusal.message()))?;
-
-        let chain_nonce = self
-            .node
-            .call("bud_getNonce", serde_json::json!([self.address.to_hex()]))
-            .await
-            .and_then(|v| rpc_u64(&v, "bud_getNonce"))
-            .map_err(|e| upstream_failure("bud_getNonce", &e))?;
-        let nonce = chain_nonce.max(state.next_nonce);
         let mut tx = Transaction::new_with_chain_id(
             self.address,
             to,
             self.policy.amount,
             0,
-            nonce,
+            state.next_nonce,
             Vec::new(),
             self.chain_id,
             TransactionType::Transfer,
         );
         let fee = self
-            .node
-            .call("bud_estimateGas", serde_json::json!([tx]))
+            .fee_of(&tx)
             .await
-            .and_then(|v| rpc_u64(&v, "bud_estimateGas"))
             .map_err(|e| upstream_failure("bud_estimateGas", &e))?;
         tx.fee = fee;
         tx.max_fee = fee;
         // The key file records the leaf before the signature exists, so a
-        // refusal here (a spent device or an unwritable key file) sends
-        // nothing and charges nothing.
-        self.key.sign(&mut tx).map_err(|e| {
+        // refusal here (an unwritable key file) sends nothing and charges
+        // nothing.
+        self.key.lock().await.sign(&mut tx).map_err(|e| {
             eprintln!("budlum-faucet: signing refused: {e}");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "the faucet cannot sign: its device key is spent or its key file is not writable"
+                "the faucet cannot sign: its key file is not writable or its device key is spent"
                     .to_string(),
             )
         })?;
-        // The node can accept a transfer and then lose the reply. Charge the
-        // cooldown and daily allowance before sending, so an ambiguous RPC
-        // timeout cannot yield unaccounted grants. Definite RPC refusals also
-        // consume the allowance; this is safer than assuming no transfer ran.
+        let nonce = tx.nonce;
+        let hash = tx.hash.clone();
+        // The allowance, the nonce and the signed transfer are on disk before
+        // the node sees it. Whatever happens to the answer, this recipient's
+        // transfer is the only one that ever carries the nonce.
+        let before = state.ledger.clone();
         state.ledger.record(&self.policy, to, ip, now);
-        // The nonce is reserved too: an accepted transaction may lose its RPC
-        // reply. Never reuse that nonce for a different recipient on restart.
-        state.next_nonce = nonce.saturating_add(1);
-        if let Err(e) = state.save(&self.state_file) {
-            self.halted
-                .store(true, std::sync::atomic::Ordering::Release);
+        if let Err(e) = self.note(&mut state, tx.clone(), now) {
+            state.ledger = before;
             eprintln!("budlum-faucet: {e}");
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "faucet state is not writable".into(),
             ));
         }
-        let hash = self
-            .node
-            .call("bud_sendRawTransaction", serde_json::json!([tx]))
-            .await
-            .map_err(|e| {
-                // The upstream text can carry the node's URL and diagnostics,
-                // and this body is served to anonymous callers.
-                eprintln!("budlum-faucet: bud_sendRawTransaction failed: {e}");
-                // Whether the node accepted the transfer is unknown. Stop all
-                // subsequent grants until the reserved nonce is reconciled.
-                self.halted
-                    .store(true, std::sync::atomic::Ordering::Release);
-                (
-                    StatusCode::BAD_GATEWAY,
-                    "submission failed or its reply was lost; the allowance is reserved"
-                        .to_string(),
-                )
-            })?;
+        self.send(&tx).await.map_err(|e| {
+            // The upstream text can carry the node's URL and diagnostics, and
+            // this body is served to anonymous callers.
+            eprintln!("budlum-faucet: grant {hash} waits: {e}");
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("the node has not acknowledged the grant yet; the faucet sends {hash} again until the chain has it"),
+            )
+        })?;
         state.ledger.grants_total = state.ledger.grants_total.saturating_add(1);
+        // What the last write holds already keeps every limit; only the
+        // counter of acknowledged grants would be behind.
         if let Err(e) = state.save(&self.state_file) {
-            self.halted
-                .store(true, std::sync::atomic::Ordering::Release);
             eprintln!("budlum-faucet: {e}");
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "submission accepted, but faucet state is not writable".into(),
-            ));
         }
         Ok(serde_json::json!({
             "to": format!("0x{}", to.to_hex()),
             "amount_atoms": self.policy.amount,
             "fee_atoms": fee,
             "nonce": nonce,
-            "tx_hash": hash,
+            "tx_hash": format!("0x{hash}"),
         }))
+    }
+
+    async fn chain_nonce(&self) -> Result<u64, String> {
+        let answer = self
+            .node
+            .call("bud_getNonce", serde_json::json!([self.address.to_hex()]))
+            .await?;
+        rpc_u64(&answer, "bud_getNonce")
+    }
+
+    async fn fee_of(&self, tx: &Transaction) -> Result<u64, String> {
+        let answer = self
+            .node
+            .call("bud_estimateGas", serde_json::json!([tx]))
+            .await?;
+        rpc_u64(&answer, "bud_estimateGas")
+    }
+
+    async fn send(&self, tx: &Transaction) -> Result<(), String> {
+        self.node
+            .call("bud_sendRawTransaction", serde_json::json!([tx]))
+            .await
+            .map(|_| ())
+    }
+
+    /// Write the signed `tx` into the state file as the account's next
+    /// transaction. On a failed write the state is as it was.
+    fn note(&self, state: &mut StoredState, tx: Transaction, now: u64) -> Result<(), String> {
+        let nonce = tx.nonce;
+        let next = nonce.checked_add(1).ok_or("nonce overflow")?;
+        state.waiting.insert(nonce, Waiting { tx, sent_at: now });
+        state.next_nonce = next;
+        state.save(&self.state_file).inspect_err(|_| {
+            state.waiting.remove(&nonce);
+            state.next_nonce = nonce;
+        })
+    }
+
+    /// Send what still waits again and take the device's handover on.
+    async fn upkeep(&self, now: u64) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        state.confirm(self.chain_nonce().await?)?;
+        self.send_again(&mut state, now).await?;
+        self.hand_over(&mut state, now).await
+    }
+
+    /// Send every overdue transaction again, unchanged as long as its fee
+    /// pays. Once the fee rose, that transaction and the ones after it are
+    /// signed again: the chain takes a device's leaves in rising order only.
+    async fn send_again(&self, state: &mut StoredState, now: u64) -> Result<(), String> {
+        let mut dearer = false;
+        for nonce in state.overdue(now) {
+            let Some(waiting) = state.waiting.get(&nonce) else {
+                continue;
+            };
+            let mut tx = waiting.tx.clone();
+            let fee = self.fee_of(&tx).await?;
+            dearer |= fee > tx.fee;
+            if dearer {
+                tx.fee = fee.max(tx.fee.saturating_add(1));
+                tx.max_fee = tx.fee;
+                self.key.lock().await.sign(&mut tx)?;
+            }
+            state.waiting.insert(
+                nonce,
+                Waiting {
+                    tx: tx.clone(),
+                    sent_at: now,
+                },
+            );
+            state.save(&self.state_file)?;
+            // The node refuses a transaction it still holds. Any other
+            // refusal comes back at the next round.
+            if let Err(e) = self.send(&tx).await {
+                eprintln!("budlum-faucet: {} (nonce {nonce}) waits: {e}", tx.hash);
+            }
+        }
+        Ok(())
+    }
+
+    /// Send the policy change the device's handover needs next, if any.
+    async fn hand_over(&self, state: &mut StoredState, now: u64) -> Result<(), String> {
+        let mut key = self.key.lock().await;
+        if !key.handover_due()? || state.waiting.len() >= MAX_WAITING {
+            return Ok(());
+        }
+        let policy = self
+            .node
+            .call(
+                "bud_getAuthPolicy",
+                serde_json::json!([format!("0x{}", self.address.to_hex())]),
+            )
+            .await?;
+        let Some(change) = key.handover(&ListedDevices::from_json(&policy)?, self.chain_id)? else {
+            return Ok(());
+        };
+        let mut tx = Transaction::new_with_chain_id(
+            self.address,
+            Address::zero(),
+            0,
+            0,
+            state.next_nonce,
+            Vec::new(),
+            self.chain_id,
+            change,
+        );
+        tx.fee = self.fee_of(&tx).await?;
+        tx.max_fee = tx.fee;
+        key.sign(&mut tx)?;
+        drop(key);
+        self.note(state, tx.clone(), now)?;
+        eprintln!(
+            "budlum-faucet: the device key is nearly spent; its handover goes on with {}",
+            tx.hash
+        );
+        self.send(&tx).await
     }
 
     async fn health(&self) -> serde_json::Value {
@@ -736,7 +899,8 @@ impl Faucet {
             "cooldown_secs": self.policy.cooldown_secs,
             "daily_cap_atoms": self.policy.daily_cap,
             "sent_today_atoms": state.ledger.sent_today,
-            "accepting_requests": !self.halted.load(std::sync::atomic::Ordering::Acquire),
+            "waiting_transactions": state.waiting.len(),
+            "accepting_requests": state.waiting.len() < MAX_WAITING,
         })
     }
 
@@ -820,9 +984,7 @@ async fn handle(
         Ok(ip) => ip,
         Err(message) => return Ok(error_response(StatusCode::BAD_REQUEST, message)),
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = unix_now();
     if let Err(message) = faucet.limit_requests(ip, now).await {
         return Ok(error_response(StatusCode::TOO_MANY_REQUESTS, &message));
     }
@@ -963,22 +1125,21 @@ fn keygen(out: &str, password_file: Option<&Path>) -> Result<(), String> {
 }
 
 /// Open the faucet's key file: owner-only, sealed with a password.
-fn open_key(key_file: &str, password_file: Option<&Path>) -> Result<SigningKey, String> {
+fn open_key(key_file: &str, password_file: Option<&Path>) -> Result<ServiceKey, String> {
     check_key_file(key_file)?;
-    budlum_core::wallet::open_key_file(Path::new(key_file), password_file)
+    ServiceKey::open(Path::new(key_file), password_file)
 }
 
 async fn serve(
     rpc_url: String,
-    key: SigningKey,
+    key: ServiceKey,
     state_file: PathBuf,
+    after_restore: bool,
     listen: &str,
     policy: Policy,
-    trusted_proxies: Vec<IpAddr>,
-    allow_direct: bool,
+    identity: http_support::ClientIdentity,
 ) -> Result<(), String> {
     budlum_core::crypto::tls::install_default_provider();
-    let identity = http_support::ClientIdentity::new(allow_direct, trusted_proxies)?;
     let address = key.address();
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -1019,11 +1180,31 @@ async fn serve(
         .call("bud_getNonce", serde_json::json!([address.to_hex()]))
         .await
         .and_then(|v| rpc_u64(&v, "bud_getNonce"))?;
-    let stored = StoredState::load(&state_file, chain_id, address, chain_nonce)?;
-    stored.verify_chain_nonce(chain_nonce)?;
+    let listed = node
+        .call(
+            "bud_getAuthPolicy",
+            serde_json::json!([format!("0x{}", address.to_hex())]),
+        )
+        .await?;
+    key.catch_up(&ListedDevices::from_json(&listed)?)?;
+    // With --after-restore a missing file starts like one that knows nothing.
+    let loaded_at = if after_restore && !state_file.exists() {
+        0
+    } else {
+        chain_nonce
+    };
+    let mut stored = StoredState::load(&state_file, chain_id, address, loaded_at)?;
+    if let Err(e) = stored.confirm(chain_nonce) {
+        if !after_restore {
+            return Err(e);
+        }
+        stored.after_restore(&policy, chain_nonce, unix_now());
+        stored.save(&state_file)?;
+        eprintln!("budlum-faucet: {e}; grants start again after 00:00 UTC");
+    }
     let faucet = Arc::new(Faucet {
         node,
-        key,
+        key: Mutex::new(key),
         address,
         chain_id,
         policy,
@@ -1034,7 +1215,17 @@ async fn serve(
         state: Mutex::new(stored),
         state_file,
         _state_lock: state_lock,
-        halted: std::sync::atomic::AtomicBool::new(false),
+    });
+    tokio::spawn({
+        let faucet = faucet.clone();
+        async move {
+            loop {
+                tokio::time::sleep(UPKEEP_EVERY).await;
+                if let Err(e) = faucet.upkeep(unix_now()).await {
+                    eprintln!("budlum-faucet: {e}");
+                }
+            }
+        }
     });
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -1044,7 +1235,7 @@ async fn serve(
         address.to_hex(),
         policy.amount
     );
-    let connections = Arc::new(Semaphore::new(http_support::MAX_CONNECTIONS));
+    let connections = faucet.identity.connections();
     /// The peer address as one log token. The address is the one part of a
     /// connection a remote host chooses the shape of, so the line breaks that
     /// would forge a second log entry - and any other control character - are
@@ -1063,10 +1254,12 @@ async fn serve(
             Ok(accepted) => accepted,
             Err(e) => {
                 eprintln!("budlum-faucet: accept failed: {e}");
+                // Out of descriptors, accept fails at once: wait for one.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             }
         };
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
+        let Some(permit) = connections.try_acquire(peer.ip()) else {
             // Drop excess sockets without spawning another task.
             continue;
         };
@@ -1111,6 +1304,7 @@ fn main() -> ExitCode {
             key_file,
             password_file,
             state_file,
+            after_restore,
             listen,
             amount_bud,
             cooldown_secs,
@@ -1119,6 +1313,7 @@ fn main() -> ExitCode {
             allow_direct,
         } => Policy::from_bud(amount_bud, cooldown_secs, daily_cap_bud).and_then(|policy| {
             let key = open_key(&key_file, password_file.as_deref())?;
+            let identity = http_support::ClientIdentity::new(allow_direct, trusted_proxies)?;
             tokio::runtime::Runtime::new()
                 .map_err(|e| format!("tokio runtime: {e}"))
                 .and_then(|runtime| {
@@ -1126,10 +1321,10 @@ fn main() -> ExitCode {
                         rpc_url,
                         key,
                         state_file,
+                        after_restore,
                         &listen,
                         policy,
-                        trusted_proxies,
-                        allow_direct,
+                        identity,
                     ))
                 })
         }),
@@ -1154,6 +1349,24 @@ mod tests {
     use budlum_core::core::chain_config::Network;
     use std::net::IpAddr;
 
+    /// The faucet must not be a cheap way to fill the domain table: one grant
+    /// covers one registration's bond, but the whole table costs more than
+    /// two days of everything the faucet hands out.
+    #[test]
+    fn filling_the_domain_table_takes_more_than_two_days_of_the_faucet() {
+        use budlum_core::domain::registry::{MAX_REGISTERED_DOMAINS, MIN_DOMAIN_OPERATOR_BOND};
+        use budlum_core::tokenomics::bud;
+        let grant = bud(DEFAULT_AMOUNT_BUD);
+        assert!(MIN_DOMAIN_OPERATOR_BOND < grant, "one grant pays one bond");
+        let table = u128::from(MIN_DOMAIN_OPERATOR_BOND)
+            * u128::try_from(MAX_REGISTERED_DOMAINS).expect("fits");
+        let two_days = 2 * u128::from(bud(DEFAULT_DAILY_CAP_BUD));
+        assert!(
+            table > two_days,
+            "table {table} vs two faucet days {two_days}"
+        );
+    }
+
     fn policy() -> Policy {
         Policy::from_bud(
             DEFAULT_AMOUNT_BUD,
@@ -1167,34 +1380,196 @@ mod tests {
         IpAddr::from([203, 0, 113, last])
     }
 
-    #[tokio::test]
-    async fn faucet_pow_difficulty_adjusts_and_replay_is_refused() {
+    /// A faucet with a sealed key file in `dir` that funds from the node at
+    /// `url`.
+    #[cfg(unix)]
+    fn faucet_on(dir: &std::path::Path, url: String) -> Faucet {
         budlum_core::crypto::tls::install_default_provider();
-        let dir = tempfile::tempdir().unwrap();
-        let state_file = dir.path().join("faucet-state.json");
-        let key = budlum_core::wallet::SigningKey::from_entropy(&[5u8; 32]).unwrap();
-        let mut state = StoredState::new(Network::Testnet.chain_id().value(), key.address());
-        state.ledger.day = 1;
-        state.ledger.sent_today = policy().amount * 100;
-        let faucet = Faucet {
+        let (key_file, password) = sealed_key(dir);
+        let key = super::open_key(&key_file, Some(&password)).unwrap();
+        let chain_id = Network::Testnet.chain_id().value();
+        let address = key.address();
+        let state_file = dir.join("faucet-state.json");
+        Faucet {
             node: Node {
-                url: String::new(),
+                url,
                 api_key: None,
                 http: reqwest::Client::new(),
             },
-            address: key.address(),
-            key,
-            chain_id: Network::Testnet.chain_id().value(),
+            address,
+            key: tokio::sync::Mutex::new(key),
+            chain_id,
             policy: policy(),
             identity: super::http_support::ClientIdentity::new(true, vec![]).unwrap(),
             grant_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             request_window: tokio::sync::Mutex::new(Default::default()),
             challenges: tokio::sync::Mutex::new(Default::default()),
-            state: tokio::sync::Mutex::new(state),
+            state: tokio::sync::Mutex::new(StoredState::new(chain_id, address)),
+            _state_lock: StoredState::lock(&state_file).unwrap(),
             state_file,
-            _state_lock: StoredState::lock(&dir.path().join("faucet-state.json")).unwrap(),
-            halted: std::sync::atomic::AtomicBool::new(false),
-        };
+        }
+    }
+
+    /// What the test node saw and how it answers.
+    #[derive(Default)]
+    struct NodeState {
+        nonce: u64,
+        fee: u64,
+        /// Answer a sent transaction with an error although it arrived.
+        lose_answers: bool,
+        sent: Vec<budlum_core::core::transaction::Transaction>,
+    }
+
+    type SharedNode = std::sync::Arc<std::sync::Mutex<NodeState>>;
+
+    async fn node() -> (String, SharedNode, jsonrpsee::server::ServerHandle) {
+        use jsonrpsee::types::ErrorObjectOwned;
+        let server = jsonrpsee::server::ServerBuilder::default()
+            .build("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let state = SharedNode::default();
+        state.lock().unwrap().fee = 10;
+        let mut module = jsonrpsee::RpcModule::new(state.clone());
+        module
+            .register_method("bud_getNonce", |_, node, _| {
+                format!("0x{:x}", node.lock().unwrap().nonce)
+            })
+            .unwrap();
+        module
+            .register_method("bud_estimateGas", |_, node, _| {
+                format!("0x{:x}", node.lock().unwrap().fee)
+            })
+            .unwrap();
+        module
+            .register_method("bud_getAuthPolicy", |_, _, _| serde_json::Value::Null)
+            .unwrap();
+        module
+            .register_method("bud_sendRawTransaction", |params, node, _| {
+                let mut node = node.lock().unwrap();
+                node.sent.push(params.one()?);
+                if node.lose_answers {
+                    return Err(ErrorObjectOwned::owned(-32_000, "lost", None::<()>));
+                }
+                Ok::<_, ErrorObjectOwned>("0xaccepted")
+            })
+            .unwrap();
+        (url, state, server.start(module))
+    }
+
+    /// One lost answer must neither stop the faucet nor lose the grant, and
+    /// a restart in the meantime goes on with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_grant_whose_answer_was_lost_is_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, node, server) = node().await;
+        let faucet = faucet_on(dir.path(), url);
+        let to = |n: u8| Address::from([n; 32]);
+        node.lock().unwrap().lose_answers = true;
+        let (status, message) = faucet.grant(to(1), ip(1)).await.unwrap_err();
+        assert_eq!(status, hyper::StatusCode::BAD_GATEWAY);
+        assert!(message.contains("sends"), "{message}");
+        node.lock().unwrap().lose_answers = false;
+        // The next recipient gets the next nonce, not the unanswered one.
+        let receipt = faucet.grant(to(2), ip(2)).await.unwrap();
+        assert_eq!(receipt["nonce"], 1);
+        super::faucet_client::check_receipt(&receipt, &to(2))
+            .expect("the client takes what the faucet answers");
+        assert!(super::faucet_client::check_receipt(&receipt, &to(1)).is_err());
+
+        let now = super::unix_now();
+        faucet.upkeep(now).await.unwrap();
+        assert_eq!(node.lock().unwrap().sent.len(), 2, "nothing is overdue yet");
+        let later = now + 2 * super::SEND_AGAIN_AFTER_SECS;
+        faucet.upkeep(later).await.unwrap();
+        {
+            let node = node.lock().unwrap();
+            let hashes: Vec<&String> = node.sent.iter().map(|tx| &tx.hash).collect();
+            assert_eq!(node.sent.len(), 4);
+            assert_eq!(hashes[0], hashes[2], "the same bytes, no second leaf");
+            assert_eq!(hashes[1], hashes[3]);
+        }
+
+        // A restart with both unconfirmed is explained by the state file; a
+        // chain that counts more than the faucet signed is not.
+        let mut restored =
+            StoredState::load(&faucet.state_file, faucet.chain_id, faucet.address, 0).unwrap();
+        assert!(restored.confirm(0).is_ok());
+        assert_eq!(restored.waiting.len(), 2);
+        assert!(restored.confirm(3).is_err());
+
+        // The fee rose: both are signed again, in the order of their nonces,
+        // so the first does not spend a leaf above the second one's.
+        node.lock().unwrap().fee = 25;
+        faucet
+            .upkeep(later + super::SEND_AGAIN_AFTER_SECS)
+            .await
+            .unwrap();
+        {
+            let node = node.lock().unwrap();
+            let again: Vec<(u64, u64, Address, u32)> = node.sent[4..]
+                .iter()
+                .map(|tx| {
+                    // The BUDL signature ends the witness and names its leaf
+                    // first, little endian.
+                    let w = tx.signature.as_deref().unwrap();
+                    let sig =
+                        &w[w.len() - budlum_core::wallet::WALLET_DEVICE_ROW.signature_len()..];
+                    let leaf = u32::from_le_bytes(sig[..4].try_into().unwrap());
+                    (tx.nonce, tx.fee, tx.to, leaf)
+                })
+                .collect();
+            assert_eq!(again, [(0, 25, to(1), 2), (1, 25, to(2), 3)]);
+        }
+
+        node.lock().unwrap().nonce = 2;
+        faucet.upkeep(later * 2).await.unwrap();
+        assert_eq!(node.lock().unwrap().sent.len(), 6);
+        assert!(faucet.state.lock().await.waiting.is_empty());
+        server.stop().unwrap();
+    }
+
+    /// 1024 grants spend a device. The faucet lists the next one before that.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_faucet_lists_its_next_device_before_the_last_leaf() {
+        use budlum_core::core::transaction::TransactionType;
+        let dir = tempfile::tempdir().unwrap();
+        let (url, node, server) = node().await;
+        let faucet = faucet_on(dir.path(), url);
+        let now = super::unix_now();
+        faucet.upkeep(now).await.unwrap();
+        assert!(node.lock().unwrap().sent.is_empty());
+        let key_file = dir.path().join("faucet.key");
+        let mut file = budlum_core::wallet::KeyFile::read(&key_file).unwrap();
+        file.next_leaf = 1_000;
+        file.replace(&key_file).unwrap();
+        faucet.upkeep(now).await.unwrap();
+        faucet.upkeep(now).await.unwrap();
+        {
+            let node = node.lock().unwrap();
+            assert_eq!(node.sent.len(), 1, "one change at a time");
+            assert!(matches!(
+                node.sent[0].tx_type,
+                TransactionType::AuthPolicy(_)
+            ));
+        }
+        // A grant made while it lands takes the nonce after it.
+        let receipt = faucet.grant(Address::from([3; 32]), ip(3)).await.unwrap();
+        assert_eq!(receipt["nonce"], 1);
+        server.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn faucet_pow_difficulty_adjusts_and_replay_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut faucet = faucet_on(dir.path(), String::new());
+        let state = faucet.state.get_mut();
+        state.ledger.day = 1;
+        state.ledger.sent_today = policy().amount * 100;
         let to = Address::from([9u8; 32]);
         let now = super::SECONDS_PER_DAY + 1;
         let challenge = faucet.issue_challenge(ip(1), to, now).await.unwrap();
@@ -1262,9 +1637,23 @@ mod tests {
         state.save(&path).unwrap();
         let mut restored = StoredState::load(&path, chain, address, 4).unwrap();
         assert_eq!(restored.next_nonce, 4);
-        assert!(restored.verify_chain_nonce(4).is_ok());
-        assert!(restored.verify_chain_nonce(3).is_err());
-        assert!(restored.verify_chain_nonce(5).is_err());
+        assert!(restored.confirm(4).is_ok());
+        assert!(restored.confirm(3).is_err());
+        assert!(restored.confirm(5).is_err());
+        // An operator who restored an older file goes on, a day later.
+        let now = 3 * super::SECONDS_PER_DAY + 5;
+        let mut late = StoredState::load(&path, chain, address, 9).unwrap();
+        late.after_restore(&policy(), 9, now);
+        assert!(late.confirm(9).is_ok());
+        let fresh = Address::from([6u8; 32]);
+        assert_eq!(
+            late.ledger.check(&policy(), &fresh, ip(6), now),
+            Err(Refusal::DailyCap)
+        );
+        assert!(late
+            .ledger
+            .check(&policy(), &fresh, ip(6), now + super::SECONDS_PER_DAY)
+            .is_ok());
         assert_eq!(restored.ledger.grants_total, 1);
         assert_eq!(restored.ledger.sent_today, policy().amount);
         assert!(matches!(
@@ -1507,7 +1896,7 @@ mod tests {
         assert!(rpc_u64(&serde_json::json!(42), "x").is_err());
     }
 
-    /// The faucet signs a policy (V9) transfer the node's own verifier
+    /// The faucet signs a policy (`TxV10`) transfer the node's own verifier
     /// accepts, from the address its key file names, and records the spent
     /// leaf in the key file before the signature exists.
     #[cfg(unix)]
@@ -1531,7 +1920,7 @@ mod tests {
         key.sign(&mut tx).unwrap();
         assert_eq!(
             tx.signature_version,
-            budlum_core::core::transaction::SIGNATURE_VERSION_V9
+            budlum_core::core::transaction::SIGNATURE_VERSION_V10
         );
         assert_eq!(tx.from, key.address());
         assert!(tx.verify_in(&budlum_core::crypto::scheme::SchemeStatusRegistry::genesis()));
@@ -1541,8 +1930,14 @@ mod tests {
         let mut second = tx.clone();
         second.nonce = 1;
         reopened.sign(&mut second).unwrap();
-        let (_, first_leaf) = tx.policy_witness().unwrap();
-        let (_, second_leaf) = second.policy_witness().unwrap();
+        // The device signature ends the witness; its first four bytes are
+        // the leaf, little endian.
+        let leaf_of = |t: &budlum_core::core::transaction::Transaction| {
+            let w = t.signature.as_deref().unwrap();
+            let sig = &w[w.len() - budlum_core::wallet::WALLET_DEVICE_ROW.signature_len()..];
+            u32::from_le_bytes(sig[..4].try_into().unwrap())
+        };
+        let (first_leaf, second_leaf) = (leaf_of(&tx), leaf_of(&second));
         assert_ne!(first_leaf, second_leaf, "a restart never reuses a leaf");
     }
 
@@ -1573,6 +1968,13 @@ mod tests {
             ),
             "rotating lower 64 interface bits inside the same IPv6 /64 subnet must hit IpCooldown"
         );
+
+        // Another /64 of the same site, which one customer is handed whole:
+        let v6_three: IpAddr = "2001:db8:abcd:13::1".parse().expect("ipv6 3");
+        assert!(matches!(
+            ledger.check(&p, &a2, v6_three, day1 + 1),
+            Err(Refusal::IpCooldown { .. })
+        ));
 
         // IPv4 198.51.100.9 and IPv4-mapped IPv6 ::ffff:198.51.100.9 must share one quota slot:
         let v4: IpAddr = "198.51.100.9".parse().expect("v4");

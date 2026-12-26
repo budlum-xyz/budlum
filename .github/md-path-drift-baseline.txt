@@ -11,23 +11,12 @@
 #   * relay_report.json / relayer-pending.json / validator-record.json / golden.json: run-time state.
 budzero/docs/development.md: scripts/check_docs_links.py
 crates/budl/SECURITY-ARGUMENT.md: tools/budl_checksum_domination_exact.py
-crates/budlum-explorer/browser/README.md: check-patchfail.sh
 docs/ARCHITECTURE.md: budlum.toml
-docs/ARCHITECTURE.md: xtask/gates/src/gates/regeneration.rs
 docs/DOMAIN_ADAPTER_GUIDE.md: golden.json
-docs/EXECUTION.md: src/execution/coordinator/worker_manager.rs
 docs/FSF_ADAPTATION_PLAN.md: BUDLUM_IMPORT_BOUNDARY.md
 docs/FSF_ADAPTATION_PLAN.md: tools/fsf_project_fit.py
 docs/OPERATIONS.md: relayer-pending.json
-docs/SECURITY.md: scripts/check-kani.sh
 docs/VALIDATOR_GUIDE.md: validator-record.json
-docs/pq/AUDIT_SCOPE.md: regen_health.rs
-docs/pq/AUDIT_SCOPE.md: regen_mempool.rs
-docs/pq/AUDIT_SCOPE.md: regeneration_stage.rs
-docs/pq/CLAIMS.md: STATUS.md
-docs/pq/README.md: DECISIONS.md
-docs/pq/README.md: INVENTORY.md
-docs/pq/README.md: STATUS.md
 ops/BACKUP_AND_RESTORE.md: relayer-pending.json
 tests/vectors/pq/README.md: ML-DSA-keyGen-FIPS204/internalProjection.json
 tests/vectors/pq/README.md: ML-DSA-sigGen-FIPS204/internalProjection.json

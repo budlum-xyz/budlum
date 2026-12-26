@@ -10,26 +10,26 @@
 
 use crate::core::hash::{calculate_hash_bytes, hash_fields_bytes, presence_tagged};
 use crate::execution::coordinator::{UelReceipt, UelReceiptStatus};
-use budlum_uel_abi::{BlockContext, EeCall, EeId, EeLog, EeOutcome, OutcomeStatus};
+use budlum_uel_abi::{BlockContext, EeId, EeLog, OutcomeStatus};
 use serde::{Deserialize, Serialize};
 
 /// Canonical `UER-1` wire format version.
-pub const UER_VERSION_V1: u8 = 1;
+pub(crate) const UER_VERSION_V1: u8 = 1;
 
 /// Maximum Merkle proof depth (`2^32` receipts per batch ceiling).
-pub const MAX_UER_MERKLE_DEPTH: usize = 32;
+const MAX_UER_MERKLE_DEPTH: usize = 32;
 
 /// Domain tag for hashing a single [`UniversalExecutionReceipt`] into its 32-byte `receipt_id`.
-pub const UER_RECEIPT_DOMAIN: &[u8] = b"BDLM_UER_RECEIPT_V1";
+const UER_RECEIPT_DOMAIN: &[u8] = b"BDLM_UER_RECEIPT_V1";
 
 /// Domain tag for leaf nodes in a `UER-1` batch Merkle tree.
-pub const UER_LEAF_DOMAIN: &[u8] = b"BDLM_UER_LEAF_V1";
+const UER_LEAF_DOMAIN: &[u8] = b"BDLM_UER_LEAF_V1";
 
 /// Domain tag for binary interior nodes in a `UER-1` batch Merkle tree.
-pub const UER_NODE_DOMAIN: &[u8] = b"BDLM_UER_NODE_V1";
+const UER_NODE_DOMAIN: &[u8] = b"BDLM_UER_NODE_V1";
 
 /// Domain tag for promoting an unpaired trailing node at a level without duplicating it.
-pub const UER_ODD_PROMOTE_DOMAIN: &[u8] = b"BDLM_UER_ODD_PROMOTE_V1";
+const UER_ODD_PROMOTE_DOMAIN: &[u8] = b"BDLM_UER_ODD_PROMOTE_V1";
 
 /// Deterministic status normalized across all `Budlum` execution environments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +114,7 @@ pub enum UerError {
         /// Batch length.
         len: usize,
     },
-    /// Merkle proof exceeds [`MAX_UER_MERKLE_DEPTH`] or disagrees with `total_leaves` geometry.
+    /// Merkle proof exceeds `MAX_UER_MERKLE_DEPTH` or disagrees with `total_leaves` geometry.
     MalformedProofGeometry(&'static str),
     /// Recomputed Merkle root does not match the expected batch commitment.
     RootMismatch,
@@ -176,10 +176,8 @@ pub struct UniversalExecutionReceipt {
 }
 
 /// Fold ordered `(EeId, EeLog)` entries into a deterministic 32-byte commitment.
-///
-/// Convenience: shared by coordinator receipt conversion and direct EE receipt builders.
 #[must_use]
-pub fn compute_uer_logs_commitment(logs: &[(EeId, EeLog)]) -> [u8; 32] {
+pub(crate) fn compute_uer_logs_commitment(logs: &[(EeId, EeLog)]) -> [u8; 32] {
     let count_le = u64::try_from(logs.len()).unwrap_or(u64::MAX).to_le_bytes();
     let mut acc = hash_fields_bytes(&[UER_RECEIPT_DOMAIN, b"logs_init", &count_le]);
     for (ee, log) in logs {
@@ -232,39 +230,6 @@ impl UniversalExecutionReceipt {
             output_digest: calculate_hash_bytes(&receipt.output),
             contract_address: receipt.contract_address.map(|a| *a.as_bytes()),
             logs_commitment: compute_uer_logs_commitment(&receipt.logs),
-            post_execution_root,
-            zk_trace_commitment,
-        }
-    }
-
-    /// Builds a `UER-1` receipt directly from an EE worker [`EeOutcome`] and emitted logs.
-    ///
-    /// WIRING: invoked by `BudZeroEe` receipt projection for proof-bound execution traces.
-    #[must_use]
-    pub fn from_ee_outcome(
-        ctx: &BlockContext,
-        call: &EeCall,
-        tx_index: u32,
-        outcome: &EeOutcome,
-        logs: &[(EeId, EeLog)],
-        post_execution_root: [u8; 32],
-        zk_trace_commitment: Option<[u8; 32]>,
-    ) -> Self {
-        Self {
-            version: UER_VERSION_V1,
-            chain_id: ctx.chain_id,
-            block_height: ctx.height,
-            tx_index,
-            tx_hash: call.tx_hash,
-            origin_ee: call.target.ee.0,
-            status: UerStatus::from(outcome.status),
-            gas_used_bgu: outcome.gas_used,
-            burned_attos: 0,
-            security_pool_attos: 0,
-            proposer_tip_attos: 0,
-            output_digest: calculate_hash_bytes(&outcome.output),
-            contract_address: None,
-            logs_commitment: compute_uer_logs_commitment(logs),
             post_execution_root,
             zk_trace_commitment,
         }
@@ -326,12 +291,10 @@ impl UniversalExecutionReceipt {
 
     /// Validates receipt schema invariants before commitment or proof verification.
     ///
-    /// Convenience: exposed for RPC/SDK callers validating untrusted decoded receipts.
-    ///
     /// # Errors
     ///
     /// Returns [`UerError::UnsupportedVersion`] if `version != UER_VERSION_V1`.
-    pub const fn validate_schema(&self) -> Result<(), UerError> {
+    const fn validate_schema(&self) -> Result<(), UerError> {
         if self.version != UER_VERSION_V1 {
             return Err(UerError::UnsupportedVersion(self.version));
         }

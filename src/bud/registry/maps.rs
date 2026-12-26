@@ -455,7 +455,7 @@ impl BudRegistry {
             extend,
         } = admitted;
         let fee_record = FeeRecord::from_rule(&record);
-        let endowment = ObjectEndowment::new(fee_record, split_storage_fee(fees.storage));
+        let endowment = ObjectEndowment::new(fee_record, self.split_fee(fees.storage));
         let due = epoch.saturating_add(self.params.placement.seed_lag_epochs);
         self.tombstones.remove(&key);
         self.insert_object(
@@ -465,7 +465,7 @@ impl BudRegistry {
                 owner,
                 references: BTreeSet::new(),
                 expires_at,
-                custody: Custody::new(due),
+                custody: Custody::new(due, self.bounds()),
                 endowment,
                 custody_confirmed: false,
             },
@@ -583,6 +583,16 @@ impl BudRegistry {
             .filter(|(_, d)| self.maps.contains_key(*d))
             .all(|(base, d)| self.maps.get(d).is_some_and(|e| e.bases.contains(base)));
         maps_ok && parts_ok && deps_ok
+    }
+
+    /// Whether every object still has what it stands on.
+    #[must_use]
+    #[cfg(test)]
+    pub fn every_base_lives(&self) -> bool {
+        self.objects
+            .keys()
+            .flat_map(|key| self.bases_of(key))
+            .all(|base| self.objects.contains_key(&base))
     }
 
     /// The map field of `record` for `bases`.
@@ -777,6 +787,53 @@ mod tests {
         assert!(register(&mut r2, 1, map_record(8, &only, 1_800), &only, &[], 50).is_err());
     }
 
+    /// The rebase rule writes no other bytes under a map, so an owner cannot
+    /// take a base from under its own map either.
+    #[test]
+    fn an_owner_keeps_what_its_own_map_stands_on_under_either_rule() {
+        for mode in [RetireMode::Handover, RetireMode::Rebase] {
+            let mut r = BudRegistry::with_full_custodians(4);
+            let mut params = *r.params();
+            params.reference.retire_mode = mode;
+            r.set_params(params);
+            let own = vec![base(&mut r, 1, 1, 500)];
+            let map = register(&mut r, 1, map_record(3, &own, 900), &own, &[], 400).unwrap();
+            let epoch = r.epoch;
+            assert_eq!(
+                r.delete_object(&own[0], &addr(1), epoch),
+                Err(RegistryError::HasDependents)
+            );
+            for epoch in epoch + 1..epoch + 6 {
+                r.begin_epoch(epoch, [7; 32], [7; 32], r.directory.clone());
+            }
+            assert!(r.object(&own[0]).is_some() && r.map(&map).is_some());
+            assert!(r.map_edges_agree());
+        }
+    }
+
+    #[test]
+    fn neither_a_map_nor_its_base_is_replaced() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let bases = vec![base(&mut r, 1, 1, 500)];
+        let map = register(&mut r, 1, map_record(3, &bases, 900), &bases, &[], 400).unwrap();
+        let schemes = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        let chain = crate::core::transaction::DEFAULT_CHAIN_ID;
+        let root = r.state_root();
+        for old in [bases[0], map] {
+            let mut other = r.object(&old).unwrap().record.clone();
+            other.commitment = [0x5A; 32];
+            let keys = std::collections::BTreeMap::new();
+            let context = (chain, r.epoch, &keys, &schemes);
+            assert_eq!(
+                r.replace_object((addr(10), 10_000), &old, other, &[], context),
+                Err(RegistryError::BadBase(
+                    "a map and what it stands on are never replaced"
+                ))
+            );
+        }
+        assert_eq!(r.state_root(), root);
+    }
+
     #[test]
     fn a_fourth_level_of_maps_is_refused() {
         let mut r = BudRegistry::with_full_custodians(4);
@@ -840,7 +897,7 @@ mod tests {
             gained_a > 0 && gained_b > 0,
             "each foreign base receives its part"
         );
-        let paid = split_storage_fee(fees.reference_share / 2).endowment_share;
+        let paid = fees.reference_share / 2;
         assert!(gained_a.min(gained_b) >= paid, "the share is split evenly");
         assert_eq!(
             before(&r, &own),

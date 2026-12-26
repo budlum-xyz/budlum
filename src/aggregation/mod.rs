@@ -34,6 +34,7 @@ pub mod fees;
 pub mod frame;
 pub mod fraud;
 pub mod hash;
+pub mod leaf_proof;
 pub mod merkle;
 #[cfg(any(test, feature = "agg-native-backend"))]
 pub mod native;
@@ -41,8 +42,10 @@ pub mod node;
 pub mod object;
 pub mod params;
 pub mod pool;
+pub mod pow_chain;
 pub mod programs;
 pub mod schemes;
+pub mod stamp;
 pub mod stark;
 pub mod universal_light_proof;
 

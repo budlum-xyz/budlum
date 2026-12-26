@@ -1,3 +1,4 @@
+use crate::chain::block_selection::{RefusalAllowance, Selection, REFUSAL_TIME};
 use crate::chain::finality::{
     FinalityAggregator, FinalityCert, Precommit, Prevote, ValidatorEntry, ValidatorSetSnapshot,
     BLS_VOTE_SIGNATURE_BYTES, MAX_CHECKPOINT_HASH_LEN,
@@ -8,7 +9,7 @@ use crate::consensus::global_block::GlobalBlockHeader;
 use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::consensus::pos::SlashingEvidence;
 use crate::consensus::ConsensusEngine;
-use crate::core::account::{AccountState, GENESIS_BALANCE};
+use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::block::Block;
 use crate::core::chain_config::Network;
@@ -19,8 +20,10 @@ use crate::cross_domain::{BridgeState, CrossDomainMessageRegistry};
 #[cfg(test)]
 use crate::cross_domain::{DomainEvent, MerkleProof};
 #[cfg(test)]
+use crate::domain::DomainCommitment;
+use crate::domain::DomainId;
+#[cfg(test)]
 use crate::domain::{ConsensusDomain, FinalityProof, Hash32};
-use crate::domain::{DomainCommitment, DomainId, DomainPluginRegistry};
 use crate::execution::executor::Executor;
 use crate::mempool::pool::Mempool;
 use crate::persistence::db::Storage;
@@ -47,7 +50,7 @@ pub const FINALITY_DEPTH: usize = 50;
 /// One owner for the bound: `new_with_genesis` trims the set it loads from
 /// Disk, and `record_validator_snapshot` trims as it grows. Two literals
 /// Would let a reload keep more than the live path is willing to hold.
-pub const MAX_VALIDATOR_SNAPSHOTS: usize = 100;
+pub(crate) const MAX_VALIDATOR_SNAPSHOTS: usize = 100;
 /// Upper bound of the slashing evidence pool. The pool is copied into the next
 /// block, so it must stay small.
 /// How long an alarm stays in the ledger.
@@ -55,6 +58,9 @@ pub const MAX_VALIDATOR_SNAPSHOTS: usize = 100;
 /// to bound state retention.
 const ALARM_RETENTION_BLOCKS: u64 = 100_000;
 const MAX_PENDING_SLASHING_EVIDENCE: usize = 64;
+
+/// How many slashing reports one block carries.
+const MAX_SLASHING_REPORTS_PER_BLOCK: usize = 64;
 #[cfg(test)]
 pub const EPOCH_LENGTH: u64 = 10;
 
@@ -99,6 +105,10 @@ const MAX_EARLY_FINALITY_VOTES: usize = 64;
 
 type ValidatorCacheRow = (Address, u64, Vec<u8>, Vec<u8>, Vec<u8>);
 type CurrentEpochValidatorKey = (u64, u64, Vec<ValidatorCacheRow>);
+/// This type is exposed for readers of the `deep_lock_bridges` field that carry it.
+///
+/// A deep lock height and the digest of the bridge message signed there.
+pub type DeepLockBridgeKey = (u64, [u8; 32]);
 
 /// Domain tag for deriving the Budlum domain id of a Garden.
 #[cfg(test)]
@@ -114,6 +124,20 @@ fn leading<const N: usize>(digest: &Hash32) -> [u8; N] {
         *dst = *src;
     }
     out
+}
+
+/// The last checkpoint of `epoch`: the block that commits the lane sets of
+/// the next one. `None` for an epoch without a checkpoint of its own.
+fn last_checkpoint_of_epoch(
+    params: &crate::consensus::ldf::params::LdfParams,
+    epoch: u64,
+) -> Option<u64> {
+    let end = epoch.checked_add(1)?.checked_mul(params.epoch_blocks())?;
+    let last = end.checked_sub(1)?;
+    let checkpoint = last - last.checked_rem(params.checkpoint_blocks)?;
+    params
+        .is_epoch_last_checkpoint(checkpoint)
+        .then_some(checkpoint)
 }
 
 /// The Budlum domain id under which a Garden registers.
@@ -149,10 +173,62 @@ pub(crate) const fn is_garden_domain_id(id: DomainId) -> bool {
 /// Gathered domain commitments a node holds for its next block at most.
 const MAX_PENDING_CARRIAGE: usize = 64;
 
+/// How many transactions `bud_txPrecheck` executes between two blocks. Each
+/// run copies the state and pays nothing; past the limit, or past
+/// [`REFUSAL_TIME`] of runs, the answer says that nothing was executed.
+const MAX_DRY_RUNS_PER_BLOCK: u32 = 64;
+
+/// What the next block would say to a transaction.
+#[derive(Debug, PartialEq, Eq)]
+enum DryRun {
+    /// Nothing was executed.
+    Skipped,
+    Taken,
+    Refused(String),
+}
+
+/// What is still open about the transactions of a block when it is applied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransactionCheck {
+    /// Everything: a block from outside. Signature, nonce, balance, fee and
+    /// type, each on the state the transaction runs on.
+    Full,
+    /// That each hashes to its id: this node checked the block before and
+    /// pruned the witnesses itself.
+    PrunedWitness,
+    /// Nothing: this node chose the transactions, or holds the block in its
+    /// chain.
+    Held,
+}
+
+/// What a producer took out of the pool for one block.
+struct SelectedTransactions {
+    transactions: Vec<Transaction>,
+    /// The state after them.
+    state: AccountState,
+    /// Whether the transactions of the block frame are among them.
+    frame_taken: bool,
+    /// The transactions the state refused, by hash, with the reason.
+    refused: BTreeMap<String, String>,
+}
+
+/// What the validation of a candidate chain ended in.
+struct ReplayedFork {
+    /// The state its last block committed.
+    state: AccountState,
+    /// The checkpoint subject of every checkpoint block that was replayed,
+    /// each derived from the state that block committed.
+    subjects: Vec<crate::consensus::ldf::certificate::CheckpointSubject>,
+    /// The validator set of every epoch the replay went through.
+    sets: BTreeMap<u64, ValidatorSetSnapshot>,
+}
+
 pub struct Blockchain {
     pub chain: Vec<Block>,
     pub consensus: Arc<dyn ConsensusEngine>,
     pub mempool: Mempool,
+    /// The dry runs since the block at this height ([`MAX_DRY_RUNS_PER_BLOCK`]).
+    dry_runs: (usize, u32, std::time::Duration),
     pub storage: Option<Storage>,
     pub state: AccountState,
     pub chain_id: u64,
@@ -175,9 +251,14 @@ pub struct Blockchain {
     pub ldf_subjects: BTreeMap<u64, crate::consensus::ldf::certificate::CheckpointSubject>,
     /// The LDF rounds in progress, by checkpoint height.
     pub ldf_rounds: BTreeMap<u64, crate::consensus::ldf::aggregate::LdfRound>,
-    /// Heights this node signed a lane attestation for, with the subject it
-    /// signed: a one-time key never signs a second subject at one height.
-    pub ldf_signed: BTreeMap<u64, [u8; 32]>,
+    /// This node's own checkpoint attestations, by height and lane. A
+    /// one-time key signs a checkpoint once: a vote that goes out again
+    /// carries the signature kept here, and a second subject is never signed
+    /// at a height that holds one.
+    pub ldf_signed: BTreeMap<
+        (u64, crate::consensus::ldf::sig::Lane),
+        crate::consensus::ldf::aggregate::LdfAttestation,
+    >,
     /// Verified lane B locks over recent blocks, by the height they cover:
     /// the next producer carries the one over its parent.
     pub pending_block_locks: BTreeMap<u64, crate::consensus::ldf::lock::BlockLock>,
@@ -187,6 +268,9 @@ pub struct Blockchain {
     /// When this node first tried to lock each height, in milliseconds: the
     /// lock leader of rank `k` waits `k × lock_rank_timeout_ms` from here.
     pub lock_wait_started: BTreeMap<u64, u128>,
+    /// The hash of the tip and when this node first saw it as its tip: the
+    /// local clock of the fallback proposer.
+    pub(crate) tip_first_seen: Option<(String, u128)>,
     /// Two locks by one leader for one height and round, seen on gossip and
     /// verified, waiting to go on chain as evidence.
     pub pending_lock_equivocations: Vec<crate::consensus::ldf::lock::LockEquivocation>,
@@ -198,9 +282,10 @@ pub struct Blockchain {
     /// (from gossip) for its next block: the proposer carries them itself,
     /// as signed settlement transactions, with no relayer in between.
     pub pending_carriage: Vec<crate::domain::VerifiedDomainCommitment>,
-    /// Bridge signatures gathered for the pending deep lock, by height and
-    /// member: the previous deep lock's committee signing the hand-over.
-    pub deep_lock_bridges: BTreeMap<u64, BTreeMap<[u8; 32], Vec<u8>>>,
+    /// Bridge signatures gathered for the pending deep lock, by bridge
+    /// message and member: the previous deep lock's committee signing the
+    /// hand-over.
+    pub deep_lock_bridges: BTreeMap<DeepLockBridgeKey, BTreeMap<[u8; 32], Vec<u8>>>,
     /// The deep lock heights this node already submitted a record for.
     pub deep_locks_submitted: BTreeSet<u64>,
     pub validator_snapshots: BTreeMap<u64, ValidatorSetSnapshot>,
@@ -216,6 +301,9 @@ pub struct Blockchain {
     /// This bounds entries, not only distinct checkpoint-height buckets.
     pub max_pending_certs: usize,
     pub global_headers: Vec<GlobalBlockHeader>,
+    /// The checkpoint state, the lane sets and the set changes this node
+    /// proves to clients that run no node.
+    pub client_proofs: crate::chain::client_proofs::ClientProofs,
     /// The state root opening of the checkpoint block behind each archived
     /// header, by global height: node-local proof material for
     /// `bud_getGlobalHeaderProof`.
@@ -232,7 +320,6 @@ pub struct Blockchain {
             crate::domain::Hash32,
         ),
     >,
-    pub plugin_registry: DomainPluginRegistry,
     /// Durable alarm & quarantine ledger. Node-local and persisted
     /// through the storage layer; deliberately not folded into the state root
     /// (see `registry/quarantine_ledger.rs`).
@@ -286,6 +373,9 @@ pub struct Blockchain {
     /// Rolling post-end-of-block state checkpoints so candidate-chain validation
     /// replays from the nearest ancestor anchor rather than genesis (CWE-400).
     reorg_anchors: Vec<(usize, String, AccountState)>,
+    /// The states the last blocks below the tip committed, oldest first
+    /// ([`Self::keep_parent_state`]).
+    parent_states: std::collections::VecDeque<(usize, String, AccountState)>,
     /// Bounded node-local cache of Merkle-verified B.U.D. symbol items,
     /// kept outside consensus `AccountState` and mirrored to `storage` when
     /// persistent.
@@ -293,16 +383,24 @@ pub struct Blockchain {
     /// Epoch index at which persisted `sled` `BUD_SYM:` keys were last swept
     /// for expired unconfirmed objects lacking tombstones.
     last_bud_disk_prune_epoch: u64,
+    /// The height through which the blocks of `chain` are headers only, in
+    /// memory and in the store. `0` on a node that never pruned.
+    bodies_pruned_through: u64,
 }
 
 /// Heights one finality event looks at for witness pruning: finality
 /// advances by one checkpoint interval at a time, which this covers.
 const WITNESS_PRUNE_WINDOW: u64 = 1024;
 
-/// How many epochs before its lane A era ends a validator is told to hand
-/// over to the next era's key. The handover takes effect at an epoch boundary
-/// once that boundary is LDF-final, so the notice leaves room for both.
-const LANE_A_HANDOVER_NOTICE_EPOCHS: u64 = 4;
+/// This node's turn to propose a fallback block.
+struct FallbackDuty {
+    /// The work-lane member that proposes.
+    leader: [u8; 32],
+    /// Its place in the lock order of the height.
+    rank: u8,
+    /// The block's time: now.
+    timestamp: u128,
+}
 
 impl Blockchain {
     pub fn with_metrics(mut self, metrics: Arc<crate::core::metrics::Metrics>) -> Self {
@@ -371,6 +469,104 @@ impl Blockchain {
         }
     }
 
+    /// LDF health for the scrape: how far the head runs past the last lane
+    /// B lock, checkpoints without a certificate, provisional blocks, fallback
+    /// blocks and skipped leader rounds over the last [`RECENT_BLOCKS`] blocks,
+    /// the echo domains still attesting, and this node's lane B leaf counter.
+    ///
+    /// [`RECENT_BLOCKS`]: crate::core::metrics::RECENT_BLOCKS
+    fn emit_ldf_metrics(&self, m: &crate::core::metrics::Metrics, head_height: u64) {
+        use crate::consensus::ldf::lock::LaneFlags;
+        let ldf = &self.state.settlement.ldf;
+        let to_gauge = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        // A chain without a lane B has no locks to fall behind.
+        let locked = if ldf.committee.is_empty() {
+            head_height
+        } else {
+            ldf.last_locked_height().unwrap_or(0)
+        };
+        m.lock_lag_blocks
+            .set(to_gauge(head_height.saturating_sub(locked)));
+        m.checkpoints_without_quorum
+            .set(to_gauge(ldf.checkpoints_without_quorum));
+        // The block nonce is the leader round only under PoS; another
+        // engine's nonce (a PoW nonce) says nothing about missed slots.
+        let rounds_in_nonce = self.consensus.consensus_type() == "PoS";
+        let recent = self
+            .chain
+            .iter()
+            .rev()
+            .take(crate::core::metrics::RECENT_BLOCKS);
+        let (mut provisional, mut fallback, mut skipped) = (0u64, 0u64, 0u64);
+        for block in recent {
+            provisional += u64::from(block.lane_flags.has(LaneFlags::PROVISIONAL));
+            fallback += u64::from(block.is_fallback());
+            if rounds_in_nonce {
+                skipped = skipped.saturating_add(block.nonce);
+            }
+        }
+        m.provisional_blocks_recent.set(to_gauge(provisional));
+        m.fallback_blocks_recent.set(to_gauge(fallback));
+        m.skipped_leader_rounds_recent.set(to_gauge(skipped));
+        // The record keeps an echo until newer ones push it out, and when no
+        // domain echoes any more nothing does. An echo as old as the hub
+        // would refuse a new one says nothing about the domain today.
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        let stale_after = params
+            .echo_stale_checkpoints
+            .saturating_mul(params.checkpoint_blocks);
+        let oldest = ldf.final_height.saturating_sub(stale_after);
+        let domains: std::collections::BTreeSet<u32> = ldf
+            .echoes
+            .range((oldest, 0)..)
+            .map(|((_, domain), _)| *domain)
+            .collect();
+        m.echo_domains_in_window
+            .set(to_gauge(u64::try_from(domains.len()).unwrap_or(u64::MAX)));
+        m.validator_suspended
+            .set(i64::from(self.own_validator_suspended()));
+        let (spare, held) =
+            crate::consensus::ldf::lane_tx::lane_margin(&self.state, self.chain_id, head_height);
+        m.lane_spare_members.set(spare);
+        m.lane_held_seats.set(held);
+        let links = self
+            .own_hcle()
+            .and_then(|chains| chains.links_left(self.state.epoch_index));
+        m.lane_a_hcle_links_left
+            .set(links.map_or(-1, |left| i64::try_from(left).unwrap_or(i64::MAX)));
+        let (left, total) = self.consensus.lane_b_leaves().unwrap_or((0, 0));
+        m.lane_b_leaves_left.set(i64::from(left));
+        m.lane_b_leaves_total.set(i64::from(total));
+        let lane = &self.state.settlement.work_lane;
+        let member = self.consensus.lane_b_member();
+        let ahead = member
+            .and_then(|member| lane.next_keys.get(&member))
+            .map_or(0, Vec::len);
+        m.lane_b_eras_ahead
+            .set(i64::try_from(ahead).unwrap_or(i64::MAX));
+        let links = member
+            .and_then(|member| lane.members.get(&member))
+            .and_then(|seat| self.consensus.lane_b_hcle_links(&seat.hcle_commitment))
+            .unwrap_or(0);
+        m.lane_b_hcle_links_left
+            .set(i64::try_from(links).unwrap_or(i64::MAX));
+    }
+
+    /// Export the finalized checkpoint: its height and the leading 52 bits
+    /// of its block hash. The hash commits the state root, so nodes that
+    /// export one height and two prefixes hold two finalized states. A
+    /// Prometheus sample is a double and carries 52 bits exactly.
+    fn emit_finalized_checkpoint(&self, m: &crate::core::metrics::Metrics) {
+        let prefix = self
+            .finalized_hash
+            .get(..13)
+            .and_then(|digits| i64::from_str_radix(digits, 16).ok())
+            .unwrap_or_default();
+        m.finalized_hash_prefix.set(prefix);
+        m.finalized_height
+            .set(i64::try_from(self.finalized_height).unwrap_or(i64::MAX));
+    }
+
     pub(crate) fn emit_chain_metrics(&self) {
         if let Some(ref m) = self.metrics {
             let height = self.chain.len() as i64;
@@ -390,7 +586,7 @@ impl Blockchain {
                 .set(i64::try_from(fee_params.app_fee_share_ppm).unwrap_or(i64::MAX));
             m.bridge_relayer_fee_ppm
                 .set(i64::try_from(fee_params.bridge_relayer_fee_ppm).unwrap_or(i64::MAX));
-            m.finalized_height.set(self.finalized_height as i64);
+            self.emit_finalized_checkpoint(m);
             m.active_validators.set(
                 i64::try_from(
                     self.state
@@ -454,6 +650,7 @@ impl Blockchain {
                 .set(i64::try_from(lag / checkpoint).unwrap_or(i64::MAX));
             let stalled = self.recovery_tracker.is_stalled() || lag >= checkpoint.saturating_mul(8);
             m.finality_stalled.set(i64::from(stalled));
+            self.emit_ldf_metrics(m, head_height);
             self.emit_bud_metrics(m);
             m.mempool_size.set(self.mempool.len() as i64);
             // Exported alongside the count because the count does not bound
@@ -464,6 +661,12 @@ impl Blockchain {
             // from `mempool_size` alone.
             m.mempool_sender_count
                 .set(i64::try_from(self.mempool.sender_count()).unwrap_or(i64::MAX));
+            // The pool counts from its own start; the series catch up with it.
+            let (evicted, expired) = self.mempool.dropped();
+            m.mempool_evictions
+                .inc_by(evicted.saturating_sub(m.mempool_evictions.get()));
+            m.mempool_expired
+                .inc_by(expired.saturating_sub(m.mempool_expired.get()));
             // Locked bridge inventory: sum of transfer amounts still in
             // `BridgeStatus::Locked`. Minted/unlocked transfers drop out.
             m.bridge_amount_locked.set(
@@ -482,21 +685,7 @@ impl Blockchain {
             // B15: the two gauges kept beside the row count.
             let epoch = self.state.epoch_index;
             m.bns_names_in_grace.set(
-                i64::try_from(
-                    self.state
-                        .bns_registry
-                        .names()
-                        .values()
-                        .filter(|rec| {
-                            epoch >= rec.expires_at
-                                && epoch
-                                    < rec
-                                        .expires_at
-                                        .saturating_add(crate::bns::BnsRegistry::GRACE_PERIOD)
-                        })
-                        .count(),
-                )
-                .unwrap_or(i64::MAX),
+                i64::try_from(self.state.bns_registry.names_in_grace(epoch)).unwrap_or(i64::MAX),
             );
             m.bns_open_offers.set(
                 i64::try_from(
@@ -599,6 +788,8 @@ impl Blockchain {
                 i64::try_from(self.state.registry.delegation_unbonding_count()).unwrap_or(i64::MAX),
             );
             if let Some(ref store) = self.storage {
+                m.storage_lost_blocks
+                    .set(i64::try_from(store.lost_blocks()).unwrap_or(i64::MAX));
                 if let Ok(bytes) = store.size_on_disk() {
                     m.storage_db_size_bytes
                         .set(i64::try_from(bytes).unwrap_or(i64::MAX));
@@ -699,27 +890,18 @@ impl Blockchain {
         }
     }
 
-    pub fn emit_tx_processed(&self, count: u64) {
+    pub(crate) fn emit_tx_processed(&self, count: u64) {
         if let Some(ref m) = self.metrics {
             m.transactions_processed.inc_by(count);
         }
     }
 
-    pub fn emit_reorg(&self) {
+    /// Count a reorg that replaced `depth` blocks.
+    fn emit_reorg(&self, depth: usize) {
         if let Some(ref m) = self.metrics {
             m.reorgs_total.inc();
-        }
-    }
-
-    pub fn emit_mempool_eviction(&self) {
-        if let Some(ref m) = self.metrics {
-            m.mempool_evictions.inc();
-        }
-    }
-
-    pub fn emit_mempool_cleanup(&self) {
-        if let Some(ref m) = self.metrics {
-            m.mempool_expired_cleanups.inc();
+            m.reorged_blocks_total
+                .inc_by(u64::try_from(depth).unwrap_or(u64::MAX));
         }
     }
 
@@ -740,14 +922,6 @@ impl Blockchain {
             .ok_or_else(|| format!("block position {position} has no valid replay prefix"))
     }
 
-    fn snapshot_trusted_signers_from_state(state: &AccountState) -> Vec<[u8; 32]> {
-        state
-            .validators
-            .keys()
-            .map(|address| *address.as_bytes())
-            .collect()
-    }
-
     /// Signers currently eligible for the zero-fee duty lane.
     ///
     /// Test seam over [`AccountState::duty_lane_signers_for_chain`]: the
@@ -758,27 +932,126 @@ impl Blockchain {
         self.state.duty_lane_signers_for_chain(self.chain_id)
     }
 
-    fn require_signed_startup_snapshot(
+    /// The height the store was pruned through. A height that cannot be read
+    /// stops the start: taken for "nothing was pruned", it would let headers
+    /// be replayed as if they were empty blocks.
+    fn stored_prune_height(storage: Option<&Storage>) -> u64 {
+        match storage.map(Storage::bodies_pruned_through).transpose() {
+            Ok(height) => height.unwrap_or(0),
+            Err(e) => {
+                error!("CRITICAL ERROR: the pruned height of the store cannot be read: {e}");
+                #[cfg(not(test))]
+                std::process::exit(1);
+                #[cfg(test)]
+                panic!("The pruned height of the store cannot be read: {e}");
+            }
+        }
+    }
+
+    /// The state a start resumes from: the newest stored snapshot that the
+    /// stored chain backs, with the state it restores to. `None` when there is
+    /// none, and the caller replays from genesis.
+    ///
+    /// Snapshots at least [`MAX_REORG_DEPTH`] below the tip come first. A
+    /// reorg needs the state before its fork point, and where the bodies below
+    /// the snapshot are gone no replay can rebuild an older one.
+    fn startup_snapshot(
+        pm: &PruningManager,
         chain_id: u64,
-        snapshot: &crate::chain::snapshot::StateSnapshotV2,
-        trusted_signers: &[[u8; 32]],
-    ) -> Result<(), String> {
-        if chain_id
-            != crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value()
-        {
-            return Ok(());
+        chain: &[Block],
+        pruned_through: u64,
+        genesis_config: &GenesisConfig,
+        domain: &crate::domain::ConsensusKind,
+    ) -> Option<(crate::chain::snapshot::StateSnapshotV2, AccountState)> {
+        let tip = chain.len().saturating_sub(1) as u64;
+        let deep = tip.saturating_sub(MAX_REORG_DEPTH as u64);
+        let oldest = pruned_through.max(1);
+        for range in [oldest..=deep, oldest.max(deep.saturating_add(1))..=tip] {
+            let found = Self::backed_snapshot(pm, chain_id, chain, &range, genesis_config, domain);
+            if found.is_some() {
+                return found;
+            }
         }
-        if trusted_signers.is_empty() {
-            return Err("mainnet startup snapshot requires a non-empty signer trust list".into());
+        None
+    }
+
+    /// The newest snapshot with a height in `range` that reads back from disk,
+    /// restores, and gives the state root its block committed.
+    fn backed_snapshot(
+        pm: &PruningManager,
+        chain_id: u64,
+        chain: &[Block],
+        range: &std::ops::RangeInclusive<u64>,
+        genesis_config: &GenesisConfig,
+        domain: &crate::domain::ConsensusKind,
+    ) -> Option<(crate::chain::snapshot::StateSnapshotV2, AccountState)> {
+        let mut at_most = *range.end();
+        while range.contains(&at_most) {
+            let snapshot = match pm.load_latest_snapshot_v2(at_most) {
+                Ok(Some(snapshot)) if range.contains(&snapshot.height) => snapshot,
+                Ok(_) => return None,
+                Err(e) => {
+                    error!("No V2 snapshot at or below height {at_most} can be read: {e}");
+                    return None;
+                }
+            };
+            let restored = if snapshot.chain_id == chain_id {
+                Self::validate_startup_v2_snapshot(
+                    chain_id,
+                    &snapshot,
+                    chain,
+                    genesis_config,
+                    domain.clone(),
+                )
+            } else {
+                Err(format!("it is of chain {}", snapshot.chain_id))
+            };
+            match restored {
+                Ok(state) => return Some((snapshot, state)),
+                Err(reason) => error!(
+                    "Refusing the V2 snapshot at height {}: {reason}. Trying an older one.",
+                    snapshot.height
+                ),
+            }
+            at_most = snapshot.height.saturating_sub(1);
         }
-        if snapshot.trust_policy != crate::chain::snapshot::SnapshotTrustPolicy::RequireSigned {
-            return Err("mainnet startup snapshot requires signed V2 manifest".into());
+        None
+    }
+
+    /// Stop a start that finds only a V1 snapshot of this chain.
+    ///
+    /// A V1 file holds balances and nonces: validators, registry, epoch and
+    /// roots stayed at genesis when it was applied, and the node then logged
+    /// "Restored state". A half-restored state is worse than none, because the
+    /// chain looks healthy on the wrong validator set.
+    fn refuse_v1_snapshot(pm: &PruningManager, chain_id: u64) {
+        let snapshot = match pm.load_latest_snapshot() {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return,
+            Err(e) => {
+                error!(
+                    "V1 snapshot load failed (FAIL-LOUD): {e}. Continuing with genesis/DB state!"
+                );
+                return;
+            }
+        };
+        if snapshot.chain_id != chain_id {
+            warn!(
+                "V1 snapshot chain_id mismatch (expected {}, got {}). Ignoring.",
+                chain_id, snapshot.chain_id
+            );
+            return;
         }
-        snapshot
-            .verify_authentic(Some(trusted_signers))
-            .map_err(|error| format!("mainnet startup snapshot auth failed: {error}"))
+        error!(
+            "CRITICAL ERROR: V1 snapshot at height {} carries only balances and nonces; \
+             validators, registry, epoch and roots cannot be restored from it. Refusing the \
+             half-restore - use a V2 snapshot or resync.",
+            snapshot.height
+        );
+        #[cfg(not(test))]
+        std::process::exit(1);
+        #[cfg(test)]
+        panic!("V1 snapshot half-restore refused");
     }
 
     pub fn new(
@@ -802,11 +1075,25 @@ impl Blockchain {
 
         let mut loaded_chain = false;
         if let Some(ref store) = storage {
-            if let Ok(c) = store.load_chain() {
-                if !c.is_empty() {
-                    chain_vec = c;
+            match store.load_chain() {
+                Ok(stored) if stored.is_empty() => {}
+                Ok(stored) => {
+                    chain_vec = stored;
                     loaded_chain = true;
                     info!("Loaded chain from DB: {} blocks", chain_vec.len());
+                }
+                // Not an empty store. Reading the error as one wrote a new
+                // genesis over the blocks still held, and a validator that
+                // starts again from height 0 signs heights it signed before.
+                Err(e) => {
+                    error!(
+                        "CRITICAL ERROR: the stored chain cannot be read: {e}. Refusing startup. \
+                         Run --check-db, or restore a backup."
+                    );
+                    #[cfg(not(test))]
+                    std::process::exit(1);
+                    #[cfg(test)]
+                    panic!("The stored chain cannot be read: {e}");
                 }
             }
         }
@@ -901,6 +1188,20 @@ impl Blockchain {
             let db_genesis = &chain_vec[0];
             let expected_genesis = resolved_genesis_config.build_genesis_block();
 
+            // 0. The chain has to begin at its beginning
+            if db_genesis.index != 0 {
+                error!(
+                    "CRITICAL ERROR: the stored chain begins at block {}. A build before the \
+                     header-only prune deleted the blocks below it, and no start can rebuild \
+                     them. Restore a backup or resync.",
+                    db_genesis.index
+                );
+                #[cfg(not(test))]
+                std::process::exit(1);
+                #[cfg(test)]
+                panic!("The stored chain begins at block {}", db_genesis.index);
+            }
+
             // 1. Chain ID check
             if db_genesis.chain_id != chain_id {
                 error!(
@@ -941,162 +1242,73 @@ impl Blockchain {
         } else {
             let genesis = resolved_genesis_config.build_genesis_block();
             if let Some(ref store) = storage {
-                let mut accounts_to_save = Vec::new();
-                for (pubkey, account) in &state.accounts {
-                    accounts_to_save.push((*pubkey, account.clone()));
-                }
-                let batch = crate::persistence::traits::DurableCommitBatch {
+                let batch = crate::persistence::db::DurableCommitBatch {
                     block: genesis.clone(),
                     state_root: genesis.state_root.clone(),
                     finality_cert: None,
                     global_headers: Vec::new(),
-                    bridge_state: Some(state.bridge_state.clone()),
-                    accounts: accounts_to_save,
                 };
+                // Every later block is stored on top of this one. A store
+                // without it cannot be loaded again.
                 if let Err(e) = store.commit_durable_batch(&batch) {
-                    error!("Failed to persist genesis block to storage: {:?}", e);
+                    error!("CRITICAL ERROR: the genesis block cannot be stored: {e}");
+                    #[cfg(not(test))]
+                    std::process::exit(1);
+                    #[cfg(test)]
+                    panic!("The genesis block cannot be stored: {e}");
                 }
             }
             chain_vec.push(genesis);
         }
 
         let mut snapshot_height = 0;
+        let mut start_index = 1_usize;
         let mut restored_finalized_height = 0;
         let mut restored_finalized_hash = chain_vec[0].hash.clone();
 
-        if let Some(ref pm) = pruning_manager {
-            // Repair (2026-07-19): a load error is no longer swallowed - it is a
-            // fail-loud error! log (with quarantine detail). The loader falls back
-            // to older candidates internally; an Err arrives only if ALL candidates are broken.
-            let v2_load = pm.load_latest_snapshot_v2();
-            if let Err(ref e) = v2_load {
-                error!(
-                    "V2 snapshot load failed (FAIL-LOUD): {e}. Continuing with genesis/DB state - operator intervention advised!"
-                );
-            }
-            // Try V2 snapshot first, fall back to V1
-            let v2_loaded = if let Ok(Some(v2_snapshot)) = v2_load {
-                if v2_snapshot.chain_id == chain_id {
-                    let snapshot_trust_list = Self::snapshot_trusted_signers_from_state(&state);
-                    if let Err(error) = Self::require_signed_startup_snapshot(
-                        chain_id,
-                        &v2_snapshot,
-                        &snapshot_trust_list,
-                    ) {
-                        error!(
-                            "CRITICAL ERROR: invalid startup V2 snapshot authentication: {error}"
-                        );
-                        #[cfg(not(test))]
-                        std::process::exit(1);
-                        #[cfg(test)]
-                        panic!("Invalid startup V2 snapshot authentication: {error}");
-                    }
-                    match Self::validate_startup_v2_snapshot(
-                        chain_id,
-                        &v2_snapshot,
-                        &chain_vec,
-                        &resolved_genesis_config,
-                        consensus.domain_kind(),
-                    ) {
-                        Ok(restored_state) => {
-                            state = restored_state;
-                            snapshot_height = v2_snapshot.height;
-                            restored_finalized_height = v2_snapshot.finalized_height;
-                            restored_finalized_hash = v2_snapshot.finalized_hash.clone();
-                            info!(
-                                "Restored state from V2 snapshot at height {} (finalized={}, epoch={}, base_fee={})",
-                                snapshot_height, restored_finalized_height, v2_snapshot.epoch_index, v2_snapshot.base_fee
-                            );
-                            true
-                        }
-                        Err(reason) => {
-                            error!(
-                                "Refusing unbacked startup V2 snapshot at height {}: {reason}. Falling back to local chain replay.",
-                                v2_snapshot.height
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    warn!(
-                        "V2 snapshot chain_id mismatch (expected {}, got {}). Trying V1 fallback.",
-                        chain_id, v2_snapshot.chain_id
-                    );
-                    false
-                }
-            } else {
-                false
-            };
+        let bodies_pruned_through = Self::stored_prune_height(storage.as_ref());
+        let mut init_reorg_anchors: Vec<(usize, String, AccountState)> = Vec::new();
 
-            if !v2_loaded {
-                let v1_load = pm.load_latest_snapshot();
-                if let Err(ref e) = v1_load {
-                    error!(
-                        "V1 snapshot load failed (FAIL-LOUD): {e}. Continuing with genesis/DB state!"
+        if let Some(ref pm) = pruning_manager {
+            match Self::startup_snapshot(
+                pm,
+                chain_id,
+                &chain_vec,
+                bodies_pruned_through,
+                &resolved_genesis_config,
+                &consensus.domain_kind(),
+            ) {
+                Some((snapshot, restored)) => {
+                    state = restored;
+                    snapshot_height = snapshot.height;
+                    restored_finalized_height = snapshot.finalized_height;
+                    restored_finalized_hash = snapshot.finalized_hash;
+                    info!(
+                        "Restored state from V2 snapshot at height {} (finalized={}, epoch={}, base_fee={})",
+                        snapshot_height, restored_finalized_height, snapshot.epoch_index, snapshot.base_fee
                     );
+                    // The state no replay can rebuild once the bodies below it
+                    // are pruned: a reorg right above it starts from here.
+                    let held_at = usize::try_from(snapshot_height).unwrap_or(usize::MAX);
+                    start_index = held_at.saturating_add(1);
+                    init_reorg_anchors.push((held_at, snapshot.block_hash, state.clone()));
                 }
-                if let Ok(Some(snapshot)) = v1_load {
-                    if snapshot.chain_id == chain_id {
-                        if chain_id
-                            == crate::core::chain_config::Network::Mainnet
-                                .chain_id()
-                                .value()
-                        {
-                            error!(
-                                "CRITICAL ERROR: mainnet startup refuses unsigned V1 snapshot fallback"
-                            );
-                            #[cfg(not(test))]
-                            std::process::exit(1);
-                            #[cfg(test)]
-                            panic!("Mainnet startup refuses unsigned V1 snapshot fallback");
-                        }
-                        // The V1 fallback restored only
-                        // balances and nonces - validators, registry, epoch
-                        // and roots stayed at genesis - and then logged
-                        // "Restored state", which is a half-truth at best.
-                        // A half-restored state is worse than none: the
-                        // chain looks healthy on the wrong validator set.
-                        // The fallback refuses; testnet and devnet resync
-                        // from the V2 path or the chain itself.
-                        error!(
-                            "CRITICAL ERROR: V1 snapshot at height {} carries only balances \
-                             and nonces; validators, registry, epoch and roots cannot be \
-                             restored from it. Refusing the half-restore - use a V2 snapshot \
-                             or resync.",
-                            snapshot.height
-                        );
-                        #[cfg(not(test))]
-                        std::process::exit(1);
-                        #[cfg(test)]
-                        panic!("V1 snapshot half-restore refused");
-                    } else {
-                        warn!(
-                            "V1 snapshot chain_id mismatch (expected {}, got {}). Ignoring.",
-                            chain_id, snapshot.chain_id
-                        );
-                    }
-                }
+                None => Self::refuse_v1_snapshot(pm, chain_id),
             }
+        }
+        if bodies_pruned_through > snapshot_height {
+            error!(
+                "CRITICAL ERROR: this store holds only headers up to height {bodies_pruned_through}, \
+                 and no state snapshot at or above that height can be used. Start with pruning on \
+                 and the snapshot directory the store was pruned with, restore a backup, or resync."
+            );
+            #[cfg(not(test))]
+            std::process::exit(1);
+            #[cfg(test)]
+            panic!("No usable snapshot at or above the pruned height {bodies_pruned_through}");
         }
 
         let chain_len = chain_vec.len();
-        let start_index = if snapshot_height > 0 && snapshot_height < chain_len as u64 {
-            (snapshot_height + 1) as usize
-        } else {
-            if snapshot_height >= chain_len as u64 {
-                warn!("Chain shorter than snapshot height, replaying from genesis");
-                // The snapshot is ahead of the stored chain, so it cannot be
-                // trusted for this chain. Drop it and start from the genesis
-                // state, or every block would be applied on top of a state
-                // that already holds its effects.
-                state = resolved_genesis_config.build_state();
-                state.execution_domain = consensus.domain_kind();
-                restored_finalized_height = 0;
-                restored_finalized_hash = chain_vec[0].hash.clone();
-            }
-            1
-        };
-
         info!(
             "Replaying blocks from index {} to {}...",
             start_index,
@@ -1157,7 +1369,18 @@ impl Blockchain {
             }
         }
 
-        let mut init_reorg_anchors: Vec<(usize, String, AccountState)> = Vec::new();
+        // The live path records the subject of a checkpoint when it commits
+        // the block. A start has to do the same for the blocks it takes from
+        // disk: without the subject this node can neither attest nor take an
+        // attestation of the checkpoint the network is still voting on.
+        let subject_floor = (chain_len as u64).saturating_sub(Self::LDF_ROUND_WINDOW);
+        let mut ldf_subjects: BTreeMap<_, _> = chain_vec
+            .get(start_index.saturating_sub(1))
+            .and_then(|block| Self::ldf_subject_of(chain_id, block, &state.settlement.ldf))
+            .map(|subject| (subject.height, subject))
+            .into_iter()
+            .collect();
+
         let aggregation = resolved_genesis_config.aggregation_or_default();
         for (position, block) in chain_vec.iter().enumerate().skip(start_index) {
             let preceding = match Self::checked_replay_prefix(&chain_vec, position) {
@@ -1185,21 +1408,41 @@ impl Blockchain {
                         "Failed to apply block {} during init: {}. Corrupted database, exiting.",
                         block.index, e
                     );
+                    #[cfg(not(test))]
                     std::process::exit(1);
+                    #[cfg(test)]
+                    panic!("Block {} does not apply during init: {e}", block.index);
                 }
             };
             validator_snapshots.insert(
                 state.epoch_index,
                 Self::build_validator_snapshot_from_state(state.epoch_index, &state, chain_id),
             );
+            if block.index >= subject_floor {
+                if let Some(subject) = Self::ldf_subject_of(chain_id, block, &state.settlement.ldf)
+                {
+                    ldf_subjects.insert(subject.height, subject);
+                }
+            }
             if block.index > 0
-                && block.index.is_multiple_of(50)
+                && block.index.is_multiple_of(Self::REORG_ANCHOR_SPACING)
                 && state.calculate_state_root() == block.state_root
             {
-                if init_reorg_anchors.len() >= 6 {
+                if init_reorg_anchors.len() >= Self::REORG_ANCHORS {
                     init_reorg_anchors.remove(0);
                 }
                 init_reorg_anchors.push((block.index as usize, block.hash.clone(), state.clone()));
+            }
+        }
+
+        if let Some(tip) = chain_vec.last().filter(|tip| tip.index > 0) {
+            if let Err(e) = Self::check_replayed_tip(&mut state, tip) {
+                // The node would refuse every block that follows, or build on
+                // a state its peers do not have. Tests fund accounts outside
+                // blocks, which no replay can see, so there it is only logged.
+                error!("CRITICAL ERROR: {e}. Refusing startup.");
+                #[cfg(not(test))]
+                std::process::exit(1);
             }
         }
 
@@ -1211,9 +1454,26 @@ impl Blockchain {
         mempool.sync_duty_validators(state.duty_lane_signers_for_chain(chain_id));
         if let Some(ref store) = storage {
             if let Ok(txs) = store.load_mempool_txs() {
-                let count = txs.len();
+                let mut count = 0usize;
                 for tx in txs {
-                    let _ = mempool.add_transaction(tx);
+                    // A saved transaction whose nonce the stored chain has
+                    // passed can never execute: `drop_spent_nonces` would
+                    // take it out at the next block, and until then this
+                    // node would check it again at every block it led.
+                    if tx.nonce < state.get_nonce(&tx.from) {
+                        let _ = store.remove_mempool_tx(&tx.hash);
+                        continue;
+                    }
+                    // A transaction the pool refuses leaves the store too:
+                    // only a pooled one is ever removed again, so its row
+                    // stayed for good and was tried at every start.
+                    let hash = tx.hash.clone();
+                    if let Err(e) = mempool.add_transaction(tx) {
+                        tracing::debug!("stored transaction {hash} not restored: {e:?}");
+                        let _ = store.remove_mempool_tx(&hash);
+                        continue;
+                    }
+                    count += 1;
                 }
                 if count > 0 {
                     info!("Restored {count} transactions from mempool persistence");
@@ -1326,6 +1586,7 @@ impl Blockchain {
             chain: chain_vec,
             consensus,
             mempool,
+            dry_runs: (0, 0, std::time::Duration::ZERO),
             storage,
             state,
             chain_id,
@@ -1337,12 +1598,13 @@ impl Blockchain {
             genesis_time: 0,
             verified_ldf_certificates: BTreeMap::new(),
             max_ldf_certificates: 1000,
-            ldf_subjects: BTreeMap::new(),
+            ldf_subjects,
             ldf_rounds: BTreeMap::new(),
             ldf_signed: BTreeMap::new(),
             pending_block_locks: BTreeMap::new(),
             block_locks_signed: BTreeMap::new(),
             lock_wait_started: BTreeMap::new(),
+            tip_first_seen: None,
             pending_lock_equivocations: Vec::new(),
             pending_certificate_conflicts: Vec::new(),
             pending_carriage: Vec::new(),
@@ -1354,9 +1616,9 @@ impl Blockchain {
             pending_finality_certs: BTreeMap::new(),
             max_pending_certs: 100, // Keep last 100 pending cert batches
             global_headers,
+            client_proofs: crate::chain::client_proofs::ClientProofs::default(),
             global_header_openings,
             app_binding_payment_windows: BTreeMap::new(),
-            plugin_registry: DomainPluginRegistry::new(),
             quarantine_ledger,
             quarantine_dirty: false,
             pending_slashing_evidence: Vec::new(),
@@ -1372,8 +1634,10 @@ impl Blockchain {
             scheme_registry: crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             recovery_tracker: crate::validators::handover::RecoveryTracker::new(),
             reorg_anchors: init_reorg_anchors,
+            parent_states: std::collections::VecDeque::new(),
             bud_symbols: crate::bud::symbol_protocol::BudSymbolStore::default(),
             last_bud_disk_prune_epoch: 0,
+            bodies_pruned_through,
         };
 
         if let Some(first) = bc.chain.first() {
@@ -1467,18 +1731,6 @@ impl Blockchain {
         self.seed_round_price_window_from(self.chain.len().saturating_sub(1));
     }
 
-    /// Wall-clock seconds according to the chain, taken from the newest
-    /// block's timestamp.
-    ///
-    /// Block timestamps are milliseconds since the unix epoch, so this
-    /// divides. Reading the chain rather than the host clock is deliberate:
-    /// two nodes applying the same block have to reach the same answer, and
-    /// `SystemTime::now()` guarantees they will not.
-    #[must_use]
-    pub fn current_unix_secs(&self) -> u64 {
-        Self::block_timestamp_secs(self.last_block().timestamp)
-    }
-
     /// Converts a block timestamp in milliseconds to whole seconds.
     fn block_timestamp_secs(timestamp_ms: u128) -> u64 {
         u64::try_from(timestamp_ms / 1_000).unwrap_or(u64::MAX)
@@ -1495,10 +1747,21 @@ impl Blockchain {
         ])
     }
 
-    /// The timestamp a block at `index` is stamped with when produced.
+    /// When the slot of the block at `index` opens on the chain's schedule.
     fn planned_block_timestamp(&self, index: u64) -> u128 {
         let slot_ms = crate::core::chain_config::slot_ms_for_chain_id(self.chain_id);
         self.genesis_time + (u128::from(index) * u128::from(slot_ms))
+    }
+
+    /// The stamp of a block made on the tip at `now_ms`: that time, unless the
+    /// block would come too close to its parent.
+    fn block_timestamp_at(&self, now_ms: u128) -> u128 {
+        self.chain.last().map_or(now_ms, |tip| {
+            now_ms.max(
+                tip.timestamp
+                    .saturating_add(crate::consensus::MIN_BLOCK_INTERVAL_MS),
+            )
+        })
     }
 
     /// The chain tip.
@@ -1566,94 +1829,6 @@ impl Blockchain {
             &mut self.state,
             commitment,
         ))
-    }
-
-    /// Fail-closed domain block validation and commitment extraction through
-    /// [`DomainPluginRegistry`]: resolves the registered consensus
-    /// plugin for `domain_id`, checks its consensus kind and finality adapter
-    /// binding against the active domain record, runs the engine's structural
-    /// `validate_domain_block`, and derives the canonical [`DomainCommitment`].
-    ///
-    /// # Errors
-    ///
-    /// Refuses unknown or inactive domains, domains with no registered plugin,
-    /// plugin/domain kind or adapter mismatches, and invalid domain blocks.
-    ///
-    /// WIRING: Live consensus-plugin validation gate pairing `plugin_registry.get`
-    /// with `validate_domain_block` and `extract_commitment`.
-    pub fn validate_and_extract_domain_block(
-        &self,
-        domain_id: DomainId,
-        block: &Block,
-        domain_chain: &[Block],
-        sequence: u64,
-    ) -> Result<DomainCommitment, String> {
-        let domain = self
-            .state
-            .settlement
-            .domains
-            .get(domain_id)
-            .ok_or_else(|| format!("Unknown consensus domain {domain_id}"))?;
-        if !domain.is_active() {
-            return Err(format!("Consensus domain {domain_id} is not active"));
-        }
-        let plugin = self.plugin_registry.get(domain_id).ok_or_else(|| {
-            format!("No consensus plugin registered for domain {domain_id} (refusing fail-closed)")
-        })?;
-        if plugin.kind() != domain.kind {
-            return Err(format!(
-                "Domain {domain_id} plugin kind {:?} mismatches registered domain kind {:?}",
-                plugin.kind(),
-                domain.kind
-            ));
-        }
-        let runtime_adapter = plugin.finality_adapter().adapter_name();
-        if runtime_adapter != domain.finality_adapter {
-            return Err(format!(
-                "Domain {domain_id} plugin adapter {runtime_adapter:?} mismatches domain record {:?}",
-                domain.finality_adapter
-            ));
-        }
-        let ctx = crate::domain::DomainContext {
-            domain,
-            chain: domain_chain,
-            state: &self.state,
-            sequence,
-        };
-        plugin
-            .validate_domain_block(block, ctx.clone())
-            .map_err(|e| e.to_string())?;
-        let echo = block
-            .hub_echo
-            .as_ref()
-            .map(|digest| {
-                crate::settlement::hub_echo::check_domain_block_echo(
-                    digest,
-                    &self.state,
-                    self.chain_id,
-                    &[],
-                )
-            })
-            .transpose()?;
-        // A block of the hub's type carries no delivery list: it takes in
-        // nothing, and is invalid once a hub message for it is due.
-        crate::settlement::delivery::check_domain_block_delivery(
-            &self.state,
-            self.chain_id,
-            domain_id,
-            &[],
-        )
-        .map_err(|e| e.to_string())?;
-        let mut commitment = plugin
-            .extract_commitment(block, ctx)
-            .map_err(|e| e.to_string())?;
-        if let Some(echo) = echo {
-            commitment.hub_echo = Some(echo);
-            commitment.echo_opening = Some(crate::domain::types::EchoOpening::BlockHeader(
-                Box::new(crate::core::block::BlockHeader::from_block(block)),
-            ));
-        }
-        Ok(commitment)
     }
 
     /// Test harness only: the body of the `SettlementTx::SubmitCommitment`
@@ -1747,21 +1922,107 @@ impl Blockchain {
         }
     }
 
-    /// The root of the registered sovereign templates.
-    #[must_use]
-    pub fn sovereign_template_root(&self) -> crate::domain::Hash32 {
-        self.state.settlement.sovereign.root()
+    /// The roots of an audit export over the blocks `from..=to` of a domain:
+    /// the Merkle root over their commitments, and the hash of the first
+    /// global header that commits all of them.
+    ///
+    /// # Errors
+    ///
+    /// An empty or too long stretch, a block the chain has not applied, or
+    /// one no global header commits yet.
+    pub fn sovereign_audit_roots(
+        &self,
+        domain_id: crate::domain::types::DomainId,
+        from: u64,
+        to: u64,
+    ) -> Result<crate::domain::sovereign::AuditRoots, String> {
+        if from == 0 || from > to {
+            return Err("an audit export covers the blocks of a domain, counted from 1".into());
+        }
+        if to - from >= crate::domain::sovereign::MAX_AUDIT_EXPORT_SPAN_BLOCKS {
+            return Err(format!(
+                "an audit export covers at most {} blocks",
+                crate::domain::sovereign::MAX_AUDIT_EXPORT_SPAN_BLOCKS
+            ));
+        }
+        let settlement = &self.state.settlement;
+        let tip = settlement
+            .domains
+            .get(domain_id)
+            .ok_or_else(|| format!("domain {domain_id} is not registered"))?
+            .last_committed_height;
+        if to > tip {
+            return Err(format!(
+                "domain {domain_id} is at block {tip} on this chain, before block {to}"
+            ));
+        }
+        let mut leaves = Vec::new();
+        let mut accepted = 0;
+        for height in from..=to {
+            let commitment = settlement
+                .commitments
+                .find_by_height(domain_id, height)
+                .ok_or_else(|| {
+                    format!(
+                        "this chain holds no commitment of block {height} of domain {domain_id}"
+                    )
+                })?;
+            accepted = accepted.max(
+                settlement
+                    .commitments
+                    .earliest_accepted_height(domain_id, height)
+                    .unwrap_or(0),
+            );
+            leaves.push(commitment.leaf_hash());
+        }
+        let header = self.first_global_header_from(accepted).ok_or_else(|| {
+            format!(
+                "no global header commits block {to} of domain {domain_id} yet; the next \
+                 checkpoint does"
+            )
+        })?;
+        Ok(crate::domain::sovereign::AuditRoots {
+            global_height: header.global_height,
+            global_header_root: header.calculate_hash_bytes(),
+            commitment_root: crate::settlement::commitment_tree::merkle_root(&leaves),
+        })
     }
 
-    /// Validate an audit export against the registered template.
+    /// The first committed global header whose checkpoint is `height` or a
+    /// later block. Global headers are dense and their checkpoints ascend.
+    fn first_global_header_from(&self, height: u64) -> Option<GlobalBlockHeader> {
+        let latest = self
+            .state
+            .settlement
+            .global_headers
+            .latest()
+            .or_else(|| self.global_headers.last())?
+            .global_height;
+        let (mut low, mut high) = (0, latest.saturating_add(1));
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.global_header(middle)?.checkpoint_height < height {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        self.global_header(low)
+    }
+
+    /// Validate an audit export against the registered template and the
+    /// chain.
     ///
     /// The `template_id` the bundle carries is looked up in the registry first.
     /// The bundle being internally consistent is not enough: if the identity
     /// comes from inside the bundle, a bundle produced with an invented identity looks consistent too.
+    /// The same holds for its two roots, which have to be the ones this chain
+    /// states for the covered blocks ([`Self::sovereign_audit_roots`]).
     ///
     /// # Errors
     ///
-    /// Returns an error if the template is not registered or the bundle does not match the template.
+    /// Returns an error if the template is not registered, the bundle does not
+    /// match the template, or a root is not the chain's.
     pub fn validate_sovereign_audit_export(
         &self,
         bundle: &crate::domain::sovereign::AuditExportBundle,
@@ -1795,145 +2056,44 @@ impl Blockchain {
                 operator.to_hex()
             ));
         }
+        let roots = self.sovereign_audit_roots(domain_id, bundle.from_height, bundle.to_height)?;
+        if bundle.commitment_root != roots.commitment_root {
+            return Err(format!(
+                "the commitment root is not the one of blocks {} to {} of domain {domain_id}",
+                bundle.from_height, bundle.to_height
+            ));
+        }
+        if bundle.global_header_root != roots.global_header_root {
+            return Err(format!(
+                "the global header root is not the hash of global header {}, the first that \
+                 commits block {} of domain {domain_id}",
+                roots.global_height, bundle.to_height
+            ));
+        }
         Ok(())
     }
 
-    /// Freeze an address in a `PoA` domain.
+    /// Take double-sign evidence for a later block of this node. `Ok(true)`
+    /// when the pool did not hold any against the offender yet: that is what
+    /// is worth relaying.
     ///
-    /// Freezing may only be done in permissioned (`PoA`) domains and only on a
-    /// NAMED admin's authority - the bare `bool` that anybody could pass is
-    /// gone. The admin must be an admin of the domain in the admission
-    /// registry, or the domain's registered operator when the domain has no
-    /// admins yet. The reason digest cannot be zero - a freeze without
-    /// evidence makes the record unauditable.
+    /// `Ok(false)` when it adds nothing here: the offender is no validator in
+    /// this node's state or is slashed already, the pool holds evidence
+    /// against it, or the pool is full. That is no fault of the peer that sent
+    /// it. A node that is catching up does not know every validator yet, and
+    /// scoring the relay as an invalid block cut it off from the honest peers
+    /// it was catching up from.
+    ///
+    /// One piece of evidence per offender is enough: a validator is slashed
+    /// once, whatever else is proven against it. With room for every pair of
+    /// blocks it signed, one equivocating validator could fill the pool and
+    /// keep the evidence against the others out.
     ///
     /// # Errors
     ///
-    /// Returns an error if the domain is not registered, is not `PoA`, if the
-    /// named admin holds no authority on it, or if the reason digest is zero.
-    pub fn freeze_poa_account(
-        &mut self,
-        domain_id: u32,
-        admin: crate::core::address::Address,
-        address: crate::core::address::Address,
-        reason_hash: [u8; 32],
-    ) -> Result<(), String> {
-        self.apply_poa_compliance_request(domain_id, admin, address, reason_hash, false)
-    }
-
-    /// The reverse of [`Self::freeze_poa_account`],
-    /// with the same authority rules.
-    ///
-    /// WIRING: the direct-API half of the `PoA` compliance door, twin of
-    /// `freeze_poa_account`; the governance queue reaches the same code
-    /// through `apply_pending_poa_compliance`, and a direct actor
-    /// caller for this form is still to land.
-    pub fn unfreeze_poa_account(
-        &mut self,
-        domain_id: u32,
-        admin: crate::core::address::Address,
-        address: crate::core::address::Address,
-        reason_hash: [u8; 32],
-    ) -> Result<(), String> {
-        self.apply_poa_compliance_request(domain_id, admin, address, reason_hash, true)
-    }
-
-    /// Shared body of the freeze/unfreeze pair: domain kind from the record,
-    /// named admin verified, ledger write in consensus state.
-    fn apply_poa_compliance_request(
-        &mut self,
-        domain_id: u32,
-        admin: crate::core::address::Address,
-        address: crate::core::address::Address,
-        reason_hash: [u8; 32],
-        unfreeze: bool,
-    ) -> Result<(), String> {
-        let domain = self
-            .state
-            .settlement
-            .domains
-            .get(domain_id)
-            .ok_or_else(|| format!("unknown domain {domain_id}"))?;
-        // The domain's kind is read from its record, not from the caller: a caller
-        // cannot declare its own domain "PoA" and manufacture freeze authority.
-        let kind = if matches!(domain.kind, crate::domain::ConsensusKind::PoA) {
-            crate::registry::ComplianceDomainKind::PoA
-        } else {
-            crate::registry::ComplianceDomainKind::Permissionless
-        };
-        // The named admin must actually hold authority on this domain: an
-        // admin in the admission registry, or the registered operator while
-        // the domain has no admins yet.
-        //
-        // Only a PoA domain has such authority to check. A permissionless
-        // domain has none to hold, and the compliance ledger refuses it by
-        // KIND - the refusal that says why, rather than a missing admin.
-        if kind == crate::registry::ComplianceDomainKind::PoA {
-            let admin_is_admin = self
-                .state
-                .poa_onboarding
-                .registry()
-                .is_admin(domain_id, &admin);
-            let admin_is_operator = domain.operator == Some(admin);
-            if !admin_is_admin && !admin_is_operator {
-                return Err(format!(
-                    "admin {} holds no authority on domain {domain_id}",
-                    admin.to_hex()
-                ));
-            }
-        }
-        let height = self.chain.len() as u64;
-        let result = if unfreeze {
-            self.state
-                .poa_compliance
-                .unfreeze(kind, domain_id, admin, address, reason_hash, height)
-        } else {
-            self.state.poa_compliance.freeze_suspicious(
-                kind,
-                domain_id,
-                admin,
-                address,
-                reason_hash,
-                height,
-            )
-        };
-        result.map_err(|e| format!("{e:?}"))
-    }
-
-    /// Apply the governance-queued `PoA` compliance requests,
-    /// mirroring the governance domain unfreezes: the queue is drained at
-    /// block close and each request runs the same verification path as the
-    /// direct API.
-    ///
-    /// Convenience: pub as the block-close entry for the governance
-    /// queue; both block paths in this file drain it beside the
-    /// governance domain unfreezes.
-    pub fn apply_pending_poa_compliance(&mut self) -> usize {
-        let freezes = self.state.pending_poa_freezes.clone();
-        let unfreezes = self.state.pending_poa_unfreezes.clone();
-        self.state.pending_poa_freezes.clear();
-        self.state.pending_poa_unfreezes.clear();
-        let mut applied = 0;
-        for req in freezes {
-            if self
-                .freeze_poa_account(req.domain_id, req.admin, req.target, req.reason_hash)
-                .is_ok()
-            {
-                applied += 1;
-            }
-        }
-        for req in unfreezes {
-            if self
-                .unfreeze_poa_account(req.domain_id, req.admin, req.target, req.reason_hash)
-                .is_ok()
-            {
-                applied += 1;
-            }
-        }
-        applied
-    }
-
-    pub fn submit_slashing_evidence(&mut self, evidence: SlashingEvidence) -> Result<(), String> {
+    /// Evidence no node can use: signed for another chain, larger than a block
+    /// carries, or without two seals over two blocks of one height.
+    pub fn submit_slashing_evidence(&mut self, evidence: SlashingEvidence) -> Result<bool, String> {
         // Cheap checks first. Any peer can sign headers with a throwaway key,
         // so the producer must be a known validator and the headers must be
         // for this chain, and the pool is bounded.
@@ -1941,26 +2101,25 @@ impl Blockchain {
         {
             return Err("Slashing evidence is for another chain".into());
         }
-        let is_validator = evidence
-            .header1
-            .producer
-            .is_some_and(|producer| self.state.get_validator(&producer).is_some());
-        if !is_validator {
-            return Err("Slashing evidence producer is not a validator".into());
+        let Some(offender) = evidence.header1.producer else {
+            return Err("Slashing evidence names no producer".into());
+        };
+        if !Self::is_slashable(&self.state, &offender)
+            || self.pending_slashing_evidence.len() >= MAX_PENDING_SLASHING_EVIDENCE
+            || self
+                .pending_slashing_evidence
+                .iter()
+                .any(|held| held.header1.producer == Some(offender))
+        {
+            return Ok(false);
         }
-        if !Self::verify_slashing_evidence(&evidence) {
+        if !Self::verify_slashing_evidence(&evidence)
+            || !crate::consensus::ldf::seals_prove_double_sign(
+                &evidence,
+                &self.state.settlement.ldf,
+            )
+        {
             return Err("Invalid slashing evidence".into());
-        }
-        if self.pending_slashing_evidence.iter().any(|existing| {
-            existing.header1.hash == evidence.header1.hash
-                && existing.header2.hash == evidence.header2.hash
-                && existing.signature1 == evidence.signature1
-                && existing.signature2 == evidence.signature2
-        }) {
-            return Ok(());
-        }
-        if self.pending_slashing_evidence.len() >= MAX_PENDING_SLASHING_EVIDENCE {
-            return Err("Slashing evidence pool is full".into());
         }
         // A peer can pad a header far beyond what a block can carry, and the
         // structural proof check does not bound the field lengths. Such an
@@ -1974,26 +2133,78 @@ impl Blockchain {
             ));
         }
         self.pending_slashing_evidence.push(evidence);
-        Ok(())
+        Ok(true)
     }
 
+    /// Whether a block can still punish a double sign of `offender`: a
+    /// validator is slashed once, whatever else is proven against it.
+    fn is_slashable(state: &AccountState, offender: &Address) -> bool {
+        state
+            .get_validator(offender)
+            .is_some_and(|validator| !validator.slashed)
+    }
+
+    /// Move the evidence the engine gathered into the pool a block draws
+    /// from, and return the pool: what the peers should hear of.
     pub fn drain_local_slashing_evidence(&mut self) -> Vec<SlashingEvidence> {
-        let mut evidence = self
+        let gathered = self
             .consensus
             .drain_slashing_evidence()
             .unwrap_or_else(|e| {
                 tracing::warn!("Failed to drain consensus slashing evidence: {e}");
                 Vec::new()
             });
-        for item in &evidence {
-            let _ = self.submit_slashing_evidence(item.clone());
+        for item in gathered {
+            if let Err(e) = self.submit_slashing_evidence(item) {
+                warn!("Double-sign evidence of this node was not taken: {e}");
+            }
         }
-        evidence.extend(self.pending_slashing_evidence.clone());
-        evidence
+        self.pending_slashing_evidence.clone()
+    }
+
+    /// Let go of the evidence and the reports the committed `block` settled:
+    /// what it carried, and evidence against a validator that is slashed now.
+    ///
+    /// Everything else stays. That is what makes a deferred proof survive a
+    /// slot it did not fit into: the queue is the only copy the node has once
+    /// the gossip loop has drained the consensus pool, so clearing it
+    /// wholesale threw away every proof a fuller block had to leave behind.
+    ///
+    /// Only the producer of a block did this. Every other node kept what the
+    /// block had settled, went on gossiping it, and put it into its own next
+    /// block again, where it bought nothing.
+    fn drop_settled_offences(&mut self, block: &Block) {
+        let state = &self.state;
+        self.pending_slashing_evidence.retain(|pending| {
+            let carried = block
+                .slashing_evidence
+                .as_ref()
+                .is_some_and(|committed| committed.contains(pending));
+            let offender = pending.header1.producer;
+            !carried && offender.is_some_and(|offender| Self::is_slashable(state, &offender))
+        });
+        if let Some(committed) = &block.slashing_reports {
+            self.pending_registry_slashing_reports
+                .retain(|pending| !committed.contains(pending));
+        }
     }
 
     fn verify_slashing_evidence(evidence: &SlashingEvidence) -> bool {
         crate::consensus::pos::slashing_evidence_is_valid(evidence)
+    }
+
+    /// The double-sign evidence of `block` proven by seals of the producer's
+    /// lane A keys in `state`: two Ed25519 signatures alone never slash.
+    fn check_block_evidence_seals(block: &Block, state: &AccountState) -> Result<(), String> {
+        if let Some(evidences) = &block.slashing_evidence {
+            for (i, evidence) in evidences.iter().enumerate() {
+                if !crate::consensus::ldf::seals_prove_double_sign(evidence, &state.settlement.ldf)
+                {
+                    return Err(format!("Slashing evidence #{i} is not proven by two seals"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Evidence a block carries is applied by every engine, so every engine
@@ -2059,6 +2270,9 @@ impl Blockchain {
         severity: u8,
     ) {
         let height = self.chain.len() as u64;
+        // The ledger is a record on this node's disk; the log is where an
+        // operator reads that something was quarantined, and why.
+        tracing::warn!(code, severity, height, "Security alarm: {message}");
         self.quarantine_ledger
             .quarantine_entity(target, reason, height);
         self.quarantine_ledger
@@ -2070,10 +2284,7 @@ impl Blockchain {
     }
 
     /// Writes the quarantine ledger if an event tagged it dirty. Called at
-    /// block close, and by the slashing-report path, which runs outside block
-    /// production: without the second call an operator slash would sit only
-    /// in memory until some later block closed, and a restart before that
-    /// loses the quarantine row and its alarm.
+    /// block close.
     fn flush_quarantine_ledger(&mut self) {
         if !self.quarantine_dirty {
             return;
@@ -2328,21 +2539,23 @@ impl Blockchain {
     /// path to the window root, the rest of the registry opening, and the
     /// header with its own proof material. An outward proof releases value,
     /// so only a header whose checkpoint is LDF-final is used, and one with
-    /// a `DualFamily` grade for a high-value payment.
+    /// a `DualFamily` grade for a high-value payment. What counts is what the
+    /// application may be paid on the hub's word alone: this payment and
+    /// every other of its window that no `DualFamily` checkpoint covers yet.
     #[must_use]
     pub fn app_binding_payment_proof(
         &self,
         payment_id: &[u8; 32],
     ) -> Option<crate::settlement::app_binding::AppBindingPaymentProof> {
+        let echoed = crate::settlement::hub_gate::echoed_height(&self.state);
         self.app_binding_payment_windows.iter().rev().find_map(
             |(global_height, (payments, rest_hash))| {
                 let (payment, path) =
                     crate::settlement::app_binding::window_proof(payments, payment_id)?;
                 let header = self.global_header_proof(*global_height)?;
-                let release = crate::consensus::universal_finality::GatedAction::BridgeRelease {
-                    high_value: payment.amount
-                        >= crate::consensus::universal_finality::co_finality::HIGH_VALUE_RELEASE_ATOMS,
-                };
+                let release = crate::consensus::universal_finality::GatedAction::release_of(
+                    crate::settlement::app_binding::released_together(payments, &payment, echoed),
+                );
                 crate::settlement::hub_gate::admit(&self.state, release, header.block_height)
                     .ok()?;
                 Some(crate::settlement::app_binding::AppBindingPaymentProof {
@@ -2366,13 +2579,14 @@ impl Blockchain {
     /// deep lock of the state to the canonical source of state recovery.
     fn observe_committed_global_headers(&mut self, block: &Block) {
         self.record_ldf_subject(block);
+        self.record_lane_history(block);
         let added = Self::reconcile_global_header_archive(&mut self.global_headers, &self.state);
         for header in &added {
             // The opening of the block that built the header: the committed
             // state is the state at its end. Recorded only when it reopens to
             // the block's own state root.
             if header.checkpoint_height == block.index {
-                let body = self.state.state_root_body();
+                let body = self.client_proofs.record_view(block.index, &mut self.state);
                 let summary = header.calculate_hash_bytes();
                 let app_binding = &self.state.settlement.app_binding;
                 if header.app_binding_root.is_some()
@@ -2402,6 +2616,8 @@ impl Blockchain {
                             tracing::error!("global header opening not persisted: {e}");
                         }
                     }
+                } else {
+                    self.client_proofs.clear_views();
                 }
             }
             if let Some(metrics) = &self.metrics {
@@ -2409,6 +2625,178 @@ impl Blockchain {
             }
             self.feed_ldf_to_pq_source();
         }
+    }
+
+    /// Keep the lane sets that certify the checkpoint `block` is and, on the
+    /// last checkpoint block of an epoch, the next sets it commits: what a
+    /// client walks the certificates with after the chain moved on.
+    fn record_lane_history(&mut self, block: &Block) {
+        if !crate::chain::finality::is_checkpoint_height_for_chain(block.index, self.chain_id) {
+            return;
+        }
+        let ldf = &self.state.settlement.ldf;
+        for set in [&ldf.lane_a, &ldf.committee] {
+            if !self.client_proofs.record_lane_set(block.index, set) {
+                continue;
+            }
+            if let Some(store) = &self.storage {
+                if let Err(e) = store.save_lane_set(set) {
+                    tracing::error!("lane set not persisted: {e}");
+                }
+            }
+        }
+        let Some(pending) = ldf
+            .pending_sets
+            .as_ref()
+            .filter(|p| p.checkpoint == block.index && block.next_lane_set_root.is_some())
+        else {
+            return;
+        };
+        let rotation = crate::chain::client_proofs::LaneRotation {
+            lane_a_root: pending.lane_a.root(),
+            lane_b_root: pending.committee.root(),
+            seats_root: crate::consensus::ldf::seats_root(&pending.seats),
+        };
+        self.client_proofs.record_rotation(block.index, rotation);
+        if let Some(store) = &self.storage {
+            if let Err(e) = store.save_lane_rotation(block.index, &rotation) {
+                tracing::error!("lane rotation not persisted: {e}");
+            }
+        }
+    }
+
+    /// The lane set with this root, from the state, the sets held for clients
+    /// or the store.
+    fn lane_set_by_root(&self, root: &[u8; 32]) -> Option<crate::consensus::ldf::lanes::LaneSet> {
+        let ldf = &self.state.settlement.ldf;
+        let pending = ldf.pending_deep_lock.as_ref();
+        if let Some(set) = self.client_proofs.lane_set(root) {
+            return Some(set.clone());
+        }
+        [
+            Some(&ldf.lane_a),
+            Some(&ldf.committee),
+            pending.map(|p| &p.lane_a),
+            pending.map(|p| &p.committee),
+            ldf.deep_lock_committee.as_ref(),
+            ldf.pending_sets.as_ref().map(|p| &p.lane_a),
+            ldf.pending_sets.as_ref().map(|p| &p.committee),
+            ldf.retired_sets.as_ref().map(|sets| &sets.lane_a),
+            ldf.retired_sets.as_ref().map(|sets| &sets.committee),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|set| set.root() == *root)
+        .cloned()
+        .or_else(|| {
+            self.storage
+                .as_ref()
+                .and_then(|store| store.get_lane_set(root).unwrap_or(None))
+        })
+    }
+
+    /// The rotation the block at `height` committed, with that block. `None`
+    /// when the block commits none or this node does not hold the roots it
+    /// commits to.
+    fn lane_rotation_at(
+        &self,
+        height: u64,
+    ) -> Option<(&Block, crate::chain::client_proofs::LaneRotation)> {
+        let block = usize::try_from(height)
+            .ok()
+            .and_then(|at| self.chain.get(at))
+            .filter(|b| b.index == height)?;
+        let committed = block.next_lane_set_root?;
+        let rotation = self.client_proofs.rotation(height).or_else(|| {
+            self.storage
+                .as_ref()
+                .and_then(|store| store.get_lane_rotation(height).unwrap_or(None))
+        })?;
+        let root = budlum_types::export::next_lane_set_root(
+            &rotation.lane_a_root,
+            &rotation.lane_b_root,
+            &rotation.seats_root,
+        );
+        (root == committed).then_some((block, rotation))
+    }
+
+    /// The checkpoint a client reads this node's state at: `height` when the
+    /// node still holds that checkpoint's state, else the newest held one
+    /// with an LDF certificate.
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint is not held, or none is certified yet.
+    fn client_checkpoint(&self, height: Option<u64>) -> Result<u64, String> {
+        let mut held = self.client_proofs.heights();
+        match height {
+            Some(h) if held.any(|at| at == h) => Ok(h),
+            Some(h) => Err(format!(
+                "the state of checkpoint {h} is not held; ask for a later certified checkpoint"
+            )),
+            None => held
+                .find(|h| {
+                    self.verified_ldf_certificates.contains_key(h)
+                        || self.state.settlement.ldf.certificates.contains_key(h)
+                })
+                .ok_or_else(|| "no checkpoint this node holds is certified yet".to_string()),
+        }
+    }
+
+    /// The root of the state module `tag` at the checkpoint `height` (the
+    /// newest certified one this node holds when `None`), proven against that
+    /// checkpoint's state root (`bud_getModuleProof`).
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint is not held, or the state has no such module.
+    pub fn module_proof(
+        &self,
+        tag: &str,
+        height: Option<u64>,
+    ) -> Result<budlum_types::module_proof::ModuleProof, String> {
+        let height = self.client_checkpoint(height)?;
+        self.client_proofs
+            .module_proof(height, tag)
+            .ok_or_else(|| format!("the state has no module `{tag}`"))
+    }
+
+    /// The proof of a `.bud` name at the checkpoint `height`, or at the tip
+    /// when `None`. The tip is certified by nobody yet: a client that checks
+    /// the proof against a checkpoint it verified names that checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint is not held.
+    pub fn prove_name_at(
+        &self,
+        name: &str,
+        height: Option<u64>,
+    ) -> Result<crate::chain::chain_actor::BnsAnchoredProof, String> {
+        let registry = &self.state.bns_registry;
+        let (proof, block) = match height {
+            None => (
+                registry.prove_name(name, self.state.epoch_index),
+                self.last_block(),
+            ),
+            Some(_) => {
+                let height = self.client_checkpoint(height)?;
+                let block = usize::try_from(height)
+                    .ok()
+                    .and_then(|at| self.chain.get(at))
+                    .ok_or_else(|| format!("block {height} is not held"))?;
+                let proof = self
+                    .client_proofs
+                    .name_proof(height, name, registry)
+                    .ok_or_else(|| format!("the record of {name} at {height} is not held"))?;
+                (proof, block)
+            }
+        };
+        Ok(crate::chain::chain_actor::BnsAnchoredProof {
+            proof,
+            height: block.index,
+            state_root: block.state_root.clone(),
+        })
     }
 
     /// Hand the LDF certificates and the deep lock the state recorded to the
@@ -2502,11 +2890,11 @@ impl Blockchain {
             .domains()
             .iter()
             .map(|domain| {
-                let facts = self.state.settlement.domains.observed(domain.id);
+                let registry = &self.state.settlement.domains;
                 serde_json::json!({
                     "domainId": domain.id,
-                    "quantumClass": facts.quantum_class().map(|c| format!("{c:?}")),
-                    "observedSchemes": facts.summary(),
+                    "quantumClass": registry.quantum_class(domain).as_str(),
+                    "observedSchemes": registry.observed(domain.id).summary(),
                     "status": format!("{:?}", domain.status),
                 })
             })
@@ -2542,12 +2930,12 @@ impl Blockchain {
         if Self::ensure_certificate_matches_checkpoint(&ldf, &cert.checkpoint_hash).is_err() {
             return;
         }
-        self.feed_finality(height, &cert.checkpoint_hash, true);
+        self.feed_finality(height, &cert.checkpoint_hash);
     }
 
     /// Record a finality checkpoint whose LDF certificate (and, before the
     /// quantum alarm, BLS certificate) was verified.
-    fn feed_finality(&mut self, height: u64, checkpoint_hash: &str, with_bls: bool) {
+    fn feed_finality(&mut self, height: u64, checkpoint_hash: &str) {
         let (head_height, head_epoch) = self.chain.last().map_or((0, 0), |b| (b.index, b.epoch));
         let stalled = self.recovery_tracker.observe_finality_at_interval(
             head_height,
@@ -2556,8 +2944,7 @@ impl Blockchain {
             crate::core::chain_config::finality_checkpoint_interval_for_chain_id(self.chain_id),
         );
         if let Some(ref m) = self.metrics {
-            m.finalized_height
-                .set(i64::try_from(self.finalized_height).unwrap_or(i64::MAX));
+            self.emit_finalized_checkpoint(m);
             m.finality_lag.set(
                 i64::try_from(head_height.saturating_sub(self.finalized_height))
                     .unwrap_or(i64::MAX),
@@ -2571,7 +2958,6 @@ impl Blockchain {
         else {
             return;
         };
-        let _ = with_bls;
         // Only a checkpoint both lanes certified is canonical: the schemes
         // behind it are the lanes' hash signatures.
         if !self.state.settlement.ldf.certificates.contains_key(&height)
@@ -2592,7 +2978,7 @@ impl Blockchain {
     /// The state window is preferred over the node-local archive for the same
     /// reason as [`Self::global_header`]: the preview must remain correct when
     /// a node has restored consensus state without its older archive.
-    pub fn build_global_header(&self, proposer: Option<Address>) -> GlobalBlockHeader {
+    pub(crate) fn build_global_header(&self, proposer: Option<Address>) -> GlobalBlockHeader {
         let previous = self
             .state
             .settlement
@@ -2716,8 +3102,9 @@ impl Blockchain {
         Ok(header)
     }
 
-    /// The height of the block this chain would apply next: the height the
-    /// bridge door bodies run at (harness and `drain_pending_bridge_burns`).
+    /// Test harness only: the height of the block this chain would apply next,
+    /// which the bridge door bodies run at.
+    #[cfg(test)]
     fn harness_height(&self) -> u64 {
         u64::try_from(self.chain.len()).unwrap_or(u64::MAX)
     }
@@ -2923,6 +3310,7 @@ impl Blockchain {
                 event,
                 proof: proof.clone(),
             },
+            Address::zero(),
             height,
         )
     }
@@ -2931,37 +3319,18 @@ impl Blockchain {
             .metrics
             .as_ref()
             .map(|metrics| metrics.storage_read_seconds.start_timer());
-        if let Some(ref store) = self.storage {
-            if let Ok(Some(height)) = store.get_tx_block_height(hash) {
-                if let Some(block) = self.chain.get(height as usize) {
-                    if let Some(tx) = block.transactions.iter().find(|t| t.hash == hash) {
-                        return Some(tx.clone());
-                    }
-                }
-            }
-        }
-        for block in &self.chain {
-            if let Some(tx) = block.transactions.iter().find(|t| t.hash == hash) {
-                return Some(tx.clone());
-            }
-        }
-        self.mempool.get(hash).cloned()
+        self.block_of_transaction(hash)
+            .and_then(|height| self.chain.get(usize::try_from(height).ok()?))
+            .and_then(|block| block.transactions.iter().find(|tx| tx.hash == hash))
+            .or_else(|| self.mempool.get(hash))
+            .cloned()
     }
     pub fn get_transaction_receipt(&self, hash: &str) -> Option<serde_json::Value> {
         let _storage_timer = self
             .metrics
             .as_ref()
             .map(|metrics| metrics.storage_read_seconds.start_timer());
-        let stored = self
-            .storage
-            .as_ref()
-            .and_then(|store| store.get_tx_block_height(hash).ok().flatten());
-        let height = stored.or_else(|| {
-            self.chain
-                .iter()
-                .find(|block| block.transactions.iter().any(|tx| tx.hash == hash))
-                .map(|block| block.index)
-        })?;
+        let height = self.block_of_transaction(hash)?;
         let mut receipt = serde_json::json!({
             "transactionHash": hash,
             "blockNumber": format!("0x{:x}", height),
@@ -2979,8 +3348,9 @@ impl Blockchain {
     /// both lanes certified a checkpoint at or above it, then `final`;
     /// `provisional` is set when the block was accepted without a lane B
     /// lock. Once final, `checkpoint` and `certificateDigest` name the first
-    /// certified checkpoint covering the block and `grade` is its co-finality
-    /// grade, while that checkpoint is still in the certificate window.
+    /// certified checkpoint covering the block and `grade` is the best grade
+    /// of the checkpoints over it, while the first one is still in the
+    /// certificate window.
     pub fn finality_status(&self, height: u64) -> serde_json::Value {
         use crate::consensus::ldf::lock::LaneFlags;
         let ldf = &self.state.settlement.ldf;
@@ -2992,9 +3362,8 @@ impl Blockchain {
         let covering = is_final
             .then(|| ldf.certificates.range(height..).next())
             .flatten();
-        let grade = covering
-            .and_then(|(checkpoint, _)| ldf.co_finality(*checkpoint))
-            .map(|record| record.grade.label());
+        let grade =
+            covering.map(|_| crate::settlement::hub_gate::grade_at(&self.state, height).label());
         serde_json::json!({
             "finality": if is_final { "final" } else { "in_block" },
             "provisional": provisional,
@@ -3018,137 +3387,6 @@ impl Blockchain {
 
     fn build_validator_snapshot(&self, epoch: u64) -> ValidatorSetSnapshot {
         Self::build_validator_snapshot_from_state(epoch, &self.state, self.chain_id)
-    }
-
-    /// Drive the liveness tracker over a synthetic epoch. Returns the number
-    /// of newly suspended validators. This observation path never changes
-    /// stake or duty; real epoch close applies the duty suspension.
-    pub fn observe_liveness_epoch(
-        &mut self,
-        epoch: u64,
-        participated: &std::collections::HashSet<Address>,
-    ) -> usize {
-        let params = *self.state.registry.params();
-        let expected: Vec<Address> = self
-            .state
-            .validators
-            .keys()
-            .filter(|addr| {
-                self.state.validators.get(*addr).is_some_and(|validator| {
-                    validator.active && !validator.slashed && !validator.jailed
-                }) && self
-                    .state
-                    .registry
-                    .is_active(addr, crate::registry::role::roles::VALIDATOR)
-            })
-            .copied()
-            .collect();
-        self.state
-            .liveness
-            .record_epoch(
-                epoch,
-                &expected,
-                |addr| participated.contains(addr),
-                &params,
-            )
-            .len()
-    }
-
-    /// Directly call `state.liveness.record_epoch` (exposed so tests
-    /// That want to exercise the tracker in isolation can do so without going
-    /// Through `apply_epoch_close_liveness`).
-    pub fn record_liveness_epoch(
-        &mut self,
-        epoch: u64,
-        participated: &std::collections::HashSet<Address>,
-    ) -> usize {
-        let params = *self.state.registry.params();
-        // Same filter as `apply_epoch_close_liveness`. Taking every
-        // Key of `validators` counts members that cannot sign, a slashed or
-        // Jailed validator stays in the map (that is how `jail_until` is
-        // Tracked) while `registry.is_active` has already gone false. Feeding
-        // Them in as absentees accrues a downtime streak for not doing
-        // Something they are barred from doing, which is the shape of
-        // Cosmos SDK #1867: a validator dropped from the set kept its
-        // `SigningInfo` and was slashed for the window it was not in.
-        let expected: Vec<Address> = self
-            .state
-            .validators
-            .keys()
-            .filter(|addr| {
-                self.state.validators.get(*addr).is_some_and(|validator| {
-                    validator.active && !validator.slashed && !validator.jailed
-                }) && self
-                    .state
-                    .registry
-                    .is_active(addr, crate::registry::role::roles::VALIDATOR)
-            })
-            .copied()
-            .collect();
-        let suspended = self.state.liveness.record_epoch(
-            epoch,
-            &expected,
-            |addr| participated.contains(addr),
-            &params,
-        );
-        // Liveness tracking: absence suspends, it never slashes. The tracker
-        // records the suspension; `apply_epoch_close_liveness` is the path
-        // that also removes the validator from the active set.
-        suspended.len()
-    }
-
-    /// The relay enqueue the lock and burn doors run.
-    ///
-    /// WIRING: `drain_pending_bridge_burns` calls it after every applied
-    /// block, and the bridge suite calls it directly. It used to be
-    /// `cfg(test)` only, which left the drain path calling a method that did
-    /// not exist in a release build.
-    pub fn enqueue_bridge_relay(
-        &mut self,
-        source_event: crate::cross_domain::DomainEvent,
-        message: &crate::cross_domain::CrossDomainMessage,
-    ) {
-        let height = self.harness_height();
-        crate::cross_domain::bridge_tx::enqueue_bridge_relay(
-            &mut self.state,
-            &source_event,
-            message,
-            height,
-        );
-    }
-
-    /// Enqueue the relay requests of the bridge burns this block applied.
-    ///
-    /// The burn itself is already committed: the executor wrote
-    /// `bridge_state` and moved the units inside the block, so nothing here
-    /// decides a write. What is left is the universal-relayer enqueue, which
-    /// lives in node-local bookkeeping with its own persistence, not in the
-    /// state root. The executor leaves the event in `pending_bridge_burns` and
-    /// this drains it once the block is applied.
-    ///
-    /// Runs on every node that applies the block, so two nodes with the same
-    /// chain produce the same relay queue; a replayed block regenerates the
-    /// list from the same transactions.
-    ///
-    /// WIRING: called from `produce_block` and `validate_and_add_block` right
-    /// after `self.state` becomes the committed state, and from the bridge
-    /// suite that asserts the drain moves nothing twice.
-    pub fn drain_pending_bridge_burns(&mut self) -> usize {
-        let height = self.harness_height();
-        Self::drain_pending_bridge_burns_in_state(&mut self.state, height)
-    }
-
-    fn drain_pending_bridge_burns_in_state(state: &mut AccountState, height: u64) -> usize {
-        let pending = std::mem::take(&mut state.pending_bridge_burns);
-        let count = pending.len();
-        for event in pending {
-            if let Some(message) = event.message.clone() {
-                crate::cross_domain::bridge_tx::enqueue_bridge_relay(
-                    state, &event, &message, height,
-                );
-            }
-        }
-        count
     }
 
     /// The full registration record of one external domain - economics,
@@ -3241,8 +3479,17 @@ impl Blockchain {
     )> {
         let guard = &self.state.bridge_state.economic_guard;
         let record = guard.record(domain)?.clone();
-        let ceiling = crate::cross_domain::economic_guard::effective_ceiling_atoms(&record);
         let tip = self.chain.last().map_or(0, |b| b.index);
+        // The ceiling the doors apply, not the policy's alone: a reader that
+        // saw the policy's was told of room the next mint did not have.
+        let ceiling = crate::cross_domain::economic_guard::ceiling_under(
+            &record,
+            domain,
+            self.state
+                .settlement
+                .universal_finality_certificate(tip)
+                .as_ref(),
+        );
         Some((record, ceiling, guard.window_breach_block_lag(domain, tip)))
     }
 
@@ -3327,7 +3574,7 @@ impl Blockchain {
         relayer: Address,
         proof: &MerkleProof,
         source_domain: DomainId,
-    ) -> Result<crate::cross_domain::CrossDomainMessage, String> {
+    ) -> Result<(), String> {
         self.state
             .registry
             .ensure_active_relayer(&relayer)
@@ -3341,155 +3588,6 @@ impl Blockchain {
             source_domain,
             height,
         )
-    }
-
-    /// The number of pending relays.
-    #[must_use]
-    pub fn pending_relay_count(&self) -> usize {
-        self.state.settlement.relayer.pending_count()
-    }
-
-    /// Merkle root of the relay ledger.
-    #[must_use]
-    pub fn relay_ledger_root(&self) -> crate::domain::types::Hash32 {
-        self.state.settlement.relayer.ledger_root()
-    }
-
-    /// Permissionless entry-point for slashing reports with an
-    /// Anti-spam fee.
-    ///
-    /// * `report.reporter` is the user submitting the report.
-    /// * If `reporter` is `None` (consensus-internal), no fee is charged.
-    /// * The fee (`RegistryParams::slashing_report_fee`) is debited from the
-    ///   Reporter's spendable balance. If the balance is insufficient the
-    ///   Report is rejected WITHOUT a state change.
-    /// * If the report is ACTIONABLE (i.e. `slash_from_report` actually
-    ///   Slashes the offender) the fee is refunded.
-    /// * A report arriving `Unverified` is refused before the fee is charged
-    ///   (CWE-347): this node cannot prove that two signatures in a
-    ///   double-sign proof belong to two blocks at the same height, because
-    ///   it does not hold the rival block. Reports reach the registry as
-    ///   `ConsensusVerified` only through the consensus path, where the
-    ///   aggregator verifies equivocation against the validator snapshot at
-    ///   ingest. So an unprovable report costs nothing and an honest one is
-    ///   not punished for arriving over RPC.
-    /// * If the report is REJECTED after the fee was taken the fee is
-    ///   Burned - the report carries no economic protection, and the
-    ///   Submitter is the only one with skin in the game.
-    /// * If the report targets an account that simply isn't registered
-    ///   (`Ok(None)`), the report is still treated as honest and the fee
-    ///   Is refunded (this matches `is_actionable` semantics).
-    #[cfg(test)]
-    pub fn submit_registry_slashing_report(
-        &mut self,
-        report: crate::registry::evidence::SlashingReport,
-    ) -> Result<Option<crate::registry::permissionless::SlashOutcome>, String> {
-        // An externally submitted report arrives `Unverified`, because the RPC
-        // layer overwrites whatever provenance the caller claimed, and it is
-        // refused here, before the fee is charged.
-        //
-        // The refusal is not the old fee-burning hole. The previous shape
-        // promoted a `DoubleSign` report after checking only that the two
-        // signatures verify under the offender's key. That check is not an
-        // equivocation proof: a validator signs one block per height, so two
-        // signatures over two different hashes are ordinary production unless
-        // both hashes belong to blocks at the same height, and this node does
-        // not hold the rival block a report would need to show that. An
-        // attacker could take two legitimate signed blocks from different
-        // heights, copy their hashes and signatures into a forged report, and
-        // slash an innocent validator. Promotion is therefore disabled: a
-        // report reaches the registry as `ConsensusVerified` only through the
-        // consensus path, where the aggregator verifies both signatures
-        // against the validator snapshot at ingest and records the
-        // equivocation itself.
-        //
-        // A full fix (checking the rival block's own body against the proof's
-        // height) is a wire-format change and is tracked separately; this
-        // refusal closes the slash-any-validator path without one.
-        if report.provenance() == crate::registry::ProofProvenance::Unverified {
-            return Err("unverified slashing reports are refused: this node cannot \
-                 verify that the two hashes in a double-sign proof belong to \
-                 two blocks at the same height, because it does not hold the \
-                 rival block. Reports reach the registry through consensus, \
-                 not this endpoint."
-                .to_string());
-        }
-
-        // The provenance field is a claim, not a proof. A block header
-        // double sign is checked against the offender's own key here, so a
-        // caller cannot slash a validator with made-up hashes or signatures.
-        if matches!(
-            report.proof,
-            crate::registry::evidence::SlashingProof::DoubleSign {
-                kind: crate::registry::evidence::DoubleSignKind::BlockHeader,
-                ..
-            }
-        ) {
-            report.verify_double_sign().map_err(|e| e.to_string())?;
-        }
-
-        let fee = self.state.registry.params().slashing_report_fee;
-        let mut charged_fee = false;
-        if let Some(reporter) = report.reporter {
-            if fee > 0 {
-                // Vesting-locked funds must not pay consensus fees.
-                let spendable = self.state.spendable_balance(&reporter);
-                if spendable < fee {
-                    return Err(format!(
-                        "insufficient spendable balance for slashing report fee: have {}, need {}",
-                        spendable, fee
-                    ));
-                }
-                let account = self.state.get_or_create(&reporter);
-                account.balance = account
-                    .balance
-                    .checked_sub(fee)
-                    .ok_or_else(|| "slashing report fee underflow: balance below fee".to_owned())?;
-                self.state.mark_dirty(&reporter);
-                charged_fee = true;
-            }
-        }
-        // The registry's `slash_from_report` returns:
-        // Ok(Some(_)) - offender was registered and slashed (actionable)
-        // Ok(None) - offender wasn't registered, no-op (still honest)
-        // Err(_) - report was structurally invalid or unverified
-        match self.state.slash_from_report(&report) {
-            Ok(outcome) => {
-                if charged_fee {
-                    // Refund on either actionable or honest-no-op outcome.
-                    if let Some(reporter) = report.reporter {
-                        let account = self.state.get_or_create(&reporter);
-                        account.balance = account.balance.saturating_add(fee);
-                        self.state.mark_dirty(&reporter);
-                    }
-                }
-                // Count only actionable slashes. Ok(None) is an honest no-op
-                // against an unregistered target and is not a slashing event.
-                if outcome.is_some() {
-                    if let Some(ref m) = self.metrics {
-                        m.slashing_events_total.inc();
-                    }
-                    let target = *report.offender.as_bytes();
-                    self.record_quarantine_event(
-                        target,
-                        crate::registry::QuarantineReason::OperatorSlash(format!(
-                            "role {}",
-                            report.role
-                        )),
-                        "OPERATOR_SLASH",
-                        &format!("offender slashed (role {})", report.role),
-                        3,
-                    );
-                    self.flush_quarantine_ledger();
-                }
-                Ok(outcome)
-            }
-            Err(e) => {
-                // Report was invalid (e.g. unverified) → burn the fee. State
-                // Change already done above (fee was debited).
-                Err(e.to_string())
-            }
-        }
     }
 
     fn build_validator_snapshot_from_state(
@@ -3862,12 +3960,6 @@ impl Blockchain {
             crate::core::chain_config::finality_checkpoint_interval_for_chain_id(self.chain_id),
         );
 
-        if let Some(store) = &self.storage {
-            if let Err(e) = store.save_canonical_height(self.finalized_height) {
-                tracing::error!(error = %e, height = self.finalized_height, "Failed to save canonical height");
-            }
-        }
-
         // The rescan may have restored finality; let the engine
         // promote any parked boundary checkpoints it covers.
         self.consensus.note_finalized_height(
@@ -3885,44 +3977,141 @@ impl Blockchain {
     /// the block committed, the previous certificate and the lane set roots,
     /// all as of the end of the block.
     fn record_ldf_subject(&mut self, block: &Block) {
-        if !crate::chain::finality::is_checkpoint_height_for_chain(block.index, self.chain_id) {
+        let Some(subject) = Self::ldf_subject_of(self.chain_id, block, &self.state.settlement.ldf)
+        else {
             return;
+        };
+        self.ldf_subjects.insert(block.index, subject);
+        let floor = block.index.saturating_sub(Self::LDF_ROUND_WINDOW);
+        self.ldf_subjects = self.ldf_subjects.split_off(&floor);
+        self.ldf_rounds = self.ldf_rounds.split_off(&floor);
+        self.ldf_signed = self
+            .ldf_signed
+            .split_off(&(floor, crate::consensus::ldf::sig::Lane::A));
+    }
+
+    /// The checkpoint subject of `block` as of the end of the block, given
+    /// the LDF state the block committed; `None` off a checkpoint height or
+    /// for a block whose hash or state root is not 32 bytes of hex.
+    fn ldf_subject_of(
+        chain_id: u64,
+        block: &Block,
+        ldf: &crate::consensus::ldf::LdfState,
+    ) -> Option<crate::consensus::ldf::certificate::CheckpointSubject> {
+        if !crate::chain::finality::is_checkpoint_height_for_chain(block.index, chain_id) {
+            return None;
         }
         let decode = |hex_str: &str| {
             hex::decode(hex_str)
                 .ok()
                 .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
         };
-        let (Some(block_hash), Some(state_root)) = (decode(&block.hash), decode(&block.state_root))
-        else {
-            return;
-        };
-        let ldf = &self.state.settlement.ldf;
-        let subject = crate::consensus::ldf::certificate::CheckpointSubject {
-            chain_id: self.chain_id,
+        Some(crate::consensus::ldf::certificate::CheckpointSubject {
+            chain_id,
             height: block.index,
-            block_hash,
+            block_hash: decode(&block.hash)?,
             lock_hash: ldf.last_lock_hash(),
-            state_root,
-            prev_certificate: ldf.last_certificate,
+            state_root: decode(&block.state_root)?,
+            prev_certificate: ldf.chain_prev(),
             lane_set_roots: ldf.lane_set_roots(),
-            policy_id: crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+            policy_id: crate::consensus::ldf::params::LdfParams::for_chain(chain_id)
                 .finality_policy_id,
-        };
-        self.ldf_subjects.insert(block.index, subject);
-        let floor = block.index.saturating_sub(Self::LDF_ROUND_WINDOW);
+        })
+    }
+
+    /// After a reorg from `fork_point`, hold the subjects of the adopted
+    /// chain. Every subject and every open round at or above the fork point
+    /// was derived from the abandoned blocks: kept, it refuses each honest
+    /// attestation of the checkpoint as another subject, so the node never
+    /// gathers that certificate and treats every peer relaying the
+    /// attestations as misbehaving. `ldf_signed` is kept on purpose: this
+    /// node already signed the abandoned subject at those heights, and
+    /// signing the new one as well would be equivocation.
+    fn replace_ldf_subjects_from(
+        &mut self,
+        fork_point: u64,
+        subjects: Vec<crate::consensus::ldf::certificate::CheckpointSubject>,
+    ) {
+        self.ldf_subjects.retain(|height, _| *height < fork_point);
+        self.ldf_rounds.retain(|height, _| *height < fork_point);
+        for subject in subjects {
+            if subject.height >= fork_point {
+                self.ldf_subjects.insert(subject.height, subject);
+            }
+        }
+        let tip = self.chain.last().map_or(0, |block| block.index);
+        let floor = tip.saturating_sub(Self::LDF_ROUND_WINDOW);
         self.ldf_subjects = self.ldf_subjects.split_off(&floor);
-        self.ldf_rounds = self.ldf_rounds.split_off(&floor);
-        self.ldf_signed = self.ldf_signed.split_off(&floor);
+    }
+
+    /// How [`Self::handle_ldf_attestation`] refuses an attestation that comes
+    /// after the chain recorded the certificate of its checkpoint.
+    const RECORDED_CHECKPOINT: &str = "The certificate is recorded for checkpoint";
+
+    /// How [`Self::handle_ldf_attestation`] refuses a committee member's
+    /// attestation the chain would not take the one-time leaf of.
+    const SPENT_LANE_B_LEAF: &str = "The chain does not take the leaf of the lane B attestation";
+
+    /// Whether a refusal from [`Self::handle_ldf_attestation`] says only that
+    /// this node sees the checkpoint differently from the attestation: no
+    /// subject for the height yet, a certificate the chain has recorded
+    /// already, a leaf this node's state counts as spent, or another subject
+    /// at the height (a node that has not applied
+    /// the checkpoint, or sits on the other side of a fork). That
+    /// is no evidence against the peer that sent or relayed it, so the
+    /// network layer ignores the message instead of scoring the peer: on the
+    /// rehearsal network a node that had just reorged banned the RPC node
+    /// relaying the honest attestations, and every B.U.D. push that node
+    /// relayed to it from then on closed with `ConnectionClosed`. A
+    /// non-member signer, a signature that does not verify or a full round
+    /// is still misbehaviour.
+    #[must_use]
+    pub fn ldf_refusal_is_a_view_difference(error: &str) -> bool {
+        error.starts_with("No checkpoint subject")
+            || error.starts_with(Self::RECORDED_CHECKPOINT)
+            || error.starts_with(Self::SPENT_LANE_B_LEAF)
+            || error
+                == format!(
+                    "LDF attestation refused: {:?}",
+                    crate::consensus::ldf::aggregate::AggregateError::WrongSubject
+                )
+    }
+
+    /// Why no certificate on this chain can carry the lane B attestation
+    /// `att`: its signer sits on the committee, but its membership ended or
+    /// the chain has taken the leaf of that checkpoint, or one too far above
+    /// it, already. `None` for every other attestation.
+    ///
+    /// A certificate that counted such a signature would reach its quorum here
+    /// and be refused in every block.
+    fn refused_lane_b_leaf(
+        &self,
+        att: &crate::consensus::ldf::aggregate::LdfAttestation,
+    ) -> Option<crate::consensus::ldf::lanes::LaneError> {
+        use crate::consensus::ldf::sig::{Lane, LaneRole};
+        if att.lane != Lane::B {
+            return None;
+        }
+        let settlement = &self.state.settlement;
+        let leaf =
+            settlement
+                .ldf
+                .lane_b_leaf(&att.member, att.checkpoint_height, LaneRole::Finality)?;
+        settlement.work_lane.check_leaf(&att.member, leaf).err()
     }
 
     /// Take one lane attestation into the round of its checkpoint, and import
     /// the certificate the moment both lanes reach two thirds.
     ///
+    /// A deep lock bridge signature comes the same way and is taken first:
+    /// the checkpoint it names has its certificate on the chain already.
+    ///
     /// # Errors
     ///
-    /// No subject for the height yet, an attestation of another subject, a
-    /// signer outside its lane, or a signature that does not verify.
+    /// A checkpoint whose certificate the chain has recorded, a lane B leaf
+    /// the chain does not take, no subject for the height yet, an attestation
+    /// of another subject, a signer outside its lane, or a signature that does
+    /// not verify.
     pub fn handle_ldf_attestation(
         &mut self,
         att: crate::consensus::ldf::aggregate::LdfAttestation,
@@ -3931,7 +4120,16 @@ impl Blockchain {
         if self.take_deep_lock_bridge(&att)? {
             return Ok(None);
         }
+        // Nobody joins a certificate a block has carried: no signature is
+        // checked for it.
+        if height <= self.state.settlement.ldf.final_height {
+            return Err(format!("{} {height}", Self::RECORDED_CHECKPOINT));
+        }
+        if let Some(refused) = self.refused_lane_b_leaf(&att) {
+            return Err(format!("{}: {refused:?}", Self::SPENT_LANE_B_LEAF));
+        }
         if self.verified_ldf_certificates.contains_key(&height) {
+            self.add_late_attestation(&att);
             return Ok(None);
         }
         let subject = self
@@ -3939,27 +4137,92 @@ impl Blockchain {
             .get(&height)
             .cloned()
             .ok_or_else(|| format!("No checkpoint subject for height {height} yet"))?;
+        // A round opened over a subject this node no longer holds gathers
+        // nothing: every honest attestation would be refused as another
+        // subject. It starts over on the subject held now.
+        if self
+            .ldf_rounds
+            .get(&height)
+            .is_some_and(|round| round.digest() != subject.digest())
+        {
+            self.ldf_rounds.remove(&height);
+        }
+        // The lanes as they sign at the checkpoint, the rule the certificate
+        // is judged by. With the primary keys alone nobody could attest past
+        // the end of its era or with its standby.
         let ldf = &self.state.settlement.ldf;
+        let (lane_a, committee) = ldf.live_sets(height);
         let round = self
             .ldf_rounds
             .entry(height)
             .or_insert_with(|| crate::consensus::ldf::aggregate::LdfRound::new(subject));
         round
-            .add(&att, &ldf.lane_a, &ldf.committee)
+            .add(&att, &lane_a, &committee)
             .map_err(|e| format!("LDF attestation refused: {e:?}"))?;
         let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
-        let Some(cert) = round.certificate_leaked(
-            &ldf.lane_a,
-            &ldf.committee,
-            ldf.checkpoints_without_quorum,
-            &params,
-        ) else {
+        let Some(cert) =
+            round.certificate_leaked(&lane_a, &committee, ldf.leak_view(self.chain_id), &params)
+        else {
             return Ok(None);
         };
         self.import_ldf_certificate(cert.clone())?;
         self.ldf_rounds.remove(&height);
         info!(height, "LDF certificate gathered");
         Ok(Some(cert))
+    }
+
+    /// Put an attestation that arrived after the quorum into the certificate
+    /// this node holds, as long as no block has carried that certificate.
+    ///
+    /// The certificate on chain is the record of who signed the checkpoint
+    /// (`apply_epoch_close_liveness` reads it), so it should name everyone who
+    /// did, not the fastest two thirds. An attestation that does not fit is
+    /// dropped without a word: before the quorum it would have been judged,
+    /// after it nobody asked for it.
+    fn add_late_attestation(&mut self, att: &crate::consensus::ldf::aggregate::LdfAttestation) {
+        use crate::consensus::ldf::certificate::LaneAttestation;
+        use crate::consensus::ldf::sig::Lane;
+        let ldf = &self.state.settlement.ldf;
+        if att.checkpoint_height <= ldf.final_height {
+            return;
+        }
+        let Some(cert) = self
+            .verified_ldf_certificates
+            .get_mut(&att.checkpoint_height)
+        else {
+            return;
+        };
+        if cert.lane_a.len() + cert.lane_b.len() >= crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS
+            || att.subject_digest != cert.subject.digest()
+        {
+            return;
+        }
+        let (set, list) = match att.lane {
+            Lane::A => (ldf.sets_at(att.checkpoint_height).0, &mut cert.lane_a),
+            Lane::B => (ldf.sets_at(att.checkpoint_height).1, &mut cert.lane_b),
+        };
+        // A peer's certificate lists its signers in whatever order it likes.
+        if list.iter().any(|held| held.member == att.member) {
+            return;
+        }
+        let slot = list.partition_point(|held| held.member < att.member);
+        let message = cert.subject.message(att.lane);
+        let signed = set
+            .get(&att.member)
+            .and_then(|member| member.live_key(att.checkpoint_height, &ldf.dead_lane_schemes))
+            .is_some_and(|key| {
+                key.verify(att.checkpoint_height, &message, &att.signature)
+                    .is_ok()
+            });
+        if signed {
+            list.insert(
+                slot,
+                LaneAttestation {
+                    member: att.member,
+                    signature: att.signature.clone(),
+                },
+            );
+        }
     }
 
     /// Check the lane A half of a precommit and take it into the round.
@@ -3971,7 +4234,8 @@ impl Blockchain {
     /// the round takes the lane signature once the subject exists.
     fn take_lane_a_precommit(&mut self, vote: &Precommit) -> Result<(), String> {
         let member = vote.voter_id.0;
-        let is_member = self.state.settlement.ldf.lane_a.get(&member).is_some();
+        let (lane_a, _) = self.state.settlement.ldf.sets_at(vote.checkpoint_height);
+        let is_member = lane_a.get(&member).is_some();
         if vote.lane_sig.is_empty() {
             if is_member && self.ldf_required() {
                 return Err("Missing lane A attestation in precommit".into());
@@ -3989,6 +4253,11 @@ impl Blockchain {
         if hex::encode(subject.block_hash) != vote.checkpoint_hash {
             return Err("Precommit names another checkpoint block than its subject".into());
         }
+        // The chain holds the certificate of this checkpoint: the lane half
+        // has nothing to add to it, and the BLS half still counts.
+        if vote.checkpoint_height <= self.state.settlement.ldf.final_height {
+            return Ok(());
+        }
         let att = crate::consensus::ldf::aggregate::LdfAttestation {
             lane: crate::consensus::ldf::sig::Lane::A,
             checkpoint_height: vote.checkpoint_height,
@@ -4002,7 +4271,7 @@ impl Blockchain {
         }
     }
 
-    /// Point this node's lane A signer at the key the active lane A set
+    /// Point this node's lane A signer at the key the lane A set of `height`
     /// holds for it, resumed above the chain's leaf map, and say whether it
     /// may sign at `height`: never at a chain epoch the leaf map already
     /// holds for it. Near the end of the key's era, while no next-era key is
@@ -4012,8 +4281,19 @@ impl Blockchain {
             return true;
         };
         let ldf = &self.state.settlement.ldf;
-        let Some(key) = ldf.lane_a.get(&member).map(|m| m.key.clone()) else {
+        let Some(registered) = ldf.sets_at(height).0.get(&member) else {
             return true;
+        };
+        // The key the lane takes from this member now: its primary, or its
+        // standby once the primary's scheme is disabled. A member with
+        // neither is not live and signs nothing.
+        let Some(key) = registered.live_key(height, &ldf.dead_lane_schemes).cloned() else {
+            warn!(
+                height,
+                "no live lane A key: the primary is disabled or out of its era and there \
+                 is no live standby"
+            );
+            return false;
         };
         let Some(map) = key.leaf_map() else {
             return true;
@@ -4039,32 +4319,480 @@ impl Blockchain {
             warn!(height, "no lane A signer for the registered key: {e}");
             return false;
         }
-        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
-        let epoch_checkpoints = (params.epoch_blocks() / map.window.0.max(1)).max(1);
-        let notice = epoch_checkpoints.saturating_mul(LANE_A_HANDOVER_NOTICE_EPOCHS);
-        if map.leaves_left(epoch) <= notice && !ldf.lane_a_next.contains_key(&member) {
-            let era_start = epoch.saturating_add(1);
-            if let Some(next) = self.consensus.lane_a_handover_key(self.chain_id, era_start) {
-                warn!(
-                    height,
-                    era_end = map.era_end(),
-                    next_key = %hex::encode(next.to_bytes()),
-                    "the lane A era ends soon: run `bud validator handover --era-start {era_start}`"
-                );
-            } else {
-                warn!(
-                    height,
-                    era_end = map.era_end(),
-                    "the lane A era ends soon and no next-era key is registered"
-                );
-            }
-        }
+        self.warn_of_a_late_handover(height);
         true
     }
 
-    /// This node's lane signature over the subject of `height` in `lane`,
-    /// or `None` when it holds no subject or no key for the lane, or already
-    /// signed another subject at that height.
+    /// Seal the fallback block this node made: its lane B lock over it, the
+    /// one block message of the slot. `false` when the key cannot sign.
+    fn seal_fallback_block(&mut self, block: &mut Block, rank: u8) -> bool {
+        use crate::consensus::ldf::sig::LaneRole;
+        // The finality leaves of open checkpoints sit below this block's.
+        self.attest_open_checkpoints();
+        let Some(lock) = crate::consensus::ldf::fallback::seal_lock(block, rank) else {
+            return false;
+        };
+        let Some(seat) = self
+            .state
+            .settlement
+            .ldf
+            .committee
+            .get(&lock.leader)
+            .cloned()
+        else {
+            return false;
+        };
+        // A signer that is still being derived signed nothing: the turn
+        // stands, and so does the lock of this height.
+        if let Err(e) = self.ready_lane_b(&seat, block.index) {
+            tracing::debug!(height = block.index, "no fallback block yet: {e}");
+            return false;
+        }
+        // Marked first: whatever happens to this block, the node signs no
+        // other one at the height.
+        self.block_locks_signed
+            .insert(block.index, block.proposal_commit);
+        match self.lane_b_sign(&seat, LaneRole::Block, block.index, &lock.message()) {
+            Ok(signature) => {
+                block.seal = signature;
+                true
+            }
+            Err(e) => {
+                warn!(
+                    height = block.index,
+                    "no fallback block from this node: {e}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Take the lock a fallback tip is sealed with into the pool, so the next
+    /// block carries it like any other lock over its parent.
+    fn pool_fallback_lock(&mut self) {
+        let Some(tip) = self.chain.last().filter(|tip| tip.is_fallback()) else {
+            return;
+        };
+        let lock = tip
+            .producer
+            .and_then(|leader| {
+                self.state
+                    .settlement
+                    .ldf
+                    .lock_rank(self.chain_id, tip.index, &leader.0)
+            })
+            .and_then(|rank| crate::consensus::ldf::fallback::seal_lock(tip, rank));
+        if let Some(lock) = lock.filter(|lock| !lock.signature.is_empty()) {
+            if let Err(e) = self.handle_block_lock(lock) {
+                tracing::debug!("the lock of the fallback tip is not taken: {e}");
+            }
+        }
+    }
+
+    /// Seal the block this node made with its live lane A key when that key
+    /// moves one slot per block ([`crate::consensus::ldf::seal::sealing_key`]),
+    /// and leave the identity signature empty once Ed25519 is disabled.
+    /// `false` when the block needs a seal this node cannot give: such a
+    /// block is refused everywhere, so it is not made.
+    fn seal_produced_block(&mut self, block: &mut Block) -> bool {
+        use crate::consensus::ldf::sig::{Lane, LaneRole};
+        if !self
+            .state
+            .scheme_registry
+            .scheme_verifies(crate::crypto::scheme::SchemeId::ED25519)
+        {
+            block.signature = None;
+        }
+        let Some(producer) = block.producer else {
+            return true;
+        };
+        if crate::consensus::ldf::seal::sealing_key(
+            &self.state.settlement.ldf,
+            &producer.0,
+            block.index,
+        )
+        .is_none()
+        {
+            return true;
+        }
+        // A lane A key never signs a slot below one it signed. The finality
+        // leaves of the checkpoints a round may still name are spent first,
+        // or sealing this block would leave those without this member's
+        // signature. While finality stands there are several: a member that
+        // kept the last one alone had none for the round it was asked in, and
+        // finality did not return when the absent lane did.
+        let owed: Vec<u64> = self
+            .ldf_subjects
+            .range(self.next_finality_checkpoint().min(block.index)..block.index)
+            .map(|(height, _)| *height)
+            .filter(|height| !self.ldf_signed.contains_key(&(*height, Lane::A)))
+            .collect();
+        for height in owed {
+            let _ = self.sign_lane_attestation(Lane::A, height);
+        }
+        if !self.prepare_lane_a(block.index) {
+            return false;
+        }
+        match self.consensus.lane_sign(
+            Lane::A,
+            LaneRole::Block,
+            self.chain_id,
+            block.index,
+            &block.seal_message(),
+        ) {
+            Ok((signer, seal)) if signer == producer.0 => {
+                block.seal = seal;
+                true
+            }
+            Ok(_) => {
+                warn!(
+                    height = block.index,
+                    "the lane A key of this node is not the producer's: not sealing"
+                );
+                false
+            }
+            Err(e) => {
+                warn!(height = block.index, "the block cannot be sealed: {e}");
+                false
+            }
+        }
+    }
+
+    /// The handover plan of this node's lane A key and the plan's epoch
+    /// length in slots, when one is due and no later era is registered.
+    fn lane_a_era_plan(
+        &self,
+        height: u64,
+    ) -> Option<(crate::consensus::ldf::lane_era::EraPlan, u64, u64)> {
+        let member = self.consensus.lane_a_member()?;
+        // The validator's own row: the lane set may still name the key of the
+        // era before. A registered next key that has begun is the current one;
+        // the next handover puts it there.
+        let key = match self.state.settlement.ldf.lane_a_next.get(&member) {
+            Some(next) => next
+                .chain_epoch(height)
+                .is_some_and(|slot| slot >= next.era_start())
+                .then(|| next.clone())?,
+            None => {
+                let row = self.state.validators.get(&Address(member))?;
+                crate::consensus::ldf::sig::LaneKey::from_bytes(&row.lane_key).ok()?
+            }
+        };
+        let map = key.leaf_map()?;
+        let now = map.chain_epoch(height).ok()?;
+        let epoch_blocks =
+            crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id).epoch_blocks();
+        let epoch_slots = (epoch_blocks / map.window.0.max(1)).max(1);
+        crate::consensus::ldf::lane_era::plan(&map, epoch_slots, now)
+            .map(|plan| (plan, epoch_slots, now))
+    }
+
+    /// Tell the operator that the lane A era is about to end with no next-era
+    /// key on the chain. The node registers one by itself in time
+    /// ([`Self::submit_lane_a_handover`]); the notice is for the node that
+    /// could not.
+    fn warn_of_a_late_handover(&self, height: u64) {
+        let Some((plan, epoch_slots, now)) = self.lane_a_era_plan(height) else {
+            return;
+        };
+        let production =
+            crate::consensus::ldf::params::LdfParams::lane_a_row(self.chain_id).is_production();
+        if production && crate::consensus::ldf::lane_era::is_urgent(&plan, epoch_slots, now) {
+            warn!(
+                height,
+                "the lane A era ends soon and no next-era key is registered: run `bud validator handover --era-start {}`",
+                plan.start
+            );
+        }
+    }
+
+    /// Whether the validator of this node is suspended: it missed its duties
+    /// for the whole liveness window, and has no part in any later one until
+    /// its operator asks for its seat back.
+    fn own_validator_suspended(&self) -> bool {
+        self.consensus
+            .validator_address()
+            .is_some_and(|own| self.state.liveness.is_suspended(&own))
+    }
+
+    /// Tell the operator, at every epoch, that this validator is suspended. A
+    /// suspended validator that runs and follows the chain looks healthy from
+    /// outside, and nothing but its own request brings it back.
+    fn warn_of_a_suspension(&self) {
+        let height = self.chain.last().map_or(0, |block| block.index);
+        let epoch_blocks = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+            .epoch_blocks()
+            .max(1);
+        if !height.is_multiple_of(epoch_blocks) {
+            return;
+        }
+        let Some(own) = self.consensus.validator_address() else {
+            return;
+        };
+        if !self.state.liveness.is_suspended(&own) {
+            return;
+        }
+        match self.state.liveness.resume_epoch(&own) {
+            Some(epoch) => info!(height, epoch, "this validator returns from its suspension"),
+            None => warn!(
+                height,
+                "this validator is suspended after its missed epochs and has no duties: \
+                 run `bud validator resume` with its key file"
+            ),
+        }
+    }
+
+    /// Register this validator's next lane A key once its era is about to
+    /// end: derive the key off this thread, and send the handover from the
+    /// validator account when it is ready. Returns whether one went into the
+    /// pool.
+    fn submit_lane_a_handover(&mut self) -> bool {
+        use crate::consensus::ldf::lane_tx::LaneTx;
+        let height = self.chain.len() as u64;
+        let Some((plan, ..)) = self.lane_a_era_plan(height) else {
+            return false;
+        };
+        let Some(sender) = self.consensus.validator_address() else {
+            return false;
+        };
+        let waiting = self.mempool.sender_transactions(&sender);
+        if waiting.iter().any(|tx| {
+            matches!(
+                tx.tx_type,
+                crate::core::transaction::TransactionType::Lane(LaneTx::HandoverLaneA { .. })
+            )
+        }) {
+            return false;
+        }
+        let Some((next_key, next_standby)) =
+            self.consensus.lane_a_handover_keys(self.chain_id, &plan)
+        else {
+            return false;
+        };
+        let era_start = next_key.era_start();
+        let nonce = self
+            .state
+            .get_nonce(&sender)
+            .saturating_add(waiting.len() as u64);
+        let mut tx = Transaction::new_lane(
+            sender,
+            LaneTx::HandoverLaneA {
+                next_key,
+                next_standby,
+            },
+            0,
+            0,
+            nonce,
+            self.chain_id,
+        );
+        tx.fee = self.state.required_fee(&tx);
+        match self
+            .consensus
+            .sign_transaction(&mut tx)
+            .and_then(|()| self.add_transaction(tx))
+        {
+            Ok(()) => {
+                info!(height, era_start, "lane A handover submitted");
+                true
+            }
+            Err(e) => {
+                warn!(height, era_start, "lane A handover not submitted: {e}");
+                false
+            }
+        }
+    }
+
+    /// The HCLE chains this node's validator registered.
+    fn own_hcle(&self) -> Option<&crate::consensus::hash_chain_election::HcleRegistration> {
+        let own = self.consensus.validator_address()?;
+        self.state.validators.get(&own)?.hcle.as_ref()
+    }
+
+    /// Register this validator's next HCLE chain while the one in force still
+    /// opens blocks: a validator whose chain ran out leads no slot, and a new
+    /// chain counts only three epochs later. The validators of a genesis
+    /// start with equal chains, so without this theirs end together, and the
+    /// chain with them. Returns whether a registration went into the pool.
+    fn submit_next_hcle_chain(&mut self) -> bool {
+        let height = self.chain.len() as u64;
+        let Some(sender) = self.consensus.validator_address() else {
+            return false;
+        };
+        let Some(in_force) = self
+            .own_hcle()
+            .and_then(|chains| chains.running_out(self.chain_id, self.state.epoch_index))
+            .copied()
+        else {
+            return false;
+        };
+        let waiting = self.mempool.sender_transactions(&sender);
+        if waiting.iter().any(|tx| {
+            matches!(
+                tx.tx_type,
+                crate::core::transaction::TransactionType::RegisterHcle { .. }
+            )
+        }) {
+            return false;
+        }
+        let Some(next) = self.consensus.next_hcle_registration(&in_force) else {
+            return false;
+        };
+        let nonce = self
+            .state
+            .get_nonce(&sender)
+            .saturating_add(waiting.len() as u64);
+        let mut tx = Transaction::new_hcle_registration(sender, next, nonce, self.chain_id);
+        tx.fee = self.state.required_fee(&tx);
+        let sent = self
+            .consensus
+            .sign_transaction(&mut tx)
+            .and_then(|()| self.add_transaction(tx));
+        match sent {
+            Ok(()) => {
+                info!(
+                    height,
+                    left = in_force.remaining(),
+                    "the next HCLE chain is submitted"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::debug!(height, "the next HCLE chain is not submitted: {e}");
+                false
+            }
+        }
+    }
+
+    /// Tell the operator, at every epoch, that this validator's HCLE chain is
+    /// about to run out with no next one on the chain. The node registers one
+    /// by itself ([`Self::submit_next_hcle_chain`]); the notice is for the
+    /// node that cannot: no key file to sign with, an empty account, or a
+    /// seed whose last chain this is.
+    fn warn_of_a_short_hcle_chain(&self) {
+        let height = self.chain.last().map_or(0, |block| block.index);
+        let epoch_blocks = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+            .epoch_blocks()
+            .max(1);
+        if !height.is_multiple_of(epoch_blocks) {
+            return;
+        }
+        if let Some(in_force) = self
+            .own_hcle()
+            .and_then(|chains| chains.running_out(self.chain_id, self.state.epoch_index))
+        {
+            warn!(
+                height,
+                "this validator's HCLE chain opens {} more blocks and no next one is registered: \
+                 run `bud validator hcle` with its key file",
+                in_force.remaining()
+            );
+        }
+    }
+
+    /// Have the signer of the key that signs for `seat` at `height`. Nothing
+    /// is signed and no leaf is spent.
+    ///
+    /// # Errors
+    ///
+    /// No live key, a key this node does not hold, or a signer that is still
+    /// being derived: the call starts the derivation, and a later one finds it.
+    fn ready_lane_b(
+        &self,
+        seat: &crate::consensus::ldf::lanes::LaneMember,
+        height: u64,
+    ) -> Result<(), String> {
+        let settlement = &self.state.settlement;
+        let key = seat
+            .live_key(height, &settlement.ldf.dead_lane_schemes)
+            .ok_or("the member has no live lane B key: its era ended, or its scheme is disabled")?;
+        self.consensus
+            .sync_lane_b(key, settlement.work_lane.spent_leaf(&seat.id))
+    }
+
+    /// This node's lane B signature over `message` at `height`, under the key
+    /// that signs for `seat` there: the one of the era, or the standby once
+    /// the primary's scheme is disabled.
+    ///
+    /// The leaf counter lives in the key file. A file restored from a backup
+    /// starts behind the chain, and the signer passes over the leaves another
+    /// copy of the key may have spent.
+    fn lane_b_sign(
+        &self,
+        seat: &crate::consensus::ldf::lanes::LaneMember,
+        role: crate::consensus::ldf::sig::LaneRole,
+        height: u64,
+        message: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.ready_lane_b(seat, height)?;
+        let lane = crate::consensus::ldf::sig::Lane::B;
+        let (_, signature) =
+            self.consensus
+                .lane_sign(lane, role, self.chain_id, height, message)?;
+        self.prepare_lane_b_era(seat, height);
+        Ok(signature)
+    }
+
+    /// Have the signer of this member's next era ready before its first slot,
+    /// and tell the operator when no next era is registered. The handover is
+    /// signed by the member's account wallet, which this node does not hold.
+    fn prepare_lane_b_era(&self, seat: &crate::consensus::ldf::lanes::LaneMember, height: u64) {
+        use crate::consensus::ldf::lane_era::{LATE_ROOM_SLOTS, NOTICE_DIVISOR};
+        let eras = &self.state.settlement.work_lane.next_keys;
+        let Some(next) = eras.get(&seat.id).and_then(|eras| eras.first()) else {
+            let key = seat.next.as_ref().unwrap_or(&seat.key);
+            let left = key.era_end().saturating_sub(height);
+            let span = key.era_end().saturating_sub(key.era_start());
+            let epoch_blocks = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+                .epoch_blocks()
+                .max(1);
+            if left <= span / NOTICE_DIVISOR && height.is_multiple_of(epoch_blocks) {
+                warn!(
+                    height,
+                    "the work-lane key signs for {left} more slots and no next era is registered: \
+                     run `bud work handover` with the member's wallet"
+                );
+            }
+            return;
+        };
+        if next.key.era_start() > height.saturating_add(LATE_ROOM_SLOTS) {
+            return;
+        }
+        if let Err(e) = self.consensus.prepare_lane_b(&next.key) {
+            tracing::debug!(height, "the next work-lane era is not ready: {e}");
+        }
+    }
+
+    /// Attest every open checkpoint this node has not attested yet, before it
+    /// signs for a later slot. The signer never goes back to an earlier slot,
+    /// so a lock over the block after a checkpoint would cost the member its
+    /// attestation of it.
+    fn attest_open_checkpoints(&mut self) {
+        use crate::consensus::ldf::sig::Lane;
+        let tip = self.chain.last().map_or(0, |block| block.index);
+        let open = self.state.settlement.ldf.final_height.saturating_add(1)..=tip;
+        if open.is_empty() {
+            return;
+        }
+        let owed: Vec<u64> = self
+            .ldf_subjects
+            .range(open)
+            .map(|(height, _)| *height)
+            .filter(|height| !self.ldf_signed.contains_key(&(*height, Lane::B)))
+            .collect();
+        for height in owed {
+            // It stays in `ldf_signed` for the beat that publishes it.
+            let _ = self.produce_lane_b_attestation(height);
+        }
+    }
+
+    /// This node's lane attestation of the subject of `height` in `lane`:
+    /// the one it already gave, or a new signature. `None` when it holds no
+    /// subject or no key for the lane, or already signed another subject at
+    /// that height.
+    ///
+    /// The lane A key signs a checkpoint once and refuses the second time.
+    /// Asking the key again for every vote that goes out again left the lane
+    /// half empty in each of them, and the peers refused those votes.
     fn sign_lane_attestation(
         &mut self,
         lane: crate::consensus::ldf::sig::Lane,
@@ -4072,50 +4800,171 @@ impl Blockchain {
     ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
         let subject = self.ldf_subjects.get(&height)?.clone();
         let digest = subject.digest();
-        if self.ldf_signed.get(&height).is_some_and(|d| *d != digest) {
+        if let Some(signed) = self.ldf_signed.get(&(height, lane)) {
+            if signed.subject_digest == digest {
+                return Some(signed.clone());
+            }
             warn!(
                 height,
                 "refusing to sign a second LDF subject at one height"
             );
             return None;
         }
-        if lane == crate::consensus::ldf::sig::Lane::A && !self.prepare_lane_a(height) {
-            return None;
+        if let Some(signed) = self.certified_lane_attestation(lane, height, digest) {
+            self.ldf_signed.insert((height, lane), signed.clone());
+            return Some(signed);
         }
-        let (member, signature) =
-            match self
-                .consensus
-                .lane_sign(lane, self.chain_id, height, &subject.message(lane))
-            {
-                Ok(signed) => signed,
-                Err(e) => {
-                    tracing::debug!(height, ?lane, "no lane attestation from this node: {e}");
-                    return None;
-                }
-            };
-        self.ldf_signed.insert(height, digest);
-        Some(crate::consensus::ldf::aggregate::LdfAttestation {
+        let message = subject.message(lane);
+        let signed = match lane {
+            crate::consensus::ldf::sig::Lane::A if !self.prepare_lane_a(height) => return None,
+            crate::consensus::ldf::sig::Lane::A => self.consensus.lane_sign(
+                lane,
+                crate::consensus::ldf::sig::LaneRole::Finality,
+                self.chain_id,
+                height,
+                &message,
+            ),
+            crate::consensus::ldf::sig::Lane::B => {
+                let member = self.consensus.lane_b_member()?;
+                let (_, committee) = self.state.settlement.ldf.sets_at(height);
+                let seat = committee.get(&member)?;
+                let role = crate::consensus::ldf::sig::LaneRole::Finality;
+                self.lane_b_sign(seat, role, height, &message)
+                    .map(|signature| (member, signature))
+            }
+        };
+        let (member, signature) = match signed {
+            Ok(signed) => signed,
+            Err(e) => {
+                tracing::debug!(height, ?lane, "no lane attestation from this node: {e}");
+                return None;
+            }
+        };
+        let signed = crate::consensus::ldf::aggregate::LdfAttestation {
             lane,
             checkpoint_height: height,
             subject_digest: digest,
             member,
             signature,
+        };
+        self.ldf_signed.insert((height, lane), signed.clone());
+        Some(signed)
+    }
+
+    /// This node's signature over the subject `digest`, out of the LDF
+    /// certificate it holds for `height`. A process that restarted has no
+    /// other copy, and the lane A key must not sign once the chain counts its
+    /// epoch as spent.
+    fn certified_lane_attestation(
+        &self,
+        lane: crate::consensus::ldf::sig::Lane,
+        height: u64,
+        digest: [u8; 32],
+    ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
+        use crate::consensus::ldf::sig::Lane;
+        let member = match lane {
+            Lane::A => self.consensus.lane_a_member()?,
+            Lane::B => self.consensus.lane_b_member()?,
+        };
+        let certificate = self
+            .get_ldf_certificate(height)
+            .filter(|cert| cert.subject.digest() == digest)?;
+        let signers = match lane {
+            Lane::A => certificate.lane_a,
+            Lane::B => certificate.lane_b,
+        };
+        let own = signers.into_iter().find(|held| held.member == member)?;
+        Some(crate::consensus::ldf::aggregate::LdfAttestation {
+            lane,
+            checkpoint_height: height,
+            subject_digest: digest,
+            member,
+            signature: own.signature,
         })
+    }
+
+    /// The lane A half of this node's precommit for the checkpoint block
+    /// `hash` at `height`: its BUDL signature over the checkpoint subject. A
+    /// seated member's goes into this node's own LDF round as well.
+    ///
+    /// The half is attached without a lane A seat too. A validator votes from
+    /// the epoch it joined in and gets its seat with the next rotation, and
+    /// no round counts the vote of a voter with a registered lane key that
+    /// comes without this half. Empty only for a voter without such a key.
+    ///
+    /// # Errors
+    ///
+    /// The voter needs the half and there is no signature to attach: no
+    /// subject for that block yet, a lane key still being derived, or another
+    /// subject signed at this height. Every peer refuses such a vote, so none
+    /// is cast.
+    fn own_lane_a_half(
+        &mut self,
+        height: u64,
+        hash: &str,
+        voter_id: &Address,
+    ) -> Result<Vec<u8>, String> {
+        let (lane_a, _) = self.state.settlement.ldf.sets_at(height);
+        let seated = lane_a.get(&voter_id.0).is_some();
+        let required = (seated && self.ldf_required())
+            || self
+                .state
+                .validators
+                .get(voter_id)
+                .is_some_and(|voter| !voter.lane_key.is_empty());
+        let names_its_subject = self
+            .ldf_subjects
+            .get(&height)
+            .is_some_and(|subject| hex::encode(subject.block_hash) == hash);
+        let attestation = if names_its_subject {
+            self.sign_lane_attestation(crate::consensus::ldf::sig::Lane::A, height)
+        } else {
+            None
+        };
+        let Some(attestation) = attestation else {
+            return if required {
+                Err(format!(
+                    "no lane A attestation for checkpoint {height} yet: the vote waits for it"
+                ))
+            } else {
+                Ok(Vec::new())
+            };
+        };
+        let signature = attestation.signature.clone();
+        if seated {
+            self.take_own_attestation(attestation);
+        }
+        Ok(signature)
+    }
+
+    /// Take a lane attestation of this node into its own round. That the
+    /// chain already holds the certificate is no news to its author.
+    fn take_own_attestation(&mut self, att: crate::consensus::ldf::aggregate::LdfAttestation) {
+        let (height, lane) = (att.checkpoint_height, att.lane);
+        if let Err(e) = self.handle_ldf_attestation(att) {
+            if !Self::ldf_refusal_is_a_view_difference(&e) {
+                warn!(height, ?lane, "own lane attestation was not taken: {e}");
+            }
+        }
     }
 
     /// This node's lane B (work lane committee) attestation of the
     /// checkpoint at `height`, taken into its own round as well. `None` when
-    /// the node is not on the committee or holds no subject yet.
+    /// the node is not on the committee or holds no subject yet. Asked again,
+    /// it gives the same attestation, so one the mesh lost can go out again.
     pub fn produce_lane_b_attestation(
         &mut self,
         height: u64,
     ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
+        // Only a seated committee member attests, and only its signature
+        // spends a leaf of its key. The seat of a member that was slashed or
+        // has withdrawn stands until the lanes hand over, but no certificate
+        // can carry what it signs.
+        let member = self.consensus.lane_b_member()?;
+        self.state.settlement.ldf.sets_at(height).1.get(&member)?;
+        self.state.settlement.work_lane.key_of(&member)?;
         let att = self.sign_lane_attestation(crate::consensus::ldf::sig::Lane::B, height)?;
-        // Only a seated committee member attests.
-        self.state.settlement.ldf.committee.get(&att.member)?;
-        if let Err(e) = self.handle_ldf_attestation(att.clone()) {
-            warn!(height, "own lane B attestation was not taken: {e}");
-        }
+        self.take_own_attestation(att.clone());
         Some(att)
     }
 
@@ -4132,56 +4981,90 @@ impl Blockchain {
         &mut self,
         att: &crate::consensus::ldf::aggregate::LdfAttestation,
     ) -> Result<bool, String> {
+        use crate::consensus::ldf::deep_lock::DeepLock;
         use crate::consensus::ldf::sig::Lane;
-        let Some((height, message, committee)) = self.state.settlement.ldf.deep_lock_bridge()
-        else {
+        let ldf = &self.state.settlement.ldf;
+        let Some((height, message, committee)) = ldf.deep_lock_bridge() else {
             return Ok(false);
         };
-        if att.lane != Lane::B
-            || att.checkpoint_height != height
-            || att.subject_digest != crate::core::hash::hash_fields_bytes(&[&message])
-        {
+        let digest = crate::core::hash::hash_fields_bytes(&[&message]);
+        if att.lane != Lane::B || att.checkpoint_height != height || att.subject_digest != digest {
             return Ok(false);
         }
         let member = committee
             .get(&att.member)
             .ok_or("deep lock bridge signer is not on the previous committee")?;
-        member
-            .key
-            .verify(height, &message, &att.signature)
-            .map_err(|_| "deep lock bridge signature does not verify".to_string())?;
+        if self
+            .deep_lock_bridges
+            .get(&(height, digest))
+            .is_some_and(|signed| signed.contains_key(&att.member))
+        {
+            return Ok(true);
+        }
+        DeepLock::verify_bridge_signature(
+            self.chain_id,
+            height,
+            member,
+            &message,
+            &att.signature,
+            &ldf.dead_lane_schemes,
+        )
+        .map_err(|_| "deep lock bridge signature does not verify".to_string())?;
+        // One deep lock waits at a time: a node that submits none itself has
+        // no other place to let go of the earlier ones.
         self.deep_lock_bridges
-            .entry(height)
+            .retain(|(gathered, _), _| *gathered >= height);
+        self.deep_lock_bridges
+            .entry((height, digest))
             .or_default()
             .insert(att.member, att.signature.clone());
         Ok(true)
     }
 
     /// This node's bridge signature for the pending deep lock, when its work
-    /// lane key sat on the previous deep lock's committee. The signature is
-    /// taken into this node's own bridge set as well.
+    /// lane key sat on the previous deep lock's committee. It is made at the
+    /// slot of the tip, once that is no checkpoint
+    /// ([`DeepLock::is_bridge_slot`](crate::consensus::ldf::deep_lock::DeepLock::is_bridge_slot)),
+    /// and taken into this node's own bridge set as well.
+    ///
+    /// Asked again, it gives the same signature: block production asks first
+    /// and has nobody to send it to, and the mesh can lose it. A second
+    /// message at the height is never signed.
     pub fn produce_deep_lock_bridge(
         &mut self,
     ) -> Option<crate::consensus::ldf::aggregate::LdfAttestation> {
-        use crate::consensus::ldf::sig::Lane;
+        use crate::consensus::ldf::deep_lock::DeepLock;
+        use crate::consensus::ldf::sig::{Lane, LaneRole};
         let member = self.consensus.lane_b_member()?;
         let (height, message, committee) = self.state.settlement.ldf.deep_lock_bridge()?;
-        committee.get(&member)?;
-        if self
+        let seat = committee.get(&member)?.clone();
+        let digest = crate::core::hash::hash_fields_bytes(&[&message]);
+        let own = self
             .deep_lock_bridges
-            .get(&height)
-            .is_some_and(|signed| signed.contains_key(&member))
-        {
+            .range((height, [0; 32])..=(height, [0xFF; 32]))
+            .find_map(|((_, signed), members)| Some((*signed, members.get(&member)?)));
+        if let Some((signed, signature)) = own {
+            return (signed == digest).then(|| crate::consensus::ldf::aggregate::LdfAttestation {
+                lane: Lane::B,
+                checkpoint_height: height,
+                subject_digest: digest,
+                member,
+                signature: signature.clone(),
+            });
+        }
+        let slot = self.chain.last()?.index;
+        if !DeepLock::is_bridge_slot(self.chain_id, height, slot) {
             return None;
         }
-        let (member, signature) = self
-            .consensus
-            .lane_sign(Lane::B, self.chain_id, height, &message)
+        self.attest_open_checkpoints();
+        let signature = self
+            .lane_b_sign(&seat, LaneRole::Finality, slot, &message)
+            .inspect_err(|e| tracing::debug!(height, "no deep lock bridge from this node: {e}"))
             .ok()?;
         let att = crate::consensus::ldf::aggregate::LdfAttestation {
             lane: Lane::B,
             checkpoint_height: height,
-            subject_digest: crate::core::hash::hash_fields_bytes(&[&message]),
+            subject_digest: digest,
             member,
             signature,
         };
@@ -4204,9 +5087,16 @@ impl Blockchain {
         if let Some(lock) = ldf.deep_lock.as_ref().filter(|l| l.height() == height) {
             return Some(lock.clone());
         }
+        // The next deep lock names this one, so this one was taken before it.
+        let interval = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+            .deep_lock_interval
+            .max(1);
+        let from = usize::try_from(height.saturating_add(1)).unwrap_or(usize::MAX);
+        let window = usize::try_from(interval.saturating_mul(2)).unwrap_or(usize::MAX);
         self.chain
             .iter()
-            .filter(|b| b.index > height)
+            .skip(from)
+            .take(window)
             .flat_map(|b| b.transactions.iter())
             .find_map(|tx| match &tx.tx_type {
                 TransactionType::Settlement(SettlementTx::DeepLock(lock))
@@ -4251,40 +5141,120 @@ impl Blockchain {
         } else {
             None
         };
-        Ok(crate::light_client::ldf_proof::checkpoint_proof(
+        let mut proof = crate::light_client::ldf_proof::checkpoint_proof(
             &certificate,
-            lane_a,
-            committee,
+            &lane_a,
+            &committee,
             deep_lock.as_ref(),
-        ))
+        );
+        proof.rotation = self.pending_rotation(&certificate.subject).unwrap_or(None);
+        proof.disabled_schemes = ldf.dead_lane_schemes.iter().copied().collect();
+        Ok(proof)
     }
 
-    /// The two lane sets that signed `certificate`, among the ones the state
-    /// holds: the current sets, the pending deep lock's and the last deep
-    /// lock's committee.
+    /// The first certified checkpoint above `after` that hands a client the
+    /// next lane sets: the first one certified at or above the next block
+    /// that commits a rotation. `None` when no later one is certified yet. A
+    /// client asks with the highest checkpoint it verified and follows the
+    /// answers until none is left; after that it knows the sets of every
+    /// newer checkpoint (`bud_getLdfRotationProof`).
+    ///
+    /// # Errors
+    ///
+    /// This node does not hold the lane sets of that time.
+    pub fn ldf_rotation_proof(
+        &self,
+        after: u64,
+    ) -> Result<Option<budlum_types::ldf::LdfCheckpointProof>, String> {
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        let last = self.state.settlement.ldf.final_height;
+        let step = usize::try_from(params.checkpoint_blocks.max(1)).unwrap_or(usize::MAX);
+        let mut epoch = after / params.epoch_blocks().max(1);
+        loop {
+            let Some(commits) =
+                last_checkpoint_of_epoch(&params, epoch).filter(|commits| *commits <= last)
+            else {
+                return Ok(None);
+            };
+            epoch = epoch.saturating_add(1);
+            if commits <= after {
+                continue;
+            }
+            // Certified by this epoch's own checkpoint, or by the first one
+            // certified after it and before the next epoch's.
+            let until = last_checkpoint_of_epoch(&params, epoch).map_or(last, |next| {
+                last.min(next.saturating_sub(params.checkpoint_blocks))
+            });
+            let Some(certificate) = (commits..=until)
+                .step_by(step)
+                .find_map(|height| self.get_ldf_certificate(height))
+            else {
+                continue;
+            };
+            if self.pending_rotation(&certificate.subject)?.is_some() {
+                return self
+                    .ldf_checkpoint_proof(Some(certificate.subject.height))
+                    .map(Some);
+            }
+        }
+    }
+
+    /// The lane sets this chain committed at or below the checkpoint of
+    /// `subject` that `subject` was not certified by yet, opened from its
+    /// block hash. `None` when the sets that certified it are the last ones
+    /// committed.
+    ///
+    /// # Errors
+    ///
+    /// This node does not hold the roots the block commits to.
+    fn pending_rotation(
+        &self,
+        subject: &crate::consensus::ldf::certificate::CheckpointSubject,
+    ) -> Result<Option<budlum_types::ldf::LdfRotationWire>, String> {
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        let epoch = subject.height / params.epoch_blocks().max(1);
+        let Some(commits) = last_checkpoint_of_epoch(&params, epoch)
+            .filter(|commits| *commits <= subject.height)
+            .or_else(|| last_checkpoint_of_epoch(&params, epoch.checked_sub(1)?))
+        else {
+            return Ok(None);
+        };
+        let index = |height: u64| usize::try_from(height).unwrap_or(usize::MAX);
+        let blocks = self
+            .chain
+            .get(index(commits)..=index(subject.height))
+            .unwrap_or_default();
+        if blocks
+            .first()
+            .is_none_or(|block| block.next_lane_set_root.is_none())
+        {
+            return Ok(None);
+        }
+        let (_, next) = self.lane_rotation_at(commits).ok_or_else(|| {
+            format!("the lane sets block {commits} committed are not held by this node")
+        })?;
+        let roots = subject.lane_set_roots;
+        if next.lane_a_root == roots.lane_a && next.lane_b_root == roots.lane_b {
+            return Ok(None);
+        }
+        Ok(crate::light_client::ldf_proof::rotation_wire(blocks, &next))
+    }
+
+    /// The two lane sets that signed `certificate`, by the roots its subject
+    /// names.
     fn ldf_sets_of(
         &self,
         certificate: &crate::consensus::ldf::certificate::LdfCertificate,
     ) -> Result<
         (
-            &crate::consensus::ldf::lanes::LaneSet,
-            &crate::consensus::ldf::lanes::LaneSet,
+            crate::consensus::ldf::lanes::LaneSet,
+            crate::consensus::ldf::lanes::LaneSet,
         ),
         String,
     > {
-        let ldf = &self.state.settlement.ldf;
         let roots = certificate.subject.lane_set_roots;
-        let mut candidates: Vec<(&crate::consensus::ldf::lanes::LaneSet, _)> =
-            vec![(&ldf.lane_a, &ldf.committee)];
-        if let Some(p) = ldf.pending_deep_lock.as_ref() {
-            candidates.push((&p.lane_a, &p.committee));
-        }
-        if let Some(c) = ldf.deep_lock_committee.as_ref() {
-            candidates.push((&ldf.lane_a, c));
-        }
-        candidates
-            .into_iter()
-            .find(|(a, b)| a.root() == roots.lane_a && b.root() == roots.lane_b)
+        self.lane_set_by_root(&roots.lane_a)
+            .zip(self.lane_set_by_root(&roots.lane_b))
             .ok_or_else(|| {
                 format!(
                     "the lane sets that certified height {} are no longer held; \
@@ -4297,8 +5267,12 @@ impl Blockchain {
     /// The export proof of the LDF checkpoint at `height` for `profile`
     /// (`bud_getLdfExportProof`): the certified subject, both lane sets as
     /// the target reads them, lane A's BLS quorum from the checkpoint's BLS
-    /// finality certificate, the committee's LMS signatures and, when the
-    /// checkpoint's block commits the next lane sets, the rotation.
+    /// finality certificate, the committee's LMS signatures and, while the
+    /// checkpoint is certified by other sets than the last ones the chain
+    /// committed, the rotation to those. That is the last checkpoint of an
+    /// epoch, or a later one when it missed its certificate: a target that
+    /// could rotate on the first alone was stuck for good after one missed
+    /// certificate.
     ///
     /// # Errors
     ///
@@ -4310,7 +5284,7 @@ impl Blockchain {
         profile: crate::light_client::export_profile::ExportProfile,
     ) -> Result<crate::light_client::export_profile::LdfExportProof, String> {
         use crate::light_client::export_profile::{
-            bls_quorum_from, export_lane_a, export_proof, ExportRotation, HexBytes,
+            bls_quorum_from, export_lane_a, export_proof, ExportRotation,
         };
         let certificate = self
             .get_ldf_certificate(height)
@@ -4324,37 +5298,25 @@ impl Blockchain {
         let snapshot = self
             .validator_snapshot_for_epoch(bls_cert.epoch)
             .ok_or_else(|| format!("no validator snapshot for epoch {}", bls_cert.epoch))?;
-        let bls = bls_quorum_from(&bls_cert, &snapshot, lane_a)?;
-        let ldf = &self.state.settlement.ldf;
-        let block = self.chain.iter().find(|b| b.index == height);
-        let rotation = block.and_then(|b| {
-            let root = b.next_lane_set_root?;
-            let (next_a, next_b, seats) = match ldf.pending_sets.as_ref() {
-                Some(p) if p.commitments().1 == root => (&p.lane_a, &p.committee, &p.seats),
-                _ => {
-                    let (_, current) = crate::consensus::ldf::set_commitments(
-                        &ldf.lane_a,
-                        &ldf.committee,
-                        &ldf.committee_seats,
-                    );
-                    if current != root {
-                        return None;
-                    }
-                    (&ldf.lane_a, &ldf.committee, &ldf.committee_seats)
-                }
-            };
-            Some(ExportRotation {
-                header_fields: b.hash_preimage_fields().into_iter().map(HexBytes).collect(),
-                next_lane_a: export_lane_a(next_a),
-                next_lane_b: crate::light_client::ldf_proof::lane_set_wire(next_b),
-                seats_root: crate::consensus::ldf::seats_root(seats),
-            })
-        });
+        let bls = bls_quorum_from(&bls_cert, &snapshot, &lane_a)?;
+        let rotation = self
+            .pending_rotation(&certificate.subject)?
+            .and_then(|next| {
+                Some(ExportRotation {
+                    next_lane_a: export_lane_a(&self.lane_set_by_root(&next.next_lane_a_root)?),
+                    next_lane_b: crate::light_client::ldf_proof::lane_set_wire(
+                        &self.lane_set_by_root(&next.next_lane_b_root)?,
+                    ),
+                    links: next.links,
+                    header_fields: next.header_fields,
+                    seats_root: next.seats_root,
+                })
+            });
         Ok(export_proof(
             profile,
             &certificate,
-            lane_a,
-            committee,
+            &lane_a,
+            &committee,
             bls,
             rotation,
         ))
@@ -4372,26 +5334,53 @@ impl Blockchain {
             (Some(lock), Some(committee)) => {
                 let mut trust = crate::light_client::ldf_proof::trust_at(
                     self.chain_id,
-                    params.finality_policy_id,
-                    params.deep_lock_interval,
+                    &params,
                     lock.height(),
-                    &ldf.lane_a,
-                    committee,
+                    (&ldf.lane_a, committee),
                     Some(lock.digest()),
+                    &ldf.dead_lane_schemes,
                 );
-                trust.lane_a_root = lock.certificate.subject.lane_set_roots.lane_a;
+                let subject = &lock.certificate.subject;
+                trust.lane_a_root = subject.lane_set_roots.lane_a;
+                trust.next_sets = self
+                    .pending_rotation(subject)
+                    .unwrap_or(None)
+                    .map(|rotation| budlum_types::ldf::EpochSets {
+                        checkpoint: subject.height,
+                        lane_a_root: rotation.next_lane_a_root,
+                        lane_b_root: rotation.next_lane_b_root,
+                    });
                 trust
             }
-            _ => crate::light_client::ldf_proof::trust_at(
-                self.chain_id,
-                params.finality_policy_id,
-                params.deep_lock_interval,
-                0,
-                &ldf.lane_a,
-                &ldf.committee,
-                None,
-            ),
+            _ => self.genesis_ldf_trust(),
         }
+    }
+
+    /// The trust of a client that starts from genesis: the lane sets the
+    /// genesis block's state holds. The current sets stand in for them while
+    /// this node does not hold the genesis sets.
+    fn genesis_ldf_trust(&self) -> budlum_types::ldf::LdfTrust {
+        let ldf = &self.state.settlement.ldf;
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        // The first certified checkpoint of the first epoch is signed by the
+        // genesis sets: the lanes rotate at the first block of a later epoch
+        // at the earliest.
+        let step = usize::try_from(params.checkpoint_blocks.max(1)).unwrap_or(usize::MAX);
+        let genesis = (params.checkpoint_blocks..params.epoch_blocks())
+            .step_by(step)
+            .find_map(|height| self.get_ldf_certificate(height))
+            .and_then(|first| self.ldf_sets_of(&first).ok());
+        let (lane_a, committee) = genesis
+            .as_ref()
+            .map_or((&ldf.lane_a, &ldf.committee), |(a, b)| (a, b));
+        crate::light_client::ldf_proof::trust_at(
+            self.chain_id,
+            &params,
+            0,
+            (lane_a, committee),
+            None,
+            &ldf.dead_lane_schemes,
+        )
     }
 
     /// The deep lock record of the pending deep lock checkpoint, once this
@@ -4415,10 +5404,11 @@ impl Blockchain {
                 bridge: Vec::new(),
             });
         };
-        let committee = ldf.deep_lock_committee.as_ref()?;
+        let (height, message, committee) = ldf.deep_lock_bridge()?;
+        let digest = crate::core::hash::hash_fields_bytes(&[&message]);
         let bridge: Vec<LaneAttestation> = self
             .deep_lock_bridges
-            .get(&pending.height)?
+            .get(&(height, digest))?
             .iter()
             .map(|(member, signature)| LaneAttestation {
                 member: *member,
@@ -4448,6 +5438,19 @@ impl Blockchain {
         let Some(sender) = self.consensus.validator_address() else {
             return false;
         };
+        // The record is final once it is assembled, so one the deep lock rule
+        // refuses now is refused in every block: a checkpoint certified only
+        // by the quorum of the leak makes no deep lock, and the next one does.
+        let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+        if let Err(e) = self.state.settlement.ldf.clone().apply_deep_lock(
+            &lock,
+            params.deep_lock_interval,
+            params.finality_policy_id,
+        ) {
+            warn!(height, "no block would take this deep lock: {e:?}");
+            self.deep_locks_submitted.insert(height);
+            return false;
+        }
         let nonce = self
             .state
             .get_nonce(&sender)
@@ -4473,12 +5476,155 @@ impl Blockchain {
             Ok(()) => {
                 info!(height, "deep lock submitted");
                 self.deep_locks_submitted.insert(height);
-                self.deep_lock_bridges.retain(|h, _| *h >= height);
+                self.deep_lock_bridges
+                    .retain(|(gathered, _), _| *gathered >= height);
                 true
             }
             Err(e) => {
                 warn!(height, "deep lock not submitted: {e}");
                 false
+            }
+        }
+    }
+
+    /// Whether `tx` is a deep lock record the chain can no longer take:
+    /// the state already holds a deep lock at its height or above, and
+    /// `apply_deep_lock` refuses every record that is not above the last
+    /// one. Every validator submits the record of the same checkpoint from
+    /// its own account, so all but the first one included end up here.
+    fn deep_lock_is_settled(&self, tx: &Transaction) -> bool {
+        use crate::core::transaction::TransactionType;
+        use crate::settlement::domains::SettlementTx;
+        let TransactionType::Settlement(SettlementTx::DeepLock(lock)) = &tx.tx_type else {
+            return false;
+        };
+        self.state
+            .settlement
+            .ldf
+            .deep_lock
+            .as_ref()
+            .is_some_and(|held| lock.height() <= held.height())
+    }
+
+    /// Take out of the pool the deep lock records the chain can no longer
+    /// take. Left in, such a record never enters a block (the producer's
+    /// execution refuses it) and never fails the pool's own check, so it
+    /// holds its sender's nonce until its TTL: the validator's custody duty
+    /// and every other transaction of its account stall behind it.
+    fn drop_settled_deep_locks(&mut self) {
+        let Some(held) = self
+            .state
+            .settlement
+            .ldf
+            .deep_lock
+            .as_ref()
+            .map(|l| l.height())
+        else {
+            return;
+        };
+        let dropped = self.mempool.remove_dead(|tx| {
+            use crate::core::transaction::TransactionType;
+            use crate::settlement::domains::SettlementTx;
+            matches!(
+                &tx.tx_type,
+                TransactionType::Settlement(SettlementTx::DeepLock(lock)) if lock.height() <= held
+            )
+        });
+        if let Some(ref store) = self.storage {
+            for tx in &dropped {
+                let _ = store.remove_mempool_tx(&tx.hash);
+            }
+        }
+    }
+
+    /// Keep the transactions the block at `height` refused out of the next
+    /// blocks this node builds, longer after each refusal, and drop one that
+    /// is refused again and again. A refused transaction pays no fee, so
+    /// trying each of them in every block would let anyone fill the
+    /// producer's time for free, and one that will never execute holds its
+    /// sender's nonce for an hour.
+    fn hold_back_refused(&mut self, refused: &BTreeMap<String, String>, height: u64) {
+        for (hash, reason) in refused {
+            if self.mempool.hold_back(hash, height) {
+                info!("Transaction {hash} dropped, no block takes it: {reason}");
+                if let Some(ref store) = self.storage {
+                    let _ = store.remove_mempool_tx(hash);
+                }
+            } else {
+                tracing::debug!("Transaction {hash} refused at height {height}: {reason}");
+            }
+        }
+    }
+
+    /// Take out of the pool every transaction whose nonce its sender's
+    /// account has already passed. The executor takes only the account's
+    /// next nonce, so such a transaction can never enter a block. Removing a
+    /// block's own transactions by hash misses the copies that differ from
+    /// them: a validator re-signs its custody duty at the same nonce, and a
+    /// node that took the first signature from gossip, or restored it from
+    /// its saved pool after a restart, kept it until its TTL and checked it
+    /// again at every block it led.
+    fn drop_spent_nonces(&mut self) {
+        let state = &self.state;
+        let dropped = self
+            .mempool
+            .remove_dead(|tx| tx.nonce < state.get_nonce(&tx.from));
+        if let Some(ref store) = self.storage {
+            for tx in &dropped {
+                let _ = store.remove_mempool_tx(&tx.hash);
+            }
+        }
+    }
+
+    /// How many of `chain`, one sender's pending transactions in nonce order,
+    /// the state can take one after the other from the first on: the nonces
+    /// follow the account's, `fits` holds, and the balance pays for all of
+    /// them together.
+    fn payable_run(
+        &self,
+        sender: &Address,
+        chain: &[&Transaction],
+        fits: impl Fn(&Transaction) -> bool,
+    ) -> usize {
+        let mut nonce = self.state.get_nonce(sender);
+        let mut balance = self.state.spendable_balance(sender);
+        chain
+            .iter()
+            .take_while(|tx| {
+                let left = tx
+                    .checked_liquid_cost()
+                    .and_then(|cost| balance.checked_sub(cost));
+                let (Some(left), true, true) = (left, tx.nonce == nonce, fits(tx)) else {
+                    return false;
+                };
+                balance = left;
+                nonce = nonce.saturating_add(1);
+                true
+            })
+            .count()
+    }
+
+    /// Take out of the pool what its sender can no longer pay for. Admission
+    /// asks for the balance once; a sender that then replaces its first
+    /// transaction with one that empties the account left the others at the
+    /// top of the pool by bids nobody would ever pay. One behind a missing
+    /// nonce stays: its sender may still send the missing one.
+    fn drop_unpayable(&mut self) {
+        let mut mempool = std::mem::take(&mut self.mempool);
+        let dropped = mempool.truncate_senders(|sender, chain| {
+            let run = self.payable_run(sender, chain, |_| true);
+            let follows = u64::try_from(run)
+                .ok()
+                .and_then(|taken| self.state.get_nonce(sender).checked_add(taken));
+            match chain.get(run) {
+                Some(next) if Some(next.nonce) == follows => run,
+                _ => chain.len(),
+            }
+        });
+        self.mempool = mempool;
+        if let Some(ref store) = self.storage {
+            for tx in &dropped {
+                let _ = store.remove_mempool_tx(&tx.hash);
             }
         }
     }
@@ -4491,15 +5637,18 @@ impl Blockchain {
     ///
     /// A lock covers the tip: the next block carries it. A lock below the tip
     /// is stale and ignored; a lock above it waits for a block this node has
-    /// not applied and is ignored too. A second lock by the same leader for
-    /// the same height and round over another proposal is equivocation: both
-    /// are kept as evidence.
+    /// not applied and is ignored too. So is a lock over the tip's sibling:
+    /// its leader and the peer that relayed it sit on the other side of a
+    /// fork, which is no fault of theirs. A second lock by the same leader
+    /// for the same height and round over another proposal is equivocation:
+    /// both are kept as evidence. That is the leader's fault and not the
+    /// relay's, so the lock itself is judged like any other: over the tip it
+    /// takes the place of a lock over a block that is no longer the tip.
     ///
     /// # Errors
     ///
-    /// A lock of another chain, a lock that does not verify against this
-    /// node's state, or one over a proposal other than the tip's (unless it
-    /// is the second half of an equivocation, which is recorded).
+    /// A lock of another chain, or a lock over the tip that does not verify
+    /// against this node's state.
     pub fn handle_block_lock(
         &mut self,
         lock: crate::consensus::ldf::lock::BlockLock,
@@ -4514,47 +5663,123 @@ impl Blockchain {
         if lock.height != tip.index {
             return Ok(false);
         }
+        let covers_the_tip = lock.proposal_commit == tip.proposal_commit;
         if let Some(existing) = self.pending_block_locks.get(&lock.height) {
             if *existing == lock {
                 return Ok(false);
             }
+            // Guardrail 10: one lock per rank and height.
+            let messages = if existing.proposal_commit == lock.proposal_commit {
+                1
+            } else {
+                2
+            };
             if existing.leader == lock.leader
                 && existing.round == lock.round
-                && existing.proposal_commit != lock.proposal_commit
+                && crate::core::constitution::guard::check_one_seal_per_lane_per_slot(messages)
+                    .is_err()
             {
                 let evidence = LockEquivocation {
                     first: existing.clone(),
-                    second: lock,
+                    second: lock.clone(),
                 };
-                let committee = &self.state.settlement.ldf.committee;
-                if evidence.verify(committee).is_ok()
-                    && !self.pending_lock_equivocations.contains(&evidence)
-                {
-                    warn!(
-                        height = evidence.first.height,
-                        "lane B lock equivocation recorded"
-                    );
-                    self.pending_lock_equivocations.push(evidence);
-                }
-                return Err("Equivocating block lock".into());
+                self.record_lock_equivocation(evidence);
             }
         }
-        if lock.proposal_commit != tip.proposal_commit {
-            return Err("Block lock over another proposal than the tip".into());
+        if !covers_the_tip {
+            return Ok(false);
         }
         let settlement = &self.state.settlement;
         settlement
             .ldf
             .check_lock(&settlement.work_lane, &lock)
             .map_err(|e| e.to_string())?;
+        // A lock over the block a reorg replaced can no longer be carried,
+        // whatever its rank.
         let better = self
             .pending_block_locks
             .get(&lock.height)
-            .is_none_or(|existing| lock.rank < existing.rank);
+            .is_none_or(|existing| {
+                existing.proposal_commit != lock.proposal_commit || lock.rank < existing.rank
+            });
         if better {
             self.pending_block_locks.insert(lock.height, lock);
         }
         Ok(better)
+    }
+
+    /// Keep two locks of one leader over two proposals of one height for a
+    /// later block. One piece per leader is enough: it ends the membership the
+    /// next one would be about.
+    fn record_lock_equivocation(
+        &mut self,
+        evidence: crate::consensus::ldf::lock::LockEquivocation,
+    ) {
+        let held = &self.pending_lock_equivocations;
+        if held.len() >= MAX_PENDING_SLASHING_EVIDENCE
+            || held
+                .iter()
+                .any(|known| known.first.leader == evidence.first.leader)
+        {
+            return;
+        }
+        let evidence = crate::consensus::ldf::lane_tx::LaneEvidence::LockEquivocation(evidence);
+        let proven = evidence.verify(&self.state).is_ok();
+        let crate::consensus::ldf::lane_tx::LaneEvidence::LockEquivocation(evidence) = evidence
+        else {
+            return;
+        };
+        if !proven {
+            return;
+        }
+        warn!(
+            height = evidence.first.height,
+            "lane B lock equivocation recorded"
+        );
+        self.pending_lock_equivocations.push(evidence);
+    }
+
+    /// The newest half certificate this node can assemble that extends the
+    /// anchor chain's tip, as calls to the heir's ledger. `None` while no lane
+    /// has two thirds alone, or when both do and a certificate comes instead.
+    #[must_use]
+    pub fn heir_anchor(&self) -> Option<crate::consensus::ldf::succession::HeirAnchor> {
+        use crate::consensus::ldf::sig::Lane;
+        use crate::consensus::ldf::succession::{ledger_calldata, HeirAnchor};
+        /// Bytes per anchor part: well under the contract's entry limit and
+        /// an Ethereum transaction's size.
+        const PART_BYTES: usize = 100_000;
+        let heir = crate::consensus::ldf::heir::heir_for_chain(self.chain_id)?;
+        let ldf = &self.state.settlement.ldf;
+        let tip = ldf.chain_prev();
+        let half = self
+            .ldf_rounds
+            .values()
+            .rev()
+            .filter(|round| round.subject().prev_certificate == tip)
+            .find_map(|round| {
+                let half = |lane, set| round.half(lane, set, &ldf.dead_lane_schemes);
+                let (lane_a, committee) = ldf.sets_at(round.subject().height);
+                match (half(Lane::A, lane_a), half(Lane::B, committee)) {
+                    (Some(one), None) | (None, Some(one)) => Some(one),
+                    _ => None,
+                }
+            })?;
+        let calldata = half
+            .entries(PART_BYTES)
+            .ok()?
+            .iter()
+            .map(|entry| format!("0x{}", hex::encode(ledger_calldata(entry))))
+            .collect();
+        Some(HeirAnchor {
+            height: half.subject.height,
+            lane: match half.lane {
+                Lane::A => "a",
+                Lane::B => "b",
+            },
+            ledger: heir.ledger_address,
+            calldata,
+        })
     }
 
     /// This node's lane B lock over the tip, when it holds a work-lane key,
@@ -4571,7 +5796,8 @@ impl Blockchain {
         let (height, proposal_commit) = (tip.index, tip.proposal_commit);
         if let Some(signed) = self.block_locks_signed.get(&height) {
             if *signed != proposal_commit {
-                warn!(height, "refusing to lock a second proposal at one height");
+                // Asked several times a second while the tip stands.
+                tracing::debug!(height, "refusing to lock a second proposal at one height");
                 return None;
             }
             return self
@@ -4601,7 +5827,9 @@ impl Blockchain {
                 return None;
             }
         }
+        self.attest_open_checkpoints();
         let ldf = &self.state.settlement.ldf;
+        let seat = ldf.committee.get(&member)?;
         let head = self
             .state
             .settlement
@@ -4612,28 +5840,21 @@ impl Blockchain {
         let Some(reveal) = self.consensus.lane_b_hcle_reveal(&head) else {
             warn!(
                 height,
-                "work-lane HCLE chain cannot open its head; register a new chain"
+                "work-lane HCLE chain cannot open its head, so this member leads no lock: \
+                 run `bud work refresh-hcle` with the member's wallet and this node's key file"
             );
             return None;
         };
         let mut lock =
             ldf.unsigned_lock(self.chain_id, height, proposal_commit, rank, member, reveal);
-        let (signer, signature) = match self.consensus.lane_sign(
-            crate::consensus::ldf::sig::Lane::B,
-            self.chain_id,
-            height,
-            &lock.message(),
-        ) {
-            Ok(signed) => signed,
+        let role = crate::consensus::ldf::sig::LaneRole::Block;
+        lock.signature = match self.lane_b_sign(seat, role, height, &lock.message()) {
+            Ok(signature) => signature,
             Err(e) => {
                 tracing::debug!(height, "no block lock from this node: {e}");
                 return None;
             }
         };
-        if signer != member {
-            return None;
-        }
-        lock.signature = signature;
         self.block_locks_signed.insert(height, proposal_commit);
         let floor = height.saturating_sub(Self::LOCK_POOL_WINDOW);
         self.block_locks_signed = self.block_locks_signed.split_off(&floor);
@@ -4654,6 +5875,7 @@ impl Blockchain {
         if !self.state.settlement.ldf.locks_active() {
             return None;
         }
+        self.pool_fallback_lock();
         let _ = self.produce_block_lock();
         let tip = self.chain.last()?;
         let lock = self.pending_block_locks.get(&parent_height)?;
@@ -4668,18 +5890,21 @@ impl Blockchain {
             .map(|_| lock.clone())
     }
 
-    /// The LDF certificate the block at `index` carries: the lowest one this
-    /// node holds that continues the chain's certificate chain, names the
-    /// checkpoint block this chain holds, sits within the certificate window
-    /// and verifies against the current lanes.
-    fn take_block_certificate(&self, index: u64) -> Option<LdfCertificate> {
+    /// The LDF certificate the block at `index` carries next to `parent_lock`:
+    /// the lowest one this node holds that names the certificate the chain held
+    /// at its checkpoint and the checkpoint block this chain holds, sits
+    /// within the certificate window and verifies against the lanes of its
+    /// checkpoint, without the signatures the state no longer takes
+    /// ([`crate::consensus::ldf::LdfState::carriable_certificate`]).
+    fn take_block_certificate(
+        &self,
+        index: u64,
+        parent_lock: Option<&crate::consensus::ldf::lock::BlockLock>,
+    ) -> Option<LdfCertificate> {
         let ldf = &self.state.settlement.ldf;
         let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
-        let window = params
-            .checkpoint_blocks
-            .saturating_mul(crate::consensus::ldf::params::CERTIFICATE_WINDOW_CHECKPOINTS);
         let first = index
-            .saturating_sub(window)
+            .saturating_sub(params.certificate_window())
             .max(ldf.final_height.saturating_add(1));
         let mut candidates: Vec<LdfCertificate> = self
             .verified_ldf_certificates
@@ -4698,28 +5923,36 @@ impl Blockchain {
                 }
             }
         }
-        candidates.into_iter().find(|cert| {
+        // The block records the leaf of its lock before it reads its
+        // certificate, so the certificate is cut to what that leaves open.
+        let mut work_lane = self.state.settlement.work_lane.clone();
+        if let Some(lock) = parent_lock {
+            let role = crate::consensus::ldf::sig::LaneRole::Block;
+            if let Some(leaf) = ldf.lane_b_leaf(&lock.leader, lock.height, role) {
+                let _ = work_lane.accept_leaf(&lock.leader, leaf);
+            }
+        }
+        candidates.into_iter().find_map(|cert| {
             let height = cert.subject.height;
-            cert.subject.chain_id == self.chain_id
-                && cert.subject.prev_certificate == ldf.last_certificate
+            let next_of_the_chain = cert.subject.chain_id == self.chain_id
+                && cert.subject.prev_certificate == ldf.prev_certificate_at(height)
                 && !ldf.certificates.contains_key(&height)
                 && self
                     .chain
                     .get(usize::try_from(height).unwrap_or(usize::MAX))
-                    .is_some_and(|b| b.hash == cert.block_hash_hex())
-                && ldf
-                    .verify_certificate(cert, params.finality_policy_id)
-                    .is_ok()
+                    .is_some_and(|b| b.hash == cert.block_hash_hex());
+            if !next_of_the_chain {
+                return None;
+            }
+            ldf.carriable_certificate(&cert, &work_lane, params.finality_policy_id)
         })
     }
 
-    /// This function is exposed for the tests in `src/tests/finality_adversarial.rs`.
-    ///
     /// Whether a checkpoint needs its LDF certificate to finalize: always on
     /// testnet and mainnet, and on any chain whose state holds both lane sets.
     /// A devnet without lane sets finalizes on the BLS certificate alone.
     #[must_use]
-    pub fn ldf_required(&self) -> bool {
+    pub(crate) fn ldf_required(&self) -> bool {
         use crate::core::chain_config::Network;
         let ldf = &self.state.settlement.ldf;
         self.chain_id == Network::Mainnet.chain_id().value()
@@ -4773,29 +6006,76 @@ impl Blockchain {
         let verified = ldf
             .verify_certificate(&cert, policy)
             .map_err(|e| format!("LDF certificate refused: {e:?}"))?;
-        if self
-            .get_ldf_certificate(height)
-            .is_some_and(|existing| existing.digest() == verified.digest)
-        {
-            return Ok(());
-        }
-        self.verified_ldf_certificates.insert(height, cert.clone());
-        self.prune_verified_ldf_certificates();
+        // Once a block carried the certificate of this checkpoint, the chain
+        // has recorded its digest. The deep lock record and every proof for a
+        // client are made from that one, so it stays as it is.
+        let recorded = ldf.certificates.get(&height).copied();
+        // Two certificates of one subject are two views of one signer set.
+        // Keeping the last one to arrive let a peer trim the held one down to
+        // a bare quorum of its choice, and whoever it left out was missing
+        // from the chain's record of the checkpoint.
+        let cert = match self.get_ldf_certificate(height) {
+            Some(held) if held.digest() == verified.digest || recorded == Some(held.digest()) => {
+                return Ok(())
+            }
+            Some(held) if held.subject == cert.subject && recorded != Some(verified.digest) => {
+                let merged = held.merged(&cert, crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS);
+                if merged.digest() == held.digest() {
+                    return Ok(());
+                }
+                merged
+            }
+            _ => cert,
+        };
+        self.hold_ldf_certificate(cert);
+        Ok(())
+    }
+
+    /// Keep a verified LDF certificate, in memory and on disk, in place of any
+    /// other view of its signers this node holds.
+    fn hold_ldf_certificate(&mut self, cert: LdfCertificate) {
+        let height = cert.subject.height;
         if let Some(store) = &self.storage {
             if let Err(e) = store.save_ldf_certificate(height, &cert) {
                 tracing::error!("Failed to persist LDF certificate: {e}");
             }
         }
-        // The certificate is imported before this point. A pending BLS
-        // certificate at this height failing is separate bookkeeping, not a
-        // reason to report the peer that delivered a good certificate.
+        self.verified_ldf_certificates.insert(height, cert);
+        self.prune_verified_ldf_certificates();
+        // A pending BLS certificate at this height failing is separate
+        // bookkeeping: the LDF certificate is held either way.
         if let Err(e) = self.process_pending_finality_certs(height) {
             tracing::warn!(
                 height,
-                "LDF certificate imported, but the pending finality cert at this height did not apply: {e}"
+                "LDF certificate held, but the pending finality cert at this height did not apply: {e}"
             );
         }
-        Ok(())
+    }
+
+    /// Hold the LDF certificates the committed blocks from `from` on carry.
+    /// Applying a block verified the certificate it carries.
+    ///
+    /// The deep lock record and the proofs for clients are made from the
+    /// certificate a node holds, and only the one whose digest the chain
+    /// recorded fits. A node held the certificate it gathered itself: another
+    /// set of signers than the one a block carried, or none at all on a node
+    /// that was catching up while the lanes attested. A deep lock checkpoint
+    /// whose carried certificate no validator held got no deep lock.
+    fn hold_carried_certificates(&mut self, from: usize) {
+        let carried: Vec<LdfCertificate> = self
+            .chain
+            .iter()
+            .skip(from)
+            .filter_map(|block| block.ldf_certificate.as_deref().cloned())
+            .collect();
+        for cert in carried {
+            let held = self
+                .get_ldf_certificate(cert.subject.height)
+                .is_some_and(|held| held.digest() == cert.digest());
+            if !held {
+                self.hold_ldf_certificate(cert);
+            }
+        }
     }
 
     /// Record `cert` as evidence when this node holds another certificate for
@@ -4840,6 +6120,7 @@ impl Blockchain {
             .work_lane
             .used_evidence
             .contains(&digest)
+            || self.pending_certificate_conflicts.len() >= MAX_PENDING_SLASHING_EVIDENCE
             || self
                 .pending_certificate_conflicts
                 .iter()
@@ -4859,7 +6140,9 @@ impl Blockchain {
     /// Turn the lane evidence this node recorded (lock equivocations and
     /// conflicting certificates) into lane transactions from its validator
     /// account and admit them to the pool. Evidence the pool refuses stays
-    /// recorded for the next try. Returns how many went in.
+    /// recorded for the next try, unless no block can take it any more
+    /// ([`crate::consensus::ldf::lane_tx::LaneEvidence::bonded_offenders`]).
+    /// Returns how many went in.
     fn submit_lane_evidence(&mut self) -> usize {
         use crate::consensus::ldf::lane_tx::{LaneEvidence, LaneTx};
         let Some(sender) = self.consensus.validator_address() else {
@@ -4879,13 +6162,8 @@ impl Blockchain {
         nonce = nonce.saturating_add(self.mempool.sender_transactions(&sender).len() as u64);
         let mut submitted = 0;
         for item in evidence {
-            if self
-                .state
-                .settlement
-                .work_lane
-                .used_evidence
-                .contains(&item.digest())
-            {
+            let used = &self.state.settlement.work_lane.used_evidence;
+            if used.contains(&item.digest()) || item.bonded_offenders(&self.state).is_err() {
                 continue;
             }
             let mut tx = Transaction::new_lane(
@@ -4936,6 +6214,17 @@ impl Blockchain {
         payload: crate::domain::VerifiedDomainCommitment,
     ) -> Result<bool, String> {
         let commitment = &payload.commitment;
+        // A domain this node does not know, or holds closed, is a difference
+        // of view between two nodes, not a fault of the peer that relayed.
+        if !self
+            .state
+            .settlement
+            .domains
+            .get(commitment.domain_id)
+            .is_some_and(crate::domain::types::ConsensusDomain::is_active)
+        {
+            return Ok(false);
+        }
         let held = self
             .state
             .settlement
@@ -4951,6 +6240,13 @@ impl Blockchain {
         {
             return Ok(false);
         }
+        crate::settlement::domains::refuse_weak_quorum_on_public_networks(
+            &self.state,
+            self.chain_id,
+            commitment.domain_id,
+            &payload.proof,
+        )
+        .map_err(|e| e.to_string())?;
         crate::settlement::domains::verify_commitment_finality(
             &self.state,
             commitment,
@@ -4958,7 +6254,19 @@ impl Blockchain {
             crate::cross_domain::external::IntakeState::production_bls,
         )?;
         if self.pending_carriage.len() >= MAX_PENDING_CARRIAGE {
-            self.pending_carriage.remove(0);
+            // The domain that holds the most makes room, so one that finalizes
+            // blocks by the thousand does not push out the others.
+            let mut held: BTreeMap<DomainId, usize> = BTreeMap::new();
+            for waiting in &self.pending_carriage {
+                *held.entry(waiting.commitment.domain_id).or_default() += 1;
+            }
+            let fullest = held.iter().max_by_key(|(_, count)| **count);
+            let oldest = fullest.and_then(|(domain, _)| {
+                self.pending_carriage
+                    .iter()
+                    .position(|waiting| waiting.commitment.domain_id == *domain)
+            });
+            self.pending_carriage.remove(oldest.unwrap_or(0));
         }
         self.pending_carriage.push(payload);
         Ok(true)
@@ -4968,12 +6276,28 @@ impl Blockchain {
     /// from this validator, into the pool its next block draws from. The
     /// carrier pays the fee and, when the commitment advances its domain,
     /// earns the inclusion share back. Returns how many were admitted.
+    ///
+    /// Each one is executed on a copy of the state first. The finality proof
+    /// says that the domain settled the block, not that this chain takes it:
+    /// anyone can register a domain and finalize blocks that do not continue
+    /// it. A refused one in the pool would hold the validator's nonce, and its
+    /// custody duty, deep lock and evidence would wait behind it.
     fn submit_carriage(&mut self) -> usize {
         let Some(sender) = self.consensus.validator_address() else {
             return 0;
         };
-        let mut nonce = self.state.get_nonce(&sender);
-        nonce = nonce.saturating_add(self.mempool.sender_transactions(&sender).len() as u64);
+        let Some(previous) = self.chain.last().map(|tip| tip.hash.clone()) else {
+            return 0;
+        };
+        let timestamp = self.block_timestamp_at(crate::consensus::now_millis());
+        let mut trial = Selection::new(self.next_block_state(timestamp, &previous), Vec::new());
+        for waiting in self.mempool.sender_transactions(&sender) {
+            if let Err(e) = trial.execute(&waiting) {
+                tracing::debug!("carriage waits behind {}: {e}", waiting.hash);
+                return 0;
+            }
+        }
+        let mut nonce = trial.state().get_nonce(&sender);
         let mut submitted = 0;
         let mut payloads: Vec<_> = self.pending_carriage.drain(..).collect();
         // Lower heights first: a domain advances one commitment at a time.
@@ -5005,6 +6329,7 @@ impl Blockchain {
             let admitted = self
                 .consensus
                 .sign_transaction(&mut tx)
+                .and_then(|()| trial.execute(&tx))
                 .and_then(|()| self.add_transaction(tx));
             match admitted {
                 Ok(()) => {
@@ -5086,17 +6411,34 @@ impl Blockchain {
         // must not wait here: the block built from it would be invalid.
         crate::aggregation::chain::check_pool_transaction(&self.aggregation_params(), tx)?;
         crate::settlement::domains::check_ingest_garden_domain_reservation(tx)?;
+        // A call that asks more than a whole block's budget fits no block.
+        Executor::check_contract_gas(Executor::contract_gas_asked(tx))
+            .map_err(|error| error.message().to_string())?;
+        if self.deep_lock_is_settled(tx) {
+            return Err(
+                "the chain already holds a deep lock at or above this record's height".into(),
+            );
+        }
 
         let (expected_nonce, spendable_balance) = self.projected_sender_state(tx);
-        self.state.validate_transaction_with_context(
+        let next = self.state.get_nonce(&tx.from);
+        let first = (tx.nonce > next)
+            .then(|| self.mempool.sender_transaction(&tx.from, next))
+            .flatten();
+        self.state.validate_transaction_behind(
             tx,
             expected_nonce,
             spendable_balance,
             crate::core::account::TxAuthority::Inline,
-        )
+            first,
+        )?;
+        crate::network::proto_conversions::check_wire_form(tx)
     }
 
-    pub fn tx_precheck(&self, tx: &Transaction) -> serde_json::Value {
+    /// Whether the pool would take `tx` and the next block would execute it
+    /// (`bud_txPrecheck`). `executed` says whether it was run: only a
+    /// transaction the pool would take is.
+    pub fn tx_precheck(&mut self, tx: &Transaction) -> serde_json::Value {
         let mut reasons = Vec::new();
 
         if let Err(error) =
@@ -5122,7 +6464,15 @@ impl Blockchain {
         } else if !tx.verify_in(&self.state.scheme_registry) {
             reasons.push("invalid_signature".to_string());
         }
-        if tx.fee < self.state.base_fee {
+        if crate::network::proto_conversions::check_wire_form(tx).is_err() {
+            reasons.push("not_in_wire_form".to_string());
+        }
+        // The admission floor, not the bare base fee: a transfer also pays
+        // the proportional cut, a proposal the escalated fee and any
+        // transaction its attachments. `bud_estimateGas` and the admission
+        // rule both read `required_fee`; a precheck that compared against
+        // `base_fee` alone accepted a transaction the pool then refused.
+        if tx.fee < self.state.required_fee(tx) {
             reasons.push("fee_too_low".to_string());
         }
         if tx.max_fee != 0 && tx.max_fee != tx.fee {
@@ -5197,6 +6547,15 @@ impl Blockchain {
                     < tx.amount
                 {
                     reasons.push("redelegation_exceeds_position".to_string());
+                }
+                // Execution refuses a second hop while the first is still
+                // answerable for a slash of the validator it left.
+                if self.state.registry.has_maturing_redelegation_into(
+                    tx.from,
+                    from_validator,
+                    self.state.epoch_index,
+                ) {
+                    reasons.push("redelegation_hop_inside_window".to_string());
                 }
             }
             crate::core::transaction::TransactionType::ClaimRewards { validator } => {
@@ -5566,13 +6925,21 @@ impl Blockchain {
                 }
                 if registration.validate(tx.from, tx.chain_id).is_err() {
                     reasons.push("invalid_consensus_keys".to_string());
+                } else if self
+                    .state
+                    .check_lane_a_key(&tx.from, tx.chain_id, &registration.lane_key)
+                    .is_err()
+                {
+                    reasons.push("lane_key_refused".to_string());
                 }
             }
             crate::core::transaction::TransactionType::AiOperatorBond => {
                 if tx.amount < self.state.required_ai_bond(tx.chain_id) {
                     reasons.push("ai_operator_bond_below_network_floor".to_string());
                 }
-                if tx.to != Address::zero() || !tx.data.is_empty() {
+                if tx.to != Address::zero()
+                    || crate::ai_inference::effort::EffortTier::from_bond_data(&tx.data).is_err()
+                {
                     reasons.push("invalid_ai_operator_bond_shape".to_string());
                 }
                 if self
@@ -5588,11 +6955,7 @@ impl Blockchain {
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     reasons.push("invalid_ai_operator_unbond_shape".to_string());
                 }
-                if !self
-                    .state
-                    .registry
-                    .is_active(&tx.from, crate::registry::role::roles::AI_OPERATOR)
-                {
+                if !self.state.ai_bond_can_leave(&tx.from) {
                     reasons.push("ai_operator_not_active".to_string());
                 }
                 if self
@@ -5637,8 +7000,8 @@ impl Blockchain {
                 }
             }
             crate::core::transaction::TransactionType::Vote => {
-                if self.state.get_validator(&tx.from).is_none() {
-                    reasons.push("not_a_validator".to_string());
+                if self.state.check_vote_sender(tx).is_err() {
+                    reasons.push("vote_sender_holds_no_seat".to_string());
                 }
                 if tx.data.len() > 9
                     && tx.fee < self.state.required_governance_proposal_fee(&tx.from)
@@ -5650,7 +7013,7 @@ impl Blockchain {
                 if tx.amount != 0 {
                     reasons.push("contract_amount_must_be_zero".to_string());
                 }
-                if tx.data.is_empty() || !tx.data.len().is_multiple_of(8) {
+                if !crate::execution::coordinator::is_contract_call_data(&tx.data) {
                     reasons.push("invalid_contract_bytecode".to_string());
                 }
             }
@@ -5724,8 +7087,22 @@ impl Blockchain {
             }
         }
 
+        // Only what the pool would take is worth a copy of the state.
+        let verdict = if reasons.is_empty() && self.take_dry_run() {
+            let started = std::time::Instant::now();
+            let verdict = self.execution_refusal(tx);
+            self.dry_runs.2 = self.dry_runs.2.saturating_add(started.elapsed());
+            verdict
+        } else {
+            DryRun::Skipped
+        };
+        if let DryRun::Refused(reason) = &verdict {
+            reasons.push(format!("refused: {reason}"));
+        }
+
         serde_json::json!({
             "accepted": reasons.is_empty(),
+            "executed": verdict != DryRun::Skipped,
             "reasons": reasons
         })
     }
@@ -5780,12 +7157,12 @@ impl Blockchain {
         // transaction comes here only when it refers to claims, with the
         // object of one of them.
         let auth_program_hash = self.state.auth_program_hash(&tx.from);
-        let authority = if tx.is_claimed() {
+        let (authority, first) = if tx.is_claimed() {
             if auth_program_hash.is_none() {
                 return Err(ObjectRefusal::NotTheClaimedForm);
             }
             node.check_form_for(&envelope, &tx, auth_program_hash)?;
-            TxAuthority::ClaimChecked
+            (TxAuthority::ClaimChecked, None)
         } else {
             node.check_ref_form(&envelope, &tx)?;
             // The witness is the sender's own to get right: a forged one
@@ -5793,8 +7170,12 @@ impl Blockchain {
             if !tx.verify_in(&self.state.scheme_registry) {
                 return Err(ObjectRefusal::BadWitness);
             }
-            TxAuthority::Inline
+            let first = node
+                .waiting(&tx.from, self.state.get_nonce(&tx.from))
+                .filter(|first| first.nonce < tx.nonce);
+            (TxAuthority::Inline, first)
         };
+        let claimed = authority == TxAuthority::ClaimChecked;
         if tx.chain_id != self.chain_id {
             return Err(ObjectRefusal::Transaction(format!(
                 "Invalid Chain ID: expected {}, got {}",
@@ -5819,17 +7200,17 @@ impl Blockchain {
         // Read-only, and ahead of the proof it names: the pool verifies the
         // object right below, and nothing is kept unless that passes.
         self.state
-            .validate_transaction_with_context(&tx, expected_nonce, spendable, authority)
+            .validate_transaction_behind(&tx, expected_nonce, spendable, authority, first)
             .map_err(ObjectRefusal::Transaction)?;
         crate::settlement::domains::check_ingest_garden_domain_reservation(&tx)
             .map_err(ObjectRefusal::Transaction)?;
         let registry = &self.state.scheme_registry;
-        match (self.agg_node.as_mut(), authority) {
-            (Some(node), TxAuthority::ClaimChecked) => {
+        match self.agg_node.as_mut() {
+            Some(node) if claimed => {
                 node.admit_with_auth(envelope, tx, auth_program_hash, registry)
             }
-            (Some(node), TxAuthority::Inline) => node.admit_inline(envelope, tx, registry),
-            (None, _) => Err(ObjectRefusal::NoAggregator),
+            Some(node) => node.admit_inline(envelope, tx, registry),
+            None => Err(ObjectRefusal::NoAggregator),
         }
     }
 
@@ -6015,13 +7396,15 @@ impl Blockchain {
     }
 
     /// The transaction byte budget of a block: the block size limit less
-    /// the allowances for the header and for slashing evidence, the same
-    /// two `collect_block_transactions` holds back.
+    /// the allowances for the header and for slashing evidence.
     const fn block_transaction_budget() -> usize {
         crate::consensus::MAX_BLOCK_SIZE
-            .saturating_sub(4096)
+            .saturating_sub(Self::BLOCK_HEADER_JSON_ALLOWANCE)
             .saturating_sub(crate::consensus::MAX_SLASHING_EVIDENCE_BYTES + 1024)
     }
+
+    /// The bytes of a block's JSON its header fields may take.
+    const BLOCK_HEADER_JSON_ALLOWANCE: usize = 4096;
 
     /// Put the transactions of the block frame into the block that is being
     /// built on `state`: the transactions, and the block bytes they and the
@@ -6061,29 +7444,28 @@ impl Blockchain {
         }
     }
 
+    /// Choose the transactions of the next block on `opened`, the state they
+    /// will run on ([`Self::open_block`]).
     fn collect_block_transactions(
         &self,
-        block_timestamp_ms: u128,
-        previous_hash: &str,
+        mut opened: AccountState,
         frame_transactions: &[Transaction],
         frame_bytes: usize,
-    ) -> (Vec<Transaction>, bool) {
-        let pending_txs = self
-            .mempool
-            .get_sorted_transactions(crate::consensus::MAX_TRANSACTIONS_PER_BLOCK);
+    ) -> SelectedTransactions {
+        let height = self.chain.len() as u64;
+        let pending_txs = self.mempool.block_candidates(
+            crate::consensus::MAX_TRANSACTIONS_PER_BLOCK,
+            height,
+            |sender, chain| {
+                self.payable_run(sender, chain, |tx| tx.fee >= self.state.required_fee(tx))
+            },
+        );
         let aggregation = self.aggregation_params();
         let mut valid_txs = Vec::new();
-        let mut temp_state = self.state.clone();
-        let set_block_context = |s: &mut crate::core::account::AccountState| {
-            s.current_block_height = self.chain.len() as u64;
-            s.current_block_unix_secs = Self::block_timestamp_secs(block_timestamp_ms);
-            s.current_block_entropy = Self::block_context_entropy(previous_hash, &[0u8; 32]);
-        };
-        set_block_context(&mut temp_state);
         let mut included = std::collections::HashSet::new();
         // The transactions of the block frame go first: the frame is only
         // worth carrying if every one of them is in the block.
-        let framed = Self::frame_into_block(&mut temp_state, frame_transactions, frame_bytes);
+        let framed = Self::frame_into_block(&mut opened, frame_transactions, frame_bytes);
         let frame_taken = framed.is_some();
         let mut block_bytes: usize = 0;
         if let Some((taken, bytes)) = framed {
@@ -6091,8 +7473,14 @@ impl Blockchain {
             valid_txs = taken;
             block_bytes = bytes;
         }
+        let mut selection = Selection::new(opened, valid_txs);
+        // Why each pending transaction was refused, by its latest attempt.
+        let mut refused: BTreeMap<String, String> = BTreeMap::new();
+        let mut allowance = RefusalAllowance::default();
+        // Refused by the state's own check, which is asked once a block.
+        let mut unfit = std::collections::HashSet::new();
         let mut progress = true;
-        let mut contract_calls: u64 = 0;
+        let mut contract_gas: u64 = 0;
         // The count cap above is not the binding limit: `validate_block_size`
         // also caps the JSON-serialized block at `MAX_BLOCK_SIZE`, and for
         // typical transactions that byte budget fills long before 5000
@@ -6104,28 +7492,32 @@ impl Blockchain {
         // exactly as it lands inside the block JSON) and leave a fixed
         // allowance for the header fields; a transaction past the remaining
         // budget waits for the next block.
-        const BLOCK_HEADER_JSON_ALLOWANCE: usize = 4096;
-        // Slashing evidence gets a share of the block of its own. The evidence
-        // budget in `produce_block` is only what the transactions leave, so a
+        //
+        // Slashing evidence gets a share of the block of its own, or a
         // mempool that fills the transaction budget would otherwise starve
         // every pending double-sign proof out of every block: an equivocating
         // validator could escape slashing just by keeping the chain busy.
-        const BLOCK_EVIDENCE_JSON_ALLOWANCE: usize =
-            crate::consensus::MAX_SLASHING_EVIDENCE_BYTES + 1024;
-        let tx_byte_budget = crate::consensus::MAX_BLOCK_SIZE
-            .saturating_sub(BLOCK_HEADER_JSON_ALLOWANCE)
-            .saturating_sub(BLOCK_EVIDENCE_JSON_ALLOWANCE);
+        let tx_byte_budget = Self::block_transaction_budget();
 
-        while progress && valid_txs.len() < crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
+        while progress && selection.len() < crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
             progress = false;
             for tx in &pending_txs {
-                if valid_txs.len() >= crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
+                if selection.len() >= crate::consensus::MAX_TRANSACTIONS_PER_BLOCK {
                     break;
                 }
-                if included.contains(&tx.hash) {
+                if included.contains(&tx.hash) || unfit.contains(&tx.hash) || !allowance.allows(tx)
+                {
                     continue;
                 }
-                if temp_state.validate_transaction(tx).is_err() {
+                if let Err(reason) = selection.state().validate_transaction(tx) {
+                    // Behind another transaction of its sender it only waits.
+                    // At its own nonce it is refused like one that failed to
+                    // execute: it pays nothing, and offered again in every
+                    // block it would hold a place its bid never pays for.
+                    if tx.nonce == selection.state().get_nonce(&tx.from) {
+                        unfit.insert(tx.hash.clone());
+                        refused.insert(tx.hash.clone(), reason);
+                    }
                     continue;
                 }
                 if crate::settlement::domains::check_ingest_garden_domain_reservation(tx).is_err() {
@@ -6139,63 +7531,149 @@ impl Blockchain {
                 // The producer keeps to the block's contract gas budget, so
                 // the block it builds passes the check every validator runs
                 // in `apply_block_checked`; a call past the budget waits.
-                let is_call = tx.tx_type == crate::core::transaction::TransactionType::ContractCall;
-                if is_call && Executor::check_contract_call_count(contract_calls + 1).is_err() {
+                let gas_with_tx = contract_gas.saturating_add(Executor::contract_gas_asked(tx));
+                if gas_with_tx > contract_gas && Executor::check_contract_gas(gas_with_tx).is_err()
+                {
                     continue;
                 }
                 // Serialized-size budget (see above): +1 for the separator
                 // between array entries. An unserializable transaction can
                 // never enter a valid block; treat it as infinitely large
-                // here and let the discard scan below deal with it.
+                // here and leave it out.
                 let tx_bytes = serde_json::to_vec(tx)
                     .map_or(usize::MAX, |bytes| bytes.len().saturating_add(1));
                 if block_bytes.saturating_add(tx_bytes) > tx_byte_budget {
                     continue;
                 }
-                // Execute against a disposable candidate. Only a
-                // successful transaction publishes its state to the selection
-                // prefix; every error discards ALL partial writes. Replaying a
-                // prefix after an error is not sufficient: replay itself can
-                // fail and contaminate the next accepted transaction.
-                let mut candidate_state = temp_state.clone();
-                if Executor::apply_transaction_checked(&mut candidate_state, tx).is_ok() {
-                    temp_state = candidate_state;
-                    if is_call {
-                        contract_calls += 1;
+                // Only a transaction that executed leaves a trace in the
+                // selection; a refused one is undone whole.
+                let started = std::time::Instant::now();
+                match selection.execute(tx) {
+                    Ok(()) => {
+                        contract_gas = gas_with_tx;
+                        block_bytes += tx_bytes;
+                        refused.remove(&tx.hash);
+                        included.insert(tx.hash.clone());
+                        progress = true;
                     }
-                    block_bytes += tx_bytes;
-                    valid_txs.push(tx.clone());
-                    included.insert(tx.hash.clone());
-                    progress = true;
+                    Err(reason) => {
+                        allowance.refused(tx, started.elapsed());
+                        refused.insert(tx.hash.clone(), reason);
+                    }
                 }
             }
         }
 
-        for tx in &pending_txs {
-            if !included.contains(&tx.hash) && self.state.validate_transaction(tx).is_err() {
-                warn!("Discarding invalid transaction: {}", tx.hash);
-            }
+        let (transactions, state) = selection.into_parts();
+        SelectedTransactions {
+            transactions,
+            state,
+            frame_taken,
+            refused,
         }
-
-        (valid_txs, frame_taken)
     }
 
-    fn adjust_base_fee(state: &mut AccountState, tx_count: usize) {
-        let tx_count = tx_count as u64;
-        let target = 50u64;
+    /// The tip's state in the context of the block that comes next: what a
+    /// pending transaction is tried on while no block is being built. The
+    /// lock step of that block is not known yet and not in it.
+    fn next_block_state(&self, timestamp_ms: u128, previous_hash: &str) -> AccountState {
+        let mut next = Block::new_with_chain_id(
+            self.chain.len() as u64,
+            previous_hash.to_string(),
+            Vec::new(),
+            self.chain_id,
+        );
+        next.timestamp = timestamp_ms;
+        Self::block_context(&self.state, &next)
+    }
+
+    /// Whether another dry run fits before the next block.
+    fn take_dry_run(&mut self) -> bool {
+        let height = self.chain.len();
+        if self.dry_runs.0 != height {
+            self.dry_runs = (height, 0, std::time::Duration::ZERO);
+        }
+        if self.dry_runs.1 >= MAX_DRY_RUNS_PER_BLOCK || self.dry_runs.2 >= REFUSAL_TIME {
+            return false;
+        }
+        self.dry_runs.1 = self.dry_runs.1.saturating_add(1);
+        true
+    }
+
+    /// What the next block would say to `tx` behind its sender's pending
+    /// transactions. A transaction the pool admits and the executor refuses
+    /// never enters a block and leaves no receipt, so this is where its sender
+    /// learns the reason.
+    fn execution_refusal(&self, tx: &Transaction) -> DryRun {
+        let Some(tip) = self.chain.last() else {
+            return DryRun::Skipped;
+        };
+        let timestamp = self.block_timestamp_at(crate::consensus::now_millis());
+        let mut state = self.next_block_state(timestamp, &tip.hash);
+        for pending in self.mempool.sender_transactions(&tx.from) {
+            if pending.nonce < tx.nonce
+                && Executor::apply_transaction_checked(&mut state, &pending).is_err()
+            {
+                // The one in front of it is stuck; `tx` cannot be judged.
+                return DryRun::Skipped;
+            }
+        }
+        Executor::apply_transaction_checked(&mut state, tx)
+            .map_or_else(|e| DryRun::Refused(e.to_string()), |()| DryRun::Taken)
+    }
+
+    /// Move the base fee after a block of `transactions`: up when the block
+    /// was more than half full, down when it was less.
+    ///
+    /// A block is full when it runs out of bytes or of transactions, whichever
+    /// comes first. Some 45 transactions with a hash-based witness fill one,
+    /// so by the count alone the price of a congested chain did not move.
+    fn adjust_base_fee(state: &mut AccountState, transactions: &[Transaction], chain_id: u64) {
+        const TARGET_COUNT: usize = 50;
+        // On the wire, the one form every node measures alike. The block's
+        // own limit is on its JSON, where a witness byte takes 3.6 characters:
+        // an eighth of that limit on the wire is about half of a full block.
+        const TARGET_BYTES: usize = crate::consensus::MAX_BLOCK_SIZE / 8;
+        let bytes = transactions.iter().fold(0usize, |sum, tx| {
+            sum.saturating_add(crate::mempool::pool::charged_bytes(tx))
+        });
+        let load = transactions
+            .len()
+            .cmp(&TARGET_COUNT)
+            .max(bytes.cmp(&TARGET_BYTES));
+        // The fee decays back to the network's genesis value and no lower.
+        let floor = crate::core::chain_config::Network::from_chain_id(chain_id)
+            .map_or(crate::core::account::MIN_TX_FEE, |network| {
+                network.gas_schedule().base_fee
+            })
+            .max(crate::core::account::MIN_TX_FEE);
         let max_base_fee = 10_000_000;
 
-        if tx_count > target {
-            state.base_fee = state
-                .base_fee
-                .saturating_add(state.base_fee / 8)
-                .min(max_base_fee);
-        } else if tx_count < target {
-            state.base_fee = state.base_fee.saturating_sub(state.base_fee / 8).max(1);
+        if load.is_gt() {
+            // The step is at least one unit. Below eight the eighth rounds to
+            // zero, so a fee of 1 (the testnet and devnet genesis value) or 7
+            // (where an idle mainnet decays to: 7 - 7/8 = 7) could never rise
+            // again, and a full block priced exactly like an empty one. A
+            // congestion price that cannot move is no spam defense.
+            let step = (state.base_fee / 8).max(1);
+            state.base_fee = state.base_fee.saturating_add(step).min(max_base_fee);
+        } else if load.is_lt() && state.base_fee > floor {
+            // The step down is at least one unit too. With the eighth alone a
+            // fee below eight could rise but never fall, so one busy block on
+            // a testnet left every later transaction paying more for good.
+            let step = (state.base_fee / 8).max(1);
+            state.base_fee = state.base_fee.saturating_sub(step).max(floor);
         }
     }
 
     fn apply_system_effects(state: &mut AccountState, block: &Block) {
+        // A fallback block is a work-lane member's, who is no validator.
+        if let Some(validator) = block
+            .producer
+            .and_then(|producer| state.validators.get_mut(&producer))
+        {
+            validator.last_proposed_block = Some(block.index);
+        }
         if let Some(evidences) = &block.slashing_evidence {
             // (security audit) the slashing ratio
             // For on-chain `slashing_evidence` is a critical
@@ -6228,7 +7706,8 @@ impl Blockchain {
         }
 
         if block.index > 0 {
-            Self::adjust_base_fee(state, block.transactions.len());
+            Self::adjust_base_fee(state, &block.transactions, block.chain_id);
+            state.execution_state.close_block();
         }
 
         // PoA admission is recomputed here, once, at a point every node
@@ -6303,20 +7782,37 @@ impl Blockchain {
         }
         let closed_epoch = (block.index / epoch_length).saturating_sub(1);
 
-        // Single-producer approximation: the closing
-        // Block's producer plus the producers of the closing epoch's blocks
-        // Count as participants, so honest validators that produced regularly
-        // Inside the epoch are not stamped absentee.
+        // Three kinds of work show that a validator was up in the closing
+        // epoch, and each is read from the chain itself: it produced a block,
+        // it led a block lock, or a certificate on chain carries its signature
+        // over a checkpoint of the epoch.
+        //
+        // The producers alone used to count. Leader election is weighted and
+        // an epoch is short (50 blocks on testnet), so in a set of a hundred
+        // most validators produce nothing in a given epoch. Each of them lost
+        // that epoch's reward, and a small one was suspended after twenty such
+        // epochs, with every checkpoint signed.
         let lookback = (epoch_length as usize).saturating_sub(1);
-        let mut participated: std::collections::HashSet<Address> = preceding_chain
-            .iter()
-            .rev()
-            .take(lookback)
-            .filter_map(|b| b.producer)
+        let mut participated: std::collections::HashSet<Address> = std::iter::once(block)
+            .chain(preceding_chain.iter().rev().take(lookback))
+            .flat_map(|b| {
+                let leader = b.parent_lock.as_ref().map(|lock| Address(lock.leader));
+                b.producer.into_iter().chain(leader)
+            })
             .collect();
-        if let Some(producer) = block.producer {
-            participated.insert(producer);
-        }
+        // The leaf map holds, per lane A member, the last checkpoint window an
+        // included certificate has its signature for.
+        let window = crate::consensus::ldf::params::LdfParams::lane_a_window(block.chain_id).max(1);
+        let first_window = block.index.saturating_sub(epoch_length) / window;
+        participated.extend(
+            state
+                .settlement
+                .ldf
+                .lane_a_leaves
+                .iter()
+                .filter(|(_, signed)| **signed >= first_window)
+                .map(|(member, _)| Address(*member)),
+        );
 
         let params = *state.registry.params();
         let expected: Vec<Address> = state
@@ -6371,7 +7867,7 @@ impl Blockchain {
     }
 
     fn commit_block_durable(
-        &self,
+        &mut self,
         block: &Block,
         committed_state: &AccountState,
     ) -> Result<(), String> {
@@ -6380,11 +7876,6 @@ impl Blockchain {
             .as_ref()
             .map(|metrics| metrics.storage_write_seconds.start_timer());
         if let Some(ref store) = self.storage {
-            let mut accounts_to_save = Vec::new();
-            for (pubkey, account) in &committed_state.accounts {
-                accounts_to_save.push((*pubkey, account.clone()));
-            }
-
             // The durable batch stores the cert ONLY
             // when it certifies THIS block. A pending cert is just a queued
             // object - storing it beside a block it does not hash-match
@@ -6401,19 +7892,52 @@ impl Blockchain {
             let mut archive = self.global_headers.clone();
             let global_headers =
                 Self::reconcile_global_header_archive(&mut archive, committed_state);
-            let batch = crate::persistence::traits::DurableCommitBatch {
+            let batch = crate::persistence::db::DurableCommitBatch {
                 block: block.clone(),
                 state_root: block.state_root.clone(),
                 finality_cert,
                 global_headers,
-                bridge_state: Some(committed_state.bridge_state.clone()),
-                accounts: accounts_to_save,
             };
 
             store
                 .commit_durable_batch(&batch)
                 .map_err(|e| format!("Failed to commit durable batch: {e}"))?;
         }
+        Ok(())
+    }
+
+    /// Write the fork `new_chain` takes from `fork_point` on in place of the
+    /// blocks this chain holds there, in one atomic batch.
+    ///
+    /// Runs before the reorg changes anything in memory. When the write fails
+    /// the reorg is refused, and the store and the memory still agree.
+    fn commit_reorg_durable(
+        &mut self,
+        orphaned: &[Block],
+        adopted: &[Block],
+    ) -> Result<(), String> {
+        let _storage_timer = self
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.storage_write_seconds.start_timer());
+        let Some(ref store) = self.storage else {
+            return Ok(());
+        };
+        let (tip, adopted) = adopted
+            .split_last()
+            .ok_or_else(|| "Reorg candidate ends at the fork point".to_string())?;
+        // No certificate rides along: the pending ones were collected for the
+        // chain that leaves. The header archive is reconciled by the caller,
+        // and a start reconciles it again from the replayed state.
+        let batch = crate::persistence::db::DurableCommitBatch {
+            block: tip.clone(),
+            state_root: tip.state_root.clone(),
+            finality_cert: None,
+            global_headers: Vec::new(),
+        };
+        store
+            .commit_reorg(orphaned, adopted, &batch)
+            .map_err(|e| format!("Failed to store the reorg to height {}: {e}", tip.index))?;
         Ok(())
     }
 
@@ -6434,7 +7958,6 @@ impl Blockchain {
     /// rejects the next block or forks. Every state-rebuild loop
     /// must call this in the same position the live path does - after the
     /// block's committed roots are checked, before the next block applies.
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
     pub(crate) fn apply_ai_registry_maintenance(
         state: &mut AccountState,
         block_height: u64,
@@ -6459,6 +7982,20 @@ impl Blockchain {
                 );
             }
         }
+        // Evidence nobody brought forward. The conflict is two statements the
+        // operator signed, both already on chain, so the end of the window
+        // settles it against the bond. Dropping it there let an operator
+        // contradict itself for free whenever no third party paid to say so.
+        for (request_id, operator) in state.ai_registry.closing_equivocations(block_height) {
+            match state.slash_ai_equivocator(&request_id, &operator, block_height) {
+                Ok(penalty) => tracing::warn!(
+                    %operator,
+                    penalty,
+                    "an unreported AI equivocation burned its bond as the dispute window closed"
+                ),
+                Err(reason) => tracing::debug!(%operator, reason, "closing AI equivocation left"),
+            }
+        }
         let expired = state.ai_registry.expire_dispute_window(block_height);
         (pruned, expired)
     }
@@ -6475,6 +8012,9 @@ impl Blockchain {
             .producer
             .as_ref()
             .filter(|_| block.hcle_reveal != [0u8; 32])
+            // A fallback block opens its lock leader's link, which the lock
+            // in the next block spends.
+            .filter(|_| !block.is_fallback())
         else {
             return Ok(());
         };
@@ -6500,12 +8040,9 @@ impl Blockchain {
         }
     }
 
-    /// Apply the block lock rule (T0): flags, next set commitments and the
-    /// lane B lock over the parent, if the block carries one. The parent is
-    /// the last block of `preceding_chain` when it links to `block`.
     /// The witness section rules of a block: it fits the witness budget,
-    /// and the lock it carries keeps its signature unless the block's
-    /// witnesses were pruned where pruning is trusted (`witness_pruned`). A
+    /// and the lock it carries keeps its signature unless this node pruned
+    /// the block's witnesses itself (`witness_pruned`). A
     /// pruned lock is replayed on its kept leaf and hash, so a block door
     /// that let one through from anywhere else would skip the lock's
     /// signature.
@@ -6526,30 +8063,41 @@ impl Blockchain {
 
     /// The leader round a block claims, as the lock rule reads it.
     ///
-    /// The PoS block slot is its height, so the slot distance to the parent
+    /// The `PoS` block slot is its height, so the slot distance to the parent
     /// is always one and said nothing about how long the block waited: no
     /// unlocked block could ever reach `provisional_min_round`, and a chain
     /// whose lock leader had locked the losing sibling of a fork stopped for
     /// good (the compose rehearsal halted at height 55 that way). The block
-    /// nonce is the leader round, and PoS validation prices it against the
+    /// nonce is the leader round, and `PoS` validation prices it against the
     /// parent's timestamp and this node's clock before the lock rule runs.
     fn lock_round(block: &Block) -> u32 {
         u32::try_from(block.nonce).unwrap_or(u32::MAX)
     }
 
+    /// Apply the block lock rule (T0): flags, next set commitments and the
+    /// lane B lock over the parent, if the block carries one. The parent is
+    /// the last block of `preceding_chain` when it links to `block`.
     fn apply_block_lock(
         state: &mut AccountState,
         block: &Block,
         preceding_chain: &[Block],
     ) -> Result<(), String> {
         use crate::consensus::ldf::lock::{BlockLockView, ParentView};
-        let parent = preceding_chain
+        let parent_block = preceding_chain
             .last()
-            .filter(|p| p.index.saturating_add(1) == block.index && p.hash == block.previous_hash)
-            .map(|p| ParentView {
-                height: p.index,
-                proposal_commit: p.proposal_commit,
-            });
+            .filter(|p| p.index.saturating_add(1) == block.index && p.hash == block.previous_hash);
+        // P3: the child of a stamped block carries the lane B lock over it.
+        if let Some(p) = parent_block {
+            crate::aggregation::stamp::check_stamped_parent_lock(
+                p.annex_root.is_some(),
+                block.parent_lock.is_some(),
+            )
+            .map_err(|e| format!("stamp: {e}"))?;
+        }
+        let parent = parent_block.map(|p| ParentView {
+            height: p.index,
+            proposal_commit: p.proposal_commit,
+        });
         let view = BlockLockView {
             chain_id: block.chain_id,
             height: block.index,
@@ -6583,9 +8131,9 @@ impl Blockchain {
             }
             _ => None,
         };
-        // The certificate rule (T1): the next certificate of the chain, for a
-        // checkpoint of this chain at most two checkpoints back, recorded
-        // before the lanes may hand over.
+        // The certificate rule (T1): a certificate for a checkpoint of this
+        // chain above the last certified one and at most two checkpoints back,
+        // recorded before the lanes may hand over.
         let certificate_view = crate::consensus::ldf::BlockCertificateView {
             chain_id: block.chain_id,
             height: block.index,
@@ -6630,19 +8178,115 @@ impl Blockchain {
                 state,
                 block.index / epoch_blocks,
             );
-            crate::consensus::ldf::lane_tx::promote_lane_handovers(state, block.index);
+            crate::consensus::ldf::lane_tx::promote_lane_handovers(
+                state,
+                block.index,
+                block.index / epoch_blocks,
+            );
+        }
+        // From a checkpoint on, a lane whose key scheme is disabled signs
+        // with its members' standby keys.
+        if block.index > 0
+            && crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
+                .is_checkpoint(block.index)
+        {
+            let AccountState {
+                settlement,
+                scheme_registry,
+                ..
+            } = state;
+            settlement.ldf.note_lane_schemes(scheme_registry);
         }
         Ok(())
     }
 
+    /// `base_state` in the context of `block`: its height, its time, its
+    /// entropy, and the scheme cutoffs of its height. Every reader of the
+    /// block sees the status a scheme has from this height on.
+    fn block_context(base_state: &AccountState, block: &Block) -> AccountState {
+        let mut state = base_state.clone();
+        state.current_block_height = block.index;
+        state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
+        state.current_block_entropy =
+            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
+        crate::consensus::ldf::heir::apply_protocol_cutoffs(
+            &mut state,
+            block.chain_id,
+            block.index,
+        );
+        state
+    }
+
+    /// The state the transactions of `block` run on: its context, then its
+    /// lock step. The lock rule reads the parent's post-state, the state the
+    /// lock leader signed against, so it runs before the transactions.
+    ///
+    /// A producer chooses its transactions on this state and a validator
+    /// checks them on it. Both used the parent's bare state, so a transaction
+    /// could be good there and refused in the block: no producer that held one
+    /// built a block any more.
+    fn open_block(
+        base_state: &AccountState,
+        block: &Block,
+        preceding_chain: &[Block],
+    ) -> Result<AccountState, String> {
+        let mut state = Self::block_context(base_state, block);
+        Self::apply_block_lock(&mut state, block, preceding_chain)?;
+        Ok(state)
+    }
+
+    /// Apply a block this node holds in its chain.
     fn apply_block_effects(
         base_state: &AccountState,
         block: &Block,
         preceding_chain: &[Block],
         aggregation: &crate::aggregation::params::AggParams,
     ) -> Result<AccountState, String> {
-        Self::apply_block_effects_with_unfreezes(base_state, block, preceding_chain, aggregation)
-            .map(|(state, _)| state)
+        Self::apply_block_effects_with_unfreezes(
+            base_state,
+            block,
+            preceding_chain,
+            aggregation,
+            TransactionCheck::Held,
+        )
+        .map(|(state, _)| state)
+    }
+
+    /// What `check` asks of `tx`, a transaction of `block`, on `state`, the
+    /// one it is about to run on.
+    fn check_block_transaction(
+        state: &AccountState,
+        tx: &Transaction,
+        check: TransactionCheck,
+    ) -> Result<(), String> {
+        match check {
+            TransactionCheck::Full if tx.is_claimed() => state.validate_claimed_transaction(tx),
+            TransactionCheck::Full => state.validate_transaction(tx),
+            TransactionCheck::PrunedWitness if tx.hash != tx.calculate_hash() => {
+                Err("its pruned body does not hash to its id".into())
+            }
+            TransactionCheck::PrunedWitness | TransactionCheck::Held => Ok(()),
+        }
+    }
+
+    /// The rules for the transactions of `block` that need no state: each
+    /// names this chain, and the genesis transaction stays in the genesis
+    /// block.
+    fn check_block_transaction_origins(block: &Block) -> Result<(), String> {
+        for (at, tx) in block.transactions.iter().enumerate() {
+            if tx.chain_id != block.chain_id {
+                return Err(format!(
+                    "Invalid transaction at index {at}: Chain ID mismatch. Expected {}, got {}",
+                    block.chain_id, tx.chain_id
+                ));
+            }
+            if tx.from == Address::zero() {
+                return Err(format!(
+                    "Invalid transaction at index {at}: 'genesis' transactions only allowed in genesis block"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The aggregation parameters of this chain, fixed by its genesis.
@@ -6650,32 +8294,45 @@ impl Blockchain {
         self.genesis_config.aggregation_or_default()
     }
 
+    /// The transition of a block: its own steps, its transactions, its close.
+    /// Every path that applies a block runs this one, and each transaction is
+    /// checked as `check` says on the state it runs on.
     fn apply_block_effects_with_unfreezes(
         base_state: &AccountState,
         block: &Block,
         preceding_chain: &[Block],
         aggregation: &crate::aggregation::params::AggParams,
+        check: TransactionCheck,
     ) -> Result<(AccountState, Vec<DomainId>), String> {
+        if check != TransactionCheck::Held {
+            Self::check_block_transaction_origins(block)?;
+        }
+        let mut next_state = Self::open_block(base_state, block, preceding_chain)?;
+        // The claims of the block (aggregation layer): the ten block rules
+        // while the layer is on, and no use of the layer at all while it is
+        // not. A claimed transaction is accepted below only because this
+        // check passed: the frame proves its signature was verified.
+        if check != TransactionCheck::Held {
+            crate::aggregation::chain::check_block_with_accounts(
+                aggregation,
+                &next_state.scheme_registry,
+                &next_state,
+                block,
+            )?;
+        }
         // The claim fees of the block: who pays, which transaction fails and
         // who is paid. Empty for a block without a claim frame.
         let claim_fees = crate::aggregation::chain::settlement_of_with_accounts(
             aggregation,
-            Some(base_state),
+            Some(&next_state),
             block,
         )?;
-        let mut next_state = base_state.clone();
-        next_state.current_block_height = block.index;
-        next_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
-        next_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
-        // The lock rule reads the parent's post-state, the state the lock
-        // leader signed against, so it runs before the block's transactions.
-        Self::apply_block_lock(&mut next_state, block, preceding_chain)?;
         Executor::apply_block_candidate_with_claims(
             &mut next_state,
             &block.transactions,
             block.producer.as_ref(),
             &claim_fees,
+            |state, tx| Self::check_block_transaction(state, tx, check),
         )
         .map_err(|e| format!("Failed to apply block: {e}"))?;
         Self::apply_hcle_reveal(&mut next_state, block)?;
@@ -6689,7 +8346,11 @@ impl Blockchain {
         // producers, validators, and replayers see identical message state.
         next_state.message_registry.prune_expired(
             block.index,
-            crate::cross_domain::nonce::FINALITY_PRUNE_DEPTH * 10,
+            crate::cross_domain::message_registry::MESSAGE_RETENTION_BLOCKS,
+        );
+        next_state.settlement.delivery.change_if(
+            |delivery| delivery.holds_expired(block.index),
+            |delivery| delivery.forget_expired(block.index),
         );
         // CWE-662: drain governance-queued PoA compliance and domain-unfreeze
         // requests inside the deterministic `(state, block) -> state` transition
@@ -6697,27 +8358,6 @@ impl Blockchain {
         // replay paths commit identical roots across every block.
         next_state.drain_pending_poa_compliance(block.index);
         let drained_unfreezes = std::mem::take(&mut next_state.pending_domain_unfreezes);
-        if !drained_unfreezes.is_empty() {
-            const MAX_APPLIED_DOMAIN_UNFREEZES: usize = 256;
-            for item in &drained_unfreezes {
-                next_state
-                    .governance
-                    .applied_domain_unfreezes
-                    .retain(|u| u.domain_id != item.domain_id);
-                next_state
-                    .governance
-                    .applied_domain_unfreezes
-                    .push(item.clone());
-            }
-            if next_state.governance.applied_domain_unfreezes.len() > MAX_APPLIED_DOMAIN_UNFREEZES {
-                let excess = next_state.governance.applied_domain_unfreezes.len()
-                    - MAX_APPLIED_DOMAIN_UNFREEZES;
-                next_state
-                    .governance
-                    .applied_domain_unfreezes
-                    .drain(..excess);
-            }
-        }
         // The domains live in the state now, so the unfreeze applies here,
         // before the root, and nowhere else.
         let unfrozen =
@@ -6750,7 +8390,8 @@ impl Blockchain {
                         next_state.settlement.claimed_domain_finality =
                             crate::aggregation::domain_finality::ClaimedDomainFinalityAdapter::new(
                                 domain,
-                            );
+                            )
+                            .into();
                     }
                     let backend = crate::aggregation::stark::StarkBackend::new(
                         next_state.scheme_registry.clone(),
@@ -6770,11 +8411,10 @@ impl Blockchain {
         // B.U.D. change of the block and before the state root.
         crate::settlement::content_facts::record_deletions(&mut next_state, block.index);
         next_state.settlement.on_block_end(block.index);
-        // Enqueue bridge-burn relay requests inside the `(state, block) -> state`
-        // transition before `calculate_state_root` runs: `enqueue_bridge_relay`
-        // writes `state.bridge_relayer`, which is folded into the state root, so
-        // draining after the commit diverged live and replayed state roots.
-        Self::drain_pending_bridge_burns_in_state(&mut next_state, block.index);
+        next_state
+            .settlement
+            .ldf
+            .track_open_checkpoints(block.index, block.chain_id);
 
         // Fee settlement has a single authority: Executor::apply_block_checked
         // Credits the producer exactly once with flat fee, metabolic burn.
@@ -6782,7 +8422,10 @@ impl Blockchain {
         Ok((next_state, unfrozen))
     }
 
-    fn apply_bridge_sweep_to_state(
+    /// Pay the expired locks and burns back, as every applied block does.
+    ///
+    /// exposed for the conservation test of `cross_domain::bridge_tx`.
+    pub(crate) fn apply_bridge_sweep_to_state(
         state: &mut AccountState,
         current_height: u64,
     ) -> Result<Vec<(Address, crate::core::money::Bud)>, String> {
@@ -6823,7 +8466,281 @@ impl Blockchain {
         }
     }
 
+    /// The next block with the stamp of its slot, whatever the time is: for a
+    /// chain that is built in a loop and not lived. A node calls
+    /// [`Self::produce_block_at`].
     pub fn produce_block(&mut self, producer_address: Address) -> Option<Block> {
+        let timestamp = self.planned_block_timestamp(self.chain.len() as u64);
+        self.build_block(producer_address, timestamp, None)
+    }
+
+    /// The next block, made at `now_ms`: `None` before its slot opens, and
+    /// when another validator leads.
+    ///
+    /// The block carries the time it was made at and not the time of its slot.
+    /// A slot can pass without a leader, so a chain falls behind its schedule
+    /// and stays there. A stamp that lags with it makes every leader round of
+    /// the next block affordable at once
+    /// ([`crate::consensus::affordable_leader_round`]), makes lane A look
+    /// silent to the fallback rule ([`crate::consensus::ldf::fallback`]), and
+    /// puts the present of an outside chain into this chain's future.
+    pub fn produce_block_at(&mut self, producer_address: Address, now_ms: u128) -> Option<Block> {
+        if now_ms < self.planned_block_timestamp(self.chain.len() as u64) {
+            return None;
+        }
+        let timestamp = self.block_timestamp_at(now_ms);
+        self.build_block(producer_address, timestamp, None)
+    }
+
+    /// Propose in lane A's place, when this node holds a lane B key whose turn
+    /// it is ([`crate::consensus::ldf::fallback`]).
+    pub fn produce_fallback_block(&mut self) -> Option<Block> {
+        let duty = self.fallback_duty()?;
+        let block = self.build_block(Address(duty.leader), duty.timestamp, Some(duty))?;
+        info!(
+            height = block.index,
+            "proposed a fallback block: lane A is silent"
+        );
+        Some(block)
+    }
+
+    /// This node's turn to propose a fallback block on the tip now, if it has
+    /// one. Stricter than the rule for other nodes' blocks: the gap also has
+    /// to have passed since this node first saw the tip, so a node that just
+    /// caught up does not take a slow chain for a silent one.
+    fn fallback_duty(&mut self) -> Option<FallbackDuty> {
+        use crate::consensus::ldf::fallback::round_of;
+        if self.consensus.consensus_type() != "PoS" || !self.state.settlement.ldf.locks_active() {
+            return None;
+        }
+        let leader = self.consensus.lane_b_member()?;
+        let tip = self.chain.last()?;
+        let (height, tip_hash, tip_ms) = (tip.index, tip.hash.clone(), tip.timestamp);
+        let index = height.saturating_add(1);
+        let now = crate::consensus::now_millis();
+        if self
+            .tip_first_seen
+            .as_ref()
+            .is_none_or(|(hash, _)| *hash != tip_hash)
+        {
+            self.tip_first_seen = Some((tip_hash, now));
+        }
+        let seen = self.tip_first_seen.as_ref().map_or(now, |(_, at)| *at);
+        // A node that has just started derives its signer here, before its
+        // turn comes.
+        let ldf = &self.state.settlement.ldf;
+        self.ready_lane_b(ldf.committee.get(&leader)?, index).ok()?;
+        let rank = ldf.fallback_rank(self.chain_id, index, tip_ms.max(seen), now, &leader)?;
+        // The key signs one block message per height, so nothing is tried that
+        // the time rules refuse.
+        if self.block_locks_signed.contains_key(&index)
+            || now < tip_ms.saturating_add(crate::consensus::MIN_BLOCK_INTERVAL_MS)
+        {
+            return None;
+        }
+        // Without a lock over the parent the block is provisional, and its
+        // round has to be paid for.
+        let has_lock = self.take_parent_lock(index).is_some();
+        let round = round_of(self.chain_id, index, has_lock);
+        if round > crate::consensus::affordable_leader_round(tip_ms, now) {
+            return None;
+        }
+        Some(FallbackDuty {
+            leader,
+            rank,
+            timestamp: now,
+        })
+    }
+
+    /// Whether the engine lets this node propose `block` on the tip; the
+    /// engine writes the round, the epoch and its evidence into it.
+    fn previews(&self, block: &mut Block) -> bool {
+        let Err(error) = self
+            .consensus
+            .preview_block_with_chain(block, &self.state, &self.chain)
+        else {
+            return true;
+        };
+        // Not to lead a round is the normal case, once a second on every
+        // validator; the rest is worth a warning.
+        if error.0 == crate::consensus::NOT_ELECTED {
+            tracing::debug!("no block from this node: {error}");
+        } else {
+            warn!("Local block preview failed: {error}");
+        }
+        false
+    }
+
+    /// Write the lock fields (T0) and the certificate (T1) of `block`, read
+    /// from `opened`, its context: the lock over the parent, else a
+    /// provisional block from the round the rule allows; the ladder, the flags
+    /// and the next set commitments; the next LDF certificate this node holds.
+    /// `None` while the block has to wait for its provisional round.
+    fn fill_lock_fields(
+        &self,
+        block: &mut Block,
+        opened: &AccountState,
+        parent_lock: Option<crate::consensus::ldf::lock::BlockLock>,
+        fallback: bool,
+    ) -> Option<()> {
+        use crate::consensus::ldf::lock::LaneFlags;
+        let ldf = &opened.settlement.ldf;
+        let next_sets =
+            crate::consensus::ldf::lane_tx::prospective_sets(opened, block.chain_id, block.index);
+        let fields = ldf.header_lock_fields(
+            block.chain_id,
+            block.index,
+            parent_lock.as_ref(),
+            next_sets.as_ref(),
+        );
+        if ldf.locks_active() && fields.lane_flags.has(LaneFlags::PROVISIONAL) {
+            let params = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id);
+            let round = Self::lock_round(block);
+            if round < params.provisional_min_round {
+                tracing::debug!(
+                    round,
+                    "no lane B lock over the parent yet; waiting for the provisional round"
+                );
+                return None;
+            }
+        }
+        block.parent_lock = parent_lock;
+        block.parent_lock_hash = fields.parent_lock_hash;
+        (block.ladder_index, block.ladder_value) = fields.ladder;
+        block.lane_flags = fields.lane_flags;
+        if fallback {
+            block.lane_flags.0 |= LaneFlags::FALLBACK;
+        }
+        block.next_validator_set_hash = fields.next_validator_set_hash;
+        block.next_lane_set_root = fields.next_lane_set_root;
+        block.hub_echo = None;
+        if let Some(cert) = self.take_block_certificate(block.index, block.parent_lock.as_ref()) {
+            block.ldf_certificate_digest = Some(cert.digest());
+            block.ldf_certificate = Some(Box::new(cert));
+        }
+        Some(())
+    }
+
+    /// The double-sign evidence the next block carries, within the share of
+    /// the block the transactions leave free for it. What does not fit waits
+    /// in the pool; what no block can carry any more leaves it: an entry over
+    /// the size limit, one against a validator that was slashed since, and one
+    /// whose lane A key the state no longer holds. Every other node would
+    /// refuse the block over the last kind.
+    fn evidence_for_block(&mut self) -> Option<Vec<SlashingEvidence>> {
+        let state = &self.state;
+        let mut unembeddable = 0usize;
+        self.pending_slashing_evidence.retain(|evidence| {
+            let fits = serde_json::to_vec(evidence).map_or(usize::MAX, |bytes| bytes.len())
+                <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES;
+            if !fits {
+                unembeddable = unembeddable.saturating_add(1);
+            }
+            let offender = evidence.header1.producer;
+            fits && offender.is_some_and(|offender| Self::is_slashable(state, &offender))
+                && crate::consensus::ldf::seals_prove_double_sign(evidence, &state.settlement.ldf)
+        });
+        if unembeddable > 0 {
+            tracing::warn!(
+                unembeddable,
+                "Dropped slashing evidence that no block can carry"
+            );
+        }
+        let mut fitting = Vec::new();
+        let mut used = 0usize;
+        for evidence in &self.pending_slashing_evidence {
+            let bytes = serde_json::to_vec(evidence).map_or(usize::MAX, |bytes| bytes.len());
+            let with = used.saturating_add(bytes);
+            if with <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES {
+                used = with;
+                fitting.push(evidence.clone());
+            }
+        }
+        (!fitting.is_empty()).then_some(fitting)
+    }
+
+    /// The slashing reports `block` carries, within the bytes its frame, its
+    /// transactions and its evidence leave. What does not fit waits.
+    ///
+    /// `after_transactions` is the state the block judges them on. A report
+    /// that does not stand there leaves the queue: it accuses a key the
+    /// validator has replaced since, in this very block at the latest, or the
+    /// live threshold changed. One such report refuses the whole block, and
+    /// only a block empties the queue, so a producer that held one built no
+    /// block any more. Every node hears the same votes, and all of them
+    /// stopped together.
+    fn reports_for_block(
+        &mut self,
+        block: &Block,
+        after_transactions: &AccountState,
+    ) -> Option<Vec<crate::registry::evidence::SlashingReport>> {
+        if self.pending_registry_slashing_reports.is_empty() {
+            return None;
+        }
+        let json = |bytes: Result<Vec<u8>, serde_json::Error>| {
+            bytes.map_or(usize::MAX, |bytes| bytes.len())
+        };
+        let frame = block
+            .claim_frame
+            .as_ref()
+            .map_or(0, crate::aggregation::chain::frame_block_bytes);
+        let mut room = crate::consensus::MAX_BLOCK_SIZE
+            .saturating_sub(Self::BLOCK_HEADER_JSON_ALLOWANCE)
+            .saturating_sub(frame)
+            .saturating_sub(json(serde_json::to_vec(&block.transactions)))
+            .saturating_sub(json(serde_json::to_vec(&block.slashing_evidence)));
+        let mut fitting: Vec<crate::registry::evidence::SlashingReport> = Vec::new();
+        self.pending_registry_slashing_reports.retain(|report| {
+            let bytes = json(serde_json::to_vec(report));
+            if bytes > crate::registry::invalid_vote::MAX_SPAM_REPORT_JSON_BYTES {
+                tracing::warn!("Dropped a slashing report that no block can carry");
+                return false;
+            }
+            if bytes > room || fitting.len() >= MAX_SLASHING_REPORTS_PER_BLOCK {
+                return true;
+            }
+            if let Err(reason) =
+                Self::check_slashing_report(after_transactions, block.chain_id, report)
+            {
+                tracing::warn!("Dropped a slashing report no block takes any more: {reason}");
+                return false;
+            }
+            room = room.saturating_sub(bytes);
+            fitting.push(report.clone());
+            true
+        });
+        (!fitting.is_empty()).then_some(fitting)
+    }
+
+    /// Keep what `block`, a block this node could not apply, carried out of
+    /// its next one. Each part was judged before it went in, so this is not
+    /// expected; but a block that fails for the same reason at every try would
+    /// end this node's production for good.
+    fn set_aside(&mut self, block: &Block, error: &str) {
+        let carried = block
+            .transactions
+            .iter()
+            .map(|tx| (tx.hash.clone(), error.to_string()))
+            .collect();
+        self.hold_back_refused(&carried, block.index);
+        if let Some(reports) = &block.slashing_reports {
+            self.pending_registry_slashing_reports
+                .retain(|pending| !reports.contains(pending));
+        }
+        if let Some(evidence) = &block.slashing_evidence {
+            self.pending_slashing_evidence
+                .retain(|pending| !evidence.contains(pending));
+        }
+    }
+
+    /// Build, sign and commit the next block with the stamp `block_timestamp`:
+    /// lane A's own, or the fallback block of `duty`.
+    fn build_block(
+        &mut self,
+        producer_address: Address,
+        block_timestamp: u128,
+        duty: Option<FallbackDuty>,
+    ) -> Option<Block> {
         let _consensus_timer = self
             .metrics
             .as_ref()
@@ -6839,6 +8756,8 @@ impl Blockchain {
             self.produce_deep_lock_bridge();
             self.submit_deep_lock();
         }
+        self.submit_lane_a_handover();
+        self.submit_next_hcle_chain();
         // Built-in carriage: the domain commitments this node gathered go
         // into its own block.
         if !self.pending_carriage.is_empty() {
@@ -6849,7 +8768,56 @@ impl Blockchain {
             .chain
             .last()
             .map_or_else(|| "0".repeat(64), |block| block.hash.clone());
-        let block_timestamp = self.planned_block_timestamp(index);
+        // The lock over the parent, if a ranked leader delivered one. Without
+        // it the block can only be provisional, and a provisional block has
+        // to claim a leader round of at least `provisional_min_round`: the
+        // election starts there, so the block waits out the rounds the lock
+        // leaders get and then goes on without them.
+        let parent_lock = self.take_parent_lock(index);
+        let first_round =
+            if parent_lock.is_none() && index > 1 && self.state.settlement.ldf.locks_active() {
+                u64::from(
+                    crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id)
+                        .provisional_min_round,
+                )
+            } else {
+                0
+            };
+        // Everything the block's own steps read is settled before its
+        // transactions are chosen: the election, the time, the reveal, the
+        // lock and the certificate. The transactions run on what those steps
+        // leave behind, so they are chosen on it.
+        let mut block = Block::new_with_chain_id(index, previous_hash, Vec::new(), self.chain_id);
+        block.producer = Some(producer_address);
+        block.timestamp = block_timestamp;
+        block.validator_set_hash = self.get_validator_set_hash();
+        block.nonce = first_round;
+        if duty.is_some() {
+            use crate::consensus::ldf::lock::LaneFlags;
+            block.lane_flags.0 |= LaneFlags::FALLBACK;
+            // The leader's next link: after the one the parent's lock spends,
+            // when it is this leader's.
+            let head = match parent_lock.as_ref() {
+                Some(lock) if lock.leader == producer_address.0 => Some(lock.hcle_reveal),
+                _ => self
+                    .state
+                    .settlement
+                    .work_lane
+                    .members
+                    .get(&producer_address.0)
+                    .map(|member| member.hcle_commitment),
+            };
+            block.hcle_reveal = head.and_then(|head| self.consensus.lane_b_hcle_reveal(&head))?;
+        }
+        if !self.previews(&mut block) {
+            return None;
+        }
+        let mut opened = Self::block_context(&self.state, &block);
+        self.fill_lock_fields(&mut block, &opened, parent_lock, duty.is_some())?;
+        if let Err(error) = Self::apply_block_lock(&mut opened, &block, &self.chain) {
+            tracing::error!("no block from this node, its own lock step is refused: {error}");
+            return None;
+        }
         self.stage_block_frame();
         // The frame waits for this block only: taken here, used or dropped.
         // A frame one of whose transactions cannot pay for its claims is
@@ -6859,16 +8827,12 @@ impl Blockchain {
             .pending_block_frame
             .take()
             .filter(|(frame, transactions)| {
-                let mut probe = Block::new_with_chain_id(
-                    index,
-                    previous_hash.clone(),
-                    transactions.clone(),
-                    self.chain_id,
-                );
+                let mut probe = block.clone();
+                probe.transactions.clone_from(transactions);
                 probe.claim_frame = Some(frame.clone());
                 match crate::aggregation::chain::settlement_of_with_accounts(
                     &self.aggregation_params(),
-                    Some(&self.state),
+                    Some(&opened),
                     &probe,
                 ) {
                     Ok(fees) if !fees.failed.contains(&true) => true,
@@ -6890,13 +8854,15 @@ impl Blockchain {
         let frame_bytes = pending_frame.as_ref().map_or(0, |(frame, _)| {
             crate::aggregation::chain::frame_block_bytes(frame)
         });
-        let (valid_txs, frame_taken) = self.collect_block_transactions(
-            block_timestamp,
-            &previous_hash,
-            frame_txs,
-            frame_bytes,
-        );
-        let mut block = Block::new_with_chain_id(index, previous_hash, valid_txs, self.chain_id);
+        let SelectedTransactions {
+            transactions,
+            state: after_transactions,
+            frame_taken,
+            refused,
+        } = self.collect_block_transactions(opened.clone(), frame_txs, frame_bytes);
+        self.hold_back_refused(&refused, index);
+        block.transactions = transactions;
+        block.tx_root = block.calculate_tx_root();
         if let (false, Some((frame, _))) = (frame_taken, pending_frame.as_ref()) {
             // The block goes without the frame. As it is, the frame cannot
             // be carried: the aggregation side forgets it and offers the
@@ -6928,8 +8894,8 @@ impl Blockchain {
             }
             if let Err(error) = crate::aggregation::chain::check_block_with_accounts(
                 &self.aggregation_params(),
-                &self.state.scheme_registry,
-                &self.state,
+                &opened.scheme_registry,
+                &opened,
                 &block,
             ) {
                 tracing::warn!("Block frame refused, no block built: {error}");
@@ -6943,209 +8909,10 @@ impl Blockchain {
             }
         }
         block.witness_root = Some(block.calculate_witness_root());
-        // One byte budget for every consensus payload this block carries on
-        // top of its transactions. `collect_block_transactions` reserves a
-        // fixed evidence allowance out of `MAX_BLOCK_SIZE` before it spends
-        // the rest on the transaction array, so a saturated mempool cannot
-        // push the evidence budget to zero. What is left after the
-        // transactions and the evidence is shared by the slashing reports.
-        //
-        // Nothing is ever removed from either queue here. An entry that does
-        // not fit this block stays queued for the next one - every call to
-        // this function used to delete the entries it could not place, and
-        // after the gossip loop drained the consensus pool into this queue
-        // that deletion destroyed the only copy of the proof, which silently
-        // disabled slashing for block-header equivocation. Both queues are
-        // bounded (`MAX_PENDING_SLASHING_EVIDENCE`, and the admission ceiling
-        // on each entry), so retention cannot stall production: the builder
-        // only inlines what fits and the rest waits.
-        const BLOCK_HEADER_JSON_ALLOWANCE: usize = 4096;
-        const MAX_SINGLE_REPORT_BYTES: usize =
-            crate::registry::invalid_vote::MAX_SPAM_REPORT_JSON_BYTES;
-        let mut remaining_json_bytes = crate::consensus::MAX_BLOCK_SIZE
-            .saturating_sub(BLOCK_HEADER_JSON_ALLOWANCE)
-            .saturating_sub(
-                block
-                    .claim_frame
-                    .as_ref()
-                    .map_or(0, crate::aggregation::chain::frame_block_bytes),
-            )
-            .saturating_sub(
-                serde_json::to_vec(&block.transactions).map_or(usize::MAX, |b| b.len()),
-            );
-        // An entry above the per-entry ceiling can never be embedded in any
-        // block, so keeping it would only hold a queue slot forever. Admission
-        // (`submit_slashing_evidence`) already refuses those; this sweep only
-        // catches a queue filled by an older build or by a test, and keeps the
-        // guarantee that one un-embeddable entry cannot wedge production.
-        let mut unembeddable_evidence = 0usize;
-        self.pending_slashing_evidence.retain(|evidence| {
-            let fits = serde_json::to_vec(evidence).map_or(usize::MAX, |bytes| bytes.len())
-                <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES;
-            if !fits {
-                unembeddable_evidence = unembeddable_evidence.saturating_add(1);
-            }
-            fits
-        });
-        if unembeddable_evidence > 0 {
-            tracing::warn!(
-                unembeddable_evidence,
-                "Dropped slashing evidence that no block can carry"
-            );
+        if let Some(evidence) = self.evidence_for_block() {
+            block.slashing_evidence = Some(evidence);
         }
-        if !self.pending_slashing_evidence.is_empty() {
-            // Evidence is inlined the same way reports are, and a correctly
-            // signed header preimage is not small: bounded here by the same
-            // per-entry ceiling, by the block's reserved evidence allowance,
-            // and by the bytes the transactions left.
-            let mut fitting = Vec::new();
-            let mut used = 0usize;
-            let mut deferred = 0usize;
-            for evidence in &self.pending_slashing_evidence {
-                let encoded = serde_json::to_vec(evidence).map_or(usize::MAX, |bytes| bytes.len());
-                if encoded <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES
-                    && used.saturating_add(encoded) <= crate::consensus::MAX_SLASHING_EVIDENCE_BYTES
-                    && encoded <= remaining_json_bytes
-                {
-                    used = used.saturating_add(encoded);
-                    remaining_json_bytes = remaining_json_bytes.saturating_sub(encoded);
-                    fitting.push(evidence.clone());
-                } else {
-                    deferred = deferred.saturating_add(1);
-                }
-            }
-            if deferred > 0 {
-                tracing::debug!(
-                    deferred,
-                    "Deferred pending slashing evidence to a later block"
-                );
-            }
-            if !fitting.is_empty() {
-                block.slashing_evidence = Some(fitting);
-            }
-        }
-        // Same self-healing sweep for the report queue, and the same reason
-        // one step further: the block door prices an `InvalidSignatureSpam`
-        // report against the *live* `max_invalid_votes_per_epoch`, so a
-        // governance change to that number re-prices every report already
-        // queued. A report that no longer satisfies the live rule would be
-        // refused by this node's own validation on every slot - the queue is
-        // drained only by a block, so the producer would build the same
-        // refused block forever. The queue is the producer's own, so it drops
-        // what the live rule would refuse instead of carrying it into a block.
-        let live_spam_threshold = self.state.registry.params().max_invalid_votes_per_epoch;
-        let mut unembeddable_reports = 0usize;
-        let mut repriced_reports = 0usize;
-        self.pending_registry_slashing_reports.retain(|report| {
-            let fits = serde_json::to_vec(report).map_or(usize::MAX, |bytes| bytes.len())
-                <= MAX_SINGLE_REPORT_BYTES;
-            if !fits {
-                unembeddable_reports = unembeddable_reports.saturating_add(1);
-            }
-            let current = Self::report_satisfies_live_threshold(report, live_spam_threshold);
-            if !current {
-                repriced_reports = repriced_reports.saturating_add(1);
-            }
-            fits && current
-        });
-        if repriced_reports > 0 {
-            tracing::warn!(
-                repriced_reports,
-                live_spam_threshold,
-                "Dropped slashing reports the live spam threshold no longer admits"
-            );
-        }
-        if unembeddable_reports > 0 {
-            tracing::warn!(
-                unembeddable_reports,
-                "Dropped slashing reports that no block can carry"
-            );
-        }
-        if !self.pending_registry_slashing_reports.is_empty() {
-            // What the evidence left, not a fixed fraction of the block limit.
-            let max_report_json_bytes = remaining_json_bytes;
-            let mut fitting = Vec::new();
-            let mut used = 0usize;
-            for report in &self.pending_registry_slashing_reports {
-                let encoded = serde_json::to_vec(report).map_or(usize::MAX, |bytes| bytes.len());
-                if encoded <= MAX_SINGLE_REPORT_BYTES
-                    && used.saturating_add(encoded) <= max_report_json_bytes
-                {
-                    used = used.saturating_add(encoded);
-                    fitting.push(report.clone());
-                }
-            }
-            if !fitting.is_empty() {
-                block.slashing_reports = Some(fitting);
-            }
-        }
-        block.producer = Some(producer_address);
-        block.timestamp = block_timestamp;
-        block.validator_set_hash = self.get_validator_set_hash();
-
-        // The lock over the parent, if a ranked leader delivered one. Without
-        // it the block can only be provisional, and a provisional block has
-        // to claim a leader round of at least `provisional_min_round`: the
-        // election starts there, so the block waits out the rounds the lock
-        // leaders get and then goes on without them.
-        let parent_lock = self.take_parent_lock(block.index);
-        if parent_lock.is_none() && block.index > 1 && self.state.settlement.ldf.locks_active() {
-            block.nonce = u64::from(
-                crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id)
-                    .provisional_min_round,
-            );
-        }
-
-        if let Err(error) =
-            self.consensus
-                .preview_block_with_chain(&mut block, &self.state, &self.chain)
-        {
-            tracing::warn!("Local block preview failed: {error}");
-            return None;
-        }
-
-        // The lock fields (T0): the lock over the parent taken above, else a
-        // provisional block from the round the rule allows; the ladder, the
-        // flags and the next set commitments.
-        let next_sets = crate::consensus::ldf::lane_tx::prospective_sets(
-            &self.state,
-            block.chain_id,
-            block.index,
-        );
-        let fields = self.state.settlement.ldf.header_lock_fields(
-            block.chain_id,
-            block.index,
-            parent_lock.as_ref(),
-            next_sets.as_ref(),
-        );
-        if self.state.settlement.ldf.locks_active()
-            && fields
-                .lane_flags
-                .has(crate::consensus::ldf::lock::LaneFlags::PROVISIONAL)
-        {
-            let params = crate::consensus::ldf::params::LdfParams::for_chain(block.chain_id);
-            let round = Self::lock_round(&block);
-            if round < params.provisional_min_round {
-                tracing::debug!(
-                    round,
-                    "no lane B lock over the parent yet; waiting for the provisional round"
-                );
-                return None;
-            }
-        }
-        block.parent_lock = parent_lock;
-        block.parent_lock_hash = fields.parent_lock_hash;
-        (block.ladder_index, block.ladder_value) = fields.ladder;
-        block.lane_flags = fields.lane_flags;
-        block.next_validator_set_hash = fields.next_validator_set_hash;
-        block.next_lane_set_root = fields.next_lane_set_root;
-        block.hub_echo = None;
-        // The certificate (T1): the next LDF certificate of the chain this
-        // node holds, carried in the body, its digest in the header.
-        if let Some(cert) = self.take_block_certificate(block.index) {
-            block.ldf_certificate_digest = Some(cert.digest());
-            block.ldf_certificate = Some(Box::new(cert));
-        }
+        block.slashing_reports = self.reports_for_block(&block, &after_transactions);
 
         let ai_outcomes_before = self.state.ai_registry.outcomes.len();
         let (mut committed_state, unfrozen_domains) = match Self::apply_block_effects_with_unfreezes(
@@ -7153,30 +8920,16 @@ impl Blockchain {
             &block,
             &self.chain,
             &self.aggregation_params(),
+            TransactionCheck::Held,
         ) {
             Ok(res) => res,
             Err(error) => {
-                tracing::warn!("Local block effects failed: {error}");
+                tracing::error!("Local block effects failed: {error}");
+                self.set_aside(&block, &error);
                 return None;
             }
         };
 
-        // The block carried slashing evidence and the state move above
-        // applied it (same-chain only, exactly what apply_system_effects
-        // slashes): one counter step per applied evidence.
-        if let Some(ref m) = self.metrics {
-            if let Some(evidences) = &block.slashing_evidence {
-                let applied = evidences
-                    .iter()
-                    .filter(|e| {
-                        e.header1.chain_id == block.chain_id && e.header2.chain_id == block.chain_id
-                    })
-                    .count() as u64;
-                if applied > 0 {
-                    m.slashing_events_total.inc_by(applied);
-                }
-            }
-        }
         // A checkpoint block carries the participation record for the previous
         // checkpoint: the seats whose precommits this proposer
         // collected. An honest proposer records every vote it saw. It is set
@@ -7200,6 +8953,13 @@ impl Blockchain {
                 .prepare_block_with_chain(&mut block, &self.state, &self.chain)
         {
             tracing::warn!("Local block preparation failed: {error}");
+            return None;
+        }
+        let sealed = match &duty {
+            Some(duty) => self.seal_fallback_block(&mut block, duty.rank),
+            None => self.seal_produced_block(&mut block),
+        };
+        if !sealed {
             return None;
         }
         if let Err(error) = self
@@ -7228,13 +8988,15 @@ impl Blockchain {
         // committed epoch close suspends absence and never cuts stake.
 
         let frozen_before = Self::frozen_domain_ids(&self.state);
-        self.state = committed_state;
+        let slashed = Self::slashed_between(&self.state, &committed_state);
+        self.commit_state(committed_state);
         self.prune_unregistered_bud_symbols();
         // Governance-controlled domain unfreeze (5.C) is applied inside
         // `apply_block_effects_with_unfreezes` BEFORE `calculate_state_root`;
         // only the node-local quarantine ledger follows here.
         self.release_unfrozen_domains(&unfrozen_domains);
         self.observe_settlement_transition(&frozen_before, &block);
+        self.observe_slashes(&slashed, &block);
         self.observe_committed_global_headers(&block);
         // PoA compliance requests are drained inside `apply_block_effects`
         // BEFORE `calculate_state_root`, so every replay path reproduces them.
@@ -7245,9 +9007,6 @@ impl Blockchain {
         // Dead cross-domain message rows are pruned inside `apply_block_effects`
         // (before `state_root` is computed) so replay and validation stay exact.
         self.flush_quarantine_ledger();
-        // Bridge burns this block applied: the relay requests are node-local
-        // and are enqueued after the commit, like the boost share above.
-        self.drain_pending_bridge_burns();
 
         self.record_validator_snapshot(self.state.epoch_index);
 
@@ -7262,19 +9021,7 @@ impl Blockchain {
         self.consensus
             .note_block_seen(&block.hash, crate::consensus::now_millis());
         self.persist_round_price_sightings();
-        // Only what this block actually carried leaves the queues. Retaining
-        // the rest is what makes a deferred proof survive a slot it did not
-        // fit into: the queue is the only copy the node has once the gossip
-        // loop has drained the consensus pool, so clearing it wholesale threw
-        // away every proof a fuller block had to leave behind.
-        if let Some(committed) = &block.slashing_evidence {
-            self.pending_slashing_evidence
-                .retain(|pending| !committed.contains(pending));
-        }
-        if let Some(committed) = &block.slashing_reports {
-            self.pending_registry_slashing_reports
-                .retain(|pending| !committed.contains(pending));
-        }
+        self.drop_settled_offences(&block);
 
         if let Some(last_block) = self.chain.last() {
             // (security audit) the trait-level `record_block`
@@ -7301,6 +9048,15 @@ impl Blockchain {
                 let _ = store.remove_mempool_tx(&tx.hash);
             }
         }
+        self.drop_settled_deep_locks();
+        self.drop_spent_nonces();
+        self.drop_unpayable();
+        self.hold_carried_certificates(self.chain.len().saturating_sub(1));
+        // A block this node made is committed like one it received: the
+        // snapshot that is due is written, and old bodies go behind it. Only
+        // received blocks did this, so a node that made its own blocks wrote
+        // no snapshot, and once pruned it had none to start from.
+        self.snapshot_after_commit();
 
         self.mempool.set_min_fee(self.state.base_fee);
         self.recovery_tracker.observe_block_at_interval(
@@ -7312,12 +9068,11 @@ impl Blockchain {
         self.mempool
             .sync_duty_validators(self.active_duty_validators());
         self.emit_chain_metrics();
+        self.warn_of_a_suspension();
+        self.warn_of_a_short_hcle_chain();
         self.emit_tx_processed(block.transactions.len() as u64);
         self.emit_applied_tx_metrics(&block.transactions, ai_outcomes_before);
         Some(block)
-    }
-    pub fn mine_pending_transactions(&mut self, miner_address: Address) {
-        self.produce_block(miner_address);
     }
     /// The signers every admission door hands the pool's duty lane. One
     /// authority, [`AccountState::duty_lane_signers`], so no door can install
@@ -7327,6 +9082,14 @@ impl Blockchain {
     }
 
     pub fn add_transaction(&mut self, transaction: Transaction) -> Result<(), String> {
+        // Every peer sends what the pool already has; the answer does not need
+        // the signature checked once more.
+        if self.mempool.get(&transaction.hash).is_some() {
+            return Err(format!(
+                "Mempool error: {:?}",
+                crate::mempool::pool::MempoolError::DuplicateTransaction
+            ));
+        }
         self.validate_pool_transaction(&transaction)
             .map_err(|e| format!("Invalid transaction: {e}"))?;
 
@@ -7384,7 +9147,7 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Top an account up to [`GENESIS_BALANCE`] on a development chain.
+    /// Top an account up to `GENESIS_BALANCE` on a development chain.
     ///
     /// This is a faucet, and the name hid that. It was called
     /// `init_genesis_account` and it is bound to nothing about genesis: no
@@ -7421,7 +9184,8 @@ impl Blockchain {
     /// Returns an error on every chain id except devnet. The refusal is the
     /// point: fail closed, and let the caller see it rather than silently
     /// doing nothing.
-    pub fn fund_development_account(&mut self, address: &Address) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) fn fund_development_account(&mut self, address: &Address) -> Result<(), String> {
         if self.mainnet_chain_id() {
             return Err(format!(
                 "refusing to fund {address}: this is a development faucet and the \
@@ -7440,9 +9204,7 @@ impl Blockchain {
             ));
         }
         let account = self.state.get_or_create(address);
-        if account.balance < GENESIS_BALANCE {
-            account.balance = GENESIS_BALANCE;
-        }
+        account.balance = account.balance.max(crate::core::account::GENESIS_BALANCE);
         Ok(())
     }
 
@@ -7457,7 +9219,8 @@ impl Blockchain {
     ///
     /// Refuses on every chain id except devnet, for the reason given on
     /// [`Self::fund_development_account`].
-    pub fn credit_development_account(
+    #[cfg(test)]
+    pub(crate) fn credit_development_account(
         &mut self,
         address: &Address,
         amount: u64,
@@ -7483,9 +9246,7 @@ impl Blockchain {
     }
 
     /// True when this chain is mainnet, by chain id.
-    ///
-    /// Mirrors `mainnet_requires_signed_remote_snapshot`, which is the
-    /// established way this file asks the question.
+    #[cfg(test)]
     const fn mainnet_chain_id(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Mainnet
@@ -7495,137 +9256,12 @@ impl Blockchain {
 
     /// True when this chain is devnet, by chain id. The development credit
     /// paths run here and nowhere else.
+    #[cfg(test)]
     const fn devnet_chain_id(&self) -> bool {
         self.chain_id
             == crate::core::chain_config::Network::Devnet
                 .chain_id()
                 .value()
-    }
-
-    pub fn validate_and_add_block(&mut self, block: Block) -> Result<(), String> {
-        self.validate_and_add_block_with(block, false)
-    }
-
-    /// Sync over a pruned window. `blocks` continue the tip; the last
-    /// one is the checkpoint `cert` finalizes, and `ldf` is the LDF
-    /// certificate of the same checkpoint. Both certificates are verified first, then
-    /// the hash chain from the tip to the checkpoint hash, so every block of
-    /// the segment is bound before any of them is applied. A block that still
-    /// carries its witnesses is validated in full; a block whose witnesses
-    /// were pruned skips the witness root and the signature checks, and is
-    /// still executed and must reach its committed state root.
-    ///
-    /// Returns the number of blocks added.
-    ///
-    /// # Errors
-    ///
-    /// The first refused check; nothing is added past it.
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    pub fn import_pruned_segment(
-        &mut self,
-        blocks: Vec<Block>,
-        cert: &FinalityCert,
-        ldf: &LdfCertificate,
-    ) -> Result<usize, String> {
-        let last = blocks.last().ok_or("an empty pruned segment")?;
-        if cert.chain_id != self.chain_id {
-            return Err("the segment's certificate is for another chain".into());
-        }
-        if last.index != cert.checkpoint_height || last.hash != cert.checkpoint_hash {
-            return Err("the segment does not end at the certified checkpoint".into());
-        }
-        self.require_checkpoint_epoch(cert.epoch, cert.checkpoint_height, "Segment certificate")?;
-        let snapshot = self.require_validator_snapshot(cert.epoch)?;
-        // Count under the table the round used, so a certificate produced after
-        // an Instant Seat Handover verifies.
-        let committee = self.derive_seat_table_for_checkpoint(
-            cert.epoch,
-            cert.checkpoint_height,
-            &snapshot,
-            Some(blocks.as_slice()),
-        )?;
-        cert.verify_with_committee(&snapshot, &committee)?;
-        if ldf.subject.height != cert.checkpoint_height || ldf.subject.chain_id != self.chain_id {
-            return Err("the segment's LDF certificate names another checkpoint".into());
-        }
-        Self::ensure_certificate_matches_checkpoint(ldf, &cert.checkpoint_hash)?;
-        let policy =
-            crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id).finality_policy_id;
-        ldf.verify(
-            &self.state.settlement.ldf.lane_a,
-            &self.state.settlement.ldf.committee,
-            policy,
-        )
-        .map_err(|e| format!("the segment's LDF certificate is refused: {e:?}"))?;
-        let mut parent_hash = self
-            .chain
-            .last()
-            .map(|tip| tip.hash.clone())
-            .ok_or("no tip to continue")?;
-        let base_height = self.chain.len() as u64;
-        for (offset, block) in blocks.iter().enumerate() {
-            let height = base_height + offset as u64;
-            if block.index != height
-                || block.previous_hash != parent_hash
-                || block.hash != block.calculate_hash()
-                || block.tx_root != block.calculate_tx_root()
-            {
-                return Err(format!(
-                    "pruned segment is not hash-linked at height {}",
-                    block.index
-                ));
-            }
-            parent_hash = block.hash.clone();
-        }
-        // Verify the policy for the entire segment before mutating the chain.
-        // The certified end is the newest authenticated tip in this segment;
-        // the peer cannot select whether recently finalized witnesses are kept.
-        self.check_pruned_segment_witness_policy(&blocks, cert.checkpoint_height)?;
-        let mut added = 0;
-        for block in blocks {
-            let pruned = block.witness_is_stripped();
-            let index = block.index;
-            self.validate_and_add_block_with(block, pruned)?;
-            if pruned {
-                if let Some(store) = &self.storage {
-                    store
-                        .prune_block_witnesses(index)
-                        .map_err(|e| format!("cannot mark block {index} as pruned: {e}"))?;
-                }
-            }
-            added += 1;
-        }
-        Ok(added)
-    }
-
-    fn check_pruned_segment_witness_policy(
-        &self,
-        blocks: &[Block],
-        certified_tip: u64,
-    ) -> Result<(), String> {
-        use crate::persistence::witness_retention::{
-            may_prune, NodeKind, DEFAULT_RETENTION_BLOCKS,
-        };
-
-        let (kind, retention) = match &self.pruning_manager {
-            Some(pm) if !pm.archive_mode => (
-                NodeKind::Normal,
-                DEFAULT_RETENTION_BLOCKS.max(pm.min_blocks_to_keep),
-            ),
-            // No pruning manager means witness deletion was not enabled.
-            _ => (NodeKind::Archive, DEFAULT_RETENTION_BLOCKS),
-        };
-        for block in blocks {
-            if block.witness_is_stripped()
-                && !may_prune(kind, block.index, certified_tip, certified_tip, retention)
-            {
-                return Err(format!(
-                    "pruned witness at height {} violates local retention policy",
-                    block.index
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Prune the witnesses the Pul-Lite rule releases: final,
@@ -7635,8 +9271,7 @@ impl Blockchain {
     /// one call stays cheap; it is idempotent.
     ///
     /// Returns the heights pruned now.
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    pub fn prune_released_witnesses(&self, retention_blocks: u64, window: u64) -> Vec<u64> {
+    fn prune_released_witnesses(&self, retention_blocks: u64, window: u64) -> Vec<u64> {
         use crate::persistence::witness_retention::{may_prune, NodeKind};
         let (Some(store), Some(pm)) = (&self.storage, &self.pruning_manager) else {
             return Vec::new();
@@ -7662,23 +9297,23 @@ impl Blockchain {
         pruned
     }
 
-    fn validate_and_add_block_with(
-        &mut self,
-        block: Block,
-        witness_pruned: bool,
-    ) -> Result<(), String> {
+    pub fn validate_and_add_block(&mut self, block: Block) -> Result<(), String> {
         let _consensus_timer = self
             .metrics
             .as_ref()
             .map(|metrics| metrics.consensus_round_seconds.start_timer());
 
-        // A block that rivals a committed height is rejected below, so the
-        // commit path never sees it. Let the engine look at it first: two
-        // signed blocks from one producer at one height are slashable.
-        if usize::try_from(block.index).is_ok_and(|index| index < self.chain.len()) {
-            if let Err(error) = self.consensus.observe_received_block(&block) {
-                tracing::debug!("Rival block observation skipped: {error}");
-            }
+        // A block that rivals a committed height, or that stands on another
+        // parent than the tip, is rejected below, so the commit path never
+        // sees it. Let the engine look at it first: two sealed blocks from one
+        // producer at one height are slashable.
+        let height = self.chain.len() as u64;
+        let on_the_tip = self
+            .chain
+            .last()
+            .is_some_and(|tip| tip.hash == block.previous_hash);
+        if block.index < height || (block.index == height && !on_the_tip) {
+            self.observe_rival(&block);
         }
 
         // Finality checkpoint conflict check MUST run before tip-height
@@ -7728,10 +9363,10 @@ impl Blockchain {
                 expected_tx_root, block.tx_root
             ));
         }
-        if !witness_pruned && !block.witness_root_is_valid() {
+        if !block.witness_root_is_valid() {
             return Err("witness_root mismatch or missing".into());
         }
-        Self::check_block_witness_section(&block, witness_pruned)?;
+        Self::check_block_witness_section(&block, false)?;
 
         let expected_hash = block.calculate_hash();
         if block.hash != expected_hash {
@@ -7750,23 +9385,6 @@ impl Blockchain {
             return Err("proposal_commit does not commit the block's content".into());
         }
 
-        // The claims of the block (aggregation layer): the ten block rules
-        // while the layer is on, and no use of the layer at all while it is
-        // not. A claimed transaction below is accepted only because this
-        // check passed: the frame proves its signature was verified.
-        let aggregation = self.aggregation_params();
-        crate::aggregation::chain::check_block_with_accounts(
-            &aggregation,
-            &self.state.scheme_registry,
-            &self.state,
-            &block,
-        )?;
-        let claim_fees = crate::aggregation::chain::settlement_of_with_accounts(
-            &aggregation,
-            Some(&self.state),
-            &block,
-        )?;
-
         if block.index > 0 && block.state_root.is_empty() {
             return Err("Block missing state_root".into());
         }
@@ -7778,66 +9396,16 @@ impl Blockchain {
             return Err(format!("Consensus validation failed: {e}"));
         }
         Self::check_block_slashing_evidence(&block)?;
-
-        // Validate transactions against current state before applying
-        let mut temp_state = self.state.clone();
-        temp_state.current_block_height = block.index;
-        temp_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
-        temp_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
-        for (i, tx) in block.transactions.iter().enumerate() {
-            if tx.chain_id != block.chain_id {
-                return Err(format!(
-                    "Invalid transaction at index {}: Chain ID mismatch. Expected {}, got {}",
-                    i, block.chain_id, tx.chain_id
-                ));
-            }
-            if block.index > 0 && tx.from == Address::zero() {
-                return Err(format!("Invalid transaction at index {i}: 'genesis' transactions only allowed in genesis block"));
-            }
-            // A transaction whose fee does not cover its claims fails: it is
-            // not executed and pays nothing (aggregation layer, fee rule 3).
-            if claim_fees.failed.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            // A pruned witness was verified by the validators that finalized
-            // the segment; the state root below still checks the execution.
-            if block.index > 0 && !witness_pruned {
-                let checked = if tx.is_claimed() {
-                    temp_state.validate_claimed_transaction(tx)
-                } else {
-                    temp_state.validate_transaction(tx)
-                };
-                if let Err(e) = checked {
-                    return Err(format!("Invalid transaction at index {i}: {e}"));
-                }
-            }
-            if let Err(e) = Executor::apply_transaction_checked(&mut temp_state, tx) {
-                return Err(format!("Failed to apply transaction at index {i}: {e}"));
-            }
-        }
+        Self::check_block_evidence_seals(&block, &self.state)?;
 
         let ai_outcomes_before = self.state.ai_registry.outcomes.len();
         let (mut commit_state, unfrozen_domains) = Self::apply_block_effects_with_unfreezes(
             &self.state,
             &block,
             &self.chain,
-            &aggregation,
+            &self.aggregation_params(),
+            TransactionCheck::Full,
         )?;
-
-        if let Some(ref m) = self.metrics {
-            if let Some(evidences) = &block.slashing_evidence {
-                let applied = evidences
-                    .iter()
-                    .filter(|e| {
-                        e.header1.chain_id == block.chain_id && e.header2.chain_id == block.chain_id
-                    })
-                    .count() as u64;
-                if applied > 0 {
-                    m.slashing_events_total.inc_by(applied);
-                }
-            }
-        }
 
         if block.index > 0 {
             Self::apply_block_end_roots(&mut commit_state, &block, &self.chain, self.chain_id);
@@ -7861,23 +9429,21 @@ impl Blockchain {
         // Would skip liveness accounting on a sync path.
 
         let frozen_before = Self::frozen_domain_ids(&self.state);
-        self.state = commit_state;
+        let slashed = Self::slashed_between(&self.state, &commit_state);
+        self.commit_state(commit_state);
         self.prune_unregistered_bud_symbols();
         // Governance-controlled domain unfreeze (5.C) is applied inside
         // `apply_block_effects_with_unfreezes` BEFORE `calculate_state_root`;
         // only the node-local quarantine ledger follows here.
         self.release_unfrozen_domains(&unfrozen_domains);
         self.observe_settlement_transition(&frozen_before, &block);
+        self.observe_slashes(&slashed, &block);
         self.observe_committed_global_headers(&block);
         self.flush_quarantine_ledger();
         // PoA compliance requests are drained inside `apply_block_effects`
         // BEFORE `calculate_state_root`, so every replay path reproduces them.
         // The relayer sweep runs at block end inside the state transition
         // (`SettlementRegistries::on_block_end`).
-        // Bridge burns applied by this block: their relay requests are a
-        // node-local queue and are enqueued here, after the commit. Nothing
-        // about the burn itself waits for this drain.
-        self.drain_pending_bridge_burns();
 
         self.record_validator_snapshot(self.state.epoch_index);
         self.mempool.set_min_fee(self.state.base_fee);
@@ -7893,6 +9459,7 @@ impl Blockchain {
         let committed_hash = block.hash.clone();
         let committed_state_root = block.state_root.clone();
         self.emit_applied_tx_metrics(&block.transactions, ai_outcomes_before);
+        self.drop_settled_offences(&block);
         self.chain.push(block);
         self.aggregation_after_commit(self.chain.len().saturating_sub(1));
         self.maybe_record_reorg_anchor(
@@ -7926,57 +9493,12 @@ impl Blockchain {
                 }
             }
         }
+        self.drop_settled_deep_locks();
+        self.drop_spent_nonces();
+        self.drop_unpayable();
+        self.hold_carried_certificates(self.chain.len().saturating_sub(1));
 
-        if let (Some(pruning_manager), Some(last_block)) =
-            (self.pruning_manager.as_ref(), self.chain.last())
-        {
-            let height = last_block.index;
-            if pruning_manager.should_create_snapshot(height) {
-                let genesis_hash = self
-                    .chain
-                    .first()
-                    .map(|b| b.hash.clone())
-                    .unwrap_or_default();
-                let certs: Vec<FinalityCert> = self
-                    .pending_finality_certs
-                    .values()
-                    .flat_map(|v| v.iter().cloned())
-                    .collect();
-                let params = crate::chain::snapshot::StateSnapshotV2Params {
-                    height,
-                    block_hash: last_block.hash.clone(),
-                    genesis_hash,
-                    chain_id: self.chain_id,
-                    finalized_height: self.finalized_height,
-                    finalized_hash: self.finalized_hash.clone(),
-                    finality_certificates: certs,
-                };
-                let v2_snapshot =
-                    crate::chain::snapshot::StateSnapshotV2::from_state(&self.state, params);
-                if let Err(e) = pruning_manager.save_snapshot_v2(&v2_snapshot) {
-                    warn!("Failed to save V2 snapshot at height {height}: {e}");
-                } else {
-                    info!(
-                        "Saved V2 state snapshot at height {} (epoch={}, base_fee={})",
-                        height, self.state.epoch_index, self.state.base_fee
-                    );
-
-                    let prunable = pruning_manager.get_prunable_blocks(
-                        self.chain.len() as u64,
-                        height,
-                        self.finalized_height,
-                    );
-                    if !prunable.is_empty() {
-                        if let Some(ref store) = self.storage {
-                            for block_index in &prunable {
-                                let _ = store.delete_block(*block_index);
-                            }
-                            info!("Pruned {} old blocks from disk", prunable.len());
-                        }
-                    }
-                }
-            }
-        }
+        self.snapshot_after_commit();
 
         if let Some(tip) = self.chain.last() {
             self.recovery_tracker.observe_block_at_interval(
@@ -7987,8 +9509,173 @@ impl Blockchain {
             );
         }
         self.emit_chain_metrics();
+        self.warn_of_a_suspension();
+        self.warn_of_a_short_hcle_chain();
         self.emit_tx_processed(applied_tx_count);
         Ok(())
+    }
+
+    /// Save the state snapshot of the new tip when one is due, and let go of
+    /// the old bodies it makes unneeded.
+    fn snapshot_after_commit(&mut self) {
+        let Some(pm) = self.pruning_manager.clone() else {
+            return;
+        };
+        let (Some(genesis), Some(last_block)) = (self.chain.first(), self.chain.last()) else {
+            return;
+        };
+        let height = last_block.index;
+        if !pm.should_create_snapshot(height) {
+            return;
+        }
+        let params = crate::chain::snapshot::StateSnapshotV2Params {
+            height,
+            block_hash: last_block.hash.clone(),
+            genesis_hash: genesis.hash.clone(),
+            chain_id: self.chain_id,
+            finalized_height: self.finalized_height,
+            finalized_hash: self.finalized_hash.clone(),
+            finality_certificates: self
+                .pending_finality_certs
+                .values()
+                .flat_map(|v| v.iter().cloned())
+                .collect(),
+        };
+        let snapshot = crate::chain::snapshot::StateSnapshotV2::from_state(&self.state, params);
+        if let Err(e) = pm.save_snapshot_v2(&snapshot) {
+            warn!("Failed to save V2 snapshot at height {height}: {e}");
+            return;
+        }
+        info!(
+            "Saved V2 state snapshot at height {} (epoch={}, base_fee={})",
+            height, self.state.epoch_index, self.state.base_fee
+        );
+        if !pm.prune_is_due() {
+            return;
+        }
+        match self.prune_old_bodies(None) {
+            Ok(0) => {}
+            Ok(pruned) => info!("Pruned the bodies of {pruned} old blocks"),
+            Err(e) => warn!("Old block bodies were not pruned: {e}"),
+        }
+    }
+
+    /// Let go of what no start and no reorg of this node needs any more: the
+    /// bodies of old blocks, in the store and in memory, and the snapshot
+    /// files behind the one a start would use. Returns how many bodies went.
+    /// `keep` asks for more retention than the node is configured for.
+    ///
+    /// Nothing goes before a snapshot below every reorg this node accepts was
+    /// read back from disk, restored and matched against its block. The old
+    /// rule counted file names: a snapshot that did not restore released the
+    /// blocks all the same, and the next start had neither.
+    ///
+    /// The bodies that stay also cover the epoch finality works in: the seat
+    /// table of its checkpoints is read from them, and a node without it could
+    /// verify no further certificate.
+    ///
+    /// # Errors
+    ///
+    /// The store refused the write.
+    pub fn prune_old_bodies(&mut self, keep: Option<u64>) -> Result<u64, String> {
+        let (Some(pm), Some(store)) = (self.pruning_manager.clone(), self.storage.clone()) else {
+            return Ok(0);
+        };
+        let tip = self.chain.len().saturating_sub(1) as u64;
+        let deep = tip.saturating_sub(MAX_REORG_DEPTH as u64);
+        // Only the newest few are tried: a node whose snapshots do not restore
+        // must not read every one of them back at every commit.
+        let Some(oldest_tried) = pm.oldest_kept_snapshot(deep) else {
+            return Ok(0);
+        };
+        let Some((usable, _)) = Self::backed_snapshot(
+            &pm,
+            self.chain_id,
+            &self.chain,
+            &(oldest_tried.max(self.bodies_pruned_through).max(1)..=deep),
+            &self.genesis_config,
+            &self.consensus.domain_kind(),
+        ) else {
+            return Ok(0);
+        };
+        // The bodies above the oldest spare stay with it: a start that falls
+        // back to it replays them.
+        let oldest_kept = pm
+            .oldest_kept_snapshot(usable.height)
+            .unwrap_or(usable.height);
+        pm.remove_snapshots_below(oldest_kept);
+        let through = oldest_kept.min(self.released_bodies_through(&pm, keep));
+        if through <= self.bodies_pruned_through {
+            return Ok(0);
+        }
+        let pruned = store
+            .prune_block_bodies(through)
+            .map_err(|e| format!("cannot prune block bodies through height {through}: {e}"))?;
+        for block in &mut self.chain {
+            if block.index > through {
+                break;
+            }
+            if block.index > self.bodies_pruned_through {
+                block.strip_body();
+            }
+        }
+        self.bodies_pruned_through = through;
+        // The record a deep lock proof opens is a transaction of a later
+        // block. A certificate kept past it would be served without its proof.
+        self.verified_ldf_certificates = self
+            .verified_ldf_certificates
+            .split_off(&through.saturating_add(1));
+        Ok(pruned)
+    }
+
+    /// The height through which bodies may go by age: past the retention, and
+    /// below the epoch of the next checkpoint finality can reach.
+    fn released_bodies_through(&self, pm: &PruningManager, keep: Option<u64>) -> u64 {
+        let tip = self.chain.len().saturating_sub(1) as u64;
+        let epoch_len = crate::core::chain_config::epoch_len_for_chain_id(self.chain_id).max(1);
+        let floor = epoch_len
+            .saturating_mul(2)
+            .saturating_add(MAX_REORG_DEPTH as u64);
+        let final_epoch_start = self
+            .finalized_height
+            .saturating_sub(self.finalized_height % epoch_len);
+        pm.released_through(tip, keep.unwrap_or(0).max(floor))
+            .min(final_epoch_start)
+    }
+
+    /// The height through which this node holds only headers. `0` when it
+    /// holds every body.
+    #[must_use]
+    pub const fn bodies_pruned_through(&self) -> u64 {
+        self.bodies_pruned_through
+    }
+
+    /// The run of blocks from height `from` on that a peer may be served: at
+    /// most `count`, and none past the first one held as a header only. The
+    /// peer could neither execute nor verify such a block, and would count it
+    /// against this node.
+    #[must_use]
+    pub fn servable_blocks(&self, from: u64, count: usize) -> &[Block] {
+        let held = usize::try_from(from)
+            .ok()
+            .and_then(|start| self.chain.get(start..))
+            .unwrap_or(&[]);
+        let run = held.get(..count).unwrap_or(held);
+        let whole = run
+            .iter()
+            .position(|block| block.body_is_pruned() || self.lost_its_witnesses(block))
+            .unwrap_or(run.len());
+        run.get(..whole).unwrap_or(run)
+    }
+
+    /// Whether this node pruned the witnesses of a block it holds. A peer
+    /// refuses such a block, so it is not one to serve.
+    fn lost_its_witnesses(&self, block: &Block) -> bool {
+        block.witness_is_stripped()
+            && self
+                .storage
+                .as_ref()
+                .is_some_and(|store| store.is_witness_pruned(block.index).unwrap_or(false))
     }
 
     /// Validate the chain this node holds.
@@ -8001,10 +9688,35 @@ impl Blockchain {
         self.validate_candidate_chain(&self.chain).is_ok()
     }
 
-    /// Validate a candidate chain without adopting it. Counted like
-    /// [`Self::is_valid`].
-    pub fn is_valid_chain(&self, chain: &[Block]) -> bool {
-        self.validate_candidate_chain(chain).is_ok()
+    /// Blocks between two states a long replay can start from.
+    const REORG_ANCHOR_SPACING: u64 = 50;
+
+    /// How many of those states a node holds: the deepest reorg still finds
+    /// one below its fork point.
+    const REORG_ANCHORS: usize = {
+        let held = 4;
+        assert!((held - 1) * Self::REORG_ANCHOR_SPACING as usize >= MAX_REORG_DEPTH);
+        held
+    };
+
+    /// How many states of the blocks right below the tip a node holds. Nearly
+    /// every fork is one block deep: two leaders of one height.
+    const PARENT_STATES: usize = 2;
+
+    /// Commit `next`, the state after a block that comes on the tip, and keep
+    /// the one it replaces: a rival of that block starts from it. A replay
+    /// from the last anchor takes a node seconds in which it casts no vote.
+    fn commit_state(&mut self, next: AccountState) {
+        let parent = std::mem::replace(&mut self.state, next);
+        let Some(tip) = self.chain.last().filter(|tip| tip.index > 0) else {
+            return;
+        };
+        if self.parent_states.len() >= Self::PARENT_STATES {
+            self.parent_states.pop_front();
+        }
+        let height = self.chain.len().saturating_sub(1);
+        self.parent_states
+            .push_back((height, tip.hash.clone(), parent));
     }
 
     fn maybe_record_reorg_anchor(
@@ -8013,7 +9725,7 @@ impl Blockchain {
         block_hash: &str,
         committed_state_root: &str,
     ) {
-        if index == 0 || !index.is_multiple_of(50) {
+        if index == 0 || !(index as u64).is_multiple_of(Self::REORG_ANCHOR_SPACING) {
             return;
         }
         if self.state.calculate_state_root() != committed_state_root {
@@ -8021,7 +9733,7 @@ impl Blockchain {
         }
         let anchor_state = self.state.clone();
         self.reorg_anchors.retain(|(idx, _, _)| *idx < index);
-        if self.reorg_anchors.len() >= 6 {
+        if self.reorg_anchors.len() >= Self::REORG_ANCHORS {
             self.reorg_anchors.remove(0);
         }
         self.reorg_anchors
@@ -8029,7 +9741,6 @@ impl Blockchain {
     }
 
     fn validate_candidate_chain(&self, chain: &[Block]) -> Result<AccountState, String> {
-        let aggregation = self.aggregation_params();
         let genesis = chain
             .first()
             .ok_or_else(|| "Candidate chain is empty".to_string())?;
@@ -8052,7 +9763,7 @@ impl Blockchain {
                 && chain.get(*idx).is_some_and(|b| &b.hash == hash)
         });
 
-        let (mut state, replay_from) = if let Some((idx, _, anchored_state)) = anchor {
+        let (state, replay_from) = if let Some((idx, _, anchored_state)) = anchor {
             let mut cloned = anchored_state.clone();
             cloned.execution_domain = self.consensus.domain_kind();
             (cloned, idx + 1)
@@ -8061,6 +9772,26 @@ impl Blockchain {
             fresh.execution_domain = self.consensus.domain_kind();
             (fresh, 1usize)
         };
+        self.replay_candidate_chain(chain, replay_from, state)
+            .map(|replayed| replayed.state)
+    }
+
+    /// Validate every block of `chain` from `replay_from` on, as on the tip,
+    /// starting with `state`, the one the block before it committed.
+    fn replay_candidate_chain(
+        &self,
+        chain: &[Block],
+        replay_from: usize,
+        mut state: AccountState,
+    ) -> Result<ReplayedFork, String> {
+        let mut subjects = Vec::new();
+        let mut sets = BTreeMap::new();
+        let set_of = |state: &AccountState| {
+            let epoch = state.epoch_index;
+            let set = Self::build_validator_snapshot_from_state(epoch, state, self.chain_id);
+            (epoch, set)
+        };
+        let aggregation = self.aggregation_params();
 
         for (index, block) in chain.iter().enumerate().skip(replay_from) {
             let expected_height = index as u64;
@@ -8077,6 +9808,7 @@ impl Blockchain {
                     block.index, block.chain_id, self.chain_id
                 ));
             }
+            Self::require_body(block)?;
             // A block this node pruned itself still carries the witness root
             // it was built with, but no longer carries the witnesses that root
             // commits to, so it cannot reproduce it here. Only the local store
@@ -8112,62 +9844,21 @@ impl Blockchain {
                     )
                 })?;
             Self::check_block_slashing_evidence(block)
+                .and_then(|()| Self::check_block_evidence_seals(block, &state))
                 .map_err(|e| format!("Candidate block {} refused: {e}", block.index))?;
-            // The claims of the candidate block, exactly as on the tip path.
-            crate::aggregation::chain::check_block_with_accounts(
-                &aggregation,
-                &state.scheme_registry,
+            let check = if witness_pruned {
+                TransactionCheck::PrunedWitness
+            } else {
+                TransactionCheck::Full
+            };
+            let (mut next_state, _) = Self::apply_block_effects_with_unfreezes(
                 &state,
                 block,
-            )
-            .map_err(|e| format!("Candidate block {} refused: {e}", block.index))?;
-            let claim_fees = crate::aggregation::chain::settlement_of_with_accounts(
+                &chain[..index],
                 &aggregation,
-                Some(&state),
-                block,
+                check,
             )
             .map_err(|e| format!("Candidate block {} refused: {e}", block.index))?;
-
-            let mut projected = state.clone();
-            projected.current_block_height = block.index;
-            projected.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
-            projected.current_block_entropy =
-                Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
-            for (tx_index, transaction) in block.transactions.iter().enumerate() {
-                if transaction.chain_id != self.chain_id {
-                    return Err(format!(
-                        "Candidate transaction {} at block {} has wrong chain ID",
-                        tx_index, block.index
-                    ));
-                }
-                if claim_fees.failed.get(tx_index).copied().unwrap_or(false) {
-                    continue;
-                }
-                if !witness_pruned {
-                    let checked = if transaction.is_claimed() {
-                        projected.validate_claimed_transaction(transaction)
-                    } else {
-                        projected.validate_transaction(transaction)
-                    };
-                    checked.map_err(|error| {
-                        format!(
-                            "Candidate transaction {} at block {} is invalid: {}",
-                            tx_index, block.index, error
-                        )
-                    })?;
-                }
-                Executor::apply_transaction_checked(&mut projected, transaction).map_err(
-                    |error| {
-                        format!(
-                            "Candidate transaction {} at block {} cannot execute: {}",
-                            tx_index, block.index, error
-                        )
-                    },
-                )?;
-            }
-
-            let mut next_state =
-                Self::apply_block_effects(&state, block, &chain[..index], &aggregation)?;
             // The roots are derived from the chain prefix, as on the live path.
             Self::apply_block_end_roots(&mut next_state, block, &chain[..index], self.chain_id);
             if next_state.calculate_state_root() != block.state_root {
@@ -8185,9 +9876,22 @@ impl Blockchain {
             }
             self.validate_shards_root(&next_state, block)
                 .map_err(|e| format!("Candidate block {} refused: {e}", block.index))?;
+            subjects.extend(Self::ldf_subject_of(
+                self.chain_id,
+                block,
+                &next_state.settlement.ldf,
+            ));
+            if next_state.epoch_index != state.epoch_index {
+                sets.extend([set_of(&state)]);
+            }
             state = next_state;
         }
-        Ok(state)
+        sets.extend([set_of(&state)]);
+        Ok(ReplayedFork {
+            state,
+            subjects,
+            sets,
+        })
     }
 
     /// The shards commitment rule, the same on the tip and on a reorg
@@ -8258,14 +9962,64 @@ impl Blockchain {
     /// The locator arrives newest-first, so the first entry that this chain
     /// holds is the best common ancestor it names.
     pub fn find_common_height(&self, locator: &[String]) -> Option<u64> {
-        locator.iter().find_map(|hash| {
-            self.chain
-                .iter()
-                .position(|block| &block.hash == hash)
-                .map(|position| position as u64)
-        })
+        locator
+            .iter()
+            .find_map(|hash| self.position_of(hash))
+            .map(|position| position as u64)
     }
 
+    /// Where this chain holds the block `hash`.
+    ///
+    /// Every peer and every RPC client can ask for a hash nobody knows, so
+    /// the answer may not cost a walk over the whole chain: past the newest
+    /// blocks the store finds the block by its hash.
+    pub(crate) fn position_of(&self, hash: &str) -> Option<usize> {
+        let recent = self.chain.len().saturating_sub(MAX_REORG_DEPTH);
+        let newest = self.chain.get(recent..).unwrap_or_default();
+        if let Some(at) = newest.iter().rposition(|block| block.hash == hash) {
+            return Some(recent.saturating_add(at));
+        }
+        let Some(store) = &self.storage else {
+            return self.chain.iter().position(|block| block.hash == hash);
+        };
+        // Rows of other kinds share the key space with the blocks.
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let stored = match store.get_block(hash) {
+            Ok(stored) => stored?,
+            Err(error) => {
+                warn!("The stored block {hash} does not read: {error}");
+                return None;
+            }
+        };
+        let at = usize::try_from(stored.index).ok()?;
+        self.chain
+            .get(at)
+            .is_some_and(|block| block.hash == hash)
+            .then_some(at)
+    }
+
+    /// The height the transaction `hash` is in, if a block of this chain
+    /// carries it. With a store its index is the whole answer: a wallet that
+    /// waits asks twice a second for a transaction that is in no block yet.
+    fn block_of_transaction(&self, hash: &str) -> Option<u64> {
+        if let Some(store) = &self.storage {
+            return match store.get_tx_block_height(hash) {
+                Ok(height) => height,
+                Err(error) => {
+                    warn!("The transaction index does not answer for {hash}: {error}");
+                    None
+                }
+            };
+        }
+        self.chain
+            .iter()
+            .find(|block| block.transactions.iter().any(|tx| tx.hash == hash))
+            .map(|block| block.index)
+    }
+
+    /// This method is exposed for the `consensus_state_transition` fuzz target.
     pub fn find_fork_point(&self, other_chain: &[Block]) -> Option<usize> {
         let common_len = self.chain.len().min(other_chain.len());
         for (index, (ours, theirs)) in self.chain.iter().zip(other_chain.iter()).enumerate() {
@@ -8384,32 +10138,117 @@ impl Blockchain {
             expected_prev_hash = blk.hash.as_str();
         }
 
-        let mut candidate = Vec::with_capacity(candidate_len);
-        candidate.extend_from_slice(&self.chain[..start_index]);
-        candidate.extend(suffix);
-        self.try_reorg(candidate)
+        let shared = suffix
+            .iter()
+            .zip(self.chain.get(start_index..).unwrap_or_default())
+            .take_while(|(offered, held)| offered.hash == held.hash)
+            .count();
+        let mut suffix = suffix;
+        let adopted = suffix.split_off(shared);
+        self.reorg_at(start_index.saturating_add(shared), adopted)
     }
 
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    /// The fork choice. Once lane B locks blocks (either tip carries a
-    /// ladder index), the LDF rule decides: a fork that would revert an
-    /// LDF-final checkpoint never wins; otherwise the higher ladder index
+    /// A lock leader whose fallback block rivals a block it locked, or its own
+    /// other fallback block, has locked twice.
+    fn observe_rival_fallback(&mut self, rival: &Block) {
+        use crate::consensus::ldf::{fallback::seal_lock, lock::LockEquivocation};
+        // The rank is no part of the offence; the pooled lock knows its own.
+        let rank_of = |chain: &Self, block: &Block| {
+            let leader = block.producer?.0;
+            let ldf = &chain.state.settlement.ldf;
+            ldf.fallback_rank(chain.chain_id, block.index, 0, u128::MAX, &leader)
+        };
+        let Some(second) = rank_of(self, rival).and_then(|rank| seal_lock(rival, rank)) else {
+            return;
+        };
+        let committed = usize::try_from(rival.index)
+            .ok()
+            .and_then(|index| self.chain.get(index))
+            .filter(|block| !block.seal.is_empty())
+            .and_then(|block| seal_lock(block, rank_of(self, block)?));
+        let carried = usize::try_from(rival.index)
+            .ok()
+            .and_then(|index| self.chain.get(index.saturating_add(1)))
+            .and_then(|child| child.parent_lock.clone())
+            .filter(|lock| !lock.is_pruned());
+        let pooled = self.pending_block_locks.get(&rival.index).cloned();
+        for first in [committed, carried, pooled].into_iter().flatten() {
+            if first.leader == second.leader && first.proposal_commit != second.proposal_commit {
+                self.record_lock_equivocation(LockEquivocation { first, second });
+                return;
+            }
+        }
+    }
+
+    /// Show the engine a block this chain does not take, when its producer
+    /// sealed it. The pool holds one proof per producer: a block somebody else
+    /// made up, or the producer itself without a good seal, would take that
+    /// place with a proof no block can carry.
+    ///
+    /// The engine remembers two epochs of blocks, so an older rival has nothing
+    /// to be compared with and is not worth the check of its seal.
+    fn observe_rival(&mut self, rival: &Block) {
+        let remembered =
+            crate::core::chain_config::epoch_len_for_chain_id(self.chain_id).saturating_mul(2);
+        if rival.index.saturating_add(remembered) < self.chain.len() as u64 {
+            return;
+        }
+        if rival.is_fallback() {
+            self.observe_rival_fallback(rival);
+            return;
+        }
+        let header = crate::core::block::BlockHeader::from_block(rival);
+        if !crate::consensus::ldf::sealed_by_its_producer(&header, &self.state.settlement.ldf) {
+            tracing::debug!(
+                "A rival block at height {} carries no seal of its producer",
+                rival.index
+            );
+            return;
+        }
+        if let Err(error) = self.consensus.observe_received_block(rival) {
+            tracing::debug!("Rival block observation skipped: {error}");
+        }
+    }
+
+    /// The fork choice between this chain and the one that has the blocks
+    /// `adopted` from `fork_point` on. Once lane B locks blocks (either tip
+    /// carries a ladder index), the LDF rule decides: a fork that would revert
+    /// an LDF-final checkpoint never wins; otherwise the higher ladder index
     /// wins, then the lower tip hash. Before the lock era the engine's own
-    /// fork choice decides.
-    fn prefers_candidate(&self, candidate: &[Block]) -> bool {
+    /// fork choice decides, over a copy of the chain.
+    pub(crate) fn prefers_fork(&self, fork_point: usize, adopted: &[Block]) -> bool {
         use crate::consensus::ldf::lock::{fork_choice, ForkTip};
         let ladder = |chain: &[Block]| chain.last().map_or(0, |b| b.ladder_index);
-        if ladder(&self.chain) == 0 && ladder(candidate) == 0 {
+        if ladder(&self.chain) == 0 && ladder(adopted) == 0 {
+            let shared = self.chain.get(..fork_point).unwrap_or_default();
+            let candidate = [shared, adopted].concat();
             return self.consensus.is_better_chain_under(
                 &self.state.scheme_registry,
                 &self.chain,
-                candidate,
+                &candidate,
             );
         }
         let ldf = &self.state.settlement.ldf;
-        if let Some(fork_point) = self.find_fork_point(candidate) {
-            if ldf.reverts_final(fork_point as u64) {
-                return false;
+        if ldf.reverts_final(fork_point as u64) {
+            return false;
+        }
+        // On one parent and at one ladder step, lane A's own block goes
+        // before the block lane B made in its place.
+        if ladder(&self.chain) == ladder(adopted) {
+            if let (Some(held), Some(offered)) = (self.chain.get(fork_point), adopted.first()) {
+                let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
+                let wins = |a: &Block, b: &Block| {
+                    !a.is_fallback()
+                        && b.is_fallback()
+                        && crate::consensus::ldf::succession::lane_a_block_wins(
+                            a.timestamp,
+                            b.timestamp,
+                            &params,
+                        )
+                };
+                if wins(offered, held) || wins(held, offered) {
+                    return wins(offered, held);
+                }
             }
         }
         let tip = |chain: &[Block]| ForkTip {
@@ -8421,20 +10260,38 @@ impl Blockchain {
                 .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
                 .unwrap_or([0xFF; 32]),
         };
-        fork_choice(&tip(candidate), &tip(&self.chain)) == std::cmp::Ordering::Greater
+        fork_choice(&tip(adopted), &tip(&self.chain)) == std::cmp::Ordering::Greater
     }
 
     /// This function is exposed for the actor's `try_reorg` in `src/chain/chain_actor.rs`
     /// (both files define the name, so the idle scan cannot attribute the call)
     /// and for the tests in `src/aggregation/tests/chain.rs`, `src/tests/chaos.rs`.
     ///
-    pub fn try_reorg(&mut self, new_chain: Vec<Block>) -> Result<bool, String> {
-        if !self.prefers_candidate(&new_chain) {
-            return Ok(false);
-        }
+    pub fn try_reorg(&mut self, mut new_chain: Vec<Block>) -> Result<bool, String> {
         let Some(fork_point) = self.find_fork_point(&new_chain) else {
             return Ok(false);
         };
+        let adopted = new_chain.split_off(fork_point);
+        self.reorg_at(fork_point, adopted)
+    }
+
+    /// Reorganise onto the chain that has the blocks `adopted` where this one
+    /// has others from `fork_point` on. The prefix both share is neither
+    /// copied nor validated again: a chain has one-block forks all its life,
+    /// and each used to cost two copies of all of it.
+    fn reorg_at(&mut self, fork_point: usize, adopted: Vec<Block>) -> Result<bool, String> {
+        let Some(first) = adopted.first() else {
+            return Ok(false);
+        };
+        // A producer that signed two blocks of one height is slashable,
+        // whichever chain wins, and a rival block that comes by sync passes
+        // no other door that would notice.
+        if fork_point > 0 && fork_point < self.chain.len() {
+            self.observe_rival(first);
+        }
+        if !self.prefers_fork(fork_point, &adopted) {
+            return Ok(false);
+        }
         if fork_point == 0 {
             return Err("Candidate chain attempts to replace configured genesis".into());
         }
@@ -8452,33 +10309,49 @@ impl Blockchain {
                 fork_point, self.finalized_height
             ));
         }
-        let candidate_finalized = new_chain
+        // The shared prefix holds the finalized block.
+        let finalized = self
+            .chain
             .get(self.finalized_height as usize)
             .ok_or_else(|| "Candidate chain omits finalized checkpoint".to_string())?;
-        if candidate_finalized.hash != self.finalized_hash {
+        if finalized.hash != self.finalized_hash {
             return Err("Candidate chain conflicts with finalized checkpoint hash".into());
         }
 
-        let new_state = self.validate_candidate_chain(&new_chain)?;
-
-        // Replay the new fork the way it will be persisted, BEFORE anything
-        // changes. A state root mismatch here (for example the PoA stamp
-        // mismatch) now refuses the reorg while memory and disk still agree,
-        // instead of leaving memory on the new chain and disk on neither
-        // fork. Only a real disk error can still fail later.
-        let replayed_snapshots = if self.storage.is_some() {
-            Some(self.replay_reorg_blocks(&new_chain, fork_point, |_, _| Ok(()))?)
-        } else {
-            None
+        let (_, base) = self.replay_base(&self.chain, fork_point)?;
+        // The candidate stands apart while it is replayed: no check may take
+        // one of its blocks for one this node holds.
+        let mut candidate = std::mem::take(&mut self.chain);
+        let orphaned = candidate.split_off(fork_point);
+        candidate.extend(adopted);
+        // Replay the new fork and write it, BEFORE anything else changes in
+        // memory. A state root mismatch (for example the PoA stamp mismatch)
+        // or a disk error refuses the reorg while memory and disk still agree,
+        // instead of leaving memory on the new chain and disk on neither fork.
+        let replayed = self
+            .replay_candidate_chain(&candidate, fork_point, base)
+            .and_then(|replayed| {
+                let adopted = candidate.get(fork_point..).unwrap_or_default();
+                self.commit_reorg_durable(&orphaned, adopted)?;
+                Ok(replayed)
+            });
+        let replayed = match replayed {
+            Ok(replayed) => replayed,
+            Err(error) => {
+                candidate.truncate(fork_point);
+                candidate.extend(orphaned);
+                self.chain = candidate;
+                return Err(error);
+            }
         };
 
         info!("Reorg: replacing {reorg_depth} blocks from height {fork_point}");
+        self.emit_reorg(reorg_depth);
 
-        let old_chain = self.chain.clone();
         let previous_finalized_height = self.finalized_height;
         let previous_finalized_hash = self.finalized_hash.clone();
 
-        for block in &old_chain[fork_point..] {
+        for block in &orphaned {
             self.verified_ldf_certificates.remove(&block.index);
         }
         if let Some(pruning_manager) = &self.pruning_manager {
@@ -8495,8 +10368,10 @@ impl Blockchain {
         }
 
         self.reorg_anchors.retain(|(idx, _, _)| *idx < fork_point);
-        self.chain = new_chain;
-        self.state = new_state;
+        self.parent_states.retain(|(idx, _, _)| *idx < fork_point);
+        self.chain = candidate;
+        self.state = replayed.state;
+        self.replace_ldf_subjects_from(fork_point as u64, replayed.subjects);
         self.aggregation_after_commit(fork_point);
         if let Some(tip) = self.chain.last().cloned() {
             self.maybe_record_reorg_anchor(tip.index as usize, &tip.hash, &tip.state_root);
@@ -8511,7 +10386,8 @@ impl Blockchain {
         // and blobs at the orphaned heights and rescans finality against the
         // NEW chain (its adoption now hash-checks the cert against the
         // block).
-        let max_upper_bound = old_chain.len().max(self.chain.len()).saturating_sub(1) as u64;
+        let old_tip = fork_point.saturating_add(orphaned.len());
+        let max_upper_bound = old_tip.max(self.chain.len()).saturating_sub(1) as u64;
         self.invalidate_finality_range(fork_point as u64, max_upper_bound);
 
         // After a reorg, reload the node-side structures from storage. The
@@ -8519,10 +10395,8 @@ impl Blockchain {
         // external intake) are not among them: they live in the account state
         // the replay of the new chain just produced.
         self.global_headers = Vec::new();
-        self.pending_finality_certs = BTreeMap::new();
-        self.pending_slashing_evidence = Vec::new();
-        self.pending_registry_slashing_reports = Vec::new();
         self.local_invalid_votes = crate::registry::InvalidVoteTracker::new();
+        self.requeue_offences(&orphaned);
 
         // Reload the node-local structures from storage if available. The
         // bridge state, the message registry and the relayer are account
@@ -8540,7 +10414,6 @@ impl Blockchain {
         let reconciled_headers =
             Self::reconcile_global_header_archive(&mut self.global_headers, &self.state);
         if let Some(ref store) = self.storage {
-            use crate::persistence::traits::BlockchainStorage as _;
             let prune_from = reconciled_headers
                 .first()
                 .map_or(self.global_headers.len() as u64, |h| h.global_height);
@@ -8559,26 +10432,14 @@ impl Blockchain {
 
         // Keep the sets of epochs the fork did not touch and add the sets the
         // new fork went through, so past-epoch certificates and fault proofs
-        // stay verifiable after a reorg. Without storage there is no
-        // replay, so only the current epoch is known.
-        let kept_snapshots: BTreeMap<u64, ValidatorSetSnapshot> = match &replayed_snapshots {
-            Some(replayed) => {
-                let first_replayed = replayed.keys().next().copied().unwrap_or(u64::MAX);
-                let mut merged: BTreeMap<u64, ValidatorSetSnapshot> = self
-                    .validator_snapshots
-                    .iter()
-                    .filter(|(epoch, _)| **epoch < first_replayed)
-                    .map(|(epoch, snapshot)| (*epoch, snapshot.clone()))
-                    .collect();
-                merged.extend(replayed.iter().map(|(e, s)| (*e, s.clone())));
-                merged
-            }
-            None => BTreeMap::new(),
-        };
-        self.validator_snapshots = kept_snapshots;
+        // stay verifiable after a reorg.
+        let first_replayed = replayed.sets.keys().next().copied().unwrap_or(u64::MAX);
+        self.validator_snapshots
+            .retain(|epoch, _| *epoch < first_replayed);
+        self.validator_snapshots.extend(replayed.sets.clone());
         self.record_validator_snapshot(self.state.epoch_index);
-        if let (Some(store), Some(replayed)) = (&self.storage, &replayed_snapshots) {
-            for (epoch, snapshot) in replayed {
+        if let Some(store) = &self.storage {
+            for (epoch, snapshot) in &replayed.sets {
                 if !self.validator_snapshots.contains_key(epoch) {
                     continue;
                 }
@@ -8604,8 +10465,10 @@ impl Blockchain {
 
         let mut new_pending = Vec::new();
 
+        // Only the blocks past the fork point can hold one of them: the shared
+        // prefix was already canonical when the orphaned blocks were built.
         let mut chain_txs = std::collections::HashSet::new();
-        for block in &self.chain {
+        for block in self.chain.iter().skip(fork_point) {
             for tx in &block.transactions {
                 chain_txs.insert(tx.hash.clone());
             }
@@ -8613,7 +10476,7 @@ impl Blockchain {
 
         // Transactions of the orphaned blocks go back to the pool unless the
         // new fork already holds them.
-        for block in &old_chain[fork_point..] {
+        for block in &orphaned {
             for tx in &block.transactions {
                 if !chain_txs.contains(&tx.hash) {
                     new_pending.push(tx.clone());
@@ -8643,107 +10506,151 @@ impl Blockchain {
             let _ = self.mempool.add_transaction(tx);
         }
 
-        if let Some(ref store) = self.storage {
-            for block in &old_chain[fork_point..] {
-                let _ = store.delete_block(block.index);
-                for tx in &block.transactions {
-                    let _ = store.delete_tx_index(&tx.hash);
-                }
-            }
-            self.replay_reorg_blocks(&self.chain, fork_point, |block, committed| {
-                self.commit_block_durable(block, committed)
-            })?;
-            if let Some(last) = self.chain.last() {
-                if let Err(e) = store.save_last_hash(&last.hash) {
-                    tracing::error!(error = %e, "Failed to persist last_hash after reorg");
-                }
-            }
-        }
-
         if let Some(last_block) = self.chain.last() {
             self.consensus
                 .record_block_with_chain(last_block, &self.chain, self.storage.as_ref());
         }
+        // The engine compares a rival block with the one it recorded of the
+        // same producer and height. The blocks a reorg commits are recorded
+        // like the ones the tip took, or a rival of theirs goes unnoticed.
+        for block in self.chain.iter().skip(fork_point) {
+            if let Err(e) = self.consensus.record_block(block, self.storage.as_ref()) {
+                warn!("Engine record block error at height {}: {e}", block.index);
+            }
+        }
         self.prune_unregistered_bud_symbols();
         self.mempool.set_min_fee(self.state.base_fee);
+        self.hold_carried_certificates(fork_point);
+        self.retry_pending_finality_certs();
         Ok(true)
     }
 
-    /// Replays `chain[fork_point.]` on the state at the fork point, checks
-    /// every state root and hands each block with its committed state to
-    /// `on_block`. Returns the validator set of every epoch the replay went
-    /// through. It reads `self` only, so it can run before a reorg changes
-    /// anything.
-    fn replay_reorg_blocks<F>(
+    /// Judge the finality certificates that wait for their lane certificate
+    /// again, on the chain a reorg left. One that is still good goes on
+    /// waiting. All of them used to be thrown away here, and a checkpoint both
+    /// chains share waited until a peer sent its certificate once more.
+    ///
+    /// exposed for: the reorg test in `tests::finality_adversarial`.
+    pub(crate) fn retry_pending_finality_certs(&mut self) {
+        for cert in std::mem::take(&mut self.pending_finality_certs)
+            .into_values()
+            .flatten()
+        {
+            if let Err(e) = self.handle_finality_cert(cert) {
+                tracing::debug!("Pending finality certificate after the reorg: {e}");
+            }
+        }
+    }
+
+    /// Queue again what this node knows of double signs and invalid votes
+    /// after a reorg replaced the blocks `orphaned`.
+    ///
+    /// An offence does not depend on the fork, but its punishment does: with
+    /// the block that carried the proof goes the slash. A producer that signed
+    /// two blocks at one height makes the very fork this reorg settles, and
+    /// both queues used to be emptied here, so its proof was gone the moment
+    /// it was needed. Each entry is judged again on the state that won.
+    fn requeue_offences(&mut self, orphaned: &[Block]) {
+        let mut evidence = std::mem::take(&mut self.pending_slashing_evidence);
+        let mut reports = std::mem::take(&mut self.pending_registry_slashing_reports);
+        for block in orphaned {
+            evidence.extend(block.slashing_evidence.iter().flatten().cloned());
+            reports.extend(block.slashing_reports.iter().flatten().cloned());
+        }
+        for item in evidence {
+            if let Err(e) = self.submit_slashing_evidence(item) {
+                tracing::debug!("Double-sign evidence not kept over the reorg: {e}");
+            }
+        }
+        for report in reports {
+            self.enqueue_pending_slashing_report(report);
+        }
+    }
+
+    /// Whether a replay ended in the state the block it stopped at committed.
+    fn check_replayed_tip(state: &mut AccountState, tip: &Block) -> Result<(), String> {
+        let replayed = state.calculate_state_root();
+        if replayed == tip.state_root {
+            return Ok(());
+        }
+        Err(format!(
+            "replaying the stored chain ends in state root {replayed} at height {}, but the \
+             block there committed {}; this build does not execute the chain as it was produced",
+            tip.index, tip.state_root
+        ))
+    }
+
+    /// Refuse a block of which only the header is here. Executed as if it had
+    /// no transactions, it ends in a state root nobody committed.
+    fn require_body(block: &Block) -> Result<(), String> {
+        if block.body_is_pruned() {
+            return Err(format!(
+                "only the header of block {} is here: the state after it cannot be computed",
+                block.index
+            ));
+        }
+        Ok(())
+    }
+
+    /// The committed state after `chain[fork_point - 1]`, and the height of
+    /// the block the replay that produced it started after (`0` is genesis).
+    ///
+    /// A reorg used to rebuild this state from genesis, twice (the dry run and
+    /// the durable replay), so adopting a one-block fork cost the whole chain
+    /// and held the single-threaded chain actor for as long: on the rehearsal
+    /// network a one-block fork at height 1470 replayed 1470 blocks twice and
+    /// every RPC read queued behind it ran past the client's timeout. The
+    /// states of the blocks right below the tip leave nothing to replay under
+    /// such a fork, and the rolling reorg anchors `validate_candidate_chain`
+    /// starts from bound the replay under a deeper one by the anchor spacing.
+    /// A held state is used only when the block it was taken after is the
+    /// block `chain` holds at that height and committed that state, and every
+    /// replayed block's state root is checked as before; a prefix with no such
+    /// state still replays from genesis.
+    fn replay_base(
         &self,
         chain: &[Block],
         fork_point: usize,
-        mut on_block: F,
-    ) -> Result<BTreeMap<u64, ValidatorSetSnapshot>, String>
-    where
-        F: FnMut(&Block, &AccountState) -> Result<(), String>,
-    {
-        // A replay never starts at the configured genesis: `try_reorg` refuses
-        // a candidate that would replace it before it gets here, and a fresh
-        // `AccountState::new()` is not the genesis state (`build_state` seeds
-        // the chain-keyed parameters, allocations and validators), so a
-        // replay from it could only disagree with every committed root.
-        if fork_point == 0 {
-            return Err("Reorg replay cannot start at the configured genesis".into());
-        }
-        let mut current_state = Self::rebuild_state(
-            &chain[..fork_point],
-            &self.genesis_config,
-            self.consensus.domain_kind(),
-        )?;
-        // The rebuild starts from a fresh state; carry the engine's
-        // domain over before re-executing blocks, or a reorg after an
-        // identity write would replay it as a refusal and fork the node
-        // off its own chain.
-        current_state.execution_domain = self.consensus.domain_kind();
-        let mut snapshots = BTreeMap::new();
-        snapshots.insert(
-            current_state.epoch_index,
-            Self::build_validator_snapshot_from_state(
-                current_state.epoch_index,
-                &current_state,
-                self.chain_id,
-            ),
-        );
-        for block in &chain[fork_point..] {
-            current_state = Self::apply_block_effects(
-                &current_state,
-                block,
-                &chain[..block.index as usize],
-                &self.aggregation_params(),
+    ) -> Result<(usize, AccountState), String> {
+        let anchor = self
+            .parent_states
+            .iter()
+            .rev()
+            .chain(self.reorg_anchors.iter().rev())
+            .filter(|(idx, _, _)| *idx > 0 && *idx < fork_point)
+            .find_map(|(idx, hash, state)| {
+                let block = chain.get(*idx).filter(|block| &block.hash == hash)?;
+                let mut state = state.clone();
+                (state.calculate_state_root() == block.state_root).then_some((idx, state))
+            });
+        let Some((anchor_index, mut state)) = anchor else {
+            let state = Self::rebuild_state(
+                &chain[..fork_point],
+                &self.genesis_config,
+                self.consensus.domain_kind(),
             )?;
-            Self::apply_block_end_roots(
-                &mut current_state,
-                block,
-                &chain[..block.index as usize],
-                self.chain_id,
-            );
-            if current_state.calculate_state_root() != block.state_root {
-                // Same class as the candidate refusal above: a root this node
-                // cannot reproduce. Counted here too, or a node whose reorgs
-                // all fail on the root would report a healthy scrape.
-                self.record_state_root_mismatch();
+            return Ok((0, state));
+        };
+        state.execution_domain = self.consensus.domain_kind();
+        let aggregation = self.aggregation_params();
+        for index in anchor_index.saturating_add(1)..fork_point {
+            let block = chain
+                .get(index)
+                .ok_or_else(|| format!("reorg replay prefix ends before height {index}"))?;
+            Self::require_body(block)?;
+            let preceding = Self::checked_replay_prefix(chain, index)?;
+            let mut next_state = Self::apply_block_effects(&state, block, preceding, &aggregation)
+                .map_err(|e| format!("Failed to rebuild state at block {}: {}", block.index, e))?;
+            Self::apply_block_end_roots(&mut next_state, block, preceding, self.chain_id);
+            if next_state.calculate_state_root() != block.state_root {
                 return Err(format!(
-                    "Reorg persistence state root mismatch at block {}",
+                    "Failed to rebuild state root at block {}",
                     block.index
                 ));
             }
-            snapshots.insert(
-                current_state.epoch_index,
-                Self::build_validator_snapshot_from_state(
-                    current_state.epoch_index,
-                    &current_state,
-                    self.chain_id,
-                ),
-            );
-            on_block(block, &current_state)?;
+            state = next_state;
         }
-        Ok(snapshots)
+        Ok((*anchor_index, state))
     }
 
     pub fn get_state_root(&self, height: u64) -> Option<String> {
@@ -8768,6 +10675,7 @@ impl Blockchain {
         state.execution_domain = domain;
 
         for (index, block) in chain.iter().enumerate().skip(1) {
+            Self::require_body(block)?;
             let mut next_state = Self::apply_block_effects(
                 &state,
                 block,
@@ -8791,15 +10699,6 @@ impl Blockchain {
         }
         Ok(state)
     }
-    pub fn print_info(&self) {
-        info!("Blockchain Info");
-        info!("Consensus: {}", self.consensus.info());
-        info!("Length: {}", self.chain.len());
-        info!("Pending Tx: {}", self.mempool.len());
-        for block in &self.chain {
-            info!("Block #{}: {}", block.index, &block.hash[..16]);
-        }
-    }
     /// Rebuild this node's state at `height` and serve it as a snapshot.
     ///
     /// # Errors
@@ -8811,16 +10710,12 @@ impl Blockchain {
     pub fn get_state_snapshot(
         &self,
         height: u64,
-    ) -> Result<Option<crate::chain::snapshot::StateSnapshot>, String> {
+    ) -> Result<Option<crate::chain::snapshot::StateSnapshotV2>, String> {
         if height >= self.chain.len() as u64 {
             return Ok(None);
         }
         let block = &self.chain[height as usize];
-        let mut state = Self::rebuild_state(
-            &self.chain[..=height as usize],
-            &self.genesis_config,
-            self.consensus.domain_kind(),
-        )?;
+        let (_, mut state) = self.replay_base(&self.chain, height as usize + 1)?;
         // Same rule as the reorg path: a rebuild must replay identity writes
         // under the same gate the chain applied them under, or the served
         // snapshot disagrees with the canonical state root at that height.
@@ -8831,7 +10726,6 @@ impl Blockchain {
             .get(finalized_height as usize)
             .map_or_else(|| self.finalized_hash.clone(), |block| block.hash.clone());
 
-        // Produce V2 snapshot with full consensus metadata
         let genesis_hash = self
             .chain
             .first()
@@ -8851,33 +10745,12 @@ impl Blockchain {
             genesis_hash,
             chain_id: self.chain_id,
             finalized_height,
-            finalized_hash: finalized_hash.clone(),
+            finalized_hash,
             finality_certificates: certs,
         };
-        let v2 = crate::chain::snapshot::StateSnapshotV2::from_state(&state, params);
-
-        // Encode V2 to JSON bytes; receivers try V2 first, V1 as fallback
-        let v2_bytes = v2.to_bytes();
-
-        // Wrap as V1-compatible bytes (serde ignores unknown fields on V1 parse)
-        let mut snapshot = crate::chain::snapshot::StateSnapshot::from_state(
-            height,
-            block.hash.clone(),
-            self.chain_id,
-            &state,
-            finalized_height,
-            finalized_hash,
-        );
-        // Embed V2 data for capable receivers
-        snapshot.snapshot_hash = format!("__v2__{}", hex::encode(&v2_bytes));
-        Ok(Some(snapshot))
-    }
-
-    const fn mainnet_requires_signed_remote_snapshot(&self) -> bool {
-        self.chain_id
-            == crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value()
+        Ok(Some(crate::chain::snapshot::StateSnapshotV2::from_state(
+            &state, params,
+        )))
     }
 
     fn validate_startup_v2_snapshot(
@@ -8943,259 +10816,14 @@ impl Blockchain {
                 "V2 snapshot state root mismatch (expected {expected_state_root}, got {actual_state_root})"
             ));
         }
+        restored
+            .check_read_back()
+            .map_err(|reason| format!("V2 snapshot does not open: {reason}"))?;
+        // Fixed by the genesis, and no root names it.
+        if restored.reward_pool_enabled != genesis_config.reward_pool_enabled() {
+            return Err("V2 snapshot reward pool flag is not the genesis's".into());
+        }
         Ok(restored)
-    }
-
-    fn expected_snapshot_state_root(&self, block: &Block) -> Result<String, String> {
-        if !block.state_root.is_empty() {
-            return Ok(block.state_root.clone());
-        }
-        if block.index == 0 {
-            let mut genesis_state = self.genesis_config.build_state();
-            genesis_state.execution_domain = self.consensus.domain_kind();
-            return Ok(genesis_state.calculate_state_root());
-        }
-        Err(format!(
-            "Snapshot target block at height {} carries an empty state root",
-            block.index
-        ))
-    }
-
-    pub fn apply_state_snapshot(
-        &mut self,
-        snapshot: crate::chain::snapshot::StateSnapshot,
-    ) -> Result<(), String> {
-        use crate::chain::snapshot::{SnapshotTrustPolicy, StateSnapshotV2};
-
-        // Try V2 restore if available (embedded in snapshot_hash prefix)
-        if let Some(v2_data) = snapshot.snapshot_hash.strip_prefix("__v2__") {
-            if let Ok(v2_bytes) = hex::decode(v2_data) {
-                if let Ok(v2) = StateSnapshotV2::from_bytes(&v2_bytes) {
-                    if v2.chain_id == self.chain_id {
-                        if self.mainnet_requires_signed_remote_snapshot() {
-                            if v2.trust_policy != SnapshotTrustPolicy::RequireSigned {
-                                return Err(
-                                    "Mainnet remote snapshots require a signed V2 manifest".into(),
-                                );
-                            }
-                            let trust_list = Self::snapshot_trusted_signers_from_state(&self.state);
-                            if trust_list.is_empty() {
-                                return Err(
-                                    "Mainnet remote snapshots require a non-empty signer trust list"
-                                        .into(),
-                                );
-                            }
-                            v2.verify_authentic(Some(&trust_list))
-                                .map_err(|error| format!("V2 snapshot auth failed: {error}"))?;
-                        } else if !v2.verify() {
-                            return Err("V2 snapshot digest verification failed".into());
-                        }
-                        return self.apply_v2_snapshot(&v2);
-                    }
-                }
-            }
-        }
-
-        // Fall back to V1 restore. Mainnet has no unsigned/V1 remote
-        // Snapshot compatibility path; production remote sync must carry a
-        // Signed V2 manifest.
-        if self.mainnet_requires_signed_remote_snapshot() {
-            return Err("Mainnet remote snapshots require signed V2 manifests".into());
-        }
-        if !snapshot.verify() {
-            return Err("Snapshot verification failed".into());
-        }
-        if snapshot.height < self.finalized_height {
-            return Err(format!(
-                "Snapshot height {} is older than current finalized height {}",
-                snapshot.height, self.finalized_height
-            ));
-        }
-        if snapshot.chain_id != self.chain_id {
-            return Err(format!(
-                "Snapshot chain_id mismatch: expected {}, got {}",
-                self.chain_id, snapshot.chain_id
-            ));
-        }
-        if snapshot.finalized_height > snapshot.height {
-            return Err("Snapshot finalized height exceeds snapshot height".into());
-        }
-
-        let Some(block) = self.chain.get(snapshot.height as usize) else {
-            return Err(format!(
-                "Snapshot height {} is not available in local chain",
-                snapshot.height
-            ));
-        };
-        // The snapshot must be AT THE TIP. The old rule
-        // accepted any height whose block merely exists, so a snapshot at a
-        // lower height replaced a state that had already moved past it -
-        // state rollback dressed up as sync.
-        let tip = self.chain.len().saturating_sub(1) as u64;
-        if snapshot.height != tip {
-            return Err(format!(
-                "Snapshot height {} is not the chain tip ({tip}); applying it would \
-                 roll state back",
-                snapshot.height
-            ));
-        }
-        if block.hash != snapshot.block_hash {
-            return Err(format!(
-                "Snapshot block hash mismatch at height {}",
-                snapshot.height
-            ));
-        }
-
-        let finalized_block = self
-            .chain
-            .get(snapshot.finalized_height as usize)
-            .ok_or_else(|| {
-                format!(
-                    "Snapshot finalized height {} is not available in local chain",
-                    snapshot.finalized_height
-                )
-            })?;
-        if finalized_block.hash != snapshot.finalized_hash {
-            return Err(format!(
-                "Snapshot finalized hash mismatch at height {}",
-                snapshot.finalized_height
-            ));
-        }
-
-        let expected_state_root = self.expected_snapshot_state_root(block)?;
-        let mut snapshot_state = AccountState::from_snapshot(&snapshot);
-        // Snapshot loading replaces the whole state; the domain is not part
-        // of a snapshot (a peer's engine is not this node's), so re-stamp it
-        // from the local engine before the state goes live.
-        snapshot_state.execution_domain = self.consensus.domain_kind();
-        let snapshot_state_root = snapshot_state.calculate_state_root();
-        if snapshot_state_root != expected_state_root {
-            return Err(format!(
-                "Snapshot state root mismatch: expected {expected_state_root}, got {snapshot_state_root}"
-            ));
-        }
-
-        // Snapshot restore replaces the account map. Mark all restored
-        // Accounts dirty so the next durable commit cannot leave the database
-        // With pre-restore balances/nonces.
-        snapshot_state.mark_all_accounts_dirty();
-        snapshot_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
-        snapshot_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
-        self.state = snapshot_state;
-        self.finalized_height = snapshot.finalized_height;
-        self.finalized_hash = snapshot.finalized_hash;
-        self.mempool.set_min_fee(self.state.base_fee);
-        self.seed_round_price_window();
-
-        Ok(())
-    }
-
-    fn apply_v2_snapshot(
-        &mut self,
-        v2: &crate::chain::snapshot::StateSnapshotV2,
-    ) -> Result<(), String> {
-        if v2.height < self.finalized_height {
-            return Err(format!(
-                "V2 snapshot height {} older than finalized {}",
-                v2.height, self.finalized_height
-            ));
-        }
-        // The same rule the V1 branch enforces. The V2 path is tried
-        // first, so leaving it out made the guard the V1 fallback never
-        // reached: any snapshot between the finalized height and the tip
-        // replaced state that had already moved past it while `self.chain`
-        // stayed at the tip, and the finalized marker was then overwritten
-        // from the snapshot.
-        let tip = self.chain.len().saturating_sub(1) as u64;
-        if v2.height != tip {
-            return Err(format!(
-                "V2 snapshot height {} is not the chain tip ({tip}); applying it would \
-                 roll state back",
-                v2.height
-            ));
-        }
-        if v2.finalized_height > v2.height {
-            return Err(format!(
-                "V2 snapshot finalized height {} is ahead of its own height {}",
-                v2.finalized_height, v2.height
-            ));
-        }
-        if v2.finalized_height < self.finalized_height {
-            return Err(format!(
-                "V2 snapshot finalized height {} would move finality back from {}",
-                v2.finalized_height, self.finalized_height
-            ));
-        }
-        // The named finalized block must exist on THIS chain: a snapshot whose
-        // finality names an unknown hash would move `finalized_hash` to a value
-        // no local block backs.
-        match self.chain.get(v2.finalized_height as usize) {
-            Some(finalized) if finalized.hash == v2.finalized_hash => {}
-            Some(_) => return Err("V2 snapshot finalized hash mismatch".into()),
-            None => {
-                return Err(format!(
-                    "V2 snapshot finalized height {} is not available in local chain",
-                    v2.finalized_height
-                ));
-            }
-        }
-
-        if self.mainnet_requires_signed_remote_snapshot() && v2.genesis_hash.is_empty() {
-            return Err("Mainnet remote V2 snapshots require a non-empty genesis hash".into());
-        }
-        if !v2.genesis_hash.is_empty()
-            && self
-                .chain
-                .first()
-                .is_some_and(|genesis| genesis.hash != v2.genesis_hash)
-        {
-            return Err("V2 snapshot genesis hash mismatch".into());
-        }
-
-        let Some(block) = self.chain.get(v2.height as usize) else {
-            return Err("V2 snapshot height not in local chain".into());
-        };
-        if block.hash != v2.block_hash {
-            return Err("V2 snapshot block hash mismatch".into());
-        }
-
-        let expected_state_root = self.expected_snapshot_state_root(block)?;
-        let mut v2_state = AccountState::from_snapshot_v2(v2);
-        v2_state.execution_domain = self.consensus.domain_kind();
-        let state_root = v2_state.calculate_state_root();
-        if state_root != expected_state_root {
-            return Err(format!(
-                "V2 snapshot state root mismatch: expected {expected_state_root}, got {state_root}"
-            ));
-        }
-
-        // V2 restore also replaces the account map; make the replacement
-        // Durable on the next commit rather than relying on a later mutation.
-        v2_state.mark_all_accounts_dirty();
-        v2_state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
-        v2_state.current_block_entropy =
-            Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
-        self.state = v2_state;
-        self.finalized_height = v2.finalized_height;
-        self.finalized_hash = v2.finalized_hash.clone();
-        self.mempool.set_min_fee(self.state.base_fee);
-        self.seed_round_price_window();
-
-        // Restore finality certs from V2 snapshot through the same deduplicating,
-        // Total-entry bounded queue used by the live network path.
-        for cert in &v2.finality_certificates {
-            self.queue_pending_finality_cert(cert.clone());
-        }
-
-        info!(
-            "Applied V2 snapshot at height {} (epoch={}, base_fee={}, certs={})",
-            v2.height,
-            v2.epoch_index,
-            v2.base_fee,
-            v2.finality_certificates.len()
-        );
-        Ok(())
     }
 
     /// PARTIAL: allowed - draining the queue is the operation, not a lookup.
@@ -9315,7 +10943,7 @@ impl Blockchain {
         self.finalized_hash = cert.checkpoint_hash.clone();
         // Finality was verified above: the LDF certificate and, before the
         // alarm, the BLS certificate.
-        self.feed_finality(cert.checkpoint_height, &cert.checkpoint_hash, bls_required);
+        self.feed_finality(cert.checkpoint_height, &cert.checkpoint_hash);
 
         info!(
             "FINALIZED checkpoint: height={}, hash={}",
@@ -9325,9 +10953,6 @@ impl Blockchain {
         if let Some(ref store) = self.storage {
             if let Err(e) = store.save_finality_cert(self.finalized_height, &cert) {
                 tracing::error!("Failed to persist finality cert: {e}");
-            }
-            if let Err(e) = store.save_canonical_height(self.finalized_height) {
-                tracing::error!(error = %e, height = self.finalized_height, "Failed to save canonical height");
             }
         }
 
@@ -9351,32 +10976,6 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Whether a queued report still satisfies the live registry parameters.
-    ///
-    /// Mirrors the block door's `InvalidSignatureSpam` check exactly: the
-    /// report is admitted into a block only when the live per-epoch threshold
-    /// is non-zero, fits the sample ceiling, and is met by both the report's
-    /// declared threshold and its sample count. Every other proof kind is
-    /// priced by what it carries, not by governance, so it always qualifies.
-    const fn report_satisfies_live_threshold(
-        report: &crate::registry::evidence::SlashingReport,
-        live_threshold: u64,
-    ) -> bool {
-        if let crate::registry::evidence::SlashingProof::InvalidSignatureSpam {
-            threshold,
-            samples,
-            ..
-        } = &report.proof
-        {
-            let ceiling = crate::registry::invalid_vote::MAX_SPAM_REPORT_SAMPLES as u64;
-            return live_threshold != 0
-                && live_threshold <= ceiling
-                && *threshold >= live_threshold
-                && samples.len() as u64 >= live_threshold;
-        }
-        true
-    }
-
     fn enqueue_pending_slashing_report(
         &mut self,
         report: crate::registry::evidence::SlashingReport,
@@ -9394,6 +10993,11 @@ impl Blockchain {
                 role = ?report.role,
                 "Dropping a slashing report that does not accuse the validator role"
             );
+            return;
+        }
+        // The block door refuses the whole block over a report about somebody
+        // it does not know as a validator.
+        if !self.state.validators.contains_key(&report.offender) {
             return;
         }
         if self.pending_registry_slashing_reports.len() >= MAX_PENDING_SLASHING_REPORTS {
@@ -9423,214 +11027,11 @@ impl Blockchain {
         let Some(reports) = &block.slashing_reports else {
             return Ok(());
         };
-        if reports.len() > 64 {
+        if reports.len() > MAX_SLASHING_REPORTS_PER_BLOCK {
             return Err("Too many slashing reports in block".into());
         }
         for raw_report in reports {
-            raw_report
-                .validate_shape()
-                .map_err(|e| format!("Invalid slashing report shape in block: {e}"))?;
-            // The only offender a block report may name is a validator - the
-            // lookup below requires a bonded validator seat - and
-            // `AccountState::slash_from_report` cuts the ledger bond only when
-            // the report's self-declared role is the validator role. Left
-            // unpinned, a producer could label a real double-sign with another
-            // role the offender also holds: that cuts only the
-            // permissionless-registry mirror, whose validator entry the
-            // cross-role sweep then marks `Slashed`, so every later correctly
-            // labelled report for the same offence reads as a replay and the
-            // equivocating validator keeps its whole bond.
-            if raw_report.role != crate::registry::role::roles::VALIDATOR {
-                return Err("Block slashing report must accuse the validator role".to_string());
-            }
-            let validator = state
-                .validators
-                .get(&raw_report.offender)
-                .ok_or_else(|| "Slashing report names non-validator offender".to_string())?;
-            match &raw_report.proof {
-                crate::registry::evidence::SlashingProof::DoubleSign {
-                    height,
-                    kind,
-                    epoch,
-                    block_hash_1,
-                    block_hash_2,
-                    signature_1,
-                    signature_2,
-                } => {
-                    if block_hash_1 == block_hash_2 {
-                        return Err("Non-conflicting double-sign block hashes".into());
-                    }
-                    match kind {
-                        crate::registry::evidence::DoubleSignKind::Prevote => {
-                            let ep = epoch.ok_or_else(|| {
-                                "Prevote double-sign proof missing epoch".to_string()
-                            })?;
-                            // Both messages are rebuilt with THIS block's
-                            // chain id, never with one the report carries:
-                            // two genuine votes a validator signed on another
-                            // chain for the same (epoch, height) would
-                            // otherwise look like an equivocation and could be
-                            // used to slash an honest validator. A signature
-                            // minted elsewhere cannot verify here.
-                            let msg1 = Prevote {
-                                epoch: ep,
-                                checkpoint_height: *height,
-                                checkpoint_hash: block_hash_1.clone(),
-                                chain_id: block.chain_id,
-                                voter_id: raw_report.offender,
-                                sig_bls: Vec::new(),
-                                auth_sig: Vec::new(),
-                            }
-                            .signing_message();
-                            let msg2 = Prevote {
-                                epoch: ep,
-                                checkpoint_height: *height,
-                                checkpoint_hash: block_hash_2.clone(),
-                                chain_id: block.chain_id,
-                                voter_id: raw_report.offender,
-                                sig_bls: Vec::new(),
-                                auth_sig: Vec::new(),
-                            }
-                            .signing_message();
-                            crate::chain::finality::verify_bls_sig(
-                                &validator.bls_public_key,
-                                &msg1,
-                                signature_1,
-                            )
-                            .map_err(|_| "Prevote double-sign signature_1 failed verification")?;
-                            crate::chain::finality::verify_bls_sig(
-                                &validator.bls_public_key,
-                                &msg2,
-                                signature_2,
-                            )
-                            .map_err(|_| "Prevote double-sign signature_2 failed verification")?;
-                        }
-                        crate::registry::evidence::DoubleSignKind::Precommit => {
-                            let ep = epoch.ok_or_else(|| {
-                                "Precommit double-sign proof missing epoch".to_string()
-                            })?;
-                            let msg1 = crate::chain::finality::checkpoint_signing_message(
-                                block.chain_id,
-                                ep,
-                                *height,
-                                block_hash_1,
-                            );
-                            let msg2 = crate::chain::finality::checkpoint_signing_message(
-                                block.chain_id,
-                                ep,
-                                *height,
-                                block_hash_2,
-                            );
-                            crate::chain::finality::verify_bls_sig(
-                                &validator.bls_public_key,
-                                &msg1,
-                                signature_1,
-                            )
-                            .map_err(|_| "Precommit double-sign signature_1 failed verification")?;
-                            crate::chain::finality::verify_bls_sig(
-                                &validator.bls_public_key,
-                                &msg2,
-                                signature_2,
-                            )
-                            .map_err(|_| "Precommit double-sign signature_2 failed verification")?;
-                        }
-                        crate::registry::evidence::DoubleSignKind::BlockHeader => {
-                            // Bare block-hash signatures do not commit to a height inside
-                            // `SlashingProof::DoubleSign`, so two honest blocks signed by a
-                            // validator at different heights would otherwise satisfy the check.
-                            // Block-header equivocations must travel in `block.slashing_evidence`
-                            // with full `BlockHeader` preimages proving equal height.
-                            return Err(
-                                "Block-header double-sign requires full headers in slashing_evidence"
-                                    .into(),
-                            );
-                        }
-                    }
-                }
-                crate::registry::evidence::SlashingProof::InvalidSignatureSpam {
-                    epoch,
-                    threshold,
-                    samples,
-                    ..
-                } => {
-                    use crate::registry::invalid_vote::MAX_SPAM_REPORT_SAMPLES;
-                    if *epoch > state.epoch_index.saturating_add(1) {
-                        return Err("InvalidSignatureSpam epoch out of bounds".into());
-                    }
-                    if samples.len() > MAX_SPAM_REPORT_SAMPLES {
-                        return Err(
-                            "InvalidSignatureSpam sample count exceeds block ceiling".into()
-                        );
-                    }
-                    let expected_threshold = state.registry.params().max_invalid_votes_per_epoch;
-                    // Every configured invalid vote must be proved. Capping the
-                    // required evidence below the threshold lets a block producer
-                    // slash a validator that has not committed the offence.
-                    if expected_threshold == 0
-                        || expected_threshold > MAX_SPAM_REPORT_SAMPLES as u64
-                        || *threshold < expected_threshold
-                        || (samples.len() as u64) < expected_threshold
-                    {
-                        return Err(
-                            "InvalidSignatureSpam proof does not satisfy active epoch threshold"
-                                .into(),
-                        );
-                    }
-                    let mut seen_votes: std::collections::BTreeSet<(&[u8], &[u8])> =
-                        std::collections::BTreeSet::new();
-                    for (auth_msg, auth_sig, vote_msg, bad_sig) in samples {
-                        if !seen_votes.insert((vote_msg.as_slice(), bad_sig.as_slice())) {
-                            return Err(
-                                "InvalidSignatureSpam proof contains duplicate vote sample".into(),
-                            );
-                        }
-                        if crate::chain::finality::vote_message_epoch(vote_msg) != Some(*epoch) {
-                            return Err(
-                                "InvalidSignatureSpam sample epoch does not match report epoch"
-                                    .into(),
-                            );
-                        }
-                        // A signature from another network cannot establish
-                        // an offence on this chain, even with the same voter
-                        // and epoch. The vote preimage itself names the chain.
-                        if crate::chain::finality::vote_message_chain_id(vote_msg)
-                            != Some(block.chain_id)
-                        {
-                            return Err(
-                                "InvalidSignatureSpam sample does not bind this chain".into()
-                            );
-                        }
-                        if crate::chain::finality::vote_auth_signing_message(vote_msg, bad_sig)
-                            != *auth_msg
-                        {
-                            return Err(
-                                "InvalidSignatureSpam sample does not bind the vote it accuses"
-                                    .into(),
-                            );
-                        }
-                        crate::chain::finality::verify_bls_sig(
-                            &validator.bls_public_key,
-                            auth_msg,
-                            auth_sig,
-                        )
-                        .map_err(|_| "InvalidSignatureSpam auth signature failed verification")?;
-                        if crate::chain::finality::verify_bls_sig(
-                            &validator.bls_public_key,
-                            vote_msg,
-                            bad_sig,
-                        )
-                        .is_ok()
-                        {
-                            return Err(
-                                "InvalidSignatureSpam sample carries a valid vote signature".into(),
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    return Err("Unsupported slashing proof variant in block".into());
-                }
-            }
+            Self::check_slashing_report(state, block.chain_id, raw_report)?;
             let verified = crate::registry::evidence::SlashingReport::new_verified(
                 raw_report.offender,
                 raw_report.role,
@@ -9644,24 +11045,209 @@ impl Blockchain {
         Ok(())
     }
 
-    /// WIRING: local invalid-vote accounting door without mutating committed
-    /// `AccountState` outside block execution.
-    pub fn note_invalid_vote(&mut self, epoch: u64, voter: Address) {
-        if epoch != self.state.epoch_index {
-            tracing::warn!(
+    /// Whether a block of `chain_id` may carry `raw_report` when it is judged
+    /// on `state`: the one rule for the producer that queues it and for every
+    /// node that applies the block.
+    fn check_slashing_report(
+        state: &AccountState,
+        chain_id: u64,
+        raw_report: &crate::registry::evidence::SlashingReport,
+    ) -> Result<(), String> {
+        raw_report
+            .validate_shape()
+            .map_err(|e| format!("Invalid slashing report shape in block: {e}"))?;
+        // The only offender a block report may name is a validator - the
+        // lookup below requires a bonded validator seat - and
+        // `AccountState::slash_from_report` cuts the ledger bond only when
+        // the report's self-declared role is the validator role. Left
+        // unpinned, a producer could label a real double-sign with another
+        // role the offender also holds: that cuts only the
+        // permissionless-registry mirror, whose validator entry the
+        // cross-role sweep then marks `Slashed`, so every later correctly
+        // labelled report for the same offence reads as a replay and the
+        // equivocating validator keeps its whole bond.
+        if raw_report.role != crate::registry::role::roles::VALIDATOR {
+            return Err("Block slashing report must accuse the validator role".to_string());
+        }
+        let validator = state
+            .validators
+            .get(&raw_report.offender)
+            .ok_or_else(|| "Slashing report names non-validator offender".to_string())?;
+        match &raw_report.proof {
+            crate::registry::evidence::SlashingProof::DoubleSign {
+                height,
+                kind,
                 epoch,
-                active_epoch = self.state.epoch_index,
-                "Invalid vote does not name the active epoch; not counted"
-            );
-            return;
+                block_hash_1,
+                block_hash_2,
+                signature_1,
+                signature_2,
+            } => {
+                if block_hash_1 == block_hash_2 {
+                    return Err("Non-conflicting double-sign block hashes".into());
+                }
+                match kind {
+                    crate::registry::evidence::DoubleSignKind::Prevote => {
+                        let ep = epoch
+                            .ok_or_else(|| "Prevote double-sign proof missing epoch".to_string())?;
+                        // Both messages are rebuilt with this chain's
+                        // chain id, never with one the report carries:
+                        // two genuine votes a validator signed on another
+                        // chain for the same (epoch, height) would
+                        // otherwise look like an equivocation and could be
+                        // used to slash an honest validator. A signature
+                        // minted elsewhere cannot verify here.
+                        let msg1 = Prevote {
+                            epoch: ep,
+                            checkpoint_height: *height,
+                            checkpoint_hash: block_hash_1.clone(),
+                            chain_id,
+                            voter_id: raw_report.offender,
+                            sig_bls: Vec::new(),
+                            auth_sig: Vec::new(),
+                        }
+                        .signing_message();
+                        let msg2 = Prevote {
+                            epoch: ep,
+                            checkpoint_height: *height,
+                            checkpoint_hash: block_hash_2.clone(),
+                            chain_id,
+                            voter_id: raw_report.offender,
+                            sig_bls: Vec::new(),
+                            auth_sig: Vec::new(),
+                        }
+                        .signing_message();
+                        crate::chain::finality::verify_bls_sig(
+                            &validator.bls_public_key,
+                            &msg1,
+                            signature_1,
+                        )
+                        .map_err(|_| "Prevote double-sign signature_1 failed verification")?;
+                        crate::chain::finality::verify_bls_sig(
+                            &validator.bls_public_key,
+                            &msg2,
+                            signature_2,
+                        )
+                        .map_err(|_| "Prevote double-sign signature_2 failed verification")?;
+                    }
+                    crate::registry::evidence::DoubleSignKind::Precommit => {
+                        let ep = epoch.ok_or_else(|| {
+                            "Precommit double-sign proof missing epoch".to_string()
+                        })?;
+                        let msg1 = crate::chain::finality::checkpoint_signing_message(
+                            chain_id,
+                            ep,
+                            *height,
+                            block_hash_1,
+                        );
+                        let msg2 = crate::chain::finality::checkpoint_signing_message(
+                            chain_id,
+                            ep,
+                            *height,
+                            block_hash_2,
+                        );
+                        crate::chain::finality::verify_bls_sig(
+                            &validator.bls_public_key,
+                            &msg1,
+                            signature_1,
+                        )
+                        .map_err(|_| "Precommit double-sign signature_1 failed verification")?;
+                        crate::chain::finality::verify_bls_sig(
+                            &validator.bls_public_key,
+                            &msg2,
+                            signature_2,
+                        )
+                        .map_err(|_| "Precommit double-sign signature_2 failed verification")?;
+                    }
+                    crate::registry::evidence::DoubleSignKind::BlockHeader => {
+                        // Bare block-hash signatures do not commit to a height inside
+                        // `SlashingProof::DoubleSign`, so two honest blocks signed by a
+                        // validator at different heights would otherwise satisfy the check.
+                        // Block-header equivocations must travel in `block.slashing_evidence`
+                        // with full `BlockHeader` preimages proving equal height.
+                        return Err(
+                            "Block-header double-sign requires full headers in slashing_evidence"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            crate::registry::evidence::SlashingProof::InvalidSignatureSpam {
+                epoch,
+                threshold,
+                samples,
+                ..
+            } => {
+                use crate::registry::invalid_vote::MAX_SPAM_REPORT_SAMPLES;
+                if *epoch > state.epoch_index.saturating_add(1) {
+                    return Err("InvalidSignatureSpam epoch out of bounds".into());
+                }
+                if samples.len() > MAX_SPAM_REPORT_SAMPLES {
+                    return Err("InvalidSignatureSpam sample count exceeds block ceiling".into());
+                }
+                let expected_threshold = state.registry.params().max_invalid_votes_per_epoch;
+                // Every configured invalid vote must be proved. Capping the
+                // required evidence below the threshold lets a block producer
+                // slash a validator that has not committed the offence.
+                if expected_threshold == 0
+                    || expected_threshold > MAX_SPAM_REPORT_SAMPLES as u64
+                    || *threshold < expected_threshold
+                    || (samples.len() as u64) < expected_threshold
+                {
+                    return Err(
+                        "InvalidSignatureSpam proof does not satisfy active epoch threshold".into(),
+                    );
+                }
+                let mut seen_votes: std::collections::BTreeSet<(&[u8], &[u8])> =
+                    std::collections::BTreeSet::new();
+                for (auth_msg, auth_sig, vote_msg, bad_sig) in samples {
+                    if !seen_votes.insert((vote_msg.as_slice(), bad_sig.as_slice())) {
+                        return Err(
+                            "InvalidSignatureSpam proof contains duplicate vote sample".into()
+                        );
+                    }
+                    if crate::chain::finality::vote_message_epoch(vote_msg) != Some(*epoch) {
+                        return Err(
+                            "InvalidSignatureSpam sample epoch does not match report epoch".into(),
+                        );
+                    }
+                    // A signature from another network cannot establish
+                    // an offence on this chain, even with the same voter
+                    // and epoch. The vote preimage itself names the chain.
+                    if crate::chain::finality::vote_message_chain_id(vote_msg) != Some(chain_id) {
+                        return Err("InvalidSignatureSpam sample does not bind this chain".into());
+                    }
+                    if crate::chain::finality::vote_auth_signing_message(vote_msg, bad_sig)
+                        != *auth_msg
+                    {
+                        return Err(
+                            "InvalidSignatureSpam sample does not bind the vote it accuses".into(),
+                        );
+                    }
+                    crate::chain::finality::verify_bls_sig(
+                        &validator.bls_public_key,
+                        auth_msg,
+                        auth_sig,
+                    )
+                    .map_err(|_| "InvalidSignatureSpam auth signature failed verification")?;
+                    if crate::chain::finality::verify_bls_sig(
+                        &validator.bls_public_key,
+                        vote_msg,
+                        bad_sig,
+                    )
+                    .is_ok()
+                    {
+                        return Err(
+                            "InvalidSignatureSpam sample carries a valid vote signature".into()
+                        );
+                    }
+                }
+            }
+            _ => {
+                return Err("Unsupported slashing proof variant in block".into());
+            }
         }
-        let params = *self.state.registry.params();
-        if let Some(report) = self
-            .local_invalid_votes
-            .record_invalid_vote(epoch, voter, &params)
-        {
-            self.enqueue_pending_slashing_report(report);
-        }
+        Ok(())
     }
 
     fn note_invalid_vote_sample(
@@ -9892,6 +11478,10 @@ impl Blockchain {
             || vote.auth_sig.len() > BLS_VOTE_SIGNATURE_BYTES
         {
             return Err("Rejecting precommit: signature is not a BLS signature".into());
+        }
+        // An early precommit is kept before its lane half can be checked.
+        if vote.lane_sig.len() > crate::consensus::ldf::wire::MAX_LANE_SIGNATURE_BYTES {
+            return Err("Rejecting precommit: lane A signature is too long".into());
         }
         // Chain binding; see `handle_prevote`.
         if vote.chain_id != self.chain_id {
@@ -10128,6 +11718,45 @@ impl Blockchain {
         Ok(())
     }
 
+    /// The vote lock: whether this node may prevote on this chain after the
+    /// precommit it last cast, `(height, hash)`.
+    ///
+    /// A precommit says that two thirds prevoted for that checkpoint, and it
+    /// may already stand in a certificate this node has not seen. If the chain
+    /// left the checkpoint in a reorg since, a prevote for a later one here
+    /// would help a second, contradicting branch to finality, and no member
+    /// would have signed two hashes of one height: nobody could be slashed for
+    /// it. So the node stays silent. Three things end that:
+    ///
+    /// * the chain holds the checkpoint again;
+    /// * it finalized that height or a later one;
+    /// * two thirds prevoted for a later checkpoint without this node. Then
+    ///   the abandoned one cannot have its quorum, and the precommit this node
+    ///   casts, which needs that prevote quorum, moves the lock.
+    ///
+    /// # Errors
+    ///
+    /// This chain left the checkpoint and has not finalized past it.
+    pub fn check_vote_lock(&self, precommitted: Option<&(u64, String)>) -> Result<(), String> {
+        let Some((height, hash)) = precommitted else {
+            return Ok(());
+        };
+        if self.finalized_height >= *height {
+            return Ok(());
+        }
+        let held = usize::try_from(*height)
+            .ok()
+            .and_then(|index| self.chain.get(index))
+            .is_some_and(|block| block.hash == *hash);
+        if held {
+            return Ok(());
+        }
+        Err(format!(
+            "vote lock: this chain does not hold checkpoint {height} ({hash}), which this node \
+             precommitted"
+        ))
+    }
+
     pub fn sign_prevote(
         &self,
         epoch: u64,
@@ -10195,6 +11824,8 @@ impl Blockchain {
         voter_id: &Address,
     ) -> Result<Precommit, String> {
         self.refuse_vote_ahead(checkpoint_height)?;
+        // The half that can be missing comes first.
+        let lane_sig = self.own_lane_a_half(checkpoint_height, checkpoint_hash, voter_id)?;
         let msg = crate::chain::finality::checkpoint_signing_message(
             self.chain_id,
             epoch,
@@ -10225,25 +11856,6 @@ impl Blockchain {
             return Err("No BLS signing capability available".to_string());
         };
 
-        // The lane A half of the vote: the BUDL signature over the
-        // checkpoint subject, when this node is a lane A member and holds the
-        // subject. Taken into this node's own LDF round as well.
-        let lane_sig = match self
-            .sign_lane_attestation(crate::consensus::ldf::sig::Lane::A, checkpoint_height)
-        {
-            Some(att) if self.state.settlement.ldf.lane_a.get(&att.member).is_some() => {
-                let signature = att.signature.clone();
-                if let Err(e) = self.handle_ldf_attestation(att) {
-                    warn!(
-                        height = checkpoint_height,
-                        "own lane A attestation was not taken: {e}"
-                    );
-                }
-                signature
-            }
-            _ => Vec::new(),
-        };
-
         Ok(Precommit {
             epoch,
             checkpoint_height,
@@ -10265,51 +11877,49 @@ impl Blockchain {
     /// different checkpoints (one at 60, the rest at 82), every aggregator
     /// saw a handful of votes and none reached quorum, so the mesh produced
     /// blocks and finalized nothing. The lowest unfinalized checkpoint is
-    /// that agreed number, and it only moves when a round really finalizes.
-    fn next_finality_checkpoint(&self) -> u64 {
+    /// that agreed number, and it moves when a round really finalizes or has
+    /// stood for a whole stall window ([`Self::voted_checkpoint`]).
+    ///
+    /// This function is exposed for the tests in `src/tests/block_lock_chain.rs`.
+    pub(crate) fn next_finality_checkpoint(&self) -> u64 {
         let interval =
             crate::core::chain_config::finality_checkpoint_interval_for_chain_id(self.chain_id);
         if interval == 0 {
             return 0;
         }
-        let lowest = (self.finalized_height / interval)
+        let tip = self.chain.len().saturating_sub(1) as u64;
+        Self::voted_checkpoint(self.finalized_height, tip, interval)
+    }
+
+    /// The checkpoint a round is about while `finalized` is final and the
+    /// chain stands at `tip`.
+    ///
+    /// Under healthy progress every node stays on the lowest unfinalized
+    /// checkpoint until it finalizes. It may never do so on its own: a reorg
+    /// can replace its block after some members voted for the old one, and
+    /// nobody signs two hashes of one height; or a lane was away. So a round
+    /// lasts for a stall window of blocks. After it every node steps to the
+    /// newest checkpoint that was deep enough when the next window began, and
+    /// a certificate there finalizes the ones below it.
+    ///
+    /// It has to be the newest. Stepping one checkpoint per window left the
+    /// round ever further behind the tip where a window is longer than a
+    /// checkpoint interval, and a lane key signs no slot below one it signed:
+    /// after a pause of minutes nobody could sign the checkpoint in question,
+    /// nor any later one.
+    fn voted_checkpoint(finalized: u64, tip: u64, interval: u64) -> u64 {
+        let lowest = (finalized / interval)
             .saturating_add(1)
             .saturating_mul(interval);
-        // Under healthy progress every node stays on `lowest` until it
-        // finalizes. If a reorg replaces the block at `lowest` after a quorum
-        // fraction already prevoted the abandoned hash, `prevote_is_due`
-        // refuses to sign a second hash at `lowest`, so `lowest` can never
-        // finalize on its own. Once the tip moves a full stall window past
-        // `lowest + FINALITY_VOTE_DEPTH`, every node deterministically steps
-        // to the next checkpoint interval so honest validators sign a fresh
-        // height and transitively finalize `lowest`.
-        let tip = self.chain.len().saturating_sub(1) as u64;
-        let vote_ready = lowest.saturating_add(Self::FINALITY_VOTE_DEPTH);
-        let stall_window = interval.max(8);
-        if tip < vote_ready.saturating_add(stall_window) {
-            return lowest;
-        }
-        let skipped = (tip - vote_ready) / stall_window;
-        let max_eligible =
-            (tip.saturating_sub(Self::FINALITY_VOTE_DEPTH) / interval).saturating_mul(interval);
-        lowest
-            .saturating_add(skipped.saturating_mul(interval))
-            .min(max_eligible)
-            .max(lowest)
+        let window = interval.max(8);
+        let waited = tip.saturating_sub(lowest.saturating_add(Self::FINALITY_VOTE_DEPTH));
+        let begun = lowest.saturating_add(waited / window * window);
+        begun / interval * interval
     }
 
     /// How many blocks must sit on top of a checkpoint before this node votes
     /// on it.
-    ///
-    /// A block fork choice can still replace is not a checkpoint yet. This
-    /// node signs one hash per height - a second signature for another hash at
-    /// the same height is exactly the double vote the slasher exists for - so
-    /// a vote for a block a reorg then replaces leaves the round holding a
-    /// hash nobody else has, and the guard correctly refuses to sign the new
-    /// one: the round starves while the chain runs. Four blocks is two devnet
-    /// checkpoint intervals: long enough that a fork has been resolved, short
-    /// enough that the vote still lands in the first seconds of the round.
-    const FINALITY_VOTE_DEPTH: u64 = 4;
+    const FINALITY_VOTE_DEPTH: u64 = crate::consensus::ldf::params::FINALITY_VOTE_DEPTH;
 
     /// Start - or keep - the prevote round for the lowest unfinalized
     /// checkpoint, once this node holds the block at that height and the
@@ -10619,6 +12229,14 @@ impl Blockchain {
         }
         let epoch_len = crate::core::chain_config::epoch_len_for_chain_id(self.chain_id);
         let epoch_start = epoch.saturating_mul(epoch_len);
+        // The table is read from the bodies of the epoch. Headers would give
+        // another table than the one every node with the bodies derives.
+        if epoch_start < self.bodies_pruned_through {
+            return Err(format!(
+                "Seat table of epoch {epoch} needs block bodies this node pruned through height {}",
+                self.bodies_pruned_through
+            ));
+        }
         // Version zero is the epoch's base table. Only an actual handover may
         // advance the version; otherwise a legacy/base certificate could be
         // reinterpreted under a later set of seat owners.
@@ -10744,11 +12362,18 @@ impl Blockchain {
         Ok(table)
     }
 
+    /// The open finality round, and whether this node votes in it.
     pub fn get_aggregator_state(&self) -> crate::chain::finality::AggregatorState {
-        self.finality_aggregator.as_ref().map_or_else(
-            crate::chain::finality::AggregatorState::inactive,
-            super::finality::FinalityAggregator::get_state,
-        )
+        let Some(round) = self.finality_aggregator.as_ref() else {
+            return crate::chain::finality::AggregatorState::inactive();
+        };
+        let counted = &round.validator_snapshot.validators;
+        let mut state = round.get_state();
+        state.voter = self
+            .consensus
+            .validator_address()
+            .filter(|address| counted.iter().any(|entry| entry.address == *address));
+        state
     }
 
     pub fn consensus(&self) -> &dyn ConsensusEngine {
@@ -10779,6 +12404,50 @@ impl Blockchain {
             .filter(|domain| domain.status == crate::domain::DomainStatus::Frozen)
             .map(|domain| domain.id)
             .collect()
+    }
+
+    /// The slashes `after` has on record and `before` has not: what one block
+    /// did, whichever door it came through. The record is capped and drops
+    /// its oldest rows, so the new ones are read from its end.
+    fn slashed_between(
+        before: &AccountState,
+        after: &AccountState,
+    ) -> Vec<(Address, crate::registry::RoleId, u64)> {
+        let last = before.registry.slashing_history().last();
+        let mut slashed: Vec<_> = after
+            .registry
+            .slashing_history()
+            .iter()
+            .rev()
+            .take_while(|record| Some(*record) != last)
+            .map(|record| (record.report.offender, record.report.role, record.penalty))
+            .collect();
+        slashed.reverse();
+        slashed
+    }
+
+    /// Put the slashes of a committed block on the alarm log and the counter.
+    fn observe_slashes(
+        &mut self,
+        slashed: &[(Address, crate::registry::RoleId, u64)],
+        block: &Block,
+    ) {
+        for (offender, role, penalty) in slashed {
+            let said = format!(
+                "{} slashed by {penalty} atoms in role {role} in block {}",
+                offender, block.index
+            );
+            self.record_quarantine_event(
+                *offender.as_bytes(),
+                crate::registry::QuarantineReason::OperatorSlash(said.clone()),
+                "OPERATOR_SLASH",
+                &said,
+                3,
+            );
+            if let Some(m) = &self.metrics {
+                m.slashing_events_total.inc();
+            }
+        }
     }
 
     /// Node-local observation of what a committed block's settlement writes
@@ -10993,10 +12662,13 @@ impl Blockchain {
         self.admit_bud_symbols(holder, object, segment, items, true)
     }
 
-    /// Verify every item against `self.state.bud` and keep it in the bounded
-    /// node-local cache; with `persist`, also write it to `self.storage`.
-    /// A node persists only the shares it holds itself: symbols it relays
-    /// for another holder stay in the bounded cache.
+    /// Verify every item against `self.state.bud`; with `persist` and a
+    /// store, write it to `self.storage`, otherwise keep it in the bounded
+    /// node-local cache. A node persists only the shares it holds itself:
+    /// symbols it relays for another holder stay in the bounded cache. A
+    /// persisted share is not cached as well: every reader merges the cache
+    /// with the store, and a holder keeping a large share would otherwise
+    /// hold the cache's worth of it in memory for nothing.
     ///
     /// # Errors
     ///
@@ -11009,6 +12681,75 @@ impl Blockchain {
         items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
         persist: bool,
     ) -> Result<usize, String> {
+        if let Some(store) = self.storage.as_ref().filter(|_| persist) {
+            let (live_key, accepted) =
+                self.admit_bud_symbols_for_store(holder, object, segment, items)?;
+            store
+                .put_bud_verified_symbols(holder, &live_key, segment, &accepted)
+                .map_err(|e| format!("failed to persist verified symbols: {e}"))?;
+            return Ok(accepted.len());
+        }
+        let (_, accepted) = self.admit_bud_symbols_to_cache(holder, object, segment, items)?;
+        Ok(accepted.len())
+    }
+
+    /// The part of [`Self::admit_bud_symbols`] that needs the chain for a
+    /// share this node keeps on disk: verify the items against the live
+    /// object without caching them. Returns the live object key and the
+    /// items, which the caller writes to the store. The write is apart so
+    /// the chain actor can leave the disk flush to a blocking task.
+    ///
+    /// # Errors
+    ///
+    /// An unknown or tombstoned object, or items that do not verify.
+    pub(crate) fn admit_bud_symbols_for_store(
+        &self,
+        holder: &[u8; 32],
+        object: &[u8; 32],
+        segment: u64,
+        items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
+    ) -> Result<
+        (
+            [u8; 32],
+            Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
+        ),
+        String,
+    > {
+        self.state
+            .bud
+            .resolve_live_object(object)
+            .ok_or_else(|| "unknown or tombstoned B.U.D. object".to_string())?;
+        let live_key = crate::bud::symbol_protocol::verify_batch(
+            &self.state.bud,
+            holder,
+            object,
+            segment,
+            items,
+        )
+        .map_err(|e| format!("verified symbol admission refused: {e:?}"))?;
+        Ok((live_key, items.to_vec()))
+    }
+
+    /// Verify the items against the live object and keep them in the
+    /// bounded cache: the symbols this node relays for another holder.
+    /// Returns the live object key and the accepted items.
+    ///
+    /// # Errors
+    ///
+    /// An unknown or tombstoned object, or items the cache refuses.
+    fn admit_bud_symbols_to_cache(
+        &mut self,
+        holder: &[u8; 32],
+        object: &[u8; 32],
+        segment: u64,
+        items: &[crate::bud::symbol_protocol::VerifiedSymbolItem],
+    ) -> Result<
+        (
+            [u8; 32],
+            Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
+        ),
+        String,
+    > {
         let (live_key, _) = self
             .state
             .bud
@@ -11018,12 +12759,7 @@ impl Blockchain {
             .bud_symbols
             .insert_verified(&self.state.bud, holder, &live_key, segment, items)
             .map_err(|e| format!("verified symbol admission refused: {e:?}"))?;
-        if let Some(store) = self.storage.as_ref().filter(|_| persist) {
-            store
-                .put_bud_verified_symbols(holder, &live_key, segment, &accepted)
-                .map_err(|e| format!("failed to persist verified symbols: {e}"))?;
-        }
-        Ok(accepted.len())
+        Ok((live_key, accepted))
     }
 
     /// Fetch up to `count` (`1..=64`) verified B.U.D. symbol items and the
@@ -11155,8 +12891,10 @@ impl Blockchain {
     }
 }
 
-/// The shares this node keeps for `holder`, as the duty planner reads them:
-/// every symbol re-verified against the live registry on read.
+/// The shares this node keeps for `holder`, as the duty planner reads them.
+/// An item read for an audit answer is verified against the live registry
+/// again; whether a share is held whole is read from which symbols are
+/// stored, each verified when it was admitted.
 struct NodeShares<'a> {
     chain: &'a Blockchain,
     holder: [u8; 32],
@@ -11177,28 +12915,42 @@ impl crate::bud::duty::ShareStore for NodeShares<'_> {
             .find(|item| item.symbol.esi == esi)
     }
 
+    /// Every ESI of the range stored, in the cache or on disk, read from
+    /// the keys alone. This runs for every unacknowledged share on every
+    /// block: re-verifying each stored symbol here held the chain actor for
+    /// seconds a block while a 4 GiB object was pushed, until no node
+    /// answered sync in time.
     fn holds_range(&self, object: &[u8; 32], segment: u64, first_esi: u32, count: u32) -> bool {
-        use crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST;
-        let end = u64::from(first_esi).saturating_add(u64::from(count));
-        let mut at = u64::from(first_esi);
-        while at < end {
-            let Ok(start) = u32::try_from(at) else {
-                return false;
-            };
-            let page = u32::try_from((end - at).min(u64::from(MAX_SYMBOLS_PER_REQUEST)))
-                .unwrap_or(MAX_SYMBOLS_PER_REQUEST);
-            let Ok(found) =
-                self.chain
-                    .fetch_verified_bud_symbols(&self.holder, object, segment, start, page)
-            else {
-                return false;
-            };
-            if found.items.len() != page as usize {
-                return false;
-            }
-            at = at.saturating_add(u64::from(page));
+        if count == 0 {
+            return true;
         }
-        true
+        let Some(last_esi) = first_esi.checked_add(count - 1) else {
+            return false;
+        };
+        let bud = &self.chain.state.bud;
+        let Some((live_key, _)) = bud.resolve_live_object(object) else {
+            return false;
+        };
+        if bud.object_view(&live_key).is_none() {
+            return false;
+        }
+        let Ok(want) = usize::try_from(count) else {
+            return false;
+        };
+        let mut held: std::collections::BTreeSet<u32> = self
+            .chain
+            .bud_symbols
+            .cached_esis(&self.holder, &live_key, segment, first_esi, last_esi)
+            .collect();
+        if held.len() < want {
+            if let Some(ref store) = self.chain.storage {
+                match store.bud_symbol_esis(&self.holder, &live_key, segment, first_esi, last_esi) {
+                    Ok(esis) => held.extend(esis),
+                    Err(_) => return false,
+                }
+            }
+        }
+        held.len() == want
     }
 }
 
@@ -11336,6 +13088,10 @@ struct BlockchainSymbolSource<'a> {
 }
 
 impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
+    fn proven(&self) -> bool {
+        true
+    }
+
     fn fetch_holder_symbols(
         &self,
         holder: &crate::bud::registry::Address,
@@ -11452,6 +13208,7 @@ impl Clone for Blockchain {
             chain: self.chain.clone(),
             consensus: Arc::clone(&self.consensus),
             mempool: self.mempool.clone(),
+            dry_runs: self.dry_runs,
             storage: self.storage.clone(),
             state: self.state.clone(),
             chain_id: self.chain_id,
@@ -11469,6 +13226,7 @@ impl Clone for Blockchain {
             pending_block_locks: self.pending_block_locks.clone(),
             block_locks_signed: self.block_locks_signed.clone(),
             lock_wait_started: self.lock_wait_started.clone(),
+            tip_first_seen: self.tip_first_seen.clone(),
             pending_lock_equivocations: self.pending_lock_equivocations.clone(),
             pending_certificate_conflicts: self.pending_certificate_conflicts.clone(),
             pending_carriage: self.pending_carriage.clone(),
@@ -11480,9 +13238,9 @@ impl Clone for Blockchain {
             pending_finality_certs: self.pending_finality_certs.clone(),
             max_pending_certs: self.max_pending_certs,
             global_headers: self.global_headers.clone(),
+            client_proofs: self.client_proofs.clone(),
             global_header_openings: self.global_header_openings.clone(),
             app_binding_payment_windows: self.app_binding_payment_windows.clone(),
-            plugin_registry: DomainPluginRegistry::new(),
             quarantine_ledger: self.quarantine_ledger.clone(),
             quarantine_dirty: self.quarantine_dirty,
             pending_slashing_evidence: self.pending_slashing_evidence.clone(),
@@ -11498,9 +13256,110 @@ impl Clone for Blockchain {
             scheme_registry: self.scheme_registry.clone(),
             recovery_tracker: self.recovery_tracker.clone(),
             reorg_anchors: Vec::new(),
+            parent_states: std::collections::VecDeque::new(),
+            bodies_pruned_through: self.bodies_pruned_through,
             bud_symbols: self.bud_symbols.clone(),
             last_bud_disk_prune_epoch: self.last_bud_disk_prune_epoch,
+            // Both share one store, and neither sees what the other writes.
         }
+    }
+}
+
+#[cfg(test)]
+impl Blockchain {
+    /// Wall-clock seconds according to the chain, taken from the newest
+    /// block's timestamp.
+    ///
+    /// Block timestamps are milliseconds since the unix epoch, so this
+    /// divides. Reading the chain rather than the host clock is deliberate:
+    /// two nodes applying the same block have to reach the same answer, and
+    /// `SystemTime::now()` guarantees they will not.
+    #[must_use]
+    pub(crate) fn current_unix_secs(&self) -> u64 {
+        Self::block_timestamp_secs(self.last_block().timestamp)
+    }
+
+    /// The root of the registered sovereign templates.
+    #[must_use]
+    pub(crate) fn sovereign_template_root(&self) -> crate::domain::Hash32 {
+        self.state.settlement.sovereign.root()
+    }
+
+    /// Directly call `state.liveness.record_epoch` (exposed so tests
+    /// That want to exercise the tracker in isolation can do so without going
+    /// Through `apply_epoch_close_liveness`).
+    pub(crate) fn record_liveness_epoch(
+        &mut self,
+        epoch: u64,
+        participated: &std::collections::HashSet<Address>,
+    ) -> usize {
+        let params = *self.state.registry.params();
+        // Same filter as `apply_epoch_close_liveness`. Taking every
+        // Key of `validators` counts members that cannot sign, a slashed or
+        // Jailed validator stays in the map (that is how `jail_until` is
+        // Tracked) while `registry.is_active` has already gone false. Feeding
+        // Them in as absentees accrues a downtime streak for not doing
+        // Something they are barred from doing, which is the shape of
+        // Cosmos SDK #1867: a validator dropped from the set kept its
+        // `SigningInfo` and was slashed for the window it was not in.
+        let expected: Vec<Address> = self
+            .state
+            .validators
+            .keys()
+            .filter(|addr| {
+                self.state.validators.get(*addr).is_some_and(|validator| {
+                    validator.active && !validator.slashed && !validator.jailed
+                }) && self
+                    .state
+                    .registry
+                    .is_active(addr, crate::registry::role::roles::VALIDATOR)
+            })
+            .copied()
+            .collect();
+        let suspended = self.state.liveness.record_epoch(
+            epoch,
+            &expected,
+            |addr| participated.contains(addr),
+            &params,
+        );
+        // Liveness tracking: absence suspends, it never slashes. The tracker
+        // records the suspension; `apply_epoch_close_liveness` is the path
+        // that also removes the validator from the active set.
+        suspended.len()
+    }
+
+    /// Test harness only: the relay enqueue the lock and burn doors run.
+    #[cfg(test)]
+    pub(crate) fn enqueue_bridge_relay(
+        &mut self,
+        source_event: crate::cross_domain::DomainEvent,
+        message: &crate::cross_domain::CrossDomainMessage,
+    ) {
+        let height = self.harness_height();
+        crate::cross_domain::bridge_tx::enqueue_bridge_relay(
+            &mut self.state,
+            &source_event,
+            message,
+            height,
+        );
+    }
+
+    /// The number of pending relays.
+    #[must_use]
+    pub(crate) fn pending_relay_count(&self) -> usize {
+        self.state.settlement.relayer.pending_count()
+    }
+
+    /// Merkle root of the relay ledger.
+    #[must_use]
+    pub(crate) fn relay_ledger_root(&self) -> crate::domain::types::Hash32 {
+        self.state.settlement.relayer.ledger_root()
+    }
+
+    /// Validate a candidate chain without adopting it. Counted like
+    /// [`Self::is_valid`].
+    pub(crate) fn is_valid_chain(&self, chain: &[Block]) -> bool {
+        self.validate_candidate_chain(chain).is_ok()
     }
 }
 
@@ -11509,45 +13368,157 @@ mod tests {
     use super::*;
     use crate::consensus::poa::{PoAConfig, PoAEngine};
 
+    fn many(count: usize) -> Vec<Transaction> {
+        vec![Transaction::new(Address::zero(), Address::zero(), 1, Vec::new()); count]
+    }
+
+    /// Transactions with a hash-based witness fill a block before they reach
+    /// the target count, and a few of the largest size do too: the price moves
+    /// on the bytes as it does on the count.
     #[test]
-    fn pruned_segment_witnesses_obey_the_local_retention_policy() {
-        let mut chain = Blockchain::new(
-            Arc::new(crate::consensus::pow::PoWEngine::new(0)),
-            None,
-            45262,
-            None,
-        );
-        let tx = Transaction::new(Address::from([1; 32]), Address::from([2; 32]), 1, vec![]);
-        let stripped = Block::new(1, "00".repeat(32), vec![tx]);
-        assert!(stripped.witness_is_stripped());
-        let retention = crate::persistence::witness_retention::DEFAULT_RETENTION_BLOCKS + 10;
-        let finalized_tip = 1 + retention;
-        // An unconfigured or archive node never accepts missing witnesses.
-        assert!(chain
-            .check_pruned_segment_witness_policy(std::slice::from_ref(&stripped), finalized_tip)
-            .is_err());
-        chain.pruning_manager = Some(PruningManager::new(retention, 100, String::new()));
-        assert!(chain
-            .check_pruned_segment_witness_policy(std::slice::from_ref(&stripped), finalized_tip - 1)
-            .is_err());
-        assert!(chain
-            .check_pruned_segment_witness_policy(std::slice::from_ref(&stripped), finalized_tip)
-            .is_ok());
-        chain.pruning_manager.as_mut().unwrap().archive_mode = true;
-        assert!(chain
-            .check_pruned_segment_witness_policy(std::slice::from_ref(&stripped), finalized_tip)
-            .is_err());
-        // A block carrying witnesses continues through full validation even on an archive.
-        let mut complete = stripped;
-        complete.transactions[0].signature = Some(vec![1]);
-        assert!(!complete.witness_is_stripped());
-        assert!(chain
-            .check_pruned_segment_witness_policy(&[complete], finalized_tip)
-            .is_ok());
+    fn a_block_full_of_bytes_raises_the_base_fee_like_one_full_of_transactions() {
+        let testnet = crate::core::chain_config::Network::Testnet.chain_id().0;
+        let after = |count: usize, witness: usize| {
+            let mut transactions = many(count);
+            for tx in &mut transactions {
+                tx.signature = Some(vec![200; witness]);
+            }
+            let mut state = AccountState::new();
+            state.base_fee = 80;
+            Blockchain::adjust_base_fee(&mut state, &transactions, testnet);
+            // What the block holds, by its own measure.
+            let json = serde_json::to_vec(&transactions).unwrap().len();
+            (
+                state.base_fee,
+                json * 100 / crate::consensus::MAX_BLOCK_SIZE,
+            )
+        };
+        assert_eq!(after(20, 5_580), (70, 45), "less than half a block");
+        assert_eq!(after(23, 5_580), (90, 52), "more than half");
+        assert_eq!(after(1, 150_000), (90, 60), "one large transaction");
+        assert_eq!(after(51, 500), (90, 12), "many small ones");
+    }
+
+    /// A full block raises the base fee from every value, including the
+    /// testnet and devnet genesis value of 1 (the eighth of a value below
+    /// eight is 0, so it used to stay put forever).
+    #[test]
+    fn a_congested_block_raises_a_base_fee_below_eight() {
+        let testnet = crate::core::chain_config::Network::Testnet.chain_id().0;
+        let mainnet = crate::core::chain_config::Network::Mainnet.chain_id().0;
+        let mut state = AccountState::new();
+        state.base_fee = 1;
+        Blockchain::adjust_base_fee(&mut state, &many(51), testnet);
+        assert_eq!(state.base_fee, 2, "a fee of 1 must rise under load");
+
+        // Sustained load climbs to the ceiling and no further.
+        for _ in 0..512 {
+            Blockchain::adjust_base_fee(&mut state, &many(51), mainnet);
+        }
+        assert_eq!(state.base_fee, 10_000_000);
+        // A block at the target leaves the fee alone.
+        Blockchain::adjust_base_fee(&mut state, &many(50), mainnet);
+        assert_eq!(state.base_fee, 10_000_000);
+    }
+
+    /// The calls of a block move the BGU price together, when the block ends.
+    /// Each used to be a block of its own: two that filled two thirds of a
+    /// block lowered the price twice.
+    #[test]
+    fn the_envelopes_of_a_block_raise_the_bgu_price_together() {
+        use crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
+        use crate::execution::coordinator::{
+            ExecutionCoordinator, UelAction, UelReceiptStatus, UelTx, UelTxAuth,
+        };
+        const SEED: [u8; 32] = [0xC7; 32];
+        let chain_id = crate::core::chain_config::Network::Testnet.chain_id().0;
+        let sender = UelTx::signer_address_from_seed(&SEED).expect("sender");
+        let mut state = AccountState::new();
+        state.add_balance(&sender, 1_000_000_000);
+        state.execution_state.base_fee_per_bgu_attos = 8 * MIN_UEL_BASE_FEE_ATTOS;
+        let price = |state: &AccountState| state.execution_state.base_fee_per_bgu_attos;
+        let start = price(&state);
+        // BudZero charges the whole limit for code that is none.
+        for nonce in 0..2 {
+            let envelope = UelTx {
+                tx_hash: [0xC9; 32],
+                sender,
+                nonce,
+                ee: budlum_uel_abi::EeId::BUDZERO,
+                action: UelAction::Deploy {
+                    code: vec![0xff],
+                    salt: [0; 32],
+                },
+                value_attos: 0,
+                gas_limit_bgu: 20_000_000,
+                max_fee_per_bgu_attos: start,
+                max_priority_fee_per_bgu_attos: 0,
+                auth: UelTxAuth::default(),
+            }
+            .signed_with_seed(chain_id, &SEED)
+            .expect("signed");
+            let ctx = budlum_uel_abi::BlockContext {
+                chain_id,
+                height: 1,
+                timestamp_ms: 1,
+            };
+            let receipts = state
+                .execute_uel_block(&mut ExecutionCoordinator::new(), ctx, sender, &[envelope])
+                .expect("runs");
+            assert_eq!(receipts[0].status, UelReceiptStatus::InvalidCode);
+            assert_eq!(receipts[0].gas_used_bgu, 20_000_000);
+            assert_eq!(price(&state), start, "one price for the whole block");
+        }
+        let block = Block::new_with_chain_id(1, "0".repeat(64), Vec::new(), chain_id);
+        // 40 of a target of 30 million: up by a third of an eighth.
+        Blockchain::apply_system_effects(&mut state, &block);
+        assert_eq!(price(&state), start + start / 24);
+        // An idle block starts from nothing and lowers it by an eighth.
+        let raised = price(&state);
+        Blockchain::apply_system_effects(&mut state, &block);
+        assert_eq!(price(&state), raised - raised / 8);
+        for _ in 0..32 {
+            Blockchain::apply_system_effects(&mut state, &block);
+        }
+        assert_eq!(price(&state), MIN_UEL_BASE_FEE_ATTOS);
+        // A chain that never ran a call keeps the unset price.
+        let mut unused = AccountState::new();
+        Blockchain::apply_system_effects(&mut unused, &block);
+        assert_eq!(price(&unused), 0);
+    }
+
+    /// An idle chain brings the fee back to its genesis value, below eight
+    /// too: the step down used to be the eighth alone, so a testnet fee that
+    /// one busy block raised to 2 never came down again.
+    #[test]
+    fn an_idle_chain_brings_a_raised_base_fee_back_to_its_genesis_value() {
+        let testnet = crate::core::chain_config::Network::Testnet.chain_id().0;
+        let mainnet = crate::core::chain_config::Network::Mainnet.chain_id().0;
+        let mut state = AccountState::new();
+        state.base_fee = 1;
+        for _ in 0..4 {
+            Blockchain::adjust_base_fee(&mut state, &many(51), testnet);
+        }
+        assert_eq!(state.base_fee, 5);
+        for _ in 0..64 {
+            Blockchain::adjust_base_fee(&mut state, &many(0), testnet);
+        }
+        assert_eq!(state.base_fee, 1, "testnet decays to its genesis fee");
+
+        // Mainnet decays to its genesis fee of 10, not past it.
+        state.base_fee = 1_000;
+        for _ in 0..512 {
+            Blockchain::adjust_base_fee(&mut state, &many(0), mainnet);
+        }
+        assert_eq!(state.base_fee, 10);
+        // A fee already below the floor is not pushed up by an idle block.
+        state.base_fee = 7;
+        Blockchain::adjust_base_fee(&mut state, &many(0), mainnet);
+        assert_eq!(state.base_fee, 7);
     }
 
     #[test]
-    fn a_lock_without_its_signature_passes_only_a_pruned_block_door() {
+    fn a_lock_without_its_signature_passes_only_where_this_node_pruned_it() {
         use crate::consensus::ldf::lock::BlockLock;
         let lock = BlockLock {
             chain_id: 45_262,
@@ -11572,7 +13543,7 @@ mod tests {
         let pruned = block.without_witnesses();
         assert!(pruned.carries_pruned_lock() && pruned.witness_is_stripped());
         let kept = pruned.parent_lock.as_ref().and_then(|l| l.pruned).unwrap();
-        assert_eq!((kept.leaf, kept.hash), (5, lock.hash()));
+        assert_eq!(kept.hash, lock.hash());
         assert!(Blockchain::check_block_witness_section(&pruned, false).is_err());
         assert!(Blockchain::check_block_witness_section(&pruned, true).is_ok());
 
@@ -11637,7 +13608,7 @@ mod tests {
     /// and a restart replays it from the blocks instead of a side store.
     #[test]
     fn proof_claim_domain_progress_is_consensus_state() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::ConsensusKind;
 
         let mut bc = Blockchain::new(
@@ -11661,28 +13632,229 @@ mod tests {
         );
     }
 
+    /// The lane A signer the evidence tests give `keys`: eight blocks a slot,
+    /// so its sixteen leaves reach height 63. Every call starts it anew, which
+    /// is what an equivocator does.
+    fn evidence_signer(
+        keys: &crate::crypto::primitives::ValidatorKeys,
+    ) -> crate::consensus::ldf::sig::LaneSigner {
+        crate::consensus::ldf::sig::LaneSigner::budl_test(keys.sig_key.public_key_bytes(), 8)
+            .unwrap()
+    }
+
+    /// Seat `keys` as a validator whose lane A key is the one of
+    /// [`evidence_signer`].
+    fn seat_with_lane_key(
+        state: &mut AccountState,
+        keys: &crate::crypto::primitives::ValidatorKeys,
+        stake: u64,
+    ) -> Address {
+        let address = Address::from(keys.sig_key.public_key_bytes());
+        if state.get_validator(&address).is_none() {
+            state.add_validator(address, stake);
+        }
+        state
+            .settlement
+            .ldf
+            .lane_a
+            .insert(crate::consensus::ldf::lanes::LaneMember {
+                id: address.0,
+                weight: 1,
+                key: evidence_signer(keys).key(),
+                export_key: Vec::new(),
+                next: None,
+                standby: None,
+            })
+            .unwrap();
+        address
+    }
+
+    /// A block of `keys` at `index`, signed, and sealed with `signer`.
+    fn sealed_with(
+        keys: &crate::crypto::primitives::ValidatorKeys,
+        mut signer: crate::consensus::ldf::sig::LaneSigner,
+        index: u64,
+        timestamp: u128,
+    ) -> Block {
+        let mut block = Block::new(index, "prev".into(), vec![]);
+        block.timestamp = timestamp;
+        block.sign(&keys.sig_key);
+        block.seal = signer
+            .sign_role(
+                index,
+                crate::consensus::ldf::sig::LaneRole::Block,
+                &block.seal_message(),
+            )
+            .unwrap();
+        block
+    }
+
+    fn sealed_block(
+        keys: &crate::crypto::primitives::ValidatorKeys,
+        index: u64,
+        timestamp: u128,
+    ) -> Block {
+        sealed_with(keys, evidence_signer(keys), index, timestamp)
+    }
+
     fn double_sign_evidence(
         keys: &crate::crypto::primitives::ValidatorKeys,
         index: u64,
     ) -> SlashingEvidence {
+        evidence_of([1_000, 1_001].map(|at| sealed_block(keys, index, at)))
+    }
+
+    /// Two sealed blocks of `index` under the lane A key a devnet validator
+    /// registers.
+    pub(super) fn devnet_evidence(
+        keys: &crate::crypto::primitives::ValidatorKeys,
+        index: u64,
+    ) -> SlashingEvidence {
+        evidence_of([1_000, 1_001].map(|at| {
+            let signer = keys.lane_signer(45262).unwrap();
+            sealed_with(keys, signer, index, at)
+        }))
+    }
+
+    fn evidence_of([first, second]: [Block; 2]) -> SlashingEvidence {
         use crate::core::block::BlockHeader;
 
-        let producer = Address::from(keys.sig_key.public_key_bytes());
-        let mut b1 = Block::new(index, "prev".into(), vec![]);
-        b1.producer = Some(producer);
-        b1.hash = b1.calculate_hash();
-        let sig1 = keys.sig_key.sign(&b1.calculate_hash_bytes()).to_vec();
-        let mut b2 = Block::new(index, "prev".into(), vec![]);
-        b2.timestamp += 1;
-        b2.producer = Some(producer);
-        b2.hash = b2.calculate_hash();
-        let sig2 = keys.sig_key.sign(&b2.calculate_hash_bytes()).to_vec();
         SlashingEvidence::new(
-            BlockHeader::from_block(&b1),
-            BlockHeader::from_block(&b2),
-            sig1,
-            sig2,
+            BlockHeader::from_block(&first),
+            BlockHeader::from_block(&second),
+            first.signature.unwrap(),
+            second.signature.unwrap(),
         )
+    }
+
+    /// The pool holds one proof per producer. A rival block without a good
+    /// seal, whoever made it, does not take that place, and a chain that
+    /// closed Ed25519 still finds an equivocation.
+    #[test]
+    fn a_rival_counts_when_its_producer_sealed_it() {
+        let engine = Arc::new(crate::consensus::PoSEngine::new(
+            crate::consensus::pos::PoSConfig::default(),
+            None,
+        ));
+        let mut bc = Blockchain::new(engine, None, 45262, None);
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let offender = seat_with_lane_key(&mut bc.state, &keys, 2000);
+        let committed = sealed_block(&keys, 10, 1_000);
+        bc.consensus.record_block(&committed, None).unwrap();
+
+        let mut forged = sealed_block(&keys, 10, 1_001);
+        forged.seal[0] ^= 0xFF;
+        bc.observe_rival(&forged);
+        forged.seal.clear();
+        bc.observe_rival(&forged);
+        assert!(bc.drain_local_slashing_evidence().is_empty());
+
+        let mut rival = sealed_block(&keys, 10, 1_002);
+        rival.signature = None;
+        bc.observe_rival(&rival);
+        let pool = bc.drain_local_slashing_evidence();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].header1.producer, Some(offender));
+        assert_eq!(pool[0].header2.hash, rival.hash);
+    }
+
+    /// A block on another parent than the tip is refused, and it is still one
+    /// half of a proof: its producer may have sealed a second one.
+    #[test]
+    fn refused_blocks_of_one_height_prove_a_double_sign() {
+        let engine = Arc::new(crate::consensus::PoSEngine::new(
+            crate::consensus::pos::PoSConfig::default(),
+            None,
+        ));
+        let mut bc = Blockchain::new(engine, None, 45262, None);
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let offender = seat_with_lane_key(&mut bc.state, &keys, 2000);
+        let height = bc.chain.len() as u64;
+        for at in [1_000, 1_001] {
+            assert!(bc.drain_local_slashing_evidence().is_empty());
+            let refused = bc.validate_and_add_block(sealed_block(&keys, height, at));
+            assert!(refused.is_err());
+        }
+        let pool = bc.drain_local_slashing_evidence();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].header1.producer, Some(offender));
+        assert_eq!(bc.chain.len() as u64, height);
+    }
+
+    /// A suspended validator that asks for its seat gets it, and has the time
+    /// to sign something. The block that brings it back closes an epoch it was
+    /// away in, and that alone used to suspend it again, every time.
+    #[test]
+    fn a_resumed_validator_keeps_its_seat_while_it_can_come_back() {
+        const EPOCH: u64 = 10;
+        // The grace of `registry::liveness`, stated here so that a change of it
+        // shows up as a failure of this test.
+        const RESUME_GRACE_EPOCHS: u64 = 4;
+        for comes_back in [true, false] {
+            let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+            let mut state = AccountState::new();
+            let who = seat_with_lane_key(&mut state, &keys, 2_000_000_000);
+            let seat = state.validators.get_mut(&who).unwrap();
+            let bls = keys.bls_key.as_ref().unwrap();
+            seat.bls_public_key = bls.public_key.clone();
+            seat.pop_signature = bls.generate_pop(45262, &who);
+            seat.lane_key = keys.lane_key_bytes(45262).unwrap();
+            let limit = state.registry.params().liveness_max_missed_epochs;
+            let close = |state: &mut AccountState, epoch: u64, producer: Option<Address>| {
+                let mut block = Block::new(epoch * EPOCH, "parent".into(), vec![]);
+                block.chain_id = 45262;
+                block.producer = producer;
+                Blockchain::apply_system_effects(state, &block);
+                Blockchain::apply_epoch_close_liveness(state, &block, &[]);
+                (
+                    state.validators[&who].active,
+                    state.liveness.is_suspended(&who),
+                )
+            };
+            for epoch in 1..limit {
+                assert_eq!(close(&mut state, epoch, None), (true, false));
+            }
+            assert_eq!(close(&mut state, limit, None), (false, true));
+            state.liveness.request_resume(&who, state.epoch_index);
+            for epoch in 1..RESUME_GRACE_EPOCHS {
+                let seated = close(&mut state, limit + epoch, None);
+                assert_eq!(
+                    seated,
+                    (true, false),
+                    "epoch close {epoch} after the request"
+                );
+            }
+            let last = close(
+                &mut state,
+                limit + RESUME_GRACE_EPOCHS,
+                comes_back.then_some(who),
+            );
+            assert_eq!(last, (comes_back, !comes_back));
+            let missed = state.liveness.missed_count(&who);
+            assert_eq!(missed, if comes_back { 0 } else { limit });
+        }
+    }
+
+    /// The profile names the last block of a validator, whoever applied it.
+    #[test]
+    fn a_block_is_its_producers_last_one() {
+        let mut state = AccountState::new();
+        let [first, second] = [1u8, 2].map(|seed| Address::from([seed; 32]));
+        for validator in [first, second] {
+            state.add_validator(validator, 1_000);
+        }
+        for (height, producer) in [(1, first), (2, second), (3, first)] {
+            let mut block = Block::new(height, "parent".into(), vec![]);
+            block.producer = Some(producer);
+            Blockchain::apply_system_effects(&mut state, &block);
+        }
+        let last = |validator| {
+            crate::registry::validator_profile::validator_profile(&state, validator).unwrap()
+                ["lastProposedBlock"]
+                .as_u64()
+        };
+        assert_eq!(last(&first), Some(3));
+        assert_eq!(last(&second), Some(2));
     }
 
     #[test]
@@ -11698,15 +13870,24 @@ mod tests {
     #[test]
     fn a_block_with_unverifiable_evidence_is_refused_by_every_engine() {
         let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let mut state = AccountState::new();
+        seat_with_lane_key(&mut state, &keys, 2000);
         let mut evidence = double_sign_evidence(&keys, 10);
         let mut block = Block::new(11, "prev".into(), vec![]);
         block.slashing_evidence = Some(vec![evidence.clone()]);
         assert!(Blockchain::check_block_slashing_evidence(&block).is_ok());
+        assert!(Blockchain::check_block_evidence_seals(&block, &state).is_ok());
 
-        evidence.signature1[0] ^= 0xFF;
+        evidence.header1.seal[0] ^= 0xFF;
+        block.slashing_evidence = Some(vec![evidence.clone()]);
+        let err = Blockchain::check_block_evidence_seals(&block, &state)
+            .expect_err("a forged seal must be refused");
+        assert!(err.contains("is not proven by two seals"), "{err}");
+
+        evidence.header1.seal.clear();
         block.slashing_evidence = Some(vec![evidence]);
         let err = Blockchain::check_block_slashing_evidence(&block)
-            .expect_err("a forged signature must be refused");
+            .expect_err("a block without a seal proves nothing");
         assert!(err.contains("Invalid slashing evidence"), "{err}");
     }
 
@@ -11736,8 +13917,9 @@ mod tests {
         assert!(state.get_validator(&producer).unwrap().slashed);
     }
 
-    /// Evidence from a key that is not a validator is refused, and
-    /// the pool has an upper bound.
+    /// Evidence against a key that is no validator here is left alone, and
+    /// the pool has an upper bound. Neither is held against the peer that
+    /// relayed the evidence.
     #[test]
     fn slashing_evidence_pool_needs_a_validator_and_is_bounded() {
         let mut bc = Blockchain::new(
@@ -11746,52 +13928,74 @@ mod tests {
             45262,
             None,
         );
-        let outsider = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-        assert!(bc
-            .submit_slashing_evidence(double_sign_evidence(&outsider, 10))
-            .is_err());
+        let new_keys = || crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let outsider = new_keys();
+        assert_eq!(
+            bc.submit_slashing_evidence(double_sign_evidence(&outsider, 10)),
+            Ok(false)
+        );
         assert!(bc.pending_slashing_evidence.is_empty());
 
-        let insider = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
-        let insider_addr = Address::from(insider.sig_key.public_key_bytes());
-        bc.state.add_validator(insider_addr, 2000);
-        for height in 0..MAX_PENDING_SLASHING_EVIDENCE as u64 {
-            bc.submit_slashing_evidence(double_sign_evidence(&insider, 10 + height))
-                .unwrap();
+        for _ in 0..=MAX_PENDING_SLASHING_EVIDENCE {
+            let offender = new_keys();
+            seat_with_lane_key(&mut bc.state, &offender, 2000);
+            let room = bc.pending_slashing_evidence.len() < MAX_PENDING_SLASHING_EVIDENCE;
+            assert_eq!(
+                bc.submit_slashing_evidence(double_sign_evidence(&offender, 10)),
+                Ok(room)
+            );
         }
         assert_eq!(
             bc.pending_slashing_evidence.len(),
             MAX_PENDING_SLASHING_EVIDENCE
         );
-        assert!(bc
-            .submit_slashing_evidence(double_sign_evidence(&insider, 1000))
-            .is_err());
     }
 
-    /// An invalid vote that names a far future epoch must not move
-    /// the tracker epoch, or the spam guard is closed for good.
+    /// One equivocating validator takes one place in the pool, however many
+    /// rival blocks it signed, and none once it is slashed. Evidence that does
+    /// not verify is still an error.
     #[test]
-    fn invalid_vote_with_a_far_future_epoch_is_not_counted() {
+    fn one_equivocator_cannot_fill_the_evidence_pool() {
         let mut bc = Blockchain::new(
             Arc::new(crate::consensus::pow::PoWEngine::new(0)),
             None,
             45262,
             None,
         );
-        let victim = Address::from([3u8; 32]);
-        bc.note_invalid_vote(u64::MAX, victim);
-        assert_eq!(bc.local_invalid_votes.current_epoch(), 0);
-        assert_eq!(bc.local_invalid_votes.invalid_count(&victim), 0);
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let offender = seat_with_lane_key(&mut bc.state, &keys, 2000);
 
-        bc.note_invalid_vote(0, victim);
-        assert_eq!(bc.local_invalid_votes.invalid_count(&victim), 1);
+        let mut forged = double_sign_evidence(&keys, 9);
+        forged.header2.seal[0] ^= 0xFF;
+        assert!(bc.submit_slashing_evidence(forged).is_err());
+        let mut foreign = double_sign_evidence(&keys, 9);
+        foreign.header2.chain_id += 1;
+        assert!(bc.submit_slashing_evidence(foreign).is_err());
+
+        let first = double_sign_evidence(&keys, 10);
+        assert_eq!(bc.submit_slashing_evidence(first.clone()), Ok(true));
+        for height in 10..20 {
+            assert_eq!(
+                bc.submit_slashing_evidence(double_sign_evidence(&keys, height)),
+                Ok(false)
+            );
+        }
+        assert_eq!(bc.pending_slashing_evidence, [first]);
+
+        bc.pending_slashing_evidence.clear();
+        bc.state.slash_validator(&offender, 100_000, "test");
+        assert_eq!(
+            bc.submit_slashing_evidence(double_sign_evidence(&keys, 30)),
+            Ok(false)
+        );
+        assert!(bc.pending_slashing_evidence.is_empty());
     }
 
     /// A parent hash mismatch freezes the domain, and the
     /// freeze is consensus state: the state root commits it.
     #[test]
     fn parent_hash_mismatch_freeze_is_consensus_state() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainStatus};
 
         let mut bc = Blockchain::new(
@@ -11834,7 +14038,7 @@ mod tests {
     /// external root anchor to that commitment's state root.
     #[test]
     fn resubmitted_old_commitment_does_not_rewind_the_anchor() {
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::ConsensusKind;
 
         let mut bc = Blockchain::new(
@@ -11926,80 +14130,6 @@ mod tests {
         assert_eq!(bc.chain.len(), 1);
         assert_eq!(bc.state.get_balance(&marker), 0);
         assert_eq!(bc.finalized_height, 0);
-    }
-
-    /// A relay whose fee or mint step fails after the ledger step
-    /// must not stay consumed. The supply cap refuses the mint here.
-    #[test]
-    fn failed_relay_mint_restores_the_relayer_ledger() {
-        use crate::cross_domain::event_tree::DomainEventTree;
-        use crate::domain::plugin::default_domain;
-        use crate::domain::ConsensusKind;
-
-        let mut bc = Blockchain::new(
-            Arc::new(crate::consensus::pow::PoWEngine::new(0)),
-            None,
-            45262,
-            None,
-        );
-        let mut domains = Vec::new();
-        for id in [1u32, 2u32] {
-            let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
-            d.bridge_enabled = true;
-            domains.push(d.clone());
-            bc.register_consensus_domain(d).unwrap();
-        }
-        let asset_id = crate::cross_domain::AssetId(crate::core::hash::hash_fields_bytes(&[b"A"]));
-        bc.register_bridge_asset(asset_id, 1).unwrap();
-        let owner = Address::from([0xAA; 32]);
-        let recipient = Address::from([0xBB; 32]);
-        let relayer = Address::from([0xCC; 32]);
-        bc.state.add_balance(&relayer, 100_000_000);
-        let epoch = bc.state.epoch_index;
-        bc.state
-            .registry
-            .register_relayer(relayer, 50_000_000, epoch)
-            .unwrap();
-        bc.state.add_balance(&owner, 1000);
-        let (_transfer, lock_event) = bc
-            .lock_bridge_transfer(1, 2, 10, 0, asset_id, owner, recipient, 100, 1000)
-            .unwrap();
-        let message = lock_event.message.clone().unwrap();
-        let message_id = message.message_id;
-        bc.enqueue_bridge_relay(lock_event.clone(), &message);
-        let mut tree = DomainEventTree::new();
-        tree.push(lock_event);
-        let mut block = Block::new(10, bc.last_block().hash.clone(), vec![]);
-        block.state_root = "22".repeat(32);
-        block.tx_root = block.calculate_tx_root();
-        block.hash = block.calculate_hash();
-        let commitment = crate::domain::DomainCommitment::from_block(
-            &domains[0],
-            &block,
-            tree.root(),
-            [0u8; 32],
-            0,
-        )
-        .unwrap();
-        bc.submit_domain_commitment(commitment).unwrap();
-
-        // Fill the supply cap so the mint cannot fit.
-        let headroom = bc.state.supply_capacity_remaining();
-        bc.state.get_or_create(&recipient).balance += headroom;
-        let proof = tree.proof(0).unwrap();
-        assert!(bc
-            .submit_relay_proof(message_id, relayer, &proof, 1)
-            .is_err());
-        assert!(!bc.state.settlement.relayer.is_relayed(&message_id));
-        assert_eq!(bc.pending_relay_count(), 1);
-        assert!(matches!(
-            bc.state
-                .bridge_state
-                .get_transfer(&message_id)
-                .unwrap()
-                .status,
-            crate::cross_domain::bridge::BridgeStatus::Locked { .. }
-        ));
     }
 
     /// Decode helper for the window tests.
@@ -12123,7 +14253,7 @@ mod tests {
         // A malformed hash at a checkpoint height is skipped
         // deterministically: every node holds the same string and derives
         // the same (shorter) window.
-        let mut malformed = entries.clone();
+        let mut malformed = entries;
         malformed[300].1 = String::from("not-hex");
         let window = crate::chain::finality::settlement_finality_window_from(
             malformed.iter().map(|(h, s)| (*h, s.as_str())),
@@ -12643,9 +14773,8 @@ mod tests {
 
     #[test]
     fn test_slashing_execution() {
-        use crate::consensus::pos::{PoSConfig, SlashingEvidence};
+        use crate::consensus::pos::PoSConfig;
         use crate::consensus::PoSEngine;
-        use crate::core::block::BlockHeader;
 
         let alice_keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
         let alice_key = alice_keys.sig_key.clone();
@@ -12661,16 +14790,17 @@ mod tests {
         let config = PoSConfig::default();
         // Alice leads her slots with the HCLE chain of her keys, registered
         // at genesis so that it is active from the first block.
-        let hcle = || alice_keys.hcle_chain(45262).expect("hcle chain");
+        let hcle = alice_keys.hcle_chain(45262).expect("hcle chain");
+        let chains = || alice_keys.hcle_chains(45262).expect("hcle chains");
         let registration = crate::consensus::hash_chain_election::HcleRegistration::genesis(
             alice_pub.0,
-            hcle().commitment(),
-            hcle().length(),
+            hcle.commitment(),
+            hcle.length(),
         )
         .expect("genesis registration");
 
         let engine = Arc::new(
-            PoSEngine::new(config.clone(), Some(alice_keys.clone())).with_hcle_chain(hcle()),
+            PoSEngine::new(config.clone(), Some(alice_keys.clone())).with_hcle_chains(chains()),
         );
 
         let mut blockchain = Blockchain::new(engine.clone(), None, 45262, None);
@@ -12685,27 +14815,11 @@ mod tests {
             v.active = true;
         }
         blockchain.state.add_balance(&alice_pub, 100);
-
-        let mut real_b1 = Block::new(10, "prev".into(), vec![]);
-        real_b1.producer = Some(alice_pub);
-        real_b1.hash = real_b1.calculate_hash();
-        let sig1 = alice_key.sign(&real_b1.calculate_hash_bytes()).to_vec();
-        real_b1.signature = Some(sig1.clone());
-        let h1 = BlockHeader::from_block(&real_b1);
-
-        let mut real_b2 = Block::new(10, "prev".into(), vec![]);
-        real_b2.timestamp += 1;
-        real_b2.producer = Some(alice_pub);
-        real_b2.hash = real_b2.calculate_hash();
-        let sig2 = alice_key.sign(&real_b2.calculate_hash_bytes()).to_vec();
-        real_b2.signature = Some(sig2.clone());
-        let h2 = BlockHeader::from_block(&real_b2);
-
-        let evidence = SlashingEvidence::new(h1, h2, sig1, sig2);
+        seat_with_lane_key(&mut blockchain.state, &alice_keys, 2000);
 
         {
             let mut guard = engine.slashing_evidence.write().unwrap();
-            guard.push(evidence);
+            guard.push(double_sign_evidence(&alice_keys, 10));
         }
 
         let produced = blockchain
@@ -12720,7 +14834,7 @@ mod tests {
         assert_eq!(produced_block.slashing_evidence.as_ref().unwrap().len(), 1);
 
         let fresh_engine =
-            Arc::new(PoSEngine::new(config, Some(alice_keys.clone())).with_hcle_chain(hcle()));
+            Arc::new(PoSEngine::new(config, Some(alice_keys.clone())).with_hcle_chains(chains()));
         let mut blockchain2 = Blockchain::new(fresh_engine, None, 45262, None);
         blockchain2.state.validators.clear();
         blockchain2.state.add_validator(alice_pub, 2000);
@@ -12732,6 +14846,7 @@ mod tests {
             v.active = true;
         }
         blockchain2.state.add_balance(&alice_pub, 100);
+        seat_with_lane_key(&mut blockchain2.state, &alice_keys, 2000);
         blockchain2
             .validate_and_add_block(produced_block.clone())
             .unwrap();
@@ -12965,7 +15080,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis();
-        let (collected, _) = bc.collect_block_transactions(now_ms, &previous_hash, &[], 0);
+        let collected = bc
+            .collect_block_transactions(bc.next_block_state(now_ms, &previous_hash), &[], 0)
+            .transactions;
         assert_eq!(
             collected.len(),
             1,
@@ -13211,127 +15328,119 @@ mod tests {
         assert_eq!(snapshot.block_hash, bc.chain[0].hash);
     }
 
+    /// The snapshot a start reads back is bound to this chain: its genesis, its
+    /// block and the state root that block committed. A genesis header without
+    /// a state root still binds it, to the state the genesis file builds.
     #[test]
-    fn test_apply_snapshot_rejects_wrong_chain_id() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let mut bc = Blockchain::new(consensus, None, 45262, None);
-        let snapshot = crate::chain::snapshot::StateSnapshot::from_state(
-            0,
-            bc.chain[0].hash.clone(),
-            42,
-            &bc.state,
-            0,
-            bc.chain[0].hash.clone(),
-        );
-
-        let result = bc.apply_state_snapshot(snapshot);
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("chain_id"));
-    }
-
-    #[test]
-    fn test_apply_snapshot_rejects_unknown_block_hash() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let mut bc = Blockchain::new(consensus, None, 45262, None);
-        let snapshot = crate::chain::snapshot::StateSnapshot::from_state(
-            0,
-            "bad_hash".to_string(),
+    fn a_startup_snapshot_of_another_state_block_or_genesis_is_refused() {
+        let funded = Address::from([7u8; 32]);
+        let genesis = GenesisConfig::new(45262).with_allocation(funded, 250);
+        let mut bc = Blockchain::new_with_genesis(
+            Arc::new(PoWEngine::new(0)),
+            None,
             45262,
-            &bc.state,
-            0,
-            bc.chain[0].hash.clone(),
-        );
-
-        let result = bc.apply_state_snapshot(snapshot);
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("block hash"));
-    }
-
-    #[test]
-    fn mainnet_startup_snapshot_requires_signed_v2_manifest() {
-        let chain_id = crate::core::chain_config::Network::Mainnet
-            .chain_id()
-            .value();
-        let state = crate::core::account::AccountState::new();
-        let params = crate::chain::snapshot::StateSnapshotV2Params {
-            height: 0,
-            block_hash: "0".repeat(64),
-            genesis_hash: "0".repeat(64),
-            chain_id,
-            finalized_height: 0,
-            finalized_hash: "0".repeat(64),
-            finality_certificates: vec![],
-        };
-        let snapshot = crate::chain::snapshot::StateSnapshotV2::from_state(&state, params);
-        assert!(Blockchain::require_signed_startup_snapshot(chain_id, &snapshot, &[]).is_err());
-    }
-
-    #[test]
-    fn mainnet_startup_snapshot_rejects_untrusted_signer() {
-        let chain_id = crate::core::chain_config::Network::Mainnet
-            .chain_id()
-            .value();
-        let state = crate::core::account::AccountState::new();
-        let params = crate::chain::snapshot::StateSnapshotV2Params {
-            height: 0,
-            block_hash: "0".repeat(64),
-            genesis_hash: "0".repeat(64),
-            chain_id,
-            finalized_height: 0,
-            finalized_hash: "0".repeat(64),
-            finality_certificates: vec![],
-        };
-        let mut snapshot = crate::chain::snapshot::StateSnapshotV2::from_state(&state, params);
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-        let signer = signing_key.verifying_key().to_bytes();
-        snapshot.sign_manifest(&signing_key, signer);
-        let trusted_other = [[8u8; 32]];
-
-        let err = Blockchain::require_signed_startup_snapshot(chain_id, &snapshot, &trusted_other)
-            .expect_err("untrusted signer must fail");
-        assert!(err.contains("not in trust list"), "got: {err}");
-    }
-
-    #[test]
-    fn mainnet_apply_state_snapshot_rejects_unsigned_remote_v2() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let mut bc = Blockchain::new(
-            consensus,
             None,
-            crate::core::chain_config::Network::Mainnet
-                .chain_id()
-                .value(),
-            None,
+            Some(genesis),
         );
-        let snapshot = bc
-            .get_state_snapshot(0)
-            .expect("rebuild state")
-            .expect("snapshot at 0");
-        let err = bc
-            .apply_state_snapshot(snapshot)
-            .expect_err("mainnet remote snapshot must require signed V2 manifest");
-        assert!(err.contains("signed V2"), "got: {err}");
+        bc.chain[0].state_root.clear();
+        let hash = bc.chain[0].hash.clone();
+        let snapshot = |state: &AccountState, block_hash: &str, genesis_hash: &str| {
+            crate::chain::snapshot::StateSnapshotV2::from_state(
+                state,
+                crate::chain::snapshot::StateSnapshotV2Params {
+                    height: 0,
+                    block_hash: block_hash.to_string(),
+                    genesis_hash: genesis_hash.to_string(),
+                    chain_id: 45262,
+                    finalized_height: 0,
+                    finalized_hash: hash.clone(),
+                    finality_certificates: vec![],
+                },
+            )
+        };
+        let read = |snapshot: &crate::chain::snapshot::StateSnapshotV2| {
+            Blockchain::validate_startup_v2_snapshot(
+                45262,
+                snapshot,
+                &bc.chain,
+                &bc.genesis_config,
+                bc.consensus.domain_kind(),
+            )
+        };
+
+        let state = bc.genesis_config.build_state();
+        let restored = read(&snapshot(&state, &hash, &hash)).expect("the state of this chain");
+        assert_eq!(restored.get_balance(&funded), 250);
+
+        let mut richer = state.clone();
+        richer.add_balance(&Address::from([0xee; 32]), 9_999);
+        let other = "ff".repeat(32);
+        for (forged, reason) in [
+            (snapshot(&richer, &hash, &hash), "state root mismatch"),
+            (snapshot(&state, &other, &hash), "block hash mismatch"),
+            (snapshot(&state, &hash, &other), "genesis hash mismatch"),
+        ] {
+            let refused = read(&forged).map(drop).expect_err(reason);
+            assert!(refused.contains(reason), "{refused}");
+        }
     }
 
+    /// Whoever edits the admission records in a snapshot file and seals it
+    /// again opens nothing: the block committed the state root of the true
+    /// records, and the derived set is not read from the file at all.
     #[test]
-    fn test_apply_snapshot_accepts_local_verified_snapshot() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let restored_account = Address::from([7u8; 32]);
-        let genesis = GenesisConfig::new(45262).with_allocation(restored_account, 250);
-        let mut bc = Blockchain::new_with_genesis(consensus, None, 45262, None, Some(genesis));
-        let snapshot = bc
-            .get_state_snapshot(0)
-            .expect("rebuild state")
-            .expect("snapshot at 0");
-        bc.state.add_balance(&Address::from([9u8; 32]), 500);
+    fn a_startup_snapshot_with_edited_admissions_is_refused() {
+        const BANK: DomainId = 0;
+        let [admin, member, stranger] = [1u8, 2, 3].map(|byte| Address::from([byte; 32]));
+        let records = |horizon| {
+            let mut state = AccountState::new();
+            state.poa_onboarding.add_admin(BANK, admin);
+            state
+                .poa_onboarding
+                .submit_application(BANK, member, [9; 32], 0)
+                .unwrap();
+            state
+                .poa_onboarding
+                .approve(BANK, admin, member, 0, horizon)
+                .unwrap();
+            state
+        };
+        let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        bc.chain[0].state_root = records(10).calculate_state_root();
+        let hash = bc.chain[0].hash.clone();
+        let read = |state: &AccountState| {
+            let snapshot = crate::chain::snapshot::StateSnapshotV2::from_state(
+                state,
+                crate::chain::snapshot::StateSnapshotV2Params {
+                    height: 0,
+                    block_hash: hash.clone(),
+                    genesis_hash: hash.clone(),
+                    chain_id: 45262,
+                    finalized_height: 0,
+                    finalized_hash: hash.clone(),
+                    finality_certificates: vec![],
+                },
+            );
+            assert!(snapshot.verify(), "the file is sealed again");
+            Blockchain::validate_startup_v2_snapshot(
+                45262,
+                &snapshot,
+                &bc.chain,
+                &bc.genesis_config,
+                bc.consensus.domain_kind(),
+            )
+        };
+        let mut widened = records(10);
+        widened.poa_admitted.insert(BANK, [stranger].into());
+        let restored = read(&widened).expect("the records are the true ones");
+        assert_eq!(restored.poa_admitted_addresses(BANK), [member].into());
 
-        bc.apply_state_snapshot(snapshot).unwrap();
-
-        assert_eq!(bc.state.get_balance(&Address::from([9u8; 32])), 0);
-        assert_eq!(bc.state.dirty_account_count(), 1);
-        assert_eq!(bc.state.get_balance(&restored_account), 250);
+        let mut seated = records(10);
+        seated.poa_onboarding.add_admin(BANK, stranger);
+        for edited in [seated, records(1_000)] {
+            let refused = read(&edited).map(drop).expect_err("edited records");
+            assert!(refused.contains("state root mismatch"), "{refused}");
+        }
     }
 
     /// The round is a function of the finalized height alone, so every node
@@ -13359,8 +15468,8 @@ mod tests {
 
         // If a reorg stalls `lowest` (`interval * 2`), once the chain advances
         // past `lowest + FINALITY_VOTE_DEPTH + stall_window`, every node steps
-        // deterministically to `interval * 3` so honest validators can sign a
-        // fresh height without equivocating.
+        // to the same later checkpoint, so honest validators can sign a fresh
+        // height without equivocating.
         let stall_tip =
             (interval * 2) + Blockchain::FINALITY_VOTE_DEPTH + interval.max(8) + interval;
         while (bc.chain.len().saturating_sub(1) as u64) < stall_tip {
@@ -13373,6 +15482,37 @@ mod tests {
             bc.next_finality_checkpoint() > interval * 2,
             "stalled checkpoint must deterministically step forward once past the stall window"
         );
+    }
+
+    /// While finality stands, the round stays within reach of the tip: each
+    /// member keeps the signatures of a few checkpoints and no more, and a
+    /// round on one far below finds nobody who can still sign it.
+    #[test]
+    fn a_standing_round_follows_the_tip() {
+        use crate::core::chain_config::finality_checkpoint_interval_for_chain_id as interval_of;
+        for chain_id in [45260, 45261, 45262] {
+            let interval = interval_of(chain_id);
+            let window = interval.max(8);
+            for finalized in [0, interval, 7 * interval, 7 * interval + 1] {
+                let lowest = (finalized / interval + 1) * interval;
+                let mut last = lowest;
+                let mut since = lowest + Blockchain::FINALITY_VOTE_DEPTH;
+                for tip in finalized..finalized + 5_000 {
+                    let voted = Blockchain::voted_checkpoint(finalized, tip, interval);
+                    assert!(voted.is_multiple_of(interval));
+                    if voted != last {
+                        // A step comes after a whole window, goes up, and
+                        // names a checkpoint that is deep enough at once.
+                        assert_eq!(tip - since, window, "tip {tip}");
+                        assert!(voted > last);
+                        assert!(voted + Blockchain::FINALITY_VOTE_DEPTH <= tip);
+                        (last, since) = (voted, tip);
+                    }
+                    let reach = Blockchain::FINALITY_VOTE_DEPTH + window + interval;
+                    assert!(voted + reach > tip, "round {voted} at tip {tip}");
+                }
+            }
+        }
     }
 
     /// Sequential finality: a validator signs for `h_{j+1}`
@@ -13487,7 +15627,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_snapshot_rejects_tampered_height_zero_state_and_wrong_genesis_hash() {
+    fn a_checkpoint_on_the_chain_opens_its_vote_round() {
         let consensus = Arc::new(PoWEngine::new(0));
         let mut bc = Blockchain::new(consensus, None, 45262, None);
         let cp_height = crate::core::chain_config::finality_checkpoint_interval_for_chain_id(45262);
@@ -13509,55 +15649,6 @@ mod tests {
         assert_eq!(agg.checkpoint_hash, cp_hash);
         assert!(!agg.prevote_quorum_reached);
         assert!(!agg.precommit_quorum_reached);
-    }
-
-    #[test]
-    fn apply_snapshot_rejects_tampered_height_zero_state_and_wrong_genesis_hash_v2() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let restored_account = Address::from([7u8; 32]);
-        let genesis = GenesisConfig::new(45262).with_allocation(restored_account, 250);
-        let mut bc = Blockchain::new_with_genesis(consensus, None, 45262, None, Some(genesis));
-        // Even if a legacy genesis header in memory lacked an explicit state_root,
-        // restoring a snapshot must still bind to the canonical genesis state.
-        bc.chain[0].state_root.clear();
-        let genesis_hash = bc.chain[0].hash.clone();
-
-        let mut forged_state = bc.state.clone();
-        forged_state.add_balance(&Address::from([0xee; 32]), 9_999);
-        let forged_v1 = crate::chain::snapshot::StateSnapshot::from_state(
-            0,
-            genesis_hash.clone(),
-            45262,
-            &forged_state,
-            0,
-            genesis_hash.clone(),
-        );
-        let err = bc
-            .apply_state_snapshot(forged_v1)
-            .expect_err("forged height-0 V1 snapshot must fail state root check");
-        assert!(err.contains("state root mismatch"), "got: {err}");
-
-        let wrong_genesis_v2 = crate::chain::snapshot::StateSnapshotV2::from_state(
-            &bc.state,
-            crate::chain::snapshot::StateSnapshotV2Params {
-                height: 0,
-                block_hash: genesis_hash.clone(),
-                genesis_hash: "ff".repeat(32),
-                chain_id: 45262,
-                finalized_height: 0,
-                finalized_hash: genesis_hash,
-                finality_certificates: vec![],
-            },
-        );
-        let mut carrier = bc
-            .get_state_snapshot(0)
-            .expect("rebuild state")
-            .expect("snapshot at 0");
-        carrier.snapshot_hash = format!("__v2__{}", hex::encode(wrong_genesis_v2.to_bytes()));
-        let err = bc
-            .apply_state_snapshot(carrier)
-            .expect_err("V2 snapshot with mismatched genesis_hash must fail");
-        assert!(err.contains("genesis hash mismatch"), "got: {err}");
     }
 
     #[test]
@@ -13591,6 +15682,7 @@ mod tests {
                 &b,
                 chain,
                 &Default::default(),
+                TransactionCheck::Full,
             )
             .unwrap();
             Blockchain::apply_block_end_roots(&mut commit_state, &b, chain, 45262);
@@ -13736,31 +15828,6 @@ mod tests {
         assert!(result
             .unwrap_err()
             .contains("No active finality aggregator"));
-    }
-
-    /// A vote naming an epoch far ahead of the chain
-    /// must not count and must not move the tracker - the boundary pinned
-    /// at the door that refuses it.
-    #[test]
-    fn a_vote_from_a_far_future_epoch_must_not_move_the_tracker() {
-        let consensus = Arc::new(PoWEngine::new(0));
-        let mut bc = Blockchain::new(consensus, None, 45262, None);
-        let voter = Address::from([1u8; 32]);
-        let before = bc.local_invalid_votes.current_epoch();
-        bc.note_invalid_vote(u64::MAX, voter);
-        assert_eq!(
-            bc.local_invalid_votes.current_epoch(),
-            before,
-            "a u64::MAX-epoch vote moved the tracker forward"
-        );
-        assert_eq!(
-            bc.local_invalid_votes.invalid_count(&voter),
-            0,
-            "the far-ahead vote was counted anyway"
-        );
-        // The current epoch still counts: the guard is a bound, not a lockout.
-        bc.note_invalid_vote(bc.state.epoch_index, voter);
-        assert_eq!(bc.local_invalid_votes.invalid_count(&voter), 1);
     }
 
     #[test]
@@ -13979,7 +16046,7 @@ mod tests {
                 chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
                 epoch,
                 checkpoint_height,
-                checkpoint_hash: checkpoint_hash.clone(),
+                checkpoint_hash,
                 voter_id,
                 sig_bls: vec![],
                 auth_sig: Vec::new(),
@@ -14276,7 +16343,7 @@ fn slashing_ratios_come_from_registry_params_not_hardcoded() {
     // (apply_system_effects -> state.apply_slashing with the
     // Configured DoubleSign ratio).
     let alice_keys = ValidatorKeys::generate().unwrap();
-    let alice_key = alice_keys.sig_key.clone();
+    let alice_key = alice_keys.sig_key;
     let alice_pub = Address::from(alice_key.public_key_bytes());
     blockchain.state.add_validator(alice_pub, 10_000);
 
@@ -14475,22 +16542,15 @@ mod bond_and_reorg_tests {
         (left, right)
     }
 
-    /// A replay asked to start at the configured genesis is refused before it
-    /// touches a block: `try_reorg` never asks for it, and a fresh state is
-    /// not the genesis state, so the only honest answer is no.
+    /// A candidate that starts at the genesis is refused before a block of it
+    /// is touched, better or not.
     #[test]
-    fn reorg_replay_refuses_to_start_at_the_configured_genesis() {
-        let (left, right) = build_divergent_pow_chains();
+    fn a_reorg_refuses_to_start_at_the_configured_genesis() {
+        let (mut left, right) = build_divergent_pow_chains();
         let chain_before = left.chain.clone();
-        let mut seen = 0usize;
-        let error = left
-            .replay_reorg_blocks(&right.chain, 0, |_, _| {
-                seen += 1;
-                Ok(())
-            })
-            .unwrap_err();
+        assert!(left.prefers_fork(0, &right.chain));
+        let error = left.reorg_at(0, right.chain).unwrap_err();
         assert!(error.contains("configured genesis"), "unexpected: {error}");
-        assert_eq!(seen, 0);
         assert_eq!(left.chain, chain_before);
     }
 
@@ -14569,34 +16629,182 @@ mod bond_and_reorg_tests {
         assert!(error.contains("at or below finalized height"));
     }
 
-    /// The persistence replay of a reorg runs before anything changes.
-    /// A block with a wrong state root is refused and the callback never sees it.
+    /// The persistence replay of a reorg runs before anything changes. It ends
+    /// in the state the last block committed, and a block with a wrong state
+    /// root is refused.
     #[test]
     fn reorg_replay_refuses_a_wrong_state_root_without_touching_the_chain() {
         let (left, right) = build_divergent_pow_chains();
         let fork_point = left.find_fork_point(&right.chain).unwrap();
-        let mut calls = 0usize;
-        left.replay_reorg_blocks(&right.chain, fork_point, |_, _| {
-            calls += 1;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(calls, right.chain.len() - fork_point);
+        let replay = |chain: &[Block]| {
+            let (_, base) = left.replay_base(chain, fork_point)?;
+            left.replay_candidate_chain(chain, fork_point, base)
+        };
+        let mut committed = replay(&right.chain).unwrap();
+        assert_eq!(
+            committed.state.calculate_state_root(),
+            right.chain.last().unwrap().state_root
+        );
 
-        let mut tampered = right.chain.clone();
+        let mut tampered = right.chain;
         let last = tampered.len() - 1;
         tampered[last].state_root = "00".repeat(32);
+        tampered[last].hash = tampered[last].calculate_hash();
         let chain_before = left.chain.clone();
-        let mut seen = 0usize;
-        let error = left
-            .replay_reorg_blocks(&tampered, fork_point, |_, _| {
-                seen += 1;
-                Ok(())
-            })
-            .unwrap_err();
+        let error = replay(&tampered).map(drop).unwrap_err();
         assert!(error.contains("state root mismatch"), "unexpected: {error}");
-        assert_eq!(seen, last - fork_point);
         assert_eq!(left.chain, chain_before);
+    }
+
+    /// Two chains that share three blocks. The left one is stored at `path`,
+    /// the right one is longer and wins the fork choice.
+    fn stored_divergent_chains(path: &str) -> (Blockchain, Blockchain) {
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+
+        let storage = Storage::new(path).unwrap();
+        let mut left = Blockchain::new(Arc::new(PoWEngine::new(0)), Some(storage), 45262, None);
+        let mut right = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        for _ in 0..3 {
+            left.produce_block(Address::from([1u8; 32])).unwrap();
+            right.produce_block(Address::from([1u8; 32])).unwrap();
+        }
+        for _ in 0..2 {
+            left.produce_block(Address::from([2u8; 32])).unwrap();
+        }
+        for _ in 0..3 {
+            right.produce_block(Address::from([3u8; 32])).unwrap();
+        }
+        (left, right)
+    }
+
+    /// An operator is warned of deep reorgs by two counters: how many there
+    /// were and how many blocks they replaced. A refused one counts nothing.
+    #[test]
+    fn a_reorg_and_its_depth_are_counted() {
+        let metrics = std::sync::Arc::new(crate::core::metrics::Metrics::new().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reorg.db");
+        let (left, right) = stored_divergent_chains(path.to_str().unwrap());
+        let mut left = left.with_metrics(metrics.clone());
+        let counted = || {
+            (
+                metrics.reorgs_total.get(),
+                metrics.reorged_blocks_total.get(),
+            )
+        };
+        assert!(!left.try_reorg(left.chain.clone()).unwrap_or(false));
+        assert_eq!(counted(), (0, 0));
+        assert!(left.try_reorg(right.chain.clone()).unwrap());
+        assert_eq!(counted(), (1, 2));
+    }
+
+    /// A reorg replaces the stored suffix in one write: a restart finds the
+    /// new chain, the new tip and the same state.
+    #[test]
+    fn a_stored_reorg_survives_a_restart_with_the_same_state() {
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reorg.db");
+        let path = path.to_str().unwrap();
+        let (mut left, right) = stored_divergent_chains(path);
+        let orphaned = left.chain.last().unwrap().hash.clone();
+
+        assert!(left.try_reorg(right.chain.clone()).unwrap());
+        let store = left.storage.as_ref().unwrap();
+        assert!(
+            store.get_block(&orphaned).unwrap().is_none(),
+            "the block that left the chain left the store"
+        );
+        assert!(store.check_integrity().unwrap().is_empty());
+        let root = left.chain.last().unwrap().state_root.clone();
+        drop(left);
+
+        let mut reopened = Blockchain::new(
+            Arc::new(PoWEngine::new(0)),
+            Some(Storage::new(path).unwrap()),
+            45262,
+            None,
+        );
+        assert_eq!(reopened.chain, right.chain);
+        assert_eq!(reopened.state.calculate_state_root(), root);
+        assert!(reopened.produce_block(Address::from([4u8; 32])).is_some());
+    }
+
+    /// A reorg whose write fails is refused before anything in memory moves.
+    #[test]
+    fn a_reorg_the_store_refuses_leaves_the_chain_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refused.db");
+        let (mut left, right) = stored_divergent_chains(path.to_str().unwrap());
+        // The removal of the orphaned rows reads this one first.
+        let row = format!("HEIGHT:{}", left.chain.len() - 1);
+        left.storage
+            .as_ref()
+            .unwrap()
+            .db()
+            .insert(row.as_bytes(), &[0xFFu8, 0xFE][..])
+            .unwrap();
+        let chain_before = left.chain.clone();
+        let root_before = left.state.calculate_state_root();
+
+        let error = left.try_reorg(right.chain).unwrap_err();
+        assert!(
+            error.contains("Failed to store the reorg"),
+            "unexpected: {error}"
+        );
+        assert_eq!(left.chain, chain_before);
+        assert_eq!(left.state.calculate_state_root(), root_before);
+    }
+
+    /// The store names a tip whose record is gone. Starting over would write a
+    /// new genesis on top of the blocks that are left.
+    #[test]
+    fn a_start_refuses_a_store_that_lost_its_tip_record() {
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lost.db");
+        let path = path.to_str().unwrap();
+        let (left, _) = stored_divergent_chains(path);
+        let tip = left.chain.last().unwrap().hash.clone();
+        let store = left.storage.as_ref().unwrap();
+        store.db().remove(tip.as_bytes()).unwrap();
+        store.db().flush().unwrap();
+        drop(left);
+
+        let store = Storage::new(path).unwrap();
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Blockchain::new(Arc::new(PoWEngine::new(0)), Some(store), 45262, None)
+        }));
+        let Err(refusal) = started else {
+            panic!("a store that lost its tip record must not start");
+        };
+        let message = refusal
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| refusal.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default();
+        assert!(
+            message.contains("The stored chain cannot be read"),
+            "unexpected refusal: {message}"
+        );
+    }
+
+    /// The state a replay ends in has to be the one the tip committed.
+    #[test]
+    fn a_replay_that_ends_in_another_state_root_is_refused() {
+        let (left, _) = build_divergent_pow_chains();
+        let tip = left.chain.last().unwrap();
+        let mut state = left.state.clone();
+        assert!(Blockchain::check_replayed_tip(&mut state, tip).is_ok());
+
+        state.get_or_create(&Address::from([0x55; 32])).nonce = 1;
+        let error = Blockchain::check_replayed_tip(&mut state, tip).unwrap_err();
+        assert!(error.contains("does not execute the chain"), "{error}");
     }
 
     /// A reorg must keep the validator sets of the epochs it did not
@@ -14628,6 +16836,52 @@ mod bond_and_reorg_tests {
         assert!(left
             .validator_snapshots
             .contains_key(&left.state.epoch_index));
+    }
+
+    /// A reorg across a checkpoint height holds the subject of the adopted
+    /// block there, and drops the round opened over the abandoned one. Before,
+    /// the abandoned subject stayed: every honest attestation of the
+    /// checkpoint was refused as another subject and the node never gathered
+    /// that certificate.
+    #[test]
+    fn a_reorg_across_a_checkpoint_holds_the_adopted_subject() {
+        use crate::consensus::ldf::aggregate::LdfRound;
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let checkpoint =
+            crate::core::chain_config::finality_checkpoint_interval_for_chain_id(chain_id);
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().join("left.db").to_str().unwrap()).unwrap();
+        let mut left = Blockchain::new(Arc::new(PoWEngine::new(0)), Some(storage), chain_id, None);
+        let mut right = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
+        let common_producer = Address::from([1u8; 32]);
+        for _ in 1..checkpoint {
+            left.produce_block(common_producer).unwrap();
+            right.produce_block(common_producer).unwrap();
+        }
+        left.produce_block(Address::from([2u8; 32])).unwrap();
+        for _ in 0..2 {
+            right.produce_block(Address::from([3u8; 32])).unwrap();
+        }
+        let abandoned = left.ldf_subjects.get(&checkpoint).cloned().unwrap();
+        let adopted = right.ldf_subjects.get(&checkpoint).cloned().unwrap();
+        assert_ne!(abandoned.digest(), adopted.digest());
+        left.ldf_rounds.insert(checkpoint, LdfRound::new(abandoned));
+        let earlier = left
+            .ldf_subjects
+            .range(..checkpoint)
+            .last()
+            .map(|(h, s)| (*h, s.clone()));
+
+        assert!(left.try_reorg(right.chain.clone()).unwrap());
+
+        assert_eq!(left.ldf_subjects.get(&checkpoint), Some(&adopted));
+        assert!(!left.ldf_rounds.contains_key(&checkpoint));
+        if let Some((height, subject)) = earlier {
+            assert_eq!(left.ldf_subjects.get(&height), Some(&subject));
+        }
     }
 
     /// A reorg returns the transactions of the orphaned blocks to the
@@ -14679,6 +16933,111 @@ mod bond_and_reorg_tests {
         }
         assert!(left.try_reorg(right.chain).unwrap());
         assert!(left.mempool.get(&tx_hash).is_some());
+    }
+
+    /// The punishment goes with the block a reorg drops; the offence does not.
+    /// Both queues used to be emptied here, so a producer that signed two
+    /// blocks at one height was let off by the very fork it made.
+    #[test]
+    fn a_reorg_queues_the_offences_of_the_dropped_blocks_again() {
+        use crate::registry::evidence::{DoubleSignKind, SlashingProof, SlashingReport};
+
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let offender = Address::from(keys.sig_key.public_key_bytes());
+        let mut genesis = GenesisConfig::new(45262).with_validator(offender);
+        let bls = keys.bls_key.as_ref().unwrap();
+        genesis
+            .validator_consensus_keys
+            .push(crate::chain::genesis::GenesisConsensusKeys {
+                validator: offender,
+                registration: crate::core::transaction::ConsensusKeyRegistration {
+                    scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
+                    bls_public_key: bls.public_key.clone(),
+                    pop_signature: bls.generate_pop(45262, &offender),
+                    lane_key: keys.lane_key_bytes(45262).unwrap(),
+                    hcle_commitment: keys.hcle_chain(45262).unwrap().commitment(),
+                    hcle_length: crate::consensus::hash_chain_election::chain_length_for_network(
+                        45262,
+                    ),
+                },
+                peer_key: None,
+                lane_standby_key: None,
+            });
+        // Genesis seats lane A, whose keys prove the offence, beside a work
+        // lane.
+        let work = crate::consensus::ldf::sig::LaneSigner::lms(
+            budlum_budl::lms::LmsHeight::H5,
+            [0x57; 32],
+            [0x57; 16],
+        );
+        genesis
+            .work_lane
+            .push(crate::chain::genesis::GenesisWorkMember {
+                address: Address::from([0x57; 32]),
+                lane_key: hex::encode(work.key().to_bytes()),
+                hcle_commitment: hex::encode([0x58; 32]),
+                standby_key: None,
+            });
+        let node = || {
+            Blockchain::new_with_genesis(
+                Arc::new(crate::consensus::pow::PoWEngine::new(0)),
+                None,
+                45262,
+                None,
+                Some(genesis.clone()),
+            )
+        };
+        let slashed = |node: &Blockchain| node.state.get_validator(&offender).unwrap().slashed;
+        let (mut left, mut right) = (node(), node());
+        let common = left.produce_block(Address::from([1; 32])).unwrap();
+        right.validate_and_add_block(common).unwrap();
+
+        let evidence = super::tests::devnet_evidence(&keys, 1);
+        assert_eq!(left.submit_slashing_evidence(evidence.clone()), Ok(true));
+        let dropped = left.produce_block(Address::from([2; 32])).unwrap();
+        assert_eq!(dropped.slashing_evidence, Some(vec![evidence.clone()]));
+        assert!(slashed(&left) && left.pending_slashing_evidence.is_empty());
+
+        for _ in 0..2 {
+            right.produce_block(Address::from([3; 32])).unwrap();
+        }
+        assert!(left.try_reorg(right.chain.clone()).unwrap());
+        assert!(!slashed(&left));
+        assert_eq!(
+            left.pending_slashing_evidence,
+            std::slice::from_ref(&evidence)
+        );
+
+        // The next block slashes again. A node that only imports it lets go of
+        // its own copy as well, instead of putting it into its next block.
+        assert_eq!(right.submit_slashing_evidence(evidence), Ok(true));
+        let block = left.produce_block(Address::from([2; 32])).unwrap();
+        right.validate_and_add_block(block).unwrap();
+        for node in [&left, &right] {
+            assert!(slashed(node) && node.pending_slashing_evidence.is_empty());
+        }
+
+        // Reports ride the same way. One about somebody the state does not
+        // know as a validator would fail the block that carries it.
+        let report = |offender: Address| {
+            SlashingReport::consensus_double_sign(
+                offender,
+                SlashingProof::DoubleSign {
+                    height: 10,
+                    kind: DoubleSignKind::Prevote,
+                    epoch: Some(0),
+                    block_hash_1: "a".into(),
+                    block_hash_2: "b".into(),
+                    signature_1: vec![1],
+                    signature_2: vec![2],
+                },
+                None,
+            )
+        };
+        let mut orphan = Block::new(2, "prev".into(), vec![]);
+        orphan.slashing_reports = Some(vec![report(offender), report(Address([9; 32]))]);
+        left.requeue_offences(&[orphan]);
+        assert_eq!(left.pending_registry_slashing_reports, [report(offender)]);
     }
 
     #[test]
@@ -14756,58 +17115,6 @@ mod bond_and_reorg_tests {
 
         let error = left.try_reorg(candidate).unwrap_err();
         assert!(error.contains("state root mismatch"));
-    }
-
-    /// Security regression test: an externally submitted
-    /// `Unverified` report used to be promoted to `ConsensusVerified` after
-    /// checking only that two signatures verify under the offender's key.
-    /// That is not an equivocation proof: a validator signs one block per
-    /// height, so two signatures over two different hashes are ordinary
-    /// production unless both hashes belong to blocks at the same height, and
-    /// this node does not hold the rival block. Anyone could slash an
-    /// innocent validator with two signed blocks from different heights.
-    /// Promotion is disabled; the report is refused before the fee is
-    /// charged, so the fee-burning hole does not return either.
-    #[test]
-    fn unverified_double_sign_report_is_refused_before_the_fee_is_charged() {
-        let mut bc = Blockchain::new(
-            Arc::new(crate::consensus::PoWEngine::new(0)),
-            None,
-            45262,
-            None,
-        );
-        let offender = Address::from([0x11; 32]);
-        let reporter = Address::from([0x22; 32]);
-        {
-            let account = bc.state.get_or_create(&reporter);
-            account.balance = 1_000;
-        }
-        let report = crate::registry::evidence::SlashingReport::new(
-            offender,
-            crate::registry::roles::VALIDATOR,
-            crate::registry::evidence::SlashingProof::DoubleSign {
-                height: 7,
-                kind: crate::registry::evidence::DoubleSignKind::BlockHeader,
-                epoch: None,
-                block_hash_1: "aa".into(),
-                block_hash_2: "bb".into(),
-                signature_1: vec![1; 64],
-                signature_2: vec![2; 64],
-            },
-            Some(reporter),
-        );
-        let result = bc.submit_registry_slashing_report(report);
-        assert!(result.is_err(), "unverified reports must be refused");
-        let err = result.unwrap_err().to_lowercase();
-        assert!(
-            err.contains("unverified"),
-            "the refusal must name the provenance: {err}"
-        );
-        assert_eq!(
-            bc.state.get_balance(&reporter),
-            1_000,
-            "the fee must not be charged for a refused report"
-        );
     }
 
     #[test]
@@ -14940,29 +17247,7 @@ mod bond_and_reorg_tests {
             initial_total
         );
 
-        // 3a. Verify zero-expiry burn is NOT cancelled by stale lock expiry bucket at height 50.
-        state
-            .bridge_state
-            .burn_with_event(mid, 2, 20, 0, 0, [0x77; 20])
-            .unwrap();
-        state.get_or_create(&recipient).balance -= held.get();
-        Blockchain::apply_bridge_sweep_to_state(&mut state, 60).unwrap();
-        assert_eq!(
-            state.bridge_state.transfer(&mid).unwrap().status,
-            crate::cross_domain::bridge::BridgeStatus::Burned { domain: 2 },
-            "zero-expiry burn must not be swept by stale lock bucket"
-        );
-        assert_eq!(state.get_balance(&recipient), 0);
-
-        // Unwind zero-expiry burn back to Minted to test timed burn expiry conservation.
-        state.bridge_state.unwind_burn(
-            &mid,
-            crate::cross_domain::bridge::BridgeStatus::Minted { domain: 2 },
-            0,
-        );
-        state.get_or_create(&recipient).balance += held.get();
-
-        // 3b. Timed burn expiring at height 200 debits `held` on burn and restores exact `held` on sweep.
+        // 3. A burn expiring at height 200 debits `held` on burn and restores exact `held` on sweep.
         state
             .bridge_state
             .burn_with_event(mid, 2, 70, 0, 200, [0u8; 20])
@@ -15025,8 +17310,27 @@ mod bond_and_reorg_tests {
             expected_validator_set_hash: [0x11; 32],
             justification_hash: [0x22; 32],
         };
-        live.state.pending_domain_unfreezes.push(req.clone());
-        replayer.state.pending_domain_unfreezes.push(req);
+        for node in [&mut live, &mut replayer] {
+            let mut frozen = crate::domain::default_domain(
+                99,
+                crate::domain::ConsensusKind::PoW,
+                999,
+                crate::domain::types::POW_HEADER_CHAIN_ADAPTER,
+                1,
+            );
+            frozen.validator_set_hash = [0x11; 32];
+            node.state
+                .settlement
+                .domains
+                .register(frozen)
+                .expect("the domain registers");
+            node.state
+                .settlement
+                .domains
+                .set_status(99, crate::domain::DomainStatus::Frozen)
+                .expect("the domain is known");
+            node.state.pending_domain_unfreezes.push(req.clone());
+        }
 
         let b1 = live.produce_block(miner).expect("produce block 1");
         replayer
@@ -15041,9 +17345,14 @@ mod bond_and_reorg_tests {
             replayer.state.calculate_state_root()
         );
         assert_eq!(
-            replayer.state.governance.applied_domain_unfreezes.len(),
-            1,
+            replayer.state.governance.applied_domain_unfreezes,
+            vec![req],
             "committed unfreezes survive replay inside consensus GovernanceState"
+        );
+        assert_eq!(
+            replayer.state.settlement.domains.get(99).unwrap().status,
+            crate::domain::DomainStatus::Active,
+            "the ledger names an unfreeze that took effect"
         );
     }
 
@@ -15151,6 +17460,192 @@ mod bond_and_reorg_tests {
         assert!(msg_err.contains("disabled"), "got: {msg_err}");
     }
 
+    /// A chain on which Ed25519 is disabled from block 3 on, one below it, with
+    /// a funded relayer that signs with it.
+    fn chain_before_the_cutoff(chain_id: u64) -> (Blockchain, crate::crypto::primitives::KeyPair) {
+        let relayer = crate::crypto::primitives::KeyPair::generate().unwrap();
+        let address = Address::from(relayer.public_key_bytes());
+        let mut genesis = GenesisConfig::new(chain_id).with_allocation(address, 100_000_000);
+        genesis.protocol_cutoffs = Some(crate::consensus::ldf::heir::ProtocolCutoffs {
+            ed25519_deprecated_height: 2,
+            ed25519_disabled_height: 3,
+        });
+        let mut chain = Blockchain::new_with_genesis(
+            std::sync::Arc::new(crate::consensus::PoWEngine::new(0)),
+            None,
+            chain_id,
+            None,
+            Some(genesis),
+        );
+        for (id, kind, adapter) in [
+            (
+                2,
+                crate::domain::ConsensusKind::PoW,
+                crate::domain::POW_HEADER_CHAIN_ADAPTER,
+            ),
+            (3, crate::domain::ConsensusKind::PoS, "pos"),
+        ] {
+            chain
+                .state
+                .settlement
+                .domains
+                .register(crate::domain::default_domain(
+                    id,
+                    kind,
+                    u64::from(id),
+                    adapter,
+                    1,
+                ))
+                .unwrap();
+        }
+        let stake = chain.state.registry.params().min_stake;
+        chain.state.bond_relayer(&address, stake).unwrap();
+        for _ in 1..=2 {
+            chain.produce_block(Address::from([9; 32])).unwrap();
+        }
+        (chain, relayer)
+    }
+
+    /// The transactions of a block run after the block's own steps: a scheme
+    /// that ends at this height, the lock over the parent, a lane handover. A
+    /// producer that chose them on the state before those steps took one the
+    /// block then refuses, built no block, and tried the same one again: one
+    /// pending message signed with Ed25519 would have stopped every producer
+    /// at the height Ed25519 ends.
+    #[test]
+    fn a_transaction_the_next_block_refuses_does_not_stop_production() {
+        let (mut chain, relayer) = chain_before_the_cutoff(987_101);
+        let sender = Address::from(relayer.public_key_bytes());
+        let domains = &chain.state.settlement.domains;
+        let source_class = domains.quantum_class(domains.get(2).unwrap());
+        let mut message = crate::cross_domain::message::CrossDomainMessage::new(
+            crate::cross_domain::message::CrossDomainMessageParams {
+                source_domain: 2,
+                target_domain: 3,
+                source_height: 1,
+                event_index: 0,
+                nonce: 0,
+                sender,
+                recipient: Address::from([0x66; 32]),
+                payload_hash: [0x77; 32],
+                kind: crate::cross_domain::message::MessageKind::Custom(b"note".to_vec()),
+                expiry_height: 500,
+            },
+        )
+        .with_source_quantum_class(Some(source_class));
+        message.sender_public_key = relayer.public_key_bytes().to_vec();
+        message.message_id = message.calculate_message_id();
+        message.sender_signature = relayer.sign(&message.message_id).to_vec();
+        let mut tx = Transaction::new_with_chain_id(
+            sender,
+            Address::zero(),
+            0,
+            100_000,
+            0,
+            Vec::new(),
+            987_101,
+            crate::core::transaction::TransactionType::CrossDomainMessage(message),
+        );
+        tx.sign(&relayer);
+        let mut below = chain.state.clone();
+        below.current_block_height = 3;
+        Executor::apply_transaction_checked(&mut below, &tx).unwrap();
+        chain.add_transaction(tx).unwrap();
+
+        let block = chain.produce_block(Address::from([9; 32])).unwrap();
+        assert_eq!(block.index, 3);
+        assert!(block.transactions.is_empty());
+    }
+
+    /// A queued report or proof that no longer stands, because the accused
+    /// changed the key it was signed with, leaves the queue instead of the
+    /// chain. Every node hears a double vote, so every producer held the same
+    /// report: the accused only had to register another key to stop them all.
+    #[test]
+    fn an_accused_that_changes_its_key_does_not_stop_production() {
+        use crate::registry::evidence::{DoubleSignKind, SlashingProof, SlashingReport};
+        let mut chain = Blockchain::new(
+            std::sync::Arc::new(crate::consensus::PoWEngine::new(0)),
+            None,
+            45262,
+            None,
+        );
+        let accused = [Address::from([0x41; 32]), Address::from([0x42; 32])];
+        let old = accused.map(|_| crate::crypto::primitives::BlsKeypair::generate().unwrap());
+        let mut queue = Vec::new();
+        for (who, bls) in accused.iter().zip(&old) {
+            chain.state.add_validator(*who, 1_000_000);
+            let seat = chain.state.get_validator_mut(who).unwrap();
+            seat.bls_public_key = bls.public_key.clone();
+            let vote = |hash: &str| {
+                crate::chain::finality::sign_bls(
+                    &bls.secret_key,
+                    &crate::chain::finality::checkpoint_signing_message(45262, 0, 10, hash),
+                )
+            };
+            queue.push(SlashingReport::consensus_double_sign(
+                *who,
+                SlashingProof::DoubleSign {
+                    height: 10,
+                    kind: DoubleSignKind::Precommit,
+                    epoch: Some(0),
+                    block_hash_1: "a".into(),
+                    block_hash_2: "b".into(),
+                    signature_1: vote("a"),
+                    signature_2: vote("b"),
+                },
+                None,
+            ));
+        }
+        for report in &queue {
+            chain.enqueue_pending_slashing_report(report.clone());
+        }
+        assert_eq!(chain.pending_registry_slashing_reports, queue);
+
+        let renewed = crate::crypto::primitives::BlsKeypair::generate().unwrap();
+        let seat = chain.state.get_validator_mut(&accused[0]).unwrap();
+        seat.bls_public_key = renewed.public_key.clone();
+
+        let block = chain.produce_block(Address::from([9; 32])).unwrap();
+        assert_eq!(block.slashing_reports, Some(vec![queue.remove(1)]));
+        assert!(chain.pending_registry_slashing_reports.is_empty());
+        let slashed = accused.map(|who| chain.state.get_validator(&who).unwrap().slashed);
+        assert_eq!(slashed, [false, true]);
+    }
+
+    /// The block at which a scheme ends takes no transaction signed with it,
+    /// whoever built the block.
+    #[test]
+    fn the_cutoff_block_takes_no_transaction_of_the_ended_scheme() {
+        let (mut chain, payer) = chain_before_the_cutoff(987_102);
+        let mut tx = Transaction::new_with_chain_id(
+            Address::from(payer.public_key_bytes()),
+            Address::from([7; 32]),
+            5,
+            100_000,
+            0,
+            Vec::new(),
+            987_102,
+            crate::core::transaction::TransactionType::Transfer,
+        );
+        tx.sign(&payer);
+        chain.state.validate_transaction(&tx).unwrap();
+        chain.add_transaction(tx.clone()).unwrap();
+
+        let peer = chain.clone();
+        let honest = chain.produce_block(Address::from([9; 32])).unwrap();
+        assert!(honest.transactions.is_empty());
+
+        let mut forged = honest;
+        forged.transactions = vec![tx];
+        forged.tx_root = forged.calculate_tx_root();
+        forged.witness_root = Some(forged.calculate_witness_root());
+        forged.proposal_commit = forged.proposal_commitment();
+        forged.hash = forged.calculate_hash();
+        let refusal = peer.clone().validate_and_add_block(forged).unwrap_err();
+        assert!(refusal.contains("Invalid signature"), "{refusal}");
+    }
+
     #[test]
     fn try_reorg_suffix_prevalidates_and_replays_from_nearest_anchor() {
         let pow_cfg = crate::consensus::PoWConfig {
@@ -15202,6 +17697,67 @@ mod bond_and_reorg_tests {
             node_a.state.calculate_state_root(),
             node_b.state.calculate_state_root()
         );
+    }
+
+    #[test]
+    fn a_reorg_replay_starts_at_the_nearest_anchor_not_at_genesis() {
+        let pow_cfg = crate::consensus::PoWConfig {
+            difficulty: 0,
+            adjustment_interval: 0,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Storage::new(dir.path().join("a").to_str().unwrap()).unwrap();
+        let mut node = Blockchain::new(
+            std::sync::Arc::new(crate::consensus::PoWEngine::with_config(pow_cfg)),
+            Some(store),
+            45262,
+            None,
+        );
+        let miner = Address::from([0x93; 32]);
+        for _ in 1..=120 {
+            node.produce_block(miner).unwrap();
+        }
+        let starts = |node: &Blockchain, fork_point: usize| {
+            let (start, mut state) = node.replay_base(&node.chain, fork_point).unwrap();
+            let under = &node.chain[fork_point - 1];
+            assert_eq!(state.calculate_state_root(), under.state_root);
+            start
+        };
+        // The state under a fork of one or two blocks is held.
+        assert_eq!(starts(&node, 120), 119);
+        assert_eq!(starts(&node, 119), 118);
+        // Under a deeper one the replay starts from the anchor at 100, so its
+        // cost is bounded by the anchor spacing and not by the chain length.
+        assert_eq!(starts(&node, 118), 100);
+        // A fork point below every anchor still has the genesis replay.
+        assert_eq!(starts(&node, 40), 0);
+        // A held state its block did not commit is no base.
+        node.parent_states[1].2.add_balance(&miner, 1);
+        assert_eq!(starts(&node, 120), 118);
+    }
+
+    /// Any peer may name a hash in a locator and any client one in a query:
+    /// one that is not in the chain cost a walk over all of it.
+    #[test]
+    fn a_block_is_found_by_its_hash_through_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let (mut left, right) = stored_divergent_chains(path.to_str().unwrap());
+        for _ in 0..MAX_REORG_DEPTH {
+            left.produce_block(Address::from([2u8; 32])).unwrap();
+        }
+        for at in [0, 1, 3, 40, left.chain.len() - 1] {
+            assert_eq!(left.position_of(&left.chain[at].hash), Some(at));
+        }
+        let rival = right.chain.last().unwrap();
+        let store = left.storage.as_ref().unwrap();
+        // A stored block that is not the chain's own at its height, a row of
+        // another kind, and nothing at all.
+        store.insert_block(rival).unwrap();
+        assert_eq!(left.position_of(&rival.hash), None);
+        assert_eq!(left.position_of("CANONICAL_HEIGHT"), None);
+        assert_eq!(left.position_of(&"ab".repeat(32)), None);
     }
 
     #[test]
@@ -15262,8 +17818,10 @@ mod bond_and_reorg_tests {
             .expect("persisted sighting reloaded on startup");
         assert_eq!(reloaded_at, now.saturating_sub(7_000));
     }
+    /// A reorg takes the bridge state the fork replays to, and nothing of the
+    /// one the orphaned blocks left.
     #[test]
-    fn reorg_preserves_replayed_bridge_state_over_orphaned_persisted_row() {
+    fn a_reorg_takes_the_bridge_state_of_the_fork() {
         let dir = tempfile::tempdir().unwrap();
         let db_a = dir.path().join("node_a");
         let db_b = dir.path().join("node_b");
@@ -15289,15 +17847,10 @@ mod bond_and_reorg_tests {
         let _ = bc_b.produce_block(miner_b).unwrap();
         let _ = bc_b.produce_block(miner_b).unwrap();
 
-        let mut orphaned_bs = BridgeState::new();
-        orphaned_bs
+        bc_a.state
+            .bridge_state
             .replay
             .mark_processed_at(1, 2, &Address::from([0x99; 32]), 42, 0)
-            .unwrap();
-        bc_a.storage
-            .as_ref()
-            .unwrap()
-            .save_bridge_state(&orphaned_bs)
             .unwrap();
 
         assert_eq!(bc_a.try_reorg(bc_b.chain.clone()), Ok(true));
@@ -15307,7 +17860,7 @@ mod bond_and_reorg_tests {
                 .bridge_state
                 .replay
                 .is_processed(1, 2, &Address::from([0x99; 32]), 42),
-            "reorg must retain candidate fork bridge_state rather than orphaned disk row"
+            "a mark of the orphaned blocks is gone"
         );
         assert_eq!(bc_a.state.bridge_root, bc_a.state.bridge_state.root());
     }
@@ -15372,16 +17925,24 @@ mod bond_and_reorg_tests {
         bc.state.epoch_index = 5;
         let offender = Address::from([0x44; 32]);
 
-        bc.note_invalid_vote(1, offender);
-        bc.note_invalid_vote(4, offender);
+        let sample = |epoch| {
+            let vote = crate::chain::finality::checkpoint_signing_message(45262, epoch, 10, "hash");
+            let bad = vec![2u8; 48];
+            let auth = crate::chain::finality::vote_auth_signing_message(&vote, &bad);
+            (auth, vec![3u8; 48], vote, bad)
+        };
+
+        bc.note_invalid_vote_sample(1, offender, sample(1));
+        bc.note_invalid_vote_sample(4, offender, sample(4));
         assert_eq!(bc.local_invalid_votes.invalid_count(&offender), 0);
 
-        bc.note_invalid_vote(5, offender);
-        bc.note_invalid_vote(5, offender);
+        bc.note_invalid_vote_sample(5, offender, sample(5));
+        bc.note_invalid_vote_sample(5, offender, sample(5));
         assert_eq!(bc.local_invalid_votes.current_epoch(), 5);
         assert_eq!(bc.local_invalid_votes.invalid_count(&offender), 2);
 
-        bc.note_invalid_vote(6, offender);
+        bc.note_invalid_vote_sample(6, offender, sample(6));
+        bc.note_invalid_vote_sample(u64::MAX, offender, sample(u64::MAX));
         assert_eq!(bc.local_invalid_votes.current_epoch(), 5);
         assert_eq!(bc.local_invalid_votes.invalid_count(&offender), 2);
     }
@@ -15551,7 +18112,7 @@ mod bond_and_reorg_tests {
             chain_id: 45261,
             epoch: 1,
             checkpoint_height: 50,
-            checkpoint_hash: cp_hash.clone(),
+            checkpoint_hash: cp_hash,
             voter_id: voter,
             sig_bls: Vec::new(),
             auth_sig: Vec::new(),
@@ -15982,6 +18543,7 @@ mod bond_and_reorg_tests {
         // Reconstruct directly from verified symbol source.
         let recovered = {
             let src = chain.bud_symbol_source();
+            assert!(crate::bud::view::NetworkSymbolSource::proven(&src));
             view_from_network(&chain.state.bud, &obj, None, &src).unwrap()
         };
         assert_eq!(recovered, payload);
@@ -16023,6 +18585,147 @@ mod bond_and_reorg_tests {
             .fetch_verified_bud_symbols(&holder_a, &obj, 0, first_a, count_a)
             .unwrap_err();
         assert!(err.contains("Merkle verification"), "unexpected err: {err}");
+    }
+
+    /// The duty planner asks, on every block and for every share not yet
+    /// acknowledged, whether the node keeps the whole share. It reads which
+    /// symbols are stored, in the cache or on disk, and does not decode or
+    /// verify them again: re-verifying them held the chain actor for seconds
+    /// a block while a 4 GiB object was pushed, until the holders answered
+    /// no sync in time and were banned. An audit answer still reads its item
+    /// verified, so a symbol damaged on disk answers nothing.
+    #[test]
+    fn the_duty_planner_reads_which_symbols_are_kept_without_verifying_them_again() {
+        use crate::bud::custody::symbol_leaf;
+        use crate::bud::duty::ShareStore;
+        use crate::bud::limits::{BudLimits, Profile};
+        use crate::bud::pipeline::prepare_public_upload;
+        use crate::bud::registry::BudRegistry;
+        use crate::bud::symbol_protocol::{
+            build_symbol_range_response_with_path, SymbolRangeRequest, MAX_SYMBOLS_PER_REQUEST,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().to_str().expect("utf-8");
+        let profile = Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let payload: Vec<u8> = (0..1500u32).map(|i| (i * 7 % 251) as u8).collect();
+        let up = prepare_public_upload(
+            &payload,
+            &profile,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&profile),
+        )
+        .unwrap();
+        let obj = up.record.commitment;
+        let open = |storage: Storage| {
+            let mut chain = Blockchain::new(
+                Arc::new(crate::consensus::pow::PoWEngine::new(0)),
+                Some(storage),
+                45262,
+                None,
+            );
+            chain
+                .state
+                .bud
+                .set_directory(BudRegistry::full_directory(4));
+            chain
+                .state
+                .bud
+                .register_placed([0x05u8; 32], up.record.clone(), 0, 50)
+                .unwrap();
+            chain
+        };
+        let mut chain = open(Storage::new(db_path).expect("storage"));
+        let share = chain
+            .state
+            .bud
+            .shares_of(&obj)
+            .into_iter()
+            .filter(|s| s.segment == 0)
+            .max_by_key(|s| s.share.symbols)
+            .expect("segment 0 is placed")
+            .share;
+        let holder = share.validator;
+        let first = share.first_esi;
+        let count = share.symbols.min(MAX_SYMBOLS_PER_REQUEST);
+        assert!(count >= 2, "the share must hold at least two symbols");
+        let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        let items = build_symbol_range_response_with_path(
+            &SymbolRangeRequest {
+                object: obj,
+                segment: 0,
+                first_esi: first,
+                count,
+            },
+            &leaves,
+            &up.segment_path(0).unwrap(),
+            &up.segments[0][first as usize..(first + count) as usize],
+        )
+        .unwrap()
+        .items;
+
+        // Nothing stored: the share is not held.
+        let shares = NodeShares {
+            chain: &chain,
+            holder,
+        };
+        assert!(!shares.holds_range(&obj, 0, first, count));
+
+        // All but the last symbol: still not held.
+        chain
+            .store_verified_bud_symbols(&holder, &obj, 0, &items[..items.len() - 1])
+            .unwrap();
+        let shares = NodeShares {
+            chain: &chain,
+            holder,
+        };
+        assert!(!shares.holds_range(&obj, 0, first, count));
+        chain
+            .store_verified_bud_symbols(&holder, &obj, 0, &items[items.len() - 1..])
+            .unwrap();
+        let shares = NodeShares {
+            chain: &chain,
+            holder,
+        };
+        assert!(shares.holds_range(&obj, 0, first, count));
+        assert!(
+            !shares.holds_range(&obj, 0, first, count + 1),
+            "a symbol past the stored range is not held"
+        );
+        drop(chain);
+
+        // A node opened on the same disk, with an empty cache, reads the
+        // same answer from the keys alone, even after a stored symbol is
+        // damaged; the audit path still refuses the damaged one.
+        let reopened = Storage::new(db_path).expect("reopen storage");
+        let mut damaged = items[0].clone();
+        damaged.symbol.data[80] ^= 0xFF;
+        reopened
+            .put_bud_verified_symbols(&holder, &obj, 0, std::slice::from_ref(&damaged))
+            .unwrap();
+        let chain2 = open(reopened);
+        let shares = NodeShares {
+            chain: &chain2,
+            holder,
+        };
+        assert!(
+            shares.holds_range(&obj, 0, first, count),
+            "the per-block check decoded and verified the stored symbols again"
+        );
+        assert!(
+            shares.item(&obj, 0, first).is_none(),
+            "an audit answer must not be read from a damaged symbol"
+        );
+        assert!(shares.item(&obj, 0, first + 1).is_some());
     }
 
     #[test]
@@ -16121,6 +18824,497 @@ mod bond_and_reorg_tests {
             .list_bud_symbol_objects()
             .expect("list after restart")
             .is_empty());
+    }
+
+    /// Bids nobody pays must not hold the places of the ones that do. A sender
+    /// queued high bids, then replaced the first with a transfer that emptied
+    /// the account: the rest could never execute, and stayed at the top of the
+    /// list a block is built from until their time to live.
+    #[test]
+    fn bids_an_emptied_account_left_behind_leave_the_pool() {
+        use crate::consensus::PoWEngine;
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
+        bc.state.add_balance(&sender, 1_000_000);
+        let transfer = |amount: u64, fee: u64, nonce: u64| {
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::from([0x44; 32]),
+                amount,
+                fee,
+                nonce,
+                Vec::new(),
+                chain_id,
+                TransactionType::Transfer,
+            );
+            tx.sign(&kp);
+            tx
+        };
+        let queued: Vec<Transaction> = (0..4).map(|n| transfer(1, 100_000, n)).collect();
+        for tx in &queued {
+            bc.add_transaction(tx.clone()).unwrap();
+        }
+        // While the account pays for them, all four are offered.
+        let count = |bc: &Blockchain| {
+            bc.mempool
+                .block_candidates(100, 1, |s, chain| bc.payable_run(s, chain, |_| true))
+                .len()
+        };
+        assert_eq!(count(&bc), 4);
+
+        // One payable transaction stays payable behind the drain.
+        let drain = transfer(1_000_000 - 120_000 - 100_001, 120_000, 0);
+        bc.add_transaction(drain.clone()).unwrap();
+        assert_eq!(count(&bc), 2, "only what the balance still covers");
+        bc.drop_unpayable();
+        assert_eq!(bc.mempool.len(), 2);
+        assert!(bc.mempool.get(&drain.hash).is_some());
+        assert!(bc.mempool.get(&queued[1].hash).is_some());
+
+        let block = bc.produce_block(Address::from([1u8; 32])).unwrap();
+        assert_eq!(block.transactions.len(), 2);
+        assert!(bc.mempool.is_empty());
+    }
+
+    /// Anyone can register a work domain and mine a block that does not
+    /// continue it. Its proof is good and the chain refuses it, so it must not
+    /// take a nonce of the validator that carries: everything the validator
+    /// sends after it would wait behind.
+    #[test]
+    fn a_commitment_the_chain_refuses_takes_no_nonce_of_its_carrier() {
+        use crate::domain::producer::{build_pow_commitment, PowBlockContent, PowChainSpec};
+        use std::sync::Arc;
+
+        let keys = crate::crypto::primitives::ValidatorKeys::generate().unwrap();
+        let engine = Arc::new(crate::consensus::PoSEngine::new(
+            crate::consensus::pos::PoSConfig::default(),
+            Some(keys),
+        ));
+        let mut bc = Blockchain::new(engine, None, 45262, None);
+        let carrier = bc.consensus.validator_address().unwrap();
+        bc.state.add_balance(&carrier, 1_000_000_000);
+        let tip = [9u8; 32];
+        for id in [77, 78] {
+            let mut domain = crate::domain::default_domain(
+                id,
+                crate::domain::ConsensusKind::PoW,
+                45262,
+                crate::domain::types::POW_HEADER_CHAIN_ADAPTER,
+                1,
+            );
+            domain.bridge_enabled = false;
+            domain.last_committed_height = 1;
+            domain.last_committed_hash = tip;
+            bc.state.settlement.domains.register(domain).unwrap();
+        }
+        let mined = |bc: &Blockchain, id: DomainId, parent_hash: [u8; 32]| {
+            let domain = bc.state.settlement.domains.get(id).unwrap().clone();
+            build_pow_commitment(&PowChainSpec {
+                parent_hash,
+                height: 2,
+                difficulty_bits: domain.pow_parameters.as_ref().unwrap().min_difficulty_bits,
+                sequence: 1,
+                producer: None,
+                blocks: (0..7u8)
+                    .map(|i| PowBlockContent {
+                        state_root: [i + 2; 32],
+                        tx_root: [i + 2; 32],
+                        event_root: [i + 2; 32],
+                        timestamp_ms: 1_000 + u128::from(i),
+                        hub_echo: None,
+                        delivered: Vec::new(),
+                    })
+                    .collect(),
+                domain,
+            })
+            .unwrap()
+        };
+        let stray = mined(&bc, 77, [1; 32]);
+        let next = mined(&bc, 77, tip);
+        assert_eq!(bc.gather_carriage(stray.clone()), Ok(true));
+        assert_eq!(bc.gather_carriage(next.clone()), Ok(true));
+        assert_eq!(bc.submit_carriage(), 1);
+        let waiting = bc.mempool.sender_transactions(&carrier);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].nonce, 0, "the refused one left no gap");
+        assert!(matches!(
+            &waiting[0].tx_type,
+            crate::core::transaction::TransactionType::Settlement(
+                crate::settlement::domains::SettlementTx::SubmitCommitment(payload)
+            ) if payload.commitment.parent_domain_block_hash == tip
+        ));
+
+        // A domain that finalizes many blocks pushes out its own, not others'.
+        let quiet = mined(&bc, 78, tip);
+        assert_eq!(bc.gather_carriage(quiet), Ok(true));
+        for height in 0..MAX_PENDING_CARRIAGE as u64 {
+            let mut busy = stray.clone();
+            busy.commitment.domain_height = 100 + height;
+            if bc.pending_carriage.len() < MAX_PENDING_CARRIAGE {
+                bc.pending_carriage.push(busy);
+            }
+        }
+        assert_eq!(bc.gather_carriage(stray), Ok(true));
+        assert_eq!(bc.pending_carriage.len(), MAX_PENDING_CARRIAGE);
+        assert!(bc
+            .pending_carriage
+            .iter()
+            .any(|p| p.commitment.domain_id == 78));
+
+        // A domain this node does not know is no fault of the peer.
+        let mut unknown = next;
+        unknown.commitment.domain_id = 79;
+        assert_eq!(bc.gather_carriage(unknown), Ok(false));
+    }
+
+    /// A call that asks more gas than a whole block may hold fits no block,
+    /// so it never pays its bid: the pool does not take it.
+    #[test]
+    fn a_call_over_the_block_gas_budget_does_not_enter_the_pool() {
+        use crate::consensus::PoWEngine;
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        use crate::execution::coordinator::{UelTx, UEL_TX_WIRE_MAGIC};
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
+        bc.state.add_balance(&sender, 1_000_000);
+        let call = |gas_limit_bgu: u64| {
+            let mut data = UEL_TX_WIRE_MAGIC.to_vec();
+            data.extend_from_slice(&[1; 32]);
+            data.extend_from_slice(sender.as_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+            // The EVM, a call, a 20 byte target and no input.
+            data.extend_from_slice(&[1, 1, 20, 0, 0, 0]);
+            data.extend_from_slice(&[7; 20]);
+            data.extend_from_slice(&[0; 4]);
+            data.extend_from_slice(&[0; 16]);
+            data.extend_from_slice(&gas_limit_bgu.to_le_bytes());
+            data.extend_from_slice(&[0; 16 + 16 + 4 + 4]);
+            assert_eq!(UelTx::decode(&data).unwrap().gas_limit_bgu, gas_limit_bgu);
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                1_000,
+                0,
+                data,
+                chain_id,
+                TransactionType::ContractCall,
+            );
+            tx.sign(&kp);
+            tx
+        };
+        let budget = crate::execution::zkvm::MAX_BLOCK_CONTRACT_GAS;
+        let error = bc.add_transaction(call(budget + 1)).unwrap_err();
+        assert!(error.contains("contract gas"), "{error}");
+        bc.add_transaction(call(budget)).unwrap();
+    }
+
+    /// Every validator submits the deep lock record of the same checkpoint
+    /// from its own account. Once one is in a block, the rest can never
+    /// execute: the producer's execution skips them and the pool's own
+    /// check passes them, so they sat in the pool for an hour holding their
+    /// senders' next nonce, and every later transaction of those accounts,
+    /// the custody duty with them, was a replacement the RBF rule refused.
+    #[test]
+    fn a_deep_lock_the_chain_already_holds_leaves_the_pool_and_frees_its_nonce() {
+        use crate::consensus::global_block::LaneSetRoots;
+        use crate::consensus::ldf::certificate::{CheckpointSubject, LdfCertificate};
+        use crate::consensus::ldf::deep_lock::DeepLock;
+        use crate::consensus::PoWEngine;
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        use crate::settlement::domains::SettlementTx;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let lock_at = |height: u64| DeepLock {
+            certificate: LdfCertificate {
+                subject: CheckpointSubject {
+                    chain_id,
+                    height,
+                    block_hash: [1; 32],
+                    lock_hash: [2; 32],
+                    state_root: [3; 32],
+                    prev_certificate: [0; 32],
+                    lane_set_roots: LaneSetRoots {
+                        lane_a: [4; 32],
+                        lane_b: [5; 32],
+                    },
+                    policy_id: 0,
+                },
+                lane_a: Vec::new(),
+                lane_b: Vec::new(),
+            },
+            previous: None,
+            bridge: Vec::new(),
+        };
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let mut bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, chain_id, None);
+        bc.state.add_balance(&sender, 10_000_000);
+        let signed = |bc: &Blockchain, tx_type: TransactionType, nonce: u64| {
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                0,
+                nonce,
+                Vec::new(),
+                chain_id,
+                tx_type,
+            );
+            tx.fee = bc.state.required_fee(&tx).max(bc.state.base_fee);
+            tx.sign(&kp);
+            tx
+        };
+        let deep_lock =
+            |height| TransactionType::Settlement(SettlementTx::DeepLock(Box::new(lock_at(height))));
+
+        // This validator's record went into the pool while the chain held no
+        // deep lock; another validator's record of the same checkpoint then
+        // went into a block.
+        let duplicate = signed(&bc, deep_lock(1200), 0);
+        bc.add_transaction(duplicate.clone()).unwrap();
+        bc.state.settlement.ldf.deep_lock = Some(lock_at(1200));
+        bc.produce_block(Address::from([1u8; 32])).unwrap();
+
+        assert!(
+            bc.mempool.get(&duplicate.hash).is_none(),
+            "a deep lock record the chain can no longer take stays in the pool"
+        );
+        assert_eq!(bc.get_nonce(&sender), 0, "the record never executed");
+        // The sender's next transaction takes the nonce the record held, at
+        // the fee the record paid: no replacement bump is owed to a record
+        // that could never be included.
+        let mut next = Transaction::new_with_chain_id(
+            sender,
+            Address::from([0x44; 32]),
+            1,
+            duplicate.fee,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Transfer,
+        );
+        next.sign(&kp);
+        bc.add_transaction(next).unwrap();
+        // A copy that arrives later is refused at the door, at any nonce.
+        let late = signed(&bc, deep_lock(1200), 1);
+        let refusal = bc.add_transaction(late).unwrap_err();
+        assert!(
+            refusal.contains("deep lock"),
+            "unexpected refusal: {refusal}"
+        );
+        // A record above the one the chain holds is still admitted.
+        let above = signed(&bc, deep_lock(2400), 1);
+        bc.add_transaction(above).unwrap();
+    }
+
+    /// A follower that takes the block from a peer drops a settled deep
+    /// lock record from its pool too, not only the producer of the block.
+    #[test]
+    fn a_follower_drops_a_settled_deep_lock_too() {
+        use crate::consensus::global_block::LaneSetRoots;
+        use crate::consensus::ldf::certificate::{CheckpointSubject, LdfCertificate};
+        use crate::consensus::ldf::deep_lock::DeepLock;
+        use crate::consensus::PoWEngine;
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        use crate::settlement::domains::SettlementTx;
+        use std::sync::Arc;
+
+        let chain_id = 45262;
+        let lock = DeepLock {
+            certificate: LdfCertificate {
+                subject: CheckpointSubject {
+                    chain_id,
+                    height: 1200,
+                    block_hash: [1; 32],
+                    lock_hash: [2; 32],
+                    state_root: [3; 32],
+                    prev_certificate: [0; 32],
+                    lane_set_roots: LaneSetRoots {
+                        lane_a: [4; 32],
+                        lane_b: [5; 32],
+                    },
+                    policy_id: 0,
+                },
+                lane_a: Vec::new(),
+                lane_b: Vec::new(),
+            },
+            previous: None,
+            bridge: Vec::new(),
+        };
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let genesis = || GenesisConfig::new(chain_id).with_allocation(sender, 10_000_000);
+        let chain = || {
+            Blockchain::new_with_genesis(
+                Arc::new(PoWEngine::new(0)),
+                None,
+                chain_id,
+                None,
+                Some(genesis()),
+            )
+        };
+        let (mut leader, mut follower) = (chain(), chain());
+        let mut record = Transaction::new_with_chain_id(
+            sender,
+            Address::zero(),
+            0,
+            0,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Settlement(SettlementTx::DeepLock(Box::new(lock.clone()))),
+        );
+        record.fee = follower
+            .state
+            .required_fee(&record)
+            .max(follower.state.base_fee);
+        record.sign(&kp);
+
+        // The follower holds the record; the chain then records the deep
+        // lock, and the follower takes the next block from the leader.
+        follower.add_transaction(record.clone()).unwrap();
+        leader.state.settlement.ldf.deep_lock = Some(lock.clone());
+        follower.state.settlement.ldf.deep_lock = Some(lock);
+        let block = leader.produce_block(Address::from([1u8; 32])).unwrap();
+        follower.validate_and_add_block(block).unwrap();
+        assert!(
+            follower.mempool.get(&record.hash).is_none(),
+            "a follower keeps a deep lock record the chain can no longer take"
+        );
+    }
+
+    /// Two transfers by one sender at one nonce, signed apart: the leader
+    /// puts one in a block, a follower holds the other from gossip.
+    fn a_nonce_signed_twice() -> (
+        crate::crypto::primitives::KeyPair,
+        Address,
+        impl Fn() -> GenesisConfig,
+        Transaction,
+        Transaction,
+    ) {
+        use crate::core::transaction::TransactionType;
+        use crate::crypto::primitives::KeyPair;
+        let chain_id = 45262;
+        let kp = KeyPair::generate().unwrap();
+        let sender = Address::from(kp.public_key_bytes());
+        let genesis = move || GenesisConfig::new(chain_id).with_allocation(sender, 10_000_000);
+        let transfer = |amount| {
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::from([0x44; 32]),
+                amount,
+                1_000,
+                0,
+                Vec::new(),
+                chain_id,
+                TransactionType::Transfer,
+            );
+            tx.sign(&kp);
+            tx
+        };
+        let (taken, held) = (transfer(1), transfer(2));
+        assert_ne!(taken.hash, held.hash);
+        (kp, sender, genesis, taken, held)
+    }
+
+    /// A follower drops a transaction whose nonce a block spent with
+    /// another transaction. Removing the block's own transactions by hash
+    /// left it in the pool until its TTL: on the B.U.D. nightly a restarted
+    /// validator held six re-signed custody duties for three hours and
+    /// checked each again at every block it led.
+    ///
+    /// Canary: drop the `drop_spent_nonces` call after a peer's block and
+    /// this fails.
+    #[test]
+    fn a_follower_drops_a_transaction_whose_nonce_a_block_spent() {
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+        let (_kp, sender, genesis, taken, held) = a_nonce_signed_twice();
+        let chain = || {
+            Blockchain::new_with_genesis(
+                Arc::new(PoWEngine::new(0)),
+                None,
+                45262,
+                None,
+                Some(genesis()),
+            )
+        };
+        let (mut leader, mut follower) = (chain(), chain());
+        leader.add_transaction(taken.clone()).unwrap();
+        follower.add_transaction(held.clone()).unwrap();
+        let block = leader.produce_block(Address::from([1u8; 32])).unwrap();
+        assert!(block.transactions.iter().any(|tx| tx.hash == taken.hash));
+        follower.validate_and_add_block(block).unwrap();
+        assert_eq!(follower.get_nonce(&sender), 1);
+        assert!(
+            follower.mempool.get(&held.hash).is_none(),
+            "a transaction whose nonce a block spent stays in the pool"
+        );
+    }
+
+    /// A node restarting from its saved pool leaves out, and forgets, a
+    /// transaction whose nonce its stored chain has passed.
+    ///
+    /// Canary: take the nonce check out of the restore in
+    /// `new_with_genesis` and this fails.
+    #[test]
+    fn a_restart_does_not_bring_back_a_transaction_whose_nonce_is_spent() {
+        use crate::consensus::PoWEngine;
+        use std::sync::Arc;
+        let (_kp, sender, genesis, taken, held) = a_nonce_signed_twice();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("spent.db").to_string_lossy().to_string();
+        let open = || {
+            Blockchain::new_with_genesis(
+                Arc::new(PoWEngine::new(0)),
+                Some(crate::persistence::db::Storage::new(&db_path).unwrap()),
+                45262,
+                None,
+                Some(genesis()),
+            )
+        };
+        {
+            let mut bc = open();
+            bc.add_transaction(taken).unwrap();
+            bc.produce_block(Address::from([1u8; 32])).unwrap();
+            assert_eq!(bc.get_nonce(&sender), 1);
+            // The other signature was saved before the node went down, as
+            // a node that took it from gossip and stopped before the block
+            // reached it would have it.
+            bc.storage.as_ref().unwrap().save_mempool_tx(&held).unwrap();
+        }
+        let reopened = open();
+        assert_eq!(reopened.get_nonce(&sender), 1);
+        assert!(
+            reopened.mempool.get(&held.hash).is_none(),
+            "a restart brings back a transaction whose nonce is spent"
+        );
+        assert!(
+            !reopened
+                .storage
+                .as_ref()
+                .unwrap()
+                .load_mempool_txs()
+                .unwrap()
+                .iter()
+                .any(|tx| tx.hash == held.hash),
+            "the saved pool keeps a transaction whose nonce is spent"
+        );
     }
 }
 

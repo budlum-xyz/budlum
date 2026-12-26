@@ -11,7 +11,7 @@ implements it and the test that pins it.
 | ERC-7930 | The binary interoperable address hub messages to EVM and Solana carry: version, CAIP-350 chain type, chain reference, address. | `to_erc7930`, `from_erc7930`; `BudlumGateway.interopAddress` | `the_erc7930_form_matches_the_standards_example_and_round_trips`, `test_erc7786_interop_address_is_the_erc7930_form` |
 | ERC-7828 | The readable form `address@namespace:reference#checksum`; the checksum catches a mistyped chain. | `to_erc7828`, `from_erc7828` | `the_readable_form_catches_a_wrong_chain` |
 | ERC-7683 | A relayer intent seen as a cross-chain order, so existing solver networks can fill it. | `erc7683_order` | `an_external_transaction_intent_is_an_erc7683_order` |
-| ERC-7786 | Hub messaging behind the standard gateway interface: `sendMessage` out, `receiveMessage` in, delivery proven against the Budlum finality verifier. | `contracts/erc7786/BudlumGateway.sol`, `erc7786_payload_hash` | `contracts/test/Erc7786Gateway.t.sol` |
+| ERC-7786 | The source side: a contract sends to the hub with `sendMessage`. There is no destination side (`receiveMessage`): the hub settles a message to an external chain by the inbox slot of its receiver (`src/settlement/outbox.rs`), and no such receiver exists for Ethereum yet. | `contracts/erc7786/BudlumGateway.sol`, `erc7786_payload_hash` | `contracts/test/Erc7786Gateway.t.sol` |
 | IBC v2 | Cosmos chains verify the hub with the `wasm-ldf` light client (both LDF lanes; closed where the host offers no BLS12-381 pairing). | `contracts/object-layer/cosmwasm/src/verifier.rs` | its fixture tests |
 | EIP-2537 | The BLS12-381 precompiles the `evm-ldf` verifier checks lane A with. | `contracts/lib/BudlumBls.sol` | `test_prague_*` |
 
@@ -46,7 +46,12 @@ Value crosses chains without a vault (`src/settlement/swap.rs`,
   a two-lane governance action.
 
 A message to an external chain that is never taken in is refunded by an
-absence proof (an empty inbox slot past its deadline), with no keeper.
+absence proof (an empty inbox slot past its deadline), with no keeper. When the
+target proves neither its delivery nor its absence, the sender takes the value
+back without a proof 201,600 hub blocks after the send, so whoever carries the
+effect out settles it before that height. Only the external chain a canonical id
+names takes messages, and only with a finality that attests its state root; no
+launch genesis seats one, so on the public networks a send is refused.
 
 ## Web2 doors
 

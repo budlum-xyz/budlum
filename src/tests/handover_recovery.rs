@@ -247,18 +247,12 @@ fn finality_stall_enters_recovery_mode() {
     assert_eq!(metrics.finality_stalled.get(), 1);
     assert!(bc.recovery_tracker.entered_at().is_some());
 
-    // Verify 1-epoch wait and Full-only committee derivation in RecoveryTracker.
+    // Recovery mode is a reading: no committee is derived from presence,
+    // however long the stall lasts.
     let mut tracker = RecoveryTracker::new();
     assert!(tracker.observe_block(40, 2, 0));
-    assert!(!tracker.recovery_committee_ready(2));
-    assert!(tracker.recovery_committee_ready(3));
-    let presence = [
-        ([1u8; 32], ValidatorClass::Full, true),
-        ([2u8; 32], ValidatorClass::Mobile, true),
-        ([3u8; 32], ValidatorClass::Full, false),
-    ];
-    let recovered = tracker.derive_recovery_committee(3, 10, &presence).unwrap();
-    assert_eq!(recovered, vec![[1u8; 32]]);
+    assert!(tracker.observe_block(400, 9, 0));
+    assert_eq!(tracker.entered_at(), Some((40, 2)));
 }
 
 #[test]
@@ -268,4 +262,41 @@ fn recovery_threshold_uses_the_running_checkpoint_interval() {
     assert!(!tracker.observe_block_at_interval(79, 1, 0, 10));
     assert!(tracker.observe_block_at_interval(80, 1, 0, 10));
     assert!(!tracker.observe_finality_at_interval(80, 1, 80, 10));
+}
+
+/// Production derives no recovery committee and does not call
+/// `proposer_round_for_timestamps`: `RecoveryTracker` only feeds the
+/// `budlum_finality_stalled` reading, the proposers price rounds with
+/// `affordable_leader_round` directly, and finality always waits for both LDF
+/// lanes. The module used to say a committee was derived after one epoch of
+/// recovery and that `PoS` called the round helper; neither had a caller. A
+/// production caller added later fails this test until the module
+/// documentation and its partition analysis are revisited with it.
+#[test]
+fn recovery_committee_and_round_helper_have_no_production_caller() {
+    use super::wall_clock_locks::{production_sources, without_test_modules};
+    {
+        let name = "proposer_round_for_timestamps(";
+        let definition = format!("fn {name}");
+        let callers: Vec<String> = production_sources()
+            .into_iter()
+            .filter_map(|path| {
+                let body = without_test_modules(&std::fs::read_to_string(&path).ok()?);
+                let calls = body
+                    .matches(name)
+                    .count()
+                    .saturating_sub(body.matches(definition.as_str()).count());
+                (calls > 0).then(|| path.display().to_string())
+            })
+            .collect();
+        assert!(
+            callers.is_empty(),
+            "`{name}` gained a production caller in {callers:?}: revisit the \
+             recovery-mode documentation in src/validators/handover.rs"
+        );
+    }
+    let module = include_str!("../validators/handover.rs");
+    assert!(module.contains("The recovery committee drawn from the presence records"));
+    assert!(!module.contains("fn derive_recovery_committee"));
+    assert!(!module.contains("`PoS` calls"));
 }

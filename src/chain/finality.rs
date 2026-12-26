@@ -9,9 +9,7 @@ use sha2_010::Sha256;
 use sha3::{Digest, Sha3_256};
 use std::collections::HashMap;
 
-use crate::core::chain_config::{
-    FINALITY_CHECKPOINT_INTERVAL, FINALITY_QUORUM_DENOMINATOR, FINALITY_QUORUM_NUMERATOR,
-};
+use crate::core::chain_config::{FINALITY_QUORUM_DENOMINATOR, FINALITY_QUORUM_NUMERATOR};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidatorSetSnapshot {
@@ -104,6 +102,28 @@ impl ValidatorSetSnapshot {
         self.validators.iter().find(|v| &v.address == address)
     }
 
+    /// The stake a certificate bitmap votes: the bitmap is walked over the
+    /// validators in snapshot order, and each signer's stake is read by its
+    /// address, exactly as [`FinalityCert::verify_with_committee`] counts
+    /// it. A bit past the last validator counts nothing.
+    ///
+    /// `src/tests/kani_mirror.rs` compares this with the bounded model the
+    /// Kani harnesses prove (`kani/src/model.rs::bitmap_voted_stake`).
+    /// WIRING: counted by `FinalityCert::verify_with_committee` in this file.
+    pub(crate) fn bitmap_voted_stake(&self, bitmap: &[u8]) -> u128 {
+        self.validators
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| {
+                bitmap
+                    .get(idx / 8)
+                    .is_some_and(|byte| byte & (1 << (idx % 8)) != 0)
+            })
+            .filter_map(|(_, validator)| self.find_validator(&validator.address))
+            .map(|validator| u128::from(validator.stake))
+            .sum()
+    }
+
     /// This method is exposed for the tests in `src/tests/integration.rs`.
     ///
     #[must_use]
@@ -128,7 +148,7 @@ impl ValidatorSetSnapshot {
     /// `u64` clamped the product to `u64::MAX` and the division then handed
     /// back a third of the range, a threshold a minority could pass.
     #[must_use]
-    fn quorum_stake(&self) -> u128 {
+    pub(crate) fn quorum_stake(&self) -> u128 {
         (self.stake_sum() * u128::from(FINALITY_QUORUM_NUMERATOR))
             / u128::from(FINALITY_QUORUM_DENOMINATOR)
             + 1
@@ -348,11 +368,6 @@ impl Precommit {
 }
 
 #[must_use]
-pub fn is_checkpoint_height(height: u64) -> bool {
-    height > 0 && height.is_multiple_of(FINALITY_CHECKPOINT_INTERVAL)
-}
-
-#[must_use]
 pub fn is_checkpoint_height_for_chain(height: u64, chain_id: u64) -> bool {
     let interval = crate::core::chain_config::finality_checkpoint_interval_for_chain_id(chain_id);
     height > 0 && height.is_multiple_of(interval)
@@ -471,7 +486,7 @@ pub(crate) const BLS_VOTE_SIGNATURE_BYTES: usize = 48;
 pub const BLS_SCHEME_LEGACY_SCALAR_V0: &str = "BUDLUM_BLS_SCALAR_SHA3_V0";
 /// Mainnet has not launched, so the safe single-epoch migration point is the
 /// Genesis epoch. There is no live epoch in which the forgeable scheme is valid.
-pub const BLS_RFC9380_ACTIVATION_EPOCH: u64 = 0;
+pub(crate) const BLS_RFC9380_ACTIVATION_EPOCH: u64 = 0;
 
 const BLS_SIGNATURE_DST: &[u8] = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_";
 const BLS_POP_DST: &[u8] = b"BLS_POP_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_";
@@ -509,7 +524,7 @@ pub fn hash_to_g2(msg: &[u8]) -> G2Affine {
 }
 
 #[must_use]
-pub fn hash_pop_to_g1(msg: &[u8]) -> G1Affine {
+pub(crate) fn hash_pop_to_g1(msg: &[u8]) -> G1Affine {
     G1Affine::from(
         <G1Projective as HashToCurve<ExpandMsgXmd<Sha256>>>::hash_to_curve(
             std::iter::once(msg),
@@ -681,6 +696,12 @@ pub struct AggregatorState {
     pub precommit_quorum_reached: bool,
     pub prevote_count: usize,
     pub precommit_count: usize,
+    /// This node's validator address when the round counts its vote: it sits
+    /// in the set the round was opened with. That set is the epoch's, so a
+    /// validator that just left still owes its vote, and one that just joined
+    /// does not vote yet. The round itself does not know the node: the chain
+    /// fills this in ([`crate::chain::blockchain::Blockchain::get_aggregator_state`]).
+    pub voter: Option<Address>,
 }
 
 impl AggregatorState {
@@ -695,6 +716,7 @@ impl AggregatorState {
             precommit_quorum_reached: false,
             prevote_count: 0,
             precommit_count: 0,
+            voter: None,
         }
     }
 }
@@ -1074,6 +1096,7 @@ impl FinalityAggregator {
             precommit_quorum_reached: self.precommit_quorum_reached,
             prevote_count: self.prevotes.len(),
             precommit_count: self.precommits.len(),
+            voter: None,
         }
     }
 }
@@ -1207,11 +1230,7 @@ impl FinalityCert {
                 committee.quorum_seats()
             ));
         }
-        let voted_stake: u128 = signer_addresses
-            .iter()
-            .filter_map(|address| snapshot.find_validator(address))
-            .map(|validator| u128::from(validator.stake))
-            .sum();
+        let voted_stake = snapshot.bitmap_voted_stake(&self.bitmap);
         if voted_stake < snapshot.quorum_stake() {
             return Err(format!(
                 "Insufficient stake quorum: {} < {}",
@@ -1279,19 +1298,6 @@ impl FinalityCert {
     }
 
     #[must_use]
-    pub fn signer_count(&self, validator_count: usize) -> usize {
-        let mut count = 0;
-        for idx in 0..validator_count {
-            let byte_idx = idx / 8;
-            let bit_idx = idx % 8;
-            if byte_idx < self.bitmap.len() && (self.bitmap[byte_idx] & (1 << bit_idx)) != 0 {
-                count += 1;
-            }
-        }
-        count
-    }
-
-    #[must_use]
     pub fn signer_indices(&self, validator_count: usize) -> Vec<usize> {
         let mut indices = Vec::new();
         for idx in 0..validator_count {
@@ -1302,6 +1308,22 @@ impl FinalityCert {
             }
         }
         indices
+    }
+}
+
+#[cfg(test)]
+impl FinalityCert {
+    #[must_use]
+    pub(crate) fn signer_count(&self, validator_count: usize) -> usize {
+        let mut count = 0;
+        for idx in 0..validator_count {
+            let byte_idx = idx / 8;
+            let bit_idx = idx % 8;
+            if byte_idx < self.bitmap.len() && (self.bitmap[byte_idx] & (1 << bit_idx)) != 0 {
+                count += 1;
+            }
+        }
+        count
     }
 }
 
@@ -1488,12 +1510,6 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpoint_height() {
-        assert!(!is_checkpoint_height(0));
-        assert!(is_checkpoint_height(10));
-    }
-
-    #[test]
     fn test_prevote_signing_message() {
         let vote = Prevote {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -1655,7 +1671,7 @@ mod tests {
         let mut padded = cert.clone();
         padded.bitmap.push(0);
         assert!(padded.verify(&snap).unwrap_err().contains("bitmap length"));
-        let mut stray = cert.clone();
+        let mut stray = cert;
         stray.bitmap[0] |= 1 << 4; // validator index 4 does not exist in a set of 4
         assert!(stray.verify(&snap).unwrap_err().contains("out-of-range"));
     }

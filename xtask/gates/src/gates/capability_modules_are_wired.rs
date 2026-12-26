@@ -130,6 +130,7 @@ fn char_literal_end(chars: &[char], j: usize) -> Option<usize> {
 fn test_item_end(chars: &[char], start: usize) -> usize {
     let n = chars.len();
     let mut j = start;
+    let mut nested = 0i32;
     while j < n {
         if chars[j].is_whitespace() {
             j += 1;
@@ -168,9 +169,14 @@ fn test_item_end(chars: &[char], start: usize) -> usize {
             j = e;
             continue;
         }
-        // A `;` before any brace ends the item: a const, use or statement.
-        if chars[j] == ';' {
-            return j + 1;
+        // A `;` before any brace ends the item: a const, use or statement. The
+        // one of an array type (`&[u8; 32]`) sits inside a bracket and ends
+        // nothing.
+        match chars[j] {
+            '(' | '[' => nested += 1,
+            ')' | ']' => nested -= 1,
+            ';' if nested <= 0 => return j + 1,
+            _ => {}
         }
         // The first braced body is the item's; consume it balanced, skipping
         // strings and comments so a `{` inside either cannot close it early.
@@ -1214,8 +1220,8 @@ fn measure(root: &Path) -> Result<Outcome, String> {
 /// read, what it was waiting for was measured, and the answer was written
 /// into the module rather than into this list:
 ///
-/// - `bud-state/src/note.rs` is the zkVM-side twin of the spent-nullifier
-///   set. The chain's set, `L1NoteRegistry`, is the one in production and
+/// - `bud-state/src/note.rs` was the zkVM-side twin of the spent-nullifier
+///   set, and is gone. The chain's set, `L1NoteRegistry`, is the one in production and
 ///   mixes into the state root. What is missing is not a call but an opcode:
 ///   `NullifierCheck` derives a nullifier and compares it to the claimed one,
 ///   and asks no set whether it was already spent.
@@ -1593,6 +1599,17 @@ pub fn self_test() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `;` of an array type in the signature does not end the item.
+    #[test]
+    fn a_test_function_over_arrays_is_stripped_whole() {
+        let src = "#[cfg(test)]\nfn t(k: &[u8; 32]) -> [u8; 4] { only_test() }\nfn prod() {}\n";
+        let out = strip_test_mods(src);
+        assert!(!out.contains("only_test"), "{out}");
+        assert!(out.contains("fn prod"));
+        let array = "#[cfg(test)]\nconst K: [u8; 2] = [0; 2];\nfn prod() { real() }\n";
+        assert!(strip_test_mods(array).contains("real()"));
+    }
 
     #[test]
     fn all_test_cfg_is_stripped() {

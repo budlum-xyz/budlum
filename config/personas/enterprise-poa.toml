@@ -1,29 +1,37 @@
 # Persona: institutional / enterprise PoA operator.
 # Mainnet-shaped security: PKCS#11 required, no disk ValidatorKeys, no mDNS.
+#
+# The `poa` engine runs an institution's own chain. The testnet (45261) and
+# mainnet (45260) hubs finalise with the PoS engine and the two LDF lanes, and
+# a node refuses to start on those chain ids with any other engine, so this
+# persona uses the devnet profile. An institution's domain on the hub itself
+# takes its authority keys from `bud domain quorum-init`, is registered with
+# `bud domain register-poa` and carried by `budlum-domain-producer`; it needs
+# no node of this kind.
 
 [network]
-profile = "mainnet"
-chain_id = 45260
-genesis_file = "./config/mainnet-genesis.json"
+profile = "devnet"
+chain_id = 45262
+genesis_file = "./config/devnet-genesis.json"
 
 [node]
 role = "validator"
 
 [storage]
-data_dir = "./data/mainnet/budlum.db"
-snapshot_dir = "./data/mainnet/snapshots"
-backup_dir = "./data/mainnet/backups"
+data_dir = "./data/enterprise-poa/budlum.db"
+snapshot_dir = "./data/enterprise-poa/snapshots"
+backup_dir = "./data/enterprise-poa/backups"
 backups_enabled = true
 backup_interval_secs = 3600
 backup_retention_count = 24
 
 [p2p]
-identity_file = "./secrets/mainnet-node-id.key"
+identity_file = "./secrets/enterprise-poa-node-id.key"
 # Populate at release ceremony:
 bootnodes = []
 dns_seeds = []
 max_peers = 100
-banned_peer_db = "./data/mainnet/banned-peers.json"
+banned_peer_db = "./data/enterprise-poa/banned-peers.json"
 mdns_enabled = false
 
 [rpc]

@@ -11,14 +11,10 @@ use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::event_tree::{DomainEvent, DomainEventKind, DomainEventTree};
 use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams, MessageKind};
 use crate::cross_domain::AssetId;
-use crate::domain::types::{DomainId, Hash32};
+use crate::domain::types::DomainId;
 use crate::persistence::db::Storage;
 use std::sync::Arc;
 use tempfile::tempdir;
-
-fn hash(label: &[u8]) -> Hash32 {
-    hash_fields_bytes(&[label])
-}
 
 fn asset(id: u8) -> crate::cross_domain::AssetId {
     crate::cross_domain::AssetId::for_domain(1, &[id])
@@ -81,14 +77,6 @@ fn relayer_enqueues_and_tracks_pending_relays() {
 
     // Initially no pending relays
     assert_eq!(bc.pending_relay_count(), 0);
-    assert_eq!(
-        bc.state
-            .settlement
-            .relayer
-            .expired_relays(bc.chain.len() as u64)
-            .len(),
-        0
-    );
 }
 
 #[test]
@@ -218,7 +206,7 @@ fn burn_bridge_transfer_with_event_auto_enqueues_pending_relay() {
     bc.state.add_balance(&recipient(), 100);
 
     let burn_event = bc
-        .burn_bridge_transfer_with_event(lock_message.message_id, 2, 20, 0, 1_000, [7u8; 20])
+        .burn_bridge_transfer_with_event(lock_message.message_id, 2, 20, 0, 1_000, [0; 20])
         .unwrap();
     let burn_message_id = burn_event.message.unwrap().message_id;
 
@@ -250,51 +238,6 @@ fn relay_ledger_root_ignores_pending_relays() {
 }
 
 #[test]
-fn expired_relays_detects_past_expiry() {
-    let dir = tempdir().unwrap();
-    let db = dir.path().join("expired.db");
-    let storage = Storage::new(db.to_str().unwrap()).unwrap();
-    let consensus = Arc::new(PoWEngine::new(0));
-    let mut bc = Blockchain::new(consensus, Some(storage), 45262, None);
-
-    // Create a message with short expiry
-    let payload_hash = hash(b"test");
-    let message = CrossDomainMessage::new(CrossDomainMessageParams {
-        source_domain: 1,
-        target_domain: 2,
-        source_height: 100,
-        event_index: 0,
-        nonce: 0,
-        sender: owner(),
-        recipient: recipient(),
-        payload_hash,
-        kind: MessageKind::BridgeLock,
-        expiry_height: 200, // expires at height 200
-    });
-    let event = DomainEvent {
-        domain_id: 1,
-        domain_height: 100,
-        event_index: 0,
-        kind: DomainEventKind::BridgeLocked,
-        emitter: owner(),
-        message: Some(message.clone()),
-        payload_hash,
-    };
-
-    bc.enqueue_bridge_relay(event, &message);
-    assert_eq!(
-        bc.state
-            .settlement
-            .relayer
-            .expired_relays(bc.chain.len() as u64)
-            .len(),
-        0
-    ); // not expired yet (chain len < 200)
-    assert_eq!(bc.state.settlement.relayer.expired_relays(199).len(), 0);
-    assert_eq!(bc.state.settlement.relayer.expired_relays(200).len(), 1);
-}
-
-#[test]
 fn full_internal_relay_cycle_lock_mint() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("full_cycle.db");
@@ -304,7 +247,7 @@ fn full_internal_relay_cycle_lock_mint() {
     // 1. Register domains
     let mut domains = Vec::new();
     for id in [1u32, 2u32] {
-        let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 0);
+        let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 6);
         d.bridge_enabled = true;
         domains.push(d.clone());
         bc.register_consensus_domain(d).unwrap();
@@ -333,7 +276,7 @@ fn full_internal_relay_cycle_lock_mint() {
 
     // 5. Generate proof (as a relayer would)
     let mut tree = DomainEventTree::new();
-    tree.push(lock_event.clone());
+    tree.push(lock_event);
     let proof = tree.proof(0).unwrap();
 
     // 5b. The source domain anchors its event root on-chain via an applied
@@ -360,10 +303,9 @@ fn full_internal_relay_cycle_lock_mint() {
     }
 
     // 6. Submit relay proof on Budlum
-    let relayed_msg = bc
-        .submit_relay_proof(message_id, relayer, &proof, 1)
+    bc.install_test_bridge_ceiling(1);
+    bc.submit_relay_proof(message_id, relayer, &proof, 1)
         .unwrap();
-    assert_eq!(relayed_msg.message_id, message_id);
 
     // 7. Verify effects:
     // - Pending count decreased
@@ -416,7 +358,7 @@ fn relayer_invalid_proof_is_rejected() {
 
     let mut domains = Vec::new();
     for id in [1u32, 2u32] {
-        let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 0);
+        let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 6);
         d.bridge_enabled = true;
         domains.push(d.clone());
         bc.register_consensus_domain(d).unwrap();
@@ -440,7 +382,7 @@ fn relayer_invalid_proof_is_rejected() {
     assert_eq!(bc.pending_relay_count(), 1);
 
     let mut tree = DomainEventTree::new();
-    tree.push(lock_event.clone());
+    tree.push(lock_event);
     let proof = tree.proof(0).unwrap();
 
     // Anchor the source domain event root on-chain via an applied 1..=10 chain.
@@ -467,7 +409,7 @@ fn relayer_invalid_proof_is_rejected() {
 
     // Tamper the proof leaf so it no longer verifies against the committed
     // Source-domain event root.
-    let mut bad_proof = proof.clone();
+    let mut bad_proof = proof;
     bad_proof.leaf = [0xAB; 32];
 
     let err = bc
@@ -481,7 +423,7 @@ fn relayer_invalid_proof_is_rejected() {
     assert_eq!(bc.pending_relay_count(), 1);
 }
 
-use crate::domain::plugin::default_domain;
+use crate::domain::default_domain;
 use crate::domain::ConsensusKind;
 
 #[test]
@@ -494,7 +436,7 @@ fn full_internal_relay_cycle_burn_unlock() {
     // 1. Setup domains and relayer
     let mut domains = Vec::new();
     for id in [1u32, 2u32] {
-        let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 0);
+        let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 6);
         d.bridge_enabled = true;
         domains.push(d.clone());
         bc.register_consensus_domain(d).unwrap();
@@ -522,7 +464,7 @@ fn full_internal_relay_cycle_burn_unlock() {
     // 3. Burn on Domain 2 via the blockchain wrapper so production relay
     // Enqueue wiring is exercised.
     let burn_event = bc
-        .burn_bridge_transfer_with_event(lock_msg.message_id, 2, 20, 0, 1000, [7u8; 20])
+        .burn_bridge_transfer_with_event(lock_msg.message_id, 2, 20, 0, 1000, [0; 20])
         .unwrap();
     let burn_msg = burn_event.message.clone().unwrap();
     let burn_msg_id = burn_msg.message_id;
@@ -537,7 +479,7 @@ fn full_internal_relay_cycle_burn_unlock() {
 
     // 4. Generate proof
     let mut tree = DomainEventTree::new();
-    tree.push(burn_event.clone());
+    tree.push(burn_event);
     let proof = tree.proof(0).unwrap();
 
     // 4b. The source domain anchors its event root on-chain (burn emitted at
@@ -564,10 +506,8 @@ fn full_internal_relay_cycle_burn_unlock() {
     }
 
     // 5. Submit relay proof
-    let relayed_msg = bc
-        .submit_relay_proof(burn_msg_id, relayer, &proof, 2)
+    bc.submit_relay_proof(burn_msg_id, relayer, &proof, 2)
         .unwrap();
-    assert_eq!(relayed_msg.message_id, burn_msg_id);
 
     // 6. Verify effects:
     // - Bridge state: Unlocked

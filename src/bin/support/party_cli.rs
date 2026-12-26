@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::storage_cli::{party_step, promote, PartyStep, Promotion};
+use super::storage_cli::{create_private, party_step, promote, PartyStep, Promotion};
 use super::{hex32, rpc_call, V5Signer};
 
 /// What `bud party record` says before it puts a record on chain.
@@ -203,10 +203,7 @@ pub(super) enum PartyAction {
 }
 
 fn print(v: &serde_json::Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
-    );
+    println!("{}", super::shown_json(v));
 }
 
 /// The field `key` of a JSON answer, or `null` when the answer has none.
@@ -292,9 +289,19 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
                     }
                     print(&serde_json::json!({ "messages": written }));
                 }
-                None => std::io::stdout()
-                    .write_all(&content_of(&message)?)
-                    .map_err(|e| format!("stdout: {e}"))?,
+                None => {
+                    let content = content_of(&message)?;
+                    let stdout = std::io::stdout();
+                    let content = if std::io::IsTerminal::is_terminal(&stdout) {
+                        shown(&content).into_bytes()
+                    } else {
+                        content
+                    };
+                    stdout
+                        .lock()
+                        .write_all(&content)
+                        .map_err(|e| format!("stdout: {e}"))?;
+                }
             }
         }
         PartyAction::Ls => print(&rpc_call(rpc_url, "bud_partyList", serde_json::json!([]))?),
@@ -334,7 +341,9 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
             } else {
                 serde_json::to_vec_pretty(&r).map_err(|e| format!("export: {e}"))?
             };
-            std::fs::write(&out, &bytes)
+            // Unsealed, this is what the parties told each other.
+            create_private(&out)?
+                .write_all(&bytes)
                 .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
             print(&serde_json::json!({ "out": out.display().to_string(), "bytes": bytes.len() }));
         }
@@ -611,20 +620,59 @@ fn parties_and_heads(
     Ok((parties, heads))
 }
 
+/// Create a new file `<name>` in `dir`, or `<name>.1`, `<name>.2`, ... where
+/// a file of that name stands: the node hands a message out once, so an
+/// earlier one (another session has the same sender and number) is never
+/// written over.
+fn create_beside(dir: &std::path::Path, name: &str) -> Result<(PathBuf, std::fs::File), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut path = dir.join(name);
+    for n in 1..=u32::MAX {
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                path = dir.join(format!("{name}.{n}"));
+            }
+            Err(e) => return Err(format!("cannot write {}: {e}", path.display())),
+        }
+    }
+    Err(format!("no free name for {name} in {}", dir.display()))
+}
+
+/// Another party's message as a terminal may show it.
+fn shown(content: &[u8]) -> String {
+    let mut out = String::with_capacity(content.len());
+    for line in String::from_utf8_lossy(content).split_inclusive('\n') {
+        let text = line.strip_suffix('\n');
+        out.push_str(&super::storage_cli::shown_line(text.unwrap_or(line)));
+        if text.is_some() {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Write one message into `dir` as `<sender>-<first seq>`: what was
-/// written.
+/// written. The two come from the node's answer and make a file name, so
+/// they are read as an address and a number, never taken as text.
 fn write_message(
     dir: &std::path::Path,
     m: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let content = content_of(m)?;
-    let sender = at(m, "sender")
-        .as_str()
-        .unwrap_or_default()
-        .trim_start_matches("0x");
-    let name = format!("{sender}-{}", at(m, "first_seq"));
-    let path = dir.join(&name);
-    std::fs::write(&path, &content).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let sender = hex32(at(m, "sender").as_str().unwrap_or_default(), "the sender")?;
+    let first_seq = at(m, "first_seq")
+        .as_u64()
+        .ok_or("the node answered a message without its number")?;
+    let (path, mut file) = create_beside(dir, &format!("{}-{first_seq}", hex::encode(sender)))?;
+    file.write_all(&content)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(serde_json::json!({
         "sender": at(m, "sender"),
         "first_seq": at(m, "first_seq"),
@@ -754,6 +802,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_message_cannot_steer_the_terminal() {
+        assert_eq!(shown(b"one\ntwo\n"), "one\ntwo\n");
+        assert_eq!(shown(b"a\r\x1b[2Jb\n\xff"), "a\\r\\u{1b}[2Jb\n\u{fffd}");
+    }
+
+    #[test]
+    fn a_message_lands_in_its_folder_and_never_on_another_message() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("in");
+        std::fs::create_dir(&dir).unwrap();
+        let sender = "ab".repeat(32);
+        let message = |sender: &str, seq: serde_json::Value, content: &str| {
+            serde_json::json!({
+                "sender": sender,
+                "first_seq": seq,
+                "last_seq": seq,
+                "content_hex": hex::encode(content),
+            })
+        };
+        let written = |m: &serde_json::Value| {
+            let out = write_message(&dir, m).unwrap();
+            std::fs::read_to_string(at(&out, "out").as_str().unwrap()).unwrap()
+        };
+        let one = message(&format!("0x{sender}"), 0.into(), "one");
+        let two = message(&sender, 0.into(), "two");
+        assert_eq!(written(&one), "one");
+        assert_eq!(written(&two), "two");
+        let read = |name: String| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read(format!("{sender}-0")), "one");
+        assert_eq!(read(format!("{sender}-0.1")), "two");
+        // What a party sent is for this user alone, not for every account of
+        // the machine.
+        #[cfg(unix)]
+        for name in [format!("{sender}-0"), format!("{sender}-0.1")] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join(name)).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o077, 0);
+        }
+
+        // A node that answers a path instead writes nothing anywhere.
+        let outside = root.path().join("out").display().to_string();
+        for bad in ["../out", outside.as_str(), ""] {
+            assert!(write_message(&dir, &message(bad, 0.into(), "x")).is_err());
+        }
+        assert!(write_message(&dir, &message(&sender, "/../../out".into(), "x")).is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
     fn a_party_record_needs_consent_and_reads_its_heads_in_party_order() {
         assert!(consents(&mut "yes\n".as_bytes()).unwrap());
         assert!(!consents(&mut "y\n".as_bytes()).unwrap());
@@ -790,7 +888,7 @@ mod tests {
             ]
         });
         check_heads(&record, &status).unwrap();
-        let mut behind = record.clone();
+        let mut behind = record;
         behind["heads"][1]["objects"] = serde_json::json!(4);
         assert!(check_heads(&behind, &status).is_err());
 

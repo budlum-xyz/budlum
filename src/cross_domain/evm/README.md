@@ -12,21 +12,19 @@ root `README.md` is only a dashboard; the maturity and risk warnings live here.
   RLP codec), `mpt.rs` (a Merkle-Patricia trie verifier), `receipt.rs` (Ethereum
   receipt decoding), `header.rs` (the header chain and N-confirmation finality),
   `sync_committee.rs` (the Altair sync committee light client), `verify.rs` (the
-  `verify_evm_receipt` orchestrator), `adapter.rs` (the `EvmChainAdapter`
-  implementation) and `bud_to_eth.rs` (the Budlum-to-Ethereum burn proof builder).
-- **Test count:** 90 `#[test]` functions, made up of RLP 19, MPT 17, receipt 10,
-  header 7, verify 12, sync committee 9, adapter 12 and bud-to-eth 4.
+  `verify_evm_receipt` orchestrator) and `adapter.rs` (the `EvmChainAdapter`
+  implementation).
 - **Wired to:** `src/cross_domain/chain_adapter.rs`, which holds the
-  `ChainAdapter` trait, the `AdapterRegistry` and the `StubAdapter`. The
-  `EvmChainAdapter` implementation verifies the receipt proof on
-  chain.
+  `ChainAdapter` trait and the `AdapterRegistry`. The `EvmChainAdapter`
+  implementation verifies the receipt proof on chain.
 
 ## Design decisions
 
 1. The relayer-produces trust model.
 2. A PoS sync committee with N-confirmation as the fallback.
 3. In-tree RLP and MPT; NO alloy and NO ethers.
-4. Both directions, Ethereum to Bud and Bud to Ethereum.
+4. One direction, Ethereum to Budlum. What Budlum proves to Ethereum is
+   verified there by the contracts under `contracts/`.
 
 ## Maturity warnings
 
@@ -40,13 +38,10 @@ root `README.md` is only a dashboard; the maturity and risk warnings live here.
   finality is claimed or checked. A caller that needs proof of stake finality
   must therefore require the attestation itself; the verifier cannot infer the
   requirement from a proof that omits it.
-- **`EvmChainAdapter::generate`, `submit` and `wait` are off-chain stubs.** The
-  standalone relayer binary handles off-chain submission.
-  `verify_receipt_proof` is on chain and deterministic.
-- **The Bud-to-Ethereum direction covers the Budlum burn proof side.** `bud_to_eth.rs`
-  builds the Budlum-side payload; the smart contract on Ethereum that verifies
-  Budlum finality, a Solidity light client, is a large separate piece of work
-  under its own RFC.
+- **`EvmChainAdapter` never reads or writes Ethereum.** `generate_receipt_proof`,
+  `submit_transaction` and `wait_for_confirmation` refuse; the relayer
+  produces proofs and submits off chain. `verify_receipt_proof` is on chain
+  and deterministic.
 
 ## Security invariants
 
@@ -70,8 +65,7 @@ which allows spoofed authorization". Budlum enforces this directly: the adapter 
 Ethereum deposits cryptographically, with its own MPT and header chain, so the
 relayer cannot invent a proof.
 
-## What comes next
+## Fuzzing
 
-the off-chain relayer binary and the Ethereum-side
-Solidity light client, under a separate RFC. The fuzz targets `evm_rlp_decode`
-and `evm_mpt_verify` shipped with this work.
+The fuzz targets `evm_rlp_decode` and `evm_mpt_verify` cover the two decoders
+that read a relayer's bytes.

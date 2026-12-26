@@ -16,17 +16,18 @@ use budlum_core::consensus::universal_finality::{
 use budlum_core::core::address::Address;
 use budlum_core::core::chain_config::Network;
 use budlum_core::core::transaction::Transaction;
-use budlum_core::cross_domain::external::phase_a_dual::{
-    BlockBatchProof, RootProofStatus, MAX_BATCH_PROOF_DELAY_BLOCKS,
-};
 use budlum_core::cross_domain::external::sentry::ConsensusSentry;
 use budlum_core::crypto::facts::QuantumClass;
 use budlum_core::crypto::scheme::{SchemeId, SchemeStatusRegistry};
 use budlum_core::domain::types::Hash32;
 use budlum_core::light_client::LightClient;
 use budlum_core::settlement::finality_gate::{
-    ProofLivenessCheck, ProofRequirement, ValueGate, ValueGateRefusal,
+    ProofLivenessCheck, ProofRequirement, RootProofStatus, ValueGate, ValueGateRefusal,
 };
+
+/// How many blocks the aggregate proof may lag before a header reads
+/// `DelayExceeded`.
+const MAX_BATCH_PROOF_DELAY_BLOCKS: u64 = 8;
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
     match res {
@@ -155,12 +156,9 @@ fn k2h_th1_chain_advances_20_blocks_without_prover_and_value_gate_distinguishes_
         );
     }
 
-    // Prover catches up by sealing a BlockBatchProof covering 1..=20.
-    let inner_digests: Vec<Hash32> = (1u8..=20u8).map(|i| [i; 32]).collect();
-    let batch = must(BlockBatchProof::seal(1, 20, inner_digests), "seal batch");
-    assert_eq!(batch.proven_height, 20);
+    // The prover catches up with 1..=20.
     assert_eq!(
-        LightClient::checkpoint_proof_status(20, batch.proven_height),
+        LightClient::checkpoint_proof_status(20, 20),
         RootProofStatus::Proven
     );
 
@@ -175,7 +173,7 @@ fn k2h_th1_chain_advances_20_blocks_without_prover_and_value_gate_distinguishes_
             FinalityBinds::EVENT_ROOT,
             ProofLivenessCheck {
                 block_height: 20,
-                proven_height: batch.proven_height,
+                proven_height: 20,
                 requirement: ProofRequirement::ProvenRequired,
             },
         ),

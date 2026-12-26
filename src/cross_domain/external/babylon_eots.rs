@@ -24,8 +24,10 @@
 //!    adapter reads.
 //! 2. The epoch vote is a **BIP340 Schnorr** signature under an x-only
 //!    secp256k1 key over a domain-tagged message that commits, in order, to
-//!    the Budlum chain id, the epoch, the external block height, the state
-//!    root, and the Bitcoin checkpoint (block hash, height, MMR root).
+//!    the external network, the finality provider, the Budlum chain id, the
+//!    external block height, the epoch, the state root, the Bitcoin
+//!    checkpoint (block hash, height, MMR root) and the key itself. Every
+//!    field of a vote but its signature is under that signature.
 //! 3. The EOTS key the vote is signed under is the key that was announced for
 //!    that epoch in the pinned registration. A vote under a key nobody
 //!    announced is a vote by nobody.
@@ -34,13 +36,10 @@
 //!    the anchored tip**. The anchor is the operator's statement of how much
 //!    Bitcoin work exists; a checkpoint inside the confirmation window is not
 //!    buried by it, and is refused rather than graded.
-//! 5. A post-quantum half (disabled signature profile over the same message, under the FIPS 204
-//!    context [`crate::crypto::ctx::CROSS_DOMAIN_V1`]) is verified whenever it
-//!    is carried, and a caller that requires it
-//!    ([`VerificationPolicy::require_slashable`]) is refused evidence without
-//!    one. A secp256k1 signature is *not* post-quantum: an adapter that
-//!    accepted a classical half on a PQ-required path would be claiming a
-//!    property the signature does not have.
+//! 5. A vote that carries a post-quantum half is refused: its profile is
+//!    retired and nothing would check it. A caller that requires bonded
+//!    backing ([`VerificationPolicy::require_slashable`]) is refused as well,
+//!    because no signature here is backed by a bond this chain can take.
 //! 6. Two conflicting epoch votes by one provider (same height, same epoch,
 //!    different state root or different checkpoint) produce
 //!    [`EotsEquivocationProof`]: both messages, both signatures, and the key,
@@ -66,7 +65,6 @@
 //!   domain's anchor. Without an anchor the adapter says so rather than
 //!   assuming six.
 
-use crate::core::address::Address;
 use crate::cross_domain::external::selftest::{
     BytePatch, ExpectedRefusal, FaultProbe, RefusalKind,
 };
@@ -80,7 +78,6 @@ use crate::domain::types::Hash32;
 use k256::schnorr::signature::Verifier;
 use k256::schnorr::{Signature as SchnorrSignature, VerifyingKey as SchnorrVerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// A ceiling on the encoded payload, checked before deserialization.
 pub const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
@@ -91,10 +88,10 @@ pub const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 pub const MAX_VOTES: usize = 2;
 
 /// A BIP340 Schnorr signature is 64 bytes.
-pub const SCHNORR_SIGNATURE_LEN: usize = 64;
+pub(crate) const SCHNORR_SIGNATURE_LEN: usize = 64;
 
 /// An x-only secp256k1 public key is 32 bytes.
-pub const SCHNORR_PUBLIC_KEY_LEN: usize = 32;
+pub(crate) const SCHNORR_PUBLIC_KEY_LEN: usize = 32;
 
 /// The adapter's canonical name. Single source of truth for both the
 /// [`AdapterId`] a registration names and the descriptor's `name`, so a
@@ -104,7 +101,7 @@ pub const EOTS_ADAPTER_NAME: &str = "babylon-eots-restaking-finality";
 /// The adapter id, derived from its name so anybody can check that a
 /// registration means what it says.
 #[must_use]
-pub fn eots_adapter_id() -> AdapterId {
+pub(crate) fn eots_adapter_id() -> AdapterId {
     AdapterId::from_name(EOTS_ADAPTER_NAME)
 }
 
@@ -117,10 +114,14 @@ pub const ADAPTER_VERSION: u32 = 1;
 
 /// `BDLM_*` domain tag prefixed to every epoch-vote message. A signature made
 /// for any other protocol under the same key does not verify here.
-pub const EPOCH_VOTE_TAG: &[u8] = b"BDLM_BABYLON_EOTS_VOTE_V1";
+pub(crate) const EPOCH_VOTE_TAG: &[u8] = b"BDLM_BABYLON_EOTS_VOTE_V2";
+
+/// The one length an epoch-vote message has: the tag, six 32-byte fields and
+/// four 8-byte numbers.
+const EPOCH_VOTE_MESSAGE_LEN: usize = EPOCH_VOTE_TAG.len() + 32 * 6 + 8 * 4;
 
 /// `BDLM_*` domain tag prefixed to the equivocation digest.
-pub const EQUIVOCATION_TAG: &[u8] = b"BDLM_BABYLON_EOTS_EQUIVOCATION_V1";
+pub(crate) const EQUIVOCATION_TAG: &[u8] = b"BDLM_BABYLON_EOTS_EQUIVOCATION_V1";
 
 /// The Bitcoin checkpoint an epoch vote covers.
 ///
@@ -180,7 +181,7 @@ pub struct EotsVote {
     pub checkpoint: BtcCheckpoint,
     /// The EOTS key the vote is signed under.
     pub eots_key: EotsPublicKey,
-    /// The 64-byte BIP340 signature over [`epoch_vote_message`].
+    /// The 64-byte BIP340 signature over `epoch_vote_message`.
     pub signature: Vec<u8>,
     /// The optional disabled signature profile half over the same message.
     #[serde(default)]
@@ -196,43 +197,32 @@ pub struct EotsEvidence {
     pub votes: Vec<EotsVote>,
 }
 
-/// The exact bytes an epoch vote signs.
+/// The external network as a vote names it: a digest, so the message keeps
+/// its fixed width whatever the label is.
+fn network_digest(network: &str) -> [u8; 32] {
+    crate::core::hash::hash_fields_bytes(&[EPOCH_VOTE_TAG, network.as_bytes()])
+}
+
+/// The exact bytes `vote` signs on `network`: every field of the vote but its
+/// signature.
 ///
 /// Every field is fixed width, so no field boundary can be shifted and no two
 /// distinct votes produce the same message.
 #[must_use]
-pub fn epoch_vote_message(
-    chain_id: u64,
-    height: u64,
-    epoch: u64,
-    state_root: &[u8; 32],
-    checkpoint: &BtcCheckpoint,
-    eots_key: &EotsPublicKey,
-) -> Vec<u8> {
-    let mut message = Vec::with_capacity(EPOCH_VOTE_TAG.len() + 8 * 4 + 32 * 4);
+pub(crate) fn epoch_vote_message(network: &str, vote: &EotsVote) -> Vec<u8> {
+    let mut message = Vec::with_capacity(EPOCH_VOTE_MESSAGE_LEN);
     message.extend_from_slice(EPOCH_VOTE_TAG);
-    message.extend_from_slice(&chain_id.to_le_bytes());
-    message.extend_from_slice(&height.to_le_bytes());
-    message.extend_from_slice(&epoch.to_le_bytes());
-    message.extend_from_slice(state_root);
-    message.extend_from_slice(&checkpoint.block_hash);
-    message.extend_from_slice(&checkpoint.btc_height.to_le_bytes());
-    message.extend_from_slice(&checkpoint.mmr_root);
-    message.extend_from_slice(&eots_key.x_only);
+    message.extend_from_slice(&network_digest(network));
+    message.extend_from_slice(&vote.provider);
+    message.extend_from_slice(&vote.chain_id.to_le_bytes());
+    message.extend_from_slice(&vote.height.to_le_bytes());
+    message.extend_from_slice(&vote.epoch.to_le_bytes());
+    message.extend_from_slice(&vote.state_root);
+    message.extend_from_slice(&vote.checkpoint.block_hash);
+    message.extend_from_slice(&vote.checkpoint.btc_height.to_le_bytes());
+    message.extend_from_slice(&vote.checkpoint.mmr_root);
+    message.extend_from_slice(&vote.eots_key.x_only);
     message
-}
-
-/// The message a vote signs, built from the vote itself.
-#[must_use]
-pub fn vote_message(vote: &EotsVote) -> Vec<u8> {
-    epoch_vote_message(
-        vote.chain_id,
-        vote.height,
-        vote.epoch,
-        &vote.state_root,
-        &vote.checkpoint,
-        &vote.eots_key,
-    )
 }
 
 /// Verify a BIP340 signature over `message` under an x-only key.
@@ -242,7 +232,7 @@ pub fn vote_message(vote: &EotsVote) -> Vec<u8> {
 /// A reason naming which check failed: a key that is not a curve point, a
 /// signature that is not a well-formed BIP340 signature, or a signature that
 /// does not verify. Never a silent acceptance.
-pub fn verify_schnorr(
+fn verify_schnorr(
     message: &[u8],
     signature: &[u8],
     x_only: &[u8; SCHNORR_PUBLIC_KEY_LEN],
@@ -294,7 +284,7 @@ pub struct EotsEquivocationProof {
 impl EotsEquivocationProof {
     /// Recompute the digest from the proof's own fields.
     #[must_use]
-    pub fn recomputed_digest(&self) -> [u8; 32] {
+    pub(crate) fn recomputed_digest(&self) -> [u8; 32] {
         let mut acc = Vec::with_capacity(512);
         acc.extend_from_slice(EQUIVOCATION_TAG);
         acc.extend_from_slice(&self.provider);
@@ -321,16 +311,17 @@ impl EotsEquivocationProof {
     /// Whether the two signed messages differ. Two identical messages are one
     /// claim, not equivocation.
     #[must_use]
-    pub fn messages_differ(&self) -> bool {
+    pub(crate) fn messages_differ(&self) -> bool {
         self.first_message != self.second_message
     }
 
     /// Check the proof with nothing but the proof: both signatures must
     /// verify under the named key over the named messages, the messages must
     /// differ, both messages must decode as canonical epoch-vote statements
-    /// for the same non-zero `(chain_id, height, epoch)` bound to the proof's
-    /// state roots, checkpoints, and EOTS key, and the digest must be the one
-    /// the fields produce.
+    /// by the named provider for the same network and the same non-zero
+    /// `(chain_id, height, epoch)`, bound to the proof's state roots,
+    /// checkpoints, and EOTS key, and the digest must be the one the fields
+    /// produce.
     ///
     /// # Errors
     ///
@@ -346,6 +337,14 @@ impl EotsEquivocationProof {
             .map_err(|reason| format!("first vote message: {reason}"))?;
         let second = parse_epoch_vote_message(&self.second_message)
             .map_err(|reason| format!("second vote message: {reason}"))?;
+        if first.network_digest != second.network_digest {
+            return Err("the two votes were cast on different external networks".to_string());
+        }
+        if first.provider != self.provider || second.provider != self.provider {
+            return Err(
+                "the signed messages do not name the proof's finality provider".to_string(),
+            );
+        }
         if first.chain_id != second.chain_id
             || first.height != second.height
             || first.epoch != second.epoch
@@ -386,6 +385,8 @@ impl EotsEquivocationProof {
 }
 
 struct ParsedEpochVoteMessage {
+    network_digest: [u8; 32],
+    provider: [u8; 32],
     chain_id: u64,
     height: u64,
     epoch: u64,
@@ -406,24 +407,25 @@ fn read_arr32(bytes: &[u8], offset: usize) -> Option<[u8; 32]> {
 }
 
 fn parse_epoch_vote_message(message: &[u8]) -> Result<ParsedEpochVoteMessage, String> {
-    let expected_len = EPOCH_VOTE_TAG.len() + 8 * 4 + 32 * 4;
-    if message.len() != expected_len {
+    if message.len() != EPOCH_VOTE_MESSAGE_LEN {
         return Err(format!(
-            "epoch-vote message is {} bytes, not the canonical {expected_len} bytes",
+            "epoch-vote message is {} bytes, not the canonical {EPOCH_VOTE_MESSAGE_LEN} bytes",
             message.len()
         ));
     }
     let body = message
         .strip_prefix(EPOCH_VOTE_TAG)
         .ok_or_else(|| "epoch-vote message does not start with EPOCH_VOTE_TAG".to_string())?;
-    let chain_id = read_u64_le(body, 0).ok_or_else(|| "missing chain_id".to_string())?;
-    let height = read_u64_le(body, 8).ok_or_else(|| "missing height".to_string())?;
-    let epoch = read_u64_le(body, 16).ok_or_else(|| "missing epoch".to_string())?;
-    let state_root = read_arr32(body, 24).ok_or_else(|| "missing state_root".to_string())?;
-    let block_hash = read_arr32(body, 56).ok_or_else(|| "missing block_hash".to_string())?;
-    let btc_height = read_u64_le(body, 88).ok_or_else(|| "missing btc_height".to_string())?;
-    let mmr_root = read_arr32(body, 96).ok_or_else(|| "missing mmr_root".to_string())?;
-    let eots_key = read_arr32(body, 128).ok_or_else(|| "missing eots_key".to_string())?;
+    let network_digest = read_arr32(body, 0).ok_or_else(|| "missing network".to_string())?;
+    let provider = read_arr32(body, 32).ok_or_else(|| "missing provider".to_string())?;
+    let chain_id = read_u64_le(body, 64).ok_or_else(|| "missing chain_id".to_string())?;
+    let height = read_u64_le(body, 72).ok_or_else(|| "missing height".to_string())?;
+    let epoch = read_u64_le(body, 80).ok_or_else(|| "missing epoch".to_string())?;
+    let state_root = read_arr32(body, 88).ok_or_else(|| "missing state_root".to_string())?;
+    let block_hash = read_arr32(body, 120).ok_or_else(|| "missing block_hash".to_string())?;
+    let btc_height = read_u64_le(body, 152).ok_or_else(|| "missing btc_height".to_string())?;
+    let mmr_root = read_arr32(body, 160).ok_or_else(|| "missing mmr_root".to_string())?;
+    let eots_key = read_arr32(body, 192).ok_or_else(|| "missing eots_key".to_string())?;
     if chain_id == 0 || height == 0 || btc_height == 0 {
         return Err(
             "epoch-vote message carries a zero chain_id, height, or btc_height".to_string(),
@@ -439,6 +441,8 @@ fn parse_epoch_vote_message(message: &[u8]) -> Result<ParsedEpochVoteMessage, St
         );
     }
     Ok(ParsedEpochVoteMessage {
+        network_digest,
+        provider,
         chain_id,
         height,
         epoch,
@@ -460,18 +464,6 @@ pub struct BtcWeakSubjectivityAnchor {
     pub tip_block_hash: [u8; 32],
     pub tip_height: u64,
     pub required_confirmations: u64,
-}
-
-impl BtcWeakSubjectivityAnchor {
-    /// The lowest Bitcoin height a vote's checkpoint may name and still be
-    /// buried by this anchor.
-    ///
-    /// WIRING: the admission report prints this bound beside the anchor, and
-    /// the registry's rejection reason quotes it.
-    #[must_use]
-    pub const fn minimum_checkpoint_height(&self) -> u64 {
-        self.tip_height.saturating_sub(self.required_confirmations)
-    }
 }
 
 /// What shipping a default depth would mean, said once.
@@ -674,21 +666,15 @@ impl BabylonEotsAdapter {
     }
 
     /// Pin the EOTS key announced for `epoch`.
-    ///
-    /// WIRING: the registration pins the announcement table from the domain
-    /// record; no production line builds one yet.
     #[must_use]
-    pub fn with_epoch_key(mut self, epoch: u64, key: EotsPublicKey) -> Self {
+    pub(crate) fn with_epoch_key(mut self, epoch: u64, key: EotsPublicKey) -> Self {
         self.epoch_keys.push((epoch, key));
         self
     }
 
     /// Pin the Bitcoin weak-subjectivity anchor.
-    ///
-    /// WIRING: the registration pins the anchor from the domain record; no
-    /// production line builds one yet.
     #[must_use]
-    pub const fn with_anchor(mut self, anchor: BtcWeakSubjectivityAnchor) -> Self {
+    pub(crate) const fn with_anchor(mut self, anchor: BtcWeakSubjectivityAnchor) -> Self {
         self.anchor = Some(anchor);
         self
     }
@@ -709,11 +695,8 @@ impl BabylonEotsAdapter {
     }
 
     /// The EOTS key announced for `epoch`, if any.
-    ///
-    /// WIRING: read by the registry when it records which provider vouched for
-    /// an epoch, and by `verify_evidence` below.
     #[must_use]
-    pub fn announced_key(&self, epoch: u64) -> Option<EotsPublicKey> {
+    fn announced_key(&self, epoch: u64) -> Option<EotsPublicKey> {
         self.epoch_keys
             .iter()
             .find(|(announced, _)| *announced == epoch)
@@ -727,7 +710,7 @@ impl BabylonEotsAdapter {
     /// classical-only claim". The mapping lives here, in one place, instead of
     /// being re-inferred at every call site.
     #[must_use]
-    pub const fn requires_post_quantum(policy: &VerificationPolicy) -> bool {
+    const fn requires_post_quantum(policy: &VerificationPolicy) -> bool {
         policy.require_slashable
     }
 
@@ -739,7 +722,7 @@ impl BabylonEotsAdapter {
     /// # Errors
     ///
     /// Any [`AdapterError`]; every branch refuses rather than approximates.
-    pub fn verify_evidence(
+    pub(crate) fn verify_evidence(
         &self,
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
@@ -827,7 +810,7 @@ impl BabylonEotsAdapter {
                 // retired), so a caller that requires one gets none.
                 return Err(AdapterError::UnslashableBacking);
             }
-            let message = vote_message(vote);
+            let message = epoch_vote_message(&self.network, vote);
             verify_schnorr(&message, &vote.signature, &vote.eots_key.x_only).map_err(|reason| {
                 AdapterError::Crypto {
                     what: format!("vote {index}: {reason}"),
@@ -871,7 +854,7 @@ impl BabylonEotsAdapter {
         let attestation = self.attest(evidence, &decoded.votes[0]);
         let proof = decoded
             .conflict()
-            .map(|(first, second)| equivocation_proof(first, second));
+            .map(|(first, second)| equivocation_proof(&self.network, first, second));
         Ok((attestation, proof))
     }
 
@@ -1048,42 +1031,12 @@ fn signature_corruption(golden: &RawConsensusEvidence) -> Option<(usize, u8)> {
     Some((offset, first ^ 0x01))
 }
 
-/// Convenience: the digest a vote is identified by: `H(EPOCH_VOTE_TAG ||
-/// provider || height || epoch || state_root || checkpoint)`. Two votes over
-/// one claim share it; a conflicting pair does not.
-#[must_use]
-pub fn vote_digest(vote: &EotsVote) -> [u8; 32] {
-    crate::core::hash::hash_fields_bytes(&[
-        EPOCH_VOTE_TAG,
-        &vote.provider,
-        &vote.height.to_le_bytes(),
-        &vote.epoch.to_le_bytes(),
-        &vote.state_root,
-        &vote.checkpoint.block_hash,
-        &vote.checkpoint.btc_height.to_le_bytes(),
-        &vote.checkpoint.mmr_root,
-    ])
-}
-
-/// The address a provider's x-only key maps to, so a registry record can key a
-/// provider without a second identifier.
-///
-/// WIRING: the registry stores a provider's bond under this address; no
-/// production line registers a Babylon provider yet.
-#[must_use]
-pub fn provider_address(x_only: &[u8; SCHNORR_PUBLIC_KEY_LEN]) -> Address {
-    let digest = Sha256::digest(x_only);
-    let mut address = [0u8; 32];
-    address.copy_from_slice(&digest);
-    Address(address)
-}
-
-fn equivocation_proof(first: &EotsVote, second: &EotsVote) -> EotsEquivocationProof {
+fn equivocation_proof(network: &str, first: &EotsVote, second: &EotsVote) -> EotsEquivocationProof {
     let mut proof = EotsEquivocationProof {
         provider: first.provider,
         eots_key: first.eots_key.x_only,
-        first_message: vote_message(first),
-        second_message: vote_message(second),
+        first_message: epoch_vote_message(network, first),
+        second_message: epoch_vote_message(network, second),
         first_signature: first.signature.clone(),
         second_signature: second.signature.clone(),
         first_state_root: first.state_root,
@@ -1130,7 +1083,7 @@ pub struct PinnedBabylonEots {
 /// Largest epoch-key table a registration may carry. A table is governance
 /// data, not a free-form blob; an unbounded one is a vector a hostile
 /// registration could use to inflate the domain record.
-pub const MAX_PINNED_EPOCHS: usize = 4096;
+const MAX_PINNED_EPOCHS: usize = 4096;
 
 impl PinnedBabylonEots {
     /// Check the pin's shape. Every field must be well-formed for the pin to
@@ -1193,7 +1146,7 @@ impl PinnedBabylonEots {
 
     /// The EOTS key announced for `epoch`, if the table names it.
     #[must_use]
-    pub fn epoch_key(&self, epoch: u64) -> Option<&EotsPublicKey> {
+    fn epoch_key(&self, epoch: u64) -> Option<&EotsPublicKey> {
         self.epoch_keys
             .iter()
             .find(|(announced, _)| *announced == epoch)
@@ -1220,8 +1173,10 @@ impl PinnedBabylonEots {
 /// The proof is first checked with nothing but itself ([`EotsEquivocationProof::check`]:
 /// both signatures verify under the named key, the messages differ, the
 /// digest is the one the fields produce). Then the proof is bound to *this*
-/// domain: its votes must name the pinned chain id, and the EOTS key they are
-/// signed under must be the one the pin announced for that epoch. A proof that
+/// domain: its votes must have been cast on `network` and name the pinned
+/// chain id, and the EOTS key they are signed under must be the one the pin
+/// announced for that epoch. Votes a provider cast on two networks, or on
+/// another network than this one, are nobody's fault here. A proof that
 /// is internally consistent but signed under a key governance never announced
 /// is refused - it is a valid equivocation, by somebody who is not this
 /// domain's provider.
@@ -1230,11 +1185,17 @@ impl PinnedBabylonEots {
 ///
 /// The reason the proof does not bind to the pin.
 pub fn verify_eots_equivocation(
+    network: &str,
     pinned: &PinnedBabylonEots,
     proof: &EotsEquivocationProof,
 ) -> Result<(), String> {
     proof.check()?;
     let first = parse_epoch_vote_message(&proof.first_message)?;
+    if first.network_digest != network_digest(network) {
+        return Err(format!(
+            "the equivocation votes were not cast on the network {network:?}"
+        ));
+    }
     if first.chain_id != pinned.chain_id {
         return Err(format!(
             "the equivocation votes name chain id {} but the pinned chain id is {}",
@@ -1265,6 +1226,7 @@ pub fn verify_eots_equivocation(
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use crate::core::address::Address;
     use k256::schnorr::signature::Signer;
 
     pub(crate) const CHAIN_ID: u64 = 45_261;
@@ -1300,20 +1262,21 @@ pub(crate) mod test_support {
         state_root: [u8; 32],
         checkpoint: BtcCheckpoint,
     ) -> EotsVote {
-        let key = public_key_for(seed);
-        let message = epoch_vote_message(CHAIN_ID, height, epoch, &state_root, &checkpoint, &key);
-        let signature: SchnorrSignature = signing_key(seed).sign(&message);
-        EotsVote {
+        let mut vote = EotsVote {
             provider: [0x11; 32],
             chain_id: CHAIN_ID,
             height,
             epoch,
             state_root,
             checkpoint,
-            eots_key: key,
-            signature: signature.to_bytes().to_vec(),
+            eots_key: public_key_for(seed),
+            signature: Vec::new(),
             post_quantum: None,
-        }
+        };
+        let signature: SchnorrSignature =
+            signing_key(seed).sign(&epoch_vote_message(NETWORK, &vote));
+        vote.signature = signature.to_bytes().to_vec();
+        vote
     }
 
     fn envelope(votes: Vec<EotsVote>) -> RawConsensusEvidence {
@@ -1393,12 +1356,12 @@ pub(crate) mod test_support {
     pub(crate) fn foreign_equivocation_proof(seed: u8) -> EotsEquivocationProof {
         let first = vote(seed, HEIGHT, EPOCH, [0x91; 32], checkpoint(870_000, 0x33));
         let second = vote(seed, HEIGHT, EPOCH, [0x91; 32], checkpoint(869_000, 0x44));
-        super::equivocation_proof(&first, &second)
+        super::equivocation_proof(NETWORK, &first, &second)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
 
@@ -1442,24 +1405,29 @@ mod tests {
         state_root: [u8; 32],
         checkpoint: BtcCheckpoint,
     ) -> EotsVote {
-        let signing = eots_signing_key();
-        let message =
-            epoch_vote_message(CHAIN_ID, height, epoch, &state_root, &checkpoint, &eots_key);
-        let signature: SchnorrSignature = {
-            use k256::schnorr::signature::Signer;
-            signing.sign(&message)
-        };
-        EotsVote {
-            provider,
-            chain_id: CHAIN_ID,
-            height,
-            epoch,
-            state_root,
-            checkpoint,
-            eots_key,
-            signature: signature.to_bytes().to_vec(),
-            post_quantum: None,
-        }
+        signed_on(
+            NETWORK,
+            EotsVote {
+                provider,
+                chain_id: CHAIN_ID,
+                height,
+                epoch,
+                state_root,
+                checkpoint,
+                eots_key,
+                signature: Vec::new(),
+                post_quantum: None,
+            },
+        )
+    }
+
+    /// `vote`, signed for `network` by the epoch's EOTS key.
+    fn signed_on(network: &str, mut vote: EotsVote) -> EotsVote {
+        use k256::schnorr::signature::Signer;
+        let signature: SchnorrSignature =
+            eots_signing_key().sign(&epoch_vote_message(network, &vote));
+        vote.signature = signature.to_bytes().to_vec();
+        vote
     }
 
     fn golden_vote() -> EotsVote {
@@ -1785,7 +1753,7 @@ mod tests {
             checkpoint(870_000, 0x44),
         );
         let mut cross_height = proof.clone();
-        cross_height.second_message = vote_message(&honest_other_height);
+        cross_height.second_message = epoch_vote_message(NETWORK, &honest_other_height);
         cross_height.second_signature = honest_other_height.signature;
         cross_height.second_state_root = honest_other_height.state_root;
         cross_height.second_checkpoint = honest_other_height.checkpoint;
@@ -1818,10 +1786,6 @@ mod tests {
             votes: vec![vote.clone(), vote],
         };
         assert!(decoded.conflict().is_none());
-        assert_eq!(
-            vote_digest(&decoded.votes[0]),
-            vote_digest(&decoded.votes[1])
-        );
     }
 
     #[test]
@@ -1997,12 +1961,73 @@ mod tests {
         );
     }
 
+    /// The carrier of a vote does not choose whose vote it is: the provider is
+    /// under the signature, in an attestation and in a fault proof alike.
     #[test]
-    fn a_providers_address_is_derived_from_its_announced_key() {
-        let key = eots_public_key();
-        let address = provider_address(&key.x_only);
-        assert_eq!(address, provider_address(&eots_public_key().x_only));
-        let other = EotsPublicKey { x_only: [0x22; 32] };
-        assert_ne!(address, provider_address(&other.x_only));
+    fn a_vote_relabelled_to_another_provider_is_refused() {
+        let mut vote = golden_vote();
+        vote.provider = [0x12; 32];
+        assert!(matches!(
+            adapter().verify(&envelope(vec![vote]), &policy()),
+            Err(AdapterError::Crypto { .. })
+        ));
+
+        let second = EotsVote {
+            checkpoint: checkpoint(869_000, 0x44),
+            ..golden_vote()
+        };
+        let second = signed_on(NETWORK, second);
+        let mut proof = equivocation_proof(NETWORK, &golden_vote(), &second);
+        proof.check().expect("an honest report holds");
+        proof.provider = [0x12; 32];
+        proof.proof_digest = proof.recomputed_digest();
+        let refused = proof.check().expect_err("blames somebody else");
+        assert!(refused.contains("finality provider"), "{refused}");
+    }
+
+    /// One provider that votes on two networks has voted twice, once on each.
+    #[test]
+    fn votes_on_two_networks_are_neither_replayed_nor_an_equivocation() {
+        let pinned = test_support::pinned();
+        let elsewhere = signed_on(
+            "babylon-testnet",
+            EotsVote {
+                state_root: [0x92; 32],
+                ..golden_vote()
+            },
+        );
+        assert!(matches!(
+            adapter().verify(&envelope(vec![elsewhere.clone()]), &policy()),
+            Err(AdapterError::Crypto { .. })
+        ));
+
+        let mut mixed = equivocation_proof(NETWORK, &golden_vote(), &elsewhere);
+        mixed.second_message = epoch_vote_message("babylon-testnet", &elsewhere);
+        mixed.proof_digest = mixed.recomputed_digest();
+        let refused = mixed.check().expect_err("two networks, two votes");
+        assert!(refused.contains("different external networks"), "{refused}");
+
+        let here = signed_on("babylon-testnet", golden_vote());
+        let real_fault = equivocation_proof("babylon-testnet", &here, &elsewhere);
+        verify_eots_equivocation("babylon-testnet", &pinned, &real_fault)
+            .expect("a fault on the network it happened on");
+        let refused = verify_eots_equivocation(NETWORK, &pinned, &real_fault)
+            .expect_err("a fault of another network");
+        assert!(refused.contains("not cast on the network"), "{refused}");
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let golden = test_support::golden_evidence();
+        let pinned = test_support::pinned();
+        let policy = policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::BabylonEots {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

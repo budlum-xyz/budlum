@@ -229,7 +229,7 @@ mod chaos_tests {
     #[test]
     fn test_chaos_global_header_tracks_domain_commitment_root() {
         use crate::core::block::Block;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus = Arc::new(PoWEngine::new(0));
@@ -290,7 +290,7 @@ mod chaos_tests {
     #[test]
     fn test_chaos_mixed_consensus_rejects_unknown_duplicate_and_wrong_kind_commitments() {
         use crate::core::block::Block;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus = Arc::new(PoWEngine::new(0));
@@ -337,7 +337,7 @@ mod chaos_tests {
     #[test]
     fn test_chaos_global_roots_are_stable_for_same_multiconsensus_inputs() {
         use crate::core::block::Block;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         fn fill(order: &[u32]) -> Blockchain {
@@ -395,7 +395,7 @@ mod chaos_tests {
         use crate::cross_domain::{
             CrossDomainMessage, DomainEvent, DomainEventKind, DomainEventTree, MessageKind,
         };
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus = Arc::new(PoWEngine::new(0));
@@ -460,8 +460,8 @@ mod chaos_tests {
 
     #[test]
     fn test_chaos_verified_submission_rejects_wrong_proof_type_for_each_domain() {
+        use crate::domain::default_domain;
         use crate::domain::finality_adapter::{hash_finality_proof, FinalityProof};
-        use crate::domain::plugin::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus = Arc::new(PoWEngine::new(0));
@@ -536,8 +536,8 @@ mod chaos_tests {
         use crate::cross_domain::message::{
             CrossDomainMessage, CrossDomainMessageParams, MessageKind,
         };
+        use crate::domain::default_domain;
         use crate::domain::finality_adapter::{hash_finality_proof, FinalityProof};
-        use crate::domain::plugin::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus_settlement = Arc::new(PoWEngine::new(0));
@@ -680,7 +680,7 @@ mod chaos_tests {
         use crate::core::block::Block;
         use crate::core::hash::hash_fields_bytes;
         use crate::cross_domain::{AssetId, DomainEventTree};
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::{ConsensusKind, DomainCommitment};
 
         let consensus_settlement = Arc::new(PoWEngine::new(0));
@@ -945,12 +945,11 @@ mod chaos_tests {
 
     // ─── Chaos: double-lock, state determinism, genesis mismatch ───
 
-    /// **Double-spend protection:** the same asset cannot be locked twice.
-    /// `asset_locations` in `BridgeState` is a single-state map: after the first
-    /// lock the asset moves from Active to Locked and a second lock is refused.
-    /// This is the fundamental protection against a cross-domain double spend.
+    /// **Double-spend protection:** one lock is minted once. What a lock
+    /// moves is the units its owner paid for it, so a second lock of the same
+    /// asset is a transfer of its own, with its own id and its own one mint.
     #[test]
-    fn test_chaos_bridge_double_lock_same_asset_rejected() {
+    fn test_chaos_bridge_each_lock_mints_once() {
         use crate::cross_domain::bridge::BridgeState;
 
         let mut bridge = BridgeState::new();
@@ -958,18 +957,19 @@ mod chaos_tests {
         let owner = test_addr_from_byte(1u8);
         let recipient = test_addr_from_byte(2u8);
 
-        // The first lock succeeds.
         bridge.register_asset(asset, 1).unwrap();
-        let (_transfer1, _event1) = bridge
-            .lock(1, 2, 10, 0, asset, owner, recipient, 100, 1000)
-            .expect("first lock must succeed");
-
-        // A second lock on the SAME asset has to be refused - double-spend protection.
-        let result = bridge.lock(1, 2, 11, 0, asset, owner, recipient, 100, 1000);
-        assert!(
-            result.is_err(),
-            "double-lock of same asset must be rejected (double-spend protection)"
-        );
+        let mut messages = Vec::new();
+        for height in [10, 11] {
+            let (transfer, event) = bridge
+                .lock(1, 2, height, 0, asset, owner, recipient, 100, 1000)
+                .expect("a lock of the asset on its home domain");
+            messages.push((transfer.message_id, event.message.unwrap()));
+        }
+        assert_ne!(messages[0].0, messages[1].0);
+        for (_, message) in &messages {
+            bridge.mint(message, 20).expect("each lock is minted");
+            assert!(bridge.mint(message, 21).is_err(), "and only once");
+        }
     }
 
     /// **State determinism:** when the same set of operations is applied in
@@ -1055,7 +1055,7 @@ mod chaos_tests {
     #[test]
     fn test_chaos_tx_validity_survives_reorg() {
         let consensus_a = Arc::new(PoWEngine::new(0));
-        let mut chain_a = Blockchain::new(consensus_a.clone(), None, 45262, None);
+        let mut chain_a = Blockchain::new(consensus_a, None, 45262, None);
 
         let consensus_b = Arc::new(PoWEngine::new(0));
         let mut chain_b = Blockchain::new(consensus_b, None, 45262, None);

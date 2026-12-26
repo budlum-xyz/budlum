@@ -91,8 +91,13 @@ impl Wallet {
     pub(super) fn sign(&mut self, tx: &mut Transaction) {
         let mut rnd = [0u8; 32];
         rnd[..4].copy_from_slice(&self.next_leaf.to_be_bytes());
-        tx.sign_v9(&mut self.account.signer, self.next_leaf, &rnd)
-            .expect("policy signature");
+        tx.sign_v10(
+            &mut self.account.signer,
+            self.next_leaf,
+            tx.nonce == 0,
+            &rnd,
+        )
+        .expect("policy signature");
         self.next_leaf += 1;
     }
 }
@@ -102,7 +107,7 @@ impl Wallet {
 pub(super) fn wallet(seed: u8) -> Wallet {
     let account = RootSecret::derive(&[seed; 32], "")
         .expect("root")
-        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
         .expect("policy account");
     Wallet {
         account,
@@ -254,11 +259,11 @@ fn claim_references_are_inside_the_signing_hash() {
     use crate::crypto::key_derivation::RootSecret;
     let mut account = RootSecret::derive(&[7u8; 32], "")
         .expect("root")
-        .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+        .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
         .expect("policy account");
     let mut plain = transfer(Address::from(account.address), 0, FEE);
     plain
-        .sign_v9(&mut account.signer, 0, &[1; 32])
+        .sign_v10(&mut account.signer, 0, true, &[1; 32])
         .expect("policy signature");
     let registry = SchemeStatusRegistry::genesis();
     assert!(plain.verify_in(&registry));
@@ -285,7 +290,7 @@ fn claim_references_are_inside_the_signing_hash() {
     with_refs.hash = with_refs.calculate_hash();
     assert!(!with_refs.verify_in(&registry));
     with_refs
-        .sign_v9(&mut account.signer, 1, &[2; 32])
+        .sign_v10(&mut account.signer, 1, true, &[2; 32])
         .expect("policy signature");
     assert!(with_refs.verify_in(&registry));
 }
@@ -705,6 +710,107 @@ fn a_transaction_that_cannot_pay_for_its_claim_fails_and_the_producer_drops_its_
     assert_eq!(node.state.get_nonce(&sender.address()), 0);
 }
 
+/// The numbers of the external chains (1 to 7) and the Garden range are no
+/// operator's to take. Every road a transaction comes in by refuses them: the
+/// pool, the precheck, the object pool of the aggregator, the frame of a
+/// block and the block a producer builds.
+#[test]
+fn a_reserved_domain_number_is_refused_on_every_road_into_a_block() {
+    // Each registration is the first of its account: the chains differ, and
+    // the test device has room for a few signatures only.
+    let registration = |id: u32, refs: Vec<Hash32>| {
+        let mut sender = wallet(1);
+        let mut domain = crate::domain::default_domain(
+            id,
+            crate::domain::ConsensusKind::PoW,
+            CHAIN + 100,
+            "pow-header-chain-v1",
+            0,
+        );
+        domain.operator = Some(sender.address());
+        let mut tx = Transaction::new_with_chain_id(
+            sender.address(),
+            Address::zero(),
+            0,
+            FEE,
+            0,
+            Vec::new(),
+            CHAIN,
+            crate::core::transaction::TransactionType::Settlement(
+                crate::settlement::domains::SettlementTx::RegisterDomain(Box::new(domain)),
+            ),
+        );
+        tx.claim_refs = refs;
+        sender.sign(&mut tx);
+        (tx, id)
+    };
+    let domain = claim_domain(CHAIN).expect("domain");
+    let garden = crate::chain::blockchain::garden_domain_id(CHAIN);
+    let ids = (1..=7).chain([1 << 31, garden, u32::MAX]);
+    let plain: Vec<_> = ids.clone().map(|id| registration(id, Vec::new())).collect();
+    let claiming: Vec<_> = ids
+        .map(|id| registration(id, vec![reference_digest(0, domain)]))
+        .collect();
+    let (free, _) = registration(101, Vec::new());
+    let (free_claiming, _) = registration(101, vec![reference_digest(0, domain)]);
+    let node = || {
+        // Enough for the bond: nothing but the number stands in the way.
+        let config = genesis(Some(on()), &[]).with_allocation(free.from, 1_000_000_000);
+        let mut node = chain(config);
+        assert!(node.enable_aggregator(aggregator_key()).is_some());
+        node
+    };
+
+    for (tx, id) in plain {
+        let mut node = node();
+        let answer = node.tx_precheck(&tx);
+        assert_eq!(answer["accepted"], false, "{id}: {answer}");
+        assert!(
+            answer["reasons"].to_string().contains("reserved"),
+            "{id}: {answer}"
+        );
+        let pooled = node.add_transaction(tx);
+        let block = node.produce_block(producer()).expect("block");
+        assert!(block.transactions.is_empty(), "{id}: {pooled:?}");
+        assert!(node.state.settlement.domains.get(id).is_none(), "{id}");
+        assert_eq!(node.state.get_nonce(&free.from), 0, "{id}");
+    }
+    for (tx, id) in claiming {
+        let envelope = reference_envelope(0, domain, tx.signing_hash());
+        // A frame handed to the producer directly.
+        let mut node = node();
+        let frame = tick(&on(), std::slice::from_ref(&envelope));
+        node.set_block_frame(frame, vec![tx.clone()])
+            .expect("taken");
+        let block = node.produce_block(producer()).expect("block");
+        assert!(block.claim_frame.is_none(), "{id}");
+        assert!(block.transactions.is_empty(), "{id}");
+        // The object pool, and what the aggregator makes of it.
+        let taken = node.receive_object(&envelope.encode(), tx);
+        node.aggregation_tick();
+        let block = node.produce_block(producer()).expect("block");
+        assert!(block.transactions.is_empty(), "{id}: {taken:?}");
+        assert!(node.state.settlement.domains.get(id).is_none(), "{id}");
+    }
+
+    // The same transaction with a free number passes both ways.
+    let mut open = node();
+    let answer = open.tx_precheck(&free);
+    assert_eq!(answer["accepted"], true, "{answer}");
+    open.add_transaction(free.clone()).expect("pool");
+    open.produce_block(producer()).expect("block");
+    assert!(open.state.settlement.domains.get(101).is_some());
+    let mut open = node();
+    let envelope = reference_envelope(0, domain, free_claiming.signing_hash());
+    assert_eq!(
+        open.receive_object(&envelope.encode(), free_claiming),
+        Ok(true)
+    );
+    open.aggregation_tick();
+    open.produce_block(producer()).expect("block");
+    assert!(open.state.settlement.domains.get(101).is_some());
+}
+
 #[test]
 fn a_failed_transaction_is_not_executed_and_pays_nothing() {
     let mut sender = wallet(1);
@@ -724,6 +830,7 @@ fn a_failed_transaction_is_not_executed_and_pays_nothing() {
         std::slice::from_ref(&claimed),
         Some(&producer()),
         &failed,
+        |_, _| Err("a failed transaction is not even checked".into()),
     )
     .expect("the block applies");
     assert_eq!(state.calculate_state_root(), before);
@@ -747,6 +854,7 @@ fn a_claim_fee_above_the_fee_of_its_payer_stops_the_block() {
         std::slice::from_ref(&claimed),
         Some(&producer()),
         &overcharged,
+        |_, _| Ok(()),
     )
     .is_err());
 }

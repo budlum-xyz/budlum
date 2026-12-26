@@ -10,7 +10,9 @@
 //! [`EchoAttestation`]: the checkpoint's grade rises, its finality does not
 //! change. An echo that names another certificate or another block for a
 //! checkpoint the hub recorded is a contradiction: the domain is frozen and
-//! all its echoes leave the window.
+//! all its echoes leave the window. A work domain that carries no value has no
+//! signer who answers for what a block says, so there the contradicting echo
+//! only does not count (`crate::settlement::domains::rival_freezes`).
 //!
 //! An external chain may echo too, on request: whoever wants the echo pays
 //! the chain's fee to write it, into an EVM echo contract, a Bitcoin
@@ -19,9 +21,6 @@
 //! (`open_echo`). The external chain does not check what is written, so an
 //! external echo that names another certificate is simply not counted; only
 //! a domain that checked the echo under its own rules is frozen for it.
-//!
-//! Convenience: [`evm_echo_slot`], [`ics23_echo_key`] and
-//! [`BITCOIN_ECHO_TAG`] are exposed for the tools that write an external echo.
 
 use std::collections::BTreeMap;
 
@@ -34,7 +33,7 @@ use crate::domain::types::{ConsensusDomain, ConsensusKind, DomainCommitment, Ech
 use crate::settlement::domains::CommitmentAttestation;
 
 /// The tag that opens the data of a Bitcoin echo output, before the digest.
-pub const BITCOIN_ECHO_TAG: &[u8; 8] = b"BDLMECHO";
+pub(crate) const BITCOIN_ECHO_TAG: &[u8; 8] = b"BDLMECHO";
 
 /// The module state key prefix of a Cosmos echo.
 const ICS23_ECHO_KEY_PREFIX: &[u8] = b"hub_echo/";
@@ -96,8 +95,25 @@ fn confirmations(proof: &FinalityProof) -> u64 {
     }
 }
 
+/// Whether domain `id` may raise a checkpoint's grade with its echo.
+///
+/// The grade is what a high-value exit waits for (`final_dual_family`), so
+/// the domains behind it have to be ones nobody can create for the price of
+/// a registration. Any account registers a domain in a block for the
+/// operator bond, picks its own signer keys (a fresh set intersects no lane
+/// and no counted domain, so it would be an independence group of its own)
+/// or, for a work domain, its own difficulty floor. An echo from such a
+/// domain would buy the grade instead of earning it. The echo domains are
+/// therefore the ones the hub's genesis seeds: the canonical ids, which a
+/// block never registers (`RegisterDomain` refuses them) and the launch
+/// genesis fills with its `PoW`, BFT and `PoA` echo domains.
+#[must_use]
+pub const fn is_genesis_echo_domain(id: u32) -> bool {
+    crate::core::transaction::ExternalChain::from_domain_id(id).is_some()
+}
+
 /// The echo domain record of `domain` as the eligibility rules read it. A
-/// domain of the hub's own kind runs the hub's engine (the in-tree PoS
+/// domain of the hub's own kind runs the hub's engine (the in-tree `PoS`
 /// domain shares it) and is never an echo domain.
 fn echo_domain(domain: &ConsensusDomain, proof: &FinalityProof) -> EchoDomain {
     EchoDomain {
@@ -127,6 +143,12 @@ pub fn record_commitment_echo(
     if !domain.is_active() {
         return EchoOutcome::NotCounted("the domain is not active".into());
     }
+    if !is_genesis_echo_domain(domain.id) {
+        return EchoOutcome::NotCounted(
+            "only a domain the hub's genesis seeded echoes; a domain registered in a block does not"
+                .into(),
+        );
+    }
     let Some(opening) = commitment.echo_opening.as_ref() else {
         return EchoOutcome::NotCounted("the echo carries no opening".into());
     };
@@ -154,6 +176,11 @@ pub fn record_commitment_echo(
                 return EchoOutcome::NotCounted(
                     "the external echo names another certificate or block than the hub recorded"
                         .into(),
+                );
+            }
+            if !crate::settlement::domains::rival_freezes(&domain) {
+                return EchoOutcome::NotCounted(
+                    "a mined block names another certificate or block than the hub recorded".into(),
                 );
             }
             let reason = format!(
@@ -310,7 +337,7 @@ fn open_echo(
 /// Solidity `mapping(uint256 => bytes32)` at slot 0, so
 /// `keccak256(abi.encode(checkpoint_height, 0))`.
 #[must_use]
-pub fn evm_echo_slot(checkpoint_height: u64) -> [u8; 32] {
+pub(crate) fn evm_echo_slot(checkpoint_height: u64) -> [u8; 32] {
     let mut preimage = vec![0u8; 24];
     preimage.extend_from_slice(&checkpoint_height.to_be_bytes());
     preimage.extend_from_slice(&[0u8; 32]);
@@ -319,7 +346,7 @@ pub fn evm_echo_slot(checkpoint_height: u64) -> [u8; 32] {
 
 /// The Cosmos module state key of the echo for `checkpoint_height`.
 #[must_use]
-pub fn ics23_echo_key(checkpoint_height: u64) -> Vec<u8> {
+pub(crate) fn ics23_echo_key(checkpoint_height: u64) -> Vec<u8> {
     let mut key = ICS23_ECHO_KEY_PREFIX.to_vec();
     key.extend_from_slice(&checkpoint_height.to_be_bytes());
     key
@@ -410,55 +437,18 @@ fn op_return_data(tx: &[u8]) -> Result<Vec<&[u8]>, String> {
     Ok(data)
 }
 
-/// The domain-side rule (in-tree domains): a domain block that echoes a
-/// checkpoint the hub has no certificate for, or names it with another
-/// block or certificate, is invalid under the domain's own rules. The domain
-/// node runs the hub's light client, here the hub state it validates
-/// against. `delivered` is the list of hub messages the block takes in: the
-/// echo commits its root. Returns the echo the block's digest opens to.
-///
-/// # Errors
-///
-/// The block's echo digest matches no recorded checkpoint of the hub's
-/// window with that delivery list.
-pub fn check_domain_block_echo(
-    digest: &[u8; 32],
-    hub: &AccountState,
-    hub_chain_id: u64,
-    delivered: &[crate::cross_domain::message::MessageId],
-) -> Result<crate::domain::types::HubEcho, String> {
-    let delivered_root = crate::settlement::delivery::delivered_root(delivered);
-    let ldf = &hub.settlement.ldf;
-    ldf.certificates
-        .iter()
-        .rev()
-        .find_map(|(height, certificate)| {
-            let hash = ldf.checkpoint_hashes.get(height)?;
-            let echo = crate::domain::types::HubEcho {
-                hub_chain_id,
-                checkpoint_height: *height,
-                checkpoint_hash: *hash,
-                certificate_digest: *certificate,
-                delivered_root,
-            };
-            (echo.digest() == *digest).then_some(echo)
-        })
-        .ok_or_else(|| {
-            "the block echoes a hub checkpoint without a recorded LDF certificate".to_string()
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::consensus::universal_finality::FinalityGrade;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::producer::{build_pow_commitment, PowBlockContent, PowChainSpec};
     use crate::domain::types::{DomainStatus, HubEcho, PoWDomainParameters};
     use crate::domain::VerifiedDomainCommitment;
 
     const DEV: u64 = 45_262;
-    const DOMAIN: u32 = 9;
+    /// A genesis-seeded id: the launch genesis puts its work echo domain at 1.
+    const DOMAIN: u32 = 1;
 
     fn echo() -> HubEcho {
         HubEcho {
@@ -560,7 +550,7 @@ mod tests {
     fn the_delivery_list_is_bound_by_the_echo_the_header_commits() {
         use crate::settlement::delivery::{check_delivery_binding, delivered_root, DeliveryError};
         let (mut state, domain) = hub();
-        state.settlement.delivery.enqueue(DOMAIN, [5; 32], 1);
+        state.settlement.delivery.enqueue(DOMAIN, [5; 32], 1, 9_000);
         let list = vec![[5u8; 32]];
         let mut bound = echo();
         bound.delivered_root = delivered_root(&list);
@@ -570,12 +560,6 @@ mod tests {
             check_delivery_binding(&state, &built.commitment, &built.proof),
             Ok(())
         );
-        // The domain-side rule reconstructs the same echo from the list.
-        assert_eq!(
-            check_domain_block_echo(&bound.digest(), &state, DEV, &list),
-            Ok(bound)
-        );
-        assert!(check_domain_block_echo(&bound.digest(), &state, DEV, &[]).is_err());
         // A carrier that swaps the list is refused.
         let mut swapped = built.clone();
         swapped.commitment.delivered = vec![[6; 32]];
@@ -601,6 +585,46 @@ mod tests {
         assert!(mined_delivering(&domain, echo(), list).is_err());
     }
 
+    /// Two blocks of one height both take the same hub messages in. The first
+    /// takes them off the queue, and the second is no less a contradiction
+    /// for naming messages the hub no longer holds for the domain.
+    #[test]
+    fn a_rival_that_takes_in_the_same_messages_freezes_the_domain() {
+        use crate::domain::types::DomainStatus;
+        use crate::settlement::delivery::delivered_root;
+        use crate::settlement::domains::{
+            execute_settlement_tx, SettlementTx, SettlementTxContext,
+        };
+        let (mut state, _) = hub();
+        let row = state.settlement.domains.get_mut(DOMAIN).unwrap();
+        row.bridge_enabled = true;
+        let domain = row.clone();
+        for id in [[5; 32], [6; 32]] {
+            state.settlement.delivery.enqueue(DOMAIN, id, 1, 9_000);
+        }
+        let ctx = SettlementTxContext {
+            sender: crate::core::address::Address::from([0xCB; 32]),
+            chain_id: DEV,
+            fee: 0,
+            bls: crate::cross_domain::external::IntakeState::production_bls,
+        };
+        let block = |list: Vec<[u8; 32]>| {
+            let mut bound = echo();
+            bound.delivered_root = delivered_root(&list);
+            let built = mined_delivering(&domain, bound, list).unwrap();
+            SettlementTx::SubmitCommitment(Box::new(built))
+        };
+        let (first, rival) = (block(vec![[5; 32], [6; 32]]), block(vec![[6; 32], [5; 32]]));
+        execute_settlement_tx(&mut state, &ctx, &first).unwrap();
+        assert!(state.settlement.delivery.is_empty());
+        // The same block again changes nothing.
+        execute_settlement_tx(&mut state, &ctx, &first).unwrap();
+        let status = |state: &AccountState| state.settlement.domains.get(DOMAIN).unwrap().status;
+        assert_eq!(status(&state), DomainStatus::Active);
+        execute_settlement_tx(&mut state, &ctx, &rival).unwrap();
+        assert_eq!(status(&state), DomainStatus::Frozen);
+    }
+
     #[test]
     fn a_deep_work_echo_is_recorded_and_raises_the_grade() {
         let (mut state, domain) = hub();
@@ -608,13 +632,59 @@ mod tests {
         assert_eq!(built.commitment.hub_echo, Some(echo()));
         let outcome = record_commitment_echo(&mut state, DEV, &built.commitment, &built.proof);
         assert!(matches!(outcome, EchoOutcome::Recorded(_)), "{outcome:?}");
-        let record = state.settlement.ldf.co_finality(10).unwrap();
+        let record = state.settlement.co_finality(10).unwrap();
         assert_eq!(record.grade, FinalityGrade::DualFamily);
         assert_eq!(record.legs[1].family, FinalityFamily::Work);
         assert_ne!(
             state.settlement.ldf.echo_root(),
             crate::consensus::ldf::LdfState::default().echo_root()
         );
+    }
+
+    #[test]
+    fn a_domain_registered_in_a_block_cannot_buy_the_grade_with_its_echo() {
+        // The same deep work echo, once from the genesis-seeded domain and
+        // once from an otherwise identical domain at an id any account can
+        // register in a block.
+        let (mut state, domain) = hub();
+        let mut bought = domain.clone();
+        bought.id = 9;
+        state.settlement.domains.register(bought.clone()).unwrap();
+        let built = mined(&bought, Some(echo()), 7);
+        let outcome = record_commitment_echo(&mut state, DEV, &built.commitment, &built.proof);
+        assert!(
+            matches!(&outcome, EchoOutcome::NotCounted(why) if why.contains("genesis")),
+            "{outcome:?}"
+        );
+        assert!(state.settlement.co_finality(10).is_none_or(|record| {
+            record.grade != FinalityGrade::DualFamily && record.grade != FinalityGrade::Triple
+        }));
+        assert_eq!(
+            state.settlement.ldf.echo_root(),
+            crate::consensus::ldf::LdfState::default().echo_root()
+        );
+        // The genesis-seeded domain's echo still counts.
+        let seeded = mined(&domain, Some(echo()), 7);
+        let outcome = record_commitment_echo(&mut state, DEV, &seeded.commitment, &seeded.proof);
+        assert!(matches!(outcome, EchoOutcome::Recorded(_)), "{outcome:?}");
+        assert_eq!(
+            state.settlement.co_finality(10).unwrap().grade,
+            FinalityGrade::DualFamily
+        );
+    }
+
+    #[test]
+    fn the_echo_domains_are_the_ids_only_genesis_seeds() {
+        for id in 1..=7 {
+            assert!(is_genesis_echo_domain(id), "{id}");
+        }
+        for id in [0, 8, 9, 4_096, u32::MAX] {
+            assert!(!is_genesis_echo_domain(id), "{id}");
+        }
+        // Every launch echo domain of the shipped topology is one of them.
+        for domain in crate::chain::genesis::BootstrapDomainConfig::mainnet_defaults() {
+            assert!(is_genesis_echo_domain(domain.id), "{}", domain.id);
+        }
     }
 
     #[test]
@@ -671,8 +741,45 @@ mod tests {
         );
         assert!(state.settlement.ldf.echoes.is_empty());
         assert_eq!(
-            state.settlement.ldf.co_finality(10).unwrap().grade,
+            state.settlement.co_finality(10).unwrap().grade,
             FinalityGrade::Dual
+        );
+    }
+
+    /// The work echo domain of a testnet carries no value and its floor is one
+    /// anybody meets in seconds, so a mined block that lies about a
+    /// certificate must not be a way to switch the domain off.
+    #[test]
+    fn a_mined_lie_about_a_certificate_does_not_switch_a_valueless_work_domain_off() {
+        let (mut state, mut domain) = hub();
+        domain.bridge_enabled = false;
+        state
+            .settlement
+            .domains
+            .get_mut(DOMAIN)
+            .expect("the hub registers it")
+            .bridge_enabled = false;
+        let good = mined(&domain, Some(echo()), 7);
+        assert!(matches!(
+            record_commitment_echo(&mut state, DEV, &good.commitment, &good.proof),
+            EchoOutcome::Recorded(_)
+        ));
+        let grade = state.settlement.co_finality(10).unwrap().grade;
+        let mut wrong = echo();
+        wrong.certificate_digest = [9; 32];
+        let bad = mined(&domain, Some(wrong), 7);
+        assert!(matches!(
+            record_commitment_echo(&mut state, DEV, &bad.commitment, &bad.proof),
+            EchoOutcome::NotCounted(_)
+        ));
+        assert_eq!(
+            state.settlement.domains.get(DOMAIN).unwrap().status,
+            DomainStatus::Active
+        );
+        assert_eq!(
+            state.settlement.co_finality(10).unwrap().grade,
+            grade,
+            "the lie neither counts nor drops the honest echo"
         );
     }
 
@@ -831,7 +938,7 @@ mod tests {
             let outcome = record_commitment_echo(&mut state, DEV, &built.commitment, &built.proof);
             assert!(matches!(outcome, EchoOutcome::Recorded(_)), "{outcome:?}");
             assert_eq!(
-                state.settlement.ldf.co_finality(10).unwrap().grade,
+                state.settlement.co_finality(10).unwrap().grade,
                 FinalityGrade::DualFamily
             );
         }
@@ -905,18 +1012,5 @@ mod tests {
         let mut no_inputs = stripped_tx;
         no_inputs[4] = 0;
         assert!(op_return_data(&no_inputs).is_err());
-    }
-
-    #[test]
-    fn a_domain_block_may_echo_only_a_recorded_checkpoint() {
-        let (state, _) = hub();
-        assert_eq!(
-            check_domain_block_echo(&echo().digest(), &state, DEV, &[]),
-            Ok(echo())
-        );
-        let mut unknown = echo();
-        unknown.checkpoint_height = 15;
-        assert!(check_domain_block_echo(&unknown.digest(), &state, DEV, &[]).is_err());
-        assert!(check_domain_block_echo(&echo().digest(), &state, 1, &[]).is_err());
     }
 }

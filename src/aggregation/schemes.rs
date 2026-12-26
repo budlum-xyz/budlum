@@ -6,7 +6,7 @@
 //! a fixed length per scheme, so the object has exactly one length and its
 //! two halves need no length prefix.
 //!
-//! WIRING: [`AGG_SCHEMES`] is read through [`agg_scheme`]; with the table
+//! WIRING: `AGG_SCHEMES` is read through [`agg_scheme`]; with the table
 //! empty, every signature object is refused at admission as an unknown
 //! scheme.
 
@@ -38,7 +38,7 @@ pub struct AggScheme {
 /// verify; a claim for one of them alone would let that one domain stand for
 /// the account. The table stays so a future scheme that is a whole account
 /// signature on its own can be listed with its object size and verifier.
-pub const AGG_SCHEMES: &[AggScheme] = &[];
+pub(crate) const AGG_SCHEMES: &[AggScheme] = &[];
 
 /// The registry entry of `id`, if its signatures may be claimed.
 #[must_use]

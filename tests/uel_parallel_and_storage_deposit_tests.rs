@@ -230,7 +230,7 @@ fn storage_deposit_charges_growth_and_refunds_deletion() {
     let vault = storage_deposit_vault();
 
     let cache = BlockReadCache::new();
-    // EVM-rooted overlay: 6 bytes of `ee/evm/storage` growth.
+    // EVM-rooted overlay: two rows of 6 key and 3 value bytes, 18 bytes of `ee/evm/storage` growth.
     let mut overlay = TxOverlay::new(&accounts, EeId::EVM, 10_000_000);
     overlay
         .write(NS_EVM_STORAGE, b"slot-a", Some(&[1, 2, 3]))
@@ -239,10 +239,10 @@ fn storage_deposit_charges_growth_and_refunds_deletion() {
         .write(NS_EVM_STORAGE, b"slot-b", Some(&[4, 5, 6]))
         .expect("write slot-b");
     let quote = overlay.storage_deposit_quote(&exec);
-    assert_eq!(quote.per_namespace.get(NS_EVM_STORAGE), Some(&6));
-    assert_eq!(quote.charge_attos, 6 * rate);
+    assert_eq!(quote.per_namespace.get(NS_EVM_STORAGE), Some(&18));
+    assert_eq!(quote.charge_attos, 18 * rate);
     assert_eq!(quote.refund_attos, 0);
-    assert_eq!(quote.net_charge_attos, 6 * rate);
+    assert_eq!(quote.net_charge_attos, 18 * rate);
     assert_eq!(quote.net_refund_attos, 0);
     overlay
         .commit_root(&mut exec, &cache)
@@ -251,15 +251,15 @@ fn storage_deposit_charges_growth_and_refunds_deletion() {
         .settle(&mut accounts, &sender)
         .expect("settle evm growth");
 
-    // WASM-rooted overlay: 5 bytes of `ee/wasm/store` growth, priced per
+    // WASM-rooted overlay: 7 key and 5 value bytes of `ee/wasm/store` growth, priced per
     // namespace exactly like the EVM bytes.
     let mut overlay = TxOverlay::new(&accounts, EeId::WASM, 10_000_000);
     overlay
         .write(NS_WASM_STORE, b"map-key", Some(&[7, 8, 9, 10, 11]))
         .expect("write map-key");
     let quote = overlay.storage_deposit_quote(&exec);
-    assert_eq!(quote.per_namespace.get(NS_WASM_STORE), Some(&5));
-    assert_eq!(quote.net_charge_attos, 5 * rate);
+    assert_eq!(quote.per_namespace.get(NS_WASM_STORE), Some(&12));
+    assert_eq!(quote.net_charge_attos, 12 * rate);
     overlay
         .commit_root(&mut exec, &cache)
         .expect("commit wasm growth");
@@ -269,12 +269,12 @@ fn storage_deposit_charges_growth_and_refunds_deletion() {
 
     assert_eq!(
         accounts.spendable_attos(&vault),
-        11 * rate,
+        30 * rate,
         "growth deposits must be escrowed in the vault"
     );
     assert_eq!(
         accounts.spendable_attos(&sender),
-        10_000 * ATTO - 11 * rate,
+        10_000 * ATTO - 30 * rate,
         "payer must fund the net charge"
     );
 
@@ -284,10 +284,10 @@ fn storage_deposit_charges_growth_and_refunds_deletion() {
         .write(NS_EVM_STORAGE, b"slot-a", None)
         .expect("delete slot-a");
     let quote = overlay.storage_deposit_quote(&exec);
-    assert_eq!(quote.per_namespace.get(NS_EVM_STORAGE), Some(&-3));
+    assert_eq!(quote.per_namespace.get(NS_EVM_STORAGE), Some(&-9));
     assert_eq!(quote.charge_attos, 0);
-    assert_eq!(quote.refund_attos, 3 * rate);
-    assert_eq!(quote.net_refund_attos, 3 * rate);
+    assert_eq!(quote.refund_attos, 9 * rate);
+    assert_eq!(quote.net_refund_attos, 9 * rate);
     assert_eq!(quote.net_charge_attos, 0);
     overlay
         .commit_root(&mut exec, &cache)
@@ -295,8 +295,8 @@ fn storage_deposit_charges_growth_and_refunds_deletion() {
     quote
         .settle(&mut accounts, &sender)
         .expect("settle deletion refund");
-    assert_eq!(accounts.spendable_attos(&vault), 8 * rate);
-    assert_eq!(accounts.spendable_attos(&sender), 10_000 * ATTO - 8 * rate);
+    assert_eq!(accounts.spendable_attos(&vault), 21 * rate);
+    assert_eq!(accounts.spendable_attos(&sender), 10_000 * ATTO - 21 * rate);
 
     // A refund larger than the vault is capped: no negative escrow, no mint.
     let mut overlay = TxOverlay::new(&accounts, EeId::EVM, 10_000_000);
@@ -311,7 +311,7 @@ fn storage_deposit_charges_growth_and_refunds_deletion() {
     let wasm_quote = wasm_overlay.storage_deposit_quote(&exec);
     assert_eq!(
         evm_quote.net_refund_attos + wasm_quote.net_refund_attos,
-        8 * rate
+        21 * rate
     );
     overlay
         .commit_root(&mut exec, &cache)
@@ -343,7 +343,7 @@ fn storage_deposit_charges_growth_and_refunds_deletion() {
     let quote = overlay.storage_deposit_quote(&exec);
     assert_eq!(
         quote.net_refund_attos,
-        4 * rate,
+        10 * rate,
         "the deletion is quoted against committed state"
     );
     overlay

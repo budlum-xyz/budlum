@@ -1,11 +1,17 @@
 use crate::chain::finality::FinalityCert;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
-use ed25519_dalek::{Signature, VerifyingKey};
+use crate::core::chunk_map::ChunkMap;
+use crate::core::shared::Shared;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+/// The V1 snapshot file: balances and nonces, no registry. Nothing writes one
+/// any more, and a start that finds only a V1 file stops.
+///
+/// exposed for `Blockchain::refuse_v1_snapshot`, which reads its chain and
+/// height.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StateSnapshot {
+pub(crate) struct StateSnapshot {
     pub height: u64,
     pub block_hash: String,
     pub chain_id: u64,
@@ -35,37 +41,6 @@ const COUNTED_DIGEST_VERSION: u8 = 1;
 const SNAPSHOT_SERIALIZE_FAILED: &[u8] = b"budlum/serialize-failed/snapshot";
 
 impl StateSnapshot {
-    pub fn from_state(
-        height: u64,
-        block_hash: String,
-        chain_id: u64,
-        account_state: &AccountState,
-        finalized_height: u64,
-        finalized_hash: String,
-    ) -> Self {
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let balances = account_state.get_all_balances();
-        let nonces = account_state.get_all_nonces();
-        let validators = account_state.validators.clone().into_iter().collect();
-        let mut snapshot = Self {
-            height,
-            block_hash,
-            chain_id,
-            created_at,
-            balances,
-            nonces,
-            finalized_height,
-            finalized_hash,
-            validators,
-            snapshot_hash: String::new(),
-            digest_version: COUNTED_DIGEST_VERSION,
-        };
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-        snapshot
-    }
     fn calculate_hash(&self) -> String {
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
@@ -121,35 +96,16 @@ impl StateSnapshot {
     pub fn verify(&self) -> bool {
         self.snapshot_hash == self.calculate_hash()
     }
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        // Fail-fast instead of silently serializing to empty bytes (a
-        // Corrupt persistence blob is worse than a panic). StateSnapshot is a
-        // Plain data type; a failure here is a deterministic bug.
-        serde_json::to_vec(self).unwrap_or_else(|_| SNAPSHOT_SERIALIZE_FAILED.to_vec())
-    }
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
-        // The disk-read path enforces MAX_SNAPSHOT_BYTES; a snapshot handed
-        // to this entry point directly (remote sync, tests, imports) must
-        // not skip that ceiling, or the parse allocates on trust.
-        if data.len() as u64 > crate::core::bounded_read::MAX_SNAPSHOT_BYTES {
-            return Err(format!(
-                "snapshot exceeds the {} byte ceiling",
-                crate::core::bounded_read::MAX_SNAPSHOT_BYTES
-            ));
-        }
-        serde_json::from_slice(data).map_err(|e| format!("Failed to parse snapshot: {e}"))
-    }
     // `size` and `chunk` were deleted. No caller in the
     // tree and no entry in any baseline; a paged-transfer API that exists only
     // as a public name is an unowned attack surface (the chunking a snapshot
     // actually ships is the wire protocol's, not this method's).
 }
+/// Snapshots kept behind the newest usable one.
+const SPARE_SNAPSHOTS: usize = 2;
+/// Snapshot files that may pile up before a commit looks for what can go.
+const PRUNE_AT_SNAPSHOTS: usize = 8;
+
 #[derive(Clone)]
 pub struct PruningManager {
     pub min_blocks_to_keep: u64,
@@ -172,8 +128,8 @@ impl PruningManager {
     }
 
     /// Sets archive mode at construction time: with `enabled` the node keeps
-    /// full block history and every pruning query returns an empty list
-    /// (guarded at the parametrized core, not only in a convenience wrapper).
+    /// every block body, and [`Self::released_through`] releases none whatever
+    /// a caller asks for.
     #[must_use]
     pub fn with_archive_mode(mut self, enabled: bool) -> Self {
         self.archive_mode = enabled;
@@ -183,69 +139,79 @@ impl PruningManager {
     pub fn should_create_snapshot(&self, height: u64) -> bool {
         height > 0 && height.is_multiple_of(self.snapshot_interval)
     }
+    /// The height through which block bodies are past the retention of this
+    /// node, for a chain whose newest block is `tip`. `0` is none.
+    ///
+    /// A caller may ask to `keep` more than the configured retention, never
+    /// less: an operator request must not weaken the policy the node was
+    /// started with. An archive node keeps everything, whatever is asked.
+    ///
+    /// This is one bound of several. The others (finality, the snapshot a
+    /// start resumes from) belong to the chain, which knows them.
     #[must_use]
-    pub fn get_prunable_blocks(
-        &self,
-        chain_length: u64,
-        latest_snapshot_height: u64,
-        finalized_height: u64,
-    ) -> Vec<u64> {
-        self.get_prunable_blocks_with_retention(
-            chain_length,
-            latest_snapshot_height,
-            finalized_height,
-            self.min_blocks_to_keep,
-        )
-    }
-
-    #[must_use]
-    pub fn get_prunable_blocks_with_retention(
-        &self,
-        chain_length: u64,
-        latest_snapshot_height: u64,
-        finalized_height: u64,
-        min_blocks_to_keep: u64,
-    ) -> Vec<u64> {
-        // Archive nodes keep full block history: guarding here (rather than
-        // only in the convenience wrapper) means no caller, RPC or internal,
-        // can bypass the retention guarantee by reaching for the parametrized
-        // entry point.
+    pub fn released_through(&self, tip: u64, keep: u64) -> u64 {
         if self.archive_mode {
-            return vec![];
-        }
-        // A caller may request *more* retention than the configured floor, but
-        // Never less. This keeps an operator/RPC request from weakening the
-        // Node's startup-validated pruning policy.
-        let effective_retention = min_blocks_to_keep.max(self.min_blocks_to_keep);
-        if chain_length <= effective_retention {
-            return vec![];
-        }
-        let prune_up_to = chain_length.saturating_sub(effective_retention);
-
-        let safe_prune_up_to = prune_up_to
-            .min(latest_snapshot_height)
-            .min(finalized_height);
-        if safe_prune_up_to == 0 {
-            return vec![];
-        }
-        (1..safe_prune_up_to).collect()
-    }
-    /// The height of the newest snapshot file in the snapshot directory, or
-    /// 0 when there is none. Pruning must never delete blocks above this
-    /// height: a restart without them resumes from a snapshot it cannot
-    /// reach, because `load_chain` stops at the first deleted parent and the
-    /// node exits without genesis.
-    pub fn latest_snapshot_height(&self) -> u64 {
-        let dir = std::path::Path::new(&self.snapshot_dir);
-        let Ok(entries) = std::fs::read_dir(dir) else {
             return 0;
+        }
+        tip.saturating_sub(self.min_blocks_to_keep.max(keep))
+    }
+
+    /// The heights the snapshot directory holds a file for, newest first.
+    fn snapshot_heights(&self) -> Vec<u64> {
+        let Ok(entries) = std::fs::read_dir(&self.snapshot_dir) else {
+            return Vec::new();
         };
-        entries
+        let mut heights: Vec<u64> = entries
             .filter_map(std::result::Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
-            .filter_map(|entry| get_snapshot_height(&entry.path()))
-            .max()
-            .unwrap_or(0)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "json"))
+            .filter_map(|path| get_snapshot_height(&path))
+            .collect();
+        heights.sort_unstable_by_key(|height| std::cmp::Reverse(*height));
+        heights.dedup();
+        heights
+    }
+
+    fn snapshot_path(&self, height: u64) -> std::path::PathBuf {
+        std::path::Path::new(&self.snapshot_dir).join(format!("snapshot_{height}.json"))
+    }
+
+    /// Whether enough snapshot files piled up for a commit to look for what can
+    /// go. Looking reads a whole snapshot back, too much for every new one.
+    #[must_use]
+    pub fn prune_is_due(&self) -> bool {
+        self.snapshot_heights().len() > PRUNE_AT_SNAPSHOTS
+    }
+
+    /// The oldest snapshot worth its disk when `newest` bounds the ones a
+    /// start would use: that one, or the last of the `SPARE_SNAPSHOTS` behind
+    /// it, which are kept in case a newer file is damaged later.
+    #[must_use]
+    pub fn oldest_kept_snapshot(&self, newest: u64) -> Option<u64> {
+        self.snapshot_heights()
+            .into_iter()
+            .filter(|height| *height <= newest)
+            .take(SPARE_SNAPSHOTS.saturating_add(1))
+            .last()
+    }
+
+    /// Delete the snapshot files below `oldest`.
+    ///
+    /// Every snapshot used to stay on disk for good, and each one is the whole
+    /// state, written every `snapshot_interval` blocks. The files a reorg set
+    /// aside go with them; a damaged one stays for the operator to look at.
+    pub fn remove_snapshots_below(&self, oldest: u64) {
+        let Ok(entries) = std::fs::read_dir(&self.snapshot_dir) else {
+            return;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if removable_snapshot_height(&path).is_none_or(|height| height >= oldest) {
+                continue;
+            }
+            if let Err(e) = std::fs::remove_file(&path) {
+                tracing::warn!("Old snapshot {} was not removed: {e}", path.display());
+            }
+        }
     }
 
     /// Performs the requested operation.
@@ -302,31 +268,7 @@ impl PruningManager {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn save_snapshot(&self, snapshot: &StateSnapshot) -> Result<(), String> {
-        use std::fs;
-        use std::path::Path;
-        let dir = Path::new(&self.snapshot_dir);
-        if !dir.exists() {
-            fs::create_dir_all(dir).map_err(|e| format!("Failed to create snapshot dir: {e}"))?;
-        }
-        let filename = format!("snapshot_{}.json", snapshot.height);
-        let path = dir.join(filename);
-        let data = serde_json::to_string_pretty(snapshot)
-            .map_err(|e| format!("Failed to serialize snapshot: {e}"))?;
-        fs::write(&path, data).map_err(|e| format!("Failed to write snapshot: {e}"))?;
-        println!(
-            "Snapshot saved: {} ({} accounts)",
-            path.display(),
-            snapshot.balances.len()
-        );
-        Ok(())
-    }
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn load_latest_snapshot(&self) -> Result<Option<StateSnapshot>, String> {
+    pub(crate) fn load_latest_snapshot(&self) -> Result<Option<StateSnapshot>, String> {
         use std::fs;
         use std::path::Path;
         let dir = Path::new(&self.snapshot_dir);
@@ -421,22 +363,36 @@ impl PruningManager {
         if !dir.exists() {
             fs::create_dir_all(dir).map_err(|e| format!("Failed to create snapshot dir: {e}"))?;
         }
-        let filename = format!("snapshot_{}.json", snapshot.height);
         let tmp_filename = format!(".snapshot_{}.json.tmp", snapshot.height);
-        let path = dir.join(filename);
+        let path = self.snapshot_path(snapshot.height);
         let tmp_path = dir.join(tmp_filename);
-        let data = serde_json::to_string_pretty(snapshot)
+        // Compact: the indented form was several times the size of the state
+        // it held, and the reader has a size ceiling.
+        let data = serde_json::to_vec(snapshot)
             .map_err(|e| format!("Failed to serialize snapshot v2: {e}"))?;
-        let mut tmp_file =
-            File::create(&tmp_path).map_err(|e| format!("Failed to create snapshot tmp: {e}"))?;
-        tmp_file
-            .write_all(data.as_bytes())
-            .map_err(|e| format!("Failed to write snapshot v2: {e}"))?;
-        tmp_file
-            .sync_all()
-            .map_err(|e| format!("Failed to sync snapshot v2: {e}"))?;
-        drop(tmp_file);
-        fs::rename(&tmp_path, &path).map_err(|e| format!("Failed to commit snapshot v2: {e}"))?;
+        // A file this node refuses to read back is not a snapshot. Written
+        // anyway, it looked like one to everything that only counts files.
+        if data.len() as u64 > crate::core::bounded_read::MAX_SNAPSHOT_BYTES {
+            return Err(format!(
+                "Snapshot v2 at height {} is {} bytes, over the {} bytes a start reads",
+                snapshot.height,
+                data.len(),
+                crate::core::bounded_read::MAX_SNAPSHOT_BYTES
+            ));
+        }
+        let written = File::create(&tmp_path)
+            .and_then(|mut file| {
+                file.write_all(&data)?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&tmp_path, &path));
+        if let Err(e) = written {
+            // Nothing reads a partial file again, and on a full disk it is
+            // part of the problem.
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write snapshot v2: {e}"));
+        }
+        sync_directory(dir)?;
         println!(
             "Snapshot V2 saved: {} ({} accounts)",
             path.display(),
@@ -445,86 +401,91 @@ impl PruningManager {
         Ok(())
     }
 
-    /// Performs the requested operation.
+    /// The newest readable V2 snapshot at or below `at_most`.
+    ///
+    /// A damaged file is renamed and the next older one is tried. A V1 file, a
+    /// file of another release and one over the size ceiling are left alone.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
-    pub fn load_latest_snapshot_v2(&self) -> Result<Option<StateSnapshotV2>, String> {
-        use std::fs;
-        use std::path::Path;
-        let dir = Path::new(&self.snapshot_dir);
-        if !dir.exists() {
-            return Ok(None);
-        }
-        let mut snapshots: Vec<_> = fs::read_dir(dir)
-            .map_err(|e| format!("Failed to read snapshot dir: {e}"))?
-            .filter_map(std::result::Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
-            .collect();
-        if snapshots.is_empty() {
-            return Ok(None);
-        }
-        // Numerical sort by height
-        snapshots.sort_by_key(|entry| {
-            std::cmp::Reverse(get_snapshot_height(&entry.path()).unwrap_or(0))
-        });
-        // Repair (2026-07-19): single-shot loading removed -
-        // a corrupt candidate goes to quarantine and the next older candidate is tried.
-        let mut quarantined_any = false;
-        for entry in &snapshots {
-            let path = entry.path();
-            // Bounded, for the same reason as the V1 probe above.
-            let data = match crate::core::bounded_read::read_to_string_bounded(
-                &path,
-                crate::core::bounded_read::MAX_SNAPSHOT_BYTES,
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!("V2 snapshot candidate skipped: {e}");
-                    continue;
-                }
-            };
-            // A V1 file or a file from a newer release is not corrupt. Skip it
-            // without quarantine so the V1 fallback and a newer binary can
-            // still read it.
-            if let Some(reason) = v2_loader_skip_reason(&data) {
-                tracing::warn!("V2 loader skips {} ({reason})", path.display());
+    /// Every candidate was damaged.
+    pub fn load_latest_snapshot_v2(&self, at_most: u64) -> Result<Option<StateSnapshotV2>, String> {
+        let mut damaged = false;
+        for height in self.snapshot_heights() {
+            if height > at_most {
                 continue;
             }
-            let snapshot: StateSnapshotV2 = match serde_json::from_str(&data) {
-                Ok(s) => s,
-                Err(e) => {
+            match self.read_snapshot_v2(height) {
+                Ok(Some(snapshot)) => {
+                    println!("Loaded snapshot V2 at height {}", snapshot.height);
+                    return Ok(Some(snapshot));
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    let path = self.snapshot_path(height);
                     let mut quarantine_path = path.clone();
                     quarantine_path.set_extension("json.corrupted");
-                    let _ = fs::rename(&path, &quarantine_path);
-                    quarantined_any = true;
+                    let _ = std::fs::rename(&path, &quarantine_path);
+                    damaged = true;
                     tracing::error!(
-                        "Corrupt V2 snapshot quarantined, trying the older candidate: {} ({e})",
+                        "V2 snapshot quarantined, trying the older candidate: {} ({reason})",
                         path.display()
                     );
-                    continue;
                 }
-            };
-            if !snapshot.verify() {
-                let mut quarantine_path = path.clone();
-                quarantine_path.set_extension("json.corrupted");
-                let _ = fs::rename(&path, &quarantine_path);
-                quarantined_any = true;
-                tracing::error!(
-                    "Integrity-broken V2 snapshot quarantined, trying the older candidate: {}",
-                    path.display()
-                );
-                continue;
             }
-            println!("Loaded snapshot V2 at height {}", snapshot.height);
-            return Ok(Some(snapshot));
         }
-        if quarantined_any {
+        if damaged {
             return Err("All V2 snapshot candidates are corrupt (quarantined)".to_string());
         }
         Ok(None)
     }
+
+    /// The V2 snapshot file of `height`: `None` when the file is not this
+    /// loader's to judge, an error when it is damaged.
+    fn read_snapshot_v2(&self, height: u64) -> Result<Option<StateSnapshotV2>, String> {
+        let path = self.snapshot_path(height);
+        // Bounded, for the same reason as the V1 probe above.
+        let data = match crate::core::bounded_read::read_to_string_bounded(
+            &path,
+            crate::core::bounded_read::MAX_SNAPSHOT_BYTES,
+        ) {
+            Ok(data) => data,
+            Err(e) => {
+                tracing::warn!("V2 snapshot candidate skipped: {e}");
+                return Ok(None);
+            }
+        };
+        // A V1 file or a file from a newer release is not corrupt. Skip it
+        // without quarantine so the V1 fallback and a newer binary can
+        // still read it.
+        if let Some(reason) = v2_loader_skip_reason(&data) {
+            tracing::warn!("V2 loader skips {} ({reason})", path.display());
+            return Ok(None);
+        }
+        let snapshot: StateSnapshotV2 =
+            serde_json::from_str(&data).map_err(|e| format!("it does not parse: {e}"))?;
+        if !snapshot.verify() {
+            return Err("it does not match its own digest".into());
+        }
+        // The callers walk down by height. A file that says another one than
+        // its name would make them ask for the same file again.
+        if snapshot.height != height {
+            return Err(format!("it is a snapshot of height {}", snapshot.height));
+        }
+        Ok(Some(snapshot))
+    }
+}
+
+/// Make a rename in `dir` durable. The file's own sync does not cover the
+/// directory entry that names it.
+fn sync_directory(dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)
+        .and_then(|handle| handle.sync_all())
+        .map_err(|e| format!("Failed to sync the snapshot directory: {e}"))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Why the V2 startup loader must leave a candidate file alone, if it must.
@@ -534,9 +495,14 @@ impl PruningManager {
 /// corrupt. A file that does not parse, or whose version is not a number, is
 /// not skipped here: the caller quarantines it.
 fn v2_loader_skip_reason(data: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(data).ok()?;
-    let object = value.as_object()?;
-    let Some(raw) = object.get("schema_version") else {
+    /// The one field read here. A generic JSON value of the whole file held
+    /// the state a second time, at several times its size.
+    #[derive(Deserialize)]
+    struct Probe {
+        schema_version: Option<serde_json::Value>,
+    }
+    let probe: Probe = serde_json::from_str(data).ok()?;
+    let Some(raw) = probe.schema_version else {
         return Some("no schema_version, V1 file".to_string());
     };
     let version = raw.as_u64()?;
@@ -548,6 +514,17 @@ fn v2_loader_skip_reason(data: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// The height of `snapshot_<height>.json` and of the names
+/// `quarantine_snapshots_above_height` gives it (`.json.reorg`, `.json.reorg.2`).
+fn removable_snapshot_height(path: &std::path::Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let (height, rest) = name.strip_prefix("snapshot_")?.split_once(".json")?;
+    if !rest.is_empty() && !rest.starts_with(".reorg") {
+        return None;
+    }
+    height.parse().ok()
 }
 
 fn get_snapshot_height(path: &std::path::Path) -> Option<u64> {
@@ -625,10 +602,22 @@ pub const MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 /// dropped a registered account would compute a different root, which is why
 /// the field enters the digest under the `>= 16` gate rather than being left
 /// for serde defaults to silently restore as empty.
-pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 18;
+///
+/// Schema 19 carries and digests what the state root folds and the snapshot
+/// left out: the Universal Execution Layer state (contract code and storage,
+/// aliases, assets, the UEL base fee, the foreign lane), the sub-atom balance
+/// of every account and the authorization program of every program account.
+/// A restore dropped all three, so on a chain that had used any of them, or
+/// whose genesis sets a storage deposit rate, the restored root never matched
+/// the block: start-up and state sync refused every snapshot the node had
+/// written, after pruning had deleted the blocks it was meant to replace. The
+/// same version digests every field of every validator; the older digest left
+/// out the vote counters, the restaked weight, the HCLE registration and the
+/// roles. At 18 and below none of this can affect the digest.
+pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StateSnapshotV2MigrationReport {
+pub(crate) struct StateSnapshotV2MigrationReport {
     pub original_schema_version: u32,
     pub target_schema_version: u32,
     pub migrated: bool,
@@ -701,29 +690,29 @@ pub struct StateSnapshotV2 {
     // Keeps pre- V2 snapshots compatible: their `None` values get
     // Materialized as the empty registry/tracker on load.
     #[serde(default)]
-    pub registry: Option<crate::registry::PermissionlessRegistry>,
+    pub registry: Option<Shared<crate::registry::PermissionlessRegistry>>,
     #[serde(default)]
     pub liveness: Option<crate::registry::LivenessTracker>,
     #[serde(default)]
     pub invalid_votes: Option<crate::registry::InvalidVoteTracker>,
 
-    // --- BNS/NFT/budlumxyz/Marketplace persistence
+    // --- BNS/NFT/app registry/Marketplace persistence
     // BNS registry was previously NOT round-tripped, so names were lost on restart from snapshot.
     // Now persisted with #[serde(default)] for backwards compatibility (old snapshots -> empty).
     #[serde(default)]
-    pub bns_registry: Option<crate::bns::BnsRegistry>,
+    pub bns_registry: Option<Shared<crate::bns::BnsRegistry>>,
     #[serde(default)]
-    pub nft_registry: Option<crate::socialfi::NftRegistry>,
+    pub nft_registry: Option<Shared<crate::socialfi::NftRegistry>>,
     #[serde(default)]
-    pub marketplace: Option<crate::data_market::MarketplaceRegistry>,
+    pub marketplace: Option<Shared<crate::data_market::MarketplaceRegistry>>,
     #[serde(default, rename = "hub")]
-    pub budlumxyz: Option<crate::budlumxyz::BudlumxyzRegistry>,
+    pub budlumxyz: Option<Shared<crate::budlumxyz::BudlumxyzRegistry>>,
     #[serde(default)]
     pub governance: Option<crate::core::governance::GovernanceState>,
     #[serde(default)]
-    pub ai_registry: Option<crate::ai::registry::AiRegistry>,
+    pub ai_registry: Option<Shared<crate::ai::registry::AiRegistry>>,
     #[serde(default)]
-    pub note_registry: Option<crate::privacy::L1NoteRegistry>,
+    pub note_registry: Option<Shared<crate::privacy::L1NoteRegistry>>,
     #[serde(default)]
     pub bridge_state: Option<crate::cross_domain::BridgeState>,
     /// `PoA` admission records: admins, approvals and the KYC horizons.
@@ -736,9 +725,8 @@ pub struct StateSnapshotV2 {
     /// was derived from.
     #[serde(default)]
     pub poa_onboarding: Option<crate::registry::poa_onboarding::PoAOnboarding>,
-    /// The `PoA` compliance ledger (screening, freeze,
-    /// travel-rule) alongside the admission records, both digested from
-    /// schema 7.
+    /// The `PoA` freezes and their audit trail, alongside the admission
+    /// records, both digested from schema 7.
     #[serde(default)]
     pub poa_compliance: Option<crate::registry::PoaComplianceRegistry>,
     /// Lifetime burned total, digested from schema 9.
@@ -774,7 +762,7 @@ pub struct StateSnapshotV2 {
     /// The B.U.D. registry. `None` reads as empty, which is what a chain
     /// that predates the B.U.D. door had.
     #[serde(default)]
-    pub bud: Option<crate::bud::registry::BudRegistry>,
+    pub bud: Option<Shared<crate::bud::registry::BudRegistry>>,
     /// Proof tasks and unpaid receipts.
     ///
     /// `#[serde(default)]` like its neighbours: a snapshot taken before this
@@ -794,7 +782,7 @@ pub struct StateSnapshotV2 {
     /// `calculate_digest`), so snapshots written by older releases keep
     /// verifying against the pinned digests that existed before identity.
     #[serde(default)]
-    pub identity: Option<crate::registry::IdentityRegistry>,
+    pub identity: Option<Shared<crate::registry::IdentityRegistry>>,
 
     /// The social-fi folder registry (schema-6 bump): which minted tokens
     /// are folders, and what each holds.
@@ -804,63 +792,53 @@ pub struct StateSnapshotV2 {
     /// `calculate_digest`), so snapshots written before folders keep
     /// verifying against their pinned digests.
     #[serde(default)]
-    pub vault: Option<crate::socialfi::VaultRegistry>,
+    pub vault: Option<Shared<crate::socialfi::VaultRegistry>>,
     /// The quantum-account registry (schema-16 bump). `#[serde(default)]` so
     /// pre-registry snapshots load; the field enters the digest under the
     /// `>= 16` gate, so a pre-16 pinned digest stays byte-exact.
     #[serde(default)]
-    pub quantum_accounts: Option<crate::account_abstraction::registry::QuantumAccountRegistry>,
+    pub quantum_accounts:
+        Option<Shared<crate::account_abstraction::registry::QuantumAccountRegistry>>,
     /// The shared-pool deposit escrow (schema-17 bump): the money locked
     /// behind occupancy rows of the `tokenomics::pool_deposit` table.
     /// `#[serde(default)]` so pre-deposit snapshots load; the field enters
     /// the digest under the `>= 17` gate, so a pre-17 pinned digest stays
     /// byte-exact.
     #[serde(default)]
-    pub pool_deposit_escrow: Option<BTreeMap<Address, u64>>,
+    pub pool_deposit_escrow: Option<Shared<ChunkMap<Address, u64>>>,
     /// Row-level deposit records (schema-17 group, same gate as the
     /// aggregate escrow above).
     #[serde(default)]
-    pub pool_deposit_rows: Option<BTreeMap<String, (Address, u64)>>,
+    pub pool_deposit_rows: Option<Shared<ChunkMap<String, (Address, u64)>>>,
     /// Account policies (schema-18 bump). `#[serde(default)]` so pre-policy
     /// snapshots load; the field enters the digest under the `>= 18` gate,
     /// so a pre-18 pinned digest stays byte-exact.
     #[serde(default)]
-    pub auth_policies: Option<crate::account_abstraction::auth_policy::AuthPolicyRegistry>,
-
-    // --- C4 (P2): manifest signature (schema-4 wire). ---
-    // RFC_GAP1 section 7: Ed25519 single signature + trust list + AllowUnsigned transition.
-    // `#[serde(default)]` -> legacy schema-3 snapshots (no field) load as None.
-    /// Ed25519 public key of the party signing the snapshot (from the trust list). None =
-    /// `AllowUnsigned` (devnet / legacy-import transition window).
+    pub auth_policies: Option<Shared<crate::account_abstraction::auth_policy::AuthPolicyRegistry>>,
+    /// The Universal Execution Layer state (schema-19 bump): every contract
+    /// namespace, the deploy freezes, the UEL base fee, the foreign lane, the
+    /// staged migrations and the storage deposit rate. `#[serde(default)]` so
+    /// older snapshots load; the field enters the digest under the `>= 19`
+    /// gate, so a pre-19 pinned digest stays byte-exact.
     #[serde(default)]
-    pub manifest_signer: Option<[u8; 32]>,
-    /// `sign(calculate_digest)` Ed25519 signature (64 bytes). None = `AllowUnsigned`.
+    pub execution_state: Option<Shared<crate::execution::coordinator::state::ExecutionState>>,
+    /// The sub-atom balance of every account that has one (schema-19 group,
+    /// same gate). Part of the account leaf, so a restore without it computes
+    /// another accounts root.
     #[serde(default)]
-    pub manifest_signature: Option<Vec<u8>>,
-    /// Trust policy: `AllowUnsigned` (devnet/transition) | `RequireSigned` (production).
-    /// Default `AllowUnsigned` -> backward compatible (legacy snapshots load).
+    pub account_frac_attos: Option<BTreeMap<Address, u64>>,
+    /// The authorization program of every program account (schema-19 group,
+    /// same gate). A restore that dropped it would hand the account back to
+    /// whoever holds a key for its address.
     #[serde(default)]
-    pub trust_policy: SnapshotTrustPolicy,
+    pub account_auth_programs: Option<BTreeMap<Address, [u8; 32]>>,
 
     pub snapshot_hash: String,
-}
-
-/// C4 trust policy (`RFC_GAP1` section 7.1: C-hybrid Task-1 trust model).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum SnapshotTrustPolicy {
-    /// Signature optional: OK if the digest matches (devnet / legacy-import window).
-    /// Compile warning in a mainnet build (`RequireSigned` in production).
-    #[default]
-    AllowUnsigned,
-    /// Signature REQUIRED: `manifest_signer` in the trust list + Ed25519 verify must pass.
-    /// Unsigned/corrupt snapshot -> `verify_authentic` Err -> loader quarantine.
-    RequireSigned,
 }
 
 /// The scheme registry as a snapshot stores it: `(identifier, status byte)`
 /// pairs in ascending identifier order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 pub struct SchemeRegistrySnapshot {
     pub schemes: Vec<(u16, u8)>,
 }
@@ -884,53 +862,8 @@ impl SchemeRegistrySnapshot {
     }
 }
 
-/// C4 manifest authenticity error (loader quarantine class).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SnapshotAuthError {
-    DigestMismatch,
-    /// The scheme registry entries do not restore to a registry (an unknown
-    /// row or status byte): refused, never repaired to genesis.
-    SchemeRegistryInvalid,
-    MissingSigner,
-    MissingSignature,
-    SignerNotTrusted,
-    /// `RequireSigned` but the caller named nobody to trust.
-    NoTrustList,
-    InvalidSignerKey,
-    InvalidSignatureLength,
-    SignatureInvalid,
-}
-
-impl std::fmt::Display for SnapshotAuthError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::DigestMismatch => write!(f, "snapshot digest mismatch"),
-            Self::SchemeRegistryInvalid => {
-                write!(
-                    f,
-                    "snapshot scheme registry entries are not a valid registry"
-                )
-            }
-            Self::MissingSigner => write!(f, "RequireSigned: manifest_signer missing"),
-            Self::MissingSignature => {
-                write!(f, "RequireSigned: manifest_signature missing")
-            }
-            Self::SignerNotTrusted => write!(f, "manifest signer not in trust list"),
-            Self::NoTrustList => {
-                write!(
-                    f,
-                    "RequireSigned: no trust list was supplied to check the signer against"
-                )
-            }
-            Self::InvalidSignerKey => write!(f, "invalid signer pubkey"),
-            Self::InvalidSignatureLength => write!(f, "invalid signature length"),
-            Self::SignatureInvalid => write!(f, "signature verification failed"),
-        }
-    }
-}
-
-impl std::error::Error for SnapshotAuthError {}
-
+/// This type is exposed for the callers of `StateSnapshotV2::tokenomics_burn`.
+///
 /// Atomic tokenomics-burn restore block. These three
 /// Values are ALWAYS captured and restored together to avoid double-burning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1044,6 +977,24 @@ impl StateSnapshotV2 {
             pool_deposit_escrow: Some(account_state.pool_deposit_escrow.clone()),
             pool_deposit_rows: Some(account_state.pool_deposit_rows.clone()),
             auth_policies: Some(account_state.auth_policies.clone()),
+            execution_state: Some(account_state.execution_state.clone()),
+            account_frac_attos: Some(
+                account_state
+                    .accounts
+                    .iter()
+                    .filter(|(_, account)| account.frac_attos != 0)
+                    .map(|(address, account)| (*address, account.frac_attos))
+                    .collect(),
+            ),
+            account_auth_programs: Some(
+                account_state
+                    .accounts
+                    .iter()
+                    .filter_map(|(address, account)| {
+                        account.auth_program_hash.map(|program| (*address, program))
+                    })
+                    .collect(),
+            ),
             // `Registry`, `liveness`, and `invalid_votes` are no longer
             // Fields on `AccountState` (ghost-hunted). The struct fields were
             // Already removed above; the live state is recovered by routing
@@ -1057,11 +1008,6 @@ impl StateSnapshotV2 {
             registry: Some(account_state.registry.clone()),
             liveness: Some(account_state.liveness.clone()),
             invalid_votes: Some(account_state.invalid_votes.clone()),
-            // C4: default AllowUnsigned (devnet). Production loader signer
-            // injects it and sets trust_policy=RequireSigned.
-            manifest_signer: None,
-            manifest_signature: None,
-            trust_policy: SnapshotTrustPolicy::AllowUnsigned,
             snapshot_hash: String::new(),
         };
         snapshot.snapshot_hash = snapshot.calculate_hash();
@@ -1072,7 +1018,7 @@ impl StateSnapshotV2 {
     /// - `< 4`: legacy digest (backward compatible - verifies old on-disk snapshots).
     /// - `>= 4`: extended digest (`budlum.snapshot.v4` prefix + 15
     ///   previously unhashed fields). Closes the forgery surface (`RFC_GAP1`, "remaining gaps").
-    pub fn calculate_digest(&self) -> [u8; 32] {
+    pub(crate) fn calculate_digest(&self) -> [u8; 32] {
         use sha3::{Digest, Sha3_256};
         let mut hasher = Sha3_256::new();
         // Schema-4 domain-separation prefix (RFC_ACCESSGRANT_V2; the
@@ -1196,23 +1142,10 @@ impl StateSnapshotV2 {
             // silent one; it does not make it acceptable, because the node
             // has already served requests against the restored state by then.
             hash_opt_serializable(&mut hasher, &self.note_registry);
-            // The policy that decides whether a signature is required at all.
-            //
-            // `verify_authentic` reads this field to choose between accepting
-            // an unsigned snapshot and demanding a trusted signer. Outside
-            // the digest, it was the one field an attacker most wanted to
-            // edit: flip `RequireSigned` to `AllowUnsigned` on a snapshot
-            // whose digest already matches, and `verify_authentic` returns
-            // `Ok(())` at the first match arm without ever looking at
-            // `manifest_signer` or `manifest_signature`. The signature
-            // requirement could be removed by the party it was meant to
-            // constrain.
-            //
-            // `manifest_signer`, `manifest_signature` and `snapshot_hash`
-            // stay out, and must: the first two are the signature over this
-            // digest and the third is the digest, so including any of them
-            // is a definition that cannot be satisfied.
-            hash_serializable(&mut hasher, &self.trust_policy);
+            // Snapshots once carried a signature policy here, and every file
+            // written held its first variant. The position keeps that value,
+            // so the digests of those files stay what they were.
+            hash_serializable(&mut hasher, &0u32);
             hash_opt_serializable(&mut hasher, &self.bridge_state);
             hash_opt_serializable(&mut hasher, &self.message_registry);
             hash_opt_serializable(&mut hasher, &self.external_roots);
@@ -1266,6 +1199,22 @@ impl StateSnapshotV2 {
         if self.schema_version >= 18 {
             hash_opt_serializable(&mut hasher, &self.auth_policies);
         }
+        // --- The execution layer, the sub-atom balances and the program
+        //     accounts (schema-19 bump), gated the same way. ---
+        if self.schema_version >= 19 {
+            hash_opt_serializable(&mut hasher, &self.execution_state);
+            hash_opt_serializable(&mut hasher, &self.account_frac_attos);
+            hash_opt_serializable(&mut hasher, &self.account_auth_programs);
+            // Every field of every validator, counted. The validator loop
+            // above names its fields one by one and stopped naming them when
+            // `last_proposed_block`, the vote counters, `restaked_weight`,
+            // `hcle` and `roles` were added, so a peer could edit those
+            // without breaking the digest. Hashing the derived encoding
+            // covers whatever field comes next as well.
+            let validators: BTreeMap<&Address, &crate::core::account::Validator> =
+                self.validators.iter().collect();
+            hash_serializable(&mut hasher, &validators);
+        }
         // --- The PoA admission + compliance pair (schema-7 bump, /.
         // Same gate logic as identity and vault: at 6 and
         //     below these fields cannot affect the digest, at 7 and above a
@@ -1310,18 +1259,6 @@ impl StateSnapshotV2 {
         hasher.finalize().into()
     }
 
-    /// Recompute `snapshot_hash` over the current field set.
-    ///
-    /// Exists for fixtures that mutate a hashed field by hand. `trust_policy`
-    /// is inside the digest, so a test that flips it and then calls
-    /// `verify_authentic` gets `DigestMismatch` and never reaches the check
-    /// it meant to exercise. Production code has no reason to call this: the
-    /// hash is written once at construction and again by `sign_manifest`,
-    /// which is the only writer that moves a hashed field.
-    pub fn reseal_after_manual_edit(&mut self) {
-        self.snapshot_hash = self.calculate_hash();
-    }
-
     fn calculate_hash(&self) -> String {
         hex::encode(self.calculate_digest())
     }
@@ -1335,7 +1272,7 @@ impl StateSnapshotV2 {
             return self
                 .bud
                 .as_ref()
-                .is_none_or(|registry| registry == &crate::bud::registry::BudRegistry::default());
+                .is_none_or(|registry| **registry == crate::bud::registry::BudRegistry::default());
         }
         // New snapshots must carry the registry, even when empty. Otherwise a
         // missing field could be silently defaulted into an apparently valid
@@ -1347,7 +1284,36 @@ impl StateSnapshotV2 {
     /// version whose readers are allowed to ignore them. Older rows
     /// legitimately restore zero/`None`; any written watermark requires the
     /// schema-15 gate that makes older binaries skip the snapshot.
+    ///
+    /// The schema-19 group works both ways: an older version may not carry
+    /// it, because nothing in its digest binds it, and schema 19 may not omit
+    /// it, because an omitted contract state would restore as an empty one.
     fn fields_match_schema(&self) -> bool {
+        if self.schema_version >= 19 {
+            if self.execution_state.is_none()
+                || self.account_frac_attos.is_none()
+                || self.account_auth_programs.is_none()
+            {
+                return false;
+            }
+        } else {
+            // Compare the whole value, not `is_empty`: that is an operational
+            // predicate and calls an empty bucket empty.
+            let unbound_execution = self.execution_state.as_ref().is_some_and(|state| {
+                **state != crate::execution::coordinator::state::ExecutionState::default()
+            });
+            let unbound_accounts = self
+                .account_frac_attos
+                .as_ref()
+                .is_some_and(|rows| !rows.is_empty())
+                || self
+                    .account_auth_programs
+                    .as_ref()
+                    .is_some_and(|rows| !rows.is_empty());
+            if unbound_execution || unbound_accounts {
+                return false;
+            }
+        }
         if self.schema_version < 15 {
             let carries_app_binding_watermark =
                 self.settlement.as_ref().is_some_and(|settlement| {
@@ -1364,77 +1330,18 @@ impl StateSnapshotV2 {
         true
     }
 
+    /// Whether the snapshot is whole: its fields fit its schema, its scheme
+    /// registry restores, and its digest is its own. Whose state it is, the
+    /// chain says: a start and a prune take a snapshot only when its block is
+    /// on the node's chain and the restored state has that block's root.
     pub fn verify(&self) -> bool {
         self.bud_payload_is_bound()
+            && self
+                .scheme_registry
+                .as_ref()
+                .is_none_or(|registry| registry.restore().is_ok())
             && self.fields_match_schema()
             && self.snapshot_hash == self.calculate_hash()
-    }
-
-    /// C4: manifest authenticity verification (`RFC_GAP1` section 7.1, Task-1).
-    ///
-    /// - `AllowUnsigned` -> OK if `verify` (digest) passes (missing signer/sig accepted).
-    /// - `RequireSigned` -> `manifest_signer` set + a valid `manifest_signature`
-    ///   Ed25519(`calculate_digest`, signer) + the signer must be in the trust list.
-    ///
-    /// `trust_list` = None accepts any signer, for tests and devnet; in production
-    /// The loader supplies the trust list from config (genesis bundle + CLI override).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn verify_authentic(
-        &self,
-        trust_list: Option<&[[u8; 32]]>,
-    ) -> Result<(), SnapshotAuthError> {
-        if !self.verify() {
-            return Err(SnapshotAuthError::DigestMismatch);
-        }
-        if let Some(registry) = &self.scheme_registry {
-            registry
-                .restore()
-                .map_err(|_| SnapshotAuthError::SchemeRegistryInvalid)?;
-        }
-        match self.trust_policy {
-            SnapshotTrustPolicy::AllowUnsigned => Ok(()),
-            SnapshotTrustPolicy::RequireSigned => {
-                let signer = self
-                    .manifest_signer
-                    .ok_or(SnapshotAuthError::MissingSigner)?;
-                let sig = self
-                    .manifest_signature
-                    .as_ref()
-                    .ok_or(SnapshotAuthError::MissingSignature)?;
-                // A `RequireSigned` manifest with nobody named to trust is not
-                // "signed by someone we trust", it is "signed by anyone": a
-                // key generated a second ago clears it. Both production
-                // callers pass a list (`Blockchain` at :310 and :4771), so
-                // this is the shape of the API rather than a live hole - but
-                // the honest answer to "is this signer trusted?" is not "yes"
-                // when nobody said who to trust. The signer and signature
-                // checks stay above this: an unsigned manifest is still
-                // reported as missing, not as untrusted.
-                let Some(list) = trust_list else {
-                    return Err(SnapshotAuthError::NoTrustList);
-                };
-                if !list.iter().any(|pk| pk == &signer) {
-                    return Err(SnapshotAuthError::SignerNotTrusted);
-                }
-                // Ed25519 verify (ed25519-dalek; crypto crate reuse).
-                // `verify_strict` rejects weak (low-order) public keys, which
-                // `verify()` would accept; a weak key forges signatures for
-                // almost any message (hardening research #44).
-                let vk = VerifyingKey::from_bytes(&signer)
-                    .map_err(|_| SnapshotAuthError::InvalidSignerKey)?;
-                let sig_arr: [u8; 64] = sig
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SnapshotAuthError::InvalidSignatureLength)?;
-                let signature = Signature::from_bytes(&sig_arr);
-                let digest = self.calculate_digest();
-                vk.verify_strict(&digest, &signature)
-                    .map_err(|_| SnapshotAuthError::SignatureInvalid)
-            }
-        }
     }
 
     /// Fallible serialization for the durable snapshot-production path:
@@ -1468,7 +1375,7 @@ impl StateSnapshotV2 {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn migration_report(&self) -> Result<StateSnapshotV2MigrationReport, String> {
+    pub(crate) fn migration_report(&self) -> Result<StateSnapshotV2MigrationReport, String> {
         if !self.bud_payload_is_bound() {
             return Err(String::from(
                 "B.U.D. registry missing from schema 14 or nonempty without a schema 14 digest",
@@ -1491,7 +1398,7 @@ impl StateSnapshotV2 {
         if self.schema_version < CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION {
             notes.push(
                 format!(
-                    "snapshot below current schema accepted through serde defaults; rewritten to schema-{CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION} with GAP-2/identity digest + AllowUnsigned (C6 legacy-import)"
+                    "snapshot below current schema accepted through serde defaults; rewritten to schema-{CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION} and its digest"
                 ),
             );
         } else {
@@ -1533,50 +1440,107 @@ impl StateSnapshotV2 {
                 snapshot.schema_version
             ));
         }
-        // C6 legacy import (RFC_GAP1 section 7.3, AllowUnsigned transition window):
-        // Schema<4 snapshots arrived with the old digest; the new code recomputes
-        // the schema-4 snapshot_hash + AllowUnsigned (devnet transition).
-        // A RequireSigned production loader expects a signature (sign_manifest).
+        // An older snapshot arrives with the digest of its own schema, checked
+        // above; it goes on under the current one.
         if snapshot.schema_version < CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION {
             // Older schemas never authenticated a B.U.D. registry. `verify()`
             // above refuses nonempty copies; only a provably empty historical
             // registry may be materialized into the required schema-14 field.
             snapshot.bud.get_or_insert_with(Default::default);
+            // The same rule for the schema-19 group: `verify()` refused any
+            // older snapshot that carried it, so what is materialized here is
+            // the empty value. Whether that is the truth of the chain is for
+            // the state root check of the restore path to say.
+            snapshot
+                .execution_state
+                .get_or_insert_with(Default::default);
+            snapshot
+                .account_frac_attos
+                .get_or_insert_with(Default::default);
+            snapshot
+                .account_auth_programs
+                .get_or_insert_with(Default::default);
             snapshot.schema_version = CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION;
             snapshot.snapshot_hash = snapshot.calculate_hash();
         }
         Ok(snapshot)
     }
+}
 
-    /// C4: sign the snapshot (production loader / HSM signer).
+#[cfg(test)]
+impl PruningManager {
+    /// Performs the requested operation.
     ///
-    /// Order matters here, and it is the reason this function is not three
-    /// lines. `trust_policy` is inside the digest, so setting it after
-    /// signing would sign one digest and leave the struct describing a
-    /// different one: `verify_authentic` would then fail at `verify()` with
-    /// `DigestMismatch` before it ever checked the signature it was handed.
-    /// The policy is therefore committed first, the digest computed over the
-    /// final field set, and `snapshot_hash` refreshed to match, so that the
-    /// bytes that were signed and the bytes that will be verified are the
-    /// same bytes.
-    pub fn sign_manifest(
-        &mut self,
-        secret_key: &ed25519_dalek::SigningKey,
-        signer_pubkey: [u8; 32],
-    ) {
-        use ed25519_dalek::Signer;
-        self.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        let digest = self.calculate_digest();
-        let signature = secret_key.sign(&digest).to_bytes();
-        self.manifest_signer = Some(signer_pubkey);
-        self.manifest_signature = Some(signature.to_vec());
-        // `manifest_signer`, `manifest_signature` and `snapshot_hash` are all
-        // outside the digest, so assigning them does not invalidate what was
-        // just signed. `trust_policy` is inside it, which is why the stored
-        // hash has to be recomputed after the policy moved.
-        self.snapshot_hash = hex::encode(digest);
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub(crate) fn save_snapshot(&self, snapshot: &StateSnapshot) -> Result<(), String> {
+        use std::fs;
+        use std::path::Path;
+        let dir = Path::new(&self.snapshot_dir);
+        if !dir.exists() {
+            fs::create_dir_all(dir).map_err(|e| format!("Failed to create snapshot dir: {e}"))?;
+        }
+        let filename = format!("snapshot_{}.json", snapshot.height);
+        let path = dir.join(filename);
+        let data = serde_json::to_string_pretty(snapshot)
+            .map_err(|e| format!("Failed to serialize snapshot: {e}"))?;
+        fs::write(&path, data).map_err(|e| format!("Failed to write snapshot: {e}"))?;
+        println!(
+            "Snapshot saved: {} ({} accounts)",
+            path.display(),
+            snapshot.balances.len()
+        );
+        Ok(())
     }
 }
+
+#[cfg(test)]
+impl StateSnapshotV2 {
+    /// Recompute `snapshot_hash` over the current field set.
+    ///
+    /// Exists for fixtures that mutate a hashed field by hand. Production code
+    /// has no reason to call this: the hash is written once at construction.
+    pub(crate) fn reseal_after_manual_edit(&mut self) {
+        self.snapshot_hash = self.calculate_hash();
+    }
+}
+
+#[cfg(test)]
+impl StateSnapshot {
+    pub fn from_state(
+        height: u64,
+        block_hash: String,
+        chain_id: u64,
+        account_state: &AccountState,
+        finalized_height: u64,
+        finalized_hash: String,
+    ) -> Self {
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let balances = account_state.get_all_balances();
+        let nonces = account_state.get_all_nonces();
+        let validators = account_state.validators.clone().into_iter().collect();
+        let mut snapshot = Self {
+            height,
+            block_hash,
+            chain_id,
+            created_at,
+            balances,
+            nonces,
+            finalized_height,
+            finalized_hash,
+            validators,
+            snapshot_hash: String::new(),
+            digest_version: COUNTED_DIGEST_VERSION,
+        };
+        snapshot.snapshot_hash = snapshot.calculate_hash();
+        snapshot
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1629,24 +1593,19 @@ mod tests {
         assert!(legacy.verify());
     }
     #[test]
-    fn test_pruning_manager() {
+    fn the_retention_is_kept_and_the_rest_is_released() {
         let manager = PruningManager::new(100, 1000, "./snapshots".to_string());
-
-        let prunable = manager.get_prunable_blocks(50, 0, 0);
-        assert!(prunable.is_empty());
-
-        let prunable = manager.get_prunable_blocks(200, 50, 50);
-        assert_eq!(prunable.len(), 49);
+        assert_eq!(manager.released_through(50, 0), 0);
+        assert_eq!(manager.released_through(100, 0), 0);
+        assert_eq!(manager.released_through(200, 0), 100);
     }
     #[test]
     fn caller_can_only_increase_pruning_retention() {
         let manager = PruningManager::new(100, 1000, "./snapshots".to_string());
-        let configured = manager.get_prunable_blocks(1_000, 999, 999);
-        let weaker_request = manager.get_prunable_blocks_with_retention(1_000, 999, 999, 1);
-        let stronger_request = manager.get_prunable_blocks_with_retention(1_000, 999, 999, 500);
-
-        assert_eq!(weaker_request, configured);
-        assert!(stronger_request.len() < configured.len());
+        let configured = manager.released_through(1_000, 0);
+        assert_eq!(manager.released_through(1_000, 1), configured);
+        assert_eq!(manager.released_through(1_000, 500), 500);
+        assert_eq!(manager.released_through(1_000, u64::MAX), 0);
     }
 
     #[test]
@@ -1654,12 +1613,9 @@ mod tests {
         let manager =
             PruningManager::new(100, 1000, "./snapshots".to_string()).with_archive_mode(true);
 
-        // Same call shape pruning code paths make in production: nothing may
-        // ever come back for an archive node, whatever the heights look like.
-        let prunable = manager.get_prunable_blocks_with_retention(200, 50, 50, 100);
-        assert!(prunable.is_empty());
-        let prunable = manager.get_prunable_blocks_with_retention(1_000_000, 999_999, 999_999, 100);
-        assert!(prunable.is_empty());
+        // Whatever the heights look like, an archive node releases nothing.
+        assert_eq!(manager.released_through(200, 0), 0);
+        assert_eq!(manager.released_through(1_000_000, 100), 0);
     }
 
     #[test]
@@ -1711,7 +1667,7 @@ mod tests {
         fs::write(&future, future_blob).unwrap();
         let manager = PruningManager::new(100, 1000, dir.path().to_string_lossy().to_string());
 
-        assert!(manager.load_latest_snapshot_v2().unwrap().is_none());
+        assert!(manager.load_latest_snapshot_v2(u64::MAX).unwrap().is_none());
         assert!(v1.exists(), "a V1 file must not be renamed");
         assert!(future.exists(), "a newer-release file must not be renamed");
     }
@@ -1727,7 +1683,7 @@ mod tests {
         fs::write(&bad, "not json").unwrap();
         let manager = PruningManager::new(100, 1000, dir.path().to_string_lossy().to_string());
 
-        assert!(manager.load_latest_snapshot_v2().is_err());
+        assert!(manager.load_latest_snapshot_v2(u64::MAX).is_err());
         assert!(dir.path().join("snapshot_5.json.corrupted").exists());
     }
 
@@ -1956,39 +1912,130 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// Numerical order, not lexicographic, and only live snapshot files.
     #[test]
-    fn latest_snapshot_height_bounds_rpc_pruning() {
+    fn snapshot_heights_lists_live_files_newest_first() {
         use std::fs;
-        use tempfile::tempdir;
-        // The RPC-driven prune passed the tip height as the "latest
-        // snapshot", so the snapshot bound never applied and bud_requestPrune
-        // deleted blocks (with their finality certs) that the next restart
-        // needs: load_chain stops at the first deleted parent and the node
-        // cannot boot. Quarantined files (.json.corrupted) must not count.
-        let dir = tempdir().unwrap();
-        let mut pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
-        pm.archive_mode = false;
+        let dir = tempfile::tempdir().unwrap();
+        let pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
+        assert!(pm.snapshot_heights().is_empty());
+        for name in [
+            "snapshot_9.json",
+            "snapshot_100.json",
+            "snapshot_500.json.corrupted",
+            "snapshot_600.json.reorg",
+            "notes.json",
+        ] {
+            fs::write(dir.path().join(name), "{}").unwrap();
+        }
+        assert_eq!(pm.snapshot_heights(), vec![100, 9]);
+    }
 
-        // No snapshot on disk: nothing may be pruned, whatever the tip and
-        // finality heights say.
-        assert_eq!(pm.latest_snapshot_height(), 0);
-        assert!(pm
-            .get_prunable_blocks_with_retention(1000, pm.latest_snapshot_height(), 900, 10)
-            .is_empty());
+    #[test]
+    fn old_snapshots_leave_and_the_spare_ones_stay() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
+        for height in [100, 200, 300, 400, 500, 600] {
+            fs::write(dir.path().join(format!("snapshot_{height}.json")), "{}").unwrap();
+        }
+        let aside = |name: &str| dir.path().join(name);
+        for name in [
+            "snapshot_150.json.reorg",
+            "snapshot_150.json.reorg.2",
+            "snapshot_350.json.reorg",
+            "snapshot_100.json.corrupted",
+        ] {
+            fs::write(aside(name), "{}").unwrap();
+        }
+        // The one at 500 restores: it and two older ones stay, and so does
+        // everything newer.
+        assert_eq!(pm.oldest_kept_snapshot(500), Some(300));
+        pm.remove_snapshots_below(300);
+        assert_eq!(pm.snapshot_heights(), vec![600, 500, 400, 300]);
+        assert!(!aside("snapshot_150.json.reorg").exists());
+        assert!(!aside("snapshot_150.json.reorg.2").exists());
+        assert!(aside("snapshot_350.json.reorg").exists());
+        assert!(aside("snapshot_100.json.corrupted").exists());
+        // Nothing more to remove, and nothing is.
+        assert_eq!(pm.oldest_kept_snapshot(500), Some(300));
+        assert_eq!(pm.oldest_kept_snapshot(299), None);
+    }
 
-        // Snapshots at height 9 and 100: numerical order, not lexicographic.
+    /// A commit looks for old snapshots only once some piled up, and not again
+    /// right after they went.
+    #[test]
+    fn pruning_is_due_when_snapshots_piled_up() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
+        for height in 1..=8 {
+            fs::write(dir.path().join(format!("snapshot_{height}.json")), "{}").unwrap();
+        }
+        assert!(!pm.prune_is_due());
         fs::write(dir.path().join("snapshot_9.json"), "{}").unwrap();
-        fs::write(dir.path().join("snapshot_100.json"), "{}").unwrap();
-        fs::write(dir.path().join("snapshot_500.json.corrupted"), "{}").unwrap();
-        assert_eq!(pm.latest_snapshot_height(), 100);
+        assert!(pm.prune_is_due());
+        pm.remove_snapshots_below(5);
+        assert!(!pm.prune_is_due());
+    }
 
-        // keep=10 at tip=1000 would prune up to 990, but the snapshot bound
-        // caps it below the newest snapshot.
-        let prunable =
-            pm.get_prunable_blocks_with_retention(1000, pm.latest_snapshot_height(), 900, 10);
-        assert_eq!(prunable.first().copied(), Some(1));
-        assert_eq!(prunable.last().copied(), Some(99));
-        assert!(!prunable.contains(&100));
+    /// A file that carries another height than its name is damaged. The
+    /// callers ask for the next older height after a refusal, so a height above
+    /// the name sent them back to the same file for good.
+    #[test]
+    fn a_snapshot_under_another_height_is_quarantined() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
+        let snapshot = StateSnapshotV2::from_state(
+            &AccountState::new(),
+            StateSnapshotV2Params {
+                height: 700,
+                block_hash: "h".into(),
+                genesis_hash: "g".into(),
+                chain_id: 1,
+                finalized_height: 0,
+                finalized_hash: String::new(),
+                finality_certificates: vec![],
+            },
+        );
+        pm.save_snapshot_v2(&snapshot).unwrap();
+        fs::rename(
+            dir.path().join("snapshot_700.json"),
+            dir.path().join("snapshot_50.json"),
+        )
+        .unwrap();
+        assert!(pm.load_latest_snapshot_v2(600).is_err());
+        assert!(dir.path().join("snapshot_50.json.corrupted").exists());
+    }
+
+    #[test]
+    fn the_v2_loader_respects_the_height_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let pm = PruningManager::new(10, 100, dir.path().to_string_lossy().to_string());
+        for height in [100, 200] {
+            let snapshot = StateSnapshotV2::from_state(
+                &AccountState::new(),
+                StateSnapshotV2Params {
+                    height,
+                    block_hash: "h".into(),
+                    genesis_hash: "g".into(),
+                    chain_id: 1,
+                    finalized_height: 0,
+                    finalized_hash: String::new(),
+                    finality_certificates: vec![],
+                },
+            );
+            pm.save_snapshot_v2(&snapshot).unwrap();
+        }
+        let height_at = |bound| {
+            pm.load_latest_snapshot_v2(bound)
+                .unwrap()
+                .map(|snapshot| snapshot.height)
+        };
+        assert_eq!(height_at(u64::MAX), Some(200));
+        assert_eq!(height_at(199), Some(100));
+        assert_eq!(height_at(99), None);
     }
 
     #[test]
@@ -2212,7 +2259,7 @@ mod tests {
 
     #[test]
     fn test_gap2_schema4_digest_includes_bns_field() {
-        // Pin: schema-4 digest bns_registry'yi kapsar. None vs Some(default)
+        // Pin: the schema-4 digest covers bns_registry. None vs Some(default):
         // A different tag (0 vs 1) -> a different digest (forgery surface closed).
         let account_state = AccountState::new();
         let mut s1 = StateSnapshotV2::from_state(
@@ -2284,14 +2331,14 @@ mod tests {
         at5.schema_version = 5;
         let mut at5b = at5.clone();
         at5.identity = None;
-        at5b.identity = Some(crate::registry::IdentityRegistry::new());
+        at5b.identity = Some(crate::registry::IdentityRegistry::new().into());
         assert_ne!(at5.calculate_digest(), at5b.calculate_digest());
 
         let mut at4 = StateSnapshotV2::from_state(&account_state, legacy_params(9));
         at4.schema_version = 4;
         let mut at4b = at4.clone();
         at4.identity = None;
-        at4b.identity = Some(crate::registry::IdentityRegistry::new());
+        at4b.identity = Some(crate::registry::IdentityRegistry::new().into());
         assert_eq!(
             at4.calculate_digest(),
             at4b.calculate_digest(),
@@ -2309,14 +2356,14 @@ mod tests {
         at6.schema_version = 6;
         let mut at6b = at6.clone();
         at6.vault = None;
-        at6b.vault = Some(crate::socialfi::VaultRegistry::new());
+        at6b.vault = Some(crate::socialfi::VaultRegistry::new().into());
         assert_ne!(at6.calculate_digest(), at6b.calculate_digest());
 
         let mut at5 = StateSnapshotV2::from_state(&account_state, legacy_params(9));
         at5.schema_version = 5;
         let mut at5b = at5.clone();
         at5.vault = None;
-        at5b.vault = Some(crate::socialfi::VaultRegistry::new());
+        at5b.vault = Some(crate::socialfi::VaultRegistry::new().into());
         assert_eq!(
             at5.calculate_digest(),
             at5b.calculate_digest(),
@@ -2389,24 +2436,6 @@ mod tests {
     }
 
     #[test]
-    fn test_gap1_allow_unsigned_ok() {
-        let account_state = AccountState::new();
-        let snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        assert!(snapshot.verify_authentic(None).is_ok());
-    }
-
-    #[test]
     fn bud_schema14_digest_binds_registry_and_refuses_legacy_unbound_state() {
         let mut snapshot = StateSnapshotV2::from_state(&AccountState::new(), legacy_params(1));
         assert_eq!(
@@ -2460,222 +2489,47 @@ mod tests {
         assert!(migrated.verify());
     }
 
-    /// `RequireSigned` with no trust list to compare against means "signed by
-    /// Anyone who can sign": a key generated a second ago clears it. A
-    /// Signature proves the manifest was signed, never that the signer is one
-    /// We trust, so the honest answer to "is this signer trusted?" is not
-    /// "yes" when nobody said who to trust.
+    /// Snapshots written before the signature policy was dropped name it, and
+    /// their digest covers its value. They read as before.
     #[test]
-    fn test_require_signed_without_a_trust_list_is_refused() {
-        use ed25519_dalek::SigningKey;
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        snapshot.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-
-        let signing_key = SigningKey::from_bytes(&[2u8; 32]);
-        let verifying_key = ed25519_dalek::VerifyingKey::from(&signing_key);
-        let mut pk = [0u8; 32];
-        pk.copy_from_slice(verifying_key.as_bytes());
-        snapshot.sign_manifest(&signing_key, pk);
-
-        // The same signature still clears a list that names the key.
-        assert!(snapshot.verify_authentic(Some(&[pk])).is_ok());
+    fn a_file_that_names_the_old_signature_policy_reads_as_before() {
+        let snapshot = StateSnapshotV2::from_state(&AccountState::new(), legacy_params(1));
+        let mut file = serde_json::to_value(&snapshot).expect("a snapshot is JSON");
+        file["manifest_signer"] = serde_json::Value::Null;
+        file["manifest_signature"] = serde_json::Value::Null;
+        file["trust_policy"] = serde_json::Value::from("AllowUnsigned");
+        let read = StateSnapshotV2::from_bytes(&serde_json::to_vec(&file).expect("bytes"))
+            .expect("an older file reads");
+        assert_eq!(read.snapshot_hash, snapshot.snapshot_hash);
+        // The digest holds the bytes of the variant every file carries.
+        #[derive(serde::Serialize)]
+        enum Former {
+            AllowUnsigned,
+            RequireSigned,
+        }
+        let bytes = |policy: &Former| bincode::serialize(policy).expect("bytes");
         assert_eq!(
-            snapshot.verify_authentic(None).unwrap_err(),
-            SnapshotAuthError::NoTrustList,
-            "a RequireSigned manifest must not be cleared by an arbitrary key"
+            bytes(&Former::AllowUnsigned),
+            bincode::serialize(&0u32).expect("bytes")
         );
+        assert_ne!(bytes(&Former::RequireSigned), bytes(&Former::AllowUnsigned));
     }
 
+    /// A scheme registry that restores to nothing would start the node on the
+    /// genesis registry, with every disabled scheme open again.
     #[test]
-    fn test_gap1_require_signed_sign_verify_roundtrip() {
-        use ed25519_dalek::SigningKey;
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        snapshot.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        // The policy is inside the digest, so moving it invalidates the hash
-        // the fixture was built with. Refresh it, or `verify_authentic`
-        // returns DigestMismatch and never reaches the signer check this test
-        // is about.
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-        assert_eq!(
-            snapshot.verify_authentic(None).unwrap_err(),
-            SnapshotAuthError::MissingSigner
-        );
-        let signing_key = SigningKey::from_bytes(&[1u8; 32]);
-        let verifying_key = ed25519_dalek::VerifyingKey::from(&signing_key);
-        let mut pk = [0u8; 32];
-        pk.copy_from_slice(verifying_key.as_bytes());
-        snapshot.sign_manifest(&signing_key, pk);
-        assert!(snapshot.verify_authentic(Some(&[pk])).is_ok());
-        assert_eq!(
-            snapshot.verify_authentic(Some(&[[99u8; 32]])).unwrap_err(),
-            SnapshotAuthError::SignerNotTrusted
-        );
-    }
-
-    #[test]
-    fn test_gap1_forged_signature_rejected() {
-        use ed25519_dalek::{Signer, SigningKey};
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        let wrong_key = SigningKey::from_bytes(&[2u8; 32]);
-        let wrong_vk = ed25519_dalek::VerifyingKey::from(&wrong_key);
-        let mut wrong_pk = [0u8; 32];
-        wrong_pk.copy_from_slice(wrong_vk.as_bytes());
-        let wrong_sig = wrong_key.sign(b"wrong-message").to_bytes();
-        snapshot.manifest_signer = Some(wrong_pk);
-        snapshot.manifest_signature = Some(wrong_sig.to_vec());
-        snapshot.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        // Same reason as above: the digest covers the policy, so the fixture
-        // has to be self-consistent before a signature can be the thing that
-        // fails.
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-        assert_eq!(
-            snapshot.verify_authentic(Some(&[wrong_pk])).unwrap_err(),
-            SnapshotAuthError::SignatureInvalid
-        );
-    }
-
-    /// Signing must leave the snapshot self-consistent.
-    ///
-    /// This pins the failure mode that appeared the moment `trust_policy`
-    /// entered the digest. `sign_manifest` computed the digest, signed it,
-    /// and only then set the policy: the signature was over one field set
-    /// and `snapshot_hash` described another. `verify_authentic` calls
-    /// `verify()` first, so it returned `DigestMismatch` and never reached
-    /// the signature it had been given, which reads from the outside as a
-    /// corrupt snapshot rather than a broken signer.
-    ///
-    /// The general shape is worth naming, because the next field added to
-    /// the digest will hit it again: any writer that mutates a hashed field
-    /// after hashing has signed something that no longer exists. The
-    /// assertion below is deliberately about the round trip rather than
-    /// about field order, so it keeps holding whatever else joins the digest.
-    #[test]
-    fn signing_leaves_the_digest_consistent_with_what_was_signed() {
-        use ed25519_dalek::SigningKey;
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        let signing_key = SigningKey::from_bytes(&[3u8; 32]);
-        let pk = signing_key.verifying_key().to_bytes();
-        snapshot.sign_manifest(&signing_key, pk);
-
-        assert!(
-            snapshot.verify(),
-            "sign_manifest moved a hashed field, so the stored hash must be \
-             refreshed; otherwise the snapshot reports itself corrupt"
-        );
-        assert_eq!(
-            snapshot.trust_policy,
-            SnapshotTrustPolicy::RequireSigned,
-            "signing a manifest is what makes the signature mandatory"
-        );
-        assert!(
-            snapshot.verify_authentic(Some(&[pk])).is_ok(),
-            "the bytes that were signed and the bytes that get verified must \
-             be the same bytes"
-        );
-
-        // The canary: the digest still has to cover the policy. If this
-        // stops failing, the field left the digest and the downgrade attack
-        // is open again.
-        snapshot.trust_policy = SnapshotTrustPolicy::AllowUnsigned;
-        assert!(
-            !snapshot.verify(),
-            "trust_policy must stay inside the digest"
-        );
-    }
-
-    /// Downgrading the trust policy must break the digest.
-    ///
-    /// `verify_authentic` reads `trust_policy` to decide whether a signature
-    /// is required at all, and the field was not hashed into
-    /// `calculate_digest`. Flipping `RequireSigned` to `AllowUnsigned` on a
-    /// snapshot whose digest already matched made `verify_authentic` return
-    /// `Ok(())` at the first match arm, without ever reading
-    /// `manifest_signer` or `manifest_signature`. The requirement could be
-    /// removed by exactly the party it existed to constrain.
-    #[test]
-    fn a_downgraded_trust_policy_no_longer_verifies() {
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        snapshot.trust_policy = SnapshotTrustPolicy::RequireSigned;
-        snapshot.snapshot_hash = snapshot.calculate_hash();
-        assert!(
-            snapshot.verify(),
-            "the fixture must be self-consistent, or the negative proves nothing"
-        );
-
-        // The attack: keep every byte, weaken only the policy.
-        snapshot.trust_policy = SnapshotTrustPolicy::AllowUnsigned;
-        assert!(
-            !snapshot.verify(),
-            "the policy that decides whether a signature is needed must be \
-             inside the digest it protects, or an unsigned snapshot can be \
-             passed off as one that was never required to be signed"
-        );
-        assert_eq!(
-            snapshot.verify_authentic(None).unwrap_err(),
-            SnapshotAuthError::DigestMismatch,
-            "the downgrade must be refused before the policy is consulted"
-        );
+    fn a_snapshot_whose_scheme_registry_does_not_restore_is_refused() {
+        let mut snapshot = StateSnapshotV2::from_state(&AccountState::new(), legacy_params(1));
+        assert!(snapshot.verify());
+        snapshot
+            .scheme_registry
+            .as_mut()
+            .expect("a current snapshot carries the registry")
+            .schemes
+            .pop();
+        snapshot.reseal_after_manual_edit();
+        assert!(!snapshot.verify());
+        assert!(StateSnapshotV2::from_bytes(&snapshot.to_bytes()).is_err());
     }
 
     /// Dropping a spent nullifier must break the digest.
@@ -2710,7 +2564,7 @@ mod tests {
         assert!(snapshot.verify(), "the fixture must verify as issued");
 
         // The attack: serve the same snapshot with the note registry emptied.
-        snapshot.note_registry = Some(crate::privacy::L1NoteRegistry::new());
+        snapshot.note_registry = Some(crate::privacy::L1NoteRegistry::new().into());
         assert!(
             !snapshot.verify(),
             "the note registry crossed the wire outside the digest, so a peer \
@@ -2751,37 +2605,6 @@ mod tests {
         );
     }
 
-    /// The signature fields stay outside, and must.
-    ///
-    /// Guarding the fix from the obvious overcorrection. `manifest_signature`
-    /// and `manifest_signer` are the signature over this digest, and
-    /// `snapshot_hash` is the digest; hashing any of them defines a value
-    /// that cannot be computed.
-    #[test]
-    fn the_signature_over_the_digest_is_not_inside_it() {
-        let account_state = AccountState::new();
-        let mut snapshot = StateSnapshotV2::from_state(
-            &account_state,
-            StateSnapshotV2Params {
-                height: 1,
-                block_hash: "h".into(),
-                genesis_hash: "g".into(),
-                chain_id: 1,
-                finalized_height: 0,
-                finalized_hash: "f".into(),
-                finality_certificates: vec![],
-            },
-        );
-        let before = snapshot.calculate_digest();
-
-        snapshot.manifest_signer = Some([3u8; 32]);
-        snapshot.manifest_signature = Some(vec![9u8; 64]);
-        assert_eq!(
-            snapshot.calculate_digest(),
-            before,
-            "signing a snapshot must not change the digest that was signed"
-        );
-    }
     // --- Debt G: real legacy-blob migration tests (schema 2 -> 4 and 3 -> 4) ---
     //
     // The migration tests so far took a schema-4 production and rewound the version
@@ -2829,8 +2652,8 @@ mod tests {
         serde_json::to_vec(&value).unwrap()
     }
 
-    /// all keys of the schema-3 and schema-4 change (stored in the blob as `hub`
-    /// serilestirilen `budlumxyz` dahil).
+    /// All keys of the schema-3 and schema-4 change (including `budlumxyz`,
+    /// which is serialised into the blob as `hub`).
     const SCHEMA3_AND_4_KEYS: &[&str] = &[
         "tokenomics",
         "tokenomics_burn",
@@ -2849,14 +2672,8 @@ mod tests {
         "external_roots",
         "external_bond_escrow",
         "proof_market",
-        "manifest_signer",
-        "manifest_signature",
-        "trust_policy",
         "poa_onboarding",
     ];
-
-    /// Only the keys of the schema-4 change.
-    const SCHEMA4_ONLY_KEYS: &[&str] = &["manifest_signer", "manifest_signature", "trust_policy"];
 
     /// `PoA` admission records: a field added with `#[serde(default)]`.
     ///
@@ -2872,7 +2689,6 @@ mod tests {
     /// The derived set (`poa_admitted`) is NOT HERE and must not be: it is recomputed from the records
     /// at every block close. Had it been written to the snapshot, a hand-edited
     /// snapshot could carry an admission set its own records do not support.
-    /// kumesi tasiyabilirdi.
     const POA_ADMISSION_KEYS: &[&str] = &["poa_onboarding"];
 
     /// The schema-5 bump: the identity registry. Inside the digest from
@@ -2906,6 +2722,13 @@ mod tests {
     const SCHEMA17_KEYS: &[&str] = &["pool_deposit_escrow", "pool_deposit_rows"];
     /// Account policies: the schema-18 change.
     const SCHEMA18_KEYS: &[&str] = &["auth_policies"];
+    /// The execution layer and the rest of the account leaf: the schema-19
+    /// change.
+    const SCHEMA19_KEYS: &[&str] = &[
+        "execution_state",
+        "account_frac_attos",
+        "account_auth_programs",
+    ];
 
     /// Fields rooted in schema-2: known to the old release too, and not a single byte
     /// the fields it must not lose. `snapshot_hash` is deliberately outside:
@@ -3029,7 +2852,7 @@ mod tests {
             "message_root",
             "settlement_root",
             "global_header_summary",
-            // schema-3 dalgasi
+            // the schema-3 wave
             "tokenomics",
             "tokenomics_burn",
             "registry",
@@ -3047,10 +2870,7 @@ mod tests {
             "external_roots",
             "external_bond_escrow",
             "proof_market",
-            // schema-4 dalgasi
-            "manifest_signer",
-            "manifest_signature",
-            "trust_policy",
+            // the schema-4 wave
             // admission records (a serde-default field with no version bump)
             "poa_onboarding",
             // compliance ledger (schema-7 bump: default-filled AND digested)
@@ -3074,6 +2894,11 @@ mod tests {
             "pool_deposit_rows",
             // account policies (schema-18 bump: default-filled AND digested)
             "auth_policies",
+            // the execution layer and the rest of the account leaf (schema-19
+            // bump: default-filled AND digested)
+            "execution_state",
+            "account_frac_attos",
+            "account_auth_programs",
             // identity registry (schema-5 bump: default-filled AND digested)
             "identity",
             // vault folder registry (schema-6 bump: same discipline)
@@ -3121,6 +2946,7 @@ mod tests {
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
                 SCHEMA18_KEYS,
+                SCHEMA19_KEYS,
             ]
             .concat(),
             2,
@@ -3143,6 +2969,7 @@ mod tests {
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
             SCHEMA18_KEYS,
+            SCHEMA19_KEYS,
         ]
         .concat()
         {
@@ -3180,12 +3007,9 @@ mod tests {
                 && restored.proof_market.is_none()
                 && restored.identity.is_none()
                 && restored.vault.is_none()
-                && restored.settlement.is_none()
-                && restored.manifest_signer.is_none()
-                && restored.manifest_signature.is_none(),
+                && restored.settlement.is_none(),
             "a field never present in the blob came back as data; that is not loss, it is fabrication"
         );
-        assert_eq!(restored.trust_policy, SnapshotTrustPolicy::AllowUnsigned);
         assert_eq!(
             restored.burned_total, 0,
             "the schema-9 burned total was fabricated from a blob that never carried it"
@@ -3250,7 +3074,6 @@ mod tests {
         let blob = as_legacy_blob(
             &full,
             &[
-                SCHEMA4_ONLY_KEYS,
                 SCHEMA5_KEYS,
                 SCHEMA6_KEYS,
                 SCHEMA9_KEYS,
@@ -3262,6 +3085,7 @@ mod tests {
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
                 SCHEMA18_KEYS,
+                SCHEMA19_KEYS,
             ]
             .concat(),
             3,
@@ -3270,7 +3094,6 @@ mod tests {
         let obj = value.as_object().unwrap();
         assert_eq!(obj.get("schema_version").unwrap().as_u64().unwrap(), 3);
         for key in &[
-            SCHEMA4_ONLY_KEYS,
             SCHEMA5_KEYS,
             SCHEMA6_KEYS,
             SCHEMA9_KEYS,
@@ -3282,6 +3105,7 @@ mod tests {
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
             SCHEMA18_KEYS,
+            SCHEMA19_KEYS,
         ]
         .concat()
         {
@@ -3312,7 +3136,7 @@ mod tests {
             restored.settlement.is_none(),
             "the schema-10 settlement registries were fabricated from a blob that never carried them"
         );
-        // v2 + v3 alanlarinin tumu verisiyle tasindi.
+        // Every v2 and v3 field is carried over with its data.
         let mut preserved = SCHEMA2_FIELDS.to_vec();
         preserved.extend([
             "tokenomics",
@@ -3334,10 +3158,6 @@ mod tests {
             "proof_market",
         ]);
         assert_fields_preserved(&full, &restored, &preserved);
-        // v4 dalgasi default'a doner.
-        assert!(restored.manifest_signer.is_none());
-        assert!(restored.manifest_signature.is_none());
-        assert_eq!(restored.trust_policy, SnapshotTrustPolicy::AllowUnsigned);
         assert!(restored.verify());
         // On chain: when the state is restored the data must still be there.
         let rebuilt = AccountState::from_snapshot_v2(&restored);
@@ -3377,6 +3197,7 @@ mod tests {
                 SCHEMA16_KEYS,
                 SCHEMA17_KEYS,
                 SCHEMA18_KEYS,
+                SCHEMA19_KEYS,
             ]
             .concat(),
             4,
@@ -3396,6 +3217,7 @@ mod tests {
             SCHEMA16_KEYS,
             SCHEMA17_KEYS,
             SCHEMA18_KEYS,
+            SCHEMA19_KEYS,
         ]
         .concat()
         {
@@ -3501,16 +3323,16 @@ mod tests {
         s17_none.pool_deposit_rows = None;
         s17_none.snapshot_hash = hex::encode(s17_none.calculate_digest());
 
-        let mut escrow = BTreeMap::new();
+        let mut escrow = ChunkMap::default();
         escrow.insert(Address::from([6u8; 32]), 100_000);
-        let mut rows = BTreeMap::new();
+        let mut rows = ChunkMap::default();
         rows.insert(
             "identity-record:aa".to_string(),
             (Address::from([6u8; 32]), 100_000u64),
         );
         let mut s17_populated = s17_none.clone();
-        s17_populated.pool_deposit_escrow = Some(escrow);
-        s17_populated.pool_deposit_rows = Some(rows);
+        s17_populated.pool_deposit_escrow = Some(escrow.into());
+        s17_populated.pool_deposit_rows = Some(rows.into());
         assert!(
             !s17_populated.verify(),
             "schema 17 digest must commit pool_deposit_escrow"
@@ -3526,6 +3348,305 @@ mod tests {
             s16_b.calculate_digest(),
             "pre-schema-17 snapshots must ignore pool_deposit_escrow so stored digests remain valid"
         );
+    }
+
+    /// A populated state whose stored roots are the roots of its registries,
+    /// so a restore of its snapshot can reach the same state root.
+    fn restorable_state() -> AccountState {
+        let member = Address::from([1; 32]);
+        let mut state = AccountState::new();
+        state.add_balance(&member, 500);
+        state.add_balance(&Address::from([2; 32]), 300);
+        state.get_or_create(&member).nonce = 7;
+        state
+            .validators
+            .insert(member, crate::core::account::Validator::new(member, 1_000));
+        state
+            .unbonding_queue
+            .push(crate::core::account::UnbondingEntry {
+                address: Address::from([2; 32]),
+                amount: 9,
+                release_epoch: 11,
+            });
+        state.epoch_index = 3;
+        state.last_epoch_time = 99;
+        state.base_fee = 10;
+        state.bridge_root = state.bridge_state.root();
+        state.message_root = state.message_registry.root();
+        state
+    }
+
+    /// A state that uses everything the schema-19 group carries: contract
+    /// namespaces, a deploy freeze, a moved UEL base fee, a storage deposit
+    /// rate, an alias, sub-atom balances and a program account that holds no
+    /// balance at all.
+    fn state_with_execution_layer() -> AccountState {
+        use crate::execution::coordinator::state::{NS_EVM_ACCOUNT, NS_EVM_CODE, NS_EVM_STORAGE};
+        let holder = Address::from([0x31; 32]);
+        let dust_only = Address::from([0x32; 32]);
+        let program_account = Address::from([0x33; 32]);
+        let mut state = restorable_state();
+        state.add_balance(&holder, 9_000);
+        state.get_or_create(&holder).frac_attos = 999_999_999_999;
+        state.get_or_create(&dust_only).frac_attos = 1;
+        state.get_or_create(&program_account).auth_program_hash = Some([0x44; 32]);
+        let rows: [(&str, Vec<u8>, Vec<u8>); 3] = [
+            (NS_EVM_ACCOUNT, vec![0x51; 20], vec![1, 2, 3]),
+            (NS_EVM_CODE, vec![0x52; 32], vec![0x60, 0x00, 0xFE]),
+            (NS_EVM_STORAGE, vec![0x53; 52], vec![0; 32]),
+        ];
+        for (namespace, key, value) in rows {
+            state
+                .execution_state
+                .write(namespace, &key, Some(value.as_slice()))
+                .expect("a canonical namespace accepts the write");
+        }
+        state
+            .execution_state
+            .ensure_alias_registered(&holder, budlum_uel_abi::EeId::EVM)
+            .expect("the first alias of an address is free");
+        state
+            .execution_state
+            .set_deploy_enabled(budlum_uel_abi::EeId::SVM, false);
+        state.execution_state.base_fee_per_bgu_attos = 77;
+        state.execution_state.set_storage_deposit_rate(3);
+        state
+    }
+
+    /// The bug: `from_snapshot_v2` restored an empty execution state, zero
+    /// sub-atom balances and no authorization program, all three of which are
+    /// under the state root. The restore path compares roots, so every
+    /// snapshot of a chain that had used any of them was refused, after the
+    /// pruning that relied on it had deleted the blocks.
+    ///
+    /// The snapshot goes through its wire form, because a field that survives
+    /// in memory and not in JSON would pass a shorter test.
+    #[test]
+    fn a_restored_state_keeps_the_execution_layer_and_the_state_root() {
+        let mut original = state_with_execution_layer();
+        let want = original.calculate_state_root();
+        let snapshot = StateSnapshotV2::from_state(&original, legacy_params(42));
+        assert!(snapshot.verify());
+
+        let bytes = snapshot.try_to_bytes().expect("encode");
+        let decoded = StateSnapshotV2::from_bytes(&bytes).expect("decode");
+        let mut restored = AccountState::from_snapshot_v2(&decoded);
+
+        assert_eq!(restored.execution_state, original.execution_state);
+        assert_eq!(
+            serde_json::to_value(&restored.accounts).expect("accounts encode"),
+            serde_json::to_value(&original.accounts).expect("accounts encode"),
+            "an account changed across the snapshot"
+        );
+        assert_eq!(restored.calculate_state_root(), want);
+    }
+
+    /// Each part of the group on its own moves the root: none of the three may
+    /// be dropped with the other two still covering for it.
+    #[test]
+    fn every_part_of_the_schema19_group_is_needed_for_the_state_root() {
+        let mut original = state_with_execution_layer();
+        let want = original.calculate_state_root();
+        let snapshot = StateSnapshotV2::from_state(&original, legacy_params(42));
+
+        let mut without_execution = snapshot.clone();
+        without_execution.execution_state =
+            Some(crate::execution::coordinator::state::ExecutionState::default().into());
+        let mut without_frac = snapshot.clone();
+        without_frac.account_frac_attos = Some(BTreeMap::new());
+        let mut without_programs = snapshot;
+        without_programs.account_auth_programs = Some(BTreeMap::new());
+        for (name, cut) in [
+            ("execution_state", without_execution),
+            ("account_frac_attos", without_frac),
+            ("account_auth_programs", without_programs),
+        ] {
+            let mut restored = AccountState::from_snapshot_v2(&cut);
+            assert_ne!(
+                restored.calculate_state_root(),
+                want,
+                "dropping {name} did not move the state root"
+            );
+        }
+    }
+
+    /// A row for an address the balance map does not hold must reach the
+    /// restored state, so the root check of the caller sees it.
+    #[test]
+    fn a_row_for_an_unknown_account_is_not_dropped_quietly() {
+        let mut original = AccountState::new();
+        original.add_balance(&Address::from([1; 32]), 5);
+        let want = original.calculate_state_root();
+        let mut snapshot = StateSnapshotV2::from_state(&original, legacy_params(1));
+        let stranger = Address::from([0x99; 32]);
+        snapshot
+            .account_auth_programs
+            .as_mut()
+            .expect("schema 19 carries the map")
+            .insert(stranger, [7; 32]);
+        let mut restored = AccountState::from_snapshot_v2(&snapshot);
+        assert_eq!(
+            restored
+                .accounts
+                .get(&stranger)
+                .and_then(|account| account.auth_program_hash),
+            Some([7; 32])
+        );
+        assert_ne!(restored.calculate_state_root(), want);
+    }
+
+    #[test]
+    fn schema19_digest_binds_the_execution_layer() {
+        type Tamper = (&'static str, fn(&mut StateSnapshotV2));
+        let tampers: [Tamper; 4] = [
+            ("execution_state.base_fee_per_bgu_attos", |s| {
+                let state = s.execution_state.as_mut().expect("carried");
+                state.base_fee_per_bgu_attos += 1;
+            }),
+            ("execution_state.namespaces", |s| {
+                let state = s.execution_state.as_mut().expect("carried");
+                state.namespaces = Default::default();
+            }),
+            ("account_frac_attos", |s| {
+                let rows = s.account_frac_attos.as_mut().expect("carried");
+                rows.insert(Address::from([0x32; 32]), 2);
+            }),
+            ("account_auth_programs", |s| {
+                let rows = s.account_auth_programs.as_mut().expect("carried");
+                rows.clear();
+            }),
+        ];
+        let snapshot =
+            StateSnapshotV2::from_state(&state_with_execution_layer(), legacy_params(42));
+        assert!(snapshot.verify());
+        for (name, tamper) in tampers {
+            let mut forged = snapshot.clone();
+            tamper(&mut forged);
+            assert!(!forged.verify(), "the digest does not bind {name}");
+        }
+    }
+
+    /// The validator loop of the older digest names its fields one by one and
+    /// was not extended when these five arrived.
+    #[test]
+    fn schema19_digest_binds_every_validator_field() {
+        type Tamper = (&'static str, fn(&mut crate::core::account::Validator));
+        let tampers: [Tamper; 5] = [
+            ("last_proposed_block", |v| v.last_proposed_block = Some(9)),
+            ("votes_for", |v| v.votes_for += 1),
+            ("votes_against", |v| v.votes_against += 1),
+            ("restaked_weight", |v| v.restaked_weight += 1),
+            ("roles", |v| v.roles.clear()),
+        ];
+        let member = Address::from([1; 32]);
+        let snapshot = StateSnapshotV2::from_state(&restorable_state(), legacy_params(42));
+        assert!(snapshot.verify());
+        for (name, tamper) in tampers {
+            let mut forged = snapshot.clone();
+            tamper(forged.validators.get_mut(&member).expect("seated"));
+            assert!(!forged.verify(), "the digest does not bind {name}");
+        }
+    }
+
+    #[test]
+    fn schema19_gates_the_execution_layer_digest_without_breaking_legacy_snapshots() {
+        let empty = StateSnapshotV2::from_state(&AccountState::new(), legacy_params(1));
+        let mut populated = empty.clone();
+        populated
+            .account_frac_attos
+            .as_mut()
+            .expect("carried")
+            .insert(Address::from([5; 32]), 3);
+        populated
+            .execution_state
+            .as_mut()
+            .expect("carried")
+            .base_fee_per_bgu_attos = 5;
+        assert!(!populated.verify(), "schema 19 digests its own fields");
+
+        let mut legacy_empty = empty;
+        legacy_empty.schema_version = 18;
+        let mut legacy_populated = populated;
+        legacy_populated.schema_version = 18;
+        assert_eq!(
+            legacy_empty.calculate_digest(),
+            legacy_populated.calculate_digest(),
+            "an 18 digest stored on disk must stay valid"
+        );
+
+        // The digest of an older version does not see the fields, so carrying
+        // them is refused outright, even with a digest recomputed for them.
+        legacy_empty.reseal_after_manual_edit();
+        assert!(legacy_empty.verify());
+        legacy_populated.reseal_after_manual_edit();
+        assert!(
+            !legacy_populated.verify(),
+            "contract state nothing binds was accepted under schema 18"
+        );
+    }
+
+    /// Schema 19 without the group is not an old snapshot, it is a cut one.
+    #[test]
+    fn schema19_refuses_a_snapshot_that_omits_the_group() {
+        let snapshot =
+            StateSnapshotV2::from_state(&state_with_execution_layer(), legacy_params(42));
+        for key in SCHEMA19_KEYS {
+            let blob = as_legacy_blob(&snapshot, &[*key], CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION);
+            assert!(
+                StateSnapshotV2::from_bytes(&blob).is_err(),
+                "a snapshot without {key} was accepted"
+            );
+        }
+    }
+
+    /// A schema-18 file of a chain that never used the group migrates to an
+    /// empty one and restores the state root it was written with.
+    #[test]
+    fn a_schema18_blob_without_execution_state_still_restores_its_root() {
+        let mut original = restorable_state();
+        let want = original.calculate_state_root();
+        let snapshot = StateSnapshotV2::from_state(&original, legacy_params(42));
+        let blob = as_legacy_blob(&snapshot, SCHEMA19_KEYS, 18);
+        let restored = StateSnapshotV2::from_bytes(&blob).expect("migrates");
+        assert_eq!(
+            restored.schema_version,
+            CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION
+        );
+        assert!(restored.verify());
+        let mut state = AccountState::from_snapshot_v2(&restored);
+        assert_eq!(state.calculate_state_root(), want);
+    }
+
+    /// `poa_admitted` is derived and was left empty by a restore, so the
+    /// consensus filter of a permissioned chain admitted nobody and refused
+    /// the block that would have filled the set.
+    #[test]
+    fn a_restored_permissioned_domain_keeps_its_live_admissions() {
+        let admin = Address::from([0xAD; 32]);
+        let live = Address::from([0xA1; 32]);
+        let lapsed = Address::from([0xA2; 32]);
+        let mut original = AccountState::new();
+        original.poa_onboarding.add_admin(0, admin);
+        for (member, horizon) in [(live, 1_000), (lapsed, 10)] {
+            original
+                .poa_onboarding
+                .submit_application(0, member, [0x01; 32], 0)
+                .expect("an application");
+            original
+                .poa_onboarding
+                .approve(0, admin, member, 0, horizon)
+                .expect("an approval");
+        }
+        original.refresh_poa_admissions(50);
+        assert_eq!(
+            original.poa_admitted_addresses(0),
+            std::collections::BTreeSet::from([live])
+        );
+
+        let snapshot = StateSnapshotV2::from_state(&original, legacy_params(50));
+        let restored = AccountState::from_snapshot_v2(&snapshot);
+        assert!(restored.poa_is_permissioned(0));
+        assert_eq!(restored.poa_admitted, original.poa_admitted);
     }
 
     #[test]

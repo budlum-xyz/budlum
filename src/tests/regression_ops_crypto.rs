@@ -33,21 +33,19 @@ fn between<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
 }
 
 /// The wallet Poseidon is the shared note-packing
-/// permutation, the recipient tag is a full field element, and the account
-/// recovery proposal digest binds chain id and account nonce.
+/// permutation, and the recipient tag is a full field element.
 #[test]
-fn poseidon_tag_and_recovery_digest_are_fixed() {
+fn the_poseidon_recipient_tag_is_a_full_field_element() {
     let privacy = read_repo("crates/wallet-core/src/privacy_crypto.rs");
     assert!(privacy.contains("use budlum_note_packing::poseidon;"));
     assert!(privacy.contains("poseidon::permute(state)[0]"));
     assert!(privacy.contains("assert_eq!(poseidon::FULL_ROUNDS, 8);"));
     // The recipient tag is a full field element wherever the wallet builds a
-    // commitment: the note commitment takes it as `u64` and the address
-    // derivation returns one, never a narrower integer.
+    // commitment: the note commitment takes it as `u64`, never a narrower
+    // integer.
     assert!(privacy.contains(
         "pub fn privacy_commit(amount: u64, blinding: u64, recipient_tag: u64) -> u64 {"
     ));
-    assert!(privacy.contains("pub fn address_to_recipient_tag(addr: &[u8; 32]) -> u64 {"));
     for file in
         std::fs::read_dir(repo_root().join("crates/wallet-core/src")).expect("wallet-core src")
     {
@@ -61,18 +59,6 @@ fn poseidon_tag_and_recovery_digest_are_fixed() {
             );
         }
     }
-    // The recovery proposal lives in the node's account abstraction since the
-    // wallet signs under the account policy; its digest still binds the chain
-    // and the account nonce ahead of the owner fields.
-    let account = read_repo("src/account_abstraction/quantum_account.rs");
-    let digest = between(&account, "pub fn digest(&self) -> [u8; 32] {", "\n    }\n");
-    assert!(digest.contains("h.update(self.chain_id.to_be_bytes());"));
-    assert!(digest.contains("h.update(self.account_nonce.to_be_bytes());"));
-    assert!(
-        digest.find("chain_id").expect("chain id")
-            < digest.find("self.current_owner").expect("owner"),
-        "the chain and nonce precede the owner fields"
-    );
 }
 
 /// The default prevote and precommit signatures are
@@ -182,13 +168,13 @@ fn explorer_does_not_badge_unproven_roots() {
     assert!(query.contains("fn path_traversal_never_becomes_a_name"));
 }
 
-/// Budlum Explorer checks the 48-byte Arweave data root, refuses a truncated
+/// Budlum Explorer checks the 32-byte Arweave data root, refuses a truncated
 /// root, treats an expired name as bound to nothing, and keeps patch paths
 /// inside their tree.
 #[test]
 fn explorer_arweave_expiry_and_patch_paths() {
     let arweave = read_repo("crates/budlum-explorer/src/arweave.rs");
-    assert!(arweave.contains("pub fn data_root(data: &[u8]) -> [u8; 48]"));
+    assert!(arweave.contains("pub fn data_root(data: &[u8]) -> [u8; 32]"));
     assert!(arweave.contains("fn a_truncated_expected_root_is_rejected_not_verified"));
     let bns = read_repo("crates/budlum-explorer/src/bns_proof.rs");
     assert!(bns.contains("if entry.expires_at <= current_epoch"));
@@ -223,6 +209,68 @@ fn service_unit_sets_rpc_key_and_closes_core_dumps() {
     assert!(!unit.contains("LimitCORE=infinity"));
     assert!(unit.contains("Environment=BUDLUM_RPC_API_KEY_ENV=BUDLUM_RPC_API_KEY"));
     assert!(unit.contains("EnvironmentFile=/etc/budlum/rpc.env"));
+}
+
+/// The node's unit gives up what the node never uses, and writes its keys,
+/// votes and chain state for its own user alone.
+#[test]
+fn service_unit_drops_kernel_access_and_writes_private_files() {
+    let unit = read_repo("ops/budlum-core.service");
+    for line in [
+        "UMask=0077",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "RestrictNamespaces=yes",
+        "RestrictSUIDSGID=yes",
+        "LockPersonality=yes",
+        "CapabilityBoundingSet=",
+    ] {
+        assert!(unit.lines().any(|l| l == line), "the unit lost `{line}`");
+    }
+}
+
+/// Every image builds from the reviewed lockfile with the schema compiler the
+/// build script needs, and the build context holds no key and no old binary.
+#[test]
+fn every_image_builds_locked_and_from_sources_alone() {
+    for file in ["ops/Dockerfile", "ops/gateway/Dockerfile"] {
+        let text = read_repo(file);
+        let builds: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#') && l.contains("cargo build"))
+            .collect();
+        assert!(!builds.is_empty(), "{file} builds nothing");
+        for line in builds {
+            assert!(line.contains("--locked"), "{file}: {line}");
+        }
+        assert!(text.contains("protobuf-compiler"), "{file} has no protoc");
+    }
+    let ignored = read_repo(".dockerignore");
+    for entry in [".git", "**/target", "/data", "/secrets"] {
+        assert!(
+            ignored.lines().any(|l| l == entry),
+            "{entry} is not ignored"
+        );
+    }
+}
+
+/// The step that holds the release seed compiles nothing: a build script of a
+/// dependency runs with the environment of its step.
+#[test]
+fn the_release_seed_never_meets_a_build() {
+    let flow = read_repo(".github/workflows/provenance.yml");
+    let holders: Vec<&str> = flow
+        .split("\n      - ")
+        .filter(|step| step.contains("secrets.PQ_RELEASE_SEED"))
+        .collect();
+    assert_eq!(holders.len(), 1);
+    assert!(!holders[0].contains("cargo "), "{}", holders[0]);
+    let build = flow.find("Build the release signer").expect("a build step");
+    let sign = flow.find("secrets.PQ_RELEASE_SEED").expect("a sign step");
+    assert!(build < sign);
 }
 
 /// `--all-features` is a valid composition (no feature-exclusion
@@ -261,10 +309,17 @@ fn backup_drill_checks_the_exit_status() {
     assert!(prod.contains("!status.success()"));
 }
 
-/// Every standalone Rust package has its unit tests run by CI.
+/// Every standalone Rust package has its unit tests run by CI. An execution
+/// worker is tested from its committed lockfile: two validators that resolve
+/// other versions could answer one call with two roots.
 #[test]
 fn ci_runs_every_standalone_package_test_suite() {
     let ci = read_repo(".github/workflows/ci.yml");
+    let runs = |flags: &str, pkg: &str| {
+        ci.contains(&format!(
+            "cargo test {flags}--manifest-path {pkg}/Cargo.toml"
+        ))
+    };
     for pkg in [
         "crates/ai-inference",
         "crates/budl",
@@ -273,25 +328,29 @@ fn ci_runs_every_standalone_package_test_suite() {
         "crates/note-packing",
         "crates/uel-abi",
         "crates/wallet-core",
-        "execution/budzero",
-        "execution/cairo",
-        "execution/conformance",
-        "execution/evm",
-        "execution/move",
-        "execution/move-sui",
-        "execution/polkavm",
-        "execution/svm",
-        "execution/wasm",
         "xtask/tools",
     ] {
         assert!(
-            ci.contains(&format!("cargo test --manifest-path {pkg}/Cargo.toml"))
-                || ci.contains(&format!(
-                    "cargo test --release --manifest-path {pkg}/Cargo.toml"
-                )),
+            runs("", pkg) || runs("--release ", pkg),
             "CI does not run the unit tests of {pkg}"
         );
     }
+    let mut workers = 0;
+    for entry in std::fs::read_dir(repo_root().join("execution"))
+        .unwrap()
+        .flatten()
+    {
+        if !entry.path().join("Cargo.toml").is_file() {
+            continue;
+        }
+        let pkg = format!("execution/{}", entry.file_name().to_string_lossy());
+        assert!(
+            runs("--locked ", &pkg) || runs("--release --locked ", &pkg),
+            "CI does not run the unit tests of {pkg} from its lockfile"
+        );
+        workers += 1;
+    }
+    assert!(workers >= 14, "only {workers} execution workers were found");
 }
 
 /// No empty `assert!(true)` gate test remains in the

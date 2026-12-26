@@ -161,7 +161,6 @@ fn rehearsal_t1_to_t7_drills_and_mobile_field_matrix_hold() {
     assert_eq!(handover.budlum_finality_stalled(), 0);
     handover.observe_block_at_interval(stall_height, 1, None, checkpoint);
     assert_eq!(handover.budlum_finality_stalled(), 1);
-    assert!(handover.can_recompute_recovery_committee(2));
     for h in stall_height + 1..=50 {
         handover.observe_block_at_interval(h, 1, None, checkpoint);
     }

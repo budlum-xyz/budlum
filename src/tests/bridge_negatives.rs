@@ -13,7 +13,7 @@ use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::event_tree::{DomainEvent, DomainEventKind, DomainEventTree};
 use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams, MessageKind};
-use crate::domain::plugin::default_domain;
+use crate::domain::default_domain;
 use crate::domain::types::{DomainId, Hash32};
 use crate::domain::{ConsensusDomain, ConsensusKind};
 use crate::persistence::db::Storage;
@@ -79,7 +79,7 @@ fn honest_fixture(register_relayer: bool) -> Fixture {
 
     let mut domains = Vec::new();
     for id in [1u32, 2u32] {
-        let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 1);
+        let mut d = default_domain(id, ConsensusKind::PoW, 45262, "pow-header-chain-v1", 6);
         d.bridge_enabled = true;
         domains.push(d.clone());
         bc.register_consensus_domain(d).unwrap();
@@ -108,6 +108,7 @@ fn honest_fixture(register_relayer: bool) -> Fixture {
     // Off-chain relayer scan enqueues the pending relay.
     bc.enqueue_bridge_relay(lock_event.clone(), &message);
     assert_eq!(bc.pending_relay_count(), 1);
+    bc.install_test_bridge_ceiling(1);
 
     let mut tree = DomainEventTree::new();
     tree.push(lock_event);
@@ -174,7 +175,7 @@ fn forged_proof_against_committed_root_rejected() {
         f.bc.submit_relay_proof(f.message_id, f.relayer, &forged_proof, 1)
             .unwrap_err();
     assert!(
-        err.contains("Merkle proof does not verify"),
+        err.contains("does not match Merkle proof leaf"),
         "forged proof must never mint: {err}"
     );
     // Bridge state must still show the transfer un-minted (pending path only).

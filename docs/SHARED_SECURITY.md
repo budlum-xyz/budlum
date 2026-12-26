@@ -27,6 +27,8 @@ payload the event commits to.
    the restaked collateral (one or two transactions).
 2. On Ethereum: bind. The operator records its Budlum validator address and
    its Budlum BLS public key in `BudlumRegistrar`. Both keys sign the binding.
+   The BLS half signs `BudlumRegistrar.bindingMessage`; no Budlum tool produces
+   that signature yet, so nobody can bind before one does.
    The record is the operator's own claim, keyed by `(validator, operator)`: an
    operator may rebind (a key rotation, a move to another validator) and two
    operators may claim the same validator. No claim is the validator's, and no
@@ -53,6 +55,14 @@ event, refuses an allocation older than the recorded one, refuses a BLS key
 that differs from the validator's registered key, and lets the newest report
 name another Ethereum operator: the validator's key is the authority, so the
 row follows it instead of belonging to the first operator ever recorded.
+"Older" is a comparison of heights on one chain: a report from another external
+chain replaces a row that has exited or expired, or one under a key the
+validator did not register, and is refused while the row stands.
+
+Budlum cannot see the binding signatures, only the registrar's event. The
+registrar of any later source must therefore demand the BLS signature too, as
+`BudlumRegistrar.bind` does: without it an operator could name a validator's
+public key as its own.
 
 Each record is a `RestakedValidator { budlum_validator, eth_operator,
 allocated_units, source, observed_epoch, status, bls_public_key }`. An

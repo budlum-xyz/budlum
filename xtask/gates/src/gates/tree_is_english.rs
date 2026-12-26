@@ -165,6 +165,7 @@ const TURKISH_WORDS: &[&str] = &[
     "acikla",
     "adresleme",
     "agac",
+    "aktif",
     "alinir",
     "altinda",
     "anahtar",
@@ -183,10 +184,12 @@ const TURKISH_WORDS: &[&str] = &[
     "baska",
     "bayraga",
     "baytlik",
+    "beklen",
     "belirtir",
     "betigin",
     "birakir",
     "birlikte",
+    "bulundu",
     "butun",
     "buyuk",
     "cagir",
@@ -214,6 +217,7 @@ const TURKISH_WORDS: &[&str] = &[
     "edilir",
     "edilmeli",
     "eklenir",
+    "emilim",
     "gecerken",
     "gecerli",
     "gecersiz",
@@ -223,12 +227,15 @@ const TURKISH_WORDS: &[&str] = &[
     "gereken",
     "gerekir",
     "gerekli",
+    "getiri",
     "girdi",
     "gizli",
+    "gonder",
     "gorunur",
     "guvenl",
     "hangi",
     "herhangi",
+    "hesapland",
     "hicbir",
     "hizli",
     "icerik",
@@ -236,6 +243,7 @@ const TURKISH_WORDS: &[&str] = &[
     "iliski",
     "ilki",
     "imzalama",
+    "indiril",
     "isaretlemek",
     "kademesi",
     "kanarya",
@@ -245,6 +253,7 @@ const TURKISH_WORDS: &[&str] = &[
     "kapiyi",
     "kararsiz",
     "katman",
+    "kaydet",
     "kaydi",
     "kayit",
     "kilidi",
@@ -272,16 +281,21 @@ const TURKISH_WORDS: &[&str] = &[
     "onceki",
     "oncesi",
     "onemli",
+    "oneri",
+    "opsiyonel",
     "ornegin",
     "ornek",
     "ozellik",
     "ozet",
     "parcasi",
+    "pasif",
     "reddedil",
     "sadece",
     "satir",
     "sayfa",
+    "sekmesi",
     "sessizce",
+    "seviye",
     "silinen",
     "sinir",
     "siralanir",
@@ -289,6 +303,7 @@ const TURKISH_WORDS: &[&str] = &[
     "sisirilmis",
     "sonraki",
     "sonrasi",
+    "sonuc",
     "soylemeyen",
     "surum",
     "surumunde",
@@ -296,6 +311,7 @@ const TURKISH_WORDS: &[&str] = &[
     "tarafindan",
     "tasima",
     "tohumunu",
+    "turetil",
     "turetir",
     "tutulan",
     "tutulur",
@@ -315,6 +331,7 @@ const TURKISH_WORDS: &[&str] = &[
     "yerine",
     "yerlesim",
     "yukaridaki",
+    "yukle",
     "yurut",
     "zorunlu",
 ];
@@ -652,8 +669,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             msg.push('\n');
         }
         if n > report_limit() {
-            writeln!(msg, "  ... and {} more", n - report_limit())
-                .expect("writing to a String cannot fail");
+            let _ = writeln!(msg, "  ... and {} more", n - report_limit());
         }
         msg.push_str(
             "\n  The tree is written in English. Translate the line.\n  \
@@ -675,8 +691,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             msg.push('\n');
         }
         if n > report_limit() {
-            writeln!(msg, "  ... and {} more", n - report_limit())
-                .expect("writing to a String cannot fail");
+            let _ = writeln!(msg, "  ... and {} more", n - report_limit());
         }
         msg.push_str(
             "\n  These files carry less Turkish than recorded, which is progress the\n  \
@@ -719,7 +734,9 @@ fn build_clean_tree(root: &Path) -> std::io::Result<()> {
 
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     for f in sorted_walk(src) {
-        let rel = f.strip_prefix(src).expect("walked file is under src");
+        let rel = f
+            .strip_prefix(src)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let target = dst.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;

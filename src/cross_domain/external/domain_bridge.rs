@@ -38,7 +38,7 @@ pub const EXTERNAL_DOMAIN_FINALITY_ADAPTER: &str = "external-domain-finality-v1"
 /// bounded 64 KiB envelope margin for metadata fields, enforced symmetrically
 /// on both encoding and decoding so no proof accepted by an adapter is dropped
 /// at the bridge carrier boundary and no oversized envelope is serialized.
-pub const MAX_EXTERNAL_EVIDENCE_BYTES: usize =
+pub(crate) const MAX_EXTERNAL_EVIDENCE_BYTES: usize =
     crate::cross_domain::external::zkvm_proof::MAX_PAYLOAD_BYTES + 64 * 1024;
 
 /// Encodes external evidence into the existing raw finality-proof envelope.
@@ -50,7 +50,7 @@ pub const MAX_EXTERNAL_EVIDENCE_BYTES: usize =
 ///
 /// # Errors
 ///
-/// Returns an error if the evidence exceeds [`MAX_EXTERNAL_EVIDENCE_BYTES`]
+/// Returns an error if the evidence exceeds `MAX_EXTERNAL_EVIDENCE_BYTES`
 /// or if the carrier cannot serialize it.
 pub fn encode_external_evidence(
     evidence: &RawConsensusEvidence,

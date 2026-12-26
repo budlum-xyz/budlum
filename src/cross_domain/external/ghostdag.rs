@@ -72,19 +72,19 @@ use super::spec::{
 };
 
 /// Canonical adapter identifier registered in [`AdapterDescriptor`].
-pub const GHOSTDAG_ADAPTER_NAME: &str = "ghostdag-pow-v1";
+pub(crate) const GHOSTDAG_ADAPTER_NAME: &str = "ghostdag-pow-v1";
 /// Adapter implementation version.
-pub const GHOSTDAG_ADAPTER_VERSION: u32 = 1;
+const GHOSTDAG_ADAPTER_VERSION: u32 = 1;
 /// Wire schema version for [`GhostdagEvidence`].
-pub const GHOSTDAG_EVIDENCE_VERSION: u32 = 1;
+pub(crate) const GHOSTDAG_EVIDENCE_VERSION: u32 = 1;
 /// Maximum DAG vertices (including index 0 = pinned anchor) per evidence window.
-pub const MAX_GHOSTDAG_WINDOW_VERTICES: usize = 128;
+const MAX_GHOSTDAG_WINDOW_VERTICES: usize = 128;
 /// Maximum non-anchor headers accepted in one [`GhostdagEvidence`] payload.
-pub const MAX_GHOSTDAG_HEADERS: usize = MAX_GHOSTDAG_WINDOW_VERTICES - 1;
+const MAX_GHOSTDAG_HEADERS: usize = MAX_GHOSTDAG_WINDOW_VERTICES - 1;
 /// Maximum direct parents permitted on a single blockDAG header.
-pub const MAX_GHOSTDAG_PARENTS: u8 = 16;
+const MAX_GHOSTDAG_PARENTS: u8 = 16;
 /// Maximum PHANTOM-GHOSTDAG anticone parameter `k` verified in-window.
-pub const MAX_GHOSTDAG_K: u8 = 64;
+const MAX_GHOSTDAG_K: u8 = 64;
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"GHDAGV01";
 const MAX_GHOSTDAG_PAYLOAD_BYTES: usize = 256 * 1024;
@@ -413,7 +413,7 @@ impl PinnedGhostdagAnchor {
 /// One blockDAG header in topological order following the pinned anchor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GhostdagHeader {
-    /// Canonical `SHA-256d` header hash (must equal [`Self::compute_pow_hash`]).
+    /// Canonical `SHA-256d` header hash (must equal `Self::compute_pow_hash`).
     pub block_hash: Hash32,
     /// Direct parent block hashes in strictly ascending byte order (antichain).
     pub parents: Vec<Hash32>,
@@ -443,10 +443,8 @@ impl GhostdagHeader {
     /// Computes the domain-separated `SHA-256d` Proof-of-Work hash committing
     /// to every consensus header field (including parent set, GHOSTDAG blue
     /// commitments, DAA score, compact target, timestamp, roots, and nonce).
-    ///
-    /// Convenience: exposed for external relayers and blockDAG evidence builders.
     #[must_use]
-    pub fn compute_pow_hash(&self, network: &str) -> Hash32 {
+    pub(crate) fn compute_pow_hash(&self, network: &str) -> Hash32 {
         let mut parent_buf = Vec::with_capacity(self.parents.len().saturating_mul(32));
         for p in &self.parents {
             parent_buf.extend_from_slice(p);
@@ -1695,7 +1693,7 @@ pub(crate) mod tests {
             .into_iter()
             .find(|h| !merge.claimed_mergeset_blues.contains(h))
             .unwrap();
-        let mut forged = merge.clone();
+        let mut forged = merge;
         forged.claimed_mergeset_blues.push(red_hash);
         forged.claimed_blue_score += 1;
         let target = U256::from_compact_bits(TEST_BITS).unwrap();
@@ -1871,5 +1869,19 @@ pub(crate) mod tests {
             ),
             Err(AdapterError::UnslashableBacking)
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, _, golden) = make_golden_fixture();
+        let policy = test_policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::Ghostdag {
+                network: golden.network.clone(),
+                anchor: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

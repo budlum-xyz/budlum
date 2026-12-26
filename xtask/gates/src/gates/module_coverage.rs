@@ -32,7 +32,6 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("budlum:aggregation", "src/aggregation/"),
     ("budlum:ai", "src/ai/"),
     ("budlum:ai_inference", "src/ai_inference/"),
-    ("budlum:bat3", "src/bat3/"),
     ("budlum:bns", "src/bns/"),
     ("budlum:bud", "src/bud/"),
     ("budlum:budlumxyz", "src/budlumxyz/"),
@@ -76,7 +75,6 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("budzero:pul", "budzero/bud-pul/"),
     ("budzero:state", "budzero/bud-state/"),
     ("budzero:vm", "budzero/bud-vm/"),
-    ("budzero:verifier_registry", "budzero/verifier-registry/"),
 ];
 
 /// Files directly in `src/` (lib.rs, main.rs, error.rs, ...).

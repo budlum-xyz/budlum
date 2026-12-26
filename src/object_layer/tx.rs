@@ -186,6 +186,10 @@ pub enum ObjectLayerTx {
         auth: HomeKeyStipendAuth,
         action: Box<Self>,
     },
+    /// Take back an offer the signer made.
+    CancelOffer {
+        offer: Hash32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -304,9 +308,10 @@ impl ObjectLayerTx {
                 wants,
                 expiry,
             } => {
-                registry.offer(me, calls.clone(), wants.clone(), *expiry)?;
+                registry.offer(me, calls.clone(), wants.clone(), *expiry, ctx.height)?;
             }
             Self::Accept { offer, calls } => registry.accept(me, *offer, calls, ctx.height)?,
+            Self::CancelOffer { offer } => registry.cancel_offer(&me, *offer)?,
             Self::HomeCall(proof) => {
                 registry.home_call(proof, ctx.finality)?;
             }
@@ -318,8 +323,18 @@ impl ObjectLayerTx {
             } => {
                 registry.depart(me, *class, native_id, *amount, home_to.clone(), ctx.height)?;
             }
+            // The endpoint says an asset left, on a departure or by the
+            // emergency exit. Both close the object layer's record of it: an
+            // escaped asset that stayed here could still be sold here.
             Self::ConfirmDeparture(proof) => {
-                registry.confirm_departure(proof, ctx.finality)?;
+                match registry.confirm_departure(proof, ctx.finality) {
+                    Err(Refusal::UnexpectedEvent) => {
+                        registry.record_escape(proof, ctx.finality)?;
+                    }
+                    other => {
+                        other?;
+                    }
+                }
             }
             Self::AuditCode { class } => {
                 registry.audit_code(*class)?;
@@ -347,7 +362,7 @@ impl ObjectLayerTx {
                 registry.challenge(ctx.signer, *class, ctx.height)?;
             }
             Self::Rebut { class } => {
-                registry.rebut(ctx.signer, *class, ctx.height)?;
+                registry.rebut(ctx.signer, *class)?;
             }
             Self::GuestPlace {
                 class,

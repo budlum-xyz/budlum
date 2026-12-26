@@ -1,4 +1,4 @@
-//! Domain edge-case test suite'leri.
+//! Domain edge-case test suites.
 //!
 //! BFT view-change/leader election, `PoS` slashing triggers, `PoW` difficulty
 //! Separate edge-case tests for adjustment.
@@ -274,13 +274,8 @@ mod tests {
         use crate::domain::ConsensusKind;
 
         let mut bc = setup_chain();
-        let domain = crate::domain::plugin::default_domain(
-            77,
-            ConsensusKind::PoA,
-            4077,
-            "poa-authority-quorum",
-            0,
-        );
+        let domain =
+            crate::domain::default_domain(77, ConsensusKind::PoA, 4077, "poa-authority-quorum", 0);
         let operator = domain
             .operator
             .expect("the default domain carries an operator");
@@ -319,6 +314,7 @@ mod tests {
             evidence,
             DomainLifecycleState::Draft,
         );
+        bc.state.poa_onboarding.add_admin(77, operator);
         let root_before = bc.sovereign_template_root();
         bc.register_sovereign_template(matching)
             .expect("a matching template has to be accepted");

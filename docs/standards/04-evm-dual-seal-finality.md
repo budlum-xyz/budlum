@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Published, version 1 |
+| Status | Published, version 2 |
 | Production source | `contracts/external-domain/BudlumFinalityVerifier.sol`, `contracts/lib/BudlumLaneSet.sol`, `src/consensus/ldf/` |
-| Vectors | `docs/standards/vectors/dual-seal-v1.json` |
+| Vectors | `docs/standards/vectors/dual-seal-v2.json` |
 
 A Budlum checkpoint is final on an EVM chain when **two independent seals** cover it:
 
@@ -13,11 +13,20 @@ A Budlum checkpoint is final on an EVM chain when **two independent seals** cove
    EIP-2537 precompiles as one aggregate.
 2. **Seal B (hash-based).** At least two thirds of the work-lane committee's weight
    signed the checkpoint subject, each member separately, with LMS over SHA-256
-   (RFC 8554, `LMOTS_SHA256_N32_W4`).
+   (RFC 8554, `LMOTS_SHA256_N32_W8` with `LMS_SHA256_M32_H5`, `H10`, `H15` or `H20`; a
+   public network signs with `H20`).
 
 There is no BLS-only mode, no optimistic window, no fixed attesting key, no ML-DSA path
 and no admin key. A height is recorded only when both seals verify, and it is recorded
 as `FinalityMode.Hybrid`.
+
+Version 2 replaces version 1, under which no public network ever certified a checkpoint. It
+commits the first slot of every lane key, the member's next and standby keys and the BUDL
+parameter (`BDLM_LANE_KEY_V2`), moves the subject to `BDLM_LDF_SUBJECT_V2`, fixes the LMS
+leaf by the height, takes the `W8` one-time signatures the networks sign with, adds the
+header links of a rotation, and publishes the selectors of `submit` and `rotate` over the
+canonical signature Solidity hashes (`((uint64,...),...)`; version 1 had the word `tuple` in
+it, so its two selectors named no function).
 
 ## 1. Hash
 
@@ -28,13 +37,16 @@ big-endian packing); a verifier picks the hash by the standard, never by guess.
 
 ## 2. Lane sets
 
-A lane member is `(id: bytes32, weight: u128 > 0, key_digest: bytes32, export_key)`.
+A lane member is `(id: bytes32, weight: u128 > 0, key, export_key, next, standby)`. `next` is
+the key it signs with once the slots of `key` are over, `standby` a key of the other hash
+family it signs with once the chain disabled the scheme of `key`; a member may have neither.
+A slot is one block height. `era_start` is the slot the first leaves of a key sign.
 
 | Item | Definition |
 |---|---|
-| lane A key digest | `H("BDLM_LANE_KEY_V1", [0xA0, row], root, le64(window), le64(era_start))` |
-| lane B key digest | `H("BDLM_LANE_KEY_V1", [0xB0], lms_public_key)`, the key 56 bytes |
-| member leaf | `H("BDLM_LANE_MEMBER_V1", id, le128(weight), key_digest)`, with `export_key` appended as a fifth field only when it is non-empty |
+| BUDL (lane A) key digest | `H("BDLM_LANE_KEY_V2", [0xA0, row], param, root, le64(window), le64(era_start))`, `param` 16 bytes |
+| LMS (lane B) key digest | `H("BDLM_LANE_KEY_V2", [0xB0], lms_public_key, le64(era_start))`, the key 56 bytes |
+| member leaf | `H("BDLM_LANE_MEMBER_V1", id, le128(weight), key_digest)`, then as further fields and in this order, each only when present: `export_key`; `"next", next_key_digest`; `"standby", standby_key_digest` |
 | lane A `export_key` | empty, or the member's 96-byte compressed G2 BLS key; any other length is refused |
 | lane B `export_key` | always empty |
 
@@ -59,7 +71,7 @@ in the lock fields of an epoch's last checkpoint block.
 Subject { chain_id: u64, height: u64, block_hash, lock_hash, state_root,
           prev_certificate, lane_a_root, lane_b_root: bytes32, policy_id: u32 }
 
-subject_digest = H("BDLM_LDF_SUBJECT_V1", le64(chain_id), le64(height), block_hash,
+subject_digest = H("BDLM_LDF_SUBJECT_V2", le64(chain_id), le64(height), block_hash,
                    lock_hash, state_root, prev_certificate, lane_a_root, lane_b_root,
                    le32(policy_id))
 
@@ -86,12 +98,26 @@ A verifier must, in this order:
    the supplied uncompressed key; the signed weight `s` and total weight `t` satisfy
    `t > 0 and 3s >= 2t`; the aggregate verifies over the seal A message;
 4. seal B: signatures name member indices strictly increasing and in range (a member
-   counts once); each verifies with LMS over the seal B message; `t > 0 and 3s >= 2t`;
+   counts once); each verifies with LMS over the seal B message under the member's `key`, or
+   under its `next` key when it has one and `height >= next.era_start`, and carries the leaf
+   `q = 2 * (height - era_start) + 1` of that key's tree. A standby key signs lane B with BUDL,
+   which this standard does not verify: after a chain disables LMS its proofs are refused;
+   `t > 0 and 3s >= 2t`;
 5. record `rootAtHeight[height] = state_root` with mode `Hybrid`; a second proof for a
    recorded height with a different state root is refused, never overwritten.
 
-A rotation additionally opens the hash preimage of the checkpoint block and requires its
-committed `next_lane_set_root` to equal the root of the next sets it installs.
+A verifier may check the lane B signatures of one subject over several transactions
+(`attestLaneB`) and count them together at step 4; nothing is recorded as final by it.
+
+A rotation additionally opens the hash preimage of the block that commits the next sets, the
+last checkpoint block of an epoch, and requires its committed `next_lane_set_root` to equal
+the root of the next sets it installs. When that checkpoint missed its certificate, a later
+one the same sets certified leads back to the block: `links` holds the hash preimages of the
+blocks from the certified one down to the one above the committing block, newest first. Each
+must hash to the block it stands for: the first to `subject.block_hash`, every later one and
+the committing block to the hash the one before it names in field 3 (64 lowercase hex
+digits). A link that commits next lane sets itself is refused: the certified block leads to
+the newest commitment, never past it to the sets of an earlier epoch.
 
 ## 5. Read surface
 
@@ -108,7 +134,8 @@ interface IBudlumFinality {
 Only `Hybrid` is ever recorded. `ClassicalOnly` and `PostQuantumOnly` stay in the enum
 so a reader keeps one ABI; a consumer must treat anything but `Hybrid` as not final.
 The vector file derives every selector from the declarations in the tree, so a changed
-struct changes the published selector.
+struct changes the published selector. Its `lane_b_leaves` table gives the leaf a member signs
+with at a height, and `null` where it holds no key for the slot.
 
 ## 6. What this standard does not claim
 

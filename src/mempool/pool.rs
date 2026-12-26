@@ -177,7 +177,22 @@ struct PendingTx {
     charged: usize,
     /// The duty batch this entry is, when it is one.
     duty: Option<DutyBatch>,
+    /// How many blocks built here refused to execute it.
+    refusals: u32,
+    /// The first block height it is offered to again after a refusal.
+    offered_from: u64,
 }
+
+impl PendingTx {
+    fn rate(&self) -> u128 {
+        fee_rate(self.tx.fee, self.charged)
+    }
+}
+
+/// How often a block built here refuses to execute a transaction before the
+/// pool gives it up. The wait doubles after each refusal, so the last one is
+/// 127 blocks after the first.
+const MAX_REFUSALS: u32 = 8;
 
 /// How long a pending transaction may wait before block selection puts it
 /// ahead of the fee order: four slots.
@@ -187,6 +202,33 @@ const OVERDUE_INCLUSION_MS: u64 = 4 * crate::core::chain_config::SLOT_MS;
 /// block, by count and by bytes, so the rest stays a fee market.
 const OVERDUE_RESERVE_DIVISOR: usize = 4;
 
+/// What a bundle admission removed from the pool, and which hashes it put in.
+///
+/// Only entries that were in the pool before the bundle started are recorded.
+/// A member that a later member of the same bundle evicted or replaced is not
+/// one of them: the rollback takes the members back out, so restoring such a
+/// member would leave part of a refused bundle in the pool, and when the
+/// member had taken the slot of a pre-existing entry it would put two entries
+/// back into the slot one of them had held. A pool at its entry ceiling then
+/// ends the rollback above `max_size`.
+#[derive(Clone, Default)]
+struct BundleJournal {
+    /// Pre-existing entries removed while the bundle was being admitted, in
+    /// removal order.
+    removed: Vec<PendingTx>,
+    /// Hashes the bundle admitted so far.
+    members: std::collections::HashSet<String>,
+}
+
+impl BundleJournal {
+    /// Record a removed entry unless the bundle itself admitted it.
+    fn record(&mut self, pending: PendingTx) {
+        if !self.members.contains(&pending.tx.hash) {
+            self.removed.push(pending);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Mempool {
     config: MempoolConfig,
@@ -195,7 +237,8 @@ pub struct Mempool {
 
     by_sender: HashMap<Address, BTreeMap<u64, String>>,
 
-    by_fee: BTreeMap<u64, BTreeSet<String>>,
+    /// The hashes by what they pay for each byte ([`fee_rate`]).
+    by_fee: BTreeMap<u128, BTreeSet<String>>,
 
     /// The running total of admitted transaction bytes.
     ///
@@ -232,10 +275,15 @@ pub struct Mempool {
     /// behind, which is a free deletion primitive for whoever can submit a
     /// bundle that fails at its last member. The journal is `None` outside
     /// bundle admission, so ordinary admission pays nothing for it.
-    journal: Option<Vec<PendingTx>>,
+    journal: Option<BundleJournal>,
 
-    /// Per-envelope UEL and duty lanes with isolated entry/byte budgets.
-    lanes: crate::mempool::lanes::MultiLaneMempool,
+    /// Transactions that had to make room for another sender's since the
+    /// start.
+    evicted: u64,
+
+    /// Transactions dropped since the start because they waited past the time
+    /// to live.
+    expired: u64,
 }
 
 /// How many bytes one transaction occupies, by the transport's own measure.
@@ -250,6 +298,18 @@ pub fn charged_bytes(tx: &Transaction) -> usize {
     proto.encoded_len()
 }
 
+/// What `fee` pays for each of `bytes`, in 2^-32 atoms.
+///
+/// A block runs out of bytes long before it runs out of transactions, so the
+/// bytes are what a bid is for: by the fee alone, a few transactions of the
+/// largest size would outbid a whole block of ordinary ones at the price of
+/// one.
+pub(crate) fn fee_rate(fee: u64, bytes: usize) -> u128 {
+    (u128::from(fee) << 32) / (bytes.max(1) as u128)
+}
+
+/// The most heir relays the pool holds that pay less than the minimum fee.
+const MAX_PENDING_FREE_HEIR_TXS: usize = 8;
 /// Maximum pending zero-fee `HomeStipendCall` transactions admitted in the
 /// mempool at once so freshly-generated classical keys cannot flood free slots.
 const MAX_PENDING_ZERO_FEE_STIPEND_TXS: usize = 64;
@@ -293,6 +353,7 @@ fn is_uol_home_stipend_tx(tx: &Transaction) -> bool {
             crate::object_layer::ObjectLayerTx::Call { .. }
                 | crate::object_layer::ObjectLayerTx::Offer { .. }
                 | crate::object_layer::ObjectLayerTx::Accept { .. }
+                | crate::object_layer::ObjectLayerTx::CancelOffer { .. }
                 | crate::object_layer::ObjectLayerTx::Depart { .. }
                 | crate::object_layer::ObjectLayerTx::GuestPlace { .. }
         )
@@ -325,46 +386,16 @@ impl Mempool {
             authority_cache: crate::mempool::authority_cache::AuthorityCache::default(),
             duty_validators: std::collections::HashSet::new(),
             journal: None,
-            lanes: crate::mempool::lanes::MultiLaneMempool::new(1024, 16 * 1024 * 1024),
+            evicted: 0,
+            expired: 0,
         }
     }
 
-    /// Enqueues a typed UEL or duty envelope into its isolated lane.
-    ///
-    /// exposed for: compatibility RPC gateways and duty gossip.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn enqueue_lane_envelope(
-        &mut self,
-        entry: crate::mempool::lanes::LaneEntry,
-    ) -> Result<(), MempoolError> {
-        let now_unix_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        self.lanes
-            .admit(entry, now_unix_s)
-            .map_err(|e| MempoolError::InvalidTransaction(format!("{e:?}")))
-    }
-
-    /// Selects ready UEL and duty envelopes across all lanes up to `block_bgu_limit`.
-    ///
-    /// exposed for: proposer block assembly.
+    /// Transactions that had to make room for another sender's, and
+    /// transactions that waited past the time to live, since the start.
     #[must_use]
-    pub fn select_lane_envelopes(
-        &self,
-        block_bgu_limit: u64,
-    ) -> Vec<crate::mempool::lanes::LaneEntry> {
-        self.lanes.select_for_block(0, block_bgu_limit)
-    }
-
-    /// Number of queued entries in `lane`.
-    ///
-    /// exposed for: operator metrics and compatibility RPC status.
-    #[must_use]
-    pub fn lane_len(&self, lane: crate::mempool::lanes::LaneKind) -> usize {
-        self.lanes.lane_len(lane)
+    pub(crate) const fn dropped(&self) -> (u64, u64) {
+        (self.evicted, self.expired)
     }
 
     /// Adopt the chain-state scheme registry for admission checks.
@@ -450,7 +481,21 @@ impl Mempool {
                 }
             }
         }
-        if duty.is_none() && !free_stipend && tx.fee < self.config.min_fee {
+        // A free heir relay: at most one per sender and a handful in all. A
+        // relayer that finds the seats taken pays the ordinary fee.
+        let free_heir = tx.fee < self.config.min_fee && tx.relays_the_heir();
+        if free_heir {
+            let mut pending = 0usize;
+            for existing in self.transactions.values() {
+                if existing.tx.fee < self.config.min_fee && existing.tx.relays_the_heir() {
+                    pending = pending.saturating_add(1);
+                    if existing.tx.from == tx.from || pending >= MAX_PENDING_FREE_HEIR_TXS {
+                        return Err(MempoolError::FeeTooLow);
+                    }
+                }
+            }
+        }
+        if duty.is_none() && !free_stipend && !free_heir && tx.fee < self.config.min_fee {
             return Err(MempoolError::FeeTooLow);
         }
 
@@ -569,6 +614,7 @@ impl Mempool {
         // by the entry cap and runs only for a duty transaction, which the
         // window limit already makes rare.
         let incoming = charged_bytes(&tx);
+        let held = self.transactions.len();
         let mut duty_victims: Vec<PendingTx> = Vec::new();
         if let Some(batch) = duty.as_ref() {
             if let Some((open_nonce, _)) = self.open_duty_batch(&tx.from, batch.window) {
@@ -655,7 +701,7 @@ impl Mempool {
                         self.evict_one_excess_duty_slot(&tx.from, newcomer_batches)
                     })
                 } else {
-                    self.evict_lowest_fee_silent(&tx)
+                    self.evict_lowest_fee_silent(&tx, fee_rate(tx.fee, incoming))
                 };
                 let Some(victim) = victim else {
                     for victim in duty_victims {
@@ -691,6 +737,7 @@ impl Mempool {
         if projected > self.config.max_pool_bytes
             && !self.evict_until_bytes_fit(
                 &tx,
+                fee_rate(tx.fee, incoming),
                 projected - self.config.max_pool_bytes,
                 duty.is_some(),
             )
@@ -705,9 +752,15 @@ impl Mempool {
         }
 
         if let Some(journal) = self.journal.as_mut() {
-            journal.extend(count_victim);
-            journal.extend(duty_victims);
+            for victim in count_victim.into_iter().chain(duty_victims) {
+                journal.record(victim);
+            }
         }
+
+        let made_room = held.saturating_sub(self.transactions.len());
+        self.evicted = self
+            .evicted
+            .saturating_add(u64::try_from(made_room).unwrap_or(u64::MAX));
 
         if let Some(existing_hash) = existing_hash {
             self.remove_transaction(&existing_hash);
@@ -718,7 +771,7 @@ impl Mempool {
             .or_default()
             .insert(tx.nonce, tx.hash.clone());
         self.by_fee
-            .entry(tx.fee)
+            .entry(fee_rate(tx.fee, incoming))
             .or_default()
             .insert(tx.hash.clone());
 
@@ -730,6 +783,8 @@ impl Mempool {
                 added_at: now_ms,
                 charged: incoming,
                 duty,
+                refusals: 0,
+                offered_from: 0,
             },
         );
 
@@ -761,18 +816,37 @@ impl Mempool {
                 }
             }
 
-            if let Some(fee_txs) = self.by_fee.get_mut(&pending.tx.fee) {
+            let rate = pending.rate();
+            if let Some(fee_txs) = self.by_fee.get_mut(&rate) {
                 fee_txs.remove(hash);
                 if fee_txs.is_empty() {
-                    self.by_fee.remove(&pending.tx.fee);
+                    self.by_fee.remove(&rate);
                 }
             }
             if let Some(journal) = self.journal.as_mut() {
-                journal.push(pending.clone());
+                journal.record(pending.clone());
             }
             return Some(pending.tx);
         }
         None
+    }
+
+    /// Remove every pending transaction `dead` says can never execute, and
+    /// return them. A transaction that will never execute holds its sender's
+    /// nonce slot until its TTL: every later transaction of the sender at
+    /// that nonce is a replacement the RBF rule refuses, and every one above
+    /// it waits behind a gap.
+    pub fn remove_dead(&mut self, mut dead: impl FnMut(&Transaction) -> bool) -> Vec<Transaction> {
+        let hashes: Vec<String> = self
+            .transactions
+            .iter()
+            .filter(|(_, pending)| dead(&pending.tx))
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        hashes
+            .iter()
+            .filter_map(|hash| self.remove_transaction(hash))
+            .collect()
     }
 
     /// Admit a bundle's members all or none.
@@ -799,7 +873,8 @@ impl Mempool {
                 cause: MempoolError::InvalidTransaction("nested bundle admission".to_string()),
             });
         }
-        self.journal = Some(Vec::new());
+        self.journal = Some(BundleJournal::default());
+        let evicted = self.evicted;
         let mut admitted: Vec<String> = Vec::new();
         for (index, tx) in txs.into_iter().enumerate() {
             let hash = tx.hash.clone();
@@ -813,11 +888,16 @@ impl Mempool {
                 }
                 // Reverse order, so an entry recorded after another is put
                 // back first: the last removal is the one that freed the space
-                // for the removals before it.
-                for pending in journal.into_iter().rev() {
+                // for the removals before it. Only pre-existing entries are in
+                // the journal, so no member of the refused bundle comes back.
+                for pending in journal.removed.into_iter().rev() {
                     self.restore_entry(pending);
                 }
+                self.evicted = evicted;
                 return Err(BundleRefusal { index, cause });
+            }
+            if let Some(journal) = self.journal.as_mut() {
+                journal.members.insert(hash.clone());
             }
             admitted.push(hash);
         }
@@ -835,14 +915,14 @@ impl Mempool {
             .or_default()
             .insert(pending.tx.nonce, pending.tx.hash.clone());
         self.by_fee
-            .entry(pending.tx.fee)
+            .entry(pending.rate())
             .or_default()
             .insert(pending.tx.hash.clone());
         self.resident_bytes = self.resident_bytes.saturating_add(pending.charged);
         self.transactions.insert(pending.tx.hash.clone(), pending);
     }
 
-    /// The transactions a block should carry, by fee, honouring the duty lane's
+    /// The transactions a block should carry, by fee for each byte, honouring the duty lane's
     /// share of the block.
     ///
     /// The duty lane may fill at most `duty_block_bytes` of the block.
@@ -864,15 +944,101 @@ impl Mempool {
     /// a stream of higher bids can delay a transaction, but it cannot keep it
     /// out of every block while the producer follows this order. The rest of
     /// the block stays a fee market.
+    ///
+    /// exposed for: the pool tests; a producer asks for
+    /// [`Self::block_candidates`].
     #[must_use]
     pub fn get_sorted_transactions(&self, limit: usize) -> Vec<Transaction> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        self.sorted_transactions_at(limit, now_ms)
+        self.sorted_transactions_at(limit, now_ms, u64::MAX, &std::collections::HashSet::new())
     }
 
-    fn sorted_transactions_at(&self, limit: usize, now_ms: u128) -> Vec<Transaction> {
+    /// As [`Self::get_sorted_transactions`], for the block at `height`: what a
+    /// block built here refused to execute is left out until its wait is over
+    /// ([`Self::hold_back`]), so it takes neither a fee-order place nor the
+    /// overdue reserve from the others.
+    ///
+    /// `ready` answers for one sender: given its pending transactions in nonce
+    /// order, how many from the first on the state can take one after the
+    /// other. The rest is left out too, and so is everything behind a held
+    /// back transaction. Such a transaction pays nothing whatever it bids, so
+    /// offered by its bid it would keep the ones that do pay out of the list.
+    #[must_use]
+    pub fn block_candidates(
+        &self,
+        limit: usize,
+        height: u64,
+        ready: impl Fn(&Address, &[&Transaction]) -> usize,
+    ) -> Vec<Transaction> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let mut waiting = std::collections::HashSet::new();
+        for (sender, nonces) in &self.by_sender {
+            let pending: Vec<&PendingTx> = nonces
+                .values()
+                .filter_map(|hash| self.transactions.get(hash))
+                .collect();
+            let open = pending
+                .iter()
+                .take_while(|entry| entry.offered_from <= height)
+                .count();
+            let chain: Vec<&Transaction> =
+                pending.iter().take(open).map(|entry| &entry.tx).collect();
+            let runs = ready(sender, &chain).min(open);
+            waiting.extend(pending.iter().skip(runs).map(|e| e.tx.hash.as_str()));
+        }
+        self.sorted_transactions_at(limit, now_ms, height, &waiting)
+    }
+
+    /// Remove what `keep` does not cover: given one sender's pending
+    /// transactions in nonce order, it answers how many from the first on
+    /// stay. Returns the removed ones.
+    pub fn truncate_senders(
+        &mut self,
+        keep: impl Fn(&Address, &[&Transaction]) -> usize,
+    ) -> Vec<Transaction> {
+        let mut dead: Vec<String> = Vec::new();
+        for (sender, nonces) in &self.by_sender {
+            let pending: Vec<&Transaction> = nonces
+                .values()
+                .filter_map(|hash| self.transactions.get(hash))
+                .map(|entry| &entry.tx)
+                .collect();
+            let kept = keep(sender, &pending);
+            dead.extend(pending.iter().skip(kept).map(|tx| tx.hash.clone()));
+        }
+        dead.iter()
+            .filter_map(|hash| self.remove_transaction(hash))
+            .collect()
+    }
+
+    /// Note that the block at `height` refused to execute a transaction. It is
+    /// offered again after 1, 2, 4... blocks, and dropped at refusal number
+    /// `MAX_REFUSALS`. Returns whether it was dropped.
+    pub fn hold_back(&mut self, hash: &str, height: u64) -> bool {
+        let Some(pending) = self.transactions.get_mut(hash) else {
+            return false;
+        };
+        let wait = 1u64.checked_shl(pending.refusals).unwrap_or(u64::MAX);
+        pending.refusals = pending.refusals.saturating_add(1);
+        pending.offered_from = height.saturating_add(wait);
+        if pending.refusals < MAX_REFUSALS {
+            return false;
+        }
+        self.remove_transaction(hash).is_some()
+    }
+
+    /// `waiting` holds the hashes left out whatever they bid.
+    fn sorted_transactions_at(
+        &self,
+        limit: usize,
+        now_ms: u128,
+        height: u64,
+        waiting: &std::collections::HashSet<&str>,
+    ) -> Vec<Transaction> {
         let mut result = Vec::with_capacity(limit);
         let mut taken = std::collections::HashSet::new();
         let duty_cap = self.config.duty_block_bytes;
@@ -892,7 +1058,9 @@ impl Mempool {
             .transactions
             .values()
             .filter(|pending| {
-                now_ms.saturating_sub(pending.added_at) >= u128::from(OVERDUE_INCLUSION_MS)
+                pending.offered_from <= height
+                    && !waiting.contains(pending.tx.hash.as_str())
+                    && now_ms.saturating_sub(pending.added_at) >= u128::from(OVERDUE_INCLUSION_MS)
             })
             .collect();
         overdue.sort_by(|a, b| {
@@ -921,10 +1089,14 @@ impl Mempool {
                 if result.len() >= limit {
                     return result;
                 }
-                if taken.contains(hash.as_str()) {
+                if taken.contains(hash.as_str()) || waiting.contains(hash.as_str()) {
                     continue;
                 }
-                let Some(pending) = self.transactions.get(hash) else {
+                let Some(pending) = self
+                    .transactions
+                    .get(hash)
+                    .filter(|pending| pending.offered_from <= height)
+                else {
                     continue;
                 };
                 if !admit(pending, &mut duty_bytes) {
@@ -980,6 +1152,9 @@ impl Mempool {
         for hash in expired {
             self.remove_transaction(&hash);
         }
+        self.expired = self
+            .expired
+            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
         count
     }
 
@@ -1007,6 +1182,13 @@ impl Mempool {
     #[must_use]
     pub fn get(&self, hash: &str) -> Option<&Transaction> {
         self.transactions.get(hash).map(|p| &p.tx)
+    }
+
+    /// The transaction of `sender` with the nonce `nonce`, when it is held.
+    #[must_use]
+    pub fn sender_transaction(&self, sender: &Address, nonce: u64) -> Option<&Transaction> {
+        let hash = self.by_sender.get(sender)?.get(&nonce)?;
+        self.transactions.get(hash).map(|pending| &pending.tx)
     }
 
     #[must_use]
@@ -1240,18 +1422,23 @@ impl Mempool {
                 self.by_sender.remove(&pending.tx.from);
             }
         }
-        if let Some(fee_txs) = self.by_fee.get_mut(&pending.tx.fee) {
+        let rate = pending.rate();
+        if let Some(fee_txs) = self.by_fee.get_mut(&rate) {
             fee_txs.remove(hash);
             if fee_txs.is_empty() {
-                self.by_fee.remove(&pending.tx.fee);
+                self.by_fee.remove(&rate);
             }
         }
         Some(pending)
     }
 
-    fn evict_lowest_fee_silent(&mut self, new_tx: &Transaction) -> Option<PendingTx> {
-        for (&fee, hashes) in &self.by_fee {
-            if new_tx.fee <= fee {
+    fn evict_lowest_fee_silent(
+        &mut self,
+        new_tx: &Transaction,
+        new_rate: u128,
+    ) -> Option<PendingTx> {
+        for (&rate, hashes) in &self.by_fee {
+            if new_rate <= rate {
                 // `by_fee` is ordered, so nothing further down can be cheaper.
                 break;
             }
@@ -1330,13 +1517,14 @@ impl Mempool {
     fn evict_until_bytes_fit(
         &mut self,
         new_tx: &Transaction,
+        new_rate: u128,
         needed: usize,
         is_duty: bool,
     ) -> bool {
         let mut victims: Vec<String> = Vec::new();
         let mut freed = 0usize;
-        'outer: for (&fee, hashes) in &self.by_fee {
-            if !is_duty && new_tx.fee <= fee {
+        'outer: for (&rate, hashes) in &self.by_fee {
+            if !is_duty && new_rate <= rate {
                 // `by_fee` is ordered, so nothing further down can be cheaper.
                 break;
             }
@@ -1422,6 +1610,7 @@ mod tests {
             pool.add_transaction(create_test_tx_from_seed(seed, 0, 1_000))
                 .expect("admit");
         }
+        let none = std::collections::HashSet::new();
         let start = pool.transactions[&starved.hash].added_at;
         // The bids arrived a slot after the low one.
         for pending in pool.transactions.values_mut() {
@@ -1430,11 +1619,11 @@ mod tests {
             }
         }
         // Fresh: the fee order leaves the low bid out of a four-slot block.
-        let fresh = pool.sorted_transactions_at(4, start);
+        let fresh = pool.sorted_transactions_at(4, start, 1, &none);
         assert!(fresh.iter().all(|tx| tx.hash != starved.hash));
         // Overdue: it goes first.
         let late = start + u128::from(OVERDUE_INCLUSION_MS);
-        let overdue = pool.sorted_transactions_at(4, late);
+        let overdue = pool.sorted_transactions_at(4, late, 1, &none);
         assert_eq!(
             overdue.first().map(|tx| tx.hash.as_str()),
             Some(starved.hash.as_str())
@@ -1445,7 +1634,7 @@ mod tests {
         for pending in pool.transactions.values_mut() {
             pending.added_at = start;
         }
-        let all = pool.sorted_transactions_at(8, late);
+        let all = pool.sorted_transactions_at(8, late, 1, &none);
         let unique: std::collections::HashSet<_> = all.iter().map(|tx| &tx.hash).collect();
         assert_eq!(unique.len(), all.len());
         assert_eq!(all.len(), 8);
@@ -1454,6 +1643,39 @@ mod tests {
             all[reserve..].iter().all(|tx| tx.fee == 1_000),
             "past the reserve the block is in fee order"
         );
+    }
+
+    /// A transaction no block can execute waits longer after each refusal,
+    /// gives its place to the others meanwhile, and leaves the pool in the
+    /// end, which frees its sender's nonce.
+    #[test]
+    fn a_refused_transaction_waits_longer_each_time_and_leaves_in_the_end() {
+        let mut pool = Mempool::new(MempoolConfig::default());
+        let refused = create_test_tx_from_seed(1, 0, 90);
+        let other = create_test_tx_from_seed(2, 0, 10);
+        pool.add_transaction(refused.clone()).unwrap();
+        pool.add_transaction(other.clone()).unwrap();
+        let offered = |pool: &Mempool, height| -> Vec<String> {
+            pool.block_candidates(8, height, |_, chain| chain.len())
+                .into_iter()
+                .map(|tx| tx.hash)
+                .collect()
+        };
+
+        let mut height = 100;
+        for refusal in 1..=MAX_REFUSALS {
+            assert_eq!(offered(&pool, height), [&*refused.hash, &*other.hash]);
+            let dropped = pool.hold_back(&refused.hash, height);
+            assert_eq!(dropped, refusal == MAX_REFUSALS);
+            let wait = 1 << (refusal - 1);
+            assert_eq!(offered(&pool, height + wait - 1), [&*other.hash]);
+            height += wait;
+        }
+        assert_eq!(offered(&pool, height), [&*other.hash]);
+        assert!(pool.get(&refused.hash).is_none());
+        assert!(!pool.hold_back(&refused.hash, height));
+        pool.add_transaction(create_test_tx_from_seed(1, 0, 20))
+            .expect("the sender's nonce is free again");
     }
 
     /// A bundle refused at its last member leaves the pool exactly as it was.
@@ -1498,6 +1720,7 @@ mod tests {
             pool.resident_bytes, victim_bytes,
             "the byte counter matches"
         );
+        assert_eq!(pool.dropped(), (0, 0), "nobody left in the end");
     }
 
     /// A replacement made by an earlier member is undone with the rest.
@@ -1520,6 +1743,91 @@ mod tests {
         );
         assert!(!pool.transactions.contains_key(&replacement.hash));
         assert_eq!(pool.transactions.len(), 1);
+    }
+
+    /// A refused bundle does not leave one of its own members in the pool.
+    ///
+    /// The first member evicts a cheaper transaction from a full pool, and the
+    /// second member evicts the first. Before the journal kept only
+    /// pre-existing entries, the rollback put both the first member and the
+    /// original victim back: a member of a refused bundle stayed in the pool,
+    /// and the pool ended one entry above its own `max_size`.
+    #[test]
+    fn a_refused_bundle_restores_the_pool_even_when_a_member_evicted_another() {
+        let mut pool = Mempool::new(MempoolConfig {
+            max_size: 2,
+            min_fee: 1,
+            ..MempoolConfig::default()
+        });
+        let cheap = create_test_tx_from_seed(1, 0, 10);
+        let dear = create_test_tx_from_seed(2, 0, 50);
+        pool.add_transaction(cheap.clone()).expect("fits");
+        pool.add_transaction(dear.clone()).expect("fits");
+        let before = charged_bytes(&cheap) + charged_bytes(&dear);
+
+        // Evicts `cheap`, the only entry it outbids.
+        let first = create_test_tx_from_seed(3, 0, 20);
+        // Outbids `first` but not `dear`, so it evicts `first`.
+        let second = create_test_tx_from_seed(4, 0, 30);
+        // Below the floor: the whole bundle is refused here.
+        let refused = create_test_tx_from_seed(5, 0, 0);
+        let err = pool
+            .add_transaction_bundle(vec![first.clone(), second.clone(), refused])
+            .expect_err("the bundle fails at its third member");
+        assert_eq!(err.index, 2);
+
+        assert!(
+            pool.transactions.contains_key(&cheap.hash),
+            "victim is back"
+        );
+        assert!(pool.transactions.contains_key(&dear.hash));
+        assert!(
+            !pool.transactions.contains_key(&first.hash),
+            "no member of a refused bundle stays in the pool"
+        );
+        assert!(!pool.transactions.contains_key(&second.hash));
+        assert_eq!(pool.transactions.len(), 2, "the pool is within max_size");
+        assert_eq!(pool.resident_bytes, before, "the byte counter matches");
+        let indexed: usize = pool.by_sender.values().map(BTreeMap::len).sum();
+        assert_eq!(indexed, 2, "every entry is indexed by sender exactly once");
+        let by_fee: usize = pool.by_fee.values().map(BTreeSet::len).sum();
+        assert_eq!(by_fee, 2, "every entry is indexed by fee exactly once");
+    }
+
+    /// A member that re-admits, under the same hash, an entry an earlier
+    /// member evicted does not make the rollback lose that entry.
+    ///
+    /// The journal decides at removal time whether an entry was there before
+    /// the bundle. Deciding at rollback time, by skipping every hash the bundle
+    /// admitted, would drop `small` for good here: it was evicted as a
+    /// pre-existing entry and then admitted again as a member.
+    #[test]
+    fn a_refused_bundle_keeps_an_entry_a_member_resubmitted() {
+        let small = create_test_tx_sized(1, 0, 5, 0);
+        let large = create_test_tx_sized(2, 0, 60, 1_000);
+        let evictor = create_test_tx_sized(3, 0, 600, 5_000);
+        let refused = create_test_tx_from_seed(4, 0, 0);
+        // Room for `evictor` beside `small`, not beside `large`: admitting
+        // `evictor` evicts both, cheapest first, and `small` then fits again.
+        let mut pool = Mempool::new(MempoolConfig {
+            min_fee: 1,
+            max_pool_bytes: charged_bytes(&evictor) + charged_bytes(&small),
+            ..MempoolConfig::default()
+        });
+        pool.add_transaction(small.clone()).expect("fits");
+        pool.add_transaction(large.clone()).expect("fits");
+        let before = charged_bytes(&small) + charged_bytes(&large);
+
+        let err = pool
+            .add_transaction_bundle(vec![evictor.clone(), small.clone(), refused])
+            .expect_err("the bundle fails at its third member");
+        assert_eq!(err.index, 2, "`small` was admitted again as a member");
+
+        assert!(pool.transactions.contains_key(&small.hash));
+        assert!(pool.transactions.contains_key(&large.hash));
+        assert!(!pool.transactions.contains_key(&evictor.hash));
+        assert_eq!(pool.transactions.len(), 2);
+        assert_eq!(pool.resident_bytes, before);
     }
 
     /// A bundle whose every member is admissible admits every member.
@@ -1742,6 +2050,34 @@ mod tests {
         assert_eq!(pool.resident_bytes(), before_bytes);
     }
 
+    /// A block holds few transactions of the largest size. Bidding with them
+    /// takes what the bytes cost, not what one ordinary transaction pays.
+    #[test]
+    fn a_large_transaction_outbids_by_the_byte() {
+        let mut pool = Mempool::default();
+        let giant = create_test_tx_sized(1, 0, 1_000, 100_000);
+        let small = create_test_tx_sized(2, 0, 200, 0);
+        let rich = create_test_tx_sized(3, 0, 1_000_000, 100_000);
+        for tx in [&giant, &small, &rich] {
+            pool.add_transaction(tx.clone()).unwrap();
+        }
+        let order: Vec<_> = pool
+            .get_sorted_transactions(3)
+            .into_iter()
+            .map(|tx| tx.hash)
+            .collect();
+        assert_eq!(order, [rich.hash, small.hash.clone(), giant.hash.clone()]);
+
+        // A pool out of slots gives up the cheapest by the byte too.
+        let mut full = Mempool::new(MempoolConfig {
+            max_size: 1,
+            ..MempoolConfig::default()
+        });
+        full.add_transaction(giant).unwrap();
+        full.add_transaction(small.clone()).unwrap();
+        assert_eq!(full.get_sorted_transactions(2)[0].hash, small.hash);
+    }
+
     /// A richer transaction evicts cheaper ones until its bytes fit.
     ///
     /// The count-based eviction frees one slot because one slot is what a
@@ -1779,6 +2115,14 @@ mod tests {
                 .any(|t| t.fee == 500),
             "the rich transaction was not admitted"
         );
+        // Three made room. A replacement of its own is no eviction, and a
+        // refusal has none.
+        assert_eq!(pool.dropped(), (3, 0));
+        pool.add_transaction(create_test_tx_sized(9, 0, 900, 48 * 1024))
+            .unwrap();
+        pool.add_transaction(create_test_tx_sized(8, 0, 1, 48 * 1024))
+            .unwrap_err();
+        assert_eq!(pool.dropped(), (3, 0));
     }
 
     #[test]
@@ -1937,7 +2281,7 @@ mod tests {
         assert_eq!(order1, order2);
     }
 
-    /// RBF replace her zaman kat'i pozitif bump ister.
+    /// An RBF replacement always needs a strictly positive fee bump.
     /// The old path: fee=1, 10 percent -> bump=0 -> replacement at the same
     /// fee (the churn vector).
     #[test]
@@ -2035,6 +2379,7 @@ mod tests {
 
         let removed = pool.cleanup_expired();
         assert_eq!(removed, 1);
+        assert_eq!(pool.dropped(), (0, 1));
         assert_eq!(pool.len(), 0);
         assert!(pool.is_empty());
     }

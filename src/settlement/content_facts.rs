@@ -256,7 +256,7 @@ fn hub_fact(kind: FactKind, subject: ObjectKey, value_hash: [u8; 32], height: u6
 
 /// The `ContentRecord` fact of a live object at `height`.
 #[must_use]
-pub fn content_record_fact(record: &ContentRecord, height: u64) -> Fact {
+pub(crate) fn content_record_fact(record: &ContentRecord, height: u64) -> Fact {
     hub_fact(
         FactKind::ContentRecord,
         record.commitment,
@@ -267,7 +267,7 @@ pub fn content_record_fact(record: &ContentRecord, height: u64) -> Fact {
 
 /// The `ContentCustody` fact of a live object at `height`.
 #[must_use]
-pub fn custody_fact(record: &CustodyRecord, height: u64) -> Fact {
+pub(crate) fn custody_fact(record: &CustodyRecord, height: u64) -> Fact {
     hub_fact(
         FactKind::ContentCustody,
         record.commitment,
@@ -278,7 +278,7 @@ pub fn custody_fact(record: &CustodyRecord, height: u64) -> Fact {
 
 /// The `Deletion` fact of a deleted object at `height`.
 #[must_use]
-pub fn deletion_fact(record: &DeletionRecord, height: u64) -> Fact {
+pub(crate) fn deletion_fact(record: &DeletionRecord, height: u64) -> Fact {
     hub_fact(
         FactKind::Deletion,
         record.commitment,
@@ -312,6 +312,11 @@ pub struct MirrorNotice {
 }
 
 impl MirrorNotice {
+    /// Whether its deletion fact has expired at `at`.
+    const fn expired(&self, at: u64) -> bool {
+        at >= self.height.saturating_add(FACT_TTL_BLOCKS)
+    }
+
     fn row(&self, id: u64) -> [u8; 32] {
         hash_fields_bytes(&[
             b"BDLM_MIRROR_NOTICE_V1",
@@ -358,7 +363,7 @@ impl MirrorRegistry {
 
     /// The mirrors of `object`.
     #[must_use]
-    pub fn mirrors_of(&self, object: &ObjectKey) -> Vec<Mirror> {
+    pub(crate) fn mirrors_of(&self, object: &ObjectKey) -> Vec<Mirror> {
         self.mirrors
             .get(object)
             .map(|set| set.iter().copied().collect())
@@ -398,7 +403,11 @@ impl MirrorRegistry {
     /// # Errors
     ///
     /// [`MirrorError::Unknown`].
-    pub fn unregister(&mut self, object: &ObjectKey, mirror: &Mirror) -> Result<(), MirrorError> {
+    pub(crate) fn unregister(
+        &mut self,
+        object: &ObjectKey,
+        mirror: &Mirror,
+    ) -> Result<(), MirrorError> {
         let set = self.mirrors.get_mut(object).ok_or(MirrorError::Unknown)?;
         if !set.remove(mirror) {
             return Err(MirrorError::Unknown);
@@ -411,7 +420,12 @@ impl MirrorRegistry {
 
     /// `object` was deleted: write one notice per registered mirror and
     /// forget the mirrors. Returns how many notices were written.
-    pub fn on_deletion(&mut self, object: &ObjectKey, deletion_fact: FactId, height: u64) -> usize {
+    pub(crate) fn on_deletion(
+        &mut self,
+        object: &ObjectKey,
+        deletion_fact: FactId,
+        height: u64,
+    ) -> usize {
         let Some(set) = self.mirrors.remove(object) else {
             return 0;
         };
@@ -435,8 +449,12 @@ impl MirrorRegistry {
     /// Drop the notices older than the fact lifetime at `height`: their
     /// deletion fact has expired, and its archive proves it again.
     pub fn expire(&mut self, height: u64) {
-        self.notices
-            .retain(|_, n| height < n.height.saturating_add(FACT_TTL_BLOCKS));
+        self.notices.retain(|_, n| !n.expired(height));
+    }
+
+    /// Whether [`Self::expire`] at `height` finds anything.
+    fn holds_expired(&self, height: u64) -> bool {
+        self.notices.values().any(|n| n.expired(height))
     }
 
     /// The registry's commitment.
@@ -541,10 +559,28 @@ impl DomainDataRegistry {
         Ok(())
     }
 
+    /// The blocks of `domain` above `height` are gone: the object it names
+    /// covers no more than the ones that stay.
+    pub(crate) fn cap(&mut self, domain: DomainId, height: u64) {
+        if let Some(data) = self.bindings.get_mut(&domain) {
+            data.through_height = data.through_height.min(height);
+        }
+    }
+
+    /// Drop the binding of `domain`, a domain that left the registry.
+    pub fn forget_domain(&mut self, domain: DomainId) {
+        self.bindings.remove(&domain);
+    }
+
     /// A custody proof of `object` at hub height `height`: set the flag of
     /// every domain whose data it holds when the custody stands, clear it
     /// otherwise. Returns how many domains it touched.
-    pub fn on_custody_proof(&mut self, object: &ObjectKey, healthy: bool, height: u64) -> usize {
+    pub(crate) fn on_custody_proof(
+        &mut self,
+        object: &ObjectKey,
+        healthy: bool,
+        height: u64,
+    ) -> usize {
         let mut touched = 0usize;
         for data in self.bindings.values_mut().filter(|d| d.object == *object) {
             data.custody_proven_at = healthy.then_some(height);
@@ -687,16 +723,13 @@ pub fn execute_content_fact_tx(
             let listed = state.bud.sales().listing_of(object).is_some();
             let record = ContentRecord::of(object, entry, listed);
             state
-                .settlement
-                .facts
-                .record(
+                .record_priced_fact(
                     content_record_fact(&record, height),
                     ctx.sender,
-                    height,
+                    ctx.fee,
                     None,
                 )
-                .map_err(|e| refused(e.to_string()))?;
-            Ok(())
+                .map_err(refused)
         }
         ContentFactTx::RegisterMirror { object, mirror } => {
             owned_object(state, object, &ctx.sender)?;
@@ -724,10 +757,8 @@ pub fn execute_content_fact_tx(
                 .ok_or_else(|| refused(format!("{} is not a live object", hex::encode(object))))?;
             let record = CustodyRecord::of(object, entry, state.epoch_index);
             state
-                .settlement
-                .facts
-                .record(custody_fact(&record, height), ctx.sender, height, None)
-                .map_err(|e| refused(e.to_string()))?;
+                .record_priced_fact(custody_fact(&record, height), ctx.sender, ctx.fee, None)
+                .map_err(refused)?;
             state
                 .settlement
                 .domain_data
@@ -782,21 +813,33 @@ pub fn record_deletions(state: &mut AccountState, height: u64) {
         let fact = deletion_fact(&record, height);
         let id = fact.id();
         // The same commitment deleted twice in one block (a re-upload in
-        // between) keeps the first fact: the second has another value under
-        // the same id, and the first already notified the mirrors.
-        if state
+        // between), once by its owner and once by a takedown: the second has
+        // another value under the same id and the first keeps the record. It
+        // proves the deletion to the mirrors of either upload.
+        if let Err(error) = state
             .settlement
             .facts
             .record(fact, Address::zero(), height, None)
-            .is_ok()
         {
+            tracing::debug!("deletion of {}: {error}", hex::encode(commitment));
+        }
+        if state.settlement.facts.live(&id, height).is_some() {
             state
                 .settlement
                 .mirrors
                 .on_deletion(&commitment, id, height);
         }
+        // Data that is gone is available to nobody, from this block on and
+        // not from the next epoch boundary on.
+        state
+            .settlement
+            .domain_data
+            .on_custody_proof(&commitment, false, height);
     }
-    state.settlement.mirrors.expire(height);
+    state.settlement.mirrors.change_if(
+        |mirrors| mirrors.holds_expired(height),
+        |mirrors| mirrors.expire(height),
+    );
 }
 
 /// The read view of the mirrors and notices of `object`

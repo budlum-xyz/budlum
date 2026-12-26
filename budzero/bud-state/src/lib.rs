@@ -15,10 +15,6 @@ pub type Hash = [u8; 32];
 /// same cap `State::load` enforces in this module.
 pub const MAX_STATE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
-// The privacy layer note/UTXO model - separate from the account model
-// Izole, paralel subtree.
-pub mod note;
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub nonce: u64,
@@ -45,7 +41,7 @@ pub struct State {
 const SMT_LEAF_DOMAIN: &[u8; 1] = b"\x00";
 const SMT_NODE_DOMAIN: &[u8; 1] = b"\x01";
 
-pub fn hash_account(acc: &Account) -> Hash {
+fn hash_account(acc: &Account) -> Hash {
     let mut hasher = Keccak::v256();
     hasher.update(SMT_LEAF_DOMAIN);
     hasher.update(&acc.balance.to_le_bytes());
@@ -78,7 +74,7 @@ static EMPTY_HASHES: LazyLock<[[u8; 32]; 65]> = LazyLock::new(|| {
     hashes
 });
 
-pub fn get_empty_hash(depth: usize) -> Hash {
+fn get_empty_hash(depth: usize) -> Hash {
     EMPTY_HASHES.get(depth).copied().unwrap_or([0u8; 32])
 }
 
@@ -142,7 +138,8 @@ fn compute_subtree_proof(
     }
 }
 
-pub fn verify_account_proof(root: Hash, id: u64, account_hash: Hash, proof: &[Hash]) -> bool {
+#[cfg(test)]
+fn verify_account_proof(root: Hash, id: u64, account_hash: Hash, proof: &[Hash]) -> bool {
     if proof.len() != 64 {
         return false;
     }

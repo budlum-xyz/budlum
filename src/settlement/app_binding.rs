@@ -35,27 +35,28 @@ use crate::core::chain_config::app_binding_enabled_for_chain_id;
 use crate::core::hash::hash_fields_bytes;
 use crate::core::transaction::RelayerExternalResult;
 use crate::cross_domain::message::MessageKind;
+use crate::relayer::policy::MAX_FREEZE_GRACE_BLOCKS;
 use crate::settlement::domains::{SettlementTxContext, SettlementTxError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Event kind an origin application emits to name its Budlum payout.
-pub const APP_BINDING_CLAIM_KIND: &[u8] = b"budlum/app_binding/claim/v1";
+pub(crate) const APP_BINDING_CLAIM_KIND: &[u8] = b"budlum/app_binding/claim/v1";
 /// Event kind a domain's `app_binding` executor emits after carrying out a call.
-pub const APP_BINDING_FULFILLED_KIND: &[u8] = b"budlum/app_binding/fulfilled/v1";
+pub(crate) const APP_BINDING_FULFILLED_KIND: &[u8] = b"budlum/app_binding/fulfilled/v1";
 /// Upper bound of an origin application, executor or recipient identifier.
-pub const MAX_APP_BINDING_IDENTIFIER_BYTES: usize = 256;
+const MAX_APP_BINDING_IDENTIFIER_BYTES: usize = 256;
 /// Registered applications held in state.
-pub const MAX_APP_BINDING_APPS: usize = 10_000;
+pub(crate) const MAX_APP_BINDING_APPS: usize = 10_000;
 /// Recent payments held in state for payment proofs; older rows leave the
 /// window (an indexer keeps the history).
-pub const APP_BINDING_PAYMENT_WINDOW: usize = 10_000;
+const APP_BINDING_PAYMENT_WINDOW: usize = 10_000;
 /// Open intents held in state.
-pub const MAX_APP_BINDING_OPEN_INTENTS: usize = 10_000;
+const MAX_APP_BINDING_OPEN_INTENTS: usize = 10_000;
 /// Unrefunded intents one sender may hold at once.
-pub const MAX_BINDING_INTENTS_PER_SENDER: usize = 16;
+const MAX_BINDING_INTENTS_PER_SENDER: usize = 16;
 /// Bids one intent may hold.
-pub const MAX_APP_BINDING_BIDS_PER_INTENT: usize = 16;
+const MAX_APP_BINDING_BIDS_PER_INTENT: usize = 16;
 /// Legacy claim messages retained from the pre-watermark replay registry.
 ///
 /// New claims do not add rows: each application now carries a constant-size
@@ -63,10 +64,10 @@ pub const MAX_APP_BINDING_BIDS_PER_INTENT: usize = 16;
 /// tests can reproduce a chain whose old set had reached its ceiling.
 pub const MAX_APP_BINDING_USED_MESSAGES: usize = 100_000;
 /// The farthest deadline an intent may name, in blocks from now.
-pub const MAX_APP_BINDING_INTENT_HORIZON_BLOCKS: u64 = 100_000;
+const MAX_APP_BINDING_INTENT_HORIZON_BLOCKS: u64 = 100_000;
 /// The award must leave a bidder time to act, rather than imposing a
 /// liveness obligation on a bid just as the intent expires.
-pub const MIN_APP_BINDING_AWARD_WINDOW_BLOCKS: u64 = 600;
+const MIN_APP_BINDING_AWARD_WINDOW_BLOCKS: u64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AppBindingStatus {
@@ -213,6 +214,11 @@ pub struct AppBindingIntent {
     /// existed, which fall back to the live pointer.
     #[serde(default)]
     pub executor: Vec<u8>,
+    /// The blocks the intent's domain stood frozen since it opened, counted
+    /// when the domain returns. They carry the deadline, up to the longest
+    /// grace.
+    #[serde(default)]
+    pub suspended_blocks: u64,
 }
 
 /// State-rooted `app_binding` writes. Every variant is carried by a signed settlement
@@ -278,7 +284,7 @@ pub enum AppBindingTx {
     Refund { intent_id: [u8; 32] },
     /// Prove the payout with the application's own key when the application
     /// is an externally owned account (8.2 (b)): an EIP-191
-    /// personal-sign signature over [`eoa_claim_hash`]. The signature expires
+    /// personal-sign signature over `eoa_claim_hash`. The signature expires
     /// at `valid_until_block`, so an old signature cannot undo a later
     /// rotation once the window is over, and each one works once.
     ClaimBySignature {
@@ -298,7 +304,7 @@ pub enum AppBindingTx {
 /// The 32-byte message an externally owned application signs (EIP-191
 /// personal sign) to name its Budlum payout.
 #[must_use]
-pub fn eoa_claim_hash(
+pub(crate) fn eoa_claim_hash(
     chain_id: u64,
     app_binding_id: [u8; 32],
     payout: Address,
@@ -384,6 +390,27 @@ pub fn window_proof(
             siblings,
         },
     ))
+}
+
+/// What the application of `payment` may be paid on the word of the hub alone
+/// when `payment` is proven: the payment itself and every other one of its
+/// window that no echoed checkpoint covers yet (recorded above `echoed`).
+#[must_use]
+pub fn released_together(
+    payments: &[AppBindingPayment],
+    payment: &AppBindingPayment,
+    echoed: u64,
+) -> u128 {
+    payments
+        .iter()
+        .filter(|other| {
+            other.app_binding_id == payment.app_binding_id
+                && other.payment_id != payment.payment_id
+                && other.paid_at_block > echoed
+        })
+        .fold(u128::from(payment.amount), |sum, other| {
+            sum.saturating_add(u128::from(other.amount))
+        })
 }
 
 /// Everything an application needs to check a `app_binding` payment itself
@@ -516,7 +543,7 @@ pub fn origin_emitter(origin: &[u8]) -> Address {
 
 /// The payload hash of the claim event an application emits.
 #[must_use]
-pub fn claim_payload_hash(app_binding_id: [u8; 32], payout: Address) -> [u8; 32] {
+pub(crate) fn claim_payload_hash(app_binding_id: [u8; 32], payout: Address) -> [u8; 32] {
     hash_fields_bytes(&[
         b"BDLM_APP_BINDING_CLAIM_EVENT_V1",
         &app_binding_id,
@@ -527,7 +554,7 @@ pub fn claim_payload_hash(app_binding_id: [u8; 32], payout: Address) -> [u8; 32]
 /// The payload hash of the fulfilment event the executor emits: the intent,
 /// the target, the call, the value, the beneficiary and the solver.
 #[must_use]
-pub fn fulfilled_payload_hash(
+pub(crate) fn fulfilled_payload_hash(
     intent: &AppBindingIntent,
     origin_app: &[u8],
     solver: Address,
@@ -602,6 +629,14 @@ impl AppBindingRegistry {
             && self.used_messages.is_empty()
     }
 
+    /// The domains the open intents are answered on, with repeats.
+    pub(crate) fn open_domains(&self) -> impl Iterator<Item = u32> + '_ {
+        self.intents
+            .values()
+            .filter_map(|intent| self.apps.get(&intent.app_binding_id))
+            .map(|app| app.domain_key)
+    }
+
     /// The Merkle root of the payment window.
     #[must_use]
     pub fn payments_root(&self) -> [u8; 32] {
@@ -639,7 +674,7 @@ impl AppBindingRegistry {
 
     /// The application whose mirror account is `mirror`, if any.
     #[must_use]
-    pub fn by_mirror(&self, mirror: &Address) -> Option<&AppBindingApp> {
+    fn by_mirror(&self, mirror: &Address) -> Option<&AppBindingApp> {
         self.apps.values().find(|app| &app.mirror_account == mirror)
     }
 
@@ -665,6 +700,42 @@ impl AppBindingRegistry {
         self.intents.values().fold(0u128, |total, intent| {
             total.saturating_add(u128::from(intent.max_payment))
         })
+    }
+
+    /// The rows somebody relies on: claimed, retired, carrying a claim-replay
+    /// cursor, or named by an open intent. Anybody may write an unclaimed row
+    /// for anybody's domain, so a row outside this set is nobody's claim.
+    ///
+    /// The open intents are read once for the whole table, not once per row:
+    /// both tables hold up to ten thousand rows, and a permissionless
+    /// registration pays for this walk.
+    fn pinned_apps(&self) -> BTreeSet<[u8; 32]> {
+        let mut pinned: BTreeSet<[u8; 32]> = self
+            .intents
+            .values()
+            .map(|intent| intent.app_binding_id)
+            .collect();
+        pinned.extend(
+            self.apps
+                .iter()
+                .filter(|(_, app)| {
+                    app.owner != Address::zero()
+                        || app.claim_expiry != 0
+                        || app.anchored_claim_cursor.is_some()
+                        || app.status != AppBindingStatus::Active
+                })
+                .map(|(id, _)| *id),
+        );
+        pinned
+    }
+
+    /// The domains whose applications somebody relies on.
+    pub(crate) fn pinned_domains(&self) -> BTreeSet<u32> {
+        self.pinned_apps()
+            .iter()
+            .filter_map(|id| self.apps.get(id))
+            .map(|app| app.domain_key)
+            .collect()
     }
 
     /// Register an application. `Ok(true)` when a row was written,
@@ -693,7 +764,7 @@ impl AppBindingRegistry {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn register_with_authority(
+    fn register_with_authority(
         &mut self,
         domain_key: u32,
         origin_app: Vec<u8>,
@@ -730,23 +801,14 @@ impl AppBindingRegistry {
         if self.apps.len() >= MAX_APP_BINDING_APPS {
             // Reclaim the oldest unclaimed, intent-free row so permissionless
             // unverified registrations cannot permanently saturate the global
-            // registry. Claimed rows, rows carrying claim-replay cursors, and
-            // rows referenced by open intents are never evicted; an evicted
-            // unclaimed row can always be re-registered deterministically with
-            // the same `app_binding_id` and `mirror_account`.
+            // registry. A pinned row is never evicted; an evicted unclaimed
+            // row can always be re-registered deterministically with the same
+            // `app_binding_id` and `mirror_account`.
+            let pinned = self.pinned_apps();
             let victim_id = self
                 .apps
                 .iter()
-                .filter(|(existing_id, app)| {
-                    app.owner == Address::zero()
-                        && app.claim_expiry == 0
-                        && app.anchored_claim_cursor.is_none()
-                        && app.status == AppBindingStatus::Active
-                        && !self
-                            .intents
-                            .values()
-                            .any(|intent| intent.app_binding_id == **existing_id)
-                })
+                .filter(|(existing_id, _)| !pinned.contains(*existing_id))
                 .min_by_key(|(existing_id, app)| (app.registered_at_block, **existing_id))
                 .map(|(existing_id, _)| *existing_id);
             let Some(victim_id) = victim_id else {
@@ -1278,6 +1340,9 @@ pub fn execute_app_binding_tx(
                 return Err(refused("AppBinding application is not active"));
             }
             ensure_serving_origin(state, app.domain_key)?;
+            // The doors of `Fulfill`: work is not taken on where none can be
+            // handed in, and an intent is suspended only for blocks it lived.
+            gate_app_binding_value(state, block, app.domain_key)?;
             let executor = state
                 .settlement
                 .app_binding
@@ -1338,6 +1403,18 @@ pub fn execute_app_binding_tx(
             if registry.intents.len() >= MAX_APP_BINDING_OPEN_INTENTS {
                 return Err(refused("AppBinding intent registry is full"));
             }
+            // An expired intent gives its payment back, so a full registry
+            // would cost its filler nothing. A crowded one takes only intents
+            // that lock more.
+            let floor = crate::tokenomics::pool_deposit::crowding_floor(
+                registry.intents.len(),
+                MAX_APP_BINDING_OPEN_INTENTS,
+            );
+            if *max_payment < floor {
+                return Err(refused(format!(
+                    "the AppBinding intent registry is crowded: an intent must lock at least {floor} atoms"
+                )));
+            }
             let next_count = registry
                 .intent_count
                 .checked_add(1)
@@ -1371,6 +1448,7 @@ pub fn execute_app_binding_tx(
                     bids: Vec::new(),
                     awarded_solver: None,
                     executor,
+                    suspended_blocks: 0,
                 },
             );
             Ok(())
@@ -1386,13 +1464,14 @@ pub fn execute_app_binding_tx(
             {
                 return Err(refused("an AppBinding bid requires an active RELAYER bond"));
             }
+            let deadline = standing_deadline(state, intent_id, block)?;
             let intent = state
                 .settlement
                 .app_binding
                 .intents
                 .get_mut(intent_id)
                 .ok_or_else(|| refused("AppBinding intent not found"))?;
-            if block > intent.deadline_block {
+            if block > deadline {
                 return Err(refused("AppBinding intent has expired"));
             }
             if intent.awarded_solver.is_some() {
@@ -1421,6 +1500,7 @@ pub fn execute_app_binding_tx(
             Ok(())
         }
         AppBindingTx::Award { intent_id, solver } => {
+            let deadline = standing_deadline(state, intent_id, block)?;
             let intent = state
                 .settlement
                 .app_binding
@@ -1433,7 +1513,7 @@ pub fn execute_app_binding_tx(
             if intent.awarded_solver.is_some() {
                 return Err(refused("AppBinding auction is already awarded"));
             }
-            if intent.deadline_block.saturating_sub(block) < MIN_APP_BINDING_AWARD_WINDOW_BLOCKS {
+            if deadline.saturating_sub(block) < MIN_APP_BINDING_AWARD_WINDOW_BLOCKS {
                 return Err(refused("AppBinding award leaves too little time to fulfil"));
             }
             let winner = intent
@@ -1456,7 +1536,7 @@ pub fn execute_app_binding_tx(
                 .get(intent_id)
                 .cloned()
                 .ok_or_else(|| refused("AppBinding intent not found"))?;
-            if block > intent.deadline_block {
+            if block > effective_deadline(state, &intent, block) {
                 return Err(refused("AppBinding intent has expired"));
             }
             if intent.awarded_solver != Some(ctx.sender) {
@@ -1546,7 +1626,7 @@ pub fn execute_app_binding_tx(
                 .get(intent_id)
                 .cloned()
                 .ok_or_else(|| refused("AppBinding intent not found"))?;
-            if block <= intent.deadline_block {
+            if block <= effective_deadline(state, &intent, block) {
                 return Err(refused("AppBinding intent has not expired"));
             }
             settle_expired_intent(state, &intent)
@@ -1554,7 +1634,7 @@ pub fn execute_app_binding_tx(
     }
 }
 
-/// The shared finality and Sentry doors for every AppBinding arm that pays
+/// The shared finality and Sentry doors for every `AppBinding` arm that pays
 /// out: a domain refuted or pending in the derived certificate, or whose
 /// Sentry circuit is escalated, moves no value through `Claim`,
 /// `ClaimBySignature` or `Fulfill`.
@@ -1579,6 +1659,67 @@ fn gate_app_binding_value(
         domain_key,
     )
     .map_err(|e| SettlementTxError::Refused(e.to_string()))
+}
+
+/// The blocks `intent` stood suspended at `block`: its domain was frozen, no
+/// `Fulfill` could pass, and the solver must neither be punished for them nor
+/// lose the price of a call it had already made.
+fn suspended_blocks(state: &AccountState, intent: &AppBindingIntent, block: u64) -> u64 {
+    let settlement = &state.settlement;
+    let running = settlement
+        .app_binding
+        .get(&intent.app_binding_id)
+        .and_then(|app| {
+            settlement
+                .relayer_policy
+                .frozen_domains
+                .get(&app.domain_key)
+        })
+        .map_or(0, |&since| block.saturating_sub(since));
+    intent.suspended_blocks.saturating_add(running)
+}
+
+/// The deadline of an open intent, carried by the blocks it was suspended for
+/// up to [`MAX_FREEZE_GRACE_BLOCKS`], as a relayer intent's is.
+fn effective_deadline(state: &AccountState, intent: &AppBindingIntent, block: u64) -> u64 {
+    intent
+        .deadline_block
+        .saturating_add(suspended_blocks(state, intent, block).min(MAX_FREEZE_GRACE_BLOCKS))
+}
+
+/// [`effective_deadline`] of the intent filed under `intent_id`.
+fn standing_deadline(
+    state: &AccountState,
+    intent_id: &[u8; 32],
+    block: u64,
+) -> Result<u64, SettlementTxError> {
+    let intent = state
+        .settlement
+        .app_binding
+        .intents
+        .get(intent_id)
+        .ok_or_else(|| refused("AppBinding intent not found"))?;
+    Ok(effective_deadline(state, intent, block))
+}
+
+/// Book the freeze that ends now on every open intent of `domain_key`. Called
+/// before the relayer registry forgets when the freeze began.
+pub(crate) fn credit_suspension(state: &mut AccountState, domain_key: u32) {
+    let settlement = &mut state.settlement;
+    let Some(&since) = settlement.relayer_policy.frozen_domains.get(&domain_key) else {
+        return;
+    };
+    let blocks = state.current_block_height.saturating_sub(since);
+    let registry: &mut AppBindingRegistry = &mut settlement.app_binding;
+    let apps = &registry.apps;
+    for intent in registry.intents.values_mut() {
+        if apps
+            .get(&intent.app_binding_id)
+            .is_some_and(|app| app.domain_key == domain_key)
+        {
+            intent.suspended_blocks = intent.suspended_blocks.saturating_add(blocks);
+        }
+    }
 }
 
 /// Retire one intent that is past its deadline: drop the row, settle the
@@ -1606,28 +1747,22 @@ fn settle_expired_intent(
     // Bidding alone is not a promise to execute: only the solver actually
     // awarded the work held it open.
     if let Some(solver) = intent.awarded_solver {
-        // `Fulfill` refuses an application whose domain is not Active, so a
-        // solver awarded that work could not deliver it. A liveness fault
-        // belongs to the solver only while the domain still lets it act; the
-        // refund must not burn the bond of a solver that was never able to
-        // fulfil. An intent with its own executor snapshot can be fulfilled
-        // whatever the live pointer now says.
-        let domain_deliverable = state
-            .settlement
+        // A liveness fault belongs to the solver only while `Fulfill` would
+        // still take its work, so the same doors are asked here: the domain
+        // serves, no certificate refutes it and its Sentry circuit is clear.
+        // The refund must not burn the bond of a solver the hub itself kept
+        // from delivering. An intent with its own executor snapshot can be
+        // fulfilled whatever the live pointer now says.
+        let settlement = &state.settlement;
+        let domain_deliverable = settlement
             .app_binding
             .get(&intent.app_binding_id)
             .is_some_and(|app| {
-                state
-                    .settlement
-                    .domains
-                    .get(app.domain_key)
-                    .is_some_and(crate::domain::types::ConsensusDomain::is_active)
-                    && (!intent.executor.is_empty()
-                        || state
-                            .settlement
-                            .app_binding
-                            .executors
-                            .contains_key(&app.domain_key))
+                let domain = app.domain_key;
+                (!intent.executor.is_empty()
+                    || settlement.app_binding.executors.contains_key(&domain))
+                    && ensure_serving_origin(state, domain).is_ok()
+                    && gate_app_binding_value(state, state.current_block_height, domain).is_ok()
             });
         // `slash_role_only` refuses a registration that is already `Slashed`
         // or `SlashedUnbonding`, so gating on `is_slashable()` (which accepts
@@ -1650,7 +1785,11 @@ fn settle_expired_intent(
                             | crate::registry::permissionless::MemberStatus::Unbonding { .. }
                     )
             });
-        if domain_deliverable && slashable {
+        // Past the longest grace the solver lost more blocks to the freeze than
+        // its deadline gave back.
+        let stranded =
+            suspended_blocks(state, intent, state.current_block_height) > MAX_FREEZE_GRACE_BLOCKS;
+        if domain_deliverable && slashable && !stranded {
             let ratio = state.registry.params().liveness_slash_ratio_fixed;
             // Same rule as `RelayerIntentTx::Expire`: the escrow refund is not
             // welded to the penalty. `is_slashable()` accepts
@@ -1700,7 +1839,7 @@ pub(crate) fn sweep_expired_intents(
         .app_binding
         .intents
         .values()
-        .filter(|intent| block > intent.deadline_block)
+        .filter(|intent| block > effective_deadline(state, intent, block))
         .cloned()
         .collect();
     // Preflight *all* credits together. A single owner may have several
@@ -1741,7 +1880,7 @@ mod tests {
 
     fn state_with_domain(operator: Address) -> AccountState {
         let mut state = AccountState::new();
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             DOMAIN,
             crate::domain::ConsensusKind::PoA,
             45262,
@@ -2334,6 +2473,33 @@ mod tests {
         )
         .unwrap();
         let intent_id = *state.settlement.app_binding.intents.keys().next().unwrap();
+
+        // A payment comes back when its intent expires, so filling the
+        // registry is free unless a crowded one asks for more of it.
+        let mut crowded = state.clone();
+        let row = crowded.settlement.app_binding.intents[&intent_id].clone();
+        for n in 1..u64::try_from(MAX_APP_BINDING_OPEN_INTENTS / 2).unwrap() {
+            let mut other = row.clone();
+            other.owner = Address::from([0x09; 32]);
+            other.intent_id = hash_fields_bytes(&[b"crowd", &n.to_le_bytes()]);
+            let intents = &mut crowded.settlement.app_binding.intents;
+            intents.insert(other.intent_id, other);
+        }
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+        crowded.add_balance(&user, floor);
+        let ask = |max_payment| BindingTx::OpenIntent {
+            app_binding_id: id,
+            call_hash: [0x23; 32],
+            value: 0,
+            max_payment,
+            solver_fee_cap: 100,
+            service_price: 0,
+            origin_beneficiary: vec![0x33; 20],
+            deadline_block: 600,
+        };
+        let dust = execute_app_binding_tx(&mut crowded, &ctx(user), &ask(floor - 1)).unwrap_err();
+        assert!(dust.to_string().contains("crowded"), "{dust}");
+        execute_app_binding_tx(&mut crowded, &ctx(user), &ask(floor)).unwrap();
         execute_app_binding_tx(
             &mut state,
             &ctx(solver),
@@ -2411,6 +2577,16 @@ mod tests {
             .intents
             .contains_key(&intent_id));
         state.get_or_create(&user).balance = before;
+
+        // `Fulfill` refuses under a halted circuit, so the solver could not
+        // have delivered and keeps its bond.
+        let mut halted = state.clone();
+        crate::settlement::finality_gate::halt_sentry_circuit(&mut halted, DOMAIN);
+        execute_app_binding_tx(&mut halted, &ctx(user), &refund).unwrap();
+        assert_eq!(halted.get_balance(&user), before + 1_000);
+        let role = crate::registry::role::roles::RELAYER;
+        assert_eq!(halted.registry.get(&solver, role).unwrap().stake, bond);
+
         execute_app_binding_tx(&mut state, &ctx(user), &refund).unwrap();
         assert_eq!(state.get_balance(&user), before + 1_000);
         let stake = state
@@ -2487,8 +2663,8 @@ mod tests {
         assert_eq!(application_fee_recipient(&state, &pay(user)), None);
     }
 
-    /// Cross-language known answers: contracts/test/Parity.t.sol pins the
-    /// same values for `app_bindingExecutor` and `Budlumapp_bindingClaim`.
+    /// Cross-language known answers: contracts/test/AppBinding.t.sol pins the
+    /// same values for `AppBindingExecutor` and `BudlumAppBindingClaimer`.
     #[test]
     fn event_payload_hashes_match_the_solidity_known_answers() {
         let intent = AppBindingIntent {
@@ -2508,6 +2684,7 @@ mod tests {
             // emitter may prove the call, while the payload hash the origin
             // chain signs stays the cross-language known answer asserted below.
             executor: Vec::new(),
+            suspended_blocks: 0,
         };
         assert_eq!(
             hex::encode(fulfilled_payload_hash(
@@ -2520,6 +2697,114 @@ mod tests {
         assert_eq!(
             hex::encode(claim_payload_hash([0x66; 32], Address::from([0x77; 32]))),
             "df19fce601b54d83b5233db52f5c9d767af6e434f4839e9382aeae049349d7c1"
+        );
+    }
+
+    /// Cross-language known answers of a payment proof. `BudlumPaymentReceiver`
+    /// (contracts/app_binding) rebuilds the payment leaf, the checkpoint header
+    /// and the state root this chain commits to, and contracts/test/AppBinding.t.sol
+    /// pins these values for it. A header that changes here changes there, or
+    /// no payment can be proven to a contract.
+    /// A payment cut into parts under the bar waits for what the whole waits
+    /// for, until an echo covers the parts in front.
+    #[test]
+    fn parts_of_a_payment_are_released_together() {
+        use crate::consensus::universal_finality::co_finality::HIGH_VALUE_RELEASE_ATOMS as BAR;
+        use crate::consensus::universal_finality::GatedAction;
+        let payment = |id: u8, app: u8, amount: u64, paid_at_block: u64| AppBindingPayment {
+            payment_id: [id; 32],
+            app_binding_id: [app; 32],
+            payer: Address::from([id; 32]),
+            recipient: Address::from([9; 32]),
+            amount,
+            origin_recipient: Vec::new(),
+            memo_hash: [0; 32],
+            paid_at_block,
+            target_chain_id: 0,
+            target_receiver: Vec::new(),
+        };
+        let window = [
+            payment(1, 1, BAR - 1, 10),
+            payment(2, 1, 1, 12),
+            payment(3, 2, BAR - 1, 12),
+        ];
+        let high = |at: usize, echoed| {
+            GatedAction::release_of(released_together(&window, &window[at], echoed))
+                == GatedAction::BridgeRelease { high_value: true }
+        };
+        assert!(high(0, 0) && high(1, 0));
+        // Another application's payment is another release.
+        assert!(!high(2, 0));
+        // An echo over block 10 leaves the second part alone.
+        assert!(!high(1, 10));
+        assert_eq!(released_together(&window, &window[1], 10), 1);
+    }
+
+    #[test]
+    fn a_payment_proof_hashes_as_the_receiver_contract_does() {
+        let payment = AppBindingPayment {
+            payment_id: [0x11; 32],
+            app_binding_id: [0x22; 32],
+            payer: Address::from([0x33; 32]),
+            recipient: Address::from([0x44; 32]),
+            amount: 500,
+            origin_recipient: vec![0xde, 0xad, 0xbe, 0xef],
+            memo_hash: [0x55; 32],
+            paid_at_block: 123,
+            target_chain_id: 1,
+            target_receiver: vec![0x11; 20],
+        };
+        assert_eq!(
+            hex::encode(payment.leaf_hash()),
+            "510b31874ed3e3e1a879168ea6bffc8269ae75d7c30c3c4158001878b45abfd9"
+        );
+        // Every field holds another value, so a swapped pair shows.
+        let header = crate::consensus::global_block::GlobalBlockHeader {
+            version: crate::consensus::global_block::GLOBAL_HEADER_VERSION,
+            global_height: 17,
+            previous_global_hash: [1; 32],
+            chain_id: 45_261,
+            timestamp_ms: 123_456,
+            domain_registry_root: [2; 32],
+            domain_commitment_root: [3; 32],
+            message_root: [4; 32],
+            bridge_state_root: [5; 32],
+            replay_nonce_root: [6; 32],
+            proposer: Some(Address::from([7; 32])),
+            settlement_finality_root: [8; 32],
+            ai_root: None,
+            identity_root: Some([9; 32]),
+            checkpoint_height: 85,
+            external_intake_root: None,
+            app_binding_root: Some([10; 32]),
+            delegation_root: None,
+            object_layer_root: Some([11; 32]),
+            proof_root: Some([12; 32]),
+            proven_height: 75,
+            ulp_domains_root: Some([13; 32]),
+            finality_certificate_root: Some([14; 32]),
+            bud_root: [15; 32],
+            module_tree_root: [16; 32],
+            ldf_root: [17; 32],
+            prev_ldf_root: [18; 32],
+            final_height: 80,
+            finality_policy_id: 1,
+            lane_set_roots: crate::consensus::global_block::LaneSetRoots {
+                lane_a: [19; 32],
+                lane_b: [20; 32],
+            },
+            deep_lock_digest: [21; 32],
+            echo_root: [22; 32],
+            sidecar_hash: [23; 32],
+        };
+        let summary = header.calculate_hash_bytes();
+        assert_eq!(
+            hex::encode(summary),
+            "fd045c49dc2ebe1bdea3e639fe093a67d91ca7c4f01792820ea24f2f6bdf815b"
+        );
+        assert_eq!(
+            hex::encode(AccountState::root_from_opening(&[24; 32], &summary)),
+            "1241807d2709250ebc12874b17d0a56c33c376929054ee3d1befc3472092880e"
         );
     }
 
@@ -3314,6 +3599,164 @@ mod tests {
             Some(solver)
         );
     }
+    /// A freeze carries the deadline: the solver whose domain was closed for
+    /// most of its window delivers after the thaw, is not slashed before the
+    /// carried deadline, and is slashed once that passed without a delivery.
+    #[test]
+    fn a_freeze_carries_the_deadline_of_an_awarded_intent() {
+        let operator = Address::from([0x01; 32]);
+        let user = Address::from([0x03; 32]);
+        let solver = Address::from([0x04; 32]);
+        let role = crate::registry::role::roles::RELAYER;
+        let mut state = state_with_domain(operator);
+        state.add_balance(&user, 10_000);
+        state.add_balance(&solver, 10_000);
+        let stake = state.registry.params().min_stake;
+        state.registry.register(solver, role, stake, 0).unwrap();
+        let origin_app = vec![0xAB; 20];
+        let id = calc_binding_id(DOMAIN, &origin_app);
+        let executor = vec![0xCD; 20];
+        for (sender, tx) in [
+            (
+                user,
+                BindingTx::Register {
+                    domain_key: DOMAIN,
+                    origin_app: origin_app.clone(),
+                    manifest_hash: [0x11; 32],
+                },
+            ),
+            (
+                operator,
+                BindingTx::SetExecutor {
+                    domain_key: DOMAIN,
+                    executor: executor.clone(),
+                },
+            ),
+        ] {
+            run_binding_tx(&mut state, &ctx(sender), &tx).unwrap();
+        }
+        for call in [[0x91; 32], [0x92; 32]] {
+            let open = BindingTx::OpenIntent {
+                app_binding_id: id,
+                call_hash: call,
+                value: 0,
+                max_payment: 1_000,
+                solver_fee_cap: 100,
+                service_price: 200,
+                origin_beneficiary: vec![0x33; 20],
+                deadline_block: 700,
+            };
+            run_binding_tx(&mut state, &ctx(user), &open).unwrap();
+        }
+        let intents: Vec<AppBindingIntent> = state
+            .settlement
+            .app_binding
+            .intents
+            .values()
+            .cloned()
+            .collect();
+        for intent in &intents {
+            let intent_id = intent.intent_id;
+            let bid = BindingTx::Bid {
+                intent_id,
+                cost: 100,
+                fee: 50,
+            };
+            run_binding_tx(&mut state, &ctx(solver), &bid).unwrap();
+            let award = BindingTx::Award { intent_id, solver };
+            run_binding_tx(&mut state, &ctx(user), &award).unwrap();
+        }
+
+        // Frozen from block 50 to block 690: 640 blocks of the window.
+        state.current_block_height = 50;
+        crate::settlement::domains::freeze_domain(&mut state, DOMAIN, "test".into());
+        state.current_block_height = 690;
+        state
+            .settlement
+            .domains
+            .set_status(DOMAIN, crate::domain::DomainStatus::Active)
+            .unwrap();
+        credit_suspension(&mut state, DOMAIN);
+        state
+            .settlement
+            .relayer_policy
+            .record_domain_unfreeze(DOMAIN, 690);
+
+        state.current_block_height = 1_340;
+        sweep_expired_intents(&mut state, 1_340).unwrap();
+        assert_eq!(state.settlement.app_binding.intents.len(), 2);
+        let refund = BindingTx::Refund {
+            intent_id: intents[0].intent_id,
+        };
+        let early = run_binding_tx(&mut state, &ctx(user), &refund).unwrap_err();
+        assert!(early.to_string().contains("not expired"), "{early}");
+
+        let paid_before = state.get_balance(&solver);
+        let fulfilled = message(
+            origin_emitter(&executor),
+            solver,
+            fulfilled_payload_hash(&intents[0], &origin_app, solver),
+            FULFILLED_KIND,
+            intents[0].intent_id,
+        );
+        let evidence = anchored(&mut state, fulfilled);
+        let fulfill = BindingTx::Fulfill {
+            intent_id: intents[0].intent_id,
+            evidence,
+        };
+        run_binding_tx(&mut state, &ctx(solver), &fulfill).unwrap();
+        assert_eq!(state.get_balance(&solver), paid_before + 150);
+        assert_eq!(state.registry.get(&solver, role).unwrap().stake, stake);
+
+        state.current_block_height = 1_341;
+        sweep_expired_intents(&mut state, 1_341).unwrap();
+        assert!(state.settlement.app_binding.intents.is_empty());
+        assert!(state.registry.get(&solver, role).unwrap().stake < stake);
+    }
+
+    /// A domain that never thaws holds neither the escrow nor the bond.
+    #[test]
+    fn an_intent_on_a_domain_that_never_thaws_is_refunded() {
+        let user = Address::from([0x03; 32]);
+        let mut state = state_with_domain(Address::from([0x01; 32]));
+        state.add_balance(&user, 10_000);
+        let origin_app = vec![0xAB; 20];
+        let register = BindingTx::Register {
+            domain_key: DOMAIN,
+            origin_app: origin_app.clone(),
+            manifest_hash: [0x11; 32],
+        };
+        run_binding_tx(&mut state, &ctx(user), &register).unwrap();
+        state
+            .settlement
+            .app_binding
+            .executors
+            .insert(DOMAIN, vec![0xCD; 20]);
+        let open = BindingTx::OpenIntent {
+            app_binding_id: calc_binding_id(DOMAIN, &origin_app),
+            call_hash: [0x91; 32],
+            value: 0,
+            max_payment: 1_000,
+            solver_fee_cap: 100,
+            service_price: 200,
+            origin_beneficiary: vec![0x33; 20],
+            deadline_block: 700,
+        };
+        run_binding_tx(&mut state, &ctx(user), &open).unwrap();
+        let before = state.get_balance(&user);
+        state.current_block_height = 50;
+        crate::settlement::domains::freeze_domain(&mut state, DOMAIN, "test".into());
+
+        let last = 700 + MAX_FREEZE_GRACE_BLOCKS;
+        state.current_block_height = last;
+        sweep_expired_intents(&mut state, last).unwrap();
+        assert_eq!(state.settlement.app_binding.intents.len(), 1);
+        state.current_block_height = last + 1;
+        sweep_expired_intents(&mut state, last + 1).unwrap();
+        assert!(state.settlement.app_binding.intents.is_empty());
+        assert_eq!(state.get_balance(&user), before + 1_000);
+    }
+
     #[test]
     fn sweep_expired_intents_does_not_abort_when_awarded_solver_is_slashed_unbonding() {
         // The block-end sweep aborted the whole block
@@ -3666,7 +4109,7 @@ mod tests {
         // A permissionless PoW domain outside the canonical chain set must be
         // refused as an AppBinding origin so self-mined PoW roots cannot claim apps.
         let pow_domain_id = 42u32;
-        let mut pow_domain = crate::domain::plugin::default_domain(
+        let mut pow_domain = crate::domain::default_domain(
             pow_domain_id,
             crate::domain::ConsensusKind::PoW,
             45262,
@@ -3694,7 +4137,7 @@ mod tests {
         // Likewise, a permissionlessly registered PoA domain without an
         // onboarded PoA admin must be refused as an AppBinding trust anchor.
         let rogue_poa_id = 43u32;
-        let mut rogue_poa = crate::domain::plugin::default_domain(
+        let mut rogue_poa = crate::domain::default_domain(
             rogue_poa_id,
             crate::domain::ConsensusKind::PoA,
             45262,
@@ -3793,10 +4236,6 @@ mod tests {
 
     #[test]
     fn claim_by_signature_refuses_while_the_domain_sentry_is_escalated() {
-        use crate::cross_domain::external::sentry::{
-            ConsensusSentry, DomainQuantumPosture, SentryCircuitState, SentryDomainPolicy,
-            SentryObservation, DEFAULT_MAX_RESTAKE_SHARE_PPM,
-        };
         const SIGNATURE: &str = "d988638ac25e6650eb787f5ccc329eecc9af09d0848904c3f88948628ac3afe335e456596a9c5234d20371a472d961555aeb9768a78961699233975f3e6998511c";
         let operator = Address::from([0x01; 32]);
         let registrant = Address::from([0x02; 32]);
@@ -3822,42 +4261,7 @@ mod tests {
             signature: hex::decode(SIGNATURE).unwrap(),
         };
 
-        // Halt the domain's circuit: a stall past its bound.
-        let key = ConsensusSentry::domain_key_for_id(DOMAIN);
-        let sentry = &mut state.bridge_state.consensus_sentry;
-        if sentry.domain(&key).is_none() {
-            sentry
-                .register_domain(
-                    key.clone(),
-                    SentryDomainPolicy {
-                        consensus_family: "test-domain".into(),
-                        quantum_posture: DomainQuantumPosture::ClassicalOnly,
-                        max_finality_stall_secs: 60,
-                        min_trusting_window_secs: 30,
-                        max_reorg_blocks: 0,
-                        max_consecutive_proof_failures: 2,
-                        max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
-                        recovery_cooldown_secs: 300,
-                    },
-                )
-                .expect("register sentry domain");
-        }
-        sentry
-            .observe(&SentryObservation {
-                domain_id: key.clone(),
-                height: 100,
-                state_root: [0x22; 32],
-                observed_at_secs: 1_000,
-                remaining_trust_window_secs: Some(600),
-                restake_share_ppm: 100_000,
-            })
-            .expect("initial observation");
-        sentry.check_liveness(1_000 + 3_600 * 24);
-        assert_ne!(
-            sentry.domain(&key).expect("watched").circuit,
-            SentryCircuitState::Open
-        );
-
+        crate::settlement::finality_gate::halt_sentry_circuit(&mut state, DOMAIN);
         let err = execute_app_binding_tx(&mut state, &ctx(registrant), &claim).unwrap_err();
         assert!(err.to_string().contains("sentry"), "got: {err}");
         assert!(state

@@ -48,7 +48,7 @@ use super::repair::verify_repaired_symbol;
 use super::symbol_protocol::SymbolPeerLimiter;
 use super::tx::BudTx;
 use super::upload::UploadSessionManager;
-use super::view::{fallback_decode_public, NetworkSymbolSource, PaidViewReceipt};
+use super::view::{fallback_decode_public, NetworkSymbolSource, PaidViewReceipt, ViewBudError};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -125,10 +125,16 @@ fn parse_hex_bytes(val: Option<&Value>, field: &str) -> Result<Vec<u8>, String> 
 ///
 /// The upload door used to pass `[0u8; 16]` for every caller, so the cap the
 /// manager keeps per client was really one global cap: `MAX_CONCURRENT_SESSIONS_PER_IP`
-/// uploads, from anybody, and the next honest uploader was refused. A caller
-/// that states its address now gets its own bucket; a caller that does not is
+/// uploads, from anybody, and the next honest uploader was refused. A request
+/// that carries an address gets that address's bucket; one that does not is
 /// bucketed by its own account, which keeps one account from spending another
 /// account's allowance and cannot be shared by a crowd.
+///
+/// The public RPC writes `client_ip` itself, from the address it resolved for
+/// the connection, and drops whatever the caller put there
+/// (`upload_request_with_caller_ip` in `src/rpc/server.rs`). Read from the
+/// caller, the field let one client name a new address on every call and
+/// take every session the gateway has.
 fn upload_client_bucket(params: &Value, account: &Address) -> Result<[u8; 16], String> {
     if let Some(raw) = params.get("client_ip").and_then(Value::as_str) {
         let text = raw.trim();
@@ -137,8 +143,10 @@ fn upload_client_bucket(params: &Value, account: &Address) -> Result<[u8; 16], S
             .or_else(|_| text.parse::<std::net::SocketAddr>().map(|addr| addr.ip()))
             .map_err(|_| String::from("invalid `client_ip`"))?;
         // An IPv4 caller is bucketed by its IPv4-mapped IPv6 form, so both
-        // families land in one 16-byte key without a partial copy.
-        return Ok(match parsed {
+        // families land in one 16-byte key without a partial copy. An IPv6
+        // caller is bucketed by its /64: one host is handed the whole of it,
+        // and a session under each of its addresses would fill the gateway.
+        return Ok(match crate::rpc::server::rate_limit_bucket_key(parsed) {
             std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
             std::net::IpAddr::V6(v6) => v6.octets(),
         });
@@ -328,7 +336,11 @@ impl BudRpcService {
             }
             "bud_storageUploadStatus" => {
                 let object: ObjectKey = parse_hex32(params.get("object"), "object")?;
-                Ok(self.delivery.status(&object, registry))
+                let account: Option<Address> = match params.get("account") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(parse_hex32(params.get("account"), "account")?),
+                };
+                Ok(self.delivery.status(&object, account.as_ref(), registry))
             }
             "bud_storageGetObject" => {
                 let key: ObjectKey = parse_hex32(params.get("object"), "object")?;
@@ -875,8 +887,18 @@ impl BudRpcService {
         if !registry.verify_paid_view_at(&receipt, effective_epoch) {
             return Err(String::from("paid view receipt expired or unpaid"));
         }
-        let content = fallback_decode_public(registry, &object, &receipt, network)
-            .map_err(|e| format!("{e:?}"))?;
+        let content = match fallback_decode_public(registry, &object, &receipt, network) {
+            Ok(content) => content,
+            Err(e) => {
+                // The node did the whole decode and the object can never
+                // open: a receipt that stayed good would buy that work again
+                // without end.
+                if matches!(e, ViewBudError::InconsistentCoding(_)) {
+                    self.consumed_paid_views.insert(receipt_id);
+                }
+                return Err(format!("{e:?}"));
+            }
+        };
         self.consumed_paid_views.insert(receipt_id);
         let _ = self.tiers.record_access(object, false, now_sec);
         Ok((object, content))
@@ -951,7 +973,7 @@ impl BudRpcService {
                 .ids_over_object(&crate::core::address::Address(owner), &object)
                 .into_iter()
                 .map(|id| {
-                    let bud_nft = crate::socialfi::nft_folders::derive_bud_nft_id(id);
+                    let bud_nft = crate::socialfi::derive_bud_nft_id(id);
                     json!({
                         "socialfi_id": id,
                         "nft_id": hex::encode(bud_nft),
@@ -977,10 +999,7 @@ impl BudRpcService {
                 let id = n
                     .as_u64()
                     .ok_or_else(|| String::from("invalid `nft`: not a u64"))?;
-                (
-                    crate::socialfi::nft_folders::derive_bud_nft_id(id),
-                    Some(id),
-                )
+                (crate::socialfi::derive_bud_nft_id(id), Some(id))
             }
             Value::String(text) if text.starts_with("0x") || text.len() == 64 => {
                 (parse_hex32(Some(raw), "nft")?, None)
@@ -989,10 +1008,7 @@ impl BudRpcService {
                 let id = text
                     .parse::<u64>()
                     .map_err(|e| format!("invalid `nft` (a u64 or 32-byte hex): {e}"))?;
-                (
-                    crate::socialfi::nft_folders::derive_bud_nft_id(id),
-                    Some(id),
-                )
+                (crate::socialfi::derive_bud_nft_id(id), Some(id))
             }
             _ => return Err(String::from("invalid `nft`: a number or a string")),
         };
@@ -1077,8 +1093,13 @@ impl BudRpcService {
                     .ok_or_else(|| String::from("unknown object"))?;
                 let cref = ContentRef::new(entry.record.content_id, object, None)
                     .map_err(|e| format!("{e:?}"))?;
-                let bundle = BudContentGateway::fetch_symbol_bundle(registry, &cref, network)
-                    .map_err(|e| format!("{e:?}"))?;
+                let bundle = BudContentGateway::fetch_symbol_bundle(
+                    registry,
+                    &cref,
+                    network,
+                    super::content_gateway::MAX_GATEWAY_CONTENT_BYTES as u64,
+                )
+                .map_err(|e| format!("{e:?}"))?;
                 Ok(json!({
                     "object": hex::encode(bundle.record.commitment),
                     "symbol_count": bundle.symbols.len(),
@@ -1228,6 +1249,16 @@ mod upload_delivery_tests {
         )
     }
 
+    /// One IPv6 host holds a whole /64: its addresses are one uploader.
+    #[test]
+    fn an_ipv6_host_is_one_uploader() {
+        let bucket = |ip: &str| upload_client_bucket(&json!({ "client_ip": ip }), &[2; 32]);
+        assert_eq!(bucket("2001:db8:1:2::1"), bucket("2001:db8:1:2:ffff::9"));
+        assert_ne!(bucket("2001:db8:1:2::1"), bucket("2001:db8:1:3::1"));
+        assert_eq!(bucket("::ffff:192.0.2.1"), bucket("192.0.2.1"));
+        assert_ne!(bucket("192.0.2.1"), bucket("192.0.2.2"));
+    }
+
     #[test]
     fn upload_finish_queues_a_new_object_until_its_registration() {
         let mut service = BudRpcService::default();
@@ -1266,6 +1297,89 @@ mod upload_delivery_tests {
         let reply = upload_from_rpc(&mut BudRpcService::default(), &registry, content).unwrap();
         assert_eq!(reply["deduplicated_existing"], hex::encode(key));
         assert_eq!(reply["object_commitment"], hex::encode(key));
+    }
+
+    /// A receipt pays one decode. For an object no symbols can open the node
+    /// decodes and refuses, and the receipt was good again for the next call.
+    #[test]
+    fn a_receipt_for_an_object_that_never_opens_is_spent_by_the_decode() {
+        use super::super::custody::{segments_root, symbol_leaf, symbol_root};
+        use super::super::view::MIN_PAID_VIEW_FEE_ATOMS;
+
+        struct Bad(Vec<Symbol>, [u8; 32]);
+        impl NetworkSymbolSource for Bad {
+            fn proven(&self) -> bool {
+                true
+            }
+            fn fetch_holder_symbols(
+                &self,
+                _: &Address,
+                _: &ObjectKey,
+                _: u64,
+                first: u32,
+                count: u32,
+            ) -> Vec<Symbol> {
+                let range = first..first.saturating_add(count);
+                let kept = self.0.iter().filter(|s| range.contains(&s.esi));
+                kept.cloned().collect()
+            }
+            fn fetch_segment_path(
+                &self,
+                _: &Address,
+                _: &ObjectKey,
+                _: u64,
+            ) -> Option<([u8; 32], Vec<super::super::custody::PathStep>)> {
+                Some((self.1, Vec::new()))
+            }
+        }
+        let mut up = prepare_public_upload(
+            &b"content behind a false commitment".repeat(4),
+            &Profile::P0,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&Profile::P0),
+        )
+        .unwrap();
+        up.segments[0].last_mut().unwrap().data[0] ^= 1;
+        let leaves: Vec<_> = up.segments[0]
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        let root = symbol_root(&leaves);
+        up.record.segments_root = segments_root(&[root]);
+        let key = up.record.commitment;
+        let mut registry = BudRegistry::with_full_custodians(4);
+        registry
+            .register_placed([1; 32], up.record, 0, 1_000)
+            .unwrap();
+        let (payer, receipt_id) = ([2u8; 32], [0xD7; 32]);
+        registry
+            .record_paid_view(payer, key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 1)
+            .unwrap();
+        let mut rpc = BudRpcService::default();
+        let mut call = |net: &Bad| {
+            rpc.handle(
+                "bud_storageGetContent",
+                &json!({
+                    "payer": hex::encode(payer),
+                    "object": hex::encode(key),
+                    "receipt_id": hex::encode(receipt_id),
+                    "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS,
+                    "current_epoch": 1,
+                }),
+                &registry,
+                net,
+                10,
+            )
+            .unwrap_err()
+        };
+        // Too few symbols: the reader keeps the receipt.
+        let few = Bad(up.segments[0][..1].to_vec(), root);
+        for _ in 0..2 {
+            assert!(call(&few).contains("InsufficientNetworkSymbols"));
+        }
+        let all = Bad(up.segments[0].clone(), root);
+        assert!(call(&all).contains("InconsistentCoding"));
+        assert!(call(&all).contains("already consumed"));
     }
 
     #[test]

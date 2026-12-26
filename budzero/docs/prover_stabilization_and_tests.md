@@ -1,10 +1,10 @@
 # Prover stabilization and tests
 
-This chapter is not a generic "let us write a ZKVM from scratch" text. It describes making the real prover code in the BudZKVM repository compatible with Plonky3 0.5.2, testable, and improvable step by step. The aim is that a reader looking at the `bud-proof` module can see which file carries which mathematical responsibility, and knows where to start when a new failure appears.
+This chapter is not a generic "let us write a ZKVM from scratch" text. It describes making the real prover code in the BudZKVM repository compatible with Plonky3 0.8.0, testable, and improvable step by step. The aim is that a reader looking at the `bud-proof` module can see which file carries which mathematical responsibility, and knows where to start when a new failure appears.
 
 Three things are held together here:
 
-1. The Plonky3 0.5.2 type system and configuration boundaries.
+1. The Plonky3 0.8.0 type system and configuration boundaries.
 2. The two-phase trace structure: main trace and auxiliary trace.
 3. The prover adapter, serde, and the test strategy.
 
@@ -38,7 +38,7 @@ This split matters. `plonky3_air.rs` says what the VM proves. The files under `b
 
 ## Type system and configuration
 
-When working with Plonky3 0.5.2 the most critical concern is defining the generic types in one place and consistently. If the `Val<SC>`, `Challenge`, `Domain`, `Pcs` and `Challenger` bounds are set up differently in different files, the Rust compiler produces very long type inference errors.
+When working with Plonky3 0.8.0 the most critical concern is defining the generic types in one place and consistently. If the `Val<SC>`, `Challenge`, `Domain`, `Pcs` and `Challenger` bounds are set up differently in different files, the Rust compiler produces very long type inference errors.
 
 That is why `bud_stark/config.rs` is made the central file in BudZKVM. Its goals are:
 

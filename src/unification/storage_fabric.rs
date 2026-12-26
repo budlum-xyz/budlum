@@ -21,13 +21,13 @@ use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum URI length accepted by [`UniversalContentUri::parse`].
-pub const MAX_CONTENT_URI_LEN: usize = 512;
+const MAX_CONTENT_URI_LEN: usize = 512;
 
 /// Maximum storage replicas tracked per unified content object.
-pub const MAX_REPLICAS_PER_OBJECT: usize = 16;
+const MAX_REPLICAS_PER_OBJECT: usize = 16;
 
 /// Maximum unified objects tracked in one in-memory fabric snapshot.
-pub const MAX_FABRIC_OBJECTS: usize = 4_096;
+const MAX_FABRIC_OBJECTS: usize = 4_096;
 
 /// Maximum BNS `.bud` domain bindings tracked in one in-memory fabric snapshot.
 const MAX_BNS_BINDINGS: usize = 4_096;
@@ -65,7 +65,7 @@ impl StorageNetworkKind {
     /// Canonical domain id in [`crate::unification::UniversalDomainCatalog`]
     /// when a built-in preset exists.
     #[must_use]
-    pub const fn default_domain_id(self) -> DomainId {
+    pub(crate) const fn default_domain_id(self) -> DomainId {
         match self {
             Self::Bud => 14,
             Self::Ipfs => 15,
@@ -296,7 +296,7 @@ impl UnifiedContentRecord {
     /// Cryptographically verifies that `candidate` bytes match BOTH `SHA3-256`
     /// and `SHA-256` commitments and exact byte length.
     #[must_use]
-    pub fn verify_bytes(&self, candidate: &[u8]) -> bool {
+    pub(crate) fn verify_bytes(&self, candidate: &[u8]) -> bool {
         if u64::try_from(candidate.len()).ok() != Some(self.byte_len) {
             return false;
         }
@@ -764,7 +764,7 @@ impl UnifiedStorageFabric {
 
 /// Domain separation tag binding an external storage network's finalized state
 /// or transaction commitment to a Budlum content object and native locator.
-pub const STORAGE_DOMAIN_COMMITMENT_TAG: &[u8] = b"BDLM_STORAGE_DOMAIN_LEAF_V1";
+pub(crate) const STORAGE_DOMAIN_COMMITMENT_TAG: &[u8] = b"BDLM_STORAGE_DOMAIN_LEAF_V1";
 
 /// Network-specific cryptographic proof backing a [`StorageReplica`] so external
 /// decentralized storage claims are verified against each network's own rule
@@ -795,11 +795,8 @@ pub enum StorageReplicaProof {
 
 /// Compute the deterministic commitment leaf for a storage replica anchored on
 /// an external domain (`Arweave`, `Filecoin`, `Walrus`, `Swarm`, `Sia`).
-///
-/// Convenience: shared by external storage relayers and verifiers anchoring
-/// storage commitments into finalized domain state roots.
 #[must_use]
-pub fn storage_domain_commitment_leaf(
+pub(crate) fn storage_domain_commitment_leaf(
     network: StorageNetworkKind,
     domain_id: DomainId,
     sha3_256_digest: &Hash32,
@@ -846,11 +843,8 @@ impl StorageNetworkKind {
     ///
     /// IPFS provides content-addressing without an on-chain persistence ledger,
     /// and Storj exposes no on-chain proof surface.
-    ///
-    /// Convenience: classifies storage networks by whether on-chain domain
-    /// Merkle inclusion proofs are structurally valid.
     #[must_use]
-    pub const fn supports_domain_state_proof(self) -> bool {
+    pub(crate) const fn supports_domain_state_proof(self) -> bool {
         matches!(
             self,
             Self::Arweave | Self::Filecoin | Self::Walrus | Self::Swarm | Self::Sia
@@ -864,6 +858,10 @@ impl UnifiedStorageFabric {
     /// honesty (callers cannot inflate declared strength above what the proof
     /// establishes), and attach the verified replica to the object.
     ///
+    /// `known_roots` holds the custody and finalized state roots the caller
+    /// has verified, each with its domain. A proof that names any other root
+    /// is refused: the root in it is the prover's word.
+    ///
     /// Convenience: upgrades external storage replica registration from caller
     /// assertion to proof-verified external-domain anchoring.
     ///
@@ -872,12 +870,13 @@ impl UnifiedStorageFabric {
     /// Returns [`StorageFabricError`] if `digest` is unknown, the replica URI
     /// or metadata is invalid, the proof fails cryptographic verification, the
     /// storage network does not support the claimed proof family, or the object
-    /// has reached [`MAX_REPLICAS_PER_OBJECT`].
+    /// has reached `MAX_REPLICAS_PER_OBJECT`.
     pub fn verify_and_attach_replica(
         &mut self,
         digest: &Hash32,
         replica: StorageReplica,
         proof: &StorageReplicaProof,
+        known_roots: &BTreeSet<(DomainId, Hash32)>,
     ) -> Result<Hash32, StorageFabricError> {
         let Some(record) = self.objects.get(digest) else {
             return Err(StorageFabricError::NotFound(hex::encode(digest)));
@@ -893,6 +892,23 @@ impl UnifiedStorageFabric {
                 "replica scheme `{}` disagrees with network `{expected_scheme}`",
                 parsed.scheme
             )));
+        }
+
+        if let StorageReplicaProof::BudCustody {
+            custody_merkle_root: root,
+            ..
+        }
+        | StorageReplicaProof::ExternalDomainMerkle {
+            finalized_state_root: root,
+            ..
+        } = proof
+        {
+            if !known_roots.contains(&(replica.domain_id, *root)) {
+                return Err(StorageFabricError::InvalidMetadata(format!(
+                    "the root in the proof is not a verified root of domain {}",
+                    replica.domain_id
+                )));
+            }
         }
 
         let proven_strength = match proof {
@@ -1328,6 +1344,7 @@ mod tests {
                     parity_shards: 2,
                     custody_merkle_root: [0xAB; 32],
                 },
+                &BTreeSet::from([(StorageNetworkKind::Bud.default_domain_id(), [0xAB; 32])]),
             )
             .expect("upgrade attested replica with BudCustody proof");
         assert_ne!(upgraded_hash, initial_hash);

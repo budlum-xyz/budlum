@@ -86,7 +86,7 @@ fn decode_lock_fields(
     })
 }
 
-/// Ceiling for one encoded block lock: the fixed fields and an LMS H10
+/// Ceiling for one encoded block lock: the fixed fields and an LMS H20
 /// signature, with room to spare.
 const MAX_BLOCK_LOCK_BYTES: usize = 16 * 1024;
 /// The most attestations (both lanes) of the LDF certificate a block
@@ -191,8 +191,10 @@ fn decode_tx_payload<T: serde::de::DeserializeOwned>(data: &[u8], what: &str) ->
         .map_err(|e| format!("Invalid {what} payload: {e}"))
 }
 
-/// The only transaction wire version this node encodes and accepts.
-const TX_WIRE_VERSION: u32 = 2;
+/// The only transaction wire version this node encodes and accepts. Version 3
+/// carries whole content ids, the message envelope and the private transfer
+/// bundle, and goes with a signing hash over the whole payload.
+const TX_WIRE_VERSION: u32 = 3;
 
 /// Ceiling for nested JSON blobs on the network wire. The bincode paths use
 /// the shared decoder above, which additionally bounds collection count hints.
@@ -370,7 +372,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                 pb::ProtoTransactionType::AiOfferData as i32,
                 Some(pb::proto_transaction::TypePayload::AiOfferData(
                     pb::ProtoAiOfferData {
-                        cid: cid.digest.to_vec(),
+                        cid: cid.canonical_bytes().to_vec(),
                         price: *price,
                     },
                 )),
@@ -395,7 +397,9 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         name: name.clone(),
                         category: convert_app_category_to_proto(category) as i32,
                         website_url: website_url.clone(),
-                        manifest_id: manifest_id.map(|m| m.digest.to_vec()).unwrap_or_default(),
+                        manifest_id: manifest_id
+                            .map(|m| m.canonical_bytes().to_vec())
+                            .unwrap_or_default(),
                     },
                 )),
             ),
@@ -628,7 +632,7 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         effort_tenths: u32::from(req.effort.tenths()),
                         perception: req.perception.clone().map(|p| pb::ProtoPerceptionRequest {
                             asset_id: p.asset_id.0.to_vec(),
-                            content_id: p.content_id.digest.to_vec(),
+                            content_id: p.content_id.canonical_bytes().to_vec(),
                             kind_tag: u32::from(p.kind.perception_tag()),
                             declared_units: p.declared_units,
                         }),
@@ -788,6 +792,11 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         authorization_sig: sub.authorization_sig.clone(),
                         public_digest: sub.public_digest.to_vec(),
                         nullifier_proofs: sub.nullifier_proofs.iter().map(|p| p.to_vec()).collect(),
+                        proof_bundle: sub
+                            .proof_bundle
+                            .as_ref()
+                            .map(|bundle| bincode_payload_or_log("private transfer bundle", bundle))
+                            .unwrap_or_default(),
                     },
                 )),
             ),
@@ -824,12 +833,19 @@ impl From<&Transaction> for pb::ProtoTransaction {
                                 sender: pi.sender,
                                 nonce: pi.nonce,
                                 block_height: pi.block_height,
+                                memory_words: pi.memory_words,
                                 gas_limit: pi.gas_limit,
                                 gas_used: pi.gas_used,
                                 exit_code: pi.exit_code,
                                 trace_len: pi.trace_len,
                                 event_digest: pi.event_digest.to_vec(),
                                 state_writes_digest: pi.state_writes_digest.to_vec(),
+                            }
+                        }),
+                        model_weights: proof.model_weights.as_ref().map(|w| {
+                            pb::ProtoAiExecutionWeights {
+                                weights: w.weights.clone(),
+                                biases: w.biases.clone(),
                             }
                         }),
                     },
@@ -880,6 +896,35 @@ impl From<&Transaction> for pb::ProtoTransaction {
                         .collect(),
                 }),
         }
+    }
+}
+
+/// Whether a peer receives `tx` as this node holds it.
+///
+/// The signing hash covers the whole payload, so a value the wire form
+/// normalises (an empty list where the peer reads none) reaches every peer
+/// under a hash that no longer matches. This node would admit the
+/// transaction, put it in a block, and every other node would refuse the
+/// block.
+///
+/// # Errors
+///
+/// A message when no peer can decode the transaction, or decodes another one.
+pub fn check_wire_form(tx: &Transaction) -> Result<(), String> {
+    use prost::Message;
+    let wire = pb::ProtoTransaction::from(tx);
+    let size = wire.encoded_len();
+    if size > crate::network::protocol::MAX_TX_SIZE {
+        return Err(format!(
+            "no peer takes the transaction: it encodes to {size} bytes"
+        ));
+    }
+    match Transaction::try_from(wire) {
+        Ok(received) if received == *tx => Ok(()),
+        Ok(_) => {
+            Err("the transaction is not in its wire form: a peer would read another one".into())
+        }
+        Err(e) => Err(format!("no peer can decode the transaction: {e}")),
     }
 }
 
@@ -1058,6 +1103,8 @@ fn cross_domain_message_to_proto(
         source_quantum_class: u32::from(crate::cross_domain::message::quantum_class_code(
             msg.source_quantum_class,
         )),
+        sender_public_key: msg.sender_public_key.clone(),
+        sender_signature: msg.sender_signature.clone(),
     }
 }
 
@@ -1183,8 +1230,8 @@ fn proto_to_cross_domain_message(
             .map_err(|e| format!("Invalid message recipient: {e}"))?,
         payload_hash,
         kind,
-        sender_public_key: Vec::new(),
-        sender_signature: Vec::new(),
+        sender_public_key: p_msg.sender_public_key.clone(),
+        sender_signature: p_msg.sender_signature.clone(),
         expiry_height: p_msg.expiry_height,
         source_quantum_class: u8::try_from(p_msg.source_quantum_class)
             .ok()
@@ -1472,13 +1519,9 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     Some(pb::proto_transaction::TypePayload::AiOfferData(p)) => p,
                     _ => return Err("Missing or mismatched AiOfferData payload".into()),
                 };
-                let mut cid_bytes = [0u8; 32];
-                if payload.cid.len() != 32 {
-                    return Err("AiOfferData cid must be 32 bytes".into());
-                }
-                cid_bytes.copy_from_slice(&payload.cid);
                 TransactionType::AiOfferData {
-                    cid: crate::bud::ContentId::from_public_digest(cid_bytes, 0),
+                    cid: crate::bud::ContentId::from_canonical_bytes(&payload.cid)
+                        .map_err(|e| format!("AiOfferData cid: {e}"))?,
                     price: payload.price,
                 }
             }
@@ -1499,12 +1542,10 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                 let manifest_id = if payload.manifest_id.is_empty() {
                     None
                 } else {
-                    if payload.manifest_id.len() != 32 {
-                        return Err("BudlumxyzRegisterApp manifest_id must be 32 bytes".into());
-                    }
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&payload.manifest_id);
-                    Some(crate::bud::ContentId::from_public_digest(arr, 0))
+                    Some(
+                        crate::bud::ContentId::from_canonical_bytes(&payload.manifest_id)
+                            .map_err(|e| format!("BudlumxyzRegisterApp manifest_id: {e}"))?,
+                    )
                 };
                 TransactionType::BudlumxyzRegisterApp {
                     name: payload.name,
@@ -1773,15 +1814,9 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                         }
                         Some(dims)
                     },
-                    // Wire 0 = legacy peer: those models read text, the
-                    // same reading `#[serde(default)]` gives a stored spec.
-                    modalities: if payload.modality_bits == 0 {
-                        crate::ai_inference::perception::ModalitySet::text_only()
-                    } else {
-                        crate::ai_inference::perception::ModalitySet::from_bits(
-                            payload.modality_bits,
-                        )
-                    },
+                    modalities: crate::ai_inference::perception::ModalitySet::from_bits(
+                        payload.modality_bits,
+                    ),
                 })
             }
             pb::ProtoTransactionType::AiInferenceRequest => {
@@ -1835,15 +1870,11 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     },
                     perception: match payload.perception {
                         Some(p) => {
-                            if p.asset_id.len() != 32 || p.content_id.len() != 32 {
-                                return Err(
-                                    "perception asset_id and content_id must be 32 bytes".into()
-                                );
-                            }
-                            let mut aid = [0u8; 32];
-                            aid.copy_from_slice(&p.asset_id);
-                            let mut cid = [0u8; 32];
-                            cid.copy_from_slice(&p.content_id);
+                            let asset_id = <[u8; 32]>::try_from(p.asset_id.as_slice())
+                                .map_err(|_| "perception asset_id must be 32 bytes".to_string())?;
+                            let content_id =
+                                crate::bud::ContentId::from_canonical_bytes(&p.content_id)
+                                    .map_err(|e| format!("perception content_id: {e}"))?;
                             let kind = crate::ai_inference::perception::PerceptionKind::from_tag(
                                 u8::try_from(p.kind_tag).map_err(|_| {
                                     "perception kind tag does not fit in u8".to_string()
@@ -1853,8 +1884,8 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 format!("unknown perception kind tag: {}", p.kind_tag)
                             })?;
                             Some(crate::ai_inference::perception::PerceptionRequest {
-                                asset_id: crate::data_market::AssetId(aid),
-                                content_id: crate::bud::ContentId::from_public_digest(cid, 0),
+                                asset_id: crate::data_market::AssetId(asset_id),
+                                content_id,
                                 kind,
                                 declared_units: p.declared_units,
                             })
@@ -2106,6 +2137,14 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                     .iter()
                     .map(|c| to32(c, "proof"))
                     .collect();
+                let proof_bundle = if payload.proof_bundle.is_empty() {
+                    None
+                } else {
+                    Some(decode_tx_payload(
+                        &payload.proof_bundle,
+                        "private transfer bundle",
+                    )?)
+                };
                 TransactionType::PrivateTransferSubmit(Box::new(
                     crate::privacy::PrivateTransferSubmit {
                         spent_commitments: spent?,
@@ -2114,13 +2153,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                         nullifier_proofs: proofs?,
                         authorization_sig: payload.authorization_sig,
                         public_digest: to32(&payload.public_digest, "digest")?,
-                        // The protobuf schema predates the bundle. A transfer
-                        // decoded from the wire therefore carries none, and the
-                        // executor refuses it on a privacy-enabled chain rather
-                        // than settling it unverified. Adding the field to the
-                        // .proto is the next step; refusing is the safe state
-                        // until then.
-                        proof_bundle: None,
+                        proof_bundle,
                     },
                 ))
             }
@@ -2180,6 +2213,7 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 sender: pi.sender,
                                 nonce: pi.nonce,
                                 block_height: pi.block_height,
+                                memory_words: pi.memory_words,
                                 gas_limit: pi.gas_limit,
                                 gas_used: pi.gas_used,
                                 exit_code: pi.exit_code,
@@ -2191,6 +2225,12 @@ impl TryFrom<pb::ProtoTransaction> for Transaction {
                                 )?,
                             }),
                         },
+                        model_weights: payload.model_weights.map(|w| {
+                            crate::ai::types::AiExecutionWeights {
+                                weights: w.weights,
+                                biases: w.biases,
+                            }
+                        }),
                     },
                 }
             }
@@ -2313,13 +2353,14 @@ impl From<&BlockHeader> for pb::ProtoBlockHeader {
                 next_lane_set_root: &header.next_lane_set_root,
             }),
             witness_root: header.witness_root.map(Vec::from).unwrap_or_default(),
+            annex_root: header.annex_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&header.seat_participation),
             frame_hash: header.frame_hash.map(Vec::from).unwrap_or_default(),
             ldf_certificate_digest: header
                 .ldf_certificate_digest
                 .map(Vec::from)
                 .unwrap_or_default(),
-            producer_public_key: header.producer_public_key.clone(),
+            seal: header.seal.clone(),
             slashing_reports: header
                 .slashing_reports
                 .as_ref()
@@ -2384,7 +2425,7 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
             previous_hash: proto.previous_hash,
             hash: proto.hash,
             producer,
-            producer_public_key: proto.producer_public_key,
+            seal: proto.seal,
             chain_id: proto.chain_id,
             state_root: proto.state_root,
             tx_root: proto.tx_root,
@@ -2407,6 +2448,7 @@ impl TryFrom<pb::ProtoBlockHeader> for BlockHeader {
             next_validator_set_hash: lock.next_validator_set_hash,
             next_lane_set_root: lock.next_lane_set_root,
             witness_root: decode_optional_hash32(proto.witness_root, "block header witness_root")?,
+            annex_root: decode_optional_hash32(proto.annex_root, "block header annex_root")?,
             seat_participation: decode_seat_participation(
                 proto.seat_participation,
                 "block header seat_participation",
@@ -2468,6 +2510,7 @@ impl From<&Block> for pb::ProtoBlock {
                 .and_then(|l| bincode::serialize(l).ok())
                 .unwrap_or_default(),
             witness_root: block.witness_root.map(Vec::from).unwrap_or_default(),
+            annex_root: block.annex_root.map(Vec::from).unwrap_or_default(),
             seat_participation: encode_seat_participation(&block.seat_participation),
             frame_hash: block.frame_hash.map(Vec::from).unwrap_or_default(),
             ldf_certificate_digest: block
@@ -2484,7 +2527,7 @@ impl From<&Block> for pb::ProtoBlock {
                 .as_ref()
                 .map(crate::aggregation::frame::ClaimFrame::encode)
                 .unwrap_or_default(),
-            producer_public_key: block.producer_public_key.clone(),
+            seal: block.seal.clone(),
             slashing_reports: block
                 .slashing_reports
                 .as_ref()
@@ -2589,7 +2632,7 @@ impl TryFrom<pb::ProtoBlock> for Block {
             nonce: proto.nonce,
             producer,
             signature,
-            producer_public_key: proto.producer_public_key,
+            seal: proto.seal,
             chain_id: proto.chain_id,
             slashing_evidence,
             slashing_reports,
@@ -2612,6 +2655,7 @@ impl TryFrom<pb::ProtoBlock> for Block {
             next_lane_set_root: lock.next_lane_set_root,
             parent_lock,
             witness_root: decode_optional_hash32(proto.witness_root, "block witness_root")?,
+            annex_root: decode_optional_hash32(proto.annex_root, "block annex_root")?,
             seat_participation: decode_seat_participation(
                 proto.seat_participation,
                 "block seat_participation",
@@ -2661,7 +2705,7 @@ impl From<&NetworkMessage> for pb::ProtoNetworkMessage {
                 supported_schemes: supported_schemes.clone(),
             }),
             NetworkMessage::Block(block) => {
-                pb::proto_network_message::Payload::Block(pb::ProtoBlock::from(block))
+                pb::proto_network_message::Payload::Block(pb::ProtoBlock::from(&**block))
             }
             NetworkMessage::Transaction(tx) => {
                 pb::proto_network_message::Payload::Transaction(pb::ProtoTransaction::from(tx))
@@ -2948,7 +2992,9 @@ impl TryFrom<pb::ProtoNetworkMessage> for NetworkMessage {
                     supported_schemes: h.supported_schemes,
                 })
             }
-            pb::proto_network_message::Payload::Block(b) => Ok(Self::Block(Block::try_from(b)?)),
+            pb::proto_network_message::Payload::Block(b) => {
+                Ok(Self::Block(Box::new(Block::try_from(b)?)))
+            }
             pb::proto_network_message::Payload::Transaction(t) => {
                 Ok(Self::Transaction(Transaction::try_from(t)?))
             }
@@ -3753,7 +3799,7 @@ mod tests {
             chain_id: 45262,
             signature_version: crate::core::transaction::SIGNATURE_VERSION_V5,
             tx_type: pb::ProtoTransactionType::NftBoost as i32,
-            wire_version: 2,
+            wire_version: TX_WIRE_VERSION,
             type_payload: None, // Missing payload for NftBoost!
             signer_public_key: Vec::new(),
             authorization: None,
@@ -3800,7 +3846,7 @@ mod tests {
             chain_id: 45262,
             signature_version: crate::core::transaction::SIGNATURE_VERSION_V5,
             tx_type: pb::ProtoTransactionType::Identity as i32,
-            wire_version: 2,
+            wire_version: TX_WIRE_VERSION,
             type_payload: Some(pb::proto_transaction::TypePayload::Identity(
                 pb::ProtoIdentityTx {
                     data: vec![0u8; MAX_TRANSACTION_TYPE_PAYLOAD_BYTES + 1],
@@ -3845,7 +3891,7 @@ mod tests {
         );
         let mut proto = pb::ProtoTransaction::from(&tx);
         assert!(Transaction::try_from(proto.clone()).is_ok());
-        for version in [0u32, 1, 3] {
+        for version in [0u32, 1, 2, 4] {
             proto.wire_version = version;
             let error = Transaction::try_from(proto.clone()).expect_err("foreign version");
             assert!(error.contains("wire version"));
@@ -3884,11 +3930,12 @@ mod tests {
         block.next_lane_set_root = Some([0x66; 32]);
         block.shards_root = Some([0x22; 32]);
         block.witness_root = Some([0x33; 32]);
+        block.annex_root = Some([0x34; 32]);
         block.domain_digest = vec![0x44; 32];
         block.domain_witness = vec![0x55; 96];
         block.validator_set_hash = "abc123".to_string();
         block.producer = Some(from);
-        block.producer_public_key = keypair.public_key_bytes().to_vec();
+        block.seal = vec![0x5e; 1_748];
         block.epoch = 7;
         block.slot = 21;
         block.nonce = 4_242;
@@ -3950,7 +3997,7 @@ mod tests {
     #[test]
     fn test_network_message_block_conversion() {
         let block = Block::new(1, "PREV".to_string(), vec![]);
-        let msg = NetworkMessage::Block(block);
+        let msg = NetworkMessage::Block(Box::new(block));
 
         let proto_msg = pb::ProtoNetworkMessage::from(&msg);
 
@@ -4289,5 +4336,117 @@ mod tests {
             err.contains("exceeds size limit"),
             "expected size limit refusal, got: {err}"
         );
+    }
+
+    /// A signed transaction survives the network codec unchanged.
+    fn crosses_the_wire(mut tx: Transaction) {
+        let keypair = KeyPair::generate().unwrap();
+        tx.from = Address::from(keypair.public_key_bytes());
+        tx.sign(&keypair);
+        let decoded = Transaction::try_from(pb::ProtoTransaction::from(&tx))
+            .unwrap_or_else(|e| panic!("a signed transaction does not decode: {e}"));
+        assert_eq!(decoded, tx);
+        assert_eq!(decoded.hash, tx.hash);
+    }
+
+    /// The hub wraps every domain commitment it takes in into a settlement
+    /// transaction and puts it in a block, so peers decode it from the
+    /// wire. A commitment that delivers no hub message - the common case -
+    /// and an echo with no delivery root must decode as they were written:
+    /// `bincode` is not self describing, and a field skipped while empty
+    /// shortens the payload, so the reader runs into the proof behind it.
+    #[test]
+    fn a_domain_commitment_without_deliveries_crosses_the_wire() {
+        use crate::domain::types::{ConsensusKind, DomainCommitment, HubEcho};
+        let commitment = DomainCommitment {
+            domain_id: 4242,
+            domain_height: 7,
+            domain_block_hash: [1; 32],
+            parent_domain_block_hash: [2; 32],
+            state_root: [3; 32],
+            tx_root: [4; 32],
+            event_root: [5; 32],
+            finality_proof_hash: [6; 32],
+            consensus_kind: ConsensusKind::PoA,
+            validator_set_hash: [7; 32],
+            timestamp_ms: 1_700_000_000_000,
+            sequence: 3,
+            producer: None,
+            state_updates: std::collections::BTreeMap::new(),
+            hub_echo: Some(HubEcho {
+                hub_chain_id: 45261,
+                checkpoint_height: 10,
+                checkpoint_hash: [8; 32],
+                certificate_digest: [9; 32],
+                delivered_root: [0; 32],
+            }),
+            echo_opening: None,
+            delivered: Vec::new(),
+        };
+        let submit = |commitment: DomainCommitment| {
+            Transaction::new_with_chain_id(
+                Address::zero(),
+                Address::zero(),
+                0,
+                0,
+                1,
+                Vec::new(),
+                45261,
+                TransactionType::Settlement(
+                    crate::settlement::domains::SettlementTx::SubmitCommitment(Box::new(
+                        crate::domain::types::VerifiedDomainCommitment {
+                            commitment,
+                            proof: crate::domain::finality_adapter::FinalityProof::Raw(vec![
+                                1, 2, 3,
+                            ]),
+                        },
+                    )),
+                ),
+            )
+        };
+        crosses_the_wire(submit(commitment.clone()));
+        let mut delivering = commitment;
+        delivering.delivered = vec![[0xAB; 32]];
+        if let Some(echo) = delivering.hub_echo.as_mut() {
+            echo.delivered_root = [0xCD; 32];
+        }
+        crosses_the_wire(submit(delivering));
+    }
+
+    /// A proof-carrying transaction whose binding proof names no archive
+    /// object decodes as it was written, for the same reason.
+    #[test]
+    fn a_binding_proof_without_an_archive_crosses_the_wire() {
+        use crate::settlement::binding_proof::{
+            BindingProof, CommitmentPointer, Opening, OpeningScheme, ProofAttachment,
+        };
+        let proof = BindingProof {
+            domain: 7,
+            height: 12,
+            kind: crate::settlement::registries::FactKind::StateRoot,
+            subject: [1; 32],
+            value_hash: [2; 32],
+            opening: Opening {
+                scheme: OpeningScheme::CommitmentRoot,
+                bytes: Vec::new(),
+            },
+            commitment: CommitmentPointer {
+                sequence: 4,
+                block_hash: [3; 32],
+            },
+            archive: None,
+        };
+        for archive in [None, Some([4; 32])] {
+            let mut tx =
+                Transaction::new_with_fee(Address::zero(), Address::zero(), 0, 1, 1, Vec::new());
+            tx.proofs = vec![
+                ProofAttachment::Binding(Box::new(BindingProof {
+                    archive,
+                    ..proof.clone()
+                })),
+                ProofAttachment::Fact([5; 32]),
+            ];
+            crosses_the_wire(tx);
+        }
     }
 }

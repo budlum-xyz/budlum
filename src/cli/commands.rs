@@ -1,6 +1,6 @@
 use crate::core::address::Address;
 use crate::core::chain_config::Network;
-use clap::Parser;
+use clap::{CommandFactory as _, FromArgMatches as _, Parser};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum, Default)]
@@ -24,6 +24,34 @@ impl std::fmt::Display for ConsensusType {
     }
 }
 
+/// Refuses a consensus engine the network's own blocks are not produced with.
+///
+/// The engine is chosen from local configuration, and the chain state reads
+/// it as `execution_domain`: identity writes and the governance path that
+/// seats a `PoA` domain's first admin are accepted only when it is `PoA`. Two
+/// nodes on one chain id with different engines therefore apply the same
+/// block differently. Testnet and mainnet hubs finalise with the two LDF
+/// lanes, which only the `PoS` engine runs, so any other engine on those
+/// chain ids is refused before the node opens its database. Devnet keeps the
+/// three engines for local work.
+///
+/// # Errors
+///
+/// Returns the reason when `engine` is not the engine `network` runs.
+pub fn check_engine_matches_network(network: Network, engine: ConsensusType) -> Result<(), String> {
+    match network {
+        Network::Mainnet | Network::Testnet if engine != ConsensusType::PoS => Err(format!(
+            "consensus engine {engine} is not the engine of {} (chain id {}): its blocks are \
+             produced and finalised by the PoS engine with the two LDF lanes, and a node with \
+             another engine would apply the same blocks to a different state",
+            network.name(),
+            network.chain_id().value()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// This type is exposed for the callers of `NodeConfig::privacy`.
 #[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum, Default)]
 pub enum PrivacyLevel {
     #[default]
@@ -49,13 +77,17 @@ impl std::fmt::Display for PrivacyLevel {
 }
 
 /// Archive bootnodes a mainnet node must list.
-/// exposed for: the CLI surface - the commands that read these land with their subcommand wiring.
-pub const MAINNET_MIN_ARCHIVE_BOOTNODES: usize = 5;
+const MAINNET_MIN_ARCHIVE_BOOTNODES: usize = 5;
 
 #[derive(Parser, Debug, Clone)]
 #[command(name = "budlum-core")]
 #[command(about = "Budlum privacy-focused blockchain node")]
 pub struct NodeConfig {
+    /// The flags the operator typed, by field name. They win over the config
+    /// file and the environment (`keep_given_flags`).
+    #[arg(skip)]
+    pub given_flags: std::collections::BTreeSet<String>,
+
     #[arg(long, default_value = "devnet")]
     pub network: Network,
 
@@ -217,7 +249,8 @@ pub struct NodeConfig {
     #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
     pub mobile_charging: bool,
 
-    #[arg(long)]
+    /// The directory of the node database; `--db-path` under another name.
+    #[arg(long, conflicts_with = "db_path")]
     pub data_dir: Option<String>,
 
     #[arg(long)]
@@ -239,7 +272,7 @@ pub struct NodeConfig {
     #[arg(long)]
     pub backup_now: bool,
 
-    /// Print the OpenRPC document of this node's JSON-RPC surface and exit
+    /// Print the `OpenRPC` document of this node's JSON-RPC surface and exit
     /// (the same document `rpc.discover` answers; `docs/openrpc.json` is a
     /// copy of it).
     #[arg(long)]
@@ -278,7 +311,8 @@ pub struct NodeConfig {
 
     /// Where a validator's vote high-water marks are persisted.
     ///
-    /// Defaults to `./data/<network>/vote-history.json`. Without them a
+    /// Defaults to `./data/<network>/validators/<validator address>/vote-history.json`:
+    /// the marks belong to the signing key and outlive a new P2P identity. Without them a
     /// Restart re-signs heights this key has already voted at, which across a
     /// Reorg is equivocation and costs half the bond.
     #[arg(long)]
@@ -361,6 +395,13 @@ pub struct NodeConfig {
     #[arg(long)]
     pub pkcs11_slot_id: Option<u64>,
 
+    /// Label of the token to sign with. The slot is looked up by this label
+    /// at start, because a token's slot id is not stable: `SoftHSM2` moves an
+    /// initialised token to a new slot id. With a slot id set as well, the
+    /// two must name the same slot.
+    #[arg(long)]
+    pub pkcs11_token_label: Option<String>,
+
     #[arg(long)]
     pub pkcs11_token_pin_env: Option<String>,
 
@@ -393,9 +434,9 @@ pub struct NodeConfig {
     #[arg(long)]
     pub features_verify_merkle: bool,
 
-    /// Archive node: snapshots still run, but the pruning manager never
-    /// deletes block history (only meaningful together with the pruning
-    /// feature; without it there is nothing to suppress).
+    /// Archive node: snapshots still run, but every block keeps its body
+    /// (only meaningful together with the pruning feature; without it there
+    /// is nothing to suppress).
     #[arg(long)]
     pub features_archive_mode: bool,
     // --- Outbound bridge (relayer) ---
@@ -413,6 +454,7 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
+            given_flags: std::collections::BTreeSet::new(),
             network: Network::Devnet,
             consensus: None,
             difficulty: 2,
@@ -504,6 +546,7 @@ impl Default for NodeConfig {
             raw_signer_backend: None,
             pkcs11_module_path: None,
             pkcs11_slot_id: None,
+            pkcs11_token_label: None,
             pkcs11_token_pin_env: None,
             pkcs11_key_label: None,
             pkcs11_bls_key_label: None,
@@ -521,7 +564,7 @@ impl Default for NodeConfig {
 // Any unknown field will throw a deserialization error.
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct FileConfig {
+pub(crate) struct FileConfig {
     pub network: Option<NetworkSection>,
     pub node: Option<NodeSection>,
     pub storage: Option<StorageSection>,
@@ -531,7 +574,6 @@ pub struct FileConfig {
     pub validator: Option<ValidatorSection>,
     pub features: Option<FeaturesSection>,
     pub consensus: Option<ConsensusSection>, // for integration of other sections
-    pub compat: Option<CompatSection>,
     pub custody: Option<CustodySection>,
     pub party: Option<crate::network::party::PartyConfig>,
 }
@@ -550,44 +592,9 @@ pub struct CustodySection {
     pub enabled: Option<bool>,
 }
 
-/// Ecosystem compatibility RPC gateway sections (`[compat.*]`).
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-/// Convenience: CLI config deserialization surface for compatibility RPC gateways.
-pub struct CompatSection {
-    pub ethereum: Option<CompatEthereumSection>,
-    pub solana: Option<CompatGatewayListenerSection>,
-    pub aptos: Option<CompatGatewayListenerSection>,
-    pub cosmos: Option<CompatGatewayListenerSection>,
-}
-
-/// `[compat.ethereum]` TOML configuration (`127.0.0.1:18547`).
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-/// Convenience: parsed by `FileConfig` and consumed by `EthRpcConfig::from_section`.
-pub struct CompatEthereumSection {
-    pub enabled: Option<bool>,
-    pub listener: Option<String>,
-    pub operator_listener: Option<String>,
-    pub max_filters: Option<usize>,
-    pub max_filters_per_peer: Option<usize>,
-    pub filter_ttl_secs: Option<u64>,
-    pub max_subscriptions: Option<usize>,
-}
-
-/// Listener configuration for `[compat.solana]`, `[compat.aptos]`, and `[compat.cosmos]`.
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-/// Convenience: CLI config deserialization surface for Solana, Aptos, and Cosmos gateways.
-pub struct CompatGatewayListenerSection {
-    pub enabled: Option<bool>,
-    pub listener: Option<String>,
-    pub rest_listener: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize, Default, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct NetworkSection {
+pub(crate) struct NetworkSection {
     pub profile: Option<String>,
     pub chain_id: Option<u64>,
     pub genesis_file: Option<String>,
@@ -597,7 +604,7 @@ pub struct NetworkSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct NodeSection {
+pub(crate) struct NodeSection {
     pub role: Option<String>, // validator | sentry | seed | rpc | archive | relayer
     /// Alias: full | archive. `archive` normalizes to role=archive;
     /// `full` is compatible with validator/sentry/seed/rpc but not archive.
@@ -607,7 +614,7 @@ pub struct NodeSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct StorageSection {
+pub(crate) struct StorageSection {
     pub data_dir: Option<String>,
     pub snapshot_dir: Option<String>,
     pub backup_dir: Option<String>,
@@ -619,7 +626,7 @@ pub struct StorageSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct P2pSection {
+pub(crate) struct P2pSection {
     pub identity_file: Option<String>,
     pub bootnodes: Option<Vec<String>>,
     /// Archive bootnodes that serve witnesses (`/budlum/witness/1.0.0`).
@@ -644,7 +651,7 @@ pub struct P2pSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct RpcSection {
+pub(crate) struct RpcSection {
     pub public_listener: Option<String>,
     pub operator_listener: Option<String>,
     pub trusted_proxies: Option<Vec<String>>,
@@ -663,14 +670,14 @@ pub struct RpcSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct MetricsSection {
+pub(crate) struct MetricsSection {
     pub listener: Option<String>,
     pub port: Option<u16>, // backwards-compatibility
 }
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct ValidatorSection {
+pub(crate) struct ValidatorSection {
     pub signer: Option<SignerSection>,
     pub key_file: Option<String>, // backwards-compatibility
     pub backend: Option<String>,  // backwards-compatibility
@@ -680,7 +687,7 @@ pub struct ValidatorSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct SignerSection {
+pub(crate) struct SignerSection {
     pub backend: Option<String>, // local | softhsm | pkcs11
     pub pkcs11: Option<Pkcs11Section>,
     pub hsm_socket_path: Option<String>,
@@ -688,9 +695,11 @@ pub struct SignerSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct Pkcs11Section {
+pub(crate) struct Pkcs11Section {
     pub module_path: Option<String>,
     pub slot_id: Option<u64>,
+    /// Label of the token; see `Config::pkcs11_token_label`.
+    pub token_label: Option<String>,
     pub token_pin_env: Option<String>,
     /// Vendor-native BLS mechanism ID.
     /// Hex or decimal string (e.g. "0x80000001" or "2147483649").
@@ -707,7 +716,7 @@ pub struct Pkcs11Section {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct FeaturesSection {
+pub(crate) struct FeaturesSection {
     pub pruning: Option<bool>,
     /// Legacy configuration field. Testnet keeps `VerifyMerkle` closed until
     /// its opening gate passes; this value does not activate the opcode.
@@ -720,7 +729,7 @@ pub struct FeaturesSection {
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-pub struct ConsensusSection {
+pub(crate) struct ConsensusSection {
     #[serde(rename = "type")]
     pub consensus_type: Option<String>,
     pub min_stake: Option<u64>,
@@ -731,7 +740,7 @@ pub struct ConsensusSection {
 // If V2 config parsing fails due to unknown fields, we try legacy config only if it does not contain strict section markers.
 #[derive(Debug, serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct LegacyFileConfig {
+pub(crate) struct LegacyFileConfig {
     pub network: Option<String>,
     pub consensus: Option<String>,
     pub difficulty: Option<usize>,
@@ -756,8 +765,83 @@ impl NodeConfig {
         self.rpc_allowed_ips = secure.rpc_allowed_ips;
     }
 
+    /// The configuration of this process's command line. Clap's own `parse`
+    /// does not tell a typed flag from its default, so a config file replaced
+    /// both.
+    #[must_use]
+    pub fn from_command_line() -> Self {
+        Self::from_matches(&Self::command().get_matches()).unwrap_or_else(|e| e.exit())
+    }
+
+    fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let mut config = Self::from_arg_matches(matches)?;
+        config.given_flags = Self::command()
+            .get_arguments()
+            .map(|arg| arg.get_id().as_str())
+            .filter(|id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+            .map(ToOwned::to_owned)
+            .collect();
+        if let Some(data_dir) = &config.data_dir {
+            config.db_path.clone_from(data_dir);
+            config.given_flags.insert("db_path".into());
+        }
+        Ok(config)
+    }
+
+    /// Puts back every flag of `typed` that the file or the environment
+    /// replaced. An operator who restores a backup into `--db-path`, or shuts
+    /// the RPC with `--role validator`, gets that and not the file's answer.
+    fn keep_given_flags(&mut self, typed: &Self) {
+        let given = |name: &str| typed.given_flags.contains(name);
+        macro_rules! keep {
+            ($($field:ident),+ $(,)?) => {
+                $(if given(stringify!($field)) {
+                    self.$field.clone_from(&typed.$field);
+                })+
+            };
+        }
+        keep!(
+            network,
+            role,
+            chain_id,
+            db_path,
+            difficulty,
+            min_stake,
+            validator_key_file,
+            sentry_peers,
+            validator_peers,
+            mobile_mode,
+            backup_interval_secs,
+            backup_retention_count,
+            hsm_socket_path,
+            features_pruning,
+            features_verify_merkle,
+            features_archive_mode,
+            rpc_host,
+            rpc_port,
+            rpc_public_listener,
+            metrics_port,
+            metrics_listener,
+        );
+        if given("rpc_public_listener") {
+            if let Some((host, port)) = self.rpc_public_listener.as_deref().and_then(parse_listener)
+            {
+                self.rpc_host = host;
+                self.rpc_port = port;
+            }
+        } else if self.rpc_public_listener.is_some() && (given("rpc_host") || given("rpc_port")) {
+            self.rpc_public_listener = Some(listener_string(&self.rpc_host, self.rpc_port));
+        }
+        if given("metrics_port") && !given("metrics_listener") {
+            let listener = self.metrics_listener.as_deref().and_then(parse_listener);
+            self.metrics_listener =
+                listener.map(|(host, _)| listener_string(&host, self.metrics_port));
+        }
+    }
+
     pub fn load_with_file(&mut self) {
         self.apply_secure_rpc_defaults();
+        let typed = self.clone();
         if let Some(path) = self.config.clone() {
             let content = read_to_string_bounded(Path::new(&path), MAX_CONFIG_FILE_BYTES)
                 .unwrap_or_else(|e| {
@@ -792,6 +876,9 @@ impl NodeConfig {
 
         // Environment values override file configuration and also work without a config file.
         self.load_from_env();
+
+        // What the operator typed for this start wins over both.
+        self.keep_given_flags(&typed);
 
         // Strict runtime rules apply equally to file-based and CLI-only starts.
         self.validate_strict_rules();
@@ -1005,7 +1092,7 @@ impl NodeConfig {
             if self.metrics_listener.is_none() {
                 if let Some(listener) = metrics
                     .listener
-                    .or_else(|| metrics.port.map(|p| format!("0.0.0.0:{p}")))
+                    .or_else(|| metrics.port.map(|p| format!("127.0.0.1:{p}")))
                 {
                     self.metrics_listener = Some(listener.clone());
                     if let Some((_, port)) = parse_listener(&listener) {
@@ -1062,6 +1149,9 @@ impl NodeConfig {
                     }
                     if self.pkcs11_slot_id.is_none() {
                         self.pkcs11_slot_id = pkcs11.slot_id;
+                    }
+                    if self.pkcs11_token_label.is_none() {
+                        self.pkcs11_token_label = pkcs11.token_label;
                     }
                     if self.pkcs11_token_pin_env.is_none() {
                         self.pkcs11_token_pin_env = pkcs11.token_pin_env;
@@ -1305,13 +1395,22 @@ impl NodeConfig {
             pruning_enabled: self.features_pruning,
             finalized_snapshot_retention: self.snapshot_dir.is_some(),
             retention_blocks: if self.features_pruning {
-                100_000
+                crate::persistence::pruning::PRUNED_NODE_RETENTION_BLOCKS
             } else {
                 u64::MAX
             },
             backups_enabled: self.backups_enabled == Some(true),
             backup_dir_configured: self.backup_dir.is_some(),
         })
+    }
+
+    /// Whether this node gives up old block bodies: the policy's own fail
+    /// closed answer, so an archive role, or a policy `validate` refuses,
+    /// never prunes whatever the feature flag says.
+    #[must_use]
+    pub fn prunes_history(&self) -> bool {
+        self.pruning_policy()
+            .is_ok_and(|policy| policy.should_prune_historical_state())
     }
 
     /// Builds and validates the active [`crate::network::sentry::SentryPolicy`]
@@ -1469,8 +1568,9 @@ impl NodeConfig {
                 );
                 std::process::exit(1);
             }
-            // Rule 1 / H4.1: mainnet validators - pure policy (crypto::mainnet_policy).
-            if self.role == "validator" {
+            // Rule 1 / H4.1: mainnet consensus signers - pure policy
+            // (crypto::mainnet_policy).
+            if self.signs_mainnet_consensus() {
                 use crate::crypto::mainnet_policy::{
                     check_mainnet_validator_key_policy, MainnetValidatorKeyConfig,
                 };
@@ -1577,6 +1677,22 @@ impl NodeConfig {
         }
     }
 
+    /// Whether this node signs consensus on mainnet. The engine signs with
+    /// the token of the signer backend whatever role the node was given, so a
+    /// configured token counts as the validator role does: the role is a label
+    /// a config file makes up.
+    #[must_use]
+    pub fn signs_mainnet_consensus(&self) -> bool {
+        let holds = |field: Option<&str>| field.is_some_and(|s| !s.is_empty());
+        self.network == Network::Mainnet
+            && (self.role == "validator"
+                || holds(self.validator_key_file.as_deref())
+                || self
+                    .signer_backend
+                    .as_deref()
+                    .is_some_and(|backend| backend != "local"))
+    }
+
     /// Mainnet refuses an RPC listener that has auth off or allows every
     /// address. Roles that open no listener are not checked.
     fn mainnet_rpc_violation(&self) -> Option<&'static str> {
@@ -1612,8 +1728,7 @@ impl NodeConfig {
     /// archive node lists at least [`MAINNET_MIN_ARCHIVE_BOOTNODES`] distinct
     /// archive bootnodes, none of them a ceremony placeholder.
     #[must_use]
-    /// exposed for: the CLI surface - the commands that read these land with their subcommand wiring.
-    pub fn mainnet_archive_bootnode_violation(&self) -> Option<String> {
+    pub(crate) fn mainnet_archive_bootnode_violation(&self) -> Option<String> {
         if self.role == "archive" {
             return None;
         }
@@ -1692,7 +1807,7 @@ impl NodeConfig {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn load_validators(&self) -> Result<Vec<String>, String> {
+    pub(crate) fn load_validators(&self) -> Result<Vec<String>, String> {
         let path = Path::new(&self.validators_file);
         if !path.exists() {
             println!(" Validators file not found: {}", self.validators_file);
@@ -1710,19 +1825,18 @@ impl NodeConfig {
         Ok(config.validators)
     }
 
-    pub fn load_validator_addresses(&self) -> Vec<Address> {
-        let validators = self.load_validators().unwrap_or_else(|e| {
-            eprintln!("CRITICAL: {e}");
-            std::process::exit(1);
-        });
-        validators
-            .into_iter()
-            .filter_map(|validator| match Address::from_hex(&validator) {
-                Ok(address) => Some(address),
-                Err(err) => {
-                    println!("Skipping invalid validator address {validator}: {err}");
-                    None
-                }
+    /// A set with one entry left out is another set: this node would refuse
+    /// the blocks the rest accept.
+    pub fn load_validator_addresses(&self) -> Result<Vec<Address>, String> {
+        self.load_validators()?
+            .iter()
+            .map(|validator| {
+                Address::from_hex(validator).map_err(|e| {
+                    format!(
+                        "invalid address {validator} in {}: {e}",
+                        self.validators_file
+                    )
+                })
             })
             .collect()
     }
@@ -1843,6 +1957,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_hub_node_runs_only_the_engine_its_network_finalises_with() {
+        for network in [Network::Testnet, Network::Mainnet] {
+            assert_eq!(
+                check_engine_matches_network(network, ConsensusType::PoS),
+                Ok(())
+            );
+            for engine in [ConsensusType::PoA, ConsensusType::PoW] {
+                let refusal = check_engine_matches_network(network, engine)
+                    .expect_err("another engine on a hub chain id is refused");
+                assert!(refusal.contains(network.name()), "{refusal}");
+            }
+        }
+        for engine in [ConsensusType::PoA, ConsensusType::PoS, ConsensusType::PoW] {
+            assert_eq!(
+                check_engine_matches_network(Network::Devnet, engine),
+                Ok(())
+            );
+        }
+    }
+
+    /// Every shipped profile that names an engine names one its network runs,
+    /// so none of them starts a node the start-up check then refuses.
+    /// The testnet profile names its `SoftHSM2` token by label: `SoftHSM2`
+    /// moves an initialised token to a new slot id, so the `slot_id = 0` the
+    /// profile used to carry named the uninitialised slot and the signer
+    /// could never open.
+    #[test]
+    fn the_testnet_profile_names_its_token_by_label() {
+        let raw = include_str!("../../config/testnet.toml");
+        let parsed: FileConfig = toml::from_str(raw).expect("the testnet profile parses");
+        let pkcs11 = parsed
+            .validator
+            .and_then(|v| v.signer)
+            .and_then(|s| s.pkcs11)
+            .expect("a PKCS#11 section");
+        assert_eq!(pkcs11.token_label.as_deref(), Some("budlum-testnet"));
+        assert_eq!(pkcs11.slot_id, None);
+        let guide = include_str!("../../ops/TESTNET_FIRST_RUN.md");
+        assert!(guide.contains("--label budlum-testnet"));
+        assert!(guide.contains("--keypairgen --key-type EC:edwards25519"));
+    }
+
+    #[test]
+    fn the_shipped_profiles_name_an_engine_their_network_runs() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut checked = 0_usize;
+        for dir in ["config", "config/personas"] {
+            for entry in std::fs::read_dir(root.join(dir)).expect("profile directory") {
+                let path = entry.expect("profile entry").path();
+                if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                    continue;
+                }
+                let raw = std::fs::read_to_string(&path).expect("profile is readable");
+                let parsed: toml::Value = toml::from_str(&raw).expect("profile is valid TOML");
+                let field = |table: &str, key: &str| {
+                    parsed
+                        .get(table)
+                        .and_then(|t| t.get(key))
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_owned)
+                };
+                let Some(profile) = field("network", "profile") else {
+                    continue;
+                };
+                let Some(raw_engine) = field("consensus", "type") else {
+                    continue;
+                };
+                let engine = parse_legacy_consensus_type(&raw_engine).expect("known engine");
+                let network = network_named("a shipped profile", &profile);
+                assert_eq!(
+                    check_engine_matches_network(network, engine),
+                    Ok(()),
+                    "{} names engine {raw_engine} on {profile}",
+                    path.display()
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no shipped profile names an engine");
+    }
+
+    #[test]
     fn malformed_or_oversized_validators_file_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("validators.json");
@@ -1855,7 +2051,40 @@ mod tests {
         assert!(cfg.load_validators().is_err());
         std::fs::write(&file, r#"{"validators":["aa"]}"#).unwrap();
         assert_eq!(cfg.load_validators(), Ok(vec!["aa".to_string()]));
+        let error = cfg
+            .load_validator_addresses()
+            .expect_err("an address that does not read is not left out");
+        assert!(error.contains("invalid address aa"), "{error}");
         assert!(read_to_string_bounded(&file, 4).is_err());
+    }
+
+    /// The token signs for whatever role the node names, so the custody rules
+    /// follow the token.
+    #[test]
+    fn a_token_makes_a_mainnet_node_a_signer_whatever_its_role_says() {
+        let node = |network, role: &str, backend: Option<&str>| NodeConfig {
+            network,
+            role: role.to_string(),
+            signer_backend: backend.map(str::to_string),
+            ..Default::default()
+        };
+        for role in ["archive", "rpc", "sentry", "relayer", "seed", "validator"] {
+            for backend in ["pkcs11", "softhsm"] {
+                assert!(node(Network::Mainnet, role, Some(backend)).signs_mainnet_consensus());
+                assert!(!node(Network::Testnet, role, Some(backend)).signs_mainnet_consensus());
+            }
+        }
+        assert!(node(Network::Mainnet, "validator", None).signs_mainnet_consensus());
+        assert!(!node(Network::Mainnet, "archive", None).signs_mainnet_consensus());
+        assert!(!node(Network::Mainnet, "archive", Some("local")).signs_mainnet_consensus());
+    }
+
+    #[test]
+    fn a_metrics_port_alone_stays_on_loopback() {
+        let mut cfg = NodeConfig::default();
+        cfg.apply_file_config(toml::from_str("[metrics]\nport = 9191\n").unwrap());
+        assert_eq!(cfg.metrics_listener.as_deref(), Some("127.0.0.1:9191"));
+        assert_eq!(cfg.metrics_port, 9191);
     }
 
     #[test]
@@ -2046,6 +2275,63 @@ mod tests {
         assert!(parse_env_chain_id("").is_err());
     }
 
+    /// The file and the environment used to replace a typed flag, so
+    /// `--restore-backup` wrote into the file's database and
+    /// `--role validator` still opened the RPC.
+    #[test]
+    fn a_typed_flag_wins_over_the_config_file() {
+        let load = |flags: &[&str]| {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let file = dir.path().join("node.toml");
+            std::fs::write(
+                &file,
+                "[network]\nprofile = \"testnet\"\n[node]\nrole = \"rpc\"\n\
+                 [storage]\ndata_dir = \"/file/db\"\n\
+                 [rpc]\npublic_listener = \"0.0.0.0:9999\"\n\
+                 [metrics]\nlistener = \"127.0.0.1:7070\"\n",
+            )
+            .expect("writes");
+            let args = ["budlum-core", "--config", file.to_str().expect("utf-8")];
+            let matches = NodeConfig::command()
+                .try_get_matches_from(args.iter().chain(flags))
+                .expect("parses");
+            let mut cfg = NodeConfig::from_matches(&matches).expect("reads");
+            cfg.load_with_file();
+            cfg
+        };
+
+        let file = load(&[]);
+        assert_eq!(
+            (file.network, file.role.as_str()),
+            (Network::Testnet, "rpc")
+        );
+        assert_eq!(file.db_path, "/file/db");
+        assert_eq!(file.rpc_public_listener.as_deref(), Some("0.0.0.0:9999"));
+
+        let typed = load(&[
+            "--network=devnet",
+            "--role=validator",
+            "--db-path=/typed/db",
+            "--rpc-host=127.0.0.1",
+            "--metrics-port=7171",
+        ]);
+        assert_eq!(typed.network, Network::Devnet);
+        assert_eq!(typed.role, "validator");
+        assert!(!typed.rpc_enabled, "a validator opens no RPC");
+        assert_eq!(typed.db_path, "/typed/db");
+        assert_eq!(typed.rpc_public_listener.as_deref(), Some("127.0.0.1:9999"));
+        assert_eq!(typed.metrics_listener.as_deref(), Some("127.0.0.1:7171"));
+
+        // A flag typed with its default value counts as typed, too.
+        assert_eq!(load(&["--network=devnet"]).network, Network::Devnet);
+        let listener = load(&["--rpc-public-listener=127.0.0.1:1"]);
+        assert_eq!(
+            (listener.rpc_host.as_str(), listener.rpc_port),
+            ("127.0.0.1", 1)
+        );
+        assert_eq!(load(&["--data-dir=/typed/db"]).db_path, "/typed/db");
+    }
+
     #[test]
     fn flags_only_start_restores_secure_rpc_defaults() {
         let mut cfg = NodeConfig::parse_from(["budlum", "--rpc-host", "0.0.0.0"]);
@@ -2178,7 +2464,7 @@ mod tests {
             &format!("{s1},{s2}"),
         ])
         .expect("CLI sentry-peers must parse");
-        assert_eq!(cli.sentry_peers, vec![s1.clone(), s2.clone()]);
+        assert_eq!(cli.sentry_peers, vec![s1, s2]);
         assert_eq!(cli.mainnet_archive_bootnode_violation(), None);
 
         let v1 = libp2p::PeerId::random().to_string();
@@ -2197,20 +2483,34 @@ mod persona_config_tests {
     use super::{FileConfig, NodeConfig};
     use clap::Parser as _;
 
+    /// Every node profile the repository ships loads with the node's own
+    /// strict reader. `config/mainnet.toml` named a key the reader refuses, so
+    /// no node could start from it.
     #[test]
-    fn persona_configs_parse_as_strict_v2() {
-        for path in [
-            "config/personas/user-devnet.toml",
-            "config/personas/developer.toml",
-            "config/personas/enterprise-poa.toml",
-            "config/archive.toml",
-        ] {
-            let content =
-                std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-            let fc: FileConfig =
-                toml::from_str(&content).unwrap_or_else(|e| panic!("parse {path}: {e}"));
-            assert!(fc.network.is_some(), "{path} needs [network]");
-            assert!(fc.node.is_some(), "{path} needs [node]");
+    fn every_shipped_profile_parses_as_strict_v2() {
+        let mut profiles = Vec::new();
+        for dir in ["config", "config/personas"] {
+            for entry in std::fs::read_dir(dir).expect("the config directory") {
+                let path = entry.expect("a directory entry").path();
+                // The Sepolia deployment record is not a node profile.
+                if path.extension().is_some_and(|ext| ext == "toml")
+                    && !path.ends_with("testnet-ethereum.toml")
+                {
+                    profiles.push(path);
+                }
+            }
+        }
+        for profile in ["mainnet", "testnet", "devnet", "archive", "sentry"] {
+            let path = std::path::PathBuf::from(format!("config/{profile}.toml"));
+            assert!(profiles.contains(&path), "{} is gone", path.display());
+        }
+        for path in profiles {
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let fc: FileConfig = toml::from_str(&content)
+                .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+            assert!(fc.network.is_some(), "{} needs [network]", path.display());
+            assert!(fc.node.is_some(), "{} needs [node]", path.display());
         }
     }
 
@@ -2241,6 +2541,19 @@ mod persona_config_tests {
             let error = toml::from_str::<FileConfig>(&config)
                 .expect_err("removed feature keys must not parse");
             assert!(error.to_string().contains(key), "unexpected error: {error}");
+        }
+    }
+
+    /// `[compat.*]` parsed and was read by nobody: a file could say
+    /// `enabled = true` for a listener the node never opens, or `false` for one
+    /// it does.
+    #[test]
+    fn a_compat_section_that_sets_nothing_is_refused() {
+        for gateway in ["ethereum", "solana", "aptos", "cosmos"] {
+            let config = format!("[compat.{gateway}]\nenabled = true\n");
+            let error = toml::from_str::<FileConfig>(&config)
+                .expect_err("a section no code reads must not parse");
+            assert!(error.to_string().contains("compat"), "{error}");
         }
     }
 

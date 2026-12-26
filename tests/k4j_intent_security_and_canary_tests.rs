@@ -210,16 +210,19 @@ fn k4j_oj4_frozen_domain_suspends_intent_expiry_and_extends_solver_grace_without
     state.current_block_height = 10;
     state.get_or_create(&owner).balance = 10_000;
     must(
-        state
-            .registry
-            .register_relayer(solver, budlum_core::registry::MIN_REGISTRATION_STAKE, 0),
+        state.registry.register(
+            solver,
+            budlum_core::registry::roles::RELAYER,
+            budlum_core::registry::RegistryParams::default().min_stake,
+            0,
+        ),
         "register solver",
     );
     must(
         state
             .settlement
             .domains
-            .restore_persisted(make_domain(source_domain, DomainStatus::Active)),
+            .register(make_domain(source_domain, DomainStatus::Active)),
         "register source domain",
     );
     commit_tip(&mut state, source_domain);
@@ -378,7 +381,7 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
         state
             .settlement
             .domains
-            .restore_persisted(make_domain(classical_domain, DomainStatus::Active)),
+            .register(make_domain(classical_domain, DomainStatus::Active)),
         "register classical domain",
     );
     commit_tip(&mut state, classical_domain);
@@ -393,7 +396,7 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
         state
             .settlement
             .domains
-            .restore_persisted(make_domain(pq_domain, DomainStatus::Active)),
+            .register(make_domain(pq_domain, DomainStatus::Active)),
         "register pq domain",
     );
     commit_tip(&mut state, pq_domain);
@@ -408,7 +411,7 @@ fn k4j_oj5_quantum_canary_alarm_closes_classical_legs_while_pq_legs_continue_set
         .record_observed(pq_domain, &pq_facts);
 
     // Trip Ecc224 canary -> AlarmLevel::Restrict.
-    state.settlement.quantum = tripped_canary_book(CanaryId::Ecc224);
+    state.settlement.quantum = tripped_canary_book(CanaryId::Ecc224).into();
     assert_eq!(
         state.settlement.quantum.alarm().level(),
         AlarmLevel::Restrict

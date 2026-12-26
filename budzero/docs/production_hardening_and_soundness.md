@@ -282,8 +282,14 @@ These steps, applied while building BudZKVM from scratch and preparing it for pr
 6. **[x] Negative tests:** prove at code level that the verifier refuses tampering, by writing negative tests against the critical AIR rules (8 negative tests).
 7. **[x] Comparison soundness:** Lt/Gt/Lte/Gte constraints via 64-bit decomposition + equality prefix flags.
 8. **[x] Bitwise soundness:** And/Or/Xor/Not constraints via bit decomposition + algebraic equivalence.
-9. **[x] Hash soundness:** deterministic hashing with Poseidon4 (alpha=7, Goldilocks), round 0 S-box AIR verification.
+9. **[x] Hash soundness:** Poseidon over Goldilocks (width 12, alpha 7) with every round constrained in the AIR. The `Poseidon` opcode returns one 64-bit lane and is not used to bind anything; the binding hash is `hash4` (`HashInit`/`HashAbsorb`/`HashSqueeze`), a sponge with a 256-bit output.
 10. **[x] Storage soundness:** storage consistency folded into the memory LogUp through STORAGE_BASE addressing.
-11. **[x] Merkle soundness:** 64-depth Merkle verification on poseidon4_hash, with a boolean output constraint.
+11. **[x] Merkle soundness:** 64-depth `VerifyMerkle` over 256-bit nodes, every word of the root compared, with a boolean output constraint.
+12. **[x] Public input table:** every public input has a row in `PUBLIC_INPUT_BINDINGS` that names the constraint binding it; the `public-inputs-are-bound` gate refuses a row without a constraint.
+13. **[x] Initial image:** memory, registers and the salt are hashed into the image chain, and its root is a public input.
+14. **[x] Fault rows:** a fault row looks up the program ROM and the gas after it is constrained; the verifier reads the exit code.
+15. **[x] Hiding class:** the hiding PCS adds random codewords and salts Merkle leaves; the open class does not hide and is not used for private witnesses.
+16. **[x] 256-bit binding:** `Map<K, V>` entries, shielded notes, the 32-byte caller (syscalls 10 to 13) and every adapter binding are 256 bits wide; the `no-64-bit-binding` gate refuses a 64-bit hash on those paths.
+17. **[x] Recursion:** trees over VM executions and stamp windows (`bud-proof/src/recursion`). There is no circuit for ML-DSA signatures or polynomial openings; `docs/pq/RECURSION_PLAN.md` says what each step holds.
 
-> **Status (2026):** The path AIR and the inference and privacy AIRs have isolated proof tests. `MainnetActivation::default()` leaves `VerifyMerkle` off: the path proof does not bind the challenged shard bytes needed for storage credit or slashing. `VerifyInference` and the privacy trio are active with their 30-round AIR constraints. No claim that storage possession is proved follows from a path proof. The test count is measured by CI on the current tree. See [Chapter 9: Stabilization](STABILIZATION.md).
+> **Status (2026):** The path AIR and the inference and privacy AIRs have isolated proof tests. `MainnetActivation::default()` leaves `VerifyMerkle` off: the path proof does not bind the challenged shard bytes needed for storage credit or slashing. `VerifyInference` stays off as well, until its opening gates and its own review pass; the privacy trio is active with its 30-round AIR constraints. No claim that storage possession is proved follows from a path proof. The test count is measured by CI on the current tree. See [Chapter 9: Stabilization](STABILIZATION.md).

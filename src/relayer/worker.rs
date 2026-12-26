@@ -33,35 +33,15 @@ use tracing::{error, info, warn};
 /// success is indistinguishable from an attacker, because the signature makes
 /// the lie authentic. That asymmetry is why every failure path below is a
 /// refusal and not a fallback.
-/// The key a relayer signs result transactions with.
-///
-/// A policy account signs policy transactions (version 9), the only form a
-/// public network admits. A legacy Ed25519 key signs V4, which devnet still
-/// accepts.
-#[derive(Clone)]
-/// exposed for: public surface of this module - production readers land with the wiring change.
-pub enum RelayerKey {
-    /// The Ed25519 key (V4).
-    Legacy(Arc<KeyPair>),
-}
-
-impl RelayerKey {
-    /// Sign `tx` as its sender.
-    fn sign(&self, tx: &mut Transaction) {
-        match self {
-            Self::Legacy(kp) => tx.sign(kp),
-        }
-    }
-}
-
 pub struct RelayerWorker {
     chain: ChainHandle,
     /// Rewards for the relayer are minted in $BUD (Decision 9).
     relayer_address: Address,
     /// Relayer must sign result TXs.
     /// Without a signing key, the worker refuses to submit results
-    /// (fail-closed).
-    relayer_keypair: Option<RelayerKey>,
+    /// (fail-closed). An Ed25519 key signs the V4 form, which only devnet
+    /// admits.
+    relayer_keypair: Option<Arc<KeyPair>>,
     /// Chain adapters that can actually reach the external chains.
     ///
     /// Empty by default: a worker with no adapter can observe relay requests
@@ -252,46 +232,29 @@ impl RelayerWorker {
         }
     }
 
-    /// Bind a signing key so result TXs are
-    /// cryptographically signed before injection into the chain.
-    #[must_use]
-    pub fn with_signing_key(mut self, keypair: Arc<KeyPair>) -> Self {
-        self.relayer_keypair = Some(RelayerKey::Legacy(keypair));
-        self
-    }
-
     /// Bind the chain adapters this worker may relay through.
     ///
-    /// Without this, [`Self::build_verified_result`] refuses every chain: the
+    /// Without this, `Self::build_verified_result` refuses every chain: the
     /// worker has no way to observe an external chain, so it has nothing
     /// truthful to report.
     ///
-    /// # Off unless the operator says what to point at
+    /// # No node binds one yet
     ///
-    /// This had no caller for a long time, and the reason was configuration:
-    /// `EvmChainAdapter::new` needs the bridge contract address and the
-    /// `Deposit` topic0, and the node carried a field for neither. The
-    /// registry was therefore empty on every deployed node, and
-    /// `build_verified_result` answered `AdapterError::UnsupportedChain` for
-    /// all eight `ExternalChain` variants, Ethereum included.
-    ///
-    /// `--evm-bridge-address` and `--evm-deposit-topic0` now exist, and
-    /// `main.rs` calls this with whatever `NodeConfig::evm_adapter` assembles
-    /// from them. A node that supplies neither still registers nothing and
-    /// still refuses every chain, which is deliberate: there is nothing safe
-    /// to default to. `test_default()` supplies a zero address, and every
-    /// receipt leaf binds to `bridge_address`, so a node defaulting to it
-    /// would advertise Ethereum support while pointing at no contract.
+    /// `main.rs` starts the worker without adapters, so `build_verified_result`
+    /// answers `AdapterError::UnsupportedChain` for every chain. The EVM
+    /// adapter has no broadcast path that ends in a receipt, and there is
+    /// nothing safe to point it at by default: every receipt leaf binds to a
+    /// bridge address, and a zero address names no contract.
     ///
     /// `AdapterRegistry::register` asks each adapter whether it is fit to
     /// relay before accepting it, so the zero-address and zero-confirmation
     /// cases are refused at startup rather than discovered as a mint against
     /// a transaction that never happened.
-    #[must_use]
     ///
-    /// WIRING: the startup seam that hands the worker its adapter
-    /// registry; the relayer binary still starts without adapters, so
-    /// this waits for the operator configuration that builds one.
+    /// WIRING: library - the door for an operator build with a working
+    /// adapter; `src/tests/relayer_worker_locks.rs` holds that the shipped
+    /// node calls it nowhere.
+    #[must_use]
     pub fn with_adapters(mut self, adapters: Arc<AdapterRegistry>) -> Self {
         self.adapters = adapters;
         self
@@ -472,24 +435,29 @@ impl RelayerWorker {
     /// request, so a crash between the two leaves either the request under
     /// the cursor (relayed again from the stored observation) or the stored
     /// observation itself; never a request nothing knows about.
-    fn save_pending(&self) {
+    ///
+    /// Returns whether the state on disk now matches the state in memory. A
+    /// worker with no store configured answers `true`: it has nothing to fall
+    /// behind. The caller that is about to act on another chain must not act
+    /// on `false`, because the reservation would not survive a restart.
+    fn save_pending(&self) -> bool {
         // The in-memory reservation is live even when persistence is disabled
         // or fails, so every early return below still leaves honest gauges.
         self.emit_reservation_metrics();
         let Some(path) = self.pending_path() else {
-            return;
+            return true;
         };
         if let Some(parent) = path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 warn!(error = %e, path = %path.display(), "Relayer: cannot create pending directory");
-                return;
+                return false;
             }
         }
         let body = match serde_json::to_string(&self.observed) {
             Ok(body) => body,
             Err(e) => {
                 warn!(error = %e, "Relayer: cannot encode pending results");
-                return;
+                return false;
             }
         };
         // `load_pending` reads at most `MAX_RELAY_PENDING_BYTES` and treats a
@@ -510,12 +478,14 @@ impl RelayerWorker {
                  chain has not finalized are at risk of a repeated external action \
                  after a restart until the set shrinks"
             );
-            return;
+            return false;
         }
         if let Err(e) = write_atomically(&path, body.as_bytes()) {
             warn!(error = %e, path = %path.display(),
                   "Relayer: failed to persist pending results; a restart may repeat an external action");
+            return false;
         }
+        true
     }
 
     /// Drop every pending result whose transaction sits in a finalized block,
@@ -692,7 +662,7 @@ impl RelayerWorker {
         request: &str,
         user: Address,
         result: &crate::core::transaction::RelayerExternalResult,
-        kp: &RelayerKey,
+        kp: &KeyPair,
     ) -> RelayOutcome {
         // The first result of a pass takes the chain's nonce; every later
         // one in the same pass takes the next number, because the chain
@@ -719,7 +689,7 @@ impl RelayerWorker {
             self.chain.get_chain_id().await,
             TransactionType::RelayerResult(result.clone()),
         );
-        kp.sign(&mut result_tx);
+        result_tx.sign(kp);
         let tx_hash = result_tx.hash.clone();
         match self.chain.add_transaction(result_tx).await {
             Ok(()) => {
@@ -900,6 +870,16 @@ impl RelayerWorker {
                     );
                     break;
                 };
+                // A pruned block lists no transactions. Read as an empty one,
+                // the requests in it were passed over and never relayed.
+                if block.body_is_pruned() {
+                    error!(
+                        height = h,
+                        "Relayer: this node pruned the block before it was relayed; holding the cursor. \
+                         Relay from a node that still holds the block"
+                    );
+                    break;
+                }
                 for tx in block.transactions {
                     if let TransactionType::UniversalRelay(ext_tx) = tx.tx_type {
                         // A request whose result already reached the chain
@@ -1018,7 +998,7 @@ impl RelayerWorker {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub async fn build_verified_result(
+    pub(crate) async fn build_verified_result(
         adapters: &AdapterRegistry,
         ext_tx: &crate::core::transaction::ExternalTransaction,
     ) -> Result<crate::core::transaction::RelayerExternalResult, AdapterError> {
@@ -1157,7 +1137,19 @@ impl RelayerWorker {
                     done: false,
                 },
             );
-            self.save_pending();
+            if !self.save_pending() {
+                // The reservation is what stops a restart from broadcasting
+                // this request again. Without it on disk the external action
+                // does not start; the request is held for the next pass.
+                self.observed.remove(request);
+                self.emit_reservation_metrics();
+                error!(
+                    request,
+                    "Relayer: the reservation could not be written to disk; the external \
+                     action is not started until it can be"
+                );
+                return RelayOutcome::Retry;
+            }
             match Self::build_verified_result(&self.adapters, &ext_tx).await {
                 Ok(result) => {
                     if let Some(pending) = self.observed.get_mut(request) {
@@ -1310,6 +1302,17 @@ const fn relay_outcome_for(error: &AdapterError) -> RelayOutcome {
 const CONFIRMATION_DEPTH: u32 = crate::cross_domain::evm::header::DEFAULT_CONFIRMATIONS;
 
 #[cfg(test)]
+impl RelayerWorker {
+    /// Bind a signing key so result TXs are
+    /// cryptographically signed before injection into the chain.
+    #[must_use]
+    pub(crate) fn with_signing_key(mut self, keypair: Arc<KeyPair>) -> Self {
+        self.relayer_keypair = Some(keypair);
+        self
+    }
+}
+
+#[cfg(test)]
 mod attempt_budget {
     use super::*;
 
@@ -1390,7 +1393,7 @@ mod attempt_budget {
         let cursor = dir.path().join("relay-cursor");
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let worker = RelayerWorker::new(ChainHandle::new(tx), Address::from([7u8; 32]))
-            .with_cursor_path(Some(cursor.clone()));
+            .with_cursor_path(Some(cursor));
         worker.record_dead_letter(DeadLetter {
             request: "0xdead".to_string(),
             chain: "Ethereum".to_string(),
@@ -1936,7 +1939,7 @@ mod pending_results {
         let path = dir.path().join("relayer-cursor");
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let w = RelayerWorker::new(ChainHandle::new(tx), Address::from([7u8; 32]))
-            .with_cursor_path(Some(path.clone()));
+            .with_cursor_path(Some(path));
         let old = serde_json::json!({
             "req": {
                 "result": observation(4),
@@ -2033,6 +2036,49 @@ mod pending_results {
             "nothing was signed either"
         );
         assert!(second.observed.contains_key("req-restart"));
+    }
+
+    /// A reservation that cannot reach the disk stops the external action:
+    /// a restart would not know about it and would broadcast again. Once the
+    /// store can be written the same request goes out exactly once.
+    #[tokio::test]
+    async fn an_unwritable_reservation_store_stops_the_broadcast() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A directory where the store file belongs: the rename over it fails.
+        let store = dir.path().join(PENDING_FILE_NAME);
+        std::fs::create_dir(&store).expect("block the store path");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let mut registry = AdapterRegistry::new();
+        registry
+            .register(Box::new(super::relay_outcomes::CountingAdapter(
+                submissions.clone(),
+            )))
+            .expect("a counting adapter registers");
+        let mut w = RelayerWorker::new(
+            actor(Default::default(), Default::default(), accepted.clone()),
+            Address::from([7u8; 32]),
+        )
+        .with_cursor_path(Some(dir.path().join("relayer-cursor")))
+        .with_adapters(Arc::new(registry))
+        .with_signing_key(Arc::new(KeyPair::generate().expect("keypair")));
+        let request = crate::core::transaction::ExternalTransaction {
+            chain: ExternalChain::Ethereum,
+            target_address: "0x00000000000000000000000000000000000000aa".to_string(),
+            payload: vec![1, 2, 3],
+            external_nonce: 7,
+        };
+        let user = Address::from([8u8; 32]);
+
+        let held = w.process_relay("req-disk", user, request.clone()).await;
+        assert_eq!(held, RelayOutcome::Retry);
+        assert_eq!(submissions.load(Ordering::SeqCst), 0, "nothing went out");
+        assert!(w.observed.is_empty(), "no reservation is left behind");
+
+        std::fs::remove_dir(&store).expect("unblock the store path");
+        w.process_relay("req-disk", user, request).await;
+        assert_eq!(submissions.load(Ordering::SeqCst), 1);
+        assert!(w.load_pending().expect("load").contains_key("req-disk"));
     }
 
     /// Two results in one pass take consecutive nonces: the chain nonce

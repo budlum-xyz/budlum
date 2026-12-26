@@ -38,13 +38,15 @@ groups:
           summary: "No new block on {{ $labels.node }} for 5 minutes"
 
       - alert: BudlumForkSuspected
-        # Reorgs are expected to be rare and shallow; a burst means the nodes
-        # disagree on the chain.
-        expr: increase(budlum_reorgs_total[15m]) > 3
+        # Two leaders of neighbouring rounds can both make a block, so a node
+        # trades its last block for the other one about once a minute. Blocks
+        # replaced beyond the first of a reorg mean that a part of the network
+        # built on another chain for a while.
+        expr: increase(budlum_reorged_blocks_total[15m]) - increase(budlum_reorgs_total[15m]) > 5
         labels:
           severity: warning
         annotations:
-          summary: "{{ $value }} reorgs in 15 minutes on {{ $labels.node }}"
+          summary: "Reorgs on {{ $labels.node }} replaced {{ $value }} blocks beyond the last one in 15 minutes"
 
       - alert: BudlumNodesDisagreeOnHeight
         # Followers more than 20 blocks behind the highest node.
@@ -54,6 +56,158 @@ groups:
           severity: warning
         annotations:
           summary: "Nodes disagree on the chain height by {{ $value }} blocks"
+
+      - alert: BudlumNodesDisagreeOnFinality
+        # Two nodes finalized different blocks at one height. The block hash
+        # commits the state root, so this is a split of the finalized state
+        # and cannot heal by itself: it pages at once.
+        expr: (max(budlum_finalized_hash_prefix) != min(budlum_finalized_hash_prefix)) and (max(budlum_finalized_height) == min(budlum_finalized_height))
+        labels:
+          severity: critical
+        annotations:
+          summary: "Nodes finalized different blocks at one height"
+          description: "Stop value-bearing services, keep every node's database and compare bud_getBlockByNumber at the finalized height."
+
+      - alert: BudlumLockLagHigh
+        # Each block normally carries a lane B lock over its parent, so the
+        # head runs one or two blocks past the last locked block. Twenty
+        # blocks is a minute of blocks without a lock.
+        expr: budlum_lock_lag_blocks > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Head is {{ $value }} blocks past the last lane B lock on {{ $labels.node }}"
+
+      - alert: BudlumCheckpointsWithoutQuorum
+        # Checkpoints closing without an LDF certificate, well before the
+        # eight-checkpoint recovery threshold.
+        expr: budlum_checkpoints_without_quorum >= 3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} checkpoints in a row without an LDF certificate on {{ $labels.node }}"
+
+      - alert: BudlumProvisionalBlocks
+        # Blocks accepted without a lane B lock among the last 100: none of the
+        # three lock leaders of those heights delivered, so most of lane B is
+        # away. A lane that merely lost its quorum still locks blocks.
+        expr: budlum_provisional_blocks_recent > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} of the last 100 blocks are provisional on {{ $labels.node }}"
+
+      - alert: BudlumFallbackBlocks
+        # Lane A proposes every block. A lane B lock leader takes its place once
+        # the last block is a minute old, so three such blocks are three minutes
+        # without a proposer, and the chain runs at one block a minute.
+        expr: budlum_fallback_blocks_recent >= 3
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "lane B proposed {{ $value }} of the last 100 blocks in lane A's place on {{ $labels.node }}"
+
+      - alert: BudlumMissedSlotsHigh
+        # Leader rounds that passed without a block, summed over the last 100
+        # blocks. A draw that elects nobody costs one, and with every
+        # validator present that is 52 to 58 of them (`LEADER_BASE_PROB`):
+        # above 90 about a third of the stake does not answer, or locks come
+        # late.
+        expr: budlum_skipped_leader_rounds_recent > 90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} leader rounds skipped over the last 100 blocks on {{ $labels.node }}"
+
+      - alert: BudlumEchoDomainStale
+        # An echo domain that attested none of the last eight checkpoints no
+        # longer counts: fewer domains now than at any point of the last six
+        # hours.
+        expr: budlum_echo_domains_in_window < max_over_time(budlum_echo_domains_in_window[6h])
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Only {{ $value }} echo domains attest in the window on {{ $labels.node }}"
+
+      - alert: BudlumDomainFrozen
+        # A domain whose signers contradicted themselves takes no commitment
+        # and moves no value until governance decides.
+        expr: budlum_settlement_frozen_domains > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} frozen domains as seen by {{ $labels.node }}"
+
+      - alert: BudlumValidatorSuspended
+        # A suspended validator has no duties and earns nothing, and stays out
+        # until its operator asks for the seat back.
+        expr: budlum_validator_suspended > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The validator on {{ $labels.node }} is suspended"
+
+      - alert: BudlumLaneSeatsHeld
+        # A lane never falls below the members a certificate needs: one that
+        # has nobody to spare keeps the seat of a member that left. An epoch
+        # boundary clears it as soon as another member has joined.
+        expr: budlum_lane_held_seats > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} finality seats wait for a new member ({{ $labels.node }})"
+
+      - alert: BudlumLaneBelowFloor
+        # Too few members with a live key: no checkpoint can be final until the
+        # next epoch boundary seats more.
+        expr: budlum_lane_spare_members < 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A finality lane is {{ $value }} members from a countable one ({{ $labels.node }})"
+
+      - alert: BudlumLaneBLeavesLow
+        # A lane B key signs one era of slots. Under a tenth of it left and no
+        # later era registered, the member goes silent when it ends.
+        expr: budlum_lane_b_leaves_total > 0 and budlum_lane_b_eras_ahead == 0 and budlum_lane_b_leaves_left < 0.1 * budlum_lane_b_leaves_total
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} lane B leaves left on {{ $labels.node }}"
+
+      - alert: BudlumLaneAHcleLow
+        # Every block a validator leads opens one link of its HCLE chain, and
+        # its node registers the next chain by itself at 65,536 links (three
+        # epochs before that one counts). Below that something kept it from
+        # registering. A validator without a link leads no block. -1 is a node
+        # without a validator.
+        expr: budlum_lane_a_hcle_links_left >= 0 and budlum_lane_a_hcle_links_left < 60000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} blocks left in the HCLE chain of {{ $labels.node }}"
+
+      - alert: BudlumLaneBHcleLow
+        # A lock its member leads opens one link of the member's HCLE chain.
+        # A member without a link leads no lock.
+        expr: budlum_lane_b_leaves_total > 0 and budlum_lane_b_hcle_links_left < 50000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} work-lane HCLE links left on {{ $labels.node }}"
 
   - name: budlum-network
     rules:
@@ -105,6 +259,15 @@ groups:
           severity: critical
         annotations:
           summary: "Less than 10% disk left on {{ $labels.instance }}"
+
+      - alert: BudlumDatabaseLostBlocks
+        # Set at the start of the node and gone after the next one: the store
+        # opened with a lower tip than the one the last run committed.
+        expr: budlum_storage_lost_blocks > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The database of {{ $labels.node }} opened {{ $value }} blocks short"
 
   # Public-service alerts use metrics registered by the node or faucet. Add
   # each alert with its exporter; the metric-reference test reads every

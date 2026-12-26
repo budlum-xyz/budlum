@@ -73,28 +73,64 @@ Scope: witness budgets and pruning (`src/consensus/budget.rs`,
 `src/chain/snapshot.rs` pruning), the LDF dual-lane finality
 (`src/consensus/ldf/`: lane signatures, lanes, certificate, deep lock, block
 lock, echo, leak), the LMS signer (`crates/budl/src/lms.rs`), and
-regeneration (`src/domain/pq_canonical.rs`, `regen_health.rs`,
-`regen_mempool.rs`, `regeneration_stage.rs`).
+regeneration (`src/domain/pq_canonical.rs`, `src/chain/state_recovery/health.rs`,
+`src/chain/state_recovery/mempool.rs`, `src/chain/state_recovery/stage.rs`).
 
 Threat: a witness deleted before finality, a one-lane certificate, a deep lock
 without its bridge, or a lane set change that `next_lane_set_root` does not
 commit accepted, an LMS leaf reused,
 a node regenerated onto a fork from a classical or unsigned source.
 
-Evidence: INV-06, INV-10, INV-13 and INV-14 tests (see `CLAIMS.md`).
+Evidence: witness retention (`a_witness_above_finality_is_kept`,
+`a_finalized_witness_waits_for_the_retention_period` in
+`src/persistence/witness_retention.rs`), the one-lane refusal
+(`one_lane_alone_never_certifies` in `src/consensus/ldf/certificate.rs`), and
+the state-recovery doors in `src/chain/state_recovery/stage.rs`
+(`a_non_canonical_target_is_refused_and_leaves_no_trace`,
+`a_target_without_its_post_quantum_seal_is_refused_and_leaves_no_trace`,
+`the_forgery_door_refuses_a_target_without_its_post_quantum_seal`,
+`material_is_reclassified_not_discarded`). The claims INV-06, INV-10, INV-13
+and INV-14 in `CLAIMS.md` stay `planned` until their rows name evidence the
+`pq-claims-are-backed` gate accepts; no document cites them before that.
 
 ## A5 BudZero parameters, VerifyMerkle, Poseidon set
 
-Scope: `budzero/bud-proof/src/plonky3_prover.rs` (`build_config`), the
-`stark-soundness` tool, the Poseidon set in `budzero/bud-vm` and the AIR,
-the 256-bit VerifyMerkle node, the `budzero/bud-pul` chips.
+Scope: `budzero/bud-proof/src/plonky3_prover.rs` (`build_config`, the
+`PQ_PROFILE_*` constants), the `stark-soundness` tool, the Poseidon set in
+`budzero/bud-vm` and the AIR, the 256-bit VerifyMerkle node, the
+`budzero/bud-pul` chips, and the circuits added by the ZK closure work:
+
+- the wide hash (`HashInit`, `HashAbsorb`, `HashSqueeze`) in `bud-vm` and
+  `plonky3_air.rs`, and the `hash4` intrinsic and 256-bit `Map<K, V>` entries
+  in `budzero/bud-compiler/src/codegen.rs`;
+- the image chain that binds the initial memory, registers and salt;
+- the proven fault rows and the memory and call-depth bounds;
+- the 32-byte caller words (syscalls 10 to 13) and the
+  `PUBLIC_INPUT_BINDINGS` table;
+- the hiding PCS in `budzero/bud-proof/src/hiding.rs` and
+  `budzero/bud-proof/src/bud_stark`;
+- the shielded transfer circuit in `src/privacy/private_transfer_v1.rs`;
+- the universal light proof circuit and its verification mode in
+  `src/aggregation/universal_light_proof.rs`, and the post-quantum profile it is
+  proven under, `budzero/bud-proof/src/pq.rs`;
+- the recursion circuit, its child class and its trees in
+  `budzero/bud-proof/src/recursion/`, and the archive rule in
+  `budzero/bud-pul/src/archive.rs`;
+- the leaf proof of a frame (`src/aggregation/leaf_proof.rs`) and the proof of a
+  block's contract calls (`src/execution/block_proof.rs`);
+- the SHA-256 subroutine and the Bitcoin header chain program in
+  `src/aggregation/programs/sha256.rs` and `src/aggregation/pow_chain.rs`.
 
 Threat: a soundness level below 128 provable bits; a 64-bit binding; a VM and
-AIR mismatch.
+AIR mismatch; a hiding proof that reveals its witness; a public input the AIR
+does not constrain.
 
 Evidence: the `stark-soundness` tool output in `MEASUREMENTS.md`, the
-`security-parameters` and `no-pairing-snark-in-verification-path` gates, VM
-and AIR parity tests.
+`security-parameters`, `no-pairing-snark-in-verification-path`,
+`no-64-bit-binding` and `public-inputs-are-bound` gates, the
+`vm_air_differential` fuzz target, VM and AIR parity tests, and the proof of
+concept tests in `budzero/bud-proof/tests/zk_audit_pocs.rs` and
+`tests/zk_audit_pocs.rs`.
 
 ## A6 Network PQ layer and HPKE
 
@@ -108,5 +144,5 @@ identity proof in the tree.
 Threat: a classical-only key exchange, a downgrade, a recipient confusion in
 HPKE, a gossip author signature treated as consensus input.
 
-Evidence: negotiated group tests, HPKE KAT and round-trip tests, the Pollen
+Evidence: negotiated group tests, HPKE KAT and round-trip tests, the data market
 policy rejection test, the gossip author test.

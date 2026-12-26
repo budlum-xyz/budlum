@@ -1,10 +1,14 @@
 //! Shared admission settings for the public testnet HTTP services.
 
+use budlum_core::rpc::ListenerConnectionLimiter;
 use hyper::header::HeaderMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
-pub const MAX_CONNECTIONS: usize = 128;
+const MAX_CONNECTIONS: usize = 128;
+/// Connections of one client address: without a share of its own, one client
+/// that sends nothing keeps the whole pool.
+const MAX_CONNECTIONS_PER_CLIENT: usize = 16;
 pub const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CONNECTION_LIFETIME: Duration = Duration::from_secs(60);
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -63,6 +67,15 @@ impl ClientIdentity {
         })
     }
 
+    /// The connection budget of a listener that serves these clients.
+    pub fn connections(&self) -> ListenerConnectionLimiter {
+        ListenerConnectionLimiter::new(
+            MAX_CONNECTIONS,
+            MAX_CONNECTIONS_PER_CLIENT,
+            self.trusted.iter().copied(),
+        )
+    }
+
     pub fn client_ip(&self, peer: IpAddr, headers: &HeaderMap) -> Result<IpAddr, &'static str> {
         let peer = canonical(peer);
         if self.direct {
@@ -104,6 +117,25 @@ impl ClientIdentity {
 mod tests {
     use super::*;
     use hyper::header::HeaderValue;
+
+    /// One client cannot keep the pool of a direct listener, and the clients
+    /// of a proxy share the whole of theirs.
+    #[test]
+    fn one_direct_client_cannot_hold_every_connection() {
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let open = |identity: &ClientIdentity| {
+            let pool = identity.connections();
+            let held: Vec<_> = (0..200).map_while(|_| pool.try_acquire(ip)).collect();
+            (
+                held.len(),
+                pool.try_acquire("198.51.100.1".parse().unwrap()).is_some(),
+            )
+        };
+        let direct = ClientIdentity::new(true, vec![]).unwrap();
+        assert_eq!(open(&direct), (MAX_CONNECTIONS_PER_CLIENT, true));
+        let proxied = ClientIdentity::new(false, vec![ip]).unwrap();
+        assert_eq!(open(&proxied), (MAX_CONNECTIONS, false));
+    }
 
     /// One delegation is one identity, in both modes, and a second prefix is
     /// a second identity. Without the `/64` bucket a single host could rotate

@@ -1,16 +1,15 @@
-//! End-to-end security tests for PermissionlessRegistry and ReplayNonceStore:
-//! - PermissionlessRegistry::upsert_stake enforces min_stake before activating/retaining Active
-//! - PermissionlessRegistry::move_delegation and begin_delegation_unbonding block dust remainders
-//!   below min_delegation_amount
-//! - PermissionlessRegistry::register and delegate refuse Address::zero()
-//! - ReplayNonceStore::mark_processed_at refuses same-domain channels and backwards heights
+//! End-to-end security tests for `PermissionlessRegistry` and `ReplayNonceStore`:
+//! - `PermissionlessRegistry::upsert_stake` enforces `min_stake` before activating/retaining Active
+//! - `PermissionlessRegistry::move_delegation` and `begin_delegation_unbonding` block dust remainders
+//!   below `min_delegation_amount`
+//! - `PermissionlessRegistry::register` and delegate refuse `Address::zero()`
+//! - `ReplayNonceStore::mark_processed_at` refuses same-domain channels and backwards heights
 
 use budlum_core::core::address::Address;
 use budlum_core::cross_domain::nonce::ReplayNonceStore;
-use budlum_core::registry::permissionless::{
-    MemberStatus, PermissionlessRegistry, MIN_REGISTRATION_STAKE,
-};
+use budlum_core::registry::permissionless::{MemberStatus, PermissionlessRegistry};
 use budlum_core::registry::role::roles;
+use budlum_core::registry::RegistryParams;
 
 fn addr(byte: u8) -> Address {
     Address::from([byte; 32])
@@ -20,7 +19,7 @@ fn addr(byte: u8) -> Address {
 fn upsert_stake_cannot_reactivate_unbonding_member_below_min_stake() {
     let mut reg = PermissionlessRegistry::new();
     let v = addr(1);
-    reg.register_validator(v, MIN_REGISTRATION_STAKE, 1)
+    reg.register_validator(v, RegistryParams::default().min_stake, 1)
         .expect("register");
     reg.begin_unbonding(v, roles::VALIDATOR, 2)
         .expect("begin unbonding");
@@ -36,7 +35,7 @@ fn upsert_stake_cannot_reactivate_unbonding_member_below_min_stake() {
     );
 
     // Restoring at or above min_stake reactivates cleanly.
-    reg.upsert_stake(v, roles::VALIDATOR, MIN_REGISTRATION_STAKE, 4);
+    reg.upsert_stake(v, roles::VALIDATOR, RegistryParams::default().min_stake, 4);
     let rec2 = reg.get(&v, roles::VALIDATOR).expect("record");
     assert!(matches!(rec2.status, MemberStatus::Active));
 }
@@ -47,9 +46,9 @@ fn move_delegation_and_unbonding_forbid_leaving_dust_below_min_delegation_amount
     let v1 = addr(1);
     let v2 = addr(2);
     let delegator = addr(9);
-    reg.register_validator(v1, MIN_REGISTRATION_STAKE, 0)
+    reg.register_validator(v1, RegistryParams::default().min_stake, 0)
         .expect("v1");
-    reg.register_validator(v2, MIN_REGISTRATION_STAKE, 0)
+    reg.register_validator(v2, RegistryParams::default().min_stake, 0)
         .expect("v2");
 
     let floor = reg.params().min_delegation_amount;
@@ -59,7 +58,7 @@ fn move_delegation_and_unbonding_forbid_leaving_dust_below_min_delegation_amount
     // Moving `floor` units out of `floor + 1` would leave a 1-atom dust position on v1:
     // MUST fail closed without mutating v1 or v2!
     let move_err = reg
-        .move_delegation(delegator, v1, v2, floor)
+        .move_delegation(delegator, v1, v2, floor, 1)
         .expect_err("move_delegation must not leave dust remainder below min_delegation_amount");
     assert!(
         move_err.contains("minimum") || move_err.contains("dust") || move_err.contains("at least"),
@@ -90,7 +89,7 @@ fn move_delegation_and_unbonding_forbid_leaving_dust_below_min_delegation_amount
 fn permissionless_registry_refuses_zero_account_on_register_and_delegate() {
     let mut reg = PermissionlessRegistry::new();
     assert!(reg
-        .register_validator(Address::zero(), MIN_REGISTRATION_STAKE, 0)
+        .register_validator(Address::zero(), RegistryParams::default().min_stake, 0)
         .is_err());
     let floor = reg.params().min_delegation_amount;
     assert!(reg.delegate(Address::zero(), addr(1), floor).is_err());

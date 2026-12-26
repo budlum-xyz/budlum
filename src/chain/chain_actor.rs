@@ -32,7 +32,8 @@ pub struct BudSymbolPage {
 #[derive(Debug, Clone)]
 pub struct BnsAnchoredProof {
     pub proof: crate::bns::types::BnsStateProof,
-    /// The height of the tip block the registry state belongs to.
+    /// The height of the block the registry state belongs to: the tip, or the
+    /// checkpoint that was asked for.
     pub height: u64,
     /// The state root in that block's header.
     pub state_root: String,
@@ -45,19 +46,37 @@ pub type AccountProofReply = (
     u64,
 );
 
+/// A registered domain as `bud_getDomainInfo` answers it.
+#[derive(Debug, Clone)]
+pub struct DomainView {
+    pub domain: crate::domain::ConsensusDomain,
+    /// How often the domain changed its signer set.
+    pub signer_set_changes: u64,
+    /// The authorities whose signature counts; `None` without admission
+    /// control ([`crate::core::account::AccountState::poa_admission`]).
+    pub admitted: Option<std::collections::BTreeSet<crate::core::address::Address>>,
+    /// What stands behind the root of a zk domain
+    /// ([`crate::prover::ProofClaimRegistry::standing_state`]).
+    pub zk_state: Option<crate::prover::ZkState>,
+}
+
+/// This type is exposed for the callers of `ChainHandle::new`.
 #[derive(Debug)]
 pub enum ChainCommand {
     GetHeight(oneshot::Sender<u64>),
     GetFinalizedHeight(oneshot::Sender<u64>),
     GetBlock(u64, oneshot::Sender<Option<Block>>),
-    /// A contiguous run of local blocks, `[from, from + count)`.
-    ///
-    /// The peer-driven reorg path needs the whole shared prefix in one step.
-    /// Asking for it one height at a time cost one round trip per block, which
-    /// is why a per-batch cap was placed on the fork height in the first
-    /// place; with a single read the only real bounds are the suffix length
-    /// and the fork depth, both already checked by the caller.
+    /// The blocks a peer may be served from a height on, at most this many
+    /// (`Blockchain::servable_blocks`).
     GetBlocksRange(u64, usize, oneshot::Sender<Vec<Block>>),
+    /// The headers of the same run. One header request names up to 2000
+    /// heights. It used to clone as many whole blocks, one actor round trip
+    /// each, while the network task did nothing else.
+    GetHeadersRange(
+        u64,
+        usize,
+        oneshot::Sender<Vec<crate::core::block::BlockHeader>>,
+    ),
     GetBlockByHash(String, oneshot::Sender<Option<Block>>),
     GetBalance(Address, oneshot::Sender<u64>),
     GetNonce(Address, oneshot::Sender<u64>),
@@ -90,6 +109,7 @@ pub enum ChainCommand {
         oneshot::Sender<Result<(), crate::mempool::pool::BundleRefusal>>,
     ),
     ProduceBlock(Address, oneshot::Sender<Option<Block>>),
+    ProduceFallbackBlock(oneshot::Sender<Option<Block>>),
     ValidateAndAddBlock(Box<Block>, oneshot::Sender<Result<(), String>>),
     GetTransactionByHash(String, oneshot::Sender<Option<Transaction>>),
     GetTxReceipt(String, oneshot::Sender<Option<serde_json::Value>>),
@@ -104,14 +124,6 @@ pub enum ChainCommand {
     /// Whether the mempool still holds the transaction with this hash.
     MempoolContains(String, oneshot::Sender<bool>),
     HandleFinalityCert(FinalityCert, oneshot::Sender<Result<(), String>>),
-    /// Sync over a pruned window: blocks, the certificate that ends
-    /// them and its LDF certificate.
-    ImportPrunedSegment(
-        Vec<Block>,
-        Box<FinalityCert>,
-        Box<LdfCertificate>,
-        oneshot::Sender<Result<usize, String>>,
-    ),
     HandlePrevote(Prevote, oneshot::Sender<Result<(), String>>),
     HandlePrecommit(
         Precommit,
@@ -149,7 +161,7 @@ pub enum ChainCommand {
     ProduceBlockLock(oneshot::Sender<Option<crate::consensus::ldf::lock::BlockLock>>),
     SubmitSlashingEvidence(
         Box<crate::consensus::pos::SlashingEvidence>,
-        oneshot::Sender<Result<(), String>>,
+        oneshot::Sender<Result<bool, String>>,
     ),
     GetRegistryMember(
         crate::core::address::Address,
@@ -172,6 +184,11 @@ pub enum ChainCommand {
     GetValidatorProfiles(
         Option<crate::core::address::Address>,
         oneshot::Sender<Vec<serde_json::Value>>,
+    ),
+    /// One work-lane member's profile.
+    GetWorkMemberProfile(
+        crate::core::address::Address,
+        oneshot::Sender<Option<serde_json::Value>>,
     ),
     GetSlashingHistory(oneshot::Sender<Vec<crate::registry::permissionless::SlashingRecord>>),
     DrainSlashingEvidence(oneshot::Sender<Vec<crate::consensus::pos::SlashingEvidence>>),
@@ -250,17 +267,16 @@ pub enum ChainCommand {
     },
     ValidatorPeerId([u8; 32], oneshot::Sender<Option<[u8; 32]>>),
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
+    GetVoteKeyAddress(oneshot::Sender<Option<Address>>),
     GetAggregatorState(oneshot::Sender<crate::chain::finality::AggregatorState>),
     GetStateRoot(u64, oneshot::Sender<Option<String>>),
+    #[cfg(test)]
     AddBalance(Address, u64, oneshot::Sender<Result<(), String>>),
+    #[cfg(test)]
     FundDevelopmentAccount(Address, oneshot::Sender<Result<(), String>>),
     GetStateSnapshotData(
         u64,
-        oneshot::Sender<Result<Option<crate::chain::snapshot::StateSnapshot>, String>>,
-    ),
-    ApplySnapshot(
-        crate::chain::snapshot::StateSnapshot,
-        oneshot::Sender<Result<(), String>>,
+        oneshot::Sender<Result<Option<crate::chain::snapshot::StateSnapshotV2>, String>>,
     ),
     GetSettlementInfo(oneshot::Sender<serde_json::Value>),
     /// One fact of the Fact Ledger.
@@ -272,7 +288,8 @@ pub enum ChainCommand {
     GetContentMirrors([u8; 32], oneshot::Sender<serde_json::Value>),
     /// One atomic bundle.
     GetBundle([u8; 32], oneshot::Sender<serde_json::Value>),
-    /// The accounts a hub address answers for: itself and every bound one.
+    /// The accounts a hub address answers for, itself and every bound one,
+    /// and the number its next binding statement carries.
     GetBoundAccounts(
         crate::core::address::Address,
         oneshot::Sender<serde_json::Value>,
@@ -292,8 +309,25 @@ pub enum ChainCommand {
         Option<u64>,
         oneshot::Sender<Result<budlum_types::ldf::LdfCheckpointProof, String>>,
     ),
+    /// The next certified checkpoint that hands a client the next lane sets.
+    GetLdfRotationProof(
+        u64,
+        oneshot::Sender<Result<Option<budlum_types::ldf::LdfCheckpointProof>, String>>,
+    ),
+    /// One module root proven against a checkpoint's state root.
+    GetModuleProof {
+        tag: String,
+        height: Option<u64>,
+        response: oneshot::Sender<Result<budlum_types::module_proof::ModuleProof, String>>,
+    },
     /// The LDF trust a client without a node starts from.
     GetLdfTrust(oneshot::Sender<budlum_types::ldf::LdfTrust>),
+    /// Whether both lanes sign with one hash family at the tip.
+    GetLaneFamilyShared(oneshot::Sender<bool>),
+    /// The lane status: grade, lane states, one-lane mode, heir cursor.
+    GetLaneStatus(oneshot::Sender<crate::settlement::hub_gate::LaneStatusView>),
+    /// The anchor of the live lane, ready for the heir's ledger.
+    GetHeirAnchor(oneshot::Sender<Option<crate::consensus::ldf::succession::HeirAnchor>>),
     /// The account policy of one address, if it has opened one.
     GetAuthPolicy(
         Address,
@@ -310,6 +344,12 @@ pub enum ChainCommand {
         crate::domain::types::DomainId,
         oneshot::Sender<serde_json::Value>,
     ),
+    /// The bridge events the hub recorded for one block of a domain.
+    GetDomainEvents(
+        crate::domain::types::DomainId,
+        u64,
+        oneshot::Sender<crate::cross_domain::hub_events::EventList>,
+    ),
     GetGlobalHeader(
         u64,
         oneshot::Sender<Option<crate::consensus::global_block::GlobalBlockHeader>>,
@@ -325,6 +365,8 @@ pub enum ChainCommand {
     GetUniversalDomains(oneshot::Sender<crate::unification::UniversalDomainCatalog>),
     GetDomainCommitments(oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
     GetConsensusDomains(oneshot::Sender<Vec<crate::domain::ConsensusDomain>>),
+    /// One domain's record and how often it changed its signer set.
+    GetConsensusDomain(crate::domain::DomainId, oneshot::Sender<Option<DomainView>>),
     GetAppBindingApplication(
         [u8; 32],
         oneshot::Sender<Option<crate::settlement::app_binding::AppBindingApp>>,
@@ -351,11 +393,16 @@ pub enum ChainCommand {
     GetRelayerIntent([u8; 32], oneshot::Sender<serde_json::Value>),
     GetSovereignTemplate(
         crate::domain::types::DomainId,
-        oneshot::Sender<Option<crate::domain::SovereignDomainTemplate>>,
+        oneshot::Sender<Option<crate::domain::sovereign::SovereignTemplateView>>,
     ),
     ValidateSovereignAuditExport(
         Box<crate::domain::sovereign::AuditExportBundle>,
         oneshot::Sender<Result<(), String>>,
+    ),
+    GetSovereignAuditRoots(
+        crate::domain::types::DomainId,
+        (u64, u64),
+        oneshot::Sender<Result<crate::domain::sovereign::AuditRoots, String>>,
     ),
     // The raw, unverified-commitment path is test-only to
     // the last hop. Production RPC answers `bud_submitDomainCommitment` with a
@@ -413,12 +460,6 @@ pub enum ChainCommand {
         crate::cross_domain::external::DomainKey,
         oneshot::Sender<Option<(crate::cross_domain::external::DomainRegistration, u64)>>,
     ),
-    ValidateDomainBlock(
-        crate::domain::DomainId,
-        Box<Block>,
-        u64,
-        oneshot::Sender<Result<crate::domain::DomainCommitment, String>>,
-    ),
     GetAiModel(
         crate::ai::types::AiModelId,
         oneshot::Sender<Option<crate::ai::types::AiModelSpec>>,
@@ -426,10 +467,6 @@ pub enum ChainCommand {
     GetAiOutcome(
         crate::ai::types::AiRequestId,
         oneshot::Sender<Option<crate::ai::types::AiInferenceOutcome>>,
-    ),
-    GetAiRequest(
-        crate::ai::types::AiRequestId,
-        oneshot::Sender<Option<crate::ai::types::AiInferenceRequest>>,
     ),
     /// Requests with no outcome whose deadline has not passed (test
     /// verifier harness).
@@ -495,6 +532,7 @@ pub enum ChainCommand {
     GetAiAgentRanking(oneshot::Sender<Vec<(crate::core::address::Address, u64)>>),
     GetPruneStatus(oneshot::Sender<serde_json::Value>),
     RequestPrune(Option<u64>, oneshot::Sender<Result<u64, String>>),
+    #[cfg(test)]
     BuildGlobalHeader(
         oneshot::Sender<Result<crate::consensus::global_block::GlobalBlockHeader, String>>,
     ),
@@ -518,6 +556,8 @@ pub enum ChainCommand {
         checkpoint_height: u64,
         checkpoint_hash: String,
         voter_id: Address,
+        /// The precommit this node last cast (`Blockchain::check_vote_lock`).
+        precommitted: Option<(u64, String)>,
         response: oneshot::Sender<Result<Prevote, String>>,
     },
     SignPrecommit {
@@ -571,9 +611,11 @@ pub enum ChainCommand {
         name: String,
         response: oneshot::Sender<crate::bns::types::BnsStateProof>,
     },
-    BnsProveNameAtTip {
+    /// A name proof at a checkpoint this node still holds, or at the tip.
+    BnsProveNameAt {
         name: String,
-        response: oneshot::Sender<BnsAnchoredProof>,
+        height: Option<u64>,
+        response: oneshot::Sender<Result<BnsAnchoredProof, String>>,
     },
     /// The scheme statuses of the chain's current state.
     SchemeRegistry {
@@ -597,6 +639,19 @@ pub enum ChainCommand {
     ObjectLayerCharter {
         domain_id: u32,
         response: oneshot::Sender<Option<crate::object_layer::DomainCharter>>,
+    },
+    GovernanceProposals {
+        before_id: Option<u64>,
+        limit: usize,
+        response: oneshot::Sender<Vec<crate::core::governance::Proposal>>,
+    },
+    GovernanceProposal {
+        id: u64,
+        response: oneshot::Sender<Option<crate::core::governance::Proposal>>,
+    },
+    PoaOnboardingRecord {
+        domain_id: u32,
+        response: oneshot::Sender<crate::registry::poa_onboarding::PoaDomainRecord>,
     },
     ObjectLayerAssetClass {
         class_id: crate::object_layer::AssetClassId,
@@ -631,10 +686,14 @@ pub enum ChainCommand {
         limit: usize,
         response: oneshot::Sender<Vec<crate::socialfi::types::Nft>>,
     },
+    /// `take` open offers after the first `skip`.
     MarketGetOffers {
+        skip: usize,
+        take: usize,
         response: oneshot::Sender<Vec<crate::data_market::DataOffer>>,
     },
     PollenGetDataAssets {
+        rows: crate::data_market::MarketRows,
         response: oneshot::Sender<Vec<crate::data_market::DataAsset>>,
     },
     /// Which Pollen asset sells the bytes behind a manifest, if any.
@@ -648,12 +707,15 @@ pub enum ChainCommand {
         response: oneshot::Sender<Option<crate::data_market::AssetId>>,
     },
     PollenGetAccessGrants {
+        rows: crate::data_market::MarketRows,
         response: oneshot::Sender<Vec<crate::data_market::AccessGrant>>,
     },
     PollenGetSaleAuthorizations {
+        rows: crate::data_market::MarketRows,
         response: oneshot::Sender<Vec<crate::data_market::SaleAuthorization>>,
     },
     PollenGetPurchaseReceipts {
+        rows: crate::data_market::MarketRows,
         response: oneshot::Sender<Vec<crate::data_market::PollenPurchaseReceipt>>,
     },
     PollenGetEncryptionPolicies {
@@ -679,6 +741,13 @@ impl ChainHandle {
         Self { tx }
     }
 
+    /// The actor's command sender, for tests that stand between a node and
+    /// its actor.
+    #[cfg(test)]
+    pub(crate) fn command_sender(&self) -> mpsc::Sender<ChainCommand> {
+        self.tx.clone()
+    }
+
     pub async fn get_height(&self) -> u64 {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetHeight(tx)).await;
@@ -699,6 +768,31 @@ impl ChainHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetBlock(height, tx)).await;
         rx.await.unwrap_or(None)
+    }
+
+    /// The blocks a peer may be served from height `from` on, at most `count`.
+    pub async fn get_blocks_range(&self, from: u64, count: usize) -> Vec<Block> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetBlocksRange(from, count, tx))
+            .await;
+        rx.await.unwrap_or_default()
+    }
+
+    /// The headers a peer may be served from height `from` on, at most
+    /// `count`.
+    pub async fn get_headers_range(
+        &self,
+        from: u64,
+        count: usize,
+    ) -> Vec<crate::core::block::BlockHeader> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetHeadersRange(from, count, tx))
+            .await;
+        rx.await.unwrap_or_default()
     }
 
     pub async fn get_block_by_hash(&self, hash: String) -> Option<Block> {
@@ -837,6 +931,13 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
+    /// The fallback block of this node's lane B key, when its turn has come.
+    pub async fn produce_fallback_block(&self) -> Option<Block> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::ProduceFallbackBlock(tx)).await;
+        rx.await.unwrap_or(None)
+    }
+
     pub async fn validate_and_add_block(&self, block: Block) -> Result<(), String> {
         let (res_tx, res_rx) = oneshot::channel();
         if let Err(e) = self
@@ -892,6 +993,14 @@ impl ChainHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetChainId(tx)).await;
         rx.await.unwrap_or(0)
+    }
+
+    /// The address of the key this node votes with, whether or not it is in
+    /// the active set now: what the key has signed binds it either way.
+    pub async fn get_vote_key_address(&self) -> Option<Address> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetVoteKeyAddress(tx)).await;
+        rx.await.unwrap_or(None)
     }
 
     pub async fn get_validator_address(&self) -> Option<Address> {
@@ -960,28 +1069,6 @@ impl ChainHandle {
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    pub async fn import_pruned_segment(
-        &self,
-        blocks: Vec<Block>,
-        cert: FinalityCert,
-        ldf: LdfCertificate,
-    ) -> Result<usize, String> {
-        let (res_tx, res_rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::ImportPrunedSegment(
-                blocks,
-                Box::new(cert),
-                Box::new(ldf),
-                res_tx,
-            ))
-            .await;
-        res_rx
-            .await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
-    }
-
     pub async fn handle_prevote(&self, vote: Prevote) -> Result<(), String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
@@ -1033,6 +1120,7 @@ impl ChainHandle {
         checkpoint_height: u64,
         checkpoint_hash: String,
         voter_id: Address,
+        precommitted: Option<(u64, String)>,
     ) -> Result<Prevote, String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
@@ -1042,6 +1130,7 @@ impl ChainHandle {
                 checkpoint_height,
                 checkpoint_hash,
                 voter_id,
+                precommitted,
                 response: res_tx,
             })
             .await;
@@ -1168,7 +1257,7 @@ impl ChainHandle {
     pub async fn submit_slashing_evidence(
         &self,
         evidence: crate::consensus::pos::SlashingEvidence,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self
             .tx
@@ -1237,6 +1326,18 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
+    pub async fn get_work_member_profile(
+        &self,
+        member: crate::core::address::Address,
+    ) -> Option<serde_json::Value> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetWorkMemberProfile(member, tx))
+            .await;
+        rx.await.ok().flatten()
+    }
+
     pub async fn get_delegation_exits(
         &self,
         validator: crate::core::address::Address,
@@ -1257,7 +1358,6 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
     pub async fn try_reorg(&self, fork: Vec<Block>) -> Result<bool, String> {
         let (res_tx, res_rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::TryReorg(fork, res_tx)).await;
@@ -1566,7 +1666,8 @@ impl ChainHandle {
     /// signature returned `()` and logged, so a caller could not tell a
     /// credit from a no-op; a faucet that silently does nothing is as
     /// misleading as one that silently works.
-    pub async fn credit_development_account(
+    #[cfg(test)]
+    pub(crate) async fn credit_development_account(
         &self,
         address: &Address,
         amount: u64,
@@ -1591,7 +1692,8 @@ impl ChainHandle {
     /// # Errors
     ///
     /// Refuses on every chain id except devnet (testnet included).
-    pub async fn fund_development_account(&self, address: &Address) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) async fn fund_development_account(&self, address: &Address) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         if let Err(e) = self
             .tx
@@ -1613,7 +1715,7 @@ impl ChainHandle {
     pub async fn get_state_snapshot_data(
         &self,
         height: u64,
-    ) -> Result<Option<crate::chain::snapshot::StateSnapshot>, String> {
+    ) -> Result<Option<crate::chain::snapshot::StateSnapshotV2>, String> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -1621,20 +1723,6 @@ impl ChainHandle {
             .await;
         rx.await
             .map_err(|e| format!("chain actor dropped the snapshot request: {e}"))?
-    }
-
-    pub async fn apply_snapshot(
-        &self,
-        snapshot: crate::chain::snapshot::StateSnapshot,
-    ) -> Result<(), String> {
-        let (res_tx, res_rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::ApplySnapshot(snapshot, res_tx))
-            .await;
-        res_rx
-            .await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
     /// One fact of the Fact Ledger, as JSON (`null` fact when unknown).
@@ -1657,8 +1745,9 @@ impl ChainHandle {
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
     }
 
-    /// The accounts a hub address answers for: itself and every account
-    /// bound to it, in CAIP-10 and ERC-7930 forms.
+    /// The accounts a hub address answers for, itself and every account
+    /// bound to it in CAIP-10 and ERC-7930 forms, and the number its next
+    /// binding statement carries.
     pub async fn bound_accounts(&self, hub: crate::core::address::Address) -> serde_json::Value {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetBoundAccounts(hub, tx)).await;
@@ -1715,6 +1804,47 @@ impl ChainHandle {
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
+    /// The first certified checkpoint above `after` that hands a client the
+    /// next lane sets.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of `Blockchain::ldf_rotation_proof`.
+    pub async fn get_ldf_rotation_proof(
+        &self,
+        after: u64,
+    ) -> Result<Option<budlum_types::ldf::LdfCheckpointProof>, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetLdfRotationProof(after, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// The root of module `tag` at the checkpoint `height`, or at the newest
+    /// certified one.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of `Blockchain::module_proof`.
+    pub async fn get_module_proof(
+        &self,
+        tag: String,
+        height: Option<u64>,
+    ) -> Result<budlum_types::module_proof::ModuleProof, String> {
+        let (response, rx) = oneshot::channel();
+        let command = ChainCommand::GetModuleProof {
+            tag,
+            height,
+            response,
+        };
+        let _ = self.tx.send(command).await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
     /// The export proof of the checkpoint at `height` for `profile`.
     ///
     /// # Errors
@@ -1732,6 +1862,28 @@ impl ChainHandle {
             .await;
         rx.await
             .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// Whether both lanes sign with one hash family at the tip
+    /// ([`crate::consensus::ldf::LdfState::lane_family_shared`]).
+    pub async fn get_lane_family_shared(&self) -> Option<bool> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetLaneFamilyShared(tx)).await;
+        rx.await.ok()
+    }
+
+    /// The lane status: grade, lane states, one-lane mode, heir cursor.
+    pub async fn get_lane_status(&self) -> Option<crate::settlement::hub_gate::LaneStatusView> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetLaneStatus(tx)).await;
+        rx.await.ok()
+    }
+
+    /// The anchor of the live lane, ready for the heir's ledger.
+    pub async fn get_heir_anchor(&self) -> Option<crate::consensus::ldf::succession::HeirAnchor> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(ChainCommand::GetHeirAnchor(tx)).await;
+        rx.await.ok().flatten()
     }
 
     /// The LDF trust a client without a node starts from.
@@ -1765,6 +1917,21 @@ impl ChainHandle {
             .await;
         rx.await
             .unwrap_or_else(|_| serde_json::json!({ "error": "actor_dropped" }))
+    }
+
+    /// The bridge events the hub recorded for block `height` of `domain`;
+    /// `None` when the actor is gone.
+    pub async fn get_domain_events(
+        &self,
+        domain: crate::domain::types::DomainId,
+        height: u64,
+    ) -> Option<crate::cross_domain::hub_events::EventList> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetDomainEvents(domain, height, tx))
+            .await;
+        rx.await.ok()
     }
 
     pub async fn get_settlement_info(&self) -> serde_json::Value {
@@ -1839,30 +2006,13 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    /// Query the latest committed height of `domain_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the chain actor stopped or the domain is unknown.
-    pub async fn get_domain_height(
-        &self,
-        domain_id: crate::domain::DomainId,
-    ) -> Result<u64, String> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetDomainHeight(domain_id, tx))
-            .await;
-        rx.await
-            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
-    }
-
     /// Build the current global settlement header.
     ///
     /// # Errors
     ///
     /// Returns an error if the chain actor stopped or header construction fails.
-    pub async fn build_global_header(
+    #[cfg(test)]
+    pub(crate) async fn build_global_header(
         &self,
         _dummy: Option<()>,
     ) -> Result<crate::consensus::global_block::GlobalBlockHeader, String> {
@@ -1875,6 +2025,18 @@ impl ChainHandle {
     pub async fn get_consensus_domains(&self) -> Vec<crate::domain::ConsensusDomain> {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetConsensusDomains(tx)).await;
+        rx.await.unwrap_or_default()
+    }
+
+    pub async fn get_consensus_domain(
+        &self,
+        domain_id: crate::domain::DomainId,
+    ) -> Option<DomainView> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetConsensusDomain(domain_id, tx))
+            .await;
         rx.await.unwrap_or_default()
     }
 
@@ -1961,7 +2123,7 @@ impl ChainHandle {
     pub async fn get_sovereign_template(
         &self,
         domain_id: crate::domain::types::DomainId,
-    ) -> Option<crate::domain::SovereignDomainTemplate> {
+    ) -> Option<crate::domain::sovereign::SovereignTemplateView> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
@@ -1970,7 +2132,31 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// Verify an audit export against the registered template.
+    /// The roots of an audit export over the blocks `from..=to` of a domain.
+    ///
+    /// # Errors
+    ///
+    /// The chain's refusal of the stretch, or a chain that is gone.
+    pub async fn sovereign_audit_roots(
+        &self,
+        domain_id: crate::domain::types::DomainId,
+        from: u64,
+        to: u64,
+    ) -> Result<crate::domain::sovereign::AuditRoots, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetSovereignAuditRoots(
+                domain_id,
+                (from, to),
+                tx,
+            ))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+
+    /// Verify an audit export against the registered template and the chain.
     pub async fn validate_sovereign_audit_export(
         &self,
         bundle: crate::domain::sovereign::AuditExportBundle,
@@ -2119,34 +2305,6 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// Fail-closed consensus-plugin block validation and commitment extraction
-    /// through `Blockchain::validate_and_extract_domain_block`.
-    ///
-    /// # Errors
-    ///
-    /// Refuses unknown/inactive domains, unregistered plugins, and invalid blocks.
-    ///
-    /// WIRING: Actor handle for domain-local block intake (`plugin_registry`).
-    pub async fn import_domain_block(
-        &self,
-        domain_id: crate::domain::DomainId,
-        block: Block,
-        sequence: u64,
-    ) -> Result<crate::domain::DomainCommitment, String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(ChainCommand::ValidateDomainBlock(
-                domain_id,
-                Box::new(block),
-                sequence,
-                tx,
-            ))
-            .await
-            .map_err(|_| "Chain actor stopped".to_string())?;
-        rx.await
-            .map_err(|_| "Chain actor dropped response".to_string())?
-    }
-
     pub async fn get_ai_model(
         &self,
         id: crate::ai::types::AiModelId,
@@ -2190,22 +2348,6 @@ impl ChainHandle {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
-    }
-
-    pub async fn get_ai_request(
-        &self,
-        id: crate::ai::types::AiRequestId,
-    ) -> Option<crate::ai::types::AiInferenceRequest> {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(ChainCommand::GetAiRequest(id, tx))
-            .await
-            .is_err()
-        {
-            return None;
-        }
-        rx.await.unwrap_or(None)
     }
 
     pub async fn get_ai_fee_reclaim_status(
@@ -2633,13 +2775,25 @@ impl ChainHandle {
     /// The proof of `name` together with the block it was read at: the
     /// height and the state root of the tip. A light client checks the
     /// header at that height before it trusts the root the proof folds to.
-    pub async fn bns_prove_name_at_tip(&self, name: String) -> Option<BnsAnchoredProof> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::BnsProveNameAtTip { name, response: tx })
-            .await;
-        rx.await.ok()
+    /// The proof of `name` at the checkpoint `height`, or at the tip.
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint's state is not held, or the chain did not answer.
+    pub async fn bns_prove_name_at(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<BnsAnchoredProof, String> {
+        let (response, rx) = oneshot::channel();
+        let command = ChainCommand::BnsProveNameAt {
+            name,
+            height,
+            response,
+        };
+        let _ = self.tx.send(command).await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
     }
 
     pub async fn bns_prove_name(&self, name: String) -> Option<crate::bns::types::BnsStateProof> {
@@ -2729,6 +2883,52 @@ impl ChainHandle {
             })
             .await;
         rx.await.unwrap_or(None)
+    }
+
+    /// Governance proposals, newest first: at most `limit`, each with an id
+    /// below `before_id` when one is named.
+    pub async fn governance_proposals(
+        &self,
+        before_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<crate::core::governance::Proposal>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::GovernanceProposals {
+                before_id,
+                limit,
+                response: tx,
+            })
+            .await
+            .map_err(|_| "chain actor closed".to_string())?;
+        rx.await.map_err(|_| "chain actor closed".to_string())
+    }
+
+    pub async fn governance_proposal(
+        &self,
+        id: u64,
+    ) -> Result<Option<crate::core::governance::Proposal>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::GovernanceProposal { id, response: tx })
+            .await
+            .map_err(|_| "chain actor closed".to_string())?;
+        rx.await.map_err(|_| "chain actor closed".to_string())
+    }
+
+    pub async fn poa_onboarding_record(
+        &self,
+        domain_id: u32,
+    ) -> Result<crate::registry::poa_onboarding::PoaDomainRecord, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::PoaOnboardingRecord {
+                domain_id,
+                response: tx,
+            })
+            .await
+            .map_err(|_| "chain actor closed".to_string())?;
+        rx.await.map_err(|_| "chain actor closed".to_string())
     }
 
     pub async fn object_layer_asset_class(
@@ -2831,11 +3031,19 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn market_get_offers(&self) -> Vec<crate::data_market::DataOffer> {
+    pub async fn market_get_offers(
+        &self,
+        skip: usize,
+        take: usize,
+    ) -> Vec<crate::data_market::DataOffer> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::MarketGetOffers { response: tx })
+            .send(ChainCommand::MarketGetOffers {
+                skip,
+                take,
+                response: tx,
+            })
             .await;
         rx.await.unwrap_or_default()
     }
@@ -2862,31 +3070,38 @@ impl ChainHandle {
             .unwrap_or_else(|_| Some(crate::data_market::AssetId::zero()))
     }
 
-    pub async fn pollen_get_data_assets(&self) -> Vec<crate::data_market::DataAsset> {
+    pub async fn pollen_get_data_assets(
+        &self,
+        rows: crate::data_market::MarketRows,
+    ) -> Vec<crate::data_market::DataAsset> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::PollenGetDataAssets { response: tx })
+            .send(ChainCommand::PollenGetDataAssets { rows, response: tx })
             .await;
         rx.await.unwrap_or_default()
     }
 
-    pub async fn pollen_get_access_grants(&self) -> Vec<crate::data_market::AccessGrant> {
+    pub async fn pollen_get_access_grants(
+        &self,
+        rows: crate::data_market::MarketRows,
+    ) -> Vec<crate::data_market::AccessGrant> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::PollenGetAccessGrants { response: tx })
+            .send(ChainCommand::PollenGetAccessGrants { rows, response: tx })
             .await;
         rx.await.unwrap_or_default()
     }
 
     pub async fn pollen_get_sale_authorizations(
         &self,
+        rows: crate::data_market::MarketRows,
     ) -> Vec<crate::data_market::SaleAuthorization> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::PollenGetSaleAuthorizations { response: tx })
+            .send(ChainCommand::PollenGetSaleAuthorizations { rows, response: tx })
             .await;
         rx.await.unwrap_or_default()
     }
@@ -2904,11 +3119,12 @@ impl ChainHandle {
 
     pub async fn pollen_get_purchase_receipts(
         &self,
+        rows: crate::data_market::MarketRows,
     ) -> Vec<crate::data_market::PollenPurchaseReceipt> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::PollenGetPurchaseReceipts { response: tx })
+            .send(ChainCommand::PollenGetPurchaseReceipts { rows, response: tx })
             .await;
         rx.await.unwrap_or_default()
     }
@@ -2952,6 +3168,36 @@ pub struct ChainActor {
     /// The node's B.U.D. RPC service: the one answer to every
     /// `bud_storage*` method the server declares.
     bud_rpc: crate::bud::rpc::BudRpcService,
+    /// Where a test holds custody symbol writes; nothing outside tests.
+    symbol_write_gate: SymbolWriteGate,
+}
+
+/// Set by a test to see a custody symbol write reach the disk step (the
+/// sender) and to hold it there (the lock).
+#[cfg(test)]
+type SymbolWriteGate = Option<(
+    std::sync::mpsc::Sender<()>,
+    std::sync::Arc<std::sync::Mutex<()>>,
+)>;
+/// Outside tests there is no gate.
+#[cfg(not(test))]
+#[derive(Clone, Default)]
+struct SymbolWriteGate;
+
+/// Run a custody symbol write, through the test's gate when one is set.
+#[cfg(test)]
+fn through_symbol_write_gate<T>(gate: &SymbolWriteGate, write: impl FnOnce() -> T) -> T {
+    let _held = gate.as_ref().map(|(reached, release)| {
+        let _ = reached.send(());
+        release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    write()
+}
+#[cfg(not(test))]
+fn through_symbol_write_gate<T>(_gate: &SymbolWriteGate, write: impl FnOnce() -> T) -> T {
+    write()
 }
 
 impl ChainActor {
@@ -2978,9 +3224,22 @@ impl ChainActor {
                 blockchain,
                 rx,
                 bud_rpc: crate::bud::rpc::BudRpcService::default(),
+                symbol_write_gate: Default::default(),
             },
             ChainHandle { tx },
         )
+    }
+
+    /// Make every custody symbol write say on `reached` that it is about
+    /// to touch the disk, then wait for `release`, so a test can hold one
+    /// in flight.
+    #[cfg(test)]
+    pub(crate) fn hold_symbol_writes_on(
+        &mut self,
+        reached: std::sync::mpsc::Sender<()>,
+        release: std::sync::Arc<std::sync::Mutex<()>>,
+    ) {
+        self.symbol_write_gate = Some((reached, release));
     }
 
     /// Proof for one account, drawn from the consensus accounts tree the
@@ -3019,25 +3278,21 @@ impl ChainActor {
                     let _ = tx.send(block);
                 }
                 ChainCommand::GetBlocksRange(from, count, tx) => {
-                    let start = usize::try_from(from).unwrap_or(usize::MAX);
-                    let blocks = self
+                    let _ = tx.send(self.blockchain.servable_blocks(from, count).to_vec());
+                }
+                ChainCommand::GetHeadersRange(from, count, tx) => {
+                    let headers = self
                         .blockchain
-                        .chain
+                        .servable_blocks(from, count)
                         .iter()
-                        .skip(start)
-                        .take(count)
-                        .cloned()
+                        .map(crate::core::block::BlockHeader::from_block)
                         .collect();
-                    let _ = tx.send(blocks);
+                    let _ = tx.send(headers);
                 }
                 ChainCommand::GetBlockByHash(hash, tx) => {
-                    let block = self
-                        .blockchain
-                        .chain
-                        .iter()
-                        .find(|b| b.hash == hash)
-                        .cloned();
-                    let _ = tx.send(block);
+                    let chain = &self.blockchain.chain;
+                    let position = self.blockchain.position_of(&hash);
+                    let _ = tx.send(position.and_then(|at| chain.get(at)).cloned());
                 }
                 ChainCommand::GetBalance(addr, tx) => {
                     let balance = self.blockchain.state.get_balance(&addr);
@@ -3070,7 +3325,15 @@ impl ChainActor {
                     let _ = res_tx.send(self.blockchain.add_transaction_bundle(txs));
                 }
                 ChainCommand::ProduceBlock(producer, tx) => {
-                    let result = self.blockchain.produce_block(producer);
+                    let now = crate::consensus::now_millis();
+                    let result = self.blockchain.produce_block_at(producer, now);
+                    if result.is_some() {
+                        self.blockchain.start_pending_finality_round();
+                    }
+                    let _ = tx.send(result);
+                }
+                ChainCommand::ProduceFallbackBlock(tx) => {
+                    let result = self.blockchain.produce_fallback_block();
                     if result.is_some() {
                         self.blockchain.start_pending_finality_round();
                     }
@@ -3138,13 +3401,12 @@ impl ChainActor {
                         });
                     let _ = tx.send(addr);
                 }
+                ChainCommand::GetVoteKeyAddress(tx) => {
+                    let _ = tx.send(self.blockchain.consensus().validator_address());
+                }
                 ChainCommand::GetAggregatorState(tx) => {
                     let state = self.blockchain.get_aggregator_state();
                     let _ = tx.send(state);
-                }
-                ChainCommand::ImportPrunedSegment(blocks, cert, ldf, res_tx) => {
-                    let res = self.blockchain.import_pruned_segment(blocks, &cert, &ldf);
-                    let _ = res_tx.send(res);
                 }
                 ChainCommand::HandleFinalityCert(cert, res_tx) => {
                     let res = self.blockchain.handle_finality_cert(cert);
@@ -3183,14 +3445,20 @@ impl ChainActor {
                     checkpoint_height,
                     checkpoint_hash,
                     voter_id,
+                    precommitted,
                     response,
                 } => {
-                    let result = self.blockchain.sign_prevote(
-                        epoch,
-                        checkpoint_height,
-                        &checkpoint_hash,
-                        &voter_id,
-                    );
+                    let result = self
+                        .blockchain
+                        .check_vote_lock(precommitted.as_ref())
+                        .and_then(|()| {
+                            self.blockchain.sign_prevote(
+                                epoch,
+                                checkpoint_height,
+                                &checkpoint_hash,
+                                &voter_id,
+                            )
+                        });
                     let _ = response.send(result);
                 }
                 ChainCommand::SignPrecommit {
@@ -3269,6 +3537,12 @@ impl ChainActor {
                         None => crate::registry::validator_profile::validator_profiles(state),
                     };
                     let _ = res_tx.send(profiles);
+                }
+                ChainCommand::GetWorkMemberProfile(member, res_tx) => {
+                    let _ = res_tx.send(crate::registry::validator_profile::work_member_profile(
+                        &self.blockchain.state,
+                        &member,
+                    ));
                 }
                 ChainCommand::GetDelegationExits(validator, res_tx) => {
                     let _ = res_tx.send(
@@ -3420,10 +3694,47 @@ impl ChainActor {
                     persist,
                     reply,
                 } => {
-                    let res = self
-                        .blockchain
-                        .admit_bud_symbols(&holder, &object, segment, &items, persist);
-                    let _ = reply.send(res);
+                    // The flush of a share this node keeps is an fsync per
+                    // batch. Run here, it held the actor for every push of a
+                    // large object, and every other command waited behind
+                    // it: on the B.U.D. nightly the holders of a 4 GiB
+                    // object answered no sync request for minutes and the
+                    // pushing node banned them. The actor verifies;
+                    // a blocking task writes and flushes, and the
+                    // caller's answer still waits for the flush, so no
+                    // receipt is signed for a share that is not on disk. A
+                    // share kept on disk is not cached as well.
+                    let store = self.blockchain.storage.clone().filter(|_| persist);
+                    if let Some(store) = store {
+                        match self
+                            .blockchain
+                            .admit_bud_symbols_for_store(&holder, &object, segment, &items)
+                        {
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
+                            Ok((live_key, accepted)) => {
+                                let gate = self.symbol_write_gate.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let res = through_symbol_write_gate(&gate, || {
+                                        store.put_bud_verified_symbols(
+                                            &holder, &live_key, segment, &accepted,
+                                        )
+                                    })
+                                    .map(|()| accepted.len())
+                                    .map_err(|e| {
+                                        format!("failed to persist verified symbols: {e}")
+                                    });
+                                    let _ = reply.send(res);
+                                });
+                            }
+                        }
+                    } else {
+                        let res = self
+                            .blockchain
+                            .admit_bud_symbols(&holder, &object, segment, &items, false);
+                        let _ = reply.send(res);
+                    }
                 }
                 ChainCommand::BudGetSymbols {
                     holder,
@@ -3479,10 +3790,12 @@ impl ChainActor {
                     let res = self.blockchain.get_state_root(height);
                     let _ = tx.send(res);
                 }
+                #[cfg(test)]
                 ChainCommand::AddBalance(addr, amount, tx) => {
                     let res = self.blockchain.credit_development_account(&addr, amount);
                     let _ = tx.send(res);
                 }
+                #[cfg(test)]
                 ChainCommand::FundDevelopmentAccount(addr, tx) => {
                     let res = self.blockchain.fund_development_account(&addr);
                     let _ = tx.send(res);
@@ -3490,10 +3803,6 @@ impl ChainActor {
                 ChainCommand::GetStateSnapshotData(height, tx) => {
                     let res = self.blockchain.get_state_snapshot(height);
                     let _ = tx.send(res);
-                }
-                ChainCommand::ApplySnapshot(snapshot, res_tx) => {
-                    let res = self.blockchain.apply_state_snapshot(snapshot);
-                    let _ = res_tx.send(res.map_err(|e: String| e));
                 }
                 ChainCommand::GetFact(id, tx) => {
                     let _ = tx.send(crate::settlement::binding_proof::fact_json(
@@ -3504,7 +3813,7 @@ impl ChainActor {
                 ChainCommand::GetBoundAccounts(hub, tx) => {
                     // A shared borrow: the lookup cannot write the registry.
                     let identity = &self.blockchain.state.identity;
-                    let _ = tx.send(crate::registry::account_binding::accounts_json(
+                    let _ = tx.send(crate::registry::account_binding::bindings_json(
                         identity.account_bindings(),
                         self.blockchain.chain_id,
                         &hub,
@@ -3537,8 +3846,39 @@ impl ChainActor {
                 ChainCommand::GetLdfCheckpointProof(height, tx) => {
                     let _ = tx.send(self.blockchain.ldf_checkpoint_proof(height));
                 }
+                ChainCommand::GetLdfRotationProof(after, tx) => {
+                    let _ = tx.send(self.blockchain.ldf_rotation_proof(after));
+                }
+                ChainCommand::GetModuleProof {
+                    tag,
+                    height,
+                    response,
+                } => {
+                    let _ = response.send(self.blockchain.module_proof(&tag, height));
+                }
                 ChainCommand::GetLdfTrust(tx) => {
                     let _ = tx.send(self.blockchain.ldf_trust());
+                }
+                ChainCommand::GetLaneStatus(tx) => {
+                    let height = self.blockchain.chain.len() as u64;
+                    let _ = tx.send(crate::settlement::hub_gate::lane_status(
+                        &self.blockchain.state,
+                        self.blockchain.chain_id,
+                        height,
+                    ));
+                }
+                ChainCommand::GetHeirAnchor(tx) => {
+                    let _ = tx.send(self.blockchain.heir_anchor());
+                }
+                ChainCommand::GetLaneFamilyShared(tx) => {
+                    let height = self.blockchain.chain.len() as u64;
+                    let _ = tx.send(
+                        self.blockchain
+                            .state
+                            .settlement
+                            .ldf
+                            .lane_family_shared(height),
+                    );
                 }
                 ChainCommand::GetAuthPolicy(address, tx) => {
                     // A shared borrow: the lookup cannot write the registry.
@@ -3553,6 +3893,13 @@ impl ChainActor {
                         &self.blockchain.state,
                         self.blockchain.chain_id,
                         domain,
+                    ));
+                }
+                ChainCommand::GetDomainEvents(domain, height, tx) => {
+                    let _ = tx.send(crate::cross_domain::hub_events::EventList::read(
+                        &self.blockchain.state,
+                        domain,
+                        height,
                     ));
                 }
                 ChainCommand::GetSettlementInfo(tx) => {
@@ -3646,6 +3993,16 @@ impl ChainActor {
                     // in-block domains only.
                     let _ = tx.send(self.blockchain.state.settlement.domains.domains());
                 }
+                ChainCommand::GetConsensusDomain(domain_id, tx) => {
+                    let state = &self.blockchain.state;
+                    let domains = &state.settlement.domains;
+                    let _ = tx.send(domains.get(domain_id).map(|domain| DomainView {
+                        domain: domain.clone(),
+                        signer_set_changes: domains.signer_set_changes(domain_id),
+                        admitted: state.poa_admission(domain_id),
+                        zk_state: state.settlement.proof_claims.standing_state(domain),
+                    }));
+                }
                 ChainCommand::GetAppBindingPaymentProof(payment_id, tx) => {
                     let _ = tx.send(self.blockchain.app_binding_payment_proof(&payment_id));
                 }
@@ -3734,15 +4091,13 @@ impl ChainActor {
                     }));
                 }
                 ChainCommand::GetSovereignTemplate(domain_id, tx) => {
-                    let _ = tx.send(
-                        self.blockchain
-                            .state
-                            .settlement
-                            .sovereign
-                            .templates
-                            .get(&domain_id)
-                            .cloned(),
-                    );
+                    let _ = tx.send(crate::settlement::domains::sovereign_template_view(
+                        &self.blockchain.state,
+                        domain_id,
+                    ));
+                }
+                ChainCommand::GetSovereignAuditRoots(domain_id, (from, to), res_tx) => {
+                    let _ = res_tx.send(self.blockchain.sovereign_audit_roots(domain_id, from, to));
                 }
                 ChainCommand::ValidateSovereignAuditExport(bundle, res_tx) => {
                     let _ = res_tx.send(
@@ -3778,14 +4133,6 @@ impl ChainActor {
                 ChainCommand::GetExternalDomainRegistration(key, res_tx) => {
                     let _ = res_tx.send(self.blockchain.external_domain_registration(&key));
                 }
-                ChainCommand::ValidateDomainBlock(domain_id, block, seq, res_tx) => {
-                    let _ = res_tx.send(self.blockchain.validate_and_extract_domain_block(
-                        domain_id,
-                        &block,
-                        &[],
-                        seq,
-                    ));
-                }
                 ChainCommand::GetAiModel(id, res_tx) => {
                     let res = self.blockchain.state.ai_registry.models.get(&id).cloned();
                     let _ = res_tx.send(res);
@@ -3805,10 +4152,6 @@ impl ChainActor {
                         .take(256)
                         .cloned()
                         .collect();
-                    let _ = res_tx.send(res);
-                }
-                ChainCommand::GetAiRequest(id, res_tx) => {
-                    let res = self.blockchain.state.ai_registry.requests.get(&id).cloned();
                     let _ = res_tx.send(res);
                 }
                 ChainCommand::GetAiFeeReclaimStatus(id, res_tx) => {
@@ -3943,7 +4286,7 @@ impl ChainActor {
                         .blockchain
                         .state
                         .ai_registry
-                        .agents_by_trust_score_permille();
+                        .agents_by_trust_score_permyriad();
                     let _ = res_tx.send(ranking);
                 }
                 ChainCommand::GetPruneStatus(res_tx) => {
@@ -3958,38 +4301,15 @@ impl ChainActor {
                         "current_height": height,
                         "finalized_height": finalized,
                         "mobile_mode": mobile_mode,
+                        "bodies_pruned_through": self.blockchain.bodies_pruned_through(),
                         "snapshot_dir": self.blockchain.pruning_manager.as_ref().map(|pm| pm.snapshot_dir.clone()),
                     });
                     let _ = res_tx.send(res);
                 }
                 ChainCommand::RequestPrune(min_blocks, res_tx) => {
-                    let height = self.blockchain.chain.len() as u64;
-                    let finalized = self.blockchain.finalized_height;
-                    let mut pruned_count = 0;
-                    if let Some(ref pm) = self.blockchain.pruning_manager {
-                        let keep = min_blocks.unwrap_or(pm.min_blocks_to_keep);
-                        // The snapshot bound has to be the newest snapshot
-                        // that actually exists. Passing the tip height here
-                        // (the old code) made the bound a no-op, so an
-                        // operator prune deleted blocks the next restart
-                        // needed to reach its snapshot: lasting data loss,
-                        // node unable to boot.
-                        let prunable = pm.get_prunable_blocks_with_retention(
-                            height,
-                            pm.latest_snapshot_height(),
-                            finalized,
-                            keep,
-                        );
-                        if let Some(ref store) = self.blockchain.storage {
-                            for h in &prunable {
-                                if store.delete_block(*h).is_ok() {
-                                    pruned_count += 1;
-                                }
-                            }
-                        }
-                    }
-                    let _ = res_tx.send(Ok(pruned_count));
+                    let _ = res_tx.send(self.blockchain.prune_old_bodies(min_blocks));
                 }
+                #[cfg(test)]
                 ChainCommand::BuildGlobalHeader(res_tx) => {
                     let header = self.blockchain.build_global_header(None);
                     let _ = res_tx.send(Ok(header));
@@ -4118,17 +4438,12 @@ impl ChainActor {
                             .list_names_by_owner(&owner, self.blockchain.state.epoch_index),
                     );
                 }
-                ChainCommand::BnsProveNameAtTip { name, response } => {
-                    let tip = self.blockchain.last_block();
-                    let _ = response.send(BnsAnchoredProof {
-                        proof: self
-                            .blockchain
-                            .state
-                            .bns_registry
-                            .prove_name(&name, self.blockchain.state.epoch_index),
-                        height: tip.index,
-                        state_root: tip.state_root.clone(),
-                    });
+                ChainCommand::BnsProveNameAt {
+                    name,
+                    height,
+                    response,
+                } => {
+                    let _ = response.send(self.blockchain.prove_name_at(&name, height));
                 }
                 ChainCommand::BnsProveName { name, response } => {
                     let _ = response.send(
@@ -4186,16 +4501,32 @@ impl ChainActor {
                     document,
                     response,
                 } => {
-                    let _ = response.send(
-                        crate::registry::check_receipt_at(
-                            &self.blockchain.state.identity,
-                            &receipt,
-                            &requester,
-                            &document,
-                            self.blockchain.state.epoch_index,
-                        )
-                        .map_err(|e| e.to_string()),
+                    let checked = crate::registry::check_receipt_at(
+                        crate::registry::StatementCheck {
+                            schemes: &self.blockchain.state.scheme_registry,
+                            policies: &self.blockchain.state.auth_policies,
+                            chain_id: self.blockchain.chain_id,
+                        },
+                        &self.blockchain.state.identity,
+                        &receipt,
+                        &requester,
+                        document,
+                        self.blockchain.state.epoch_index,
                     );
+                    match checked {
+                        Err(e) => {
+                            let _ = response.send(Err(e.to_string()));
+                        }
+                        // Up to about a million hashes, and none of them
+                        // reads the chain: a caller that repeats a good
+                        // receipt must not hold the block path with them.
+                        Ok(unread) => {
+                            let unread: crate::registry::identity_fill::UnreadDocument = unread;
+                            tokio::task::spawn_blocking(move || {
+                                let _ = response.send(unread.read().map_err(|e| e.to_string()));
+                            });
+                        }
+                    }
                 }
                 ChainCommand::ObjectLayerCharter {
                     domain_id,
@@ -4210,6 +4541,46 @@ impl ChainActor {
                             .get(&domain_id)
                             .cloned(),
                     );
+                }
+                ChainCommand::GovernanceProposals {
+                    before_id,
+                    limit,
+                    response,
+                } => {
+                    let _ = response.send(
+                        self.blockchain
+                            .state
+                            .governance
+                            .proposals
+                            .iter()
+                            .rev()
+                            .filter(|p| before_id.is_none_or(|before| p.id < before))
+                            .take(limit)
+                            .cloned()
+                            .collect(),
+                    );
+                }
+                ChainCommand::GovernanceProposal { id, response } => {
+                    let _ = response.send(
+                        self.blockchain
+                            .state
+                            .governance
+                            .proposals
+                            .iter()
+                            .find(|p| p.id == id)
+                            .cloned(),
+                    );
+                }
+                ChainCommand::PoaOnboardingRecord {
+                    domain_id,
+                    response,
+                } => {
+                    let state = &self.blockchain.state;
+                    let _ = response.send(state.poa_onboarding.get_domain_record(
+                        domain_id,
+                        state.current_block_height,
+                        &state.poa_compliance,
+                    ));
                 }
                 ChainCommand::ObjectLayerAssetClass { class_id, response } => {
                     let uol = &self.blockchain.state.settlement.object_layer;
@@ -4304,16 +4675,17 @@ impl ChainActor {
                         .collect();
                     let _ = response.send(nfts);
                 }
-                ChainCommand::MarketGetOffers { response } => {
-                    let offers: Vec<_> = self
-                        .blockchain
-                        .state
-                        .marketplace
-                        .offers
-                        .values()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(offers);
+                ChainCommand::MarketGetOffers {
+                    skip,
+                    take,
+                    response,
+                } => {
+                    let _ = response.send(
+                        self.blockchain
+                            .state
+                            .marketplace
+                            .open_offer_page(skip, take),
+                    );
                 }
                 ChainCommand::PollenAssetForContent {
                     manifest_id,
@@ -4327,38 +4699,20 @@ impl ChainActor {
                         .asset_for(&manifest_id);
                     let _ = response.send(asset);
                 }
-                ChainCommand::PollenGetDataAssets { response } => {
-                    let assets: Vec<_> = self
-                        .blockchain
-                        .state
-                        .marketplace
-                        .data_assets
-                        .values()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(assets);
+                ChainCommand::PollenGetDataAssets { rows, response } => {
+                    let _ = response.send(self.blockchain.state.marketplace.data_asset_rows(&rows));
                 }
-                ChainCommand::PollenGetAccessGrants { response } => {
-                    let grants: Vec<_> = self
-                        .blockchain
-                        .state
-                        .marketplace
-                        .access_grants
-                        .values()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(grants);
+                ChainCommand::PollenGetAccessGrants { rows, response } => {
+                    let _ =
+                        response.send(self.blockchain.state.marketplace.access_grant_rows(&rows));
                 }
-                ChainCommand::PollenGetSaleAuthorizations { response } => {
-                    let authorizations: Vec<_> = self
-                        .blockchain
-                        .state
-                        .marketplace
-                        .sale_authorizations
-                        .values()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(authorizations);
+                ChainCommand::PollenGetSaleAuthorizations { rows, response } => {
+                    let _ = response.send(
+                        self.blockchain
+                            .state
+                            .marketplace
+                            .sale_authorization_rows(&rows),
+                    );
                 }
                 ChainCommand::PollenGetEncryptionPolicies { response } => {
                     let policies: Vec<_> = self
@@ -4371,16 +4725,12 @@ impl ChainActor {
                         .collect();
                     let _ = response.send(policies);
                 }
-                ChainCommand::PollenGetPurchaseReceipts { response } => {
-                    let receipts: Vec<_> = self
-                        .blockchain
-                        .state
-                        .marketplace
-                        .purchase_receipts
-                        .values()
-                        .cloned()
-                        .collect();
-                    let _ = response.send(receipts);
+                ChainCommand::PollenGetPurchaseReceipts { rows, response } => {
+                    let _ = response.send(crate::data_market::pick_rows(
+                        &self.blockchain.state.marketplace.purchase_receipts,
+                        &rows,
+                        |r, who| r.seller == *who || r.buyer == *who || r.grantee == *who,
+                    ));
                 }
                 ChainCommand::HubGetAppBindingApps { response } => {
                     let mut apps: Vec<_> = self
@@ -4418,6 +4768,27 @@ impl ChainActor {
 }
 
 #[cfg(test)]
+impl ChainHandle {
+    /// Query the latest committed height of `domain_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the chain actor stopped or the domain is unknown.
+    pub(crate) async fn get_domain_height(
+        &self,
+        domain_id: crate::domain::DomainId,
+    ) -> Result<u64, String> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetDomainHeight(domain_id, tx))
+            .await;
+        rx.await
+            .unwrap_or_else(|_| Err("Actor dropped".to_string()))
+    }
+}
+
+#[cfg(test)]
 mod proof_cache_tests {
     use super::*;
     use crate::consensus::pow::PoWEngine;
@@ -4448,5 +4819,234 @@ mod proof_cache_tests {
         actor.blockchain.state.epoch_index = 0;
         actor.blockchain.state.current_block_height = 37;
         assert_eq!(actor.ai_query_height(), 37);
+    }
+
+    /// A holder keeps its own share on disk and not in the symbol cache as
+    /// well. The cache holds up to 65,536 items; with every holder of a
+    /// 4 GiB object filling it with its share on top of the store's page
+    /// cache, the nine nodes of the B.U.D. nightly outgrew the runner's
+    /// memory, swapped, and answered custody pushes too late. Symbols a node
+    /// only relays for another holder are still cached, and a kept share is
+    /// still served, from disk.
+    #[test]
+    fn a_holder_keeps_its_own_share_on_disk_not_in_the_symbol_cache() {
+        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
+        use crate::persistence::db::Storage;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_str().expect("utf-8")).expect("open sled");
+        let p = crate::bud::limits::Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let up = crate::bud::pipeline::prepare_public_upload(
+            &b"a share its holder keeps on disk".repeat(8),
+            &p,
+            &crate::bud::limits::BudLimits::default(),
+            crate::bud::pipeline::test_space(&p),
+        )
+        .expect("prepare upload");
+        let object = up.record.commitment;
+        let mut registry = crate::bud::registry::BudRegistry::with_full_custodians(4);
+        registry
+            .register_placed([0x01u8; 32], up.record.clone(), 0, 20)
+            .expect("register");
+        let shares = registry
+            .object_view(&object)
+            .expect("object")
+            .live_shares(0);
+        let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
+            .iter()
+            .map(|s| (s.esi, crate::bud::custody::symbol_leaf(&s.data)))
+            .collect();
+        let items_of = |share: crate::bud::placement::Share| {
+            let (first, count) = (share.first_esi, share.symbols.min(4));
+            let items = build_symbol_range_response(
+                &SymbolRangeRequest {
+                    object,
+                    segment: 0,
+                    first_esi: first,
+                    count,
+                },
+                &leaves,
+                &up.segments[0][first as usize..(first + count) as usize],
+            )
+            .expect("build range")
+            .items;
+            (share.validator, first, count, items)
+        };
+        let (own, own_first, own_count, own_items) = items_of(shares[0].share);
+        let (other, other_first, other_count, other_items) = items_of(shares[1].share);
+        assert_ne!(own, other);
+        let mut bc = Blockchain::new(
+            Arc::new(PoWEngine::new(0)),
+            Some(storage.clone()),
+            45262,
+            None,
+        );
+        bc.state.bud = registry.into();
+        let cached = |bc: &Blockchain, holder: &[u8; 32], first: u32, count: u32| {
+            bc.bud_symbols
+                .cached_esis(holder, &object, 0, first, first + count - 1)
+                .count()
+        };
+
+        let kept = bc
+            .admit_bud_symbols(&own, &object, 0, &own_items, true)
+            .expect("kept");
+        assert_eq!(kept, own_count as usize);
+        assert_eq!(cached(&bc, &own, own_first, own_count), 0);
+        assert_eq!(
+            storage
+                .get_bud_verified_symbols(&own, &object, 0, own_first, own_count)
+                .expect("read")
+                .len(),
+            own_count as usize
+        );
+        let (_, _, served) = bc
+            .fetch_verified_bud_symbol_page(&own, &object, 0, own_first, own_count)
+            .expect("served");
+        assert_eq!(served, own_items);
+
+        // The actor's path for a kept share checks it without caching it,
+        // and still refuses a batch that does not verify.
+        let (live, checked) = bc
+            .admit_bud_symbols_for_store(&own, &object, 0, &own_items)
+            .expect("checked");
+        assert_eq!((live, checked.len()), (object, own_count as usize));
+        assert_eq!(cached(&bc, &own, own_first, own_count), 0);
+        assert!(bc
+            .admit_bud_symbols_for_store(&other, &object, 0, &own_items)
+            .is_err());
+
+        let relayed = bc
+            .admit_bud_symbols(&other, &object, 0, &other_items, false)
+            .expect("relayed");
+        assert_eq!(relayed, other_count as usize);
+        assert_eq!(
+            cached(&bc, &other, other_first, other_count),
+            other_count as usize
+        );
+        assert!(storage
+            .get_bud_verified_symbols(&other, &object, 0, other_first, other_count)
+            .expect("read")
+            .is_empty());
+    }
+
+    /// A custody symbol write of a share this node keeps flushes the disk.
+    /// It ran on the actor, so every command waited behind every flush: on
+    /// the B.U.D. nightly the holders of a 4 GiB object answered no sync
+    /// request for minutes and the node pushing to them banned them. The
+    /// actor now answers while a write is still on its way to disk, and the
+    /// write's own answer still waits for the flush.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_actor_answers_while_a_custody_symbol_write_is_on_its_way_to_disk() {
+        use crate::bud::symbol_protocol::{build_symbol_range_response, SymbolRangeRequest};
+        use crate::persistence::db::Storage;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::new(dir.path().to_str().expect("utf-8")).expect("open sled");
+        let p = crate::bud::limits::Profile {
+            id: 0,
+            qr_version: 40,
+            symbol_size: 128,
+            fps: 10,
+            k_max: 16,
+        };
+        let up = crate::bud::pipeline::prepare_public_upload(
+            &b"a share whose write is held".repeat(8),
+            &p,
+            &crate::bud::limits::BudLimits::default(),
+            crate::bud::pipeline::test_space(&p),
+        )
+        .expect("prepare upload");
+        let object = up.record.commitment;
+        let mut registry = crate::bud::registry::BudRegistry::with_full_custodians(4);
+        registry
+            .register_placed([0x01u8; 32], up.record.clone(), 0, 20)
+            .expect("register");
+        let share = registry
+            .object_view(&object)
+            .expect("object")
+            .live_shares(0)[0]
+            .share;
+        let (holder, first, count) = (share.validator, share.first_esi, share.symbols.min(4));
+        let leaves: Vec<(u32, [u8; 32])> = up.segments[0]
+            .iter()
+            .map(|s| (s.esi, crate::bud::custody::symbol_leaf(&s.data)))
+            .collect();
+        let items = build_symbol_range_response(
+            &SymbolRangeRequest {
+                object,
+                segment: 0,
+                first_esi: first,
+                count,
+            },
+            &leaves,
+            &up.segments[0][first as usize..(first + count) as usize],
+        )
+        .expect("build range")
+        .items;
+        let mut bc = Blockchain::new(
+            Arc::new(PoWEngine::new(0)),
+            Some(storage.clone()),
+            45262,
+            None,
+        );
+        bc.state.bud = registry.into();
+
+        // The gate is held on a thread of its own until `release` is sent
+        // or dropped, so no lock guard lives across an await here.
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (locked_tx, locked) = std::sync::mpsc::channel::<()>();
+        let held_gate = gate.clone();
+        let holding = std::thread::spawn(move || {
+            let _held = held_gate.lock().expect("gate");
+            let _ = locked_tx.send(());
+            let _ = released.recv();
+        });
+        locked.recv().expect("the gate is held");
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (mut actor, handle) = ChainActor::new(bc);
+        actor.hold_symbol_writes_on(reached_tx, gate.clone());
+        tokio::spawn(actor.run());
+
+        let writer = handle.clone();
+        let write = tokio::spawn(async move {
+            writer
+                .bud_store_verified_symbols(holder, object, 0, items, true)
+                .await
+        });
+        // The write has reached the disk step and is held there; the actor
+        // answers meanwhile.
+        tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(5)))
+            .await
+            .expect("join")
+            .expect("the write reaches the disk step");
+        let height = tokio::time::timeout(Duration::from_secs(5), handle.get_height())
+            .await
+            .expect("the actor answers while a symbol write is held");
+        assert_eq!(height, 0);
+        assert!(!write.is_finished(), "the write answered before its flush");
+        assert!(storage.list_bud_symbol_objects().expect("list").is_empty());
+
+        release.send(()).expect("release the gate");
+        holding.join().expect("the gate thread");
+        let stored = tokio::time::timeout(Duration::from_secs(5), write)
+            .await
+            .expect("the write answers once released")
+            .expect("join")
+            .expect("actor")
+            .expect("stored");
+        assert_eq!(stored, count as usize);
+        assert_eq!(
+            storage.list_bud_symbol_objects().expect("list"),
+            vec![object]
+        );
     }
 }

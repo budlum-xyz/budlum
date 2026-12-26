@@ -50,6 +50,14 @@
 //! A full node can export this from its own state; the transport that fills
 //! the same structures from `GetHeaders` / `GetLdfCertificate` wire messages is
 //! spelled out by `LightClient::sync_plan`.
+//!
+//! The subcommands work on a running chain (`support/light_follow.rs`):
+//! `budlum-light trust --genesis <file>` prints the trust a client starts from;
+//! `budlum-light follow` walks from a stored trust to the newest certified
+//! checkpoints of a node and writes the registry roots it verified to the
+//! checkpoint file the gateway reads; `budlum-light export` writes the proofs
+//! of one walk to a file, and `budlum-light verify` checks that file from the
+//! genesis file alone, without a node.
 
 use std::fs;
 use std::path::PathBuf;
@@ -92,12 +100,26 @@ impl Network {
     }
 }
 
+#[path = "support/light_follow.rs"]
+mod light_follow;
+
 #[derive(Parser)]
 #[command(
     name = "budlum-light",
-    about = "Succinct light-client verifier bootstrapped from one trusted validator-set commitment"
+    about = "Succinct light-client verifier bootstrapped from one trusted validator-set commitment",
+    args_conflicts_with_subcommands = true,
+    arg_required_else_help = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<light_follow::Command>,
+    #[command(flatten)]
+    export: Option<ExportArgs>,
+}
+
+/// The flags of the chain export verifier, the program without a subcommand.
+#[derive(clap::Args)]
+struct ExportArgs {
     /// `JSON` chain export (snapshot, headers, `certificates`,
     /// `ldf_certificates` and the two lane sets).
     #[arg(long)]
@@ -151,12 +173,34 @@ struct Cli {
     #[arg(long)]
     lane_b_root: String,
 
+    /// The id of a lane scheme the hub has disabled (`0x0411`), once per
+    /// scheme. A member whose primary key is one of them signs with its
+    /// standby. Pinned like the lane roots: it never comes from the export.
+    #[arg(long, value_parser = parse_scheme_id)]
+    disabled_scheme: Vec<u16>,
+
     /// Bindings every read row must carry, as a comma-separated list drawn from
     /// the row's own vocabulary (`state_root,tx_root,event_root,parent`). A row
     /// that lacks a demanded binding is refused, as `bud finality route` refuses
     /// it. Empty demands nothing beyond the row being `Established`.
     #[arg(long, default_value = "")]
     require_binds: String,
+
+    /// A finalized state root of the heir chain, hex, from the client's own
+    /// light client of that chain. A succession in the export is accepted
+    /// only with a ledger proof against it (the fake proof only on devnet).
+    #[arg(long)]
+    heir_root: Option<String>,
+
+    /// The heir ledger contract address, hex (20 bytes), as the hub's
+    /// genesis names it.
+    #[arg(long, default_value = "")]
+    heir_ledger: String,
+
+    /// The heir ledger position the client has replayed: `count:acc_hex`.
+    /// Defaults to the empty ledger, so the export carries every entry.
+    #[arg(long)]
+    heir_cursor: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -173,6 +217,25 @@ struct ChainExport {
     global_headers: Vec<GlobalHeaderOpening>,
     #[serde(default)]
     finality_reads: Vec<FinalityRead>,
+    /// One-lane checkpoints after the last dual checkpoint, in order: each
+    /// a half certificate with the heir ledger proof that anchors it.
+    #[serde(default)]
+    successions: Vec<budlum_core::light_client::succession::SuccessionProof>,
+    /// Returns to two lanes: each the heights of its joint run (dual
+    /// checkpoints this export carries and the client verifies) and the
+    /// surviving lane's anchor on the last of them. An export carries either
+    /// the successions after its last dual checkpoint or a return whose
+    /// joint run is among its dual checkpoints; a client that crossed both
+    /// reads them from two exports, in order.
+    #[serde(default)]
+    returns: Vec<ReturnExport>,
+}
+
+/// One return to two lanes as a node exports it.
+#[derive(Debug, serde::Deserialize)]
+struct ReturnExport {
+    joint_heights: Vec<u64>,
+    anchor: budlum_core::light_client::succession::SuccessionProof,
 }
 
 /// One Universal Finality Certificate and the domain rows read out of it.
@@ -350,11 +413,11 @@ fn check_finality_reads_unique(reads: &[FinalityRead]) -> Result<(), String> {
 /// as trusted while part of what it was asked to verify went unchecked.
 fn ensure_finality_reads_consumed(
     reads: &[FinalityRead],
-    verified_heights: &std::collections::BTreeSet<u64>,
+    verified: &VerifiedCertificates,
 ) -> Result<(), String> {
     match reads
         .iter()
-        .find(|r| !verified_heights.contains(&r.certificate.checkpoint_height))
+        .find(|r| !verified.contains_key(&r.certificate.checkpoint_height))
     {
         Some(read) => Err(format!(
             "finality read for checkpoint height {} names a checkpoint this run never verified",
@@ -486,7 +549,23 @@ fn pinned_lane_roots(lane_a: &str, lane_b: &str) -> Result<LaneSetRoots, String>
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    match (cli.command, cli.export) {
+        (Some(command), _) => match light_follow::run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        (None, Some(export)) => verify_export(export),
+        (None, None) => {
+            eprintln!("name a chain export or a subcommand (--help)");
+            ExitCode::FAILURE
+        }
+    }
+}
 
+fn verify_export(cli: ExportArgs) -> ExitCode {
     if let Err(e) = check_interval(cli.checkpoint_interval) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
@@ -548,7 +627,9 @@ fn main() -> ExitCode {
     // client verifies no checkpoint without them, and the lane sets the
     // export carries count only when they hash to these roots.
     let mut client = match LightClient::for_chain(trusted, chain_id) {
-        Ok(client) => client.with_lane_roots(lane_roots),
+        Ok(client) => client
+            .with_lane_roots(lane_roots)
+            .with_disabled_schemes(cli.disabled_scheme.iter().copied().collect()),
         Err(e) => {
             eprintln!("invalid trust anchor: {e}");
             return ExitCode::FAILURE;
@@ -567,7 +648,7 @@ fn main() -> ExitCode {
     // The anchor itself is not re-verified; everything strictly above it must
     // carry a verified finality certificate.
     let mut verified_count = 0usize;
-    let mut verified_heights = std::collections::BTreeSet::new();
+    let mut verified_certificates = VerifiedCertificates::new();
     if let Err(e) = check_finality_reads_unique(&export.finality_reads) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
@@ -589,6 +670,7 @@ fn main() -> ExitCode {
             .ldf_certificates
             .iter()
             .find(|l| l.subject.height == header.index && l.block_hash_hex() == header.hash);
+        let certificate = ldf.map(LdfCertificate::digest);
         let verified = match (cert, ldf) {
             (Some(cert), Some(ldf)) => client.verify_checkpoint(
                 header,
@@ -658,7 +740,7 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
-                verified_heights.insert(verified.height);
+                verified_certificates.extend(certificate.map(|digest| (verified.height, digest)));
                 if let Err(e) = client.advance(&verified) {
                     eprintln!("cannot advance trust anchor: {e}");
                     return ExitCode::FAILURE;
@@ -678,8 +760,24 @@ fn main() -> ExitCode {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    if let Err(e) = ensure_finality_reads_consumed(&export.finality_reads, &verified_heights) {
+    if let Err(e) = ensure_finality_reads_consumed(&export.finality_reads, &verified_certificates) {
         eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(e) = verify_successions(
+        cli.network.chain_id(),
+        &HeirTrustArgs {
+            root: cli.heir_root.as_deref(),
+            ledger: &cli.heir_ledger,
+            cursor: cli.heir_cursor.as_deref(),
+            dead: client.disabled_schemes(),
+        },
+        &export,
+        client.trusted().height,
+        &verified_certificates,
+    ) {
+        eprintln!("succession rejected: {e}");
         return ExitCode::FAILURE;
     }
 
@@ -695,11 +793,171 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// A scheme id as the registry prints it: `0x` and four hex digits.
+fn parse_scheme_id(text: &str) -> Result<u16, String> {
+    text.strip_prefix("0x")
+        .filter(|digits| digits.len() == 4)
+        .and_then(|digits| u16::from_str_radix(digits, 16).ok())
+        .ok_or_else(|| format!("`{text}` is not a scheme id like 0x0411"))
+}
+
+/// Parse `count:acc_hex`.
+fn parse_heir_cursor(
+    text: Option<&str>,
+) -> Result<budlum_core::consensus::ldf::succession::HeirCursor, String> {
+    let Some(text) = text else {
+        return Ok(budlum_core::consensus::ldf::succession::HeirCursor::default());
+    };
+    let (count, acc) = text
+        .split_once(':')
+        .ok_or("--heir-cursor is count:acc_hex")?;
+    Ok(budlum_core::consensus::ldf::succession::HeirCursor {
+        count: count
+            .parse()
+            .map_err(|e| format!("--heir-cursor count: {e}"))?,
+        acc: decode_hash32(acc)?,
+    })
+}
+
+/// The LDF certificate this run verified at each checkpoint, by its digest.
+/// An export may carry another certificate for the same height beside the one
+/// that verified, so what follows a checkpoint rests on this digest and never
+/// on a second look into the file.
+type VerifiedCertificates = std::collections::BTreeMap<u64, [u8; 32]>;
+
+/// The joint run at `heights`: dual checkpoints this run verified, never
+/// digests the export asserts.
+fn joint_run(
+    heights: &[u64],
+    verified: &VerifiedCertificates,
+) -> Result<Vec<(u64, [u8; 32])>, String> {
+    heights
+        .iter()
+        .map(|height| {
+            verified
+                .get(height)
+                .map(|digest| (*height, *digest))
+                .ok_or_else(|| {
+                    format!("the joint run names height {height}, which this run did not verify")
+                })
+        })
+        .collect()
+}
+
+/// The heir trust the command line names.
+struct HeirTrustArgs<'a> {
+    root: Option<&'a str>,
+    ledger: &'a str,
+    cursor: Option<&'a str>,
+    /// The lane schemes the client trusts to be disabled.
+    dead: &'a std::collections::BTreeSet<u16>,
+}
+
+/// Verify the export's successions in order, from the last dual checkpoint
+/// the client verified. Each extends the one before it; none rests on
+/// anything the export itself asserts about the heir.
+fn verify_successions(
+    chain_id: u64,
+    args: &HeirTrustArgs<'_>,
+    export: &ChainExport,
+    tip: u64,
+    verified: &VerifiedCertificates,
+) -> Result<(), String> {
+    use budlum_core::light_client::succession::{
+        verify_return, verify_succession, SuccessionTrust,
+    };
+    if export.successions.is_empty() && export.returns.is_empty() {
+        return Ok(());
+    }
+    let network = budlum_core::core::chain_config::Network::from_chain_id(chain_id)
+        .ok_or("unknown network")?;
+    let mut heir = budlum_core::consensus::ldf::heir::HeirConfig::template(network).unwrap_or(
+        budlum_core::consensus::ldf::heir::HeirConfig {
+            heir_order: vec![1],
+            ledger_address: String::new(),
+            heir_chain_id: 0,
+            checkpoint: None,
+        },
+    );
+    args.ledger.clone_into(&mut heir.ledger_address);
+    let heir_root = args.root.map(decode_hash32).transpose()?;
+    let mut cursor = parse_heir_cursor(args.cursor)?;
+    let mut prev = *verified
+        .get(&tip)
+        .ok_or("no verified dual certificate to extend")?;
+    let mut tip_height = tip;
+    for proof in &export.successions {
+        let verified = verify_succession(
+            &SuccessionTrust {
+                chain_id,
+                heir: &heir,
+                heir_root,
+                cursor: cursor.clone(),
+                lane_a: &export.lane_a,
+                lane_b: &export.committee,
+                dead_schemes: args.dead,
+                prev_certificate: prev,
+                tip_height,
+            },
+            proof,
+        )?;
+        println!(
+            "SUCCESSION VERIFIED height={} grade={} lane={:?} sequence={} digest=0x{}",
+            verified.height,
+            verified.grade.label(),
+            verified.lane,
+            verified.sequence,
+            hex::encode(verified.digest)
+        );
+        cursor = verified.cursor;
+        prev = verified.digest;
+        tip_height = verified.height;
+    }
+    for ret in &export.returns {
+        let joint = joint_run(&ret.joint_heights, verified)?;
+        let verified_return = verify_return(
+            &SuccessionTrust {
+                chain_id,
+                heir: &heir,
+                heir_root,
+                cursor: cursor.clone(),
+                lane_a: &export.lane_a,
+                lane_b: &export.committee,
+                dead_schemes: args.dead,
+                prev_certificate: prev,
+                tip_height,
+            },
+            &joint,
+            &ret.anchor,
+        )?;
+        println!(
+            "RETURN VERIFIED joint={}..{} anchor_height={} sequence={}",
+            verified_return.from,
+            verified_return.to,
+            verified_return.anchor.height,
+            verified_return.anchor.sequence
+        );
+        cursor = verified_return.anchor.cursor;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        check_interval, decode_hash32, ensure_checkpoints_verified, pinned_lane_roots, read_bounded,
+        check_interval, decode_hash32, ensure_checkpoints_verified, parse_scheme_id,
+        pinned_lane_roots, read_bounded,
     };
+
+    /// A scheme id has one spelling: a number read in another base would name
+    /// a scheme nobody disabled.
+    #[test]
+    fn a_scheme_id_is_read_in_one_form_only() {
+        assert_eq!(parse_scheme_id("0x0411"), Ok(0x0411));
+        for text in ["0411", "411", "0x411", "0x00411", "1041", "0xzzzz", ""] {
+            assert!(parse_scheme_id(text).is_err(), "{text}");
+        }
+    }
 
     #[test]
     fn a_state_root_body_must_be_a_32_byte_digest() {
@@ -708,6 +966,18 @@ mod tests {
         assert_eq!(decode_hash32(&format!("0x{digest}")), Ok([0xab; 32]));
         assert!(decode_hash32("abcd").is_err());
         assert!(decode_hash32(&"zz".repeat(32)).is_err());
+    }
+
+    /// The joint run is read from what verified: a height that did not is
+    /// refused, whatever the export carries for it.
+    #[test]
+    fn a_joint_run_names_verified_certificates_only() {
+        let verified = super::VerifiedCertificates::from([(10, [1; 32]), (20, [2; 32])]);
+        assert_eq!(
+            super::joint_run(&[10, 20], &verified),
+            Ok(vec![(10, [1; 32]), (20, [2; 32])])
+        );
+        assert!(super::joint_run(&[10, 30], &verified).is_err());
     }
 
     /// A run that verifies nothing must not end as trusted.
@@ -837,7 +1107,7 @@ mod finality_read_tests {
     };
     use budlum_core::core::account::AccountState;
     use budlum_core::crypto::facts::QuantumClass;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
     const HEIGHT: u64 = 10;
 
@@ -1258,10 +1528,12 @@ mod finality_read_tests {
     #[test]
     fn a_read_for_a_checkpoint_this_run_never_verified_is_refused() {
         let reads = [read(certificate(0x01), &[1])];
-        let err = ensure_finality_reads_consumed(&reads, &BTreeSet::from([HEIGHT + 10]))
+        let err = ensure_finality_reads_consumed(&reads, &BTreeMap::from([(HEIGHT + 10, [0; 32])]))
             .expect_err("an unread finality read must not end the run as trusted");
         assert!(err.contains("never verified"), "unexpected error: {err}");
-        assert!(ensure_finality_reads_consumed(&reads, &BTreeSet::from([HEIGHT])).is_ok());
+        assert!(
+            ensure_finality_reads_consumed(&reads, &BTreeMap::from([(HEIGHT, [0; 32])])).is_ok()
+        );
     }
 
     #[test]

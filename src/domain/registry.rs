@@ -2,16 +2,24 @@ use crate::core::hash::hash_fields_bytes;
 use crate::crypto::facts::CryptoFacts;
 use crate::domain::types::{ConsensusDomain, DomainId, DomainStatus, Hash32};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub const MIN_DOMAIN_OPERATOR_BOND: u64 = 10_000;
+/// The bond an operator escrows to register a consensus domain: 50 BUD.
+///
+/// It was 10,000 units (0.01 BUD), so the whole [`MAX_REGISTERED_DOMAINS`]
+/// table could be held for about 41 BUD, less than one testnet faucet grant
+/// spread over a few accounts, and the domain id a bank announced could be
+/// taken before it registered. At 50 BUD one faucet grant still covers a
+/// registration and its fee, while filling the table takes about 205,000 BUD,
+/// more than two days of the faucet's whole output. The bond stays refundable:
+/// it goes back to the operator when the slot returns to the pool
+/// ([`ConsensusDomainRegistry::reclaim_domain`]).
+/// The owner approved this value.
+pub const MIN_DOMAIN_OPERATOR_BOND: u64 = 50 * crate::tokenomics::BUD_UNIT;
 
 /// Most zk programs one domain may allow at the same time. Each entry is hashed into the
 /// registry leaf and checked on proof submission.
-///
-/// Convenience: pub so a domain operator can refuse past the same
-/// allowlist bound the registry enforces in this module.
-pub const MAX_ZK_PROGRAMS_PER_DOMAIN: usize = 64;
+pub(crate) const MAX_ZK_PROGRAMS_PER_DOMAIN: usize = 64;
 
 /// The maximum number of domains that may be kept registered.
 ///
@@ -53,10 +61,18 @@ pub const MAX_REGISTERED_DOMAINS: usize = 4096;
 /// exhausting the global [`MAX_REGISTERED_DOMAINS`] table.
 pub const MAX_ACTIVE_DOMAINS_PER_OPERATOR: usize = 32;
 
-/// Number of global blocks without any observed commitment progress after
-/// which an inactive domain is eligible to be retired and reclaimed so its
-/// registry slot returns to the shared pool.
+/// Number of global blocks a leased domain may stay idle without ever having
+/// committed a height before its registry slot returns to the shared pool.
 pub const DOMAIN_INACTIVITY_RETIREMENT_BLOCKS: u64 = 100_000;
+
+/// Most ids of reclaimed domains the registry remembers.
+///
+/// An id is remembered for good and hashed into the registry root in every
+/// block, so the list carries a bound of its own. Reaching it takes sixteen
+/// full tables of operator bonds, each held for a whole inactivity window. At
+/// the bound nothing more is reclaimed, and a full table is a governance
+/// decision again, as it is for [`MAX_REGISTERED_DOMAINS`].
+const MAX_RECLAIMED_DOMAIN_IDS: usize = 16 * MAX_REGISTERED_DOMAINS;
 
 // Cross-layer domain capacity invariants: every downstream catalog, sentry,
 // finality certificate, and light-proof bundle ceiling derives from or stays
@@ -85,11 +101,25 @@ pub struct ConsensusDomainRegistry {
     /// forward and reverse lookups can never diverge across snapshots.
     #[serde(default)]
     caip2_by_domain: BTreeMap<DomainId, String>,
-    /// Global block height at which each registered domain last registered or
-    /// advanced with a verified commitment. Used to retire and reclaim stale
-    /// slots once inactive for [`DOMAIN_INACTIVITY_RETIREMENT_BLOCKS`].
+    /// The liveness lease of every domain that entered through the
+    /// permissionless door: the global block height at which it registered or
+    /// last advanced with a verified commitment. It decides which rows
+    /// [`Self::reclaimable_domains`] names, so [`Self::progress_root`] commits
+    /// it. The bootstrap domains of a genesis hold no lease.
     #[serde(default)]
     last_activity_block: BTreeMap<DomainId, u64>,
+    /// How often each domain changed its signer set; no row for a domain that
+    /// never did. The next change names this count, so a change signed for an
+    /// earlier turn of the same set is not a change again. Committed by
+    /// [`Self::progress_root`].
+    #[serde(default)]
+    signer_set_changes: BTreeMap<DomainId, u64>,
+    /// Ids of reclaimed domains. An id names one domain for the life of the
+    /// chain: bridge rows, app bindings, event proofs and replay nonces are
+    /// keyed by it, so a second registrant under the same id would inherit
+    /// what the first one was trusted with.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reclaimed_ids: BTreeSet<DomainId>,
 }
 
 /// Validates and normalizes a CAIP-2 Final chain identifier (`namespace:reference`).
@@ -121,6 +151,12 @@ fn normalize_caip2(raw: &str) -> Result<String, String> {
             "CAIP-2 reference '{trimmed}' contains disallowed characters"
         ));
     }
+    // One chain, one spelling: `eip155:01` would be a second name for Ethereum.
+    if ns == "eip155" && crate::unification::interop::evm_chain_id(reference).is_none() {
+        return Err(format!(
+            "CAIP-2 reference '{trimmed}' is not a decimal chain id without leading zeros"
+        ));
+    }
     Ok(trimmed.to_string())
 }
 
@@ -132,6 +168,8 @@ impl ConsensusDomainRegistry {
             observed: BTreeMap::new(),
             caip2_by_domain: BTreeMap::new(),
             last_activity_block: BTreeMap::new(),
+            signer_set_changes: BTreeMap::new(),
+            reclaimed_ids: BTreeSet::new(),
         }
     }
 
@@ -232,56 +270,166 @@ impl ConsensusDomainRegistry {
         self.caip2_by_domain.get(&domain_id).map(String::as_str)
     }
 
-    /// Records that `domain_id` registered or delivered a verified commitment
-    /// at global `block_height`, refreshing its liveness lease.
-    pub fn note_activity(&mut self, domain_id: DomainId, block_height: u64) {
+    /// Opens the liveness lease of a domain that entered through the
+    /// permissionless door.
+    ///
+    /// Only a leased domain can be reclaimed. The bootstrap domains of a
+    /// genesis are written without one: no transaction can bring them back,
+    /// and a node refuses to start on a state that lost one.
+    pub fn open_lease(&mut self, domain_id: DomainId, block_height: u64) {
         if self.domains.contains_key(&domain_id) {
-            let entry = self.last_activity_block.entry(domain_id).or_insert(0);
-            if block_height > *entry {
-                *entry = block_height;
-            }
+            self.last_activity_block.insert(domain_id, block_height);
         }
     }
 
-    /// Retires and reclaims non-frozen domains whose recorded activity has been
-    /// stale for at least `inactivity_window` global blocks, freeing their
-    /// registry slots and CAIP-2 bindings for new registrations while keeping
-    /// security-frozen (`DomainStatus::Frozen`) domains permanently quarantined.
-    pub fn reclaim_inactive_domains(
-        &mut self,
+    /// Records that `domain_id` delivered a verified commitment at global
+    /// `block_height`, or that a vote thawed it or reset its tip there,
+    /// refreshing its liveness lease. A domain without a lease
+    /// gets none here: progress is not a reason to become reclaimable.
+    pub fn note_activity(&mut self, domain_id: DomainId, block_height: u64) {
+        if let Some(last_seen) = self.last_activity_block.get_mut(&domain_id) {
+            *last_seen = (*last_seen).max(block_height);
+        }
+    }
+
+    /// The leased domains whose slot may return to the pool, in id order: idle
+    /// for at least `inactivity_window` global blocks, not frozen, and without
+    /// a single committed height.
+    ///
+    /// A domain that has committed anything is not named here however long it
+    /// is silent. Value bridged to it waits for its proofs, and deleting the
+    /// record would strand that value over an outage. A frozen domain is not
+    /// named either: it cannot idle its way out of an investigation.
+    #[must_use]
+    pub fn reclaimable_domains(
+        &self,
         current_block_height: u64,
         inactivity_window: u64,
     ) -> Vec<DomainId> {
         if inactivity_window == 0 {
             return Vec::new();
         }
-        // Only domains that hold a liveness lease are candidates. Every
-        // registration through the settlement path takes a lease at once;
-        // genesis bootstrap domains hold none and are never reclaimed here.
-        let stale: Vec<DomainId> = self
-            .last_activity_block
+        let room = MAX_RECLAIMED_DOMAIN_IDS.saturating_sub(self.reclaimed_ids.len());
+        self.last_activity_block
             .iter()
             .filter_map(|(&id, &last_seen)| {
-                // The root settlement domain is never deleted, and a frozen
-                // domain cannot idle its way out of a pending investigation.
                 let domain = self.domains.get(&id)?;
-                if id == 0 || domain.status == DomainStatus::Frozen {
-                    return None;
-                }
-                if current_block_height.saturating_sub(last_seen) >= inactivity_window {
-                    Some(id)
-                } else {
-                    None
-                }
+                let idle = current_block_height.saturating_sub(last_seen) >= inactivity_window;
+                let unused = domain.last_committed_height == 0
+                    && domain.last_committed_hash == [0u8; 32]
+                    && !self.observed.contains_key(&id);
+                (id != 0 && idle && unused && domain.status != DomainStatus::Frozen).then_some(id)
             })
-            .collect();
-        for id in &stale {
-            self.domains.remove(id);
-            self.observed.remove(id);
-            self.last_activity_block.remove(id);
-            self.caip2_by_domain.remove(id);
+            .take(room)
+            .collect()
+    }
+
+    /// Whether the operator of `id` may retire it at `current_block_height`,
+    /// used or not: the domain holds a lease, it is active, and it committed
+    /// nothing for `inactivity_window` global blocks.
+    ///
+    /// The window leaves the last commitment open to a contradiction, and it
+    /// keeps a stolen operator key from ending a domain that is running.
+    ///
+    /// # Errors
+    ///
+    /// The rule that fails, with the first block that would pass it where one
+    /// is known.
+    pub fn check_retirement(
+        &self,
+        id: DomainId,
+        current_block_height: u64,
+        inactivity_window: u64,
+    ) -> Result<(), String> {
+        self.check_reclaim(id)?;
+        let status = self.domains.get(&id).map(|domain| domain.status);
+        if status != Some(DomainStatus::Active) {
+            return Err(format!(
+                "Domain {id} is not active (status={status:?}); a frozen domain retires after governance thaws it"
+            ));
         }
-        stale
+        let last_seen = self.last_activity_block.get(&id).copied().unwrap_or(0);
+        if current_block_height.saturating_sub(last_seen) < inactivity_window {
+            return Err(format!(
+                "Domain {id} was last active at block {last_seen}; it can retire from block {}",
+                last_seen.saturating_add(inactivity_window)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::reclaim_domain`] would take `id`.
+    pub(crate) fn check_reclaim(&self, id: DomainId) -> Result<(), String> {
+        if !self.domains.contains_key(&id) {
+            return Err(format!("Unknown domain {id}"));
+        }
+        if !self.last_activity_block.contains_key(&id) {
+            return Err(format!(
+                "Domain {id} was seeded by genesis and never leaves the registry"
+            ));
+        }
+        if self.reclaimed_ids.len() >= MAX_RECLAIMED_DOMAIN_IDS {
+            return Err(format!(
+                "Domain {id} cannot leave: {MAX_RECLAIMED_DOMAIN_IDS} ids are retired already"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Takes the record of `id` out of the registry, with its CAIP-2 binding
+    /// and its lease, and retires the id for good. The caller releases what
+    /// the returned record held.
+    ///
+    /// # Errors
+    ///
+    /// A domain that is not registered or holds no lease, or a full list of
+    /// reclaimed ids. Nothing changes then.
+    pub fn reclaim_domain(&mut self, id: DomainId) -> Result<ConsensusDomain, String> {
+        self.check_reclaim(id)?;
+        let domain = self
+            .domains
+            .remove(&id)
+            .ok_or_else(|| format!("Unknown domain {id}"))?;
+        self.observed.remove(&id);
+        self.last_activity_block.remove(&id);
+        self.caip2_by_domain.remove(&id);
+        self.signer_set_changes.remove(&id);
+        self.reclaimed_ids.insert(id);
+        Ok(domain)
+    }
+
+    /// Whether `id` named a domain that was reclaimed.
+    fn is_reclaimed(&self, id: DomainId) -> bool {
+        self.reclaimed_ids.contains(&id)
+    }
+
+    /// How often the domain `id` changed its signer set.
+    #[must_use]
+    pub fn signer_set_changes(&self, id: DomainId) -> u64 {
+        self.signer_set_changes.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Makes `next` the set hash the blocks of `id` are checked against,
+    /// counts the change and returns the height of the domain's tip. The
+    /// caller verified the change
+    /// (`settlement::set_rotation::execute_set_change`).
+    ///
+    /// # Errors
+    ///
+    /// An unknown domain, or a spent counter. Nothing changes then.
+    pub fn change_signer_set(&mut self, id: DomainId, next: Hash32) -> Result<u64, String> {
+        let changes = self
+            .signer_set_changes(id)
+            .checked_add(1)
+            .ok_or_else(|| format!("domain {id} counts no further set change"))?;
+        let domain = self
+            .domains
+            .get_mut(&id)
+            .ok_or_else(|| format!("Unknown domain {id}"))?;
+        domain.validator_set_hash = next;
+        let tip = domain.last_committed_height;
+        self.signer_set_changes.insert(id, changes);
+        Ok(tip)
     }
 
     /// Adds what an adapter checked for a commitment of `id`.
@@ -298,18 +446,15 @@ impl ConsensusDomainRegistry {
         self.observed.get(&id).cloned().unwrap_or_default()
     }
 
-    /// Restore a domain loaded back from storage.
-    ///
-    /// Persistence is not registration: a domain that was frozen before a
-    /// restart must come back frozen. Routing the load through `register`
-    /// dropped it at the register-as-Active rule and genesis bootstrap then
-    /// re-registered the same id as Active, so a freeze silently evaporated
-    /// across every restart. Every other registration shape check still
-    /// runs: a malformed stored record is refused here exactly as a
-    /// malformed fresh registration would be.
-    /// WIRING: domain surface - the producer/registry doors that read it land with their wiring.
-    pub fn restore_persisted(&mut self, domain: ConsensusDomain) -> Result<(), String> {
-        self.register_inner(domain, false)
+    /// The quantum class of `domain`: what its finality adapter observed, or
+    /// what its consensus kind implies while nothing has been observed. Every
+    /// door and every answer of the node reads it here.
+    #[must_use]
+    pub fn quantum_class(&self, domain: &ConsensusDomain) -> crate::crypto::facts::QuantumClass {
+        self.observed
+            .get(&domain.id)
+            .and_then(CryptoFacts::quantum_class)
+            .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind))
     }
 
     /// Performs the requested operation.
@@ -318,26 +463,14 @@ impl ConsensusDomainRegistry {
     ///
     /// Returns an error if the operation fails.
     pub fn register(&mut self, domain: ConsensusDomain) -> Result<(), String> {
-        self.register_inner(domain, true)
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.domains.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.domains.is_empty()
-    }
-
-    fn register_inner(
-        &mut self,
-        domain: ConsensusDomain,
-        require_active: bool,
-    ) -> Result<(), String> {
         if self.domains.contains_key(&domain.id) {
             return Err(format!("Domain {} is already registered", domain.id));
+        }
+        if self.is_reclaimed(domain.id) {
+            return Err(format!(
+                "Domain id {} belonged to a reclaimed domain and is never given out again",
+                domain.id
+            ));
         }
         // The count comes after the identity check: a request arriving with an already registered id
         // must not occupy the ceiling, because it adds no new leaf.
@@ -379,31 +512,27 @@ impl ConsensusDomainRegistry {
         if domain.operator == Some(crate::core::address::Address::zero()) {
             return Err(format!("Domain {} has invalid zero operator", domain.id));
         }
-        if require_active {
-            if let Some(op) = domain.operator {
-                // Count every leaf still occupying `self.domains` (including Retired
-                // leaves awaiting reclamation), because retired leaves still count
-                // against `MAX_REGISTERED_DOMAINS` and per-block root hashing.
-                let held = self
-                    .domains
-                    .values()
-                    .filter(|d| d.operator == Some(op))
-                    .count();
-                if held >= MAX_ACTIVE_DOMAINS_PER_OPERATOR {
-                    return Err(format!(
-                        "Domain {} rejected: operator already holds {held} domains \
+        if let Some(op) = domain.operator {
+            // Count every leaf still occupying `self.domains` (including Retired
+            // leaves awaiting reclamation), because retired leaves still count
+            // against `MAX_REGISTERED_DOMAINS` and per-block root hashing.
+            let held = self
+                .domains
+                .values()
+                .filter(|d| d.operator == Some(op))
+                .count();
+            if held >= MAX_ACTIVE_DOMAINS_PER_OPERATOR {
+                return Err(format!(
+                    "Domain {} rejected: operator already holds {held} domains \
                          (quota {MAX_ACTIVE_DOMAINS_PER_OPERATOR}); reclaim unused slots first",
-                        domain.id
-                    ));
-                }
+                    domain.id
+                ));
             }
         }
         // A new registration starts Active. Frozen and Retired are reached
         // only through `transition_status_checked`; registering straight into
-        // them would skip the lifecycle guard. Restoring persisted
-        // state is the one caller exempt from this, by the argument on
-        // `restore_persisted`.
-        if require_active && domain.status != DomainStatus::Active {
+        // them would skip the lifecycle guard.
+        if domain.status != DomainStatus::Active {
             return Err(format!(
                 "Domain {} must register as Active, not {:?}",
                 domain.id, domain.status
@@ -468,6 +597,16 @@ impl ConsensusDomainRegistry {
     }
 
     #[must_use]
+    pub fn len(&self) -> usize {
+        self.domains.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.domains.is_empty()
+    }
+
+    #[must_use]
     pub fn get(&self, id: DomainId) -> Option<&ConsensusDomain> {
         self.domains.get(&id)
     }
@@ -476,17 +615,16 @@ impl ConsensusDomainRegistry {
         self.domains.get_mut(&id)
     }
 
-    /// Performs the requested operation.
+    /// Set the status of domain `id`, whatever it was.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// The domain is not registered.
     ///
-    /// WIRING: library for production as of the Garden application-layer
-    /// removal. Its one non-test production caller was
-    /// `Blockchain::apply_verified_garden_commitment`'s equivocation freeze,
-    /// which went with the rest of the now-unreachable Garden commitment
-    /// write path; every remaining call site is a test.
+    /// This function is exposed for the tests, one of them
+    /// `tests/k4j_intent_security_and_canary_tests.rs`. A block freezes a domain
+    /// with `crate::settlement::domains::freeze_domain`, which freezes its bridge
+    /// guard too.
     pub fn set_status(&mut self, id: DomainId, status: DomainStatus) -> Result<(), String> {
         let domain = self
             .domains
@@ -614,11 +752,7 @@ impl ConsensusDomainRegistry {
             if domain.status != DomainStatus::Active {
                 continue;
             }
-            let class = self
-                .observed(id)
-                .quantum_class()
-                .unwrap_or_else(|| crate::crypto::facts::domain_quantum_class(&domain.kind));
-            if class == QuantumClass::Classical {
+            if self.quantum_class(domain) == QuantumClass::Classical {
                 if let Some(domain) = self.domains.get_mut(&id) {
                     domain.status = DomainStatus::Frozen;
                     frozen.push(id);
@@ -639,8 +773,26 @@ impl ConsensusDomainRegistry {
         self.domains.values().cloned().collect()
     }
 
+    /// Whether every domain is filed under its own id, and what is kept beside
+    /// the domains is about one of them. The leaf names the id of the row,
+    /// every lookup goes by the key, and the roots walk the domains: a row
+    /// about an id nobody holds would wait unseen for whoever registers it.
+    pub(crate) fn filed_by_id(&self) -> bool {
+        self.domains.iter().all(|(id, domain)| domain.id == *id)
+            && self
+                .observed
+                .keys()
+                .chain(self.caip2_by_domain.keys())
+                .chain(self.last_activity_block.keys())
+                .chain(self.signer_set_changes.keys())
+                .all(|id| self.domains.contains_key(id))
+    }
+
+    /// The Merkle root over every domain record in id order, with one more
+    /// leaf for the ids of reclaimed domains once there are any: which id can
+    /// still be registered is a rule every node has to answer the same way.
     pub fn root(&self) -> Hash32 {
-        let leaves: Vec<Hash32> = self
+        let mut leaves: Vec<Hash32> = self
             .domains
             .values()
             .map(|domain| {
@@ -653,14 +805,26 @@ impl ConsensusDomainRegistry {
                 }
             })
             .collect();
+        if !self.reclaimed_ids.is_empty() {
+            let mut ids = Vec::with_capacity(self.reclaimed_ids.len() * 4);
+            for id in &self.reclaimed_ids {
+                ids.extend_from_slice(&id.to_le_bytes());
+            }
+            leaves.push(hash_fields_bytes(&[
+                b"BDLM_DOMAIN_RECLAIMED_IDS_V1",
+                &(self.reclaimed_ids.len() as u64).to_le_bytes(),
+                &ids,
+            ]));
+        }
         crate::settlement::commitment_tree::merkle_root(&leaves)
     }
 
     /// The committed progress of every domain: the height and hash of its
-    /// last commitment, in id order. The registry leaf binds a domain's
-    /// rules, not how far it has advanced; the settlement root binds this
-    /// digest, so two nodes that disagree on a domain's progress hold
-    /// different state roots.
+    /// last commitment, what its adapter checked and its liveness lease, in id
+    /// order. The registry leaf binds a domain's rules, not how far it has
+    /// advanced; the settlement root binds this digest, so two nodes that
+    /// disagree on a domain's progress, or on the height a slot was last seen
+    /// alive, hold different state roots.
     #[must_use]
     pub fn progress_root(&self) -> Hash32 {
         let leaves: Vec<Hash32> = self
@@ -675,7 +839,7 @@ impl ConsensusDomainRegistry {
                 ]);
                 // A domain that never reported a fact keeps its earlier leaf
                 // byte for byte.
-                match self.observed.get(&domain.id) {
+                let leaf = match self.observed.get(&domain.id) {
                     Some(facts) if !facts.is_empty() => match bincode::serialize(facts) {
                         Ok(bytes) => {
                             hash_fields_bytes(&[b"BDLM_DOMAIN_PROGRESS_LEAF_V2", &base, &bytes])
@@ -683,6 +847,26 @@ impl ConsensusDomainRegistry {
                         Err(_) => hash_fields_bytes(&[b"BDLM_DOMAIN_FACTS_UNENCODABLE_V1", &base]),
                     },
                     _ => base,
+                };
+                // The count decides which set change comes next.
+                let leaf = match self.signer_set_changes.get(&domain.id) {
+                    Some(changes) => hash_fields_bytes(&[
+                        b"BDLM_DOMAIN_SET_CHANGES_LEAF_V1",
+                        &leaf,
+                        &changes.to_le_bytes(),
+                    ]),
+                    None => leaf,
+                };
+                // The lease decides when the record leaves the registry. A
+                // node restored with another lease would agree today and
+                // delete a different set of domains at a later registration.
+                match self.last_activity_block.get(&domain.id) {
+                    Some(last_seen) => hash_fields_bytes(&[
+                        b"BDLM_DOMAIN_LEASE_LEAF_V1",
+                        &leaf,
+                        &last_seen.to_le_bytes(),
+                    ]),
+                    None => leaf,
                 }
             })
             .collect();
@@ -693,7 +877,7 @@ impl ConsensusDomainRegistry {
 /// A domain with a zk program allowlist or a committed plugin code hash gets a V4 leaf that
 /// mixes both in. Other domains keep their earlier leaf byte for byte.
 #[must_use]
-pub fn domain_leaf_hash(domain: &ConsensusDomain) -> Hash32 {
+pub(crate) fn domain_leaf_hash(domain: &ConsensusDomain) -> Hash32 {
     let base = base_domain_leaf_hash(domain);
     let leaf = if domain.zk_program_allowlist.is_empty() && domain.plugin_code_hash.is_none() {
         base
@@ -790,7 +974,7 @@ fn base_domain_leaf_hash(domain: &ConsensusDomain) -> Hash32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::types::ConsensusKind;
 
     #[test]
@@ -926,7 +1110,7 @@ mod tests {
         // Filled up to the ceiling. Every registration must succeed: a gate that
         // refused before the ceiling was full would block legitimate use.
         for id in 0..MAX_REGISTERED_DOMAINS {
-            let id = u32::try_from(id).expect("tavan u32'ye sigar");
+            let id = u32::try_from(id).expect("the ceiling fits in u32");
             registry
                 .register(default_domain(id, ConsensusKind::PoS, 1338, "pos", 0))
                 .expect("every registration up to the ceiling must be accepted");
@@ -952,8 +1136,8 @@ mod tests {
         );
 
         // A request with an already registered id is refused for duplication,
-        // not for the ceiling: because it adds no new leaf
-        // tavanla ilgisi yok.
+        // not for the ceiling: it adds no new leaf, so the ceiling has
+        // nothing to do with it.
         let dup = registry
             .register(default_domain(0, ConsensusKind::PoS, 1338, "pos", 0))
             .expect_err("a duplicate registration must be refused");
@@ -979,12 +1163,12 @@ mod tests {
         let other = [8u8; 32];
 
         // The list starts empty: the fail-closed default is preserved.
-        let domain = registry.get(5).expect("alan");
+        let domain = registry.get(5).expect("domain");
         assert!(domain.zk_program_allowlist.is_empty());
 
-        registry.allow_zk_program(5, program).expect("ekleme");
+        registry.allow_zk_program(5, program).expect("admission");
         assert_eq!(
-            registry.get(5).expect("alan").zk_program_allowlist,
+            registry.get(5).expect("domain").zk_program_allowlist,
             vec![program]
         );
 
@@ -993,17 +1177,17 @@ mod tests {
         assert!(registry.allow_zk_program(5, program).is_err());
 
         // Revocation works and removes only the target.
-        registry.allow_zk_program(5, other).expect("ikinci ekleme");
-        registry.revoke_zk_program(5, &program).expect("geri cekme");
+        registry.allow_zk_program(5, other).expect("second");
+        registry.revoke_zk_program(5, &program).expect("withdrawal");
         assert_eq!(
-            registry.get(5).expect("alan").zk_program_allowlist,
+            registry.get(5).expect("domain").zk_program_allowlist,
             vec![other],
             "only the targeted program must be removed"
         );
 
-        // Revoking something not in the list is an error: a failed revocation
-        // reads as success, the program is still accepted while appearing removed
-        // sanilir.
+        // Revoking something not in the list is an error: otherwise a failed
+        // revocation reads as success, and the program is still accepted while it
+        // is believed removed.
         assert!(registry.revoke_zk_program(5, &program).is_err());
 
         // An unknown domain is refused on both paths.
@@ -1186,7 +1370,7 @@ mod tests {
             dom.operator = Some(single_operator);
             reg.register(dom)
                 .expect("registrations within operator quota must succeed");
-            reg.note_activity(id, 100);
+            reg.open_lease(id, 100);
         }
 
         // The next registration by the same operator must be rejected without
@@ -1204,11 +1388,15 @@ mod tests {
 
         // Once the inactivity window passes, idle domains are reclaimed and
         // their slots open up while the active domain stays registered.
-        let reclaimed = reg.reclaim_inactive_domains(
+        let idle = reg.reclaimable_domains(
             100 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
             DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
         );
-        assert_eq!(reclaimed.len(), MAX_ACTIVE_DOMAINS_PER_OPERATOR - 1);
+        assert_eq!(idle.len(), MAX_ACTIVE_DOMAINS_PER_OPERATOR - 1);
+        for id in idle {
+            let gone = reg.reclaim_domain(id).expect("an idle slot is reclaimed");
+            assert_eq!(gone.operator, Some(single_operator));
+        }
         assert!(reg.get(10).is_some(), "active domain must remain");
         assert!(reg.get(11).is_none(), "stale domain must be reclaimed");
         assert_eq!(reg.len(), 1);
@@ -1242,6 +1430,9 @@ mod tests {
             normalize_caip2("eip155:1.2").is_err(),
             "dot is disallowed in CAIP-2 reference"
         );
+        for second_name in ["eip155:01", "eip155:0x1", "eip155:one"] {
+            assert!(normalize_caip2(second_name).is_err(), "{second_name}");
+        }
     }
 
     #[test]
@@ -1256,9 +1447,9 @@ mod tests {
         reg.register_with_caip2(d_idle, "eip155:42161")
             .expect("register d_idle");
         reg.register(d_unbinder).expect("register d_unbinder");
-        reg.note_activity(201, 50);
-        reg.note_activity(202, 50);
-        reg.note_activity(203, 50 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS);
+        reg.open_lease(201, 50);
+        reg.open_lease(202, 50);
+        reg.open_lease(203, 50 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS);
 
         // Freeze domain 201 (e.g. proven fraud or quantum alarm isolation) and freeze 203.
         reg.transition_status_checked(201, DomainStatus::Frozen)
@@ -1277,11 +1468,13 @@ mod tests {
 
         // Advance past the inactivity retirement window: idle Active domain 202 must be reclaimed,
         // whereas Frozen domain 201 and its CAIP-2 quarantine ("eip155:10") must survive!
-        let reclaimed = reg.reclaim_inactive_domains(
+        let idle = reg.reclaimable_domains(
             50 + DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
             DOMAIN_INACTIVITY_RETIREMENT_BLOCKS,
         );
-        assert_eq!(reclaimed, vec![202]);
+        assert_eq!(idle, vec![202]);
+        reg.reclaim_domain(202)
+            .expect("the idle domain is reclaimed");
         assert_eq!(
             reg.get(201).map(|d| d.status),
             Some(DomainStatus::Frozen),
@@ -1297,5 +1490,77 @@ mod tests {
             .expect_err("quarantined CAIP-2 must remain blocked while domain is Frozen");
         assert!(reentry_err.contains("already registered"), "{reentry_err}");
         assert_eq!(reg.root(), root_after_reclaim);
+    }
+
+    /// A domain that ever committed a height outlives any silence, and so does
+    /// one that holds no lease. The reclaim rule used to read the lease alone,
+    /// and every commitment handed one out, bootstrap domains included.
+    #[test]
+    fn a_domain_with_history_or_without_a_lease_is_never_reclaimable() {
+        let long_after = 10 * DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+        let mut reg = ConsensusDomainRegistry::new();
+        for id in [301u32, 302, 303] {
+            reg.register(default_domain(id, ConsensusKind::PoS, 1338, "pos", 0))
+                .expect("register");
+        }
+        reg.open_lease(301, 1);
+        reg.open_lease(302, 1);
+        reg.get_mut(302).expect("domain 302").last_committed_height = 1;
+
+        // Activity refreshes a lease and never opens one.
+        reg.note_activity(303, 1);
+        assert_eq!(
+            reg.reclaimable_domains(long_after, DOMAIN_INACTIVITY_RETIREMENT_BLOCKS),
+            vec![301]
+        );
+        let err = reg
+            .reclaim_domain(303)
+            .expect_err("a domain without a lease stays");
+        assert!(err.contains("seeded by genesis"), "{err}");
+        assert!(reg.get(303).is_some());
+    }
+
+    /// The id of a reclaimed domain is never given out again, and the root
+    /// says which ids are spent.
+    #[test]
+    fn a_reclaimed_id_is_spent_for_good_and_committed() {
+        let mut reg = ConsensusDomainRegistry::new();
+        let row = default_domain(310, ConsensusKind::PoS, 1338, "pos", 0);
+        reg.register(row.clone()).expect("register");
+        reg.open_lease(310, 1);
+        reg.reclaim_domain(310).expect("reclaim");
+        assert!(reg.is_reclaimed(310));
+
+        let root_before = reg.root();
+        assert_ne!(
+            root_before,
+            ConsensusDomainRegistry::new().root(),
+            "a spent id is part of the committed registry"
+        );
+        let err = reg
+            .register(row)
+            .expect_err("a spent id must not name a second domain");
+        assert!(err.contains("never given out again"), "{err}");
+        assert_eq!(reg.root(), root_before, "a refusal changes nothing");
+        assert!(reg.get(310).is_none());
+    }
+
+    /// The lease decides which records leave the registry, so two registries
+    /// that differ in one lease must not agree on the committed progress.
+    #[test]
+    fn the_progress_root_commits_the_lease() {
+        let mut reg = ConsensusDomainRegistry::new();
+        reg.register(default_domain(320, ConsensusKind::PoS, 1338, "pos", 0))
+            .expect("register");
+        let unleased = reg.progress_root();
+        reg.open_lease(320, 5);
+        let leased = reg.progress_root();
+        assert_ne!(leased, unleased);
+        reg.note_activity(320, 6);
+        assert_ne!(reg.progress_root(), leased);
+        // An older height never moves the lease back.
+        let refreshed = reg.progress_root();
+        reg.note_activity(320, 2);
+        assert_eq!(reg.progress_root(), refreshed);
     }
 }

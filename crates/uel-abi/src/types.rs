@@ -191,7 +191,9 @@ pub struct EeCall {
     pub caller: EeIdentity,
     /// The callee (the contract, or the address a deploy creates).
     pub target: EeIdentity,
-    /// BUD sent with the call.
+    /// BUD sent with the call. The host has moved it from `caller` to `target`
+    /// before `execute`, and takes it back when the call does not succeed: an
+    /// environment tells its code the amount and never moves it again.
     pub value: BudAmount,
     /// Call data, or the code of a deploy.
     pub input: Vec<u8>,

@@ -1,0 +1,40 @@
+//! Budlum's quorum checks before the fix, word for word in their arithmetic,
+//! under the same contracts as //quorum. Rattle refuses these: see
+//! docs/verification/RATTLE_FINDINGS.md for the goals it leaves open.
+
+#![targets("x86_64-linux")]
+
+/// `src/consensus/ldf/lanes.rs`: `LaneSet::reaches_two_thirds`.
+#[total]
+pub fn lanes_reaches_two_thirds(weight: u128, total: u128) -> bool
+    ensures { result ≡ (ltb 0 total && leb (2 * total) (3 * weight)) }
+{
+    total > 0 && weight.saturating_mul(3) >= total.saturating_mul(2)
+}
+
+/// `ton_catchain.rs`, `based_preconf.rs`: `has_supermajority`.
+#[total]
+pub fn has_supermajority(signed: u128, total: u128) -> bool
+    ensures { result ≡ (ltb 0 total && ltb (2 * total) (3 * signed)) }
+{
+    total > 0 && signed.saturating_mul(3) > total.saturating_mul(2)
+}
+
+/// `ton_catchain.rs`, `based_preconf.rs`, `auxpow_pop.rs`, `restaking_avs.rs`:
+/// `min_supermajority_weight` and its copies.
+#[total]
+pub fn min_supermajority_weight(total: u128) -> u128
+    ensures above { 2 * total < 3 * result }
+    ensures least { 3 * result ≤ 2 * total + 3 }
+{
+    (total.saturating_mul(2) / 3).saturating_add(1)
+}
+
+/// `tendermint.rs`: `quorum_threshold`. A plain `*` is a proof goal in Rattle.
+#[total]
+pub fn tendermint_quorum_threshold(total: u128) -> u128
+    ensures above { 2 * total < 3 * result }
+    ensures least { 3 * result ≤ 2 * total + 3 }
+{
+    total * 2 / 3 + 1
+}

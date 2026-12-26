@@ -71,9 +71,7 @@ pub const ADAPTER_VERSION: u32 = 1;
 /// WIRING: exposed for `RawConsensusEvidence` construction and self-test probes.
 pub const EVIDENCE_VERSION: u32 = 1;
 /// Maximum subnet validators in a single P-Chain validator set.
-///
-/// WIRING: exposed for relayer and P-Chain snapshot bounds.
-pub const MAX_AVALANCHE_VALIDATORS: usize = 1_024;
+const MAX_AVALANCHE_VALIDATORS: usize = 1_024;
 
 const PAYLOAD_MAGIC: &[u8; 8] = b"AVAXWRP1";
 const FIXED_WIRE_PREFIX_LEN: usize = 24;
@@ -163,7 +161,7 @@ pub struct AvalancheWarpHeader {
     pub timestamp_secs: u64,
     /// Optional P-Chain validator-set rotation commitment `(next_p_chain_height, set_hash)`.
     pub next_validator_set_hash: Option<(u64, Hash32)>,
-    /// Canonical header hash matching [`compute_avalanche_warp_block_hash`].
+    /// Canonical header hash matching `compute_avalanche_warp_block_hash`.
     pub block_hash: Hash32,
 }
 
@@ -174,7 +172,7 @@ pub struct AvalancheWarpHeader {
 pub struct AvalancheWarpSignature {
     /// Signing validator's 20-byte `NodeID`.
     pub node_id: [u8; 20],
-    /// 48-byte compressed `G1` `BLS12-381` signature over [`avalanche_warp_sign_bytes`].
+    /// 48-byte compressed `G1` `BLS12-381` signature over `avalanche_warp_sign_bytes`.
     pub bls_sig: Vec<u8>,
 }
 
@@ -216,10 +214,8 @@ struct AvalancheWarpWire {
 }
 
 /// Compute the canonical block hash for an [`AvalancheWarpHeader`].
-///
-/// WIRING: exposed for relayers, golden vector builders, and header verification.
 #[must_use]
-pub fn compute_avalanche_warp_block_hash(
+pub(crate) fn compute_avalanche_warp_block_hash(
     network: &str,
     network_id: u32,
     subnet_id: &Hash32,
@@ -257,10 +253,8 @@ pub fn compute_avalanche_warp_block_hash(
 ///
 /// Binds `(network, network_id, subnet_id, blockchain_id, p_chain_height, height, block_hash)`
 /// so signatures cannot replay across networks, subnets, chains, or P-Chain epochs.
-///
-/// WIRING: exposed for Warp signature generation and contradiction verification.
 #[must_use]
-pub fn avalanche_warp_sign_bytes(
+pub(crate) fn avalanche_warp_sign_bytes(
     network: &str,
     network_id: u32,
     subnet_id: &Hash32,
@@ -335,12 +329,10 @@ fn parse_validator_table(
 
 /// Compute the deterministic commitment digest of a P-Chain subnet validator set.
 ///
-/// WIRING: exposed for P-Chain validator-set rotation commitment construction.
-///
 /// # Errors
 ///
 /// Returns [`AdapterError::ConsensusRule`] if `validators` violates bounds or uniqueness.
-pub fn compute_avalanche_pchain_set_hash(
+pub(crate) fn compute_avalanche_pchain_set_hash(
     p_chain_height: u64,
     validators: &[AvalancheSubnetValidator],
 ) -> Result<Hash32, AdapterError> {
@@ -369,11 +361,12 @@ pub fn compute_avalanche_pchain_set_hash(
 /// - `16..24`: `header.height` (`u64` LE)
 /// - `24..`: `postcard`-serialized `AvalancheWarpWire`
 ///
-/// WIRING: exposed for relayers and golden-sample builders.
-///
 /// # Errors
 ///
 /// Returns [`AdapterError::Malformed`] if encoding fails or exceeds `MAX_AVALANCHE_PAYLOAD_BYTES`.
+///
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 pub fn encode_avalanche_warp_evidence(
     header: AvalancheWarpHeader,
     signatures: Vec<AvalancheWarpSignature>,
@@ -492,29 +485,14 @@ fn required_warp_quorum_weight(total: u128, num: u64, den: u64) -> Result<u128, 
             rule: "Avalanche Warp quorum fraction is zero or exceeds 1".into(),
         });
     }
-    if u128::from(num).saturating_mul(3) <= u128::from(den).saturating_mul(2) {
+    if !crate::consensus::quorum_math::has_strict_two_thirds(u128::from(num), u128::from(den)) {
         return Err(AdapterError::ConsensusRule {
             rule: format!(
                 "Avalanche Warp quorum {num}/{den} must strictly exceed 2/3 Byzantine threshold"
             ),
         });
     }
-    let q3 = total / 3;
-    let r3 = total % 3;
-    let floor_two_thirds = if r3 == 2 {
-        q3.checked_mul(2).and_then(|v| v.checked_add(1))
-    } else {
-        q3.checked_mul(2)
-    }
-    .ok_or_else(|| AdapterError::ConsensusRule {
-        rule: "Avalanche two-thirds floor overflows u128".into(),
-    })?;
-    let strict_two_thirds =
-        floor_two_thirds
-            .checked_add(1)
-            .ok_or_else(|| AdapterError::ConsensusRule {
-                rule: "Avalanche strict two-thirds threshold overflows u128".into(),
-            })?;
+    let strict_two_thirds = crate::consensus::quorum_math::strict_two_thirds_threshold(total);
 
     // Compute ceil((total * num) / den) without overflowing total * num:
     // write total = q * den + rem => (total * num) = q * den * num + rem * num.

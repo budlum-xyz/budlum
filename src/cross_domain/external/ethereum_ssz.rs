@@ -20,18 +20,18 @@ pub const SLOTS_PER_EPOCH: u64 = 32;
 /// Slots in one sync-committee period (256 epochs).
 pub const SLOTS_PER_SYNC_COMMITTEE_PERIOD: u64 = 256 * SLOTS_PER_EPOCH;
 /// Members in one sync committee.
-pub const SYNC_COMMITTEE_MEMBERS: usize = 512;
+const SYNC_COMMITTEE_MEMBERS: usize = 512;
 /// Byte length of the canonical SSZ `SyncCommittee` encoding
 /// (512 compressed G1 pubkeys plus one compressed aggregate).
 pub const SYNC_COMMITTEE_SSZ_LEN: usize = SYNC_COMMITTEE_MEMBERS * 48 + 48;
 /// Fixed part of a Deneb `LightClientFinalityUpdate` (6-sibling branch).
-pub const FINALITY_UPDATE_FIXED_DENEB: usize = 368;
+const FINALITY_UPDATE_FIXED_DENEB: usize = 368;
 /// Fixed part of an Electra-or-later `LightClientFinalityUpdate` (7 siblings).
-pub const FINALITY_UPDATE_FIXED_ELECTRA: usize = 400;
+const FINALITY_UPDATE_FIXED_ELECTRA: usize = 400;
 /// Fixed part of a Deneb-or-later `LightClientHeader`.
-pub const LIGHT_CLIENT_HEADER_FIXED: usize = 244;
+pub(crate) const LIGHT_CLIENT_HEADER_FIXED: usize = 244;
 /// Fixed part of a Deneb-or-later `ExecutionPayloadHeader`.
-pub const EXECUTION_HEADER_FIXED: usize = 584;
+pub(crate) const EXECUTION_HEADER_FIXED: usize = 584;
 /// `ExecutionPayloadHeader` inside `BeaconBlockBody` (Deneb and later).
 pub const EXECUTION_PAYLOAD_GINDEX: u64 = 25;
 /// `DOMAIN_SYNC_COMMITTEE` (Altair).
@@ -196,7 +196,7 @@ pub struct ExecutionFields {
 }
 
 /// Read the attestation-relevant fields of an `ExecutionPayloadHeader`.
-pub fn execution_fields(execution: &[u8]) -> Result<ExecutionFields, AdapterError> {
+pub(crate) fn execution_fields(execution: &[u8]) -> Result<ExecutionFields, AdapterError> {
     if execution.len() < EXECUTION_HEADER_FIXED {
         return Err(malformed(
             execution.len(),
@@ -333,7 +333,7 @@ impl ForkSchedule {
     /// finality branch length and the `finalized_root` generalized index
     /// change at this boundary.
     #[must_use]
-    pub fn electra_shape_epoch(&self) -> Option<u64> {
+    pub(crate) fn electra_shape_epoch(&self) -> Option<u64> {
         // Descending order: the oldest entry is Deneb, and the entry right
         // before it (`len - 2`) is the Electra shape boundary regardless of
         // network-specific fork-version bytes (Sepolia `0x90..`, Holesky

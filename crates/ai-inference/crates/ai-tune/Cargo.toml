@@ -9,6 +9,7 @@ description = "The training plan (LoRA BF16/FP16 - FP4 does not exist in the typ
 [dependencies]
 ai-core = { path = "../ai-core" }
 ai-data = { path = "../ai-data" }
+ai-knowledge = { path = "../ai-knowledge" }
 
 [lints]
 workspace = true

@@ -50,6 +50,9 @@ pub enum DecodedUolPrecompileCall {
     Accept {
         offer_id: [u8; 32],
     },
+    Cancel {
+        offer_id: [u8; 32],
+    },
 }
 
 /// Derive a canonical 4-byte ABI selector for a UOL precompile signature.
@@ -62,7 +65,7 @@ pub fn uol_selector(sig: &str) -> [u8; 4] {
 }
 
 /// Decodes `0x...B002` Universal Object Layer precompile calldata (`balanceOf`,
-/// `holderOf`, `transfer`, `offer`, `accept`).
+/// `holderOf`, `transfer`, `offer`, `accept`, `cancel`).
 ///
 /// Convenience: exposed for EVM UOL precompile dispatch and inspection callers.
 ///
@@ -147,6 +150,11 @@ pub fn decode_uol_precompile_calldata(calldata: &[u8]) -> Result<DecodedUolPreco
         offer_id.copy_from_slice(read_word(args, 0)?);
         return Ok(DecodedUolPrecompileCall::Accept { offer_id });
     }
+    if sel == uol_selector("cancel(bytes32)") {
+        let mut offer_id = [0u8; 32];
+        offer_id.copy_from_slice(read_word(args, 0)?);
+        return Ok(DecodedUolPrecompileCall::Cancel { offer_id });
+    }
     Err(String::from("unknown 0x...B002 UOL precompile selector"))
 }
 
@@ -183,7 +191,7 @@ pub fn unwrap_static_universal_input(input: &[u8]) -> (bool, &[u8]) {
 
 /// 4-byte Solidity selector for `call(uint8,bytes,bytes,uint256,uint64)`.
 #[must_use]
-pub fn evm_universal_call_selector() -> [u8; 4] {
+pub(crate) fn evm_universal_call_selector() -> [u8; 4] {
     let digest: [u8; 32] = Keccak256::digest(b"call(uint8,bytes,bytes,uint256,uint64)").into();
     let [b0, b1, b2, b3, ..] = digest;
     [b0, b1, b2, b3]
@@ -191,7 +199,7 @@ pub fn evm_universal_call_selector() -> [u8; 4] {
 
 /// 4-byte Solidity selector for `staticCall(uint8,bytes,bytes,uint64)`.
 #[must_use]
-pub fn evm_universal_static_call_selector() -> [u8; 4] {
+fn evm_universal_static_call_selector() -> [u8; 4] {
     let digest: [u8; 32] = Keccak256::digest(b"staticCall(uint8,bytes,bytes,uint64)").into();
     let [b0, b1, b2, b3, ..] = digest;
     [b0, b1, b2, b3]
@@ -199,7 +207,7 @@ pub fn evm_universal_static_call_selector() -> [u8; 4] {
 
 /// `topic0 = keccak256("UniversalCallExecuted(uint8,bytes,bool)")`.
 #[must_use]
-pub fn universal_call_executed_topic0() -> [u8; 32] {
+pub(crate) fn universal_call_executed_topic0() -> [u8; 32] {
     Keccak256::digest(b"UniversalCallExecuted(uint8,bytes,bool)").into()
 }
 

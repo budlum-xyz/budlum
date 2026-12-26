@@ -7,24 +7,30 @@
 //! disaster recovery mode when more than one third of active finality seats go
 //! silent simultaneously.
 //!
-//! # Residual Partition Risk (`R-03`)
+//! # Recovery mode is a reading, not a committee
 //!
-//! If finality remains stalled for `FINALITY_STALL_BLOCKS` (8 checkpoint
-//! intervals = 40 blocks on testnet), nodes raise `budlum_finality_stalled = 1`
-//! and enter recovery mode. After `RECOVERY_COMMITTEE_WAIT_EPOCHS` (1 full
-//! epoch) in recovery mode without finality, the next epoch's committee is
-//! derived from the available chain's presence records (Full validators only).
-//! Under a clean mass crash, all surviving nodes share one available chain and
-//! converge on the same recovery committee. Under a network partition lasting
-//! longer than one epoch where both sides still produce blocks, each side can
-//! derive a distinct recovery committee (`R-03`, the same residual safety/liveness
-//! trade-off as Ethereum's inactivity leak), requiring post-partition social
-//! coordination if conflicting checkpoints finalize.
+//! If finality stays stalled for `FINALITY_STALL_BLOCKS` (8 checkpoint
+//! intervals = 40 blocks on testnet), `RecoveryTracker` marks the node as
+//! stalled and `budlum_finality_stalled` reads 1. That is all recovery mode
+//! does on a running node: finality keeps waiting for two thirds of both
+//! LDF lanes.
 //!
-//! WIRING: `Blockchain` owns `RecoveryTracker` and `PoS` calls
-//! `proposer_round_for_timestamps`. The seat, custody, repair and presence
-//! helpers remain drill/churn utilities until their state-transition callers
-//! adopt them; those harnesses are not production activation evidence.
+//! The recovery committee drawn from the presence records of the available
+//! chain is gone (`BUDLUM.md`, "Finality"): each side of a long
+//! partition could derive its own committee and finalize conflicting
+//! checkpoints (`R-03`). A lane that stays silent is handled by one-lane mode
+//! instead ([`crate::consensus::ldf::succession`]): the heir's canonical
+//! anchors witness the silence, the silent lane melts and dies only over a
+//! witnessed period, and finality continues on the surviving lane and the
+//! heir. Only the first anchor lane of a section progresses, so a partition
+//! never finalizes on both sides.
+//!
+//! WIRING: `Blockchain` owns `RecoveryTracker`, which feeds the stall reading.
+//! The proposers price rounds with `affordable_leader_round` directly;
+//! `proposer_round_for_timestamps` is its test-facing alias. The seat,
+//! custody, repair and presence helpers remain drill/churn utilities until
+//! their state-transition callers adopt them; those harnesses are not
+//! production activation evidence.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -48,38 +54,34 @@ const _: () = assert!((PROPOSER_ROUND_TIMEOUT_MS as u128) == ROUND_TIMEOUT_MS);
 
 /// Consecutive missed `SeatParticipation` checkpoints before an active finality
 /// seat hands over to the standby Full queue.
-pub const SEAT_MISSED_CHECKPOINTS_FOR_HANDOVER: u32 = 2;
+pub(crate) const SEAT_MISSED_CHECKPOINTS_FOR_HANDOVER: u32 = 2;
 
 /// Divisor capping per-checkpoint seat handovers to `ceil(S / 10)` so seat
 /// turnover stays gradual under correlated jitter.
-pub const SEAT_MAX_HANDOVER_DIVISOR: usize = 10;
+pub(crate) const SEAT_MAX_HANDOVER_DIVISOR: usize = 10;
 
 /// Testnet checkpoint interval in blocks (`I = 5`).
 pub const TESTNET_CHECKPOINT_INTERVAL_BLOCKS: u64 = 5;
 
 /// Unseen Full validator window before its custody shares enter lazy repair
 /// (24 hours).
-pub const FULL_DURABILITY_UNSEEN_HOURS: u64 = 24;
+pub(crate) const FULL_DURABILITY_UNSEEN_HOURS: u64 = 24;
 
 /// Unseen Mobile validator window before its custody shares enter lazy repair
 /// (7 days = 168 hours).
-pub const MOBILE_DURABILITY_UNSEEN_HOURS: u64 = 168;
+pub(crate) const MOBILE_DURABILITY_UNSEEN_HOURS: u64 = 168;
 
 /// Maximum block delay when a proposer omits a ready `PresenceAggregate`
 /// (next block proposer includes it: 1 block).
-pub const PRESENCE_FALLBACK_MAX_BLOCKS: u64 = 1;
+pub(crate) const PRESENCE_FALLBACK_MAX_BLOCKS: u64 = 1;
 
 /// Checkpoint intervals without finality before entering disaster recovery mode.
-pub const FINALITY_STALL_CHECKPOINTS: u64 = 8;
+pub(crate) const FINALITY_STALL_CHECKPOINTS: u64 = 8;
 
 /// Blocks without finality before `budlum_finality_stalled` becomes `1` and the
 /// node enters disaster recovery mode (`8 * 5 = 40` blocks).
 pub const FINALITY_STALL_BLOCKS: u64 =
     FINALITY_STALL_CHECKPOINTS * TESTNET_CHECKPOINT_INTERVAL_BLOCKS;
-
-/// Full epochs spent in disaster recovery mode before deriving a recovery
-/// committee from the available chain's presence records.
-pub const RECOVERY_COMMITTEE_WAIT_EPOCHS: u64 = 1;
 
 /// Every protocol duty governed by Instant Duty Handover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -135,7 +137,7 @@ pub struct DutyHandoverSpec {
 }
 
 /// Complete 9-row Instant Duty Handover specification table.
-pub const HANDOVER_TABLE: [DutyHandoverSpec; 9] = [
+pub(crate) const HANDOVER_TABLE: [DutyHandoverSpec; 9] = [
     DutyHandoverSpec {
         duty: DutyKind::BlockProposal,
         bound: HandoverBound::Milliseconds(PROPOSER_ROUND_TIMEOUT_MS),
@@ -429,7 +431,7 @@ impl SeatHandoverTracker {
 
 /// Whether finality lag reaches eight of the supplied checkpoint intervals.
 #[must_use]
-pub const fn is_finality_stalled_at_interval(
+const fn is_finality_stalled_at_interval(
     head_height: u64,
     finalized_height: u64,
     checkpoint_interval: u64,
@@ -454,10 +456,8 @@ pub const fn is_finality_stalled(head_height: u64, finalized_height: u64) -> boo
 
 /// Node-level disaster recovery tracker.
 ///
-/// Tracks when finality stalls (`lag >= 40` blocks), drives the
-/// `budlum_finality_stalled` Prometheus gauge (`0` or `1`), and enables
-/// available-chain recovery committee derivation after 1 full epoch in recovery
-/// mode (`R-03`).
+/// Tracks when finality stalls (`lag >= 40` blocks) and drives the
+/// `budlum_finality_stalled` Prometheus gauge (`0` or `1`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecoveryTracker {
     stalled: bool,
@@ -548,52 +548,6 @@ impl RecoveryTracker {
         match (self.entered_height, self.entered_epoch) {
             (Some(h), Some(e)) => Some((h, e)),
             _ => None,
-        }
-    }
-
-    /// Convenience: whether at least [`RECOVERY_COMMITTEE_WAIT_EPOCHS`] (1 epoch)
-    /// has elapsed in recovery mode so the next epoch's committee may be derived
-    /// from available-chain presence records.
-    #[must_use]
-    pub const fn recovery_committee_ready(&self, current_epoch: u64) -> bool {
-        match (self.stalled, self.entered_epoch) {
-            (true, Some(entered)) => {
-                current_epoch.saturating_sub(entered) >= RECOVERY_COMMITTEE_WAIT_EPOCHS
-            }
-            _ => false,
-        }
-    }
-
-    /// Convenience: derive the recovery committee from available-chain presence
-    /// records `(address, class, present_on_available_chain)` once at least 1
-    /// epoch has elapsed in recovery mode.
-    ///
-    /// Preserves the invariant that Mobile and `MobileOpportunistic` validators are
-    /// never admitted to the recovery committee. See module docs for residual
-    /// partition risk `R-03`.
-    #[must_use]
-    pub fn derive_recovery_committee(
-        &self,
-        current_epoch: u64,
-        max_seats: usize,
-        available_presence: &[(Address, ValidatorClass, bool)],
-    ) -> Option<Vec<Address>> {
-        if !self.recovery_committee_ready(current_epoch) || max_seats == 0 {
-            return None;
-        }
-        let mut committee = Vec::new();
-        for (addr, class, present) in available_presence {
-            if *present && *class == ValidatorClass::Full && !committee.contains(addr) {
-                committee.push(*addr);
-                if committee.len() >= max_seats {
-                    break;
-                }
-            }
-        }
-        if committee.is_empty() {
-            None
-        } else {
-            Some(committee)
         }
     }
 

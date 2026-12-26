@@ -453,7 +453,7 @@ impl FrameSource {
 }
 
 /// Open a spool file readable by this user alone.
-fn open_spool(path: &Path) -> Result<File, String> {
+pub(super) fn open_spool(path: &Path) -> Result<File, String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -787,6 +787,7 @@ struct OfflineIndex {
     dir: PathBuf,
     spool_dir: PathBuf,
     by_digest: Option<BTreeMap<[u8; 32], (ObjectKey, PathBuf)>>,
+    nesting: super::Nesting,
 }
 
 impl OfflineIndex {
@@ -795,6 +796,7 @@ impl OfflineIndex {
             dir: dir.to_path_buf(),
             spool_dir: spool_dir.to_path_buf(),
             by_digest: None,
+            nesting: super::Nesting::default(),
         }
     }
 
@@ -901,6 +903,7 @@ fn open_offline(
     commitment: &ObjectKey,
     out: &mut dyn Write,
 ) -> Result<u64, String> {
+    let _nested = index.nesting.enter()?;
     let header = read_header(&mut file)?;
     if header.is_sealed() {
         return Err("a sealed object opens with its catalog key: play it without --offline".into());
@@ -1180,6 +1183,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), piece);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The digests a header names are claims until the content is rebuilt, so
+    /// a container can stand on itself. The play ends in a refusal.
+    #[test]
+    fn a_container_that_stands_on_itself_is_refused() {
+        let dir = temp_dir("loop");
+        let base = content(5, 4_000);
+        let piece = base[1_000..3_000].to_vec();
+        let payload =
+            bud_codec::codecs::encode_with_base(bud_codec::codecs::DERIVATION, &piece, &base)
+                .unwrap();
+        let mut looped =
+            Object::public_derived(bud_codec::codecs::DERIVATION, payload, &piece, &base).unwrap();
+        looped.header.base = Some(looped.header.content_digest);
+        let main = put(&dir, &looped, &FRAMES);
+        let out = dir.join("loop.bin");
+        let refused = play_offline(
+            &dir,
+            &container_path(&dir, &main, ContainerKind::Frames),
+            1,
+            &main,
+            &out,
+        )
+        .unwrap_err();
+        assert!(refused.contains("stand on one another"), "{refused}");
+        assert!(!out.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

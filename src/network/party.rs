@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::bud::party::archive::PartyArchive;
 use crate::bud::party::chain::{open_link, LinkCodec};
 use crate::bud::party::session::{
-    check_parties, session_id, PartyKind, PartySession, SessionSecret,
+    check_parties, session_id, PartyKind, PartySession, SenderKey, SessionSecret,
 };
 use crate::bud::party::store::{session_of, PartyKv, PartyStore, SessionState};
 use crate::bud::party::wire::{DeclineReason, PartyRequest, PartyResponse, RejectReason};
@@ -46,8 +46,25 @@ const PART_LAST: u8 = 1;
 /// The hellos one peer may open in a minute.
 const HELLOS_PER_MINUTE: u32 = 30;
 
+/// How many peers' rates are remembered at once, and how many of pushes.
+const MAX_BUCKETS: usize = 4_096;
+
+/// How long a push bucket takes to fill: it holds two seconds of its rate.
+const PUSH_BUCKET_FILLS: Duration = Duration::from_secs(2);
+
 /// The open sessions one opener may hold at this node.
 const MAX_SESSIONS_PER_OPENER: usize = 256;
+
+/// The sessions one opener may leave at this node, closed ones included. A
+/// session costs its opener nothing to close, so without this bound the
+/// records grow for ever, and every delivery round reads them all.
+const MAX_KEPT_SESSIONS_PER_OPENER: usize = 4_096;
+
+/// Whether an opener that holds `open` open sessions, `all` with the closed
+/// ones, may open another.
+const fn may_open((open, all): (usize, usize)) -> bool {
+    open < MAX_SESSIONS_PER_OPENER && all < MAX_KEPT_SESSIONS_PER_OPENER
+}
 
 /// The longest wait before a party that is away is tried again.
 const MAX_BACKOFF: Duration = Duration::from_mins(5);
@@ -142,6 +159,31 @@ impl Bucket {
     }
 }
 
+/// The bucket of `key`, full when it is new. The table stays bounded: a peer
+/// id costs nothing to make, so buckets that have filled up again are dropped
+/// first, and then the one left alone the longest.
+fn bucket<K: Ord + Copy>(
+    table: &mut BTreeMap<K, Bucket>,
+    key: K,
+    cap: u64,
+    fills: Duration,
+    now: Instant,
+) -> &mut Bucket {
+    if table.len() >= MAX_BUCKETS && !table.contains_key(&key) {
+        table.retain(|_, b| now.saturating_duration_since(b.at) < fills);
+        if table.len() >= MAX_BUCKETS {
+            let oldest = table.iter().min_by_key(|(_, b)| b.at).map(|(k, _)| *k);
+            if let Some(oldest) = oldest {
+                table.remove(&oldest);
+            }
+        }
+    }
+    table.entry(key).or_insert(Bucket {
+        tokens: cap,
+        at: now,
+    })
+}
+
 /// A validator directory read once for one decision.
 struct DirectoryMap(BTreeMap<Address, [u8; 32]>);
 
@@ -166,13 +208,24 @@ struct PartyState {
     refusals: BTreeMap<([u8; 32], Address), RejectReason>,
 }
 
+/// How a party's answers to a refill ended.
+enum RefillEnd {
+    /// It gave what it has.
+    Answered,
+    /// It gave no links: it is away, or it refused.
+    Silent,
+    /// It gave a link that does not follow.
+    Broken(String),
+}
+
 /// The node's party service: the store, the receive key and the way out to
 /// the network.
 pub struct PartyService {
     state: Mutex<PartyState>,
     chain: ChainHandle,
     net: mpsc::Sender<NodeCommand>,
-    delivering: tokio::sync::Mutex<()>,
+    /// One delivery at a time to each party.
+    delivering: Mutex<BTreeMap<Address, Arc<tokio::sync::Mutex<()>>>>,
     metrics: Option<Arc<crate::core::metrics::Metrics>>,
 }
 
@@ -247,7 +300,7 @@ impl PartyService {
             }),
             chain,
             net,
-            delivering: tokio::sync::Mutex::new(()),
+            delivering: Mutex::new(BTreeMap::new()),
             metrics: None,
         })
     }
@@ -499,36 +552,51 @@ impl PartyService {
             return Ok(None);
         };
         let me = *st.store.me();
+        // A link that does not open stops its own sender's chain, not the
+        // others': one party must not silence the rest of the session.
+        let mut broken = None;
         for sender in stored.parties.iter().filter(|p| **p != me) {
-            let Some(head) = st.store.head(id, sender) else {
-                continue;
-            };
-            let from = st.store.cursor(id, sender);
-            let key = secret.sender_key(id, sender);
-            let mut content = Vec::new();
-            let mut seq = from;
-            while seq < head.objects {
-                let link = st
-                    .store
-                    .link(id, sender, seq)
-                    .ok_or_else(|| String::from("a stored link is missing"))?;
-                let body = open_link(&link, &key, seq).map_err(store_err)?;
-                let (flag, data) = body
-                    .split_first()
-                    .ok_or_else(|| String::from("an empty link"))?;
-                content.extend_from_slice(data);
-                if *flag == PART_LAST {
-                    st.store
-                        .set_cursor(id, sender, seq + 1)
-                        .map_err(store_err)?;
-                    return Ok(Some(PartyMessage {
-                        sender: *sender,
-                        first_seq: from,
-                        last_seq: seq,
-                        content,
-                    }));
-                }
-                seq += 1;
+            match Self::next_of(&mut st, id, sender, &secret.sender_key(id, sender)) {
+                Ok(None) => {}
+                Ok(found) => return Ok(found),
+                Err(e) => broken = Some(e),
+            }
+        }
+        broken.map_or(Ok(None), Err)
+    }
+
+    /// The next whole message of `sender` in session `id`, if it is there.
+    fn next_of(
+        st: &mut PartyState,
+        id: &[u8; 32],
+        sender: &Address,
+        key: &SenderKey,
+    ) -> Result<Option<PartyMessage>, String> {
+        let Some(head) = st.store.head(id, sender) else {
+            return Ok(None);
+        };
+        let from = st.store.cursor(id, sender);
+        let mut content = Vec::new();
+        for seq in from..head.objects {
+            let link = st
+                .store
+                .link(id, sender, seq)
+                .ok_or_else(|| String::from("a stored link is missing"))?;
+            let body = open_link(&link, key, seq).map_err(store_err)?;
+            let (flag, data) = body
+                .split_first()
+                .ok_or_else(|| String::from("an empty link"))?;
+            content.extend_from_slice(data);
+            if *flag == PART_LAST {
+                st.store
+                    .set_cursor(id, sender, seq + 1)
+                    .map_err(store_err)?;
+                return Ok(Some(PartyMessage {
+                    sender: *sender,
+                    first_seq: from,
+                    last_seq: seq,
+                    content,
+                }));
             }
         }
         Ok(None)
@@ -543,8 +611,15 @@ impl PartyService {
     /// As [`Self::next`].
     pub fn next_segments(&self, id: &[u8; 32], max: u32) -> Result<Vec<PartyMessage>, String> {
         let mut all = Vec::new();
-        while let Some(m) = self.next(id)? {
-            all.push(m);
+        loop {
+            match self.next(id) {
+                Ok(Some(m)) => all.push(m),
+                Ok(None) => break,
+                // What was read is read: it is handed over now, and the
+                // error comes back with the next call.
+                Err(_) if !all.is_empty() => break,
+                Err(e) => return Err(e),
+            }
         }
         let max = usize::try_from(max.max(1)).unwrap_or(usize::MAX);
         if all.len() <= max {
@@ -785,9 +860,17 @@ impl PartyService {
     /// Fetch back from the other parties every link of `id` this node
     /// lacks: how many links were taken.
     ///
+    /// A chain is asked from its own sender first, and its sender's answer
+    /// is final: the secret of a session is shared, so any other party could
+    /// write links that open in the sender's name. The others are asked for
+    /// this node's own chain and when the sender does not answer. A party
+    /// whose links do not follow is passed over; it must not keep back what
+    /// the rest would give.
+    ///
     /// # Errors
     ///
-    /// An unknown session, or a party whose links do not follow.
+    /// An unknown session, a store that takes no more, or nothing taken and
+    /// a party whose links do not follow.
     pub async fn refill(&self, id: &[u8; 32]) -> Result<u64, String> {
         let (parties, me) = {
             let st = self.lock();
@@ -798,43 +881,62 @@ impl PartyService {
             (s.parties, *st.store.me())
         };
         let mut taken = 0u64;
+        let mut broken = None;
         for sender in &parties {
-            for source in parties.iter().filter(|p| **p != me) {
-                loop {
-                    let from = {
-                        let st = self.lock();
-                        st.store.head(id, sender).map_or(0, |hd| hd.objects)
-                    };
-                    let answer = self
-                        .request(
-                            source,
-                            PartyRequest::Fetch {
-                                session_id: *id,
-                                sender: *sender,
-                                from_seq: from,
-                                count: MAX_FETCH_LINKS,
-                            },
-                        )
-                        .await;
-                    let Ok(PartyResponse::Objects { from_seq, objects }) = answer else {
-                        break;
-                    };
-                    if objects.is_empty() {
-                        break;
-                    }
-                    let n = self
-                        .lock()
-                        .store
-                        .refill(id, sender, from_seq, &objects)
-                        .map_err(store_err)?;
-                    taken += n;
-                    if n == 0 {
-                        break;
-                    }
+            let mut sources: Vec<&Address> = parties.iter().filter(|p| **p != me).collect();
+            sources.sort_by_key(|p| *p != sender);
+            for source in sources {
+                let (n, end) = self.refill_from(id, sender, source).await?;
+                taken = taken.saturating_add(n);
+                match end {
+                    RefillEnd::Answered if source == sender => break,
+                    RefillEnd::Broken(e) => broken = Some(e),
+                    RefillEnd::Answered | RefillEnd::Silent => {}
                 }
             }
         }
-        Ok(taken)
+        match broken {
+            Some(e) if taken == 0 => Err(e),
+            _ => Ok(taken),
+        }
+    }
+
+    /// Take from `source` what follows this node's copy of `sender`'s chain:
+    /// how many links, and how the source's answers ended.
+    async fn refill_from(
+        &self,
+        id: &[u8; 32],
+        sender: &Address,
+        source: &Address,
+    ) -> Result<(u64, RefillEnd), String> {
+        let mut taken = 0u64;
+        loop {
+            let head = self.lock().store.head(id, sender);
+            let answer = self
+                .request(
+                    source,
+                    PartyRequest::Fetch {
+                        session_id: *id,
+                        sender: *sender,
+                        from_seq: head.map_or(0, |hd| hd.objects),
+                        count: MAX_FETCH_LINKS,
+                    },
+                )
+                .await;
+            let Ok(PartyResponse::Objects { from_seq, objects }) = answer else {
+                return Ok((taken, RefillEnd::Silent));
+            };
+            if objects.is_empty() {
+                return Ok((taken, RefillEnd::Answered));
+            }
+            let n = self.lock().store.refill(id, sender, from_seq, &objects);
+            match n {
+                Ok(0) => return Ok((taken, RefillEnd::Answered)),
+                Ok(n) => taken = taken.saturating_add(n),
+                Err(e @ PartyError::Store(_)) => return Err(store_err(e)),
+                Err(e) => return Ok((taken, RefillEnd::Broken(store_err(e)))),
+            }
+        }
     }
 
     /// Close session `id` with every other party: `Closed` when every head
@@ -886,43 +988,52 @@ impl PartyService {
     }
 
     /// Run one round of delivery: every hello still to be taken, then every
-    /// link still to be delivered, to each party not in backoff.
+    /// link still to be delivered, to each party not in backoff. The parties
+    /// are served side by side: one that answers slowly, or not at all,
+    /// holds up its own links alone.
     pub async fn deliver(&self) {
-        let _one = self.delivering.lock().await;
         self.flush_calls();
-        let hellos = self.lock().store.hellos();
-        for (id, to) in hellos {
-            if self.in_backoff(&to) {
-                continue;
-            }
-            match self.hello(&id, &to).await {
-                Ok(()) => self.succeeded(&to),
-                Err(_) => self.failed(&to),
-            }
-        }
-        let (me, sessions) = {
+        let targets: std::collections::BTreeSet<Address> = {
             let st = self.lock();
-            (*st.store.me(), st.store.sessions())
+            let me = *st.store.me();
+            let hellos = st.store.hellos().into_iter().map(|(_, to)| to);
+            let parties = st.store.sessions().into_iter();
+            parties
+                .filter_map(|id| st.store.session(&id))
+                .flat_map(|s| s.parties)
+                .filter(|p| *p != me)
+                .chain(hellos)
+                .collect()
         };
-        let mut targets: Vec<Address> = Vec::new();
-        {
-            let st = self.lock();
-            for id in &sessions {
-                if let Some(s) = st.store.session(id) {
-                    targets.extend(s.parties.into_iter().filter(|p| *p != me));
-                }
+        futures::future::join_all(targets.iter().map(|to| self.deliver_to(to))).await;
+    }
+
+    /// The part of a delivery round that concerns `to`.
+    async fn deliver_to(&self, to: &Address) {
+        let turn = {
+            let mut turns = self
+                .delivering
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(turns.entry(*to).or_default())
+        };
+        let _one = turn.lock().await;
+        let hellos = self.lock().store.hellos();
+        for (id, _) in hellos.iter().filter(|(_, party)| party == to) {
+            if self.in_backoff(to) {
+                return;
+            }
+            match self.hello(id, to).await {
+                Ok(()) => self.succeeded(to),
+                Err(_) => self.failed(to),
             }
         }
-        targets.sort_unstable();
-        targets.dedup();
-        for to in targets {
-            if self.in_backoff(&to) {
-                continue;
-            }
-            match self.push_pending(&to).await {
-                Ok(()) => self.succeeded(&to),
-                Err(_) => self.failed(&to),
-            }
+        if self.in_backoff(to) {
+            return;
+        }
+        match self.push_pending(to).await {
+            Ok(()) => self.succeeded(to),
+            Err(_) => self.failed(to),
         }
     }
 
@@ -1113,10 +1224,7 @@ impl PartyService {
                 if rate > 0 {
                     let cap = rate.saturating_mul(2).max(MAX_LINK_BYTES);
                     let now = Instant::now();
-                    let bucket = st.pushes.entry((peer, id)).or_insert(Bucket {
-                        tokens: cap,
-                        at: now,
-                    });
+                    let bucket = bucket(&mut st.pushes, (peer, id), cap, PUSH_BUCKET_FILLS, now);
                     if !bucket.take(object.len() as u64, rate, 1_000, cap, now) {
                         return PartyResponse::Reject {
                             reason: RejectReason::RateLimited,
@@ -1182,10 +1290,7 @@ impl PartyService {
             let mut st = self.lock();
             let now = Instant::now();
             let per_min = u64::from(HELLOS_PER_MINUTE);
-            let bucket = st.hellos.entry(peer).or_insert(Bucket {
-                tokens: per_min,
-                at: now,
-            });
+            let bucket = bucket(&mut st.hellos, peer, per_min, Duration::from_mins(1), now);
             if !bucket.take(1, per_min, 60_000, per_min, now) {
                 return decline(DeclineReason::RateLimited);
             }
@@ -1217,17 +1322,8 @@ impl PartyService {
             if stored.opener != opener {
                 return decline(DeclineReason::NotParty);
             }
-        } else {
-            let held = st
-                .store
-                .sessions()
-                .iter()
-                .filter_map(|s| st.store.session(s))
-                .filter(|s| s.opener == opener && s.state == SessionState::Open)
-                .count();
-            if held >= MAX_SESSIONS_PER_OPENER {
-                return decline(DeclineReason::RateLimited);
-            }
+        } else if !may_open(st.store.held_by(&opener)) {
+            return decline(DeclineReason::RateLimited);
         }
         if st.store.open(&session, &opener, None).is_err() {
             return decline(DeclineReason::NotParty);
@@ -1495,6 +1591,39 @@ pub(crate) mod tests {
         assert_eq!(kc.party_keys(), 0);
     }
 
+    /// Closing a session does not make room for another one for ever.
+    #[test]
+    fn closed_sessions_count_against_their_opener() {
+        assert!(may_open((
+            MAX_SESSIONS_PER_OPENER - 1,
+            MAX_KEPT_SESSIONS_PER_OPENER - 1
+        )));
+        assert!(!may_open((
+            MAX_SESSIONS_PER_OPENER,
+            MAX_SESSIONS_PER_OPENER
+        )));
+        assert!(!may_open((0, MAX_KEPT_SESSIONS_PER_OPENER)));
+    }
+
+    /// Peer ids are free, so a table with one entry each must not grow with
+    /// them; a peer that spent its rate just now keeps its entry.
+    #[test]
+    fn rate_buckets_stay_bounded_and_keep_the_recent_ones() {
+        let mut table = BTreeMap::new();
+        let (start, fills) = (Instant::now(), Duration::from_mins(1));
+        for key in 0..MAX_BUCKETS {
+            assert!(bucket(&mut table, key, 1, fills, start).take(1, 1, 60_000, 1, start));
+        }
+        let later = start + Duration::from_secs(1);
+        assert!(bucket(&mut table, MAX_BUCKETS, 1, fills, later).take(1, 1, 60_000, 1, later));
+        assert_eq!(table.len(), MAX_BUCKETS);
+        let spent = bucket(&mut table, MAX_BUCKETS, 1, fills, later);
+        assert!(!spent.take(1, 1, 60_000, 1, later), "still spent");
+        let filled = start + fills;
+        bucket(&mut table, MAX_BUCKETS + 1, 1, fills, filled);
+        assert_eq!(table.len(), 2, "the filled ones are gone");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_push_from_a_peer_that_is_not_the_named_validator_is_refused() {
         let ids = [1, 2, 3];
@@ -1652,6 +1781,59 @@ pub(crate) mod tests {
             .heads(&id)
             .unwrap();
         parsed.verify(&heads).unwrap();
+    }
+
+    /// The secret of a session is shared, so any party can write a link that
+    /// opens in another's name. A chain is refilled from its own sender, and
+    /// a forger among the parties neither replaces it nor stops the refill.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refill_takes_a_chain_from_its_own_sender() {
+        let ids = [1, 2, 3];
+        let (ka, kb, kc) = (
+            SharedKv::default(),
+            SharedKv::default(),
+            SharedKv::default(),
+        );
+        let cfg = PartyConfig::default();
+        let a = up(1, &ids, &ka, &cfg, &[]);
+        let b = up(2, &ids, &kb, &cfg, &[&a.multiaddr]);
+        let c = up(3, &ids, &kc, &cfg, &[&a.multiaddr, &b.multiaddr]);
+        // The forger is the party that is asked first in party order.
+        let mut all = [&a, &b, &c];
+        all.sort_by_key(|n| n.party.me());
+        let [forger, lost, sender] = all;
+        let others = [forger.party.me(), lost.party.me()];
+        let id = sender
+            .party
+            .open(&others, PartyKind::Message)
+            .await
+            .unwrap();
+        sender.party.send(&id, b"what was said").await.unwrap();
+        eventually("both take the link", || taken_by_all(&sender.party, &id)).await;
+
+        let name = sender.party.me();
+        forger.party.forget_links(&id).unwrap();
+        {
+            let mut st = forger.party.lock();
+            let key = st.store.secret(&id).unwrap().sender_key(&id, &name);
+            let head = st.store.head(&id, &name).unwrap().head;
+            let (link, _) = crate::bud::party::chain::seal_link(
+                b"\x01what was not",
+                &key,
+                0,
+                &head,
+                salt(),
+                LinkCodec::Chosen,
+            )
+            .unwrap();
+            assert_eq!(st.store.refill(&id, &name, 0, &[link]).unwrap(), 1);
+        }
+        lost.party.forget_links(&id).unwrap();
+        assert_eq!(lost.party.refill(&id).await.unwrap(), 1);
+        let read = lost.party.export_open(&id).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].sender, name);
+        assert_eq!(read[0].content, b"what was said");
     }
 
     /// A promoted session is an ordinary sealed object: its archive is
@@ -1855,6 +2037,98 @@ pub(crate) mod tests {
         assert_eq!(a.party.export(&id).unwrap(), b.party.export(&id).unwrap());
         // A closed call takes no more segments.
         assert!(a.party.push_segment(&id, b"late").await.is_err());
+    }
+
+    /// The service of validator `i` with the way out to the network in the
+    /// test's hand.
+    fn bare(i: u8, ids: &[u8]) -> (Arc<PartyService>, mpsc::Receiver<NodeCommand>) {
+        let (net, commands) = mpsc::channel(16);
+        let service = PartyService::new(
+            Box::new(SharedKv::default()),
+            addr(i),
+            &[i; 32],
+            &PartyConfig::default(),
+            chain_with(ids),
+            net,
+        )
+        .unwrap();
+        (Arc::new(service), commands)
+    }
+
+    /// A party that never answered held the one delivery round, and with it
+    /// every hello and every link to every other party.
+    #[tokio::test]
+    async fn a_party_that_does_not_answer_holds_up_nobody_else() {
+        let (service, mut commands) = bare(3, &[1, 2, 3]);
+        let opening = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move { service.open(&[addr(1), addr(2)], PartyKind::Message).await })
+        };
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let command = tokio::time::timeout(Duration::from_secs(20), commands.recv())
+                .await
+                .expect("the second party is asked while the first says nothing");
+            let Some(NodeCommand::PartyRequest {
+                peer_id, response, ..
+            }) = command
+            else {
+                panic!("a party request");
+            };
+            held.push((peer_id, response));
+        }
+        assert_ne!(held[0].0, held[1].0);
+        opening.abort();
+    }
+
+    /// One party's link that does not open made every read of the session an
+    /// error, so it silenced the others.
+    #[tokio::test]
+    async fn a_link_that_does_not_open_silences_its_sender_alone() {
+        let ids = [1, 2, 3];
+        let (reader, _commands) = bare(3, &ids);
+        let parties: Vec<Address> = ids.iter().map(|i| addr(*i)).collect();
+        let dir = DirectoryMap(ids.iter().map(|i| (addr(*i), peer_key(*i))).collect());
+        let session = PartySession::new(parties, [5; 32], PartyKind::Message, 8, &dir).unwrap();
+        let id = *session.id();
+        let secret = SessionSecret::from_bytes([7; 32]);
+        reader
+            .lock()
+            .store
+            .open(&session, &addr(2), Some(&secret))
+            .unwrap();
+        // Party 1 seals under a secret of its own; party 2 under the shared one.
+        for (i, sealed_under) in [(1u8, [8u8; 32]), (2, [7; 32])] {
+            let mut theirs = PartyStore::new(MemoryKv::default(), addr(i), [i; 32], 1 << 30);
+            theirs
+                .open(
+                    &session,
+                    &addr(2),
+                    Some(&SessionSecret::from_bytes(sealed_under)),
+                )
+                .unwrap();
+            for n in 0..2u8 {
+                let (seq, _) = theirs
+                    .send(&id, &[PART_LAST, i, n], LinkCodec::Raw, [n; 32])
+                    .unwrap();
+                let link = theirs.link(&id, &addr(i), seq).unwrap();
+                assert!(matches!(
+                    reader
+                        .lock()
+                        .store
+                        .accept_push(&addr(i), &id, &addr(i), seq, &link),
+                    PartyResponse::Receipt { .. }
+                ));
+            }
+        }
+        let first = reader.next(&id).unwrap().expect("party 2 is heard");
+        assert_eq!((first.sender, first.content), (addr(2), vec![2, 0]));
+        let rest = reader.next_segments(&id, 8).unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].content, vec![2, 1]);
+        // Nothing else is left, and the broken chain is still named.
+        assert!(reader.next(&id).is_err());
+        assert!(reader.next_segments(&id, 8).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

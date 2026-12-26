@@ -42,7 +42,7 @@
 - [33. Validator lifecycle: multi-role architecture](#33-validator-lifecycle-multi-role-architecture)
 - [34. Pollen data rights lifecycle](#34-pollen-data-rights-lifecycle)
 - [35. Relayer policy layer](#35-relayer-policy-layer)
-- [36. Fee market (EIP-1559)](#36-fee-market-eip-1559)
+- [36. Fee market](#36-fee-market)
 - [37. AI execution proof pipeline](#37-ai-execution-proof-pipeline)
 - [39. BNS (Budlum Name Service) lifecycle](#39-bns-budlum-name-service-lifecycle)
 - [40. SocialFi NFT lifecycle](#40-socialfi-nft-lifecycle)
@@ -100,7 +100,7 @@ flowchart TB
   Chain --> Net[P2P / Gossip]
   Exec --> ZK[BudZero / BudZKVM]
   State --> XD[Cross-domain / bridge state]
-  State --> Apps["BNS, B.U.D., Pollen, app registry, SocialFi, AI"]
+  State --> Apps["BNS, B.U.D., data market, app registry, SocialFi, AI"]
 ```
 
 ## 2. Consensus-domain isolation
@@ -135,6 +135,13 @@ sequenceDiagram
   E ->> E: nonce / balance / type rules
   E -->> C: state transition or typed rejection
 ```
+
+The signing hash names every field of a transaction one by one and ends with
+the payload in its wire form, so nothing a transaction does is outside its
+signature. A payload without fields (a transfer, a stake) has no such tail.
+The pool refuses a transaction whose wire form a peer would read as another
+value: the hash would no longer match at the peer, and one block with such a
+transaction would be refused by every node but its producer.
 
 ## 4. Cross-domain bridge lifecycle
 
@@ -296,8 +303,7 @@ flowchart TD
     BL1 --> BL2[expiry_queue.push]
     Type -->|NftBoost| NB1["booster.balance >= amount + fee"]
     NB1 --> NB2[creator.checked_add creator_share 16%]
-    NB2 --> NB3["pending_bud_boost_share += bud_share 4%"]
-    NB3 --> NB4[treasury.checked_add protocol_share 80%]
+    NB2 --> NB3["record_destroyed protocol_share 84%"]
   end
 
   subgraph sg3[Fee deduction -all tx types]
@@ -311,12 +317,10 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  subgraph sg4[Wallet-side key derivation]
+  subgraph sg4[Wallet side: the same functions, no key derivation]
 
-    Seed[wallet_seed 32 bytes] --> DS[derive_spend_secret SHA3-256 seed // commitment -> u64]
-    Seed --> DB[derive_blinding SHA3-256 seed // counter -> u64]
-    Seed --> DV[derive_view_key SHA3-256 seed // 0xVIEW -> 32 bytes]
-    Addr[address] --> Tag[address_to_recipient_tag SHA3-256 -> u64]
+    WC[privacy_commit amount blinding recipient_tag] --> Same[bytes of the note-packing crate]
+    WN[privacy_nullifier secret] --> Same
   end
 
   subgraph sg5[PrivacyCommit opcode -0x20]
@@ -467,7 +471,7 @@ flowchart TD
     Host --> Output[output limbs i32 vec]
     Model2 --> Guest["build_matmul_guest_program: Load+Mul+Add+ReLU+Poseidon+Halt"]
     Guest --> Bytecode[encoded u64 instructions]
-    Bytecode --> ProgHash2[program_hash_from_words SHA3-256]
+    Bytecode --> ProgHash2[stark_program_hash_from_words Keccak-256]
     Model2 --> Weights[weights_digest SHA3-256]
     Bytecode --> Prove[prove_bytecode -> STARK proof]
     Prove --> Envelope["ProofEnvelope: degree_bits + proof_bytes postcard"]
@@ -562,7 +566,7 @@ flowchart TD
     BftVerify --> Global
     ZkVerify --> Global
     PoaVerify --> Global
-    Global --> DomainSep[BDLM_GLOBAL_BLOCK_V2 domain separation]
+    Global --> DomainSep[BDLM_GLOBAL_BLOCK_V12 domain separation]
     Checkpoint[finality checkpoint block] --> Build[apply_block_end_roots builds the header in block]
     Build --> Global
     Global --> Summary[global_header_summary in the state root]
@@ -588,6 +592,14 @@ and the certificate is accepted only if the verified header commits to it
 root of every domain the certificate carries, and each read prints the
 `--trusted-finality-checkpoint` / `--trusted-finality-digest` pair that
 `bud finality show` and `bud finality route` require.
+
+On a running chain `budlum-light follow` needs no export. It starts from the
+published genesis file (`budlum-light trust --genesis <file>`), walks the lane
+set hand-overs and deep locks with proofs any node serves, and reads the
+`.bud` registry root of each newest checkpoint out of the certified state
+root. It writes those roots to the checkpoint file `budlum-gateway` checks
+name proofs against. The browser extension walks the same way
+(`docs/LIGHT_CLIENT.md`).
 
 ## 18. Registry: complete stake + slash + unbond state machine
 
@@ -623,62 +635,50 @@ stateDiagram-v2
   end note
 ```
 
-## 19. Wallet: complete signing + privacy + TEE pipeline
+## 19. Wallet: from 24 words to a signed transaction
 
 ```mermaid
 flowchart TD
   subgraph sg26[Key derivation]
 
-    Entropy[CSPRNG 16/32 bytes getrandom] --> Mnemonic[BIP39 2048-word English wordlist]
-    Mnemonic --> Checksum[checksum verify: SHA256 first N bits]
-    Mnemonic --> Seed[PBKDF2-HMAC-SHA512 2048 iterations -> 32 bytes]
-    Seed --> SLIP10[SLIP-10 Ed25519 hardened HD m/44'/coin'/account']
-    SLIP10 --> SigningKey[ed25519_dalek SigningKey]
-    SigningKey --> VerifyingKey[VerifyingKey 32 bytes]
-    VerifyingKey --> Address[SHA3-256 -> BudlumAddress]
+    Entropy[CSPRNG 32 bytes] --> Mnemonic[BIP39 24 words, 12 refused]
+    Mnemonic --> Checksum[checksum verified on import]
+    Mnemonic --> Root["RootSecret (BDLM_KDF_ROOT_V1, optional password)"]
+    Root --> Ed[Ed25519 branch]
+    Root --> Mldsa[ML-DSA-87 branch]
+    Root --> Device[per-device hash key branch]
+    Root --> Recovery[recovery branch]
+    Ed --> Policy[account policy]
+    Mldsa --> Policy
+    Device --> Policy
+    Recovery --> Policy
+    Policy --> Address[Address V5]
   end
 
-  subgraph sg27[V4 transaction signing]
+  subgraph sg27[Policy transaction signing]
 
-    Payload[Transaction payload] --> Canonical[canonical_signing_hash V4]
-    Canonical --> Fields["chain_id + nonce + to + amount + fee + data + type"]
-    Fields --> Preimage[SHA3-256 domain-separated preimage]
-    Preimage --> Ed25519Sign[SigningKey.sign preimage]
-    Ed25519Sign --> Signature[ed25519 Signature 64 bytes]
-    Signature --> Tx["Transaction: payload + signature + V4 marker"]
+    Payload[TxV10 body] --> Hash[signing_hash_v10 binds chain id, nonce, fee and body]
+    Hash --> SignEd[Ed25519 signature]
+    Hash --> SignMldsa[ML-DSA-87 signature]
+    Hash --> SignDevice[device hash signature, one leaf each]
+    SignEd --> Tx[signed transaction]
+    SignMldsa --> Tx
+    SignDevice --> Tx
   end
 
-  subgraph sg28[Privacy key derivation]
+  subgraph sg28[Data keys]
 
-    Seed --> SpendSecret[derive_spend_secret seed // commitment -> u64]
-    Seed --> Blinding[derive_blinding seed // counter -> u64]
-    Seed --> ViewKey[derive_view_key seed // 0xVIEW -> 32 bytes]
-    SpendSecret --> Nullifier[Poseidon secret DOMAIN_NULLIFIER]
-    Blinding --> Commit[Poseidon3 amount blinding recipient_tag]
-  end
-
-  subgraph sg29[TEE execution-time confidentiality]
-
-    TeeConfig[TeeBackendKind: None/ClientSgx/ServerNitro]
-    TeeConfig -->|None| NoTee[Plaintext signing path]
-    TeeConfig -->|Sgx/Nitro| TeeRuntime[TeeRuntime.seal_private_intent]
-    TeeRuntime -->|available| Sealed[Sealed intent -> enclave]
-    TeeRuntime -->|unavailable| FailClosed[FAIL-CLOSED: refuse plaintext]
+    Entropy2[the same 32 bytes] --> DataRoot[DataRoot]
+    DataRoot --> Content[content, catalog and vault keys]
+    DataRoot -->|"guardian_shares(t, n)"| Shares[n guardian shares]
+    Shares -->|any t of them| Rebuild[the Data Root again]
+    Rebuild --> Data[opens the data, never spends]
   end
 
   subgraph sg30[Memory safety]
 
-    Drop["Wallet::drop"] --> ZeroizeMnemonic[mnemonic.zeroize]
-    Drop --> ZeroizeSeed[seed.zeroize]
-    Drop --> ZeroizeKey[signing_key zeroize internal]
-  end
-
-  subgraph sg31[Social recovery]
-
-    Guardians["GuardianApproval: threshold + timelock"] --> Proposal[RecoveryProposal]
-    Proposal --> Digest[BDLM_WALLET_RECOVERY_PROPOSAL_V1 domain-separated]
-    Proposal --> Timelock["executable_after = created_block + timelock"]
-    Proposal --> Rotate[rotate_guardian for compromised]
+    Drop[WalletV3 dropped] --> ZeroizeMnemonic[mnemonic wiped]
+    Drop --> ZeroizeRoot[root secret wiped]
   end
 ```
 
@@ -696,7 +696,7 @@ flowchart TD
     Guest --> Poseidon[Poseidon commitment over outputs]
     Guest --> Halt[Halt instruction]
     Guest --> Words[Vec u64 encoded instructions]
-    Words --> ProgHash[program_hash_from_words SHA3-256]
+    Words --> ProgHash[stark_program_hash_from_words Keccak-256]
   end
 
   subgraph sg33[bud-vm execution]
@@ -761,7 +761,7 @@ flowchart TD
     Proposer[Proposer address] --> Type{ProposalType?}
     Type -->|ChangeBlockReward| P1[value: new reward amount]
     Type -->|ChangeFeeParams| P2[value: new fee parameters]
-    Type -->|SetConstitutionParameter| P3["key + value bounded"]
+    Type -->|SetConstitutionParameter| P3["key + value bounded, in force from the epoch it names"]
     Type -->|SetEncryptionPolicy| P4["policy: version + suite + limits"]
     P1 --> Gov[governance.proposals.push]
     P2 --> Gov
@@ -779,7 +779,6 @@ flowchart TD
     Vote --> Against["votes_against += voter.stake"]
     Vote --> Snapshot[voter_weights snapshot]
     Snapshot --> Unstake[Unstake during voting -> reduce_vote_weight]
-    Active --> Cancel[cancel_proposal owner-only]
   end
 
   subgraph sg39["Epoch advance: finalize"]
@@ -857,13 +856,12 @@ flowchart TD
     TotalBud --> CapCheck
   end
 
-  subgraph sg46[Fee market -EIP-1559]
+  subgraph sg46[Fee market]
 
-    BaseFee[block base_fee] --> Adjust[±12.5% based on gas usage]
-    Adjust --> NewBase[block N base_fee]
-    Tx2[Transaction] --> Effective["effective_fee = min max_fee base_fee+priority"]
-    Effective --> Burn2[base_fee portion burned]
-    Effective --> Tip[priority_fee -> proposer]
+    BaseFee[block base_fee] --> Adjust[+-12.5% by how full the block is]
+    Adjust --> NewBase[next block base_fee]
+    Tx2[Transaction with one flat fee] --> Floor["fee >= base_fee + share of the amount"]
+    Floor --> Producer[fee less the metabolic burn -> producer]
   end
 ```
 
@@ -915,7 +913,7 @@ flowchart TD
     Score --> Ban{score <= -100?}
     Ban -->|yes| BanPeer["Ban peer + disconnect"]
     Ban -->|no| Continue[Continue connection]
-    Eclipse[max_peers_per_subnet /24 = 4] --> Score
+    Eclipse[max_peers_per_subnet /24 or /48 = 4] --> Score
     Eclipse --> Idempotent[note_connected/disconnected idempotent]
   end
 
@@ -973,7 +971,7 @@ flowchart TD
 
   subgraph sg56[AI inference data gate]
 
-    Req[AiInferenceRequest] --> InputRef["input_ref: Pollen data reference?"]
+    Req[AiInferenceRequest] --> InputRef["input_ref: data market reference?"]
     InputRef -->|no poll| Legacy["Legacy opaque path, no grant needed"]
     InputRef -->|yes poll| GrantCheck{valid AccessGrant exists?}
     GrantCheck -->|no grant| Deny1[REJECT: ai_data_access_denied]
@@ -990,7 +988,7 @@ flowchart TD
 
     BNSName[BNS name] --> Profile[DwebPassportProfile]
     Profile --> Evidence[EvidenceCard: BNS verified/expired]
-    Profile --> PollenSummary[Pollen lineage counts]
+    Profile --> PollenSummary[Data market lineage counts]
     Profile --> Bundle[PassportProofBundle deterministic root]
     Bundle --> Warning["Warning hash only, NO plaintext"]
     Profile --> RPC[bud_passportGetProfile read-only]
@@ -1057,8 +1055,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-  Seed[Wallet seed] --> Derive["derive_spend_secret + derive_blinding"]
-  Derive --> Note[PrivateNoteInput / PrivateNoteOutput]
+  Owner[Note owner picks secret and blinding] --> Note[note: amount, blinding, recipient tag]
   Note --> Commit[PrivacyCommit opcode -> Poseidon3]
   Commit --> Reg[L1NoteRegistry live_commitments]
   Note --> Null[NullifierCheck opcode -> Poseidon]
@@ -1066,26 +1063,22 @@ flowchart LR
   Reg --> Transfer[PrivateTransferSubmit tx]
   Transfer --> Verify[SumConservation opcode]
   Transfer --> Apply["apply_transfer: remove commitment + insert nullifier"]
-  ViewKey[View key disclosure] -. selective .-> Audit[Auditor / authority]
-  TEE[TEE opt-in] -. encrypt .-> Note
 ```
 
 ## 27. Wallet-core architecture
 
 ```mermaid
 flowchart TD
-  Entropy[CSPRNG entropy] --> BIP39[BIP39 mnemonic 12/24 words]
-  BIP39 --> Seed[PBKDF2 -> 32-byte seed]
-  Seed --> SLIP10[SLIP-10 Ed25519 HD derivation]
-  SLIP10 --> KeyPair["SigningKey + VerifyingKey"]
-  KeyPair --> Address[SHA3-256 -> BudlumAddress]
-  KeyPair --> Sign[V4 canonical signing]
-  Seed --> Privacy[derive_spend_secret / derive_blinding]
-  Seed --> ViewKey[derive_view_key]
-  TEE[TeeRuntime opt-in] -. seal .-> Sign
-  Zeroize[Zeroize on drop] -. cleanup .-> Seed
-  Zeroize -. cleanup .-> BIP39
-  Recovery[Social recovery guardians] -. restore .-> Seed
+  Entropy[CSPRNG entropy, 32 bytes] --> V3[wallet_v3: 24 words and the root secret]
+  V3 --> Policy[crypto::auth_policy: three keys, one message]
+  Policy --> Transfer[transfer: signed_transfer_v10_json]
+  Safety[tx_safety: a stale simulation is not signed] --> Transfer
+  Trust[follow: from a stored trust to a checkpoint] --> Ldf[ldf: dual-lane certificates and deep locks]
+  Ldf --> Bns[bns: a name is proved against a header]
+  Bns --> Transfer
+  Bns --> Bundle[app_bundle: a site is the bundle its name commits to]
+  Entropy --> DataRoot[data_root: data keys and guardian shares]
+  Rpc[rpc: request bodies, feature rpc] -.-> Transfer
 ```
 
 ## 28. Governance lifecycle
@@ -1134,7 +1127,7 @@ flowchart TB
   Gossip --> Finality[Finality certificates]
   Node --> Peers[PeerManager]
   Peers --> MaxPeers[MAX_PEERS = 50]
-  Peers --> Subnet[max_peers_per_subnet /24 = 4]
+  Peers --> Subnet[max_peers_per_subnet /24 or /48 = 4]
   Peers --> Score[Reputation scoring]
   Score --> Ban["Ban threshold <= -100"]
   Node --> Snap[Snapshot sync]
@@ -1168,9 +1161,7 @@ flowchart LR
   Admin --> Active[Active PoA member]
   Active --> Sign[Ed25519 finality signatures]
   Active --> Compliance[PoaComplianceRegistry]
-  Compliance --> Screen[Address screening]
-  Compliance --> Freeze[Asset freeze]
-  Compliance --> TravelRule[Travel rule metadata hash]
+  Compliance --> Freeze[Account freeze]
   Compliance --> Audit[Append-only audit log]
   Isolation[PoA isolated from permissionless domains] -. no shared registry .-> Permissionless["Permissionless PoW / PoS / BFT domains"]
 ```
@@ -1229,7 +1220,7 @@ flowchart LR
   Sale --> Buyer[Buyer purchases access]
   Buyer --> Purchase[PollenPurchaseReceipt]
   Grant --> AI[AI inference request]
-  AI --> Gate[Pollen data gate: valid grant required]
+  AI --> Gate[Data market gate: valid grant required]
   Gate -->|grant valid| Allow[Allow data read]
   Gate -->|no grant| Deny["Deny, strict default-deny"]
   Encrypt[EncryptionPolicy DAO-managed] -. parameters .-> Asset
@@ -1255,21 +1246,24 @@ flowchart LR
   Slashing --> WrongRelay[Wrong-relay -> 100%]
 ```
 
-## 36. Fee market (EIP-1559)
+## 36. Fee market
 
 ```mermaid
 flowchart LR
-  Block[Block base_fee] --> Calc[next_base_fee calculation]
-  Calc --> Adjustment[±12.5% adjustment based on gas usage]
-  Adjustment --> BaseFee[Block N base_fee]
-  Tx[Transaction] --> Bid["FeeBid: max_fee + max_priority_fee"]
-  Bid --> Effective["effective_fee = min(max_fee, base_fee + priority)"]
-  Effective --> Check["effective_fee >= base_fee?"]
+  Block[Block] --> Full{"more than 50 transactions, or more than half of its bytes?"}
+  Full -->|yes| Up[base_fee + 1/8, at least 1, at most 10 BUD]
+  Full -->|no| Down[base_fee - 1/8, at least 1, not below the genesis value]
+  Tx[Transaction with one flat fee] --> Check["fee >= base_fee + share of the amount?"]
   Check -->|yes| Accept[Accepted]
   Check -->|no| Reject["Rejected, underpriced"]
-  Accept --> Burn[base_fee burned]
-  Accept --> Tip[priority_fee -> proposer]
+  Accept --> Order[Producers take the highest fee per byte first]
+  Order --> Split[fee less the metabolic burn -> producer]
 ```
+
+A transaction pays its whole fee; there is no priority fee and no refund. The
+bytes of a block are measured on the wire against 125,000, half of what a
+block of transactions with a hash-based witness holds
+(`Blockchain::adjust_base_fee`).
 
 ## 37. AI execution proof pipeline
 
@@ -1278,7 +1272,7 @@ flowchart TD
   Model[FixedPointMlpSpec] --> Host[Host eval_fixed_point_mlp i32 MAC]
   Host --> Output[Output limbs]
   Model --> Guest[build_matmul_guest_program BudZKVM instructions]
-  Guest --> ProgramHash[program_hash_from_words]
+  Guest --> ProgramHash[stark_program_hash_from_words]
   Model --> Weights[weights_digest SHA3-256]
   Weights --> Bytecode["Guest bytecode: Load + Mul + Add + ReLU + Poseidon + Halt"]
   Bytecode --> Prove[prove_bytecode -> STARK proof]
@@ -1328,10 +1322,10 @@ flowchart LR
 flowchart LR
   Developer[Developer address] --> Register[register_app auto-increment ID]
   Register --> Record["AppRecord: website_url + manifest_id"]
-  Record --> Update[update_app URL/manifest]
-  Register --> SelfVerify[verify_app developer self-verify]
+  Register --> SelfVerify[attest_app_as_developer]
   SelfVerify --> Attested[developer_attested = true]
-  Attested --> Verified[verified = true DAO override reserved]
+  Register --> Vote[passed VerifyHubApp proposal]
+  Vote --> Verified[verified = true]
   Root[Registry root hash] --> StateRoot[AccountState state_root]
   Audit[Attestation audit trail] --> SelfVerify
 ```
@@ -1344,10 +1338,10 @@ flowchart TD
   Decode --> Admit["Admission: nonce + balance + type rules"]
   Admit --> Pool[Mempool pool max_size=20000]
   Pool --> PerSender[max_per_sender=100]
-  Pool --> Evict[evict_lowest_fee when full]
+  Pool --> Evict[the lowest fee per byte leaves when full]
   Pool --> RBF[Replace-By-Fee: higher fee replaces]
   Pool --> Dedup[Duplicate tx rejection]
-  Pool --> Select[Block producer selects by fee priority]
+  Pool --> Select[Block producer selects by fee per byte, overdue transactions first]
   Select --> Block[Included in next block]
   Select --> Expire[Stale tx removed after N blocks]
 ```
@@ -1365,7 +1359,7 @@ flowchart LR
   Manifest --> Flags[SDK feature flags]
   Flags --> Offline[Offline default: no external network]
   Flags --> Safety[Safety fixtures: verified proof required]
-  Safety --> NoMock[Pollen fixture cannot bypass AI grant]
+  Safety --> NoMock[Data market fixture cannot bypass AI grant]
   Project --> Traversal[Path traversal rejection]
 ```
 
@@ -1401,7 +1395,7 @@ flowchart TD
   Roots --> Storage[storage_root]
   Roots --> AI[ai_root]
   Roots --> Pollen[pollen_root]
-  DomainSep[BDLM_GLOBAL_BLOCK_V2 domain separation] --> Hash[GlobalBlockHeader hash]
+  DomainSep[BDLM_GLOBAL_BLOCK_V12 domain separation] --> Hash[GlobalBlockHeader hash]
   Proof[SettlementProofVerifier] --> Merkle["Merkle proof + domain/height/index check"]
   Merkle --> Forge[expected_block_hash forgery gate]
 ```
@@ -1432,7 +1426,7 @@ flowchart LR
   Compliance --> NoPII[No private KYC/passport on-chain]
   Template --> Lifecycle[Lifecycle: draft -> active -> retired]
   Lifecycle --> NoReactivate[Retired cannot re-activate]
-  Template --> Audit["AuditExportBundle template + compliance root"]
+  Template --> Audit["AuditExportBundle template + compliance root + block roots"]
   Audit --> Bounded[Bounded height span]
 ```
 
@@ -1663,10 +1657,21 @@ The same defect existed for the operator: the operator a template pointed at did
 not have to be the domain's actual operator, so an audit document could be
 written on behalf of someone else's domain.
 
-`register_template_for_domain` establishes that link. Three gates in order: the
+`register_template_for_domain` establishes that link. The gates in order: the
 domain must be registered, the consensus type must match, the operator must
-match. The template's own validation runs **after** these - you first need to
-know that the thing it names exists and is that thing.
+match, the domain must be active, and a template that is no draft must say so.
+The template's own validation runs **after** these - you first need to know that
+the thing it names exists and is that thing. A template that requires KYC also
+needs a domain that runs admission: without a first admin every registered key
+counts, whoever holds it.
+
+A template is the operator's word on the day it was registered, and the domain
+moves on. `bud_getSovereignTemplate` therefore answers three facts beside it:
+`domain_status` (a frozen domain says so, whatever the template claims),
+`admission_enforced`, and `authority_set_current`. When the policy, the
+authority set or the audit commitment changes, the operator registers a new
+template in the place of the old one. The blocks keep every earlier template,
+and an audit export names the one that stands.
 
 The same class of defect was present in the audit bundle. `AuditExportBundle`
 carries a `template_id` and validates itself against that identity; but the
@@ -1675,6 +1680,15 @@ identity comes from inside the bundle. A bundle produced with a fabricated
 looks the identity up in the registry first: if it does not correspond to a
 registered template the bundle is refused. Something validating itself is not
 validation.
+
+The bundle's two roots had the same defect: any two non-zero values passed as
+"matches the chain". They now have one meaning each. `commitment_root` is the
+Merkle root over the commitments of the covered domain blocks, and
+`global_header_root` is the hash of the first global header that commits all of
+them. A node states both for a stretch of at most 20,000 blocks
+(`bud_getSovereignAuditRoots`), and it refuses a bundle whose roots are not the
+ones it states. An auditor who holds the commitments and a trusted global
+header recomputes both without the operator.
 
 Both entries open outside the node (`bud_registerSovereignTemplate`,
 `bud_validateSovereignAuditExport`). Template registration requires operator
@@ -1690,13 +1704,15 @@ flowchart TD
   G2 -->|"claims PoA, registered PoS"| Rej
   G2 -->|"yes"| G3{"Operator equal?"}
   G3 -->|"no"| Rej
-  G3 -->|"yes"| G4{"Template's own validation"}
+  G3 -->|"yes"| G5{"Domain active, lifecycle true, admission runs if KYC claimed?"}
+  G5 -->|"no"| Rej
+  G5 -->|"yes"| G4{"Template's own validation"}
   G4 -->|"PoA but no KYC"| Rej
   G4 -->|"passed"| Acc["Registered, root changes"]
   Bundle["Audit bundle: template_id"] --> L{"Identity present in registry?"}
   Acc --> L
   L -->|"no"| Rej
-  L -->|"yes"| B2["Bundle validated against the template"]
+  L -->|"yes"| B2["Bundle validated against the template and the blocks"]
 ```
 
 **Boundary.** This link guarantees the template **describes the right domain**;
@@ -1764,16 +1780,19 @@ not claim it is.
 
 ## 56. Only the code we put there runs: the zk program allowlist
 
-> **These proofs do not hide anything.** Before reading further: the "zk" in
-> this section's title, and the `BudZero` name, describe *succinct verifiable
-> computation*, not privacy. The PCS is `TwoAdicFriPcs`, whose `Pcs::ZK` is
-> `false`, so the prover never commits a randomization polynomial. A Budlum
-> STARK proves that a computation happened; it does **not** keep that
-> computation's witness secret, and a holder of a proof plus the public inputs
-> should assume the execution trace is recoverable. That is the intended trade
-> for storage and finality proofs, and it is stated here because the naming
-> invites the opposite assumption. The test `zk_flag_is_pinned` fails if the
-> PCS ever starts claiming `ZK`, so this paragraph cannot silently go stale.
+> **Open proofs do not hide anything.** Before reading further: Budlum has two
+> proof classes. The *open* class, which this section and every storage and
+> finality proof uses, is *succinct verifiable computation*, not privacy. Its
+> PCS is `TwoAdicFriPcs`, whose `Pcs::ZK` is `false`, so the prover never
+> commits a randomization polynomial, and a holder of an open proof plus the
+> public inputs should assume the execution trace is recoverable. The *hiding*
+> class (`bud_proof::hiding`, used by the shielded transfer) runs the same AIR
+> under `HidingFriPcs`, whose `Pcs::ZK` is `true`: committed matrices carry
+> random columns and rows, Merkle leaves are salted and the masks come from a
+> generator seeded by the operating system. The class is part of the envelope
+> label and of the transcript, so one cannot be presented as the other. The
+> test `zk_flag_is_pinned_per_class` fails if either class changes its claim,
+> so this paragraph cannot silently go stale.
 
 The previous section covers the three gates that guarantee a proof belongs to
 the **right claim**. Even after all of them pass, one question stayed open: what
@@ -1866,6 +1885,34 @@ inconsistency is refused at its source.
 an allowlist; if it comes from the registry you need the registry's own internal
 consistency.
 
+### What a proof continues
+
+The gates above say who may advance a domain and that the run was real. They
+do not say from where the run started: a program learns the old state from its
+witness, and the witness is the prover's. A domain's root is
+`state_writes_digest`, and a program cannot compute that hash itself, because
+`hash4` carries a tag the write chain does not have. A program that only logged
+the parent root knew the root and nothing behind it, so an allowed program with
+a sound rule could be run on an invented old state.
+
+The program therefore opens the old state through its events, which the proof
+binds: a marker, then the slot and the value of every write
+(`prover::opened_event_digest`). `submit_zk_proof` recomputes that digest from
+the writes the submission names, and requires the root of the same writes to be
+the root the domain stands on. The marker is no 32-bit number, so such an event
+list is never the eight limbs of a root. The new state is published with the
+proof and kept for the newest claim: whoever proves the next step needs it, and
+a prover who could withhold it would hold the domain.
+
+### How a proof reaches a block
+
+The smallest proof is about 930,000 bytes; a transaction holds 160 KiB and a
+block 1,000,000 bytes of JSON. The proof travels in parts of at most 128 KiB
+(`settlement::proof_parts`), each a transaction of its own, and the submission
+names them by the hash of their bytes. A part lives 60 blocks, so the table is
+bounded by what 60 blocks can carry, and no part can be put in the place of
+another.
+
 ### What this gate does not prevent
 
 If a program **on** the allowlist is itself defective, this gate does not help; it
@@ -1905,7 +1952,7 @@ relationship.
 
 ### Solution: regenerate the value, do not trust the code
 
-`xtask/gates/src/gates/regeneration.rs` implements Keccak-256 **inside itself**,
+`xtask/gates/src/gates/canonical_programs_reproduce.rs` implements Keccak-256 **inside itself**,
 using none of the hash libraries in the tree. Then:
 
 1. It validates its own implementation against known vectors (empty input,
@@ -1974,7 +2021,7 @@ hand:
 | New site found | What it does |
 |---|---|
 | `src/execution/zkvm.rs` | `hash_u64_words`, the zkVM's own program hash |
-| `src/ai_inference/verify.rs` | `build_public_inputs` on the AI inference layer STARK path |
+| `src/ai_inference/verify.rs` (removed since, with the uncalled helpers) | `build_public_inputs` on the AI inference layer STARK path |
 | the storage challenge (removed since, with the legacy storage tree) | storage challenge program hash |
 
 All three are production code, all three were where the gate could not see.
@@ -2269,10 +2316,8 @@ question.
 
 ## 65. A check standing on one path is not a rule
 
-`BridgeRelayerPipeline` was never constructed in production. It looked like a "dead
-module"; measurement said something else.
-
-The work it did **was already being done, inline and in order, on two production
+A pipeline type listed the bridge steps in one place and was never constructed in
+production. The work it did **was being done, inline and in order, on two other
 paths**: `Blockchain::submit_relay_proof` and the executor's foreign-outcome handler.
 Both walk the same six steps: open the lock, fetch the transfer, take the fee, two
 overflow refusals, write the recipient's and the relayer's balances.
@@ -2329,9 +2374,10 @@ It also verifies the old inline comparison has **not come back**: one rule, one 
 
 ### What happened to the pipeline
 
-It was not deleted. What it promised - listing the bridge steps in one place - was
-right; it was simply **at the wrong layer**. As shared checks move under
-`cross_domain/bridge`, what the pipeline says finds its counterpart in the code.
+It is gone. What it promised - the bridge steps in one place - is what
+`cross_domain/bridge_tx` holds: every door runs those bodies, and the shared checks
+live in `cross_domain/bridge`. Until then its tests proved a third copy of the
+steps, which no transaction ever reached.
 
 ## 68. A verifier returns what it proved
 
@@ -2567,12 +2613,16 @@ same way:
 
 1. **A computed but never consulted limit.** `supply_capacity_remaining` correctly computed the 100
    million supply ceiling. No production path called it - only tests. The ceiling was a document;
-   every asset arriving over the bridge was minted directly with `try_add_balance`.
+   every asset arriving over the bridge was minted directly with `try_add_balance`. (Today the genesis
+   holds the whole supply and no block creates any: a bridge lock moves units into the bridge, the
+   committed supply counts them there, and the mint pays out the same units.)
 2. **A limit that measures but is not itself measured.** `step_budget` bound how many steps a
    generation request could spend. The budget itself was free across the `u32` range: a request
    declaring close to four billion steps could make **every validator that recorded it** do that work.
-3. **A limit refused in one step and free in two.** The plugin registry refused re-registration. Next
-   to it sat `remove`, and `remove` + `register` did exactly what was refused - without a trace.
+3. **A limit refused in one step and free in two.** A table of node-local consensus plugins refused
+   re-registration. Next to it sat `remove`, and `remove` + `register` did exactly what was refused -
+   without a trace. (The table is gone: no block ever asked a plugin anything. A domain's proof is
+   checked in the block that carries its commitment, by the adapter its record names.)
 
 What the three share: someone reading the code sees a limit. In all three there is no limit. And that
 is worse than having no limit at all, because a missing limit waits to be written; a limit that
@@ -2632,7 +2682,8 @@ cost while the domain owner gets their money back after a while.
 
 `MAX_REGISTERED_DOMAINS` breaks that composition. When the ceiling fills, new registrations are refused,
 and that forces a governance decision: raise the ceiling or retire the unused. From a silently growing
-cost to a discussed decision.
+cost to a discussed decision. An operator who is done frees the slot without one: `RetireDomain` takes the
+leaf and every row keyed by the domain out of the state, and only then does the bond go home.
 
 ### Entropy: the measurable and the unmeasurable
 
@@ -2652,10 +2703,6 @@ The same principle in two places: if there is a way to accept something, there m
 was written as `Vec::new()` at construction and no other code touched it. There could never be anything behind
 the door. Now there is `allow_zk_program` and `revoke_zk_program`. Revocation is not retroactive: proofs
 accepted before the withdrawal stay valid, the chain's history is not rewritten.
-
-For plugins the same principle inverted: replacement was **not** prevented, because a faulty plugin must be
-replaceable. What is prevented is replacement happening unseen. `replace` writes the old and new adapter names
-into a trail and the trail accumulates - a deleted trail makes the trail itself meaningless.
 
 ## 78. Where the computed thing arrives
 
@@ -2798,7 +2845,7 @@ service: any peer that has earned a bad score reconnects clean, and the scoring 
 ```mermaid
 stateDiagram-v2
   [*] --> Scored: first message
-  Scored --> Scored: record_valid / record_invalid
+  Scored --> Scored: record_valid / duplicate
   Scored --> Queued: note_peer_disconnected - score KEPT, peer queued for eviction
   Queued --> Scored: note_peer_connected - removed from the queue, record intact
   Queued --> [*]: evicted first when the ceiling is reached
@@ -3113,17 +3160,18 @@ real events or live state:
 | `p2p_sync_requests` | inbound `/sync` accept and outbound `send_request` |
 | `peer_connection_quality` | mean gossip score on connect/disconnect |
 | `storage_db_size_bytes` | `Storage::size_on_disk` on chain metric emit |
+| `storage_lost_blocks` | `Storage::lost_blocks`, counted when the store opens |
 | `bridge_amount_locked` | sum of `BridgeStatus::Locked` amounts |
 | `bridge_transfers_total` | successful bridge mint |
 | `bns_names_registered` | committed `BnsRegister` transactions |
 | `ai_requests_total` | committed `AiInferenceRequest` transactions |
 | `ai_outcomes_finalized` | registry outcome-length delta across apply |
-| `slashing_events_total` | QC fault slash, actionable registry slash, storage bond burn |
+| `slashing_events_total` | rows a committed block added to the slashing record |
 | `settlement_equivocations_detected` | drained finality equivocation reports |
 
-Cumulative getters are not bind points. Setting a counter from
-`GossipDedup::total_duplicates()` would require a gauge and would hide the rate
-under a level; the event branch is the honest increment.
+Cumulative getters are not bind points. A counter set from a running total
+would need a gauge and would hide the rate under a level; the event branch is
+the honest increment.
 
 ### The canary set
 

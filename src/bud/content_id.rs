@@ -95,7 +95,7 @@ impl ContentId {
     }
 
     /// A public id known only by its digest and length: a reference produced
-    /// elsewhere (an app manifest, an AI data offer, a SocialFi post) whose
+    /// elsewhere (an app manifest, an AI data offer, a `SocialFi` post) whose
     /// bytes this node does not hold.
     #[must_use]
     pub const fn from_public_digest(digest: [u8; 32], len: u64) -> Self {
@@ -104,6 +104,14 @@ impl ContentId {
             digest,
             len,
         }
+    }
+
+    /// Whether both ids name the same bytes. The digest alone decides: the
+    /// length and the rule next to it are what a record says, and a record
+    /// that says another length still names the bytes of its digest.
+    #[must_use]
+    pub(crate) fn names_same_bytes(&self, other: &Self) -> bool {
+        self.digest == other.digest
     }
 
     /// The 32-byte digest of the id.
@@ -129,6 +137,28 @@ impl ContentId {
             *slot = byte;
         }
         out
+    }
+
+    /// The id whose [`Self::canonical_bytes`] are `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// A message when `bytes` is not 41 bytes long or names no kind.
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let malformed = || format!("a content id is 41 bytes, got {}", bytes.len());
+        let (kind, rest) = bytes.split_first().ok_or_else(malformed)?;
+        let (digest, len) = rest.split_first_chunk::<32>().ok_or_else(malformed)?;
+        let len = <[u8; 8]>::try_from(len).map_err(|_| malformed())?;
+        let kind = match kind {
+            0 => ContentIdKind::Public,
+            1 => ContentIdKind::Sealed,
+            other => return Err(format!("unknown content id kind {other}")),
+        };
+        Ok(Self {
+            kind,
+            digest: *digest,
+            len: u64::from_le_bytes(len),
+        })
     }
 
     /// Whether `content` is the content this public id names. A sealed id
@@ -301,6 +331,25 @@ mod tests {
         assert!(a.matches_sealed(&k1, b"secret"));
         assert!(!a.matches_sealed(&k2, b"secret"));
         assert!(!a.matches_public(b"secret"));
+    }
+
+    #[test]
+    fn canonical_bytes_give_back_the_whole_id() {
+        let key = ContentKey([3u8; 32]);
+        for id in [
+            ContentId::public(b"abc"),
+            ContentId::sealed(&key, b"secret"),
+            ContentId::from_public_digest([9u8; 32], u64::MAX),
+        ] {
+            let bytes = id.canonical_bytes();
+            assert_eq!(ContentId::from_canonical_bytes(&bytes), Ok(id));
+            assert!(ContentId::from_canonical_bytes(&bytes[..40]).is_err());
+            assert!(ContentId::from_canonical_bytes(&[&bytes[..], &[0]].concat()).is_err());
+            let mut unknown = bytes;
+            unknown[0] = 2;
+            assert!(ContentId::from_canonical_bytes(&unknown).is_err());
+        }
+        assert!(ContentId::from_canonical_bytes(&[]).is_err());
     }
 
     #[test]

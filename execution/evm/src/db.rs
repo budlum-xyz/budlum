@@ -105,13 +105,53 @@ fn deterministic_block_hash(chain_id: u64, number: u64) -> B256 {
     B256::from(digest)
 }
 
+/// The value of the running call, which the host moved before the worker ran.
+///
+/// revm moves the value itself, so it is shown the balances from before the
+/// move, and [`commit_evm_state`] leaves this one transfer out. Without it the
+/// caller paid twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrepaidValue {
+    /// Who paid.
+    pub from: Address,
+    /// Who holds it already.
+    pub to: Address,
+    /// How much, in attoBUD.
+    pub attos: u128,
+}
+
+impl PrepaidValue {
+    /// The prepaid value of a call, or `None` when nothing changed hands.
+    #[must_use]
+    pub fn new(from: Address, to: Address, attos: u128) -> Option<Self> {
+        (attos > 0 && from != to).then_some(Self { from, to, attos })
+    }
+
+    /// The balance `address` had before the host moved the value.
+    fn before(&self, address: Address, now: u128) -> Result<u128, HostDbError> {
+        if address == self.from {
+            now.checked_add(self.attos)
+        } else if address == self.to {
+            now.checked_sub(self.attos)
+        } else {
+            Some(now)
+        }
+        .ok_or_else(|| HostDbError("the host did not move the value of this call".into()))
+    }
+}
+
 fn read_basic_from_host(
     host: &dyn HostRead,
     address: Address,
+    prepaid: Option<PrepaidValue>,
 ) -> Result<Option<AccountInfo>, HostDbError> {
     let ns_acc = ns(NS_EVM_ACCOUNT)?;
     let raw_meta = host.read(&ns_acc, address.as_slice())?;
-    let BudAmount(balance_attos) = host.bud_balance(&evm_identity(address))?;
+    let BudAmount(held_attos) = host.bud_balance(&evm_identity(address))?;
+    let balance_attos = match prepaid {
+        Some(value) => value.before(address, held_attos)?,
+        None => held_attos,
+    };
 
     match raw_meta {
         None if balance_attos == 0 => Ok(None),
@@ -206,6 +246,7 @@ pub struct HostDb<'a> {
     pub host: &'a mut dyn HostApi,
     pub chain_id: u64,
     child_gas_charged: Rc<Cell<u64>>,
+    prepaid: Option<PrepaidValue>,
 }
 
 impl<'a> HostDb<'a> {
@@ -223,7 +264,15 @@ impl<'a> HostDb<'a> {
             host,
             chain_id,
             child_gas_charged,
+            prepaid: None,
         }
+    }
+
+    /// Show the balances from before the host moved the value of this call.
+    #[must_use]
+    pub const fn with_prepaid(mut self, prepaid: Option<PrepaidValue>) -> Self {
+        self.prepaid = prepaid;
+        self
     }
 
     pub fn has_pq_alias(&self, address: Address) -> Result<bool, HostDbError> {
@@ -242,7 +291,7 @@ impl Database for HostDb<'_> {
     type Error = HostDbError;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        read_basic_from_host(self.host, address)
+        read_basic_from_host(self.host, address, self.prepaid)
     }
 
     fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
@@ -282,7 +331,7 @@ impl Database for ReadOnlyHostDb<'_> {
     type Error = HostDbError;
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        read_basic_from_host(self.host, address)
+        read_basic_from_host(self.host, address, None)
     }
 
     fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
@@ -312,6 +361,7 @@ pub fn commit_evm_state(
     state: &EvmState,
     logs: &[Log],
     host_settled_debits: &BTreeMap<Address, U256>,
+    prepaid: Option<PrepaidValue>,
 ) -> Result<(), HostError> {
     let ns_acc = Namespace::new(NS_EVM_ACCOUNT).map_err(|e| HostError::Invalid(e.to_string()))?;
     let ns_code = Namespace::new(NS_EVM_CODE).map_err(|e| HostError::Invalid(e.to_string()))?;
@@ -335,6 +385,13 @@ pub fn commit_evm_state(
         }
     }
 
+    // The value of the call was moved before it ran: both ends must have seen it.
+    if prepaid.is_some_and(|p| !ordered.contains_key(&p.from) || !ordered.contains_key(&p.to)) {
+        return Err(HostError::Invalid(
+            "the value of the call did not reach its target".into(),
+        ));
+    }
+
     let mut debits: Vec<(Address, u128)> = Vec::new();
     let mut credits: Vec<(Address, u128)> = Vec::new();
 
@@ -343,12 +400,24 @@ pub fn commit_evm_state(
             .get(&addr)
             .copied()
             .unwrap_or(U256::ZERO);
+        let prepaid_by = |end: fn(&PrepaidValue) -> Address| {
+            prepaid
+                .filter(|p| end(p) == addr)
+                .map_or(U256::ZERO, |p| U256::from(p.attos))
+        };
+        let settled = settled
+            .checked_add(prepaid_by(|p| p.from))
+            .ok_or_else(|| HostError::Invalid("EVM settled balance overflow".into()))?;
         // Host already transferred `settled` out of `addr`, so `addr` needs
         // `(curr_bal + settled) - orig_bal` net reconciliation against host balances.
         // Comparing `curr + settled` against `orig` in U256 avoids clamping when
         // `settled > orig_bal` (e.g. a contract receives value and forwards it in one tx).
         let _ = u256_to_u128_clamped(acc.info.balance)?;
-        let orig_u256 = acc.original_info().balance;
+        let orig_u256 = acc
+            .original_info()
+            .balance
+            .checked_add(prepaid_by(|p| p.to))
+            .ok_or_else(|| HostError::Invalid("EVM settled balance overflow".into()))?;
         let effective_curr_u256 = acc
             .info
             .balance
@@ -374,7 +443,10 @@ pub fn commit_evm_state(
         }
 
         let code_hash = acc.info.code_hash;
-        if code_hash != KECCAK_EMPTY && !code_hash.is_zero() {
+        let original = acc.original_info();
+        // An account that was only read is not written back, nor is its code.
+        let new_code = code_hash != original.code_hash;
+        if new_code && code_hash != KECCAK_EMPTY && !code_hash.is_zero() {
             if let Some(code) = &acc.info.code {
                 let raw = code.original_byte_slice();
                 if !raw.is_empty() {
@@ -388,7 +460,9 @@ pub fn commit_evm_state(
             }
         }
 
-        if acc.info.nonce == 0 && (code_hash == KECCAK_EMPTY || code_hash.is_zero()) {
+        if !new_code && acc.info.nonce == original.nonce {
+            // Nothing in the row changed.
+        } else if acc.info.nonce == 0 && (code_hash == KECCAK_EMPTY || code_hash.is_zero()) {
             host.write(&ns_acc, addr.as_slice(), None)?;
         } else {
             let meta = encode_account_meta(acc.info.nonce, code_hash);
@@ -588,7 +662,7 @@ mod tests {
         let mut settled = BTreeMap::new();
         settled.insert(contract, U256::from(400u64));
 
-        commit_evm_state(&mut host, &state, &[], &settled)
+        commit_evm_state(&mut host, &state, &[], &settled, None)
             .expect("commit with settled > original balance must conserve value");
         assert_eq!(host.balances.get(&evm_identity(alice)).copied(), Some(500));
         assert_eq!(
@@ -611,7 +685,7 @@ mod tests {
         let mut bad_settled = BTreeMap::new();
         bad_settled.insert(Address::from([0x99u8; 20]), U256::from(1u64));
         assert!(
-            commit_evm_state(&mut host2, &empty_state, &[], &bad_settled).is_err(),
+            commit_evm_state(&mut host2, &empty_state, &[], &bad_settled, None).is_err(),
             "settled debit for untouched account must be refused"
         );
 
@@ -622,7 +696,7 @@ mod tests {
             data: LogData::new_unchecked(vec![B256::ZERO; MAX_LOG_TOPICS + 1], Bytes::new()),
         };
         assert!(
-            commit_evm_state(&mut host3, &empty_state, &[bad_log], &BTreeMap::new()).is_err(),
+            commit_evm_state(&mut host3, &empty_state, &[bad_log], &BTreeMap::new(), None).is_err(),
             "log with > MAX_LOG_TOPICS must be refused"
         );
 
@@ -637,7 +711,7 @@ mod tests {
         let mut bad_code_state: EvmState = Default::default();
         bad_code_state.insert(contract, bad_code_acc);
         assert!(
-            commit_evm_state(&mut host4, &bad_code_state, &[], &BTreeMap::new()).is_err(),
+            commit_evm_state(&mut host4, &bad_code_state, &[], &BTreeMap::new(), None).is_err(),
             "mismatched bytecode hash at commit must fail closed"
         );
     }

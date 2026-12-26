@@ -1,7 +1,7 @@
 //! Unified account identities and deterministic per-environment aliases.
 //!
 //! Implements:
-//! - Native accounts (32-byte PQ Address V3)
+//! - Native accounts (32-byte Address V5 of an account policy)
 //! - Foreign accounts (`BDLM_FOREIGN_ACCOUNT_V1`, classical Compatibility Lane)
 //! - Contract accounts (`BDLM_CONTRACT_ACCOUNT_V1`, deployed code)
 //! - Deterministic aliases for EVM (`BDLM_EVM_ALIAS_V1`), WASM (`bud1...`),
@@ -42,7 +42,7 @@ pub enum ForeignScheme {
 /// Quantum security classification of an account in the unified model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccountQuantumClass {
-    /// Post-quantum native Budlum account (ML-DSA / Address V3).
+    /// Native Budlum account: the Address V5 of its account policy.
     PostQuantum,
     /// Classical foreign account restricted to Compatibility Lane holdings.
     Classical,
@@ -87,6 +87,23 @@ pub fn derive_contract_account(ee: EeId, local_addr: &[u8]) -> Address {
     h.update(local_addr);
     let digest: [u8; 32] = h.finalize().into();
     Address::from(digest)
+}
+
+/// Prefix of an [`alias_owner_probe_key`].
+const ALIAS_OWNER_PROBE: &[u8] = b"owner:";
+
+/// The key an environment reads in `uel/alias` to learn whose alias `alias` is.
+/// No such row is stored: the host answers from its index. At 39 bytes it
+/// cannot be the key of a stored row, which has 33.
+#[must_use]
+pub(crate) fn alias_owner_probe_key(ee: EeId, alias: &[u8; 32]) -> Vec<u8> {
+    [ALIAS_OWNER_PROBE, &[ee.0], alias].concat()
+}
+
+/// The environment and the alias an [`alias_owner_probe_key`] asks about.
+pub(crate) fn parse_alias_owner_probe(key: &[u8]) -> Option<(EeId, [u8; 32])> {
+    let (ee, alias) = key.strip_prefix(ALIAS_OWNER_PROBE)?.split_first()?;
+    Some((EeId(*ee), alias.try_into().ok()?))
 }
 
 /// Deterministic 20-byte EVM alias of a native 32-byte account:
@@ -165,7 +182,7 @@ pub fn derive_move_alias(addr: &Address) -> [u8; 32] {
 
 /// Deterministic 32-byte `BudZero` alias of an account (`addr32` itself).
 #[must_use]
-pub const fn derive_budzero_alias(addr: &Address) -> [u8; 32] {
+const fn derive_budzero_alias(addr: &Address) -> [u8; 32] {
     addr.0
 }
 

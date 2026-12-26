@@ -7,7 +7,7 @@ Tek kanıt. Tüm ağlar.
 SWIFT'ten mBridge'e, Bitcoin'den Ethereum'a, PoW'den PoA'ya kadar her finans sistemi, her blokzincir ve her konsensüs tek bir kanıtlanabilir zeminde buluşuyor.
 
 [![CI](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml/badge.svg?branch=consensus-of-consensuses&event=push)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
-[![Tests](https://img.shields.io/badge/tests-6281%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
+[![Tests](https://img.shields.io/badge/tests-6914%20lib-blue)](https://github.com/budlum-xyz/budlum/actions/workflows/ci.yml?query=branch%3Aconsensus-of-consensuses+event%3Apush)
 [![Rust](https://img.shields.io/badge/rust-1.97.1-orange?logo=rust)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-blue)](LICENSE.md)
 
@@ -128,14 +128,21 @@ her biri kendi adaptörüyle bağlanır.
 | `final` (kesin) | İki şerit de kontrol noktasını imzaladı (LDF sertifikası) | yaklaşık 15 ile 30 sn |
 | derece | O kontrol noktasını kaç bağımsız konsensüsün yankıladığı: `dual` (LDF), `dual_family` (başka aileden bir yankıyla), `triple`, `triple_family` | BFT ve PoA yankısı yaklaşık 15 ile 30 sn daha; PoW onay derinliğinden sonra |
 
-Tek şeritli "kesin" yoktur. B şeridi kilitleyemezse bloklar `provisional`
-(geçici) işaretlenir: işlemler sürer, kesinlik durur, kesinlik isteyen
-işlemler bekler. Şerit dönünce bir yakalama kilidi geçici kesiti kapatır;
-sessiz kalan şeridin ağırlığı nisap dönene kadar erir.
+Kesinlik her zaman iki sağlıklı bacak ister. Bir şerit nisabını
+kaybederse işlemler sürer, kesinlik o şeridin üçte ikisi yeniden imzalayana
+kadar durur ve kesinlik isteyen işlemler bekler. B şeridindeki üç kilit
+liderinden hiçbirinin kilitlemediği blok `provisional` (geçici) işaretlenir;
+şerit geri dönünce bir yetişme kilidi bu bölümü kapatır. A şeridi bir dakika
+boyunca blok önermezse yerine kilit liderleri önerir. Tek şerit kipi
+(`succession` derecesi) ancak ayakta kalan şeridin çapaları varis zincirine
+yazılırsa ve o zincirin başlıkları taşınırsa başlar; tasarımı
+[BUDLUM.md](BUDLUM.md) dosyasındadır. Şeritlerin durumu `bud_getLaneStatus`
+ile okunur.
 
 Değer doğuran veya bırakan, veri silen, anahtar bırakan işlemler ancak
-`final` durumunda yürürlüğe girer. Başka zincirlere yüksek tutarlı değer
-bırakmak ayrıca farklı bir konsensüs ailesinden yankı ister.
+`final` durumunda yürürlüğe girer. 100.000 BUD ve üstünü bırakmak (köprünün
+kilit açması, başka zincire ödeme kanıtı) ayrıca farklı bir konsensüs
+ailesinden yankı ister; birlikte çıkan tutarlar birlikte sayılır.
 
 Her saatte bir (testnette 1.200 blok) **derin kilit** iki şeridin hash
 imzalarını kalıcı olarak saklar; her derin kilidi bir öncekinin kurulunun
@@ -158,6 +165,12 @@ kesinlik veremez ya da geçmişi yeniden yazamaz. <!-- claim:L-FINALITY-01 -->
 Her blok, modül kökü bütün modüllerin durumunu bağlayan tek bir
 `GlobalBlockHeader` (V12) taşır. Doğrulayıcı anahtarları bir PKCS#11
 imzalayıcısının arkasında durabilir. Şema için [İngilizce README](README.md#architecture)'ye bakın.
+
+BudZero kanıtları map girdilerini, gizli notları ve 32 baytlık çağıranı
+256 bitlik `hash4` makine özetiyle bağlar. Gizli tanıklar gizleyen sınıfta
+kanıtlanır ([`budzero/bud-proof/src/hiding.rs`](budzero/bud-proof/src/hiding.rs)).
+Evrensel hafif kanıt her domainin `UlpVerificationMode` değerini kaydeder;
+bugün her domain merkezden doğrulanır ve kanıt birleştirme özyinelemeli değildir.
 
 ## Broad Universal Database
 
@@ -279,6 +292,15 @@ cargo run --manifest-path xtask/tools/Cargo.toml -- pre-push
 ```
 
 ## Güvenlik
+
+Genesis, kimsenin gizli anahtarını bilmediği birer BUDL-2 ve LMS açık
+anahtarını ve her zaman başarısız olan bir BudISA programını kanarya olarak
+yayımlar. Bu anahtarlardan birine geçerli imza ya da o program için
+doğrulayıcıdan geçen bir kanıt sunan, kanarya emanet hesabından ödülü alır
+(mainnet'te kanarya başına 1.000 BUD; ödülü sıfır olan mainnet genesis'i
+reddedilir). Geçerli bir kanarya ilgili şema satırlarını kapatır: şerit
+yedek anahtarına geçer, kanıt kanaryası `AggMode`'u kapatır. `AggMode` her
+ağda kapalı açılır; etkinleştirme kapısının ölçüm kaydı olmadan açılamaz.
 
 Açıkları [docs/SECURITY.md](docs/SECURITY.md) içinde anlatıldığı gibi özel olarak bildirin.
 Henüz kamuya açık testnet ya da ana ağ kanıtı ve dış denetim yoktur; Kilitli

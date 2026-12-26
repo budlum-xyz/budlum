@@ -291,6 +291,7 @@
       "x-listener": "public"
     },
     {
+      "description": "Whether the pool would take a signed transaction, with every reason it\nwould not. One the pool would take is also executed on a copy of the\nstate (`executed`, for a bounded number between two blocks): a reason\nthat starts with `refused: ` is the executor's, and the only place it\nis told, because no block ever holds such a transaction.",
       "name": "bud_txPrecheck",
       "paramStructure": "by-position",
       "params": [
@@ -307,7 +308,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "bud_txPrecheck",
+      "summary": "Whether the pool would take a signed transaction, with every reason it would not.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -726,7 +727,58 @@
       "x-listener": "public"
     },
     {
-      "description": "The LDF trust a client starts from: the lane sets of the latest deep\nlock and its digest, or the genesis sets before the first one. A\nclient confirms it out of band before relying on it.",
+      "description": "The next checkpoint a client that verified the chain up to `after`\nmust follow to keep knowing the lane sets: the first certified one at\nor above the next block that commits a set change, with the change\nopened from its hash. `null` when no later change is certified yet. A\nclient asks again with the height it followed until the answer is\n`null`, and then verifies any newer checkpoint.",
+      "name": "bud_getLdfRotationProof",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "after",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The next checkpoint a client that verified the chain up to `after` must follow to keep knowing the lane sets: the first certified one at or above the next block that commits a set change, with the change opened from its hash.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The root of one state module (`bns_v1`, the `.bud` name registry, for\nexample) at a checkpoint, with its path to the state root the\ncheckpoint's certificate signs. `height` is a recent checkpoint; when\nomitted, the newest certified one this node holds.",
+      "name": "bud_getModuleProof",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "tag",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "height",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The root of one state module (`bns_v1`, the `.bud` name registry, for example) at a checkpoint, with its path to the state root the checkpoint's certificate signs.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The LDF trust a client starts from: the lane sets of the latest deep\nlock and its digest, or the genesis sets before the first one. A\nclient confirms it out of band before relying on it. The answer also\ncarries `lane_family_shared`: whether both lanes sign with one hash\nfamily now, as after a scheme alarm moved one lane to its standbys.",
       "name": "bud_getLdfTrust",
       "paramStructure": "by-position",
       "params": [],
@@ -735,6 +787,32 @@
         "schema": {}
       },
       "summary": "The LDF trust a client starts from: the lane sets of the latest deep lock and its digest, or the genesis sets before the first one.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The lane status (`BUDLUM.md`, \"Finality\"): the grade of the\nnewest final height (`succession` below `dual`), each lane's state\n(`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode,\n`lane_family_shared` and the heir ledger position replayed.",
+      "name": "bud_getLaneStatus",
+      "paramStructure": "by-position",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The lane status (`BUDLUM.md`, \"Finality\"): the grade of the newest final height (`succession` below `dual`), each lane's state (`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode, `lane_family_shared` and the heir ledger position replayed.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The anchor a silent lane's section needs next: the newest half\ncertificate of the live lane this node gathered, as `write(bytes)`\ncalls to the heir's ledger, in order. `null` while no lane has two\nthirds alone.",
+      "name": "bud_getHeirAnchor",
+      "paramStructure": "by-position",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The anchor a silent lane's section needs next: the newest half certificate of the live lane this node gathered, as `write(bytes)` calls to the heir's ledger, in order.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -768,7 +846,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The hub messages waiting for an in-tree domain (mandatory inclusion):\neach id with the hub height it becomes due at, and the list the\ndomain's next block takes in. The domain producer reads it, as its\nhub light client would, before it seals a block.",
+      "description": "The hub messages waiting for an in-tree domain (mandatory inclusion):\neach id with the hub height it becomes due at, whether the next block\nhas to take it in and whether it has expired, and the list the\ndomain's next block takes in. `mandatory` is false for a domain whose\nproof cannot show such a list. The domain producer reads it, as its\nhub light client would, before it seals a block.",
       "name": "bud_getPendingDeliveries",
       "paramStructure": "by-position",
       "params": [
@@ -785,7 +863,37 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The hub messages waiting for an in-tree domain (mandatory inclusion): each id with the hub height it becomes due at, and the list the domain's next block takes in.",
+      "summary": "The hub messages waiting for an in-tree domain (mandatory inclusion): each id with the hub height it becomes due at, whether the next block has to take it in and whether it has expired, and the list the domain's next block takes in.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The bridge events (locks and burns) the hub recorded for one block of\na domain, in the order the block's event root commits them, each with\nthe hub height that recorded it. The domain producer puts them into\nthat block; a relayer proves one of them once the block's commitment\nis on the hub.",
+      "name": "bud_getDomainEvents",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "domain_id",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "domain_height",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The bridge events (locks and burns) the hub recorded for one block of a domain, in the order the block's event root commits them, each with the hub height that recorded it.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -836,7 +944,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Prove an `AppBinding` payment against the latest checkpoint header whose\npayment window holds it. An application checks the\nresult with `settlement::app_binding::verify_app_binding_payment` and a finalized\ncheckpoint it trusts. `null` when no recent header covers the payment, or\nnone whose checkpoint is LDF-final (with a `DualFamily` grade for a\npayment of 100 000 BUD or more).",
+      "description": "Prove an `AppBinding` payment against the latest checkpoint header whose\npayment window holds it. An application checks the\nresult with `settlement::app_binding::verify_app_binding_payment` and a finalized\ncheckpoint it trusts. `null` when no recent header covers the payment, or\nnone whose checkpoint is LDF-final (with a `DualFamily` grade from\n100 000 BUD on, counted with the application's other payments that no\nsuch checkpoint covers yet).",
       "name": "bud_appBindingPaymentProof",
       "paramStructure": "by-position",
       "params": [
@@ -1278,7 +1386,7 @@
       "x-listener": "operator"
     },
     {
-      "description": "Read the state-rooted sovereign template for a consensus domain.",
+      "description": "The sovereign template of a consensus domain, which is its operator's\nword, and beside it what the chain knows: `domain_status`,\n`admission_enforced` (only admitted authorities count) and\n`authority_set_current` (the template names the set the domain runs\nwith).",
       "name": "bud_getSovereignTemplate",
       "paramStructure": "by-position",
       "params": [
@@ -1295,11 +1403,50 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Read the state-rooted sovereign template for a consensus domain.",
+      "summary": "The sovereign template of a consensus domain, which is its operator's word, and beside it what the chain knows: `domain_status`, `admission_enforced` (only admitted authorities count) and `authority_set_current` (the template names the set the domain runs with).",
       "x-effect": "read",
       "x-listener": "public"
     },
     {
+      "description": "The roots of an audit export over the blocks `from_height` to\n`to_height` of a domain: the Merkle root over their commitments and the\nhash of the first global header that commits all of them.",
+      "name": "bud_getSovereignAuditRoots",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "domain_id",
+          "required": true,
+          "schema": {
+            "title": "DomainId",
+            "type": "object"
+          }
+        },
+        {
+          "name": "from_height",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "name": "to_height",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The roots of an audit export over the blocks `from_height` to `to_height` of a domain: the Merkle root over their commitments and the hash of the first global header that commits all of them.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "Check an audit export against the registered template and against the\nroots this chain states for the blocks it covers.",
       "name": "bud_validateSovereignAuditExport",
       "paramStructure": "by-position",
       "params": [
@@ -1316,7 +1463,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "bud_validateSovereignAuditExport",
+      "summary": "Check an audit export against the registered template and against the roots this chain states for the blocks it covers.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -1505,7 +1652,7 @@
       "x-listener": "operator"
     },
     {
-      "description": "Refused: a bonded RELAYER mints with a signed `Bridge`\ntransaction (`BridgeTx::Mint`) carrying the verified lock event.",
+      "description": "Refused: any account mints with a signed `Bridge`\ntransaction (`BridgeTx::Mint`) carrying the verified lock event.",
       "name": "bud_mintBridgeTransfer",
       "paramStructure": "by-position",
       "params": [
@@ -1570,7 +1717,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Refused: a bonded RELAYER mints with a signed `Bridge` transaction (`BridgeTx::Mint`) carrying the verified lock event.",
+      "summary": "Refused: any account mints with a signed `Bridge` transaction (`BridgeTx::Mint`) carrying the verified lock event.",
       "x-effect": "refused",
       "x-listener": "operator"
     },
@@ -1699,7 +1846,7 @@
       "x-listener": "operator"
     },
     {
-      "description": "Refused: a bonded RELAYER unlocks with a signed `Bridge`\ntransaction (`BridgeTx::Unlock`) carrying the verified burn event.",
+      "description": "Refused: any account unlocks with a signed `Bridge`\ntransaction (`BridgeTx::Unlock`) carrying the verified burn event.",
       "name": "bud_unlockBridgeTransferVerified",
       "paramStructure": "by-position",
       "params": [
@@ -1756,12 +1903,12 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Refused: a bonded RELAYER unlocks with a signed `Bridge` transaction (`BridgeTx::Unlock`) carrying the verified burn event.",
+      "summary": "Refused: any account unlocks with a signed `Bridge` transaction (`BridgeTx::Unlock`) carrying the verified burn event.",
       "x-effect": "refused",
       "x-listener": "operator"
     },
     {
-      "description": "Refused: a bonded RELAYER relays with a signed `Bridge`\ntransaction (`BridgeTx::RelayProof`).",
+      "description": "Refused: a relay is a signed `Bridge` transaction\n(`BridgeTx::RelayProof`), and any account may send it.",
       "name": "bud_submitRelayProof",
       "paramStructure": "by-position",
       "params": [
@@ -1801,7 +1948,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Refused: a bonded RELAYER relays with a signed `Bridge` transaction (`BridgeTx::RelayProof`).",
+      "summary": "Refused: a relay is a signed `Bridge` transaction (`BridgeTx::RelayProof`), and any account may send it.",
       "x-effect": "refused",
       "x-listener": "operator"
     },
@@ -2030,7 +2177,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The facts the chain holds about one validator: bond, delegation,\ncommission, jail and slash record, missed checkpoints. No score.",
+      "description": "The facts the chain holds about one validator: bond, delegation,\ncommission, jail and slash record, missed epochs and suspension, lane\nkeys, and the HCLE chain in force and the one that waits. No score.",
       "name": "bud_validatorProfile",
       "paramStructure": "by-position",
       "params": [
@@ -2047,7 +2194,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The facts the chain holds about one validator: bond, delegation, commission, jail and slash record, missed checkpoints.",
+      "summary": "The facts the chain holds about one validator: bond, delegation, commission, jail and slash record, missed epochs and suspension, lane keys, and the HCLE chain in force and the one that waits.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -2061,6 +2208,28 @@
         "schema": {}
       },
       "summary": "Every validator's profile, in address order (bounded list).",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The facts the chain holds about one work-lane member: bond, the eras of\nits lane keys, its committee seat and HCLE head, or its pending exit.",
+      "name": "bud_workMemberProfile",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "member",
+          "required": true,
+          "schema": {
+            "title": "Address",
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The facts the chain holds about one work-lane member: bond, the eras of its lane keys, its committee seat and HCLE head, or its pending exit.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -2689,7 +2858,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Generate a compact $O(\\log N)$ per-name Merkle inclusion or non-existence proof\nagainst `BnsRegistry::root()` (`BDLM_BNS_REGISTRY_V3`).",
+      "description": "Generate a compact $O(\\log N)$ per-name Merkle inclusion or non-existence proof\nagainst `BnsRegistry::root()` (`BDLM_BNS_REGISTRY_V3`). `height` is a\nrecent checkpoint, whose registry root `bud_getModuleProof` proves\nunder tag `bns_v1`; when omitted, the proof is taken at the tip, which\nno certificate covers yet.",
       "name": "bud_bnsGetProof",
       "paramStructure": "by-position",
       "params": [
@@ -2698,6 +2867,14 @@
           "required": true,
           "schema": {
             "type": "string"
+          }
+        },
+        {
+          "name": "height",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
           }
         }
       ],
@@ -2720,6 +2897,14 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "name": "height",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
         }
       ],
       "result": {
@@ -2731,7 +2916,7 @@
       "x-listener": "public"
     },
     {
-      "description": "A site's verifiable bundle: the name's state proof at the tip, the\ncontent its leaf binds (the site manifest object), that object's\nrecord, the isolation policy the name's `app.policy` record binds and\nthe bundle digest. A client checks it against the BNS root of the\nheader at `height` it trusts.",
+      "description": "A site's verifiable bundle: the name's state proof at the checkpoint\n`height` (at the tip when omitted), the content its leaf binds (the\nsite manifest object), that object's record, the isolation policy the\nname's `app.policy` record binds and the bundle digest. A client\nchecks it against the BNS root of the header at `height` it trusts.",
       "name": "bud_bnsGetAppBundle",
       "paramStructure": "by-position",
       "params": [
@@ -2741,13 +2926,21 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "name": "height",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
         }
       ],
       "result": {
         "name": "result",
         "schema": {}
       },
-      "summary": "A site's verifiable bundle: the name's state proof at the tip, the content its leaf binds (the site manifest object), that object's record, the isolation policy the name's `app.policy` record binds and the bundle digest.",
+      "summary": "A site's verifiable bundle: the name's state proof at the checkpoint `height` (at the tip when omitted), the content its leaf binds (the site manifest object), that object's record, the isolation policy the name's `app.policy` record binds and the bundle digest.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -4192,7 +4385,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Read and verify a persisted state snapshot by block height.\n`null` selects the current chain height. Operator listener only: the\nresponse is the whole state.",
+      "description": "The state after block `height`, rebuilt as the snapshot this node would\nsave there, with `verified` telling whether its digest holds.\n`null` selects the current chain height. Operator listener only: the\nresponse is the whole state.",
       "name": "bud_getStateSnapshot",
       "paramStructure": "by-position",
       "params": [
@@ -4209,7 +4402,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Read and verify a persisted state snapshot by block height.",
+      "summary": "The state after block `height`, rebuilt as the snapshot this node would save there, with `verified` telling whether its digest holds.",
       "x-effect": "read",
       "x-listener": "operator"
     },
@@ -5299,7 +5492,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Open a gateway upload session: `{\"account\", \"declared_len\"}` with\n`lifetime_epochs` or `lifetime_days`, `flags` and `pre_sealed` for an\nobject sealed on the client. Answers the session id and the gateway's\nlimit: at most `max_upload_bytes`, never a composite (longer content\nis coded on the client). Refused while the delivery queue is full.",
+      "description": "Open a gateway upload session: `{\"account\", \"declared_len\"}` with\n`lifetime_epochs` or `lifetime_days`, `flags` and `pre_sealed` for an\nobject sealed on the client. Answers the session id and the gateway's\nlimit: at most `max_upload_bytes`, never a composite (longer content\nis coded on the client). Refused while the delivery queue is full.\n`with_extensions` gives the handler the caller's address for the\nper-client session cap.",
       "name": "bud_storageUploadOpen",
       "paramStructure": "by-position",
       "params": [
@@ -5356,7 +5549,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Where a gateway upload's delivery stands: `{\"object\"}` answers its\nstage and the shares and symbols delivered.",
+      "description": "Where a gateway upload's delivery stands: `{\"object\", \"account\"?}`\nanswers its stage, the key it is registered as and the shares and\nsymbols delivered.",
       "name": "bud_storageUploadStatus",
       "paramStructure": "by-position",
       "params": [
@@ -5370,7 +5563,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Where a gateway upload's delivery stands: `{\"object\"}` answers its stage and the shares and symbols delivered.",
+      "summary": "Where a gateway upload's delivery stands: `{\"object\", \"account\"?}` answers its stage, the key it is registered as and the shares and symbols delivered.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -5479,7 +5672,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The DID document of a `did:bud:<hex>` subject, as the master registry\nholds it: methods with their revocation state AT THIS READ'S EPOCH,\nthe credential root, guardians, and the recovery threshold.\n\nA malformed DID is a refused call, an absent document is `null`: the\ntwo answers must stay tellable apart or a consent screen cannot render\n\"not registered yet\" differently from \"typo\".",
+      "description": "The DID document of a `did:bud:<hex>` subject, as the master registry\nholds it: methods with their revocation state AT THIS READ'S EPOCH,\nthe credential root, guardians, the recovery threshold, and the epoch\nand recovery number a guardian's approval is signed over.\n\nA malformed DID is a refused call, an absent document is `null`: the\ntwo answers must stay tellable apart or a consent screen cannot render\n\"not registered yet\" differently from \"typo\".",
       "name": "bud_identityResolve",
       "paramStructure": "by-position",
       "params": [
@@ -5495,7 +5688,28 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The DID document of a `did:bud:<hex>` subject, as the master registry holds it: methods with their revocation state AT THIS READ'S EPOCH, the credential root, guardians, and the recovery threshold.",
+      "summary": "The DID document of a `did:bud:<hex>` subject, as the master registry holds it: methods with their revocation state AT THIS READ'S EPOCH, the credential root, guardians, the recovery threshold, and the epoch and recovery number a guardian's approval is signed over.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The accounts on other chains bound to a hub address, the hub account\nitself in CAIP-10 form, and the one-time number the next binding\nstatement carries: what a remote key signs to bind its account.",
+      "name": "bud_identityAccounts",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "address",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The accounts on other chains bound to a hub address, the hub account itself in CAIP-10 form, and the one-time number the next binding statement carries: what a remote key signs to bind its account.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -5617,6 +5831,72 @@
         "schema": {}
       },
       "summary": "Read a Universal Object Layer unique/record asset placement by 32-byte hex id.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "Governance proposals with their votes, newest first: at most 100, each\nwith an id below `before_id` when one is given.",
+      "name": "bud_getProposals",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "before_id",
+          "required": false,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "Governance proposals with their votes, newest first: at most 100, each with an id below `before_id` when one is given.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "One governance proposal with its votes by id, or `null`.",
+      "name": "bud_getProposal",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "One governance proposal with its votes by id, or `null`.",
+      "x-effect": "read",
+      "x-listener": "public"
+    },
+    {
+      "description": "The `PoA` record of a settlement domain: its admins, every membership\nrecord with its KYC commitment and horizon, the accounts frozen there,\nand the retained audit trails of both. The chain holds commitments,\nnot dossiers.",
+      "name": "bud_getPoaOnboarding",
+      "paramStructure": "by-position",
+      "params": [
+        {
+          "name": "domain_id",
+          "required": true,
+          "schema": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {}
+      },
+      "summary": "The `PoA` record of a settlement domain: its admins, every membership record with its KYC commitment and horizon, the accounts frozen there, and the retained audit trails of both.",
       "x-effect": "read",
       "x-listener": "public"
     },
@@ -7422,7 +7702,7 @@
       "x-listener": "public"
     },
     {
-      "description": "The OpenRPC document of this node's JSON-RPC surface (OpenRPC service\ndiscovery): every method with its parameters, result, listener and\neffect class, read from this trait (`src/rpc/openrpc.rs`).",
+      "description": "The `OpenRPC` document of this node's JSON-RPC surface (`OpenRPC` service\ndiscovery): every method with its parameters, result, listener and\neffect class, read from this trait (`src/rpc/openrpc.rs`).",
       "name": "rpc.discover",
       "paramStructure": "by-position",
       "params": [],
@@ -7430,7 +7710,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "The OpenRPC document of this node's JSON-RPC surface (OpenRPC service discovery): every method with its parameters, result, listener and effect class, read from this trait (`src/rpc/openrpc.rs`).",
+      "summary": "The `OpenRPC` document of this node's JSON-RPC surface (`OpenRPC` service discovery): every method with its parameters, result, listener and effect class, read from this trait (`src/rpc/openrpc.rs`).",
       "x-effect": "read",
       "x-listener": "public"
     }

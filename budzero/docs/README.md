@@ -20,7 +20,7 @@ BudZKVM is designed modularly. Through the book we build these components step b
 
 ## A note on current status
 
-BudZKVM has AIR constraints and prover/verifier tests for its opcodes (`cargo test --workspace` in `budzero/`; CI measures the count). Production scope is narrower than implementation scope: `MainnetActivation::default()` keeps `VerifyMerkle` **off** until its path proof is bound to the challenged shard. `VerifyInference`, `PrivacyCommit`, `NullifierCheck` and `SumConservation` are active under their independent 30-round AIR constraints. This does not make storage challenge credit active. The BudL language is still marked Draft in [BudL_SPEC.md](BudL_SPEC.md). Implemented, proved and activated are different claims.
+BudZKVM has AIR constraints and prover/verifier tests for its opcodes (`cargo test --workspace` in `budzero/`; CI measures the count). Production scope is narrower than implementation scope: `MainnetActivation::default()` keeps `VerifyMerkle` **off** until its path proof is bound to the challenged shard, and keeps `VerifyInference` **off** until its opening gates and its own review pass. `PrivacyCommit`, `NullifierCheck` and `SumConservation` are active under their 30-round AIR constraints. This does not make storage challenge credit active. The BudL language is still marked Draft in [BudL_SPEC.md](BudL_SPEC.md). Implemented, proved and activated are different claims.
 
 ## Contents
 

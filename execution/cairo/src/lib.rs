@@ -147,15 +147,15 @@ pub fn decode_sierra_class(raw: &[u8]) -> Result<SierraContractClass, EeRefusal>
             "Sierra class version or entrypoints invalid".into(),
         ));
     }
-    for (idx, ep) in cls.entrypoints.iter().enumerate() {
+    // One hash per entry. Comparing the entries pair by pair hashed each name up to 511 times,
+    // half a gigabyte of input for a full class, before the caller had paid for its bytes.
+    let mut selectors = std::collections::BTreeSet::new();
+    for ep in &cls.entrypoints {
         if ep.name.is_empty() || ep.ops.len() > 16_384 {
             return Err(ee_bad_code("invalid Cairo entrypoint definition".into()));
         }
-        let sel = sn_keccak_selector(&ep.name);
-        if cls.entrypoints[(idx + 1)..]
-            .iter()
-            .any(|other| other.name == ep.name || sn_keccak_selector(&other.name) == sel)
-        {
+        // Equal names have equal selectors.
+        if !selectors.insert(sn_keccak_selector(&ep.name)) {
             return Err(ee_bad_code(
                 "duplicate Cairo entrypoint name or selector".into(),
             ));
@@ -476,10 +476,10 @@ fn run_entrypoint(
                 ret_felts.push(felt);
             }
             CairoSyscallOp::EmitEvent { keys, data } => {
-                if data.len() > 256 {
+                if data.len() > 256 || keys.len() > budlum_uel_abi::MAX_LOG_TOPICS {
                     return Err(b"CAIRO_EVENT_FELT_LIMIT");
                 }
-                let log_gas = u64::try_from(data.len())
+                let log_gas = u64::try_from(data.len().saturating_add(keys.len()))
                     .unwrap_or(u64::MAX)
                     .saturating_mul(200);
                 let after_log = gas_used.saturating_add(log_gas);
@@ -487,19 +487,23 @@ fn run_entrypoint(
                     return Err(b"OUT_OF_GAS");
                 }
                 *gas_used = after_log;
-                let topics: Vec<Vec<u8>> = keys.iter().take(8).map(|k| k.to_vec()).collect();
+                let topics: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
                 let mut payload = Vec::with_capacity(data.len() * 32);
                 for d in data {
                     payload.extend_from_slice(d);
                 }
-                let _ = host.emit_log(EeLog {
+                match host.emit_log(EeLog {
                     emitter: EeIdentity {
                         ee: EeId::CAIRO,
                         id: contract_addr.to_vec(),
                     },
                     topics,
                     data: payload,
-                });
+                }) {
+                    Ok(()) => {}
+                    Err(HostError::OutOfGas) => return Err(b"OUT_OF_GAS"),
+                    Err(_) => return Err(b"CAIRO_EVENT_REFUSED"),
+                }
             }
             CairoSyscallOp::UniversalCall {
                 target_ee,
@@ -530,8 +534,9 @@ fn run_entrypoint(
                     Err(HostError::OutOfGas) => return Err(b"OUT_OF_GAS"),
                     Err(_) => return Err(b"UNIVERSAL_CALL_FAILED"),
                 };
+                // The host has charged the callee's gas.
                 let after = gas_used.saturating_add(res.gas_used);
-                if after > gas_limit || host.charge(res.gas_used).is_err() {
+                if after > gas_limit {
                     return Err(b"OUT_OF_GAS");
                 }
                 *gas_used = after;
@@ -566,6 +571,11 @@ impl ExecutionEnvironment for CairoWorker {
         let ns = Namespace::new(NS_CAIRO_STATE).map_err(ee_wire_fault)?;
         if !self.is_active(ctx) {
             return Ok(ee_reverted(b"CAIRO_CLOSED_ON_TESTNET".to_vec(), 0));
+        }
+        // Nothing here can spend BUD: what the host moved to the target would
+        // stay there. A revert gives it back.
+        if call.value.0 > 0 {
+            return Ok(ee_reverted(b"VALUE_NOT_ACCEPTED".to_vec(), 0));
         }
         let Ok(caller_raw) = <[u8; 32]>::try_from(call.caller.id.as_slice()) else {
             return Ok(ee_reverted(
@@ -1600,6 +1610,28 @@ mod tests {
         assert_eq!(br_out.output, b"INVALID_UNIVERSAL_TARGET");
     }
 
+    /// The widest class the bounds admit, with names that fill it. A repeat at its far end is
+    /// still found.
+    #[test]
+    fn a_full_class_of_long_names_decodes_and_its_repeat_is_found() {
+        let mut cls = SierraContractClass {
+            sierra_version: String::from("1.6.0"),
+            entrypoints: (0..512)
+                .map(|i| CairoEntrypoint {
+                    name: format!("{i:0>7000}"),
+                    ops: Vec::new(),
+                })
+                .collect(),
+        };
+        let raw = encode_sierra_class(&cls).expect("encode");
+        assert!(raw.len() <= MAX_SIERRA_CLASS_BYTES);
+        assert_eq!(decode_sierra_class(&raw).expect("decode"), cls);
+
+        cls.entrypoints[511].name = cls.entrypoints[0].name.clone();
+        let raw = encode_sierra_class(&cls).expect("encode");
+        assert!(decode_sierra_class(&raw).is_err());
+    }
+
     #[test]
     fn sierra_class_rejects_empty_version_and_duplicate_entrypoint_selectors() {
         let empty_ver = encode_sierra_class(&SierraContractClass {
@@ -1633,5 +1665,91 @@ mod tests {
             decode_sierra_class(&dup_ep).is_err(),
             "duplicate Cairo entrypoint names/selectors must be refused"
         );
+    }
+
+    /// A host that takes no log, as inside a static call.
+    struct NoLogHost(MemoryHost);
+    impl HostRead for NoLogHost {
+        fn read(&self, ns: &Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
+            self.0.read(ns, key)
+        }
+        fn bud_balance(&self, who: &EeIdentity) -> Result<BudAmount, HostError> {
+            self.0.bud_balance(who)
+        }
+    }
+    impl HostApi for NoLogHost {
+        fn write(
+            &mut self,
+            ns: &Namespace,
+            key: &[u8],
+            value: Option<&[u8]>,
+        ) -> Result<(), HostError> {
+            self.0.write(ns, key, value)
+        }
+        fn universal_call(
+            &mut self,
+            call: UniversalCall,
+        ) -> Result<budlum_uel_abi::UniversalResult, HostError> {
+            self.0.universal_call(call)
+        }
+        fn emit_log(&mut self, _log: EeLog) -> Result<(), HostError> {
+            Err(HostError::Denied("static call cannot emit logs".into()))
+        }
+        fn charge(&mut self, bgu: u64) -> Result<(), budlum_uel_abi::OutOfGas> {
+            self.0.charge(bgu)
+        }
+        fn bud_transfer(
+            &mut self,
+            from: &EeIdentity,
+            to: &EeIdentity,
+            attos: u128,
+        ) -> Result<(), HostError> {
+            self.0.bud_transfer(from, to, attos)
+        }
+        fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
+            self.0.checkpoint_begin()
+        }
+        fn checkpoint_commit(&mut self, id: u64) -> Result<(), HostError> {
+            self.0.checkpoint_commit(id)
+        }
+        fn checkpoint_rollback(&mut self, id: u64) -> Result<(), HostError> {
+            self.0.checkpoint_rollback(id)
+        }
+    }
+
+    /// An event the host refuses, or one with more keys than a log carries,
+    /// used to vanish while the call succeeded.
+    #[test]
+    fn an_event_is_recorded_whole_or_the_call_fails() {
+        let contract = [0x01; 32];
+        let event = |name: &str, keys: usize| CairoEntrypoint {
+            name: name.to_string(),
+            ops: vec![CairoSyscallOp::EmitEvent {
+                keys: vec![[0x05; 32]; keys],
+                data: vec![[0x06; 32]],
+            }],
+        };
+        let class = SierraContractClass {
+            sierra_version: "1.7.0".to_string(),
+            entrypoints: vec![event("eight", 8), event("nine", 9)],
+        };
+        let hash = class.class_hash();
+        let mut host = MemoryHost::new(10_000_000);
+        let (Ok(ns), Ok(encoded)) = (cairo_ns(), serde_json::to_vec(&class)) else {
+            panic!("fixture");
+        };
+        assert!(host
+            .write(&ns, &class_key(&hash), Some(&encoded))
+            .and_then(|()| host.write(&ns, &inst_key(&contract), Some(&hash)))
+            .is_ok());
+        let run = |name: &str, host: &mut dyn HostApi| {
+            run_entrypoint(&contract, name, &[], &mut 0, 5_000_000, host)
+        };
+        assert_eq!(run("nine", &mut host), Err(&b"CAIRO_EVENT_FELT_LIMIT"[..]));
+        assert_eq!(host.logs.len(), 0);
+        assert_eq!(run("eight", &mut host), Ok(Vec::new()));
+        assert_eq!(host.logs.len(), 1);
+        let mut deaf = NoLogHost(host);
+        assert_eq!(run("eight", &mut deaf), Err(&b"CAIRO_EVENT_REFUSED"[..]));
     }
 }

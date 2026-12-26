@@ -1,0 +1,60 @@
+// A work chain that proves its finality to the hub.
+//
+// The hub has no code for this chain: its rule stands here, and the operator
+// of the domain allows the hash of the compiled program. One proof adds one
+// block. A block is a payload and a nonce under the hash of the block before
+// it, and its own hash has to lie below the target.
+//
+// `docs/DOMAIN_ADAPTER_GUIDE.md` shows how the domain is registered and
+// advanced. The program opens the state it continues: a marker, then the slot
+// and the value of every write behind the domain's root. The hub compares the
+// marker, the slots and the values with the root the domain stands on.
+contract WorkChain {
+    storage {
+        head0: u64,
+        head1: u64,
+        head2: u64,
+        head3: u64,
+        height: u64,
+    }
+
+    witness {
+        // The old state, in the order it was written. `bud domain zk-proof
+        // --opens-state` puts it here.
+        old0: u64,
+        old1: u64,
+        old2: u64,
+        old3: u64,
+        old_height: u64,
+        // The new block, from `--witness-file`.
+        payload: u64,
+        nonce: u64,
+    }
+
+    pub fn main() {
+        emit Opens(6004496033388644686);
+        emit State(0, witness::old0);
+        emit State(1, witness::old1);
+        emit State(2, witness::old2);
+        emit State(3, witness::old3);
+        emit State(4, witness::old_height);
+
+        let head = hash4(
+            1,
+            witness::old0,
+            witness::old1,
+            witness::old2,
+            witness::old3,
+            witness::payload,
+            witness::nonce
+        );
+        // One hash in 65,536 lies below 2^48.
+        constrain(head.l0 < 281474976710656);
+
+        storage::head0 = head.l0;
+        storage::head1 = head.l1;
+        storage::head2 = head.l2;
+        storage::head3 = head.l3;
+        storage::height = witness::old_height + 1;
+    }
+}

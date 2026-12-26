@@ -866,6 +866,8 @@ fn phase5_security_hardening_rejects_deflate_malleability_mainnet_mempool_and_ov
         sender: 0,
         nonce: 0,
         block_height: 1,
+        sender_words: [0; 4],
+        memory_words: 1 << 29,
         gas_limit: 1000,
         gas_used: 10,
         exit_code: 0,
@@ -947,7 +949,7 @@ fn blocks_testnet_refuses_unbonded_aggregators_and_slashes_unbacked_or_conflicti
 
     let ctx = agg_ctx(domain, 0x91);
     let frame = backend.prove_tick(&ctx, &[item]).expect("honest tick");
-    let block = build_block(devnet_id, vec![claimed.clone()], frame.clone());
+    let block = build_block(devnet_id, vec![claimed], frame.clone());
 
     // Missing AccountState -> rejected.
     assert!(check_block_with_backend_and_airs(
@@ -1428,6 +1430,8 @@ fn hardens_bud_air_aux_preallocation_and_executor_verify_stark_bounds() {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: [0; 4],
+            memory_words: 1 << 29,
             gas_limit: 100,
             gas_used: 0,
             exit_code: 0,
@@ -1798,7 +1802,7 @@ fn pcs_opening_refuses_inflated_quotient_chunk_declaration_and_inconsistent_carr
         "a declaration above the carried chunk openings must be refused at Stage 1"
     );
 
-    let mut under_carried = honest.clone();
+    let mut under_carried = honest;
     assert!(
         under_carried.opened_values.quotient_chunks.pop().is_some(),
         "the honest fixture must carry a chunk to drop"

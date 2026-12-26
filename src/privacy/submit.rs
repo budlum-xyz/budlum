@@ -6,16 +6,14 @@ use super::note_registry::{is_note_hash, NoteHash};
 use serde::{Deserialize, Serialize};
 
 /// Max inputs/outputs per private transfer (`DoS` bound).
-pub const MAX_PRIVATE_IO: usize = 16;
+pub(crate) const MAX_PRIVATE_IO: usize = 16;
 
 /// Maximum per-note and aggregate value allowed in confidential transfer proofs (`2^59 - 1`).
 ///
-/// Bounding every value strictly below `2^59` keeps sums of up to [`MAX_PRIVATE_IO`]
+/// Bounding every value strictly below `2^59` keeps sums of up to `MAX_PRIVATE_IO`
 /// notes plus fee strictly below the Goldilocks prime `2^64 - 2^32 + 1`, ruling out
 /// modular wrap-around value creation.
-///
-/// Convenience: exposed for confidential transfer range checks.
-pub const MAX_CONFIDENTIAL_VALUE: u64 = (1u64 << 59) - 1;
+pub(crate) const MAX_CONFIDENTIAL_VALUE: u64 = (1u64 << 59) - 1;
 
 /// Pack a 32-byte digest into four canonical Goldilocks field elements without
 /// dropping upper bytes: each 64-bit limb is reduced into `[0, p)` and combined
@@ -80,10 +78,10 @@ fn stark_program_hash(program: &[u64]) -> [u8; 32] {
 }
 
 /// The length of the legacy Ed25519 authorisation signature.
-pub const ED25519_AUTH_SIG_LEN: usize = 64;
+pub(crate) const ED25519_AUTH_SIG_LEN: usize = 64;
 
 /// The length of the ML-DSA-87 authorisation signature.
-pub const ML_DSA_87_AUTH_SIG_LEN: usize = crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN;
+pub(crate) const ML_DSA_87_AUTH_SIG_LEN: usize = crate::crypto::primitives::ML_DSA_87_SIGNATURE_LEN;
 
 /// Chain-submitted private transfer (from wallet intent).
 ///
@@ -108,26 +106,19 @@ pub struct PrivateTransferSubmit {
     pub public_digest: [u8; 32],
     /// The zero-knowledge bundle the wallet produced alongside this transfer.
     ///
-    /// Optional only for wire compatibility with transfers built before the
-    /// bundle was part of the transaction. A transfer that omits it is
-    /// **refused** by the executor on any chain where privacy transfers are
-    /// enabled: without the bundle there is no ownership proof, no value
-    /// conservation proof and no nullifier freshness proof, and `nullifiers`
-    /// plus `output_commitments` alone let a spender mint any amount.
+    /// A transfer that omits it is **refused** by the executor on any chain
+    /// where privacy transfers are enabled: without the bundle there is no
+    /// ownership proof, no value conservation proof and no nullifier freshness
+    /// proof, and `nullifiers` plus `output_commitments` alone let a spender
+    /// mint any amount.
     ///
     /// This is the field whose absence made the whole privacy path unverifiable:
     /// `verify_confidential_bundle` was complete and only reachable from
     /// `process_confidential_transfer_bundle`, which had no caller.
     ///
-    /// SIGNING: excluded - the bundle is not signed by the sender, deliberately.
-    /// It is the evidence a relay carries to the executor, and the executor
-    /// refuses a transfer that arrives without it. What the sender signs is the
-    /// digest over the commitments and nullifiers it owns; signing the evidence
-    /// as well would make the sender vouch for data it has no way to verify, and
-    /// it would break callers that build the bundle after signing. What was
-    /// wrong on this path was the executor accepting a transfer with no bundle,
-    /// and that door now refuses on any chain where privacy transfers are
-    /// enabled.
+    /// The sender signs it with the rest of the transfer. A bundle outside the
+    /// signature could be stripped or swapped by any relay: the transaction id
+    /// and the block hash stayed the same while the block stopped executing.
     #[serde(default)]
     pub proof_bundle: Option<crate::privacy::ConfidentialTransferProofBundle>,
 }
@@ -194,7 +185,7 @@ impl PrivateTransferSubmit {
     ///
     /// Convenience: exposed for confidential transfer bundle digest callers.
     #[must_use]
-    pub fn compute_public_digest(nullifiers: &[NoteHash], outputs: &[NoteHash]) -> [u8; 32] {
+    pub(crate) fn compute_public_digest(nullifiers: &[NoteHash], outputs: &[NoteHash]) -> [u8; 32] {
         use sha3::{Digest, Sha3_256};
         let mut h = Sha3_256::new();
         h.update(b"BUDLUM_PRIVATE_TRANSFER_V1");
@@ -272,23 +263,23 @@ impl PrivateTransferSubmit {
         words_to_absorb.push(self.aggregate_nullifier_binding_fe());
 
         let mut prog = Vec::with_capacity(8 + words_to_absorb.len() * 10);
-        // r11 = 1, r10 = 2^32, r1 = rolling Poseidon accumulator (starts at 0).
+        // r11 = 1, r10 = 2^32. Every public word is logged as one event, so
+        // the proof's event digest is the 256-bit event chain over the whole
+        // transcript. A rolling 64-bit register used to stand in between.
         prog.push(enc(Opcode::Load, 11, 0, 0, 1));
         prog.push(enc(Opcode::Load, 10, 0, 0, i32::MAX));
         prog.push(enc(Opcode::Add, 10, 10, 11, 0));
         prog.push(enc(Opcode::Add, 10, 10, 10, 0));
-        prog.push(enc(Opcode::Load, 1, 0, 0, 0));
 
-        let mut rolling = 0u64;
+        let mut chain = [0u64; 4];
         for limb in words_to_absorb {
             emit_load_u64_const(&mut prog, 2, limb);
-            prog.push(enc(Opcode::Poseidon, 1, 1, 2, 0));
-            rolling = bud_vm::poseidon4_hash(rolling, limb);
+            prog.push(enc(Opcode::Log, 0, 2, 0, 0));
+            chain = bud_vm::event_chain_step(chain, limb, 0, 1);
         }
-        prog.push(enc(Opcode::Log, 0, 1, 0, 0));
         prog.push(enc(Opcode::Halt, 0, 0, 0, 0));
 
-        let event_digest = bud_proof::event_digest_from_events(&[rolling]);
+        let event_digest = bud_vm::chain_lanes_to_bytes(chain);
         (prog, event_digest)
     }
 
@@ -401,7 +392,7 @@ impl PrivateTransferSubmit {
         if !receipt.success {
             return Err(format!("hiding transfer VM failed: {:?}", receipt.error));
         }
-        let event_digest = bud_proof::event_digest_from_events(&receipt.events);
+        let event_digest = receipt.event_digest;
         if event_digest != expected_event_digest {
             return Err("hiding transfer VM event digest mismatch".into());
         }
@@ -410,17 +401,15 @@ impl PrivateTransferSubmit {
             chain_id,
             program_hash,
             initial_state_root: bud_proof::initial_state_root_of(
-                bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                    &vm.trace,
-                )),
-                bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                    &vm.trace,
-                )),
+                &bud_proof::initial_memory_reads(&vm.trace),
+                &bud_proof::initial_register_reads(&vm.trace),
             ),
             final_state_root: receipt.state_writes_digest,
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -497,7 +486,7 @@ impl PrivateTransferSubmit {
     /// # Errors
     ///
     /// Returns an error if transfer shape/digest is invalid, value exceeds
-    /// [`MAX_CONFIDENTIAL_VALUE`] or is unconserved, or STARK proving fails.
+    /// `MAX_CONFIDENTIAL_VALUE` or is unconserved, or STARK proving fails.
     pub fn prove_confidential_bundle(
         &self,
         chain_id: u64,
@@ -815,11 +804,13 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
         let halt_pkg = bud_proof::hiding::prove_hiding(&vm.trace, &halt_pi, &halt_prog, &salt)

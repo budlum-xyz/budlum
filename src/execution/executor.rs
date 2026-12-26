@@ -3,7 +3,7 @@
 use crate::aggregation::fees::ClaimSettlement;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
-use crate::core::chain_config::privacy_transfers_enabled;
+use crate::core::chain_config::{privacy_transfers_enabled, relay_requests_enabled};
 use crate::core::transaction::{Transaction, TransactionType};
 use crate::error::{BudlumError, BudlumResult};
 use crate::execution::zkvm::{ZkVmExecutor, DEFAULT_CONTRACT_GAS_LIMIT};
@@ -214,6 +214,15 @@ pub(crate) fn check_transaction_features(
     if is_ai_layer_transaction(tx_type) && !is_ai_layer_exit(tx_type) {
         check_ai_layer(chain_id)?;
     }
+    // A relay request pays its fee when it is taken, names no deadline and is
+    // answered by a relayer or by nobody. No relayer of this build carries
+    // one: no adapter is bound and the EVM leg refuses at broadcast.
+    if matches!(tx_type, TransactionType::UniversalRelay(_)) && !relay_requests_enabled(chain_id) {
+        return Err(BudlumError::validation(
+            "relay_request_closed",
+            "relay requests to another chain are closed on this chain until a relayer carries them",
+        ));
+    }
     Ok(())
 }
 
@@ -261,6 +270,18 @@ impl Executor {
                 "the B.U.D. grant row behind this access is not live",
             ))
         }
+    }
+
+    /// Lock what a crowded table asks for a new row, beside the fee.
+    fn lock_crowded_row(
+        state: &mut AccountState,
+        tx: &Transaction,
+        row: &str,
+        deposit: u64,
+    ) -> Result<(), BudlumError> {
+        state
+            .lock_crowded_row(row, &tx.from, tx.fee, deposit)
+            .map_err(|e| BudlumError::validation("crowded_table_deposit", e))
     }
 
     fn checked_next_nonce(nonce: u64) -> BudlumResult<u64> {
@@ -312,20 +333,7 @@ impl Executor {
             }
         }
 
-        let live_eligible_stake = state
-            .get_validator(validator)
-            .filter(|v| v.is_eligible(state.epoch_index))
-            .map_or(0, |v| v.stake);
-        for proposal in &mut state.governance.proposals {
-            if proposal.status == crate::core::governance::ProposalStatus::Active {
-                let snapshot = proposal.vote_weight_of(validator);
-                proposal.reduce_vote_weight(
-                    validator,
-                    snapshot.saturating_sub(snapshot.min(live_eligible_stake)),
-                );
-            }
-        }
-
+        state.trim_ballots_to_seat(validator);
         state.sync_validator_registration_with_floor(validator, floor);
         floor
     }
@@ -340,28 +348,28 @@ impl Executor {
         Self::apply_transaction_checked(state, tx).map_err(|e| e.message().to_string())
     }
 
-    /// Audit a zero-knowledge `ProofClass::Hiding` + `YK1..YK4` confidential
-    /// transfer witness bundle against `chain_id`.
-    ///
-    /// Convenience: exposed for direct confidential bundle validation callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BudlumError`] if privacy transfers are closed on `chain_id`
-    /// or any STARK / predicate proof fails verification.
-    pub fn process_confidential_transfer_bundle(
-        sub: &crate::privacy::PrivateTransferSubmit,
-        bundle: &crate::privacy::ConfidentialTransferProofBundle,
-        chain_id: u64,
-    ) -> BudlumResult<()> {
-        if !privacy_transfers_enabled(chain_id) {
-            return Err(privacy_closed_refusal(
-                chain_id,
-                "private transfers are disabled on this chain",
-            ));
+    /// Execute the door entries the heir sync just passed, in ledger order
+    /// (`BUDLUM.md`, "Finality"). Each is a whole transaction with its own full
+    /// signature, checked as at the ingest gate; one that does not decode,
+    /// verify or apply is void and leaves no trace, and the next runs. The
+    /// chain cannot skip a door entry: the sync that passes it executes it.
+    pub(crate) fn execute_door_entries(state: &mut AccountState) {
+        let queue = std::mem::take(&mut state.settlement.ldf.succession.door_queue);
+        for bytes in queue {
+            let Ok(tx) = bincode::deserialize::<Transaction>(&bytes) else {
+                continue;
+            };
+            if !crate::consensus::ldf::succession::door_admits(&tx)
+                || !tx.verify_in(&state.scheme_registry)
+                || state.validate_transaction(&tx).is_err()
+            {
+                continue;
+            }
+            let mut next = state.clone();
+            if Self::apply_transaction_checked(&mut next, &tx).is_ok() {
+                *state = next;
+            }
         }
-        sub.verify_confidential_bundle(bundle, chain_id)
-            .map_err(|e| BudlumError::validation("private_transfer_zk_proof", e))
     }
 
     /// Splits an escrowed AI request fee among the agreeing verifiers.
@@ -406,27 +414,41 @@ impl Executor {
         Ok(())
     }
 
-    /// Refuse a block whose `ContractCall`s exceed the proving budget.
+    /// Refuse a block whose `ContractCall`s exceed the contract gas budget.
     ///
-    /// Counted before anything executes, at the per-call limit each, so the
-    /// refusal costs no proving work. See
+    /// Counted before anything executes, at what each call may spend, so the
+    /// refusal costs no execution. See
     /// [`crate::execution::zkvm::MAX_BLOCK_CONTRACT_GAS`] for the number.
     pub(crate) fn check_block_contract_gas(transactions: &[Transaction]) -> BudlumResult<()> {
-        let calls = transactions
-            .iter()
-            .filter(|tx| tx.tx_type == TransactionType::ContractCall)
-            .count() as u64;
-        Self::check_contract_call_count(calls)
+        Self::check_contract_gas(transactions.iter().fold(0u64, |asked, tx| {
+            asked.saturating_add(Self::contract_gas_asked(tx))
+        }))
     }
 
-    /// The same budget, for a producer counting calls as it packs a block.
-    pub fn check_contract_call_count(calls: u64) -> BudlumResult<()> {
-        let asked = calls.saturating_mul(DEFAULT_CONTRACT_GAS_LIMIT);
+    /// The contract gas `tx` may spend: the per-call limit of the VM, or the
+    /// limit a UEL envelope names when that is higher. The engine meters every
+    /// envelope as a block of its own, so its limit counts only here: at the
+    /// VM's limit a block of sixty EVM envelopes asked for thirty times the
+    /// block's budget and was accepted.
+    pub(crate) fn contract_gas_asked(tx: &Transaction) -> u64 {
+        if tx.tx_type != TransactionType::ContractCall {
+            return 0;
+        }
+        // A payload that does not decode is refused by the executor before it
+        // spends anything.
+        crate::execution::coordinator::UelTx::decode(&tx.data)
+            .map_or(DEFAULT_CONTRACT_GAS_LIMIT, |uel| {
+                uel.gas_limit_bgu.max(DEFAULT_CONTRACT_GAS_LIMIT)
+            })
+    }
+
+    /// The same budget, for a producer adding up calls as it packs a block.
+    pub fn check_contract_gas(asked: u64) -> BudlumResult<()> {
         if asked > crate::execution::zkvm::MAX_BLOCK_CONTRACT_GAS {
             return Err(BudlumError::validation(
                 "block_contract_gas_exceeded",
                 format!(
-                    "block asks {asked} contract gas over {calls} calls; the block budget is {}",
+                    "block asks {asked} contract gas; the block budget is {}",
                     crate::execution::zkvm::MAX_BLOCK_CONTRACT_GAS
                 ),
             ));
@@ -448,6 +470,25 @@ impl Executor {
         state: &mut AccountState,
         tx: &Transaction,
     ) -> BudlumResult<()> {
+        let accounts = state.accounts.len();
+        let price = state.opening_fee(1);
+        Self::run_transaction(state, tx)?;
+        // Whatever door opened them: on a large chain each new account is
+        // paid for by the fee that covers no more than the base fee without.
+        let opened = state.accounts.len().saturating_sub(accounts) as u64;
+        if price > 0 && opened > 0 && !tx.relays_the_heir() {
+            let due = price.saturating_mul(opened).saturating_add(state.base_fee);
+            if tx.fee < due {
+                return Err(BudlumError::validation(
+                    "account_opening_fee",
+                    format!("the transaction opens {opened} accounts, which takes a fee of {due}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_transaction(state: &mut AccountState, tx: &Transaction) -> BudlumResult<()> {
         check_transaction_features(tx.chain_id, &tx.tx_type)?;
 
         // The zero address is not a sender: only the canonical genesis
@@ -482,17 +523,31 @@ impl Executor {
         // arm can debit funds, touch a registry or escrow value.
         Self::checked_next_nonce(state.get_nonce(&tx.from))?;
 
-        // A policy-signed transaction spends its device leaf here, in the
-        // same copy of the state as the nonce: the policy opens on the
-        // account's first transaction and the device counter moves past the
-        // leaf. The signature itself was checked at admission.
-        if tx.auth_claim.is_none() {
-            if let Some((keys, leaf)) = tx.policy_witness() {
-                state
-                    .auth_policies
-                    .authorize(&tx.from, &keys, leaf, tx.chain_id)
-                    .map_err(|e| BudlumError::validation("auth_policy", e.to_string()))?;
+        // A policy-signed transaction is checked against the sender's policy
+        // and spends its device leaves here, in the same copy of the state as
+        // the nonce: the policy opens on the account's first transaction, the
+        // device counters move past their leaves and a session pays from its
+        // budget. Every leg is checked again here, so no admission path can
+        // leave a witness unchecked.
+        let mut policy_authority = None;
+        let mut session_charge = None;
+        if tx.auth_claim.is_none()
+            && tx.signature_version == crate::core::transaction::SIGNATURE_VERSION_V10
+        {
+            let schemes = state.scheme_registry.clone();
+            let height = state.current_block_height;
+            let restrict = state.quantum_alarm_restricts();
+            let authorized = tx
+                .authorize_policy(&mut state.auth_policies, &schemes, height, restrict)
+                .map_err(|e| BudlumError::validation("auth_policy", e))?;
+            if let crate::account_abstraction::auth_policy::Authority::Policy {
+                session: Some(id),
+                ..
+            } = authorized.authority
+            {
+                session_charge = Some((id, authorized.spend, state.get_balance(&tx.from)));
             }
+            policy_authority = Some(authorized.authority);
         }
 
         match tx.tx_type {
@@ -631,12 +686,12 @@ impl Executor {
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
 
                 let delegated_stake = state.registry.delegated_stake(&tx.from);
-                let min_stake = if delegated_stake > 0 {
-                    Self::validator_active_floor(state, &tx.from, tx.chain_id)
-                } else {
-                    crate::core::chain_config::Network::from_chain_id(tx.chain_id)
-                        .map_or(1, |network| network.min_stake())
-                };
+                // The floor every exit path enforces. A bond without
+                // delegations used to be held to the network constant alone,
+                // so a voted `min_stake` stopped applying to it: one more
+                // unit staked put a validator below the voted floor back in
+                // the active set.
+                let min_stake = Self::validator_active_floor(state, &tx.from, tx.chain_id);
                 let liveness_suspended = state.liveness.is_suspended(&tx.from);
                 let validator = state.get_validator_mut(&tx.from);
 
@@ -683,6 +738,10 @@ impl Executor {
                     }
                 }
                 state.sync_validator_registration_with_floor(&tx.from, min_stake);
+                // A top-up that stays below a floor raised since the seat was
+                // taken ends the seat: its stake leaves the governance total,
+                // and so do the ballots it cast.
+                state.trim_ballots_to_seat(&tx.from);
             }
             TransactionType::Delegate { validator } => {
                 if tx.amount == 0 || tx.to != Address::zero() || !tx.data.is_empty() {
@@ -842,22 +901,31 @@ impl Executor {
                 registration
                     .validate(tx.from, tx.chain_id)
                     .map_err(|error| BudlumError::validation("invalid_consensus_keys", error))?;
+                if !crate::security::alarm_effects::registration_open(
+                    state.settlement.quantum.alarm(),
+                    crate::crypto::scheme::SchemeId::BLS12381_MINSIG,
+                ) {
+                    return Err(BudlumError::validation(
+                        "consensus_key_registration_alarm",
+                        "the quantum alarm takes no new classical consensus key",
+                    ));
+                }
+                state
+                    .check_lane_a_key(&tx.from, tx.chain_id, &registration.lane_key)
+                    .map_err(|error| BudlumError::validation("lane_key_refused", error))?;
 
                 let delegated_stake = state.registry.delegated_stake(&tx.from);
-                let min_stake = if delegated_stake > 0 {
-                    Self::validator_active_floor(state, &tx.from, tx.chain_id)
-                } else {
-                    crate::core::chain_config::Network::from_chain_id(tx.chain_id)
-                        .map_or(1, |network| network.min_stake())
-                };
+                // The same floor as the stake door above.
+                let min_stake = Self::validator_active_floor(state, &tx.from, tx.chain_id);
                 let liveness_suspended = state.liveness.is_suspended(&tx.from);
                 let epoch = state.epoch_index;
-                let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
+                let not_bonded = || {
                     BudlumError::validation(
                         "validator_not_bonded",
                         "Stake must be bonded before consensus keys are registered",
                     )
-                })?;
+                };
+                let validator = state.get_validator(&tx.from).ok_or_else(not_bonded)?;
                 if validator.active {
                     return Err(BudlumError::validation(
                         "active_validator_key_rotation_forbidden",
@@ -878,20 +946,36 @@ impl Executor {
                 .map_err(|e| {
                     BudlumError::validation("hcle_registration_refused", format!("{e:?}"))
                 })?;
+                crate::consensus::ldf::lane_tx::replace_lane_a_key(
+                    state,
+                    &tx.from,
+                    &registration.lane_key,
+                )
+                .map_err(|error| BudlumError::validation("lane_key_refused", error))?;
+                let validator = state
+                    .get_validator_mut(&tx.from)
+                    .ok_or_else(not_bonded)?;
                 validator.hcle = Some(hcle);
                 validator.bls_public_key = registration.bls_public_key.clone();
                 validator.pop_signature = registration.pop_signature.clone();
                 validator.lane_key = registration.lane_key.clone();
                 let self_bond = validator.stake.saturating_sub(delegated_stake);
-                // Same jail, suspension, and self-bond rule as the stake paths:
-                // registering consensus keys cannot lift a penalty or shield a
-                // sub-floor self-bond behind delegated stake.
+                // Same slash, jail, suspension, and self-bond rule as the
+                // stake paths: registering consensus keys cannot lift a penalty
+                // or shield a sub-floor self-bond behind delegated stake. The
+                // jail of a slashed validator ends; the slash does not.
                 validator.active = validator.stake >= min_stake
                     && self_bond >= min_stake
                     && validator.is_consensus_ready()
                     && validator.verify_pop_is_valid(tx.chain_id)
+                    && !validator.slashed
                     && !validator.jailed
                     && !liveness_suspended;
+                crate::consensus::ldf::lane_tx::release_unbonded_lane_a_key(
+                    state,
+                    &tx.from,
+                    &registration.lane_key,
+                );
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -913,12 +997,14 @@ impl Executor {
                         ),
                     ));
                 }
-                if tx.to != Address::zero() || !tx.data.is_empty() {
+                if tx.to != Address::zero() {
                     return Err(BudlumError::validation(
                         "ai_operator_bond_shape",
-                        "AI inference layer operator bond requires zero recipient and empty data",
+                        "AI inference layer operator bond requires a zero recipient",
                     ));
                 }
+                let ceiling = crate::ai_inference::effort::EffortTier::from_bond_data(&tx.data)
+                    .map_err(|e| BudlumError::validation("ai_operator_bond_shape", e))?;
                 if state.spendable_balance(&tx.from) < total_cost {
                     return Err(BudlumError::validation(
                         "ai_operator_bond_vesting_locked",
@@ -930,15 +1016,15 @@ impl Executor {
                     .map_err(|e| {
                         BudlumError::validation("ai_operator_bond_failed", e.to_string())
                     })?;
-                // Security audit: AI inference layer operators may submit AI inference results
-                // (RoleId=8, verified below); the AI verifier
-                // stake is established together with the bond, so the verifier
-                // authority check in the registry layer does not refuse these
-                // operators. The bond amount is above MIN_VERIFIER_STAKE
-                // (the network floor), so the lock succeeds.
-                let _ = state
-                    .ai_registry
-                    .lock_verifier_stake(&tx.from, crate::ai::registry::MIN_VERIFIER_STAKE);
+                // The bond carries the deepest tier the machine can serve.
+                // Without a declaration the operator serves the baseline, and
+                // a request above every declared ceiling is refused.
+                if let Some(ceiling) = ceiling {
+                    state
+                        .ai_registry
+                        .declare_effort_ceiling(&tx.from, ceiling)
+                        .map_err(|e| BudlumError::validation("ai_operator_bond_failed", e))?;
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation(
@@ -1083,20 +1169,13 @@ impl Executor {
                 // minority could reach the quorum with less stake than the
                 // threshold names.
                 //
-                // Lane B votes too: a work-lane member votes with its bond.
-                // The lanes are disjoint, so an address votes in one lane.
-                let lane_b_bond = state
-                    .settlement
-                    .work_lane
-                    .members
-                    .get(&tx.from.0)
-                    .map_or(0, |m| m.bond);
+                // Lane B votes too: a work-lane member votes with its bond,
+                // and an address that holds both seats casts both weights.
+                let (voter_stake, lane_b_bond) = state.governance_weights_of(&tx.from);
                 if tx.to == Address::zero()
                     && tx.data.len() == 9
+                    && voter_stake == 0
                     && lane_b_bond == 0
-                    && !state
-                        .get_validator(&tx.from)
-                        .is_some_and(|v| v.stake > 0 && v.is_eligible(state.epoch_index))
                 {
                     return Err(BudlumError::validation(
                         "governance_voter_not_validator",
@@ -1121,17 +1200,6 @@ impl Executor {
                         }
                         let proposal_id = u64::from_le_bytes(id_bytes);
 
-                        let voter_stake = state
-                            .get_validator(&tx.from)
-                            .filter(|v| v.is_eligible(state.epoch_index))
-                            .map_or(0, |v| v.stake);
-                        if voter_stake == 0 && lane_b_bond == 0 {
-                            return Err(BudlumError::validation(
-                                "governance_voter_not_validator",
-                                "Only validators and work-lane members can vote in governance",
-                            ));
-                        }
-
                         let epoch = state.epoch_index;
                         let proposal = state
                             .governance
@@ -1142,12 +1210,9 @@ impl Executor {
                                     "Governance proposal does not exist",
                                 )
                             })?;
-                        if voter_stake > 0 {
-                            proposal.add_vote(tx.from, voter_stake, vote_for, epoch)
-                        } else {
-                            proposal.add_lane_b_vote(tx.from, lane_b_bond, vote_for, epoch)
-                        }
-                        .map_err(|e| BudlumError::validation("governance_vote_failed", e))?;
+                        proposal
+                            .cast_vote(tx.from, voter_stake, lane_b_bond, vote_for, epoch)
+                            .map_err(|e| BudlumError::validation("governance_vote_failed", e))?;
                     } else {
                         let mut duration_bytes = [0u8; 8];
                         if let Some(slice) = tx.data.get(0..8) {
@@ -1174,11 +1239,7 @@ impl Executor {
                             })?;
                         }
 
-                        let proposer_stake = state
-                            .get_validator(&tx.from)
-                            .filter(|v| v.is_eligible(state.epoch_index))
-                            .map_or(0, |v| v.stake);
-                        if proposer_stake == 0 {
+                        if voter_stake == 0 {
                             return Err(BudlumError::validation(
                                 "governance_proposer_not_validator",
                                 "Only active validators can create proposals",
@@ -1189,9 +1250,10 @@ impl Executor {
                         // The full escalating proposal price checked above. Do
                         // Not levy a second hidden debit: the fee-only protocol
                         // Must route the charged amount through block settlement.
+                        let stakes = state.proposer_stakes(&tx.from);
                         state
                             .governance
-                            .create_proposal(tx.from, p_type, state.epoch_index, duration)
+                            .open_proposal(tx.from, p_type, state.epoch_index, duration, &stakes)
                             .map_err(|e| {
                                 BudlumError::validation("governance_proposal_creation_failed", e)
                             })?;
@@ -1215,6 +1277,19 @@ impl Executor {
                         "UEL envelope sender does not match transaction sender",
                     ));
                 }
+                // The envelope pays its flat fee here, as every other door
+                // does. The block's fee split credits each transaction's
+                // `fee` to its producer, less the metabolic burn it records
+                // as destroyed; this door never took the fee from the
+                // sender, so every UEL call minted its envelope fee to the
+                // producer and recorded a burn of value that never left an
+                // account. The engine's BGU fee is separate and is settled
+                // inside `execute_uel_block`; paying first means the
+                // engine's spendable check sees what is left after the fee.
+                let sender = state.get_or_create(&tx.from);
+                sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
+                    BudlumError::validation("balance_underflow", "UEL envelope fee underflow")
+                })?;
                 let mut coordinator = crate::execution::coordinator::ExecutionCoordinator::new();
                 let ctx = budlum_uel_abi::BlockContext {
                     chain_id: tx.chain_id,
@@ -1257,9 +1332,8 @@ impl Executor {
                 // block height go into the context the syscalls read and the
                 // public inputs repeat, instead of the zeros a fresh VM holds.
                 let ctx = crate::execution::zkvm::TxContext::of(tx, state.current_block_height);
-                // The block path runs the gated VM without the inline prover.
-                // Proofs belong to the `SubmitZkProof` settlement path; a
-                // validator must not allocate a STARK witness per contract call.
+                // The block path runs the gated VM and proves nothing: proofs
+                // belong to the `SubmitZkProof` settlement path.
                 let receipt = ZkVmExecutor::execute_for_block(
                     &tx.data,
                     DEFAULT_CONTRACT_GAS_LIMIT,
@@ -1316,6 +1390,7 @@ impl Executor {
                             .validate_ai_declared_asset(
                                 req.input_ref.as_slice(),
                                 &perception.asset_id,
+                                &perception.content_id,
                                 &tx.from,
                             )
                             .map_err(|e| BudlumError::validation("ai_data_access_denied", e))?;
@@ -1981,7 +2056,7 @@ impl Executor {
                 // named domain: the one its last finalized commitment
                 // anchored. A root nobody finalized proves nothing to a
                 // reader, so it is refused here and not stored.
-                if state.external_roots.get(&dom_id) != Some(&root) {
+                if state.finalized_external_root(dom_id) != Some(&root) {
                     return Err(BudlumError::validation(
                         "bns_storage_unknown",
                         format!("domain {dom_id} has no finalized root equal to the one named"),
@@ -2050,6 +2125,26 @@ impl Executor {
                     ));
                 }
 
+                // An author name is a B.N.S. name, and every client that shows
+                // the post shows it beside the content. Only who holds the
+                // name now may put it there: with no check anybody signed
+                // their post with somebody else's name.
+                if let crate::socialfi::NftMeta::Public {
+                    author_name: Some(name),
+                    ..
+                } = &data.meta
+                {
+                    if !state
+                        .bns_registry
+                        .is_live_owned_by(name, &tx.from, state.epoch_index)
+                    {
+                        return Err(BudlumError::validation(
+                            "nft_author_name_not_held",
+                            "the author name is not a live B.N.S. name of the sender",
+                        ));
+                    }
+                }
+
                 // `mint` refuses metadata that does not fit the content and
                 // a duplicate id (the registry's counter disagreeing with
                 // its own contents) rather than overwriting somebody's NFT.
@@ -2059,10 +2154,12 @@ impl Executor {
                     content_id,
                     meta: data.meta,
                 };
-                state
+                let deposit = state.nft_registry.mint_deposit();
+                let id = state
                     .nft_registry
                     .mint(tx.from, request, state.epoch_index)
                     .map_err(|e| BudlumError::validation("nft_mint_refused", e.to_string()))?;
+                Self::lock_crowded_row(state, tx, &AccountState::nft_row(id), deposit)?;
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -2096,7 +2193,7 @@ impl Executor {
                     ));
                 }
 
-                let bud_nft_id = crate::socialfi::nft_folders::derive_bud_nft_id(id);
+                let bud_nft_id = crate::socialfi::derive_bud_nft_id(id);
                 let has_bud_ref = state
                     .bud
                     .can_transfer_nft_reference(&bud_nft_id, &tx.from.0, &to.0)
@@ -2104,10 +2201,24 @@ impl Executor {
                         BudlumError::validation("bud_nft_transfer_refused", format!("{e:?}"))
                     })?;
 
+                let row = AccountState::nft_row(id);
+                let held = state.pool_deposit_rows.get(&row).map_or(0, |(_, held)| *held);
+                let asked = state.nft_registry.transfer_deposit(&to);
                 state
                     .nft_registry
                     .transfer(id, &tx.from, to)
                     .map_err(|e| BudlumError::validation("nft_transfer_failed", e.to_string()))?;
+                if to != tx.from && asked > held {
+                    Self::lock_crowded_row(state, tx, &row, asked)?;
+                }
+                state
+                    .move_pool_deposit_row(&row, &to)
+                    .map_err(|e| BudlumError::validation("nft_pool_deposit", e))?;
+                // An empty folder stays a folder in new hands, and only the
+                // new holder can close it: its deposit goes along.
+                state
+                    .move_pool_deposit_row(&AccountState::nft_folder_row(id), &to)
+                    .map_err(|e| BudlumError::validation("folder_pool_deposit", e))?;
 
                 if has_bud_ref {
                     state
@@ -2150,7 +2261,7 @@ impl Executor {
                     ));
                 }
 
-                let bud_nft_id = crate::socialfi::nft_folders::derive_bud_nft_id(id);
+                let bud_nft_id = crate::socialfi::derive_bud_nft_id(id);
                 let has_bud_ref = state
                     .bud
                     .can_release_verified_nft_reference(&bud_nft_id, &tx.from.0)
@@ -2183,11 +2294,17 @@ impl Executor {
                         .nft_registry
                         .burn(id, &tx.from)
                         .map_err(|e| BudlumError::validation("nft_burn_failed", e.to_string()))?;
+                    state
+                        .release_pool_deposit_row(&AccountState::nft_row(id))
+                        .map_err(|e| BudlumError::validation("nft_pool_deposit", e))?;
                     // An empty folder token that is burned must not stay registered.
                     if state.vault.is_folder(id) {
                         state.vault.close_folder(id).map_err(|e| {
                             BudlumError::validation("vault_close_failed", e.to_string())
                         })?;
+                        state
+                            .release_pool_deposit_row(&AccountState::nft_folder_row(id))
+                            .map_err(|e| BudlumError::validation("folder_pool_deposit", e))?;
                     }
                 }
 
@@ -2411,7 +2528,7 @@ impl Executor {
                     }
                 }
                 let domain_id = res.chain.domain_id();
-                match state.external_roots.get(&domain_id) {
+                match state.finalized_external_root(domain_id) {
                     Some(finalized_root) if finalized_root == &res.external_state_root => {}
                     _ => {
                         return Err(BudlumError::validation(
@@ -2490,142 +2607,6 @@ impl Executor {
                             "Bridge value effects require a domain-event proof through the Bridge transaction",
                         ));
                     }
-                    if res.success {
-                        match msg.kind {
-                            crate::cross_domain::message::MessageKind::BridgeLock => {
-                                // Inbound lock from external chain -> Mint on Budlum.
-                                // The amounts and the ceiling are settled before the
-                                // bridge state moves: once `mint` has run, the replay
-                                // id is spent and the transfer reads as minted, so a
-                                // refusal after it would leave a consumed lock with
-                                // nothing, or only part, credited.
-                                let transfer = state
-                                    .bridge_state
-                                    .get_transfer(&msg.message_id)
-                                    .ok_or_else(|| {
-                                        BudlumError::validation(
-                                            "bridge_mint_failed",
-                                            "Unknown bridge transfer for mint",
-                                        )
-                                    })?
-                                    .clone();
-                                let params = *state.registry.params();
-                                let (final_amount, fee) =
-                                    crate::cross_domain::bridge::split_bridge_fee(
-                                        transfer.amount,
-                                        params.bridge_relayer_fee_ppm,
-                                        params.bridge_relayer_min_fee,
-                                    )
-                                    .map_err(|e| {
-                                        BudlumError::validation("bridge_fee_below_minimum", e.0)
-                                    })?;
-                                // The split legs arrive as Bud, the money
-                                // type: bounded by construction, and the
-                                // legs rejoin through u64 arithmetic at the
-                                // balance boundary, in plain sight.
-                                let minted =
-                                    final_amount.get().checked_add(fee.get()).ok_or_else(|| {
-                                        BudlumError::validation(
-                                            "bridge_mint_failed",
-                                            "Bridge amount exceeds maximum representable balance",
-                                        )
-                                    })?;
-                                state.ensure_mint_headroom(minted).map_err(|e| {
-                                    BudlumError::validation("bridge_mint_overflow", &e)
-                                })?;
-                                state
-                                    .bridge_state
-                                    .mint(msg, state.current_block_height)
-                                    .map_err(|e| {
-                                        BudlumError::validation("bridge_mint_failed", e.0)
-                                    })?;
-                                // This is the supply-creating path: the on-chain
-                                // counterpart of the asset arriving from the bridge
-                                // is minted here, the same as in
-                                // `Blockchain::mint_bridge_transfer_from_verified_event`.
-                                // `try_mint_balance` asks the fixed ceiling; a plain
-                                // `try_add_balance` only guarded `u64` overflow, so a
-                                // chain already at `BUD_TOTAL_SUPPLY` kept minting
-                                // through this entry point while the RPC entry point
-                                // refused. The relayer fee comes out of the same mint
-                                // and is subject to the same ceiling.
-                                state
-                                    .try_mint_balance(&transfer.recipient, final_amount.get())
-                                    .map_err(|e| {
-                                        BudlumError::validation("bridge_mint_overflow", &e)
-                                    })?;
-                                // Credit relayer fee to tx.from (the
-                                // Relayer who submitted the proof). Previously the fee was
-                                // Silently dropped - BUD lost to the void. The submit_relay_proof
-                                // Path correctly credits the relayer; this path should too.
-                                if !fee.is_zero() {
-                                    state.try_mint_balance(&tx.from, fee.get()).map_err(|e| {
-                                        BudlumError::validation("bridge_fee_overflow", &e)
-                                    })?;
-                                }
-                            }
-                            crate::cross_domain::message::MessageKind::BridgeBurn => {
-                                // Inbound burn (from target back to source) -> Unlock on Budlum
-                                // Correlation_id is MANDATORY - without it
-                                // We cannot identify which transfer to unlock. Also, owner
-                                // Balance must be refunded after unlock (1% relayer fee
-                                // Deducted, consistent with submit_relay_proof).
-                                let transfer_id = msg.correlation_id.ok_or_else(|| {
-                                    BudlumError::validation(
-                                        "bridge_unlock_failed",
-                                        "Bridge burn message missing correlation_id",
-                                    )
-                                })?;
-                                let transfer = state
-                                    .bridge_state
-                                    .get_transfer(&transfer_id)
-                                    .ok_or_else(|| {
-                                        BudlumError::validation(
-                                            "bridge_unlock_failed",
-                                            "Unknown bridge transfer for unlock",
-                                        )
-                                    })?
-                                    .clone();
-                                // The check the other unlock path already had.
-                                // Both paths now call the same rule, so the
-                                // answer no longer depends on which entry
-                                // point the message came through.
-                                crate::cross_domain::bridge::check_burn_matches_lock_domain(
-                                    transfer.source_domain,
-                                    msg.target_domain,
-                                )
-                                .map_err(|e| {
-                                    BudlumError::validation("bridge_unlock_failed", e.0)
-                                })?;
-                                state
-                                    .bridge_state
-                                    .unlock(
-                                        transfer_id,
-                                        msg.source_domain,
-                                        state.current_block_height,
-                                    )
-                                    .map_err(|e| {
-                                        BudlumError::validation("bridge_unlock_failed", e.0)
-                                    })?;
-                                // Credit the exact units recorded when the burn debited
-                                // the holder, never a fresh split from live fee params.
-                                if transfer.burned_amount == 0 {
-                                    return Err(BudlumError::validation(
-                                        "bridge_unlock_failed",
-                                        "Bridge burn recorded no debit for this transfer",
-                                    ));
-                                }
-                                let final_amount =
-                                    crate::core::money::Bud::new(transfer.burned_amount);
-                                state
-                                    .try_add_balance(&transfer.owner, final_amount.get())
-                                    .map_err(|e| {
-                                        BudlumError::validation("bridge_unlock_overflow", &e)
-                                    })?;
-                            }
-                            _ => {}
-                        }
-                    }
                 }
 
                 let sender = state.get_or_create(&tx.from);
@@ -2649,48 +2630,29 @@ impl Executor {
                     ));
                 };
                 // The TTL sweep: before a new listing may occupy a slot, up
-                // to 16 rows whose occupancy ended give their deposits back.
-                // A row comes back when its offer is gone or closed (the
-                // registry prunes closed offers lazily, so the refund rides
-                // the next listing), or when a live row outlived the table's
-                // TTL - and that eviction asks `ttl_sweep_permitted` first,
-                // so the day this registry's root stops being a flat row
-                // walk, the sweep stops with it. A pre-field row carries
-                // `created_at_block == 0`: its age is unknown, and a wrong
-                // eviction is not fail-closed, so it is never TTL-swept.
-                let offer_row_prefix = "content-offer:";
-                let mut reclaim: Vec<(String, Option<u64>)> = Vec::new();
-                for (key, _) in state.pool_deposit_rows.range(offer_row_prefix.to_string()..) {
-                    if !key.starts_with(offer_row_prefix) || reclaim.len() == 16 {
-                        break;
-                    }
-                    let Ok(id) = key[offer_row_prefix.len()..].parse::<u64>() else {
-                        continue;
-                    };
-                    match state.marketplace.get_offer(id) {
-                        None => reclaim.push((key.clone(), None)),
-                        Some(offer) if !offer.active => reclaim.push((key.clone(), Some(id))),
-                        Some(offer)
-                            if offer.created_at_block != 0
-                                && current_block.saturating_sub(offer.created_at_block)
-                                    > ttl_blocks
-                                && crate::tokenomics::pool_deposit::ttl_sweep_permitted(
-                                    policy.class,
-                                    crate::tokenomics::pool_deposit::RegistryRootShape::FlatRowSet,
-                                    crate::tokenomics::pool_deposit::RowLiveness::Live,
-                                ) =>
-                        {
-                            reclaim.push((key.clone(), Some(id)));
-                        }
-                        Some(_) => {}
-                    }
-                }
-                for (key, evicted_offer) in reclaim {
-                    if let Some(id) = evicted_offer {
-                        state.marketplace.offers.remove(&id);
-                    }
+                // to 16 rows whose occupancy ended give their deposits back:
+                // closed offers, and live ones that outlived the table's TTL.
+                // That eviction asks `ttl_sweep_permitted` first, so the day
+                // this registry's root stops being a flat row walk, the sweep
+                // stops with it. An offer of unknown age
+                // (`created_at_block == 0`) is never taken for an old one: a
+                // wrong eviction is not fail-closed. The market names the
+                // rows; going through all of them for every listing made a
+                // block of listings take minutes in a large table.
+                let may_evict = crate::tokenomics::pool_deposit::ttl_sweep_permitted(
+                    policy.class,
+                    crate::tokenomics::pool_deposit::RegistryRootShape::FlatRowSet,
+                    crate::tokenomics::pool_deposit::RowLiveness::Live,
+                );
+                let made_before = if may_evict {
+                    current_block.saturating_sub(ttl_blocks)
+                } else {
+                    0
+                };
+                for id in state.marketplace.ended_offers(made_before, 16) {
+                    state.marketplace.remove_offer(id);
                     state
-                        .release_pool_deposit_row(&key)
+                        .release_pool_deposit_row(&AccountState::content_offer_row(id))
                         .map_err(|e| BudlumError::validation("offer_pool_deposit", e))?;
                 }
                 let full_cost = policy.deposit.checked_add(tx.fee).ok_or_else(|| {
@@ -2710,13 +2672,13 @@ impl Executor {
                     .create_offer(tx.from, *cid, *price, current_block)
                     .map_err(|e| BudlumError::validation("offer_invalid", e))?;
                 if let Err(e) = state.lock_pool_deposit_row(
-                    &format!("{offer_row_prefix}{id}"),
+                    &AccountState::content_offer_row(id),
                     &tx.from,
                     policy.deposit,
                 ) {
                     // Same-breath unwind: a listing that could not lock its
                     // deposit must not stay live rent-free.
-                    state.marketplace.offers.remove(&id);
+                    state.marketplace.remove_offer(id);
                     return Err(BudlumError::validation("offer_pool_deposit", e));
                 }
                 let sender = state.get_or_create(&tx.from);
@@ -2770,12 +2732,15 @@ impl Executor {
             } => {
                 // / M5: an anti-sybil registration fee. Symmetric with the H1 pattern
                 // in the BNS branch: the exact minimum fee is required and fully deducted.
-                if tx.amount < crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE {
+                // Exact, not a floor: the debit below takes the fee, so a
+                // larger header amount would sign for value that never moves
+                // and that a reader of the transaction would count as paid.
+                if tx.amount != crate::app_registry::REGISTRATION_FEE {
                     return Err(BudlumError::validation(
                         "hub_insufficient_fee",
                         format!(
                             "App registration requires {} fee, provided: {}",
-                            crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE,
+                            crate::app_registry::REGISTRATION_FEE,
                             tx.amount
                         ),
                     ));
@@ -2785,8 +2750,9 @@ impl Executor {
                 // developer's listing, and refused here, before the fee is
                 // taken below: charging for a registration that did not
                 // happen would be the worse of the two failures.
-                state
-                    .budlumxyz
+                let hub = &mut state.budlumxyz;
+                let deposit = hub.app_deposit();
+                let app = hub
                     .register_app(
                         name.clone(),
                         tx.from,
@@ -2802,7 +2768,7 @@ impl Executor {
                 // of get_or_create (E0502).
                 let hub_total = tx
                     .fee
-                    .checked_add(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE)
+                    .checked_add(crate::app_registry::REGISTRATION_FEE)
                     .ok_or_else(|| {
                         BudlumError::validation("cost_overflow", "hub total cost overflow")
                     })?;
@@ -2815,6 +2781,9 @@ impl Executor {
                         ),
                     ));
                 }
+                state
+                    .lock_crowded_row(&format!("hub-app:{app}"), &tx.from, hub_total, deposit)
+                    .map_err(|e| BudlumError::validation("crowded_table_deposit", e))?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender
                     .balance
@@ -2822,11 +2791,17 @@ impl Executor {
                     .ok_or_else(|| {
                         BudlumError::validation("balance_underflow", "hub fee underflow")
                     })?
-                    .checked_sub(crate::budlumxyz::BUDLUMXYZ_REGISTER_MIN_FEE)
+                    .checked_sub(crate::app_registry::REGISTRATION_FEE)
                     .ok_or_else(|| {
                         BudlumError::validation("balance_underflow", "hub register fee underflow")
                     })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+                // The registration fee is paid to no one. Like the BNS
+                // renewal cost and the boost's protocol share, it is recorded
+                // as destroyed: debited from the developer and credited to no
+                // account, it would otherwise leave the committed supply
+                // without a trace and reopen that much issuance under the cap.
+                state.record_destroyed(u128::from(crate::app_registry::REGISTRATION_FEE));
             }
             TransactionType::BudlumxyzAttestApp { app_id } => {
                 // Ownership proof, not audit. `attest_app_as_developer`
@@ -2899,6 +2874,12 @@ impl Executor {
                     BudlumError::validation("balance_underflow", "AI fee underflow")
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+                // The registration fee is paid to no one, like the hub
+                // registration fee and the AppBinding registration fee. Left
+                // unrecorded, it would leave the committed supply without
+                // reaching `burned_total` and reopen that much mint headroom
+                // under the cap.
+                state.record_destroyed(u128::from(reg_fee));
             }
             TransactionType::AiInferenceRequest(req) => {
                 let mut req = req.clone();
@@ -2939,6 +2920,7 @@ impl Executor {
                         .validate_ai_declared_asset(
                             req.input_ref.as_slice(),
                             &perception.asset_id,
+                            &perception.content_id,
                             &tx.from,
                         )
                         .map_err(|e| BudlumError::validation("ai_data_access_denied", e))?;
@@ -3221,6 +3203,8 @@ impl Executor {
                         ));
                     }
                 }
+                let deposit = state.marketplace.data_asset_deposit();
+                let row = AccountState::data_asset_row(&asset.asset_id);
                 let asset_manifest_id = asset.manifest_id;
                 let asset_owner = asset.owner;
                 let asset_id = state
@@ -3231,6 +3215,7 @@ impl Executor {
                     .marketplace
                     .bind_content_to_asset(asset_manifest_id, asset_id, asset_owner)
                     .map_err(|e| BudlumError::validation("pollen_asset_bind_failed", e))?;
+                Self::lock_crowded_row(state, tx, &row, deposit)?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -3245,10 +3230,15 @@ impl Executor {
                         "SaleAuthorization seller must equal tx.from",
                     ));
                 }
-                state
+                let height = state.current_block_height;
+                state.marketplace.forget_ended_at(height);
+                let deposit = state.marketplace.sale_authorization_deposit(height);
+                let id = state
                     .marketplace
-                    .create_sale_authorization_by_seller(authorization)
+                    .create_sale_authorization_by_seller(authorization, height)
                     .map_err(|e| BudlumError::validation("pollen_sale_authorization_failed", e))?;
+                let row = AccountState::sale_authorization_row(&id);
+                Self::lock_crowded_row(state, tx, &row, deposit)?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -3288,10 +3278,14 @@ impl Executor {
                         "AccessGrant must stand on a live B.U.D. grant row",
                     ));
                 }
-                state
+                state.marketplace.forget_ended_at(height);
+                let deposit = state.marketplace.access_grant_deposit(height);
+                let id = state
                     .marketplace
                     .create_access_grant_by_owner(grant)
                     .map_err(|e| BudlumError::validation("pollen_grant_failed", e))?;
+                let row = AccountState::access_grant_row(&id);
+                Self::lock_crowded_row(state, tx, &row, deposit)?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -3336,22 +3330,12 @@ impl Executor {
                         "Equivocation target is not an active bonded AI_OPERATOR",
                     ));
                 }
-                let current_block = state.current_block_height;
-                let (_slashed_operator, _legacy_unbacked_stake) = state
-                    .ai_registry
-                    .slash_equivocator(request_id, verifier, current_block)
+                let penalty = state
+                    .slash_ai_equivocator(request_id, verifier, state.current_block_height)
                     .map_err(|e| BudlumError::validation("ai_dispute_slash_failed", e))?;
-                let slash = state
-                    .slash_role_destroying(
-                        *verifier,
-                        crate::registry::role::roles::AI_OPERATOR,
-                        crate::registry::permissionless::SlashingCondition::MaliciousBehaviour,
-                        crate::core::chain_config::FIXED_POINT_SCALE,
-                    )
-                    .map_err(|e| BudlumError::validation("ai_role_slash_failed", e.to_string()))?;
                 tracing::warn!(
                     operator = %verifier,
-                    penalty = slash.penalty,
+                    penalty,
                     "Burned full AI inference layer RoleId(8) bond for proven equivocation"
                 );
                 let sender = state.get_or_create(&tx.from);
@@ -3620,7 +3604,7 @@ impl Executor {
                     // chain id, the sender and the nonce, and a second policy
                     // signature would spend a second leaf for nothing. The
                     // separate field stays empty.
-                    crate::core::transaction::SIGNATURE_VERSION_V9 => {
+                    crate::core::transaction::SIGNATURE_VERSION_V10 => {
                         sub.authorization_sig.is_empty()
                     }
                     // The Ed25519 key of `from` authorizes only on V4, a devnet format that
@@ -3656,9 +3640,7 @@ impl Executor {
                 // check one thing: that `output_commitments.len()` equals
                 // `spent_commitments.len()`. That is a count, not an amount -
                 // three 1-atom notes can become three 1,000,000-atom notes and
-                // the registry has no way to see it. `verify_confidential_bundle`
-                // was written for exactly this check; its only caller used to be
-                // `process_confidential_transfer_bundle`, which nothing called.
+                // the registry has no way to see it.
                 let proof_bundle = sub.proof_bundle.as_ref().ok_or_else(no_proof_bundle_refusal)?;
                 sub.verify_confidential_bundle(proof_bundle, tx.chain_id)
                     .map_err(|e| BudlumError::validation("private_transfer_zk_proof", e))?;
@@ -3743,7 +3725,7 @@ impl Executor {
                 // them cannot be verified, so a proof-required model still
                 // fails closed - but for a reason that names what is missing
                 // from the proof rather than what is missing from the node.
-                let mut stark_girisi: Option<(Vec<u64>, bud_proof::ExecutionPublicInputs)> = None;
+                let mut stark_input: Option<(Vec<u64>, bud_proof::ExecutionPublicInputs)> = None;
                 if model
                     .as_ref()
                     .is_some_and(|spec| spec.require_execution_proof)
@@ -3813,18 +3795,41 @@ impl Executor {
                             "public inputs initial_state_root must commit to seeded model memory",
                         ));
                     }
+                    // The initial image is the verifier's value, not the
+                    // prover's. The proof discloses the weights; they must
+                    // hash to the registered digest, and the image rebuilt
+                    // from them and the request input must fold to the public
+                    // input the proof was produced against. Without this the
+                    // registered program proves a run over any weights.
+                    let expected_initial_root =
+                        crate::ai::execution::expected_initial_state_root_for_proof(
+                            spec, proof, &req,
+                        )
+                        .map_err(|e| BudlumError::validation("ai_exec_initial_image", e))?;
+                    if claimed_inputs.initial_state_root != expected_initial_root {
+                        return Err(BudlumError::validation(
+                            "ai_exec_initial_image_mismatch",
+                            "public inputs initial_state_root is not the image of the registered weights and the request input",
+                        ));
+                    }
                     if claimed_inputs.event_digest == [0u8; 32] {
                         return Err(BudlumError::validation(
                             "ai_exec_empty_event_digest",
                             "public inputs event_digest must commit to logged guest outputs",
                         ));
                     }
-                    let expected_sender =
-                        crate::execution::zkvm::address_to_four_words(&tx.from)[0];
-                    if claimed_inputs.sender != expected_sender {
+                    let sender_words = crate::execution::zkvm::address_to_four_words(&tx.from);
+                    if claimed_inputs.sender != sender_words[0] {
                         return Err(BudlumError::validation(
                             "ai_exec_sender_mismatch",
                             "public inputs sender is not bound to attaching tx.from",
+                        ));
+                    }
+                    if claimed_inputs.memory_words != crate::execution::zkvm::CONTRACT_MEMORY_WORDS
+                    {
+                        return Err(BudlumError::validation(
+                            "ai_exec_memory_mismatch",
+                            "public inputs memory_words is not the memory the guest runs with",
                         ));
                     }
                     if claimed_inputs.nonce != tx.nonce {
@@ -3839,19 +3844,19 @@ impl Executor {
                             "public inputs block_height precedes the inference request",
                         ));
                     }
-                    let expected_inputs = claimed_inputs.to_execution_inputs();
+                    let expected_inputs = claimed_inputs.to_execution_inputs(sender_words);
                     let program = crate::ai::execution::guest_program_for_model(spec)
                         .map_err(|e| BudlumError::validation("ai_exec_program_rebuild", e))?;
-                    stark_girisi = Some((program, expected_inputs));
+                    stark_input = Some((program, expected_inputs));
                 }
                 // One call for both halves. The bundle is the only shape this
                 // path can reach for, so a proof cannot clear the structural
                 // checks and skip the STARK, or clear the STARK while its
                 // commitments name a different request.
-                let giris = stark_girisi
+                let stark_args = stark_input
                     .as_ref()
                     .map(|(program, inputs)| (program.as_slice(), inputs));
-                let report = match giris {
+                let report = match stark_args {
                     Some((program, inputs)) => crate::ai::execution::verify_execution_proof_full(
                         proof,
                         &req,
@@ -4018,7 +4023,7 @@ impl Executor {
                 // finalization (`require_execution_proof`) and `require_proof`
                 // agent-payment escrow release; a structural-only attach stores
                 // evidence and nothing else.
-                let fully_verified = stark_girisi.is_some() && report.stark_ok == Some(true);
+                let fully_verified = stark_input.is_some() && report.stark_ok == Some(true);
                 state
                     .ai_registry
                     .attach_execution_proof(request_id, &tx.from, proof.clone(), fully_verified)
@@ -4028,7 +4033,11 @@ impl Executor {
                 // Explicit finalize path. For single-verifier threshold, caller may
                 // Re-submit same result after attach; multi-verifier attaches race.
                 // Convenience: attempt threshold re-eval without new result.
-                if let Some(finalized) = state.ai_registry.try_finalize_with_proofs(request_id) {
+                let current_block = state.current_block_height;
+                if let Some(finalized) = state
+                    .ai_registry
+                    .try_finalize_with_proofs(request_id, current_block)
+                {
                     if let Some(max_fee) = state
                         .ai_registry
                         .requests
@@ -4126,6 +4135,46 @@ impl Executor {
                     )),
                     _ => None,
                 };
+                // A binding rests on the remote key's classical signature
+                // alone. Under the alarm nobody can tell its owner from who
+                // broke the curve, and a binding taken stays taken.
+                if matches!(
+                    identity_tx,
+                    crate::registry::identity::IdentityTx::BindAccount { .. }
+                ) && !crate::security::alarm_effects::registration_open(
+                    state.settlement.quantum.alarm(),
+                    crate::crypto::scheme::SchemeId::ED25519,
+                ) {
+                    return Err(BudlumError::validation(
+                        "account_binding_alarm",
+                        "the quantum alarm takes no new binding of a classical account",
+                    ));
+                }
+                // A registration into a full registry retires the dead
+                // records to make room. Their rows close inside the
+                // registry, which holds no money, so their deposits come
+                // back here: left behind, each would stay locked for good,
+                // since a retired subject can never register (or revoke) its
+                // way to that row again.
+                let subjects_before: Vec<Address> = match identity_tx {
+                    crate::registry::identity::IdentityTx::Register { .. }
+                        if state.identity.record_count()
+                            >= crate::registry::identity::MAX_IDENTITY_RECORDS =>
+                    {
+                        state.identity.subjects().copied().collect()
+                    }
+                    _ => Vec::new(),
+                };
+                // An issuance prunes every expired (and revoked) credential
+                // from the pool, and a pruned credential can no longer be
+                // revoked: the revoke door is the only other path back to
+                // its row. Their deposits come back to their issuers here.
+                let pruned_credentials: Vec<String> = match identity_tx {
+                    crate::registry::identity::IdentityTx::Issue { .. } => state
+                        .identity
+                        .prunable_credential_ids(state.epoch_index),
+                    _ => Vec::new(),
+                };
                 if let Some((key, amount)) = &deposit_plan {
                     let full_cost = amount.checked_add(tx.fee).ok_or_else(|| {
                         BudlumError::validation(
@@ -4151,13 +4200,13 @@ impl Executor {
                     crate::registry::identity::StatementCheck {
                         schemes: &state.scheme_registry,
                         policies: &state.auth_policies,
+                        chain_id: tx.chain_id,
                     },
                     &mut state.identity,
                     &tx.from,
                     identity_tx.clone(),
                     &state.execution_domain,
                     state.epoch_index,
-                    tx.chain_id,
                 ) {
                     // A registry refusal releases the freshly locked
                     // deposit in the same breath: a refused row must not
@@ -4177,6 +4226,23 @@ impl Executor {
                         .release_pool_deposit_row(key)
                         .map_err(|r| BudlumError::validation("identity_pool_deposit_release", r))?;
                 }
+                for pruned in pruned_credentials {
+                    state
+                        .release_pool_deposit_row(&format!("identity-credential:{pruned}"))
+                        .map_err(|r| BudlumError::validation("identity_pool_deposit_release", r))?;
+                }
+                for retired in subjects_before {
+                    if state.identity.record(&retired).is_none() {
+                        state
+                            .release_pool_deposit_row(&format!(
+                                "identity-record:{}",
+                                hex::encode(retired.as_bytes())
+                            ))
+                            .map_err(|r| {
+                                BudlumError::validation("identity_pool_deposit_release", r)
+                            })?;
+                    }
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -4195,6 +4261,24 @@ impl Executor {
                         "a vault transaction moves ids between folders; it cannot carry value",
                     ));
                 }
+                // The folder table is one for everybody, so a row locks a
+                // deposit while it stands (`tokenomics::pool_deposit`).
+                // Asked before the folder is written.
+                let folder_deposit = crate::tokenomics::pool_deposit::policy_of(
+                    crate::tokenomics::pool_deposit::SharedPool::NftFolder,
+                )
+                .deposit;
+                let (opened, closed) = vault_tx.opened_and_closed();
+                if opened.is_some()
+                    && state.spendable_balance(&tx.from) < folder_deposit.saturating_add(tx.fee)
+                {
+                    return Err(BudlumError::validation(
+                        "folder_pool_deposit",
+                        format!(
+                            "a folder locks a deposit of {folder_deposit}, and the spendable balance does not cover it and the fee"
+                        ),
+                    ));
+                }
                 crate::socialfi::execute_vault_tx(
                     &mut state.vault,
                     &state.nft_registry,
@@ -4202,6 +4286,17 @@ impl Executor {
                     vault_tx.clone(),
                 )
                 .map_err(|e| BudlumError::validation("vault_tx_failed", e.to_string()))?;
+                if let Some(folder) = opened {
+                    let row = AccountState::nft_folder_row(folder);
+                    state
+                        .lock_pool_deposit_row(&row, &tx.from, folder_deposit)
+                        .map_err(|e| BudlumError::validation("folder_pool_deposit", e))?;
+                }
+                if let Some(folder) = closed {
+                    state
+                        .release_pool_deposit_row(&AccountState::nft_folder_row(folder))
+                        .map_err(|e| BudlumError::validation("folder_pool_deposit", e))?;
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -4211,8 +4306,8 @@ impl Executor {
             TransactionType::PoaOnboarding(poa_tx) => {
                 // One arm delegating to the one body
                 // (`poa_onboarding::execute_poa_onboarding_tx`) that holds
-                // every authority rule. Admission writes commit state; they
-                // never move value:
+                // every authority rule. The transaction carries no value; the
+                // deposit behind a waiting application is the applicant's own:
                 if tx.amount != 0 {
                     return Err(BudlumError::validation(
                         "poa_onboarding_amount_must_be_zero",
@@ -4226,6 +4321,11 @@ impl Executor {
                     state.current_block_height,
                 )
                 .map_err(|e| BudlumError::validation("poa_onboarding_tx_failed", e.to_string()))?;
+                if let Some((domain, applicant)) = poa_tx.application_of(&tx.from) {
+                    state
+                        .settle_application_deposit(domain, &applicant, tx.fee)
+                        .map_err(|e| BudlumError::validation("poa_application_deposit", e))?;
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -4250,10 +4350,9 @@ impl Executor {
                         ),
                     ));
                 }
-                let network = crate::core::chain_config::Network::from_chain_id(tx.chain_id);
                 match validator_tx {
                     ValidatorTx::Register(registration) => {
-                        let floor = network.map_or(1, |n| n.class_floor(registration.class));
+                        let floor = state.class_stake_floor(registration.class, tx.chain_id);
                         state
                             .validator_directory
                             .register_verified(registration, tx.amount, floor, epoch, tx.chain_id)
@@ -4276,7 +4375,7 @@ impl Executor {
                         }
                     }
                     ValidatorTx::ChangeClass { new_class, seat } => {
-                        let full_floor = network.map_or(1, |n| n.min_stake_full());
+                        let full_floor = state.full_validator_stake_floor(tx.chain_id);
                         state
                             .validator_directory
                             .request_class_change(
@@ -4310,6 +4409,20 @@ impl Executor {
                     // absence itself never slashed.
                     ValidatorTx::Resume => {
                         state.liveness.request_resume(&tx.from, epoch);
+                    }
+                    // The bond of a class without a seat lives in the
+                    // directory record, where `Unstake` does not look. It
+                    // unbonds, and stays slashable, like any other stake.
+                    ValidatorTx::Leave => {
+                        let amount = state.validator_directory.leave(&tx.from).map_err(refuse)?;
+                        let window = state.registry.params().unbonding_epochs;
+                        state
+                            .unbonding_queue
+                            .push(crate::core::account::UnbondingEntry {
+                                address: tx.from,
+                                amount,
+                                release_epoch: epoch.saturating_add(window),
+                            });
                     }
                 }
                 let sender = state.get_or_create(&tx.from);
@@ -4382,7 +4495,7 @@ impl Executor {
                 }
 
                 use crate::bud::content_id::ContentIdKind;
-                use crate::bud::fees::{custody_endowment_account, split_storage_fee};
+                use crate::bud::fees::custody_endowment_account;
                 let public_network = crate::core::chain_config::Network::from_chain_id(tx.chain_id)
                     .is_some_and(|n| n.is_public_network());
                 use crate::bud::registry::Registered;
@@ -4627,24 +4740,13 @@ impl Executor {
                 // The gateway share is paid to the gateway the upload's
                 // receipt names; without one it stays in the endowment. It
                 // never goes to a general reward pool.
-                let gateway_acct = match storage_tx.as_ref() {
-                    BudTx::RegisterObject {
-                        gateway: Some(gateway),
-                        ..
-                    }
-                    | BudTx::RegisterMap {
-                        gateway: Some(gateway),
-                        ..
-                    } if *gateway != [0u8; 32] && gateway != tx.from.as_bytes() => {
-                        Address::from(*gateway)
-                    }
-                    _ => endowment_acct,
-                };
+                let gateway_acct = storage_tx
+                    .paid_gateway(tx.from.as_bytes())
+                    .map_or(endowment_acct, Address::from);
                 if pre_storage_fee > 0 {
-                    let split = split_storage_fee(pre_storage_fee);
                     state
                         .get_balance(&endowment_acct)
-                        .checked_add(split.endowment_share)
+                        .checked_add(pre_storage_fee)
                         .ok_or_else(|| {
                             BudlumError::validation(
                                 "balance_overflow",
@@ -4653,7 +4755,7 @@ impl Executor {
                         })?;
                     state
                         .get_balance(&gateway_acct)
-                        .checked_add(split.gateway_share)
+                        .checked_add(pre_storage_fee)
                         .ok_or_else(|| {
                             BudlumError::validation(
                                 "balance_overflow",
@@ -4758,23 +4860,8 @@ impl Executor {
                     }
                     BudTx::RegisterBoardKey { lane, .. } => {
                         // A board member's lane is read from the validator
-                        // sets: a bonded work-lane member sits in lane B, an
-                        // eligible staked validator in lane A.
-                        use crate::consensus::ldf::sig::Lane;
-                        let in_b = state
-                            .settlement
-                            .work_lane
-                            .members
-                            .get(&tx.from.0)
-                            .is_some_and(|m| m.bond > 0);
-                        let in_a = state
-                            .get_validator(&tx.from)
-                            .is_some_and(|v| v.stake > 0 && v.is_eligible(state.epoch_index));
-                        *lane = match (in_a, in_b) {
-                            (_, true) => Some(Lane::B),
-                            (true, false) => Some(Lane::A),
-                            (false, false) => None,
-                        };
+                        // sets, never from the transaction.
+                        *lane = state.board_lane_of(&tx.from);
                     }
                     BudTx::ConsumeGrant { height, .. } => {
                         // Members release once a final checkpoint covers
@@ -4851,6 +4938,19 @@ impl Executor {
                     BudTx::BindNft { nft, object } => plan_party_promotion(state, &tx.from, nft, object, epoch)?,
                     _ => None,
                 };
+                // A view grant may stand for ever and a catalog pointer does:
+                // past what the tables carry freely each locks a deposit.
+                let lasting_row = match storage_tx.as_ref() {
+                    BudTx::IssueViewGrant { row, .. } => Some((
+                        AccountState::view_grant_row(&row.grant_tag),
+                        state.bud.view_grant_deposit(),
+                    )),
+                    BudTx::SetCatalog { tag, .. } => Some((
+                        AccountState::catalog_row(tag),
+                        state.bud.catalog_deposit(tag),
+                    )),
+                    _ => None,
+                };
                 let applied = crate::bud::tx::apply_with_validators_and_nft_owner(
                     &mut state.bud,
                     *tx.from.as_bytes(),
@@ -4875,6 +4975,10 @@ impl Executor {
                             .nft_registry
                             .burn(id, &holder)
                             .map_err(|e| BudlumError::validation("nft_burn_failed", e.to_string()))?;
+                        // The burn door's folder checks never ran on this
+                        // path: a listing of the deleted token would lock
+                        // its folder, or a folder it was, for good.
+                        state.forget_folder_token(id);
                     }
                 }
 
@@ -4918,6 +5022,11 @@ impl Executor {
                     .ok_or_else(|| {
                         BudlumError::validation("bud_fee_overflow", "storage fee overflow")
                     })?;
+                if let Some((row, deposit)) = lasting_row.filter(|(_, deposit)| *deposit > 0) {
+                    state
+                        .lock_crowded_row(&row, &tx.from, final_debit, deposit)
+                        .map_err(|e| BudlumError::validation("crowded_table_deposit", e))?;
+                }
 
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(final_debit).ok_or_else(|| {
@@ -4966,12 +5075,15 @@ impl Executor {
                 }
 
                 if charged_storage_fee > 0 {
-                    let split = split_storage_fee(charged_storage_fee);
-                    if split.endowment_share > 0 {
+                    // The registry split each deposit; the account keeps
+                    // exactly what the endowments count.
+                    let gateway_share = state.bud.gateway_share().min(charged_storage_fee);
+                    let endowment_share = charged_storage_fee - gateway_share;
+                    if endowment_share > 0 {
                         let end_acc = state.get_or_create(&endowment_acct);
                         end_acc.balance = end_acc
                             .balance
-                            .checked_add(split.endowment_share)
+                            .checked_add(endowment_share)
                             .ok_or_else(|| {
                                 BudlumError::validation(
                                     "balance_overflow",
@@ -4979,11 +5091,11 @@ impl Executor {
                                 )
                             })?;
                     }
-                    if split.gateway_share > 0 {
+                    if gateway_share > 0 {
                         let gw_acc = state.get_or_create(&gateway_acct);
                         gw_acc.balance = gw_acc
                             .balance
-                            .checked_add(split.gateway_share)
+                            .checked_add(gateway_share)
                             .ok_or_else(|| {
                                 BudlumError::validation(
                                     "balance_overflow",
@@ -5001,9 +5113,27 @@ impl Executor {
                     ));
                 }
                 let registry = state.scheme_registry.clone();
+                // A change carried by a transaction of another form (or a
+                // claimed one) has no policy authority of its sender: only a
+                // root signature inside the change can then make it.
+                let authority = policy_authority.unwrap_or(
+                    crate::account_abstraction::auth_policy::Authority::Policy {
+                        mode: crate::crypto::auth_policy::Mode::Session,
+                        leaves: Vec::new(),
+                        session: None,
+                    },
+                );
+                let ctx = crate::account_abstraction::auth_policy::ChangeContext {
+                    chain_id: tx.chain_id,
+                    from: &tx.from,
+                    authority: &authority,
+                    height: state.current_block_height,
+                    alarm_restrict: state.quantum_alarm_restricts(),
+                    fee: tx.fee,
+                };
                 state
                     .auth_policies
-                    .apply(&registry, tx.chain_id, policy_tx)
+                    .apply(&registry, &ctx, policy_tx)
                     .map_err(|e| BudlumError::validation("auth_policy_refused", e.to_string()))?;
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
@@ -5032,6 +5162,9 @@ impl Executor {
                     BudlumError::validation("balance_underflow", "balance underflow")
                 })?;
                 sender.nonce = Self::checked_next_nonce(sender.nonce)?;
+                if matches!(lane_tx, crate::consensus::ldf::lane_tx::LaneTx::HeirSync(_)) {
+                    Self::execute_door_entries(state);
+                }
             }
             TransactionType::RoleBond { role } => {
                 // The verifier family's production
@@ -5189,30 +5322,28 @@ impl Executor {
                             "Unknown bridge transfer".to_string(),
                         )
                     })?;
-                burn.verify_holder_authorization_in(&state.scheme_registry, holder, tx.chain_id)
+                // A holder that sends the burn itself has already given that
+                // consent: the transaction's own signature covers every field
+                // of the burn payload (`encode_transaction_type_payload`), and
+                // it was verified before execution - under the account policy
+                // (`TxV10`), the only form mainnet admits. The separate holder
+                // authorization only knows Ed25519-keyed addresses, which a
+                // policy account never is, so demanding it from a sender that
+                // IS the holder left every policy account unable to burn its
+                // bridged units at all. A carried authorization is still
+                // checked, whoever sends it.
+                let sent_by_holder = tx.from == holder
+                    && burn.holder_public_key.is_empty()
+                    && burn.holder_signature.is_empty();
+                if !sent_by_holder {
+                    burn.verify_holder_authorization_in(
+                        &state.scheme_registry,
+                        holder,
+                        tx.chain_id,
+                    )
                     .map_err(|e| BudlumError::validation("bridge_burn_failed", e))?;
-                // The refund window is a number of blocks past the burn, so
-                // its base is a height this chain has actually reached, not a
-                // height the payload makes up. A caller-chosen base could put
-                // the expiry any distance from the real tip - outside the
-                // protocol window relative to the chain the sweep runs on.
-                // Both numbers are what the holder signed, so only a refusal
-                // (never a silent rewrite) keeps caller and chain agreeing.
-                if burn.expiry_height != 0 {
-                    if burn.domain_height > state.current_block_height {
-                        return Err(BudlumError::validation(
-                            "bridge_burn_expiry_base_ahead_of_chain",
-                            "bridge burn domain height is ahead of the executing block; the refund window must be measured from a height the chain has reached",
-                        ));
-                    }
-                    if burn.expiry_height <= state.current_block_height {
-                        return Err(BudlumError::validation(
-                            "bridge_burn_expiry_already_due",
-                            "bridge burn expiry is already due at the executing block; a burn that cannot be relayed first is refused",
-                        ));
-                    }
                 }
-                let event = crate::cross_domain::bridge::apply_burn_to_state(
+                crate::cross_domain::bridge::apply_burn_to_state(
                     state,
                     &crate::cross_domain::bridge::BridgeBurnParams {
                         message_id: burn.message_id,
@@ -5225,9 +5356,6 @@ impl Executor {
                     holder,
                 )
                 .map_err(|e| BudlumError::validation("bridge_burn_failed", e))?;
-                // The relay request is node-local work, so it is handed to the
-                // chain after the block rather than written from here.
-                state.pending_bridge_burns.push(event);
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -5383,13 +5511,16 @@ impl Executor {
                         "a canary commit requires zero amount, zero recipient and empty data",
                     ));
                 }
-                if state.spendable_balance(&tx.from) < tx.fee {
+                let height = state.current_block_height;
+                let deposit = state.settlement.quantum.commit_deposit(height);
+                if state.spendable_balance(&tx.from) < tx.fee.saturating_add(deposit) {
                     return Err(BudlumError::validation(
                         "insufficient_balance_for_fee",
-                        "insufficient balance for the canary commit fee",
+                        format!(
+                            "a canary commit needs its fee and, in a crowded book, a deposit of {deposit} atoms"
+                        ),
                     ));
                 }
-                let height = state.current_block_height;
                 state
                     .settlement
                     .quantum
@@ -5397,6 +5528,18 @@ impl Executor {
                     .map_err(|e| {
                         BudlumError::validation("canary_commit_refused", format!("{e:?}"))
                     })?;
+                // The commit swept the book, so the places it freed pay back.
+                // A commit made again after its window takes a new row.
+                state.release_ended_canary_deposits();
+                let row = AccountState::canary_commit_row(commitment, &tx.from);
+                state
+                    .release_pool_deposit_row(&row)
+                    .map_err(|e| BudlumError::validation("canary_commit_deposit", e))?;
+                if deposit > 0 {
+                    state
+                        .lock_pool_deposit_row(&row, &tx.from, deposit)
+                        .map_err(|e| BudlumError::validation("canary_commit_deposit", e))?;
+                }
                 let sender = state.get_or_create(&tx.from);
                 sender.balance = sender.balance.checked_sub(tx.fee).ok_or_else(|| {
                     BudlumError::validation("balance_underflow", "balance underflow")
@@ -5440,8 +5583,9 @@ impl Executor {
             }
             TransactionType::CanaryReveal { canary, proof } => {
                 // /: step two. A valid proof applies the alarm
-                // effect to the book in this block. The bounty is
-                // zero (`QUANTUM_CANARY_BOUNTY_ATOMS`); nothing is minted.
+                // effect to the book in this block. A credited claim is
+                // paid the genesis bounty from the canary escrow, never
+                // more than the escrow holds; nothing is minted.
                 if tx.amount != 0 || tx.to != Address::zero() || !tx.data.is_empty() {
                     return Err(BudlumError::validation(
                         "canary_reveal_shape",
@@ -5465,6 +5609,7 @@ impl Executor {
                     .map_err(|e| {
                         BudlumError::validation("canary_reveal_refused", format!("{e:?}"))
                     })?;
+                state.release_ended_canary_deposits();
                 if let Some(claim) = claim {
                     tracing::error!(
                         canary = id.name(),
@@ -5472,6 +5617,18 @@ impl Executor {
                         height,
                         "QUANTUM CANARY SOLVED: a cryptographic assumption is broken, alarm raised"
                     );
+                    let escrow = crate::security::quantum_canary::canary_escrow_address();
+                    let paid = state
+                        .settlement
+                        .quantum
+                        .bounty_atoms()
+                        .min(state.get_balance(&escrow));
+                    if paid > 0 {
+                        let holder = state.get_or_create(&escrow);
+                        holder.balance -= paid;
+                        state.mark_dirty(&escrow);
+                        state.add_balance(&claim.claimer, paid);
+                    }
                 }
                 // A proof without a credited claim still raises an alarm. Its
                 // consensus effects must land in this block as well.
@@ -5485,24 +5642,17 @@ impl Executor {
             }
         }
 
-        Ok(())
-    }
+        // A session pays for all its transaction took from the account, also
+        // for a price or an escrow the header does not state.
+        if let Some((id, paid, before)) = session_charge {
+            let taken = before.saturating_sub(state.get_balance(&tx.from));
+            state
+                .auth_policies
+                .charge_session(&tx.from, id, taken, paid)
+                .map_err(|e| BudlumError::validation("auth_policy", e.to_string()))?;
+        }
 
-    /// Apply `transactions` to `state` for `block_producer`.
-    ///
-    /// A rejected block leaves `state` as it was; the effects never land.
-    ///
-    /// # Errors
-    ///
-    /// Returns a human-readable message describing the first refusal raised by
-    /// [`Self::apply_block_checked`].
-    pub fn apply_block(
-        state: &mut AccountState,
-        transactions: &[Transaction],
-        block_producer: Option<&Address>,
-    ) -> Result<(), String> {
-        Self::apply_block_checked(state, transactions, block_producer)
-            .map_err(|e| e.message().to_string())
+        Ok(())
     }
 
     /// Enforce the candidate nonce even when pruned witnesses skip admission.
@@ -5555,11 +5705,13 @@ impl Executor {
             transactions,
             block_producer,
             &ClaimSettlement::default(),
+            |_, _| Ok(()),
         )
     }
 
     /// Apply the transactions of a block whose claim fees are `claims`
-    /// (aggregation layer).
+    /// (aggregation layer). `check` is asked about each one that runs, on the
+    /// state it is about to run on.
     ///
     /// A transaction whose fee does not cover the claims it pays for fails:
     /// it is not executed and pays nothing. The claim fee of every other
@@ -5570,14 +5722,22 @@ impl Executor {
         transactions: &[Transaction],
         block_producer: Option<&Address>,
         claims: &ClaimSettlement,
+        check: impl Fn(&AccountState, &Transaction) -> Result<(), String>,
     ) -> BudlumResult<()> {
         Self::check_block_contract_gas(transactions)?;
         for (at, tx) in transactions.iter().enumerate() {
             if claims.failed.get(at).copied().unwrap_or(false) {
                 continue;
             }
+            check(state, tx).map_err(|e| {
+                BudlumError::validation(
+                    "block_transaction_invalid",
+                    format!("Invalid transaction at index {at}: {e}"),
+                )
+            })?;
             Self::check_block_transaction_nonce(state, tx)?;
-            Self::apply_transaction_checked(state, tx)?;
+            Self::apply_transaction_checked(state, tx)
+                .inspect_err(|e| tracing::debug!("transaction {at} of a block refused: {e}"))?;
         }
         Self::finalize_block_with_claims(state, transactions, block_producer, claims)
     }
@@ -5757,247 +5917,295 @@ impl Executor {
 
         // Execute passed governance proposals
         // (e.g. whitelist/dewhitelist verifiers) and apply their actions.
-        let governance_actions = state.governance.execute_passed_proposals(state.epoch_index);
-        for action in governance_actions {
-            match action {
-                crate::core::governance::GovernanceAction::WhitelistVerifier(addr) => {
-                    state.ai_registry.whitelist_verifier(addr);
+        //
+        // A decision the state refuses when it comes due - an anchor vote
+        // whose expected predecessor was replaced by a competing vote, a
+        // ceiling for a domain that has since gone - is recorded as
+        // `Refused` against its proposal and the block goes on. Refusing the
+        // block instead would refuse every later block too, because the same
+        // proposal is due again in each of them: one stale vote would halt
+        // the chain.
+        //
+        // A decision is applied only once the block that tallied it is
+        // LDF-final, the same gate `advance_epoch` applies to the decisions
+        // it carries out.
+        let held: std::collections::BTreeSet<u64> = state
+            .governance
+            .proposals
+            .iter()
+            .filter(|p| {
+                p.status == crate::core::governance::ProposalStatus::Passed
+                    && !state.governance_tally_is_final(p)
+            })
+            .map(|p| p.id)
+            .collect();
+        let governance_actions = state
+            .governance
+            .take_passed_actions(state.epoch_index, |p| !held.contains(&p.id));
+        for (proposal_id, action) in governance_actions {
+            if let Err(reason) = Self::apply_governance_action(state, action)? {
+                tracing::warn!(
+                    "Governance proposal {proposal_id} refused when it came due: {reason}"
+                );
+                state.governance.refuse_executed(proposal_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply one passed governance decision. The outer error stops the
+    /// block: it is reserved for a decision on a path that must never carry
+    /// it, which is a defect in this node. The inner error is a refusal by
+    /// the state the decision targets; every refusal here is checked before
+    /// anything is written.
+    fn apply_governance_action(
+        state: &mut AccountState,
+        action: crate::core::governance::GovernanceAction,
+    ) -> BudlumResult<Result<(), String>> {
+        match action {
+            crate::core::governance::GovernanceAction::WhitelistVerifier(addr) => {
+                state.ai_registry.whitelist_verifier(addr);
+            }
+            crate::core::governance::GovernanceAction::DewhitelistVerifier(addr) => {
+                state.ai_registry.dewhitelist_verifier(&addr);
+            }
+            crate::core::governance::GovernanceAction::VerifyHubApp { app_id } => {
+                // Reachable only if `take_passed_actions` starts
+                // emitting this action. Today it does not: the arm for
+                // `ProposalType::VerifyHubApp` falls through to `_ =>
+                // None`, and the badge is written by
+                // `AccountState::execute_proposal`, which reads the
+                // `ProposalType` directly and never goes through a
+                // `GovernanceAction`.
+                //
+                // Two writers for one badge is the shape that produces a
+                // double application, so this arm deliberately does not
+                // write. It refuses instead, because the alternative is
+                // an arm that looks like it applies the vote and
+                // silently does nothing, which is worse than one that
+                // stops the block.
+                return Err(BudlumError::validation(
+                    "hub_verify_wrong_path",
+                    format!(
+                        "VerifyHubApp for app {app_id} arrived as a GovernanceAction; \
+                         the badge is written by AccountState::execute_proposal, so \
+                         emitting it here would apply the same vote twice"
+                    ),
+                ));
+            }
+            crate::core::governance::GovernanceAction::SetEncryptionPolicy(policy) => {
+                // DAO parameter-only update. This cannot grant decrypt
+                // Authority or bypass user-owned AccessGrant checks.
+                if let Err(e) = state.marketplace.set_encryption_policy(policy) {
+                    return Ok(Err(format!("encryption policy: {e}")));
                 }
-                crate::core::governance::GovernanceAction::DewhitelistVerifier(addr) => {
-                    state.ai_registry.dewhitelist_verifier(&addr);
+            }
+            crate::core::governance::GovernanceAction::SetConstitutionParameter(parameter) => {
+                // Constitution Engine updates are bounded. Hard
+                // Guardrails (AI default-deny, no governance read override,
+                // Permissionless core, PoA isolation) fail closed in
+                // ConstitutionRegistry::set_parameter.
+                if let Err(e) = state.governance.constitution.set_parameter(parameter) {
+                    return Ok(Err(format!("constitution parameter: {e}")));
                 }
-                crate::core::governance::GovernanceAction::VerifyHubApp { app_id } => {
-                    // Reachable only if `execute_passed_proposals` starts
-                    // emitting this action. Today it does not: the arm for
-                    // `ProposalType::VerifyHubApp` falls through to `_ =>
-                    // None`, and the badge is written by
-                    // `AccountState::execute_proposal`, which reads the
-                    // `ProposalType` directly and never goes through a
-                    // `GovernanceAction`.
-                    //
-                    // Two writers for one badge is the shape that produces a
-                    // double application, so this arm deliberately does not
-                    // write. It refuses instead, because the alternative is
-                    // an arm that looks like it applies the vote and
-                    // silently does nothing, which is worse than one that
-                    // stops the block.
-                    return Err(BudlumError::validation(
-                        "hub_verify_wrong_path",
-                        format!(
-                            "VerifyHubApp for app {app_id} arrived as a GovernanceAction; \
-                             the badge is written by AccountState::execute_proposal, so \
-                             emitting it here would apply the same vote twice"
-                        ),
-                    ));
-                }
-                crate::core::governance::GovernanceAction::SetEncryptionPolicy(policy) => {
-                    // DAO parameter-only update. This cannot grant decrypt
-                    // Authority or bypass user-owned AccessGrant checks.
-                    state
-                        .marketplace
-                        .set_encryption_policy(policy)
-                        .map_err(|e| BudlumError::validation("pollen_encryption_policy", e))?;
-                }
-                crate::core::governance::GovernanceAction::SetConstitutionParameter(parameter) => {
-                    // Constitution Engine updates are bounded. Hard
-                    // Guardrails (AI default-deny, no governance read override,
-                    // Permissionless core, PoA isolation) fail closed in
-                    // ConstitutionRegistry::set_parameter.
-                    state
-                        .governance
-                        .constitution
-                        .set_parameter(parameter)
-                        .map_err(|e| BudlumError::validation("constitution_parameter", e))?;
-                }
-                crate::core::governance::GovernanceAction::UnfreezeConsensusDomain {
+            }
+            crate::core::governance::GovernanceAction::UnfreezeConsensusDomain {
+                domain_id,
+                expected_validator_set_hash,
+                justification_hash,
+            } => {
+                // Governance-controlled domain unfreeze: queued for the end of
+                // the block, where the node also releases its quarantine
+                // rows. The checks the queue is drained under run here too:
+                // a request dropped at the drain leaves the vote recorded as
+                // executed while the domain stays frozen.
+                let request = crate::core::account::PendingDomainUnfreeze {
                     domain_id,
                     expected_validator_set_hash,
                     justification_hash,
-                } => {
-                    // Governance-controlled domain unfreeze: queue for Blockchain to apply to ConsensusDomainRegistry.
-                    state.pending_domain_unfreezes.push(
-                        crate::core::account::PendingDomainUnfreeze {
-                            domain_id,
-                            expected_validator_set_hash,
-                            justification_hash,
-                        },
-                    );
-                    tracing::info!(
-                        "Queued governance domain unfreeze: domain={} expected_hash={} justification={}",
-                        domain_id,
-                        hex::encode(expected_validator_set_hash),
-                        hex::encode(justification_hash)
-                    );
+                };
+                if state
+                    .pending_domain_unfreezes
+                    .iter()
+                    .any(|queued| queued.domain_id == domain_id)
+                {
+                    return Ok(Err(format!(
+                        "domain unfreeze: domain {domain_id} is already unfrozen by an earlier decision of this block"
+                    )));
                 }
-                crate::core::governance::GovernanceAction::ResetConsensusDomainTip {
+                if let Err(reason) =
+                    crate::settlement::domains::check_domain_unfreeze(state, &request)
+                {
+                    return Ok(Err(format!("domain unfreeze: {reason}")));
+                }
+                state.pending_domain_unfreezes.push(request);
+                tracing::info!(
+                    "Queued governance domain unfreeze: domain={} expected_hash={} justification={}",
+                    domain_id,
+                    hex::encode(expected_validator_set_hash),
+                    hex::encode(justification_hash)
+                );
+            }
+            crate::core::governance::GovernanceAction::ResetConsensusDomainTip {
+                domain_id,
+                target_height,
+                target_hash,
+                justification_hash,
+            } => {
+                let request = crate::core::account::PendingDomainTipReset {
                     domain_id,
                     target_height,
                     target_hash,
                     justification_hash,
-                } => {
-                    state.pending_domain_tip_resets.push(
-                        crate::core::account::PendingDomainTipReset {
-                            domain_id,
-                            target_height,
-                            target_hash,
-                            justification_hash,
-                        },
-                    );
-                    tracing::info!(
-                        "Queued governance domain tip reset: domain={} target_height={} target_hash={} justification={}",
-                        domain_id,
-                        target_height,
-                        hex::encode(target_hash),
-                        hex::encode(justification_hash)
-                    );
+                };
+                if let Err(reason) =
+                    crate::settlement::domains::check_domain_tip_reset(state, &request)
+                {
+                    return Ok(Err(format!("domain tip reset: {reason}")));
                 }
-                crate::core::governance::GovernanceAction::PinExternalAnchor {
-                    network,
-                    anchor,
-                    expected_previous,
-                    justification_hash,
-                } => {
-                    // The anchor is inside `external_intake_root`, so this arm is
-                    // the only production writer and every node reaches it with
-                    // the same inputs. The network name is a key in a consensus
-                    // map, so the bound proposal validation applies is enforced
-                    // again here: a write that reached state without it would be
-                    // a key nobody bounded.
-                    if network.len() > crate::core::governance::MAX_PINNED_NETWORK_BYTES {
-                        return Err(BudlumError::validation(
-                            "external_anchor_network_too_long",
-                            format!(
-                                "network name is {} bytes; the limit is {}",
-                                network.len(),
-                                crate::core::governance::MAX_PINNED_NETWORK_BYTES
-                            ),
-                        ));
-                    }
-                    // A vote that names the anchor it expected to find is
-                    // applied only if that is what is installed: a vote taken
-                    // against one sync committee or checkpoint must not land on
-                    // its successor, which is what an unbound "replace whatever
-                    // is there" would allow.
-                    let observed = state
-                        .settlement
-                        .external_intake
-                        .pinned_anchor_digest(anchor.family(), &network)
-                        .map_err(|e| BudlumError::validation("external_anchor_digest", e))?;
-                    if observed != expected_previous {
-                        return Err(BudlumError::validation(
-                            "external_anchor_retargeted",
-                            format!(
-                                "the {} anchor for network {network} is {} but the vote expected {}",
-                                anchor.family().as_str(),
-                                observed.map_or_else(|| "absent".to_string(), hex::encode),
-                                expected_previous.map_or_else(|| "absent".to_string(), hex::encode)
-                            ),
-                        ));
-                    }
-                    let family: crate::cross_domain::external::intake::AnchorFamily =
-                        anchor.family();
-                    state
-                        .settlement
-                        .external_intake
-                        .install_pinned_anchor(&network, anchor.clone());
-                    // Read back through the family-keyed view the adapters use,
-                    // not the bare map the install wrote. The two keyings agree
-                    // here because `family` came off the value that was
-                    // installed; a disagreement would mean the name is holding
-                    // one family's anchor where another family reads.
-                    let installed = state
-                        .settlement
-                        .external_intake
-                        .pinned_anchor(family, &network)
-                        .ok_or_else(|| {
-                            BudlumError::validation(
-                                "external_anchor_install_readback",
-                                format!(
-                                    "the {} anchor for network {network} did not install",
-                                    family.as_str()
-                                ),
-                            )
-                        })?;
-                    if installed != anchor {
-                        return Err(BudlumError::validation(
-                            "external_anchor_install_mismatch",
-                            format!(
-                                "the {} anchor installed for network {network} is not the one the vote named",
-                                family.as_str()
-                            ),
-                        ));
-                    }
-                    tracing::info!(
-                        "Installed external anchor: family={} network={} justification={}",
-                        family.as_str(),
-                        network,
-                        hex::encode(justification_hash)
-                    );
-                }
-                crate::core::governance::GovernanceAction::BnsSetPrimarySellers { sellers } => {
-                    state
-                        .bns_registry
-                        .set_primary_sellers(sellers)
-                        .map_err(|e| BudlumError::validation("bns_primary_sellers", e))?;
-                }
-                crate::core::governance::GovernanceAction::BnsSetBaseCost { base_cost } => {
-                    state
-                        .bns_registry
-                        .set_base_cost(base_cost)
-                        .map_err(|e| BudlumError::validation("bns_base_cost", e))?;
-                }
-                crate::core::governance::GovernanceAction::InstallBridgeCeiling {
+                state.pending_domain_tip_resets.push(request);
+                tracing::info!(
+                    "Queued governance domain tip reset: domain={} target_height={} target_hash={} justification={}",
                     domain_id,
-                    policy,
-                    justification_hash,
-                } => {
-                    if state.settlement.domains.get(domain_id).is_none() {
-                        return Err(BudlumError::validation(
-                            "bridge_ceiling",
-                            format!("domain {domain_id} is not registered"),
-                        ));
-                    }
-                    // A re-installed ceiling keeps the bond already escrowed
-                    // behind the domain, and the key its prover pinned:
-                    // dropping either would strand escrowed balance or let a
-                    // pinned prover's double root go unanswered.
-                    let mut policy = policy;
-                    let existing = state.bridge_state.economic_guard.record(domain_id);
-                    let bond = existing.and_then(|r| r.prover_bond.clone());
-                    if policy.prover_ed25519_pubkey.is_none() {
-                        policy.prover_ed25519_pubkey =
-                            existing.and_then(|r| r.policy.prover_ed25519_pubkey);
-                    }
-                    state
-                        .bridge_state
-                        .economic_guard
-                        .configure_domain(domain_id, policy, bond)
-                        .map_err(|e| BudlumError::validation("bridge_ceiling", e.to_string()))?;
-                    tracing::info!(
-                        "Installed bridge ceiling: domain={domain_id} justification={}",
-                        hex::encode(justification_hash)
-                    );
+                    target_height,
+                    hex::encode(target_hash),
+                    hex::encode(justification_hash)
+                );
+            }
+            crate::core::governance::GovernanceAction::PinExternalAnchor {
+                network,
+                anchor,
+                expected_previous,
+                justification_hash,
+            } => {
+                // The anchor is inside `external_intake_root`, so this arm is
+                // the only production writer and every node reaches it with
+                // the same inputs. The network name is a key in a consensus
+                // map, so the bound proposal validation applies is enforced
+                // again here: a write that reached state without it would be
+                // a key nobody bounded.
+                if network.len() > crate::core::governance::MAX_PINNED_NETWORK_BYTES {
+                    return Ok(Err(format!(
+                        "network name is {} bytes; the limit is {}",
+                        network.len(),
+                        crate::core::governance::MAX_PINNED_NETWORK_BYTES
+                    )));
                 }
-                crate::core::governance::GovernanceAction::PoaAddAdmin { .. }
-                | crate::core::governance::GovernanceAction::PoaRemoveAdmin { .. }
-                | crate::core::governance::GovernanceAction::FreezePoaAccount { .. }
-                | crate::core::governance::GovernanceAction::UnfreezePoaAccount { .. } => {
-                    // The PoA admin and compliance decisions are applied by
-                    // `AccountState::execute_proposal`, which reads the
-                    // `ProposalType` directly, and `execute_passed_proposals`
-                    // does not emit them. A second
-                    // writer would apply the same vote twice, so an arrival
-                    // here stops the block, like `VerifyHubApp` above.
-                    return Err(BudlumError::validation(
-                        "poa_governance_wrong_path",
-                        "a PoA governance decision arrived as a GovernanceAction; it is applied \
-                         by AccountState::execute_proposal, so applying it here would run it twice",
-                    ));
+                // A vote that names the anchor it expected to find is
+                // applied only if that is what is installed: a vote taken
+                // against one sync committee or checkpoint must not land on
+                // its successor, which is what an unbound "replace whatever
+                // is there" would allow.
+                let observed = match state
+                    .settlement
+                    .external_intake
+                    .pinned_anchor_digest(anchor.family(), &network)
+                {
+                    Ok(observed) => observed,
+                    Err(e) => return Ok(Err(format!("external anchor digest: {e}"))),
+                };
+                if observed != expected_previous {
+                    return Ok(Err(format!(
+                        "the {} anchor for network {network} is {} but the vote expected {}",
+                        anchor.family().as_str(),
+                        observed.map_or_else(|| "absent".to_string(), hex::encode),
+                        expected_previous.map_or_else(|| "absent".to_string(), hex::encode)
+                    )));
+                }
+                let family: crate::cross_domain::external::intake::AnchorFamily = anchor.family();
+                state
+                    .settlement
+                    .external_intake
+                    .install_pinned_anchor(&network, anchor.clone());
+                // Read back through the family-keyed view the adapters use,
+                // not the bare map the install wrote. The two keyings agree
+                // here because `family` came off the value that was
+                // installed; a disagreement would mean the name is holding
+                // one family's anchor where another family reads.
+                // The installer keeps the old anchor when it refuses the new one:
+                // an Ouroboros epoch older than the newest pinned is an ordinary
+                // mistake of a vote. The decision is refused, never the block,
+                // or it would stop every later block too.
+                if state
+                    .settlement
+                    .external_intake
+                    .pinned_anchor(family, &network)
+                    != Some(anchor)
+                {
+                    return Ok(Err(format!(
+                        "the {} anchor for network {network} did not install",
+                        family.as_str()
+                    )));
+                }
+                tracing::info!(
+                    "Installed external anchor: family={} network={} justification={}",
+                    family.as_str(),
+                    network,
+                    hex::encode(justification_hash)
+                );
+            }
+            crate::core::governance::GovernanceAction::BnsSetPrimarySellers { sellers } => {
+                if let Err(e) = state.bns_registry.set_primary_sellers(sellers) {
+                    return Ok(Err(format!("BNS primary sellers: {e}")));
                 }
             }
+            crate::core::governance::GovernanceAction::BnsSetBaseCost { base_cost } => {
+                if let Err(e) = state.bns_registry.set_base_cost(base_cost) {
+                    return Ok(Err(format!("BNS base cost: {e}")));
+                }
+            }
+            crate::core::governance::GovernanceAction::InstallBridgeCeiling {
+                domain_id,
+                policy,
+                justification_hash,
+            } => {
+                if state.settlement.domains.get(domain_id).is_none() {
+                    return Ok(Err(format!(
+                        "bridge ceiling: domain {domain_id} is not registered"
+                    )));
+                }
+                // A re-installed ceiling keeps the bond already escrowed
+                // behind the domain, and the key its prover pinned:
+                // dropping either would strand escrowed balance or let a
+                // pinned prover's double root go unanswered.
+                let mut policy = policy;
+                let existing = state.bridge_state.economic_guard.record(domain_id);
+                let bond = existing.and_then(|r| r.prover_bond.clone());
+                if policy.prover_ed25519_pubkey.is_none() {
+                    policy.prover_ed25519_pubkey =
+                        existing.and_then(|r| r.policy.prover_ed25519_pubkey);
+                }
+                let height = state.current_block_height;
+                if let Err(e) = state
+                    .bridge_state
+                    .economic_guard
+                    .reconfigure_domain(domain_id, policy, bond, height)
+                {
+                    return Ok(Err(format!("bridge ceiling: {e}")));
+                }
+                tracing::info!(
+                    "Installed bridge ceiling: domain={domain_id} justification={}",
+                    hex::encode(justification_hash)
+                );
+            }
+            crate::core::governance::GovernanceAction::PoaAddAdmin { .. }
+            | crate::core::governance::GovernanceAction::PoaRemoveAdmin { .. }
+            | crate::core::governance::GovernanceAction::FreezePoaAccount { .. }
+            | crate::core::governance::GovernanceAction::UnfreezePoaAccount { .. } => {
+                // The PoA admin and compliance decisions are applied by
+                // `AccountState::execute_proposal`, which reads the
+                // `ProposalType` directly, and `take_passed_actions`
+                // does not emit them. A second
+                // writer would apply the same vote twice, so an arrival
+                // here stops the block, like `VerifyHubApp` above.
+                return Err(BudlumError::validation(
+                    "poa_governance_wrong_path",
+                    "a PoA governance decision arrived as a GovernanceAction; it is applied \
+                     by AccountState::execute_proposal, so applying it here would run it twice",
+                ));
+            }
         }
-
-        Ok(())
+        Ok(Ok(()))
     }
 }
 
@@ -6118,6 +6326,26 @@ fn plan_nft_move(
 }
 
 #[cfg(test)]
+impl Executor {
+    /// Apply `transactions` to `state` for `block_producer`.
+    ///
+    /// A rejected block leaves `state` as it was; the effects never land.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable message describing the first refusal raised by
+    /// [`Self::apply_block_checked`].
+    pub(crate) fn apply_block(
+        state: &mut AccountState,
+        transactions: &[Transaction],
+        block_producer: Option<&Address>,
+    ) -> Result<(), String> {
+        Self::apply_block_checked(state, transactions, block_producer)
+            .map_err(|e| e.message().to_string())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         ai_execution_backend_allowed, ai_layer_enabled, check_ai_exec_dims,
@@ -6128,6 +6356,197 @@ mod tests {
     use crate::core::chain_config::privacy_transfers_enabled;
     use crate::core::transaction::{Transaction, TransactionType};
     use crate::execution::executor::Executor;
+
+    /// A passed decision the state refuses when it comes due is recorded as
+    /// refused and the block goes on. Two anchor votes for one network that
+    /// both expected an empty slot is an ordinary race: the first installs,
+    /// the second's expectation is stale. Before, the stale one stopped the
+    /// block, and because it is due again in every later block, it stopped
+    /// every later block too.
+    #[test]
+    fn a_passed_decision_the_state_refuses_never_stops_the_chain() {
+        use crate::core::governance::{Proposal, ProposalStatus, ProposalType};
+        use crate::cross_domain::external::intake::{AnchorFamily, PinnedExternalAnchor};
+
+        let (first, _, golden) =
+            crate::cross_domain::external::nipopow::tests::make_golden_fixture();
+        let mut second = first.clone();
+        second.min_suffix_k = second.min_suffix_k.saturating_add(1);
+        let network = golden.network;
+        let proposer = Address::from([0x51; 32]);
+        let ceiling = crate::cross_domain::economic_guard::DomainCeilingPolicy {
+            backing: crate::cross_domain::external::spec::SecurityBacking::Work {
+                difficulty_bits: 20,
+            },
+            work_window_cap_atoms: 1_000_000,
+            ..crate::cross_domain::economic_guard::DomainCeilingPolicy::default()
+        };
+        let kinds = [
+            ProposalType::PinExternalAnchor {
+                network: network.clone(),
+                anchor: PinnedExternalAnchor::Nipopow(first.clone()),
+                expected_previous: None,
+                justification_hash: [1; 32],
+            },
+            ProposalType::PinExternalAnchor {
+                network: network.clone(),
+                anchor: PinnedExternalAnchor::Nipopow(second),
+                expected_previous: None,
+                justification_hash: [2; 32],
+            },
+            ProposalType::InstallBridgeCeiling {
+                domain_id: 9_999,
+                policy: ceiling,
+                justification_hash: [3; 32],
+            },
+        ];
+        let mut state = AccountState::new();
+        for (id, kind) in (1u64..).zip(kinds) {
+            let mut proposal = Proposal::new(id, proposer, kind, 0, 10);
+            proposal.status = ProposalStatus::Passed;
+            state.governance.proposals.push(proposal);
+        }
+        state.epoch_index = 50;
+
+        for block in 0..2 {
+            assert!(
+                Executor::finalize_block_checked(&mut state, &[], None).is_ok(),
+                "block {block}: a refused decision must not refuse the block"
+            );
+        }
+        let status = |id: u64| {
+            state
+                .governance
+                .proposals
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.status.clone())
+        };
+        assert_eq!(status(1), Some(ProposalStatus::Executed));
+        assert_eq!(status(2), Some(ProposalStatus::Refused));
+        assert_eq!(status(3), Some(ProposalStatus::Refused));
+        assert_eq!(
+            state
+                .settlement
+                .external_intake
+                .pinned_anchor(AnchorFamily::PoWSuccinct, &network),
+            Some(PinnedExternalAnchor::Nipopow(first)),
+            "the vote that applied keeps its anchor"
+        );
+    }
+
+    /// The installer refuses a stake distribution older than the newest pinned
+    /// one. Such a vote names the anchor it saw correctly, so it reached the
+    /// install and its refusal there stopped this block and all later ones.
+    #[test]
+    fn a_vote_for_an_older_ouroboros_epoch_is_refused_and_the_chain_goes_on() {
+        use crate::core::governance::{Proposal, ProposalStatus, ProposalType};
+        use crate::cross_domain::external::intake::{AnchorFamily, PinnedExternalAnchor};
+        use crate::cross_domain::external::ouroboros_mithril::tests::stake_distribution;
+
+        let network = "cardano-test".to_string();
+        let newest = PinnedExternalAnchor::OuroborosEpoch(stake_distribution(7));
+        let mut state = AccountState::new();
+        state
+            .settlement
+            .external_intake
+            .install_pinned_anchor(&network, newest.clone());
+        let mut proposal = Proposal::new(
+            1,
+            Address::from([0x51; 32]),
+            ProposalType::PinExternalAnchor {
+                network: network.clone(),
+                anchor: PinnedExternalAnchor::OuroborosEpoch(stake_distribution(5)),
+                expected_previous: Some(newest.digest().expect("digest")),
+                justification_hash: [1; 32],
+            },
+            0,
+            10,
+        );
+        proposal.status = ProposalStatus::Passed;
+        state.governance.proposals.push(proposal);
+        state.epoch_index = 50;
+
+        assert_eq!(
+            Executor::finalize_block_checked(&mut state, &[], None).map_err(|e| e.to_string()),
+            Ok(())
+        );
+        assert_eq!(
+            state.governance.proposals[0].status,
+            ProposalStatus::Refused
+        );
+        assert_eq!(
+            state
+                .settlement
+                .external_intake
+                .pinned_anchor(AnchorFamily::OuroborosEpoch, &network),
+            Some(newest)
+        );
+    }
+
+    /// A decision the executor applies waits for the block that tallied it to
+    /// be LDF-final, like the decisions `advance_epoch` applies. Before, the
+    /// executor applied anchor pins, bridge ceilings, domain unfreezes and
+    /// the rest as soon as their activation epoch came, final tally or not.
+    #[test]
+    fn a_decision_waits_for_its_tally_to_be_final_on_the_executor_path() {
+        use crate::consensus::ldf::lanes::{CommitteeSeat, LaneMember, LaneSet};
+        use crate::consensus::ldf::sig::{Lane, LaneSigner};
+        use crate::core::governance::{Proposal, ProposalStatus, ProposalType};
+
+        let mut state = AccountState::new();
+        let signer = LaneSigner::lms(budlum_budl::lms::LmsHeight::H5, [7; 32], [7; 16]);
+        let mut committee = LaneSet::new(Lane::B);
+        committee
+            .insert(LaneMember {
+                id: [7; 32],
+                weight: 1,
+                key: signer.key(),
+                export_key: Vec::new(),
+                next: None,
+                standby: None,
+            })
+            .expect("one member");
+        state.settlement.ldf.committee = committee;
+        state.settlement.ldf.committee_seats = vec![CommitteeSeat {
+            seat: 0,
+            member: [7; 32],
+        }];
+
+        let verifier = Address::from([0x61; 32]);
+        let mut proposal = Proposal::new(
+            1,
+            Address::from([0x62; 32]),
+            ProposalType::WhitelistVerifier { address: verifier },
+            0,
+            10,
+        );
+        proposal.status = ProposalStatus::Passed;
+        proposal.tallied_height = Some(40);
+        state.governance.proposals.push(proposal);
+        state.epoch_index = 50;
+
+        assert!(Executor::finalize_block_checked(&mut state, &[], None).is_ok());
+        assert!(
+            !state
+                .ai_registry
+                .get_whitelisted_verifiers()
+                .contains(&verifier),
+            "the tally at height 40 is not final yet"
+        );
+        assert_eq!(state.governance.proposals[0].status, ProposalStatus::Passed);
+
+        state.settlement.ldf.final_height = 40;
+        assert!(Executor::finalize_block_checked(&mut state, &[], None).is_ok());
+        assert!(state
+            .ai_registry
+            .get_whitelisted_verifiers()
+            .contains(&verifier));
+        assert_eq!(
+            state.governance.proposals[0].status,
+            ProposalStatus::Executed
+        );
+    }
 
     #[test]
     fn ai_exec_dims_rejects_wide_layer() {
@@ -6180,6 +6599,123 @@ mod tests {
         assert_eq!(state.get_nonce(&alice), 0);
         assert_eq!(state.get_balance(&bob), 0);
         assert_eq!(state.get_balance(&carol), 0);
+    }
+
+    /// A UEL envelope pays its own flat fee. The block's fee split credits
+    /// every transaction's `fee` to the producer, less the metabolic burn, so
+    /// a door that leaves the fee on the sender's account mints it. The UEL
+    /// door did: the same envelope cost its sender the same whatever fee it
+    /// named, and the producer was paid that fee out of nothing.
+    #[test]
+    fn a_uel_envelope_pays_its_own_fee() {
+        use crate::core::account::ATTOS_PER_ATOM;
+        use crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
+        use crate::execution::coordinator::{UelAction, UelTx, UelTxAuth, UEL_TX_WIRE_MAGIC};
+        use budlum_uel_abi::EeId;
+
+        const SEED: [u8; 32] = [0xC7; 32];
+        let chain_id = crate::core::chain_config::Network::Testnet
+            .chain_id()
+            .value();
+        let sender = UelTx::signer_address_from_seed(&SEED).expect("sender");
+        // PUSH1 0 PUSH1 0 RETURN: deploys empty runtime code.
+        let code = vec![0x60, 0x00, 0x60, 0x00, 0xf3];
+        let salt = [0xCA; 32];
+        let uel = UelTx {
+            tx_hash: [0xC9; 32],
+            sender,
+            nonce: 0,
+            ee: EeId::EVM,
+            action: UelAction::Deploy {
+                code: code.clone(),
+                salt,
+            },
+            value_attos: 0,
+            gas_limit_bgu: 250_000,
+            max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+            max_priority_fee_per_bgu_attos: 100,
+            auth: UelTxAuth::default(),
+        }
+        .signed_with_seed(chain_id, &SEED)
+        .expect("signed envelope");
+
+        // The wire form `UelTx::decode` reads, written field by field.
+        let mut data = UEL_TX_WIRE_MAGIC.to_vec();
+        data.extend_from_slice(&uel.tx_hash);
+        data.extend_from_slice(uel.sender.as_bytes());
+        data.extend_from_slice(&uel.nonce.to_le_bytes());
+        data.push(uel.ee.0);
+        data.push(0);
+        data.extend_from_slice(&u32::try_from(code.len()).expect("len").to_le_bytes());
+        data.extend_from_slice(&code);
+        data.extend_from_slice(&salt);
+        data.extend_from_slice(&uel.value_attos.to_le_bytes());
+        data.extend_from_slice(&uel.gas_limit_bgu.to_le_bytes());
+        data.extend_from_slice(&uel.max_fee_per_bgu_attos.to_le_bytes());
+        data.extend_from_slice(&uel.max_priority_fee_per_bgu_attos.to_le_bytes());
+        for field in [&uel.auth.policy_keys, &uel.auth.signature] {
+            data.extend_from_slice(&u32::try_from(field.len()).expect("len").to_le_bytes());
+            data.extend_from_slice(field);
+        }
+        assert_eq!(UelTx::decode(&data), Ok(uel.clone()), "the wire form");
+
+        // What the same envelope costs its sender under a given flat fee.
+        let cost_under_fee = |fee: u64| -> u128 {
+            let mut state = AccountState::new();
+            state.add_balance(&sender, 50_000);
+            let before = state.spendable_attos(&sender);
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                fee,
+                0,
+                data.clone(),
+                chain_id,
+                TransactionType::ContractCall,
+            );
+            tx.hash = tx.calculate_hash();
+            Executor::apply_transaction_checked(&mut state, &tx).expect("the envelope executes");
+            assert_eq!(state.get_nonce(&sender), 1, "one envelope, one nonce");
+            before - state.spendable_attos(&sender)
+        };
+        let fee = 1_000u64;
+        assert_eq!(
+            cost_under_fee(fee),
+            cost_under_fee(0) + u128::from(fee) * u128::from(ATTOS_PER_ATOM),
+            "the envelope's fee leaves the sender's account"
+        );
+
+        // A block pays for the gas an envelope asks, not for one VM call.
+        let gas_at = UEL_TX_WIRE_MAGIC.len() + 74 + 4 + code.len() + 32 + 16;
+        let asking = |gas_limit_bgu: u64| {
+            let mut data = data.clone();
+            data[gas_at..gas_at + 8].copy_from_slice(&gas_limit_bgu.to_le_bytes());
+            assert_eq!(
+                UelTx::decode(&data).map(|uel| uel.gas_limit_bgu),
+                Ok(gas_limit_bgu)
+            );
+            Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                fee,
+                0,
+                data,
+                chain_id,
+                TransactionType::ContractCall,
+            )
+        };
+        let full = asking(30_000_000);
+        assert!(Executor::check_block_contract_gas(&[full.clone(), full.clone()]).is_ok());
+        let over = [full.clone(), full, asking(1)];
+        let mut state = AccountState::new();
+        for refused in [
+            Executor::check_block_contract_gas(&over),
+            Executor::apply_block_checked(&mut state, &over, None),
+        ] {
+            assert_eq!(refused.unwrap_err().code(), "block_contract_gas_exceeded");
+        }
     }
 
     #[test]
@@ -6751,6 +7287,7 @@ mod tests {
                     gas_used: 1,
                     weights_digest: None,
                     public_inputs: None,
+                    model_weights: None,
                 },
             },
         ]
@@ -6911,6 +7448,7 @@ mod tests {
             gas_used: 1,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         };
         let tx_devnet = Transaction::new_with_chain_id(
             who,
@@ -7633,7 +8171,7 @@ mod tests {
             100,
         );
         proposal
-            .add_vote(validator, base_stake, true, state.epoch_index)
+            .cast_vote(validator, base_stake, 0, true, state.epoch_index)
             .unwrap();
         state.governance.proposals.push(proposal);
 
@@ -7721,7 +8259,7 @@ mod tests {
         use crate::bud::pipeline::prepare_public_upload;
         use crate::bud::tx::BudTx;
         use crate::core::transaction::{Transaction, TransactionType, DEFAULT_CHAIN_ID};
-        use crate::socialfi::nft_folders::derive_bud_nft_id;
+        use crate::socialfi::derive_bud_nft_id;
 
         let mut state = AccountState::new();
         let alice = Address::from([0xA1; 32]);
@@ -7807,6 +8345,39 @@ mod tests {
         assert!(Executor::apply_transaction_checked(&mut state, &sealed_over_public).is_err());
         assert!(state.nft_registry.nfts.is_empty());
 
+        // The author name on a post is a name its author holds now: not one
+        // nobody holds, not somebody else's, not one that has run out.
+        let named = mint_with(
+            1,
+            key,
+            crate::socialfi::NftMeta::Public {
+                author_name: Some("alice.bud".into()),
+                tags: Vec::new(),
+            },
+        );
+        let epoch = state.epoch_index;
+        for held in [None, Some((bob, epoch + 1)), Some((alice, epoch))] {
+            let mut forged = state.clone();
+            if let Some((owner, expires_at)) = held {
+                forged
+                    .bns_registry
+                    .force_record_for_tests("alice.bud", owner, expires_at);
+            }
+            let refused = Executor::apply_transaction_checked(&mut forged, &named).unwrap_err();
+            assert!(
+                refused.to_string().contains("author name"),
+                "{held:?}: {refused}"
+            );
+            assert!(forged.nft_registry.nfts.is_empty());
+        }
+        let mut signed = state.clone();
+        signed
+            .bns_registry
+            .force_record_for_tests("alice.bud", alice, epoch + 1);
+        Executor::apply_transaction_checked(&mut signed, &named).unwrap();
+        let post = signed.nft_registry.nfts.values().next().unwrap();
+        assert_eq!(post.author_name(), Some("alice.bud"));
+
         let mint_tx = mint_with(1, key, public);
         Executor::apply_transaction_checked(&mut state, &mint_tx).unwrap();
         let id = *state.nft_registry.nfts.keys().next().unwrap();
@@ -7842,7 +8413,30 @@ mod tests {
             DEFAULT_CHAIN_ID,
             TransactionType::NftTransfer,
         );
+        // Nobody asks the receiver, so gifts could fill an account's list.
+        // Past half of it the sender pays for the place, and the money goes
+        // along with the NFT.
+        let received = crate::socialfi::MAX_NFTS_PER_OWNER as u64 / 2;
+        state
+            .nft_registry
+            .ownership
+            .insert(bob, (1_000..1_000 + received).collect());
+        let floor = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+        let mut poor = state.clone();
+        poor.get_or_create(&alice).balance = floor + transfer_tx.fee - 1;
+        Executor::apply_transaction_checked(&mut poor, &transfer_tx).unwrap_err();
+        state.add_balance(&alice, floor);
+        let before = (state.get_balance(&alice), state.get_balance(&bob));
+        let committed = state.total_bud_committed();
         Executor::apply_transaction_checked(&mut state, &transfer_tx).unwrap();
+        assert_eq!(
+            state.get_balance(&alice),
+            before.0 - floor - transfer_tx.fee
+        );
+        assert_eq!(
+            state.pool_deposit_rows.get(&AccountState::nft_row(id)),
+            Some(&(bob, floor))
+        );
         assert_eq!(state.nft_registry.get_nft(id).unwrap().owner, bob);
         assert_eq!(state.bud.nft_binding(&bud_nft_id), Some((key, bob.0)));
         assert_eq!(state.bud.object(&key).unwrap().owner, bob.0);
@@ -7870,10 +8464,58 @@ mod tests {
             TransactionType::NftBurn,
         );
         Executor::apply_transaction_checked(&mut state, &bob_burn).unwrap();
+        assert!(state.pool_deposit_rows.is_empty());
+        assert_eq!(state.get_balance(&bob), before.1 + floor - bob_burn.fee);
+        assert!(state.total_bud_committed() <= committed);
         assert!(state.nft_registry.get_nft(id).is_none());
         assert!(state.bud.nft_binding(&bud_nft_id).is_none());
         assert!(state.bud.object(&key).is_none());
         assert!(state.bud.is_tombstoned(&key));
+    }
+
+    /// A voted floor rises above a seated validator that has a ballot on an
+    /// open proposal. Its next top-up, still below the floor, ends the seat;
+    /// the ballot must not outlive the stake it was weighed by.
+    #[test]
+    fn a_top_up_that_ends_a_seat_takes_its_ballots_along() {
+        let mut state = AccountState::new();
+        let network = crate::core::chain_config::Network::Testnet;
+        let chain_id = network.chain_id().value();
+        let floor = network.min_stake();
+        let val = Address::from([0x79u8; 32]);
+        state.add_balance(&val, 1_000);
+        state.add_validator_with_floor(val, floor, floor);
+        assert_eq!(state.governance_weights_of(&val).0, floor);
+
+        let mut proposal = crate::core::governance::Proposal::new(
+            0,
+            val,
+            crate::core::governance::ProposalType::ChangeBaseFee(1),
+            0,
+            10,
+        );
+        proposal.cast_vote(val, floor, 0, true, 0).unwrap();
+        state.governance.proposals.push(proposal);
+
+        let mut params = *state.registry.params();
+        params.min_stake = floor + 100;
+        state.registry.set_params(params);
+        let top_up = Transaction::new_with_chain_id(
+            val,
+            Address::zero(),
+            1,
+            10,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Stake,
+        );
+        Executor::apply_transaction_checked(&mut state, &top_up).unwrap();
+
+        assert_eq!(state.governance_weights_of(&val), (0, 0));
+        let open = &state.governance.proposals[0];
+        assert_eq!((open.vote_weight_of(&val), open.votes_for), (0, 0));
+        assert!(open.voters.contains_key(&val), "it cannot vote twice");
     }
 
     #[test]

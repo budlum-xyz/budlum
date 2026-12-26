@@ -7,8 +7,20 @@ pub const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
 ///
 /// Not the same bound as `consensus::MAX_BLOCK_SIZE` (`1_000_000` over JSON),
 /// which is stricter in both value and encoding. See that constant for the
-/// comparison and for why this one must stay the looser of the two.
+/// comparison and for why this one must stay the looser of the two. Neither
+/// counts the LDF certificate, which has a bound of its own.
 pub const MAX_BLOCK_SIZE: usize = 1024 * 1024;
+/// The largest LDF certificate a block carries, in its own wire form.
+///
+/// Consensus bounds it apart from the block (`Consensus::validate_block_size`),
+/// so the wire has to as well: a few hundred lane signatures are more than
+/// [`MAX_BLOCK_SIZE`] on their own, and a checkpoint certificate the wire
+/// refuses is a block no peer can follow.
+const MAX_BLOCK_CERTIFICATE_SIZE: usize = crate::consensus::ldf::wire::ldf_certificate_max_bytes(
+    crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS,
+);
+/// One block with the largest certificate travels in one frame.
+const _: () = assert!(MAX_BLOCK_SIZE + MAX_BLOCK_CERTIFICATE_SIZE + 1024 <= MAX_MESSAGE_SIZE);
 pub const MAX_TX_SIZE: usize = crate::consensus::budget::MAX_TX_BYTES;
 /// Maximum number of full blocks returned in one range-sync response.
 ///
@@ -20,6 +32,7 @@ pub const MAX_CHAIN_SYNC_BLOCKS: usize = (MAX_MESSAGE_SIZE / MAX_BLOCK_SIZE).sat
 pub const MAX_HEADERS_PER_REQUEST: u32 = 2000;
 pub const MAX_HEADER_LOCATOR_HASHES: usize = 64;
 
+/// This type is exposed for the callers of `NetworkMessage::from_bytes_validated`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageError {
     TooLarge(usize),
@@ -49,7 +62,8 @@ pub enum NetworkMessage {
         supported_schemes: Vec<String>,
     },
 
-    Block(Block),
+    /// Boxed: a block is far larger than every other message.
+    Block(Box<Block>),
     Transaction(Transaction),
 
     GetHeaders {
@@ -193,6 +207,13 @@ pub enum NetworkMessage {
 pub const TOPIC_AGG_OBJECT: &str = "agg/object";
 /// Topic of the claim frames the aggregators publish.
 pub const TOPIC_AGG_FRAME: &str = "agg/frame";
+/// Topic of the raw stamp annexes (`BUDLUM.md`, "The stamp"): the
+/// ML-DSA-87 signatures a stamped block keeps out of its lean form. Lane B
+/// members and witness nodes take it; the lean block travels on `blocks`.
+/// WIRING: no node subscribes while the stamp is closed (`AggMode` off on
+/// every network, `aggregation::stamp`); a node that syncs an annex inside
+/// the retention window fetches it over `/budlum/witness/1.0.0`.
+pub const TOPIC_STAMP_ANNEX: &str = "stamp/annex";
 /// Most bytes of the envelope in an `agg/object` message: the header and
 /// the largest payload the wire decodes.
 pub const MAX_AGG_OBJECT_BYTES: usize = 64 + crate::aggregation::chain::WIRE_OBJECT_BYTES;
@@ -203,6 +224,31 @@ impl NetworkMessage {
         use prost::Message;
         let proto_msg = crate::network::proto_conversions::pb::ProtoNetworkMessage::from(self);
         proto_msg.encode_to_vec()
+    }
+
+    /// Encode a batch of blocks or headers with as many of them, from the
+    /// first on, as one message carries.
+    ///
+    /// The batch limit counts blocks of [`MAX_BLOCK_SIZE`] and a checkpoint
+    /// certificate travels outside that size. Nine large blocks with one
+    /// certificate were more than the transport writes: the answer was
+    /// dropped, and the follower asked for the same nine again for good. A
+    /// shorter batch is an answer it can use.
+    #[must_use]
+    pub fn to_batch_bytes(mut self) -> Vec<u8> {
+        loop {
+            let bytes = self.to_bytes();
+            if bytes.len() <= MAX_MESSAGE_SIZE {
+                return bytes;
+            }
+            match &mut self {
+                Self::Blocks(blocks) if blocks.len() > 1 => blocks.truncate(blocks.len() / 2),
+                Self::Headers(headers) if headers.len() > 1 => {
+                    headers.truncate(headers.len() / 2);
+                }
+                _ => return bytes,
+            }
+        }
     }
 
     /// Performs the requested operation.
@@ -252,6 +298,27 @@ impl NetworkMessage {
             }
         }
         saw_handshake
+    }
+
+    /// Whether the frame carries a transaction, by the key of its one payload
+    /// field (tag 4). Read before the decode, to choose the budget the frame
+    /// is counted in; a frame that only claims to be one is refused by
+    /// [`Self::from_bytes_validated`] and charged there.
+    #[must_use]
+    pub(crate) fn wire_is_transaction(mut bytes: &[u8]) -> bool {
+        matches!(prost::encoding::decode_key(&mut bytes), Ok((4, _)))
+    }
+
+    /// Whether the frame carries a finality vote or certificate, an LDF
+    /// attestation or a block lock, by the key of its one payload field.
+    /// Every seat sends some of them at every checkpoint, so they have a
+    /// budget of their own ([`Self::wire_is_transaction`]).
+    #[must_use]
+    pub(crate) fn wire_is_ballot(mut bytes: &[u8]) -> bool {
+        matches!(
+            prost::encoding::decode_key(&mut bytes),
+            Ok((15 | 16 | 17 | 20 | 30, _))
+        )
     }
 
     /// Count the pre-dispatch native verification units inside a raw
@@ -305,6 +372,16 @@ impl NetworkMessage {
             ));
         }
         let message = Self::try_from(proto_msg).map_err(MessageError::ParseError)?;
+        // The protobuf can be canonical while the message is not: a nested
+        // field the encoder always writes (a block's lock fields, a hash it
+        // writes as 32 zero bytes) decodes from its absence to the value the
+        // encoder writes. Each such omission is one more byte string for the
+        // same message, so the message's own encoding must be the bytes.
+        if message.to_bytes() != bytes {
+            return Err(MessageError::ParseError(
+                "non-canonical message encoding: a field the encoder writes is absent".into(),
+            ));
+        }
         // The protobuf can be canonical while its string-valued address is
         // not. Raw gossip IDs hash the bytes; accepting hex case or a 0x
         // prefix lets a single signed vote bypass deduplication and repeatedly
@@ -330,11 +407,7 @@ impl NetworkMessage {
     pub fn validate_block_size(block: &Block) -> Result<(), MessageError> {
         use prost::Message;
         let proto_block = crate::network::proto_conversions::pb::ProtoBlock::from(block);
-        let size = proto_block.encoded_len();
-        if size > MAX_BLOCK_SIZE {
-            return Err(MessageError::TooLarge(size));
-        }
-        Ok(())
+        check_block_wire_size(proto_block.encoded_len(), proto_block.ldf_certificate.len())
     }
 
     /// Performs the requested operation.
@@ -804,14 +877,26 @@ fn scan_proto_transaction(
     Ok(())
 }
 
+/// The two bounds of an encoded block: its LDF certificate, and the rest.
+fn check_block_wire_size(encoded: usize, certificate: usize) -> Result<(), MessageError> {
+    if certificate > MAX_BLOCK_CERTIFICATE_SIZE
+        || encoded.saturating_sub(certificate) > MAX_BLOCK_SIZE
+    {
+        return Err(MessageError::TooLarge(encoded));
+    }
+    Ok(())
+}
+
 fn scan_proto_block(
     mut slice: &[u8],
     frame_evidence_total: &mut usize,
     frame_item_budget: &mut usize,
 ) -> Result<(), MessageError> {
-    if slice.len() > MAX_BLOCK_SIZE {
-        return Err(MessageError::TooLarge(slice.len()));
+    let encoded = slice.len();
+    if encoded > MAX_BLOCK_SIZE.saturating_add(MAX_BLOCK_CERTIFICATE_SIZE) {
+        return Err(MessageError::TooLarge(encoded));
     }
+    let mut certificate = 0usize;
     let mut evidence_count = 0usize;
     let mut report_count = 0usize;
     let mut tx_count = 0usize;
@@ -858,10 +943,11 @@ fn scan_proto_block(
                     ));
                 }
             }
+            30 => certificate = take_len_delimited(&mut slice, wire_type)?.len(),
             _ => skip_wire_field(&mut slice, wire_type)?,
         }
     }
-    Ok(())
+    check_block_wire_size(encoded, certificate)
 }
 
 fn scan_header_batch(
@@ -1082,13 +1168,43 @@ mod tests {
         };
         let bytes = msg.to_bytes();
         assert!(NetworkMessage::from_bytes_validated(&bytes).is_ok());
-        let mut padded = bytes.clone();
+        let mut padded = bytes;
         // field 99, varint 1: unknown to the schema, skipped by prost.
         // (Field 15, the old choice, became `prevote` - a known
         // length-delimited field - so it no longer decodes leniently.)
         padded.extend_from_slice(&[0x98, 0x06, 0x01]);
         assert!(NetworkMessage::from_bytes(&padded).is_ok());
         assert!(NetworkMessage::from_bytes_validated(&padded).is_err());
+    }
+
+    /// A block whose lock fields are left off the wire is a canonical
+    /// protobuf, and it decoded to the block whose encoding carries them as
+    /// zeros: two byte strings for one block, each new to the dedup key that
+    /// hashes the bytes. The fuzzer found the shortest such message, a block
+    /// carrying only a timestamp.
+    #[test]
+    fn a_block_with_a_field_left_off_the_wire_is_refused() {
+        use prost::Message;
+        let block = NetworkMessage::Block(Box::new(Block::new(1, "0".repeat(64), vec![])));
+        let bytes = block.to_bytes();
+        assert!(NetworkMessage::from_bytes_validated(&bytes).is_ok());
+        let mut proto =
+            crate::network::proto_conversions::pb::ProtoNetworkMessage::decode(bytes.as_slice())
+                .expect("decode");
+        let Some(crate::network::proto_conversions::pb::proto_network_message::Payload::Block(
+            ref mut b,
+        )) = proto.payload
+        else {
+            panic!("a block payload");
+        };
+        assert!(b.lock_fields.take().is_some());
+        let stripped = proto.encode_to_vec();
+        assert_ne!(stripped, bytes);
+        assert!(NetworkMessage::from_bytes(&stripped).is_ok());
+        assert!(NetworkMessage::from_bytes_validated(&stripped).is_err());
+        // The fuzzer's input: field 3 (block) holding field 2 (timestamp "7").
+        assert!(NetworkMessage::from_bytes_validated(&[26, 3, 18, 1, 55]).is_err());
+        crate::security::fuzz_entry::network_message_decode(&[0xea, 26, 3, 18, 1, 55]);
     }
 
     #[test]
@@ -1141,6 +1257,106 @@ mod tests {
             "range-sync worst-case payload must stay below one transport frame"
         );
         assert_eq!(MAX_SNAP_BATCH, MAX_CHAIN_SYNC_BLOCKS as u64);
+    }
+
+    /// What a block carries outside its size limit (a checkpoint certificate)
+    /// can push a full batch over the transport limit. The answer is cut to
+    /// fewer blocks; dropped whole, it left the follower asking for good.
+    #[test]
+    fn a_batch_over_the_transport_limit_is_cut_from_its_end() {
+        use crate::core::address::Address;
+        use crate::network::proto_conversions::pb;
+        use prost::Message as _;
+        let blocks: Vec<Block> = (1..=9)
+            .map(|index| {
+                let tx = Transaction::new(
+                    Address::from([1; 32]),
+                    Address::from([2; 32]),
+                    1,
+                    vec![0; 1_500_000],
+                );
+                Block::new(index, "0".repeat(64), vec![tx])
+            })
+            .collect();
+        assert!(NetworkMessage::Blocks(blocks.clone()).to_bytes().len() > MAX_MESSAGE_SIZE);
+
+        let bytes = NetworkMessage::Blocks(blocks.clone()).to_batch_bytes();
+        assert!(bytes.len() <= MAX_MESSAGE_SIZE);
+        let message = pb::ProtoNetworkMessage::decode(bytes.as_slice()).expect("decodes");
+        let held: Vec<u64> = match message.payload {
+            Some(pb::proto_network_message::Payload::Blocks(batch)) => {
+                batch.blocks.iter().map(|block| block.index).collect()
+            }
+            other => panic!("expected blocks, got {other:?}"),
+        };
+        assert_eq!(held, vec![1, 2, 3, 4]);
+
+        // A batch that fits goes out as it is.
+        let small: Vec<Block> = blocks.into_iter().take(2).collect();
+        let message = NetworkMessage::Blocks(small);
+        assert_eq!(message.to_bytes(), message.to_batch_bytes());
+    }
+
+    /// Consensus bounds the certificate of a checkpoint block apart from the
+    /// block. The wire counted both against one mebibyte, which some 350 lane
+    /// signatures fill: from that many validators on, no peer could take the
+    /// block that carries the certificate, and the chain stopped there.
+    #[test]
+    fn a_block_travels_with_a_certificate_larger_than_the_block_bound() {
+        use crate::consensus::global_block::LaneSetRoots;
+        use crate::consensus::ldf::certificate::{
+            CheckpointSubject, LaneAttestation, LdfCertificate,
+        };
+        let certificate = |members: usize| {
+            let attestation = |member: usize| LaneAttestation {
+                member: crate::core::hash::hash_fields_bytes(&[&member.to_be_bytes()]),
+                signature: vec![7; crate::consensus::ldf::wire::MAX_LANE_SIGNATURE_BYTES],
+            };
+            LdfCertificate {
+                subject: CheckpointSubject {
+                    chain_id: 45262,
+                    height: 1,
+                    block_hash: [1; 32],
+                    lock_hash: [2; 32],
+                    state_root: [3; 32],
+                    prev_certificate: [0; 32],
+                    lane_set_roots: LaneSetRoots {
+                        lane_a: [4; 32],
+                        lane_b: [5; 32],
+                    },
+                    policy_id: 1,
+                },
+                lane_a: (0..members).map(attestation).collect(),
+                lane_b: Vec::new(),
+            }
+        };
+        let mut block = Block::new(2, "0".repeat(64), vec![]);
+        block.ldf_certificate = Some(Box::new(certificate(
+            crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS,
+        )));
+        NetworkMessage::validate_block_size(&block).expect("the certificate has its own bound");
+        for message in [
+            NetworkMessage::Block(Box::new(block.clone())),
+            NetworkMessage::Blocks(vec![block.clone()]),
+        ] {
+            let bytes = message.to_batch_bytes();
+            assert!(bytes.len() > 8 * MAX_BLOCK_SIZE && bytes.len() <= MAX_MESSAGE_SIZE);
+            assert!(NetworkMessage::from_bytes_validated(&bytes).is_ok());
+        }
+
+        // The room is the certificate's alone: neither side borrows from it.
+        block.ldf_certificate = Some(Box::new(certificate(
+            crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS + 8,
+        )));
+        assert!(NetworkMessage::validate_block_size(&block).is_err());
+        block.ldf_certificate = Some(Box::new(certificate(1)));
+        block.domain_witness = vec![0; MAX_BLOCK_SIZE];
+        assert!(NetworkMessage::validate_block_size(&block).is_err());
+        let bytes = NetworkMessage::Block(Box::new(block)).to_bytes();
+        assert!(matches!(
+            NetworkMessage::from_bytes_validated(&bytes),
+            Err(MessageError::TooLarge(_))
+        ));
     }
 
     /// The transport bound must stay looser than the consensus bound.
@@ -1329,6 +1545,49 @@ mod tests {
             NetworkMessage::from_bytes_validated(&batch_frame),
             Err(MessageError::ParseError(msg)) if msg.contains("block batch exceeds")
         ));
+    }
+
+    /// The budget of a frame is chosen by its tag, so the tags must be those
+    /// of the ballots and of nothing else.
+    #[test]
+    fn ballots_are_told_from_other_frames_by_their_tag() {
+        let attestation = crate::consensus::ldf::aggregate::LdfAttestation {
+            lane: crate::consensus::ldf::sig::Lane::B,
+            checkpoint_height: 10,
+            subject_digest: [1; 32],
+            member: [2; 32],
+            signature: vec![3; 16],
+        };
+        let prevote = NetworkMessage::Prevote {
+            epoch: 0,
+            checkpoint_height: 10,
+            checkpoint_hash: "aa".repeat(32),
+            voter_id: "bb".repeat(32),
+            sig_bls: vec![1; 48],
+            auth_sig: vec![2; 48],
+        };
+        for ballot in [prevote, NetworkMessage::LdfAttestation(attestation)] {
+            assert!(NetworkMessage::wire_is_ballot(&ballot.to_bytes()));
+            assert!(!NetworkMessage::wire_is_transaction(&ballot.to_bytes()));
+        }
+        // The tags of the other three, as `protocol.proto` numbers them.
+        for (tag, ballot) in [
+            (16u32, true),
+            (17, true),
+            (30, true),
+            (18, false),
+            (3, false),
+        ] {
+            let mut frame = Vec::new();
+            prost::encoding::encode_key(
+                tag,
+                prost::encoding::WireType::LengthDelimited,
+                &mut frame,
+            );
+            frame.push(0);
+            assert_eq!(NetworkMessage::wire_is_ballot(&frame), ballot, "tag {tag}");
+        }
+        assert!(!NetworkMessage::wire_is_ballot(&[]));
     }
 
     #[test]

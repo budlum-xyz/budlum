@@ -16,6 +16,75 @@ pub enum VmError {
     InvalidOpcode(String),
     InvalidPc,
     InvalidMemoryAccess,
+    /// A memory word access whose address is not a multiple of eight.
+    ///
+    /// The memory argument of the AIR treats every address as an independent
+    /// cell. Overlapping words would let the VM and the proof disagree about
+    /// what a load returns, so the VM refuses any access that is not word
+    /// aligned and the AIR forces the low three address bits to zero.
+    MisalignedAccess,
+}
+
+/// Why an execution stopped with a non-zero exit code, as the proof sees it.
+///
+/// A fault is part of the statement: the AIR accepts `exit_code = 1` only on
+/// a row that fetches the faulting instruction from the program table and
+/// satisfies the condition of one of the provable kinds below. A run that
+/// stopped for any other reason is [`FaultKind::Unprovable`]: the receipt
+/// still reports the failure, but no proof of it can be produced.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FaultKind {
+    /// `gas_used + cost(instruction) > gas_limit`.
+    OutOfGas,
+    /// `Assert` on a zero operand.
+    AssertionFailed,
+    /// `Push` or `Call` with [`STACK_LIMIT`] entries on the stack.
+    StackOverflow,
+    /// `Pop` or `Ret` on an empty stack.
+    StackUnderflow,
+    /// `Load` or `Store` at an address that is not a multiple of eight.
+    MemoryMisaligned,
+    /// `Load` or `Store` at an address of `2^32` or more.
+    MemoryHigh,
+    /// `Load` or `Store` at an address below `2^32` whose word does not fit
+    /// in memory.
+    MemoryOutOfBounds,
+    /// Any other stop: an invalid pc or opcode, a host step cap, a refused
+    /// storage access, a memory word that is not a canonical field element.
+    Unprovable,
+}
+
+impl FaultKind {
+    /// Position of the kind's flag among the fault columns of the AIR, or
+    /// `None` for [`FaultKind::Unprovable`].
+    pub fn column(self) -> Option<usize> {
+        match self {
+            Self::OutOfGas => Some(0),
+            Self::AssertionFailed => Some(1),
+            Self::StackOverflow => Some(2),
+            Self::StackUnderflow => Some(3),
+            Self::MemoryMisaligned => Some(4),
+            Self::MemoryHigh => Some(5),
+            Self::MemoryOutOfBounds => Some(6),
+            Self::Unprovable => None,
+        }
+    }
+}
+
+/// Number of provable fault kinds, the width of the fault flag block.
+pub const FAULT_KINDS: usize = 7;
+
+/// Most entries the call and data stack holds.
+pub const STACK_LIMIT: usize = 1024;
+
+/// The memory address `base + imm` as the AIR computes it: in the field.
+///
+/// The proof adds the register value and the immediate as Goldilocks
+/// elements, so the VM does the same. An integer sum would disagree with the
+/// proof whenever it leaves `[0, P)`.
+pub fn field_address(base: u64, imm: i32) -> u64 {
+    let p = i128::from(GOLDILOCKS_P);
+    (i128::from(base) % p + i128::from(imm)).rem_euclid(p) as u64
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +97,10 @@ pub struct ExecutionReceipt {
     pub final_pc: u64,
     pub trace_len: u64,
     pub state_writes_digest: [u8; 32],
+    /// Poseidon chain over the emitted events, one link per emitting
+    /// instruction ([`event_chain_step`]): the `event_digest` public input.
+    #[serde(default)]
+    pub event_digest: [u8; 32],
 }
 
 // Mainnet decoding reads `MainnetActivation::default()`: testnet keeps both
@@ -61,6 +134,12 @@ pub struct Vm {
     pub memory: Vec<u8>,
     pub storage: std::collections::HashMap<u64, u64>,
     pub events: Vec<u64>,
+    /// Running event chain ([`event_chain_step`]); the receipt reports it as
+    /// `event_digest`.
+    pub event_acc: [u64; 4],
+    /// The hash accumulator `HashInit`, `HashAbsorb` and `HashSqueeze` work
+    /// on ([`hash4_absorb`]).
+    pub hash_acc: [u64; 4],
     pub context: Context,
     pub trace: Vec<Step>,
     pub halted: bool,
@@ -99,13 +178,16 @@ impl Context {
                 *slot = u64::from_le_bytes(arr);
             }
         }
-        self.sender = words.first().copied().unwrap_or(0);
-        self.sender_words = words;
+        self.set_sender_words(words);
     }
 
     /// Populate all four 64-bit words directly.
+    ///
+    /// `sender` is a field element like the words the syscalls hand out: an
+    /// address whose first word is at or above the modulus gave a run that
+    /// `Syscall 1` answered with a number no proof can state.
     pub fn set_sender_words(&mut self, words: [u64; 4]) {
-        self.sender = words.first().copied().unwrap_or(0);
+        self.sender = words[0] % GOLDILOCKS_P;
         self.sender_words = words;
     }
 
@@ -117,6 +199,20 @@ impl Context {
         } else {
             self.sender_words
         }
+    }
+
+    /// The caller words as field elements: what `Syscall` 10 to 13 return
+    /// and what a proof's `sender_words` must state. A word at or above the
+    /// modulus is reduced, as every register value is.
+    #[must_use]
+    pub const fn canonical_sender_words(&self) -> [u64; 4] {
+        let w = self.effective_sender_words();
+        [
+            w[0] % GOLDILOCKS_P,
+            w[1] % GOLDILOCKS_P,
+            w[2] % GOLDILOCKS_P,
+            w[3] % GOLDILOCKS_P,
+        ]
     }
 }
 
@@ -160,6 +256,11 @@ pub struct Step {
     pub inference_output_commitment: Option<u64>,
     pub inference_proof_round: Option<u8>,
     pub inference_is_expand: bool,
+    /// Set on the terminal step of a run that stopped with a non-zero exit
+    /// code. The step then carries the faulting instruction and the operand
+    /// values it read, not a synthetic `Halt`, so the proof can show which
+    /// instruction failed and why.
+    pub fault: Option<FaultKind>,
 }
 
 pub fn field_inverse_goldilocks(val: u64) -> u64 {
@@ -231,7 +332,7 @@ pub fn field_sub_goldilocks(a: u64, b: u64) -> u64 {
 }
 
 /// Goldilocks field multiplication (`(a * b) mod P`).
-pub fn field_mul_goldilocks(a: u64, b: u64) -> u64 {
+fn field_mul_goldilocks(a: u64, b: u64) -> u64 {
     ((a as u128 * b as u128) % GOLDILOCKS_P as u128) as u64
 }
 
@@ -277,6 +378,8 @@ impl Vm {
             memory: vec![0; memory_size],
             storage: std::collections::HashMap::new(),
             events: Vec::new(),
+            event_acc: [0; 4],
+            hash_acc: [0; 4],
             context: Context {
                 sender: 0,
                 sender_words: [0u64; 4],
@@ -358,7 +461,7 @@ impl Vm {
         Ok(self.memory_word(addr))
     }
 
-    pub fn consume_gas(&mut self, amount: u64) -> Result<(), VmError> {
+    fn consume_gas(&mut self, amount: u64) -> Result<(), VmError> {
         let next = self.gas_used.saturating_add(amount);
         if next > self.gas_limit {
             self.halted = true;
@@ -571,6 +674,10 @@ impl Vm {
                     } else {
                         inst.imm as u64
                     }
+                } else if Self::is_misaligned(src1_val, inst.imm) {
+                    self.halted = true;
+                    self.error = Some(VmError::MisalignedAccess);
+                    return Err(VmError::MisalignedAccess);
                 } else if let Some(addr) =
                     Self::memory_word_addr(src1_val, inst.imm, self.memory.len())
                 {
@@ -605,6 +712,11 @@ impl Vm {
                 (result, cur_pc + 1)
             }
             Opcode::Store => {
+                if Self::is_misaligned(src1_val, inst.imm) {
+                    self.halted = true;
+                    self.error = Some(VmError::MisalignedAccess);
+                    return Err(VmError::MisalignedAccess);
+                }
                 if let Some(addr) = Self::memory_word_addr(src1_val, inst.imm, self.memory.len()) {
                     let bytes = src2_val.to_le_bytes();
                     self.memory[addr..addr + 8].copy_from_slice(&bytes);
@@ -634,7 +746,7 @@ impl Vm {
                 (0, target)
             }
             Opcode::Call => {
-                if self.stack.len() >= 1024 {
+                if self.stack.len() >= STACK_LIMIT {
                     self.halted = true;
                     self.error = Some(VmError::StackOverflow);
                     return Err(VmError::StackOverflow);
@@ -657,7 +769,7 @@ impl Vm {
                 (target as u64, target)
             }
             Opcode::Push => {
-                if self.stack.len() >= 1024 {
+                if self.stack.len() >= STACK_LIMIT {
                     self.halted = true;
                     self.error = Some(VmError::StackOverflow);
                     return Err(VmError::StackOverflow);
@@ -761,9 +873,27 @@ impl Vm {
                 self.pc += 1;
                 (result, cur_pc + 1)
             }
+            Opcode::HashInit => {
+                self.hash_acc = [0; 4];
+                self.pc += 1;
+                (0, cur_pc + 1)
+            }
+            Opcode::HashAbsorb => {
+                self.hash_acc = hash4_absorb(self.hash_acc, src1_val, src2_val);
+                self.pc += 1;
+                (0, cur_pc + 1)
+            }
+            Opcode::HashSqueeze => {
+                let result = self.hash_acc[0];
+                self.hash_acc.rotate_left(1);
+                self.registers[dst_idx as usize] = result;
+                self.pc += 1;
+                (result, cur_pc + 1)
+            }
             Opcode::Log => {
                 let val = src1_val;
                 self.events.push(val);
+                self.event_acc = event_chain_step(self.event_acc, val, 0, 1);
                 self.pc += 1;
                 (0, cur_pc + 1)
             }
@@ -773,16 +903,18 @@ impl Vm {
                     2 => self.context.block_height,
                     3 => self.context.nonce,
                     6 => {
-                        self.events.push(0x00A1_00A1);
+                        self.events.push(AI_REQUEST_EVENT_MARKER);
                         self.events.push(src1_val);
+                        self.event_acc =
+                            event_chain_step(self.event_acc, AI_REQUEST_EVENT_MARKER, src1_val, 2);
                         let p = u128::from(GOLDILOCKS_P);
                         ((u128::from(self.context.block_height) % p + u128::from(src1_val) % p) % p)
                             as u64
                     }
-                    bud_isa::SYSCALL_SENDER_WORD_FIRST..=bud_isa::SYSCALL_SENDER_WORD_LAST
-                        if self.mainnet_mode || self.context.sender_words != [0u64; 4] =>
+                    imm if bud_isa::is_sender_word_syscall(imm)
+                        && (self.mainnet_mode || self.context.sender_words != [0u64; 4]) =>
                     {
-                        let words = self.context.effective_sender_words();
+                        let words = self.syscall_sender_words();
                         let idx = (inst.imm - bud_isa::SYSCALL_SENDER_WORD_FIRST) as usize;
                         words.get(idx).copied().unwrap_or(0)
                     }
@@ -800,6 +932,11 @@ impl Vm {
                 // and every word of it is read by its own expansion row, which is
                 // what binds them to the memory argument. `rd` receives 1 when
                 // the walk from the leaf ends at the root.
+                if inst.imm & 7 != 0 {
+                    self.halted = true;
+                    self.error = Some(VmError::MisalignedAccess);
+                    return Err(VmError::MisalignedAccess);
+                }
                 let path_addr = inst.imm as usize;
                 // `checked_add`: `inst.imm` is program supplied, and an address
                 // within the window length of `usize::MAX` must be refused, not
@@ -858,8 +995,8 @@ impl Vm {
             Opcode::PrivacyCommit => {
                 let amount = src1_val;
                 let blinding = src2_val; // full u64 from register
-                                         // HIGH (CWE-682, 2026-08-17): recipient, trace'teki
-                                         // It must be EXACTLY the same value as COL_IMM. COL_IMM carries a negative
+                                         // HIGH (CWE-682, 2026-08-17): the recipient must be
+                                         // EXACTLY the same value as COL_IMM in the trace. COL_IMM carries a negative
                                          // imm as the Goldilocks modular negative (P - |imm|); the i64->u64
                                          // two's complement (2^64-|imm|) was incompatible with the AIR.
                                          // The VM, prover and AIR now use the same value.
@@ -938,6 +1075,7 @@ impl Vm {
             inference_output_commitment,
             inference_proof_round: None,
             inference_is_expand: false,
+            fault: None,
         });
 
         // A `VerifyMerkle` is followed by one expansion row per word of its path
@@ -993,6 +1131,7 @@ impl Vm {
                         inference_output_commitment: None,
                         inference_proof_round: None,
                         inference_is_expand: false,
+                        fault: None,
                     });
                 }
             }
@@ -1031,78 +1170,68 @@ impl Vm {
             }
         }
 
-        // (security audit) when the program terminates with an
-        // Error (OutOfGas, StackUnderflow, InvalidMemoryAccess, ...),
-        // `Vm::step` returns before pushing the failing step to `self.trace`.
-        // We still need a terminal row in the trace so that the AIR's
-        // `cpu_active` transition lands on a Halt row, matching
-        // Termination constraint. Synthesize a synthetic Halt step here.
-        // The synthetic step is byte-identical to a real Halt (pc = current
-        // Pc, dst_val = 0, all other fields zeroed / derived from the VM
-        // State) and is *only* appended when the program ended on an error
-        // (i.e. there is no real Halt in the trace yet).
-        if error.is_some() {
-            let last_is_halt = self
-                .trace
-                .last()
-                .map(|s| matches!(s.instruction.opcode, Opcode::Halt))
-                .unwrap_or(false);
-            if !last_is_halt {
-                let cur_pc = self.pc;
-                let inst = Instruction {
+        // A run that ends on an error still needs a terminal row: the failing
+        // step returned before it was recorded. The terminal step carries the
+        // faulting instruction and the operands it read, with `fault` set to
+        // the kind the proof has to show. The AIR treats the row as a Halt
+        // whose exit code is one, fetches the instruction from the program
+        // table and checks the fault condition, so a fault cannot be claimed
+        // at a step that would have run. When the stop has no provable kind
+        // (or there is no instruction to fetch) the step is a bare `Halt`
+        // marked `Unprovable` and the prover refuses the trace.
+        if let Some(err) = &error {
+            let cur_pc = self.pc;
+            let fetched = program
+                .get(cur_pc)
+                .and_then(|raw| decode_instruction(*raw, self.mainnet_mode).ok());
+            let kind = fetched
+                .as_ref()
+                .map_or(FaultKind::Unprovable, |inst| self.classify_fault(inst, err));
+            let inst = match (&fetched, kind) {
+                (Some(inst), k) if k != FaultKind::Unprovable => *inst,
+                _ => Instruction {
                     opcode: Opcode::Halt,
                     rd: 0,
                     rs1: 0,
                     rs2: 0,
                     imm: 0,
-                };
-                self.trace.push(Step {
-                    pc: cur_pc,
-                    next_pc: cur_pc,
-                    instruction: inst,
-                    src1_idx: 0,
-                    src2_idx: 0,
-                    dst_idx: 0,
-                    src1_val: 0,
-                    src2_val: 0,
-                    dst_val: 0,
-                    registers: self.registers,
-                    memory_addr: None,
-                    memory_val: None,
-                    is_memory_write: false,
-                    stack_pointer: self.stack.len(),
-                    merkle_key: None,
-                    merkle_current: None,
-                    merkle_sibling: None,
-                    merkle_word: None,
-                    merkle_round: None,
-                    merkle_is_expand: false,
-                    inference_model_commitment: None,
-                    inference_input_commitment: None,
-                    inference_output_commitment: None,
-                    inference_proof_round: None,
-                    inference_is_expand: false,
-                });
-            }
+                },
+            };
+            self.trace.push(Step {
+                pc: cur_pc,
+                next_pc: cur_pc,
+                instruction: inst,
+                src1_idx: inst.rs1,
+                src2_idx: inst.rs2,
+                dst_idx: inst.rd,
+                src1_val: self.registers[inst.rs1 as usize],
+                src2_val: self.registers[inst.rs2 as usize],
+                dst_val: 0,
+                registers: self.registers,
+                memory_addr: None,
+                memory_val: None,
+                is_memory_write: false,
+                stack_pointer: self.stack.len(),
+                merkle_key: None,
+                merkle_current: None,
+                merkle_sibling: None,
+                merkle_word: None,
+                merkle_round: None,
+                merkle_is_expand: false,
+                inference_model_commitment: None,
+                inference_input_commitment: None,
+                inference_output_commitment: None,
+                inference_proof_round: None,
+                inference_is_expand: false,
+                fault: Some(kind),
+            });
         }
 
         // HIGH CWE-345 (2026-08-17): state-write digest is a Poseidon
         // STATE CHAIN over the executed (slot, val) pairs in EXECUTION ORDER
         // (matching the trace, which feeds the gadget on each SWrite row in
         // program order). 32 bytes = first 4 lanes of the final accumulator.
-        let mut acc = [0u64; 4];
-        for (slot, val) in &self.state_writes {
-            let mut st = [0u64; POSEIDON_WIDTH];
-            st[0] = *slot;
-            st[1] = *val;
-            st[2..6].copy_from_slice(&acc);
-            let out = poseidon_full_state(st);
-            acc.copy_from_slice(&out[..4]);
-        }
-        let mut state_writes_digest = [0u8; 32];
-        for k in 0..4 {
-            state_writes_digest[k * 8..k * 8 + 8].copy_from_slice(&acc[k].to_le_bytes());
-        }
+        let state_writes_digest = state_writes_digest(&self.state_writes);
 
         ExecutionReceipt {
             success: error.is_none(),
@@ -1113,18 +1242,83 @@ impl Vm {
             final_pc: self.pc as u64,
             trace_len: self.trace.len() as u64,
             state_writes_digest,
+            event_digest: chain_lanes_to_bytes(self.event_acc),
         }
     }
 
+    /// True when the field address `base + imm` is not a multiple of eight.
+    ///
+    /// Checked before the bounds, so an unaligned address is always reported
+    /// as [`VmError::MisalignedAccess`] whether or not it also falls outside
+    /// memory.
+    fn is_misaligned(base: u64, imm: i32) -> bool {
+        field_address(base, imm) & 7 != 0
+    }
+
+    /// The byte offset of the word at field address `base + imm`, or `None`
+    /// when the address is `2^32` or more or the word does not fit in the
+    /// whole words of memory.
     fn memory_word_addr(base: u64, imm: i32, memory_len: usize) -> Option<usize> {
-        let addr = i128::from(base) + i128::from(imm);
-        if addr < 0 {
+        let addr = field_address(base, imm);
+        if addr > u64::from(u32::MAX) {
             return None;
         }
-
         let addr = usize::try_from(addr).ok()?;
         let end = addr.checked_add(8)?;
-        (end <= memory_len).then_some(addr)
+        (end <= memory_len - memory_len % 8).then_some(addr)
+    }
+
+    /// Number of whole 8-byte words in memory: the `memory_words` public
+    /// input of a proof of this VM's execution.
+    pub fn memory_words(&self) -> u64 {
+        (self.memory.len() / 8) as u64
+    }
+
+    /// What `Syscall` 10 to 13 return, word `k` for `imm = 10 + k`: the
+    /// `sender_words` public input of a proof of this VM's execution. Zero
+    /// when the caller words are not set outside mainnet mode, as the
+    /// syscalls then return zero.
+    pub fn syscall_sender_words(&self) -> [u64; 4] {
+        if self.mainnet_mode || self.context.sender_words != [0u64; 4] {
+            self.context.canonical_sender_words()
+        } else {
+            [0; 4]
+        }
+    }
+
+    /// Classify the error a step returned as the proof sees it.
+    ///
+    /// Called with the VM in the state the failing step found (the step
+    /// wrapper restores the gas, and no failing arm changes a register, the
+    /// stack or the pc).
+    fn classify_fault(&self, inst: &Instruction, error: &VmError) -> FaultKind {
+        let is_word_access = matches!(inst.opcode, Opcode::Store)
+            || (matches!(inst.opcode, Opcode::Load) && inst.rs1 != 0);
+        match error {
+            VmError::OutOfGas => {
+                if self.gas_used.saturating_add(Self::gas_cost(inst.opcode)) > self.gas_limit {
+                    FaultKind::OutOfGas
+                } else {
+                    FaultKind::Unprovable
+                }
+            }
+            VmError::AssertionFailed => FaultKind::AssertionFailed,
+            VmError::StackOverflow => FaultKind::StackOverflow,
+            VmError::StackUnderflow => FaultKind::StackUnderflow,
+            VmError::MisalignedAccess if is_word_access => FaultKind::MemoryMisaligned,
+            VmError::InvalidMemoryAccess if is_word_access => {
+                let addr = field_address(self.registers[inst.rs1 as usize], inst.imm);
+                let whole = (self.memory.len() - self.memory.len() % 8) as u64;
+                if addr > u64::from(u32::MAX) {
+                    FaultKind::MemoryHigh
+                } else if addr.saturating_add(8) > whole {
+                    FaultKind::MemoryOutOfBounds
+                } else {
+                    FaultKind::Unprovable
+                }
+            }
+            _ => FaultKind::Unprovable,
+        }
     }
 
     pub fn gas_cost(opcode: Opcode) -> u64 {
@@ -1141,7 +1335,9 @@ impl Vm {
             | Opcode::VerifyInference
             | Opcode::PrivacyCommit
             | Opcode::NullifierCheck
-            | Opcode::SumConservation => 10,
+            | Opcode::SumConservation
+            | Opcode::HashAbsorb => 10,
+            Opcode::HashInit | Opcode::HashSqueeze => 1,
             Opcode::Call | Opcode::Ret | Opcode::Push | Opcode::Pop => 2,
             Opcode::Syscall => 5,
             // `Div` is a binary long division: the AIR expands one row per bit
@@ -1156,7 +1352,6 @@ impl Vm {
 
 /// Expansion rows of one `VerifyMerkle`: 4 leaf words, 64 levels of 4 sibling
 /// words, 4 root words.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const MERKLE_ROUNDS: usize = 4 + 64 * 4 + 4;
 
 /// Words in the path window: the key, then the expansion words.
@@ -1240,24 +1435,24 @@ pub const POSEIDON_MDS: [[u64; POSEIDON_WIDTH]; POSEIDON_WIDTH] =
 pub const POSEIDON_RC_FULL: [[u64; 12]; 30] = budlum_note_packing::poseidon::RC;
 
 /// Full rounds (4 leading + 4 trailing).
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const POSEIDON_FULL_ROUNDS: usize = budlum_note_packing::poseidon::FULL_ROUNDS;
 
 /// Partial rounds: the S-box runs on lane 0 only. The count comes from the
 /// interpolation bound of the Poseidon paper (Eq. 3) for this field and
 /// S-box, `ceil(64 / log2(7)) + ceil(log_7(12)) - 5 = 20`, plus the paper's
 /// 7.5% margin: `ceil(1.075 * 20) = 22`.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const POSEIDON_PARTIAL_ROUNDS: usize = budlum_note_packing::poseidon::PARTIAL_ROUNDS;
 
 /// S-box exponent. `gcd(7, P - 1) = 1` over Goldilocks, so `x -> x^7` is a
 /// permutation of the field.
-pub const POSEIDON_ALPHA: u64 = budlum_note_packing::poseidon::ALPHA;
+#[cfg(test)]
+const POSEIDON_ALPHA: u64 = budlum_note_packing::poseidon::ALPHA;
 
 /// Rounds evaluated by [`poseidon_full_state`] and constrained by the AIR.
 /// `vm_hash_still_matches_the_air_round_count` asserts the VM and the AIR
 /// agree, and that check keeps them from drifting apart.
-pub const POSEIDON_ROUNDS_IN_USE: usize = POSEIDON_FULL_ROUNDS + POSEIDON_PARTIAL_ROUNDS;
+#[cfg(test)]
+const POSEIDON_ROUNDS_IN_USE: usize = POSEIDON_FULL_ROUNDS + POSEIDON_PARTIAL_ROUNDS;
 
 /// The full 30-round permutation over the whole 12-lane state.
 ///
@@ -1268,14 +1463,186 @@ pub fn poseidon_full_state(s: [u64; POSEIDON_WIDTH]) -> [u64; POSEIDON_WIDTH] {
     budlum_note_packing::poseidon::permute(s)
 }
 
+/// Marker event a `Syscall` with `imm = 6` emits before its operand.
+pub const AI_REQUEST_EVENT_MARKER: u64 = 0x00A1_00A1;
+
+/// Lane 7 of every event-chain permutation: separates the event chain from
+/// every other use of the permutation.
+pub const EVENT_CHAIN_TAG: u64 = 0x4556_454E_545F_4348;
+
+/// One link of the event chain.
+///
+/// The event digest is a Poseidon chain over the events in execution order,
+/// four lanes wide like the state-write digest. One permutation absorbs the
+/// events of one instruction: a `Log` emits one (`count = 1`, `second = 0`),
+/// a `Syscall` 6 emits the marker and its operand together (`count = 2`).
+/// The count lane keeps a pair apart from two single events.
+pub fn event_chain_step(acc: [u64; 4], first: u64, second: u64, count: u64) -> [u64; 4] {
+    let mut st = [0u64; POSEIDON_WIDTH];
+    st[0] = first;
+    st[1] = second;
+    st[2] = count;
+    st[3..7].copy_from_slice(&acc);
+    st[7] = EVENT_CHAIN_TAG;
+    let out = poseidon_full_state(st);
+    [out[0], out[1], out[2], out[3]]
+}
+
+/// The state-write digest of `writes`, `(slot, value)` pairs in the order they
+/// were made: a Poseidon chain, one permutation a write, four lanes wide. No
+/// write gives the all-zero digest.
+///
+/// A program cannot compute it: `hash4` carries a tag in the lane that is zero
+/// here. Whoever holds the writes can, which is how the settlement layer
+/// checks the old state a program says it continued.
+pub fn state_writes_digest(writes: &[(u64, u64)]) -> [u8; 32] {
+    let mut acc = [0u64; 4];
+    for (slot, val) in writes {
+        let mut st = [0u64; POSEIDON_WIDTH];
+        st[0] = *slot;
+        st[1] = *val;
+        st[2..6].copy_from_slice(&acc);
+        let out = poseidon_full_state(st);
+        acc.copy_from_slice(&out[..4]);
+    }
+    chain_lanes_to_bytes(acc)
+}
+
+/// Domain tag of a hash accumulator link ("HASH4_CH").
+pub const HASH4_CHAIN_TAG: u64 = 0x4841_5348_345F_4348;
+
+/// One `HashAbsorb`: the accumulator after absorbing two words.
+///
+/// One Poseidon permutation. Lanes: `[first, second, acc0..3, tag]`, the
+/// other five zero; the first four output lanes are the new accumulator. Four
+/// lanes of the state are never set by the caller and four are kept, so the
+/// chain has a 256-bit pipe from end to end.
+pub fn hash4_absorb(acc: [u64; 4], first: u64, second: u64) -> [u64; 4] {
+    let mut st = [0u64; POSEIDON_WIDTH];
+    st[0] = first % GOLDILOCKS_P;
+    st[1] = second % GOLDILOCKS_P;
+    st[2..6].copy_from_slice(&acc);
+    st[6] = HASH4_CHAIN_TAG;
+    let out = poseidon_full_state(st);
+    [out[0], out[1], out[2], out[3]]
+}
+
+/// The 256-bit hash of the machine: what a program computes with `HashInit`,
+/// `HashAbsorb(tag, len)`, one `HashAbsorb` per pair of words and four
+/// `HashSqueeze`.
+///
+/// The length is absorbed with the tag, so two inputs of different lengths
+/// do not share a prefix of the chain. An odd tail is padded with one zero,
+/// which the absorbed length tells apart from a real zero word.
+pub fn hash4(tag: u64, words: &[u64]) -> [u64; 4] {
+    let mut acc = hash4_absorb([0; 4], tag, words.len() as u64);
+    for pair in words.chunks(2) {
+        acc = hash4_absorb(acc, pair[0], pair.get(1).copied().unwrap_or(0));
+    }
+    acc
+}
+
+/// Domain tag of an initial-image chain link ("IMAGE_CH").
+pub const IMAGE_CHAIN_TAG: u64 = 0x494D_4147_455F_4348;
+/// Image entry kinds: a memory word, a register, a salt.
+pub const IMAGE_KIND_MEMORY: u64 = 0;
+pub const IMAGE_KIND_REGISTER: u64 = 1;
+pub const IMAGE_KIND_SALT: u64 = 2;
+
+/// One link of the initial-image chain.
+///
+/// `initial_state_root` is a Poseidon chain over the entries of the starting
+/// image a program reads: one permutation per entry, four lanes of chaining
+/// state. Lanes: `[key, val, kind, acc0..3, tag]`.
+pub fn image_chain_step(acc: [u64; 4], kind: u64, key: u64, val: u64) -> [u64; 4] {
+    let mut st = [0u64; POSEIDON_WIDTH];
+    st[0] = key;
+    st[1] = val;
+    st[2] = kind;
+    st[3..7].copy_from_slice(&acc);
+    st[7] = IMAGE_CHAIN_TAG;
+    let out = poseidon_full_state(st);
+    [out[0], out[1], out[2], out[3]]
+}
+
+/// The entries of an initial image in chain order: the salt if there is one,
+/// then the registers, then the memory words, each list as given (callers
+/// pass them in ascending key order).
+pub fn initial_image_entries(
+    salt: Option<[u64; 2]>,
+    registers: &[(u64, u64)],
+    memory: &[(u64, u64)],
+) -> Vec<(u64, u64, u64)> {
+    let mut entries = Vec::with_capacity(1 + registers.len() + memory.len());
+    if let Some([a, b]) = salt {
+        entries.push((IMAGE_KIND_SALT, a, b));
+    }
+    entries.extend(registers.iter().map(|&(k, v)| (IMAGE_KIND_REGISTER, k, v)));
+    entries.extend(memory.iter().map(|&(k, v)| (IMAGE_KIND_MEMORY, k, v)));
+    entries
+}
+
+/// `initial_state_root` of an initial image: the chain over
+/// [`initial_image_entries`], starting from zero. An image with no entries
+/// has the all-zero root.
+///
+/// A salt is two field elements the prover picks. Without one the root of a
+/// small image can be searched; with one it hides the entries.
+pub fn initial_image_root(
+    salt: Option<[u64; 2]>,
+    registers: &[(u64, u64)],
+    memory: &[(u64, u64)],
+) -> [u8; 32] {
+    let mut acc = [0u64; 4];
+    for (kind, key, val) in initial_image_entries(salt, registers, memory) {
+        acc = image_chain_step(acc, kind, key % GOLDILOCKS_P, val % GOLDILOCKS_P);
+    }
+    chain_lanes_to_bytes(acc)
+}
+
+/// The four chain lanes as the 32 bytes a public input carries.
+pub fn chain_lanes_to_bytes(acc: [u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (chunk, limb) in out.chunks_exact_mut(8).zip(acc) {
+        chunk.copy_from_slice(&limb.to_le_bytes());
+    }
+    out
+}
+
+/// The event digest of an event list.
+///
+/// The list is grouped the way the VM emits it: [`AI_REQUEST_EVENT_MARKER`]
+/// followed by another event is the pair of one `Syscall` 6, every other
+/// event is one `Log`. A program that logs the marker value itself, followed
+/// by another event, emits a list this function groups differently from the
+/// execution; [`ExecutionReceipt::event_digest`] is the digest of the
+/// execution in every case.
+pub fn event_digest_from_events(events: &[u64]) -> [u8; 32] {
+    let mut acc = [0u64; 4];
+    let mut i = 0;
+    while let Some(&event) = events.get(i) {
+        match events.get(i + 1) {
+            Some(&operand) if event == AI_REQUEST_EVENT_MARKER => {
+                acc = event_chain_step(acc, event, operand, 2);
+                i += 2;
+            }
+            _ => {
+                acc = event_chain_step(acc, event, 0, 1);
+                i += 1;
+            }
+        }
+    }
+    chain_lanes_to_bytes(acc)
+}
+
 /// The permutation collapsed to lane 0, the value the `Poseidon` opcode writes.
-pub fn poseidon_full_hash_state(s: [u64; POSEIDON_WIDTH]) -> u64 {
+fn poseidon_full_hash_state(s: [u64; POSEIDON_WIDTH]) -> u64 {
     poseidon_full_state(s)[0]
 }
 
 /// Lane 0 of the permutation of an arbitrary 12-lane initial state. Shared by
 /// `poseidon4_hash`, `poseidon4_hash3` and the AIR Poseidon gadget.
-pub fn poseidon4_hash_state(s: [u64; POSEIDON_WIDTH]) -> u64 {
+fn poseidon4_hash_state(s: [u64; POSEIDON_WIDTH]) -> u64 {
     poseidon_full_hash_state(s)
 }
 
@@ -1295,7 +1662,7 @@ pub fn verify_inference_digest(model_commit: u64, input_commit: u64, aux_tag: u6
 }
 
 /// Poseidon with 3 absorbed field elements (state = [a, b, c, 0, ...]).
-pub fn poseidon4_hash3(a: u64, b: u64, c: u64) -> u64 {
+pub(crate) fn poseidon4_hash3(a: u64, b: u64, c: u64) -> u64 {
     poseidon4_hash4(a, b, c, 0)
 }
 
@@ -1400,11 +1767,12 @@ mod tests {
     /// difference between a rejected proof and a halted node.
     #[test]
     fn verify_merkle_refuses_an_address_whose_window_wraps() {
-        // -1 as i32 sign-extends to usize::MAX, and usize::MAX + 520 wraps to
-        // 518, which is below any sane memory length. Before the fix this
-        // compared as in range and then indexed at the unwrapped address.
+        // -8 as i32 sign-extends to usize::MAX - 7 (aligned, so the window
+        // check is reached), and adding the window length wraps to a small
+        // number below any sane memory length. Before the fix this compared
+        // as in range and then indexed at the unwrapped address.
         let program = vec![
-            inst(Opcode::VerifyMerkle, 1, 2, 3, -1),
+            inst(Opcode::VerifyMerkle, 1, 2, 3, -8),
             inst(Opcode::Halt, 0, 0, 0, 0),
         ];
         let mut vm = Vm::new(8192);
@@ -1427,8 +1795,8 @@ mod tests {
     fn verify_merkle_refuses_a_window_that_runs_past_the_end() {
         let memory = 8192usize;
         // The window is `8 * MERKLE_WINDOW_WORDS` bytes, so the last address that
-        // fits is memory minus that. One past it must not be read.
-        let too_far = i32::try_from(memory - 8 * MERKLE_WINDOW_WORDS + 1).expect("fits in i32");
+        // fits is memory minus that. One word past it must not be read.
+        let too_far = i32::try_from(memory - 8 * MERKLE_WINDOW_WORDS + 8).expect("fits in i32");
         let program = vec![
             inst(Opcode::VerifyMerkle, 1, 2, 3, too_far),
             inst(Opcode::Halt, 0, 0, 0, 0),
@@ -1800,13 +2168,13 @@ mod tests {
 
     #[test]
     fn test_memory_oob_safety() {
-        let program_load_oob = vec![inst(Opcode::Load, 1, 1, 0, 100)];
+        let program_load_oob = vec![inst(Opcode::Load, 1, 1, 0, 104)];
         let mut vm = Vm::new(64);
         let receipt = vm.run_receipt(&program_load_oob);
         assert!(!receipt.success);
         assert_eq!(receipt.error, Some(VmError::InvalidMemoryAccess));
 
-        let program_store_oob = vec![inst(Opcode::Store, 0, 1, 2, 100)];
+        let program_store_oob = vec![inst(Opcode::Store, 0, 1, 2, 104)];
         let mut vm2 = Vm::new(64);
         let receipt2 = vm2.run_receipt(&program_store_oob);
         assert!(!receipt2.success);
@@ -1868,6 +2236,55 @@ mod tests {
             GOLDILOCKS_P - 2,
             "field mul: -1 * 2 == P - 2"
         );
+    }
+
+    /// The wide hash separates what a hash must separate: the tag, the
+    /// length, the order and every word.
+    #[test]
+    fn hash4_separates_tag_length_order_and_words() {
+        let base = hash4(1, &[10, 20, 30, 40]);
+        assert_ne!(base, hash4(2, &[10, 20, 30, 40]), "tag");
+        assert_ne!(base, hash4(1, &[10, 20, 30]), "length");
+        assert_ne!(base, hash4(1, &[10, 20, 30, 40, 0]), "a trailing zero");
+        assert_ne!(base, hash4(1, &[20, 10, 30, 40]), "order inside a pair");
+        assert_ne!(base, hash4(1, &[30, 40, 10, 20]), "order of pairs");
+        assert_ne!(base, hash4(1, &[10, 20, 30, 41]), "one word");
+        // an odd tail is not the same input as the tail padded by hand
+        assert_ne!(hash4(1, &[10, 20, 30]), hash4(1, &[10, 20, 30, 0]));
+        // every output lane is a canonical field element
+        assert!(base.iter().all(|lane| *lane < GOLDILOCKS_P));
+        // one changed word moves all four lanes
+        let other = hash4(1, &[10, 20, 30, 41]);
+        assert!((0..4).all(|k| base[k] != other[k]));
+    }
+
+    /// The three hash opcodes are `hash4` as a program, and a squeeze leaves
+    /// the accumulator where it found it after four reads.
+    #[test]
+    fn hash_opcodes_compute_hash4() {
+        let program = vec![
+            inst(Opcode::Load, 1, 0, 0, 3),
+            inst(Opcode::Load, 2, 0, 0, 4),
+            inst(Opcode::Load, 3, 0, 0, 99),
+            inst(Opcode::Load, 4, 0, 0, 2),
+            inst(Opcode::HashInit, 0, 0, 0, 0),
+            inst(Opcode::HashAbsorb, 0, 3, 4, 0),
+            inst(Opcode::HashAbsorb, 0, 1, 2, 0),
+            inst(Opcode::HashSqueeze, 10, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 11, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 12, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 13, 0, 0, 0),
+            inst(Opcode::Halt, 0, 0, 0, 0),
+        ];
+        let mut vm = Vm::new(64);
+        let receipt = vm.run_receipt(&program);
+        assert!(receipt.success);
+        let want = hash4(99, &[3, 4]);
+        assert_eq!(vm.registers[10..14], want);
+        assert_eq!(vm.hash_acc, want);
+        assert_eq!(Vm::gas_cost(Opcode::HashAbsorb), 10);
+        assert_eq!(Vm::gas_cost(Opcode::HashInit), 1);
+        assert_eq!(Vm::gas_cost(Opcode::HashSqueeze), 1);
     }
 
     /// `VerifyMerkle` pushes the original step and one expansion row per word of

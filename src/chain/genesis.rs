@@ -6,23 +6,44 @@ use crate::core::chain_config::Network;
 use crate::core::transaction::Transaction;
 use serde::{Deserialize, Serialize};
 
-pub const BLOCK_REWARD: u64 = 50;
+pub(crate) const BLOCK_REWARD: u64 = 50;
 
-pub const BASE_FEE: u64 = 1;
+pub(crate) const BASE_FEE: u64 = 1;
 
-pub const GENESIS_ALLOCATION: u64 = 1_000_000_000;
+pub(crate) const GENESIS_ALLOCATION: u64 = 1_000_000_000;
 
-pub const GENESIS_TIMESTAMP: u128 = 0;
+pub(crate) const GENESIS_TIMESTAMP: u128 = 0;
 
 /// Minimum per-header difficulty (leading zero bits) of a mainnet
 /// bridge-enabled `PoW` domain. 2^64 hashes per header is out of reach
 /// for a self-mined forgery; the cumulative minimum scales with the
 /// confirmation depth.
-///
-/// Convenience: pub so the bridge finality side can read the same
-/// mainnet floor the genesis parameters in this file are built with.
-pub const MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS: u32 = 64;
+pub(crate) const MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS: u32 = 64;
 
+/// Minimum per-header difficulty (leading zero bits) of the public testnet's
+/// `PoW` echo domain while its bridge is off.
+///
+/// The domain exists to echo the hub's checkpoints, and an echo counts for
+/// eight checkpoints (120 seconds): a producer has to mine the target header
+/// and its six confirmations well inside that. Seven headers at this floor
+/// are about 7.3 million hashes, seconds of one core. The floor protects no
+/// value: a bridge-enabled testnet `PoW` domain keeps the mainnet floor, and
+/// an echo raises a grade but never decides finality.
+const TESTNET_ECHO_POW_MIN_DIFFICULTY_BITS: u32 = 20;
+
+/// The difficulty floor genesis registers for a `PoW` domain on `chain_id`;
+/// `None` keeps the default of a local chain.
+fn pow_difficulty_floor(chain_id: u64, bridge_enabled: bool) -> Option<u32> {
+    match Network::from_chain_id(chain_id) {
+        Some(Network::Mainnet) => Some(MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS),
+        Some(Network::Testnet) if bridge_enabled => Some(MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS),
+        Some(Network::Testnet) => Some(TESTNET_ECHO_POW_MIN_DIFFICULTY_BITS),
+        _ => None,
+    }
+}
+
+/// This type is exposed for the callers of `GenesisConfig::bootstrap_domains`.
+///
 /// The domain configuration bootstrapped at genesis.
 /// Serialisation-safe (serde); it starts with placeholder addresses and the
 /// launch ceremony replaces them.
@@ -43,15 +64,126 @@ pub struct BootstrapDomainConfig {
     /// The launch ceremony replaces them with real institutional addresses.
     #[serde(default)]
     pub poa_authorities: Vec<String>,
-    /// The validator addresses of a BFT domain (only for a BFT domain). The
-    /// ceremony names them; their set hash becomes the domain's registered
-    /// validator set, so the domain's quorum proofs verify from genesis. An
+    /// The validator addresses of a BFT domain (only for a BFT domain). An
     /// empty list leaves the set unregistered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bft_validators: Vec<String>,
+    /// The public keys of the `PoA` authorities (hex, Ed25519 then
+    /// ML-DSA-87), one for each address in `poa_authorities`. The domain
+    /// registers the set hash over these keys, the one a composite authority
+    /// proof (`FinalityProof::PoAPq`) is checked against. A public network
+    /// takes no other `PoA` proof, so its genesis refuses a set without keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poa_authority_keys: Vec<String>,
+    /// The key records of the BFT validators, one for each address in
+    /// `bft_validators`. The domain registers the snapshot hash of these
+    /// entries, the one its certificates name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bft_validator_keys: Vec<crate::domain::quorum_keys::DomainValidatorRecord>,
 }
 
 impl BootstrapDomainConfig {
+    const fn empty() -> Self {
+        Self {
+            id: 0,
+            kind: String::new(),
+            finality_adapter: String::new(),
+            bridge_enabled: false,
+            min_confirmations: 0,
+            poa_authorities: Vec::new(),
+            bft_validators: Vec::new(),
+            poa_authority_keys: Vec::new(),
+            bft_validator_keys: Vec::new(),
+        }
+    }
+
+    /// The set hash this entry registers for `domain`, whose authorities are
+    /// `poa_authorities` (its own list, or the genesis-wide one). `None` for
+    /// an entry that names no set.
+    ///
+    /// Each kind registers exactly the value its finality adapter compares a
+    /// proof with. An entry that names addresses without keys registers the
+    /// address-only commitment, which only a local chain's classical proof
+    /// can meet.
+    fn registered_set_hash(
+        &self,
+        domain: &crate::domain::ConsensusDomain,
+        poa_authorities: &[String],
+    ) -> Result<Option<[u8; 32]>, String> {
+        use crate::domain::quorum_keys::{bft_validator_set_hash, poa_authority_keys};
+        let named: &[String] = match domain.kind {
+            crate::domain::ConsensusKind::PoA => poa_authorities,
+            crate::domain::ConsensusKind::Bft => &self.bft_validators,
+            _ => return Ok(None),
+        };
+        let kind = match domain.kind {
+            crate::domain::ConsensusKind::Bft => "BFT",
+            _ => "PoA",
+        };
+        let mut addresses = std::collections::BTreeSet::new();
+        for authority in named {
+            let address = Address::from_hex(authority).map_err(|e| {
+                format!(
+                    "Invalid {kind} authority '{authority}' in bootstrap domain {}: {e}",
+                    self.id
+                )
+            })?;
+            addresses.insert(address);
+        }
+        let same_members = |keyed: std::collections::BTreeSet<Address>| {
+            if keyed == addresses {
+                Ok(())
+            } else {
+                Err(format!(
+                    "bootstrap domain {} names one {kind} set by address and another by key",
+                    self.id
+                ))
+            }
+        };
+        if domain.kind == crate::domain::ConsensusKind::PoA && !self.poa_authority_keys.is_empty() {
+            let keys = poa_authority_keys(&self.poa_authority_keys)
+                .map_err(|e| format!("bootstrap domain {}: {e}", self.id))?;
+            same_members(keys.iter().map(|key| key.authority).collect())?;
+            return crate::domain::finality_adapter::poa_pq_authority_set_hash(domain, &keys)
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
+        if domain.kind == crate::domain::ConsensusKind::Bft && !self.bft_validator_keys.is_empty() {
+            let entries = self
+                .bft_validator_keys
+                .iter()
+                .map(crate::domain::quorum_keys::DomainValidatorRecord::entry)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("bootstrap domain {}: {e}", self.id))?;
+            same_members(entries.iter().map(|entry| entry.address).collect())?;
+            return bft_validator_set_hash(&entries)
+                .map(Some)
+                .map_err(|e| format!("bootstrap domain {}: {e}", self.id));
+        }
+        if addresses.is_empty() {
+            return Ok(None);
+        }
+        let entries: Vec<ValidatorEntry> = addresses
+            .into_iter()
+            .map(|address| ValidatorEntry {
+                address,
+                stake: 1,
+                bls_public_key: Vec::new(),
+                pop_signature: Vec::new(),
+                lane_key: Vec::new(),
+            })
+            .collect();
+        if domain.kind == crate::domain::ConsensusKind::Bft {
+            return bft_validator_set_hash(&entries).map(Some);
+        }
+        Ok(Some(crate::domain::validator_set_commitment(
+            b"bootstrap_validator_set_hash",
+            self.id,
+            &crate::domain::RootScheme::Sha3_256,
+            ValidatorSetSnapshot::compute_hash(&entries).as_bytes(),
+        )))
+    }
+
     /// The four-domain bootstrap list for mainnet (`PoW`, `PoS`, BFT and `PoA`
     /// placeholders).
     ///
@@ -65,7 +197,7 @@ impl BootstrapDomainConfig {
     /// letting the proof name its own validator set, would let anyone
     /// finalize a commitment and mint against it.
     #[must_use]
-    pub fn mainnet_defaults() -> Vec<Self> {
+    pub(crate) fn mainnet_defaults() -> Vec<Self> {
         vec![
             Self {
                 id: 1,
@@ -73,8 +205,7 @@ impl BootstrapDomainConfig {
                 finality_adapter: "pow-header-chain-v1".to_string(),
                 bridge_enabled: true,
                 min_confirmations: 6,
-                poa_authorities: vec![],
-                bft_validators: vec![],
+                ..Self::empty()
             },
             Self {
                 id: 2,
@@ -82,8 +213,7 @@ impl BootstrapDomainConfig {
                 finality_adapter: "pos-qc-finality".to_string(),
                 bridge_enabled: true,
                 min_confirmations: 1,
-                poa_authorities: vec![],
-                bft_validators: vec![],
+                ..Self::empty()
             },
             Self {
                 id: 3,
@@ -91,12 +221,11 @@ impl BootstrapDomainConfig {
                 finality_adapter: "bft-quorum-commit".to_string(),
                 bridge_enabled: true,
                 min_confirmations: 1,
-                poa_authorities: vec![],
-                bft_validators: vec![],
+                ..Self::empty()
             },
-            // PoA domain: placeholder authority adresleri (politika:
-            // Start with a placeholder; the launch ceremony turns these into
-            // real addresses.
+            // PoA domain: placeholder authority addresses (policy:
+            // start with a placeholder; the launch ceremony turns these into
+            // real addresses).
             Self {
                 id: 4,
                 kind: "poa".to_string(),
@@ -111,7 +240,7 @@ impl BootstrapDomainConfig {
                     "0x0000000000000000000000000000000000000000000000000000000000000AA3"
                         .to_string(),
                 ],
-                bft_validators: vec![],
+                ..Self::empty()
             },
         ]
     }
@@ -132,6 +261,11 @@ impl BootstrapDomainConfig {
         for domain in &mut domains {
             domain.poa_authorities.clear();
             domain.bft_validators.clear();
+            // The testnet PoW domain echoes and carries no value, so its own
+            // producer can meet its floor (`pow_difficulty_floor`).
+            if domain.kind == "pow" {
+                domain.bridge_enabled = false;
+            }
         }
         domains
     }
@@ -149,6 +283,10 @@ pub struct GenesisWorkMember {
     pub lane_key: String,
     /// The head of the member's HCLE chain, hex (32 bytes).
     pub hcle_commitment: String,
+    /// The member's standby key, hex: a BUDL-2 key of the other hash family
+    /// that takes over if LMS falls. Required on testnet and mainnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby_key: Option<String>,
 }
 
 impl GenesisWorkMember {
@@ -188,6 +326,41 @@ impl GenesisWorkMember {
         })?;
         Ok((key, head))
     }
+
+    /// The decoded standby key, if the member names one.
+    ///
+    /// # Errors
+    ///
+    /// A key that is not hex, does not decode or is not a BUDL-2 key.
+    fn decode_standby(&self) -> Result<Option<crate::consensus::ldf::sig::LaneKey>, String> {
+        decode_standby_key(
+            self.standby_key.as_deref(),
+            crate::consensus::ldf::sig::Lane::A,
+            &format!("work member {}", self.address),
+        )
+    }
+}
+
+/// Decode a standby key: hex of a lane key of `lane`, the other hash family
+/// of the member's own lane.
+fn decode_standby_key(
+    hex_key: Option<&str>,
+    lane: crate::consensus::ldf::sig::Lane,
+    who: &str,
+) -> Result<Option<crate::consensus::ldf::sig::LaneKey>, String> {
+    let Some(hex_key) = hex_key else {
+        return Ok(None);
+    };
+    let raw = hex::decode(hex_key.trim().trim_start_matches("0x"))
+        .map_err(|_| format!("the standby key of {who} is not hex"))?;
+    let key = crate::consensus::ldf::sig::LaneKey::from_bytes(&raw)
+        .map_err(|e| format!("the standby key of {who} does not decode: {e:?}"))?;
+    if key.lane() != lane {
+        return Err(format!(
+            "the standby key of {who} is of its own hash family; a standby is of the other"
+        ));
+    }
+    Ok(Some(key))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +371,26 @@ pub struct GenesisConsensusKeys {
     /// record genesis seats for it carries this key as its peer id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_key: Option<[u8; 32]>,
+    /// The validator's lane A standby key, hex: an LMS key of the other
+    /// hash family that takes over if BUDL-2 falls. Required on testnet and
+    /// mainnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_standby_key: Option<String>,
+}
+
+impl GenesisConsensusKeys {
+    /// The decoded lane A standby key, if the validator names one.
+    ///
+    /// # Errors
+    ///
+    /// A key that is not hex, does not decode or is not an LMS key.
+    fn decode_standby(&self) -> Result<Option<crate::consensus::ldf::sig::LaneKey>, String> {
+        decode_standby_key(
+            self.lane_standby_key.as_deref(),
+            crate::consensus::ldf::sig::Lane::B,
+            &format!("validator {}", self.validator),
+        )
+    }
 }
 
 /// The validation reward pool as a genesis parameter, written
@@ -215,7 +408,6 @@ pub struct GenesisConsensusKeys {
 /// recorded genesis parameter rather than a property of the binary that
 /// happened to build the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-/// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 pub struct GenesisRewardPool {
     /// Whether this chain pays validation rewards from a pre-funded pool.
     pub enabled: bool,
@@ -230,7 +422,6 @@ impl GenesisRewardPool {
 
     /// The flag, off.
     #[must_use]
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
     pub const fn disabled() -> Self {
         Self { enabled: false }
     }
@@ -291,8 +482,8 @@ pub struct GenesisConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work_lane: Vec<GenesisWorkMember>,
 
-    /// Bootstrap domain listesi. Her domain genesis'te otomatik
-    /// Registered when storage is empty, which means a new chain. The four
+    /// The bootstrap domain list. Every domain on it is registered
+    /// automatically at genesis, when storage is empty, which means a new chain. The four
     /// domains `PoW`, `PoS`, BFT and `PoA` are the mainnet default. The default is
     /// empty, for devnet and testnet backward compatibility.
     #[serde(default)]
@@ -349,10 +540,39 @@ pub struct GenesisConfig {
     /// The per-byte deposit, in attoBUD, a UEL transaction pays into the
     /// storage deposit vault for the namespace bytes it adds and is refunded
     /// for the bytes it deletes. `0` (the default) leaves state growth
-    /// unpriced and the execution root unchanged.
+    /// unpriced and the execution root unchanged; a public network's genesis
+    /// has to price it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub uel_storage_deposit_attos_per_byte: u64,
+
+    /// The heir: the external ledger whose anchors witness a silent lane
+    /// and order one-lane checkpoints. Required on testnet and mainnet;
+    /// `None` on a development chain, whose leak runs unwitnessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heir: Option<crate::consensus::ldf::heir::HeirConfig>,
+
+    /// The heights at which Ed25519 is deprecated and disabled. Required on
+    /// testnet and mainnet, no later than 2031-01-01 and 2036-01-01.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_cutoffs: Option<crate::consensus::ldf::heir::ProtocolCutoffs>,
+
+    /// The bounty of the first credited claim on each quantum canary, in
+    /// atoms. The genesis moves `bounty × canaries` out of the ecosystem
+    /// share into the keyless canary escrow; a claim is paid from there and
+    /// nothing is minted. A mainnet genesis refuses zero
+    /// (`BUDLUM.md`, "Canaries"): a break nobody is paid to reveal is a break
+    /// that is sold instead.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub canary_bounty_atoms: u64,
 }
+
+/// One atom for each byte a contract keeps, on the public networks. Gas prices
+/// the work of a write and not the years every node carries the row: without
+/// a deposit three BUD of gas a day grew the state by thirteen gigabytes. The
+/// deposit comes back with the byte.
+const UEL_STORAGE_DEPOSIT_ATTOS_PER_BYTE: u64 = crate::core::account::ATTOS_PER_ATOM;
+/// The mainnet bounty of one quantum canary: 1,000 BUD.
+const MAINNET_CANARY_BOUNTY_ATOMS: u64 = 1_000 * crate::tokenomics::BUD_UNIT;
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_zero_u64(value: &u64) -> bool {
@@ -392,7 +612,10 @@ impl Default for GenesisConfig {
             bns_primary_sellers: default_bns_primary_sellers(),
             bns_reserved_labels: default_bns_reserved_labels(),
             uel_storage_deposit_attos_per_byte: 0,
+            heir: None,
+            protocol_cutoffs: None,
             work_lane: Vec::new(),
+            canary_bounty_atoms: 0,
         }
     }
 }
@@ -415,35 +638,10 @@ impl GenesisConfig {
         }
     }
 
+    /// This builder is exposed for the aggregation devnet test (`tests/aggregation/agg_devnet.rs`).
     #[must_use]
     pub fn with_allocation(mut self, address: Address, amount: u64) -> Self {
         self.allocations.push((address, amount));
-        self
-    }
-
-    /// Enable $BUD tokenomics for this genesis: the $BUD distribution
-    /// Accounts are seeded and the burn-reserve address + team vesting are
-    /// Configured on the resulting state. Uses reserved tokenomics addresses.
-    /// Default genesis is unchanged unless this is explicitly called.
-    #[must_use]
-    pub fn with_bud_tokenomics(mut self) -> Self {
-        self.bud_tokenomics = Some(crate::tokenomics::TokenomicsParams::default());
-        self
-    }
-
-    /// Enable $BUD tokenomics with explicit parameters.
-    #[must_use]
-    pub const fn with_bud_tokenomics_params(
-        mut self,
-        params: crate::tokenomics::TokenomicsParams,
-    ) -> Self {
-        self.bud_tokenomics = Some(params);
-        self
-    }
-
-    #[must_use]
-    pub fn with_validator(mut self, address: Address) -> Self {
-        self.validators.push(address);
         self
     }
 
@@ -485,20 +683,18 @@ impl GenesisConfig {
                 );
                 domain.bridge_enabled = cfg.bridge_enabled;
 
-                // The default PoW floor (8 bits, about 1.5k hashes
-                // for six headers) lets anyone mine a "finalized" header
-                // chain for a bridge-enabled domain. On mainnet and the public
-                // testnet the floor is raised to a work level that is not
-                // self-mineable.
-                if domain.bridge_enabled
-                    && (self.chain_id == Network::Mainnet.chain_id().value()
-                        || self.chain_id == Network::Testnet.chain_id().value())
-                {
-                    if let Some(params) = domain.pow_parameters.as_mut() {
-                        params.min_difficulty_bits = MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS;
-                        params.min_cumulative_work = u128::from(cfg.min_confirmations.max(1))
-                            .saturating_mul(1u128 << MAINNET_BRIDGE_POW_MIN_DIFFICULTY_BITS);
-                    }
+                // The default PoW floor (8 bits, about 1.5k hashes for six
+                // headers) lets anyone mine a "finalized" header chain. A
+                // public network raises it: to a work level that is not
+                // self-mineable where the domain carries value, and to one
+                // its own echo producer can meet where it does not.
+                if let (Some(params), Some(bits)) = (
+                    domain.pow_parameters.as_mut(),
+                    pow_difficulty_floor(self.chain_id, cfg.bridge_enabled),
+                ) {
+                    params.min_difficulty_bits = bits;
+                    params.min_cumulative_work =
+                        u128::from(cfg.min_confirmations.max(1)).saturating_mul(1u128 << bits);
                 }
 
                 let poa_authorities: Vec<String> =
@@ -513,41 +709,8 @@ impl GenesisConfig {
                     } else {
                         cfg.poa_authorities.clone()
                     };
-                let named_set: &[String] = match domain.kind {
-                    crate::domain::ConsensusKind::PoA => &poa_authorities,
-                    crate::domain::ConsensusKind::Bft => &cfg.bft_validators,
-                    _ => &[],
-                };
-                if !named_set.is_empty() {
-                    let mut entries = Vec::with_capacity(named_set.len());
-                    for authority in named_set {
-                        let address = Address::from_hex(authority).map_err(|e| {
-                            format!(
-                                "Invalid {} authority '{}' in bootstrap domain {}: {}",
-                                if domain.kind == crate::domain::ConsensusKind::Bft {
-                                    "BFT"
-                                } else {
-                                    "PoA"
-                                },
-                                authority,
-                                cfg.id,
-                                e
-                            )
-                        })?;
-                        entries.push(ValidatorEntry {
-                            address,
-                            stake: 1,
-                            bls_public_key: Vec::new(),
-                            pop_signature: Vec::new(),
-                            lane_key: Vec::new(),
-                        });
-                    }
-                    domain.validator_set_hash = crate::domain::validator_set_commitment(
-                        b"bootstrap_validator_set_hash",
-                        cfg.id,
-                        &crate::domain::RootScheme::Sha3_256,
-                        ValidatorSetSnapshot::compute_hash(&entries).as_bytes(),
-                    );
+                if let Some(set_hash) = cfg.registered_set_hash(&domain, &poa_authorities)? {
+                    domain.validator_set_hash = set_hash;
                 }
 
                 Ok(domain)
@@ -565,10 +728,7 @@ impl GenesisConfig {
     /// # Errors
     ///
     /// Names the total that would be minted and the supply it exceeds.
-    ///
-    /// Convenience: pub so ceremony tooling can run the whole-issuance
-    /// check on its own; in-tree `validate_consensus_ceremony` calls it.
-    pub fn validate_total_issuance(&self) -> Result<(), String> {
+    pub(crate) fn validate_total_issuance(&self) -> Result<(), String> {
         let allocations: u128 = self.allocations.iter().map(|(_, a)| u128::from(*a)).sum();
         let distribution = self
             .bud_tokenomics
@@ -580,7 +740,8 @@ impl GenesisConfig {
         let stake = u128::from(self.genesis_stake_total());
         let total = match &self.bud_tokenomics {
             Some(params) => {
-                let pool = u128::from(self.genesis_reward_pool());
+                let pool = u128::from(self.genesis_reward_pool())
+                    + u128::from(self.genesis_canary_escrow());
                 if stake + pool > u128::from(params.ecosystem) {
                     return Err(format!(
                         "Genesis validator stake {stake} and reward pool {pool} exceed the ecosystem share {} they are drawn from",
@@ -690,12 +851,10 @@ impl GenesisConfig {
     /// schedule yet, and a flag with no schedule would fund
     /// nothing while telling operators the pool is live. Refusing names the
     /// owner instead of failing later as an empty epoch payout.
-    /// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
-    /// # Errors
     ///
     /// Returns an error when the genesis enables the reward pool on a chain that has no
     /// reward-pool schedule in the binary.
-    pub fn validate_reward_pool_flag(&self) -> Result<(), String> {
+    pub(crate) fn validate_reward_pool_flag(&self) -> Result<(), String> {
         let Some(flag) = self.reward_pool else {
             return Ok(());
         };
@@ -756,6 +915,22 @@ impl GenesisConfig {
     ///
     /// Returns an error if the operation fails.
     pub fn validate_consensus_ceremony(&self, network: Network) -> Result<(), String> {
+        if network == Network::Mainnet && self.canary_bounty_atoms == 0 {
+            return Err(
+                "mainnet genesis sets no quantum canary bounty; a zero bounty is refused".into(),
+            );
+        }
+        if self.canary_bounty_atoms > 0 && self.bud_tokenomics.is_none() {
+            return Err(
+                "a canary bounty is drawn from the ecosystem share; this genesis has none".into(),
+            );
+        }
+        if network != Network::Devnet && self.uel_storage_deposit_attos_per_byte == 0 {
+            return Err(
+                "a public network prices contract storage: uel_storage_deposit_attos_per_byte is 0"
+                    .into(),
+            );
+        }
         self.validate_aggregation()?;
         self.bud_params()
             .validate()
@@ -859,6 +1034,7 @@ impl GenesisConfig {
         }
         // The testnet is the mainnet rehearsal: the same validator ceremony.
         if matches!(network, Network::Mainnet | Network::Testnet) {
+            self.validate_heir_and_cutoffs(network)?;
             if self.bud.is_none() {
                 return Err(format!(
                     "{network} genesis names no `bud` storage set; a public network reads every \
@@ -899,7 +1075,7 @@ impl GenesisConfig {
         let refused = |lane: &str, e: LaneError| -> String {
             match e {
                 LaneError::TestKey(id) => format!(
-                    "{lane} member {} needs a production key at the {network} launch (lane A: BUDL row L5; lane B: LMS height 10 or 15)",
+                    "{lane} member {} needs a production key at the {network} launch (lane A: BUDL row L5 W8; lane B: LMS W8 height 20)",
                     Address(id)
                 ),
                 LaneError::TooFew { have, need, .. } => format!(
@@ -911,6 +1087,14 @@ impl GenesisConfig {
                 ),
                 other => format!("{lane} member refused: {other:?}"),
             }
+        };
+        // A public network seats only the rows its role takes: BUDL-2 L5 W8
+        // on lane A, LMS W8 on lane B, never a test row or one the registry
+        // keeps reserved.
+        use crate::crypto::mainnet_policy::{check_mainnet_scheme, MainnetKeyRole};
+        let registry = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        let check_scheme = |role: MainnetKeyRole, key: &LaneKey| {
+            check_mainnet_scheme(&registry, role, key.scheme_id())
         };
         let mut lane_a = LaneSet::new(Lane::A);
         let mut lane_a_keys = std::collections::BTreeSet::new();
@@ -924,6 +1108,19 @@ impl GenesisConfig {
                     keys.validator
                 ));
             }
+            check_scheme(MainnetKeyRole::LaneAPrimary, &key)
+                .map_err(|v| format!("validator {} lane A key: {v}", keys.validator))?;
+            let standby = keys.decode_standby()?.ok_or_else(|| {
+                format!(
+                    "validator {} names no lane A standby key; the {network} launch needs one",
+                    keys.validator
+                )
+            })?;
+            check_scheme(MainnetKeyRole::LaneASpare, &standby)
+                .map_err(|v| format!("validator {} standby key: {v}", keys.validator))?;
+            if !standby.is_production() {
+                return Err(refused("lane A", LaneError::TestKey(keys.validator.0)));
+            }
             if !lane_a_keys.insert(key.digest()) {
                 return Err(format!(
                     "validator {} or its lane A key appears twice",
@@ -936,6 +1133,8 @@ impl GenesisConfig {
                     weight,
                     key,
                     export_key: Vec::new(),
+                    next: None,
+                    standby: Some(standby),
                 })
                 .map_err(|e| refused("lane A", e))?;
         }
@@ -948,6 +1147,19 @@ impl GenesisConfig {
         let mut lane_b_keys = std::collections::BTreeSet::new();
         for member in &self.work_lane {
             let (key, _) = member.decode()?;
+            check_scheme(MainnetKeyRole::LaneBPrimary, &key)
+                .map_err(|v| format!("work member {} lane B key: {v}", member.address))?;
+            let standby = member.decode_standby()?.ok_or_else(|| {
+                format!(
+                    "work member {} names no standby key; the {network} launch needs one",
+                    member.address
+                )
+            })?;
+            check_scheme(MainnetKeyRole::LaneBSpare, &standby)
+                .map_err(|v| format!("work member {} standby key: {v}", member.address))?;
+            if !standby.is_production() {
+                return Err(refused("lane B", LaneError::TestKey(member.address.0)));
+            }
             if validators.contains(&member.address) {
                 return Err(refused("lane B", LaneError::NotDisjoint(member.address.0)));
             }
@@ -963,6 +1175,8 @@ impl GenesisConfig {
                     weight,
                     key,
                     export_key: Vec::new(),
+                    next: None,
+                    standby: Some(standby),
                 })
                 .map_err(|e| refused("lane B", e))?;
         }
@@ -970,6 +1184,8 @@ impl GenesisConfig {
             .check_network(MIN_LANE_VALIDATORS)
             .map_err(|e| refused("lane B work", e))?;
         check_disjoint(&lane_a, &lane_b).map_err(|e| refused("lane B", e))?;
+        self.refuse_shared_signers(&[&lane_a, &lane_b])
+            .map_err(|e| format!("{network} genesis: {e}"))?;
         let bond = u128::from(self.validator_stake());
         let floor = crate::consensus::ldf::lanes::work_bond_floor(self.chain_id);
         if bond < floor {
@@ -980,13 +1196,86 @@ impl GenesisConfig {
         Ok(())
     }
 
+    /// One signer is one member. A spare of two members, or one tree under
+    /// two eras, would be signed with by both from the day the spares take
+    /// over, and a leaf that signs twice gives the key away. A BFT echo
+    /// domain counts votes by the same kind of key, so its validators bring
+    /// keys of their own as well. The transactions that register a key later
+    /// hold the same rule.
+    fn refuse_shared_signers(
+        &self,
+        lanes: &[&crate::consensus::ldf::lanes::LaneSet],
+    ) -> Result<(), String> {
+        let mut signers: Vec<(crate::consensus::ldf::sig::LaneKey, Address)> = lanes
+            .iter()
+            .flat_map(|lane| lane.members.values())
+            .flat_map(|member| member.keys().map(|key| (key.clone(), Address(member.id))))
+            .collect();
+        for record in self
+            .bootstrap_domains
+            .iter()
+            .flat_map(|domain| &domain.bft_validator_keys)
+        {
+            let entry = record.entry()?;
+            let key = crate::consensus::ldf::sig::LaneKey::from_bytes(&entry.lane_key)
+                .map_err(|e| format!("BFT validator {}: {e:?}", entry.address))?;
+            signers.push((key, entry.address));
+        }
+        for (at, (key, holder)) in signers.iter().enumerate() {
+            let earlier = signers.iter().take(at);
+            if let Some((_, first)) = earlier.rev().find(|(other, _)| other.same_signer(key)) {
+                return Err(format!("{first} and {holder} name one signing key"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The heir and the Ed25519 cutoffs a public network must name.
+    fn validate_heir_and_cutoffs(&self, network: Network) -> Result<(), String> {
+        let heir = self.heir.as_ref().ok_or_else(|| {
+            format!("{network} genesis names no heir; a lane melts only by a witnessed leak")
+        })?;
+        heir.validate(network)
+            .map_err(|e| format!("{network} genesis heir: {e}"))?;
+        for &domain in &heir.heir_order {
+            if !self.bootstrap_domains.iter().any(|d| d.id == domain) {
+                return Err(format!(
+                    "{network} genesis heir domain {domain} is not seeded by the genesis"
+                ));
+            }
+        }
+        let cutoffs = self
+            .protocol_cutoffs
+            .ok_or_else(|| format!("{network} genesis names no Ed25519 cutoff heights"))?;
+        cutoffs
+            .validate(self.timestamp, self.ldf_params().slot_secs)
+            .map_err(|e| format!("{network} genesis cutoffs: {e}"))
+    }
+
     /// The launch echo domains: a `PoW` domain, a BFT domain with at least
     /// four validators and a `PoA` domain with at least four authorities
-    /// (3f+1 each), every set unique.
+    /// (3f+1 each), every set unique and every member named with its keys.
+    ///
+    /// The keys are what makes the domain work: the hub takes only the
+    /// post-quantum proof forms on a public network, and those are checked
+    /// against a set hash over the keys. A set of bare addresses registers a
+    /// domain that can never finalize a block, so no echo would ever raise a
+    /// grade and every exit that waits for one would stay closed.
     fn validate_launch_domains(&self, network: Network) -> Result<(), String> {
         const MIN_DOMAIN_SET: usize = 4;
         if !self.bootstrap_domains.iter().any(|d| d.kind == "pow") {
             return Err(format!("{network} genesis requires a PoW echo domain"));
+        }
+        // Only a genesis-seeded id echoes (`is_genesis_echo_domain`): an echo
+        // domain at any other id would never raise a grade.
+        if let Some(domain) = self.bootstrap_domains.iter().find(|d| {
+            matches!(d.kind.as_str(), "pow" | "bft" | "poa")
+                && !crate::settlement::hub_echo::is_genesis_echo_domain(d.id)
+        }) {
+            return Err(format!(
+                "{network} echo domain {} ({}) is not at an id only genesis seeds (1 to 7)",
+                domain.id, domain.kind
+            ));
         }
         let unique = |set: &[String], what: &str, id: u32| -> Result<usize, String> {
             let mut seen = std::collections::BTreeSet::new();
@@ -1013,6 +1302,25 @@ impl GenesisConfig {
                 bft.id
             ));
         }
+        let most = *crate::domain::quorum_keys::VALIDATOR_SET_SIZES.end();
+        if bft_count > most {
+            return Err(format!(
+                "{network} BFT domain {} names {bft_count} validators; a proof of more than {most} does not fit a transaction",
+                bft.id
+            ));
+        }
+        if bft.bft_validator_keys.len() != bft_count {
+            return Err(format!(
+                "{network} BFT domain {} names {bft_count} validators and {} key records; every validator needs one",
+                bft.id,
+                bft.bft_validator_keys.len()
+            ));
+        }
+        for record in &bft.bft_validator_keys {
+            record
+                .verified_entry(self.chain_id, true)
+                .map_err(|e| format!("{network} domain {}: {e}", bft.id))?;
+        }
         let poa = self
             .bootstrap_domains
             .iter()
@@ -1030,7 +1338,22 @@ impl GenesisConfig {
                 poa.id
             ));
         }
-        Ok(())
+        let most = *crate::domain::quorum_keys::AUTHORITY_SET_SIZES.end();
+        if poa_count > most {
+            return Err(format!(
+                "{network} PoA domain {} names {poa_count} authorities; a proof of more than {most} does not fit a transaction",
+                poa.id
+            ));
+        }
+        if poa.poa_authority_keys.len() != poa_count {
+            return Err(format!(
+                "{network} PoA domain {} names {poa_count} authorities and {} authority keys; every authority needs one",
+                poa.id,
+                poa.poa_authority_keys.len()
+            ));
+        }
+        // The seeded sets are the ones the keys derive.
+        self.bootstrap_consensus_domains().map(|_| ())
     }
 
     fn validate_mainnet_pow_parameters(&self) -> Result<(), String> {
@@ -1123,7 +1446,7 @@ impl GenesisConfig {
             nonce: 0,
             producer: None,
             signature: None,
-            producer_public_key: Vec::new(),
+            seal: Vec::new(),
             chain_id: self.chain_id,
             slashing_evidence: None,
             slashing_reports: None,
@@ -1137,6 +1460,7 @@ impl GenesisConfig {
             validator_set_hash,
             shards_root: None,
             witness_root: None,
+            annex_root: None,
             seat_participation: None,
             proposal_commit: [0; 32],
             parent_lock_hash: [0; 32],
@@ -1184,6 +1508,19 @@ impl GenesisConfig {
             if let Err(e) = crate::consensus::ldf::params::LdfParams::declare(self.chain_id, params)
             {
                 tracing::warn!("genesis LDF parameters not declared: {e}");
+            }
+        }
+        // The heir and the cutoffs: refused by `validate_consensus_ceremony`
+        // when they cannot stand; declared here so every path that applies a
+        // block of this chain reads them.
+        if let Some(heir) = &self.heir {
+            if let Err(e) = crate::consensus::ldf::heir::declare_heir(self.chain_id, heir) {
+                tracing::warn!("genesis heir not declared: {e}");
+            }
+        }
+        if let Some(cutoffs) = &self.protocol_cutoffs {
+            if let Err(e) = crate::consensus::ldf::heir::declare_cutoffs(self.chain_id, cutoffs) {
+                tracing::warn!("genesis protocol cutoffs not declared: {e}");
             }
         }
         state.base_fee = self.base_fee;
@@ -1247,6 +1584,26 @@ impl GenesisConfig {
                         }
                     }
                 }
+            }
+        }
+
+        // The lane A standby keys of the keyed validators (an LMS key each,
+        // the other hash family of lane A).
+        for keys in &self.validator_consensus_keys {
+            if !self.validators.contains(&keys.validator)
+                || keys
+                    .registration
+                    .validate(keys.validator, self.chain_id)
+                    .is_err()
+            {
+                continue;
+            }
+            if let Ok(Some(standby)) = keys.decode_standby() {
+                state
+                    .settlement
+                    .ldf
+                    .lane_a_standby
+                    .insert(keys.validator.0, standby);
             }
         }
 
@@ -1315,7 +1672,7 @@ impl GenesisConfig {
                 // disjointness, is refused by `validate_consensus_ceremony`;
                 // an unchecked configuration simply leaves it out.
                 if let Ok((key, head)) = member.decode() {
-                    let _ = state.settlement.work_lane.register(
+                    let seated = state.settlement.work_lane.register(
                         member.address.0,
                         bond,
                         key,
@@ -1323,6 +1680,16 @@ impl GenesisConfig {
                         0,
                         &lane_a,
                     );
+                    if let (Ok(_), Ok(Some(standby))) = (seated, member.decode_standby()) {
+                        if let Some(m) = state
+                            .settlement
+                            .work_lane
+                            .members
+                            .get_mut(&member.address.0)
+                        {
+                            m.standby = Some(standby);
+                        }
+                    }
                 }
             }
             let params = crate::consensus::ldf::params::LdfParams::for_chain(self.chain_id);
@@ -1373,6 +1740,22 @@ impl GenesisConfig {
                             &crate::tokenomics::reward_pool::reward_pool_account(),
                             pool,
                         );
+                    }
+                    // The canary escrow also comes out of the ecosystem
+                    // share; a credited claim is paid from it.
+                    let escrow = self.genesis_canary_escrow();
+                    if escrow > 0 {
+                        let ecosystem = state.get_or_create(&addrs.ecosystem);
+                        ecosystem.balance = ecosystem.balance.saturating_sub(escrow);
+                        state.mark_dirty(&addrs.ecosystem);
+                        state.add_balance(
+                            &crate::security::quantum_canary::canary_escrow_address(),
+                            escrow,
+                        );
+                        state
+                            .settlement
+                            .quantum
+                            .set_bounty_atoms(self.canary_bounty_atoms);
                     }
                     state.burn_reserve_address = Some(addrs.burn_reserve);
                     state.team_vesting = Some((addrs.team, params.team_vesting(0)));
@@ -1449,6 +1832,13 @@ impl GenesisConfig {
 
     /// The validation reward pool the profile funds at genesis; 0 without one
     /// or with an invalid schedule.
+    /// The balance the genesis moves into the canary escrow: one bounty per
+    /// canary of the set.
+    fn genesis_canary_escrow(&self) -> u64 {
+        let canaries = crate::security::quantum_canary::CanaryId::ALL.len() as u64;
+        self.canary_bounty_atoms.saturating_mul(canaries)
+    }
+
     fn genesis_reward_pool(&self) -> u64 {
         if !self.reward_pool_enabled() {
             return 0;
@@ -1552,6 +1942,8 @@ fn network_bud_params(network: Network) -> crate::bud::params::BudParams {
 /// - Block reward: 50 BUD
 /// - Validator APY: 5%
 /// - Metabolic burn: 1% of tx fees
+///
+/// This template is exposed for `examples/print_genesis_hash.rs`.
 #[must_use]
 pub fn mainnet_genesis() -> GenesisConfig {
     let tokenomics = mainnet_tokenomics();
@@ -1560,9 +1952,8 @@ pub fn mainnet_genesis() -> GenesisConfig {
 
 /// The mainnet economic parameters: the 100M fixed-supply distribution, the
 /// burns, the team schedule and the reward settings on the mainnet calendar.
-/// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 #[must_use]
-pub const fn mainnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
+const fn mainnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
     use crate::core::chain_config::FIXED_POINT_SCALE;
     use crate::tokenomics::bud;
 
@@ -1636,8 +2027,16 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
         bud: Some(network_bud_params(Network::Mainnet)),
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
-        uel_storage_deposit_attos_per_byte: 0,
+        uel_storage_deposit_attos_per_byte: UEL_STORAGE_DEPOSIT_ATTOS_PER_BYTE,
         work_lane: Vec::new(),
+        // The ceremony writes the anchor log's address and recomputes the
+        // cutoffs from the launch timestamp.
+        heir: crate::consensus::ldf::heir::HeirConfig::template(Network::Mainnet),
+        protocol_cutoffs: Some(crate::consensus::ldf::heir::ProtocolCutoffs::latest(
+            0,
+            crate::consensus::ldf::params::LdfParams::mainnet().slot_secs,
+        )),
+        canary_bounty_atoms: MAINNET_CANARY_BOUNTY_ATOMS,
     }
 }
 
@@ -1651,6 +2050,8 @@ fn mainnet_genesis_with(tokenomics: crate::tokenomics::TokenomicsParams) -> Gene
 /// testnet-genesis`) fills both from the operators' public records and
 /// writes the launch file. A node refuses the template itself, which has no
 /// validators.
+///
+/// This template is exposed for `examples/print_genesis_hash.rs`.
 #[must_use]
 pub fn testnet_genesis() -> GenesisConfig {
     let tokenomics = testnet_tokenomics();
@@ -1674,8 +2075,14 @@ pub fn testnet_genesis() -> GenesisConfig {
         bud: Some(network_bud_params(Network::Testnet)),
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
-        uel_storage_deposit_attos_per_byte: 0,
+        uel_storage_deposit_attos_per_byte: UEL_STORAGE_DEPOSIT_ATTOS_PER_BYTE,
         work_lane: Vec::new(),
+        heir: crate::consensus::ldf::heir::HeirConfig::template(Network::Testnet),
+        protocol_cutoffs: Some(crate::consensus::ldf::heir::ProtocolCutoffs::latest(
+            1_735_689_600_000,
+            crate::consensus::ldf::params::LdfParams::testnet().slot_secs,
+        )),
+        canary_bounty_atoms: 0,
     }
 }
 
@@ -1683,9 +2090,8 @@ pub fn testnet_genesis() -> GenesisConfig {
 /// epochs make a 150 s epoch, so 210 240 epochs are a calendar year. Testnet
 /// block emission remains disabled; the compatibility field is zero.
 /// TESTNET-DEFAULT: every economic value equals the mainnet template's.
-/// WIRING: chain surface - the block/snapshot paths that read it land with their wiring.
 #[must_use]
-pub const fn testnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
+const fn testnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
     const EPOCHS_PER_YEAR: u64 = 210_240;
     let mut params = mainnet_tokenomics();
     params.epochs_per_year = EPOCHS_PER_YEAR;
@@ -1700,6 +2106,7 @@ pub const fn testnet_tokenomics() -> crate::tokenomics::TokenomicsParams {
     params
 }
 
+/// This template is exposed for `examples/print_genesis_hash.rs`.
 #[must_use]
 pub fn devnet_genesis() -> GenesisConfig {
     GenesisConfig {
@@ -1723,7 +2130,29 @@ pub fn devnet_genesis() -> GenesisConfig {
         bns_primary_sellers: default_bns_primary_sellers(),
         bns_reserved_labels: default_bns_reserved_labels(),
         uel_storage_deposit_attos_per_byte: 0,
+        heir: None,
+        protocol_cutoffs: None,
+        canary_bounty_atoms: 0,
         work_lane: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+impl GenesisConfig {
+    /// Enable $BUD tokenomics for this genesis: the $BUD distribution
+    /// Accounts are seeded and the burn-reserve address + team vesting are
+    /// Configured on the resulting state. Uses reserved tokenomics addresses.
+    /// Default genesis is unchanged unless this is explicitly called.
+    #[must_use]
+    pub(crate) fn with_bud_tokenomics(mut self) -> Self {
+        self.bud_tokenomics = Some(crate::tokenomics::TokenomicsParams::default());
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_validator(mut self, address: Address) -> Self {
+        self.validators.push(address);
+        self
     }
 }
 
@@ -1769,6 +2198,142 @@ mod tests {
                 ];
             }
         }
+    }
+
+    #[test]
+    fn a_launch_echo_domain_must_sit_at_an_id_only_genesis_seeds() {
+        let mut config = testnet_genesis();
+        crate::chain::genesis_ceremony::fixtures::seat_echo_domains(
+            &mut config,
+            crate::chain::genesis_ceremony::fixtures::echo_domains(
+                Network::Testnet.chain_id().value(),
+            ),
+        )
+        .expect("the echo domains take their signers");
+        assert_eq!(config.validate_launch_domains(Network::Testnet), Ok(()));
+        for kind in ["pow", "bft", "poa"] {
+            let mut moved = config.clone();
+            for domain in &mut moved.bootstrap_domains {
+                if domain.kind == kind {
+                    domain.id = 9;
+                }
+            }
+            let refusal = moved
+                .validate_launch_domains(Network::Testnet)
+                .expect_err("an echo domain off the genesis ids is refused");
+            assert!(refusal.contains("only genesis seeds"), "{kind}: {refusal}");
+        }
+    }
+
+    #[test]
+    fn a_launch_genesis_that_names_its_echo_signers_without_keys_is_refused() {
+        use crate::chain::genesis_ceremony::fixtures::{self, seat_echo_domains};
+        use crate::consensus::ldf::sig::BudlRow;
+        use crate::domain::quorum_keys::generate_bft;
+        let chain = Network::Testnet.chain_id().value();
+        let mut genesis = testnet_genesis();
+        seat_echo_domains(&mut genesis, fixtures::echo_domains(chain)).expect("seats");
+        assert_eq!(genesis.validate_launch_domains(Network::Testnet), Ok(()));
+
+        for kind in ["poa", "bft"] {
+            let mut bare = genesis.clone();
+            for domain in &mut bare.bootstrap_domains {
+                if domain.kind == kind {
+                    domain.poa_authority_keys.clear();
+                    domain.bft_validator_keys.clear();
+                }
+            }
+            let refusal = bare
+                .validate_launch_domains(Network::Testnet)
+                .expect_err("a set of bare addresses can never finalize");
+            assert!(refusal.contains("needs one"), "{kind}: {refusal}");
+        }
+
+        // A set whose proof is larger than a transaction finalizes nothing.
+        for (kind, members) in [("poa", 17u8), ("bft", 49)] {
+            let mut crowded = genesis.clone();
+            for domain in &mut crowded.bootstrap_domains {
+                let set: Vec<String> = (1..=members)
+                    .map(|b| Address::from([b; 32]).to_hex())
+                    .collect();
+                match (kind, domain.kind.as_str()) {
+                    ("poa", "poa") => domain.poa_authorities = set,
+                    ("bft", "bft") => domain.bft_validators = set,
+                    _ => {}
+                }
+            }
+            let refusal = crowded
+                .validate_launch_domains(Network::Testnet)
+                .expect_err("the set is too large");
+            assert!(refusal.contains("does not fit"), "{kind}: {refusal}");
+        }
+
+        // A key record of somebody the address list does not name.
+        let mut foreign = genesis.clone();
+        for domain in &mut foreign.bootstrap_domains {
+            if domain.kind == "poa" {
+                domain.poa_authorities[0] = Address::from([0x99; 32]).to_hex();
+            }
+        }
+        assert!(foreign
+            .validate_launch_domains(Network::Testnet)
+            .expect_err("the lists disagree")
+            .contains("by address and another by key"));
+
+        // Proofs of possession made for another chain, and test lane keys.
+        let mut other_chain = fixtures::echo_domains(chain + 1);
+        assert!(seat_echo_domains(&mut testnet_genesis(), other_chain.clone()).is_err());
+        other_chain.chain_id = chain;
+        let mut replayed = testnet_genesis();
+        seat_echo_domains(&mut replayed, other_chain).expect("seats");
+        assert!(replayed
+            .validate_launch_domains(Network::Testnet)
+            .expect_err("a proof of possession for another chain")
+            .contains("proof of possession"));
+        let mut test_keys = genesis;
+        let weak = generate_bft(4, chain, BudlRow::TestFast, 0).expect("keys");
+        seat_echo_domains(&mut test_keys, weak.record).expect("seats");
+        let refusal = test_keys
+            .validate_launch_domains(Network::Testnet)
+            .expect_err("a test lane key");
+        assert!(refusal.contains("the production row"), "{refusal}");
+    }
+
+    /// A mainnet genesis refuses a zero canary bounty; the bounty it names
+    /// moves out of the ecosystem share into the canary escrow, so the
+    /// genesis still holds exactly the fixed supply.
+    #[test]
+    fn mainnet_genesis_rejects_zero_bounty() {
+        let mut zero = mainnet_genesis();
+        zero.canary_bounty_atoms = 0;
+        let error = zero
+            .validate_consensus_ceremony(Network::Mainnet)
+            .expect_err("a zero bounty is refused on mainnet");
+        assert!(error.contains("zero bounty"), "{error}");
+
+        let mut funded = mainnet_genesis();
+        assert_eq!(funded.canary_bounty_atoms, MAINNET_CANARY_BOUNTY_ATOMS);
+        if let Err(error) = funded.validate_consensus_ceremony(Network::Mainnet) {
+            assert!(!error.contains("bounty"), "{error}");
+        }
+        funded.tokenomics_addresses = Some(ceremony_tokenomics_addresses());
+        assert!(funded.validate_total_issuance().is_ok());
+        let state = funded.build_state();
+        let escrow = crate::security::quantum_canary::canary_escrow_address();
+        let canaries = crate::security::quantum_canary::CanaryId::ALL.len() as u64;
+        assert_eq!(
+            state.get_balance(&escrow),
+            MAINNET_CANARY_BOUNTY_ATOMS * canaries
+        );
+        assert_eq!(
+            state.settlement.quantum.bounty_atoms(),
+            MAINNET_CANARY_BOUNTY_ATOMS
+        );
+
+        // A devnet genesis keeps no bounty and no escrow.
+        let devnet = devnet_genesis();
+        assert_eq!(devnet.canary_bounty_atoms, 0);
+        assert_eq!(devnet.build_state().get_balance(&escrow), 0);
     }
 
     #[test]
@@ -2077,17 +2642,27 @@ mod tests {
     #[test]
     fn mainnet_ceremony_rejects_empty_or_incomplete_validator_keys() {
         let ceremony_addresses = ceremony_tokenomics_addresses();
+        let ledger = |config: &mut GenesisConfig| {
+            let heir = config.heir.as_mut().expect("the template names an heir");
+            heir.ledger_address = crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into();
+            let (period, root) = crate::chain::genesis_ceremony::fixtures::heir_checkpoint();
+            let checkpoint = heir.checkpoint.as_mut().expect("the template names one");
+            checkpoint.period = period;
+            checkpoint.sync_committee_root = root;
+        };
         let mut empty = mainnet_genesis();
         empty.tokenomics_addresses = Some(ceremony_addresses);
         set_valid_poa_authorities(&mut empty);
-        assert!(empty
+        ledger(&mut empty);
+        let refusal = empty
             .validate_consensus_ceremony(Network::Mainnet)
-            .unwrap_err()
-            .contains("at least four"));
+            .unwrap_err();
+        assert!(refusal.contains("at least four"), "{refusal}");
 
         let mut incomplete = mainnet_genesis();
         incomplete.tokenomics_addresses = Some(ceremony_addresses);
         set_valid_poa_authorities(&mut incomplete);
+        ledger(&mut incomplete);
         incomplete.validators = vec![address(1), address(2), address(3), address(4)];
         assert!(incomplete
             .validate_consensus_ceremony(Network::Mainnet)
@@ -2158,14 +2733,46 @@ mod tests {
     /// moved when the devnet registry took its own 120-epoch unbonding window,
     /// and again when the state gained the tables the genesis state root
     /// commits to (inline-spec pins among them), and again when the storage
-    /// registry's parameters became part of the genesis state.
+    /// registry's parameters became part of the genesis state. It moved again
+    /// when the hub, marketplace and protected-content roots began to cover the
+    /// whole content id (`BDLM_HUB_REGISTRY_V4`,
+    /// `BDLM_MARKETPLACE_REGISTRY_V3` and the tag of the protected-content
+    /// root): with the three old tags the previous pin comes out unchanged.
+    /// It moved once more when the account policies got one leaf each
+    /// (`BDLM_AUTH_POLICY_ROOT_V6`), and when the settlement root took in what
+    /// a waiting relay carries whole (`BDLM_RELAYER_STATE_V2`).
     #[test]
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "cdd5756fa689ebfb38c4e4112d3032e8681cb3133e4af3e7a87385c52655fb86",
+            block.hash, "bd06106590d612fad9704bf3e4cf25692f6fe4c6770ac9cd6c8850762113554d",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
+    }
+
+    /// The files and the templates of the public networks price the bytes a
+    /// contract keeps, and a genesis that does not is refused.
+    #[test]
+    fn a_public_network_prices_contract_storage() {
+        for network in [Network::Mainnet, Network::Testnet] {
+            let mut config = GenesisConfig::for_network(network);
+            let state = config.build_state();
+            assert_eq!(
+                state.execution_state.storage_deposit_attos_per_byte,
+                u128::from(crate::core::account::ATTOS_PER_ATOM)
+            );
+            let file = format!("config/{network}-genesis.json");
+            let file: GenesisConfig =
+                serde_json::from_str(&std::fs::read_to_string(&file).expect("the file is there"))
+                    .expect("the file parses");
+            assert_eq!(
+                file.uel_storage_deposit_attos_per_byte,
+                config.uel_storage_deposit_attos_per_byte
+            );
+            config.uel_storage_deposit_attos_per_byte = 0;
+            let refused = config.validate_consensus_ceremony(network).unwrap_err();
+            assert!(refused.contains("contract storage"), "{refused}");
+        }
     }
 
     /// A genesis that lists `PoA` authorities declares the
@@ -2356,6 +2963,31 @@ mod tests {
                     domain.id
                 );
             }
+        }
+    }
+
+    /// One-lane mode reads the heir's ledger against roots the chain's own
+    /// light client verified. Every public genesis names where that client
+    /// starts, on the beacon chain of the ledger it names, and a template
+    /// without the ceremony's committee is refused.
+    #[test]
+    fn every_public_genesis_starts_a_light_client_of_its_heir() {
+        use crate::consensus::ldf::heir_client::HeirCheckpoint;
+        for (network, config) in [
+            (Network::Mainnet, mainnet_genesis()),
+            (Network::Testnet, testnet_genesis()),
+        ] {
+            let heir = config.heir.expect("a public network names an heir");
+            assert!(!heir.heir_order.is_empty());
+            let checkpoint = heir.checkpoint.expect("the template names a client");
+            assert_eq!(
+                Some(checkpoint.clone()),
+                HeirCheckpoint::template(heir.heir_chain_id)
+            );
+            assert!(
+                checkpoint.pin().is_err(),
+                "{network} waits for its ceremony"
+            );
         }
     }
 
@@ -2612,7 +3244,7 @@ mod mainnet_genesis_tests {
 
     #[test]
     fn test_mainnet_genesis_token_distribution() {
-        use crate::tokenomics::{Allocation, BUD_TOTAL_SUPPLY};
+        use crate::tokenomics::BUD_TOTAL_SUPPLY;
 
         let config = mainnet_genesis();
         let params = config.bud_tokenomics.unwrap();
@@ -2625,26 +3257,11 @@ mod mainnet_genesis_tests {
         );
 
         // Verify individual allocations
-        assert_eq!(
-            params.amount_of(Allocation::Community),
-            crate::tokenomics::bud(10_000_000)
-        );
-        assert_eq!(
-            params.amount_of(Allocation::Liquidity),
-            crate::tokenomics::bud(10_000_000)
-        );
-        assert_eq!(
-            params.amount_of(Allocation::Ecosystem),
-            crate::tokenomics::bud(20_000_000)
-        );
-        assert_eq!(
-            params.amount_of(Allocation::Team),
-            crate::tokenomics::bud(20_000_000)
-        );
-        assert_eq!(
-            params.amount_of(Allocation::BurnReserve),
-            crate::tokenomics::bud(40_000_000)
-        );
+        assert_eq!(params.community, crate::tokenomics::bud(10_000_000));
+        assert_eq!(params.liquidity, crate::tokenomics::bud(10_000_000));
+        assert_eq!(params.ecosystem, crate::tokenomics::bud(20_000_000));
+        assert_eq!(params.team, crate::tokenomics::bud(20_000_000));
+        assert_eq!(params.burn_reserve, crate::tokenomics::bud(40_000_000));
     }
 
     #[test]

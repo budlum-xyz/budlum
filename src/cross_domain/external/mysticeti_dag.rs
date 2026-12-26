@@ -44,16 +44,16 @@ use super::spec::{
 pub const MYSTICETI_DAG_ADAPTER_NAME: &str = "mysticeti-uncertified-dag-v1";
 
 /// Domain-separation tag for signed Mysticeti `DAG` vertices.
-pub const MYSTICETI_VERTEX_TAG: &[u8] = b"BDLM_MYSTICETI_VERTEX_V1";
+pub(crate) const MYSTICETI_VERTEX_TAG: &[u8] = b"BDLM_MYSTICETI_VERTEX_V1";
 
 /// Domain-separation tag for [`MysticetiAnchorCommitment`] digests.
-pub const MYSTICETI_COMMITMENT_TAG: &[u8] = b"BDLM_MYSTICETI_ANCHOR_V1";
+pub(crate) const MYSTICETI_COMMITMENT_TAG: &[u8] = b"BDLM_MYSTICETI_ANCHOR_V1";
 
 const ADAPTER_VERSION: u32 = 1;
 /// Canonical wire version for Mysticeti three-round wave bundles.
-pub const MYSTICETI_EVIDENCE_VERSION: u32 = 1;
+pub(crate) const MYSTICETI_EVIDENCE_VERSION: u32 = 1;
 /// Three-round direct commit wave (`r`, `r + 1`, `r + 2`).
-pub const MYSTICETI_WAVE_ROUNDS: u64 = 3;
+pub(crate) const MYSTICETI_WAVE_ROUNDS: u64 = 3;
 const PAYLOAD_MAGIC: &[u8; 8] = b"BDLMMy01";
 const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 const MAX_COMMITTEE_MEMBERS: usize = 1024;
@@ -148,7 +148,7 @@ impl PinnedMysticetiCommittee {
     /// Minimum stake strictly exceeding two thirds (`floor(2 * total / 3) + 1`).
     #[must_use]
     pub fn quorum_stake(&self) -> u128 {
-        (self.total_stake().saturating_mul(2)) / 3 + 1
+        crate::consensus::quorum_math::strict_two_thirds_threshold(self.total_stake())
     }
 }
 
@@ -522,7 +522,9 @@ pub fn encode_mysticeti_evidence(ev: &MysticetiWaveEvidence) -> Vec<u8> {
 ///
 /// Returns [`AdapterError`] on bad magic, unsupported version, oversized sets,
 /// trailing bytes, or truncated reads.
-pub fn decode_mysticeti_evidence(payload: &[u8]) -> Result<MysticetiWaveEvidence, AdapterError> {
+pub(crate) fn decode_mysticeti_evidence(
+    payload: &[u8],
+) -> Result<MysticetiWaveEvidence, AdapterError> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(AdapterError::Malformed {
             offset: 0,
@@ -608,11 +610,10 @@ fn min_signers_for_quorum<I: IntoIterator<Item = u64>>(weights: I, total_stake: 
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let mut acc = 0u128;
     let mut count = 0u64;
-    let two_thirds = total_stake.saturating_mul(2);
     for w in sorted {
         acc = acc.saturating_add(u128::from(w));
         count = count.saturating_add(1);
-        if acc.saturating_mul(3) > two_thirds {
+        if crate::consensus::quorum_math::has_strict_two_thirds(acc, total_stake) {
             return count;
         }
     }
@@ -944,7 +945,10 @@ impl MysticetiDagAdapter {
             evidence_digest: evidence.digest(),
             adapter_version: self.descriptor.adapter_version,
             evidence_version: evidence.evidence_version,
-            attested_block_hash: Some(bundle.commitment.block_hash),
+            // The anchor's own digest, which commits to the block hash under it:
+            // it is what the next anchor names as its parent, so an ancestry
+            // witness compares two digests of one kind.
+            attested_block_hash: Some(anchor_digest),
             attested_event_root: Some(bundle.commitment.event_root),
             attested_tx_root: Some(bundle.commitment.tx_root),
         };
@@ -984,6 +988,8 @@ impl ExternalFinalityAdapter for MysticetiDagAdapter {
     }
 
     fn attested_parent(&self, evidence: &RawConsensusEvidence) -> Option<[u8; 32]> {
+        self.verify(evidence, &VerificationPolicy::reverification())
+            .ok()?;
         decode_mysticeti_evidence(&evidence.payload)
             .ok()
             .map(|w| w.commitment.parent_anchor_digest)
@@ -1035,7 +1041,7 @@ impl ExternalFinalityAdapter for MysticetiDagAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
@@ -1199,7 +1205,7 @@ mod tests {
         assert_eq!(att.state_root, wave.commitment.state_root);
         assert_eq!(att.attested_tx_root, Some(wave.commitment.tx_root));
         assert_eq!(att.attested_event_root, Some(wave.commitment.event_root));
-        assert_eq!(att.attested_block_hash, Some(wave.commitment.block_hash));
+        assert_eq!(att.attested_block_hash, Some(wave.anchor.digest(NET)));
         assert_eq!(
             att.security.observed_scheme(),
             Some(ObservedScheme::Scheme(SchemeId::ED25519))
@@ -1364,7 +1370,7 @@ mod tests {
             voting_vertices: honest_causal_votes.clone(),
             decision_vertices: honest_decisions.clone(),
         };
-        let mut primary_raw = bad_raw.clone();
+        let mut primary_raw = bad_raw;
         primary_raw.declared_root = [0x21; 32];
         primary_raw.payload = encode_mysticeti_evidence(&primary_wave);
         assert!(
@@ -1453,5 +1459,20 @@ mod tests {
             blank_adapter.verify(&blank_raw, &wave_policy()),
             Err(AdapterError::ConsensusRule { .. })
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (signers, pinned) = committee_fixture();
+        let (_, golden) = wave_bundle(&signers);
+        let policy = wave_policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::MysticetiDag {
+                network: golden.network.clone(),
+                committee: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

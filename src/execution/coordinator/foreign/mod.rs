@@ -11,9 +11,12 @@ pub mod sui;
 #[cfg(test)]
 mod foreign_tests;
 
-use crate::core::account::{AccountState, BudEnvUnit, ATTOS_PER_ATOM};
+use crate::core::account::{
+    AccountState, BudEnvUnit, ATTOS_PER_ATOM, ATTOS_PER_LAMPORT, ATTOS_PER_OCTA,
+};
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
+use crate::core::shared::Shared;
 use crate::crypto::secp256k1_recover::recover_address;
 use crate::execution::coordinator::alias::{
     derive_evm_alias, derive_foreign_account, derive_foreign_cosmos_bech32, derive_move_alias,
@@ -55,25 +58,53 @@ pub enum QuantumAlertLevel {
     Level3Isolated = 3,
 }
 
-impl QuantumAlertLevel {
-    /// Returns `true` when wallets and explorers must surface the advisory banner.
-    ///
-    /// exposed for: wallet and explorer quantum-alert banners.
-    #[must_use]
-    pub const fn requires_wallet_warning(self) -> bool {
-        !matches!(self, Self::Level0Open)
+impl From<crate::security::quantum_canary::AlarmLevel> for QuantumAlertLevel {
+    fn from(level: crate::security::quantum_canary::AlarmLevel) -> Self {
+        use crate::security::quantum_canary::AlarmLevel;
+        match level {
+            AlarmLevel::Clear => Self::Level0Open,
+            AlarmLevel::Watch => Self::Level1Advisory,
+            AlarmLevel::Restrict => Self::Level2Restricted,
+            AlarmLevel::Isolate => Self::Level3Isolated,
+        }
     }
 }
 
 /// Classification of what a foreign transaction intends to do under Quantum Alert rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForeignIntentKind {
+pub(crate) enum ForeignIntentKind {
     /// General contract call, deployment, or classical-to-classical transfer.
     GeneralExecution,
     /// Pure value transfer from the foreign account's own balance to a PQ native account.
     TransferToNativePq,
     /// One-time `Adopt` migration of all holdings to a PQ native account.
     Adopt,
+}
+
+impl ForeignIntentKind {
+    const fn of_envelope(is_rescue: bool) -> Self {
+        if is_rescue {
+            Self::TransferToNativePq
+        } else {
+            Self::GeneralExecution
+        }
+    }
+}
+
+/// Moves the attoBUD of a direct transfer to a PQ account. An account that
+/// cannot pay keeps its nonce: nothing of the envelope is applied.
+fn pay_pq_rescue(
+    account_state: &mut AccountState,
+    sender: &Address,
+    rescue: Option<(Address, u128)>,
+    unit: BudEnvUnit,
+) -> Result<(), ForeignAdmissionError> {
+    let Some((recipient, attos)) = rescue else {
+        return Ok(());
+    };
+    account_state
+        .transfer_attos_in_unit(sender, &recipient, attos, unit)
+        .map_err(ForeignAdmissionError::InvalidDirectPqRecipient)
 }
 
 /// Foreign Compatibility Lane transaction variants.
@@ -132,11 +163,12 @@ pub struct AdoptForeignAccountTx {
     pub scheme: ForeignScheme,
     pub local_id: Vec<u8>,
     pub native_pq_target: Address,
-    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of a device of
-    /// the target account's policy.
+    /// The target account's encoded
+    /// [`crate::crypto::auth_policy::PolicyOpening`] while it has no policy
+    /// (or to carry its lattice key); empty otherwise.
     pub policy_keys: Vec<u8>,
-    /// Encoded [`crate::crypto::auth_policy::PolicySignature`] over
-    /// [`adopt_signing_digest`] under `BDLM/ADOPT_FOREIGN/V1`.
+    /// The target account's `FULL` policy witness over
+    /// `adopt_signing_digest` under `BDLM/ADOPT_FOREIGN/V1`.
     pub policy_signature: Vec<u8>,
     pub classical_proof: ClassicalAdoptProof,
     pub chain_id: u64,
@@ -144,7 +176,7 @@ pub struct AdoptForeignAccountTx {
 
 /// Canonical digest signed by both the foreign key and the target account's policy.
 #[must_use]
-pub fn adopt_signing_digest(
+pub(crate) fn adopt_signing_digest(
     scheme: ForeignScheme,
     local_id: &[u8],
     native_pq_target: &Address,
@@ -257,8 +289,10 @@ pub struct ForeignLaneState {
     pub solana_sigs_by_blockhash: BTreeMap<[u8; 32], Vec<[u8; 64]>>,
     /// Native post-quantum accounts proven on chain. A recipient absent from
     /// this set is not a PQ target, so the direct-PQ guard fails closed.
+    /// Shared between copies of the state: it grows by every account that
+    /// calls a contract once.
     #[serde(default)]
-    pub native_pq_accounts: BTreeSet<Address>,
+    pub native_pq_accounts: Shared<BTreeSet<Address>>,
 }
 
 /// Verified outcome of admitting a [`ForeignTx`].
@@ -360,6 +394,76 @@ impl std::fmt::Display for ForeignAdmissionError {
 }
 
 impl ForeignLaneState {
+    /// The bytes the execution root commits to for the lane: every field in
+    /// order, each list opened with its count and each byte string with its
+    /// length, so two lanes never share their bytes. Written out by hand, for
+    /// a serializer returns a `Result` and a root has no room for a failure.
+    pub(in crate::execution::coordinator) fn root_bytes(&self) -> Vec<u8> {
+        let Self {
+            quantum_alert_level,
+            next_cosmos_account_number,
+            accounts,
+            recent_blockhashes,
+            seen_solana_signatures,
+            solana_sigs_by_blockhash,
+            native_pq_accounts,
+        } = self;
+        fn count(out: &mut Vec<u8>, len: usize) {
+            out.extend_from_slice(&(len as u64).to_le_bytes());
+        }
+        let mut out = vec![*quantum_alert_level as u8];
+        out.extend_from_slice(&next_cosmos_account_number.to_le_bytes());
+        count(&mut out, accounts.len());
+        for (address, record) in accounts {
+            let ForeignAccountRecord {
+                budlum_address,
+                scheme,
+                local_id,
+                quantum_class,
+                account_number,
+                next_nonce,
+                adopted_into,
+            } = record;
+            out.extend_from_slice(&address.0);
+            out.extend_from_slice(&budlum_address.0);
+            out.push(*scheme as u8);
+            count(&mut out, local_id.len());
+            out.extend_from_slice(local_id);
+            out.push(match quantum_class {
+                AccountQuantumClass::PostQuantum => 0,
+                AccountQuantumClass::Classical => 1,
+                AccountQuantumClass::Contract => 2,
+            });
+            out.extend_from_slice(&account_number.to_le_bytes());
+            out.extend_from_slice(&next_nonce.to_le_bytes());
+            out.push(u8::from(adopted_into.is_some()));
+            if let Some(heir) = adopted_into {
+                out.extend_from_slice(&heir.0);
+            }
+        }
+        count(&mut out, recent_blockhashes.len());
+        for hash in recent_blockhashes {
+            out.extend_from_slice(hash);
+        }
+        count(&mut out, seen_solana_signatures.len());
+        for signature in seen_solana_signatures {
+            out.extend_from_slice(signature);
+        }
+        count(&mut out, solana_sigs_by_blockhash.len());
+        for (hash, signatures) in solana_sigs_by_blockhash {
+            out.extend_from_slice(hash);
+            count(&mut out, signatures.len());
+            for signature in signatures {
+                out.extend_from_slice(signature);
+            }
+        }
+        count(&mut out, native_pq_accounts.len());
+        for address in native_pq_accounts.iter() {
+            out.extend_from_slice(&address.0);
+        }
+        out
+    }
+
     /// Creates an open (Level 0) foreign Compatibility Lane state.
     #[must_use]
     pub fn new() -> Self {
@@ -369,14 +473,17 @@ impl ForeignLaneState {
     /// Records `address` as a proven native post-quantum account. Only recorded
     /// addresses may be the target of a direct PQ transfer.
     pub fn register_native_pq_account(&mut self, address: Address) {
-        self.native_pq_accounts.insert(address);
+        // The set is copied on a write, so a known account writes nothing.
+        if !self.native_pq_accounts.contains(&address) {
+            self.native_pq_accounts.insert(address);
+        }
     }
 
     fn validate_ethereum_pq_rescue(
         &self,
         decoded: &DecodedEthereumTx,
         pq_dst: &Address,
-    ) -> Result<ForeignIntentKind, ForeignAdmissionError> {
+    ) -> Result<u128, ForeignAdmissionError> {
         self.ensure_direct_pq_target(pq_dst)?;
         let expected_to = derive_evm_alias(pq_dst);
         if decoded.tx_type == 4
@@ -388,14 +495,14 @@ impl ForeignLaneState {
                 String::from("signed Ethereum recipient/data/type mismatch with PQ alias"),
             ));
         }
-        Ok(ForeignIntentKind::TransferToNativePq)
+        Ok(decoded.value_wei)
     }
 
     fn validate_solana_pq_rescue(
         &self,
         decoded: &DecodedSolanaTx,
         pq_dst: &Address,
-    ) -> Result<ForeignIntentKind, ForeignAdmissionError> {
+    ) -> Result<u128, ForeignAdmissionError> {
         self.ensure_direct_pq_target(pq_dst)?;
         if !decoded.address_table_lookups.is_empty() || decoded.num_required_signatures != 1 {
             return Err(ForeignAdmissionError::InvalidDirectPqRecipient(
@@ -423,6 +530,11 @@ impl ForeignLaneState {
             .get(1)
             .copied()
             .and_then(|i| decoded.account_keys.get(usize::from(i)).copied());
+        let lamports = ix
+            .data
+            .get(4..)
+            .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
+            .map_or(0, u64::from_le_bytes);
         let is_sys_transfer = decoded.instructions.len() == 1
             && ix.accounts.len() == 2
             && prog == Some([0u8; 32])
@@ -437,44 +549,48 @@ impl ForeignLaneState {
                 ),
             ));
         }
-        Ok(ForeignIntentKind::TransferToNativePq)
+        Ok(u128::from(lamports).saturating_mul(ATTOS_PER_LAMPORT))
     }
 
     fn validate_aptos_pq_rescue(
         &self,
         decoded: &DecodedAptosTx,
         pq_dst: &Address,
-    ) -> Result<ForeignIntentKind, ForeignAdmissionError> {
+    ) -> Result<u128, ForeignAdmissionError> {
         self.ensure_direct_pq_target(pq_dst)?;
         let expected_move = derive_move_alias(pq_dst);
         let mut framework = [0u8; 32];
         framework[31] = 1;
-        let is_transfer_call = match &decoded.payload {
+        let octas = match &decoded.payload {
             AptosPayloadKind::EntryFunction {
                 module_address,
                 module_name,
                 function_name,
                 args_bcs,
-            } => {
-                *module_address == framework
-                    && matches!(
-                        (module_name.as_str(), function_name.as_str()),
-                        ("aptos_account", "transfer") | ("coin", "transfer")
-                    )
-                    && args_bcs.len() == 40
-                    && args_bcs
-                        .get(..32)
-                        .and_then(|r| <[u8; 32]>::try_from(r).ok())
-                        == Some(expected_move)
+            } if *module_address == framework
+                && matches!(
+                    (module_name.as_str(), function_name.as_str()),
+                    ("aptos_account", "transfer") | ("coin", "transfer")
+                )
+                && args_bcs.len() == 40
+                && args_bcs
+                    .get(..32)
+                    .and_then(|r| <[u8; 32]>::try_from(r).ok())
+                    == Some(expected_move) =>
+            {
+                args_bcs
+                    .get(32..)
+                    .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
+                    .map(u64::from_le_bytes)
             }
-            _ => false,
+            _ => None,
         };
-        if !is_transfer_call {
+        let Some(octas) = octas else {
             return Err(ForeignAdmissionError::InvalidDirectPqRecipient(
                 String::from("Aptos payload is not a canonical 40-byte transfer to PQ Move alias"),
             ));
-        }
-        Ok(ForeignIntentKind::TransferToNativePq)
+        };
+        Ok(u128::from(octas).saturating_mul(ATTOS_PER_OCTA))
     }
 
     fn validate_cosmos_pq_rescue(
@@ -482,7 +598,7 @@ impl ForeignLaneState {
         decoded: &DecodedCosmosTx,
         sender_bech32: &str,
         pq_dst: &Address,
-    ) -> Result<ForeignIntentKind, ForeignAdmissionError> {
+    ) -> Result<u128, ForeignAdmissionError> {
         self.ensure_direct_pq_target(pq_dst)?;
         let expected_wasm = derive_wasm_alias(pq_dst);
         let only_msg_send = decoded.message_types.len() == 1
@@ -492,28 +608,32 @@ impl ForeignLaneState {
             .message_payloads
             .first()
             .and_then(|payload| decode_msg_send_endpoints(payload));
-        let valid = only_msg_send
-            && matches!(
-                endpoints,
-                Some((ref from, ref to, ref coins))
-                    if from == sender_bech32
-                        && to == &expected_wasm
-                        && coins.iter().all(|c| {
-                            c.denom == "ubud"
-                                && !c.amount.is_empty()
-                                && c.amount.bytes().all(|b| b.is_ascii_digit())
-                                && c.amount.parse::<u128>().is_ok()
-                        })
-                        && coins.len() <= 1
-            );
-        if !valid {
-            return Err(ForeignAdmissionError::InvalidDirectPqRecipient(
-                String::from(
+        let ubud = match endpoints {
+            Some((from, to, coins))
+                if only_msg_send
+                    && from == sender_bech32
+                    && to == expected_wasm
+                    && coins.len() <= 1 =>
+            {
+                match coins.first() {
+                    None => Some(0),
+                    Some(coin)
+                        if coin.denom == "ubud"
+                            && coin.amount.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        coin.amount.parse::<u128>().ok()
+                    }
+                    Some(_) => None,
+                }
+            }
+            _ => None,
+        };
+        ubud.and_then(|amount| amount.checked_mul(u128::from(ATTOS_PER_ATOM)))
+            .ok_or_else(|| {
+                ForeignAdmissionError::InvalidDirectPqRecipient(String::from(
                     "Cosmos tx is not a direct sender-bound ubud MsgSend to PQ WASM alias",
-                ),
-            ));
-        }
-        Ok(ForeignIntentKind::TransferToNativePq)
+                ))
+            })
     }
 
     /// Validates a foreign envelope against read-only state without cloning
@@ -539,11 +659,14 @@ impl ForeignLaneState {
                 exec_state
                     .check_evm_alias_collision(&decoded.sender)
                     .map_err(|_| ForeignAdmissionError::AliasCollision)?;
-                let intent = match direct_native_pq_recipient {
-                    Some(pq_dst) => self.validate_ethereum_pq_rescue(&decoded, pq_dst)?,
-                    None => ForeignIntentKind::GeneralExecution,
+                let rescue = match direct_native_pq_recipient {
+                    Some(pq_dst) => {
+                        Some((*pq_dst, self.validate_ethereum_pq_rescue(&decoded, pq_dst)?))
+                    }
+                    None => None,
                 };
-                let _ = self.ensure_alert_allows(intent)?;
+                let _ =
+                    self.ensure_alert_allows(ForeignIntentKind::of_envelope(rescue.is_some()))?;
                 let (_, _, expected_nonce) = self.foreign_account_expectation(
                     ForeignScheme::EthereumSecp256k1,
                     &decoded.sender,
@@ -573,13 +696,15 @@ impl ForeignLaneState {
                 if exec_state.has_registered_alias_collision(EeId::WASM, cosmos_bech32.as_bytes()) {
                     return Err(ForeignAdmissionError::AliasCollision);
                 }
-                let intent = match direct_native_pq_recipient {
-                    Some(pq_dst) => {
-                        self.validate_cosmos_pq_rescue(&decoded, &cosmos_bech32, pq_dst)?
-                    }
-                    None => ForeignIntentKind::GeneralExecution,
+                let rescue = match direct_native_pq_recipient {
+                    Some(pq_dst) => Some((
+                        *pq_dst,
+                        self.validate_cosmos_pq_rescue(&decoded, &cosmos_bech32, pq_dst)?,
+                    )),
+                    None => None,
                 };
-                let _ = self.ensure_alert_allows(intent)?;
+                let _ =
+                    self.ensure_alert_allows(ForeignIntentKind::of_envelope(rescue.is_some()))?;
                 let (_, expected_acc_num, expected_nonce) = self.foreign_account_expectation(
                     ForeignScheme::CosmosSecp256k1,
                     &decoded.sender_addr20,
@@ -607,11 +732,14 @@ impl ForeignLaneState {
                 if exec_state.has_registered_alias_collision(EeId::MOVE, &decoded.sender) {
                     return Err(ForeignAdmissionError::AliasCollision);
                 }
-                let intent = match direct_native_pq_recipient {
-                    Some(pq_dst) => self.validate_aptos_pq_rescue(&decoded, pq_dst)?,
-                    None => ForeignIntentKind::GeneralExecution,
+                let rescue = match direct_native_pq_recipient {
+                    Some(pq_dst) => {
+                        Some((*pq_dst, self.validate_aptos_pq_rescue(&decoded, pq_dst)?))
+                    }
+                    None => None,
                 };
-                let _ = self.ensure_alert_allows(intent)?;
+                let _ =
+                    self.ensure_alert_allows(ForeignIntentKind::of_envelope(rescue.is_some()))?;
                 let (_, _, expected_nonce) =
                     self.foreign_account_expectation(ForeignScheme::Aptos, &decoded.sender)?;
                 if decoded.sequence_number != expected_nonce || expected_nonce == u64::MAX {
@@ -643,11 +771,14 @@ impl ForeignLaneState {
                         SolanaEnvelopeError::ReplayedSignature,
                     ));
                 }
-                let intent = match direct_native_pq_recipient {
-                    Some(pq_dst) => self.validate_solana_pq_rescue(&decoded, pq_dst)?,
-                    None => ForeignIntentKind::GeneralExecution,
+                let rescue = match direct_native_pq_recipient {
+                    Some(pq_dst) => {
+                        Some((*pq_dst, self.validate_solana_pq_rescue(&decoded, pq_dst)?))
+                    }
+                    None => None,
                 };
-                let _ = self.ensure_alert_allows(intent)?;
+                let _ =
+                    self.ensure_alert_allows(ForeignIntentKind::of_envelope(rescue.is_some()))?;
                 Ok(decoded.tx_hash)
             }
             ForeignTx::Adopt(_) => Err(ForeignAdmissionError::InvalidAdoptProof(String::from(
@@ -795,11 +926,10 @@ impl ForeignLaneState {
             .ok_or_else(|| ForeignAdmissionError::InvalidAdoptProof(String::from("missing record")))
     }
 
-    /// Admits and applies a [`ForeignTx`] against `exec_state` and `account_state`.
+    /// Admits and applies a [`ForeignTx`] against `account_state`.
     pub fn process_foreign_tx(
         &mut self,
         tx: &ForeignTx,
-        exec_state: &ExecutionState,
         account_state: &mut AccountState,
         now_timestamp_secs: u64,
     ) -> Result<VerifiedForeignOutcome, ForeignAdmissionError> {
@@ -810,14 +940,18 @@ impl ForeignLaneState {
             } => {
                 let decoded = decode_ethereum_tx(raw_rlp, BUDLUM_EVM_CHAIN_ID)
                     .map_err(ForeignAdmissionError::Ethereum)?;
-                exec_state
+                account_state
+                    .execution_state
                     .check_evm_alias_collision(&decoded.sender)
                     .map_err(|_| ForeignAdmissionError::AliasCollision)?;
-                let intent = match direct_native_pq_recipient {
-                    Some(pq_dst) => self.validate_ethereum_pq_rescue(&decoded, pq_dst)?,
-                    None => ForeignIntentKind::GeneralExecution,
+                let rescue = match direct_native_pq_recipient {
+                    Some(pq_dst) => {
+                        Some((*pq_dst, self.validate_ethereum_pq_rescue(&decoded, pq_dst)?))
+                    }
+                    None => None,
                 };
-                let advisory_warning = self.ensure_alert_allows(intent)?;
+                let advisory_warning =
+                    self.ensure_alert_allows(ForeignIntentKind::of_envelope(rescue.is_some()))?;
                 let (budlum_sender, _, expected_nonce) = self.foreign_account_expectation(
                     ForeignScheme::EthereumSecp256k1,
                     &decoded.sender,
@@ -834,18 +968,7 @@ impl ForeignLaneState {
                         got: decoded.nonce,
                     });
                 }
-                if let Some(pq_dst) = direct_native_pq_recipient {
-                    if decoded.value_wei > 0 {
-                        account_state
-                            .transfer_attos_in_unit(
-                                &budlum_sender,
-                                pq_dst,
-                                decoded.value_wei,
-                                BudEnvUnit::EvmWei,
-                            )
-                            .map_err(ForeignAdmissionError::InvalidAdoptProof)?;
-                    }
-                }
+                pay_pq_rescue(account_state, &budlum_sender, rescue, BudEnvUnit::EvmWei)?;
                 let rec =
                     self.upsert_foreign_account(ForeignScheme::EthereumSecp256k1, &decoded.sender)?;
                 rec.next_nonce = next_nonce;
@@ -860,7 +983,10 @@ impl ForeignLaneState {
                 direct_native_pq_recipient,
             } => {
                 let decoded = decode_solana_tx(raw_wire).map_err(ForeignAdmissionError::Solana)?;
-                if exec_state.has_registered_alias_collision(EeId::SVM, &decoded.fee_payer) {
+                if account_state
+                    .execution_state
+                    .has_registered_alias_collision(EeId::SVM, &decoded.fee_payer)
+                {
                     return Err(ForeignAdmissionError::AliasCollision);
                 }
                 if !self.recent_blockhashes.contains(&decoded.recent_blockhash) {
@@ -876,11 +1002,14 @@ impl ForeignLaneState {
                         SolanaEnvelopeError::ReplayedSignature,
                     ));
                 }
-                let intent = match direct_native_pq_recipient {
-                    Some(pq_dst) => self.validate_solana_pq_rescue(&decoded, pq_dst)?,
-                    None => ForeignIntentKind::GeneralExecution,
+                let rescue = match direct_native_pq_recipient {
+                    Some(pq_dst) => {
+                        Some((*pq_dst, self.validate_solana_pq_rescue(&decoded, pq_dst)?))
+                    }
+                    None => None,
                 };
-                let advisory_warning = self.ensure_alert_allows(intent)?;
+                let advisory_warning =
+                    self.ensure_alert_allows(ForeignIntentKind::of_envelope(rescue.is_some()))?;
                 let (budlum_sender, _, cur_count) = self.foreign_account_expectation(
                     ForeignScheme::SolanaEd25519,
                     &decoded.fee_payer,
@@ -891,6 +1020,12 @@ impl ForeignLaneState {
                         got: cur_count,
                     });
                 };
+                pay_pq_rescue(
+                    account_state,
+                    &budlum_sender,
+                    rescue,
+                    BudEnvUnit::SvmLamport,
+                )?;
                 let rec =
                     self.upsert_foreign_account(ForeignScheme::SolanaEd25519, &decoded.fee_payer)?;
                 rec.next_nonce = next_count;
@@ -912,14 +1047,20 @@ impl ForeignLaneState {
             } => {
                 let decoded = decode_aptos_tx(raw_bcs, BUDLUM_APTOS_CHAIN_ID, now_timestamp_secs)
                     .map_err(ForeignAdmissionError::Aptos)?;
-                if exec_state.has_registered_alias_collision(EeId::MOVE, &decoded.sender) {
+                if account_state
+                    .execution_state
+                    .has_registered_alias_collision(EeId::MOVE, &decoded.sender)
+                {
                     return Err(ForeignAdmissionError::AliasCollision);
                 }
-                let intent = match direct_native_pq_recipient {
-                    Some(pq_dst) => self.validate_aptos_pq_rescue(&decoded, pq_dst)?,
-                    None => ForeignIntentKind::GeneralExecution,
+                let rescue = match direct_native_pq_recipient {
+                    Some(pq_dst) => {
+                        Some((*pq_dst, self.validate_aptos_pq_rescue(&decoded, pq_dst)?))
+                    }
+                    None => None,
                 };
-                let advisory_warning = self.ensure_alert_allows(intent)?;
+                let advisory_warning =
+                    self.ensure_alert_allows(ForeignIntentKind::of_envelope(rescue.is_some()))?;
                 let (budlum_sender, _, expected_nonce) =
                     self.foreign_account_expectation(ForeignScheme::Aptos, &decoded.sender)?;
                 let Some(next_nonce) = expected_nonce.checked_add(1) else {
@@ -934,6 +1075,7 @@ impl ForeignLaneState {
                         got: decoded.sequence_number,
                     });
                 }
+                pay_pq_rescue(account_state, &budlum_sender, rescue, BudEnvUnit::MoveOcta)?;
                 let rec = self.upsert_foreign_account(ForeignScheme::Aptos, &decoded.sender)?;
                 rec.next_nonce = next_nonce;
                 Ok(VerifiedForeignOutcome::Aptos {
@@ -956,16 +1098,21 @@ impl ForeignLaneState {
                 )
                 .map_err(ForeignAdmissionError::Cosmos)?;
                 let cosmos_bech32 = derive_foreign_cosmos_bech32(&decoded.sender_addr20);
-                if exec_state.has_registered_alias_collision(EeId::WASM, cosmos_bech32.as_bytes()) {
+                if account_state
+                    .execution_state
+                    .has_registered_alias_collision(EeId::WASM, cosmos_bech32.as_bytes())
+                {
                     return Err(ForeignAdmissionError::AliasCollision);
                 }
-                let intent = match direct_native_pq_recipient {
-                    Some(pq_dst) => {
-                        self.validate_cosmos_pq_rescue(&decoded, &cosmos_bech32, pq_dst)?
-                    }
-                    None => ForeignIntentKind::GeneralExecution,
+                let rescue = match direct_native_pq_recipient {
+                    Some(pq_dst) => Some((
+                        *pq_dst,
+                        self.validate_cosmos_pq_rescue(&decoded, &cosmos_bech32, pq_dst)?,
+                    )),
+                    None => None,
                 };
-                let advisory_warning = self.ensure_alert_allows(intent)?;
+                let advisory_warning =
+                    self.ensure_alert_allows(ForeignIntentKind::of_envelope(rescue.is_some()))?;
                 let (budlum_sender, expected_acc_num, expected_nonce) = self
                     .foreign_account_expectation(
                         ForeignScheme::CosmosSecp256k1,
@@ -989,6 +1136,7 @@ impl ForeignLaneState {
                         got: decoded.sequence,
                     });
                 }
+                pay_pq_rescue(account_state, &budlum_sender, rescue, BudEnvUnit::WasmUbud)?;
                 let rec = self.upsert_foreign_account(
                     ForeignScheme::CosmosSecp256k1,
                     &decoded.sender_addr20,
@@ -1000,14 +1148,13 @@ impl ForeignLaneState {
                     advisory_warning,
                 })
             }
-            ForeignTx::Adopt(adopt) => self.apply_adopt_tx(adopt, exec_state, account_state),
+            ForeignTx::Adopt(adopt) => self.apply_adopt_tx(adopt, account_state),
         }
     }
 
     fn apply_adopt_tx(
         &mut self,
         adopt: &AdoptForeignAccountTx,
-        exec_state: &ExecutionState,
         account_state: &mut AccountState,
     ) -> Result<VerifiedForeignOutcome, ForeignAdmissionError> {
         let _ = self.ensure_alert_allows(ForeignIntentKind::Adopt)?;
@@ -1027,42 +1174,47 @@ impl ForeignLaneState {
             )));
         }
 
-        let keys = crate::crypto::auth_policy::PolicyKeys::decode(&adopt.policy_keys)
-            .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
-        let signature =
-            crate::crypto::auth_policy::PolicySignature::decode(&adopt.policy_signature)
-                .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
-        account_state
-            .auth_policies
-            .check_keys(&adopt.native_pq_target, &keys, adopt.chain_id)
-            .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
-
         let digest = adopt_signing_digest(
             adopt.scheme,
             &adopt.local_id,
             &adopt.native_pq_target,
             adopt.chain_id,
         );
-        crate::crypto::auth_policy::verify_in(
-            &account_state.scheme_registry,
-            &keys,
-            crate::crypto::ctx::ADOPT_FOREIGN_V1,
-            &digest,
-            &signature,
-        )
-        .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
+        account_state
+            .auth_policies
+            .verify_statement(
+                &account_state.scheme_registry,
+                &adopt.native_pq_target,
+                &adopt.policy_keys,
+                crate::crypto::ctx::ADOPT_FOREIGN_V1,
+                adopt.chain_id,
+                &digest,
+                &adopt.policy_signature,
+            )
+            .map_err(|e| ForeignAdmissionError::InvalidAdoptProof(e.to_string()))?;
 
         verify_classical_adopt_proof(
             adopt.scheme,
             &adopt.local_id,
             &digest,
             &adopt.classical_proof,
-            exec_state,
+            &account_state.execution_state,
         )?;
 
-        let (foreign_address, _, _) =
-            self.foreign_account_expectation(adopt.scheme, &adopt.local_id)?;
+        // An adopted account can sign nothing more, so what is paid to it later
+        // would stay there for good. The heir named the first time may sweep it
+        // again. Nobody may name another one.
+        let foreign_address = derive_foreign_account(adopt.scheme, &adopt.local_id);
         let total_attos = account_state.spendable_attos(&foreign_address);
+        let heir = self
+            .accounts
+            .get(&foreign_address)
+            .and_then(|rec| rec.adopted_into);
+        if let Some(heir) = heir {
+            if heir != adopt.native_pq_target || total_attos == 0 {
+                return Err(ForeignAdmissionError::AccountAlreadyAdopted(heir));
+            }
+        }
         let atom_scale = u128::from(ATTOS_PER_ATOM);
         let moved_atoms = u64::try_from(total_attos / atom_scale).unwrap_or(u64::MAX);
         let moved_frac_attos = u64::try_from(total_attos % atom_scale).unwrap_or(0);
@@ -1076,9 +1228,11 @@ impl ForeignLaneState {
                 )
                 .map_err(ForeignAdmissionError::InvalidAdoptProof)?;
         }
-        self.register_native_pq_account(adopt.native_pq_target);
-        let rec = self.upsert_foreign_account(adopt.scheme, &adopt.local_id)?;
-        rec.adopted_into = Some(adopt.native_pq_target);
+        if heir.is_none() {
+            self.register_native_pq_account(adopt.native_pq_target);
+            let rec = self.upsert_foreign_account(adopt.scheme, &adopt.local_id)?;
+            rec.adopted_into = Some(adopt.native_pq_target);
+        }
 
         Ok(VerifiedForeignOutcome::Adopted {
             foreign_address,
@@ -1217,10 +1371,8 @@ fn verify_classical_adopt_proof(
 pub const MAX_HOME_KEY_STIPEND_PQ_CEILING_ATTOS: u128 = 1_000_000_000_000_000_000;
 
 /// Domain-separated signing digest for a `UOL-K1` home-key stipend call.
-///
-/// exposed for: `UOL-K1` classical-key stipend authorization.
 #[must_use]
-pub fn home_key_stipend_digest(
+pub(crate) fn home_key_stipend_digest(
     chain_id: u64,
     domain: u32,
     home_address: &[u8],

@@ -299,7 +299,7 @@ fn phase4_domain_transition_finalizes_through_master_proof() {
     ));
 
     // 6. Trailing bytes after deflate EOF on StarkProofObject must be rejected.
-    let mut trailing = encoded.clone();
+    let mut trailing = encoded;
     trailing.push(0x00);
     assert!(StarkProofObject::decode(&trailing).is_err());
 }
@@ -324,7 +324,7 @@ fn phase4_program_account_refuses_inline_signature_and_binds_merkle_proof() {
     assert!(proof.present);
     assert_eq!(proof.auth_program_hash, Some(prog_hash));
     assert!(proof.verify_self_consistent());
-    let mut stripped = proof.clone();
+    let mut stripped = proof;
     stripped.auth_program_hash = None;
     assert!(!stripped.verify_self_consistent());
 
@@ -414,7 +414,17 @@ fn claimed_finality_refuses_a_mismatched_commitment_and_keeps_its_tip() {
     frozen.status = DomainStatus::Frozen;
     assert!(refusal(&frozen, &honest, &proof(10, [0x11; 32])).contains("not Active"));
 
-    assert!(refusal(&domain, &honest, &proof(5, [0x11; 32])).contains("below"));
+    // The predecessor is the height the domain committed (10): neither an
+    // older one nor a later one that nobody committed, whatever root the
+    // prover gives it.
+    let later = test_commitment(41, [0x77; 32]);
+    for (commitment, prev_height) in [(&honest, 5), (&later, 40)] {
+        let reason = refusal(&domain, commitment, &proof(prev_height, [0x11; 32]));
+        assert!(
+            reason.contains("not the domain's committed height"),
+            "{reason}"
+        );
+    }
 
     let mut tips = ClaimedDomainFinalityAdapter::new(DOMAIN);
     tips.register_domain_program(domain.id, program_hash);
@@ -428,4 +438,62 @@ fn claimed_finality_refuses_a_mismatched_commitment_and_keeps_its_tip() {
         other => panic!("expected a refusal, got {other:?}"),
     };
     assert!(still_at_ten.contains("does not connect"), "{still_at_ten}");
+}
+
+/// A claim names a program, an input and an output, and nothing else. A
+/// program that asks who calls it or how high the chain is would be answered
+/// by the prover, so its run stands for no claim: not when it is told the
+/// truth, and not when the statement says zero.
+#[test]
+fn a_program_that_asks_for_a_context_stands_for_no_claim() {
+    use crate::aggregation::object::ObjectError;
+    use crate::aggregation::programs::prog_claim::{claim_of_execution, execute_vm_program};
+    use crate::aggregation::tests::support::open_program;
+    use bud_isa::{Instruction, Opcode};
+
+    let (input, output) = ([7; 32], [9; 32]);
+    let run = |asks: Option<i32>| {
+        let mut program = open_program().code.clone();
+        if let Some(number) = asks {
+            // The answer goes to a register the program sets before it reads.
+            let ask = Instruction {
+                opcode: Opcode::Syscall,
+                rd: 1,
+                rs1: 0,
+                rs2: 0,
+                imm: number,
+            };
+            program.insert(0, ask.encode());
+        }
+        let mut vm = bud_vm::Vm::new(1 << 16);
+        crate::aggregation::programs::prog_claim::write_digest_cells(&mut vm, 0, &input);
+        crate::aggregation::programs::prog_claim::write_digest_cells(&mut vm, 8, &output);
+        let inputs =
+            execute_vm_program(&program, &mut vm, input, output, DOMAIN).expect("the program runs");
+        (program, inputs)
+    };
+    let claim = |program: &[u64], inputs: &bud_proof::ExecutionPublicInputs| {
+        claim_of_execution(DOMAIN, program, &input, &output, inputs)
+    };
+
+    let (program, inputs) = run(None);
+    assert!(claim(&program, &inputs).is_ok());
+    for told in [
+        |pi: &mut bud_proof::ExecutionPublicInputs| pi.block_height = 9,
+        |pi: &mut bud_proof::ExecutionPublicInputs| pi.nonce = 1,
+        |pi: &mut bud_proof::ExecutionPublicInputs| pi.sender = 1,
+        |pi: &mut bud_proof::ExecutionPublicInputs| pi.sender_words[3] = 1,
+    ] {
+        let mut inputs = inputs.clone();
+        told(&mut inputs);
+        assert_eq!(claim(&program, &inputs), Err(ObjectError::Invalid));
+    }
+    for number in [1, 2, 3, 6, 10, 13] {
+        let (program, inputs) = run(Some(number));
+        assert_eq!(
+            claim(&program, &inputs),
+            Err(ObjectError::Invalid),
+            "syscall {number}"
+        );
+    }
 }

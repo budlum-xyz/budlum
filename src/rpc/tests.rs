@@ -87,55 +87,20 @@ mod rpc_tests {
         [u8; 32],
         crate::registry::CredentialCommitment,
     ) {
+        use crate::registry::test_support::{presentation, register, Holder};
         use crate::registry::{
-            build_presentation, credential_id, field_commitment, value_digest_of,
-            CredentialCommitment, FieldCommitment, IdentityOp, IdentityRecord, IdentityRegistry,
-            MethodKind, SlotDisclosure, VerificationMethod,
+            credential_id, field_commitment, value_digest_of, CredentialCommitment,
+            FieldCommitment, IdentityOp, IdentityRegistry, SlotDisclosure,
         };
         let poa = crate::domain::ConsensusKind::PoA;
-        // The receipt is signed by the subject's account key, and
-        // the V4 address IS that key, so the subject is derived from it.
-        let subject_keys = crate::crypto::primitives::KeyPair::generate().expect("keypair");
-        let subject = Address::from(subject_keys.public_key_bytes());
+        // The subject is a wallet account, as `bud wallet create` makes one.
+        let mut holder = Holder::new(1);
+        let subject = holder.address();
         let issuer = Address::from([2u8; 32]);
         let requester = Address::from([3u8; 32]);
         let mut registry = IdentityRegistry::new();
-        registry
-            .apply(
-                &poa,
-                IdentityOp::Register {
-                    record: IdentityRecord::new(
-                        subject,
-                        vec![VerificationMethod::new(
-                            [7u8; 32],
-                            MethodKind::AccountPolicy,
-                        )],
-                        vec![issuer],
-                        1,
-                    )
-                    .expect("one method, one guardian, threshold one"),
-                },
-                0,
-            )
-            .expect("subject registration");
-        registry
-            .apply(
-                &poa,
-                IdentityOp::Register {
-                    record: IdentityRecord::new(
-                        issuer,
-                        vec![VerificationMethod::new(
-                            [8u8; 32],
-                            MethodKind::AccountPolicy,
-                        )],
-                        vec![],
-                        0,
-                    )
-                    .expect("issuer record"),
-                },
-                0,
-            )
-            .expect("issuer registration");
+        register(&mut registry, subject, &[issuer], 0);
+        register(&mut registry, issuer, &[], 0);
         let salt = [0xA5u8; 32];
         let credential = CredentialCommitment {
             issuer,
@@ -158,7 +123,7 @@ mod rpc_tests {
                 0,
             )
             .expect("issue against the seeded records");
-        let (filled, mut receipt) = build_presentation(
+        let (filled, mut receipt) = presentation(
             &registry,
             &requester,
             &subject,
@@ -173,7 +138,7 @@ mod rpc_tests {
             0,
         )
         .expect("the fixture must fill");
-        receipt.sign(&subject_keys);
+        holder.say(&mut receipt, 45_262);
         (
             registry, subject, requester, receipt, filled, id, credential,
         )
@@ -231,7 +196,7 @@ mod rpc_tests {
             presentation_fixture();
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
-        blockchain.state.identity = registry;
+        blockchain.state.identity = registry.into();
         let (server, _chain) = setup_with_blockchain(blockchain).await;
 
         let value = server
@@ -246,6 +211,9 @@ mod rpc_tests {
             "the issued credential must show up in the subject's record"
         );
         assert_eq!(value["guardians"].as_array().map(Vec::len), Some(1));
+        // What a guardian needs to sign an approval the door accepts.
+        assert_eq!(value["recoveryNonce"], 0);
+        assert_eq!(value["epoch"], 0);
 
         // The lowercase-only rule is the registry's and the RPC inherits it:
         // an uppercased DID is refused, never normalized into a second key.
@@ -261,13 +229,36 @@ mod rpc_tests {
         assert_eq!(err.code(), -32602);
     }
 
+    /// The statement a remote key signs is built from this answer alone: the
+    /// hub account in its canonical form and the number that moves on with
+    /// every binding.
+    #[tokio::test]
+    async fn bud_identity_accounts_answers_what_a_binding_signs_and_refuses_a_bad_address() {
+        let (server, _chain) = setup().await;
+        let hub = Address::from([0xC3; 32]);
+        let value = server
+            .identity_accounts(format!("0x{}", hub.to_hex()))
+            .await
+            .expect("an address without bindings answers");
+        assert_eq!(value["nextNonce"], 0);
+        let account = value["hubAccount"].as_str().expect("the hub account");
+        assert_eq!(value["accounts"][0]["caip10"], account);
+        let parsed = crate::unification::interop::AccountId::parse(account).expect("CAIP-10");
+        assert_eq!(parsed.address_bytes().expect("bytes"), hub.as_bytes());
+        let refused = server
+            .identity_accounts("0x12".to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), -32602);
+    }
+
     #[tokio::test]
     async fn bud_identity_credential_verdict_follows_the_registry() {
         let (registry, _subject, _requester, _receipt, _filled, id, _credential) =
             presentation_fixture();
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
-        blockchain.state.identity = registry;
+        blockchain.state.identity = registry.into();
         let (server, _chain) = setup_with_blockchain(blockchain).await;
 
         let value = server
@@ -294,7 +285,7 @@ mod rpc_tests {
             presentation_fixture();
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
-        blockchain.state.identity = registry.clone();
+        blockchain.state.identity = registry.clone().into();
         let (server, _chain) = setup_with_blockchain(blockchain).await;
 
         let requester_hex = format!("0x{}", requester.to_hex());
@@ -307,19 +298,16 @@ mod rpc_tests {
         // A real subject signature does not make a zero-disclosure receipt
         // credential evidence. This traverses the public RPC -> chain actor ->
         // registry verifier path, not only the helper's unit test.
-        let empty_subject_key = crate::crypto::primitives::KeyPair::from_seed(&[41; 32])
-            .expect("deterministic empty-receipt subject key");
         let empty_document = "No identity fields";
         let mut empty_receipt = crate::registry::PresentationReceipt {
             requester,
-            subject: Address::from(empty_subject_key.public_key_bytes()),
-            document_digest: crate::registry::document_digest_of(empty_document),
+            subject: receipt.subject,
+            document_digest: crate::registry::test_support::digest_of(empty_document),
             epoch: 0,
             entries: Vec::new(),
-            subject_public_key: Vec::new(),
-            signature: Vec::new(),
+            said: None,
         };
-        empty_receipt.sign(&empty_subject_key);
+        crate::registry::test_support::Holder::new(1).say(&mut empty_receipt, 45_262);
         let empty = server
             .identity_verify_presentation(
                 empty_receipt,
@@ -376,7 +364,7 @@ mod rpc_tests {
             .expect("the issuer revokes its own credential");
         let consensus = Arc::new(PoWEngine::new(0));
         let mut revoked_chain = Blockchain::new(consensus, None, 45262, None);
-        revoked_chain.state.identity = registry;
+        revoked_chain.state.identity = registry.into();
         let (revoked_server, _chain) = setup_with_blockchain(revoked_chain).await;
         let after = revoked_server
             .identity_verify_presentation(receipt, requester_hex, filled)
@@ -751,9 +739,86 @@ mod rpc_tests {
         assert_eq!(precheck3["accepted"], true);
     }
 
+    /// Any account registers a `PoW` domain with a work floor of its choice, up
+    /// to 128 bits. A floor above 64 bits made `json!` panic, and with it
+    /// every read of the domain list.
+    #[tokio::test]
+    async fn a_work_floor_wider_than_a_json_number_reads_back() {
+        let mut domain = crate::domain::default_domain(
+            7,
+            crate::domain::ConsensusKind::PoW,
+            45262,
+            "pow-header-chain-v1",
+            1,
+        );
+        let floor = 6u128 << 64;
+        domain
+            .pow_parameters
+            .as_mut()
+            .expect("a work domain")
+            .min_cumulative_work = floor;
+        let mut blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        blockchain
+            .register_consensus_domain(domain.clone())
+            .expect("registers");
+        let ed25519 = crate::crypto::scheme::SchemeId::ED25519.0;
+        blockchain.state.scheme_registry =
+            crate::crypto::scheme::SchemeStatusRegistry::with_disabled(&[ed25519]).expect("listed");
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let listed = server.get_consensus_domains().await.expect("the list");
+        let row = listed
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["domainId"] == 7))
+            .expect("domain 7");
+        assert_eq!(
+            row["powParameters"]["min_cumulative_work"],
+            format!("0x{floor:x}")
+        );
+
+        let info = server.get_domain_info(7).await.expect("the domain");
+        // The operator bond is a deposit: no part of it is called slashable,
+        // and without an installed ceiling no bridge window is open.
+        assert_eq!(
+            info["economicSecurity"],
+            serde_json::json!({
+                "operatorBondAtoms": domain.operator_bond.to_string(),
+                "slashableBondAtoms": "0",
+                "bridgeWindowCeilingAtoms": "0",
+            })
+        );
+        assert!(domain.operator_bond > 0, "a bond that could be miscounted");
+        assert_eq!(info["signerSetChanges"], "0x0");
+        assert!(info["admittedAuthorities"].is_null(), "no admins");
+        let record: crate::domain::ConsensusDomain =
+            serde_json::from_str(info["record"].as_str().expect("a record")).expect("reads back");
+        assert_eq!(record, domain);
+
+        // The answer is what a producer and the author of a set change read:
+        // with the schemes whose signature half has to stay zero.
+        let read = crate::domain::follow::HubDomain::from_info(&info).expect("reads");
+        assert_eq!((read.record, read.set_changes), (domain, 0));
+        assert!(read.admitted.is_none());
+        assert_eq!(read.schemes.disabled(), [ed25519]);
+        for field in [
+            "record",
+            "disabledSchemes",
+            "admittedAuthorities",
+            "signerSetChanges",
+            "zkState",
+        ] {
+            let mut partial = info.clone();
+            partial.as_object_mut().expect("an object").remove(field);
+            assert!(
+                crate::domain::follow::HubDomain::from_info(&partial).is_err(),
+                "an answer without {field} is not read as if it had none"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_rpc_settlement_methods() {
-        let domain = crate::domain::plugin::default_domain(
+        let domain = crate::domain::default_domain(
             1,
             crate::domain::ConsensusKind::PoW,
             45262,
@@ -840,7 +905,7 @@ mod rpc_tests {
         assert_eq!(guard["status"]["state"], "active");
         assert!(server.get_bridge_guard(77).await.is_err());
 
-        let poa_domain = crate::domain::plugin::default_domain(
+        let poa_domain = crate::domain::default_domain(
             2,
             crate::domain::ConsensusKind::PoA,
             1338,
@@ -1849,13 +1914,19 @@ mod rpc_tests {
             .unwrap_err()
             .message()
             .contains("Invalid owner address"));
-        let proof_val = server.bns_get_proof("bids.bud".to_string()).await.unwrap();
+        let proof_val = server
+            .bns_get_proof("bids.bud".to_string(), None)
+            .await
+            .unwrap();
         assert_eq!(proof_val["included"], false);
         // The short names answer exactly as the long ones do.
-        let short_proof = server.bns_proof("bids.bud".to_string()).await.unwrap();
+        let short_proof = server
+            .bns_proof("bids.bud".to_string(), None)
+            .await
+            .unwrap();
         assert_eq!(short_proof, proof_val);
         assert!(server
-            .bns_proof("bids".to_string())
+            .bns_proof("bids".to_string(), None)
             .await
             .unwrap_err()
             .message()
@@ -1879,7 +1950,7 @@ mod rpc_tests {
             .message()
             .contains("Invalid BNS name"));
         assert!(server
-            .bns_get_proof("bids".to_string())
+            .bns_get_proof("bids".to_string(), None)
             .await
             .unwrap_err()
             .message()
@@ -1944,6 +2015,138 @@ mod rpc_tests {
             .unwrap_err();
         assert_eq!(err.code(), -32603);
         assert!(err.message().contains("not initialized"));
+    }
+
+    /// The governance and `PoA` onboarding reads answer what state holds:
+    /// proposals newest first with paging, one proposal by id or `null`,
+    /// and the onboarding record of one domain.
+    #[tokio::test]
+    async fn rpc_governance_and_poa_onboarding_reads_answer_state() {
+        use crate::core::governance::ProposalType;
+        let mut blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let proposer = Address::from([0x51; 32]);
+        for byte in 1..=3u8 {
+            blockchain
+                .state
+                .governance
+                .create_proposal(
+                    proposer,
+                    ProposalType::WhitelistVerifier {
+                        address: Address::from([byte; 32]),
+                    },
+                    0,
+                    10,
+                )
+                .unwrap();
+        }
+        let admin = Address::from([0x61; 32]);
+        let applicant = Address::from([0x62; 32]);
+        blockchain.state.poa_onboarding.add_admin(4, admin);
+        blockchain
+            .state
+            .poa_onboarding
+            .submit_application(4, applicant, [7u8; 32], 0)
+            .unwrap();
+        blockchain
+            .register_consensus_domain(crate::domain::default_domain(
+                4,
+                crate::domain::ConsensusKind::PoA,
+                45262,
+                "poa-authority-quorum",
+                1,
+            ))
+            .unwrap();
+        let frozen = Address::from([0x63; 32]);
+        for unfreeze in [false, true, false] {
+            blockchain
+                .state
+                .apply_poa_compliance_request(4, admin, frozen, [8u8; 32], unfreeze, 0)
+                .unwrap();
+        }
+        let ids = blockchain
+            .state
+            .governance
+            .proposals
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>();
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+
+        let all = server.get_proposals(None).await.unwrap();
+        let listed = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        let mut newest_first = ids.clone();
+        newest_first.reverse();
+        assert_eq!(listed, newest_first);
+        let paged = server.get_proposals(Some(ids[2])).await.unwrap();
+        assert_eq!(paged.as_array().unwrap().len(), 2);
+        assert_eq!(paged[0]["id"].as_u64(), Some(ids[1]));
+
+        let one = server.get_proposal(ids[0]).await.unwrap();
+        assert_eq!(one["id"].as_u64(), Some(ids[0]));
+        assert_eq!(one["proposer"], serde_json::to_value(proposer).unwrap());
+        assert_eq!(
+            server.get_proposal(u64::MAX).await.unwrap(),
+            serde_json::Value::Null
+        );
+
+        let record = server.get_poa_onboarding(4).await.unwrap();
+        assert_eq!(record["domain"].as_u64(), Some(4));
+        assert_eq!(record["admins"], serde_json::to_value(vec![admin]).unwrap());
+        assert_eq!(record["members"][0]["status"], "Pending");
+        assert_eq!(record["members"][0]["live"], false);
+        assert_eq!(record["audit"].as_array().unwrap().len(), 1);
+        // The freezes of the domain and their trail, with who stood behind
+        // each: a frozen operator can read why its audit export is refused.
+        assert_eq!(record["frozen"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            record["frozen"][0]["address"],
+            serde_json::to_value(frozen).unwrap()
+        );
+        let trail = record["freeze_audit"].as_array().unwrap();
+        let actions = trail.iter().map(|e| &e["action"]).collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            ["AccountFrozen", "AccountUnfrozen", "AccountFrozen"]
+        );
+        assert_eq!(trail[1]["admin"], serde_json::to_value(admin).unwrap());
+        // An application admits nobody: the empty list says no signature
+        // counts, where null would say the registered set counts.
+        let info = server.get_domain_info(4).await.unwrap();
+        assert_eq!(info["admittedAuthorities"], serde_json::json!([]));
+        let empty = server.get_poa_onboarding(5).await.unwrap();
+        assert!(empty["members"].as_array().unwrap().is_empty());
+        assert!(empty["frozen"].as_array().unwrap().is_empty());
+        assert!(empty["freeze_audit"].as_array().unwrap().is_empty());
+    }
+
+    /// With the chain actor gone the governance and `PoA` reads refuse
+    /// instead of answering "nothing": an empty list would claim a state
+    /// nobody read.
+    #[tokio::test]
+    async fn rpc_governance_and_poa_onboarding_reads_refuse_without_the_chain() {
+        let blockchain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let (chain_actor, chain) = ChainActor::new(blockchain);
+        drop(chain_actor);
+        let node_client = Node::new(chain.clone()).unwrap().get_client();
+        let server = RpcServer::with_security_and_mode(
+            chain,
+            node_client,
+            RpcSecurityConfig::operator_default(),
+            RpcMode::Operator,
+        );
+        for err in [
+            server.get_proposals(None).await.unwrap_err(),
+            server.get_proposal(0).await.unwrap_err(),
+            server.get_poa_onboarding(4).await.unwrap_err(),
+        ] {
+            assert_eq!(err.code(), -32603);
+            assert!(err.message().contains("chain actor closed"));
+        }
     }
 
     #[tokio::test]
@@ -2016,7 +2219,7 @@ mod rpc_tests {
         };
         use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::consensus::pow::PoWEngine;
-        use crate::socialfi::nft_folders::derive_bud_nft_id;
+        use crate::socialfi::derive_bud_nft_id;
 
         let profile = Profile {
             id: 0,
@@ -2133,7 +2336,9 @@ mod rpc_tests {
         let listed_owner = alice;
         let listed_asset = DataAsset::new(
             listed_owner,
-            crate::bud::ContentId::from_public_digest([0x77u8; 32], 0),
+            // The length a real listing carries: the guards below look
+            // content up by a digest alone.
+            crate::bud::ContentId::from_public_digest([0x77u8; 32], 4096),
             [0x66; 32],
             false,
         );
@@ -2146,7 +2351,7 @@ mod rpc_tests {
             .marketplace
             .protected_content
             .bind(
-                crate::bud::ContentId::from_public_digest([0x77u8; 32], 0),
+                crate::bud::ContentId::from_public_digest([0x77u8; 32], 4096),
                 listed_asset_id,
                 listed_owner,
                 listed_owner,
@@ -2184,10 +2389,13 @@ mod rpc_tests {
         // proof, its owner and the record it serves. A malformed name is
         // refused before the chain is asked.
         let livebud = String::from("livebud.bud");
-        let bundle = pub_server.bns_get_app_bundle(livebud).await.unwrap();
+        let bundle = pub_server.bns_get_app_bundle(livebud, None).await.unwrap();
         assert_eq!(bundle["name"], "livebud.bud");
         let malformed = String::from("Not A Name");
-        assert!(pub_server.bns_get_app_bundle(malformed).await.is_err());
+        assert!(pub_server
+            .bns_get_app_bundle(malformed, None)
+            .await
+            .is_err());
 
         let full_hex = format!("0x{}", hex::encode(holder_first));
         let mob_hex = format!("0x{}", hex::encode(holder_second));
@@ -2618,7 +2826,7 @@ mod rpc_tests {
         use crate::bud::view::MIN_PAID_VIEW_FEE_ATOMS;
         use crate::consensus::pow::PoWEngine;
         use crate::crypto::hpke::HpkeKeyPair;
-        use crate::socialfi::nft_folders::derive_bud_nft_id;
+        use crate::socialfi::derive_bud_nft_id;
 
         let profile = Profile {
             id: 0,
@@ -3140,7 +3348,7 @@ mod rpc_tests {
     /// fails: the proportional cut alone is 1% of the amount.
     #[tokio::test]
     async fn estimate_gas_quotes_the_proportional_transfer_fee() {
-        use crate::chain::fee_market::PPM_DENOMINATOR;
+        use crate::registry::params::PPM_DENOMINATOR;
 
         let consensus = Arc::new(PoWEngine::new(0));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
@@ -3440,15 +3648,34 @@ mod rpc_tests {
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         let root =
             crate::crypto::key_derivation::RootSecret::derive(&[0x71; 32], "").expect("root");
-        let device = root
-            .policy_account(0, 0, 0, crate::crypto::auth_policy::DeviceRow::TestFast, 0)
+        let mut device = root
+            .policy_account(
+                0,
+                0,
+                0,
+                &[0; 32],
+                crate::crypto::auth_policy::DeviceRow::TestFast,
+                0,
+            )
             .expect("device");
         let account = Address::from(device.address);
-        let keys = device.signer.keys();
-        blockchain
-            .state
-            .auth_policies
-            .authorize(&account, keys, 0, 45262)
+        let keys = device.signer.keys().clone();
+        let mut opening = crate::core::transaction::Transaction::new_with_chain_id(
+            account,
+            Address::from([9u8; 32]),
+            1,
+            1,
+            0,
+            Vec::new(),
+            45262,
+            crate::core::transaction::TransactionType::Transfer,
+        );
+        opening
+            .sign_v10(&mut device.signer, 0, true, &[0; 32])
+            .expect("signs");
+        let schemes = blockchain.state.scheme_registry.clone();
+        opening
+            .authorize_policy(&mut blockchain.state.auth_policies, &schemes, 1, false)
             .expect("open the policy");
         let (server, _chain) = setup_with_blockchain(blockchain).await;
 
@@ -3463,7 +3690,9 @@ mod rpc_tests {
             .expect("policy read");
         assert_eq!(policy["version"], 0);
         assert_eq!(policy["devices"][0]["next_leaf"], 1);
-        assert_eq!(policy["ed25519"], hex::encode(keys.ed25519));
+        assert_eq!(policy["classical"], hex::encode(keys.ed25519));
+        assert_eq!(policy["opening_device"], hex::encode(keys.device.digest()));
+        assert_eq!(policy["devices"][0]["tag"], 0);
     }
 
     #[tokio::test]
@@ -3980,6 +4209,45 @@ mod rpc_tests {
         assert!(not_json_rpc.contains("No Aptos REST route"));
     }
 
+    /// A second node of one machine meets the first one's compatibility
+    /// listeners, which no operator typed: the error says which it is and what
+    /// moves it.
+    #[tokio::test]
+    async fn a_taken_compatibility_listener_is_named() {
+        let consensus = Arc::new(PoWEngine::new(0));
+        let blockchain = Blockchain::new(consensus, None, 45267, None);
+        let (chain_actor, chain) = ChainActor::new(blockchain);
+        tokio::spawn(async move {
+            chain_actor.run().await;
+        });
+        let client = Node::new(chain.clone()).unwrap().get_client();
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taken = (taken.local_addr().unwrap().to_string(), taken);
+        for (variable, solana) in [
+            ("BUDLUM_APTOS_LISTENER", false),
+            ("BUDLUM_SOLANA_LISTENER", true),
+        ] {
+            let server = RpcServer::with_security_and_mode(
+                chain.clone(),
+                client.clone(),
+                RpcSecurityConfig::operator_default(),
+                RpcMode::Public,
+            );
+            let server = if solana {
+                server.with_solana_listener(taken.0.clone())
+            } else {
+                server.with_aptos_listener(taken.0.clone())
+            };
+            let error = server
+                .run(free_loopback().await.to_string())
+                .await
+                .expect_err("the address is taken")
+                .to_string();
+            assert!(error.contains(&taken.0), "{error}");
+            assert!(error.contains(variable), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn aptos_shared_listener_uses_rpc_admission() {
         let consensus = Arc::new(PoWEngine::new(0));
@@ -4043,6 +4311,87 @@ mod rpc_tests {
             .expect_err("an unwired submission cannot return a signature");
         assert_eq!(refusal.code(), -32004);
         assert!(refusal.message().contains("bud_sendRawTransaction"));
+    }
+
+    /// Every client of a TLS proxy reaches the node from the proxy's address.
+    /// One that opens requests and never finishes them, and WebSockets it
+    /// never uses, reaches its own limit and not the listener's.
+    #[tokio::test]
+    async fn one_client_behind_a_proxy_does_not_take_the_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const SHARE: usize = 32;
+        let (_, chain) = setup().await;
+        let node = Node::new(chain.clone()).expect("node");
+        let security = RpcSecurityConfig {
+            auth_required: false,
+            allowed_ips: Vec::new(),
+            trusted_proxies: vec!["127.0.0.1".into()],
+            rate_limit_per_minute: Some(10_000),
+            max_connections: Some(500),
+            ..RpcSecurityConfig::default()
+        };
+        let server =
+            RpcServer::with_security_and_mode(chain, node.get_client(), security, RpcMode::Public);
+        let addr = free_loopback().await;
+        server.run(addr.to_string()).await.expect("the listener");
+
+        let ask = |client: &'static str| async move {
+            let forwarded = format!("X-Forwarded-For: {client}\r\n");
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"bud_blockNumber","params":[]}"#;
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: {addr}\r\n{forwarded}content-type: application/json\r\n\
+                 content-length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            stream.write_all(request.as_bytes()).await.expect("write");
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.expect("read");
+            answer
+        };
+        let taken = "203.0.113.7";
+        let first = ask(taken).await;
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+
+        let mut open = Vec::new();
+        for n in 0..SHARE {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let rest = if n % 2 == 0 {
+                "content-type: application/json\r\ncontent-length: 10\r\n\r\n{"
+            } else {
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            };
+            let method = if n % 2 == 0 { "POST" } else { "GET" };
+            let head = format!(
+                "{method} / HTTP/1.1\r\nHost: {addr}\r\nX-Forwarded-For: {taken}\r\n{rest}"
+            );
+            stream.write_all(head.as_bytes()).await.expect("write");
+            if n % 2 == 1 {
+                let mut seen = [0u8; 12];
+                stream.read_exact(&mut seen).await.expect("an answer");
+                assert_eq!(&seen, b"HTTP/1.1 101", "WebSocket {n}");
+            }
+            open.push(stream);
+        }
+        let settles = |status: &'static str| async move {
+            for _ in 0..100 {
+                if ask(taken).await.starts_with(status) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            false
+        };
+        assert!(settles("HTTP/1.1 429").await, "the client holds its share");
+        let neighbour = ask("203.0.113.8").await;
+        assert!(neighbour.starts_with("HTTP/1.1 200"), "{neighbour}");
+        drop(open);
+        assert!(
+            settles("HTTP/1.1 200").await,
+            "a closed connection holds on"
+        );
     }
 
     #[tokio::test]
@@ -4338,6 +4687,32 @@ mod rpc_tests {
             verified_res["primary"]["native_locator"].as_str(),
             Some("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi")
         );
+
+        // A custody root the caller made up proves nothing to this node.
+        assert!(server
+            .resolve_unified_storage(serde_json::json!({
+                "uri": "bns://site.bud",
+                "objects": [&obj],
+                "bns_bindings": &bns,
+                "verified_replicas": [{
+                    "digest": digest,
+                    "replica": StorageReplica {
+                        network: StorageNetworkKind::Bud,
+                        domain_id: StorageNetworkKind::Bud.default_domain_id(),
+                        native_locator: hex::encode(digest),
+                        verification: VerificationStrength::ErasureVerified,
+                        available: true,
+                        latency_ms: 1,
+                    },
+                    "proof": crate::unification::storage_fabric::StorageReplicaProof::BudCustody {
+                        data_shards: 4,
+                        parity_shards: 2,
+                        custody_merkle_root: [0x99; 32],
+                    },
+                }],
+            }))
+            .await
+            .is_err());
 
         // 5. bud_encodeCrossVmCall reads the same live chain-state catalog as
         //    bud_getUniversalDomains: unregistered ecosystem templates (3 =
@@ -4749,7 +5124,15 @@ mod rpc_tests {
             .unwrap();
         };
 
-        let mut local_bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_store =
+            crate::persistence::db::Storage::new(local_dir.path().to_str().unwrap()).unwrap();
+        let mut local_bc = Blockchain::new(
+            Arc::new(PoWEngine::new(0)),
+            Some(local_store.clone()),
+            45262,
+            None,
+        );
         init_bc(&mut local_bc);
         let mut remote_bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         init_bc(&mut remote_bc);
@@ -4832,6 +5215,9 @@ mod rpc_tests {
             .expect("bns_resolve_content must succeed");
         assert_eq!(res["bytes"], format!("0x{}", hex::encode(payload)));
         assert_eq!(res["view_error"], serde_json::Value::Null);
+        // The shares are other holders': the reader's node keeps them in its
+        // bounded cache and never on its disk.
+        assert!(local_store.list_bud_symbol_objects().unwrap().is_empty());
 
         local_task.abort();
         remote_task.abort();
@@ -4925,7 +5311,7 @@ mod rpc_tests {
                 .state
                 .settlement
                 .domains
-                .restore_persisted(make_domain(id, kind.clone(), adapter, last_h))
+                .register(make_domain(id, kind.clone(), adapter, last_h))
                 .expect("register consensus domain");
             if last_h > 0 {
                 blockchain
@@ -5003,6 +5389,12 @@ mod rpc_tests {
             .await
             .expect_err("unknown domain must refuse");
         assert_eq!(missing_dom.code(), -32004);
+
+        // No block end has put this domain under the Sentry's watch yet: the
+        // answer says so instead of naming a circuit nobody opened.
+        let health = server.get_domain_health(Some(1)).await.expect("in the row");
+        assert_eq!(health["watched"], false);
+        assert_eq!(health["circuitState"], "UNWATCHED");
 
         // Route between two established value-admitting domains (1 -> 2) succeeds with positive ceiling.
         let route_ok = server
@@ -5095,6 +5487,52 @@ mod rpc_tests {
         );
     }
 
+    /// The doors a client follows a chain it runs no node of through: the
+    /// checkpoint that hands over the next lane sets, and a module root and a
+    /// name at a certified checkpoint. A node that no longer holds the sets of
+    /// that time says so instead of answering that there is no later change.
+    #[tokio::test]
+    async fn rotation_module_and_name_doors_answer_at_a_checkpoint_and_refuse() {
+        use crate::chain::client_proofs::tests::{chain_over_an_epoch, two_lane_sets};
+        let (mut first, mut next) = two_lane_sets();
+        let mut blockchain = chain_over_an_epoch(&mut first, &mut next, &[2, 8], &[12]);
+        blockchain
+            .client_proofs
+            .record_view(12, &mut blockchain.state);
+        let mut forgetful = blockchain.clone();
+        forgetful.client_proofs = crate::chain::client_proofs::ClientProofs::default();
+
+        let (server, _chain) = setup_with_blockchain(blockchain).await;
+        let rotation = server.get_ldf_rotation_proof(2).await.unwrap();
+        assert_eq!(rotation["certificate"]["subject"]["height"], 8);
+        assert!(rotation["rotation"]["headerFields"].is_array());
+        let module = server
+            .get_module_proof("bns_v1".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(module["height"], 12);
+        let named = server
+            .bns_get_proof("bids.bud".to_string(), Some(12))
+            .await
+            .unwrap();
+        assert_eq!(named["height"], 12);
+        assert_eq!(
+            named["bns_root"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("0x")),
+            module["moduleRoot"].as_str()
+        );
+        let refused = server
+            .get_module_proof("no_such_module".to_string(), Some(12))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), -32004);
+
+        let (server, _chain) = setup_with_blockchain(forgetful).await;
+        let refused = server.get_ldf_rotation_proof(2).await.unwrap_err();
+        assert_eq!(refused.code(), -32004);
+    }
+
     /// The doors a client without a node reads the LDF checkpoints through:
     /// the trust it starts from, a checkpoint proof and an export proof for a
     /// certified height, and the refusals of an uncertified height, an unknown
@@ -5146,6 +5584,20 @@ mod rpc_tests {
             .expect("bud_getLdfTrust answers");
         assert_eq!(trust["chainId"], 45262);
         assert_eq!(trust["height"], 0);
+        assert_eq!(trust["lane_family_shared"], false);
+
+        let lanes = server
+            .get_lane_status()
+            .await
+            .expect("bud_getLaneStatus answers");
+        assert_eq!(lanes["lane_a"], "healthy");
+        assert_eq!(lanes["lane_b"], "healthy");
+        assert_eq!(lanes["one_lane_mode"], false);
+        assert!(server
+            .get_heir_anchor()
+            .await
+            .expect("bud_getHeirAnchor answers")
+            .is_null());
 
         let proof = server
             .get_ldf_checkpoint_proof(Some(10))
@@ -5159,6 +5611,30 @@ mod rpc_tests {
                 .get_ldf_checkpoint_proof(Some(11))
                 .await
                 .expect_err("bud_getLdfCheckpointProof refuses an uncertified height")
+                .code(),
+            -32004
+        );
+
+        // No later rotation is certified: the client knows every set there
+        // is. The tip is not a certified checkpoint whose state is held.
+        assert!(server
+            .get_ldf_rotation_proof(10)
+            .await
+            .expect("bud_getLdfRotationProof answers")
+            .is_null());
+        assert_eq!(
+            server
+                .get_module_proof("bns_v1".to_string(), None)
+                .await
+                .expect_err("bud_getModuleProof refuses before a held checkpoint is certified")
+                .code(),
+            -32004
+        );
+        assert_eq!(
+            server
+                .bns_get_proof("bids.bud".to_string(), Some(11))
+                .await
+                .expect_err("bud_bnsGetProof refuses a height that is no held checkpoint")
                 .code(),
             -32004
         );
@@ -5239,6 +5715,19 @@ mod rpc_tests {
                 .get_pending_deliveries(0)
                 .await
                 .expect_err("bud_getPendingDeliveries refuses the reserved domain")
+                .code(),
+            -32602
+        );
+        let events = server
+            .get_domain_events(1, 5)
+            .await
+            .expect("bud_getDomainEvents answers for a domain");
+        assert_eq!(events, serde_json::json!([]));
+        assert_eq!(
+            server
+                .get_domain_events(0, 5)
+                .await
+                .expect_err("bud_getDomainEvents refuses the reserved domain")
                 .code(),
             -32602
         );

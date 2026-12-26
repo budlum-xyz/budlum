@@ -57,6 +57,9 @@ pub enum AlarmCode {
     /// broke conservation (Σinputs != Σoutputs). A proof attests the trace;
     /// this is the law check the proof alone does not answer.
     TransferViolation,
+    /// The nullifier of the transfer is spent, or the spent set could not
+    /// say. The program did nothing wrong: only this transfer is refused.
+    NullifierRefused,
 }
 
 /// Proof fingerprint: the envelope fields an external party can compare
@@ -210,6 +213,7 @@ impl CanonicalRelayReport {
                     AlarmCode::InvalidEnvelope => b"invalid_envelope",
                     AlarmCode::DeserializationError => b"deserialization_error",
                     AlarmCode::TransferViolation => b"transfer_violation",
+                    AlarmCode::NullifierRefused => b"nullifier_refused",
                 });
                 p.push(0);
                 p.extend_from_slice(a.detail.as_bytes());
@@ -435,12 +439,9 @@ fn check_degree_bits(
     envelope: &ProofEnvelope,
     pi: &ExecutionPublicInputs,
 ) -> Result<(), VerifyError> {
-    let rows = pi
-        .trace_len
-        .checked_mul(3)
-        .and_then(|n| n.checked_add(1))
-        .and_then(u64::checked_next_power_of_two)
-        .map(|n| n.max(16));
+    let rows = usize::try_from(pi.trace_len)
+        .ok()
+        .and_then(crate::plonky3_air::bud_air_rows);
     match rows {
         Some(n) if n.trailing_zeros() == envelope.degree_bits => Ok(()),
         _ => Err(VerifyError::InvalidEnvelope(
@@ -488,10 +489,10 @@ struct TransferReexecution {
 fn reexecute_transfer(program: &[u64]) -> TransferReexecution {
     let mut vm = bud_vm::Vm::new(64);
     let receipt = vm.run_receipt(program);
-    let event_digest = crate::event_digest_from_events(&receipt.events);
+    let event_digest = receipt.event_digest;
     let init_root = crate::initial_state_root_of(
-        crate::memory_image_commitment_of_reads(&crate::initial_memory_reads(&vm.trace)),
-        crate::register_image_commitment_of_reads(&crate::initial_register_reads(&vm.trace)),
+        &crate::initial_memory_reads(&vm.trace),
+        &crate::initial_register_reads(&vm.trace),
     );
     TransferReexecution {
         receipt,
@@ -503,13 +504,14 @@ fn reexecute_transfer(program: &[u64]) -> TransferReexecution {
     }
 }
 
-fn mark_transfer_violation(report: &mut CanonicalRelayReport, detail: String) {
+fn mark_alarm(report: &mut CanonicalRelayReport, code: AlarmCode, detail: String) {
     report.status = RelayStatus::Alarm;
-    report.alarm = Some(AlarmDetail {
-        code: AlarmCode::TransferViolation,
-        detail,
-    });
+    report.alarm = Some(AlarmDetail { code, detail });
     report.report_sig = keccak256(&report.canonical_payload());
+}
+
+fn mark_transfer_violation(report: &mut CanonicalRelayReport, detail: String) {
+    mark_alarm(report, AlarmCode::TransferViolation, detail);
 }
 
 /// Verify and re-run the canonical transfer program against the bound public
@@ -617,7 +619,8 @@ pub fn verify_and_report_with_reexecution_at(
 /// assigns to it (r8, see `private_transfer.rs`), so a parameterized transfer
 /// builder feeds per-transfer claims through the same seam with no relay
 /// change and no ISA change. A spent nullifier - or an oracle that cannot
-/// answer, which must fail closed - is a [`AlarmCode::TransferViolation`].
+/// answer, which must fail closed - is an [`AlarmCode::NullifierRefused`]: an
+/// alarm on this transfer, never on the program every transfer runs.
 pub fn verify_and_report_with_spentset_at(
     envelope: &ProofEnvelope,
     pi: &ExecutionPublicInputs,
@@ -654,14 +657,16 @@ pub fn verify_and_report_with_spentset_at(
     match spent_set.is_spent(claimed) {
         Ok(false) => {}
         Ok(true) => {
-            mark_transfer_violation(
+            mark_alarm(
                 &mut report,
+                AlarmCode::NullifierRefused,
                 format!("nullifier 0x{claimed:016x} already spent (double-spend)"),
             );
         }
         Err(e) => {
-            mark_transfer_violation(
+            mark_alarm(
                 &mut report,
+                AlarmCode::NullifierRefused,
                 format!("spent-set oracle could not answer for 0x{claimed:016x}: {e}"),
             );
         }
@@ -713,6 +718,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -731,13 +738,13 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: crate::adapter::PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: [0u8; 32],
             proof_bytes: vec![0u8; 8],
-            degree_bits: 4,
+            degree_bits: 6,
         };
-        assert!(pi.trace_len < 5, "the specimen must fit the 16 row floor");
+        assert!(pi.trace_len < 10, "the specimen must fit the 64 row floor");
         assert!(check_degree_bits(&envelope, &pi).is_ok());
         let mut wrong = envelope.clone();
         wrong.degree_bits = 22;
@@ -748,7 +755,7 @@ mod tests {
         let program = storage_challenge_program();
         let mut vm = Vm::new(4096);
         // VerifyMerkle imm=256 as storage challenge: the VM is fail-closed on
-        // mainnet; proof still must verify (kademe 1 path).
+        // mainnet; proof still must verify (tier 1 path).
         let receipt = vm.run_receipt(&program);
         assert!(receipt.success, "storage challenge must run");
         let pi = dummy_pi(&vm, &program);
@@ -772,7 +779,7 @@ mod tests {
         assert!(report.verify_report_sig(), "report signature must verify");
         // The canonical-set token must match the gate's `canonical-set` token
         // prefix (measured from the gate run).
-        assert_eq!(&hex16(&report.canonical_set_digest)[..], "7068f0e7209ca558");
+        assert_eq!(&hex16(&report.canonical_set_digest)[..], "408c221f435aaffd");
         // The relay token is a stable function of the report.
         assert!(report.relay_token_line().starts_with("relay-token "));
         assert!(report.relay_token_line().contains("relay-status ok"));
@@ -973,7 +980,7 @@ mod tests {
             "canonical verdicts [conservation, nullifier]"
         );
         let mut pi = dummy_pi(&vm, &program);
-        pi.event_digest = crate::event_digest_from_events(&receipt.events);
+        pi.event_digest = receipt.event_digest;
         let envelope = Plonky3Adapter::prove(&vm.trace, &pi, &program).unwrap();
         (envelope, pi, program)
     }
@@ -1028,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn spent_nullifier_is_a_transfer_violation() {
+    fn a_spent_nullifier_alarms_on_the_transfer() {
         use bud_vm::private_transfer::CANONICAL_CLAIMED_NULLIFIER;
         let (envelope, pi, program) = prove_transfer();
         let oracle = MockSpentSet {
@@ -1045,7 +1052,7 @@ mod tests {
         );
         assert_eq!(report.status, RelayStatus::Alarm);
         let alarm = report.alarm.as_ref().expect("alarm present");
-        assert_eq!(alarm.code, AlarmCode::TransferViolation);
+        assert_eq!(alarm.code, AlarmCode::NullifierRefused);
         assert!(
             alarm.detail.contains("double-spend"),
             "detail must name the double-spend, got: {}",
@@ -1072,7 +1079,7 @@ mod tests {
         assert_eq!(report.status, RelayStatus::Alarm);
         assert_eq!(
             report.alarm.as_ref().map(|a| a.code),
-            Some(AlarmCode::TransferViolation),
+            Some(AlarmCode::NullifierRefused),
             "an oracle that cannot answer must fail closed"
         );
     }
@@ -1134,7 +1141,7 @@ mod tests {
             proof: ProofFingerprint {
                 proof_format_version: 1,
                 backend: "Plonky3-Keccak-Goldilocks".into(),
-                p3_version: "0.5.2".into(),
+                p3_version: "0.8.0".into(),
                 fri_params_id: "prod".into(),
                 degree_bits: 4,
                 public_inputs_hash: [0x22u8; 32],
@@ -1227,6 +1234,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: [0; 4],
+            memory_words: 1 << 29,
             gas_limit: 10,
             gas_used: 1,
             exit_code: 0,

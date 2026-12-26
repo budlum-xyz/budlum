@@ -2,27 +2,18 @@ use budlum_core::chain::blockchain::Blockchain;
 use budlum_core::chain::chain_actor::ChainActor;
 use budlum_core::chain::snapshot::PruningManager;
 use budlum_core::cli::{ConsensusType, NodeConfig};
-use budlum_core::consensus::dag::{DAGConfig, DagEngine};
 use budlum_core::consensus::poa::{PoAConfig, PoAEngine};
-use budlum_core::consensus::poh::{PohConfig, PohEngine};
 use budlum_core::consensus::pos::{PoSConfig, PoSEngine};
-use budlum_core::consensus::pospace::{PoSpaceConfig, PoSpaceEngine};
 use budlum_core::consensus::pow::PoWEngine;
 use budlum_core::consensus::ConsensusEngine;
 use budlum_core::core::address::Address;
-use budlum_core::core::transaction::Transaction;
 use budlum_core::crypto::primitives::{KeyPair, ValidatorKeys};
 use budlum_core::crypto::signer::ConsensusSigner;
-use budlum_core::domain::{
-    BftDomainPlugin, ConsensusKind, DagDomainPlugin, PoADomainPlugin, PoSDomainPlugin,
-    PoWDomainPlugin, PohDomainPlugin, PospaceDomainPlugin,
-};
 use budlum_core::network::node::Node;
 use budlum_core::network::protocol::NetworkMessage;
 use budlum_core::persistence::db::Storage;
 use budlum_core::rpc::{RpcMode, RpcSecurityConfig, RpcServer};
 
-use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::Level;
@@ -110,42 +101,30 @@ fn read_aggregator_seed(path: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, Stri
 /// The aggregator's LMS key: the seed of `path`, at the height of the network
 /// (`H20` on the test network, `H10` on a development network), resumed at
 /// the leaf counter kept in `<path>.next_leaf`. Every signature first writes
-/// the new counter there, so a restart never signs a leaf twice.
+/// the new counter there, so a restart never signs a leaf twice. The tree's
+/// leaves are kept beside the seed file, like those of a lane key.
 fn load_aggregator_key(
     path: &str,
     network: budlum_core::core::chain_config::Network,
 ) -> Result<budlum_core::aggregation::agg_key::AggregatorKey, String> {
     use budlum_budl::lms::LmsHeight;
     use budlum_core::aggregation::agg_key::{AggregatorKey, NETWORK_HEIGHT};
+    use budlum_core::consensus::ldf::leaf_mark::LeafMark;
+    use budlum_core::consensus::ldf::leaf_rows::LeafRowCache;
     let seed = read_aggregator_seed(path)?;
     let height = if network == budlum_core::core::chain_config::Network::Devnet {
         LmsHeight::H10
     } else {
         NETWORK_HEIGHT
     };
-    let journal_path = format!("{path}.next_leaf");
-    let next_leaf = match std::fs::read_to_string(&journal_path) {
-        Ok(text) => text
-            .trim()
-            .parse::<u32>()
-            .map_err(|e| format!("aggregator leaf journal {journal_path} is malformed: {e}"))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => {
-            return Err(format!(
-                "cannot read aggregator leaf journal {journal_path}: {e}"
-            ))
-        }
-    };
-    let journal = move |next: u32| -> Result<(), String> {
-        use std::io::Write;
-        let tmp = format!("{journal_path}.tmp");
-        let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        file.write_all(next.to_string().as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &journal_path).map_err(|e| e.to_string())
-    };
-    Ok(AggregatorKey::resume(&seed, height, next_leaf).with_journal(Box::new(journal)))
+    let mut mark = LeafMark::beside(std::path::Path::new(path))?;
+    let next_leaf = u32::try_from(mark.next())
+        .map_err(|_| format!("the leaf counter of {path} is past any tree"))?;
+    let journal = move |next: u32| mark.raise(u64::from(next));
+    let rows = LeafRowCache::beside(std::path::Path::new(path));
+    let key = AggregatorKey::open(&seed, height, next_leaf, &rows)
+        .map_err(|e| format!("cannot open aggregator key {path}: {e}"))?;
+    Ok(key.with_journal(Box::new(journal)))
 }
 
 /// Claims `path` for a new secret key file. It fails when the path already exists, so key
@@ -185,6 +164,36 @@ fn claim_new_key_file_or_exit(path: &str) {
 /// costs this node a handful of slots rather than the block times it would
 /// have led.
 const PRODUCER_SYNC_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most metrics connections open at once.
+const METRICS_MAX_CONNECTIONS: usize = 32;
+
+/// How long one metrics connection may stay open.
+const METRICS_CONNECTION_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often a producer asks whether it leads the next height. The parent and
+/// its lane B lock arrive at any moment of a slot: a producer that asked once
+/// a slot answered a slot late, and the chain ran a quarter behind its
+/// schedule.
+const PRODUCER_TICK: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+/// Whether a producer had a peer for a whole `slot`. A node nobody talks to
+/// cannot know that its tip is old: right after a restore it would seal
+/// heights the network filled long ago, some of them with its own blocks. The
+/// slot after the first connection is for the handshake, which opens a sync
+/// round when the peer's chain is the taller one.
+fn in_company(
+    peers: usize,
+    since: &mut Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    slot: std::time::Duration,
+) -> bool {
+    if peers == 0 {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) >= slot
+}
 
 /// The daemon block-production loop runs for every engine that produces from this process.
 /// `PoA` is included: the engine signs only when this node is the elected leader, and
@@ -491,7 +500,9 @@ async fn async_main() {
                 }
             };
             let dev_addr = Address::from(dev_key.public_key_bytes());
+            claim_new_key_file_or_exit(&key_output);
             if let Err(e) = dev_key.save(&key_output) {
+                release_key_file(&key_output);
                 eprintln!("Error: could not save generated dev key: {e}");
                 std::process::exit(1);
             }
@@ -553,6 +564,9 @@ async fn async_main() {
             bns_reserved_labels: network_defaults.bns_reserved_labels,
             uel_storage_deposit_attos_per_byte: network_defaults.uel_storage_deposit_attos_per_byte,
             work_lane: network_defaults.work_lane,
+            heir: network_defaults.heir,
+            protocol_cutoffs: network_defaults.protocol_cutoffs,
+            canary_bounty_atoms: network_defaults.canary_bounty_atoms,
         };
 
         let data = match serde_json::to_string_pretty(&genesis_config) {
@@ -653,7 +667,7 @@ async fn async_main() {
         return;
     }
 
-    let mut config = NodeConfig::parse();
+    let mut config = NodeConfig::from_command_line();
     if config.print_openrpc {
         match budlum_core::rpc::openrpc::document_text() {
             Ok(text) => print!("{text}"),
@@ -860,8 +874,17 @@ async fn async_main() {
         budlum_core::core::chain_config::Network::Testnet => ConsensusType::PoS,
         budlum_core::core::chain_config::Network::Devnet => ConsensusType::PoW,
     });
+    if let Err(reason) =
+        budlum_core::cli::commands::check_engine_matches_network(network, consensus_type)
+    {
+        eprintln!("CRITICAL: {reason}");
+        std::process::exit(1);
+    }
     let poa_validators = if consensus_type == ConsensusType::PoA {
-        config.load_validator_addresses()
+        config.load_validator_addresses().unwrap_or_else(|error| {
+            eprintln!("CRITICAL: {error}");
+            std::process::exit(1);
+        })
     } else {
         Vec::new()
     };
@@ -877,9 +900,7 @@ async fn async_main() {
     // role and a validator key file signed through the software fallback with
     // no HSM custody and no post-quantum key at all. The key is the fact; the
     // role is a label a config file can make up.
-    let mainnet_signs_consensus = config.network
-        == budlum_core::core::chain_config::Network::Mainnet
-        && (config.role == "validator" || local_signer_address.is_some());
+    let mainnet_signs_consensus = config.signs_mainnet_consensus();
 
     // `[features] verify_merkle` does not reach the VM: `bud-vm` decodes
     // with `MainnetActivation::default()` and reads no environment variable
@@ -914,7 +935,6 @@ async fn async_main() {
         Some("pkcs11") | Some("softhsm")
     ) {
         let module_path = config.pkcs11_module_path.as_deref().unwrap_or("");
-        let slot_id = config.pkcs11_slot_id.unwrap_or(0);
         let pin_env = config.pkcs11_token_pin_env.as_deref().unwrap_or("");
         if module_path.is_empty() || pin_env.is_empty() {
             eprintln!(
@@ -922,6 +942,35 @@ async fn async_main() {
             );
             std::process::exit(1);
         }
+        // A token label names the slot at start: a token's slot id is not
+        // stable (SoftHSM2 moves an initialised token to a new one). A slot
+        // id set beside it must name the same slot.
+        let slot_id = match config.pkcs11_token_label.as_deref() {
+            Some(label) => {
+                match budlum_core::crypto::pkcs11::Pkcs11Signer::slot_with_token_label(
+                    module_path,
+                    label,
+                ) {
+                    Ok(found) => {
+                        if let Some(configured) = config.pkcs11_slot_id {
+                            if configured != found {
+                                eprintln!(
+                                    "CRITICAL: PKCS#11 token '{label}' is in slot {found}, \
+                                     but slot {configured} is configured; set one of the two"
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                        found
+                    }
+                    Err(e) => {
+                        eprintln!("CRITICAL: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            None => config.pkcs11_slot_id.unwrap_or(0),
+        };
         let strict_vendor_native = mainnet_signs_consensus;
         if strict_vendor_native {
             let Some(bls_raw) = config.pkcs11_bls_mechanism.as_deref() else {
@@ -1136,9 +1185,14 @@ async fn async_main() {
             } else {
                 None
             };
-            // HCLE Chain: the seed comes from the file the environment
-            // names, else from the key file; never from the config or a log.
-            let hcle_chain =
+            // HCLE chains: those of the key file's lane seed, which the
+            // consensus-key registration names, and those of the seed file
+            // the environment names; never a seed from the config or a log. A
+            // validator that moves to a seed file needs both for the epochs
+            // until its registration counts.
+            let chain_id = config.network.chain_id().0;
+            let file_chains = keys.as_ref().and_then(|k| k.hcle_chains(chain_id).ok());
+            let seed_chains =
                 std::env::var(budlum_core::consensus::hash_chain_election::HCLE_SEED_FILE_ENV)
                     .ok()
                     .filter(|path| !path.is_empty())
@@ -1148,49 +1202,61 @@ async fn async_main() {
                             .map(|signer| signer.address())
                             .or_else(|| keys.as_ref().map(ValidatorKeys::address))?
                             .0;
-                        let built = budlum_core::consensus::hash_chain_election::read_seed_file(
+                        match budlum_core::consensus::hash_chain_election::read_seed_file(
                             std::path::Path::new(&path),
-                        )
-                        .and_then(|seed| {
-                            budlum_core::consensus::hash_chain_election::chain_for_network(
-                                address,
-                                seed,
-                                config.network.chain_id().0,
-                            )
-                            .map_err(|e| format!("{e:?}"))
-                        });
-                        match built {
-                            Ok(chain) => Some(chain),
+                        ) {
+                            Ok(seed) => Some(
+                                budlum_core::consensus::hash_chain_election::HcleChains::new(
+                                    address,
+                                    seed.into(),
+                                    chain_id,
+                                ),
+                            ),
+                            // A node that ignored the file would win no slot
+                            // while its stake counts.
                             Err(e) => {
-                                eprintln!("HCLE Chain not loaded: {e}");
-                                None
+                                eprintln!("CRITICAL: HCLE seed not loaded: {e}; refusing to start");
+                                std::process::exit(1);
                             }
                         }
-                    })
-                    // Without a seed file the chain comes from the key file's
-                    // lane seed: the one the consensus-key registration names.
-                    .or_else(|| {
-                        keys.as_ref()
-                            .and_then(|k| k.hcle_chain(config.network.chain_id().0).ok())
                     });
-            // The lane A signer is derived before the node starts, on its
-            // own thread beside the work-lane key load: a production-row
-            // tree takes seconds, and a node that met that cost at its
-            // first checkpoint did so holding the chain, with every other
-            // task of the node waiting on it.
-            let lane_a_chain_id = config.network.chain_id().0;
+            // The lane A signer is ready before the node starts, built on
+            // its own thread beside the work-lane key load. Its tree comes
+            // from the leaves `bud validator init` stored beside the key
+            // file; without them it is derived here, which takes minutes, and
+            // stored. A node that met that cost at its first checkpoint did
+            // so holding the chain, with every other task of the node waiting
+            // on it.
             let lane_a_derivation = keys.clone().map(|k| {
-                tracing::info!("Deriving the lane A signer before the node starts");
-                std::thread::spawn(move || k.lane_signer(lane_a_chain_id))
+                tracing::info!("Building the lane A signer before the node starts");
+                std::thread::spawn(move || k.lane_signer(chain_id))
             });
             let engine = if let Some(signer) = hsm_signer {
                 PoSEngine::with_signer(pos_config, keys, signer)
             } else {
                 PoSEngine::new(pos_config, keys)
             };
-            let engine = match hcle_chain {
-                Some(chain) => engine.with_hcle_chain(chain),
-                None => engine,
+            let engine = [file_chains, seed_chains]
+                .into_iter()
+                .flatten()
+                .fold(engine, PoSEngine::with_hcle_chains);
+            // What this validator key signed is written down before it signs.
+            // A devnet key seals no block and is nobody's stake.
+            let engine = match &config.validator_key_file {
+                Some(path)
+                    if config.network != budlum_core::core::chain_config::Network::Devnet =>
+                {
+                    match budlum_core::consensus::ldf::leaf_mark::LeafMark::beside(
+                        std::path::Path::new(path),
+                    ) {
+                        Ok(mark) => engine.with_lane_a_mark(mark),
+                        Err(e) => {
+                            eprintln!("CRITICAL: {e}; refusing to sign with {path}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                _ => engine,
             };
             // Work-lane key: a node that is also a lane B member locks and
             // attests with it. The file is named by the environment only.
@@ -1200,18 +1266,21 @@ async fn async_main() {
                     .filter(|path| !path.is_empty());
             let engine = match work_key_file {
                 Some(path) => {
-                    if config.network == budlum_core::core::chain_config::Network::Testnet
+                    if config.network != budlum_core::core::chain_config::Network::Devnet
                         && !budlum_core::crypto::key_file::file_is_sealed(std::path::Path::new(
                             &path,
                         ))
                     {
                         eprintln!(
-                            "CRITICAL: the work-lane key file {path} is not sealed; the testnet takes only a sealed key file (bud work init with {})",
+                            "CRITICAL: the work-lane key file {path} is not sealed; only a devnet takes an unsealed key file (bud work init with {})",
                             budlum_core::crypto::key_file::KEY_PASSWORD_FILE_ENV
                         );
                         std::process::exit(1);
                     }
-                    match budlum_core::consensus::ldf::work_key::load(std::path::Path::new(&path)) {
+                    match budlum_core::consensus::ldf::work_key::load_for_signing(
+                        std::path::Path::new(&path),
+                        config.network.chain_id().value(),
+                    ) {
                         Ok(key) => engine.with_work_lane_key(key),
                         Err(e) => {
                             eprintln!("CRITICAL: work-lane key not loaded: {e}; refusing to start");
@@ -1323,9 +1392,9 @@ async fn async_main() {
         None
     };
 
-    let pruning_manager = config.features_pruning.then(|| {
+    let pruning_manager = config.prunes_history().then(|| {
         PruningManager::new(
-            1000,
+            budlum_core::persistence::pruning::PRUNED_NODE_RETENTION_BLOCKS,
             100,
             config
                 .snapshot_dir
@@ -1398,108 +1467,17 @@ async fn async_main() {
     // (`GenesisConfig::initial_state`): BFT domains start active, PoA domains
     // start frozen until domain-local validator state exists, and only a
     // block changes either. Startup reads them; it no longer rewrites them.
-    let bootstrap_domains = blockchain.state.settlement.domains.domains();
-    for domain in bootstrap_domains {
-        if domain.kind == ConsensusKind::Bft {
-            tracing::info!(
-                "BFT bootstrap domain {} ({:?}) - BFT finality adapter engaged",
-                domain.id,
-                domain.status
-            );
-            continue;
-        }
-        if domain.kind == ConsensusKind::PoA {
-            tracing::info!(
-                "PoA bootstrap domain {} registered with status {:?}; admission and finality are state-rooted",
-                domain.id,
-                domain.status
-            );
-        }
-
-        let plugin_engine: Arc<dyn ConsensusEngine> = match &domain.kind {
-            ConsensusKind::PoW => {
-                if consensus_type == ConsensusType::PoW {
-                    consensus.clone()
-                } else {
-                    Arc::new(PoWEngine::calibrated(
-                        config.difficulty,
-                        config.network.slot_ms(),
-                    ))
-                }
-            }
-            ConsensusKind::PoS => {
-                if consensus_type == ConsensusType::PoS {
-                    consensus.clone()
-                } else {
-                    Arc::new(PoSEngine::new(
-                        PoSConfig {
-                            min_stake: config.min_stake,
-                            epoch_length: network_params.epoch_len,
-                        },
-                        None,
-                    ))
-                }
-            }
-            ConsensusKind::PoA => {
-                if consensus_type == ConsensusType::PoA {
-                    consensus.clone()
-                } else {
-                    Arc::new(PoAEngine::new(
-                        PoAConfig {
-                            validators_file: Some(config.validators_file.clone()),
-                            domain: domain.id,
-                            ..Default::default()
-                        },
-                        None,
-                    ))
-                }
-            }
-            ConsensusKind::Dag => Arc::new(DagEngine::new(DAGConfig::default())),
-            ConsensusKind::Poh => Arc::new(PohEngine::new(PohConfig::default())),
-            ConsensusKind::Pospace => Arc::new(PoSpaceEngine::new(PoSpaceConfig::default())),
-            _ => continue,
-        };
-
-        let plugin: std::sync::Arc<dyn budlum_core::domain::ConsensusDomainPlugin> = match &domain
-            .kind
-        {
-            ConsensusKind::PoW => {
-                // A PoW domain registered under the Bitcoin SPV adapter must
-                // get a plugin that verifies Bitcoin's chainwork, not the
-                // bounded header-chain client; the fork of the two is per
-                // `domain.finality_adapter`, the same field the settlement
-                // dispatch checks.
-                if domain.finality_adapter == budlum_core::domain::BITCOIN_SPV_ADAPTER {
-                    std::sync::Arc::new(PoWDomainPlugin::new_bitcoin_spv(plugin_engine))
-                } else {
-                    std::sync::Arc::new(PoWDomainPlugin::new(plugin_engine))
-                }
-            }
-            ConsensusKind::PoS => std::sync::Arc::new(PoSDomainPlugin::new(plugin_engine)),
-            ConsensusKind::PoA => std::sync::Arc::new(PoADomainPlugin::new(plugin_engine)),
-            ConsensusKind::Bft => std::sync::Arc::new(BftDomainPlugin::new(plugin_engine)),
-            ConsensusKind::Dag => std::sync::Arc::new(DagDomainPlugin::new(plugin_engine)),
-            ConsensusKind::Poh => std::sync::Arc::new(PohDomainPlugin::new(plugin_engine)),
-            ConsensusKind::Pospace => std::sync::Arc::new(PospaceDomainPlugin::new(plugin_engine)),
-            _ => continue,
-        };
-        if let Err(e) = blockchain.plugin_registry.register(domain.id, plugin) {
-            // A domain with no plugin is a domain whose block rules nothing
-            // enforces; continuing to serve it plugin-less is never the
-            // safer option. Registration failure is fatal at bootstrap, not
-            // a log line someone has to notice.
-            eprintln!(
-                "Fatal: plugin registration failed for domain {}: {e}; refusing to start a \
-                 node that cannot validate a registered domain",
-                domain.id
-            );
-            std::process::exit(1);
-        }
+    // What a domain finalizes is checked in the block that carries its
+    // commitment, by the finality adapter its record names.
+    for domain in blockchain.state.settlement.domains.domains() {
+        tracing::info!(
+            domain = domain.id,
+            kind = ?domain.kind,
+            status = ?domain.status,
+            adapter = %domain.finality_adapter,
+            "Settlement domain"
+        );
     }
-    tracing::info!(
-        registered_plugins = blockchain.plugin_registry.domain_ids().len(),
-        "Domain consensus plugin registry initialized"
-    );
 
     for validator in &poa_validators {
         // A restart must not reset a stored authority to stake 1, active and
@@ -1594,8 +1572,8 @@ async fn async_main() {
             eprintln!("Set p2p.bootnodes in config/mainnet.toml or pass --bootstrap.");
             std::process::exit(1);
         }
-        // Genesis placeholder reddiyle (cli/commands.rs Rule 4)
-        // Symmetrically fail-closed: a peer carrying a dummy or placeholder
+        // Like the genesis placeholder refusal (cli/commands.rs Rule 4),
+        // symmetrically fail-closed: a peer carrying a dummy or placeholder
         // marker is NOT dialled on mainnet. It passes once the ceremony writes
         // the real multiaddrs.
         if let Some(bad) = budlum_core::core::chain_config::first_placeholder_peer(&bootstraps) {
@@ -2091,6 +2069,9 @@ async fn async_main() {
             }
         };
         println!("Prometheus metrics on {metrics_bind}/metrics");
+        // A scraper asks and leaves. Connections that stay, or come in
+        // numbers, would take the descriptors the node needs for its peers.
+        let scrapers = Arc::new(tokio::sync::Semaphore::new(METRICS_MAX_CONNECTIONS));
         loop {
             // A persistent `accept` error (file descriptor limit reached,
             // for one) used to spin this loop at full speed. Log it and
@@ -2103,10 +2084,14 @@ async fn async_main() {
                     continue;
                 }
             };
+            let Ok(permit) = scrapers.clone().try_acquire_owned() else {
+                continue;
+            };
             let m = metrics_clone.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let io = TokioIo::new(stream);
-                let _ = hyper::server::conn::http1::Builder::new()
+                let scrape = hyper::server::conn::http1::Builder::new()
                         .serve_connection(
                             io,
                             service_fn(move |req: Request<hyper::body::Incoming>| {
@@ -2167,8 +2152,8 @@ async fn async_main() {
                                     Ok::<_, std::convert::Infallible>(resp)
                                 }
                             }),
-                        )
-                        .await;
+                        );
+                let _ = tokio::time::timeout(METRICS_CONNECTION_TIME, scrape).await;
             });
         }
     });
@@ -2176,12 +2161,14 @@ async fn async_main() {
     // Start Relayer Worker if configured. Without a producer address there is
     // no identity to attribute relay actions to; the worker is not started
     // with the zero address in that slot, the same way the block producer
-    // below declines without one.
-    let relayer_identity = if config.role == "relayer" || config.role == "validator" {
+    // below declines without one. Only the relayer role asks for the worker:
+    // a validator used to start one as well, which had no signing key, stopped
+    // at once and left an error in the log of every validator.
+    let relayer_identity = if config.role == "relayer" {
         let identity = cli_producer_address;
         if identity.is_none() {
             tracing::warn!(
-                "Relayer: no relayer address configured (--validator-address / validator key); the relayer worker is not started."
+                "Relayer: no relayer address configured (--validator-address); the relayer worker is not started."
             );
         }
         identity
@@ -2305,23 +2292,38 @@ async fn async_main() {
     }
 
     if daemon_producer_loop_runs(consensus_type) {
-        if let Some(producer) = cli_producer_address {
+        // A work-lane operator without a validator key runs the loop as well:
+        // its lane B key proposes when lane A goes silent.
+        let holds_lane_b = consensus_type == ConsensusType::PoS
+            && std::env::var(budlum_core::consensus::ldf::work_key::WORK_LANE_KEY_FILE_ENV)
+                .is_ok_and(|path| !path.is_empty());
+        if cli_producer_address.is_some() || holds_lane_b {
             let chain_p = chain.clone();
             let client_p = client.clone();
-            let interval_ms = network_params
-                .slot_ms
-                .max(u64::try_from(budlum_core::consensus::MIN_BLOCK_INTERVAL_MS).unwrap_or(1_000));
-            tracing::info!("Daemon block producer aktif: {producer}");
+            // One node alone is a whole devnet.
+            let may_be_alone = config.network == budlum_core::core::chain_config::Network::Devnet;
+            let slot = std::time::Duration::from_millis(network_params.slot_ms);
+            tracing::info!(
+                "Daemon block producer active: validator {}, lane B fallback {holds_lane_b}",
+                cli_producer_address.map_or_else(|| "none".to_string(), |p| p.to_string())
+            );
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+                let mut tick = tokio::time::interval(PRODUCER_TICK);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 // First instant at which a sync round has been holding this
                 // producer, or `None` when no round was holding it. Cleared on
                 // every tick that produces, so a fresh round starts a fresh
                 // window and a stale one cannot accumulate.
                 let mut hold_deadline: Option<tokio::time::Instant> = None;
+                let mut company = None;
                 loop {
-                    tick.tick().await;
+                    let now = tick.tick().await;
+                    let peers = client_p
+                        .peer_count
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if !in_company(peers, &mut company, now, slot) && !may_be_alone {
+                        continue;
+                    }
                     // A node that is catching up produces nothing. Two nodes on
                     // a mesh that is still forming otherwise build the same
                     // height at once - each has only genesis, each is the
@@ -2342,7 +2344,6 @@ async fn async_main() {
                     // catch-up, and producing on a stale tip afterwards costs
                     // this slot a losing race, not the mesh its liveness.
                     if client_p.is_syncing() {
-                        let now = tokio::time::Instant::now();
                         let deadline =
                             *hold_deadline.get_or_insert_with(|| now + PRODUCER_SYNC_HOLD);
                         if now < deadline {
@@ -2353,10 +2354,18 @@ async fn async_main() {
                         );
                     }
                     hold_deadline = None;
-                    if let Some(block) = chain_p.produce_block(producer).await {
+                    let own = match cli_producer_address {
+                        Some(producer) => chain_p.produce_block(producer).await,
+                        None => None,
+                    };
+                    let block = match own {
+                        None if holds_lane_b => chain_p.produce_fallback_block().await,
+                        own => own,
+                    };
+                    if let Some(block) = block {
                         tracing::info!("Produced block #{}", block.index);
                         client_p
-                            .broadcast("blocks".to_string(), NetworkMessage::Block(block))
+                            .broadcast("blocks".to_string(), NetworkMessage::Block(Box::new(block)))
                             .await;
                     }
                 }
@@ -2405,18 +2414,6 @@ async fn async_main() {
                    {
                        let cmd = line.trim();
                        match cmd {
-                           "tx" => {
-    // Fixed literals for the interactive devnet `tx` command.
-                               let alice = Address::from([0x01u8; 32]);
-                               let bob = Address::from([0x02u8; 32]);
-                               let tx = Transaction::new(
-                                   alice,
-                                   bob,
-                                   10,
-                                   b"demo tx".to_vec(),
-                               );
-                               client.broadcast("transactions".to_string(), NetworkMessage::Transaction(tx)).await;
-                           }
                            "block" | "mine" => {
                                let producer = match console_producer(cli_producer_address) {
                                    Ok(producer) => producer,
@@ -2442,7 +2439,6 @@ async fn async_main() {
                            "help" => {
                                println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
                                println!("Commands:");
-                               println!("tx    - Send demo transaction");
                                println!("mine  - Produce new block");
                                println!("chain - Show blockchain info");
                                println!("peers - List connected peers");
@@ -2460,10 +2456,28 @@ async fn async_main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        claim_new_key_file, console_producer, daemon_producer_loop_runs, prune_database_backups,
-        try_load_signing_key, write_database_backup,
+        claim_new_key_file, console_producer, daemon_producer_loop_runs, in_company,
+        prune_database_backups, try_load_signing_key, write_database_backup,
     };
     use budlum_core::cli::ConsensusType;
+
+    #[test]
+    fn a_producer_waits_for_a_peer_and_one_slot_more() {
+        let start = tokio::time::Instant::now();
+        let slot = std::time::Duration::from_secs(2);
+        let mut since = None;
+        let mut second = 0;
+        let may = [0, 2, 2, 2, 1, 0, 1, 1, 1].map(|peers| {
+            second += 1;
+            let now = start + std::time::Duration::from_secs(second);
+            in_company(peers, &mut since, now, slot)
+        });
+        assert_eq!(
+            may,
+            [false, false, false, true, true, false, false, false, true],
+            "the slot after a node found company belongs to the handshake"
+        );
+    }
 
     #[test]
     fn zero_retention_refuses_backup_without_deleting_existing_files() {

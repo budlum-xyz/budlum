@@ -603,26 +603,23 @@ mod tests {
     /// Inner signature digests must not become load-bearing while they omit
     /// `chain_id`.
     ///
-    /// `AiInferenceResult::calculate_signing_hash` and
-    /// `SaleAuthorization::signing_hash` both build a digest a party would
-    /// sign, and neither commits to `chain_id`. `AiInferenceRequest::calculate_id`
-    /// does not either, so an identical request on testnet and mainnet derives
-    /// the same `request_id` and a signature over the AI digest would verify
-    /// on both networks.
+    /// `SaleAuthorization::signing_hash` builds a digest a party would sign
+    /// and does not commit to `chain_id`, so a signature over it would verify
+    /// on every network.
     ///
-    /// Harmless today for one reason: neither digest is verified anywhere.
-    /// Both reach consensus inside a `Transaction`, and
+    /// Harmless today for one reason: the digest is verified nowhere. The
+    /// authorization reaches consensus inside a `Transaction`, and
     /// `Transaction::signing_hash` does commit to `chain_id` - the envelope
     /// carries the domain separation the payload lacks.
     ///
     /// That is the EIP-155 lesson in miniature: a signature is only bound to
-    /// the network its preimage names. This fails if either digest gains a
+    /// the network its preimage names. This fails if the digest gains a
     /// verification call site, so whoever wires one has to add `chain_id` to
     /// the preimage in the same change.
     #[test]
     fn unverified_signing_digests_stay_unverified_while_they_omit_chain_id() {
         // The transaction envelope really does bind the chain, the property
-        // the two payload digests are relying on.
+        // the payload digest is relying on.
         let tx_src = include_str!("../core/transaction.rs");
         let at = tx_src
             .find("pub fn signing_hash")
@@ -631,38 +628,24 @@ mod tests {
         assert!(
             body.contains("chain_id"),
             "Transaction::signing_hash stopped committing to chain_id - the \
-                 payload digests were relying on the envelope for domain separation"
+                 payload digest was relying on the envelope for domain separation"
         );
 
-        // And the payload digests are still not verified against anything.
-        for (module, digest, src) in [
-            (
-                "ai/types.rs",
-                "calculate_signing_hash",
-                include_str!("../ai/types.rs"),
-            ),
-            (
-                "data_market/data_rights.rs",
-                "signing_hash",
-                include_str!("../data_market/data_rights.rs"),
-            ),
-        ] {
-            let definition = format!("fn {digest}");
-            let calls = src.matches(&format!("{digest}(")).count();
-            let definitions = src.matches(&definition).count();
-            assert!(
-                definitions > 0,
-                "{module}: {digest} disappeared; re-read this test"
-            );
-            // Definition plus its own `#[cfg(test)]` uses only. A production
-            // call site would push this past the allowance.
-            assert!(
-                calls <= definitions + 3,
-                "{module}: {digest} now has {calls} references against \
-                     {definitions} definitions - if it is being verified, add \
-                     chain_id to its preimage first, then drop this assertion"
-            );
-        }
+        // And the payload digest is still not verified against anything:
+        // the definition plus its own test uses only.
+        let src = include_str!("../data_market/data_rights.rs");
+        let definitions = src.matches("fn signing_hash").count();
+        let calls = src.matches("signing_hash(").count();
+        assert!(
+            definitions > 0,
+            "SaleAuthorization::signing_hash disappeared; re-read this test"
+        );
+        assert!(
+            calls <= definitions + 3,
+            "SaleAuthorization::signing_hash now has {calls} references against \
+                 {definitions} definitions - if it is being verified, add \
+                 chain_id to its preimage first, then drop this assertion"
+        );
     }
     /// A waiver is only honest while the thing it waives is still in the graph.
     ///
@@ -683,15 +666,19 @@ mod tests {
     fn waiver_must_name_a_crate_that_is_still_locked() {
         // advisory id -> the crate the entry exists for. Update both the toml
         // and this table when a waiver is added or retired.
-        const WAIVERS: [(&str, &str); 6] = [
+        const WAIVERS: [(&str, &str); 10] = [
             ("RUSTSEC-2025-0141", "bincode"),
             ("RUSTSEC-2025-0057", "fxhash"),
             ("RUSTSEC-2024-0384", "instant"),
             ("RUSTSEC-2024-0436", "paste"),
             ("RUSTSEC-2026-0173", "proc-macro-error2"),
             ("RUSTSEC-2026-0374", "basic-toml"),
+            ("RUSTSEC-2026-0387", "crypto-bigint"),
+            ("RUSTSEC-2026-0620", "curve25519-dalek"),
+            ("RUSTSEC-2024-0388", "derivative"),
+            ("RUSTSEC-2026-0543", "chrono"),
         ];
-        let locks: [(&str, &str); 18] = [
+        let locks: [(&str, &str); 20] = [
             ("Cargo.lock", include_str!("../../Cargo.lock")),
             (
                 "budzero/Cargo.lock",
@@ -728,6 +715,14 @@ mod tests {
             (
                 "crates/wallet-core/Cargo.lock",
                 include_str!("../../crates/wallet-core/Cargo.lock"),
+            ),
+            (
+                "contracts/object-layer/cosmwasm/Cargo.lock",
+                include_str!("../../contracts/object-layer/cosmwasm/Cargo.lock"),
+            ),
+            (
+                "execution/conformance/Cargo.lock",
+                include_str!("../../execution/conformance/Cargo.lock"),
             ),
             ("fuzz/Cargo.lock", include_str!("../../fuzz/Cargo.lock")),
             ("kani/Cargo.lock", include_str!("../../kani/Cargo.lock")),
@@ -774,16 +769,20 @@ mod tests {
     }
 
     /// The other direction of the lock above: every `[[IgnoredVulns]]` id in any
-    /// of the three `osv-scanner.toml` files must appear in the table of
+    /// of the four `osv-scanner.toml` files must appear in the table of
     /// `waiver_must_name_a_crate_that_is_still_locked`. A waiver added to a toml
     /// but forgotten there would otherwise pass unread while OSV still honours it
     /// at scan time. `[[PackageOverrides]]` rows are deliberately not covered:
     /// those are name+version pinned and OSV lapses them on their own
     /// `effectiveUntil`.
     #[test]
-    fn every_ignored_advisory_in_the_three_tomls_has_a_waiver_row() {
-        const TOMLS: [(&str, &str); 3] = [
+    fn every_ignored_advisory_in_the_four_tomls_has_a_waiver_row() {
+        const TOMLS: [(&str, &str); 4] = [
             ("osv-scanner.toml", include_str!("../../osv-scanner.toml")),
+            (
+                "execution/osv-scanner.toml",
+                include_str!("../../execution/osv-scanner.toml"),
+            ),
             (
                 "budzero/osv-scanner.toml",
                 include_str!("../../budzero/osv-scanner.toml"),
@@ -793,13 +792,17 @@ mod tests {
                 include_str!("../../fuzz/osv-scanner.toml"),
             ),
         ];
-        const KNOWN: [&str; 6] = [
+        const KNOWN: [&str; 10] = [
             "RUSTSEC-2025-0141",
             "RUSTSEC-2025-0057",
             "RUSTSEC-2024-0384",
             "RUSTSEC-2024-0436",
             "RUSTSEC-2026-0173",
             "RUSTSEC-2026-0374",
+            "RUSTSEC-2026-0387",
+            "RUSTSEC-2026-0620",
+            "RUSTSEC-2024-0388",
+            "RUSTSEC-2026-0543",
         ];
         let mut ignored: Vec<String> = Vec::new();
         for (_, toml) in TOMLS {
@@ -818,7 +821,7 @@ mod tests {
         }
         assert!(
             !ignored.is_empty(),
-            "no IgnoredVulns id parsed from the three tomls"
+            "no IgnoredVulns id parsed from the four tomls"
         );
         for id in &ignored {
             assert!(

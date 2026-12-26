@@ -9,9 +9,8 @@ here.
 - **Maturity:** live (the NFT registry plus the boost economy).
 - **Code location:** `src/socialfi/`, with `mod.rs` (`NftRegistry`) and
   `types.rs` (`Nft`).
-- **Test count:** 13 unit tests in `src/socialfi/mod.rs`, 5 in
-  `src/socialfi/nft_folders.rs` and 13 in `src/socialfi/vault.rs`. They run
-  inside the core suite; there is no separate module gate.
+- **Test count:** 13 unit tests in `src/socialfi/mod.rs` and 13 in
+  `src/socialfi/nft_folders.rs`. They run inside the core suite; there is no separate module gate.
 - **Snapshot:** `StateSnapshotV2.nft_registry: Option<NftRegistry>` (inside the
   GAP-2 digest).
 
@@ -44,9 +43,11 @@ commitment and epochs: no content type, name or tag can be read from it
 
 ## Maturity warnings
 
-- **The boost economy.** NftBoost sends a 4% B.U.D. share to the operator pool
-  (`distribute_bud_boost_share_in_state` in `src/chain/blockchain.rs`, the F4
-  fix). `NftBurn` triggers the storage pruning hook
+- **The boost economy.** NftBoost pays 16% of the amount to the NFT's owner
+  and destroys the other 84%, which the destroyed-supply counter records; no
+  share goes to a pool or a reserve (`TransactionType::NftBoost` in
+  `src/execution/executor.rs`, pinned by
+  `boost_pays_the_creator_sixteen_percent_and_holds_nothing_back`). `NftBurn` triggers the storage pruning hook
   (`NodeCommand::StoragePrune`).
 - **Out of scope for mainnet v1** (debt M10: SocialFi, the app registry and the
   marketplace are all post-launch). `nft_registry` stays empty on mainnet until

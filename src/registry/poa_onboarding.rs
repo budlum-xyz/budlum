@@ -58,16 +58,12 @@
 
 use crate::core::address::Address;
 use crate::domain::types::DomainId;
+use crate::registry::poa_compliance::{ComplianceAuditEvent, FreezeRecord, PoaComplianceRegistry};
 use crate::registry::poa_membership::{
     KycCommitment, MembershipStatus, PoaMembershipError, PoaMembershipRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Default KYC validity horizon (blocks) when none is supplied explicitly.
-/// Deliberately finite: an open-ended approval would let a stale dossier live
-/// Forever, defeating the re-KYC discipline.
-pub const DEFAULT_KYC_HORIZON: u64 = 100_000;
 
 /// Finite upper bound (in blocks) for any single KYC validity horizon.
 ///
@@ -77,11 +73,13 @@ pub const DEFAULT_KYC_HORIZON: u64 = 100_000;
 pub const MAX_KYC_VALIDITY_HORIZON: u64 = 2 * 365 * 24 * 60 * 60 * 5;
 
 /// Maximum onboarding audit trail entries retained in consensus memory.
-pub const MAX_POA_ONBOARDING_AUDIT_EVENTS: usize = 10_000;
+pub(crate) const MAX_POA_ONBOARDING_AUDIT_EVENTS: usize = 10_000;
 
 /// Maximum UTF-8 byte length of a rejection or revocation reason recorded on chain.
 pub const MAX_POA_DECISION_REASON_BYTES: usize = 512;
 
+/// This type is exposed for the callers of `OnboardingEvent::decision`.
+///
 /// What an authorized admin decided about an applicant, the audit vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnboardingDecision {
@@ -108,8 +106,12 @@ pub enum OnboardingDecision {
     /// By [`PoAOnboarding::whitelist`] the first time the expiry is observed so
     /// The audit trail explains *why* a formerly-active member vanished.
     KycExpired { applicant: Address, at_block: u64 },
+    /// The candidate took a pending application back.
+    Withdrawn { applicant: Address },
 }
 
+/// This type is exposed for the callers of `PoaDomainRecord::audit`.
+///
 /// One immutable audit-log entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingEvent {
@@ -120,6 +122,8 @@ pub struct OnboardingEvent {
     pub decision: OnboardingDecision,
 }
 
+/// This type is exposed for the callers of `PoAOnboarding::whitelist`.
+///
 /// A point-in-time, expiry-aware snapshot of the accounts authorized to act in
 /// One `PoA` domain. This is the **enforcement object** consensus should consult.
 ///
@@ -159,13 +163,67 @@ impl PoAWhitelist {
     pub fn is_empty(&self) -> bool {
         self.members.is_empty()
     }
+}
 
-    /// The KYC expiry block the whitelist was computed against for this member,
-    /// If present.
-    #[must_use]
-    pub fn kyc_expiry_of(&self, account: &Address) -> Option<u64> {
-        self.members.get(account).copied()
+/// One membership record of a `PoA` domain as `bud_getPoaOnboarding` reads it.
+///
+/// `kyc_commitment` is the hash the applicant submitted: the chain holds the
+/// commitment, never the dossier, and does not judge what the dossier says.
+/// `live` is the enforcement answer at the height it was read: the record is
+/// `Approved` and its KYC horizon has not elapsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoaMemberRecord {
+    pub account: Address,
+    pub status: MembershipStatus,
+    pub kyc_commitment: KycCommitment,
+    pub decided_by: Option<Address>,
+    pub kyc_expiry_block: Option<u64>,
+    pub live: bool,
+}
+
+/// What the chain holds for one `PoA` domain: its admins, every membership
+/// record, the accounts frozen there, and the retained trails of both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoaDomainRecord {
+    pub domain: DomainId,
+    pub at_block: u64,
+    pub admins: Vec<Address>,
+    pub members: Vec<PoaMemberRecord>,
+    pub audit: Vec<OnboardingEvent>,
+    pub frozen: Vec<FreezeRecord>,
+    pub freeze_audit: Vec<ComplianceAuditEvent>,
+}
+
+/// Append `event` to a trail of at most `capacity` events that every domain
+/// shares. A full trail drops the oldest event of the domain that holds the
+/// most (on a tie the arriving event's own domain, else the lowest id).
+pub(crate) fn push_bounded_by_domain<T>(
+    trail: &mut Vec<T>,
+    capacity: usize,
+    event: T,
+    domain_of: impl Fn(&T) -> DomainId,
+) {
+    if trail.len() >= capacity {
+        let mut held: BTreeMap<DomainId, usize> = BTreeMap::new();
+        for retained in trail.iter() {
+            *held.entry(domain_of(retained)).or_default() += 1;
+        }
+        let most = held.values().copied().max().unwrap_or(0);
+        let arriving = domain_of(&event);
+        let evicted = if held.get(&arriving).copied() == Some(most) {
+            Some(arriving)
+        } else {
+            held.iter()
+                .find(|(_, count)| **count == most)
+                .map(|(domain, _)| *domain)
+        };
+        if let Some(position) =
+            evicted.and_then(|domain| trail.iter().position(|e| domain_of(e) == domain))
+        {
+            trail.remove(position);
+        }
     }
+    trail.push(event);
 }
 
 /// The onboarding lifecycle manager for a set of `PoA` domains. Owns the
@@ -266,7 +324,7 @@ impl PoAOnboarding {
                         return Err("PoA onboarding audit records invalid expiry horizon");
                     }
                 }
-                OnboardingDecision::KycExpired { .. } => {}
+                OnboardingDecision::KycExpired { .. } | OnboardingDecision::Withdrawn { .. } => {}
             }
         }
         Ok(())
@@ -307,11 +365,24 @@ impl PoAOnboarding {
 
     // ---- lifecycle -------------------------------------------------------
 
+    /// Append `event` to the retained trail.
+    ///
+    /// The trail is one bounded list for every domain. It used to drop its
+    /// oldest event at capacity, whatever domain that event belonged to, and
+    /// any account may apply to any permissioned domain: applications to one
+    /// domain flushed another domain's decisions (a bank's approvals and
+    /// revocations) out of the record. At capacity the event dropped is now
+    /// the oldest one of the domain that holds the most events (on a tie, the
+    /// arriving event's own domain, else the lowest id), so a domain's volume
+    /// only ever costs that domain's own history, and a domain's trail is
+    /// never shortened while another holds more.
     fn push_audit(&mut self, event: OnboardingEvent) {
-        if self.audit.len() >= MAX_POA_ONBOARDING_AUDIT_EVENTS {
-            self.audit.remove(0);
-        }
-        self.audit.push(event);
+        push_bounded_by_domain(
+            &mut self.audit,
+            MAX_POA_ONBOARDING_AUDIT_EVENTS,
+            event,
+            |retained| retained.domain,
+        );
     }
 
     fn compute_expiry(at_block: u64, validity_horizon: u64) -> Result<u64, PoaMembershipError> {
@@ -377,6 +448,27 @@ impl PoAOnboarding {
                 applicant,
                 kyc_commitment,
             },
+        });
+        Ok(())
+    }
+
+    /// The candidate takes a pending application back.
+    ///
+    /// # Errors
+    ///
+    /// See [`PoaMembershipRegistry::withdraw`].
+    fn withdraw(
+        &mut self,
+        domain: DomainId,
+        applicant: Address,
+        at_block: u64,
+    ) -> Result<(), PoaMembershipError> {
+        self.registry.withdraw(domain, applicant)?;
+        self.push_audit(OnboardingEvent {
+            domain,
+            at_block,
+            actor: applicant,
+            decision: OnboardingDecision::Withdrawn { applicant },
         });
         Ok(())
     }
@@ -481,7 +573,7 @@ impl PoAOnboarding {
     /// `MissingKyc` if the new commitment is zero; `NotFound` if the applicant
     /// Has no membership; `InvalidTransition` if not currently `Approved`;
     /// `NotAnAdmin` if the caller is not an admin.
-    pub fn renew_kyc(
+    pub(crate) fn renew_kyc(
         &mut self,
         domain: DomainId,
         admin: Address,
@@ -552,7 +644,7 @@ impl PoAOnboarding {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn remove_admin(
+    pub(crate) fn remove_admin(
         &mut self,
         domain: DomainId,
         admin: Address,
@@ -624,6 +716,10 @@ impl PoAOnboarding {
                     hasher.update(applicant.as_bytes());
                     hasher.update(at_block.to_le_bytes());
                 }
+                OnboardingDecision::Withdrawn { applicant } => {
+                    hasher.update([7u8]);
+                    hasher.update(applicant.as_bytes());
+                }
             }
         }
         hasher.update((self.logged_expiry.len() as u64).to_le_bytes());
@@ -632,6 +728,14 @@ impl PoAOnboarding {
             hasher.update(account.as_bytes());
         }
         hasher.finalize().into()
+    }
+
+    /// Drop the admins, members and KYC horizons of `domain`, a domain that
+    /// left the registry. The audit trail keeps its events, within its bound.
+    pub fn forget_domain(&mut self, domain: DomainId) {
+        self.registry.forget_domain(domain);
+        self.kyc_expiry.retain(|key, _| key.0 != domain);
+        self.logged_expiry.retain(|key| key.0 != domain);
     }
 
     /// Is `domain` a permissioned domain at all?
@@ -702,17 +806,47 @@ impl PoAOnboarding {
         PoAWhitelist { domain, members }
     }
 
-    /// Convenience: is `account` authorized to act in `domain` right now,
-    /// Expiry-aware? Allocates a whitelist snapshot; for hot paths use
-    /// [`PoAWhitelist::contains`] on a cached snapshot.
+    /// The read-only record of `domain` at `now_block`. Unlike
+    /// [`Self::whitelist`] it appends nothing to the audit trail: a read
+    /// must not change consensus state.
     #[must_use]
-    pub fn is_authorized_now(
-        &mut self,
+    pub fn get_domain_record(
+        &self,
         domain: DomainId,
-        account: &Address,
         now_block: u64,
-    ) -> bool {
-        self.whitelist(domain, now_block).contains(account)
+        compliance: &PoaComplianceRegistry,
+    ) -> PoaDomainRecord {
+        let members = self
+            .registry
+            .members_of(domain)
+            .into_iter()
+            .map(|member| {
+                let kyc_expiry_block = self.kyc_expiry.get(&(domain, member.account)).copied();
+                PoaMemberRecord {
+                    account: member.account,
+                    status: member.status,
+                    kyc_commitment: member.kyc_commitment,
+                    decided_by: member.decided_by,
+                    kyc_expiry_block,
+                    live: member.is_authorized()
+                        && kyc_expiry_block.is_some_and(|expiry| now_block <= expiry),
+                }
+            })
+            .collect();
+        PoaDomainRecord {
+            domain,
+            at_block: now_block,
+            admins: self.registry.admins_of(domain),
+            members,
+            audit: self
+                .audit
+                .iter()
+                .filter(|event| event.domain == domain)
+                .cloned()
+                .collect(),
+            frozen: compliance.domain_freezes(domain),
+            freeze_audit: compliance.domain_events(domain),
+        }
     }
 
     /// Read-only live admission set at `now_block` (without mutating the
@@ -774,6 +908,29 @@ pub enum PoAOnboardingTx {
         kyc_commitment: KycCommitment,
         validity_horizon: u64,
     },
+    /// A candidate takes its own pending application back, and the deposit
+    /// behind it. It needs nobody's consent, so an admin that decides nothing
+    /// holds no money. APPENDED (tag `7`).
+    Withdraw { domain: DomainId },
+}
+
+impl PoAOnboardingTx {
+    /// Whose application of which domain this operation opens or closes, when
+    /// `sender` sends it.
+    pub(crate) const fn application_of(&self, sender: &Address) -> Option<(DomainId, Address)> {
+        match self {
+            Self::SubmitApplication { domain, .. } | Self::Withdraw { domain } => {
+                Some((*domain, *sender))
+            }
+            Self::Approve { domain, member, .. } | Self::Reject { domain, member, .. } => {
+                Some((*domain, *member))
+            }
+            Self::AddAdmin { .. }
+            | Self::RemoveAdmin { .. }
+            | Self::Revoke { .. }
+            | Self::RenewKyc { .. } => None,
+        }
+    }
 }
 
 /// Run one `PoA` admission operation with the authority the SENDER actually
@@ -870,6 +1027,7 @@ pub fn execute_poa_onboarding_tx(
             at_block,
             validity_horizon,
         ),
+        PoAOnboardingTx::Withdraw { domain } => state.withdraw(domain, *sender, at_block),
     }
 }
 
@@ -886,10 +1044,54 @@ mod tests {
     }
 
     #[test]
-    fn default_kyc_horizon_is_finite() {
-        // An infinite horizon would defeat re-KYC discipline.
-        const _: () = assert!(DEFAULT_KYC_HORIZON < u64::MAX);
-        const _: () = assert!(DEFAULT_KYC_HORIZON > 0);
+    fn applications_to_one_domain_never_flush_another_domains_trail() {
+        let event = |domain: DomainId, at_block: u64| OnboardingEvent {
+            domain,
+            at_block,
+            actor: addr(1),
+            decision: OnboardingDecision::Submitted {
+                applicant: addr(1),
+                kyc_commitment: kyc(1),
+            },
+        };
+        let mut onboarding = PoAOnboarding::new();
+        // The bank's domain 4 holds a short trail; domain 9 is spammed far
+        // past the capacity.
+        for at in 0..10 {
+            onboarding.push_audit(event(4, at));
+        }
+        for at in 0..(MAX_POA_ONBOARDING_AUDIT_EVENTS as u64 + 500) {
+            onboarding.push_audit(event(9, 100 + at));
+        }
+        let log = onboarding.audit_log();
+        assert_eq!(log.len(), MAX_POA_ONBOARDING_AUDIT_EVENTS);
+        let bank: Vec<u64> = log
+            .iter()
+            .filter(|e| e.domain == 4)
+            .map(|e| e.at_block)
+            .collect();
+        assert_eq!(bank, (0..10).collect::<Vec<_>>());
+        // The spammed domain lost its own oldest events and keeps its newest.
+        let spam: Vec<u64> = log
+            .iter()
+            .filter(|e| e.domain == 9)
+            .map(|e| e.at_block)
+            .collect();
+        assert_eq!(spam.len(), MAX_POA_ONBOARDING_AUDIT_EVENTS - 10);
+        assert_eq!(
+            spam.last().copied(),
+            Some(100 + MAX_POA_ONBOARDING_AUDIT_EVENTS as u64 + 499)
+        );
+        assert!(spam.windows(2).all(|w| w[0] < w[1]));
+        // A decision of the bank still lands at capacity, at the end.
+        onboarding.push_audit(event(4, 1_000_000));
+        let log = onboarding.audit_log();
+        assert_eq!(log.len(), MAX_POA_ONBOARDING_AUDIT_EVENTS);
+        assert_eq!(
+            log.last().map(|e| (e.domain, e.at_block)),
+            Some((4, 1_000_000))
+        );
+        assert_eq!(log.iter().filter(|e| e.domain == 4).count(), 11);
     }
 
     // The stale `too_many_lines` allow is gone with the
@@ -904,6 +1106,68 @@ mod tests {
         assert!(!poa.whitelist(0, 0).contains(&member));
         assert!(poa.approve(0, admin, member, 0, 1_000).is_ok());
         assert!(poa.whitelist(0, 0).contains(&member));
+    }
+
+    /// The read model names every record of one domain, says `live` only
+    /// for an approved member inside its KYC horizon, keeps the other
+    /// domain's records out, and appends nothing to the audit trail.
+    #[test]
+    fn the_domain_record_reads_one_domain_without_writing_the_audit_trail() {
+        let admin = addr(0xAD);
+        let approved = addr(0xA1);
+        let pending = addr(0xA2);
+        let elsewhere = addr(0xB1);
+        let mut poa = PoAOnboarding::new();
+        poa.add_admin(7, admin);
+        poa.add_admin(8, admin);
+        poa.submit_application(7, approved, kyc(1), 0).unwrap();
+        poa.submit_application(7, pending, kyc(2), 0).unwrap();
+        poa.submit_application(8, elsewhere, kyc(3), 0).unwrap();
+        poa.approve(7, admin, approved, 10, 100).unwrap();
+        let audit_before = poa.audit_event_count();
+
+        let mut compliance = PoaComplianceRegistry::new();
+        for (domain, subject) in [(7, approved), (8, elsewhere)] {
+            compliance
+                .freeze_suspicious(
+                    crate::registry::poa_compliance::ComplianceDomainKind::PoA,
+                    domain,
+                    admin,
+                    subject,
+                    [9u8; 32],
+                    40,
+                )
+                .unwrap();
+        }
+
+        let record = poa.get_domain_record(7, 50, &compliance);
+        assert_eq!(record.frozen.len(), 1);
+        assert_eq!(record.frozen[0].address, approved);
+        assert_eq!(record.frozen[0].frozen_at_block, 40);
+        assert_eq!(record.freeze_audit.len(), 1);
+        assert_eq!(record.freeze_audit[0].admin, admin);
+        assert_eq!(record.domain, 7);
+        assert_eq!(record.admins, vec![admin]);
+        let accounts: Vec<Address> = record.members.iter().map(|m| m.account).collect();
+        assert_eq!(accounts, vec![approved, pending]);
+        let approved_row = &record.members[0];
+        assert_eq!(approved_row.status, MembershipStatus::Approved);
+        assert_eq!(approved_row.kyc_commitment, kyc(1));
+        assert_eq!(approved_row.decided_by, Some(admin));
+        assert_eq!(approved_row.kyc_expiry_block, Some(110));
+        assert!(approved_row.live);
+        assert_eq!(record.members[1].status, MembershipStatus::Pending);
+        assert!(!record.members[1].live);
+        assert!(record.audit.iter().all(|event| event.domain == 7));
+        assert_eq!(record.audit.len(), 3);
+
+        // Past the horizon the member is still `Approved` but no longer live,
+        // and the read still writes nothing.
+        let lapsed = poa.get_domain_record(7, 111, &compliance);
+        assert_eq!(lapsed.members[0].status, MembershipStatus::Approved);
+        assert!(!lapsed.members[0].live);
+        assert_eq!(poa.audit_event_count(), audit_before);
+        assert!(poa.get_domain_record(9, 0, &compliance).members.is_empty());
     }
 
     /// The first admin of a domain arrives through
@@ -968,7 +1232,7 @@ mod tests {
             5,
         )
         .is_ok());
-        assert!(onboarding.is_authorized_now(0, &applicant, 50));
+        assert!(onboarding.whitelist(0, 50).contains(&applicant));
     }
 
     /// Renewal writes the new dossier
@@ -1060,7 +1324,7 @@ mod tests {
             .unwrap();
         assert_ne!(before_reapply, onboarding.root());
         onboarding.approve(0, addr(9), addr(3), 4, 100).unwrap();
-        assert!(onboarding.is_authorized_now(0, &addr(3), 50));
+        assert!(onboarding.whitelist(0, 50).contains(&addr(3)));
     }
 
     #[test]
@@ -1106,7 +1370,8 @@ mod tests {
 
         // renew_kyc must not stealth-shorten an active member's existing horizon (510 -> 110).
         assert!(poa.renew_kyc(7, admin, m2, kyc(3), 10, 100).is_err());
-        assert_eq!(poa.whitelist(7, 12).kyc_expiry_of(&m2), Some(510));
+        assert!(poa.whitelist(7, 510).contains(&m2));
+        assert!(!poa.whitelist(7, 511).contains(&m2));
     }
 
     #[test]

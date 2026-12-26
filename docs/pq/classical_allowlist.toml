@@ -26,7 +26,7 @@
 # signatures, the libp2p identity); the
 # baseline is locked at zero when Phase 3 ends.
 
-unregistered_baseline = 5
+unregistered_baseline = 3
 
 [[entry]]
 path = "src/crypto/auth_policy.rs"
@@ -38,6 +38,12 @@ category = "a"
 path = "src/crypto/authority.rs"
 function = "*"
 pq_companion = "ML-DSA-87 over the same message representative; both are required"
+category = "a"
+
+[[entry]]
+path = "src/domain/quorum_keys.rs"
+function = "check_authority_key"
+pq_companion = "ML-DSA-87 half of the same authority key; the check refuses a weak Ed25519 half before the set is registered, and a proof needs both"
 category = "a"
 
 [[entry]]

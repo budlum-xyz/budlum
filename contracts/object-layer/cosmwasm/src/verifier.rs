@@ -480,6 +480,30 @@ mod tests {
         assert_eq!(latest_final_height(&deps.storage), 0);
     }
 
+    /// The last checkpoint of the epoch missed its certificate: the next one
+    /// the same sets certified leads back to its block through the headers, and
+    /// a proof that leaves one out moves nothing.
+    #[test]
+    fn a_missed_checkpoint_does_not_end_the_verifier() {
+        let f = fixture();
+        let mut deps = bound(&f);
+        let mut short = f["lateRotationCheckpoint"].clone();
+        short["rotation"]["links"]
+            .as_array_mut()
+            .expect("the header links")
+            .pop();
+        let short = serde_json::to_vec(&short).expect("a proof");
+        assert!(submit(&mut deps.storage, &deps.api, &short).is_err());
+        submit(
+            &mut deps.storage,
+            &deps.api,
+            &proof(&f, "lateRotationCheckpoint"),
+        )
+        .expect("the later checkpoint rotates");
+        submit(&mut deps.storage, &deps.api, &proof(&f, "afterRotation"))
+            .expect("the next sets certify");
+    }
+
     #[test]
     fn a_rotation_moves_the_trusted_sets() {
         let f = fixture();

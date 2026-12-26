@@ -19,9 +19,9 @@ locks it.
 | Move (`0x04`) | Block-STM parallel execution (`block_stm_parallel = false`) | Sequential deterministic execution at T-Launch (parallel scheduling deferred) | `src/execution/coordinator/move_ee.rs` | `move_sequential_randomness_staking_refusal_and_universal_call` |
 | Move (`0x04`) | Aptos staking and governance framework modules (`0x1::stake`, `0x1::aptos_governance`, `0x1::voting`, `0x1::delegation_pool`) | Staking and governance belong to Budlum native protocol | `src/execution/coordinator/move_ee.rs` | `uel_conformance_move` |
 | Move (`0x04`) | Aptos OIDC keyless accounts | Classical/OIDC witness complexity excluded at T-Launch | `src/execution/coordinator/foreign/aptos.rs` | `uel_foreign_tx_replay_refused` |
-| BudZero (`0x00`) | `VerifyMerkle` closed in the default production profile; `VerifyInference` independently active | The path proof does not bind a challenged shard, so no storage credit or slashing follows from it; testnet `45261` cannot opt into `full()` | `budzero/bud-isa/src/lib.rs`, `budzero/bud-cli/src/main.rs`, `src/execution/budzero_ee/mod.rs` | `verify_merkle_is_closed_on_testnet`, `verify_inference_is_active_on_testnet`, `testnet_rejects_noncanonical_activation` |
+| BudZero (`0x00`) | `VerifyMerkle` and `VerifyInference` closed in the default production profile until their opening gates pass | The path proof does not bind a challenged shard, so no storage credit or slashing follows from it; testnet `45261` cannot opt into `full()` | `budzero/bud-isa/src/lib.rs`, `budzero/bud-cli/src/main.rs`, `src/execution/budzero_ee/mod.rs` | `verify_merkle_is_closed_on_testnet`, `verify_inference_is_closed_on_testnet`, `testnet_rejects_noncanonical_activation` |
 | All EEs | Cross-environment re-entrancy (`A -> B -> A`) and call depth `> 8` | Each stateless worker holds one execution stack at T-Launch (`ReentrancyForbidden`) | `src/execution/coordinator/overlay.rs` | `uel_reentrancy_forbidden`, `uel_depth_limit` |
-| Foreign Lane | Classical foreign account touching post-quantum holdings | Prevents quantum key compromise of classical ECDSA/Ed25519 accounts from draining PQ holdings | `src/execution/coordinator/foreign/mod.rs` | `foreign_account_cannot_touch_pq_holding` | <!-- claim:L-WALLET-01 -->
+| Foreign Lane | Classical foreign account touching post-quantum holdings | Prevents quantum key compromise of classical ECDSA/Ed25519 accounts from draining PQ holdings | `src/execution/coordinator/foreign/mod.rs` | `foreign_account_cannot_touch_pq_holdings` | <!-- claim:L-WALLET-01 -->
 
 ---
 
@@ -44,6 +44,26 @@ across Budlum's execution environments.
 | Base transfer gas | `21,000` | Native / EVM | Matches `config/testnet-genesis.json` `gas_schedule.transfer_gas` |
 | Per-byte calldata gas | `1` | All envelopes | Matches `gas_schedule.gas_per_byte` |
 | Post-quantum signature verification gas | `500` | Per verified signature | Matches `gas_schedule.gas_per_signature` | <!-- claim:L-FINALITY-01 -->
+
+### What a lasting row costs
+
+A row that nothing ever closes is paid for once and carried by every block
+after it. The tables where a base fee opens one ask for more once they are
+large (`src/tokenomics/pool_deposit.rs`):
+
+| Table | Free | After that |
+|---|---:|---|
+| Accounts | 1,000,000 | 0.001 BUD more in the fee for each account a transaction opens |
+| NFTs | 100,000 | a deposit of 0.01 BUD, back at the burn; four times more per sixteenth past half of 10,000,000 |
+| NFTs of one account | 50,000 | a transfer to it takes the same kind of deposit from the sender, and the NFT carries it along |
+| Notary roots | 32,768 | a deposit from 0.01 BUD until the root retires after 30 days |
+| B.U.D. view grants | 100,000 | a deposit from 0.01 BUD until the last epoch of the grant, revoked or not |
+| B.U.D. catalog pointers | 100,000 | a deposit from 0.01 BUD, for as long as the pointer stands |
+| Apps of the hub | 32,768 | a deposit from 0.01 BUD, for as long as the app stands |
+
+A byte of contract state on the public networks takes a deposit of one atom
+(`uel_storage_deposit_attos_per_byte` of the genesis) from the sender of the
+transaction that writes it; the sender of the one that deletes it gets it back.
 
 ## 2. Cross-Architecture Determinism Rules (`x86_64` == `aarch64`)
 

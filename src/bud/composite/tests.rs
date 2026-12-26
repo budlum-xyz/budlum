@@ -166,8 +166,7 @@ fn a_composite_round_trips_byte_for_byte_with_one_segment_in_memory() {
     let mut out = Vec::new();
     let spooled = {
         let mut bases =
-            SpooledBases::new(&mut viewer, plan.bases.clone(), digests, None, spool.path())
-                .unwrap();
+            SpooledBases::new(&mut viewer, plan.bases, digests, None, spool.path()).unwrap();
         let len = rebuild_public_map(
             Cursor::new(object),
             &map.content_id.digest,
@@ -196,7 +195,7 @@ fn a_composite_reads_part_after_part_with_one_segment_in_memory() {
     let mut bases =
         SpooledBases::new(&mut viewer, plan.bases.clone(), digests, None, spool.path()).unwrap();
     let mut out = Vec::new();
-    assert!(rebuild_sealed_map(Cursor::new(plan.payload.clone()), &mut bases, &mut out).is_err());
+    assert!(rebuild_sealed_map(Cursor::new(plan.payload), &mut bases, &mut out).is_err());
 }
 
 #[test]
@@ -246,14 +245,8 @@ fn one_grant_opens_every_part_of_a_sealed_composite() {
     let spool = tempfile::tempdir().unwrap();
     let mut out = Vec::new();
     {
-        let mut bases = SpooledBases::new(
-            &mut viewer,
-            plan.bases.clone(),
-            digests,
-            Some(top),
-            spool.path(),
-        )
-        .unwrap();
+        let mut bases =
+            SpooledBases::new(&mut viewer, plan.bases, digests, Some(top), spool.path()).unwrap();
         rebuild_sealed_map(Cursor::new(plaintext), &mut bases, &mut out).unwrap();
     }
     assert_eq!(out, data);
@@ -284,7 +277,7 @@ fn an_interrupted_composite_upload_resumes_without_registering_twice() {
         "registered parts are not registered again"
     );
     assert_eq!(back.part(0).unwrap().salt, hex::encode([5; 32]));
-    let mut with_map = back.clone();
+    let mut with_map = back;
     with_map.record_map(1, 0, &[9; 32], Some(&[4; 32]));
     assert_eq!(with_map.map(1, 0).unwrap().object, hex::encode([9; 32]));
     assert!(with_map.map(1, 1).is_none() && with_map.map(2, 0).is_none());
@@ -426,6 +419,10 @@ fn a_range_of_a_framed_base_is_read_through_its_hint() {
     let mut wrong = vec![0u8; 100];
     assert!(read_public_range(&mut at, 2 * block as u64 + 7, hints[1], &mut wrong).unwrap());
     assert_ne!(wrong, buf);
+    // The hint is the map writer's number: one no object can hold is refused.
+    for hint in [bytes.len() as u64, u64::MAX - 5, u64::MAX] {
+        assert!(read_public_range(&mut at, 7, hint, &mut wrong).is_err());
+    }
 }
 
 #[test]

@@ -227,7 +227,11 @@ impl DedupIndex {
     /// quality rule that decides an eviction.
     pub fn admit(&mut self, digest: [u8; 32], key: ObjectKey) -> bool {
         if self.filter.keys() >= self.filter.expected() {
-            self.rebuild(self.filter.expected().saturating_mul(2).max(1));
+            // Sized by what stands, not by all that ever stood: the filter
+            // counts insertions, and an index whose rows come and go would
+            // otherwise double it for ever.
+            let standing = u64::try_from(self.map.len()).unwrap_or(u64::MAX);
+            self.rebuild(standing.saturating_mul(2).max(DEFAULT_EXPECTED));
         }
         let row = self.map.entry(digest).or_default();
         match row.binary_search(&key) {
@@ -335,6 +339,22 @@ mod tests {
         // Removal drops the mapping even if the filter keeps its bits.
         assert!(index.remove_candidate(&key(1), &[1u8; 32]));
         assert!(index.candidates(&key(1)).is_empty());
+    }
+
+    #[test]
+    fn rows_that_come_and_go_do_not_grow_the_filter() {
+        let mut index = DedupIndex::default();
+        for n in 0..20 * DEFAULT_EXPECTED {
+            assert!(index.admit(key(n), [1u8; 32]));
+            assert!(index.remove_candidate(&key(n), &[1u8; 32]));
+        }
+        assert_eq!(index.filter.expected(), DEFAULT_EXPECTED);
+        // One that keeps its rows still grows, and still finds each of them.
+        for n in 0..4 * DEFAULT_EXPECTED {
+            assert!(index.admit(key(n), [2u8; 32]));
+        }
+        assert!(index.filter.expected() > 2 * DEFAULT_EXPECTED);
+        assert!((0..4 * DEFAULT_EXPECTED).all(|n| index.candidates(&key(n)) == [[2u8; 32]]));
     }
 
     #[test]

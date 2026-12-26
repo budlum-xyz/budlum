@@ -141,7 +141,8 @@ impl PoAEngine {
         }
     }
 
-    pub fn with_authorities(mut self, authorities: Vec<Address>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_authorities(mut self, authorities: Vec<Address>) -> Self {
         self.authorities = authorities;
         self
     }
@@ -276,7 +277,7 @@ impl PoAEngine {
     /// round-0 leader is offline advances to round 1 on timeout, and each
     /// round hashes to a different leader. Validation recovers the round
     /// from `block.nonce`.
-    pub fn expected_proposer_with_entropy<'a>(
+    pub(crate) fn expected_proposer_with_entropy<'a>(
         &self,
         block_index: u64,
         active_validators: &'a [&Validator],
@@ -314,7 +315,7 @@ impl PoAEngine {
     /// at identical size and gas cost, so size and gas do not price it; the
     /// grandparent seed is what takes the choice away.)
     #[must_use]
-    pub fn leader_slot_with_entropy(
+    pub(crate) fn leader_slot_with_entropy(
         block_index: u64,
         active_validators: &[&Validator],
         entropy: &[u8],
@@ -351,10 +352,6 @@ impl PoAEngine {
         seed.copy_from_slice(&digest[..8]);
         let pick = u64::from_le_bytes(seed);
         Some((pick % n as u64) as usize)
-    }
-
-    pub fn active_validator_count(&self, state: &AccountState) -> usize {
-        self.active_authorities(state).len()
     }
 
     fn prepare_common(
@@ -528,9 +525,7 @@ impl ConsensusEngine for PoAEngine {
                     .map(|kp| Address::from(kp.public_key_bytes()))
                     == Some(expected);
             if !is_us {
-                return Err(ConsensusError(
-                    "Not selected as leader for any affordable round".to_string(),
-                ));
+                return Err(ConsensusError(super::NOT_ELECTED.into()));
             }
         }
         Ok(())
@@ -747,6 +742,14 @@ impl ConsensusEngine for PoAEngine {
         ) == SplitDecision::RightWins
     }
 }
+
+#[cfg(test)]
+impl PoAEngine {
+    pub(crate) fn active_validator_count(&self, state: &AccountState) -> usize {
+        self.active_authorities(state).len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

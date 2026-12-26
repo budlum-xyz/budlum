@@ -67,7 +67,7 @@ pub fn run(root: &Path) -> Result<String, String> {
         return Ok(String::from(
             "budlum-explorer parity OK: the name rule carries six refusal classes and the same character set, \
              ContentId is the plain SHA-256 of the bytes on both sides, \
-             and the size bound and EPOCH_LENGTH agree in all three places",
+             and the size bound and the epoch length of every network agree",
         ));
     }
     let mut msg = String::new();
@@ -188,18 +188,13 @@ fn check_shared_constants(root: &Path, problems: &mut Vec<String>) -> Result<(),
     let browser_fetch = read(root, "crates/budlum-explorer/src/fetch.rs")?;
     let core_gateway = read(root, "src/bud/content_gateway.rs")?;
     let browser_lc = read(root, "crates/budlum-explorer/src/light_client.rs")?;
-    let chain = read(root, "src/chain/blockchain.rs")?;
-    shared_constant_problems(&browser_fetch, &core_gateway, &browser_lc, &chain, problems);
+    let networks = read(root, "src/core/chain_config.rs")?;
+    size_bound_problems(&browser_fetch, &core_gateway, problems);
+    epoch_length_problems(&browser_lc, &networks, problems);
     Ok(())
 }
 
-fn shared_constant_problems(
-    browser_fetch: &str,
-    core_gateway: &str,
-    browser_lc: &str,
-    chain: &str,
-    problems: &mut Vec<String>,
-) {
+fn size_bound_problems(browser_fetch: &str, core_gateway: &str, problems: &mut Vec<String>) {
     let browser_limit = const_line(browser_fetch, "MAX_CONTENT_BYTES").map(value_of);
     let core_limit = const_line(core_gateway, "MAX_GATEWAY_CONTENT_BYTES").map(value_of);
     if browser_limit.is_none() || browser_limit != core_limit {
@@ -209,16 +204,58 @@ fn shared_constant_problems(
              accepts what the other refuses",
         ));
     }
+}
 
+/// The networks of the chain, by their variant name.
+const NETWORKS: &[&str] = &["Mainnet", "Testnet", "Devnet"];
+
+/// The chain id and the epoch length the chain gives a network.
+fn network_epoch<'a>(chain_config: &'a str, network: &str) -> Option<(&'a str, &'a str)> {
+    let id = chain_config.lines().map(str::trim).find_map(|line| {
+        line.strip_suffix(&format!(" => Some(Self::{network}),"))
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    })?;
+    let (_, params) = chain_config.split_once(&format!("Self::{network} => ConsensusParams {{"))?;
+    let (params, _) = params.split_once('}')?;
+    let length = params
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("epoch_len: ")?.strip_suffix(','))?;
+    Some((id, length))
+}
+
+/// Does the scanner count epochs with the length of the network it follows?
+fn epoch_length_problems(browser_lc: &str, chain_config: &str, problems: &mut Vec<String>) {
     // -- 4. Epoch length ---------------------------------------------------
-    let browser_epoch = const_line(browser_lc, "EPOCH_LENGTH").map(value_of);
-    let chain_epoch = const_line(chain, "EPOCH_LENGTH").map(value_of);
-    if browser_epoch.is_none() || browser_epoch != chain_epoch {
+    let table = browser_lc
+        .split_once("fn epoch_length_for_chain_id(")
+        .and_then(|(_, rest)| rest.split_once("\n}"))
+        .map_or("", |(body, _)| body);
+    let arms: Vec<&str> = table
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains(" => Some("))
+        .collect();
+    for network in NETWORKS {
+        let Some((id, length)) = network_epoch(chain_config, network) else {
+            problems.push(format!(
+                "src/core/chain_config.rs no longer states the chain id and epoch_len of \
+                 {network} where this gate reads them"
+            ));
+            continue;
+        };
+        if !arms.contains(&format!("{id} => Some({length}),").as_str()) {
+            problems.push(format!(
+                "crates/budlum-explorer/src/light_client.rs does not give {network} \
+                 (chain id {id}) epochs of {length} blocks. The scanner would refuse \
+                 every honest header of that network"
+            ));
+        }
+    }
+    if arms.len() > NETWORKS.len() {
         problems.push(String::from(
-            "EPOCH_LENGTH has diverged between src/chain/blockchain.rs and \
-             crates/budlum-explorer/src/light_client.rs. The scanner would take the wrong headers \
-             for an epoch boundary, and the chain it follows would not be the chain \
-             itself",
+            "crates/budlum-explorer/src/light_client.rs gives an epoch length to a network \
+             the chain does not know",
         ));
     }
 }
@@ -274,35 +311,53 @@ pub fn self_test() -> Result<String, String> {
 mod tests {
     use super::*;
 
+    const CHAIN: &str = "
+            45260 => Some(Self::Mainnet),
+            45261 => Some(Self::Testnet),
+            45262 => Some(Self::Devnet),
+            Self::Mainnet => ConsensusParams {
+                epoch_len: 100,
+            },
+            Self::Testnet => ConsensusParams {
+                epoch_len: 50,
+            },
+            Self::Devnet => ConsensusParams {
+                epoch_len: 10,
+            },";
+
+    fn browser(arms: &str) -> String {
+        format!("pub const fn epoch_length_for_chain_id(chain_id: u64) {{\n{arms}\n}}\n")
+    }
+
     #[test]
-    fn epoch_values_must_be_equal_not_just_present() {
+    fn every_network_must_keep_its_own_epoch_length() {
+        let good = "45260 => Some(100),\n45261 => Some(50),\n45262 => Some(10),";
         let mut p = Vec::new();
-        let fetch = "pub const MAX_CONTENT_BYTES: usize = 10 * 1024 * 1024;";
-        let gw = "pub const MAX_GATEWAY_CONTENT_BYTES: usize = 10 * 1024 * 1024;";
-        shared_constant_problems(
-            fetch,
-            gw,
-            "pub const EPOCH_LENGTH: u64 = 30;",
-            "pub const EPOCH_LENGTH: u64 = 20;",
-            &mut p,
-        );
-        assert_eq!(p.len(), 1);
+        epoch_length_problems(&browser(good), CHAIN, &mut p);
+        assert!(p.is_empty(), "{p:?}");
+
+        // One length for all networks, the shape this gate once allowed.
+        let one = "45260 => Some(10),\n45261 => Some(10),\n45262 => Some(10),";
+        epoch_length_problems(&browser(one), CHAIN, &mut p);
+        assert_eq!(p.len(), 2, "{p:?}");
         p.clear();
-        shared_constant_problems(
-            fetch,
-            gw,
-            "pub const EPOCH_LENGTH: u64 = 10;",
-            "pub const EPOCH_LENGTH: u64 = 10;",
-            &mut p,
-        );
-        assert!(p.is_empty());
+
+        let extra = format!("{good}\n1 => Some(7),");
+        epoch_length_problems(&browser(&extra), CHAIN, &mut p);
+        assert_eq!(p.len(), 1, "{p:?}");
+        p.clear();
+
+        epoch_length_problems("", CHAIN, &mut p);
+        assert_eq!(p.len(), 3, "{p:?}");
+        p.clear();
+        epoch_length_problems(&browser(good), "", &mut p);
+        assert_eq!(p.len(), 3, "{p:?}");
     }
 
     #[test]
     fn size_bound_dropped_on_both_sides_fails() {
         let mut p = Vec::new();
-        let epoch = "pub const EPOCH_LENGTH: u64 = 10;";
-        shared_constant_problems("", "", epoch, epoch, &mut p);
+        size_bound_problems("", "", &mut p);
         assert_eq!(p.len(), 1);
     }
 

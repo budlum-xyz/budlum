@@ -130,6 +130,7 @@ impl Session {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
+        let mut left = budget;
         for key in within_budget(&answer, budget) {
             let held = self.call(
                 "bud_storageGetObject",
@@ -137,7 +138,14 @@ impl Session {
             )?;
             let live = held.get("status").and_then(Value::as_str) == Some("live");
             let confirmed = held.get("custody_confirmed").and_then(Value::as_bool) == Some(true);
-            if live && confirmed {
+            if !(live && confirmed) {
+                continue;
+            }
+            // The index only claims a length; the record names the one that
+            // will be downloaded.
+            let len = self.record_of(&key)?.0.content_id.len;
+            if len <= left {
+                left -= len;
                 out.push(key);
             }
         }
@@ -528,7 +536,7 @@ fn register_and_deliver(
         gateway: None,
     })?;
     s.wait_included(&[hash])?;
-    let object = laid.prepared.record.commitment;
+    let object = s.settled_key(&laid.prepared.record.commitment)?;
     let visibility = if job.sealed {
         EntryVisibility::Sealed
     } else {
@@ -570,9 +578,9 @@ fn register_and_deliver(
         if record.commitment != p.base.key {
             return Err("the file changed while it was uploaded".into());
         }
-        s.deliver_stream(&stream, &record.commitment, &roots)?;
+        s.deliver_stream(&stream, &record.commitment, &p.base.key, &roots)?;
     }
-    s.deliver(&laid.prepared)?;
+    s.deliver(&laid.prepared, &object)?;
     s.finish_catalog(&cat_prepared, head)?;
     let _ = std::io::stdout().flush();
     println!("object: {}", hex::encode(object));

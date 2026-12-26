@@ -17,7 +17,9 @@
 /secrets/
 THE_BUDLUM_DIREKTIF.md
 __pycache__/
-execution/*/Cargo.lock
 protoc-*.zip
 sbom.cdx.json
 target/
+
+# Chromium writes its compiled rules next to an unpacked extension.
+browser-extension/_metadata/

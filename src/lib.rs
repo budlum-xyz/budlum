@@ -7,7 +7,7 @@
 // default depth of 128; the depth is raised instead of splitting the reply, so
 // no client has to learn a second shape.
 #![recursion_limit = "256"]
-/// Account abstraction. ML-DSA-87 is permitted only as the TX_V9 AuthPolicy
+/// Account abstraction. ML-DSA-87 is permitted only as the TX_V10 AuthPolicy
 /// component; legacy wallet, threshold, TEE, and application-role profiles
 /// fail closed. The registry is consensus state (folded into the block state
 /// root and snapshot digest), so this module is always compiled.
@@ -15,10 +15,17 @@ pub mod account_abstraction;
 pub mod aggregation;
 pub mod ai;
 pub mod ai_inference;
-pub mod bat3;
 pub mod bns;
 pub mod bud;
 pub mod budlumxyz;
+/// The app registry under its concept-map name. The registry's state still
+/// lives in the module above, which keeps its legacy name until the rename.
+pub mod app_registry {
+    /// The anti-sybil app registration fee, consistent with the BNS
+    /// `base_cost`. A hub app registration must carry exactly this amount in
+    /// `tx.amount`; the executor takes that much and destroys it.
+    pub const REGISTRATION_FEE: u64 = 100;
+}
 pub mod chain;
 pub mod cli;
 pub mod consensus;

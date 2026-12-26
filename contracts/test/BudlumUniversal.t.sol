@@ -55,6 +55,10 @@ contract UniversalHarness {
     function uolAccept(bytes32 offerId) external returns (bool) {
         return BudlumUol.accept(offerId);
     }
+
+    function uolCancel(bytes32 offerId) external returns (bool) {
+        return BudlumUol.cancel(offerId);
+    }
 }
 
 /// @notice `BudlumUniversal` / `BudlumUol` had four of seven library functions
@@ -151,6 +155,12 @@ contract BudlumUniversalTest is Harness {
         bytes memory expected = abi.encodeCall(IBudlumUol.accept, (bytes32("offer")));
         vm2.mockCall(UOL_PRECOMPILE, expected, abi.encode(true));
         assertTrue(harness.uolAccept(bytes32("offer")), "accept must decode true");
+    }
+
+    function test_uol_cancel_decodes_the_reply() public {
+        bytes memory expected = abi.encodeCall(IBudlumUol.cancel, (bytes32("offer")));
+        vm2.mockCall(UOL_PRECOMPILE, expected, abi.encode(true));
+        assertTrue(harness.uolCancel(bytes32("offer")), "cancel must decode true");
     }
 
     function test_uol_transfer_decodes_the_reply() public {

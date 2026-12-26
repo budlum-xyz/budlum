@@ -236,7 +236,7 @@ fn is_empty(value: Option<&Value>) -> bool {
 /// which a development network admits.
 fn account(seed: u8) -> Result<PolicyAccount, KdfError> {
     RootSecret::derive(&[seed; 32], "")
-        .and_then(|root| root.policy_account(0, 0, 0, DeviceRow::TestFast, 0))
+        .and_then(|root| root.policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0))
 }
 
 #[test]
@@ -301,7 +301,7 @@ fn a_devnet_with_the_aggregation_layer_on_carries_policy_transfers() {
             vec![],
         );
         tx.chain_id = CHAIN;
-        tx.sign_v9(&mut sender.signer, 0, &[0u8; 32])
+        tx.sign_v10(&mut sender.signer, 0, tx.nonce == 0, &[0u8; 32])
             .expect("the account signs");
         assert!(
             tx.verify_in(&budlum_core::crypto::scheme::SchemeStatusRegistry::genesis()),

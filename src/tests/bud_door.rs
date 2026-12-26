@@ -57,7 +57,7 @@ fn place(state: &mut AccountState) {
     state.step_bud_epoch(epoch);
 }
 
-/// Mint a SocialFi NFT over the registered object `key`: sealed metadata over
+/// Mint a `SocialFi` NFT over the registered object `key`: sealed metadata over
 /// a sealed object, public metadata over a public one.
 fn mint_bud_nft(state: &mut AccountState, owner: Address, key: [u8; 32]) -> [u8; 32] {
     let content_id = state
@@ -85,7 +85,61 @@ fn mint_bud_nft(state: &mut AccountState, owner: Address, key: [u8; 32]) -> [u8;
         .nft_registry
         .mint(owner, req, state.epoch_index)
         .expect("mint nft");
-    crate::socialfi::nft_folders::derive_bud_nft_id(id)
+    crate::socialfi::derive_bud_nft_id(id)
+}
+
+#[test]
+fn a_sealed_object_is_minted_only_by_its_owner() {
+    let owner = Address::from([1u8; 32]);
+    let stranger = Address::from([2u8; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&owner, 10_000);
+    state.add_balance(&stranger, 10_000);
+    bond_custodians(&mut state, &[10, 11, 12, 13]);
+    let up = crate::bud::pipeline::prepare_sealed_upload(
+        &b"a private letter".repeat(20),
+        &crate::bud::content_id::ContentKey([7u8; 32]),
+        [8u8; crate::bud::seal::SEAL_SALT_LEN],
+        &P,
+        &BudLimits::default(),
+        space(),
+    )
+    .unwrap();
+    let key = up.record.commitment;
+    let register = BudTx::RegisterObject {
+        record: up.record,
+        lifetime_epochs: 100,
+        gateway: None,
+    };
+    apply(&mut state, &storage_tx(owner, 0, 1, 0, register)).unwrap();
+    place(&mut state);
+
+    let mint = |from: Address, nonce: u64, object: [u8; 32]| {
+        let meta = crate::socialfi::NftMeta::Sealed {
+            meta_commitment: [0x4d; 32],
+        };
+        let data = crate::socialfi::NftMintData { object, meta };
+        Transaction::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            1,
+            nonce,
+            bincode::serialize(&data).unwrap(),
+            DEFAULT_CHAIN_ID,
+            TransactionType::NftMint,
+        )
+    };
+    for (object, code) in [
+        ([0xEE; 32], "nft_unknown_object"),
+        (key, "nft_sealed_not_owner"),
+    ] {
+        let refused = apply(&mut state, &mint(stranger, 0, object)).expect_err("refused");
+        assert_eq!(refused, code);
+    }
+    assert!(state.nft_registry.nfts.is_empty());
+    apply(&mut state, &mint(owner, 1, key)).expect("the owner mints over their own object");
+    assert_eq!(state.nft_registry.nfts.len(), 1);
 }
 
 #[test]
@@ -340,10 +394,11 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
     )
     .unwrap();
 
-    // 0.001 BUD minimum fee (1,000 base units) splits 950 to Custody Endowment and 50 to gateway.
+    // No gateway served the upload, so the whole minimum fee (1,000 base
+    // units) is the object's.
     let obj = state.bud.query_json(&BudQuery::Object(key));
-    assert_eq!(obj["endowment"]["total_deposited"], 950);
-    assert_eq!(obj["endowment"]["gateway_paid"], 50);
+    assert_eq!(obj["endowment"]["total_deposited"], 1_000);
+    assert_eq!(obj["endowment"]["gateway_paid"], 0);
 
     // Only holder 30 acknowledges its share; the others remain pending.
     place(&mut state);
@@ -353,17 +408,35 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
     )
     .unwrap();
 
+    // The boundary pays out of the endowment account what the epoch unlocked:
+    // the confirmed holder its part, the security pool the rest.
+    let pool = crate::tokenomics::reward_pool::reward_pool_account();
+    let accounts = [
+        confirmed_holder,
+        unconfirmed_holder,
+        pool,
+        custody_endowment_account(),
+    ];
+    let before = accounts.map(|a| state.get_balance(&a));
+    let unlocked =
+        |state: &AccountState| state.bud.object(&key).unwrap().endowment.remaining_balance;
+    let held = unlocked(&state);
+    assert_eq!(
+        before[3], held,
+        "the account holds what the object has left"
+    );
     state.advance_epoch(0, DEFAULT_CHAIN_ID);
-    let earned_confirmed = state.bud.validator_custody_credit(&[30; 32]);
-    let earned_unconfirmed = state
-        .bud
-        .validator_custody_credit(unconfirmed_holder.as_bytes());
-    let forfeited = state.bud.forfeited_security_pool_total();
-    assert!(earned_confirmed > 0);
-    assert_eq!(earned_unconfirmed, 0);
-    assert!(forfeited > 0);
+    let [confirmed, unconfirmed, pooled, endowment] = accounts.map(|a| state.get_balance(&a));
+    assert!(confirmed > before[0]);
+    assert_eq!(unconfirmed, before[1]);
+    assert!(pooled > before[2]);
+    let paid = (confirmed - before[0]) + (pooled - before[2]);
+    assert_eq!(endowment, before[3] - paid);
+    assert_eq!(endowment, unlocked(&state));
+    assert_eq!(state.bud.validator_custody_credit(&[30; 32]), 0);
+    assert_eq!(state.bud.forfeited_security_pool_total(), 0);
 
-    // Renewing adds another 950 base units to the object's Custody Endowment.
+    // Renewing adds another 1,000 base units to the object's Custody Endowment.
     apply(
         &mut state,
         &storage_tx(
@@ -379,8 +452,67 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
     )
     .unwrap();
     let obj_after = state.bud.query_json(&BudQuery::Object(key));
-    assert_eq!(obj_after["endowment"]["total_deposited"], 1_900);
-    assert_eq!(obj_after["endowment"]["gateway_paid"], 100);
+    assert_eq!(obj_after["endowment"]["total_deposited"], 2_000);
+    assert_eq!(obj_after["endowment"]["gateway_paid"], 0);
+}
+
+/// Every atom a storage fee paid leaves the endowment account by the end of
+/// the object's life: to its holders, to the gateway that served it, and the
+/// rest to the security pool. A holder that cannot be paid stays owed. All of
+/// it used to stay in an account nobody holds the key of.
+#[test]
+fn a_storage_fee_is_all_paid_out_by_the_end_of_the_objects_life() {
+    let uploader = Address::from([21u8; 32]);
+    let gateway = Address::from([22u8; 32]);
+    let holders = [30u8, 31, 32, 33].map(|id| Address::from([id; 32]));
+    let pool = crate::tokenomics::reward_pool::reward_pool_account();
+    let endowment = custody_endowment_account();
+    for named in [None, Some([22u8; 32]), Some([21u8; 32])] {
+        let mut state = AccountState::new();
+        state.add_balance(&uploader, 10_000);
+        bond_custodians(&mut state, &[30, 31, 32, 33]);
+        let up = prepare_public_upload(b"paid for", &P, &BudLimits::default(), space()).unwrap();
+        let key = up.record.commitment;
+        let register = BudTx::RegisterObject {
+            record: up.record,
+            lifetime_epochs: 10,
+            gateway: named,
+        };
+        apply(&mut state, &storage_tx(uploader, 0, 1, 0, register)).unwrap();
+        let fee = 10_000 - 1 - state.get_balance(&uploader);
+        let gateway_share = if named == Some([22; 32]) { fee / 20 } else { 0 };
+        assert_eq!(state.get_balance(&gateway), gateway_share);
+        assert_eq!(state.get_balance(&endowment), fee - gateway_share);
+        place(&mut state);
+        state.bud.ack_all(&key);
+
+        // A full account cannot take its reward: it stays owed.
+        let full = holders[0];
+        let own = state.get_balance(&full);
+        state.get_or_create(&full).balance = u64::MAX;
+        state.advance_epoch(0, DEFAULT_CHAIN_ID);
+        let owed = state.bud.validator_custody_credit(full.as_bytes());
+        assert_eq!(state.get_balance(&full), u64::MAX);
+        let left = state.bud.object(&key).unwrap().endowment.remaining_balance;
+        assert_eq!(state.get_balance(&endowment), left + owed);
+        state.get_or_create(&full).balance = own;
+
+        let before = holders.map(|h| state.get_balance(&h));
+        for epoch in 0..20 {
+            state.advance_epoch(0, DEFAULT_CHAIN_ID);
+            let left = state
+                .bud
+                .object(&key)
+                .map_or(0, |o| o.endowment.remaining_balance);
+            assert_eq!(state.get_balance(&endowment), left, "boundary {epoch}");
+        }
+        assert!(state.bud.object(&key).is_none(), "its lifetime ended");
+        assert_eq!(state.get_balance(&endowment), 0);
+        assert!(state.get_balance(&pool) > 0);
+        let gained = |at: usize| state.get_balance(&holders[at]) - before[at];
+        assert!((0..4).any(|at| gained(at) > 0), "the holders were paid");
+        assert!(gained(0) >= owed);
+    }
 }
 
 #[test]
@@ -1023,6 +1155,185 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
     assert!(!state.bud.is_burning(&base_nft));
 }
 
+/// A token that leaves the NFT registry through a completed retirement never
+/// passes the burn door's folder checks. It used to stay listed: the folder
+/// that held it could never close again, and the folder it was kept its
+/// members locked for good, since every way out of a listing needs the
+/// deleted token's holder. Its listings now go with it.
+#[test]
+fn a_retirement_that_deletes_a_listed_nft_frees_its_folders() {
+    use crate::bud::keys::derive_object_content_key;
+    use crate::bud::pipeline::prepare_sealed_upload;
+    use crate::socialfi::{execute_vault_tx, VaultTx};
+
+    fn id_of(state: &AccountState, owner: &Address, nft: &[u8; 32]) -> u64 {
+        state
+            .nft_registry
+            .owned_id_for_bud_nft(owner, nft)
+            .expect("the owner's token")
+    }
+
+    let alice = Address::from([71u8; 32]);
+    let mut state = AccountState::new();
+    state.add_balance(&alice, 50_000);
+    bond_custodians(&mut state, &[80, 81, 82, 83]);
+    for holder in [80u8, 81, 82, 83] {
+        state.add_balance(&Address::from([holder; 32]), 1_000);
+    }
+
+    let base = prepare_sealed_upload(
+        b"a base that a folder lists",
+        &derive_object_content_key(&[0xAA; 32], 1),
+        [0x11; 32],
+        &P,
+        &BudLimits::default(),
+        space(),
+    )
+    .unwrap();
+    let base_key = base.record.commitment;
+    apply(
+        &mut state,
+        &storage_tx(
+            alice,
+            0,
+            1,
+            0,
+            BudTx::RegisterObject {
+                record: base.record,
+                lifetime_epochs: 10,
+                gateway: None,
+            },
+        ),
+    )
+    .unwrap();
+    place(&mut state);
+    for holder in [80u8, 81, 82, 83] {
+        apply(
+            &mut state,
+            &storage_tx(
+                Address::from([holder; 32]),
+                0,
+                1,
+                0,
+                BudTx::CustodyAck { object: base_key },
+            ),
+        )
+        .unwrap();
+    }
+    let delta = prepare_sealed_upload(
+        b"a delta that stands on the base",
+        &derive_object_content_key(&[0xAA; 32], 2),
+        [0x33; 32],
+        &P,
+        &BudLimits::default(),
+        space(),
+    )
+    .unwrap();
+    let delta_key = delta.record.commitment;
+    apply(
+        &mut state,
+        &storage_tx(
+            alice,
+            1,
+            1,
+            0,
+            BudTx::RegisterObject {
+                record: delta.record,
+                lifetime_epochs: 10,
+                gateway: None,
+            },
+        ),
+    )
+    .unwrap();
+    let base_nft = mint_bud_nft(&mut state, alice, base_key);
+    apply(
+        &mut state,
+        &storage_tx(
+            alice,
+            2,
+            1,
+            0,
+            BudTx::BindNft {
+                nft: base_nft,
+                object: base_key,
+            },
+        ),
+    )
+    .unwrap();
+
+    // The base NFT sits in Alice's outer folder and is a folder itself,
+    // holding another of her tokens.
+    let outer_nft = mint_bud_nft(&mut state, alice, delta_key);
+    let inner_nft = mint_bud_nft(&mut state, alice, delta_key);
+    let base_id = id_of(&state, &alice, &base_nft);
+    let outer = id_of(&state, &alice, &outer_nft);
+    let inner = id_of(&state, &alice, &inner_nft);
+    for step in [
+        VaultTx::RegisterFolder { folder: outer },
+        VaultTx::RegisterFolder { folder: base_id },
+        VaultTx::AddMember {
+            folder: outer,
+            member: base_id,
+        },
+        VaultTx::AddMember {
+            folder: base_id,
+            member: inner,
+        },
+    ] {
+        execute_vault_tx(&mut state.vault, &state.nft_registry, &alice, step).unwrap();
+    }
+
+    // The last reference of a base with a live dependent retires it, and the
+    // NFT is deleted when the retirement completes.
+    state.bud.register_dependency(delta_key, base_key).unwrap();
+    let mut rebase = *state.bud.params();
+    rebase.reference.retire_mode = crate::bud::params::RetireMode::Rebase;
+    state.bud.set_params(rebase);
+    apply(
+        &mut state,
+        &storage_tx(alice, 3, 1, 0, BudTx::BurnReference { nft: base_nft }),
+    )
+    .unwrap();
+    assert!(state.bud.is_burning(&base_nft));
+    state.bud.detach_dependency(&delta_key, &base_key, 0);
+    apply(
+        &mut state,
+        &storage_tx(
+            alice,
+            4,
+            1,
+            0,
+            BudTx::CompleteRetire {
+                object: base_key,
+                evidence: Vec::new(),
+            },
+        ),
+    )
+    .unwrap();
+    assert!(
+        state.nft_registry.get_nft(base_id).is_none(),
+        "the completed retirement deletes the NFT"
+    );
+
+    assert!(
+        !state.vault.is_folder(base_id),
+        "the deleted token is no folder"
+    );
+    assert_eq!(state.vault.referenced_by(base_id), None);
+    assert_eq!(
+        state.vault.referenced_by(inner),
+        None,
+        "the member of the deleted folder is free again"
+    );
+    execute_vault_tx(
+        &mut state.vault,
+        &state.nft_registry,
+        &alice,
+        VaultTx::CloseFolder { folder: outer },
+    )
+    .expect("the folder that listed the deleted token closes again");
+}
+
 #[test]
 fn bud_decline_content_renews_elsewhere_and_release_shares_lowers_quota_without_penalty() {
     use crate::bud::repair::{build_segment_repair, verify_renewal_symbol};
@@ -1287,20 +1598,16 @@ fn bud_missed_audit_does_not_slash_and_custody_proof_verifies() {
     // slash), it turns Suspect, and that epoch's reward routes to the
     // security pool while the honest holder is paid.
     let sleepy_balance_before = state.get_balance(&sleepy_holder);
-    let honest_credit = state.bud.validator_custody_credit(honest_holder.as_bytes());
-    let sleepy_credit = state.bud.validator_custody_credit(sleepy_holder.as_bytes());
-    let forfeited = state.bud.forfeited_security_pool_total();
+    let honest_balance_before = state.get_balance(&honest_holder);
+    let pool = crate::tokenomics::reward_pool::reward_pool_account();
+    let pool_before = state.get_balance(&pool);
     state.step_bud_epoch(deadline + 1);
     let view = state.bud.object_view(&obj_key).unwrap();
     assert_eq!(view.health(sleepy_holder.as_bytes()), ShareHealth::Suspect);
     assert_eq!(view.health(honest_holder.as_bytes()), ShareHealth::Healthy);
     assert_eq!(state.get_balance(&sleepy_holder), sleepy_balance_before);
-    assert!(state.bud.validator_custody_credit(honest_holder.as_bytes()) > honest_credit);
-    assert_eq!(
-        state.bud.validator_custody_credit(sleepy_holder.as_bytes()),
-        sleepy_credit
-    );
-    assert!(state.bud.forfeited_security_pool_total() > forfeited);
+    assert!(state.get_balance(&honest_holder) > honest_balance_before);
+    assert!(state.get_balance(&pool) > pool_before);
 }
 
 #[test]
@@ -1850,7 +2157,7 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
             1,
             0,
             BudTx::RegisterObject {
-                record: old_up.record.clone(),
+                record: old_up.record,
                 lifetime_epochs: 20,
                 gateway: None,
             },
@@ -2230,4 +2537,113 @@ fn the_executor_charges_the_reference_share_and_the_handover_fee() {
     // At the seed epoch Bob owns it.
     place(&mut state);
     assert_eq!(state.bud.object(&key).unwrap().owner, *bob.as_bytes());
+}
+
+/// A grant may name any last epoch and a catalog pointer never goes, so for a
+/// base fee each they filled the tables every later root hashes. Past the
+/// free rows each locks a deposit, and a grant's comes back when it ended.
+#[cfg(not(miri))]
+#[test]
+fn a_lasting_storage_row_locks_a_deposit_once_the_table_is_large() {
+    use crate::bud::grants::{build_grant, compute_grant_tag, Capsule, GrantPolicy, GrantTerms};
+    use crate::bud::keys::{derive_grant_revoke_secret, derive_object_content_key};
+    use crate::bud::pipeline::prepare_sealed_upload;
+    use crate::crypto::hpke::HpkeKeyPair;
+
+    let deposit = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+    let owner = Address::from([42u8; 32]);
+    let mut state = AccountState::new();
+    let start = 50_000 + 3 * deposit;
+    state.add_balance(&owner, start);
+    bond_custodians(&mut state, &[60, 61, 62, 63]);
+    let secret = [0x82u8; 32];
+    let content_key = derive_object_content_key(&secret, 1);
+    let limits = BudLimits::default();
+    let up = prepare_sealed_upload(b"a catalog", &content_key, [5; 32], &P, &limits, space());
+    let record = up.unwrap().record;
+    let object = record.commitment;
+    let mut nonce = 0;
+    let mut send = |state: &mut AccountState, inner: BudTx| {
+        let before = state.get_balance(&owner);
+        apply(state, &storage_tx(owner, nonce, 1, 0, inner))?;
+        nonce += 1;
+        // What it cost beside the fee.
+        Ok::<_, String>(before - 1 - state.get_balance(&owner))
+    };
+    let register = BudTx::RegisterObject {
+        record,
+        lifetime_epochs: 20,
+        gateway: None,
+    };
+    send(&mut state, register).unwrap();
+    place(&mut state);
+    for holder in [60u8, 61, 62, 63].map(|id| Address::from([id; 32])) {
+        state.add_balance(&holder, 1_000);
+        let ack = BudTx::CustodyAck { object };
+        apply(&mut state, &storage_tx(holder, 0, 1, 0, ack)).unwrap();
+    }
+    let nft = mint_bud_nft(&mut state, owner, object);
+    send(&mut state, BudTx::BindNft { nft, object }).unwrap();
+
+    let grant = |n: u8| {
+        let nonce = [n; 32];
+        let tag = compute_grant_tag(&nft, &nonce);
+        let revoke_secret = derive_grant_revoke_secret(&secret, &nft, &nonce);
+        let reader = HpkeKeyPair::from_seed(&[0xB4; 32]).unwrap();
+        let capsule = Capsule::direct(reader.public_key(), &tag, &object, &content_key).unwrap();
+        let terms = GrantTerms {
+            revoke_secret: &revoke_secret,
+            capsule: &capsule,
+            policy: GrantPolicy::DIRECT,
+            expires_at_epoch: 18,
+        };
+        let (row, capsule) = build_grant(&nft, &nonce, &terms, 0).unwrap();
+        let issue = BudTx::IssueViewGrant {
+            nft,
+            grant_nonce: nonce,
+            row,
+            capsule,
+        };
+        let revoke = BudTx::RevokeViewGrant {
+            grant_tag: tag,
+            revoke_secret,
+        };
+        (issue, revoke)
+    };
+    let catalog = |n: u8| BudTx::SetCatalog {
+        tag: [n; 32],
+        object,
+    };
+    let held = |state: &AccountState| state.total_pool_deposit_supply();
+    let earlier = held(&state);
+
+    // Quiet tables ask for nothing.
+    assert_eq!(send(&mut state, grant(1).0), Ok(0));
+    assert_eq!(send(&mut state, catalog(1)), Ok(0));
+
+    state.bud.crowd_lasting_rows(1_000);
+    let (issue, revoke) = grant(2);
+    assert_eq!(send(&mut state, issue), Ok(deposit));
+    assert_eq!(send(&mut state, catalog(2)), Ok(deposit));
+    // A pointer that moves takes no new row, and a revoked grant keeps its
+    // place until it would have ended.
+    assert_eq!(send(&mut state, catalog(1)), Ok(0));
+    assert_eq!(send(&mut state, catalog(2)), Ok(0));
+    assert_eq!(send(&mut state, revoke), Ok(0));
+    state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    assert_eq!(held(&state) - earlier, u128::from(2 * deposit));
+
+    // Whoever cannot pay the deposit opens no row.
+    state.get_or_create(&owner).balance = deposit;
+    assert_eq!(
+        send(&mut state, grant(3).0),
+        Err("crowded_table_deposit".to_string())
+    );
+
+    // The grant's last epoch passed: its deposit is back, the catalog's stays.
+    let before = state.get_balance(&owner);
+    state.bud.expire(18);
+    state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    assert_eq!(held(&state) - earlier, u128::from(deposit));
+    assert_eq!(state.get_balance(&owner), before + deposit);
 }

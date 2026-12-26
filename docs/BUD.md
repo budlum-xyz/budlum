@@ -204,6 +204,10 @@ types every field of it. Clients read the same limits from
 `bud_storagePlan` (`limits`, `min_lifetime_epochs`, `epoch_secs`) and the
 upload manager from the registry's parameters, so no client codes within a
 set the chain does not run.
+A decision on the most holders of a segment reaches the objects registered
+after it: shares are drawn again on every read, so each object keeps the
+bounds it was registered under
+(`a_decision_on_the_holder_bounds_leaves_the_placed_objects_where_they_are`).
 
 - **Placement by rule.** A `RegisterObject` transaction names no holder. The
  placement of a record registered in epoch `e` is drawn at epoch
@@ -257,7 +261,8 @@ set the chain does not run.
 - **Reclaim.** A lost holder that still keeps its shares answers the reclaim
  challenges of the current challenge seed with `ReclaimShare` before its
  replacement acknowledges. It becomes healthy again and the unacknowledged
- renewals are dropped.
+ renewals are dropped, their symbols free for the next one. A share has one
+ renewal waiting at most, however often its holder releases it.
 - **Compact record.** The record is fixed-size: content id, length,
  commitment, profile, codec, `symbols_per_segment` and the root over every
  segment root. Holders receive their segment root with their share and
@@ -438,7 +443,7 @@ reaches it.
 
 | step | rule |
 |---|---|
-| membership | `RegisterBoardKey` seats a validator's X-Wing receive key; the executor reads the lane from the validator sets (an eligible staked validator is lane A, a bonded work-lane member lane B) |
+| membership | `RegisterBoardKey` seats a validator's X-Wing receive key; the executor reads the lane from the validator sets (an eligible staked validator is lane A, a bonded work-lane member lane B) and reads it again at every epoch boundary: a member that left both lanes, or is jailed, loses its seat and registers again when it is back |
 | selection | per capsule, 7 members ranked by `H(tag, HCLE epoch seed, grant tag, member)`; each lane holds 3 or 4 seats, so with threshold 5 neither lane alone rebuilds the mask |
 | capsule | a fresh 32-byte mask is split with Shamir over GF(2^8) (`key_release/shamir.rs`), each share sealed to its member, and the key package wrapped under `KDF(mask, grant tag)`; `IssueViewGrant` refuses a capsule that names other members or another threshold, or lives longer than 90 days |
 | claim | `ConsumeGrant` carries an ephemeral receive key and the release fee; a board grant is consumed once, so a `ONCE` row's second claim is refused. The executor stamps the including block's height |
@@ -468,11 +473,21 @@ executor moves only what a step returns.
 | `CloseSale` | after the window the seller is paid; a key never posted refunds the buyer with no slash | five release reports pay the seller; a grant that ends without them refunds the buyer |
 | `Delist` | with no sale in flight, the bond returns | the same |
 
+A listing's id covers the seller, the object, the price, the key digest, how
+the key is released and the preview; only the bond stays outside. `BuySale`
+names the id and nothing else, so a purchase signed for one set of terms is
+refused if the seller closes the listing and opens it again on others.
+
 A listed object cannot be deleted, burned or replaced by its seller, and a
 sale locks it until `sale_lock_until` (the answer and dispute windows plus
 17,280 epochs, thirty days). The buyer may reseal the content under their own
 key and register it as their own object. `bud_storageGetSale` answers a
 listing, a sale in flight or an object's listing and lock.
+
+The epoch step closes what nobody signed for: a sale whose window passed
+settles as `CloseSale` would, and a listing whose object or board grant ended
+is removed with its bond returned. A book more than half full takes only bonds
+and prices above a least amount, which grows with every further sixteenth.
 
 ## 3. Domain transforms, shared compression context and private deduplication
 
@@ -565,6 +580,17 @@ base; a sealed one only on its own owner's sealed base. A base outlives its
 derivatives: one paid past its base extends the base, paid with the
 derivative's registration.
 
+**Where the storage fee goes.** 95% of it is the object's endowment and 5% the
+share of the gateway its registration names; without a gateway the endowment
+takes it all. Every epoch unlocks what is left over the epochs left, and the
+epoch boundary pays it out of the custody endowment account: each confirmed
+holder that kept its audits by the bytes it holds and its presence, the rest to
+the Network Security Pool, as is what a deleted object leaves. An amount the
+boundary cannot book stays owed (`unpaid_custody_rewards` of
+`bud_storageGetCustody`) and is tried again at the next one. Tests:
+`endowment_settles_custody_rewards_and_renewal_across_epochs`,
+`a_storage_fee_is_all_paid_out_by_the_end_of_the_objects_life`.
+
 **Who stands on an object.** An address stands on a public object when it
 holds an NFT bound to it, or owns an object derived from it, and is not the
 object's owner. A sealed object and one marked `reference.no_base` have no
@@ -583,7 +609,9 @@ seed, each weighted by the longest remaining lifetime of its dependents (an
 NFT holder alone weighs nothing; the draw adds one to every weight). The
 former owner's NFTs on the object are unbound, and the one it burned leaves
 the NFT registry at that epoch step. If everyone standing left before the
-draw, the object is deleted. An owner whose object carries only its own
+draw, the object is deleted, or stays its owner's while the owner's own
+dependents stand on it. Until the draw the owner's NFTs on it do not change
+hands. An owner whose object carries only its own
 dependents is refused (`HasDependents`); one with nobody on it is deleted at
 once. A holder that is not the owner always leaves freely: burning its last
 reference unbinds it and never deletes the object. The commitment, the shares
@@ -591,7 +619,12 @@ and the holders do not change through a handover; `bud storage delete` and
 `bud storage status` say "waiting for the successor draw at epoch N" or
 "handed over at epoch E to <owner>". `bud storage put --public` says when the
 content deduplicated onto an object someone else owns, and suggests `--mint`:
-the uploader stands on it only through an NFT. A taken-down object with
+the uploader stands on it only through an NFT. `bud storage publish` stops
+there: it deletes the sealed object only after the holders confirmed a public
+copy this wallet owns. An account that registers a record first holds the
+commitment; the uploader's own registration then stands under a key scoped to
+its account, and the wallet and the gateway's delivery queue send the shares
+there. A taken-down object with
 dependents is not handed over: it stays `retiring`, is not served by its
 content id, resolves only its dependents and is deleted when the last leaves.
 
@@ -671,7 +704,8 @@ part's `part_of`.
 
 A base under a map is never deleted: a foreign one is handed over to the map's
 owner whatever the retirement mode (no rebase re-encodes the byte ranges a map
-copies), an own one refuses deletion while the map stands. Deleting a map
+copies), an own one refuses deletion while the map stands. Neither a map nor
+what it stands on is replaced by `ReplaceObject`. Deleting a map
 deletes its parts in the epoch steps that follow, at most 4 096 an epoch, each
 only while nothing else stands on it; a part that is itself a map takes its
 own parts with it. The tests that state this:
@@ -1108,7 +1142,7 @@ or refused request answers `-32602`; any other refusal `-32000`.
 |---|---|
 | `bud_storageGetObject` | the record: status, content digest and length, sealed flag, codec, segments and their root, placement |
 | `bud_storageGetPlacement` | the rule-drawn holders of each segment, their health and renewals in flight; with `segment`, each holder's first ESI and count in that segment |
-| `bud_storageGetCustody` | what one validator holds |
+| `bud_storageGetCustody` | what one validator holds, a page at a time: a page bounds its work as well as its size, so follow `next_cursor` until it is null, past pages with no object too |
 | `bud_storageGetGrant` | a 112-byte grant row and its status at the live epoch |
 | `bud_storageGetLineage` | an NFT's lineage links, checked against the head its record carries |
 | `bud_storageGetNftObject` | the record an NFT names |
@@ -1121,8 +1155,8 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageResolveLink` | an Embedded Link (32 hex digits or its 24-character Base45 text): the live public object it names, its content digest and lengths, and whether it fits a Single Frame |
 | `bud_storageGetSale` | a Polen sale (`sale`), a listing (`listing`) or an object's listing and `sale_lock_until` (`object`): price, key digest, mode, bond and reservation; a sale's stage, deadline and masked key |
 | `bud_storageGetSymbols` | proven symbols of one segment, each with its custody proof |
-| `bud_storageGetContent` | a paid public decode, refused for sealed objects |
-| `bud_storageGetText` | a line range of public text, at most 10 000 lines |
+| `bud_storageGetContent` | a paid public decode, refused for sealed objects and for content over 10 MiB, which is read through its symbols |
+| `bud_storageGetText` | a line range of public text of at most 10 MiB, at most 10 000 lines |
 | `bud_storagePrepareBurn`, `bud_storagePrepareRenew` | unsigned transaction bodies for the wallet to sign |
 
 Writes are ordinary signed transactions (`BudTx`). Shares reach their holders
@@ -1161,7 +1195,7 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `reseal <object>` | Public to sealed: a new sealed object, `MoveNft` with the sealed metadata commitment, the public object deleted. |
 | `receive-key` | The wallet's X-Wing receive key, which others seal grants to. |
 | `sell <object> --price <atoms>` | `ListForSale` on Polen with the object's content key digest, the wallet's receive key and a bond (`--bond`, default the price); mints an NFT first when the object has none. |
-| `buy <listing> --ticket <file>` | Encapsulates a shared secret to the seller's receive key from a fresh seed, writes the seed to the ticket, then `BuySale`. |
+| `buy <listing> --ticket <file>` | Refuses a ticket file that exists already. Encapsulates a shared secret to the seller's receive key from a fresh seed, writes the seed to the ticket, then `BuySale`. Refuses a node whose answer is not the terms the listing id stands for. |
 | `answer <listing>` | The seller's side: decapsulates each sale awaiting its key and sends `AnswerSale` with the masked content key. |
 | `unlock <ticket> --out <file>` | Unmasks the posted key and checks its digest: a right key opens the object; a wrong one sends `DisputeSale` with the seed. |
 | `close-sale <sale>` | `CloseSale` once the sale's window passed. |
@@ -1254,7 +1288,8 @@ paid. A second publish uploads only what changed: a file live under the wallet
 with confirmed custody is kept, and an unconfirmed one is delivered again.
 Every object of the site is brought to the same end, so no file lapses before
 its manifest; `--prune` deletes the objects the previous manifest named and
-this one does not. `bud bns renew-site` extends every object to one new end,
+this one does not, except those the wallet's drive, its other names or a
+subdomain still stand on. `bud bns renew-site` extends every object to one new end,
 and `bud bns site-status` lists each object and the first epoch one lapses.
 
 The gateway (`budlum-gateway`) resolves the name against its checkpoints,
@@ -1387,7 +1422,10 @@ a party holds no byte of the session (`no_third_node_ever_holds_a_party_object`)
   connects (`an_offline_party_receives_its_messages_when_it_returns`). A
   full store refuses with `StoreFull` and the sender's status says so
   (`a_full_store_refuses_and_says_so`). A node whose disk lost its links
-  fetches them back from another party (`a_lost_store_is_refilled_from_the_other_party`).
+  fetches them back from the other parties
+  (`a_lost_store_is_refilled_from_the_other_party`): each chain from its own
+  sender first, whose answer is final, because every party holds the secret
+  its links open with (`a_refill_takes_a_chain_from_its_own_sender`).
 - **Calls.** `bud party call --segment-ms N` (default 250, 100 to 2000)
   reads u32-length-prefixed records from stdin and pushes every window's
   records as one raw link. While a party has 32 links still to take, no new
@@ -1459,15 +1497,17 @@ registered once. A record not confirmed by every party within
 The registrar pays `bud.fees.min_fee` for every started year of the lifetime,
 all of it to the custody endowment account and counted in the Network
 Security Pool total; `RenewPartyRecord` extends a record at the same rate. A
-record drops at its end with its NFT bindings. An address is a party to at
-most `bud.party.max_records_per_account` records.
+record drops at its end with its NFT bindings. An address confirms at most
+`bud.party.max_records_per_account` records; one it did not confirm takes none
+of its room.
 
 Once every party confirmed, each party may mint one NFT over the record (an
 `NftMint` naming the record key; sealed, with no length) and bind it with
 `BindPartyNft`. A bound NFT does not transfer and binds to no object;
 `UnbindPartyNft` frees it. `LeavePartyRecord` takes the signer's confirmation
 and binding off the record, and a record no party confirms any more is
-deleted. The record says which validators talked and how many links each
+deleted; one that every party had confirmed stays for the others until its
+paid end. The record says which validators talked and how many links each
 sent: it is public, and `bud party record` asks for consent before it sends
 it. It does not say the bytes still exist; the chain does not audit party
 custody.
@@ -1516,7 +1556,11 @@ roots a holder claims, which a view proves before it trusts them.
 content key per `(device, object index)`, the catalog tag and key, the receive
 seed and vault keys. The catalog is a sealed object listing the wallet's
 objects and grants; each version names the previous one in `prev_object`,
-every device appends only to its own log, and merging is deterministic.
+every device appends only to its own log, and merging is deterministic. Before
+an operation a device records how much of the other logs it had read, and the
+view replays each operation after what its device had seen: a deletion, a move
+or a revocation written on one machine holds for what another wrote before it
+(`what_one_device_does_to_an_entry_of_another_holds_whichever_number_is_lower`).
 `BudTx::SetCatalog` keeps one pointer per catalog tag, so a new device holding
 only the seed derives the tag, reads `bud_storageGetCatalog`, opens the
 catalog and reaches every object. The node never assembles frames

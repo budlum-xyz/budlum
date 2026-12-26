@@ -187,6 +187,8 @@ pub enum GrantBudError {
     DuplicateOrRevokedTag,
     /// `grant_tag` names no live grant.
     UnknownGrant,
+    /// The registry holds as many grants as it may.
+    TableFull,
     /// The key package is not an exact X-Wing (`0x647a`) envelope, or does not open.
     InvalidKeyPackage,
     /// `grant_tag` is not `H(BDLM_BUD_GRANT_V1 ‖ nft_id ‖ grant_nonce)`.

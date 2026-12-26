@@ -4,17 +4,17 @@
 pragma solidity 0.8.26;
 
 /// @title BudlumLms
-/// @notice RFC 8554 LMS signature verification, `LMOTS_SHA256_N32_W4` with
-///         `LMS_SHA256_M32_H5`, `H10` or `H15`: the scheme the Budlum work
-///         lane (lane B) signs with, verified the way `budlum_budl::lms::verify`
-///         does. Every hash is one call to the SHA-256 precompile; the
-///         Winternitz chains run over one reused scratch buffer, so the
-///         memory a transaction expands stays flat however many signatures it
-///         checks.
+/// @notice RFC 8554 LMS signature verification, `LMOTS_SHA256_N32_W8` with
+///         `LMS_SHA256_M32_H5`, `H10`, `H15` or `H20`: the scheme the Budlum
+///         work lane (lane B) signs with (`LMS_SHA256_W8`, height 20 on a
+///         public network), verified the way `budlum_budl::lms::verify` does.
+///         Every hash is one call to the SHA-256 precompile; the Winternitz
+///         chains run over one reused scratch buffer, so the memory a
+///         transaction expands stays flat however many signatures it checks.
 library BudlumLms {
     uint256 internal constant N = 32;
-    uint256 internal constant P = 67;
-    uint32 internal constant LMOTS_SHA256_N32_W4 = 3;
+    uint256 internal constant P = 34;
+    uint32 internal constant LMOTS_SHA256_N32_W8 = 4;
     uint256 internal constant PUBLIC_KEY_LEN = 56;
     /// `q | ots type | C | y[P]` before the LMS type.
     uint256 internal constant OTS_END = 8 + N + P * N;
@@ -25,26 +25,33 @@ library BudlumLms {
     bytes2 private constant D_LEAF = 0x8282;
     bytes2 private constant D_INTR = 0x8383;
 
-    uint256 private constant MSG_DIGITS = 64;
-    uint256 private constant MAX_DIGIT = 15;
+    /// Message digits of `W8`: one per byte of the 32-byte digest.
+    uint256 private constant MSG_DIGITS = 32;
+    uint256 private constant MAX_DIGIT = 255;
     uint256 private constant CHAIN_INPUT_LEN = 55;
-    uint256 private constant CHAIN_TMP_AT = 23;
     uint256 private constant KC_HEADER_LEN = 22;
 
+    /// The LMS types `H5` to `H20` are 5 to 8; the tree height is five times
+    /// the distance from 4.
+    uint32 private constant LMS_TYPE_H5 = 5;
+    uint32 private constant LMS_TYPE_H20 = 8;
+
     /// Whether `sig` is an LMS signature of `message` under `pk` (the 56-byte
-    /// RFC 8554 public key).
-    function verify(bytes calldata pk, bytes memory message, bytes calldata sig) internal view returns (bool) {
+    /// RFC 8554 public key) with leaf `leaf`.
+    function verify(bytes calldata pk, uint256 leaf, bytes memory message, bytes calldata sig)
+        internal
+        view
+        returns (bool)
+    {
         if (pk.length != PUBLIC_KEY_LEN) return false;
         uint32 lmsType = uint32(bytes4(pk[0:4]));
-        if (uint32(bytes4(pk[4:8])) != LMOTS_SHA256_N32_W4) return false;
-        uint256 h;
-        if (lmsType == 5) h = 5;
-        else if (lmsType == 6) h = 10;
-        else if (lmsType == 7) h = 15;
-        if (h == 0 || sig.length != SIG_FIXED + h * N) return false;
+        if (uint32(bytes4(pk[4:8])) != LMOTS_SHA256_N32_W8) return false;
+        if (lmsType < LMS_TYPE_H5 || lmsType > LMS_TYPE_H20) return false;
+        uint256 h = 5 * uint256(lmsType - (LMS_TYPE_H5 - 1));
+        if (sig.length != SIG_FIXED + h * N) return false;
         uint32 q = uint32(bytes4(sig[0:4]));
-        if (uint32(bytes4(sig[4:8])) != LMOTS_SHA256_N32_W4) return false;
-        if (uint256(q) >= (uint256(1) << h)) return false;
+        if (uint256(q) != leaf || leaf >= (uint256(1) << h)) return false;
+        if (uint32(bytes4(sig[4:8])) != LMOTS_SHA256_N32_W8) return false;
         if (uint32(bytes4(sig[OTS_END:SIG_FIXED])) != lmsType) return false;
         bytes16 id = bytes16(pk[8:24]);
         bytes32 qHash = sha256(abi.encodePacked(id, q, D_MESG, bytes32(sig[8:8 + N]), message));
@@ -52,18 +59,12 @@ library BudlumLms {
         return _climb(id, q, h, kc, sig[SIG_FIXED:]) == bytes32(pk[24:56]);
     }
 
-    function _nibble(bytes32 value, uint256 i) private pure returns (uint256) {
-        uint8 b = uint8(value[i / 2]);
-        return i % 2 == 0 ? b >> 4 : b & 0x0f;
-    }
-
     /// The candidate OTS public key hash `Kc` from the `P` chain values.
     function _otsPublic(bytes16 id, uint32 q, bytes32 qHash, bytes calldata ys) private view returns (bytes32) {
-        uint256 sum;
+        uint256 cksm;
         for (uint256 i = 0; i < MSG_DIGITS; i++) {
-            sum += MAX_DIGIT - _nibble(qHash, i);
+            cksm += MAX_DIGIT - uint8(qHash[i]);
         }
-        uint256 cksm = (sum << 4) & 0xffff;
         bytes memory acc = new bytes(KC_HEADER_LEN + P * N);
         bytes memory buf = new bytes(CHAIN_INPUT_LEN);
         assembly ("memory-safe") {
@@ -78,17 +79,19 @@ library BudlumLms {
             mstore(add(b, 16), shl(224, q))
         }
         for (uint256 i = 0; i < P; i++) {
-            uint256 digit = i < MSG_DIGITS ? _nibble(qHash, i) : (cksm >> (12 - 4 * (i - MSG_DIGITS))) & 0x0f;
+            uint256 digit = i < MSG_DIGITS ? uint8(qHash[i]) : (cksm >> (8 * (P - 1 - i))) & MAX_DIGIT;
             assembly ("memory-safe") {
                 let b := add(buf, 32)
+                let value := add(b, 23)
+                let step := add(b, 22)
                 mstore8(add(b, 20), shr(8, i))
                 mstore8(add(b, 21), and(i, 0xff))
-                calldatacopy(add(b, 23), add(ys.offset, mul(i, 32)), 32)
-                for { let j := digit } lt(j, 15) { j := add(j, 1) } {
-                    mstore8(add(b, 22), j)
-                    if iszero(staticcall(gas(), 0x02, b, 55, add(b, 23), 32)) { revert(0, 0) }
+                calldatacopy(value, add(ys.offset, mul(i, 32)), 32)
+                for { let j := digit } lt(j, 255) { j := add(j, 1) } {
+                    mstore8(step, j)
+                    if iszero(staticcall(gas(), 0x02, b, 55, value, 32)) { revert(0, 0) }
                 }
-                mstore(add(add(acc, 32), add(22, mul(i, 32))), mload(add(b, 23)))
+                mstore(add(add(acc, 32), add(22, mul(i, 32))), mload(value))
             }
         }
         return sha256(acc);

@@ -29,15 +29,6 @@ const SCAN_DIRS: &[&str] = &[
 
 const SCAN_FILES: &[&str] = &["src/ai/registry.rs"];
 
-/// Display-only floats pinned by path, AST count, surface, and component.
-/// A new float fails; removing every pinned float makes the stale pin fail.
-const PINNED: &[(&str, usize, &str, &str)] = &[(
-    "src/ai/registry.rs",
-    7,
-    "AI verifier ranking",
-    "AI and privacy",
-)];
-
 fn is_cfg_test(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("cfg")
@@ -186,62 +177,25 @@ pub fn run(root: &Path) -> Result<String, String> {
     for path in &files {
         scan_file(path, root, &mut findings)?;
     }
-    let mut pinned_notes = Vec::new();
-    for (path, ceiling, finding, owner) in PINNED {
-        if !root.join(path).is_file() {
-            continue;
-        }
-        let prefix = format!("{path}:");
-        let count = findings
-            .iter()
-            .filter(|f| f.starts_with(prefix.as_str()))
-            .count();
-        if count == 0 {
-            return Err(format!(
-                "stale float pin {finding} for {path}: the file has no f32/f64 left; remove the pin when {owner} closes it"
-            ));
-        }
-        if count > *ceiling {
-            return Err(format!(
-                "{path}: {count} floating-point findings exceed the {finding} ceiling {ceiling} owned by {owner}"
-            ));
-        }
-        pinned_notes.push(format!(
-            "{path}: {count}/{ceiling} pinned by {finding} ({owner})"
-        ));
-    }
-    let unpinned: Vec<&String> = findings
-        .iter()
-        .filter(|f| {
-            !PINNED
-                .iter()
-                .any(|(path, _, _, _)| f.starts_with(&format!("{path}:")))
-        })
-        .collect();
-    if !unpinned.is_empty() {
+    if !findings.is_empty() {
         let mut message = String::from("floating point on a consensus-relevant production path:\n");
-        for finding in unpinned.iter().take(40) {
+        for finding in findings.iter().take(40) {
             message.push_str("  ");
             message.push_str(finding);
             message.push('\n');
         }
-        if unpinned.len() > 40 {
+        if findings.len() > 40 {
             let _ = std::fmt::Write::write_fmt(
                 &mut message,
-                format_args!("  ... and {} more\n", unpinned.len() - 40),
+                format_args!("  ... and {} more\n", findings.len() - 40),
             );
         }
         return Err(message);
     }
-    let mut ok = format!(
-        "no_float_in_consensus_paths OK: {} production file(s) scanned, no un-pinned f32/f64",
+    Ok(format!(
+        "no_float_in_consensus_paths OK: {} production file(s) scanned, no f32/f64",
         files.len()
-    );
-    for note in pinned_notes {
-        ok.push_str("; ");
-        ok.push_str(&note);
-    }
-    Ok(ok)
+    ))
 }
 
 fn write_fixture(root: &Path, relative: &str, source: &str) -> Result<(), String> {
@@ -295,13 +249,13 @@ pub fn self_test() -> Result<String, String> {
         write_fixture(
             &dir,
             "src/ai/registry.rs",
-            "pub fn rank(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64) -> f64 { a }\n",
+            "pub fn rank(score: f64) -> f64 { score }\n",
         )?;
         if run(&dir).is_ok() {
             return Err(String::from("canary: a float AI ranking passed"));
         }
         Ok(String::from(
-            "no_float_in_consensus_paths canary OK: clean passes, f64 type/cast/literal fail, test-only and comment/string floats pass, AI ranking float above the pinned ceiling fails",
+            "no_float_in_consensus_paths canary OK: clean passes, f64 type/cast/literal fail, test-only and comment/string floats pass, a float AI ranking fails",
         ))
     })();
     let _ = std::fs::remove_dir_all(&dir);

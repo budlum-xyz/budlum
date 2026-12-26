@@ -1,20 +1,12 @@
-//! Universal Multi-Token Atomic Payment Router, POS/Card Rails & Cross-Domain
-//! Liquidation Coordinator (`S-1`, `D-5`, `D-6`).
+//! Universal multi-token atomic payment router with POS and card rails.
 //!
-//! Enables two universal financial primitives across every registered domain:
-//!
-//! 1. **Simultaneous Multi-Token Atomic Payments**: A merchant, POS terminal,
-//!    or card network requests an exact target token on a specific chain (for
-//!    example `100 USDC` on Ethereum or Solana). The payer settles seamlessly
-//!    in a single atomic step from any mix of tokens held across any chains
-//!    (`BUD`, `ETH`, `SOL`, `ATOM`, `APT`, `BTC`, stablecoins) without knowing
-//!    which chain holds which leg. Ceiling integer math (`mul_div_ceil`)
-//!    prevents rounding-to-zero exploits, deadlines and slippage limits are
-//!    enforced deterministically, and settled intent IDs cannot be replayed.
-//! 2. **Cross-Domain Liquidations**: Repay unhealthy debt on Domain A by
-//!    atomically seizing collateral assets spread across Domains B, C, and D
-//!    with oracle-freshness checks, strict close-factor caps, and capped
-//!    liquidation bonuses.
+//! A merchant, POS terminal, or card network requests an exact target token
+//! on a specific chain (for example `100 USDC` on Ethereum or Solana). The
+//! payer settles in a single atomic step from any mix of tokens held across
+//! any chains without knowing which chain holds which leg. Ceiling integer
+//! math (`mul_div_ceil`) prevents rounding-to-zero exploits, deadlines and
+//! slippage limits are enforced deterministically, and settled intent IDs
+//! cannot be replayed.
 //!
 //! WIRING: wired through `bud_quoteUniversalPayment` in `src/rpc/server.rs`
 //! and re-exported by `src/unification/mod.rs`.
@@ -27,31 +19,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Fixed-point basis-points denominator (`10_000` bps = 100%).
-pub const BPS_DENOM: u128 = 10_000;
+const BPS_DENOM: u128 = 10_000;
 
 /// Fixed-point quote rate scale (`10^18` target base units per source base unit).
-pub const RATE_SCALE: u128 = 1_000_000_000_000_000_000;
+pub(crate) const RATE_SCALE: u128 = 1_000_000_000_000_000_000;
 
 /// Hard slippage ceiling (`1_000` bps = 10%) preventing runaway quote abuse.
-pub const MAX_SLIPPAGE_BPS: u16 = 1_000;
+const MAX_SLIPPAGE_BPS: u16 = 1_000;
 
 /// Maximum source token legs combined inside one atomic split-tender payment.
-pub const MAX_SPLIT_TENDER_LEGS: usize = 16;
+pub(crate) const MAX_SPLIT_TENDER_LEGS: usize = 16;
 
 /// Maximum quotes inspected in one routing request.
-pub const MAX_PAYMENT_QUOTES: usize = 64;
+const MAX_PAYMENT_QUOTES: usize = 64;
 
 /// Maximum settled intent IDs retained in one router replay table.
-pub const MAX_SETTLED_INTENTS: usize = 65_536;
-
-/// Maximum liquidation bonus (`1_500` bps = 15%).
-pub const MAX_LIQUIDATION_BONUS_BPS: u16 = 1_500;
-
-/// Maximum close factor (`5_000` bps = 50%) for non-bad-debt positions.
-pub const MAX_CLOSE_FACTOR_BPS: u16 = 5_000;
-
-/// Maximum oracle price age accepted before liquidation refuses stale prices.
-pub const MAX_ORACLE_AGE_SECS: u64 = 120;
+const MAX_SETTLED_INTENTS: usize = 65_536;
 
 /// Settlement rail attached to a [`UniversalPaymentIntent`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -810,15 +793,6 @@ impl UniversalPaymentRouter {
         Ok(receipt)
     }
 
-    /// Returns cumulative target liquidity already consumed from `quote_id`.
-    #[must_use]
-    pub fn consumed_quote_liquidity(&self, quote_id: &Hash32) -> u128 {
-        self.consumed_quote_liquidity
-            .get(quote_id)
-            .copied()
-            .unwrap_or(0)
-    }
-
     /// Returns whether `intent_id` has already been settled.
     #[must_use]
     pub fn is_settled(&self, intent_id: &Hash32) -> bool {
@@ -976,307 +950,6 @@ fn verify_leg_against_target(
     }
     mul_div_floor(leg.source_debited, quote.rate_scaled, RATE_SCALE)
         .ok_or(PaymentError::ArithmeticOverflow)
-}
-
-/// One collateral holding pledged on an external domain inside a cross-domain
-/// borrowing position.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CollateralAsset {
-    pub domain_id: DomainId,
-    pub asset_id: Hash32,
-    pub amount: u128,
-    /// USD-equivalent price per `RATE_SCALE` base units (18-decimal fixed point).
-    pub price_usd_scaled: u128,
-    /// Timestamp when the oracle attested `price_usd_scaled`.
-    pub oracle_updated_unix_secs: u64,
-    /// Liquidation threshold in basis points (for example `8_000` = 80%).
-    pub liquidation_threshold_bps: u16,
-}
-
-/// Multi-domain lending position whose debt lives on one chain and collateral
-/// basket spans any number of other chains.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CrossDomainPosition {
-    pub position_id: Hash32,
-    pub debt_domain: DomainId,
-    pub debt_asset_id: Hash32,
-    pub debt_amount: u128,
-    pub debt_price_usd_scaled: u128,
-    pub debt_oracle_updated_unix_secs: u64,
-    pub collateral: Vec<CollateralAsset>,
-}
-
-impl CrossDomainPosition {
-    /// Computes deterministic health factor in basis points (`10_000` = 1.00x).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LiquidationError`] if any oracle price is stale, zero, or
-    /// overflows 256-bit intermediate math.
-    pub fn health_factor_bps(&self, now_unix_secs: u64) -> Result<u128, LiquidationError> {
-        if self.debt_domain == 0 || self.collateral.len() > MAX_SPLIT_TENDER_LEGS {
-            return Err(LiquidationError::InvalidOraclePrice);
-        }
-        let mut seen_collateral: BTreeSet<(DomainId, Hash32)> = BTreeSet::new();
-        for col in &self.collateral {
-            if col.domain_id == 0 || !seen_collateral.insert((col.domain_id, col.asset_id)) {
-                return Err(LiquidationError::InvalidOraclePrice);
-            }
-        }
-        if self.debt_amount == 0 {
-            return Ok(u128::MAX);
-        }
-        check_oracle_fresh(self.debt_oracle_updated_unix_secs, now_unix_secs)?;
-        if self.debt_price_usd_scaled == 0 {
-            return Err(LiquidationError::InvalidOraclePrice);
-        }
-        let debt_usd = mul_div_ceil(self.debt_amount, self.debt_price_usd_scaled, RATE_SCALE)
-            .ok_or(LiquidationError::ArithmeticOverflow)?;
-        if debt_usd == 0 {
-            return Err(LiquidationError::InvalidOraclePrice);
-        }
-        let mut weighted_collateral_usd = 0u128;
-        for col in &self.collateral {
-            check_oracle_fresh(col.oracle_updated_unix_secs, now_unix_secs)?;
-            if col.price_usd_scaled == 0 || col.liquidation_threshold_bps > 10_000 {
-                return Err(LiquidationError::InvalidOraclePrice);
-            }
-            let raw_usd = mul_div_floor(col.amount, col.price_usd_scaled, RATE_SCALE)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-            let weighted = mul_div_floor(
-                raw_usd,
-                u128::from(col.liquidation_threshold_bps),
-                BPS_DENOM,
-            )
-            .ok_or(LiquidationError::ArithmeticOverflow)?;
-            weighted_collateral_usd = weighted_collateral_usd
-                .checked_add(weighted)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-        }
-        mul_div_floor(weighted_collateral_usd, BPS_DENOM, debt_usd)
-            .ok_or(LiquidationError::ArithmeticOverflow)
-    }
-}
-
-const fn check_oracle_fresh(updated: u64, now: u64) -> Result<(), LiquidationError> {
-    if updated > now || now.saturating_sub(updated) > MAX_ORACLE_AGE_SECS {
-        return Err(LiquidationError::StaleOracle { updated, now });
-    }
-    Ok(())
-}
-
-/// One cross-domain collateral seizure leg executed during liquidation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeizedCollateralLeg {
-    pub domain_id: DomainId,
-    pub asset_id: Hash32,
-    pub amount_seized: u128,
-    pub value_usd_scaled: u128,
-}
-
-/// Atomic receipt proving cross-domain debt repayment and collateral seizure.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiquidationReceipt {
-    pub position_id: Hash32,
-    pub health_factor_before_bps: u128,
-    pub debt_repaid: u128,
-    pub bonus_bps: u16,
-    pub seized_legs: Vec<SeizedCollateralLeg>,
-    pub receipt_hash: Hash32,
-}
-
-/// Errors returned by [`UniversalLiquidationCoordinator`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum LiquidationError {
-    #[error("position is healthy (health_factor_bps={health_factor_bps} >= 10000)")]
-    PositionHealthy { health_factor_bps: u128 },
-    #[error("stale or future oracle timestamp (updated={updated}, now={now})")]
-    StaleOracle { updated: u64, now: u64 },
-    #[error("oracle price or threshold is invalid")]
-    InvalidOraclePrice,
-    #[error("repay amount is zero or exceeds close-factor cap ({max_repay})")]
-    InvalidRepayAmount { max_repay: u128 },
-    #[error("liquidation bonus exceeds {MAX_LIQUIDATION_BONUS_BPS} bps ceiling")]
-    BonusTooHigh,
-    #[error("insufficient collateral across domains to satisfy seizure value")]
-    InsufficientCollateral,
-    #[error("arithmetic overflow during cross-domain liquidation")]
-    ArithmeticOverflow,
-}
-
-/// Stateless deterministic coordinator for cross-domain liquidations.
-pub struct UniversalLiquidationCoordinator;
-
-impl UniversalLiquidationCoordinator {
-    /// Atomically liquidates an unhealthy [`CrossDomainPosition`], reducing
-    /// `debt_amount` and seizing collateral across external domains up to the
-    /// close-factor and liquidation-bonus caps.
-    ///
-    /// Convenience: exposed for cross-domain liquidation settlement callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LiquidationError`] without mutating `position` if the position
-    /// is healthy, any oracle is stale, the bonus or repay amount exceeds caps,
-    /// or collateral is insufficient.
-    pub fn execute_liquidation(
-        position: &mut CrossDomainPosition,
-        repay_debt_amount: u128,
-        bonus_bps: u16,
-        now_unix_secs: u64,
-    ) -> Result<LiquidationReceipt, LiquidationError> {
-        if bonus_bps > MAX_LIQUIDATION_BONUS_BPS {
-            return Err(LiquidationError::BonusTooHigh);
-        }
-        let hf_before = position.health_factor_bps(now_unix_secs)?;
-        if hf_before >= BPS_DENOM {
-            return Err(LiquidationError::PositionHealthy {
-                health_factor_bps: hf_before,
-            });
-        }
-        let max_repay = mul_div_floor(
-            position.debt_amount,
-            u128::from(MAX_CLOSE_FACTOR_BPS),
-            BPS_DENOM,
-        )
-        .ok_or(LiquidationError::ArithmeticOverflow)?
-        .max(1)
-        .min(position.debt_amount);
-        if repay_debt_amount == 0 || repay_debt_amount > max_repay {
-            return Err(LiquidationError::InvalidRepayAmount { max_repay });
-        }
-
-        // Floor rounding ensures dust repayments cannot round up to seize
-        // disproportionate collateral.
-        let repay_usd = mul_div_floor(
-            repay_debt_amount,
-            position.debt_price_usd_scaled,
-            RATE_SCALE,
-        )
-        .ok_or(LiquidationError::ArithmeticOverflow)?;
-        if repay_usd == 0 {
-            return Err(LiquidationError::InvalidRepayAmount { max_repay });
-        }
-        let bonus_factor = BPS_DENOM
-            .checked_add(u128::from(bonus_bps))
-            .ok_or(LiquidationError::ArithmeticOverflow)?;
-        let mut remaining_seize_usd = mul_div_floor(repay_usd, bonus_factor, BPS_DENOM)
-            .ok_or(LiquidationError::ArithmeticOverflow)?;
-        if remaining_seize_usd == 0 {
-            return Err(LiquidationError::InvalidRepayAmount { max_repay });
-        }
-
-        // Compute provisional seizures in canonical `(domain_id, asset_id)` order
-        // so seizure legs and receipt hashes are caller-order-invariant, and failure
-        // leaves `position` untouched.
-        let mut canonical_order: Vec<usize> = (0..position.collateral.len()).collect();
-        canonical_order.sort_by(|&i, &j| {
-            let key_i = position
-                .collateral
-                .get(i)
-                .map(|c| (c.domain_id, c.asset_id));
-            let key_j = position
-                .collateral
-                .get(j)
-                .map(|c| (c.domain_id, c.asset_id));
-            key_i.cmp(&key_j)
-        });
-        let mut plan: Vec<(usize, SeizedCollateralLeg)> = Vec::new();
-        for idx in canonical_order {
-            if remaining_seize_usd == 0 {
-                break;
-            }
-            let Some(col) = position.collateral.get(idx) else {
-                continue;
-            };
-            if col.amount == 0 {
-                continue;
-            }
-            let max_col_usd = mul_div_floor(col.amount, col.price_usd_scaled, RATE_SCALE)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-            if max_col_usd == 0 {
-                continue;
-            }
-            let take_usd = max_col_usd.min(remaining_seize_usd);
-            let take_units = mul_div_floor(take_usd, RATE_SCALE, col.price_usd_scaled)
-                .ok_or(LiquidationError::ArithmeticOverflow)?
-                .min(col.amount);
-            if take_units == 0 {
-                continue;
-            }
-            let actual_seized_usd = mul_div_floor(take_units, col.price_usd_scaled, RATE_SCALE)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-            if actual_seized_usd == 0 {
-                continue;
-            }
-            plan.push((
-                idx,
-                SeizedCollateralLeg {
-                    domain_id: col.domain_id,
-                    asset_id: col.asset_id,
-                    amount_seized: take_units,
-                    value_usd_scaled: actual_seized_usd,
-                },
-            ));
-            remaining_seize_usd = remaining_seize_usd.saturating_sub(actual_seized_usd);
-        }
-
-        if remaining_seize_usd > 0 {
-            return Err(LiquidationError::InsufficientCollateral);
-        }
-
-        // Atomic commit: apply debt reduction and cross-domain seizures together.
-        position.debt_amount = position
-            .debt_amount
-            .checked_sub(repay_debt_amount)
-            .ok_or(LiquidationError::ArithmeticOverflow)?;
-        let mut seized_legs = Vec::with_capacity(plan.len());
-        for (idx, leg) in plan {
-            let col = position
-                .collateral
-                .get_mut(idx)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-            col.amount = col
-                .amount
-                .checked_sub(leg.amount_seized)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-            seized_legs.push(leg);
-        }
-
-        let leg_hashes: Vec<Hash32> = seized_legs
-            .iter()
-            .map(|l| {
-                hash_domain_fields(
-                    b"BDLM_SEIZED_LEG_V1",
-                    &[
-                        &l.domain_id.to_le_bytes(),
-                        &l.asset_id,
-                        &l.amount_seized.to_le_bytes(),
-                        &l.value_usd_scaled.to_le_bytes(),
-                    ],
-                )
-            })
-            .collect();
-        let legs_root = unification_merkle_root(b"BDLM_LIQUIDATION_LEGS_V1", &leg_hashes);
-        let receipt_hash = hash_domain_fields(
-            b"BDLM_LIQUIDATION_RECEIPT_V1",
-            &[
-                &position.position_id,
-                &repay_debt_amount.to_le_bytes(),
-                &bonus_bps.to_le_bytes(),
-                &legs_root,
-            ],
-        );
-
-        Ok(LiquidationReceipt {
-            position_id: position.position_id,
-            health_factor_before_bps: hf_before,
-            debt_repaid: repay_debt_amount,
-            bonus_bps,
-            seized_legs,
-            receipt_hash,
-        })
-    }
 }
 
 /// Maximum number of domain asset members grouped inside a single
@@ -1482,14 +1155,11 @@ pub fn universal_asset_id(domain: DomainId, local_asset: &[u8]) -> Hash32 {
 /// 2. `delivered_total_value + total_fees` must equal `source_total_value`
 ///    without overflow (no unbacked minting or silent value leak).
 ///
-/// Convenience: external and test verifier enforcing strict conservation of
-/// value across multi-leg split-tender payment receipts.
-///
 /// # Errors
 ///
 /// Returns [`PaymentError::ArithmeticOverflow`] on overflow or
 /// [`PaymentError::InvalidIntent`] if conservation is violated.
-pub fn verify_split_tender_supply_conservation(
+pub(crate) fn verify_split_tender_supply_conservation(
     receipt: &UniversalPaymentReceipt,
     source_total_value: u128,
     delivered_total_value: u128,
@@ -1666,10 +1336,8 @@ impl PaymentStatusReport {
     }
 
     /// Return the highest verified [`PaymentCompletionLevel`] reached so far.
-    ///
-    /// Convenience: lets POS terminals and wallets display exact completion tier.
     #[must_use]
-    pub fn highest_level(&self) -> Option<PaymentCompletionLevel> {
+    pub(crate) fn highest_level(&self) -> Option<PaymentCompletionLevel> {
         if self.delivered.is_some() {
             Some(PaymentCompletionLevel::Delivered)
         } else if self.finalized.is_some() {
@@ -1697,7 +1365,7 @@ impl PaymentStatusReport {
 /// Registered PQ-hybrid signing context for offline spend vouchers. The
 /// signing facade refuses any context outside the registry, so the voucher
 /// payload keeps its own domain tag below.
-pub const OFFLINE_VOUCHER_CTX: &[u8] = crate::crypto::ctx::OFFLINE_VOUCHER_V1;
+pub(crate) const OFFLINE_VOUCHER_CTX: &[u8] = crate::crypto::ctx::OFFLINE_VOUCHER_V1;
 
 /// Domain separation tag of the offline voucher signing payload.
 const OFFLINE_VOUCHER_TAG: &[u8] = b"BDLM_OFFLINE_VOUCHER_V1";
@@ -1714,8 +1382,11 @@ const MAX_OFFLINE_USED_NONCES: usize = 65_536;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreauthorizedSpendAccount {
     pub account_id: Hash32,
-    /// Encoded [`crate::crypto::auth_policy::PolicyKeys`] of the payer's
-    /// voucher device.
+    /// The chain the escrow lives on; every voucher signature is bound to
+    /// it.
+    pub chain_id: u64,
+    /// The payer's encoded [`crate::crypto::auth_policy::PolicyOpening`]:
+    /// the offline terminal checks vouchers against the policy it opens.
     pub payer_policy_keys: Vec<u8>,
     pub asset_id: Hash32,
     /// Hard upper bound on cumulative offline spend backed by escrow.
@@ -1738,17 +1409,16 @@ pub struct SignedOfflineVoucher {
     pub merchant_id: Hash32,
     pub amount_atoms: u128,
     pub valid_until_unix_secs: u64,
-    /// Encoded [`crate::crypto::auth_policy::PolicySignature`].
+    /// The payer's `FULL` policy witness over
+    /// `SignedOfflineVoucher::signing_payload`, bound to the escrow's
+    /// chain and to the payer's address.
     pub signature: Vec<u8>,
 }
 
 impl SignedOfflineVoucher {
     /// Deterministic signing payload committing every voucher field.
-    ///
-    /// Convenience: shared by payer wallets signing vouchers and offline POS
-    /// terminals verifying them without network access.
     #[must_use]
-    pub fn signing_payload(&self) -> Hash32 {
+    pub(crate) fn signing_payload(&self) -> Hash32 {
         hash_domain_fields(
             OFFLINE_VOUCHER_TAG,
             &[
@@ -1827,20 +1497,20 @@ impl SignedOfflineVoucher {
             });
         }
 
-        let keys = crate::crypto::auth_policy::PolicyKeys::decode(&account.payer_policy_keys)
-            .map_err(|err| {
-                PaymentError::InvalidIntent(format!("invalid payer policy keys: {err}"))
-            })?;
-        let sig = crate::crypto::auth_policy::PolicySignature::decode(&self.signature).map_err(
-            |err| PaymentError::InvalidIntent(format!("invalid voucher policy signature: {err}")),
-        )?;
         let digest = self.signing_payload();
-        crate::crypto::auth_policy::verify_in(registry, &keys, OFFLINE_VOUCHER_CTX, &digest, &sig)
-            .map_err(|err| {
-                PaymentError::InvalidIntent(format!(
-                    "offline voucher signature verification failed: {err}"
-                ))
-            })?;
+        crate::crypto::auth_policy::verify_opening_statement(
+            registry,
+            &account.payer_policy_keys,
+            OFFLINE_VOUCHER_CTX,
+            account.chain_id,
+            &digest,
+            &self.signature,
+        )
+        .map_err(|err| {
+            PaymentError::InvalidIntent(format!(
+                "offline voucher signature verification failed: {err}"
+            ))
+        })?;
         Ok(())
     }
 }
@@ -1908,6 +1578,28 @@ impl PreauthorizedSpendAccount {
     }
 }
 
+/// The longest payment request URI a wallet decodes, and the longest one
+/// the encoder writes: what one encodes, the other must accept.
+const MAX_PAYMENT_REQUEST_URI_BYTES: usize = 512;
+
+/// A callback reference is one query value. Beyond the safe-label rule, the
+/// characters the query grammar reserves (`&`, `=`, `?`, `#`), the escape
+/// `%`, spaces and every non-ASCII byte are refused: the encoder once wrote
+/// `callback=x&recipient=...` for a callback holding `&recipient=...`, a URI
+/// that names two recipients and that no decoder accepts.
+fn validate_callback_ref(cb: &str) -> Result<(), PaymentError> {
+    validate_safe_label("callback_ref", cb, 64).map_err(PaymentError::InvalidIntent)?;
+    if cb
+        .bytes()
+        .any(|b| !b.is_ascii_graphic() || matches!(b, b'&' | b'=' | b'?' | b'#' | b'%'))
+    {
+        return Err(PaymentError::InvalidIntent(String::from(
+            "callback_ref holds a character the URI query grammar reserves",
+        )));
+    }
+    Ok(())
+}
+
 /// Versioned, canonically-encoded universal payment request URI/QR standard
 /// (`budlum:pay/v1?...`) so POS terminals, websites, and invoices produce
 /// byte-for-byte identical encodings.
@@ -1961,9 +1653,14 @@ impl UniversalPaymentRequestUri {
             hex::encode(self.recipient),
         );
         if let Some(cb) = &self.callback_ref {
-            validate_safe_label("callback_ref", cb, 64).map_err(PaymentError::InvalidIntent)?;
+            validate_callback_ref(cb)?;
             out.push_str("&callback=");
             out.push_str(cb);
+        }
+        if out.len() > MAX_PAYMENT_REQUEST_URI_BYTES {
+            return Err(PaymentError::InvalidIntent(format!(
+                "payment request URI exceeds {MAX_PAYMENT_REQUEST_URI_BYTES} ASCII bytes"
+            )));
         }
         Ok(out)
     }
@@ -1983,9 +1680,9 @@ impl UniversalPaymentRequestUri {
                 "payment request URI must start with `budlum:pay/v1?`",
             )));
         };
-        if raw.len() > 512 || !raw.is_ascii() {
-            return Err(PaymentError::InvalidIntent(String::from(
-                "payment request URI exceeds 512 ASCII bytes",
+        if raw.len() > MAX_PAYMENT_REQUEST_URI_BYTES || !raw.is_ascii() {
+            return Err(PaymentError::InvalidIntent(format!(
+                "payment request URI exceeds {MAX_PAYMENT_REQUEST_URI_BYTES} ASCII bytes"
             )));
         }
         let mut kv: BTreeMap<&str, &str> = BTreeMap::new();
@@ -2050,7 +1747,7 @@ impl UniversalPaymentRequestUri {
         let invoice_digest = parse_h32("invoice")?;
         let callback_ref = match kv.get("callback") {
             Some(cb) => {
-                validate_safe_label("callback_ref", cb, 64).map_err(PaymentError::InvalidIntent)?;
+                validate_callback_ref(cb)?;
                 Some(String::from(*cb))
             }
             None => None,
@@ -2125,100 +1822,45 @@ impl UniversalPaymentRequestUri {
     }
 }
 
-/// Maximum number of single-use refund records a registry tracks, so its
-/// state cannot grow without bound.
-pub const MAX_REFUND_RECORDS: usize = 65_536;
-
-/// Reverse payment intent bound cryptographically to an original
-/// [`UniversalPaymentReceipt`] so a merchant refund can never be forged or
-/// issued twice for the same settled payment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefundIntent {
-    pub original_intent_id: Hash32,
-    pub original_receipt_hash: Hash32,
-    pub merchant_id: Hash32,
-    pub refund_recipient: Hash32,
-    pub refund_amount: u128,
-    pub reason_code: u16,
-}
-
-impl RefundIntent {
-    /// Deterministic identifier committing every refund field.
-    ///
-    /// Convenience: identifies merchant refund intents for accounting and replay checks.
-    #[must_use]
-    pub fn refund_id(&self) -> Hash32 {
-        hash_domain_fields(
-            b"BDLM_REFUND_INTENT_V1",
-            &[
-                &self.original_intent_id,
-                &self.original_receipt_hash,
-                &self.merchant_id,
-                &self.refund_recipient,
-                &self.refund_amount.to_le_bytes(),
-                &self.reason_code.to_le_bytes(),
-            ],
-        )
-    }
-}
-
-/// Single-use refund tracker ensuring each settled [`UniversalPaymentReceipt`]
-/// can be refunded at most once and never above its delivered amount.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefundRegistry {
-    #[serde(with = "crate::core::map_keys")]
-    refunded_receipts: BTreeMap<Hash32, Hash32>,
-}
-
-impl RefundRegistry {
-    /// Validate and record `refund` against `original` receipt fail-closed.
-    ///
-    /// Convenience: prevents duplicate or over-amount refunds against settled receipts.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PaymentError::ReplayDetected`] if `original.receipt_hash` was
-    /// already refunded, or [`PaymentError::InvalidIntent`] if bindings or amount
-    /// bounds disagree.
-    pub fn record_refund(
-        &mut self,
-        original: &UniversalPaymentReceipt,
-        refund: &RefundIntent,
-    ) -> Result<Hash32, PaymentError> {
-        original.verify_self_consistent(None)?;
-        if refund.original_intent_id != original.intent_id
-            || refund.original_receipt_hash != original.receipt_hash
-        {
-            return Err(PaymentError::InvalidIntent(String::from(
-                "refund intent does not match original payment receipt proof",
-            )));
-        }
-        if refund.merchant_id == [0u8; 32] || refund.refund_recipient == [0u8; 32] {
-            return Err(PaymentError::InvalidIntent(String::from(
-                "refund requires non-zero merchant_id and refund_recipient",
-            )));
-        }
-        if refund.refund_amount == 0 || refund.refund_amount > original.target_amount_delivered {
-            return Err(PaymentError::InvalidIntent(format!(
-                "refund_amount ({}) must be in 1..={}",
-                refund.refund_amount, original.target_amount_delivered
-            )));
-        }
-        if self.refunded_receipts.contains_key(&original.receipt_hash) {
-            return Err(PaymentError::ReplayDetected);
-        }
-        if self.refunded_receipts.len() >= MAX_REFUND_RECORDS {
-            return Err(PaymentError::InputLimitExceeded);
-        }
-        let rid = refund.refund_id();
-        self.refunded_receipts.insert(original.receipt_hash, rid);
-        Ok(rid)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every request the encoder writes decodes back to itself: a callback
+    /// that would smuggle a second `recipient` into the query, or a byte the
+    /// decoder refuses, is refused when the request is encoded.
+    #[test]
+    fn a_callback_that_breaks_the_query_grammar_is_refused_at_encode() {
+        let request = |callback: &str| UniversalPaymentRequestUri {
+            version: 1,
+            recipient: [0x12; 32],
+            target_domain: 1,
+            target_asset_id: [0x01; 32],
+            target_amount: 25_000_000,
+            invoice_digest: [0x34; 32],
+            deadline_unix_secs: 1_800_000_000,
+            callback_ref: Some(String::from(callback)),
+        };
+        let honest = request("pos-terminal-01")
+            .encode_canonical()
+            .expect("encodes");
+        assert!(UniversalPaymentRequestUri::decode_canonical(&honest).is_ok());
+        let smuggled = format!("x&recipient={}", "ee".repeat(32));
+        for bad in [
+            smuggled.as_str(),
+            "a=b",
+            "a?b",
+            "a#b",
+            "a%26b",
+            "a b",
+            "terminal-\u{e9}",
+        ] {
+            assert!(
+                request(bad).encode_canonical().is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
 
     #[test]
     fn an_intent_with_a_zero_identity_or_past_its_deadline_is_refused() {
@@ -2257,7 +1899,7 @@ mod tests {
             },
             UniversalPaymentIntent {
                 target_asset_id: [0u8; 32],
-                ..honest.clone()
+                ..honest
             },
         ] {
             assert!(matches!(
@@ -2417,66 +2059,6 @@ mod tests {
     }
 
     #[test]
-    fn cross_domain_liquidation_seizes_multi_chain_collateral_and_blocks_healthy_or_stale() {
-        let mut pos = CrossDomainPosition {
-            position_id: [0xD0; 32],
-            debt_domain: 3, // Ethereum USDC debt: $1_000
-            debt_asset_id: [0x01; 32],
-            debt_amount: 1_000,
-            debt_price_usd_scaled: RATE_SCALE,
-            debt_oracle_updated_unix_secs: 1_000,
-            collateral: vec![
-                CollateralAsset {
-                    domain_id: 4, // Solana collateral: $600 at 80% threshold = $480 weighted
-                    asset_id: [0x04; 32],
-                    amount: 600,
-                    price_usd_scaled: RATE_SCALE,
-                    oracle_updated_unix_secs: 1_000,
-                    liquidation_threshold_bps: 8_000,
-                },
-                CollateralAsset {
-                    domain_id: 6, // Aptos collateral: $500 at 80% threshold = $400 weighted
-                    asset_id: [0x06; 32],
-                    amount: 500,
-                    price_usd_scaled: RATE_SCALE,
-                    oracle_updated_unix_secs: 1_000,
-                    liquidation_threshold_bps: 8_000,
-                },
-            ],
-        };
-
-        // Stale oracle is rejected.
-        assert!(matches!(
-            UniversalLiquidationCoordinator::execute_liquidation(&mut pos, 400, 500, 2_000),
-            Err(LiquidationError::StaleOracle { .. })
-        ));
-        // Close factor cap (> 50% of 1_000 = 500) is rejected.
-        assert!(matches!(
-            UniversalLiquidationCoordinator::execute_liquidation(&mut pos, 501, 500, 1_050),
-            Err(LiquidationError::InvalidRepayAmount { max_repay: 500 })
-        ));
-
-        // Health factor = (480 + 400) / 1000 = 0.88 (8800 bps < 10000): liquidatable!
-        // Repaying 500 with 5% bonus seizes 525 USD from Solana collateral.
-        let receipt =
-            UniversalLiquidationCoordinator::execute_liquidation(&mut pos, 500, 500, 1_050)
-                .unwrap();
-        assert_eq!(receipt.health_factor_before_bps, 8_800);
-        assert_eq!(receipt.debt_repaid, 500);
-        assert_eq!(pos.debt_amount, 500);
-        assert_eq!(pos.collateral[0].amount, 75);
-        assert_eq!(pos.collateral[1].amount, 500);
-
-        // Now weighted collateral = (75 + 500) * 0.8 = 460 vs debt 500 -> HF = 9200 -> still < 10000.
-        // Raise price so position becomes healthy and verify liquidation refuses.
-        pos.collateral[1].price_usd_scaled = RATE_SCALE * 2;
-        assert!(matches!(
-            UniversalLiquidationCoordinator::execute_liquidation(&mut pos, 100, 500, 1_050),
-            Err(LiquidationError::PositionHealthy { .. })
-        ));
-    }
-
-    #[test]
     fn rejects_duplicate_balances_and_tracks_quote_liquidity_atomically() {
         let usdc = [0x01; 32];
         let bud = [0x02; 32];
@@ -2538,35 +2120,6 @@ mod tests {
             Err(PaymentError::InvalidIntent(_))
         ));
         assert_eq!(single_bal[0].available_amount, 200);
-    }
-
-    #[test]
-    fn liquidation_refuses_zero_value_dust_repay_without_over_seizing() {
-        let mut pos = CrossDomainPosition {
-            position_id: [0xD1; 32],
-            debt_domain: 3,
-            debt_asset_id: [0x01; 32],
-            debt_amount: 100_000,
-            // Sub-1 USD per base unit so 1 base unit of debt has 0 whole USD value.
-            debt_price_usd_scaled: RATE_SCALE / 10,
-            debt_oracle_updated_unix_secs: 1_000,
-            collateral: vec![CollateralAsset {
-                domain_id: 4,
-                asset_id: [0x04; 32],
-                amount: 10_000,
-                price_usd_scaled: RATE_SCALE / 2,
-                oracle_updated_unix_secs: 1_000,
-                liquidation_threshold_bps: 8_000,
-            }],
-        };
-
-        // 1 wei of debt floors to 0 USD -> must be rejected rather than rounding up to 1 USD.
-        assert!(matches!(
-            UniversalLiquidationCoordinator::execute_liquidation(&mut pos, 1, 500, 1_050),
-            Err(LiquidationError::InvalidRepayAmount { .. })
-        ));
-        assert_eq!(pos.debt_amount, 100_000);
-        assert_eq!(pos.collateral[0].amount, 10_000);
     }
 
     #[test]
@@ -2662,64 +2215,7 @@ mod tests {
     }
 
     #[test]
-    fn liquidation_blocks_duplicate_collateral_and_accounts_actual_truncated_seizure() {
-        let wbtc = CollateralAsset {
-            domain_id: 2,
-            asset_id: [0xB7; 32],
-            amount: 2,
-            price_usd_scaled: 3_500 * RATE_SCALE,
-            oracle_updated_unix_secs: 1_000,
-            liquidation_threshold_bps: 7_000,
-        };
-        let dup_pos = CrossDomainPosition {
-            position_id: [0xE1; 32],
-            debt_domain: 3,
-            debt_asset_id: [0x01; 32],
-            debt_amount: 10_000,
-            debt_price_usd_scaled: RATE_SCALE,
-            debt_oracle_updated_unix_secs: 1_000,
-            collateral: vec![wbtc.clone(), wbtc.clone()],
-        };
-        assert_eq!(
-            dup_pos.health_factor_bps(1_010),
-            Err(LiquidationError::InvalidOraclePrice)
-        );
-
-        // High-unit-price collateral truncates 5_000 USD -> 1 WBTC (3_500 USD); remaining
-        // 1_500 USD MUST carry over to USDC collateral rather than vanishing into bad debt.
-        let mut pos = CrossDomainPosition {
-            position_id: [0xE2; 32],
-            debt_domain: 3,
-            debt_asset_id: [0x01; 32],
-            debt_amount: 10_000,
-            debt_price_usd_scaled: RATE_SCALE,
-            debt_oracle_updated_unix_secs: 1_000,
-            collateral: vec![
-                wbtc,
-                CollateralAsset {
-                    domain_id: 4,
-                    asset_id: [0xCC; 32],
-                    amount: 2_000,
-                    price_usd_scaled: RATE_SCALE,
-                    oracle_updated_unix_secs: 1_000,
-                    liquidation_threshold_bps: 8_000,
-                },
-            ],
-        };
-        let receipt =
-            UniversalLiquidationCoordinator::execute_liquidation(&mut pos, 5_000, 0, 1_010)
-                .unwrap();
-        assert_eq!(receipt.seized_legs.len(), 2);
-        assert_eq!(receipt.seized_legs[0].amount_seized, 1);
-        assert_eq!(receipt.seized_legs[0].value_usd_scaled, 3_500);
-        assert_eq!(receipt.seized_legs[1].amount_seized, 1_500);
-        assert_eq!(receipt.seized_legs[1].value_usd_scaled, 1_500);
-        assert_eq!(pos.collateral[0].amount, 1);
-        assert_eq!(pos.collateral[1].amount, 500);
-    }
-
-    #[test]
-    fn settle_payment_tracks_quote_liquidity_across_intents_and_liquidation_is_order_invariant() {
+    fn settle_payment_tracks_quote_liquidity_across_intents() {
         let usdc_eth = [0x01; 32];
         let bud_asset = [0x02; 32];
         let quote = LiquidityQuote {
@@ -2773,45 +2269,6 @@ mod tests {
         );
         // Failed second intent must leave balances untouched at 420.
         assert_eq!(balances[0].available_amount, 420);
-
-        // Liquidation seizure order and receipt_hash must be independent of collateral Vec order.
-        let c_a = CollateralAsset {
-            domain_id: 2,
-            asset_id: [0x10; 32],
-            amount: 4_000,
-            price_usd_scaled: RATE_SCALE,
-            oracle_updated_unix_secs: 1_000,
-            liquidation_threshold_bps: 8_000,
-        };
-        let c_b = CollateralAsset {
-            domain_id: 5,
-            asset_id: [0x20; 32],
-            amount: 4_000,
-            price_usd_scaled: RATE_SCALE,
-            oracle_updated_unix_secs: 1_000,
-            liquidation_threshold_bps: 8_000,
-        };
-        let mut pos_ab = CrossDomainPosition {
-            position_id: [0xF1; 32],
-            debt_domain: 3,
-            debt_asset_id: usdc_eth,
-            debt_amount: 10_000,
-            debt_price_usd_scaled: RATE_SCALE,
-            debt_oracle_updated_unix_secs: 1_000,
-            collateral: vec![c_a.clone(), c_b.clone()],
-        };
-        let mut pos_ba = CrossDomainPosition {
-            collateral: vec![c_b, c_a],
-            ..pos_ab.clone()
-        };
-        let r_ab =
-            UniversalLiquidationCoordinator::execute_liquidation(&mut pos_ab, 3_000, 0, 1_010)
-                .unwrap();
-        let r_ba =
-            UniversalLiquidationCoordinator::execute_liquidation(&mut pos_ba, 3_000, 0, 1_010)
-                .unwrap();
-        assert_eq!(r_ab.receipt_hash, r_ba.receipt_hash);
-        assert_eq!(r_ab.seized_legs, r_ba.seized_legs);
     }
 
     #[test]
@@ -2936,7 +2393,7 @@ mod tests {
                 merchant_code: String::from("MCC5411"),
                 iso_currency_code: String::from("USD"),
             },
-            ..intent.clone()
+            ..intent
         };
         let pos_receipt = UniversalPaymentRouter::quote_payment(&pos_intent, &balances, &[], 1_500)
             .expect("honest POS receipt");
@@ -2945,23 +2402,9 @@ mod tests {
         missing_auth.pos_auth_code = None;
         assert!(verify_receipt_settles_intent(&missing_auth, &pos_intent).is_err());
 
-        let refund_for = |receipt: &UniversalPaymentReceipt| RefundIntent {
-            original_intent_id: receipt.intent_id,
-            original_receipt_hash: receipt.receipt_hash,
-            merchant_id: [0xB2; 32],
-            refund_recipient: [0xA1; 32],
-            refund_amount: 400,
-            reason_code: 1,
-        };
-        let mut registry = RefundRegistry::default();
-        registry
-            .record_refund(&honest, &refund_for(&honest))
-            .expect("first refund");
         let mut relabeled = honest.clone();
         relabeled.receipt_hash[0] ^= 0x80;
-        assert!(registry
-            .record_refund(&relabeled, &refund_for(&relabeled))
-            .is_err());
+        assert!(relabeled.verify_self_consistent(None).is_err());
     }
 
     #[test]

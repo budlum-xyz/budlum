@@ -49,37 +49,41 @@ use serde::{Deserialize, Serialize};
 use crate::bud::registry::{Address, ObjectKey};
 use crate::core::hash::hash_fields_bytes;
 use crate::crypto::hpke::{encapsulate_seeded, HPKE_ENCAPPED_KEY_LEN, HPKE_PUBLIC_KEY_LEN};
+use crate::tokenomics::pool_deposit::crowding_floor;
 
 /// Domain tag of a sale key's digest.
-pub const SALE_KEY_TAG: &[u8] = b"bud/sale-key/v1";
+const SALE_KEY_TAG: &[u8] = b"bud/sale-key/v1";
 
 /// Domain tag of the mask a sale's shared secret makes.
-pub const SALE_MASK_TAG: &[u8] = b"bud/sale-mask/v1";
+const SALE_MASK_TAG: &[u8] = b"bud/sale-mask/v1";
 
 /// Domain tag of a sale id.
-pub const SALE_ID_TAG: &[u8] = b"bud/sale-id/v1";
+const SALE_ID_TAG: &[u8] = b"bud/sale-id/v1";
 
 /// Domain tag of a listing id.
-pub const LISTING_ID_TAG: &[u8] = b"bud/sale-listing/v1";
+const LISTING_ID_TAG: &[u8] = b"bud/sale-listing/v2";
+
+/// Domain tag of the sale book's digest.
+const BOOK_TAG: &[u8] = b"bud/sale-listing/v1";
 
 /// Domain tag of the sale escrow account.
 const SALE_ESCROW_TAG: &[u8] = b"bud/sale-escrow/v1";
 
 /// Epochs a seller has to answer a sale: four hours at 150-second epochs.
-pub const SALE_ANSWER_EPOCHS: u64 = 96;
+pub(crate) const SALE_ANSWER_EPOCHS: u64 = 96;
 
 /// Epochs a buyer has to dispute a posted key: one day.
-pub const SALE_DISPUTE_EPOCHS: u64 = 576;
+pub(crate) const SALE_DISPUTE_EPOCHS: u64 = 576;
 
 /// Epochs a sold object stays undeletable by its seller after the sale
 /// opens: thirty days.
-pub const SALE_LOCK_EPOCHS: u64 = 17_280;
+pub(crate) const SALE_LOCK_EPOCHS: u64 = 17_280;
 
 /// Open listings the book holds.
-pub const MAX_LISTINGS: usize = 65_536;
+pub(crate) const MAX_LISTINGS: usize = 65_536;
 
 /// Sales in flight the book holds.
-pub const MAX_SALES: usize = 262_144;
+pub(crate) const MAX_SALES: usize = 262_144;
 
 /// The digest a listing names its sale key by, bound to the object.
 #[must_use]
@@ -103,10 +107,26 @@ pub fn apply_mask(key: &[u8; 32], mask: &[u8; 32]) -> [u8; 32] {
     out
 }
 
-/// The id of `seller`'s listing of `object` under `key_digest`.
+/// The id of `seller`'s listing on `terms`, the bond aside.
+///
+/// `BuySale` names a listing by its id alone. The id therefore stands for
+/// everything the buyer agreed to: a seller who closes the listing and opens
+/// it again at another price, or under a receive key that would make a dispute
+/// fail, gets another id, and a purchase already signed is refused.
 #[must_use]
-pub fn listing_id(seller: &Address, object: &ObjectKey, key_digest: &[u8; 32]) -> [u8; 32] {
-    hash_fields_bytes(&[LISTING_ID_TAG, seller, object, key_digest])
+pub fn listing_id(seller: &Address, terms: &ListingTerms) -> [u8; 32] {
+    let (mode_tag, mode_bytes) = terms.mode.fields();
+    let preview: &[u8] = terms.preview.as_ref().map_or(&[], |p| p.as_slice());
+    hash_fields_bytes(&[
+        LISTING_ID_TAG,
+        seller,
+        &terms.object,
+        &terms.price_atoms.to_le_bytes(),
+        &terms.key_digest,
+        mode_tag,
+        mode_bytes,
+        preview,
+    ])
 }
 
 /// The id of `buyer`'s sale under `listing` with this encapsulated key. An
@@ -144,6 +164,16 @@ pub enum SaleMode {
         /// The escrowed grant.
         grant_tag: [u8; 32],
     },
+}
+
+impl SaleMode {
+    /// The mode's name and what it carries, as the hashes take them.
+    fn fields(&self) -> (&'static [u8], &[u8]) {
+        match self {
+            Self::Online { receive_key } => (b"online", receive_key),
+            Self::Board { grant_tag } => (b"board", grant_tag),
+        }
+    }
 }
 
 /// One listing.
@@ -290,6 +320,11 @@ pub enum SaleError {
     /// The book holds as many entries as it may.
     #[error("the sale book is full")]
     Full,
+    /// The book is more than half full, and the bond or the price is below what
+    /// a place in it asks for then
+    /// ([`crowding_floor`](crate::tokenomics::pool_deposit)).
+    #[error("the sale book is crowded: it takes larger bonds and prices only until it empties")]
+    Crowded,
     /// An amount overflowed.
     #[error("an amount overflowed")]
     Overflow,
@@ -338,10 +373,15 @@ pub struct SaleBook {
 }
 
 impl SaleBook {
-    /// Whether the book has no listing, sale or lock.
+    /// Whether the book is as it began. The count of opened sales is part of
+    /// it: the id of the next board sale is made of it, so a book whose rows
+    /// are all gone still has a digest of its own.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.listings.is_empty() && self.sales.is_empty() && self.locks.is_empty()
+        self.listings.is_empty()
+            && self.sales.is_empty()
+            && self.locks.is_empty()
+            && self.opened == 0
     }
 
     /// One listing.
@@ -436,7 +476,10 @@ impl SaleBook {
         if self.listings.len() >= MAX_LISTINGS {
             return Err(SaleError::Full);
         }
-        let id = listing_id(&seller, &terms.object, &terms.key_digest);
+        if terms.bond_atoms < crowding_floor(self.listings.len(), MAX_LISTINGS) {
+            return Err(SaleError::Crowded);
+        }
+        let id = listing_id(&seller, &terms);
         let bond = terms.bond_atoms;
         self.listings.insert(
             id,
@@ -478,7 +521,7 @@ impl SaleBook {
     /// price from the bond; a board sale carries none and entitles the
     /// buyer to the listing's grant. The object is locked against its
     /// seller until the answer and dispute windows and
-    /// [`SALE_LOCK_EPOCHS`] have passed.
+    /// `SALE_LOCK_EPOCHS` have passed.
     ///
     /// # Errors
     ///
@@ -500,6 +543,9 @@ impl SaleBook {
             return Err(SaleError::Full);
         }
         let price = listing.price_atoms;
+        if price < crowding_floor(self.sales.len(), MAX_SALES) {
+            return Err(SaleError::Crowded);
+        }
         let (stage, reserve) = match &listing.mode {
             SaleMode::Online { .. } => {
                 if encapsulated.len() != HPKE_ENCAPPED_KEY_LEN {
@@ -714,6 +760,46 @@ impl SaleBook {
         Ok(SaleFlow::pay(if to_seller { seller } else { buyer }, price))
     }
 
+    /// The sales whose window has passed at `epoch`, and every board sale:
+    /// its grant decides, which the registry reads.
+    pub(crate) fn maybe_due(&self, epoch: u64) -> Vec<[u8; 32]> {
+        self.sales
+            .iter()
+            .filter(|(_, sale)| match sale.stage {
+                Stage::AwaitingKey { answer_by } => epoch > answer_by,
+                Stage::KeyPosted { dispute_until, .. } => epoch > dispute_until,
+                Stage::AwaitingBoard => true,
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Close the listings nobody can buy from any more, for `stands` is false,
+    /// and return their bonds. One with a sale in flight waits for it.
+    pub(crate) fn close_ended(&mut self, stands: impl Fn(&Listing) -> bool) -> Vec<SaleFlow> {
+        let busy: std::collections::BTreeSet<[u8; 32]> =
+            self.sales.values().map(|sale| sale.listing).collect();
+        let ended: Vec<[u8; 32]> = self
+            .listings
+            .iter()
+            .filter(|(id, listing)| !busy.contains(*id) && !stands(listing))
+            .map(|(id, _)| *id)
+            .collect();
+        ended
+            .into_iter()
+            .filter_map(|id| self.listings.remove(&id))
+            .map(|listing| SaleFlow::pay(listing.seller, listing.bond_atoms))
+            .collect()
+    }
+
+    /// What the escrow account owes: every bond and every price in flight.
+    #[cfg(test)]
+    pub(crate) fn escrowed(&self) -> u128 {
+        let bonds = self.listings.values().map(|l| u128::from(l.bond_atoms));
+        let prices = self.sales.values().map(|s| u128::from(s.price_atoms));
+        bonds.chain(prices).sum()
+    }
+
     /// Drop the locks that ended before `epoch`.
     pub fn sweep_locks(&mut self, epoch: u64) {
         self.locks.retain(|_, until| *until > epoch);
@@ -723,17 +809,14 @@ impl SaleBook {
     /// holds anything.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
-        let mut acc = hash_fields_bytes(&[LISTING_ID_TAG, b"book"]);
+        let mut acc = hash_fields_bytes(&[BOOK_TAG, b"book"]);
         let mut fold = |fields: &[&[u8]]| {
-            let mut all: Vec<&[u8]> = vec![LISTING_ID_TAG, &acc];
+            let mut all: Vec<&[u8]> = vec![BOOK_TAG, &acc];
             all.extend_from_slice(fields);
             acc = hash_fields_bytes(&all);
         };
         for (id, l) in &self.listings {
-            let (mode_tag, mode_bytes): (&[u8], &[u8]) = match &l.mode {
-                SaleMode::Online { receive_key } => (b"online", receive_key),
-                SaleMode::Board { grant_tag } => (b"board", grant_tag),
-            };
+            let (mode_tag, mode_bytes) = l.mode.fields();
             let preview = l.preview.map_or_else(Vec::new, |p| p.to_vec());
             fold(&[
                 b"listing",
@@ -879,6 +962,105 @@ mod tests {
     }
 
     #[test]
+    fn dust_does_not_fill_the_book() {
+        let seller_key = HpkeKeyPair::from_seed(&[0x61; 32]).unwrap();
+        let floor = crowding_floor(1, 2);
+        let (mut book, first) = online_book(&seller_key, PRICE);
+        let row = book.listing(&first).unwrap().clone();
+        for n in 1..MAX_LISTINGS as u64 / 2 {
+            let mut id = [0xAA; 32];
+            id[..8].copy_from_slice(&n.to_be_bytes());
+            book.listings.insert(id, row.clone());
+        }
+        let terms = |bond_atoms| ListingTerms {
+            object: [0x0c; 32],
+            price_atoms: 1,
+            key_digest: [1; 32],
+            mode: SaleMode::Board { grant_tag: [2; 32] },
+            bond_atoms,
+            preview: None,
+        };
+        assert_eq!(book.list(SELLER, terms(floor - 1)), Err(SaleError::Crowded));
+        book.list(SELLER, terms(floor)).unwrap();
+
+        // The sales in flight are a table of their own.
+        let sale = Sale {
+            listing: first,
+            buyer: BUYER,
+            price_atoms: 1,
+            encapsulated: Vec::new(),
+            stage: Stage::AwaitingBoard,
+        };
+        for n in 0..MAX_SALES as u64 / 2 {
+            let mut id = [0xAA; 32];
+            id[..8].copy_from_slice(&n.to_be_bytes());
+            book.sales.insert(id, sale.clone());
+        }
+        let (enc, _) = encapsulate(&seller_key, [0x71; 32]);
+        assert_eq!(
+            book.buy(BUYER, &first, enc, 10),
+            Err(SaleError::Crowded),
+            "a sale of {PRICE} atoms is dust to a crowded book"
+        );
+    }
+
+    /// The seller reads a purchase before it is in a block, closes the listing
+    /// and opens it again: dearer, or under another receive key, which would
+    /// leave the buyer a seed that proves nothing.
+    #[test]
+    fn a_purchase_does_not_land_on_other_terms() {
+        let seller_key = HpkeKeyPair::from_seed(&[0x61; 32]).unwrap();
+        let other_key = HpkeKeyPair::from_seed(&[0x62; 32]).unwrap();
+        let agreed = ListingTerms {
+            object: OBJECT,
+            price_atoms: PRICE,
+            key_digest: sale_key_digest(&OBJECT, &SALE_KEY),
+            mode: SaleMode::Online {
+                receive_key: seller_key.public_key().to_vec(),
+            },
+            bond_atoms: 100 * PRICE,
+            preview: Some([0x0d; 32]),
+        };
+        let dearer = ListingTerms {
+            price_atoms: 100 * PRICE,
+            ..agreed.clone()
+        };
+        let rekeyed = ListingTerms {
+            mode: SaleMode::Online {
+                receive_key: other_key.public_key().to_vec(),
+            },
+            ..agreed.clone()
+        };
+        let another_preview = ListingTerms {
+            preview: None,
+            ..agreed.clone()
+        };
+        let mut book = SaleBook::default();
+        let (listing, _) = book.list(SELLER, agreed.clone()).unwrap();
+        let (enc, _) = encapsulate(&seller_key, [0x71; 32]);
+        for changed in [dearer, rekeyed, another_preview] {
+            let open = book.listing_of(&OBJECT).unwrap().0;
+            book.delist(&SELLER, &open).unwrap();
+            book.list(SELLER, changed).unwrap();
+            assert_eq!(
+                book.buy(BUYER, &listing, enc.clone(), 10),
+                Err(SaleError::UnknownListing)
+            );
+        }
+        // On the terms the buyer agreed to, whatever the bond, it is the
+        // same listing.
+        let open = book.listing_of(&OBJECT).unwrap().0;
+        book.delist(&SELLER, &open).unwrap();
+        let lower_bond = ListingTerms {
+            bond_atoms: PRICE,
+            ..agreed
+        };
+        assert_eq!(book.list(SELLER, lower_bond).unwrap().0, listing);
+        let (_, paid) = book.buy(BUYER, &listing, enc, 10).unwrap();
+        assert_eq!(paid, SaleFlow::deposit(PRICE));
+    }
+
+    #[test]
     fn a_wrong_key_is_disputed_refunded_and_slashed() {
         let seller_key = HpkeKeyPair::from_seed(&[0x61; 32]).unwrap();
         let (mut book, listing) = online_book(&seller_key, 3 * PRICE);
@@ -1006,7 +1188,7 @@ mod tests {
                 receive_key: vec![0; 32],
             },
             bond_atoms: PRICE,
-            ..terms.clone()
+            ..terms
         };
         assert_eq!(book.list(SELLER, bad_key), Err(SaleError::BadReceiveKey));
         let good = ListingTerms {

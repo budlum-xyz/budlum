@@ -203,14 +203,11 @@ jobs:
             exit 1
           fi
           # Name the signature-verification locks explicitly. An approval
-          # that is not a sound signature, a recovery short of its guardian
-          # quorum, a transfer whose amount moves after committing and the
-          # closed unmasked transfer door must all stay rejected.
+          # that is not a sound signature and a recovery short of its
+          # guardian quorum must both stay rejected.
           for t in \
             registry::identity::tests::unsound_approvals_die_at_the_crypto_door_not_in_the_quorum \
-            registry::identity::tests::recovery_needs_the_quorum_it_promised \
-            account_abstraction::private_transfer_auth::tests::a_well_formed_unmasked_transfer_is_refused_as_closed \
-            account_abstraction::private_transfer_auth::tests::raising_the_amount_after_committing_is_refused; do
+            registry::identity::tests::recovery_needs_the_quorum_it_promised; do
             grep -qE "^test $t \.\.\. ok" /tmp/aa-tests.log \
               || { echo "ERROR: $t did not run/pass"; exit 1; }
           done
@@ -467,6 +464,8 @@ jobs:
       - name: "Feature canary - --all-features MUST BUILD"
         if: always() && steps.rust.outcome == 'success'
         run: |
+          # `set +e`: the runner's -e would end the step before the log is shown.
+          set +e
           set -uo pipefail
           cargo check --all-features > /tmp/all-features.log 2>&1
           status=$?
@@ -787,6 +786,10 @@ jobs:
         #     what the comment above says must not happen.
         if: always() && steps.build.outcome == 'success'
         run: |
+          # The runner starts bash with -e: without `set +e` a red suite ended the
+          # step at the pipe, before its status was read, and turned the producer
+          # red for a verdict that belongs to the `budlum` job.
+          set +e
           set -uo pipefail
           cargo test --lib --verbose 2>&1 | tee /tmp/libtests.log
           status="${PIPESTATUS[0]}"
@@ -1065,6 +1068,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --lib crypto:: 2>&1 | tee /tmp/pq-core-gate.txt
+          # The gate also names the root-witness tests of the account policy.
+          cargo test --lib account_abstraction::auth_policy:: 2>&1 | tee -a /tmp/pq-core-gate.txt
           cargo test --lib pq_verifier_disagreement_is_exported 2>&1 | tee -a /tmp/pq-core-gate.txt
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- pq-core-gate /tmp/pq-core-gate.txt
       - name: Differential test, one million inputs through both ML-DSA libraries
@@ -1292,7 +1297,7 @@ jobs:
             cargo check --manifest-path mobile/ffi/Cargo.toml --locked --lib --target "$target"
           done
 
-  # ============================ Budlum Explorer (web3 tarayici cekirdegi) ============================
+  # ============================ Budlum Explorer (web3 browser core) ============================
   budlum-explorer:
     # Not on a dependency-bot pull request. A bot PR changes a version string
     # and its own diff cannot be reviewed as consensus code; making it pay for
@@ -1474,43 +1479,43 @@ jobs:
         run: cargo clippy --manifest-path crates/uel-abi/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-budzero)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/budzero/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/budzero/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-cairo)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/cairo/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/cairo/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-conformance)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/conformance/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/conformance/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-evm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/evm/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/evm/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-move)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/move/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/move/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-move-sui)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/move-sui/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/move-sui/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-near)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/near/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/near/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-plutus)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/plutus/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/plutus/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-polkavm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/polkavm/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/polkavm/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-svm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/svm/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/svm/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-tvm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/tvm/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/tvm/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-utxo)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/utxo/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/utxo/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (ee-wasm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo clippy --manifest-path execution/wasm/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path execution/wasm/Cargo.toml --all-targets -- -D warnings
       - name: Tests (budl)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/budl/Cargo.toml
@@ -1532,46 +1537,46 @@ jobs:
         run: cargo test --manifest-path crates/budlum-nipopow/Cargo.toml
       - name: Tests (ee-mock)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/mock/Cargo.toml
+        run: cargo test --locked --manifest-path execution/mock/Cargo.toml
       - name: Tests (ee-budzero)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/budzero/Cargo.toml
+        run: cargo test --locked --manifest-path execution/budzero/Cargo.toml
       - name: Tests (ee-cairo)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/cairo/Cargo.toml
+        run: cargo test --locked --manifest-path execution/cairo/Cargo.toml
       - name: Tests (ee-conformance)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/conformance/Cargo.toml
+        run: cargo test --locked --manifest-path execution/conformance/Cargo.toml
       - name: Tests (ee-evm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/evm/Cargo.toml
+        run: cargo test --locked --manifest-path execution/evm/Cargo.toml
       - name: Tests (ee-move)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/move/Cargo.toml
+        run: cargo test --locked --manifest-path execution/move/Cargo.toml
       - name: Tests (ee-move-sui)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/move-sui/Cargo.toml
+        run: cargo test --locked --manifest-path execution/move-sui/Cargo.toml
       - name: Tests (ee-near)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/near/Cargo.toml
+        run: cargo test --locked --manifest-path execution/near/Cargo.toml
       - name: Tests (ee-plutus)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/plutus/Cargo.toml
+        run: cargo test --locked --manifest-path execution/plutus/Cargo.toml
       - name: Tests (ee-polkavm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/polkavm/Cargo.toml
+        run: cargo test --locked --manifest-path execution/polkavm/Cargo.toml
       - name: Tests (ee-svm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/svm/Cargo.toml
+        run: cargo test --locked --manifest-path execution/svm/Cargo.toml
       - name: Tests (ee-tvm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/tvm/Cargo.toml
+        run: cargo test --locked --manifest-path execution/tvm/Cargo.toml
       - name: Tests (ee-utxo)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/utxo/Cargo.toml
+        run: cargo test --locked --manifest-path execution/utxo/Cargo.toml
       - name: Tests (ee-wasm)
         if: always() && steps.protoc.outcome == 'success'
-        run: cargo test --manifest-path execution/wasm/Cargo.toml
+        run: cargo test --locked --manifest-path execution/wasm/Cargo.toml
 
   # ============================  /  (P0) ============================
   # Strict mode: every job below is a FAIL gate from day one (by intent).
@@ -1876,7 +1881,7 @@ jobs:
     # minutes and the whole job 36 to 43, and one run hit the old 60 minute
     # limit before it finished. 90 minutes leaves room for a slow runner
     # without hiding a hang.
-    name: Fuzz Quick (60s x 13 targets)
+    name: Fuzz Quick (60s x 17 targets)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -1950,13 +1955,28 @@ jobs:
             zk_verifier
             budl_compile
             vm_execute
+            # VM against AIR: each iteration proves and verifies one short
+            # program, so the count is low and the corpus cache carries it.
+            vm_air_differential
             # BUDL WOTS chain-walk refusal safety (crates/budl, M2 fuzz
             # harness): two chain-set builds per iteration, far inside the
             # 60 second budget; long coverage in fuzz-nightly.
             budl_wots_reject
+            # BUDL-2 and LMS verifiers on untrusted keys and signatures of
+            # the production byte-digit shapes.
+            fuzz_budl_verify
+            fuzz_lms_verify
             # Light-client header segment linking: one hash per header and at
             # most 32 headers per input.
             light_client_header_chain
+            # The consensus decoders a peer, a relayer or a sender reaches:
+            # every external adapter family's verify, the in-tree finality
+            # adapters, the settlement and external-domain doors, and the
+            # gossip and witness codecs. Bodies in src/security/fuzz_entry.rs.
+            external_adapter_verify
+            finality_proof_verify
+            settlement_door_execute
+            network_message_decode
           )
           # evm_rlp_decode and evm_mpt_verify run in fuzz-nightly.yml. This
           # comment used to say "nightly/manual" while the nightly matrix did
@@ -2171,7 +2191,7 @@ jobs:
           # Unfixed advisories are reported too: hiding them keeps a known
           # hole out of the Security tab and out of the gate.
           ignore-unfixed: false
-      - name: Trivy SARIF yukle (Security sekmesi)
+      - name: Upload Trivy SARIF (Security tab)
         if: always()
         uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:

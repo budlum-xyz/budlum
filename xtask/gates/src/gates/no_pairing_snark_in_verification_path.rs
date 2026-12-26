@@ -20,6 +20,14 @@
 //! BLS12-381 is a pairing curve too, and it is deliberately not on the list:
 //! it is the allowed finality peer of (b), always paired with an ML-DSA
 //! quorum, and it is policed by the classical-use gate, not by this one.
+//!
+//! # The one guest
+//!
+//! The EVM worker runs Ethereum's instruction set, and Ethereum's addresses
+//! 6 to 8 and 10 are pairing checks: `revm` brings the curve with it. A guest
+//! contract that calls them checks its own statement; no rule of this chain
+//! reads the answer as a proof. So the two lockfiles that hold `revm` may name
+//! those crates, as long as nothing but `revm`'s own packages depends on them.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -49,6 +57,19 @@ const DENIED_CRATES: &[(&str, &str)] = &[
     ("kzg-rs", "KZG commitments"),
     ("sp1-verifier", "Groth16 and PLONK verification"),
     ("risc0-groth16", "Groth16"),
+];
+
+/// The lockfiles that hold the EVM guest.
+const GUEST_LOCKS: &[&str] = &[
+    "execution/conformance/Cargo.lock",
+    "execution/evm/Cargo.lock",
+];
+
+/// A denied crate the EVM guest brings, and the packages of the guest that may
+/// depend on it.
+const GUEST_CRATES: &[(&str, &[&str])] = &[
+    ("ark-bn254", &["revm-precompile"]),
+    ("c-kzg", &["alloy-eips", "revm-precompile"]),
 ];
 
 /// The only source file allowed to name the external labels.
@@ -148,6 +169,42 @@ fn mentioned_crates(file_name: &str, text: &str) -> Vec<String> {
     names
 }
 
+/// The packages of a lock file that depend on `crate_name`.
+fn dependants(lock: &str, crate_name: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for package in lock.split("[[package]]").skip(1) {
+        let mut lines = package.lines().map(str::trim);
+        let Some(name) = lines
+            .find(|line| line.starts_with("name = "))
+            .and_then(quoted)
+        else {
+            continue;
+        };
+        let depends = lines
+            .skip_while(|line| !line.starts_with("dependencies = ["))
+            .filter_map(quoted)
+            .filter_map(|entry| entry.split_whitespace().next())
+            .any(|entry| normalise(entry) == crate_name);
+        if depends {
+            found.push(normalise(name));
+        }
+    }
+    found
+}
+
+/// Is `crate_name` in the lock file `rel` only as a part of the EVM guest?
+fn belongs_to_the_guest(rel: &str, lock: &str, crate_name: &str) -> bool {
+    let Some((_, holders)) = GUEST_CRATES.iter().find(|(name, _)| *name == crate_name) else {
+        return false;
+    };
+    let dependants = dependants(lock, crate_name);
+    GUEST_LOCKS.contains(&rel)
+        && !dependants.is_empty()
+        && dependants
+            .iter()
+            .all(|name| holders.contains(&name.as_str()))
+}
+
 /// Does `text` use `label` as an identifier (not as the front of a longer one,
 /// such as `Plonky3`)?
 fn uses_identifier(text: &str, label: &str) -> bool {
@@ -193,6 +250,9 @@ fn scan(root: &Path) -> Result<(usize, Vec<String>), String> {
                 continue;
             };
             for crate_name in mentioned_crates(&name, &text) {
+                if name == "Cargo.lock" && belongs_to_the_guest(&rel, &text, &crate_name) {
+                    continue;
+                }
                 if let Some((_, what)) = DENIED_CRATES.iter().find(|(n, _)| *n == crate_name) {
                     findings.push(format!(
                         "{rel}: depends on `{crate_name}` ({what}); no pairing-based SNARK may sit \
@@ -245,6 +305,12 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
     Err(msg)
 }
+
+/// A lock in which `revm` alone holds the denied curve.
+const GUEST_LOCK: &str = "[[package]]\nname = \"ark-bn254\"\nversion = \"0.6.0\"\n\n[[package]]\nname = \"revm-precompile\"\nversion = \"43.0.3\"\ndependencies = [\n \"ark-bn254\",\n]\n";
+
+/// The same curve in the worker's own hands.
+const WORKER_LOCK: &str = "[[package]]\nname = \"ark-bn254\"\nversion = \"0.6.0\"\n\n[[package]]\nname = \"worker\"\nversion = \"0.1.0\"\ndependencies = [\n \"ark-bn254\",\n]\n";
 
 fn fixture(root: &Path, files: &[(&str, &str)]) -> Result<(), String> {
     for i in 0..VACUITY_FLOOR {
@@ -317,6 +383,21 @@ pub fn self_test() -> Result<String, String> {
         (
             "a resolved lock entry",
             &[("verify/Cargo.lock", "[[package]]\nname = \"c-kzg\"\nversion = \"1.0.0\"\n")],
+            false,
+        ),
+        (
+            "the EVM guest's own precompile curve",
+            &[("execution/evm/Cargo.lock", GUEST_LOCK)],
+            true,
+        ),
+        (
+            "the EVM guest's curve in another lock",
+            &[("execution/wasm/Cargo.lock", GUEST_LOCK)],
+            false,
+        ),
+        (
+            "a worker that depends on the guest's curve itself",
+            &[("execution/evm/Cargo.lock", WORKER_LOCK)],
             false,
         ),
         (

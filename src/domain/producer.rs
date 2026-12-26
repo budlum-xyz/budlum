@@ -12,16 +12,18 @@
 //! block will verify. It writes no state; the block verifies the proof again.
 
 use crate::core::address::Address;
+use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::finality_adapter::{
     decode_compact_bits, hash_finality_proof, hash_pow_header, leading_zero_bits,
     target_leading_zero_bits, BitcoinHeader, FinalityProof, PoWHeader,
 };
-use crate::domain::types::{ConsensusDomain, DomainCommitment, Hash32, VerifiedDomainCommitment};
+use crate::domain::types::{
+    ConsensusDomain, ConsensusKind, DomainCommitment, Hash32, VerifiedDomainCommitment,
+};
 use serde::{Deserialize, Serialize};
 
 /// The content of one domain block: what its header commits to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// WIRING: domain surface - the producer/registry doors that read it land with their wiring.
 pub struct PowBlockContent {
     pub state_root: Hash32,
     pub tx_root: Hash32,
@@ -69,8 +71,7 @@ pub struct PowChainSpec {
 
 /// The nonce search bound: past it the difficulty is not one a producer can
 /// meet, and the search refuses instead of spinning.
-/// WIRING: domain surface - the producer/registry doors that read it land with their wiring.
-pub const MAX_NONCE_ATTEMPTS: u64 = 1 << 32;
+const MAX_NONCE_ATTEMPTS: u64 = 1 << 32;
 
 /// Mine `header` until its hash meets its own `difficulty_bits` under the
 /// domain's hash scheme. Returns the header with its nonce and its hash.
@@ -78,8 +79,7 @@ pub const MAX_NONCE_ATTEMPTS: u64 = 1 << 32;
 /// # Errors
 ///
 /// The domain's hash scheme is not one the light client implements, or no
-/// nonce within [`MAX_NONCE_ATTEMPTS`] meets the difficulty.
-/// WIRING: domain surface - the producer/registry doors that read it land with their wiring.
+/// nonce within `MAX_NONCE_ATTEMPTS` meets the difficulty.
 pub fn mine_pow_header(
     domain: &ConsensusDomain,
     mut header: PoWHeader,
@@ -172,31 +172,58 @@ pub fn build_pow_commitment(spec: &PowChainSpec) -> Result<VerifiedDomainCommitm
             .ok_or_else(|| "PoW header height overflows".to_string())?;
     }
 
-    check_delivered(target.hub_echo.as_ref(), &target.delivered)?;
-    let echo_opening = target
-        .hub_echo
-        .and(headers.first().cloned())
-        .map(crate::domain::types::EchoOpening::PowHeader);
+    let mut built = work_commitment(
+        &spec.domain,
+        headers,
+        target_hash,
+        target.hub_echo,
+        target.delivered.clone(),
+    )?;
+    built.commitment.sequence = spec.sequence;
+    built.commitment.producer = spec.producer;
+    Ok(built)
+}
+
+/// The commitment of the first of `headers`, a mined chain of `domain`:
+/// `target_hash` is its hash, `hub_echo` the echo whose digest it carries and
+/// `delivered` the hub messages it takes in.
+///
+/// # Errors
+///
+/// An empty chain, a list the echo does not commit, or a proof that does not
+/// encode.
+pub(crate) fn work_commitment(
+    domain: &ConsensusDomain,
+    headers: Vec<PoWHeader>,
+    target_hash: Hash32,
+    hub_echo: Option<crate::domain::types::HubEcho>,
+    delivered: Vec<crate::cross_domain::message::MessageId>,
+) -> Result<VerifiedDomainCommitment, String> {
+    check_delivered(hub_echo.as_ref(), &delivered)?;
+    let target = headers
+        .first()
+        .cloned()
+        .ok_or("a PoW commitment needs at least its target block")?;
     let proof = FinalityProof::PoWHeaderChain { headers };
     let finality_proof_hash = hash_finality_proof(&proof).map_err(|e| e.to_string())?;
     let commitment = DomainCommitment {
-        domain_id: spec.domain.id,
-        domain_height: spec.height,
+        domain_id: domain.id,
+        domain_height: target.height,
         domain_block_hash: target_hash,
-        parent_domain_block_hash: spec.parent_hash,
+        parent_domain_block_hash: target.parent_hash,
         state_root: target.state_root,
         tx_root: target.tx_root,
         event_root: target.event_root,
         finality_proof_hash,
-        consensus_kind: spec.domain.kind.clone(),
-        validator_set_hash: spec.domain.validator_set_hash,
+        consensus_kind: domain.kind.clone(),
+        validator_set_hash: domain.validator_set_hash,
         timestamp_ms: target.timestamp_ms,
-        sequence: spec.sequence,
-        producer: spec.producer,
+        sequence: 0,
+        producer: None,
         state_updates: std::collections::BTreeMap::new(),
-        hub_echo: target.hub_echo,
-        echo_opening,
-        delivered: target.delivered.clone(),
+        hub_echo,
+        echo_opening: hub_echo.map(|_| crate::domain::types::EchoOpening::PowHeader(target)),
+        delivered,
     };
     Ok(VerifiedDomainCommitment { commitment, proof })
 }
@@ -353,6 +380,11 @@ pub struct QuorumBlockSpec {
     /// The hub messages the block takes in; the echo commits their root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delivered: Vec<crate::cross_domain::message::MessageId>,
+    /// The messages the domain sends in this block, whose root is
+    /// `event_root`: a co-signer signs them only if they are in its own
+    /// outbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<crate::cross_domain::event_tree::DomainEvent>,
 }
 
 /// The echo of a quorum block and how the hub opens it: the header must
@@ -431,6 +463,9 @@ fn commitment_for(
 ///
 /// No signer, an index out of range, a malformed BLS signature, or a PQ
 /// signing failure.
+///
+/// exposed for: a producer that holds every signer's keys in one process;
+/// `budlum-domain-producer` combines shares ([`combine_bft_commitment`]).
 pub fn build_bft_commitment(
     spec: &QuorumBlockSpec,
     chain_id: u64,
@@ -459,38 +494,73 @@ fn build_quorum_certificate_commitment(
     members: &mut [BftMember],
     signers: &[usize],
 ) -> Result<VerifiedDomainCommitment, String> {
-    use bls12_381::{G1Affine, G1Projective};
+    let entries: Vec<_> = members.iter().map(|m| m.entry.clone()).collect();
+    // Every refusal comes before the first one-time key is spent.
+    certificate_set(spec, chain_id, epoch, &entries)?;
+    if signers.is_empty() {
+        return Err("a BFT certificate needs at least one signer".into());
+    }
+    let mut seen_signers = std::collections::BTreeSet::new();
+    for &index in signers {
+        if index >= members.len() {
+            return Err(format!("signer index {index} is out of range"));
+        }
+        if !seen_signers.insert(index) {
+            return Err(format!("duplicate signer index {index} in BFT certificate"));
+        }
+    }
+    let mut shares = Vec::with_capacity(signers.len());
+    for (index, member) in members.iter_mut().enumerate() {
+        if seen_signers.contains(&index) {
+            shares.push(sign_bft_share(spec, chain_id, epoch, member)?);
+        }
+    }
+    combine_bft_commitment(spec, chain_id, epoch, round, &entries, &shares)
+}
+
+/// One validator's signatures over a domain block, made on the validator's
+/// own machine: its BLS signature over the checkpoint and, when it holds a
+/// lane key, the lane signature over the same checkpoint. Public data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BftShare {
+    pub member: Address,
+    pub bls_signature: Vec<u8>,
+    #[serde(default)]
+    pub lane_signature: Option<Vec<u8>>,
+}
+
+/// The snapshot of `entries` and the set hash the domain of `spec` registers
+/// for it.
+///
+/// # Errors
+///
+/// A certificate for another chain, an empty set, a repeated validator, or a
+/// set the domain did not register.
+fn certificate_set(
+    spec: &QuorumBlockSpec,
+    chain_id: u64,
+    epoch: u64,
+    entries: &[crate::chain::finality::ValidatorEntry],
+) -> Result<(crate::chain::finality::ValidatorSetSnapshot, Hash32), String> {
     if spec.domain.domain_chain_id != 0 && chain_id != spec.domain.domain_chain_id {
         return Err(format!(
             "certificate chain_id {chain_id} does not match domain_chain_id {}",
             spec.domain.domain_chain_id
         ));
     }
-    if members.is_empty() {
+    if entries.is_empty() {
         return Err("a BFT validator set cannot be empty".into());
     }
     let mut seen_members = std::collections::BTreeSet::new();
-    for member in members.iter() {
-        if !seen_members.insert(member.entry.address) {
+    for entry in entries {
+        if !seen_members.insert(entry.address) {
             return Err(format!(
                 "duplicate validator address {} in BFT member set",
-                member.entry.address
+                entry.address
             ));
         }
     }
-    if signers.is_empty() {
-        return Err("a BFT certificate needs at least one signer".into());
-    }
-    let mut seen_signers = std::collections::BTreeSet::new();
-    for &index in signers {
-        if !seen_signers.insert(index) {
-            return Err(format!("duplicate signer index {index} in BFT certificate"));
-        }
-    }
-    let snapshot = crate::chain::finality::ValidatorSetSnapshot::new(
-        epoch,
-        members.iter().map(|m| m.entry.clone()).collect(),
-    );
+    let snapshot = crate::chain::finality::ValidatorSetSnapshot::new(epoch, entries.to_vec());
     let set_hash: Hash32 = hex::decode(&snapshot.set_hash)
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
@@ -502,6 +572,21 @@ fn build_quorum_certificate_commitment(
             hex::encode(spec.domain.validator_set_hash)
         ));
     }
+    Ok((snapshot, set_hash))
+}
+
+/// The share of `member` for the block of `spec`. Its lane key spends the
+/// leaf of the block's height.
+///
+/// # Errors
+///
+/// A lane key that cannot sign at the height.
+pub fn sign_bft_share(
+    spec: &QuorumBlockSpec,
+    chain_id: u64,
+    epoch: u64,
+    member: &mut BftMember,
+) -> Result<BftShare, String> {
     let checkpoint_hash = hex::encode(spec.block_hash);
     let message = crate::chain::finality::checkpoint_signing_message(
         chain_id,
@@ -509,21 +594,92 @@ fn build_quorum_certificate_commitment(
         spec.height,
         &checkpoint_hash,
     );
+    let lane_message = crate::domain::finality_adapter::domain_checkpoint_lane_message(
+        chain_id,
+        epoch,
+        spec.height,
+        &checkpoint_hash,
+    );
+    let lane_signature = member
+        .lane
+        .as_mut()
+        .map(|lane| {
+            lane.sign(spec.height, &lane_message)
+                .map_err(|e| format!("lane sign failed: {e}"))
+        })
+        .transpose()?;
+    Ok(BftShare {
+        member: member.entry.address,
+        bls_signature: crate::chain::finality::sign_bls(&member.bls.secret_key, &message),
+        lane_signature,
+    })
+}
+
+/// Build the commitment of a BFT or `PoS` domain from the shares its
+/// validators signed, each on its own machine. The certificate carries the
+/// lane signatures when every share has one, the form a public network
+/// requires.
+///
+/// Every share is checked here: one bad signature would spoil the aggregate
+/// without naming its signer.
+///
+/// # Errors
+///
+/// A set the domain did not register, a share from outside the set, a second
+/// share of one validator, or a signature that does not verify.
+pub fn combine_bft_commitment(
+    spec: &QuorumBlockSpec,
+    chain_id: u64,
+    epoch: u64,
+    round: u64,
+    entries: &[crate::chain::finality::ValidatorEntry],
+    shares: &[BftShare],
+) -> Result<VerifiedDomainCommitment, String> {
+    use bls12_381::{G1Affine, G1Projective};
+    let (snapshot, set_hash) = certificate_set(spec, chain_id, epoch, entries)?;
+    let checkpoint_hash = hex::encode(spec.block_hash);
+    let message = crate::chain::finality::checkpoint_signing_message(
+        chain_id,
+        epoch,
+        spec.height,
+        &checkpoint_hash,
+    );
+    let mut by_index = std::collections::BTreeMap::new();
+    for share in shares {
+        let index = entries
+            .iter()
+            .position(|entry| entry.address == share.member)
+            .ok_or_else(|| format!("{} is not in the validator set", share.member))?;
+        if by_index.insert(index, share).is_some() {
+            return Err(format!("validator {} signed twice", share.member));
+        }
+    }
+    if by_index.is_empty() {
+        return Err("a BFT certificate needs at least one signer".into());
+    }
     let mut aggregate = G1Projective::identity();
-    let mut bitmap = vec![0u8; members.len().div_ceil(8)];
-    for &index in signers {
-        let member = members
+    let mut bitmap = vec![0u8; entries.len().div_ceil(8)];
+    for (&index, share) in &by_index {
+        let entry = entries
             .get(index)
             .ok_or_else(|| format!("signer index {index} is out of range"))?;
-        let signature = crate::chain::finality::sign_bls(&member.bls.secret_key, &message);
-        let bytes: [u8; 48] = signature
+        crate::chain::finality::verify_bls_sig(
+            &entry.bls_public_key,
+            &message,
+            &share.bls_signature,
+        )
+        .map_err(|e| format!("the BLS signature of {} on this block: {e}", share.member))?;
+        let bytes: [u8; 48] = share
+            .bls_signature
             .as_slice()
             .try_into()
             .map_err(|_| "a BLS signature is not 48 bytes".to_string())?;
         let point = Option::<G1Affine>::from(G1Affine::from_compressed(&bytes))
             .ok_or_else(|| "a BLS signature does not decode".to_string())?;
         aggregate += G1Projective::from(point);
-        bitmap[index / 8] |= 1 << (index % 8);
+        if let Some(byte) = bitmap.get_mut(index / 8) {
+            *byte |= 1 << (index % 8);
+        }
     }
     let cert = crate::chain::finality::FinalityCert {
         epoch,
@@ -535,45 +691,70 @@ fn build_quorum_certificate_commitment(
         set_hash: snapshot.set_hash.clone(),
         seat_table_version: 0,
     };
-    // The hash-signature half: every signer's lane key over the same
-    // checkpoint, when every signer holds one.
-    let lane_message = crate::domain::finality_adapter::domain_lane_message(&cert);
-    let mut lanes = Vec::new();
-    for &index in signers {
-        let member = &mut members[index];
-        let address = member.entry.address.0;
-        if let Some(lane) = member.lane.as_mut() {
-            let signature = lane
-                .sign(spec.height, &lane_message)
-                .map_err(|e| format!("lane sign failed: {e}"))?;
-            lanes.push(crate::consensus::ldf::certificate::LaneAttestation {
-                member: address,
-                signature,
-            });
-        }
-    }
-    let proof = if lanes.len() == signers.len() {
-        FinalityProof::BftPq {
+    let lanes = lane_attestations(&cert, entries, &by_index)?;
+    let pos = spec.domain.kind == crate::domain::ConsensusKind::PoS;
+    let proof = match (lanes, pos) {
+        (Some(lanes), true) => FinalityProof::PoSPq {
+            cert,
+            validator_snapshot: snapshot,
+            lanes,
+        },
+        (Some(lanes), false) => FinalityProof::BftPq {
             round,
             commit_hash: spec.block_hash,
             cert,
             validator_snapshot: snapshot,
             lanes,
-        }
-    } else {
-        FinalityProof::Bft {
+        },
+        (None, true) => FinalityProof::PoS {
+            cert,
+            validator_snapshot: snapshot,
+        },
+        (None, false) => FinalityProof::Bft {
             round,
             commit_hash: spec.block_hash,
             cert,
             validator_snapshot: snapshot,
-        }
+        },
     };
     let commitment = commitment_for(spec, &proof, set_hash)?;
     Ok(VerifiedDomainCommitment { commitment, proof })
 }
 
+/// The hash-signature half of `cert`: every share's lane signature, or `None`
+/// when a share carries none.
+fn lane_attestations(
+    cert: &crate::chain::finality::FinalityCert,
+    entries: &[crate::chain::finality::ValidatorEntry],
+    shares: &std::collections::BTreeMap<usize, &BftShare>,
+) -> Result<Option<Vec<crate::consensus::ldf::certificate::LaneAttestation>>, String> {
+    let message = crate::domain::finality_adapter::domain_lane_message(cert);
+    let mut lanes = Vec::with_capacity(shares.len());
+    for (&index, share) in shares {
+        let Some(signature) = &share.lane_signature else {
+            return Ok(None);
+        };
+        let key = entries
+            .get(index)
+            .and_then(|entry| crate::consensus::ldf::sig::LaneKey::from_bytes(&entry.lane_key).ok())
+            .ok_or_else(|| format!("validator {} registers no lane key", share.member))?;
+        key.verify(cert.checkpoint_height, &message, signature)
+            .map_err(|e| {
+                format!(
+                    "the lane signature of {} on this block: {e:?}",
+                    share.member
+                )
+            })?;
+        lanes.push(crate::consensus::ldf::certificate::LaneAttestation {
+            member: share.member.0,
+            signature: signature.clone(),
+        });
+    }
+    Ok(Some(lanes))
+}
+
 /// The block hash a `poh-hash-chain-v1` commitment must carry on its quorum
-/// arm: the PoH digest `parent_hash` advances to over one slot's step budget, at
+/// arm: the `PoH` digest `parent_hash` advances to over one slot's step budget, at
 /// the step index `spec.height` selects. See
 /// [`crate::consensus::poh::verify_commitment_poh_sequence`], which re-derives
 /// exactly this in the settlement door.
@@ -593,20 +774,21 @@ fn pospace_commitment_block_hash(spec: &QuorumBlockSpec) -> Hash32 {
     )
 }
 
-/// Build a PoH commitment whose quorum certificate seals the domain's PoH digest
+/// Build a `PoH` commitment whose quorum certificate seals the domain's `PoH` digest
 /// for this slot.
 ///
 /// A `poh-hash-chain-v1` domain also has a structural `FinalityProof::Poh`
 /// ladder (authority-quorum agreement over a full hash chain), which a producer
 /// assembles itself. This builder covers the certificate arm: it derives the
-/// PoH digest from `spec` before signing, so a producer cannot submit a PoH
-/// commitment whose block hash is not a PoH step (the adapter refuses those).
+/// `PoH` digest from `spec` before signing, so a producer cannot submit a `PoH`
+/// commitment whose block hash is not a `PoH` step (the adapter refuses those).
 ///
 /// # Errors
 ///
 /// Whatever [`build_bft_commitment`] refuses with.
 ///
-/// WIRING: domain surface - the producer door that reads it lands with its wiring.
+/// WIRING: library - for the producer of such a domain, which runs outside
+/// this tree. The hub only checks the certificate (`src/domain/finality_adapter.rs`).
 pub fn build_poh_certificate_commitment(
     spec: &QuorumBlockSpec,
     hashes_per_slot: u64,
@@ -627,7 +809,7 @@ pub fn build_poh_certificate_commitment(
     build_quorum_certificate_commitment(&sealed, chain_id, epoch, round, members, signers)
 }
 
-/// Build a PoSpace commitment whose quorum certificate seals the plot response
+/// Build a `PoSpace` commitment whose quorum certificate seals the plot response
 /// for this slot.
 ///
 /// The plot commitment travels in `spec.state_root`, so the response binds the
@@ -639,7 +821,8 @@ pub fn build_poh_certificate_commitment(
 ///
 /// Whatever [`build_bft_commitment`] refuses with.
 ///
-/// WIRING: domain surface - the producer door that reads it lands with its wiring.
+/// WIRING: library - for the producer of such a domain, which runs outside
+/// this tree. The hub only checks the certificate (`src/domain/finality_adapter.rs`).
 pub fn build_pospace_certificate_commitment(
     spec: &QuorumBlockSpec,
     chain_id: u64,
@@ -734,6 +917,7 @@ fn validate_authority_set(
 }
 
 fn sign_authority_quorum(
+    schemes: &SchemeStatusRegistry,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
     signers: &[crate::crypto::authority::AuthorityKeypair],
     digest: &[u8; 32],
@@ -766,8 +950,9 @@ fn sign_authority_quorum(
             use rand::Rng;
             rand::rng().fill_bytes(&mut rnd);
         }
-        let signature = crate::consensus::authority_signature::sign_poa(keypair, digest, &rnd)
-            .map_err(|e| e.to_string())?;
+        let signature =
+            crate::consensus::authority_signature::sign_poa(schemes, keypair, digest, &rnd)
+                .map_err(|e| e.to_string())?;
         signatures.push(crate::domain::finality_adapter::PoAAuthoritySignature {
             authority,
             signature,
@@ -776,28 +961,130 @@ fn sign_authority_quorum(
     Ok(signatures)
 }
 
-pub fn build_poa_commitment(
+/// The digest the authorities of the domain of `spec` sign for its block.
+pub(crate) fn poa_block_digest(spec: &QuorumBlockSpec) -> Hash32 {
+    crate::domain::finality_adapter::poa_commit_digest(
+        spec.domain.domain_chain_id,
+        spec.domain.id,
+        &unsigned_commitment_for(spec, crate::domain::ConsensusKind::PoA),
+    )
+}
+
+/// The signatures of `signers`, authorities of the domain of `spec`, over its
+/// block. Each authority signs on its own machine;
+/// [`combine_poa_commitment`] takes the signatures of all of them. `schemes`
+/// are the hub's scheme statuses: a half whose scheme it disabled stays zero,
+/// as the hub asks.
+///
+/// # Errors
+///
+/// A set the domain did not register, or a signer outside it.
+pub fn sign_poa_shares(
+    schemes: &SchemeStatusRegistry,
     spec: &QuorumBlockSpec,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
     signers: &[crate::crypto::authority::AuthorityKeypair],
+) -> Result<Vec<crate::domain::finality_adapter::PoAAuthoritySignature>, String> {
+    if spec.domain.kind != ConsensusKind::PoA {
+        return Err(format!(
+            "PoA commitment requires ConsensusKind::PoA, found {:?}",
+            spec.domain.kind
+        ));
+    }
+    validate_authority_set(&spec.domain, authorities)?;
+    sign_authority_quorum(schemes, authorities, signers, &poa_block_digest(spec))
+}
+
+/// `built` once the adapter of its `PoA`, BFT or `PoS` domain finalizes it: a
+/// payload with too few signatures would cost its carrier a fee and finalize
+/// nothing. `admitted` names the authorities of a permissioned `PoA` domain
+/// whose signature counts; `None` counts the registered set as a whole.
+/// `schemes` are the hub's scheme statuses.
+///
+/// # Errors
+///
+/// What the adapter refuses with, or a quorum that is not reached.
+pub fn finalized(
+    schemes: &SchemeStatusRegistry,
+    domain: &ConsensusDomain,
+    built: VerifiedDomainCommitment,
+    admitted: Option<&std::collections::BTreeSet<crate::core::address::Address>>,
 ) -> Result<VerifiedDomainCommitment, String> {
-    if spec.domain.kind != crate::domain::ConsensusKind::PoA {
+    use crate::domain::finality_adapter::{
+        BftFinalityAdapter, DomainFinalityAdapter, FinalityStatus, PoAFinalityAdapter,
+        PoSFinalityAdapter,
+    };
+    let (commitment, proof) = (&built.commitment, &built.proof);
+    let status = match domain.kind {
+        ConsensusKind::PoA => PoAFinalityAdapter::default().verify_finality_admitted_observed_in(
+            schemes,
+            domain,
+            commitment,
+            proof,
+            admitted,
+            &mut crate::crypto::facts::NullObserver,
+        ),
+        ConsensusKind::PoS => {
+            PoSFinalityAdapter.verify_finality_in(schemes, domain, commitment, proof)
+        }
+        _ => BftFinalityAdapter::default().verify_finality_in(schemes, domain, commitment, proof),
+    }
+    .map_err(|e| format!("the signatures do not finalize the block: {}", e.0))?;
+    if status == FinalityStatus::Finalized {
+        Ok(built)
+    } else {
+        Err(format!(
+            "the signatures do not finalize the block: {status:?}"
+        ))
+    }
+}
+
+/// Build a `PoA` commitment from the signatures its authorities made, each on
+/// its own machine, under the hub's scheme statuses `schemes`.
+///
+/// # Errors
+///
+/// A set the domain did not register, no signature, a signature from outside
+/// the set, two of one authority, or one that does not verify on this block.
+pub fn combine_poa_commitment(
+    schemes: &SchemeStatusRegistry,
+    spec: &QuorumBlockSpec,
+    authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
+    signatures: &[crate::domain::finality_adapter::PoAAuthoritySignature],
+) -> Result<VerifiedDomainCommitment, String> {
+    if spec.domain.kind != ConsensusKind::PoA {
         return Err(format!(
             "PoA commitment requires ConsensusKind::PoA, found {:?}",
             spec.domain.kind
         ));
     }
     let set_hash = validate_authority_set(&spec.domain, authorities)?;
-    let unsigned_commitment = unsigned_commitment_for(spec, crate::domain::ConsensusKind::PoA);
-    let digest = crate::domain::finality_adapter::poa_commit_digest(
-        spec.domain.domain_chain_id,
-        spec.domain.id,
-        &unsigned_commitment,
-    );
-    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
+    let digest = poa_block_digest(spec);
+    let mut by_authority = std::collections::BTreeMap::new();
+    for signature in signatures {
+        let authority = signature.authority;
+        let key = authorities
+            .iter()
+            .find(|key| key.authority == authority)
+            .ok_or_else(|| format!("{authority} is not in the authority set"))?;
+        crate::consensus::authority_signature::verify_poa(
+            schemes,
+            authority.as_bytes(),
+            &key.public_key,
+            &digest,
+            &signature.signature,
+        )
+        .map_err(|e| format!("the signature of {authority} on this block: {e:?}"))?;
+        if by_authority.insert(authority, signature.clone()).is_some() {
+            return Err(format!("authority {authority} signed twice"));
+        }
+    }
+    if by_authority.is_empty() {
+        return Err("at least one authority signature is required".into());
+    }
     let proof = FinalityProof::PoAPq {
         authorities: authorities.to_vec(),
-        signatures,
+        signatures: by_authority.into_values().collect(),
     };
     let commitment = commitment_for(spec, &proof, set_hash)?;
     Ok(VerifiedDomainCommitment { commitment, proof })
@@ -813,6 +1100,7 @@ pub fn build_poa_commitment(
 /// Wrong domain kind, invalid authority/signer set, a self-referential anchor,
 /// or a signing/hashing failure.
 pub fn build_dag_commitment(
+    schemes: &SchemeStatusRegistry,
     spec: &QuorumBlockSpec,
     round: u64,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
@@ -845,7 +1133,7 @@ pub fn build_dag_commitment(
         parent_anchor,
         &unsigned_commitment,
     );
-    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
+    let signatures = sign_authority_quorum(schemes, authorities, signers, &digest)?;
     let proof = FinalityProof::DagPq {
         round,
         anchor,
@@ -920,6 +1208,7 @@ pub fn mine_pospace_block_hash(
 /// Wrong domain kind, `tick_count` outside `2..=DAG_FAMILY_MAX_POH_TICKS`,
 /// invalid authority/signer set, or a signing/hashing failure.
 pub fn build_poh_commitment(
+    schemes: &SchemeStatusRegistry,
     spec: &QuorumBlockSpec,
     seed_tick: Hash32,
     tick_count: usize,
@@ -976,7 +1265,7 @@ pub fn build_poh_commitment(
         first,
         &unsigned_commitment,
     );
-    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
+    let signatures = sign_authority_quorum(schemes, authorities, signers, &digest)?;
     let proof = FinalityProof::PohPq {
         chain,
         authorities: authorities.to_vec(),
@@ -996,6 +1285,7 @@ pub fn build_poh_commitment(
 /// Wrong domain kind, `prover_index` out of range, the prover outside `authorities`,
 /// plot quality below `DAG_FAMILY_QUALITY_BITS`, or a signing/hashing failure.
 pub fn build_pospace_commitment(
+    schemes: &SchemeStatusRegistry,
     spec: &QuorumBlockSpec,
     prover_index: usize,
     authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
@@ -1052,10 +1342,14 @@ pub fn build_pospace_commitment(
         use rand::Rng;
         rand::rng().fill_bytes(&mut prover_rnd);
     }
-    let prover_signature =
-        crate::consensus::authority_signature::sign_poa(prover_keypair, &digest, &prover_rnd)
-            .map_err(|e| e.to_string())?;
-    let signatures = sign_authority_quorum(authorities, signers, &digest)?;
+    let prover_signature = crate::consensus::authority_signature::sign_poa(
+        schemes,
+        prover_keypair,
+        &digest,
+        &prover_rnd,
+    )
+    .map_err(|e| e.to_string())?;
+    let signatures = sign_authority_quorum(schemes, authorities, signers, &digest)?;
     let proof = FinalityProof::PospacePq {
         prover,
         plot_id,
@@ -1075,8 +1369,23 @@ mod tests {
     use crate::domain::finality_adapter::{DomainFinalityAdapter, PoWHeaderChainFinalityAdapter};
     use crate::domain::types::PoWDomainParameters;
 
+    fn poa_commitment(
+        spec: &QuorumBlockSpec,
+        authorities: &[crate::domain::finality_adapter::PoAAuthorityKey],
+        signers: &[crate::crypto::authority::AuthorityKeypair],
+    ) -> Result<VerifiedDomainCommitment, String> {
+        let signatures =
+            sign_poa_shares(&SchemeStatusRegistry::genesis(), spec, authorities, signers)?;
+        combine_poa_commitment(
+            &SchemeStatusRegistry::genesis(),
+            spec,
+            authorities,
+            &signatures,
+        )
+    }
+
     fn spec(blocks: usize) -> PowChainSpec {
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             7,
             crate::domain::ConsensusKind::PoW,
             45_262,
@@ -1151,8 +1460,8 @@ mod tests {
 
     fn quorum_spec(kind: crate::domain::ConsensusKind, adapter: &str) -> QuorumBlockSpec {
         QuorumBlockSpec {
-            domain: crate::domain::plugin::default_domain(8, kind, 45_262, adapter, 0),
-            height: 12,
+            domain: crate::domain::default_domain(8, kind, 45_262, adapter, 0),
+            height: 5,
             block_hash: [0x21; 32],
             parent_hash: [0x20; 32],
             state_root: [0x22; 32],
@@ -1164,6 +1473,7 @@ mod tests {
             hub_echo: None,
             echo_header: None,
             delivered: Vec::new(),
+            sent: Vec::new(),
         }
     }
 
@@ -1233,7 +1543,7 @@ mod tests {
         let mut spec = quorum_spec(crate::domain::ConsensusKind::Poh, "poh-hash-chain-v1");
         let mut members = bft_members(4);
         pin_validator_set(&mut spec, &members);
-        let hashes_per_slot = crate::consensus::poh::PohConfig::default().hashes_per_slot;
+        let hashes_per_slot = crate::consensus::poh::HASHES_PER_SLOT;
         let built = build_poh_certificate_commitment(
             &spec,
             hashes_per_slot,
@@ -1301,7 +1611,7 @@ mod tests {
 
         // A block hash that is not the plot response to the commitment's own
         // parent-derived challenge is rejected by the adapter.
-        let mut forged = built.clone();
+        let mut forged = built;
         forged.commitment.domain_block_hash = [0x5a; 32];
         let status = crate::domain::finality_adapter::PospaceFinalityAdapter
             .verify_finality(&spec.domain, &forged.commitment, &forged.proof)
@@ -1337,12 +1647,12 @@ mod tests {
         spec.domain.validator_set_hash =
             crate::domain::finality_adapter::poa_pq_authority_set_hash(&spec.domain, &authorities)
                 .expect("hash");
-        let built = build_poa_commitment(&spec, &authorities, &keypairs[..2]).expect("builds");
+        let built = poa_commitment(&spec, &authorities, &keypairs[..2]).expect("builds");
         let status = crate::domain::finality_adapter::PoAFinalityAdapter::default()
             .verify_finality(&spec.domain, &built.commitment, &built.proof)
             .expect("the adapter runs");
         assert_eq!(status, FinalityStatus::Finalized);
-        let one = build_poa_commitment(&spec, &authorities, &keypairs[..1]).expect("builds");
+        let one = poa_commitment(&spec, &authorities, &keypairs[..1]).expect("builds");
         let status = crate::domain::finality_adapter::PoAFinalityAdapter::default()
             .verify_finality(&spec.domain, &one.commitment, &one.proof)
             .expect("the adapter runs");
@@ -1352,9 +1662,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_built_bitcoin_spv_commitment_finalizes() {
-        let mut domain = crate::domain::plugin::default_domain(
+    fn bitcoin_spec() -> BitcoinSpvChainSpec {
+        let mut domain = crate::domain::default_domain(
             3,
             crate::domain::ConsensusKind::PoW,
             0,
@@ -1367,8 +1676,8 @@ mod tests {
             min_cumulative_work: 4,
             max_headers: 8,
         });
-        let spec = BitcoinSpvChainSpec {
-            domain: domain.clone(),
+        BitcoinSpvChainSpec {
+            domain,
             parent_hash: [0x11; 32],
             height: 1,
             sequence: 0,
@@ -1387,14 +1696,19 @@ mod tests {
                     bits: 0x207f_ffff,
                 },
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn a_built_bitcoin_spv_commitment_finalizes() {
+        let spec = bitcoin_spec();
         let built = build_bitcoin_spv_commitment(&spec).expect("bitcoin spv commitment builds");
         assert!(matches!(
             built.proof,
             FinalityProof::BitcoinSpv { ref headers } if headers.len() == 2
         ));
         let status = crate::domain::finality_adapter::BitcoinSpvFinalityAdapter
-            .verify_finality(&domain, &built.commitment, &built.proof)
+            .verify_finality(&spec.domain, &built.commitment, &built.proof)
             .expect("adapter runs");
         assert_eq!(status, FinalityStatus::Finalized);
     }
@@ -1445,18 +1759,20 @@ mod tests {
                 &authorities,
             )
             .expect("dag set hash");
-        let dag_built = build_dag_commitment(&dag_spec, 7, &authorities, quorum).expect("dag");
+        let schemes = SchemeStatusRegistry::genesis();
+        let dag_built =
+            build_dag_commitment(&schemes, &dag_spec, 7, &authorities, quorum).expect("dag");
         assert!(matches!(dag_built.proof, FinalityProof::DagPq { .. }));
         let dag_status = crate::domain::finality_adapter::DagFinalityAdapter
             .verify_finality(&dag_spec.domain, &dag_built.commitment, &dag_built.proof)
             .expect("dag adapter");
         assert_eq!(dag_status, FinalityStatus::Finalized);
-        assert!(build_dag_commitment(&dag_spec, 7, &authorities, &[]).is_err());
+        assert!(build_dag_commitment(&schemes, &dag_spec, 7, &authorities, &[]).is_err());
         // The same signer twice: signer 0 is re-derived from its seeds, so the
         // two key pairs hold identical public keys and the builder's
         // duplicate-signer rejection is exactly what this exercises.
         let dup_signers = [authority_keypair_at(0), authority_keypair_at(0)];
-        assert!(build_dag_commitment(&dag_spec, 7, &authorities, &dup_signers).is_err());
+        assert!(build_dag_commitment(&schemes, &dag_spec, 7, &authorities, &dup_signers).is_err());
 
         // 2. PoH PQ commitment + fail-closed rejections
         let mut poh_spec = quorum_spec(crate::domain::ConsensusKind::Poh, "poh-hash-chain-v1");
@@ -1467,13 +1783,16 @@ mod tests {
             )
             .expect("poh set hash");
         let poh_built =
-            build_poh_commitment(&poh_spec, [0x42; 32], 8, &authorities, quorum).expect("poh");
+            build_poh_commitment(&schemes, &poh_spec, [0x42; 32], 8, &authorities, quorum)
+                .expect("poh");
         assert!(matches!(poh_built.proof, FinalityProof::PohPq { .. }));
         let poh_status = crate::domain::finality_adapter::PohFinalityAdapter
             .verify_finality(&poh_spec.domain, &poh_built.commitment, &poh_built.proof)
             .expect("poh adapter");
         assert_eq!(poh_status, FinalityStatus::Finalized);
-        assert!(build_poh_commitment(&poh_spec, [0x42; 32], 1, &authorities, quorum).is_err());
+        assert!(
+            build_poh_commitment(&schemes, &poh_spec, [0x42; 32], 1, &authorities, quorum).is_err()
+        );
 
         // 3. PoSpace PQ commitment via `mine_pospace_block_hash`
         let mut pospace_spec =
@@ -1489,7 +1808,8 @@ mod tests {
             mine_pospace_block_hash(&mut pospace_spec, &prover_addr).expect("mines challenge");
         assert!(mined_bits >= crate::domain::finality_adapter::DAG_FAMILY_QUALITY_BITS);
         let pospace_built =
-            build_pospace_commitment(&pospace_spec, 0, &authorities, quorum).expect("pospace");
+            build_pospace_commitment(&schemes, &pospace_spec, 0, &authorities, quorum)
+                .expect("pospace");
         assert!(matches!(
             pospace_built.proof,
             FinalityProof::PospacePq { .. }
@@ -1502,6 +1822,135 @@ mod tests {
             )
             .expect("pospace adapter");
         assert_eq!(pospace_status, FinalityStatus::Finalized);
+    }
+
+    /// What the builders make, under the adapter that takes it.
+    type Built = (
+        &'static str,
+        Box<dyn DomainFinalityAdapter>,
+        crate::domain::ConsensusDomain,
+        VerifiedDomainCommitment,
+    );
+
+    /// One finalized block of every kind a producer signs for.
+    fn one_of_every_kind() -> Vec<Built> {
+        use crate::domain::finality_adapter as adapters;
+        use crate::domain::ConsensusKind;
+        let schemes = SchemeStatusRegistry::genesis();
+        let (keypairs, authorities) = authority_quorum(3);
+        let quorum = &keypairs[..2];
+        let seated = |kind: ConsensusKind, adapter: &str| {
+            let mut spec = quorum_spec(kind, adapter);
+            spec.domain.validator_set_hash =
+                adapters::poa_pq_authority_set_hash(&spec.domain, &authorities).expect("set hash");
+            spec
+        };
+        let work = spec(2);
+        let bitcoin = bitcoin_spec();
+        let poa = seated(ConsensusKind::PoA, "poa-authority-quorum");
+        let dag = seated(ConsensusKind::Dag, "dag-tip-vote-v1");
+        let poh = seated(ConsensusKind::Poh, "poh-hash-chain-v1");
+        let mut pospace = seated(ConsensusKind::Pospace, "pospace-plot-v1");
+        mine_pospace_block_hash(&mut pospace, &authorities[0].authority).expect("a plot");
+        let mut members = bft_members(4);
+        let mut bft = quorum_spec(ConsensusKind::Bft, "bft-quorum-commit");
+        pin_validator_set(&mut bft, &members);
+        let work_built = build_pow_commitment(&work).expect("work");
+        let bitcoin_built = build_bitcoin_spv_commitment(&bitcoin).expect("bitcoin");
+        let poa_built = poa_commitment(&poa, &authorities, quorum).expect("poa");
+        let dag_built = build_dag_commitment(&schemes, &dag, 7, &authorities, quorum).expect("dag");
+        let poh_built =
+            build_poh_commitment(&schemes, &poh, [0x42; 32], 8, &authorities, quorum).expect("poh");
+        let pospace_built =
+            build_pospace_commitment(&schemes, &pospace, 0, &authorities, quorum).expect("pospace");
+        let bft_built =
+            build_bft_commitment(&bft, 45_262, 1, 0, &mut members, &[0, 1, 2]).expect("bft");
+        vec![
+            (
+                "PoW",
+                Box::new(PoWHeaderChainFinalityAdapter),
+                work.domain,
+                work_built,
+            ),
+            (
+                "Bitcoin",
+                Box::new(adapters::BitcoinSpvFinalityAdapter),
+                bitcoin.domain,
+                bitcoin_built,
+            ),
+            (
+                "PoA",
+                Box::new(adapters::PoAFinalityAdapter::default()),
+                poa.domain,
+                poa_built,
+            ),
+            (
+                "Dag",
+                Box::new(adapters::DagFinalityAdapter),
+                dag.domain,
+                dag_built,
+            ),
+            (
+                "Poh",
+                Box::new(adapters::PohFinalityAdapter),
+                poh.domain,
+                poh_built,
+            ),
+            (
+                "Pospace",
+                Box::new(adapters::PospaceFinalityAdapter),
+                pospace.domain,
+                pospace_built,
+            ),
+            (
+                "Bft",
+                Box::new(adapters::BftFinalityAdapter::default()),
+                bft.domain,
+                bft_built,
+            ),
+        ]
+    }
+
+    /// The bytes a builder makes are the bytes its adapter reads: a proof
+    /// with one bit changed anywhere does not finalize the block. The last
+    /// header of a work chain is the exception by nature: nothing is built on
+    /// it, so a changed one that still meets its target is another mined
+    /// header.
+    #[test]
+    fn no_byte_of_a_built_proof_is_loose() {
+        let mut loose = Vec::new();
+        for (kind, adapter, domain, built) in one_of_every_kind() {
+            let verdict = |proof: &FinalityProof| {
+                adapter
+                    .verify_finality(&domain, &built.commitment, proof)
+                    .ok()
+            };
+            assert_eq!(
+                verdict(&built.proof),
+                Some(FinalityStatus::Finalized),
+                "{kind}"
+            );
+            let bytes = bincode::serialize(&built.proof).expect("a proof encodes");
+            let step = bytes.len().div_ceil(600);
+            for at in (0..bytes.len()).step_by(step).chain([bytes.len() - 1]) {
+                for bit in [0x01u8, 0x80] {
+                    let mut changed = bytes.clone();
+                    changed[at] ^= bit;
+                    let Ok(proof) = crate::network::bounded_bincode::decode_bounded_bincode::<
+                        FinalityProof,
+                    >(
+                        &changed, crate::network::protocol::MAX_TX_SIZE
+                    ) else {
+                        continue;
+                    };
+                    let last_header = matches!(kind, "PoW" | "Bitcoin") && at >= bytes.len() / 2;
+                    if verdict(&proof) == Some(FinalityStatus::Finalized) && !last_header {
+                        loose.push(format!("{kind} byte {at} of {}", bytes.len()));
+                    }
+                }
+            }
+        }
+        assert!(loose.is_empty(), "{} loose: {loose:#?}", loose.len());
     }
 
     #[test]

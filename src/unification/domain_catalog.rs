@@ -11,8 +11,8 @@
 use crate::domain::types::{ConsensusKind, DomainId, Hash32};
 use crate::object_layer::family::HomeVmFamily;
 use crate::unification::{
-    build_merkle_proof, hash_domain_fields, unification_merkle_root, validate_safe_label,
-    verify_merkle_proof,
+    build_merkle_proof, build_merkle_proofs, hash_domain_fields, unification_merkle_root,
+    validate_safe_label, verify_merkle_proof,
 };
 use budlum_uel_abi::EeId;
 use serde::{Deserialize, Serialize};
@@ -23,14 +23,14 @@ pub const MAX_UNIVERSAL_DOMAINS: usize = crate::domain::registry::MAX_REGISTERED
 const _: () = assert!(MAX_UNIVERSAL_DOMAINS == crate::domain::registry::MAX_REGISTERED_DOMAINS);
 
 /// Maximum capabilities declared by a single domain record.
-pub const MAX_DOMAIN_CAPABILITIES: usize = 16;
+const MAX_DOMAIN_CAPABILITIES: usize = 16;
 
 /// The execution environment a registered domain exposes through its active
 /// object-layer charter. Derived from on-chain state, never self-declared: a
 /// domain whose charter is retired loses its execution environment in the same
 /// block, exactly like its `ObjectLayerCustody` capability.
 #[must_use]
-pub const fn execution_env_for_family(family: HomeVmFamily) -> EeId {
+pub(crate) const fn execution_env_for_family(family: HomeVmFamily) -> EeId {
     match family {
         HomeVmFamily::Evm => EeId::EVM,
         HomeVmFamily::CosmWasm => EeId::WASM,
@@ -199,9 +199,15 @@ impl UniversalDomainCatalog {
                 .domains
                 .caip2_for_domain(domain.id)
                 .or_else(|| {
+                    // A charter's reference is its operator's word and bound
+                    // to nothing. It names the domain only where it is a
+                    // CAIP-2 id nobody holds: a refused record would drop
+                    // this domain, or the one it copied, from the catalog.
                     active_charter
-                        .map(|c| c.chain_reference.trim())
-                        .filter(|r| !r.is_empty())
+                        .map(|c| c.chain_reference.as_str())
+                        .filter(|r| crate::unification::interop::ChainId::parse(r).is_ok())
+                        .filter(|r| state.settlement.domains.domain_id_by_caip2(r).is_none())
+                        .filter(|r| !catalog.by_caip2.contains_key(*r))
                 })
                 .map_or_else(
                     || format!("budlum-domain:{}:{}", domain.domain_chain_id, domain.id),
@@ -263,7 +269,6 @@ impl UniversalDomainCatalog {
                 .domains
                 .domain_id_by_caip2(intake_network)
                 .is_some()
-                || catalog.by_caip2.contains_key(intake_network)
             {
                 continue;
             }
@@ -314,7 +319,7 @@ impl UniversalDomainCatalog {
         }
 
         // 3. Rollups settling on a registered parent: output composition only
-        //    once a row has both its finality and its data availability.
+        //    once a batch has both its finality and its data availability.
         for (key, rollup) in &state.settlement.external_intake.rollup_domains {
             let mut candidate =
                 u32::from_le_bytes([key.0[0], key.0[1], key.0[2], key.0[3]]) | 0x8000_0000;
@@ -326,10 +331,7 @@ impl UniversalDomainCatalog {
                 capabilities.insert(DomainCapability::UniversalPayment);
                 capabilities.insert(DomainCapability::CrossDomainLiquidation);
             }
-            if rollup
-                .latest_row()
-                .is_some_and(|row| row.both_established())
-            {
+            if rollup.has_established_row() {
                 capabilities.insert(DomainCapability::OutputComposition);
             }
             let network = rollup.spec.rollup_network.as_str();
@@ -768,6 +770,32 @@ impl UniversalDomainCatalog {
             siblings,
         })
     }
+
+    /// The inclusion proof of every domain, in catalog order. The tree is
+    /// built once: one [`Self::prove_domain_inclusion`] per domain rebuilds
+    /// it each time, which at the registry's ceiling of 4096 domains is some
+    /// fifty million hashes for one public read.
+    #[must_use]
+    pub fn prove_all_domains(&self) -> Vec<UniversalDomainInclusionProof> {
+        let leaves: Vec<Hash32> = self
+            .domains
+            .values()
+            .map(UniversalDomainRecord::commitment_hash)
+            .collect();
+        build_merkle_proofs(b"BDLM_UNIVERSAL_CATALOG_V1", &leaves)
+            .into_iter()
+            .zip(self.domains.values())
+            .enumerate()
+            .map(
+                |(leaf_index, (siblings, record))| UniversalDomainInclusionProof {
+                    record: record.clone(),
+                    leaf_index,
+                    leaf_count: leaves.len(),
+                    siblings,
+                },
+            )
+            .collect()
+    }
 }
 
 /// Self-contained Merkle inclusion proof against [`UniversalDomainCatalog::catalog_root`].
@@ -1006,6 +1034,14 @@ mod tests {
         );
         assert_eq!(rec3.execution_env(), Some(EeId::EVM));
 
+        // A bare chain id, as the EVM family writes it, names no CAIP-2 chain.
+        // The domain stays in the catalog under its own name.
+        let charters = &mut state.settlement.object_layer.charters;
+        charters.get_mut(&77).expect("charter").chain_reference = "31337".to_string();
+        let bare = UniversalDomainCatalog::from_chain_state(&state);
+        let named = &bare.get(77).expect("domain").caip2_reference;
+        assert!(named.starts_with("budlum-domain:"), "{named}");
+
         state
             .settlement
             .object_layer
@@ -1054,5 +1090,30 @@ mod tests {
 
         // Unregistered domain yields None.
         assert!(catalog.prove_domain_inclusion(u32::MAX - 7).is_none());
+    }
+
+    /// One tree answers every domain with the proof its own call gives, for
+    /// counts on both sides of a full level, and none for an empty catalog.
+    #[test]
+    fn the_proofs_of_one_tree_are_the_proofs_of_each_domain() {
+        let full = UniversalDomainCatalog::with_canonical_ecosystems();
+        for count in 0..=full.len().min(9) {
+            let catalog = UniversalDomainCatalog {
+                by_caip2: BTreeMap::new(),
+                domains: full
+                    .domains
+                    .iter()
+                    .take(count)
+                    .map(|(id, record)| (*id, record.clone()))
+                    .collect(),
+            };
+            let root = catalog.catalog_root();
+            let all = catalog.prove_all_domains();
+            assert_eq!(all.len(), count);
+            for (proof, id) in all.iter().zip(catalog.domains.keys()) {
+                assert_eq!(Some(proof), catalog.prove_domain_inclusion(*id).as_ref());
+                assert!(proof.verify(&root), "{count} domains, domain {id}");
+            }
+        }
     }
 }

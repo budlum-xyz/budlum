@@ -70,32 +70,34 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/chain/blockchain.rs",
-        4,
-        "one slashing-report fee refund (`saturating_add(fee)` returning the \
-         exact `fee` debited at the top of the same block), one expired AI \
-         request `max_fee` refund returning the requester's escrowed fee, and \
-         two devnet-only consensus-refused test faucet helpers (`fund_devnet` \
-         and `credit_devnet`, both hard-gated on `devnet_chain_id()` and \
-         unreachable on mainnet or testnet).",
+        3,
+        "one expired AI request `max_fee` refund returning the requester's \
+         escrowed fee, and two devnet-only consensus-refused test faucet \
+         helpers (`fund_devnet` and `credit_devnet`, both hard-gated on \
+         `devnet_chain_id()` and unreachable on mainnet or testnet).",
     ),
     (
         "src/chain/genesis.rs",
-        3,
-        "three initial genesis allocation credits inside genesis construction, \
-         bounded by the genesis supply invariant before any block executes.",
+        4,
+        "four credits inside genesis construction, before any block executes: \
+         the plain allocation, the tokenomics distribution, and the validation \
+         reward pool and the canary escrow, which are both taken out of the \
+         ecosystem share first. `validate_total_issuance` checks that share \
+         covers them, so the genesis holds exactly the fixed supply.",
     ),
     (
         "src/core/account.rs",
         11,
-        "one inside `Account::set_from_total_attos`, two snapshot restores \
-         (`from_snapshot` and `from_snapshot_v2`), three unbonding/withdrawal \
+        "one inside `Account::set_from_total_attos`, the snapshot restore \
+         (`from_snapshot_v2`), three unbonding/withdrawal \
          settlements returning staked principal (`withdraw_delegation`, \
          `withdraw_role`, `withdraw_ai_operator`), one expired proof-market \
          escrow refund in epoch close, the single body line of `add_balance` \
          and the single body line of `try_add_balance`, plus the two sender/ \
          recipient `set_from_total_attos` calls in `transfer_attos_in_unit` \
          where `new_sender_total` and `new_recipient_total` conserve total \
-         attoBUD.",
+         attoBUD, plus the debit of a keyless account in \
+         `pay_from_keyless`, which only lowers a balance.",
     ),
     (
         "src/execution/coordinator/conformance.rs",
@@ -127,8 +129,8 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/execution/executor.rs",
-        15,
-        "fifteen `checked_add` transfer/escrow settlements inside transaction \
+        16,
+        "sixteen transfer/escrow settlements inside transaction \
          execution: P2P transfer receiver credit (debited from sender), BNS \
          resale seller credit (debited from buyer), NFT boost creator and \
          burn-reserve shares (carved out of booster debit), data marketplace \
@@ -140,7 +142,9 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          payouts (the deposit is part of the sender's `final_debit`, each \
          payout is a `checked_sub` from the sale escrow first), and a board \
          grant escrow deposit and release payout (the same shape over the \
-         grant's own escrow account). None creates new supply.",
+         grant's own escrow account), and the bounty of a credited canary \
+         claim (the same amount leaves the canary escrow first, at most what \
+         it holds). None creates new supply.",
     ),
     (
         "src/settlement/domains.rs",
@@ -149,12 +153,6 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          `RefundExpired` creator refund, and `WithdrawEscrow` withdrawal), \
          each paid strictly out of funds previously escrowed into \
          `state.proof_market`.",
-    ),
-    (
-        "src/sharding/mod.rs",
-        1,
-        "one shard transfer `receiver.balance = receiver.balance.checked_add(tx.amount)` \
-         immediately following `sender.balance.checked_sub(total_cost)`.",
     ),
 ];
 
@@ -169,12 +167,11 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
         1,
         "one in `apply_bridge_sweep_to_state`: the refund of an expired lock \
          to its owner, the amount the lock debited. It puts back money this \
-         ledger already took and creates no supply. The bridge mint paths use \
-         `try_mint_balance` and are not on this list.",
+         ledger already took and creates no supply.",
     ),
     (
         "src/execution/executor.rs",
-        8,
+        7,
         "two in `pay_claim_fees`: the aggregator share and the producer share \
          of the claim fees of a block. `ClaimSettlement` charges each claim \
          fee to the transaction that pays for the claim, and \
@@ -184,9 +181,7 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          supply; a sender who cannot cover its claims is not executed and \
          is charged nothing. One in `pay_agreeing_verifiers` (the requester's escrowed AI request \
          fee `max_fee`, already debited when the request opened, split across \
-         the agreeing verifiers without creating supply), one bridge unlock \
-         inside a RelayerResult (the owner's burned share is returned; the \
-         relayer's cut was already minted on target arrival), and the two \
+         the agreeing verifiers without creating supply), and the two \
          fee-split recipients of a transaction fee that was already paid - the \
          application share to the recipient and the protocol share to the \
          producer. The protocol share is split two more ways without growing: \
@@ -195,8 +190,8 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          and with a lane B lock the work share of it goes to the lock leader \
          while the producer keeps the rest - `producer_share` is the protocol \
          share less the leader share, so the two credits sum to the share. \
-         The bridge mint inside a RelayerResult is not on this list: \
-         it creates supply and goes through `try_mint_balance`.",
+         A RelayerResult moves no bridge value at all: the bridge mint and \
+         unlock live in `src/cross_domain/bridge_tx.rs`.",
     ),
     (
         "src/settlement/domains.rs",
@@ -217,7 +212,7 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/core/account.rs",
-        6,
+        7,
         "one is the release of the unbonding queue (money already committed as stake \
          and already counted against the ceiling is returned - not new supply \
          but supply changing category); one is the body of `try_mint_balance` itself, \
@@ -237,26 +232,32 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          of the same owner's balance, capped at what the pool-deposit escrow \
          actually holds, and that escrow counts in `total_bud_committed` the \
          whole time it is held - an occupancy deposit coming home, not new \
-         supply.",
+         supply. The seventh is `pay_from_keyless`: the epoch step pays \
+         out a sale, a listing bond or a custody reward, and the same call \
+         takes the same amount out of the sale escrow or the custody \
+         endowment account, which has to hold it.",
     ),
     (
         "src/cross_domain/bridge_tx.rs",
-        2,
-        "the verified-burn unlock returns the owner the burned amount the lock \
-         debited from the owner less the relayer fee the mint paid out of the \
-         arriving asset, and the relay unlock of a burned bridge transfer \
-         returns the owner share recorded on burn (the relayer cut was \
-         already paid at mint).",
+        3,
+        "two in `mint_from_verified_event`: the recipient's share and the \
+         relayer's fee are the amount the lock debited from its owner, split \
+         by `split_bridge_fee`; one in `unlock_from_verified_event`: the owner \
+         gets the units the burn debited from their holder. The bridge row \
+         holds the units in between, and `held_units` counts them in \
+         `total_bud_committed` the whole time.",
     ),
     (
         "src/tokenomics/reward_pool.rs",
-        2,
+        3,
         "one in `pay_epoch`: the epoch payout moves the pool account's own \
          pre-funded balance to the validators, capped by what the pool holds - \
          recorded value changing hands, and nothing is minted. One in \
          `pay_work_lane_share`: the work lane's cut is carved out of those same \
          validator payouts before they are paid, and what it pays is added to \
-         the `paid` total that `pay_epoch` debits from the pool account.",
+         the `paid` total that `pay_epoch` debits from the pool account. One \
+         in `pay_epoch` for the delegators' shares when the table of \
+         unclaimed rewards is full: the same shares, added to the same `paid`.",
     ),
     (
         "src/settlement/binding_proof.rs",

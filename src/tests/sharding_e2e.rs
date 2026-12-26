@@ -2,14 +2,14 @@
 //!
 //! The commitment path: a sharded chain produces blocks that carry
 //! `shards_root`, a validator replaying the block recomputes the commitment
-//! from state and rejects any block that commits to something else, and a
-//! cross-shard transfer moves value between two shards in one atomic state
-//! transition whose effect is visible in both shard roots.
+//! from state and rejects any block that commits to something else, and an
+//! ordinary transfer between accounts of two shards moves both shard roots.
 
 use crate::chain::blockchain::Blockchain;
 use crate::consensus::pow::PoWEngine;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType};
+use crate::execution::executor::Executor;
 use crate::sharding::{self, ShardingConfig};
 use std::sync::Arc;
 
@@ -111,7 +111,7 @@ fn validator_rejects_a_missing_commitment_after_activation() {
 }
 
 #[test]
-fn cross_shard_transfer_is_visible_in_both_shard_roots() {
+fn a_transfer_between_shards_moves_both_shard_roots() {
     let mut bc = sharded_chain();
     bc.state.add_balance(&addr(0x01), 1_000); // shard 1
     bc.state.add_balance(&addr(0x02), 0); // shard 2
@@ -131,9 +131,9 @@ fn cross_shard_transfer_is_visible_in_both_shard_roots() {
         45262,
         TransactionType::Transfer,
     );
-    assert!(sharding::is_cross_shard(&tx, 4));
-    sharding::apply_cross_shard_transfer(&mut bc.state, &tx, 4)
-        .expect("atomic cross-shard transfer applies");
+    assert_eq!(sharding::shard_of(&tx.from, 4), sharding::ShardId(1));
+    assert_eq!(sharding::shard_of(&tx.to, 4), sharding::ShardId(2));
+    Executor::apply_transaction(&mut bc.state, &tx).expect("a transfer applies");
 
     let after_shard1 = sharding::shard_state_root(&bc.state, sharding::ShardId(1), 4);
     let after_shard2 = sharding::shard_state_root(&bc.state, sharding::ShardId(2), 4);

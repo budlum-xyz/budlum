@@ -332,11 +332,8 @@ fn proposal_sign_bytes(network: &str, batch_digest: &Hash32) -> Hash32 {
 
 /// Compute canonical preconfirmation-certificate signing digest for
 /// `(network, epoch, l1_slot, l2_sequence, batch_digest)`.
-///
-/// WIRING: shared between [`BasedPreconfAdapter`] and
-/// [`verify_based_preconf_equivocation`].
 #[must_use]
-pub fn preconf_cert_sign_bytes(
+pub(crate) fn preconf_cert_sign_bytes(
     network: &str,
     epoch: u64,
     l1_slot: u64,
@@ -386,12 +383,12 @@ fn l1_settle_sign_bytes(
 
 #[must_use]
 const fn has_bft_supermajority(signed: u128, total: u128) -> bool {
-    total > 0 && signed.saturating_mul(3) > total.saturating_mul(2)
+    crate::consensus::quorum_math::has_strict_two_thirds(signed, total)
 }
 
 #[must_use]
 const fn min_supermajority_weight(total: u128) -> u128 {
-    (total.saturating_mul(2) / 3).saturating_add(1)
+    crate::consensus::quorum_math::strict_two_thirds_threshold(total)
 }
 
 #[must_use]
@@ -1138,7 +1135,7 @@ impl ExternalFinalityAdapter for BasedPreconfAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::admit;
@@ -1319,7 +1316,7 @@ mod tests {
 
         // 2. A committee that pins a post-quantum key names the retired
         //    co-signature profile, so it attests nothing.
-        let mut retired = pinned.clone();
+        let mut retired = pinned;
         retired.members[0].pq_pubkey = vec![0x42; 2_592];
         ev.payload = encode_based_evidence(&bundle).unwrap();
         assert!(matches!(
@@ -1573,5 +1570,19 @@ mod tests {
             verify_based_preconf_equivocation(net, &pinned, &proof),
             Err(AdapterError::Crypto { .. })
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (pinned, _, _, golden) = build_fixture("taiko-based-1", [0xBB; 32]);
+        let policy = VerificationPolicy::strict(1_510);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::BasedPreconf {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

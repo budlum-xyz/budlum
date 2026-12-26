@@ -11,37 +11,23 @@
 //! The decision: BNS resolution is settled **with a state proof**, and an
 //! answer without one does not count as verified.
 //!
-//! # What can actually be proven today, stated plainly
+//! # What can be proven
 //!
-//! `AccountState::calculate_state_root` (`src/core/account.rs:1966`) folds the
-//! BNS registry into the state root like this:
+//! `BnsRegistry::root()` (`src/bns/registry.rs`) is the hash of a digest over
+//! the registry's settings and the root of a sparse Merkle tree over the
+//! names, and the state root covers it under the `bns_v1` tag. So one name is
+//! provable without the registry:
 //!
-//! ```text
-//! if !self.bns_registry.is_empty() {
-//!     final_hasher.update(b"bns_v1");
-//!     final_hasher.update(self.bns_registry.root());
-//! }
-//! ```
-//!
-//! and `BnsRegistry::root()` (`src/bns/registry.rs:299`) writes **the whole
-//! registry into a single SHA-256 stream**. So there is **no structure** on
-//! chain today that can produce a proof for one name: verifying the `bns_v1`
-//! root requires holding the entire registry.
-//!
-//! That has three consequences, and all three are written down:
-//!
-//! 1. [`BnsInclusionProof::Registry`] - verification against the whole
-//!    registry. Correct, but it does not scale; it works for a small registry
-//!    and not for a hundred thousand names.
-//! 2. [`BnsInclusionProof::PerName`] - a Merkle proof per name. The chain does
-//!    **not produce this today**; `BnsRegistry::root()` would have to become a
-//!    Merkle tree, and that is a **consensus surface change**, not a decision
-//!    this browser gets to make on its own.
+//! 1. [`BnsInclusionProof::PerName`] - the path of the name in that tree. It
+//!    is the only proof the chain serves (`bud_bnsGetProof`), and the only
+//!    one that can reach [`Strength::Verified`] against a real `bns_v1` root.
+//! 2. [`BnsInclusionProof::Registry`] - a list of rows, hashed under a tag of
+//!    its own. No chain root is that hash, so against one it stays a claim.
 //! 3. With no proof the verdict is [`Strength::RpcClaimOnly`]. Quietly saying
 //!    `Verified` would be selling a guarantee that does not exist.
 //!
-//! This is the most important sentence in the file: **BNS resolution is not
-//! provable today, and the browser does not hide that.**
+//! The root itself is worth what the caller's header is worth: this module
+//! takes it as given.
 
 use crate::content_id::ContentId;
 use crate::evidence::{Claim, Evidence, Strength};
@@ -97,17 +83,14 @@ pub fn content_binding(name: &str, owner: [u8; 32], content: &NameContent) -> [u
 /// Proof that a resolution belongs to the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BnsInclusionProof {
-    /// The whole registry. What `BnsRegistry::root()` produces today is
-    /// computed from this stream, so verifying means re-hashing the entire
-    /// registry.
+    /// A list of registry rows. No chain root commits to this form.
     Registry {
         /// `base_cost`, the first field that goes into the root.
         base_cost: u64,
         /// The `(name, owner, expires_at, content_id)` tuple, in `BTreeMap`
-        /// order. The on-chain `root()` writes more fields than this; this
-        /// version carries only the fields the browser reads, and **therefore
-        /// cannot produce the full root**. The `verify` below reports that as
-        /// a shortfall, not as a success.
+        /// order: only the fields the browser reads. The rows cannot
+        /// reproduce the on-chain root, and [`evaluate`] reports that as a
+        /// shortfall, not as a success.
         entries: Vec<RegistryEntry>,
     },
     /// A per-name path in the sparse name tree behind `BnsRegistry::root()`
@@ -268,21 +251,18 @@ fn evaluate_registry_claim(
         Claim::new(
             "bns-resolution",
             Strength::Verified,
-            "the registry reproduced the bns_v1 root, and the record is in it",
+            "the presented rows reproduced the given root, and the record is in them",
         )
     } else {
-        // This is the expected case: this version does not carry all of
-        // `root()`'s fields. What is wrong is the proof format, not the
-        // registry.
+        // The expected case: the chain commits to a tree of the names, not
+        // to a list of rows.
         Claim::new(
             "bns-resolution",
             Strength::RpcClaimOnly,
             "the presented registry did not reproduce the bns_v1 root. On its own \
-             that is not a sign of lying: BnsRegistry::root() also writes the \
-             resolver, address, consensus_domain_id, storage_root, \
-             storage_domain_id, storage_root_height and subdomains fields, and \
-             this proof format does not carry them. The proof format is \
-             incomplete, so the answer is not verified",
+             that is not a sign of lying: the chain commits to a Merkle tree of \
+             the names and not to a list of rows, so only a per-name proof can \
+             verify the answer",
         )
     }
 }
@@ -426,16 +406,15 @@ fn bns_registry_root_from_parts(meta_digest: [u8; 32], names_merkle_root: [u8; 3
     hasher.finalize().into()
 }
 
-/// A **partial** reproduction of legacy stream roots (`BnsInclusionProof::Registry`).
+/// The root of a presented list of rows (`BnsInclusionProof::Registry`).
 ///
-/// Deliberately incomplete, and its name says so. The full root also covers
-/// six fields the browser never reads, plus subdomain names; carrying those
-/// here would mean a browser downloading an entire registry. This function's
-/// job is to make it **measurable** why the proof format is not enough.
+/// It has a tag of its own. Sharing the tag of the on-chain root, a list whose
+/// bytes read as the two digests that root covers would have been a second
+/// preimage of it.
 #[must_use]
 pub fn partial_registry_root(base_cost: u64, entries: &[RegistryEntry]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"BDLM_BNS_REGISTRY_V3");
+    hasher.update(b"BDLM_EXPLORER_BNS_ROWS_V1");
     hasher.update(base_cost.to_le_bytes());
     hasher.update((entries.len() as u64).to_le_bytes());
     for e in entries {
@@ -443,8 +422,6 @@ pub fn partial_registry_root(base_cost: u64, entries: &[RegistryEntry]) -> [u8; 
         hasher.update(e.name.as_bytes());
         hasher.update(e.owner);
         hasher.update(e.expires_at.to_le_bytes());
-        // The on-chain `root()` writes the resolver/address/domain/storage fields
-        // here. They are not written here, which is why this root does not hold.
         match e.content_id {
             Some(cid) => {
                 hasher.update([1u8]);
@@ -586,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn a_registry_that_does_not_reproduce_the_root_explains_which_fields_are_missing() {
+    fn a_row_list_that_does_not_reproduce_the_root_names_the_proof_that_would() {
         let entries = vec![RegistryEntry {
             name: String::from("ayaz.bud"),
             owner: [1u8; 32],
@@ -600,7 +577,7 @@ mod tests {
         };
         let e = evaluate(&resolved(), &proof, Some([0xFFu8; 32]), 0);
         assert_eq!(e.weakest(), Strength::RpcClaimOnly);
-        assert!(e.badge().contains("storage_root_height"), "{}", e.badge());
+        assert!(e.badge().contains("per-name proof"), "{}", e.badge());
     }
 
     #[test]

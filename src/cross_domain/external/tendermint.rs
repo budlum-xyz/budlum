@@ -1,4 +1,4 @@
-//! Tendermint and CometBFT commit finality: the adapter for the family whose
+//! Tendermint and `CometBFT` commit finality: the adapter for the family whose
 //! finality is a signed commit.
 //!
 //! WIRING: standalone ICS-07 bisection header-skip verifier lands
@@ -21,7 +21,7 @@
 //!    set* binds to the signing address, and it checks that binding itself
 //!    (`address = SHA256(public_key)[..20]`).
 //! 3. It sums the voting power of the distinct signers and requires at least
-//!    `2 * total / 3 + 1`, the threshold CometBFT itself uses.
+//!    `2 * total / 3 + 1`, the threshold `CometBFT` itself uses.
 //! 4. It refuses duplicate signers, signers outside the set, a zero or
 //!    mismatched chain id, a mismatched declared height or state root, and
 //!    anything it cannot decode in full.
@@ -35,7 +35,7 @@
 //! Sign bytes are `protoio.MarshalDelimited(CanonicalVote)`: the length of the
 //! message as a varint, then the message itself. Two details decide whether a
 //! real mainnet commit verifies at all, and both were confirmed against
-//! CometBFT's `proto/tendermint/types/canonical.proto` and against live
+//! `CometBFT`'s `proto/tendermint/types/canonical.proto` and against live
 //! `noble-1` and `cosmoshub-4` commits:
 //!
 //! - `CanonicalBlockID.part_set_header` carries the **part-set hash**, not only
@@ -55,7 +55,7 @@
 //! reporting an unauthenticated number with a signature's authority.
 //!
 //! So the header travels with the evidence and is rehashed here, with
-//! CometBFT's own rule (`types/block.go`, `Header.Hash()`): a Merkle tree over
+//! `CometBFT`'s own rule (`types/block.go`, `Header.Hash()`): a Merkle tree over
 //! fourteen leaves, each leaf being the protobuf encoding of a wrapper -
 //! `StringValue` for the chain id, `Int64Value` for the height, `BytesValue`
 //! for each hash and the proposer address - with the version, the timestamp and
@@ -79,8 +79,8 @@
 //!   one.
 //! - No post-quantum half. The backing is Ed25519 only, so
 //!   [`TendermintFinalityAdapter::is_classical_only_quorum`] is `true` and the
-//!   settlement layer's mainnet gate
-//!   (`refuse_classical_only_quorum_on_mainnet`) applies to a Budlum quorum
+//!   settlement layer's public-network gate
+//!   (`refuse_classical_only_quorum_on_public_networks`) applies to a Budlum quorum
 //!   built on it. That is stated here so it cannot be discovered later.
 //!
 //! # WIRING
@@ -127,10 +127,10 @@ pub const REQUIRED_DEPTH: u64 = 1;
 
 /// A bound on the validator set size, so a payload cannot make the verifier
 /// iterate an unbounded list.
-pub const MAX_VALIDATORS: usize = 10_000;
+const MAX_VALIDATORS: usize = 10_000;
 
 /// A bound on the number of commit signatures, for the same reason.
-pub const MAX_SIGNATURES: usize = 10_000;
+const MAX_SIGNATURES: usize = 10_000;
 
 /// Ed25519 public keys are 32 bytes on the wire, signatures 64.
 pub const PUBLIC_KEY_LEN: usize = 32;
@@ -138,7 +138,7 @@ pub const SIGNATURE_LEN: usize = 64;
 
 /// Tendermint validator addresses are the first 20 bytes of
 /// `SHA256(public_key)`.
-pub const ADDRESS_LEN: usize = 20;
+pub(crate) const ADDRESS_LEN: usize = 20;
 
 /// `SignedMsgType.SIGNED_MSG_TYPE_PRECOMMIT`, the only vote type a commit
 /// carries.
@@ -148,7 +148,7 @@ const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
 /// Maximum future skew accepted between a commit's timestamp and `policy.now`
 /// when freshness enforcement (`policy.max_age != 0`) is active (2 hours).
-const MAX_FUTURE_SECONDS: u64 = 7_200;
+pub(crate) const MAX_FUTURE_SECONDS: u64 = 7_200;
 
 /// Maximum divergence allowed between the envelope's `commit_time` and the
 /// voting-power-weighted median of the verified precommit vote timestamps.
@@ -162,7 +162,7 @@ pub struct PinnedTendermintAnchor {
     pub validator_set_hash: [u8; 32],
 }
 
-/// CometBFT's `ValidatorSet.Hash()`, recomputed from the set.
+/// `CometBFT`'s `ValidatorSet.Hash()`, recomputed from the set.
 ///
 /// The rule, from `types/validator_set.go`, `types/validator.go` and
 /// `crypto/merkle`: each validator is a `SimpleValidator{pub_key,
@@ -582,24 +582,9 @@ impl TendermintCommitEvidence {
                 self.commit_time_nanos
             )));
         }
-        let set_hash = validator_set_hash(&self.validators);
-        if set_hash != self.validators_hash {
-            return Err(rule(format!(
-                "the supplied validator set hashes to {} but the header's validator-set root is {}",
-                hex::encode(set_hash),
-                hex::encode(self.validators_hash)
-            )));
-        }
-        // The set must be the one the header commits to. Deliberately checked
-        // after the per-entry rules: an entry whose address is not its key, or a
-        // doubled entry, is a more precise diagnosis than "the root disagrees",
-        // and both are the same bug seen from two angles.
-        if self.commit_time_nanos >= NANOS_PER_SECOND {
-            return Err(rule(format!(
-                "commit_time carries {} nanoseconds, which is not a timestamp",
-                self.commit_time_nanos
-            )));
-        }
+        // Hashed once: the block above used to be pasted twice, so every
+        // commit hashed a set of up to `MAX_VALIDATORS` entries a second time
+        // before a single signature was read.
         let set_hash = validator_set_hash(&self.validators);
         if set_hash != self.validators_hash {
             return Err(rule(format!(
@@ -635,7 +620,7 @@ impl TendermintCommitEvidence {
 
     /// Total voting power of the supplied set.
     #[must_use]
-    pub fn total_voting_power(&self) -> u128 {
+    fn total_voting_power(&self) -> u128 {
         self.validators
             .iter()
             .map(|v| u128::from(v.voting_power))
@@ -643,7 +628,7 @@ impl TendermintCommitEvidence {
     }
 
     /// The quorum this commit must reach: `2 * total / 3 + 1`, the same
-    /// threshold CometBFT uses. Integer arithmetic, no float, no rounding
+    /// threshold `CometBFT` uses. Integer arithmetic, no float, no rounding
     /// direction to get wrong.
     #[must_use]
     pub fn quorum_threshold(&self) -> u128 {
@@ -652,7 +637,7 @@ impl TendermintCommitEvidence {
 
     /// The block hash implied by the header fields, `Header.Hash()`.
     ///
-    /// Fourteen leaves, RFC-6962, exactly as CometBFT builds it. Equal to the
+    /// Fourteen leaves, RFC-6962, exactly as `CometBFT` builds it. Equal to the
     /// commit's `block_hash` means the header in this payload is the header the
     /// validators signed - which is what makes `app_hash` and `validators_hash`
     /// attestable at all.
@@ -695,7 +680,7 @@ impl TendermintCommitEvidence {
     /// The canonical vote bytes for one signature: exactly what the validator
     /// signed, re-encoded from the header fields.
     #[must_use]
-    pub fn canonical_vote_bytes(&self, signature: &TendermintSignature) -> Vec<u8> {
+    pub(crate) fn canonical_vote_bytes(&self, signature: &TendermintSignature) -> Vec<u8> {
         vote_sign_bytes(
             &self.chain_id,
             self.height,
@@ -711,7 +696,7 @@ impl TendermintCommitEvidence {
 /// `2 * total / 3 + 1`, in integer arithmetic.
 #[must_use]
 pub const fn quorum_threshold(total_voting_power: u128) -> u128 {
-    total_voting_power * 2 / 3 + 1
+    crate::consensus::quorum_math::strict_two_thirds_threshold(total_voting_power)
 }
 
 /// `SHA256(public_key)[..20]`, the Tendermint validator address derivation.
@@ -720,7 +705,7 @@ pub const fn quorum_threshold(total_voting_power: u128) -> u128 {
 /// tokenomics allocation helper: the dead-API gate counts names rather than
 /// paths, and two same-named functions hide whichever of them is dead.
 #[must_use]
-pub fn validator_address_of(public_key: &[u8; PUBLIC_KEY_LEN]) -> [u8; ADDRESS_LEN] {
+pub(crate) fn validator_address_of(public_key: &[u8; PUBLIC_KEY_LEN]) -> [u8; ADDRESS_LEN] {
     let digest = Sha256::digest(public_key);
     let mut address = [0u8; ADDRESS_LEN];
     for (dst, src) in address.iter_mut().zip(digest.iter()) {
@@ -732,11 +717,11 @@ pub fn validator_address_of(public_key: &[u8; PUBLIC_KEY_LEN]) -> [u8; ADDRESS_L
 /// Maximum RFC-6962 Merkle branch depth accepted for `CometBFT` header proofs.
 const MAX_RFC6962_DEPTH: usize = 32;
 /// `CometBFT` `Header` field index of `next_validators_hash` (0-based across 14 fields).
-pub const COMETBFT_HEADER_NEXT_VALIDATORS_INDEX: usize = 8;
+pub(crate) const COMETBFT_HEADER_NEXT_VALIDATORS_INDEX: usize = 8;
 /// `CometBFT` `Header` field index of `app_hash` (0-based across 14 fields).
-pub const COMETBFT_HEADER_APP_HASH_INDEX: usize = 10;
+pub(crate) const COMETBFT_HEADER_APP_HASH_INDEX: usize = 10;
 /// Total canonical leaf count of a `CometBFT` `Header` RFC-6962 Merkle tree.
-pub const COMETBFT_HEADER_TOTAL_LEAVES: usize = 14;
+const COMETBFT_HEADER_TOTAL_LEAVES: usize = 14;
 
 /// RFC-6962 binary Merkle inclusion proof used by `CometBFT` `Header.Hash()` and IBC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -771,7 +756,7 @@ fn rfc6962_inner_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Largest power of two strictly less than `n` (for `n >= 2`), matching
-/// CometBFT `crypto/merkle::getSplitPoint`.
+/// `CometBFT` `crypto/merkle::getSplitPoint`.
 const fn rfc6962_split_point(n: usize) -> usize {
     let bitlen = (usize::BITS - n.leading_zeros()) as usize;
     let k = 1usize << (bitlen - 1);
@@ -809,13 +794,8 @@ fn rfc6962_root_from_aunts(
 ///
 /// Proves `CometBFT` header fields (such as `AppHash` or `NextValidatorsHash`)
 /// inside the validator-signed `block_hash`.
-/// WIRING: Tendermint/IBC header-field verification consumed by [`verify_skipping_commit`].
 #[must_use]
-pub fn verify_rfc6962_inclusion(
-    leaf: &[u8],
-    proof: &Rfc6962Proof,
-    expected_root: &[u8; 32],
-) -> bool {
+fn verify_rfc6962_inclusion(leaf: &[u8], proof: &Rfc6962Proof, expected_root: &[u8; 32]) -> bool {
     if *expected_root == [0u8; 32] {
         return false;
     }
@@ -853,9 +833,8 @@ const MAX_STORED_CONSENSUS_STATES: usize = 256;
 /// Forward is unbounded at the raw anchor floor (while ICS-07 light-client and
 /// era-pinned transitions additionally enforce strict forward drift bounds via
 /// `height_within_forward_drift`); backward is bounded by [`MAX_HEIGHT_DRIFT`].
-/// WIRING: pinned-era drift guard consumed by [`TendermintFinalityAdapter::verify`] and intake callers.
 #[must_use]
-pub const fn height_within_pinned_era(pinned_height: u64, height: u64) -> bool {
+pub(crate) const fn height_within_pinned_era(pinned_height: u64, height: u64) -> bool {
     height.saturating_add(MAX_HEIGHT_DRIFT) >= pinned_height
 }
 
@@ -1204,7 +1183,9 @@ fn verify_skipping_commit_bounded(
         false
     };
 
-    if !is_committed_adjacent && checked.trusted_overlap.saturating_mul(3) <= trusted_total {
+    if !is_committed_adjacent
+        && !crate::consensus::quorum_math::exceeds_one_third(checked.trusted_overlap, trusted_total)
+    {
         return Err(rule(format!(
             "skipping trust level failed: trusted overlap {}/{trusted_total} does not exceed 1/3",
             checked.trusted_overlap
@@ -1375,7 +1356,9 @@ fn check_trust_for_misbehaviour(
             checked.set_hash.as_slice(),
             trusted.next_validators_hash.as_slice(),
         ));
-    if !is_committed_adjacent && checked.trusted_overlap.saturating_mul(3) <= trusted_total {
+    if !is_committed_adjacent
+        && !crate::consensus::quorum_math::exceeds_one_third(checked.trusted_overlap, trusted_total)
+    {
         return Err(rule(
             "misbehaviour header lacks > 1/3 trusted voting-power backing",
         ));
@@ -1426,6 +1409,53 @@ fn misbehaviour_evidence_id(
         hasher.update(v.voting_power.to_le_bytes());
     }
     hasher.finalize().into()
+}
+
+/// What a pinned validator set lets a caller claim about misbehaviour. The
+/// pin names a chain and a set, no header: the height, the time and the next
+/// set in `trusted` are the caller's word. So the next set is dropped, which
+/// leaves both headers to be backed by more than a third of the pinned set,
+/// and a claim that rests on it alone is refused.
+///
+/// The caller compares the chain id and the set in `trusted` with its pin.
+///
+/// # Errors
+///
+/// Refuses a single-header claim, and headers from before the trusted time or
+/// from outside the trusting window.
+pub(crate) fn trust_from_pin(
+    trusted: &TrustedTendermintState,
+    params: &TendermintLightParams,
+    evidence: &TendermintMisbehaviour,
+    now_secs: u64,
+) -> Result<TrustedTendermintState, AdapterError> {
+    let Some(header_2) = evidence.header_2.as_ref() else {
+        return Err(rule(
+            "a single-header Tendermint lunatic claim needs an authenticated parent commit: \
+             supply two conflicting commits",
+        ));
+    };
+    let trusting = trusted
+        .trusting_period_secs
+        .min(params.trusting_period_secs)
+        .min(crate::cross_domain::external::IntakeState::MAX_TENDERMINT_TRUSTING_PERIOD_SECS);
+    if trusting == 0 {
+        return Err(rule("Tendermint trusting period must be positive"));
+    }
+    let earliest = evidence.header_1.commit_time.min(header_2.commit_time);
+    if trusted.time_secs > earliest {
+        return Err(rule(
+            "trusted Tendermint state cannot postdate the misbehaviour it judges",
+        ));
+    }
+    if now_secs.saturating_sub(earliest) >= trusting {
+        return Err(rule(
+            "Tendermint misbehaviour is older than the trusting window",
+        ));
+    }
+    let mut pinned = trusted.clone();
+    pinned.next_validators_hash = [0u8; 32];
+    Ok(pinned)
 }
 
 /// Verify an IBC ICS-07 [`TendermintMisbehaviour`] proof against an unexpired
@@ -1503,7 +1533,7 @@ pub fn verify_tendermint_misbehaviour(
                 "header matches trusted next_validators_hash and is not lunatic",
             ));
         }
-        if c1.trusted_overlap.saturating_mul(3) <= trusted_total {
+        if !crate::consensus::quorum_math::exceeds_one_third(c1.trusted_overlap, trusted_total) {
             return Err(rule(
                 "lunatic header lacks > 1/3 trusted voting-power signatures",
             ));
@@ -1563,7 +1593,12 @@ pub fn verify_tendermint_misbehaviour(
             ));
         }
         TendermintMisbehaviourKind::DoubleSignEquivocation
-    } else if low_h.commit_time >= high_h.commit_time || low_c.median_ts >= high_c.median_ts {
+    } else if (low_h.commit_time, low_h.commit_time_nanos)
+        >= (high_h.commit_time, high_h.commit_time_nanos)
+    {
+        // The signed header times, to the nanosecond. Blocks of an honest
+        // chain may share a second, and the median of the votes depends on
+        // which signatures the submitter leaves out.
         TendermintMisbehaviourKind::BftTimeViolation
     } else {
         return Err(rule(
@@ -1722,10 +1757,8 @@ impl TendermintLightClient {
     }
 
     /// Return the current latest trusted light-client state.
-    ///
-    /// Convenience: kept for the CLI and relayer bisection planners.
-    #[must_use]
-    pub const fn latest_trusted(&self) -> &TrustedTendermintState {
+    #[cfg(test)]
+    pub(crate) const fn latest_trusted(&self) -> &TrustedTendermintState {
         &self.latest_trusted
     }
 
@@ -1867,7 +1900,7 @@ fn put_bytes(out: &mut Vec<u8>, field: u8, body: &[u8]) {
 
 /// The sign bytes of one precommit: `MarshalDelimited(CanonicalVote)`.
 ///
-/// Field numbers and types follow CometBFT's
+/// Field numbers and types follow `CometBFT`'s
 /// `proto/tendermint/types/canonical.proto`:
 ///
 /// ```text
@@ -2020,8 +2053,8 @@ impl TendermintFinalityAdapter {
     /// The backing is Ed25519 only: no post-quantum half yet.
     ///
     /// Returned as a method rather than left implicit because the settlement
-    /// layer refuses a classical-only quorum on mainnet
-    /// (`settlement::domains::refuse_classical_only_quorum_on_mainnet`), and a
+    /// layer refuses a classical-only quorum on mainnet and testnet
+    /// (`settlement::domains::refuse_classical_only_quorum_on_public_networks`), and a
     /// caller building a Budlum quorum out of this attestation has to know
     /// that gate applies to them.
     #[must_use]
@@ -2515,10 +2548,10 @@ impl ExternalFinalityAdapter for TendermintFinalityAdapter {
 
 /// Whether a Tendermint commit's backing is slashable on the target chain.
 /// It is: equivocation at one height is provable from two signed commits.
-pub const BACKING_SLASHABLE: bool = true;
+const BACKING_SLASHABLE: bool = true;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
 
@@ -2546,7 +2579,7 @@ mod tests {
     use crate::crypto::primitives::KeyPair;
 
     /// A real `noble-1` commit at height 64239414, captured from a public
-    /// CometBFT RPC (`/commit` and `/validators?height=64239414`) and reduced
+    /// `CometBFT` RPC (`/commit` and `/validators?height=64239414`) and reduced
     /// to the fields this adapter reads. The validator addresses are the
     /// `SHA256(public_key)[..20]` of the keys in the same capture, and all
     /// five signatures in it verify against those keys under the canonical
@@ -2851,7 +2884,7 @@ mod tests {
     /// adversarial ones: a hundred validators rather than seven, a chain id of a
     /// different length, and sub-second timestamps that are not the noble one.
     /// An encoder that happened to fit the first chain would not fit these, and
-    /// an encoder that fits all three is the encoder CometBFT has.
+    /// an encoder that fits all three is the encoder `CometBFT` has.
     const KNOWN_HEADERS: &[KnownHeader] = &[
         KnownHeader {
             chain_id: "cosmoshub-4",
@@ -3145,11 +3178,11 @@ mod tests {
 
         let commit = noble_commit();
         let golden = evidence_for(&adapter(), &commit);
-        let admitted = adapter().with_golden(golden.clone());
+        let admitted = adapter().with_golden(golden);
         assert_eq!(unpinned_size(&admitted), Some(7));
 
         // A sample from another chain does not get to describe this one.
-        let mut other_chain = commit.clone();
+        let mut other_chain = commit;
         other_chain.chain_id = "osmosis-1".to_string();
         other_chain.block_hash = other_chain.header_hash();
         let foreign = adapter().with_golden(evidence_for(&adapter(), &other_chain));
@@ -3592,7 +3625,7 @@ mod tests {
         let adapter = adapter();
         let commit = noble_commit();
         let golden = evidence_for(&adapter, &commit);
-        let adapter = adapter.with_golden(golden.clone());
+        let adapter = adapter.with_golden(golden);
         let report = admit(&adapter, &policy());
         assert!(report.golden_verified, "golden refused: {report:?}");
         assert_eq!(report.evidence_version, EVIDENCE_VERSION);
@@ -3729,7 +3762,7 @@ mod tests {
         let sig_len = commit.signatures[0].signature.len();
         let end = len_at + 8 + sig_len;
         let second = first_at + (ADDRESS_LEN + 8 + 4 + 8 + sig_len);
-        let mut corrupted = untouched.clone();
+        let mut corrupted = untouched;
         corrupted.payload[second..second + (end - first_at)]
             .copy_from_slice(&payload[first_at..end]);
         let error = adapter
@@ -4054,7 +4087,7 @@ mod tests {
         let decoded = decode_external_evidence(&proof).expect("carrier round trips");
         assert_eq!(decoded, evidence);
         let bridge = crate::cross_domain::external::ExternalDomainFinalityBridge::new(
-            Box::new(adapter.clone()),
+            Box::new(adapter),
             policy(),
         );
         assert_eq!(
@@ -4067,7 +4100,7 @@ mod tests {
         // A forged signature must not finalize: the bridge reads the same
         // adapter, so the crypto refusal surfaces as an error rather than a
         // commitment anchored on a signature nobody made.
-        let mut forged = evidence.clone();
+        let mut forged = evidence;
         let offsets = commit.field_offsets();
         if let Some(at) = offsets.first_signature_len_at {
             let start = at + 8;
@@ -4717,6 +4750,46 @@ mod tests {
         assert_eq!(tv.kind, TendermintMisbehaviourKind::BftTimeViolation);
         assert_eq!(tv.culprits.len(), 2);
 
+        // Two blocks inside one second are an honest chain, whatever votes the
+        // submitter picks to carry.
+        let fast = |height: u64, nanos: u32, signers: &[usize]| {
+            let mut c = build_signed_tm_commit(
+                chain_id,
+                height,
+                1_780_000_900,
+                [0xC3; 32],
+                set_hash,
+                &set,
+                signers,
+            );
+            c.commit_time_nanos = nanos;
+            c.block_hash = c.header_hash();
+            for (index, late) in signers.iter().zip([3i64, 3, 0]) {
+                let at = c
+                    .signatures
+                    .iter()
+                    .position(|s| s.address == vals[*index].address)
+                    .expect("signed");
+                c.signatures[at].timestamp_seconds += late;
+                let bytes = c.canonical_vote_bytes(&c.signatures[at]);
+                c.signatures[at].signature = keys[*index].sign(&bytes).to_vec();
+            }
+            c
+        };
+        let honest = verify_tendermint_misbehaviour(
+            &trusted,
+            &params,
+            &TendermintMisbehaviour {
+                header_1: fast(530, 100, &[0, 1, 2]),
+                header_2: Some(fast(531, 400_000_100, &[3, 2, 1])),
+            },
+            1_780_001_000,
+        );
+        assert!(
+            matches!(honest, Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("respect BFT time")),
+            "{honest:?}"
+        );
+
         // 3. Lunatic header at `trusted.height + 1 = 501`: [0, 1] (>1/3 trusted)
         //    collude with attacker key[4] to sign a validator set contradicting `trusted.next_validators_hash`.
         let lunatic_set: Vec<(&KeyPair, u64)> =
@@ -4809,5 +4882,21 @@ mod tests {
             &golden,
             commit.last_block_hash,
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let commit = noble_commit();
+        let golden = evidence_for(&adapter(), &commit);
+        let policy = policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::TendermintCommit {
+                network: golden.network.clone(),
+                chain_id: commit.chain_id.clone(),
+                validator_set_hash: Some(validator_set_hash(&commit.validators)),
+            },
+            policy,
+            golden,
+        }
     }
 }

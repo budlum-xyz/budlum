@@ -19,13 +19,13 @@ use tracing::debug;
 /// See `Network::chain_id` for why the three ids moved.
 pub const DEFAULT_CHAIN_ID: u64 = 45262;
 /// Version tags carried by transaction wire data. V4 (Ed25519) remains a
-/// dev/test compatibility format and V9 is the account-policy form. Legacy V5
+/// dev/test compatibility format and V10 is the account-policy form. Legacy V5
 /// raw ML-DSA-87 and V6 standalone multisig tags remain identifiable but are
-/// rejected by admission: ML-DSA-87 is permitted only inside AuthPolicy.
+/// rejected by admission: ML-DSA-87 is permitted only inside `AuthPolicy`.
 ///
 /// There is no downgrade between active forms: a V4 signature verifies only
-/// against `from` read as an Ed25519 public key, while V9 binds all three
-/// account-policy domains and the device leaf.
+/// against `from` read as an Ed25519 public key, while V10 is checked against
+/// the sender's account policy in state.
 pub const SIGNATURE_VERSION_V4: u32 = 4;
 pub const SIGNATURE_VERSION_V5: u32 = 5;
 /// The transaction form that carries multisig authorization.
@@ -40,16 +40,19 @@ pub const SIGNATURE_VERSION_V5: u32 = 5;
 /// `from` is the hash not of a single key but of the **owner set**. That way
 /// which set spends is bound to the address itself; an attacker cannot spend
 /// somebody else's address with their own owner set.
-pub const SIGNATURE_VERSION_V6: u32 = 6;
-/// The account policy form (`crate::crypto::auth_policy`).
+pub(crate) const SIGNATURE_VERSION_V6: u32 = 6;
+/// The account policy form, `TxV10` (`crate::crypto::auth_policy`).
 ///
-/// `signer_public_key` carries the policy keys the signature reveals (the
-/// Ed25519 key, the ML-DSA-87 key, the signing device's BUDL key and the root
-/// key digest) and `signature` carries one signature in each of the three
-/// domains with the device leaf it spends. The signature is checked here on
-/// its own; the account state holds the keys to the sender's policy and the
-/// leaf to the device's counter (`AuthPolicyRegistry::check`).
-pub const SIGNATURE_VERSION_V9: u32 = 9;
+/// `signature` carries the policy witness (`FULL`, `SESSION`, `STAMPED`,
+/// `ROOT` or `RECOVERY`); the keys it is checked against are the sender's
+/// policy in state. `signer_public_key` is empty, except on the account's
+/// first transaction, where it carries the opening keys that derive the
+/// sender's Address V5. A witness is complete only against the state:
+/// [`Transaction::verify_in`] checks its shape (and an opening transaction
+/// in full), and `AccountState::validate_transaction_with_context` and the
+/// executor check every leg against the policy
+/// (`AuthPolicyRegistry::check_tx`).
+pub const SIGNATURE_VERSION_V10: u32 = 10;
 /// This constant is exposed for the tests in `src/network/proto_conversions.rs`.
 ///
 /// Legacy V6 wire label. V6 is disabled because standalone ML-DSA-87
@@ -262,8 +265,13 @@ pub struct BridgeBurnTx {
     /// carry the holder's own consent: the executor verifies it against the
     /// row's holder before anything moves. Without this, any funded account
     /// could burn somebody else's minted balance.
+    ///
+    /// Empty, together with `holder_signature`, when the holder sends the
+    /// transaction itself: its transaction signature covers this whole
+    /// payload and is the consent. That is the only way an account-policy
+    /// holder can burn, since this key opens only an Ed25519-keyed address.
     pub holder_public_key: Vec<u8>,
-    /// The holder's signature over [`BridgeBurnTx::authorization_hash`].
+    /// The holder's signature over `BridgeBurnTx::authorization_hash`.
     pub holder_signature: Vec<u8>,
 }
 
@@ -276,9 +284,6 @@ pub struct BridgeBurnTx {
 const BRIDGE_BURN_AUTHORIZATION_TAG: &[u8] = b"BDLM_BRIDGE_BURN_AUTHORIZATION_V1";
 
 impl BridgeBurnTx {
-    /// WIRING: read by `verify_holder_authorization` below, which the executor
-    /// calls on every `BridgeBurn` it applies.
-    ///
     /// What the holder signs: every effect the burn will have, bound to the
     /// chain it happens on.
     ///
@@ -286,7 +291,7 @@ impl BridgeBurnTx {
     /// this value), and neither is an amount: the amount comes from the
     /// transfer row, which the row's own id pins.
     #[must_use]
-    pub fn authorization_hash(&self, chain_id: u64) -> [u8; 32] {
+    pub(crate) fn authorization_hash(&self, chain_id: u64) -> [u8; 32] {
         crate::core::hash::hash_fields_bytes(&[
             BRIDGE_BURN_AUTHORIZATION_TAG,
             &chain_id.to_le_bytes(),
@@ -299,15 +304,15 @@ impl BridgeBurnTx {
         ])
     }
 
-    /// WIRING: the holder side of the door - `src/tests/bridge_lifecycle.rs`
-    /// and any client building a burn of its own.
-    ///
     /// Signs the authorization with the holder's Ed25519 account key.
     ///
     /// The V4 derivation makes the key bytes the address itself, so the
     /// authorization is self-identifying: the executor derives the address from
     /// [`BridgeBurnTx::holder_public_key`] and requires it to be the row's
     /// holder.
+    ///
+    /// WIRING: library - for a client that burns with a legacy Ed25519 key;
+    /// exercised in `src/tests/bridge_lifecycle.rs`.
     pub fn sign_holder_authorization(
         &mut self,
         keypair: &crate::crypto::primitives::KeyPair,
@@ -680,7 +685,7 @@ pub enum TransactionType {
     /// fabrication - the same refusal the domain-freeze path applies in
     /// `chain/blockchain.rs`, applied at the identity door.
     Identity(crate::registry::IdentityTx),
-    /// A folder mutation on the social-fi vault (`src/socialfi/vault.rs`).
+    /// A folder mutation on the social-fi vault (`src/socialfi/nft_folders.rs`).
     ///
     /// Ids only, like the identity door: no owner fields, no folder names -
     /// what a folder is and what it may hold is the business of the nft
@@ -753,7 +758,7 @@ pub enum TransactionType {
     /// A bridge write, applied in block: an
     /// asset registration, a lock, a mint or an unlock against a verified
     /// domain event, a burn, or a relay proof. The sender is `tx.from`: the
-    /// home domain's operator, the owner, a bonded RELAYER carrier, or the
+    /// home domain's operator, the owner, the carrier of a proof, or the
     /// transfer's recipient. Replaces the operator RPCs that wrote the bridge
     /// state, the relayer ledger and balances outside a block. (Written
     /// without naming types: the signing gate reads the enum body's
@@ -1011,9 +1016,9 @@ pub struct MultisigAuthorizationV6 {
 /// a block commits to the exact witnesses without the body.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TxWitness {
-    /// The V5 key, or the V9 policy keys.
+    /// The V5 key, or the opening keys of a V10 account's first transaction.
     pub signer_public_key: Vec<u8>,
-    /// The single signature (V4, V5, V9) or empty.
+    /// The single signature (V4, V5) or the V10 policy witness, or empty.
     pub signature: Vec<u8>,
     /// The V6 owner signatures, empty for other versions.
     #[serde(deserialize_with = "deserialize_bounded_signatures")]
@@ -1030,8 +1035,7 @@ const TX_CLAIM_REFS_TAG: &[u8] = b"BDLM_TX_CLAIM_REFS_V1";
 const TX_PROOFS_TAG: &[u8] = b"BDLM_TX_PROOFS_V1";
 
 /// The domain tag of a witness hash.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const TX_WITNESS_TAG: &[u8] = b"BDLM_TX_WITNESS_V1";
+const TX_WITNESS_TAG: &[u8] = b"BDLM_TX_WITNESS_V1";
 
 impl TxWitness {
     /// The hash of this witness for the transaction `txid`: every field is
@@ -1094,6 +1098,26 @@ impl Transaction {
         )
     }
 
+    /// The registration of a validator's HCLE chain: its head and its length.
+    #[must_use]
+    pub(crate) fn new_hcle_registration(
+        from: Address,
+        (commitment, length): ([u8; 32], u64),
+        nonce: u64,
+        chain_id: u64,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            0,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::RegisterHcle { commitment, length },
+        )
+    }
+
     #[must_use]
     pub fn new_stake(from: Address, amount: u64, nonce: u64) -> Self {
         Self::new_with_chain_id(
@@ -1105,74 +1129,6 @@ impl Transaction {
             vec![],
             DEFAULT_CHAIN_ID,
             TransactionType::Stake,
-        )
-    }
-
-    #[must_use]
-    pub fn new_consensus_key_registration(
-        from: Address,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-        registration: ConsensusKeyRegistration,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            Vec::new(),
-            chain_id,
-            TransactionType::RegisterConsensusKeys(registration),
-        )
-    }
-
-    #[must_use]
-    pub fn new_ai_operator_bond(
-        from: Address,
-        amount: u64,
-        fee: u64,
-        nonce: u64,
-        chain_id: u64,
-    ) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            amount,
-            fee,
-            nonce,
-            vec![],
-            chain_id,
-            TransactionType::AiOperatorBond,
-        )
-    }
-
-    #[must_use]
-    pub fn new_ai_operator_unbond(from: Address, fee: u64, nonce: u64, chain_id: u64) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            vec![],
-            chain_id,
-            TransactionType::AiOperatorUnbond,
-        )
-    }
-
-    #[must_use]
-    pub fn new_ai_operator_withdraw(from: Address, fee: u64, nonce: u64, chain_id: u64) -> Self {
-        Self::new_with_chain_id(
-            from,
-            Address::zero(),
-            0,
-            fee,
-            nonce,
-            vec![],
-            chain_id,
-            TransactionType::AiOperatorWithdraw,
         )
     }
 
@@ -1214,19 +1170,14 @@ impl Transaction {
         )
     }
 
-    #[must_use]
-    pub fn new_contract_call(from: Address, fee: u64, nonce: u64, bytecode: Vec<u8>) -> Self {
-        Self::new_contract_call_to(from, Address::zero(), fee, nonce, bytecode)
-    }
-
     /// Build a contract call that names its application fee recipient.
     ///
     /// The zero-recipient constructor remains the compatibility form for
     /// bytecode-only calls. A non-zero `to` is an explicit application identity
     /// and enables the testnet application revenue split at block settlement.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     #[must_use]
-    pub fn new_contract_call_to(
+    #[cfg(test)]
+    pub(crate) fn new_contract_call_to(
         from: Address,
         to: Address,
         fee: u64,
@@ -1284,6 +1235,7 @@ impl Transaction {
         tx.hash = tx.calculate_hash();
         tx
     }
+    /// This constructor is exposed for the aggregation devnet test (`tests/aggregation/agg_devnet.rs`).
     #[must_use]
     pub fn new_with_fee(
         from: Address,
@@ -1330,9 +1282,12 @@ impl Transaction {
         tx.hash = tx.calculate_hash();
         tx
     }
-    /// Canonical V4 signing preimage. Every execution-relevant variant
-    /// Field is committed explicitly; serde/bincode/JSON are never used as a
-    /// Consensus signing encoding.
+    /// The hash the sender signs, and the id of the transaction.
+    ///
+    /// The preimage names every field one by one and ends with the payload in
+    /// its wire form, so two transactions with one hash execute alike. A
+    /// variant without fields ends with its named part, which is all a
+    /// transfer-only wallet has to reproduce.
     #[must_use]
     pub fn signing_hash(&self) -> [u8; 32] {
         let mut preimage = Vec::new();
@@ -1366,10 +1321,21 @@ impl Transaction {
             put_u32(&mut preimage, auth.threshold);
         }
         encode_transaction_type_payload(&self.tx_type, &mut preimage);
+        // The fields above are named by hand, and a nested one is easy to
+        // miss: the kind and length of a content id, the message envelope and
+        // most of a user intent were signed by nobody, so a relay could
+        // rewrite them under the same signature, transaction id and block
+        // hash. The payload's own bytes leave nothing out. Four bytes are the
+        // variant index of a payload without fields, which the tag signs.
+        let payload =
+            bincode::serialize(&self.tx_type).unwrap_or_else(|_| TX_SERIALIZE_FAILED.to_vec());
+        if payload.len() > 4 {
+            put_bytes(&mut preimage, &payload);
+        }
 
         let mut hasher = Sha3_256::new();
-        let domain = if self.signature_version == SIGNATURE_VERSION_V9 {
-            b"BDLM_TX_V9".as_slice()
+        let domain = if self.signature_version == SIGNATURE_VERSION_V10 {
+            b"BDLM_TX_V10".as_slice()
         } else if self.signature_version == SIGNATURE_VERSION_V6 {
             b"BDLM_TX_V6".as_slice()
         } else if self.signature_version == SIGNATURE_VERSION_V5 {
@@ -1425,7 +1391,7 @@ impl Transaction {
     /// Sign with a legacy Ed25519 keypair. Produces a V4 transaction whose
     /// `from` is the 32-byte Ed25519 public key. Retained so existing
     /// validator/test helpers continue to work; wallets sign with
-    /// [`Transaction::sign_v9`].
+    /// [`Transaction::sign_v10`].
     pub fn sign(&mut self, keypair: &KeyPair) {
         let expected_from = Address::from(keypair.public_key_bytes());
         if self.from != expected_from {
@@ -1444,77 +1410,224 @@ impl Transaction {
         self.hash = self.calculate_hash();
     }
 
-    /// Sign under the sender's account policy (V9) with the device leaf
-    /// `leaf`. `from` is kept: the caller names the account (its Address V4),
-    /// and the account state holds the revealed keys to it.
+    /// Sign under the sender's account policy (`TxV10`, `FULL` mode) with
+    /// the device leaf `leaf`. `from` is kept: the caller names the account
+    /// (its Address V5). `opening` says the account has no policy yet: the
+    /// transaction then carries the opening keys, and the lattice key travels
+    /// there instead of in the witness.
     ///
     /// # Errors
     ///
     /// A message when the leaf is spent or out of range, or a component
     /// cannot sign.
-    pub fn sign_v9(
+    pub fn sign_v10(
         &mut self,
         signer: &mut crate::crypto::auth_policy::PolicySigner,
         leaf: u32,
+        opening: bool,
         rnd: &[u8; 32],
     ) -> Result<(), String> {
-        self.signature_version = SIGNATURE_VERSION_V9;
+        self.signature_version = SIGNATURE_VERSION_V10;
         self.authorization = None;
-        self.signer_public_key = signer.keys().encode();
+        self.signer_public_key = if opening {
+            signer.keys().encode()
+        } else {
+            Vec::new()
+        };
         let signing_hash = self.signing_hash();
-        let signature = signer
-            .sign(crate::crypto::ctx::TX_V9, &signing_hash, leaf, rnd)
+        let witness = signer
+            .sign_full(
+                crate::crypto::ctx::TX_V10,
+                self.chain_id,
+                self.from.as_bytes(),
+                &signing_hash,
+                leaf,
+                opening,
+                rnd,
+            )
             .map_err(|e| e.to_string())?;
-        self.signature = Some(signature.encode());
+        self.signature = Some(witness);
         self.hash = self.calculate_hash();
         Ok(())
     }
 
-    /// The policy keys and the device leaf of a V9 transaction, `None` for any
-    /// other form or a malformed witness.
-    #[must_use]
-    pub fn policy_witness(&self) -> Option<(crate::crypto::auth_policy::PolicyKeys, u32)> {
-        use crate::crypto::auth_policy::{PolicyKeys, PolicySignature};
-        if self.signature_version != SIGNATURE_VERSION_V9 {
-            return None;
-        }
-        let keys = PolicyKeys::decode(&self.signer_public_key).ok()?;
-        let signature = PolicySignature::decode(self.signature.as_deref()?).ok()?;
-        Some((keys, signature.leaf))
+    /// Sign with the account's SLH-DSA-SHAKE-256s root key (`TxV10`,
+    /// `ROOT` mode): the witness signs the whole transaction, fee and nonce
+    /// included. Only a root change of the sender's own policy stands under
+    /// it; it is how a wallet restored from its words lists its new device.
+    ///
+    /// # Errors
+    ///
+    /// A root seed of the wrong length.
+    pub fn sign_v10_root(&mut self, root_seed: &[u8]) -> Result<(), String> {
+        self.signature_version = SIGNATURE_VERSION_V10;
+        self.authorization = None;
+        self.signer_public_key = Vec::new();
+        let signing_hash = self.signing_hash();
+        let digest = crate::crypto::auth_policy::root_tx_digest(
+            self.chain_id,
+            self.from.as_bytes(),
+            &signing_hash,
+        );
+        let signature =
+            crate::crypto::auth_policy::sign_root(root_seed, &digest).map_err(|e| e.to_string())?;
+        let mut witness = Vec::with_capacity(1 + signature.len());
+        witness.push(crate::crypto::auth_policy::Mode::Root.byte());
+        witness.extend_from_slice(&signature);
+        self.signature = Some(witness);
+        self.hash = self.calculate_hash();
+        Ok(())
     }
 
-    /// The V9 verifier: the three domain signatures over the signing hash,
-    /// all required. A public network refuses the test device row.
-    fn verify_v9(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
-        use crate::crypto::auth_policy::{verify_in, DeviceRow, PolicyKeys, PolicySignature};
+    /// Sign under open session `session_id` of the signer's device
+    /// (`TxV10`, `SESSION` mode).
+    ///
+    /// # Errors
+    ///
+    /// A message when the leaf is spent or out of range.
+    pub fn sign_v10_session(
+        &mut self,
+        signer: &mut crate::crypto::auth_policy::PolicySigner,
+        leaf: u32,
+        session_id: u32,
+    ) -> Result<(), String> {
+        self.signature_version = SIGNATURE_VERSION_V10;
+        self.authorization = None;
+        self.signer_public_key = Vec::new();
+        let signing_hash = self.signing_hash();
+        let witness = signer
+            .sign_session(
+                crate::crypto::ctx::TX_V10,
+                self.chain_id,
+                self.from.as_bytes(),
+                &signing_hash,
+                leaf,
+                session_id,
+            )
+            .map_err(|e| e.to_string())?;
+        self.signature = Some(witness);
+        self.hash = self.calculate_hash();
+        Ok(())
+    }
+
+    /// Check a V10 transaction against its sender's policy in `policies`
+    /// without changing anything: the opening, the mode, the session rules
+    /// and every live leg.
+    ///
+    /// # Errors
+    ///
+    /// The policy's refusal, or a message for a transaction of another form.
+    pub fn check_policy(
+        &self,
+        policies: &crate::account_abstraction::auth_policy::AuthPolicyRegistry,
+        schemes: &crate::crypto::scheme::SchemeStatusRegistry,
+        height: u64,
+        alarm_restrict: bool,
+    ) -> Result<crate::account_abstraction::auth_policy::Authorized, String> {
+        let hash = self.signing_hash();
+        let auth = self.policy_auth(&hash, height, alarm_restrict)?;
+        policies.check_tx(schemes, &auth).map_err(|e| e.to_string())
+    }
+
+    /// Check a V10 transaction and commit it to `policies`: open the policy
+    /// on the first transaction, move the signing devices past their leaves,
+    /// charge the session.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::check_policy`].
+    pub fn authorize_policy(
+        &self,
+        policies: &mut crate::account_abstraction::auth_policy::AuthPolicyRegistry,
+        schemes: &crate::crypto::scheme::SchemeStatusRegistry,
+        height: u64,
+        alarm_restrict: bool,
+    ) -> Result<crate::account_abstraction::auth_policy::Authorized, String> {
+        let hash = self.signing_hash();
+        let auth = self.policy_auth(&hash, height, alarm_restrict)?;
+        policies
+            .authorize_tx(schemes, &auth)
+            .map_err(|e| e.to_string())
+    }
+
+    fn policy_auth<'a>(
+        &'a self,
+        hash: &'a [u8; 32],
+        height: u64,
+        alarm_restrict: bool,
+    ) -> Result<crate::account_abstraction::auth_policy::TxAuth<'a>, String> {
+        if self.signature_version != SIGNATURE_VERSION_V10 {
+            return Err("not a policy transaction".into());
+        }
+        Ok(crate::account_abstraction::auth_policy::TxAuth {
+            from: &self.from,
+            chain_id: self.chain_id,
+            signing_hash: hash,
+            opening: &self.signer_public_key,
+            witness: self.signature.as_deref().unwrap_or_default(),
+            tx_type: &self.tx_type,
+            amount: self.amount,
+            fee: self.fee,
+            height,
+            alarm_restrict,
+            // A stamped block proves the lattice leg of its transactions;
+            // stamps are checked with the block, so a transaction alone
+            // never stands as stamped.
+            stamped: false,
+        })
+    }
+
+    /// The V10 check a transaction meets on its own: a witness of a known
+    /// mode within the size bound, no multisig authorization, and, on the
+    /// account's first transaction, the whole signature against the policy
+    /// its opening creates. Every other V10 witness is complete only against
+    /// the state (`AuthPolicyRegistry::check_tx`).
+    fn verify_v10(&self, registry: &crate::crypto::scheme::SchemeStatusRegistry) -> bool {
+        use crate::crypto::auth_policy::{PolicyOpening, PolicyWitness, VerifyRequest};
+        /// The largest witness: a mode byte and an SLH-DSA-SHAKE-256s
+        /// signature.
+        const MAX_WITNESS: usize = 1 + crate::account_abstraction::auth_policy::ROOT_SIGNATURE_LEN;
         if self.authorization.is_some() {
-            debug!("a V9 transaction carries no multisig authorization");
+            debug!("a V10 transaction carries no multisig authorization");
             return false;
         }
-        let Ok(keys) = PolicyKeys::decode(&self.signer_public_key) else {
-            debug!("V9 policy keys are malformed");
+        let Some(witness) = self.signature.as_deref() else {
+            debug!("V10 transaction carries no witness");
             return false;
         };
-        let Some(Ok(signature)) = self.signature.as_deref().map(PolicySignature::decode) else {
-            debug!("V9 policy signature is missing or malformed");
+        if witness.len() > MAX_WITNESS || PolicyWitness::mode_of(witness).is_err() {
+            debug!("V10 witness is malformed");
+            return false;
+        }
+        if self.signer_public_key.is_empty() {
+            return true;
+        }
+        let Ok(opening) = PolicyOpening::decode(&self.signer_public_key) else {
+            debug!("V10 opening keys are malformed");
             return false;
         };
-        if keys.device.row == DeviceRow::TestFast
+        if Address::from(opening.address()) != self.from {
+            debug!("V10 opening keys do not derive the sender");
+            return false;
+        }
+        if opening.device.row.is_test()
             && crate::account_abstraction::auth_policy::is_public_network(self.chain_id)
         {
             debug!("a public network refuses the test device row");
             return false;
         }
-        match verify_in(
-            registry,
-            &keys,
-            crate::crypto::ctx::TX_V9,
-            &self.signing_hash(),
-            &signature,
-        ) {
-            Ok(()) => true,
+        let hash = self.signing_hash();
+        let mut req = VerifyRequest::full(
+            crate::crypto::ctx::TX_V10,
+            self.chain_id,
+            self.from.as_bytes(),
+            &hash,
+        );
+        req.opening_lattice = Some(&opening.ml_dsa_87);
+        match crate::crypto::auth_policy::verify_v5(registry, &opening.view(), &req, witness) {
+            Ok(_) => true,
             Err(e) => {
-                debug!("V9 policy signature refused: {e}");
+                debug!("V10 opening signature refused: {e}");
                 false
             }
         }
@@ -1630,7 +1743,7 @@ impl Transaction {
         // free, so a crafted zero-address transaction with a recomputed hash
         // passed here with no signature at all.
         let canonical_genesis = self.from == Address::zero() && *self == Self::genesis();
-        if self.signature_version != SIGNATURE_VERSION_V9
+        if self.signature_version != SIGNATURE_VERSION_V10
             && self.signature_version != SIGNATURE_VERSION_V4
             && !canonical_genesis
         {
@@ -1654,7 +1767,7 @@ impl Transaction {
         // (Ed25519), V5 (raw ML-DSA-87) and V6 (ML-DSA-87 multisig) do not
         // meet the policy's three-domain rule; V5/V6 are rejected above and
         // V4 is refused on mainnet here.
-        if self.signature_version != SIGNATURE_VERSION_V9
+        if self.signature_version != SIGNATURE_VERSION_V10
             && crate::core::chain_config::Network::from_chain_id(self.chain_id)
                 == Some(crate::core::chain_config::Network::Mainnet)
         {
@@ -1664,8 +1777,8 @@ impl Transaction {
             );
             return false;
         }
-        if self.signature_version == SIGNATURE_VERSION_V9 {
-            return self.verify_v9(registry);
+        if self.signature_version == SIGNATURE_VERSION_V10 {
+            return self.verify_v10(registry);
         }
         // Legacy authorization payloads have no active signer profile. V4
         // transactions cannot carry a second authority source.
@@ -1689,6 +1802,13 @@ impl Transaction {
         // key itself (legacy Ed25519 address derivation).
         if !self.signer_public_key.is_empty() {
             debug!("V4 transaction must not carry a V5 signer_public_key");
+            return false;
+        }
+        // Ed25519 is the only thing that speaks for such an account. Once the
+        // chain disabled it (its cutoff, or a 256-bit curve that fell), the
+        // signature proves nothing: whoever breaks the curve writes it.
+        if !registry.scheme_verifies(crate::crypto::scheme::SchemeId::ED25519) {
+            debug!("V4 transaction refused: Ed25519 is disabled");
             return false;
         }
         match verify_signature(&signing_hash, signature, self.from.as_bytes()) {
@@ -1863,7 +1983,7 @@ impl Transaction {
                     );
                     return false;
                 }
-                if self.fee == 0 {
+                if self.fee == 0 && !self.relays_the_heir() {
                     debug!("Lane transaction fee cannot be 0 (cost-floor)");
                     return false;
                 }
@@ -1937,9 +2057,9 @@ impl Transaction {
                     debug!("Contract call TX amount must be 0");
                     return false;
                 }
-                if self.data.is_empty() || !self.data.len().is_multiple_of(8) {
+                if !crate::execution::coordinator::is_contract_call_data(&self.data) {
                     debug!(
-                        "Contract call TX data must be non-empty BudZKVM bytecode (multiple of 8)"
+                        "Contract call TX data must be BudZKVM bytecode (multiple of 8) or a contract envelope"
                     );
                     return false;
                 }
@@ -1952,25 +2072,18 @@ impl Transaction {
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_else(|_| TX_SERIALIZE_FAILED.to_vec())
     }
-    #[must_use]
-    pub const fn fee_bid(&self) -> crate::chain::fee_market::FeeBid {
-        crate::chain::fee_market::FeeBid {
-            max_fee: if self.max_fee == 0 {
-                self.fee
-            } else {
-                self.max_fee
-            },
-            priority_fee: self.priority_fee,
-        }
-    }
 
-    /// Consensus-charged fee in the flat-fee protocol.
-    ///
-    /// `max_fee` and `priority_fee` remain signed wire-compatibility fields;
-    /// State validation rejects any value that diverges from this flat fee.
+    /// Whether the transaction relays the heir's ledger or its light client:
+    /// a system transaction that may carry no fee. Every one that moves
+    /// nothing is refused, so what a block takes for free is bounded by the
+    /// heir's own progress.
     #[must_use]
-    pub const fn fee_limit(&self) -> u64 {
-        self.fee
+    pub const fn relays_the_heir(&self) -> bool {
+        use crate::consensus::ldf::lane_tx::LaneTx;
+        matches!(
+            &self.tx_type,
+            TransactionType::Lane(LaneTx::HeirSync(_) | LaneTx::HeirHeader(_))
+        ) && self.proofs.is_empty()
     }
 
     /// The liquid debit this transaction actually charges.
@@ -2004,245 +2117,103 @@ impl Transaction {
         self.checked_total_cost().unwrap_or(u64::MAX)
     }
 
-    /// Convenience: checked sum of `amount + fee` for consensus debit paths so
-    /// an overflowing pair is rejected instead of saturating to `u64::MAX`.
     #[must_use]
-    pub const fn checked_total_cost(&self) -> Option<u64> {
+    pub(crate) const fn checked_total_cost(&self) -> Option<u64> {
         self.amount.checked_add(self.fee)
     }
+}
 
-    /// Per-type gas cost under a `GasSchedule`.
-    ///
-    /// **This is not what the chain charges.** The live protocol is a flat fee:
-    /// `AccountState::validate_transaction` rejects `fee < base_fee`, rejects a
-    /// `max_fee` that diverges from `fee`, and rejects any `priority_fee`;
-    /// `total_cost` is `amount + fee`. No settlement path consults
-    /// `transfer_gas`, `stake_gas`, `vote_gas`, `contract_call_gas`,
-    /// `gas_per_byte` or `gas_per_signature`.
-    ///
-    /// It is kept because `GasSchedule` is part of the genesis document and is
-    /// Pinned per network, so the shape has to stay round-trippable, but a
-    /// Caller reaching for this to size a transaction will get a number the
-    /// Chain has never charged. `bud_estimateGas` deliberately does not use it;
-    /// It returns the flat fee floor instead.
+#[cfg(test)]
+impl Transaction {
     #[must_use]
-    pub fn estimate_gas_with_schedule(&self, schedule: GasSchedule) -> u64 {
-        let intrinsic = match &self.tx_type {
-            TransactionType::Transfer => schedule.transfer_gas,
-            TransactionType::Stake
-            | TransactionType::Unstake
-            | TransactionType::Delegate { .. }
-            | TransactionType::Undelegate { .. }
-            | TransactionType::WithdrawDelegation { .. }
-            | TransactionType::SetValidatorCommission { .. }
-            | TransactionType::Redelegate { .. }
-            | TransactionType::ClaimRewards { .. }
-            | TransactionType::RegisterConsensusKeys(_)
-            | TransactionType::RegisterHcle { .. } => schedule.stake_gas,
-            TransactionType::Vote => schedule.vote_gas,
-            TransactionType::ContractCall => schedule.contract_call_gas,
-            TransactionType::BnsCreateOffer
-            | TransactionType::BnsCancelOffer
-            | TransactionType::BnsBuyName
-            | TransactionType::BnsSetAddress
-            | TransactionType::BnsSetPrimary
-            | TransactionType::BnsSetRecords
-            | TransactionType::BnsSetContent
-            | TransactionType::BnsRegisterSubdomain
-            | TransactionType::BnsRemoveSubdomain
-            | TransactionType::BnsSetSubdomainContent
-            | TransactionType::BnsSetStorage
-            | TransactionType::BnsRenew
-            | TransactionType::BnsTransfer => schedule.contract_call_gas,
-            TransactionType::NftMint
-            | TransactionType::NftTransfer
-            | TransactionType::NftBurn
-            | TransactionType::NftBoost { .. }
-            | TransactionType::NftUpdateLight { .. }
-            | TransactionType::NftTag { .. } => schedule.transfer_gas * 2,
-            TransactionType::UniversalRelay(_) | TransactionType::RelayerResult(_) => {
-                schedule.contract_call_gas * 3
-            }
-            // Both write registry state and one moves the transfer's balance;
-            // priced with the other state-writing doors rather than as a plain
-            // transfer.
-            TransactionType::BridgeBurn(_) | TransactionType::CrossDomainMessage(_) => {
-                schedule.contract_call_gas
-            }
-            TransactionType::AiOfferData { .. } | TransactionType::AiPurchaseData { .. } => {
-                schedule.transfer_gas * 5
-            }
-            TransactionType::BudlumxyzRegisterApp { .. } => schedule.contract_call_gas * 2,
-            // A flag flip on a record the sender already owns: one lookup and
-            // one boolean, nothing like the registration above.
-            TransactionType::BudlumxyzAttestApp { .. } => schedule.contract_call_gas,
-            TransactionType::AiModelRegister(_) => schedule.contract_call_gas * 3,
-            TransactionType::AiInferenceRequest(_) => schedule.contract_call_gas * 2,
-            TransactionType::AiInferenceResult(_) => schedule.contract_call_gas,
-            TransactionType::AiFeeReclaim(_) => schedule.contract_call_gas,
-            TransactionType::AiModelDeactivate(_) => schedule.contract_call_gas,
-            TransactionType::AiModelReactivate(_) => schedule.contract_call_gas,
-            TransactionType::AiRequestCancel(_) => schedule.contract_call_gas,
-            TransactionType::PollenRegisterDataAsset(_)
-            | TransactionType::PollenAuthorizeSale(_)
-            | TransactionType::PollenGrantAccess(_)
-            | TransactionType::PollenRevokeGrant(_)
-            | TransactionType::PollenRevokeDataAsset(_) => schedule.contract_call_gas * 2,
-            TransactionType::AiDisputeSlash { .. } => schedule.contract_call_gas,
-            TransactionType::AiAgentPayment(_) => schedule.contract_call_gas * 2,
-            TransactionType::AiAgentPaymentRelease(_) => schedule.contract_call_gas,
-            TransactionType::AiAgentPaymentReclaim(_) => schedule.contract_call_gas,
-            TransactionType::PrivateTransferSubmit(_) => schedule.contract_call_gas * 2,
-            TransactionType::PrivacyNoteInsert(_) => schedule.transfer_gas,
-            TransactionType::AiAttachExecutionProof { .. } => schedule.contract_call_gas * 2,
-            TransactionType::AiOperatorBond
-            | TransactionType::AiOperatorUnbond
-            | TransactionType::AiOperatorWithdraw => schedule.stake_gas,
-            // One lookup plus one write per state-update entry; priced like a
-            // registry mutation, not a value transfer.
-            TransactionType::StateUpdate { .. } => schedule.contract_call_gas * 2,
-            // Registry mutation for register/issue/revoke; recovery adds a
-            // quorum of ML-DSA verifications whose weight the door bounds by
-            // transaction size, not by a per-approval price. Priced like the
-            // registry arms beside it.
-            TransactionType::Identity(_) => schedule.contract_call_gas * 2,
-            // Same family of registry mutations: the vault ops read
-            // `NftRegistry` beside their own map, which is exactly what the
-            // registry arms already price.
-            TransactionType::Vault(_) => schedule.contract_call_gas * 2,
-            TransactionType::PoaOnboarding(_) => schedule.contract_call_gas * 2,
-            // A registry write; registration and a quota update also verify a
-            // BLS proof of possession or an disabled signature profile operator signature.
-            TransactionType::Validator(_) => {
-                schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2
-            }
-            // A registry write; a proof batch also hashes Merkle paths.
-            TransactionType::Bud(_) => schedule.contract_call_gas * 2,
-            // Stage 2 (`verify_algebra`) constraint evaluation without FRI.
-            TransactionType::VerifyStark(_) => schedule.contract_call_gas,
-            // A lane write; evidence verifies two LMS signatures.
-            TransactionType::Lane(_) => {
-                schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2
-            }
-            // One policy write behind an SLH-DSA-SHAKE-256s verification, the
-            // costliest signature on any path.
-            TransactionType::AuthPolicy(_) => {
-                schedule.contract_call_gas * 2 + schedule.gas_per_signature * 8
-            }
-            TransactionType::RoleBond { .. } => schedule.contract_call_gas,
-            // One registry insert behind a relayer-bond lookup: priced like
-            // the registry arms above.
-            TransactionType::RelayCrossDomainMessage(_) => schedule.contract_call_gas * 2,
-            // A commit is one book insert; a reveal verifies a curve, lattice,
-            // hash-based or collision proof (a pairing-class check at worst).
-            TransactionType::CanaryCommit { .. } => schedule.contract_call_gas,
-            TransactionType::CanaryReveal { .. } => {
-                schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8
-            }
-            // One registry status write (unbond) or one registry removal and
-            // one balance credit (withdraw): priced like the bond itself.
-            TransactionType::RoleUnbond { .. } | TransactionType::RoleWithdraw { .. } => {
-                schedule.contract_call_gas
-            }
-            // Registration runs the adapter's admission probes and evidence
-            // runs a pairing check: both are verification work on top of the
-            // registry write. The policy and bond doors are registry writes.
-            TransactionType::ExternalDomain(
-                crate::cross_domain::external::ExternalDomainTx::Register(_)
-                | crate::cross_domain::external::ExternalDomainTx::RegisterRollup(_)
-                | crate::cross_domain::external::ExternalDomainTx::Readmit { .. },
-            ) => schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8,
-            // Five trie walks against the parent's root.
-            TransactionType::ExternalDomain(
-                crate::cross_domain::external::ExternalDomainTx::SubmitRollupStateProof(_),
-            ) => schedule.contract_call_gas * 4,
-            TransactionType::ExternalDomain(
-                crate::cross_domain::external::ExternalDomainTx::SubmitEvidence(_)
-                | crate::cross_domain::external::ExternalDomainTx::ChallengeContradiction(_)
-                | crate::cross_domain::external::ExternalDomainTx::ChallengeAncestry(_),
-            ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature,
-            TransactionType::ExternalDomain(
-                crate::cross_domain::external::ExternalDomainTx::SubmitFaultProof { .. }
-                | crate::cross_domain::external::ExternalDomainTx::RotateCommittee { .. }
-                | crate::cross_domain::external::ExternalDomainTx::ChallengeScheduledFork(_),
-            ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature * 2,
-            TransactionType::ExternalDomain(_) => schedule.contract_call_gas * 2,
-            // Registration validates the domain record and escrows a bond; a
-            // ZK proof runs the STARK verifier: both are verification work on
-            // top of the registry write. A commitment runs one finality
-            // check. The template and allowlist doors are registry writes.
-            TransactionType::Settlement(
-                crate::settlement::domains::SettlementTx::RegisterDomain(_)
-                | crate::settlement::domains::SettlementTx::SubmitZkProof(_),
-            ) => schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8,
-            TransactionType::Settlement(
-                crate::settlement::domains::SettlementTx::SubmitCommitment(_),
-            ) => schedule.contract_call_gas * 2 + schedule.gas_per_signature,
-            TransactionType::Settlement(crate::settlement::domains::SettlementTx::ProofMarket(
-                market,
-            )) => match market.as_ref() {
-                crate::settlement::proof_market::ProofMarketTx::SubmitZkProof { .. }
-                | crate::settlement::proof_market::ProofMarketTx::SubmitReceipt { .. } => {
-                    schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8
-                }
-                _ => schedule.contract_call_gas * 2,
-            },
-            TransactionType::Settlement(
-                crate::settlement::domains::SettlementTx::RelayerIntent(intent),
-            ) => match intent.as_ref() {
-                crate::relayer::policy::RelayerIntentTx::Settle { .. } => {
-                    schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8
-                }
-                _ => schedule.contract_call_gas * 2,
-            },
-            TransactionType::Settlement(crate::settlement::domains::SettlementTx::AppBinding(
-                app_binding,
-            )) => match app_binding.as_ref() {
-                crate::settlement::app_binding::AppBindingTx::Claim { .. }
-                | crate::settlement::app_binding::AppBindingTx::ClaimBySignature { .. }
-                | crate::settlement::app_binding::AppBindingTx::Fulfill { .. } => {
-                    schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8
-                }
-                _ => schedule.contract_call_gas * 2,
-            },
-            // An allocation verifies an anchored external result, like a
-            // AppBinding claim.
-            TransactionType::Settlement(
-                crate::settlement::domains::SettlementTx::SharedSecurity(shared),
-            ) => match shared.as_ref() {
-                crate::settlement::shared_security::SharedSecurityTx::Observe { .. } => {
-                    schedule.contract_call_gas * 4 + schedule.gas_per_signature * 8
-                }
-                crate::settlement::shared_security::SharedSecurityTx::SetRegistrar { .. } => {
-                    schedule.contract_call_gas * 2
-                }
-            },
-            TransactionType::Settlement(_) => schedule.contract_call_gas * 2,
-            // A mint, an unlock and a relay proof verify an inclusion proof
-            // against a committed root before they move value; the asset
-            // registration, the lock and the burn are bridge state writes.
-            TransactionType::Bridge(
-                crate::cross_domain::bridge_tx::BridgeTx::Mint(_)
-                | crate::cross_domain::bridge_tx::BridgeTx::Unlock(_)
-                | crate::cross_domain::bridge_tx::BridgeTx::RelayProof { .. },
-            ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature,
-            // A double-root report checks two prover signatures before it
-            // freezes the domain and slashes the bond.
-            TransactionType::Bridge(
-                crate::cross_domain::bridge_tx::BridgeTx::ReportDoubleRoot { .. },
-            ) => schedule.contract_call_gas * 3 + schedule.gas_per_signature * 2,
-            TransactionType::Bridge(_) => schedule.contract_call_gas * 2,
-        };
-        let signature_gas = if self.signature.is_some() {
-            schedule.gas_per_signature
-        } else {
-            0
-        };
-        intrinsic
-            .saturating_add((self.data.len() as u64).saturating_mul(schedule.gas_per_byte))
-            .saturating_add(signature_gas)
+    pub(crate) fn new_consensus_key_registration(
+        from: Address,
+        fee: u64,
+        nonce: u64,
+        chain_id: u64,
+        registration: ConsensusKeyRegistration,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            fee,
+            nonce,
+            Vec::new(),
+            chain_id,
+            TransactionType::RegisterConsensusKeys(registration),
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn new_ai_operator_bond(
+        from: Address,
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+        chain_id: u64,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            amount,
+            fee,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::AiOperatorBond,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn new_ai_operator_unbond(
+        from: Address,
+        fee: u64,
+        nonce: u64,
+        chain_id: u64,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            fee,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::AiOperatorUnbond,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn new_ai_operator_withdraw(
+        from: Address,
+        fee: u64,
+        nonce: u64,
+        chain_id: u64,
+    ) -> Self {
+        Self::new_with_chain_id(
+            from,
+            Address::zero(),
+            0,
+            fee,
+            nonce,
+            vec![],
+            chain_id,
+            TransactionType::AiOperatorWithdraw,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn new_contract_call(
+        from: Address,
+        fee: u64,
+        nonce: u64,
+        bytecode: Vec<u8>,
+    ) -> Self {
+        Self::new_contract_call_to(from, Address::zero(), fee, nonce, bytecode)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2265,30 +2236,70 @@ mod tests {
     #[test]
     fn auth_policy_encoding_is_its_bincode() {
         use crate::account_abstraction::auth_policy::{
-            AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
+            AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening, RecoveredPolicy,
         };
         let device = DeviceRecord {
-            row: 3,
+            scheme: 0x0417,
+            param: [6; 16],
             root: [7; 32],
+            era_start: 1_024,
         };
         let openings = [
             None,
             Some(PolicyOpening {
                 ed25519: [1; 32],
                 ml_dsa_87_digest: [2; 32],
+                device_tag: 3,
                 first_device: device,
+                recovery_lock: [4; 32],
             }),
         ];
         let changes = [
-            PolicyChange::AddDevice(device),
-            PolicyChange::RemoveDevice([0; 32]),
-            PolicyChange::RemoveDevice([4; 32]),
+            PolicyChange::AddDevice { tag: 2, device },
+            PolicyChange::RemoveDevice { tag: 0 },
+            PolicyChange::RemoveDevice { tag: 9 },
             PolicyChange::ReplaceKeys {
-                ed25519: [8; 32],
-                ml_dsa_87_digest: [9; 32],
+                classical: Some((1, [8; 32])),
+                lattice: None,
+            },
+            PolicyChange::ReplaceKeys {
+                classical: None,
+                lattice: Some((0x0103, [9; 32])),
             },
             PolicyChange::ReplaceRoot {
                 root_digest: [10; 32],
+            },
+            PolicyChange::SetRecoveryLock { lock: [11; 32] },
+            PolicyChange::SetThreshold { threshold: 2 },
+            PolicyChange::OpenSession {
+                device_tag: 1,
+                expires_height: 99,
+                budget: 1_000,
+                classes: 0b11,
+            },
+            PolicyChange::CloseSession { session_id: 4 },
+            PolicyChange::PinLatticeKey { key: vec![5; 40] },
+            PolicyChange::UnpinLatticeKey,
+            PolicyChange::DeviceHandover {
+                device_tag: 1,
+                successor_root: [12; 32],
+            },
+            PolicyChange::RecoveryCommit {
+                commitment: [13; 32],
+            },
+            PolicyChange::RecoveryReveal {
+                secret: [14; 32],
+                new_policy: RecoveredPolicy {
+                    c_scheme: 1,
+                    classical: [15; 32],
+                    l_scheme: 0x0103,
+                    lattice_digest: [16; 32],
+                    root_digest: [17; 32],
+                    recovery_lock: [18; 32],
+                    device_tag: 5,
+                    device,
+                    max_fee: 77,
+                },
             },
         ];
         for opening in &openings {
@@ -2518,11 +2529,11 @@ mod tests {
     }
 
     /// A V4 (Ed25519) signature verifies only against `from` read as an
-    /// Ed25519 public key; a policy account's `from` is the Address V4 hash
-    /// of its first policy, so no V4 signature spends it.
+    /// Ed25519 public key; a policy account's `from` is the Address V5 hash
+    /// of its opening policy, so no V4 signature spends it.
     #[test]
     fn a_v4_signature_cannot_spend_a_policy_account() {
-        let account = Address::from(crate::crypto::auth_policy::address_v4(&[0x5A; 32]));
+        let account = Address::from(crate::crypto::auth_policy::address_v5(&[0x5A; 32]));
         let ed = KeyPair::generate().unwrap();
         let mut tx = Transaction::new_with_fee(account, test_addr_from_byte(7u8), 5, 1, 0, vec![]);
         tx.sign(&ed);
@@ -2596,12 +2607,29 @@ fn encode_auth_policy_tx(
     out: &mut Vec<u8>,
 ) {
     use crate::account_abstraction::auth_policy::{
-        AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening,
+        AuthPolicyTx, DeviceRecord, PolicyChange, PolicyOpening, RecoveredPolicy,
     };
     fn device(record: &DeviceRecord, body: &mut Vec<u8>) {
-        let DeviceRecord { row, root } = record;
-        put_u8(body, *row);
+        let DeviceRecord {
+            scheme,
+            param,
+            root,
+            era_start,
+        } = record;
+        put_fixed(body, &scheme.to_le_bytes());
+        put_fixed(body, param);
         put_fixed(body, root);
+        put_u64(body, *era_start);
+    }
+    fn slot(value: &Option<(u16, [u8; 32])>, body: &mut Vec<u8>) {
+        match value {
+            None => put_u8(body, 0),
+            Some((scheme, key)) => {
+                put_u8(body, 1);
+                put_fixed(body, &scheme.to_le_bytes());
+                put_fixed(body, key);
+            }
+        }
     }
     // Naming every field makes a new one a compile error here until someone
     // decides how it is signed. Each is then read as `policy_tx.<field>`, so
@@ -2621,34 +2649,104 @@ fn encode_auth_policy_tx(
         Some(PolicyOpening {
             ed25519,
             ml_dsa_87_digest,
+            device_tag,
             first_device,
+            recovery_lock,
         }) => {
             put_u8(&mut body, 1);
             put_fixed(&mut body, ed25519);
             put_fixed(&mut body, ml_dsa_87_digest);
+            put_u32(&mut body, *device_tag);
             device(first_device, &mut body);
+            put_fixed(&mut body, recovery_lock);
         }
     }
     match &policy_tx.change {
-        PolicyChange::AddDevice(record) => {
+        PolicyChange::AddDevice {
+            tag,
+            device: record,
+        } => {
             put_u32(&mut body, 0);
+            put_u32(&mut body, *tag);
             device(record, &mut body);
         }
-        PolicyChange::RemoveDevice(digest) => {
+        PolicyChange::RemoveDevice { tag } => {
             put_u32(&mut body, 1);
-            put_fixed(&mut body, digest);
+            put_u32(&mut body, *tag);
         }
-        PolicyChange::ReplaceKeys {
-            ed25519,
-            ml_dsa_87_digest,
-        } => {
+        PolicyChange::ReplaceKeys { classical, lattice } => {
             put_u32(&mut body, 2);
-            put_fixed(&mut body, ed25519);
-            put_fixed(&mut body, ml_dsa_87_digest);
+            slot(classical, &mut body);
+            slot(lattice, &mut body);
         }
         PolicyChange::ReplaceRoot { root_digest } => {
             put_u32(&mut body, 3);
             put_fixed(&mut body, root_digest);
+        }
+        PolicyChange::SetRecoveryLock { lock } => {
+            put_u32(&mut body, 4);
+            put_fixed(&mut body, lock);
+        }
+        PolicyChange::SetThreshold { threshold } => {
+            put_u32(&mut body, 5);
+            put_u8(&mut body, *threshold);
+        }
+        PolicyChange::OpenSession {
+            device_tag,
+            expires_height,
+            budget,
+            classes,
+        } => {
+            put_u32(&mut body, 6);
+            put_u32(&mut body, *device_tag);
+            put_u64(&mut body, *expires_height);
+            put_u64(&mut body, *budget);
+            put_u32(&mut body, *classes);
+        }
+        PolicyChange::CloseSession { session_id } => {
+            put_u32(&mut body, 7);
+            put_u32(&mut body, *session_id);
+        }
+        PolicyChange::PinLatticeKey { key } => {
+            put_u32(&mut body, 8);
+            put_bytes(&mut body, key);
+        }
+        PolicyChange::UnpinLatticeKey => put_u32(&mut body, 9),
+        PolicyChange::DeviceHandover {
+            device_tag,
+            successor_root,
+        } => {
+            put_u32(&mut body, 10);
+            put_u32(&mut body, *device_tag);
+            put_fixed(&mut body, successor_root);
+        }
+        PolicyChange::RecoveryCommit { commitment } => {
+            put_u32(&mut body, 11);
+            put_fixed(&mut body, commitment);
+        }
+        PolicyChange::RecoveryReveal { secret, new_policy } => {
+            let RecoveredPolicy {
+                c_scheme,
+                classical,
+                l_scheme,
+                lattice_digest,
+                root_digest,
+                recovery_lock,
+                device_tag,
+                device: record,
+                max_fee,
+            } = new_policy;
+            put_u32(&mut body, 12);
+            put_fixed(&mut body, secret);
+            put_fixed(&mut body, &c_scheme.to_le_bytes());
+            put_fixed(&mut body, classical);
+            put_fixed(&mut body, &l_scheme.to_le_bytes());
+            put_fixed(&mut body, lattice_digest);
+            put_fixed(&mut body, root_digest);
+            put_fixed(&mut body, recovery_lock);
+            put_u32(&mut body, *device_tag);
+            device(record, &mut body);
+            put_u64(&mut body, *max_fee);
         }
     }
     put_bytes(&mut body, &policy_tx.root_key);
@@ -2719,6 +2817,15 @@ fn put_option_address(out: &mut Vec<u8>, value: Option<Address>) {
             put_fixed(out, v.as_bytes());
         }
         None => put_u8(out, 0),
+    }
+}
+
+impl TransactionType {
+    /// Whether this is one of the data market's operations on an asset, a
+    /// sale policy or a grant. Their signing tags are 31 to 35 and frozen.
+    #[must_use]
+    pub const fn is_data_asset_operation(&self) -> bool {
+        matches!(transaction_type_tag(self), 31..=35)
     }
 }
 const fn transaction_type_tag(tx_type: &TransactionType) -> u8 {
@@ -2855,6 +2962,8 @@ fn encode_message(message: &crate::cross_domain::message::CrossDomainMessage, ou
         out,
         crate::cross_domain::message::quantum_class_code(message.source_quantum_class),
     );
+    put_bytes(out, &message.sender_public_key);
+    put_bytes(out, &message.sender_signature);
 }
 /// Canonical preimage of a `PoA` admission transaction.
 ///
@@ -2927,6 +3036,10 @@ fn encode_poa_onboarding_tx(
             put_fixed(out, member.as_bytes());
             put_fixed(out, kyc_commitment);
             put_u64(out, *validity_horizon);
+        }
+        T::Withdraw { domain } => {
+            put_u8(out, 7);
+            put_u32(out, *domain);
         }
     }
 }
@@ -3023,6 +3136,9 @@ fn encode_validator_tx(tx: &crate::validators::ValidatorTx, out: &mut Vec<u8>) {
         }
         ValidatorTx::Resume => {
             put_u8(out, 4);
+        }
+        ValidatorTx::Leave => {
+            put_u8(out, 5);
         }
     }
 }
@@ -3186,7 +3302,7 @@ fn encode_credential_commitment(
 fn encode_pollen_asset(asset: &crate::data_market::DataAsset, out: &mut Vec<u8>) {
     put_fixed(out, &asset.asset_id.0);
     put_fixed(out, asset.owner.as_bytes());
-    put_fixed(out, &asset.manifest_id.digest);
+    encode_bud_content_id(&asset.manifest_id, out);
     put_fixed(out, &asset.metadata_commitment);
     put_u8(out, u8::from(asset.encrypted));
     put_u8(
@@ -3388,7 +3504,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             put_fixed(out, &res.external_state_root);
         }
         TransactionType::AiOfferData { cid, price } => {
-            put_fixed(out, &cid.digest);
+            encode_bud_content_id(cid, out);
             put_u64(out, *price);
         }
         TransactionType::AiPurchaseData { offer_id } => put_u64(out, *offer_id),
@@ -3404,7 +3520,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             match manifest_id {
                 Some(id) => {
                     put_u8(out, 1);
-                    put_fixed(out, &id.digest);
+                    encode_bud_content_id(id, out);
                 }
                 None => put_u8(out, 0),
             }
@@ -3434,7 +3550,7 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                 Some(p) => {
                     put_u8(out, 1);
                     put_fixed(out, &p.asset_id.0);
-                    put_fixed(out, &p.content_id.digest);
+                    encode_bud_content_id(&p.content_id, out);
                     put_u8(out, p.kind.perception_tag());
                     put_u32(out, p.declared_units);
                 }
@@ -3509,6 +3625,9 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
             }
             put_bytes(out, &sub.authorization_sig);
             put_fixed(out, &sub.public_digest);
+            // The bundle's own bytes are signed with the whole payload at the
+            // end of the preimage (`signing_hash`); here only its presence.
+            put_u8(out, u8::from(sub.proof_bundle.is_some()));
         }
         TransactionType::PrivacyNoteInsert(commitment) => put_fixed(out, commitment),
         TransactionType::AiAttachExecutionProof { request_id, proof } => {
@@ -3543,6 +3662,24 @@ fn encode_transaction_type_payload(tx_type: &TransactionType, out: &mut Vec<u8>)
                     put_u64(out, pi.trace_len);
                     put_fixed(out, &pi.event_digest);
                     put_fixed(out, &pi.state_writes_digest);
+                    put_u64(out, pi.memory_words);
+                }
+                None => put_u8(out, 0),
+            }
+            // The weights the verifier rebuilds the initial image from. They
+            // are checked against the registered digest, and a relay that
+            // swapped them would turn a signed attachment into another claim.
+            match &proof.model_weights {
+                Some(w) => {
+                    put_u8(out, 1);
+                    put_u64(out, w.weights.len() as u64);
+                    for x in &w.weights {
+                        put_u64(out, u64::from(x.cast_unsigned()));
+                    }
+                    put_u64(out, w.biases.len() as u64);
+                    for x in &w.biases {
+                        put_u64(out, u64::from(x.cast_unsigned()));
+                    }
                 }
                 None => put_u8(out, 0),
             }
@@ -3785,6 +3922,30 @@ fn encode_bridge_tx(tx: &crate::cross_domain::bridge_tx::BridgeTx, out: &mut Vec
             put_fixed(out, state_root_b);
             put_bytes(out, ed25519_sig_b);
         }
+        BridgeTx::UnbondProver { domain } => {
+            put_u8(out, 9);
+            put_u32(out, *domain);
+        }
+        BridgeTx::WithdrawProverBond { domain } => {
+            put_u8(out, 10);
+            put_u32(out, *domain);
+        }
+    }
+}
+
+/// What a zk submission says beside the proof its payload hash binds: the
+/// states it opens and publishes, and the posted parts its bytes come from.
+fn encode_zk_state_and_parts(submission: &crate::prover::ZkProofSubmission, out: &mut Vec<u8>) {
+    for state in [&submission.parent_state, &submission.state] {
+        put_u64(out, state.len() as u64);
+        for (slot, value) in state {
+            put_u64(out, *slot);
+            put_u64(out, *value);
+        }
+    }
+    put_u64(out, submission.proof_parts.len() as u64);
+    for part in &submission.proof_parts {
+        put_fixed(out, part);
     }
 }
 
@@ -3897,6 +4058,7 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
                     submission.message.source_height,
                 ),
             );
+            encode_zk_state_and_parts(submission, out);
         }
         SettlementTx::ProofMarket(market_tx) => {
             put_u8(out, 5);
@@ -3908,22 +4070,17 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             put_u8(out, 9);
             encode_relayer_intent_tx(intent_tx, out);
         }
-        SettlementTx::AppBinding(app_binding_tx) => {
+        SettlementTx::AppBinding(_) => {
             put_u8(out, 6);
-            // AppBinding carries several bounded byte fields and an external proof.
-            // Bincode here is only the canonical signed payload; the door
-            // performs the semantic and size checks before writing state.
-            let bytes = bincode::serialize(app_binding_tx)
-                .unwrap_or_else(|_| b"budlum/app_binding/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // AppBinding carries several bounded byte fields and an external
+            // proof. They are signed with the whole payload at the end of the
+            // preimage (`signing_hash`); the door performs the semantic and
+            // size checks before writing state.
         }
-        SettlementTx::SharedSecurity(shared_tx) => {
+        SettlementTx::SharedSecurity(_) => {
             put_u8(out, 7);
-            // Same convention as AppBinding: the bincode encoding of the whole
-            // variant is the signed payload; the door bounds every field.
-            let bytes = bincode::serialize(shared_tx)
-                .unwrap_or_else(|_| b"budlum/shared_security/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // Same convention as AppBinding: the whole payload signed at the
+            // end of the preimage carries it; the door bounds every field.
         }
         SettlementTx::DeliverMessage(delivery) => {
             put_u8(out, 8);
@@ -3931,12 +4088,9 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
             put_u64(out, delivery.domain_height);
             put_u64(out, delivery.sequence);
             put_fixed(out, &delivery.block_hash);
-            // The event and its proof are committed whole: the event leaf
-            // binds the message id, and the message body is in the leaf's
-            // preimage through that id.
-            let event = bincode::serialize(&delivery.event)
-                .unwrap_or_else(|_| b"budlum/deliver/serialize-failed".to_vec());
-            put_bytes(out, &event);
+            // The event is committed whole with the payload at the end of
+            // the preimage (`signing_hash`): the event leaf binds the message
+            // id, and the message body is in the leaf's preimage through it.
             put_fixed(out, &delivery.proof.leaf);
             put_u64(out, delivery.proof.index as u64);
             put_u64(out, delivery.proof.siblings.len() as u64);
@@ -3944,13 +4098,12 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
                 put_fixed(out, sibling);
             }
         }
-        SettlementTx::ObjectLayer(uol_tx) => {
+        SettlementTx::ObjectLayer(_) => {
             // Keep this tag distinct from RelayerIntent (9): a signed
             // settlement preimage must not cross transaction variants.
             put_u8(out, 10);
-            let bytes = postcard::to_allocvec(uol_tx.as_ref())
-                .unwrap_or_else(|_| b"budlum/object-layer/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
         }
         SettlementTx::NotaryAnchor { root, entry_count } => {
             put_u8(out, 11);
@@ -3968,29 +4121,43 @@ fn encode_settlement_tx(tx: &crate::settlement::domains::SettlementTx, out: &mut
                 put_bytes(out, &a.signature);
             }
         }
-        SettlementTx::Swap(swap_tx) => {
+        SettlementTx::Swap(_) => {
             put_u8(out, 14);
-            let bytes = bincode::serialize(swap_tx.as_ref())
-                .unwrap_or_else(|_| b"budlum/swap/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
         }
-        SettlementTx::Outbox(outbox_tx) => {
+        SettlementTx::Outbox(_) => {
             put_u8(out, 15);
-            let bytes = bincode::serialize(outbox_tx.as_ref())
-                .unwrap_or_else(|_| b"budlum/outbox/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
         }
-        SettlementTx::ContentFacts(content_tx) => {
+        SettlementTx::ContentFacts(_) => {
             put_u8(out, 16);
-            let bytes = bincode::serialize(content_tx.as_ref())
-                .unwrap_or_else(|_| b"budlum/content-facts/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
         }
-        SettlementTx::Bundle(bundle_tx) => {
+        SettlementTx::Bundle(_) => {
             put_u8(out, 17);
-            let bytes = bincode::serialize(bundle_tx.as_ref())
-                .unwrap_or_else(|_| b"budlum/bundle/serialize-failed".to_vec());
-            put_bytes(out, &bytes);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
+        }
+        SettlementTx::ChangeSignerSet(change) => {
+            put_u8(out, 18);
+            put_u64(out, change.domain_id.into());
+            put_u64(out, change.index);
+            put_u64(out, change.current.len() as u64);
+            put_u64(out, change.next.len() as u64);
+            put_u64(out, change.approval.len() as u64);
+            // The bytes of this variant are signed once, whole, at the end of
+            // the preimage (`signing_hash`); the tag keeps variants apart.
+        }
+        SettlementTx::PostProofPart(part) => {
+            put_u8(out, 19);
+            put_fixed(out, &part.id());
+        }
+        SettlementTx::RetireDomain { domain_id } => {
+            put_u8(out, 20);
+            put_u64(out, (*domain_id).into());
         }
     }
 }
@@ -4075,6 +4242,7 @@ fn encode_proof_market_tx(tx: &crate::settlement::proof_market::ProofMarketTx, o
             put_fixed(out, task_id);
             encode_message(&submission.message, out);
             put_fixed(out, &submission.expected_payload_hash());
+            encode_zk_state_and_parts(submission, out);
         }
         ProofMarketTx::SubmitReceipt { task_id, proof } => {
             put_u8(out, 6);
@@ -4193,6 +4361,15 @@ fn encode_ldf_certificate(
         }
     }
 }
+fn encode_optional_lane_key(key: Option<&crate::consensus::ldf::sig::LaneKey>, out: &mut Vec<u8>) {
+    match key {
+        None => put_u8(out, 0),
+        Some(key) => {
+            put_u8(out, 1);
+            put_bytes(out, &key.to_bytes());
+        }
+    }
+}
 fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>) {
     use crate::consensus::ldf::lane_tx::{LaneEvidence, LaneTx};
     match tx {
@@ -4210,9 +4387,80 @@ fn encode_lane_tx(tx: &crate::consensus::ldf::lane_tx::LaneTx, out: &mut Vec<u8>
         }
         LaneTx::ExitWork => put_u8(out, 2),
         LaneTx::WithdrawWork => put_u8(out, 3),
-        LaneTx::HandoverLaneA { next_key } => {
+        LaneTx::HandoverLaneA {
+            next_key,
+            next_standby,
+        } => {
             put_u8(out, 5);
             put_bytes(out, &next_key.to_bytes());
+            encode_optional_lane_key(next_standby.as_ref(), out);
+        }
+        LaneTx::HandoverLaneB {
+            next_key,
+            next_standby,
+        } => {
+            put_u8(out, 6);
+            put_bytes(out, &next_key.to_bytes());
+            encode_optional_lane_key(next_standby.as_ref(), out);
+        }
+        LaneTx::SetStandby { key } => {
+            put_u8(out, 7);
+            put_bytes(out, &key.to_bytes());
+        }
+        LaneTx::HeirSync(sync) => {
+            use crate::consensus::ldf::succession::HeirProof;
+            let put_list = |out: &mut Vec<u8>, items: &[Vec<u8>]| {
+                put_u64(out, items.len() as u64);
+                for item in items {
+                    put_bytes(out, item);
+                }
+            };
+            put_u8(out, 8);
+            put_fixed(out, &sync.root_ref);
+            put_u64(out, sync.count);
+            put_fixed(out, &sync.acc);
+            match &sync.proof {
+                HeirProof::Evm {
+                    account_proof,
+                    count_proof,
+                    acc_proof,
+                } => {
+                    put_u8(out, 0);
+                    put_list(out, account_proof);
+                    put_list(out, count_proof);
+                    put_list(out, acc_proof);
+                }
+                HeirProof::Fake => put_u8(out, 1),
+                HeirProof::Held => put_u8(out, 2),
+            }
+            put_list(out, &sync.entries);
+            put_u64(out, sync.rest.len() as u64);
+            for digest in &sync.rest {
+                put_fixed(out, digest);
+            }
+            match &sync.below {
+                Some(below) => {
+                    put_u8(out, 1);
+                    put_fixed(out, below);
+                }
+                None => put_u8(out, 0),
+            }
+        }
+        LaneTx::HeirHeader(header) => {
+            put_u8(out, 9);
+            put_bytes(out, &header.committee);
+            put_bytes(out, &header.update);
+            match &header.next {
+                None => put_u8(out, 0),
+                Some(next) => {
+                    put_u8(out, 1);
+                    put_fixed(out, &next.root);
+                    put_u64(out, next.branch.len() as u64);
+                    for node in &next.branch {
+                        put_fixed(out, node);
+                    }
+                }
+            }
         }
         LaneTx::SubmitEvidence(evidence) => {
             put_u8(out, 4);
@@ -4916,26 +5164,13 @@ fn encode_committee_rotation_proof(
             put_u64(out, *trusting_period_secs);
         }
         CommitteeRotationProof::TendermintBisection {
-            trusted,
-            light_params,
+            anchor_commit,
             steps,
+            trusting_period_secs,
         } => {
             put_u8(out, 2);
-            put_string(out, &trusted.chain_id);
-            put_u64(out, trusted.height);
-            put_u64(out, trusted.time_secs);
-            put_u64(out, trusted.trusting_period_secs);
-            put_u64(out, trusted.validators.len() as u64);
-            for v in &trusted.validators {
-                put_fixed(out, &v.address);
-                put_fixed(out, &v.public_key);
-                put_u64(out, v.voting_power);
-            }
-            put_fixed(out, &trusted.next_validators_hash);
-            put_u64(out, light_params.trusting_period_secs);
-            put_u64(out, light_params.unbonding_period_secs);
-            put_u64(out, light_params.max_clock_drift_secs);
-            put_u64(out, light_params.max_height_drift);
+            encode_tendermint_commit_evidence(anchor_commit, out);
+            put_u64(out, *trusting_period_secs);
             put_u64(out, steps.len() as u64);
             for step in steps {
                 encode_tendermint_commit_evidence(step, out);
@@ -5228,6 +5463,126 @@ fn encode_objective_fault_proof(
             encode_avalanche_warp_signature(first_sig, out);
             put_fixed(out, second_block_hash);
             encode_avalanche_warp_signature(second_sig, out);
+        }
+        ObjectiveFaultProof::DataAvailabilityFault(proof) => {
+            put_u8(out, 13);
+            encode_da_fault(proof, out);
+        }
+        ObjectiveFaultProof::JolteonEquivocation(proof) => {
+            put_u8(out, 14);
+            encode_jolteon_equivocation(proof, out);
+        }
+    }
+}
+
+fn encode_jolteon_equivocation(
+    proof: &crate::cross_domain::external::aptos_jolteon_bft::JolteonEquivocationProof,
+    out: &mut Vec<u8>,
+) {
+    use crate::cross_domain::external::aptos_jolteon_bft::{
+        JolteonEquivocationProof, JolteonValidatorSig,
+    };
+    let JolteonEquivocationProof {
+        epoch,
+        round,
+        first_target,
+        second_target,
+        first_sig,
+        second_sig,
+    } = proof;
+    put_u64(out, *epoch);
+    put_u64(out, *round);
+    for ((block_hash, state_root), sig) in [(first_target, first_sig), (second_target, second_sig)]
+    {
+        let JolteonValidatorSig {
+            signer_pubkey,
+            ed25519_sig,
+            pq_sig,
+        } = sig;
+        put_fixed(out, block_hash);
+        put_fixed(out, state_root);
+        put_fixed(out, signer_pubkey);
+        put_bytes(out, ed25519_sig);
+        put_bytes(out, pq_sig);
+    }
+}
+
+fn encode_da_fault(
+    proof: &crate::cross_domain::external::da_sampling::DaFaultProof,
+    out: &mut Vec<u8>,
+) {
+    use crate::cross_domain::external::da_sampling::{
+        DaAttestationSig, DaCellOpening, DaFaultKind, DaFaultProof, DaHeader,
+    };
+    let signed = |header: &DaHeader, signatures: &[DaAttestationSig], out: &mut Vec<u8>| {
+        let DaHeader {
+            height,
+            time_secs,
+            square_size,
+            nmt_roots_root,
+            row_roots_root,
+            col_roots_root,
+            data_root,
+        } = header;
+        put_u64(out, *height);
+        put_u64(out, *time_secs);
+        put_u32(out, u32::from(*square_size));
+        for root in [nmt_roots_root, row_roots_root, col_roots_root, data_root] {
+            put_fixed(out, root);
+        }
+        put_u64(out, signatures.len() as u64);
+        for sig in signatures {
+            let DaAttestationSig {
+                signer_pubkey,
+                ed25519_sig,
+                pq_sig,
+            } = sig;
+            put_fixed(out, signer_pubkey);
+            put_bytes(out, ed25519_sig);
+            put_bytes(out, pq_sig);
+        }
+    };
+    let opening = |cell: &DaCellOpening, out: &mut Vec<u8>| {
+        let DaCellOpening {
+            share_digest,
+            axis_root,
+            share_to_axis_branch,
+            axis_to_header_branch,
+        } = cell;
+        put_fixed(out, share_digest);
+        put_fixed(out, axis_root);
+        for branch in [share_to_axis_branch, axis_to_header_branch] {
+            put_u64(out, branch.len() as u64);
+            for sibling in branch {
+                put_fixed(out, sibling);
+            }
+        }
+    };
+    let DaFaultProof {
+        header,
+        signatures,
+        kind,
+    } = proof;
+    signed(header, signatures, out);
+    match kind {
+        DaFaultKind::HeaderEquivocation {
+            conflicting_header,
+            conflicting_signatures,
+        } => {
+            put_u8(out, 0);
+            signed(conflicting_header, conflicting_signatures, out);
+        }
+        DaFaultKind::AxisCellMismatch {
+            row,
+            col,
+            in_row,
+            in_col,
+        } => {
+            put_u8(out, 1);
+            put_u32(out, u32::from(*row));
+            put_u32(out, u32::from(*col));
+            opening(in_row, out);
+            opening(in_col, out);
         }
     }
 }
@@ -5617,6 +5972,7 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
                 Some(pin) => {
                     let crate::cross_domain::external::pospace_vdf::PinnedPoSpaceAnchor {
                         genesis_challenge,
+                        genesis_height,
                         min_plot_k,
                         min_iterations_per_block,
                         max_iterations_per_block,
@@ -5627,6 +5983,7 @@ fn encode_adapter_spec(spec: &crate::cross_domain::external::AdapterSpec, out: &
                     } = pin;
                     put_u8(out, 1);
                     put_fixed(out, genesis_challenge);
+                    put_u64(out, *genesis_height);
                     put_u8(out, *min_plot_k);
                     put_u64(out, *min_iterations_per_block);
                     put_u64(out, *max_iterations_per_block);
@@ -6211,11 +6568,15 @@ fn encode_ton_catchain_bft_pin(
         key_block_seqno,
         utime_since,
         utime_until,
+        workchain_id,
+        account_prefix,
         validators,
     } = pin;
     put_u64(out, *key_block_seqno);
     put_u64(out, *utime_since);
     put_u64(out, *utime_until);
+    put_fixed(out, &workchain_id.to_le_bytes());
+    put_u64(out, *account_prefix);
     put_u64(out, validators.len() as u64);
     for validator in validators {
         let crate::cross_domain::external::ton_catchain::TonValidator {
@@ -6591,7 +6952,7 @@ mod v29_signing_tests {
         let base = signed_variant(withdraw(10));
         let base_hash = base.signing_hash();
 
-        let mut changed = base.clone();
+        let mut changed = base;
         changed.tx_type = withdraw(11);
         assert_ne!(
             changed.signing_hash(),
@@ -6639,7 +7000,7 @@ mod v29_signing_tests {
             versions: VersionPolicy::single(AdapterId::from_name("eth"), 2, 0),
             bond_atoms: 5_000,
             poster: test_addr_from_byte(1u8),
-            golden: evidence.clone(),
+            golden: evidence,
         };
         let register = |r: RegistrationRequest| {
             TransactionType::ExternalDomain(ExternalDomainTx::Register(Box::new(r)))
@@ -6706,8 +7067,8 @@ mod v29_signing_tests {
         assert_honeybadger_preimages();
     }
 
-    /// The HoneyBadgerBFT registration carries its whole epoch committee under
-    /// family tag 18 (17 GHOSTDAG, 16 NIPoPoW, 15 Babylon, 10..14 spoken for),
+    /// The `HoneyBadgerBFT` registration carries its whole epoch committee under
+    /// family tag 18 (17 GHOSTDAG, 16 `NIPoPoW`, 15 Babylon, 10..14 spoken for),
     /// and each committee field reaches the signing preimage.
     fn assert_honeybadger_preimages() {
         use crate::cross_domain::external::honeybadger_bft::{
@@ -6768,7 +7129,7 @@ mod v29_signing_tests {
         let mut v = base.clone();
         v.validators[3].validator_id = [0x99; 32];
         variants.push(("validator id", v));
-        let mut v = base.clone();
+        let mut v = base;
         v.validators.truncate(3);
         variants.push(("validator count", v));
         for (field, changed) in variants {
@@ -6781,7 +7142,7 @@ mod v29_signing_tests {
     }
 
     /// The GHOSTDAG registration carries its checkpoint and `k`-cluster
-    /// parameters under family tag 17 (16 is NIPoPoW's, 15 Babylon's, 10..14
+    /// parameters under family tag 17 (16 is `NIPoPoW`'s, 15 Babylon's, 10..14
     /// are spoken for), and every pinned field reaches the signing preimage.
     fn assert_ghostdag_preimages() {
         use crate::cross_domain::external::ghostdag::PinnedGhostdagAnchor;
@@ -6866,7 +7227,7 @@ mod v29_signing_tests {
         }
     }
 
-    /// The NIPoPoW registration carries its pinned genesis and KMZ `(m, k)`
+    /// The `NIPoPoW` registration carries its pinned genesis and KMZ `(m, k)`
     /// parameters under family tag 16 (15 is Babylon's, 10..14 are spoken
     /// for), and every pinned field reaches the signing preimage: a relay that
     /// could move one of them would be choosing how much work its own evidence
@@ -7008,7 +7369,7 @@ mod v29_signing_tests {
                 }),
             },
             AdapterSpec::BabylonEots {
-                network: network.clone(),
+                network,
                 pinned: Some(PinnedBabylonEots {
                     epoch_pq_keys: vec![(test_support::EPOCH, vec![9, 9])],
                     ..pin.clone()
@@ -7329,7 +7690,7 @@ mod v29_signing_tests {
         let mut d = domain.clone();
         d.plugin_code_hash = Some([6u8; 32]);
         variants.push(d);
-        let mut d = domain.clone();
+        let mut d = domain;
         d.genesis_state_root = [7u8; 32];
         variants.push(d);
         for (i, changed) in variants.into_iter().enumerate() {
@@ -7375,7 +7736,7 @@ mod v29_signing_tests {
         let base = base_tx.signing_hash();
         let mut c = commitment.clone();
         c.state_updates.insert(test_addr_from_byte(3u8), 4);
-        assert_ne!(hash_with(&base_tx, submit(c, proof.clone())), base);
+        assert_ne!(hash_with(&base_tx, submit(c, proof)), base);
         let swapped = FinalityProof::PoA {
             authorities: vec![test_addr_from_byte(4u8)],
             signatures: vec![],
@@ -7594,7 +7955,7 @@ mod v29_signing_tests {
             height: 10,
             sequence: 0,
             expected_block_hash: [4u8; 32],
-            event: event.clone(),
+            event,
             proof: proof.clone(),
         };
         let mut provens = vec![proven.clone()];
@@ -7690,6 +8051,10 @@ mod v29_signing_tests {
                 domain: 2,
                 prover_ed25519_pubkey: [5u8; 32],
             }),
+            hash_of(BridgeTx::UnbondProver { domain: 1 }),
+            hash_of(BridgeTx::UnbondProver { domain: 2 }),
+            hash_of(BridgeTx::WithdrawProverBond { domain: 1 }),
+            hash_of(BridgeTx::WithdrawProverBond { domain: 2 }),
         ]);
 
         let report = |domain_height: u64, root_a: u8, sig_a: u8, root_b: u8, sig_b: u8| {
@@ -7833,7 +8198,7 @@ mod v29_signing_tests {
             hash_of(register(r)),
             "issued_credentials must be in the signed preimage"
         );
-        let mut r = base_record.clone();
+        let mut r = base_record;
         r.recovery_nonce = 3;
         assert_ne!(
             base_register,
@@ -7870,7 +8235,7 @@ mod v29_signing_tests {
         assert_ne!(
             base_issue,
             hash_of(TransactionType::Identity(IdentityTx::Revoke {
-                credential: base_credential.clone()
+                credential: base_credential
             })),
             "issue vs revoke is only the operation tag"
         );
@@ -7988,7 +8353,7 @@ mod v29_signing_tests {
             hash_of(recover(
                 test_addr_from_byte(1u8),
                 [9u8; 32],
-                vec![base_approval.clone(), base_approval.clone()]
+                vec![base_approval.clone(), base_approval]
             )),
             "approval count two"
         );
@@ -8176,6 +8541,7 @@ mod v29_signing_tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            memory_words: 1 << 29,
             gas_limit: 1_000,
             gas_used: 500,
             exit_code: 0,
@@ -8193,6 +8559,7 @@ mod v29_signing_tests {
             gas_used: 500,
             weights_digest: Some([1u8; 32]),
             public_inputs: Some(public_inputs),
+            model_weights: None,
         };
 
         let mut tx = signed_variant(TransactionType::AiAttachExecutionProof {
@@ -8247,6 +8614,90 @@ mod v29_signing_tests {
         assert!(
             !tx.verify(),
             "the write-set digest is part of the claim; it is signed like the rest"
+        );
+    }
+
+    /// The weights a proof carries and the memory size of its statement are
+    /// signed: a relay that swaps either changes the claim the signature covers.
+    #[test]
+    fn execution_proof_weights_and_memory_size_are_signed() {
+        let public_inputs = crate::ai::types::AiExecutionPublicInputs {
+            chain_id: 1,
+            program_hash: [7u8; 32],
+            initial_state_root: [2u8; 32],
+            final_state_root: [3u8; 32],
+            sender: 0,
+            nonce: 0,
+            block_height: 0,
+            memory_words: 1 << 29,
+            gas_limit: 1_000,
+            gas_used: 500,
+            exit_code: 0,
+            trace_len: 16,
+            event_digest: [0u8; 32],
+            state_writes_digest: [0u8; 32],
+        };
+        let proof = crate::ai::types::AiExecutionProof {
+            model_id: crate::ai::types::AiModelId([5u8; 32]),
+            input_commitment: [6u8; 32],
+            output_commitment: [4u8; 32],
+            program_hash: [7u8; 32],
+            proof_bytes: vec![1, 2, 3],
+            steps: 16,
+            gas_used: 500,
+            weights_digest: Some([1u8; 32]),
+            public_inputs: Some(public_inputs),
+            model_weights: Some(crate::ai::types::AiExecutionWeights {
+                weights: vec![3, -4],
+                biases: vec![5],
+            }),
+        };
+        let attach = |p: crate::ai::types::AiExecutionProof| {
+            signed_variant(TransactionType::AiAttachExecutionProof {
+                request_id: crate::ai::types::AiRequestId([0u8; 32]),
+                proof: p,
+            })
+        };
+        assert!(
+            attach(proof.clone()).verify(),
+            "the fixture must start honest"
+        );
+
+        let mut tx = attach(proof.clone());
+        let TransactionType::AiAttachExecutionProof {
+            proof: attached, ..
+        } = &mut tx.tx_type
+        else {
+            unreachable!();
+        };
+        if let Some(w) = attached.model_weights.as_mut() {
+            w.weights[1] = 4;
+        }
+        assert!(!tx.verify(), "swapped weights must break the signature");
+
+        let mut tx = attach(proof.clone());
+        let TransactionType::AiAttachExecutionProof {
+            proof: attached, ..
+        } = &mut tx.tx_type
+        else {
+            unreachable!();
+        };
+        attached.model_weights = None;
+        assert!(!tx.verify(), "dropped weights must break the signature");
+
+        let mut tx = attach(proof);
+        let TransactionType::AiAttachExecutionProof {
+            proof: attached, ..
+        } = &mut tx.tx_type
+        else {
+            unreachable!();
+        };
+        if let Some(pi) = attached.public_inputs.as_mut() {
+            pi.memory_words = 1 << 20;
+        }
+        assert!(
+            !tx.verify(),
+            "a rewritten memory size must break the signature"
         );
     }
 
@@ -8590,7 +9041,7 @@ mod v29_signing_tests {
         stake.validators[0].stake_lamports += 1;
         let mut ed25519 = pin.clone();
         ed25519.validators[0].ed25519_pubkey = [0x15; 32];
-        let mut dropped = pin.clone();
+        let mut dropped = pin;
         dropped.validators.clear();
 
         for (field, variant) in [
@@ -8669,35 +9120,44 @@ mod relayer_result_leaf_tests {
 }
 
 #[cfg(test)]
-mod v9_tests {
+mod v10_tests {
     use super::*;
-    use crate::crypto::auth_policy::DeviceRow;
+    use crate::account_abstraction::auth_policy::AuthPolicyRegistry;
+    use crate::crypto::auth_policy::{DeviceRow, PolicySigner};
     use crate::crypto::key_derivation::RootSecret;
     use crate::crypto::scheme::{SchemeId, SchemeStatus, SchemeStatusRegistry, TransitionSource};
 
-    fn signed(chain_id: u64, row: DeviceRow) -> Transaction {
-        let mut account = RootSecret::derive(&[7u8; 32], "")
+    fn signer(row: DeviceRow) -> PolicySigner {
+        RootSecret::derive(&[7u8; 32], "")
             .unwrap()
-            .policy_account(0, 0, 0, row, 0)
-            .unwrap();
-        let mut tx = Transaction::new_with_chain_id(
-            Address::from(account.address),
+            .policy_device(0, 0, 0, &[0xD0; 32], row, 0)
+            .unwrap()
+    }
+
+    fn transfer(signer: &PolicySigner, chain_id: u64, nonce: u64) -> Transaction {
+        Transaction::new_with_chain_id(
+            Address::from(signer.address()),
             test_addr_from_byte(9),
             5,
             1,
-            0,
+            nonce,
             vec![],
             chain_id,
             TransactionType::Transfer,
-        );
-        tx.sign_v9(&mut account.signer, 0, &[3u8; 32]).unwrap();
+        )
+    }
+
+    fn signed(chain_id: u64, row: DeviceRow) -> Transaction {
+        let mut s = signer(row);
+        let mut tx = transfer(&s, chain_id, 0);
+        tx.sign_v10(&mut s, 0, true, &[3u8; 32]).unwrap();
         tx
     }
 
     #[test]
-    fn a_v9_transaction_verifies_and_its_id_ignores_the_witness() {
+    fn a_v10_opening_verifies_and_its_id_ignores_the_witness() {
         let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
-        assert_eq!(tx.signature_version, SIGNATURE_VERSION_V9);
+        assert_eq!(tx.signature_version, SIGNATURE_VERSION_V10);
         assert!(tx.verify());
         let id = tx.hash.clone();
         let (body, witness) = tx.clone().split_witness();
@@ -8707,21 +9167,18 @@ mod v9_tests {
         rejoined.attach_witness(witness.clone());
         assert_eq!(rejoined, tx);
         assert!(rejoined.verify());
-        // The witness hash binds the id.
         let txid = tx.signing_hash();
         assert_ne!(witness.hash(&txid), witness.hash(&[0u8; 32]));
     }
 
     #[test]
-    fn a_v9_transaction_refuses_a_tampered_body_signature_or_key() {
+    fn a_v10_opening_refuses_a_tampered_body_signature_or_key() {
         let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut body = tx.clone();
         body.amount += 1;
         body.hash = body.calculate_hash();
         assert!(!body.verify());
-
-        // One byte in each domain: Ed25519, ML-DSA-87, the device leaf
-        // signature.
+        // One byte in each leg: classical, lattice, the device signature.
         for at in [1usize, 100, 0] {
             let mut sig = tx.clone();
             if let Some(s) = &mut sig.signature {
@@ -8730,19 +9187,47 @@ mod v9_tests {
             }
             assert!(!sig.verify(), "a flipped signature byte at {at}");
         }
-
         let mut other = tx.clone();
         other.from = test_addr_from_byte(1);
         other.hash = other.calculate_hash();
         assert!(!other.verify());
-
-        let mut key = tx.clone();
+        let mut key = tx;
         key.signer_public_key[40] ^= 1;
         assert!(!key.verify());
     }
 
     #[test]
-    fn a_v9_transaction_is_refused_when_ml_dsa_is_disabled() {
+    fn a_v10_witness_is_checked_against_the_policy_in_state() {
+        let mut s = signer(DeviceRow::TestFast);
+        let schemes = SchemeStatusRegistry::genesis();
+        let mut policies = AuthPolicyRegistry::default();
+        let mut first = transfer(&s, DEFAULT_CHAIN_ID, 0);
+        first.sign_v10(&mut s, 0, true, &[0; 32]).unwrap();
+        first
+            .authorize_policy(&mut policies, &schemes, 1, false)
+            .unwrap();
+        // The second transaction carries no keys at all.
+        let mut second = transfer(&s, DEFAULT_CHAIN_ID, 1);
+        second.sign_v10(&mut s, 1, false, &[0; 32]).unwrap();
+        assert!(second.signer_public_key.is_empty());
+        assert!(second.verify(), "its shape stands on its own");
+        assert!(second.check_policy(&policies, &schemes, 2, false).is_ok());
+        // A forged witness of the right shape is refused by the state.
+        let mut forged = second.clone();
+        if let Some(w) = &mut forged.signature {
+            w[10] ^= 1;
+        }
+        assert!(forged.verify(), "the shape check cannot see the keys");
+        assert!(forged.check_policy(&policies, &schemes, 2, false).is_err());
+        second
+            .authorize_policy(&mut policies, &schemes, 2, false)
+            .unwrap();
+        // The leaf is spent: the same transaction does not authorize twice.
+        assert!(second.check_policy(&policies, &schemes, 3, false).is_err());
+    }
+
+    #[test]
+    fn a_v10_opening_is_refused_when_ml_dsa_is_disabled() {
         let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut registry = SchemeStatusRegistry::genesis();
         assert!(tx.verify_in(&registry));
@@ -8751,6 +9236,8 @@ mod v9_tests {
                 .transition_scheme(SchemeId::ML_DSA_87, to, TransitionSource::CanaryAlarm)
                 .unwrap();
         }
+        // The lattice leg is dead: a witness that still carries it is a
+        // reject (the dead-leg rule).
         assert!(!tx.verify_in(&registry));
     }
 
@@ -8759,12 +9246,11 @@ mod v9_tests {
         let mainnet = crate::core::chain_config::Network::Mainnet
             .chain_id()
             .value();
-        assert!(signed(mainnet, DeviceRow::L5).verify());
+        assert!(signed(mainnet, DeviceRow::D3W8).verify());
         assert!(
             !signed(mainnet, DeviceRow::TestFast).verify(),
             "the test device row never signs on a public network"
         );
-
         let kp = KeyPair::generate().unwrap();
         let mut v4 = Transaction::new_with_chain_id(
             Address::from(kp.public_key_bytes()),
@@ -8787,7 +9273,7 @@ mod v9_tests {
     }
 
     #[test]
-    fn a_v9_transaction_cannot_carry_a_multisig_authorization_or_a_short_key() {
+    fn a_v10_transaction_cannot_carry_a_multisig_authorization_or_a_short_key() {
         let tx = signed(DEFAULT_CHAIN_ID, DeviceRow::TestFast);
         let mut with_auth = tx.clone();
         with_auth.authorization = Some(MultisigAuthorizationV6 {
@@ -8995,6 +9481,41 @@ mod signing_bytes_tests {
             hashes.len(),
             "every DagEquivocation and TendermintMisbehaviour field must move signing_hash"
         );
+    }
+
+    /// Every byte of a committee fault that decodes to another proof signs as
+    /// another transaction.
+    #[test]
+    fn a_committee_fault_is_signed_to_the_last_byte() {
+        use crate::cross_domain::external::aptos_jolteon_bft::tests::two_votes;
+        use crate::cross_domain::external::da_sampling::tests::{split_square, two_roots};
+        use crate::cross_domain::external::ObjectiveFaultProof;
+
+        for proof in [
+            ObjectiveFaultProof::DataAvailabilityFault(Box::new(two_roots(&[0, 2], &[1, 2]))),
+            ObjectiveFaultProof::DataAvailabilityFault(Box::new(split_square(&[0, 1, 2]))),
+            ObjectiveFaultProof::JolteonEquivocation(Box::new(two_votes(4, 1, 2))),
+        ] {
+            let signed = |proof: &ObjectiveFaultProof| {
+                let mut out = Vec::new();
+                encode_objective_fault_proof(proof, &mut out);
+                out
+            };
+            let bytes = bincode::serialize(&proof).expect("a proof encodes");
+            let mut read = 0;
+            for at in 4..bytes.len() {
+                let mut changed = bytes.clone();
+                changed[at] ^= 1;
+                let Ok(other) = crate::network::bounded_bincode::decode_bounded_bincode::<
+                    ObjectiveFaultProof,
+                >(&changed, 1 << 20) else {
+                    continue;
+                };
+                read += 1;
+                assert_ne!(signed(&other), signed(&proof), "byte {at} is not signed");
+            }
+            assert!(read > bytes.len() / 2, "only {read} changed bytes decoded");
+        }
     }
 
     #[test]

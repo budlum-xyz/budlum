@@ -23,10 +23,13 @@ fn make_operator_record(index: usize) -> OperatorRecord {
     OperatorRecord {
         validator: keys.address(),
         registration: keys
-            .consensus_key_registration(Network::Testnet.chain_id().value())
+            .test_consensus_key_registration(Network::Testnet.chain_id().value())
             .expect("consensus registration signs"),
         moniker: format!("rehearsal-full-{index:02}"),
         peer_key: None,
+        lane_standby_key: Some(crate::chain::genesis_ceremony::fixtures::lms_stand_in_for(
+            &keys.address().0,
+        )),
     }
 }
 
@@ -55,8 +58,11 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
             work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
-            poa_authorities: crate::chain::genesis_ceremony::fixtures::poa_authorities(),
-            bft_validators: crate::chain::genesis_ceremony::fixtures::bft_validators(),
+            echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(
+                Network::Testnet.chain_id().value(),
+            ),
+            heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
+            heir_checkpoint: Some(crate::chain::genesis_ceremony::fixtures::heir_checkpoint()),
         },
     )
     .expect("8-validator rehearsal ceremony must assemble");
@@ -70,8 +76,11 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
             work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
-            poa_authorities: crate::chain::genesis_ceremony::fixtures::poa_authorities(),
-            bft_validators: crate::chain::genesis_ceremony::fixtures::bft_validators(),
+            echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(
+                Network::Testnet.chain_id().value(),
+            ),
+            heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
+            heir_checkpoint: Some(crate::chain::genesis_ceremony::fixtures::heir_checkpoint()),
         },
     )
     .expect("reversed operator order must assemble identically");
@@ -92,8 +101,11 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
             allocations: Vec::new(),
             bns_primary_sellers: Vec::new(),
             work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
-            poa_authorities: crate::chain::genesis_ceremony::fixtures::poa_authorities(),
-            bft_validators: crate::chain::genesis_ceremony::fixtures::bft_validators(),
+            echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(
+                Network::Testnet.chain_id().value(),
+            ),
+            heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
+            heir_checkpoint: Some(crate::chain::genesis_ceremony::fixtures::heir_checkpoint()),
         },
     )
     .is_err());
@@ -111,6 +123,45 @@ fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
         .filter_map(|entry| entry.get(1).and_then(serde_json::Value::as_u64))
         .sum();
     assert_eq!(alloc_sum, BUD_TOTAL_SUPPLY);
+}
+
+/// The trust a light client reads from the published genesis file is the one a
+/// node started from that file serves, and a genesis no checkpoint can be
+/// certified under gives none.
+#[test]
+fn a_client_reads_from_the_genesis_file_the_trust_its_nodes_serve() {
+    use crate::light_client::ldf_proof::trust_from_genesis;
+    let chain_id = Network::Testnet.chain_id().value();
+    let genesis = assemble(
+        Network::Testnet,
+        CeremonyInputs {
+            operators: (0..8).map(make_operator_record).collect(),
+            tokenomics_addresses: rehearsal_destinations(),
+            timestamp_ms: Some(1_800_000_000_000),
+            allocations: Vec::new(),
+            bns_primary_sellers: Vec::new(),
+            work_members: crate::chain::genesis_ceremony::fixtures::work_members(),
+            echo_domains: crate::chain::genesis_ceremony::fixtures::echo_domains(chain_id),
+            heir_ledger_address: Some(crate::chain::genesis_ceremony::fixtures::HEIR_LEDGER.into()),
+            heir_checkpoint: Some(crate::chain::genesis_ceremony::fixtures::heir_checkpoint()),
+        },
+    )
+    .expect("a testnet ceremony assembles");
+    let trust = trust_from_genesis(&genesis).expect("the genesis seats both lanes");
+    let node = crate::chain::blockchain::Blockchain::new_with_genesis(
+        std::sync::Arc::new(crate::consensus::pow::PoWEngine::new(0)),
+        None,
+        chain_id,
+        None,
+        Some(genesis.clone()),
+    );
+    assert_eq!(trust, node.ldf_trust());
+    assert_eq!(trust.epoch_blocks, 50);
+    assert!(!trust.committee.is_empty());
+
+    let mut unseated = genesis;
+    unseated.work_lane.clear();
+    assert!(trust_from_genesis(&unseated).is_err());
 }
 
 #[test]
@@ -183,7 +234,9 @@ fn drill_t1_and_t4_mobile_departure_and_one_epoch_activation() {
     };
     dir.register_verified(&reg, MIN_MOBILE_STAKE, MIN_MOBILE_STAKE, 10, 45_261)
         .expect("mobile registration");
-    dir.request_quota_increase(&owner, MIN_MOBILE_QUOTA_BYTES * 2, 0, 10)
+    // The sequence starts at the registration epoch, not at zero: a signature
+    // given to an earlier record of the owner never fits this one.
+    dir.request_quota_increase(&owner, MIN_MOBILE_QUOTA_BYTES * 2, 10, 10)
         .expect("quota increase queued for E + 1");
     assert_eq!(
         dir.get(&owner).map(|r| r.custody_quota_bytes),

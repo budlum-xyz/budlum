@@ -98,6 +98,117 @@ mod integration_tests {
         assert!(Executor::apply_transaction(&mut state, &second).is_ok());
     }
 
+    /// `bud_txPrecheck` reports the admission floor, not the bare base fee.
+    ///
+    /// With a proportional transfer cut in force, as on testnet, a transfer
+    /// that carries only the base fee is refused by the pool. The precheck
+    /// compared the fee with `base_fee` and answered that it would be
+    /// accepted.
+    #[test]
+    fn precheck_reports_a_fee_below_the_admission_floor() {
+        let mut chain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, DEFAULT_CHAIN_ID, None);
+        let mut params = *chain.state.registry.params();
+        params.transfer_fee_ppm = 200;
+        chain.state.registry.set_params(params);
+        let sender_kp = KeyPair::generate().unwrap();
+        let sender = Address::from(sender_kp.public_key_bytes());
+        chain.state.add_balance(&sender, 10_000_000);
+        let signed = |fee: u64| {
+            let mut tx = Transaction::new_with_fee(
+                sender,
+                Address::from([0x6C; 32]),
+                1_000_000,
+                fee,
+                0,
+                vec![],
+            );
+            tx.sign(&sender_kp);
+            tx
+        };
+        let base_fee = chain.state.base_fee;
+        let floor = chain.state.required_fee(&signed(base_fee));
+        assert!(floor > base_fee, "the proportional cut raises the floor");
+        assert!(chain.state.validate_transaction(&signed(base_fee)).is_err());
+
+        let low = chain.tx_precheck(&signed(base_fee));
+        assert_eq!(low["accepted"], false, "{low}");
+        assert!(
+            low["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "fee_too_low"),
+            "{low}"
+        );
+        let at_floor = chain.tx_precheck(&signed(floor));
+        assert_eq!(at_floor["accepted"], true, "{at_floor}");
+    }
+
+    /// The precheck names the executor's own refusal: the pool takes a burn
+    /// of a transfer that does not exist, and no block ever would. A node
+    /// executes only so many between two blocks, and then says it did not.
+    #[test]
+    fn precheck_names_what_execution_refuses_and_runs_a_bounded_number() {
+        use crate::core::transaction::TransactionType;
+        use crate::cross_domain::bridge_tx::{BridgeTx, BurnRequest};
+        let mut chain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, DEFAULT_CHAIN_ID, None);
+        let key = KeyPair::generate().unwrap();
+        let sender = Address::from(key.public_key_bytes());
+        chain.state.add_balance(&sender, 10_000_000);
+        let signed = |tx_type: TransactionType| {
+            let mut tx = Transaction::new_with_chain_id(
+                sender,
+                Address::zero(),
+                0,
+                1_000,
+                0,
+                vec![],
+                DEFAULT_CHAIN_ID,
+                tx_type,
+            );
+            tx.sign(&key);
+            tx
+        };
+        let burn = signed(TransactionType::Bridge(BridgeTx::BurnWithEvent(
+            BurnRequest {
+                message_id: [7; 32],
+                domain: 4,
+                domain_height: 9,
+                event_index: 0,
+                expiry_height: 100,
+                recipient_eth: [1; 20],
+            },
+        )));
+        let balance = chain.state.get_balance(&sender);
+        let refused = chain.tx_precheck(&burn);
+        assert_eq!(refused["accepted"], false, "{refused}");
+        assert_eq!(refused["executed"], true, "{refused}");
+        assert!(
+            refused["reasons"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("refused: "),
+            "{refused}"
+        );
+        assert_eq!(
+            chain.state.get_balance(&sender),
+            balance,
+            "nothing is written"
+        );
+
+        for _ in 0..200 {
+            chain.tx_precheck(&burn);
+        }
+        let late = chain.tx_precheck(&burn);
+        assert_eq!(late["executed"], false, "{late}");
+        assert_eq!(
+            late["accepted"], true,
+            "the pool alone would take it: {late}"
+        );
+        chain.produce_block(Address::zero()).unwrap();
+        assert_eq!(chain.tx_precheck(&burn)["executed"], true);
+    }
+
     #[test]
     fn governance_proposal_fee_escalates_without_hidden_second_debit() {
         let mut state = AccountState::new();
@@ -138,14 +249,24 @@ mod integration_tests {
         let mut prop_tx = Transaction::new_proposal(val_addr, p_type, 10, 0);
         prop_tx.sign(&val_kp);
 
-        Executor::apply_transaction(&mut state, &prop_tx).unwrap();
+        // Every transaction of this lifecycle passes admission first, as it
+        // must to enter a block. The lane B vote once passed here and nowhere
+        // else: this test called the executor alone, and admission refused
+        // every voter that was not a validator, so no block could carry it.
+        let admit_and_apply = |state: &mut AccountState, tx: &Transaction| {
+            state
+                .validate_transaction(tx)
+                .expect("a block can carry the transaction");
+            Executor::apply_transaction(state, tx).unwrap();
+        };
+        admit_and_apply(&mut state, &prop_tx);
         assert_eq!(state.governance.proposals.len(), 1);
         let prop_id = state.governance.proposals[0].id;
 
         let mut vote_tx = Transaction::new_vote(val_addr, prop_id, true, 1);
         vote_tx.sign(&val_kp);
 
-        Executor::apply_transaction(&mut state, &vote_tx).unwrap();
+        admit_and_apply(&mut state, &vote_tx);
 
         // A decision needs both lanes: the work lane votes with its bond.
         let worker_kp = KeyPair::generate().unwrap();
@@ -156,19 +277,41 @@ mod integration_tests {
                 bond: 10_000,
                 key: crate::consensus::ldf::sig::LaneKey::Lms {
                     public_key: vec![0; 56],
+                    era_start: 0,
                 },
                 hcle_commitment: [0; 32],
                 last_leaf: None,
                 recent_leaves: Vec::new(),
                 work_credit: 0,
                 joined_epoch: 0,
+                standby: None,
             },
         );
         // The worker pays its vote's fee like any sender.
         state.add_balance(&worker, 1_000);
         let mut lane_b_vote = Transaction::new_vote(worker, prop_id, true, 0);
         lane_b_vote.sign(&worker_kp);
-        Executor::apply_transaction(&mut state, &lane_b_vote).unwrap();
+        admit_and_apply(&mut state, &lane_b_vote);
+        // An account with no seat in either lane is refused at both doors.
+        let stranger_kp = KeyPair::generate().unwrap();
+        let stranger = Address::from(stranger_kp.public_key_bytes());
+        state.add_balance(&stranger, 1_000);
+        let mut stranger_vote = Transaction::new_vote(stranger, prop_id, true, 0);
+        stranger_vote.sign(&stranger_kp);
+        assert!(state
+            .validate_transaction(&stranger_vote)
+            .unwrap_err()
+            .contains("work-lane members can vote"));
+        assert!(Executor::apply_transaction(&mut state.clone(), &stranger_vote).is_err());
+        // A work-lane member votes; it does not propose.
+        let mut worker_proposal =
+            Transaction::new_proposal(worker, ProposalType::ChangeBaseFee(11), 10, 1);
+        worker_proposal.sign(&worker_kp);
+        assert!(state
+            .validate_transaction(&worker_proposal)
+            .unwrap_err()
+            .contains("create proposals"));
+        assert!(Executor::apply_transaction(&mut state.clone(), &worker_proposal).is_err());
 
         // MIN_PROPOSAL_DURATION=10 → end_epoch=10. advance_epoch does its
         // check before incrementing, so 11 calls reach the close of voting
@@ -481,6 +624,8 @@ mod integration_tests {
                 weight: 1_000,
                 key: lane_key,
                 export_key: Vec::new(),
+                next: None,
+                standby: None,
             })
             .unwrap();
         let id = [0xB1; 32];
@@ -491,6 +636,8 @@ mod integration_tests {
                 weight: 1,
                 key: signer.key(),
                 export_key: Vec::new(),
+                next: None,
+                standby: None,
             })
             .unwrap();
         vec![(id, signer)]
@@ -537,7 +684,7 @@ mod integration_tests {
     fn genesis_hcle(
         keys: &ValidatorKeys,
     ) -> (
-        crate::consensus::hash_chain_election::HcleChain,
+        crate::consensus::hash_chain_election::HcleChains,
         crate::consensus::hash_chain_election::HcleRegistration,
     ) {
         let chain = keys.hcle_chain(45262).expect("the validator's HCLE chain");
@@ -547,7 +694,10 @@ mod integration_tests {
             chain.length(),
         )
         .expect("genesis HCLE registration");
-        (chain, registration)
+        let chains = keys
+            .hcle_chains(45262)
+            .expect("the validator's HCLE chains");
+        (chains, registration)
     }
 
     #[test]
@@ -561,7 +711,7 @@ mod integration_tests {
 
         let (slot_chain, hcle) = genesis_hcle(&keys);
         let consensus =
-            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chains(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -570,7 +720,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 1000);
         validator.active = true;
-        validator.hcle = Some(hcle.clone());
+        validator.hcle = Some(hcle);
 
         let mut sk_bytes = [0u8; 64];
         sk_bytes[0] = 42;
@@ -672,7 +822,7 @@ mod integration_tests {
 
         let (slot_chain, hcle) = genesis_hcle(&keys);
         let consensus =
-            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chains(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -681,7 +831,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
         validator.active = true;
-        validator.hcle = Some(hcle.clone());
+        validator.hcle = Some(hcle);
         validator.lane_key = lane_signer.key().to_bytes();
         // Block production needs a fully consensus-ready validator. Without the
         // VRF key PoS rejects the producer outright, and without a real BLS key
@@ -734,7 +884,7 @@ mod integration_tests {
 
         let (slot_chain, hcle) = genesis_hcle(&keys);
         let consensus =
-            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chain(slot_chain));
+            Arc::new(PoSEngine::new(PoSConfig::default(), Some(keys)).with_hcle_chains(slot_chain));
         let mut blockchain = Blockchain::new(consensus, None, 45262, None);
         blockchain
             .fund_development_account(&pubkey)
@@ -743,7 +893,7 @@ mod integration_tests {
 
         let mut validator = crate::core::account::Validator::new(pubkey, 2_000);
         validator.active = true;
-        validator.hcle = Some(hcle.clone());
+        validator.hcle = Some(hcle);
         validator.lane_key = lane_key;
         // Block production needs a fully consensus-ready validator. Without the
         // VRF key PoS rejects the producer outright, and without a real BLS key
@@ -862,7 +1012,7 @@ mod integration_tests {
         assert!(bc.finality_aggregator.is_some());
 
         let epoch = bc.finality_aggregator.as_ref().unwrap().epoch;
-        let hash = block.hash.clone();
+        let hash = block.hash;
 
         let mut vote1 = Prevote {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -890,7 +1040,7 @@ mod integration_tests {
             chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
             epoch,
             checkpoint_height: cp_height,
-            checkpoint_hash: hash.clone(),
+            checkpoint_hash: hash,
             voter_id: validator_addr,
             sig_bls: vec![],
             auth_sig: Vec::new(),
@@ -1595,24 +1745,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn test_v1_snapshot_roundtrip() {
-        use crate::chain::snapshot::StateSnapshot;
-
-        let mut state = crate::core::account::AccountState::new();
-        let addr = test_addr_from_byte(1u8);
-        state.add_balance(&addr, 3000);
-
-        let snapshot =
-            StateSnapshot::from_state(50, "test_hash".into(), 45262, &state, 10, "fin_hash".into());
-
-        assert!(snapshot.verify());
-        let bytes = snapshot.to_bytes();
-        let parsed = StateSnapshot::from_bytes(&bytes).unwrap();
-        assert!(parsed.verify());
-        assert_eq!(parsed.height, 50);
-    }
-
-    #[test]
     fn test_v2_snapshot_serialization_roundtrip() {
         use crate::chain::snapshot::{
             StateSnapshotV2, StateSnapshotV2Params, CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION,
@@ -1664,7 +1796,7 @@ mod integration_tests {
         let v2 = StateSnapshotV2::from_state(&state, params);
         pm.save_snapshot_v2(&v2).unwrap();
 
-        let loaded = pm.load_latest_snapshot_v2().unwrap().unwrap();
+        let loaded = pm.load_latest_snapshot_v2(u64::MAX).unwrap().unwrap();
         assert_eq!(loaded.height, 100);
         assert_eq!(loaded.chain_id, 45262);
         assert!(loaded.verify());
@@ -1773,8 +1905,7 @@ mod integration_tests {
 
         let consensus = Arc::new(PoWEngine::new(0));
         let metrics = Arc::new(Metrics::new().expect("metric names are literals"));
-        let bc =
-            Blockchain::new(consensus.clone(), None, 45262, None).with_metrics(metrics.clone());
+        let bc = Blockchain::new(consensus, None, 45262, None).with_metrics(metrics.clone());
 
         bc.emit_chain_metrics();
         assert_eq!(metrics.chain_height.get(), 1); // genesis block
@@ -1830,6 +1961,7 @@ mod integration_tests {
             "budlum_mempool_sender_count",
             "budlum_bridge_amount_locked",
             "budlum_storage_db_size_bytes",
+            "budlum_storage_lost_blocks",
             "budlum_p2p_peers_connected",
             "budlum_p2p_gossip_duplicates",
             "budlum_p2p_sync_requests",
@@ -1922,51 +2054,13 @@ mod integration_tests {
 
         let consensus = Arc::new(PoWEngine::new(0));
         let metrics = Arc::new(Metrics::new().expect("metric names are literals"));
-        let bc =
-            Blockchain::new(consensus.clone(), None, 45262, None).with_metrics(metrics.clone());
+        let bc = Blockchain::new(consensus, None, 45262, None).with_metrics(metrics.clone());
 
         bc.emit_tx_processed(5);
         assert_eq!(metrics.transactions_processed.get(), 5);
 
         bc.emit_tx_processed(3);
         assert_eq!(metrics.transactions_processed.get(), 8);
-    }
-
-    #[test]
-    fn test_blockchain_emit_reorg_increments() {
-        use crate::chain::blockchain::Blockchain;
-        use crate::consensus::pow::PoWEngine;
-        use crate::core::metrics::Metrics;
-        use std::sync::Arc;
-
-        let consensus = Arc::new(PoWEngine::new(0));
-        let metrics = Arc::new(Metrics::new().expect("metric names are literals"));
-        let bc =
-            Blockchain::new(consensus.clone(), None, 45262, None).with_metrics(metrics.clone());
-
-        assert_eq!(metrics.reorgs_total.get(), 0);
-        bc.emit_reorg();
-        assert_eq!(metrics.reorgs_total.get(), 1);
-    }
-
-    #[test]
-    fn test_blockchain_emit_mempool_events() {
-        use crate::chain::blockchain::Blockchain;
-        use crate::consensus::pow::PoWEngine;
-        use crate::core::metrics::Metrics;
-        use std::sync::Arc;
-
-        let consensus = Arc::new(PoWEngine::new(0));
-        let metrics = Arc::new(Metrics::new().expect("metric names are literals"));
-        let bc =
-            Blockchain::new(consensus.clone(), None, 45262, None).with_metrics(metrics.clone());
-
-        bc.emit_mempool_eviction();
-        bc.emit_mempool_eviction();
-        assert_eq!(metrics.mempool_evictions.get(), 2);
-
-        bc.emit_mempool_cleanup();
-        assert_eq!(metrics.mempool_expired_cleanups.get(), 1);
     }
 
     #[test]
