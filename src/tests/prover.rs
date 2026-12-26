@@ -407,6 +407,7 @@ fn conflicting_claim_same_domain_height_rejected() {
             final_state_root: conflicting_root,
             prover: addr(0x08),
             rewarded: false,
+            accepted_at: 0,
             state: Vec::new(),
         })
         .expect("seed claim fits the registry");
@@ -1009,8 +1010,23 @@ fn zk_domain_first_claim_must_match_genesis_state_root_and_reject_unanchored_adv
     );
 }
 
+/// A claim that stood before the task was assigned buys nothing: the creator
+/// gets the reward back. One that a copy of the prover's proof brought in
+/// ahead of the prover is what the task waited for, and the prover is paid:
+/// else a creator reads the proof off the network and keeps the reward.
 #[test]
 fn proof_market_zk_idempotent_claim_refunds_creator_without_paying_prover() {
+    let refunded = a_task_for_a_claim_somebody_else_landed(false);
+    assert_eq!(refunded, (2_000, 0));
+    let copied = a_task_for_a_claim_somebody_else_landed(true);
+    assert_eq!(copied, (0, 2_000));
+
+    zk_domain_advances_1000_consecutive_32b_chained_transitions_and_rejects_prover_chosen_roots();
+}
+
+/// What the creator got back and what the assigned prover is owed for a claim
+/// another account landed, before the assignment or after it.
+fn a_task_for_a_claim_somebody_else_landed(after_assignment: bool) -> (u64, u64) {
     let mut bc = fresh_chain();
     let (proof, pi, program) = real_proof();
     register_domain_allowing(&mut bc, 1, &program);
@@ -1037,13 +1053,16 @@ fn proof_market_zk_idempotent_claim_refunds_creator_without_paying_prover() {
         .unwrap();
 
     // First prover advances domain 1 height 1 directly.
-    bc.submit_zk_proof(submission(first_prover, 1, 1, &proof, &pi, &program))
-        .unwrap();
+    let direct = submission(first_prover, 1, 1, &proof, &pi, &program);
+    if !after_assignment {
+        bc.submit_zk_proof(direct.clone()).unwrap();
+    }
 
-    // Creator funds a proof-market task for the already-proven (1, 1) claim.
+    // Creator funds a proof-market task for the same (1, 1) claim.
+    let chain_id = bc.chain_id;
     let ctx = |sender| crate::settlement::domains::SettlementTxContext {
         sender,
-        chain_id: bc.chain_id,
+        chain_id,
         fee: 0,
         bls: || Box::new(crate::cross_domain::external::ethereum::AcceptAllBls),
     };
@@ -1082,6 +1101,11 @@ fn proof_market_zk_idempotent_claim_refunds_creator_without_paying_prover() {
     )
     .unwrap();
 
+    if after_assignment {
+        bc.state.current_block_height += 1;
+        bc.submit_zk_proof(direct).unwrap();
+    }
+
     let prover_bal_before = bc.state.get_balance(&second_prover);
     let creator_bal_before = bc.state.get_balance(&creator);
     let sub = submission(second_prover, 1, 1, &proof, &pi, &program);
@@ -1098,14 +1122,19 @@ fn proof_market_zk_idempotent_claim_refunds_creator_without_paying_prover() {
     .unwrap();
 
     assert!(bc.state.proof_market.active_tasks.is_empty());
-    assert!(bc.state.proof_market.pending_receipts.is_empty());
-    assert_eq!(bc.state.get_balance(&creator), creator_bal_before + reward);
     assert_eq!(
         bc.state.get_balance(&second_prover),
         prover_bal_before - fee
     );
-
-    zk_domain_advances_1000_consecutive_32b_chained_transitions_and_rejects_prover_chosen_roots();
+    let owed: u64 = bc
+        .state
+        .proof_market
+        .pending_receipts
+        .iter()
+        .inspect(|receipt| assert_eq!(receipt.prover, second_prover))
+        .map(|receipt| receipt.reward_claimed)
+        .sum();
+    (bc.state.get_balance(&creator) - creator_bal_before, owed)
 }
 
 fn zk_domain_advances_1000_consecutive_32b_chained_transitions_and_rejects_prover_chosen_roots() {

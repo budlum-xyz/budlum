@@ -284,6 +284,9 @@ pub enum ProofTaskStatus {
     Assigned {
         prover: Address,
         assigned_at_epoch: u64,
+        /// The block of the assignment. A claim that was accepted later is one
+        /// this task waited for, whoever carried it.
+        assigned_at_height: u64,
     },
     /// Complete: the proof verified.
     Completed,
@@ -306,10 +309,12 @@ impl ProofTaskStatus {
             Self::Assigned {
                 prover,
                 assigned_at_epoch,
+                assigned_at_height,
             } => {
                 let mut v = vec![1];
                 v.extend_from_slice(prover.as_bytes());
                 v.extend_from_slice(&assigned_at_epoch.to_le_bytes());
+                v.extend_from_slice(&assigned_at_height.to_le_bytes());
                 v
             }
             Self::Completed => vec![2],
@@ -539,6 +544,7 @@ impl ProofTask {
         prover: Address,
         prover_stake: u64,
         current_epoch: u64,
+        current_height: u64,
     ) -> Result<(), String> {
         self.validate_shape()?;
         if prover == Address::zero() {
@@ -567,6 +573,7 @@ impl ProofTask {
         self.status = ProofTaskStatus::Assigned {
             prover,
             assigned_at_epoch: current_epoch,
+            assigned_at_height: current_height,
         };
         Ok(())
     }
@@ -686,6 +693,7 @@ impl ProofReceipt {
         let ProofTaskStatus::Assigned {
             prover,
             assigned_at_epoch,
+            ..
         } = &task.status
         else {
             return Err("ProofReceipt requires assigned task".into());
@@ -1083,6 +1091,7 @@ impl ProofMarketState {
         prover: Address,
         prover_stake: u64,
         current_epoch: u64,
+        current_height: u64,
     ) -> Result<(), String> {
         let idx = self
             .active_tasks
@@ -1134,7 +1143,7 @@ impl ProofMarketState {
         self.active_tasks
             .get_mut(idx)
             .ok_or("ProofMarketState task not found")?
-            .assign(prover, prover_stake, current_epoch)
+            .assign(prover, prover_stake, current_epoch, current_height)
     }
 
     /// On completion, produces a receipt and removes the task.
@@ -1608,7 +1617,7 @@ mod tests {
 
     fn assigned_task() -> ProofTask {
         let mut task = task_with(task_kind(), test_address(1), 10, 100, 5_000);
-        task.assign(test_address(2), 0, 15).unwrap();
+        task.assign(test_address(2), 0, 15, 0).unwrap();
         task
     }
 
@@ -1619,7 +1628,7 @@ mod tests {
         assert_eq!(task.status, ProofTaskStatus::Pending);
         task.validate_shape().unwrap();
 
-        task.assign(test_address(2), 0, 15).unwrap();
+        task.assign(test_address(2), 0, 15, 0).unwrap();
         assert!(matches!(task.status, ProofTaskStatus::Assigned { .. }));
 
         task.complete().unwrap();
@@ -1658,15 +1667,15 @@ mod tests {
     fn proof_task_assignment_guards() {
         let mut task = task_with(task_kind(), test_address(1), 10, 100, 5_000);
         assert!(task
-            .assign(Address::zero(), 0, 15)
+            .assign(Address::zero(), 0, 15, 0)
             .unwrap_err()
             .contains("prover"));
         assert!(task
-            .assign(test_address(2), 0, 9)
+            .assign(test_address(2), 0, 9, 0)
             .unwrap_err()
             .contains("created_epoch"));
         assert!(task
-            .assign(test_address(2), 0, 101)
+            .assign(test_address(2), 0, 101, 0)
             .unwrap_err()
             .contains("expired"));
     }
@@ -1718,7 +1727,7 @@ mod tests {
             3_000,
         );
         let task_id = task.task_id;
-        task.assign(test_address(2), 0, 15).unwrap();
+        task.assign(test_address(2), 0, 15, 0).unwrap();
         push_assigned(&mut market, task);
         assert_eq!(market.active_tasks.len(), 1);
 
@@ -1788,7 +1797,7 @@ mod tests {
         let mut task = task_with(task_kind(), test_address(1), 1, 100, 1_000);
         let again = task.clone();
         let task_id = task.task_id;
-        task.assign(test_address(2), 0, 10).unwrap();
+        task.assign(test_address(2), 0, 10, 0).unwrap();
         push_assigned(&mut market, task);
         let receipt = ProofReceipt::new(task_id, test_address(2), 20, [5u8; 32], 1_000);
         market.complete_task(task_id, receipt, |_| Ok(())).unwrap();
@@ -1804,7 +1813,7 @@ mod tests {
         let mut market = ProofMarketState::new();
         let mut task = task_with(task_kind(), test_address(1), 1, 100, 1_000);
         let task_id = task.task_id;
-        task.assign(test_address(2), 0, 10).unwrap();
+        task.assign(test_address(2), 0, 10, 0).unwrap();
         push_assigned(&mut market, task);
         let bad_receipt = ProofReceipt::new(task_id, test_address(9), 20, [5u8; 32], 1_000);
         assert!(market
@@ -1829,8 +1838,8 @@ mod tests {
             100,
             100,
         );
-        t1.assign(test_address(2), 0, 2).unwrap();
-        t2.assign(test_address(3), 0, 2).unwrap();
+        t1.assign(test_address(2), 0, 2, 0).unwrap();
+        t2.assign(test_address(3), 0, 2, 0).unwrap();
         push_assigned(&mut market, t1);
         push_assigned(&mut market, t2);
 
@@ -1941,7 +1950,7 @@ mod tests {
         );
 
         let err = task
-            .assign(test_address(2), 9_999, 15)
+            .assign(test_address(2), 9_999, 15, 0)
             .expect_err("a prover one unit short of the floor must be refused");
         assert!(
             err.contains("10000") && err.contains("9999"),
@@ -1953,7 +1962,7 @@ mod tests {
             "a refused assignment must leave the task assignable"
         );
 
-        task.assign(test_address(2), 10_000, 15)
+        task.assign(test_address(2), 10_000, 15, 0)
             .expect("a prover exactly at the floor must be accepted");
         assert!(matches!(task.status, ProofTaskStatus::Assigned { .. }));
     }
@@ -1965,7 +1974,7 @@ mod tests {
         let mut strict = ProofMarketState::new();
 
         let mut cheap = task_with(task_kind(), test_address(1), 1, 100, 1_000);
-        cheap.assign(test_address(2), 0, 10).unwrap();
+        cheap.assign(test_address(2), 0, 10, 0).unwrap();
         let mut dear = ProofTask::new(
             task_kind(),
             test_address(1),
@@ -1975,7 +1984,7 @@ mod tests {
             slash_condition(),
             50_000,
         );
-        dear.assign(test_address(2), 50_000, 10).unwrap();
+        dear.assign(test_address(2), 50_000, 10, 0).unwrap();
 
         push_assigned(&mut lenient, cheap);
         push_assigned(&mut strict, dear);
@@ -2000,7 +2009,7 @@ mod tests {
         let mut market = ProofMarketState::new();
 
         let mut stale = task_with(task_kind(), test_address(1), 1, 5, 100);
-        stale.assign(test_address(2), 0, 2).unwrap();
+        stale.assign(test_address(2), 0, 2, 0).unwrap();
         let mut live = task_with(
             ProofTaskKind::DomainCommitment {
                 domain_id: 2,
@@ -2012,7 +2021,7 @@ mod tests {
             900,
             100,
         );
-        live.assign(test_address(3), 0, 2).unwrap();
+        live.assign(test_address(3), 0, 2, 0).unwrap();
         push_assigned(&mut market, stale);
         push_assigned(&mut market, live);
 
@@ -2053,7 +2062,7 @@ mod tests {
     fn closing_an_epoch_keeps_assigned_work_that_still_has_time() {
         let mut market = ProofMarketState::new();
         let mut running = task_with(task_kind(), test_address(1), 1, 900, 100);
-        running.assign(test_address(2), 0, 2).unwrap();
+        running.assign(test_address(2), 0, 2, 0).unwrap();
         push_assigned(&mut market, running);
 
         let (expired, _) = market.close_epoch(500);
@@ -2077,7 +2086,7 @@ mod tests {
         assert!(market.is_empty(), "a fresh market has recorded nothing");
 
         let mut task = task_with(task_kind(), test_address(1), 1, 100, 1_000);
-        task.assign(test_address(2), 0, 2).unwrap();
+        task.assign(test_address(2), 0, 2, 0).unwrap();
         push_assigned(&mut market, task);
         assert!(
             !market.is_empty(),
@@ -2235,7 +2244,7 @@ mod tests {
         market.fund_escrow(task.creator, task.reward).unwrap();
         market.add_task(task.clone(), task.created_epoch).unwrap();
         market.active_tasks[0]
-            .assign(Address::from([9u8; 32]), 1, 1)
+            .assign(Address::from([9u8; 32]), 1, 1, 0)
             .unwrap();
         let receipt = ProofReceipt::new(id, Address::from([9u8; 32]), 2, [3u8; 32], 5);
         market.complete_task(id, receipt, |_| Ok(())).unwrap();
@@ -2294,7 +2303,7 @@ mod tests {
         market.close_epoch(2);
         let task = task_with(task_kind(), creator, 2, 10, 1);
         market.add_task(task.clone(), 2).unwrap();
-        market.assign_task(task.task_id, prover, 0, 2).unwrap();
+        market.assign_task(task.task_id, prover, 0, 2, 0).unwrap();
         market
             .fail_task(task.task_id, "invalid proof".into())
             .unwrap();
@@ -2485,7 +2494,7 @@ mod tests {
                 first_spammer_task = Some(task.clone());
             }
             market.add_task(task, 1).unwrap();
-            market.assign_task(tid, prover, 0, 2).unwrap();
+            market.assign_task(tid, prover, 0, 2, 0).unwrap();
             market
                 .fail_task(tid, "spammer induced failure".into())
                 .unwrap();
@@ -2546,11 +2555,11 @@ mod tests {
         };
         let mut hoarder_task = task_with(kind(4), test_address(1), 1, 100, 3_000);
         let hoarder_id = hoarder_task.task_id;
-        hoarder_task.assign(hoarder, 0, 15).unwrap();
+        hoarder_task.assign(hoarder, 0, 15, 0).unwrap();
         push_assigned(&mut market, hoarder_task);
         let mut other_task = task_with(kind(6), test_address(1), 1, 100, 3_000);
         let other_id = other_task.task_id;
-        other_task.assign(other, 0, 15).unwrap();
+        other_task.assign(other, 0, 15, 0).unwrap();
         push_assigned(&mut market, other_task);
 
         // At its ceiling the prover is refused, and the task it was working on
@@ -2608,9 +2617,9 @@ mod tests {
         market.add_task(t1, 0).unwrap();
         market.add_task(t2, 0).unwrap();
 
-        market.assign_task(id1, incumbent, 600, 1).unwrap();
+        market.assign_task(id1, incumbent, 600, 1, 0).unwrap();
         assert!(
-            market.assign_task(id2, incumbent, 600, 1).is_err(),
+            market.assign_task(id2, incumbent, 600, 1, 0).is_err(),
             "cumulative committed stake (500 + 500 > 600) must refuse second concurrent assignment"
         );
 
@@ -2618,7 +2627,7 @@ mod tests {
         // not early, not late, and not in the last epochs before the deadline.
         for epoch in [2, 5, 12, 19, 20] {
             assert!(
-                market.assign_task(id1, rival, 1_000, epoch).is_err(),
+                market.assign_task(id1, rival, 1_000, epoch, 0).is_err(),
                 "an assigned task must stay with its prover at epoch {epoch}"
             );
         }
@@ -2633,7 +2642,7 @@ mod tests {
         ));
 
         // The rival is free to take the task nobody holds.
-        market.assign_task(id2, rival, 1_000, 5).unwrap();
+        market.assign_task(id2, rival, 1_000, 5, 0).unwrap();
     }
 
     #[test]
@@ -2783,7 +2792,7 @@ mod tests {
         let task = ProofTask::new(task_kind(), creator, 1, 20, 700, [0x71; 32], 100);
         let task_id = task.task_id;
         market.add_task(task, 1).unwrap();
-        market.assign_task(task_id, prover, 500, 2).unwrap();
+        market.assign_task(task_id, prover, 500, 2, 0).unwrap();
         assert_eq!(market.escrowed.get(&creator).copied(), Some(300));
         assert_eq!(market.total_locked_supply(), initial_supply);
 
@@ -2803,7 +2812,7 @@ mod tests {
         let task = ProofTask::new(task_kind(), creator, 1, 20, 500, [0x71; 32], 10);
         let task_id = task.task_id;
         market.add_task(task, 1).unwrap();
-        market.assign_task(task_id, prover, 100, 2).unwrap();
+        market.assign_task(task_id, prover, 100, 2, 0).unwrap();
         assert_eq!(market.total_locked_supply(), 500);
 
         let mut paid_receipt = ProofReceipt::new(task_id, prover, 3, [0x72; 32], 500);
@@ -2834,7 +2843,7 @@ mod tests {
         let task = task_with(task_kind(), creator, 2, 10, 100);
         let task_id = task.task_id;
         market.add_task(task.clone(), 2).unwrap();
-        market.assign_task(task_id, prover, 0, 2).unwrap();
+        market.assign_task(task_id, prover, 0, 2, 0).unwrap();
         market.fail_task(task_id, "invalid proof".into()).unwrap();
         assert!(market.is_task_retired(&creator, &task_id));
 
@@ -2887,9 +2896,9 @@ mod tests {
         let mut market = ProofMarketState::new();
         let half_plus = (u64::MAX / 2) + 100;
         let mut t1 = ProofTask::new(task_kind(), creator, 1, 20, 10, [0x71; 32], half_plus);
-        t1.assign(prover, u64::MAX, 1).unwrap();
+        t1.assign(prover, u64::MAX, 1, 0).unwrap();
         let mut t2 = ProofTask::new(task_kind(), creator, 1, 21, 10, [0x71; 32], half_plus);
-        t2.assign(prover, u64::MAX, 1).unwrap();
+        t2.assign(prover, u64::MAX, 1, 0).unwrap();
         push_assigned(&mut market, t1);
         push_assigned(&mut market, t2);
         market.fund_escrow(creator, 10).unwrap();
@@ -2897,7 +2906,7 @@ mod tests {
         let t3_id = t3.task_id;
         market.add_task(t3, 1).unwrap();
         assert!(
-            market.assign_task(t3_id, prover, u64::MAX, 1).is_err(),
+            market.assign_task(t3_id, prover, u64::MAX, 1, 0).is_err(),
             "overleveraged prover whose committed stake exceeds u64::MAX must be refused"
         );
     }

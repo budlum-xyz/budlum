@@ -2005,6 +2005,7 @@ fn fill_between_domains(state: &mut AccountState) {
             final_state_root: [9; 32],
             prover: sender,
             rewarded: true,
+            accepted_at: 0,
             state: vec![(1, 2)],
         })
         .expect("a first claim");

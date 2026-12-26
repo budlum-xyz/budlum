@@ -348,6 +348,8 @@ pub struct AcceptedProofClaim {
     pub final_state_root: Hash32,
     pub prover: Address,
     pub rewarded: bool,
+    /// The block that took it in.
+    pub accepted_at: u64,
     /// The writes behind `final_state_root`, for the next prover: kept for the
     /// newest claim of the domain, when the proof published them.
     #[serde(default)]
@@ -463,12 +465,13 @@ impl ProofClaimRegistry {
             .values()
             .map(|claim| {
                 crate::core::hash::hash_fields_bytes(&[
-                    b"BDLM_PROOF_CLAIM_LEAF_V2",
+                    b"BDLM_PROOF_CLAIM_LEAF_V3",
                     &claim.key.domain_id.to_le_bytes(),
                     &claim.key.target_height.to_le_bytes(),
                     &claim.final_state_root,
                     claim.prover.as_bytes(),
                     &[u8::from(claim.rewarded)],
+                    &claim.accepted_at.to_le_bytes(),
                     // The state's own root: `final_state_root` again when the
                     // claim holds it, zero when it does not.
                     &bud_vm::state_writes_digest(&claim.state),
@@ -727,6 +730,7 @@ mod tests {
             final_state_root: [1u8; 32],
             prover: Address::from([9u8; 32]),
             rewarded: false,
+            accepted_at: 0,
             state: vec![(0, target_height)],
         }
     }
@@ -779,6 +783,7 @@ mod tests {
             final_state_root: [1u8; 32],
             prover: Address::from([9u8; 32]),
             rewarded: true,
+            accepted_at: 0,
             state: Vec::new(),
         })
         .expect("first record is under the cap");
@@ -798,6 +803,7 @@ mod tests {
             final_state_root: [1u8; 32],
             prover: Address::from([9u8; 32]),
             rewarded: false,
+            accepted_at: 0,
             state: Vec::new(),
         })
         .expect("first record is under the cap");

@@ -2310,6 +2310,7 @@ pub fn submit_zk_proof(
                     final_state_root,
                     prover: submitter,
                     rewarded: false,
+                    accepted_at: state.current_block_height,
                     state: submission.state.clone(),
                 })
                 .map_err(|e| format!("proof claim refused: {e}"))?;
@@ -3796,9 +3797,10 @@ fn execute_proof_market_tx(
                     SettlementTxError::Refused("active PROVER registration disappeared".into())
                 })?;
             let epoch = state.epoch_index;
+            let height = state.current_block_height;
             state
                 .proof_market
-                .assign_task(*task_id, ctx.sender, prover_stake, epoch)
+                .assign_task(*task_id, ctx.sender, prover_stake, epoch, height)
                 .map_err(SettlementTxError::Refused)
         }
         ProofMarketTx::SubmitZkProof {
@@ -3812,8 +3814,12 @@ fn execute_proof_market_tx(
                 .find(|task| task.task_id == *task_id)
                 .cloned()
                 .ok_or_else(|| SettlementTxError::Refused("proof-market task not found".into()))?;
-            let assigned_prover = match task.status {
-                ProofTaskStatus::Assigned { prover, .. } => prover,
+            let (assigned_prover, assigned_at) = match task.status {
+                ProofTaskStatus::Assigned {
+                    prover,
+                    assigned_at_height,
+                    ..
+                } => (prover, assigned_at_height),
                 _ => {
                     return Err(SettlementTxError::Refused(
                         "proof-market ZK receipt requires an assigned task".into(),
@@ -3888,11 +3894,27 @@ fn execute_proof_market_tx(
                 ctx.fee,
             )
             .map_err(SettlementTxError::Refused)?;
+            // The proof stands in the open before a block takes it, and anybody
+            // can carry a copy ahead of the prover, the creator of the task
+            // too. A claim that landed after the assignment is the progress
+            // this task paid for, and its prover has shown the proof. It still
+            // earns the reward.
+            let since_assignment = acceptance == ProofAcceptance::Idempotent
+                && state
+                    .settlement
+                    .proof_claims
+                    .get(&ProofClaimKey {
+                        domain_id: submission.domain(),
+                        target_height: submission.target_height(),
+                    })
+                    .is_some_and(|claim| claim.accepted_at > assigned_at);
             match acceptance {
-                outcome @ (ProofAcceptance::Rejected | ProofAcceptance::Idempotent) => {
+                outcome @ (ProofAcceptance::Rejected | ProofAcceptance::Idempotent)
+                    if !since_assignment =>
+                {
                     // Rejected: refund the creator's reserved reward and slash the prover.
-                    // Idempotent: the claim was already recorded on-chain, so no new domain
-                    // progress occurred; refund the creator without minting a reward receipt
+                    // Idempotent: the claim stood on-chain before the assignment, so no new
+                    // domain progress occurred; refund the creator without minting a reward receipt
                     // or slashing a prover whose proof verified cleanly.
                     let is_rejected = matches!(outcome, ProofAcceptance::Rejected);
                     let (label, reason) = if is_rejected {
@@ -3926,7 +3948,7 @@ fn execute_proof_market_tx(
                         Ok(())
                     }
                 }
-                ProofAcceptance::Accepted { .. } => {
+                _ => {
                     let receipt = crate::settlement::proof_market::ProofReceipt::new(
                         *task_id,
                         ctx.sender,
@@ -7316,6 +7338,7 @@ mod tests {
         task.status = crate::settlement::proof_market::ProofTaskStatus::Assigned {
             prover,
             assigned_at_epoch: 0,
+            assigned_at_height: 0,
         };
         state.proof_market.active_tasks.push(task);
 
