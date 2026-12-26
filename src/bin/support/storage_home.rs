@@ -190,7 +190,9 @@ pub(crate) enum HeirAction {
 
 fn helper() -> Result<PathBuf, String> {
     let name = format!("bud-home{}", std::env::consts::EXE_SUFFIX);
-    let beside = std::env::current_exe()
+    // Whoever can start this program under another path can start any program:
+    // where it lies decides nothing but which helper is found.
+    let beside = std::env::current_exe() // nosemgrep: rust.lang.security.current-exe.current-exe
         .ok()
         .and_then(|p| Some(p.parent()?.join(&name)));
     std::env::var_os(HELPER_ENV)

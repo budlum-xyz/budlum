@@ -154,15 +154,17 @@ fn answer(d: &mut Desk, r: Result<usize, VideoError>) -> i32 {
     }
 }
 
+// SAFETY: the page takes numbers. It reads the modules `show` points it at
+// through its own checked view of this memory, before it returns.
 #[link(wasm_import_module = "page")]
-extern "C" {
+unsafe extern "C" {
     /// Scene `index` of the job was read: `weight` bytes as a difference,
     /// `missed` of its bits wrong. A one asks for its pictures.
-    fn scene(index: u32, weight: u32, missed: u32, len: u32) -> u32;
+    safe fn scene(index: u32, weight: u32, missed: u32, len: u32) -> u32;
     /// The scene, its missed modules and its difference as symbols.
-    fn show(side: u32, whole: *const u8, missed: *const u8, small: u32, difference: *const u8);
+    safe fn show(side: u32, whole: *const u8, missed: *const u8, small: u32, difference: *const u8);
     /// `bytes` more were read.
-    fn passed(bytes: u32);
+    safe fn passed(bytes: u32);
 }
 
 /// Sends the scenes of a job to the page while the machine works.
@@ -176,15 +178,12 @@ impl Watch for Page {
     fn scene(&mut self, s: Scene<'_>) {
         let wrong = s.missed.iter().map(|m| m.count_ones()).sum();
         self.missed.extend_from_slice(s.missed);
-        // SAFETY: the page takes numbers and gives one back.
-        let wanted = unsafe {
-            scene(
-                s.index as u32,
-                s.difference.len() as u32,
-                wrong,
-                s.content.len() as u32,
-            )
-        };
+        let wanted = scene(
+            s.index as u32,
+            s.difference.len() as u32,
+            wrong,
+            s.content.len() as u32,
+        );
         if wanted == 0 {
             return;
         }
@@ -200,22 +199,18 @@ impl Watch for Page {
             Ok::<_, bud_qrv::qr::QrError>((whole, missed, draw(s.difference)?))
         })();
         if let Ok((whole, missed, small)) = drawn {
-            // SAFETY: the page copies the modules before it returns.
-            unsafe {
-                show(
-                    whole.side as u32,
-                    whole.modules.as_ptr(),
-                    missed.modules.as_ptr(),
-                    small.side as u32,
-                    small.modules.as_ptr(),
-                );
-            }
+            show(
+                whole.side as u32,
+                whole.modules.as_ptr(),
+                missed.modules.as_ptr(),
+                small.side as u32,
+                small.modules.as_ptr(),
+            );
         }
     }
 
     fn passed(&mut self, bytes: usize) {
-        // SAFETY: the page takes a number.
-        unsafe { self::passed(bytes as u32) };
+        self::passed(bytes as u32);
     }
 }
 
