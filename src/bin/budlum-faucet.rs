@@ -234,6 +234,9 @@ struct Ledger {
 
 impl Ledger {
     /// Refuse the request if a limit stands in the way; change nothing.
+    ///
+    /// The IP cooldown is per site ([`budlum_core::rpc::site_bucket_key`]): a
+    /// free IPv6 tunnel holds 65,536 `/64`s, enough for the whole daily cap.
     fn check(
         &mut self,
         policy: &Policy,
@@ -241,7 +244,7 @@ impl Ledger {
         ip: IpAddr,
         now: u64,
     ) -> Result<(), Refusal> {
-        let quota_ip = budlum_core::rpc::rate_limit_bucket_key(ip);
+        let quota_ip = budlum_core::rpc::site_bucket_key(ip);
         self.roll_day(now);
         self.forget_expired(policy, now);
         if let Some(last) = self.by_address.get(to) {
@@ -271,7 +274,7 @@ impl Ledger {
 
     /// Reserve an allowance before submission, even if the RPC response is lost.
     fn record(&mut self, policy: &Policy, to: Address, ip: IpAddr, now: u64) {
-        let quota_ip = budlum_core::rpc::rate_limit_bucket_key(ip);
+        let quota_ip = budlum_core::rpc::site_bucket_key(ip);
         self.roll_day(now);
         self.by_address.insert(to, now);
         self.by_ip.insert(quota_ip, now);
@@ -583,6 +586,7 @@ struct Faucet {
 
 impl Faucet {
     async fn limit_requests(&self, ip: IpAddr, now: u64) -> Result<(), String> {
+        let ip = budlum_core::rpc::site_bucket_key(ip);
         let mut window = self.request_window.lock().await;
         if window.len() >= MAX_TRACKED_KEYS {
             window.retain(|_, (start, _)| now.saturating_sub(*start) < REQUEST_WINDOW_SECS);
@@ -1231,7 +1235,7 @@ async fn serve(
         address.to_hex(),
         policy.amount
     );
-    let connections = Arc::new(Semaphore::new(http_support::MAX_CONNECTIONS));
+    let connections = faucet.identity.connections();
     /// The peer address as one log token. The address is the one part of a
     /// connection a remote host chooses the shape of, so the line breaks that
     /// would forge a second log entry - and any other control character - are
@@ -1255,7 +1259,7 @@ async fn serve(
                 continue;
             }
         };
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
+        let Some(permit) = connections.try_acquire(peer.ip()) else {
             // Drop excess sockets without spawning another task.
             continue;
         };
@@ -1964,6 +1968,13 @@ mod tests {
             ),
             "rotating lower 64 interface bits inside the same IPv6 /64 subnet must hit IpCooldown"
         );
+
+        // Another /64 of the same site, which one customer is handed whole:
+        let v6_three: IpAddr = "2001:db8:abcd:13::1".parse().expect("ipv6 3");
+        assert!(matches!(
+            ledger.check(&p, &a2, v6_three, day1 + 1),
+            Err(Refusal::IpCooldown { .. })
+        ));
 
         // IPv4 198.51.100.9 and IPv4-mapped IPv6 ::ffff:198.51.100.9 must share one quota slot:
         let v4: IpAddr = "198.51.100.9".parse().expect("v4");

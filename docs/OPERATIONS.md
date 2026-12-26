@@ -139,12 +139,15 @@ key stops the node at start.
 on the proxy's. The node therefore also counts by client address, the same one
 the rate limit uses (`trusted_proxies` decides whose `X-Forwarded-For` it
 believes): at most 32 unfinished requests and WebSockets for each address or
-IPv6 `/64`; the next one is answered `429`. A request has 30 seconds for its
+IPv6 `/64`, and 128 for each IPv6 `/48`; the next one is answered `429`. One
+`/48` also makes at most 16 times one client's requests per minute, and holds
+at most a quarter of `max_connections`. A request has 30 seconds for its
 headers and 60 for its body and the call (`408`), its answer 60 seconds to be
 read, and a connection without a request 150 seconds. A WebSocket that leaves
 a ping unanswered is closed after 40 seconds; every browser and WebSocket
 library answers by itself. A caller on loopback that names no client, such as
-an indexer on the same machine, has no share of its own to use up.
+an indexer on the same machine, has no share of its own to use up. A proxy
+named in `trusted_proxies` counts against the total alone.
 
 ### How fast a node passes its users' transactions on
 

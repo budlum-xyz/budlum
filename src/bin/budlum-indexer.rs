@@ -61,6 +61,12 @@ const CLIENT_REQUESTS_PER_MINUTE: usize = 60;
 /// eighth of the budget per client leaves room for eight callers at their own
 /// ceiling, and the sum of their ceilings (8 x 15) is exactly the shared one.
 const CLIENT_NODE_CALLS_PER_MINUTE: usize = PUBLIC_NODE_CALLS_PER_MINUTE / 8;
+/// How many times one client's requests an IPv6 site (a `/48`, 65,536 client
+/// prefixes) may make in a minute. It also bounds the rows it can take.
+const SITE_REQUEST_FACTOR: usize = 16;
+/// How many times one client's node calls an IPv6 site may spend: half the
+/// shared budget.
+const SITE_NODE_FACTOR: usize = 4;
 const MAX_CLIENTS: usize = 10_000;
 const RATE_WINDOW_SECS: u64 = 60;
 /// At most 300 follower RPCs/minute, independently of the public budget.
@@ -123,21 +129,43 @@ struct ClientRates {
 }
 
 impl ClientRates {
-    fn take(&mut self, raw_ip: IpAddr, now: u64) -> bool {
-        let ip = budlum_core::rpc::rate_limit_bucket_key(raw_ip);
-        if !self.clients.contains_key(&ip) && self.clients.len() >= MAX_CLIENTS {
-            self.clients.retain(|_, window| {
-                window.expire(now);
-                !window.requests.is_empty()
-            });
-            if self.clients.len() >= MAX_CLIENTS {
+    fn take(&mut self, ip: IpAddr, now: u64) -> bool {
+        Self::charge(
+            &mut self.clients,
+            ip,
+            now,
+            CLIENT_REQUESTS_PER_MINUTE,
+            SITE_REQUEST_FACTOR,
+        )
+    }
+
+    /// Charge the site of `ip`, then `ip` itself. A site at its limit is
+    /// refused before it takes another row of the table.
+    fn charge(
+        rows: &mut BTreeMap<IpAddr, RateWindow>,
+        ip: IpAddr,
+        now: u64,
+        limit: usize,
+        site_factor: usize,
+    ) -> bool {
+        let client = budlum_core::rpc::rate_limit_bucket_key(ip);
+        let site = budlum_core::rpc::site_bucket_key(ip);
+        let site_limit = (site != client).then_some((site, limit.saturating_mul(site_factor)));
+        for (key, limit) in site_limit.into_iter().chain([(client, limit)]) {
+            if !rows.contains_key(&key) && rows.len() >= MAX_CLIENTS {
+                rows.retain(|_, window| {
+                    window.expire(now);
+                    !window.requests.is_empty()
+                });
+                if rows.len() >= MAX_CLIENTS {
+                    return false;
+                }
+            }
+            if !rows.entry(key).or_default().take(now, limit) {
                 return false;
             }
         }
-        self.clients
-            .entry(ip)
-            .or_default()
-            .take(now, CLIENT_REQUESTS_PER_MINUTE)
+        true
     }
 
     /// Charge one node-backed request to the caller's own share of the node
@@ -146,21 +174,14 @@ impl ClientRates {
     /// The share is what keeps a caller inside the *shared* budget from being
     /// able to spend all of it: the per-client request limit alone permitted
     /// exactly two callers to consume every node call the service makes.
-    fn take_node(&mut self, raw_ip: IpAddr, now: u64) -> bool {
-        let ip = budlum_core::rpc::rate_limit_bucket_key(raw_ip);
-        if !self.node_calls.contains_key(&ip) && self.node_calls.len() >= MAX_CLIENTS {
-            self.node_calls.retain(|_, window| {
-                window.expire(now);
-                !window.requests.is_empty()
-            });
-            if self.node_calls.len() >= MAX_CLIENTS {
-                return false;
-            }
-        }
-        self.node_calls
-            .entry(ip)
-            .or_default()
-            .take(now, CLIENT_NODE_CALLS_PER_MINUTE)
+    fn take_node(&mut self, ip: IpAddr, now: u64) -> bool {
+        Self::charge(
+            &mut self.node_calls,
+            ip,
+            now,
+            CLIENT_NODE_CALLS_PER_MINUTE,
+            SITE_NODE_FACTOR,
+        )
     }
 }
 
@@ -794,7 +815,7 @@ async fn serve(cli: Cli) -> Result<(), String> {
         index.next_height(),
         cli.listen
     );
-    let connections = Arc::new(Semaphore::new(http_support::MAX_CONNECTIONS));
+    let connections = clients.identity.connections();
     loop {
         let (stream, peer): (_, SocketAddr) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -805,7 +826,7 @@ async fn serve(cli: Cli) -> Result<(), String> {
                 continue;
             }
         };
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
+        let Some(permit) = connections.try_acquire(peer.ip()) else {
             continue;
         };
         let (node, index, clients) = (node.clone(), index.clone(), clients.clone());
@@ -1130,5 +1151,28 @@ mod tests {
             !clients.take_node(v6_b, 10),
             "rotating interface bits inside the same IPv6 /64 prefix must not bypass CLIENT_NODE_CALLS_PER_MINUTE"
         );
+    }
+
+    /// One site holds prefixes enough for the whole node budget and for every
+    /// row of the table.
+    #[test]
+    fn one_ipv6_site_cannot_spend_the_services_budget() {
+        let mut clients = ClientRates::default();
+        let of = |site: u16, subnet: u16| {
+            IpAddr::V6(std::net::Ipv6Addr::new(
+                0x2001, 0xdb8, site, subnet, 0, 0, 0, 1,
+            ))
+        };
+        let node = (0..1_000)
+            .filter(|n| clients.take_node(of(0xcafe, *n), 10))
+            .count();
+        assert_eq!(node, PUBLIC_NODE_CALLS_PER_MINUTE / 2);
+        let served = (0..20_000)
+            .filter(|n| clients.take(of(0xcafe, *n), 10))
+            .count();
+        assert_eq!(served, CLIENT_REQUESTS_PER_MINUTE * SITE_REQUEST_FACTOR);
+        assert!(clients.clients.len() < MAX_CLIENTS / 2);
+        assert!(clients.take(of(0xbeef, 0), 10));
+        assert!(clients.take_node(of(0xbeef, 0), 10));
     }
 }

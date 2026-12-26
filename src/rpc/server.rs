@@ -219,7 +219,12 @@ impl RpcSecurityLayer {
     /// The layer of one accepted connection, and that connection.
     fn for_remote_addr(mut self, remote_addr: SocketAddr) -> (Self, Arc<HttpConnection>) {
         let connection = HttpConnection::new(self.clients.clone());
-        self.remote_addr = Some(remote_addr);
+        // A dual-stack listener sees an IPv4 peer as `::ffff:a.b.c.d`; the
+        // allow list and the proxy list name it `a.b.c.d`.
+        self.remote_addr = Some(SocketAddr::new(
+            remote_addr.ip().to_canonical(),
+            remote_addr.port(),
+        ));
         self.connection = Some(connection.clone());
         (self, connection)
     }
@@ -416,27 +421,64 @@ pub const fn rate_limit_bucket_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The site a client address belongs to: the IPv6 `/48`, which is what one
+/// customer or one free tunnel is handed and holds 65,536 [client
+/// buckets](rate_limit_bucket_key). A limit that others share needs a bound
+/// per site as well. An IPv4 address is its own site.
+///
+/// The last segment is set, so a site is never equal to the bucket of the
+/// first `/64` inside it and both can key one table.
+#[must_use]
+pub const fn site_bucket_key(ip: IpAddr) -> IpAddr {
+    match rate_limit_bucket_key(ip) {
+        IpAddr::V6(v6) if !v6.is_loopback() && !v6.is_unspecified() => {
+            let seg = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(
+                seg[0], seg[1], seg[2], 0, 0, 0, 0, 48,
+            ))
+        }
+        other => other,
+    }
+}
+
+/// How many times one client's requests per minute an IPv6 site may make.
+const SITE_RATE_FACTOR: u64 = 16;
+
+/// The part of a listener's connections one IPv6 site may hold: a quarter.
+const SITE_CONNECTION_SHARE: usize = 4;
+
+/// How many connections one listener holds: in all, for one client address and
+/// for one IPv6 site. The RPC listeners, the gateway, the faucet and the
+/// indexer each keep one.
+///
+/// A loopback peer and a proxy the operator names count against the total
+/// only: every client behind the proxy arrives on its address, so a ceiling
+/// there let one of them take all of it and shut the others out. The limits
+/// kept by the forwarded client address apply to those clients.
 #[derive(Clone)]
-struct ListenerConnectionLimiter {
+pub struct ListenerConnectionLimiter {
     total: Arc<tokio::sync::Semaphore>,
     per_source: Arc<Mutex<HashMap<IpAddr, usize>>>,
     max_per_source: usize,
+    max_per_site: usize,
+    proxies: Arc<[IpAddr]>,
 }
 
-struct ListenerConnectionPermit {
+/// One admitted connection, until it is dropped.
+pub struct ListenerConnectionPermit {
     _total: tokio::sync::OwnedSemaphorePermit,
-    source_bucket: Option<IpAddr>,
+    held: Vec<IpAddr>,
     per_source: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 impl Drop for ListenerConnectionPermit {
     fn drop(&mut self) {
-        if let Some(bucket) = self.source_bucket {
-            if let Ok(mut counts) = self.per_source.lock() {
-                if let Some(count) = counts.get_mut(&bucket) {
+        if let Ok(mut counts) = self.per_source.lock() {
+            for bucket in &self.held {
+                if let Some(count) = counts.get_mut(bucket) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
-                        counts.remove(&bucket);
+                        counts.remove(bucket);
                     }
                 }
             }
@@ -445,34 +487,52 @@ impl Drop for ListenerConnectionPermit {
 }
 
 impl ListenerConnectionLimiter {
-    fn new(max_total: usize, max_per_source: usize) -> Self {
+    #[must_use]
+    pub fn new(
+        max_total: usize,
+        max_per_source: usize,
+        proxies: impl IntoIterator<Item = IpAddr>,
+    ) -> Self {
+        let max_per_source = max_per_source.max(1);
         Self {
             total: Arc::new(tokio::sync::Semaphore::new(max_total)),
             per_source: Arc::new(Mutex::new(HashMap::new())),
-            max_per_source: max_per_source.max(1),
+            max_per_source,
+            max_per_site: (max_total / SITE_CONNECTION_SHARE).max(max_per_source),
+            proxies: proxies.into_iter().map(|ip| ip.to_canonical()).collect(),
         }
     }
 
-    fn try_acquire(&self, remote_ip: IpAddr) -> Option<ListenerConnectionPermit> {
+    /// Admit one connection from `remote_ip`; `None` when a ceiling is reached.
+    #[must_use]
+    pub fn try_acquire(&self, remote_ip: IpAddr) -> Option<ListenerConnectionPermit> {
         let total = self.total.clone().try_acquire_owned().ok()?;
         let normalized = rate_limit_bucket_key(remote_ip);
-        if normalized.is_loopback() {
+        if normalized.is_loopback() || self.proxies.contains(&remote_ip.to_canonical()) {
             return Some(ListenerConnectionPermit {
                 _total: total,
-                source_bucket: None,
+                held: Vec::new(),
                 per_source: self.per_source.clone(),
             });
         }
         let mut counts = self.per_source.lock().ok()?;
-        let current = counts.get(&normalized).copied().unwrap_or(0);
-        if current >= self.max_per_source {
+        let mut held = vec![normalized];
+        let site = site_bucket_key(remote_ip);
+        if site != normalized {
+            held.push(site);
+        }
+        let open = |bucket: &IpAddr| counts.get(bucket).copied().unwrap_or(0);
+        if open(&normalized) >= self.max_per_source || open(&site) >= self.max_per_site {
             return None;
         }
-        counts.insert(normalized, current.saturating_add(1));
+        for bucket in &held {
+            let count = counts.entry(*bucket).or_default();
+            *count = count.saturating_add(1);
+        }
         drop(counts);
         Some(ListenerConnectionPermit {
             _total: total,
-            source_bucket: Some(normalized),
+            held,
             per_source: self.per_source.clone(),
         })
     }
@@ -867,8 +927,11 @@ impl AptosListener {
             .security
             .max_connections
             .unwrap_or(RPC_CONNECTION_LIMIT_CEILING) as usize;
-        let connections =
-            ListenerConnectionLimiter::new(connection_limit, MAX_CONNECTIONS_PER_SOURCE);
+        let connections = ListenerConnectionLimiter::new(
+            connection_limit,
+            MAX_CONNECTIONS_PER_SOURCE,
+            named_proxies(&self.security),
+        );
         let security = RpcSecurityLayer::new(self.security, self.metrics, RpcMode::Public);
         let tls = self.tls;
         let gateway = self.gateway;
@@ -974,8 +1037,11 @@ impl SolanaListener {
         let listener =
             bind_listener("Solana RPC", &self.addr, Some("BUDLUM_SOLANA_LISTENER")).await?;
         let local_addr = listener.local_addr()?;
-        let connections =
-            ListenerConnectionLimiter::new(connection_limit, MAX_CONNECTIONS_PER_SOURCE);
+        let connections = ListenerConnectionLimiter::new(
+            connection_limit,
+            MAX_CONNECTIONS_PER_SOURCE,
+            named_proxies(&self.security),
+        );
         let security = RpcSecurityLayer::new(self.security, self.metrics, RpcMode::Public);
         let (stop_handle, server_handle) = stop_channel();
         let methods = self.methods;
@@ -1359,6 +1425,7 @@ impl RpcServer {
             .security
             .max_connections
             .unwrap_or(RPC_DEFAULT_CONNECTION_LIMIT) as usize;
+        let proxies = named_proxies(&self.security);
         // Every served method must be classified (`src/rpc/method_class.rs`).
         let methods: Methods = self.into_rpc().into();
         crate::rpc::method_class::check_served_methods(methods.method_names()).map_err(|e| {
@@ -1375,7 +1442,7 @@ impl RpcServer {
             None
         };
         let connection_permits =
-            ListenerConnectionLimiter::new(connection_cap, MAX_CONNECTIONS_PER_SOURCE);
+            ListenerConnectionLimiter::new(connection_cap, MAX_CONNECTIONS_PER_SOURCE, proxies);
         let svc_builder = builder.to_service_builder();
         let listener = bind_listener("JSON-RPC", &addr, None).await?;
         let (stop_handle, server_handle) = stop_channel();
@@ -2082,6 +2149,15 @@ fn upload_request_with_caller_ip(
     request
 }
 
+/// The proxies the operator names by address. A `*` names none.
+fn named_proxies(config: &RpcSecurityConfig) -> Vec<IpAddr> {
+    config
+        .trusted_proxies
+        .iter()
+        .filter_map(|proxy| proxy.parse().ok())
+        .collect()
+}
+
 fn request_came_from_trusted_proxy<B>(config: &RpcSecurityConfig, req: &HttpRequest<B>) -> bool {
     let Some(remote_ip) = extract_direct_client_ip(req) else {
         return false;
@@ -2552,63 +2628,76 @@ fn is_per_ip_rate_limited(
         return false;
     }
 
-    let ip = match client_ip {
-        Some(ip) => rate_limit_bucket_key(ip),
-        None => return false,
+    let Some(ip) = client_ip else {
+        return false;
     };
+    let client = rate_limit_bucket_key(ip);
+    let site = site_bucket_key(ip);
+    let mut charged = vec![(client, limit)];
+    if site != client {
+        charged.push((site, limit.saturating_mul(SITE_RATE_FACTOR)));
+    }
 
     let now = Instant::now();
-    let cutoff = now - Duration::from_mins(1);
-    let mut rates = match per_ip_rates.lock() {
-        Ok(rates) => rates,
-        Err(_) => return false,
+    let cutoff = now.checked_sub(Duration::from_mins(1)).unwrap_or(now);
+    let Ok(mut rates) = per_ip_rates.lock() else {
+        return false;
     };
-
-    // Opportunistically evict expired clients before admitting a new address.
-    // The retain scan happens only at the ceiling, not on every request.
-    if !rates.contains_key(&ip) && rates.len() >= MAX_TRACKED_RPC_CLIENTS {
-        rates.retain(|_, window| {
+    // A refused request takes no row, so a site at its limit cannot go on
+    // filling the table with new prefixes.
+    for (key, limit) in &charged {
+        if let Some(window) = rates.get_mut(key) {
             while window.front().is_some_and(|instant| *instant < cutoff) {
                 window.pop_front();
             }
-            !window.is_empty()
-        });
-        if rates.len() >= MAX_TRACKED_RPC_CLIENTS {
-            // If every tracked client is still active, evict the least-recently
-            // Seen client instead of globally rejecting all new IPs. This keeps
-            // The map bounded without letting a rotational-IP attacker pin the
-            // Table forever and deny unrelated clients.
-            //
-            // The evicted client is the one with the fewest requests in its
-            // window (oldest first among equals), never a busy one
-            // because evicting a client at its quota resets its window,
-            // so an attacker rotating addresses could buy a fresh quota for
-            // its own saturated address by filling the table.
-            if let Some(quietest) = rates
-                .iter()
-                .filter_map(|(client, window)| {
-                    window.front().map(|first| (*client, window.len(), *first))
-                })
-                .min_by_key(|(_, len, first)| (*len, *first))
-                .map(|(client, _, _)| client)
-            {
-                rates.remove(&quietest);
+            if window.len() as u64 >= *limit {
+                return false;
             }
         }
-        if rates.len() >= MAX_TRACKED_RPC_CLIENTS {
+    }
+    for (key, _) in charged {
+        if !make_room_for_client(&mut rates, key, cutoff) {
             return false;
         }
+        rates.entry(key).or_default().push_back(now);
     }
-
-    let window = rates.entry(ip).or_default();
-    while window.front().is_some_and(|instant| *instant < cutoff) {
-        window.pop_front();
-    }
-    if window.len() >= limit as usize {
-        return false;
-    }
-    window.push_back(now);
     true
+}
+
+/// Keep the table of rate windows under its ceiling before `ip` takes a row.
+///
+/// The scan happens only at the ceiling, not on every request: expired
+/// clients go first. If every tracked client is still active, the one with
+/// the fewest requests in its window goes (oldest first among equals), so an
+/// attacker with many addresses can neither pin the table and deny unrelated
+/// clients, nor buy a fresh quota for a saturated address by filling it.
+fn make_room_for_client(
+    rates: &mut HashMap<IpAddr, VecDeque<Instant>>,
+    ip: IpAddr,
+    cutoff: Instant,
+) -> bool {
+    if rates.contains_key(&ip) || rates.len() < MAX_TRACKED_RPC_CLIENTS {
+        return true;
+    }
+    rates.retain(|_, window| {
+        while window.front().is_some_and(|instant| *instant < cutoff) {
+            window.pop_front();
+        }
+        !window.is_empty()
+    });
+    if rates.len() >= MAX_TRACKED_RPC_CLIENTS {
+        let quietest = rates
+            .iter()
+            .filter_map(|(client, window)| {
+                window.front().map(|first| (*client, window.len(), *first))
+            })
+            .min_by_key(|(_, len, first)| (*len, *first))
+            .map(|(client, _, _)| client);
+        if let Some(quietest) = quietest {
+            rates.remove(&quietest);
+        }
+    }
+    rates.len() < MAX_TRACKED_RPC_CLIENTS
 }
 
 fn text_response(status: StatusCode, body: &'static str) -> HttpResponse {
@@ -12180,10 +12269,100 @@ mod rate_limit_tests {
         );
     }
 
+    /// One `/48` holds 65,536 client buckets. It must not be able to make the
+    /// requests of that many clients, nor push everybody else out of the
+    /// table.
+    #[test]
+    fn one_ipv6_site_has_a_bound_on_its_requests() {
+        use super::*;
+        let config = RpcSecurityConfig {
+            rate_limit_per_minute: Some(2),
+            ..RpcSecurityConfig::default()
+        };
+        let rates = Arc::new(Mutex::new(HashMap::new()));
+        let served = (0..1_000u16)
+            .filter(|subnet| {
+                let ip = IpAddr::V6(std::net::Ipv6Addr::new(
+                    0x2001, 0xdb8, 0xcafe, *subnet, 0, 0, 0, 1,
+                ));
+                is_per_ip_rate_limited(&config, &rates, Some(ip))
+            })
+            .count();
+        assert_eq!(served as u64, 2 * SITE_RATE_FACTOR);
+        assert_eq!(
+            rates.lock().unwrap().len(),
+            served + 1,
+            "a refusal takes no row"
+        );
+        for other in ["2001:db8:beef::1", "198.51.100.7"] {
+            assert!(is_per_ip_rate_limited(
+                &config,
+                &rates,
+                Some(other.parse().unwrap())
+            ));
+        }
+    }
+
+    #[test]
+    fn one_ipv6_site_cannot_take_every_connection() {
+        use super::*;
+        let limiter = ListenerConnectionLimiter::new(500, MAX_CONNECTIONS_PER_SOURCE, []);
+        let held: Vec<_> = (0..1_000u16)
+            .filter_map(|n| {
+                limiter.try_acquire(IpAddr::V6(std::net::Ipv6Addr::new(
+                    0x2001,
+                    0xdb8,
+                    0xcafe,
+                    n % 100,
+                    0,
+                    0,
+                    0,
+                    1,
+                )))
+            })
+            .collect();
+        assert_eq!(held.len(), 500 / SITE_CONNECTION_SHARE);
+        assert!(limiter
+            .try_acquire("2001:db8:beef::1".parse().unwrap())
+            .is_some());
+        drop(held);
+        assert!(limiter.per_source.lock().unwrap().is_empty());
+    }
+
+    /// Every client of a proxy on another machine arrives on its address.
+    #[test]
+    fn a_named_proxy_counts_against_the_total_only() {
+        use super::*;
+        let config = RpcSecurityConfig {
+            trusted_proxies: vec!["*".into(), "10.0.0.5".into()],
+            ..RpcSecurityConfig::default()
+        };
+        let limiter = ListenerConnectionLimiter::new(100, 32, named_proxies(&config));
+        let held: Vec<_> = ["10.0.0.5", "::ffff:10.0.0.5"]
+            .iter()
+            .cycle()
+            .map_while(|ip| limiter.try_acquire(ip.parse().unwrap()))
+            .collect();
+        assert_eq!(held.len(), 100);
+        drop(held);
+        let other = (0..100)
+            .filter_map(|_| limiter.try_acquire("10.0.0.6".parse().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(other.len(), 32, "an address nobody named has its share");
+    }
+
+    #[test]
+    fn a_dual_stack_listener_knows_its_ipv4_peers() {
+        use super::*;
+        let layer = RpcSecurityLayer::new(RpcSecurityConfig::default(), None, RpcMode::Public);
+        let (layer, _) = layer.for_remote_addr("[::ffff:10.0.0.5]:9000".parse().unwrap());
+        assert_eq!(layer.remote_addr, "10.0.0.5:9000".parse().ok());
+    }
+
     #[test]
     fn per_source_connection_limiter_isolates_prefix_flood_and_releases_on_drop() {
         use super::*;
-        let limiter = ListenerConnectionLimiter::new(10, 2);
+        let limiter = ListenerConnectionLimiter::new(10, 2, []);
         let a1: IpAddr = "2001:db8:1:2::10".parse().unwrap();
         let a2: IpAddr = "2001:db8:1:2::20".parse().unwrap();
         let a3: IpAddr = "2001:db8:1:2::30".parse().unwrap();

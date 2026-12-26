@@ -24,6 +24,8 @@ use tokio::time::{Instant, Sleep};
 
 /// Requests and WebSockets one client address (an IPv6 `/64`) holds at once.
 const MAX_HELD_BY_CLIENT: usize = 32;
+/// The same for one IPv6 site, a `/48`, which holds 65,536 such prefixes.
+const MAX_HELD_BY_SITE: usize = 4 * MAX_HELD_BY_CLIENT;
 /// A connection between two requests. Longer than the two minutes a Go proxy
 /// such as Caddy keeps an idle upstream connection, so the proxy closes first.
 const IDLE_LIMIT: Duration = Duration::from_secs(150);
@@ -50,10 +52,10 @@ struct Hold {
 }
 
 impl Hold {
-    fn take(clients: &Arc<Clients>, client: IpAddr) -> Option<Self> {
+    fn take(clients: &Arc<Clients>, client: IpAddr, most: usize) -> Option<Self> {
         let mut held = locked(&clients.0);
         let count = held.entry(client).or_default();
-        if *count >= MAX_HELD_BY_CLIENT {
+        if *count >= most {
             return None;
         }
         *count += 1;
@@ -123,16 +125,20 @@ impl HttpConnection {
     /// A loopback address is the operator's own program, or a proxy that
     /// names no client.
     pub(super) fn begin(self: &Arc<Self>, client: Option<IpAddr>) -> Option<Call> {
-        let client = client
-            .map(super::rate_limit_bucket_key)
-            .filter(|client| !client.is_loopback());
-        let hold = match client {
-            Some(client) => Some(Hold::take(&self.clients, client)?),
-            None => None,
-        };
+        let mut holds = Vec::new();
+        if let Some(ip) = client {
+            let client = super::rate_limit_bucket_key(ip);
+            let site = super::site_bucket_key(ip);
+            if !client.is_loopback() {
+                holds.push(Hold::take(&self.clients, client, MAX_HELD_BY_CLIENT)?);
+                if site != client {
+                    holds.push(Hold::take(&self.clients, site, MAX_HELD_BY_SITE)?);
+                }
+            }
+        }
         let mut calls = locked(&self.calls);
         calls.under_way += 1;
-        calls.holds.extend(hold);
+        calls.holds.append(&mut holds);
         drop(calls);
         Some(Call(self.clone()))
     }
@@ -265,6 +271,28 @@ mod tests {
         // A connection takes its holds with it.
         open.clear();
         assert_eq!(held(&clients), 1, "the one of `another`");
+    }
+
+    /// A `/48` holds 65,536 client prefixes. Each has its share, and all of
+    /// them together have one more.
+    #[tokio::test]
+    async fn one_ipv6_site_holds_no_more_than_its_share() {
+        let clients = Arc::new(Clients::default());
+        let connection = HttpConnection::new(clients.clone());
+        let served = (0..1_000u16)
+            .filter(|subnet| {
+                let ip = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0xcafe, *subnet, 0, 0, 0, 1);
+                connection.begin(Some(IpAddr::V6(ip))).is_some()
+            })
+            .count();
+        assert_eq!(served, MAX_HELD_BY_SITE);
+        let elsewhere = "2001:db8:beef::1".parse().ok();
+        assert!(connection.begin(elsewhere).is_some());
+        connection.release();
+        assert!(
+            locked(&clients.0).is_empty(),
+            "a refusal leaves nothing held"
+        );
     }
 
     #[tokio::test(start_paused = true)]

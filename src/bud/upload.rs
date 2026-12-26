@@ -34,6 +34,28 @@ pub const MAX_BUFFERED_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum concurrent `/budlum/bud/upload/1` sessions per client IP.
 const MAX_CONCURRENT_SESSIONS_PER_IP: usize = 2;
 
+/// The part of a gateway's sessions one client site may hold: a quarter. An
+/// IPv6 site is a `/48` and holds 65,536 client buckets, more than enough to
+/// take every session at [`MAX_CONCURRENT_SESSIONS_PER_IP`] each.
+const SITE_SESSION_SHARE: usize = 4;
+
+/// A session that received no chunk for this long is over. Opening one costs
+/// a single call, and an upload is at most [`MAX_BUFFERED_UPLOAD_BYTES`]: held
+/// for the whole session lifetime, a few empty sessions closed the gateway to
+/// everybody for hours.
+const IDLE_SESSION_SECS: u64 = 600;
+
+/// The site of a client bucket: the IPv6 `/48`. An IPv4 bucket is the mapped
+/// address, and is its own site.
+const fn site_of(ip_key: [u8; 16]) -> u128 {
+    let bits = u128::from_be_bytes(ip_key);
+    if bits >> 32 == 0xffff {
+        bits
+    } else {
+        bits >> 80 << 80
+    }
+}
+
 /// Threshold up to which 100% of frames undergo pixel QR verification (64 MiB).
 const FULL_PIXEL_VERIFY_CEILING_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -54,7 +76,8 @@ pub enum UploadError {
     GatewayFull,
     /// Account has reached the chain's `sessions_per_account`.
     TooManyAccountSessions,
-    /// Client IP has reached `MAX_CONCURRENT_SESSIONS_PER_IP` (2).
+    /// Client IP has reached `MAX_CONCURRENT_SESSIONS_PER_IP` (2), or its
+    /// IPv6 site a quarter of the gateway's sessions.
     TooManyIpSessions,
     /// Account exceeded the chain's `daily_upload_bytes_per_account`.
     DailyQuotaExceeded,
@@ -244,6 +267,7 @@ struct ActiveUploadSession {
     account: Address,
     ip_key: [u8; 16],
     opened_at_sec: u64,
+    last_chunk_sec: u64,
     declared_len: u64,
     received_len: u64,
     lifetime_epochs: u64,
@@ -298,7 +322,8 @@ impl UploadSessionManager {
         &self.limits
     }
 
-    /// Purge sessions older than the chain's `upload_session_secs` and prune
+    /// Purge sessions older than the chain's `upload_session_secs` or idle for
+    /// [`IDLE_SESSION_SECS`], and prune
     /// historical daily quota buckets so node RAM stays strictly bounded.
     pub fn purge_expired(&mut self, now_sec: u64) {
         let cur_day = now_sec / 86_400;
@@ -308,7 +333,10 @@ impl UploadSessionManager {
         let expired: Vec<u64> = self
             .sessions
             .iter()
-            .filter(|(_, s)| now_sec.saturating_sub(s.opened_at_sec) > ttl)
+            .filter(|(_, s)| {
+                now_sec.saturating_sub(s.opened_at_sec) > ttl
+                    || now_sec.saturating_sub(s.last_chunk_sec) > IDLE_SESSION_SECS
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
@@ -400,7 +428,13 @@ impl UploadSessionManager {
             .values()
             .filter(|s| s.ip_key == ip_key)
             .count();
-        if ip_open >= MAX_CONCURRENT_SESSIONS_PER_IP {
+        let site_open = self
+            .sessions
+            .values()
+            .filter(|s| site_of(s.ip_key) == site_of(ip_key))
+            .count();
+        let site_cap = (gateway_cap / SITE_SESSION_SHARE).max(MAX_CONCURRENT_SESSIONS_PER_IP);
+        if ip_open >= MAX_CONCURRENT_SESSIONS_PER_IP || site_open >= site_cap {
             return Err(UploadError::TooManyIpSessions);
         }
         let day_bucket = now_sec / 86_400;
@@ -424,6 +458,7 @@ impl UploadSessionManager {
                 account,
                 ip_key,
                 opened_at_sec: now_sec,
+                last_chunk_sec: now_sec,
                 declared_len,
                 received_len: 0,
                 lifetime_epochs,
@@ -495,6 +530,9 @@ impl UploadSessionManager {
         }
         s.buffer.extend_from_slice(chunk);
         s.received_len = next_len;
+        if !chunk.is_empty() {
+            s.last_chunk_sec = now_sec;
+        }
         Ok(s.received_len)
     }
 
@@ -799,6 +837,38 @@ mod tests {
             mgr.open_session((acc, [6; 16]), 100, 0, 10, false, 100),
             Err(UploadError::TooManyAccountSessions)
         );
+    }
+
+    /// One IPv6 site holds enough prefixes to take every session of a
+    /// gateway, and an empty session costs one call.
+    #[test]
+    fn one_site_cannot_hold_a_gateways_sessions() {
+        let mut mgr = UploadSessionManager::new(BudLimits::default());
+        let cap = usize::try_from(mgr.limits().sessions_per_gateway).unwrap();
+        let open = |mgr: &mut UploadSessionManager, client: &str, account: u8, now| {
+            let key = client.parse::<std::net::Ipv6Addr>().unwrap().octets();
+            mgr.open_session(([account; 32], key), 100, 0, 10, false, now)
+        };
+        let mut last = 0;
+        let held = (0..200u8)
+            .filter(|n| {
+                open(&mut mgr, &format!("2001:db8:cafe:{n:x}::"), *n, 1_000)
+                    .map(|id| last = id)
+                    .is_ok()
+            })
+            .count();
+        assert_eq!(held, cap / SITE_SESSION_SHARE);
+        assert!(open(&mut mgr, "2001:db8:beef::", 201, 1_000).is_ok());
+        assert!(open(&mut mgr, "::ffff:192.0.2.1", 202, 1_000).is_ok());
+        assert!(open(&mut mgr, "::ffff:192.0.2.2", 203, 1_000).is_ok());
+
+        // The one session that still receives stays; the idle ones end.
+        mgr.append_chunk(last, b"a", 1_500).unwrap();
+        mgr.append_chunk(last, b"", 1_600).unwrap();
+        mgr.purge_expired(1_000 + IDLE_SESSION_SECS + 1);
+        assert_eq!(mgr.sessions.keys().copied().collect::<Vec<_>>(), [last]);
+        mgr.purge_expired(1_500 + IDLE_SESSION_SECS + 1);
+        assert!(mgr.sessions.is_empty(), "an empty chunk keeps nothing open");
     }
 
     #[test]
