@@ -1410,6 +1410,13 @@ impl AuthPolicyRegistry {
                 if *threshold == 0 || usize::from(*threshold) > policy.devices.len() {
                     return Err(AuthPolicyError::BadThreshold);
                 }
+                // Fewer devices opened the sessions that stand than a signature
+                // asks for from here on. The owner raises the threshold when it
+                // no longer trusts one device alone, so what one device alone
+                // opened ends with it.
+                if *threshold > policy.threshold {
+                    policy.sessions.clear();
+                }
                 policy.threshold = *threshold;
             }
             _ => return Err(AuthPolicyError::WrongAuthority("not a root change")),
@@ -1990,6 +1997,56 @@ mod tests {
             8,
         );
         assert!(run(&mut reg, &genesis(), &t, &from, 12).is_err());
+    }
+
+    #[test]
+    fn a_raised_threshold_ends_the_sessions_one_device_opened() {
+        let (mut reg, mut s, from) = opened(24);
+        let second = device(25);
+        let schemes = genesis();
+        let by_root = |reg: &mut AuthPolicyRegistry, change| {
+            let version = reg.policy(&from).unwrap().version;
+            let carried = ChangeContext {
+                chain_id: DEVNET,
+                from: &Address::from([9; 32]),
+                authority: &Authority::Policy {
+                    mode: Mode::Full,
+                    leaves: Vec::new(),
+                    session: None,
+                },
+                height: 11,
+                alarm_restrict: false,
+                fee: 1,
+            };
+            reg.apply(&schemes, &carried, &signed(from, change, version))
+        };
+        let added = PolicyChange::AddDevice {
+            tag: 1,
+            device: DeviceRecord::of(&second.keys().device),
+        };
+        by_root(&mut reg, added).unwrap();
+        let open = own(
+            from,
+            PolicyChange::OpenSession {
+                device_tag: 0,
+                expires_height: 100,
+                budget: 50,
+                classes: SessionClass::Transfer as u32,
+            },
+        );
+        let open = TransactionType::AuthPolicy(Box::new(open));
+        let tx = full_tx(&mut s, false, open, 2, 1);
+        run(&mut reg, &schemes, &tx, &from, 11).unwrap();
+        let id = reg.policy(&from).unwrap().sessions[0].id;
+        by_root(&mut reg, PolicyChange::SetThreshold { threshold: 1 }).unwrap();
+        assert_eq!(reg.policy(&from).unwrap().sessions.len(), 1);
+
+        by_root(&mut reg, PolicyChange::SetThreshold { threshold: 2 }).unwrap();
+        let t = session_tx(&mut s, id, TransactionType::Transfer, 1, 2);
+        assert_eq!(
+            run(&mut reg, &schemes, &t, &from, 12),
+            Err(AuthPolicyError::Session("no open session for the device"))
+        );
     }
 
     /// A session's budget counted the header amount and the fee alone, while a
