@@ -32,6 +32,9 @@ use std::time::Duration;
 
 /// Looks at a word before a run stops waiting for it: ten minutes.
 const LOOKS: u32 = 100;
+/// Steps of a meter after which the next one opens: its name is final before
+/// it is needed.
+const NEXT_METER: u16 = METER_STEPS / 2;
 /// The wait between two looks.
 const REST: Duration = Duration::from_secs(6);
 /// The longest public content that is read into memory.
@@ -437,8 +440,9 @@ impl<'h, 'n> Bench<'h, 'n> {
     }
 
     /// The meter for the relay of this run: opened with a ticket when there
-    /// is none, bound, and given to the way. Without a carrying ticket the
-    /// run goes on with what a relay carries for nothing.
+    /// is none, bound, and given to the way. The next one opens before it is
+    /// used up. Without a carrying ticket the run goes on with what a relay
+    /// carries for nothing.
     ///
     /// # Errors
     ///
@@ -447,38 +451,54 @@ impl<'h, 'n> Bench<'h, 'n> {
         let Some(relay) = self.ways.relay().copied() else {
             return Ok(());
         };
-        let mut found = {
+        let open: Vec<(u64, u16)> = {
             let kept = self.kept.borrow();
             kept.meters
                 .iter()
-                .find(|m| m.relay == relay && m.steps < METER_STEPS)
-                .map(|m| m.owner)
+                .filter(|m| m.relay == relay && m.steps < METER_STEPS)
+                .map(|m| (m.owner, m.steps))
+                .collect()
         };
-        if found.is_none() {
-            let act = Act::Bind(relay).encode();
-            for ticket in [Ticket::Carry4G, Ticket::Carry64M, Ticket::Carry256G] {
-                let idle = |kept: &Kept| kept.idle.iter().any(|(t, _)| *t == ticket);
-                if !idle(&self.kept.borrow()) && self.kept.borrow().deck.left(ticket) == 0 {
-                    continue;
-                }
-                // Bought today: it rests until tomorrow.
-                let Ok(owner) = self.engage(ticket, &act) else {
-                    continue;
-                };
-                self.kept.borrow_mut().meters.push(Meter {
-                    owner,
-                    relay,
-                    steps: 0,
-                    carried: 0,
-                    bound: false,
-                });
-                found = Some(owner);
-                self.save()?;
-                break;
-            }
+        let mut open: Vec<u64> = match *open {
+            [] => self.open_meter(&relay)?.into_iter().collect(),
+            [(n, steps)] if steps >= NEXT_METER => core::iter::once(n)
+                .chain(self.open_meter(&relay)?)
+                .collect(),
+            _ => open.into_iter().map(|(n, _)| n).collect(),
+        };
+        open.truncate(2);
+        for n in open {
+            self.bind_meter(n, &relay)?;
         }
-        let Some(n) = found else { return Ok(()) };
-        let act = Act::Bind(relay).encode();
+        Ok(())
+    }
+
+    fn open_meter(&self, relay: &Hash) -> Result<Option<u64>, ShelfError> {
+        let act = Act::Bind(*relay).encode();
+        for ticket in [Ticket::Carry4G, Ticket::Carry64M, Ticket::Carry256G] {
+            let idle = |kept: &Kept| kept.idle.iter().any(|(t, _)| *t == ticket);
+            if !idle(&self.kept.borrow()) && self.kept.borrow().deck.left(ticket) == 0 {
+                continue;
+            }
+            // Bought today: it rests until tomorrow.
+            let Ok(owner) = self.engage(ticket, &act) else {
+                continue;
+            };
+            self.kept.borrow_mut().meters.push(Meter {
+                owner,
+                relay: *relay,
+                steps: 0,
+                carried: 0,
+                bound: false,
+            });
+            self.save()?;
+            return Ok(Some(owner));
+        }
+        Ok(None)
+    }
+
+    fn bind_meter(&self, n: u64, relay: &Hash) -> Result<(), ShelfError> {
+        let act = Act::Bind(*relay).encode();
         let Some(row) = self.urge(n, &act)? else {
             return Ok(());
         };
@@ -496,6 +516,7 @@ impl<'h, 'n> Bench<'h, 'n> {
         if let Some(meter) = kept.meters.iter_mut().find(|m| m.owner == n) {
             meter.bound = bound;
             self.ways.pay_with(Paying {
+                owner: n,
                 number: row.seen.number,
                 ticket,
                 chain,
@@ -507,16 +528,13 @@ impl<'h, 'n> Bench<'h, 'n> {
         Ok(())
     }
 
-    /// Writes down what the meter counted in this run.
+    /// Writes down what the meters counted in this run.
     pub fn settle(&self) {
-        let Some((_, steps, carried)) = self.ways.paid() else {
-            return;
-        };
-        let relay = self.ways.relay().copied();
         let mut kept = self.kept.borrow_mut();
-        let used = |m: &&mut Meter| Some(m.relay) == relay && m.steps < METER_STEPS;
-        if let Some(meter) = kept.meters.iter_mut().find(used) {
-            (meter.steps, meter.carried) = (steps, carried);
+        for (owner, steps, carried) in self.ways.counted() {
+            if let Some(meter) = kept.meters.iter_mut().find(|m| m.owner == owner) {
+                (meter.steps, meter.carried) = (steps, carried);
+            }
         }
     }
 
@@ -738,14 +756,19 @@ impl Shelf for Bench<'_, '_> {
         let seg = Segmentation::new(record.object_len, &record.profile)
             .ok_or_else(|| shelf("the record names no segments"))?;
         let call = |method: &str, params: Value| self.ways.call(method, &params);
+        let why = RefCell::new(None);
         let mut fetch = |segment: u64| {
-            fetch_segment_via(&call, object, &seg, segment)
-                .map_err(|_| PipelineError::SegmentMissing(segment))
+            fetch_segment_via(&call, object, &seg, segment).map_err(|e| {
+                *why.borrow_mut() = Some(e.to_string());
+                PipelineError::SegmentMissing(segment)
+            })
         };
         let (mut volume, mut digests) = (Vec::with_capacity(len), Vec::new());
         for index in 0..seg.count() {
-            let bytes = fetch_verified_segment(&record, &seg, index, &mut fetch)
-                .map_err(|e| shelf(format!("segment {index} did not come: {e:?}")))?;
+            let bytes = fetch_verified_segment(&record, &seg, index, &mut fetch).map_err(|e| {
+                let why = why.take().unwrap_or_else(|| format!("{e:?}"));
+                shelf(format!("segment {index} did not come: {why}"))
+            })?;
             digests.push(segment_digest(index, &bytes));
             volume.extend_from_slice(&bytes);
         }

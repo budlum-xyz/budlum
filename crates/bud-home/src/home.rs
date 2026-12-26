@@ -4,14 +4,15 @@
 //! its guardians change, gives the recovery box its public key, and goes.
 
 use crate::bench::{clock, Bench, Purse, Tick};
-use crate::kept::{Guardians, Kept, Rooms};
+use crate::kept::{Guardians, Kept, Meter, Rooms};
 use crate::machine::Films;
-use crate::ways::{Node, Route, Ways};
+use crate::ways::{Node, RelayAt, Route, Ways};
 use crate::{no, Did, HomeError};
 use bud_circle::recovery::RecoveryBox;
 use bud_circle::shelf::Kit;
 use bud_circle::Circle;
 use bud_core::hash::hash_fields_bytes;
+use bud_core::lane::METER_STEPS;
 use bud_core::sealed_volume::Hash;
 use bud_core::wallet_data::{Catalog, DataRoot};
 use bud_lane::deck::Deck;
@@ -383,6 +384,15 @@ impl Home {
         self.work(node, hour, work)
     }
 
+    fn bench<'h, 'n>(&'h self, ways: &'h Ways<'n>, tick: Tick) -> Bench<'h, 'n> {
+        Bench {
+            ways,
+            rooms: &self.rooms,
+            kept: &self.kept,
+            tick,
+        }
+    }
+
     fn work<T>(
         &mut self,
         node: &dyn Node,
@@ -390,9 +400,31 @@ impl Home {
         work: impl FnOnce(&mut Work<'_, '_>) -> Did<T>,
     ) -> Did<T> {
         let route = self.kept.borrow().route.clone();
-        let ways = Ways::new(node, &route).map_err(HomeError::Asked)?;
+        let mut ways = Ways::new(node, &route).map_err(HomeError::Asked)?;
         self.now = seconds();
         let tick = hour(&ways, self.now)?;
+        let metered_at = |bound: bool| {
+            let kept = self.kept.borrow();
+            let has = |m: &Meter| m.steps < METER_STEPS && (m.bound || !bound);
+            let at = |r: &&RelayAt| kept.meters.iter().any(|m| m.relay == r.address && has(m));
+            route.relays.iter().find(at).filter(|_| route.own.is_none())
+        };
+        // The first meter of all is waited for before another one opens.
+        if metered_at(true).is_none() {
+            if let Some(relay) = metered_at(false) {
+                ways = Ways::over(node, &route, relay);
+            }
+        }
+        // Without a meter the run goes on with what is carried freely.
+        let mut metered = self.bench(&ways, tick).meter();
+        // Until the meter of the relay that was drawn is final, the run goes
+        // over one whose meter is.
+        if !ways.is_paid() {
+            if let Some(relay) = metered_at(true) {
+                ways = Ways::over(node, &route, relay);
+                metered = self.bench(&ways, tick).meter();
+            }
+        }
         let done = {
             let bench = Bench {
                 ways: &ways,
@@ -400,8 +432,6 @@ impl Home {
                 kept: &self.kept,
                 tick,
             };
-            // Without a meter the run goes on with what is carried freely.
-            let metered = bench.meter();
             let done = work(&mut Work {
                 bench,
                 circles: &mut self.circles,

@@ -3,7 +3,7 @@
 
 use bud_circle::circle::DELAY_SECS;
 use bud_core::content_id::ContentId;
-use bud_core::lane::LEAF_CALL_SECOND;
+use bud_core::lane::{LEAF_CALL_SECOND, METER_STEPS};
 use bud_core::ticket::Ticket;
 use bud_core::wallet_data::{Catalog, DataRoot};
 use bud_end_to_end::{Hash, Town, CHAIN, EPOCH};
@@ -59,7 +59,8 @@ fn write(dir: &Path, name: &str, content: &[u8]) {
     std::fs::write(dir.join(name), content).unwrap();
 }
 
-/// What must stand nowhere: names and digests of files, raw and as hex.
+/// What must stand nowhere: names and digests of files, raw, as hex and as
+/// the list of numbers JSON writes.
 struct Secret {
     what: String,
     forms: Vec<Vec<u8>>,
@@ -73,6 +74,12 @@ impl Secret {
                 bytes.to_vec(),
                 hex::encode(bytes).into_bytes(),
                 hex::encode_upper(bytes).into_bytes(),
+                bytes
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into_bytes(),
             ],
         }
     }
@@ -163,7 +170,11 @@ fn a_private_month_leaves_only_volumes_on_chain() {
         .online(&town, |w| acts::take_over(w, None, &letter))
         .unwrap();
     assert_eq!(&name, sold);
+    // The letter can be written again; the NFT goes to nobody else.
     let again = me.online(&town, |w| acts::hand_over(w, None, (sold, &to)));
+    assert!(again.unwrap().is_some());
+    let other = acts::taker(&friend).unwrap();
+    let again = me.online(&town, |w| acts::hand_over(w, None, (sold, &other)));
     assert!(again.is_err(), "an NFT is handed over once");
     let twice = friend.online(&town, |w| acts::take_over(w, None, &letter));
     assert!(twice.is_err(), "a letter brings its NFT once");
@@ -222,7 +233,13 @@ fn a_private_month_leaves_only_volumes_on_chain() {
     }
 
     // The main accounts paid for tickets: nothing says for which volume.
-    let volumes: Vec<Hash> = state.bud.volumes().map(|(key, _)| *key).collect();
+    let of = |home: &Home| home.kept.borrow().mine.keys().cloned().collect::<Vec<_>>();
+    let volumes: Vec<Hash> = [of(&me), of(&friend)]
+        .concat()
+        .iter()
+        .map(|name| hex::decode(name).unwrap().try_into().unwrap())
+        .filter(|key| state.bud.object(key).is_some())
+        .collect();
     assert!(volumes.len() >= 3, "{} volumes", volumes.len());
     for key in [&mine, &theirs] {
         let who = key.public_key_bytes();
@@ -363,9 +380,15 @@ fn an_edit_shows_its_sources_and_their_hours() {
     })
     .unwrap();
 
-    // The receipts of the clips come with the rounds after their hours.
-    town.next_hour().unwrap();
-    me.online(&town, |w| w.round()).unwrap();
+    // The receipts of the clips come with the rounds after their hours: the
+    // relay takes the root, says its word, and the hour of the word closes.
+    for _ in 0..3 {
+        town.next_hour().unwrap();
+        for _ in 0..2 {
+            me.online(&town, |w| w.round()).unwrap();
+            town.blocks(80).unwrap();
+        }
+    }
     let shown = me
         .online(&town, |w| acts::lineage(w, None, "day.edit"))
         .unwrap();
@@ -381,6 +404,44 @@ fn an_edit_shows_its_sources_and_their_hours() {
         assert_eq!(span["source_from_ms"], 2_000);
         assert_eq!(span["source_to_ms"], 5_000);
         let hour = span["hour"].as_u64().expect("the clip has its receipt");
-        assert!(hours[n].contains(&u32::try_from(hour).unwrap()), "{shown}");
+        // It names the hour of the word: by then the clip was there. The
+        // relay takes the root an hour later, and speaks in the next.
+        let by = *hours[n].start()..=*hours[n].end() + 2;
+        assert!(by.contains(&u32::try_from(hour).unwrap()), "{by:?} {shown}");
     }
+}
+
+#[test]
+fn a_meter_that_is_used_up_makes_room_for_the_next() {
+    let town = Town::new(12, 1).unwrap();
+    let mine = town.account(ME).unwrap();
+    let mut me = home(&town, "me", ME);
+    buy(&town, &mut me, &mine, Ticket::Carry64M, 16);
+    buy(&town, &mut me, &mine, Ticket::M, 32);
+    buy(&town, &mut me, &mine, Ticket::S, 32);
+    let files = town.room("films");
+    std::fs::create_dir_all(&files).unwrap();
+    let full = |me: &Home| {
+        let kept = me.kept.borrow();
+        let full = kept.meters.iter().filter(|m| m.steps >= METER_STEPS);
+        (full.count(), kept.meters.len())
+    };
+    for n in 0..32 {
+        let film: Vec<u8> = (0..40_000).flat_map(|_| bud_end_to_end::random()).collect();
+        let name = format!("{n}.bin");
+        write(&files, &name, &film);
+        me.online(&town, |w| {
+            acts::put(w, None, &files.join(&name), &name)?;
+            acts::flush(w, None)
+        })
+        .unwrap();
+        settled(&town, &mut me);
+        let read = me.online(&town, |w| acts::get(w, None, &name)).unwrap();
+        assert!(read == film, "{name}");
+        if full(&me).0 == 1 {
+            assert_eq!(full(&me).1, 2, "one after the other");
+            return;
+        }
+    }
+    panic!("{:?} meters were used up", full(&me));
 }

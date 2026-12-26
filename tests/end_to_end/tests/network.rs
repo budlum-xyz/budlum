@@ -6,6 +6,7 @@
 
 use bud_core::lane::{Act, Message, LEAF_ENVELOPE, METER_STEPS};
 use bud_core::mailbox::BoxKey;
+use bud_core::relayed::LONGEST_ANSWER;
 use bud_core::ticket::Ticket;
 use bud_end_to_end::{random, Hash, Town, CHAIN, EPOCH};
 use bud_home::ways::{Lane, Paying, Route, Ways};
@@ -224,6 +225,7 @@ fn a_thousand_devices_live_a_day_without_a_transaction() {
             let ways = Ways::new(&town, &routes[d.relay]).unwrap();
             let (shop, n) = d.meter;
             ways.pay_with(Paying {
+                owner: n,
                 number: d.number,
                 ticket: Ticket::Carry64M,
                 chain: shops[shop].owners.chain(n).unwrap(),
@@ -305,8 +307,8 @@ fn a_thousand_devices_live_a_day_without_a_transaction() {
         assert_eq!(d.receipts, d.left.len(), "device {at}");
         assert_eq!(d.left.len(), LETTERS as usize, "device {at}");
     }
-    // Every meter paid for what it carried and at most a step ahead, and the
-    // chain gave its relay exactly that.
+    // Every meter paid for what it carried and little ahead, and the chain
+    // gave its relay exactly that.
     let step = Ticket::Carry64M.bytes() / u64::from(METER_STEPS);
     let parts = town.parts();
     for (at, d) in devices.iter().enumerate() {
@@ -315,7 +317,9 @@ fn a_thousand_devices_live_a_day_without_a_transaction() {
         assert_eq!(seat.owner.authority.at, d.steps + 1, "device {at}");
         let paid = u64::from(d.steps) * step;
         assert!(d.steps > 0 && d.carried <= paid + step, "device {at}");
-        assert!(d.carried > paid.saturating_sub(step), "device {at}");
+        // A question is paid for as if its answer were the longest one.
+        let ahead = step + LONGEST_ANSWER as u64;
+        assert!(d.carried + ahead > paid, "device {at}");
         let row = parts.chain.state.bud.opened(&seat.id).unwrap();
         assert_eq!(row.steps, d.steps, "device {at}");
         let left = u64::from(METER_STEPS - d.steps);

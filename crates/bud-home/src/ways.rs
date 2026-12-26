@@ -105,6 +105,8 @@ pub struct Route {
 
 /// A meter that is bound to the relay in use.
 pub struct Paying {
+    /// Its owner in the wallet.
+    pub owner: u64,
     /// Its number on the network.
     pub number: u64,
     /// What it was sold as.
@@ -145,7 +147,10 @@ pub struct Ways<'n> {
     /// Who may seal an hour: the relays, or the own node.
     doors: Vec<String>,
     servers: OnceLock<Vec<(Hash, Vec<u8>)>>,
-    paying: Mutex<Option<Paying>>,
+    /// The meters of the relay, the one in use first.
+    paying: Mutex<Vec<Paying>>,
+    /// Those that were used up in this run.
+    full: Mutex<Vec<Paying>>,
 }
 
 fn method_params(method: &str, params: &Value) -> Value {
@@ -167,17 +172,25 @@ impl<'n> Ways<'n> {
     ///
     /// The person has named neither.
     pub fn new(node: &'n dyn Node, route: &Route) -> Result<Self, String> {
-        let (url, relay) = if let Some(own) = &route.own {
-            (own.clone(), None)
-        } else {
-            let at = rand::random::<u32>() as usize % route.relays.len().max(1);
-            let relay = route
-                .relays
-                .get(at)
-                .ok_or("name a relay (`bud circle way --relay`) or a node of your own (`--own`)")?;
-            (relay.url.clone(), Some(relay.address))
-        };
-        Ok(Self {
+        if let Some(own) = &route.own {
+            return Ok(Self::to(node, route, (own.clone(), None)));
+        }
+        let at = rand::random::<u32>() as usize % route.relays.len().max(1);
+        let relay = route
+            .relays
+            .get(at)
+            .ok_or("name a relay (`bud circle way --relay`) or a node of your own (`--own`)")?;
+        Ok(Self::over(node, route, relay))
+    }
+
+    /// The way over this relay of the person's list.
+    #[must_use]
+    pub fn over(node: &'n dyn Node, route: &Route, relay: &RelayAt) -> Self {
+        Self::to(node, route, (relay.url.clone(), Some(relay.address)))
+    }
+
+    fn to(node: &'n dyn Node, route: &Route, (url, relay): (String, Option<Hash>)) -> Self {
+        Self {
             node,
             url,
             relay,
@@ -186,8 +199,15 @@ impl<'n> Ways<'n> {
                 |own| vec![own.clone()],
             ),
             servers: OnceLock::new(),
-            paying: Mutex::new(None),
-        })
+            paying: Mutex::default(),
+            full: Mutex::default(),
+        }
+    }
+
+    /// Whether a meter pays on this way.
+    #[must_use]
+    pub fn is_paid(&self) -> bool {
+        self.relay.is_none() || self.paying().first().is_some_and(|p| p.bound)
     }
 
     /// The relay of this run; none for a node of one's own.
@@ -201,46 +221,64 @@ impl<'n> Ways<'n> {
         self.node.rest(time);
     }
 
-    fn paying(&self) -> MutexGuard<'_, Option<Paying>> {
+    fn paying(&self) -> MutexGuard<'_, Vec<Paying>> {
         self.paying.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Pays with `meter` from now on.
+    /// Pays with `meter` once those before it are used up.
     pub fn pay_with(&self, meter: Paying) {
-        *self.paying() = Some(meter);
+        self.paying().push(meter);
     }
 
     /// The meter in use: its number, the steps paid and the bytes counted.
     #[must_use]
     pub fn paid(&self) -> Option<(u64, u16, u64)> {
         self.paying()
-            .as_ref()
+            .first()
             .map(|p| (p.number, p.steps, p.carried))
     }
 
+    /// What this run left on every meter: its owner in the wallet, the steps
+    /// paid and the bytes counted.
+    #[must_use]
+    pub fn counted(&self) -> Vec<(u64, u16, u64)> {
+        let full = self.full.lock().unwrap_or_else(PoisonError::into_inner);
+        full.iter()
+            .chain(self.paying().iter())
+            .map(|p| (p.owner, p.steps, p.carried))
+            .collect()
+    }
+
     /// Counts `bytes` on the meter, and gives the relay the key of the next
-    /// step when they reach into it.
+    /// step when they reach into it. A meter that has no step left makes
+    /// room for the next one.
     fn count(&self, bytes: u64) -> Result<Option<u64>, String> {
         let mut paying = self.paying();
-        let Some(meter) = paying.as_mut() else {
-            return Ok(None);
-        };
-        while meter.is_due(bytes) {
+        loop {
+            let Some(meter) = paying.first_mut() else {
+                return Ok(None);
+            };
+            if !meter.is_due(bytes) {
+                meter.carried = meter.carried.saturating_add(bytes);
+                return Ok(Some(meter.number));
+            }
             if !meter.bound {
                 return Err("the meter is not bound yet: try again in a few minutes".into());
             }
-            let at = meter
-                .steps
-                .checked_add(2)
-                .filter(|at| *at <= METER_KEYS)
-                .ok_or("the meter is used up: the next one opens by itself")?;
+            let at = meter.steps.checked_add(2).filter(|at| *at <= METER_KEYS);
+            let Some(at) = at else {
+                if paying.len() < 2 {
+                    return Err("the meter is used up: the next one opens by itself".into());
+                }
+                let mut full = self.full.lock().unwrap_or_else(PoisonError::into_inner);
+                full.push(paying.remove(0));
+                continue;
+            };
             let key = meter.chain.key(at).ok_or("the meter has no such step")?;
             let params = json!([{ "owner": meter.number, "at": at, "key": hex::encode(key) }]);
             self.node.ask(&self.url, "bud_meterPay", &params)?;
             meter.steps = meter.steps.saturating_add(1);
         }
-        meter.carried = meter.carried.saturating_add(bytes);
-        Ok(Some(meter.number))
     }
 
     fn servers(&self) -> Result<&[(Hash, Vec<u8>)], String> {
@@ -314,7 +352,11 @@ impl<'n> Ways<'n> {
                     .ok_or_else(|| "the relay answered nothing sealed".to_owned())
             });
         let came = bytes.as_ref().map_or(0, Vec::len);
-        if let Some(meter) = self.paying().as_mut().filter(|_| meter.is_some()) {
+        if let Some(number) = meter {
+            let mut paying = self.paying();
+            let Some(meter) = paying.iter_mut().find(|p| p.number == number) else {
+                return Err("the meter that was counted on is gone".into());
+            };
             let over = room.saturating_sub(came as u64);
             meter.carried = meter.carried.saturating_sub(over);
         } else if came > FREE_ANSWER {

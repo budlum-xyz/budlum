@@ -10,7 +10,11 @@ use super::hpke::{HpkeEnvelope, HpkeKeyPair};
 use super::sealed_volume::SYMBOL;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 use serde_json::{json, Value};
+use std::io::{Read, Write};
 use zeroize::Zeroizing;
 
 /// The protocol between a relay and the node that answers.
@@ -37,6 +41,10 @@ pub const LONGEST_ASK: usize = {
 /// Symbols in every read of a sealed object: the whole of an S volume, and
 /// of a larger one a window.
 pub const WINDOW: u32 = 64;
+
+/// The longest message under the seal, unpacked: a window of symbols with
+/// their proofs is under a megabyte.
+const LONGEST_PLAIN: usize = LONGEST_ANSWER;
 
 const INFO: &[u8] = b"BDLM_BUD_RELAYED_ASK_V1";
 const ENVELOPE: usize = 6 + super::hpke::HPKE_ENCAPPED_KEY_LEN + 16;
@@ -102,6 +110,33 @@ fn pad(body: &[u8], sizes: &[usize], over: usize) -> Result<Zeroizing<Vec<u8>>, 
     Ok(out)
 }
 
+/// The bytes of a message as they are padded. JSON writes the bytes of a
+/// symbol as numbers, near four letters each: packed, a window of symbols is
+/// a quarter as long. Only the two ends see how well it packed, for the
+/// length on the way is one of a few.
+fn pack(body: &[u8]) -> Result<Zeroizing<Vec<u8>>, RelayedError> {
+    let mut packer = DeflateEncoder::new(Vec::new(), Compression::fast());
+    packer.write_all(body).map_err(|_| RelayedError::Long)?;
+    packer
+        .finish()
+        .map(Zeroizing::new)
+        .map_err(|_| RelayedError::Long)
+}
+
+/// The message `packed` holds, which may be `most` bytes long.
+fn unpack(packed: &[u8], most: usize) -> Result<Zeroizing<Vec<u8>>, RelayedError> {
+    let mut body = Zeroizing::new(Vec::new());
+    let more = most as u64 + 1;
+    DeflateDecoder::new(packed)
+        .take(more)
+        .read_to_end(&mut body)
+        .map_err(|_| RelayedError::Sealed)?;
+    if body.len() > most {
+        return Err(RelayedError::Long);
+    }
+    Ok(body)
+}
+
 fn unpad(padded: &[u8]) -> Result<&[u8], RelayedError> {
     let (len, rest) = padded
         .split_first_chunk::<4>()
@@ -137,7 +172,10 @@ pub fn ask(
     let question = serde_json::to_vec(&json!([method, params]))
         .map_err(|e| RelayedError::Method(e.to_string()))?;
     body.extend_from_slice(&question);
-    let padded = pad(&body, &ASK_SIZES, ENVELOPE)?;
+    if body.len() > LONGEST_PLAIN {
+        return Err(RelayedError::Long);
+    }
+    let padded = pad(&pack(&body)?, &ASK_SIZES, ENVELOPE)?;
     let sealed = HpkeEnvelope::seal(server_public, INFO, b"", &padded)
         .map_err(|_| RelayedError::Sealed)?
         .to_bytes();
@@ -158,8 +196,8 @@ impl Asking {
         let padded = XChaCha20Poly1305::new((&*self.reply).into())
             .decrypt(&XNonce::from(*nonce), cipher)
             .map_err(|_| RelayedError::Sealed)?;
-        let answer: Value =
-            serde_json::from_slice(unpad(&padded)?).map_err(|_| RelayedError::Sealed)?;
+        let body = unpack(unpad(&padded)?, LONGEST_PLAIN)?;
+        let answer: Value = serde_json::from_slice(&body).map_err(|_| RelayedError::Sealed)?;
         match (answer.get("ok"), answer.get("error")) {
             (Some(ok), None) => Ok(ok.clone()),
             (None, Some(e)) => Err(RelayedError::Answer(
@@ -194,7 +232,7 @@ pub fn hear(keys: &HpkeKeyPair, sealed: &[u8]) -> Result<Heard, RelayedError> {
             .map_err(|_| RelayedError::Sealed)?
             .to_vec(),
     );
-    let body = unpad(&padded)?;
+    let body = unpack(unpad(&padded)?, LONGEST_PLAIN)?;
     let (reply, question) = body.split_first_chunk::<32>().ok_or(RelayedError::Sealed)?;
     let (method, params): (String, Value) =
         serde_json::from_slice(question).map_err(|_| RelayedError::Sealed)?;
@@ -233,7 +271,10 @@ impl Heard {
     pub fn answer(self, answer: Result<Value, String>) -> Result<Vec<u8>, RelayedError> {
         let seal = |value: &Value| -> Result<Vec<u8>, RelayedError> {
             let body = Zeroizing::new(serde_json::to_vec(value).map_err(|_| RelayedError::Long)?);
-            let padded = pad(&body, &ANSWER_SIZES, REPLY_NONCE + 16)?;
+            if body.len() > LONGEST_PLAIN {
+                return Err(RelayedError::Long);
+            }
+            let padded = pad(&pack(&body)?, &ANSWER_SIZES, REPLY_NONCE + 16)?;
             let nonce: [u8; REPLY_NONCE] = rand::random();
             let cipher = XChaCha20Poly1305::new((&*self.reply).into())
                 .encrypt(&XNonce::from(nonce), padded.as_slice())
@@ -313,7 +354,9 @@ mod tests {
     #[test]
     fn an_upload_hides_its_sender_from_the_server() {
         let server = HpkeKeyPair::generate();
-        let items = "ab".repeat(100_000);
+        let items: String = (0..100_000)
+            .map(|_| hex::encode([rand::random::<u8>()]))
+            .collect();
         let params = json!({ "object": "00", "items": items });
         let (sealed, _) = ask(server.public_key(), "bud_storagePutSymbols", &params).unwrap();
         assert_eq!(sealed.len(), 256 * SYMBOL);
@@ -325,6 +368,48 @@ mod tests {
             ask(server.public_key(), "bud_storagePutSymbols", &long).err(),
             Some(RelayedError::Long)
         );
+    }
+
+    #[test]
+    fn a_window_of_symbols_with_their_proofs_goes_either_way() {
+        let bytes = |n: usize| -> Vec<u8> { (0..n).map(|_| rand::random()).collect() };
+        let hashes = |n: usize| -> Vec<Vec<u8>> { (0..n).map(|_| bytes(32)).collect() };
+        let items = |count: usize| -> Value {
+            let one = |_| {
+                json!({
+                    "symbol": { "esi": u32::MAX, "data": bytes(SYMBOL) },
+                    "proof": { "sub_block": bytes(64), "path": hashes(20) },
+                    "hint": { "digest": bytes(32), "path": hashes(20) },
+                })
+            };
+            (0..count).map(one).collect()
+        };
+        let server = HpkeKeyPair::generate();
+        let window = items(WINDOW as usize);
+        let params = json!({ "holder": "ff".repeat(32), "object": "ff".repeat(32),
+            "segment": u64::MAX, "items": window });
+        let (sealed, asking) = ask(server.public_key(), "bud_storagePutSymbols", &params).unwrap();
+        let heard = hear(&server, &sealed).unwrap();
+        assert_eq!(heard.params, params);
+        let answer = heard.answer(Ok(params.clone())).unwrap();
+        assert_eq!(answer.len(), 256 * SYMBOL);
+        assert_eq!(asking.read(&answer).unwrap(), params);
+        // What one of a dozen holders has of a small volume is carried
+        // without a meter.
+        let (sealed, _) = ask(server.public_key(), "bud_storagePlan", &json!({})).unwrap();
+        let few = hear(&server, &sealed).unwrap().answer(Ok(items(6)));
+        assert_eq!(few.unwrap().len(), FREE_ANSWER);
+    }
+
+    #[test]
+    fn a_small_seal_does_not_unpack_into_a_large_message() {
+        let bomb = pack(&vec![b' '; 64 << 20]).unwrap();
+        assert!(bomb.len() < LONGEST_ASK);
+        assert_eq!(unpack(&bomb, LONGEST_PLAIN), Err(RelayedError::Long));
+        let server = HpkeKeyPair::generate();
+        let padded = pad(&bomb, &ASK_SIZES, ENVELOPE).unwrap();
+        let sealed = HpkeEnvelope::seal(server.public_key(), INFO, b"", &padded).unwrap();
+        assert!(hear(&server, &sealed.to_bytes()).is_err());
     }
 
     #[test]

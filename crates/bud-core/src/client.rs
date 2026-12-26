@@ -155,8 +155,8 @@ const RATE_LIMIT_RETRIES: u32 = 20;
 ///
 /// # Errors
 ///
-/// The placement read's error. A holder that does not answer is skipped;
-/// too few symbols are found out by the decode.
+/// The placement read's error, or a holder's when those that did answer had
+/// fewer symbols than any decode takes. One that does not answer is skipped.
 pub fn fetch_segment_via(
     call: &dyn Fn(&str, Value) -> Result<Value, String>,
     object: &ObjectKey,
@@ -171,6 +171,7 @@ pub fn fetch_segment_via(
     )?;
     let mut fetch = SegmentFetch::default();
     let mut got = 0u64;
+    let mut refused = None;
     for share in shares_from_answer(segment, &placement) {
         for request in share_requests(object, &share) {
             if got >= need {
@@ -186,7 +187,13 @@ pub fn fetch_segment_via(
                     other => break other,
                 }
             };
-            let took = answer.map_or(0, |a| absorb_answer(&mut fetch, &a));
+            let took = match answer {
+                Ok(answer) => absorb_answer(&mut fetch, &answer),
+                Err(e) => {
+                    refused = Some(e);
+                    0
+                }
+            };
             if took == 0 {
                 break;
             }
@@ -196,7 +203,10 @@ pub fn fetch_segment_via(
             break;
         }
     }
-    Ok(fetch)
+    match refused {
+        Some(why) if got.saturating_add(FETCH_SLACK) < need => Err(why),
+        _ => Ok(fetch),
+    }
 }
 
 /// Symbols a reader of `segment` asks for before it decodes.

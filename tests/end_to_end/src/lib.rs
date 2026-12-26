@@ -292,7 +292,12 @@ impl Parts {
             self.duty(at);
         }
         self.chain.check_lane_pool();
-        let producer = self.validators.first().map(|v| v.address);
+        // One after the other: who makes no block for long is suspended.
+        let turn = usize::try_from(self.height()).map_err(words)?;
+        let producer = turn
+            .checked_rem(self.validators.len())
+            .and_then(|at| self.validators.get(at))
+            .map(|v| v.address);
         let producer = Address::from(producer.unwrap_or_default());
         self.chain
             .produce_block(producer)
