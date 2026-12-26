@@ -1210,18 +1210,31 @@ impl BridgeState {
         Ok(transfer)
     }
 
-    /// Whether [`Self::record_burn_message_processed`] would take the burn's
-    /// nonce. Asked before the units are released, so the record that follows
-    /// the release cannot refuse.
+    /// Whether the burn's message is live, and
+    /// [`Self::record_burn_message_processed`] would take its nonce. Asked
+    /// before the units are released, so the record that follows the release
+    /// cannot refuse.
+    ///
+    /// The message carries its own expiry. The expiry of the row is that of
+    /// the last burn: the units of a burn that lapsed went back to the holder,
+    /// and its event would release those of the burn made after it, whose own
+    /// event nobody has proven.
     ///
     /// # Errors
     ///
-    /// Returns [`BridgeError`] if the replay store would refuse the nonce.
+    /// Returns [`BridgeError`] if the message expired or the replay store
+    /// would refuse the nonce.
     pub(crate) fn check_burn_message_processable(
         &self,
         message: &CrossDomainMessage,
         settled_height: u64,
     ) -> Result<(), BridgeError> {
+        if message.expiry_height > 0 && settled_height >= message.expiry_height {
+            return Err(BridgeError(format!(
+                "burn message expired before delivery (expiry={}, delivery height={settled_height})",
+                message.expiry_height
+            )));
+        }
         self.replay
             .check_processed_at(
                 message.source_domain,
