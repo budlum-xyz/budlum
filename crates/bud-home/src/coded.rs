@@ -96,14 +96,14 @@ impl Coded {
         self.roots.len() as u64
     }
 
-    /// The batches of every holder of segment `index` of `object`.
+    /// The batches of every holder of segment `index` of `volume`.
     ///
     /// # Errors
     ///
     /// A share outside the segment's space: the plan is another chain's.
     pub fn batches(
         &self,
-        (object, volume): (&Hash, &[u8]),
+        volume: &[u8],
         index: u64,
         plan: &SpacePlan,
         shares: &[Share],
@@ -115,7 +115,7 @@ impl Coded {
             .flatten()
             .ok_or("the volume changed on its way")?;
         let hint = SegmentHint::of(&self.digests, index);
-        let cutter = Cutter::new(object, &symbols, &path, hint.as_ref());
+        let cutter = Cutter::new(&symbols, &path, hint.as_ref());
         let mut out = Vec::new();
         for share in shares {
             for batch in cutter.cut(share).map_err(|e| e.to_string())? {

@@ -433,7 +433,7 @@ impl DeliveryQueue {
                 else {
                     continue;
                 };
-                let cutter = Cutter::new(key, symbols, &path, hints.get(index));
+                let cutter = Cutter::new(symbols, &path, hints.get(index));
                 for share in shares {
                     let Ok(batches) = cutter.cut(&share) else {
                         continue;

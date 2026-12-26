@@ -619,7 +619,7 @@ fn look_after(s: &Session, object: &ObjectKey) -> Result<usize, String> {
             .map(|(_, path)| path.clone())
             .or_else(|| (seg.count() == 1).then(Vec::new))
             .ok_or("no holder names the segment's root")?;
-        let cutter = Cutter::new(object, &symbols, &path, None);
+        let cutter = Cutter::new(&symbols, &path, None);
         for share in &lost {
             for batch in cutter.cut(share).map_err(|e| e.to_string())? {
                 s.call(

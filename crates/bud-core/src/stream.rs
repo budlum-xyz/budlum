@@ -2413,17 +2413,11 @@ mod tests {
             holder: [1; 32],
         };
         let symbols = &up.segments[usize::try_from(index).unwrap()];
-        let items = super::super::client::cut_share(
-            &up.record.commitment,
-            symbols,
-            &path,
-            hint.as_ref(),
-            &share,
-        )
-        .unwrap()
-        .into_iter()
-        .flatten()
-        .collect();
+        let items = super::super::client::cut_share(symbols, &path, hint.as_ref(), &share)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
         SegmentFetch {
             symbols: Vec::new(),
             items,

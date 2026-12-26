@@ -3435,12 +3435,11 @@ mod tests {
                     };
                     let symbols = &up.segments[usize::try_from(segment).unwrap()];
                     let path = up.segment_path(segment).unwrap();
-                    let items: Vec<_> =
-                        cut_share(&up.record.commitment, symbols, &path, None, &share)
-                            .unwrap()
-                            .into_iter()
-                            .flatten()
-                            .collect();
+                    let items: Vec<_> = cut_share(symbols, &path, None, &share)
+                        .unwrap()
+                        .into_iter()
+                        .flatten()
+                        .collect();
                     serde_json::json!({
                         "symbols": items.iter().map(|i| serde_json::json!({
                             "segment": i.symbol.segment,
@@ -3555,12 +3554,11 @@ mod tests {
                     };
                     let symbols = &up.segments[usize::try_from(segment).unwrap()];
                     let path = up.segment_path(segment).unwrap();
-                    let mut items: Vec<_> =
-                        cut_share(&up.record.commitment, symbols, &path, None, &share)
-                            .unwrap()
-                            .into_iter()
-                            .flatten()
-                            .collect();
+                    let mut items: Vec<_> = cut_share(symbols, &path, None, &share)
+                        .unwrap()
+                        .into_iter()
+                        .flatten()
+                        .collect();
                     if tamper.load(Ordering::Relaxed) {
                         for item in &mut items {
                             item.symbol.data[0] ^= 1;

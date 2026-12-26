@@ -8,7 +8,7 @@
 //! root, and every fresh symbol leaves with its proof to the root the
 //! renewal's range is under. A repairer that cannot decode sends nothing.
 
-use super::super::custody::{prove, symbol_leaf, symbol_root, verify_segment_root};
+use super::super::custody::{symbol_leaf, verify_segment_root, SymbolTree};
 use super::super::fountain::verify::{self, VerifiedSymbol};
 use super::super::holdings::{ObjectRoots, Renewal, View};
 use super::super::limits::Profile;
@@ -152,8 +152,8 @@ fn handed_over(job: &RepairJob, live: &[VerifiedSymbolItem]) -> Option<Vec<Verif
     (!out.is_empty()).then_some(out)
 }
 
-/// The first ESI of a space, its symbols and the leaves of its tree.
-type Space = (u32, Vec<VerifiedSymbol>, Vec<(u32, [u8; 32])>);
+/// The first ESI of a space, its symbols and the tree over them.
+type Space = (u32, Vec<VerifiedSymbol>, SymbolTree);
 
 /// One segment decoded from live symbols, its committed root proven: every
 /// renewal of the segment is served from it, so losing several holders
@@ -297,12 +297,13 @@ impl RebuiltSegment {
                     (s.esi, symbol_leaf(&s.data))
                 })
                 .collect();
-            if symbol_root(&placed) != target.root {
+            let tree = SymbolTree::new(&placed);
+            if tree.root() != target.root {
                 return Err(RepairError::RootMismatch);
             }
-            self.space = Some((target.first_esi, space, placed));
+            self.space = Some((target.first_esi, space, tree));
         }
-        let (_, space, placed) = self.space.as_ref().ok_or(RepairError::InvalidFreshEsi)?;
+        let (_, space, tree) = self.space.as_ref().ok_or(RepairError::InvalidFreshEsi)?;
         let mut out = Vec::with_capacity(job.fresh.len());
         for esi in job.fresh.clone() {
             let position = usize::try_from(esi - target.first_esi)
@@ -311,7 +312,8 @@ impl RebuiltSegment {
                 .get(position)
                 .map(|s| s.symbol().clone())
                 .ok_or(RepairError::InvalidFreshEsi)?;
-            let proof = prove(job.segment, placed, position, &symbol.data, 0)
+            let proof = tree
+                .prove(job.segment, position, &symbol.data, 0)
                 .ok_or(RepairError::InvalidFreshEsi)?;
             let proof = if target.first_esi == 0 {
                 proof.with_segment_path(self.path.clone())

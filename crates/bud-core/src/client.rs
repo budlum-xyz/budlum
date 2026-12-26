@@ -22,7 +22,7 @@
 
 use super::bof1::Object;
 use super::content_id::{ContentIdKind, ContentKey};
-use super::custody::{symbol_leaves, PathStep};
+use super::custody::{symbol_leaves, PathStep, SymbolTree};
 use super::fountain::Symbol;
 use super::grants::{
     build_grant, compute_grant_tag, Capsule, GrantBudError, GrantPolicy, GrantRow,
@@ -41,10 +41,7 @@ use super::placement::RULE_2;
 use super::seal::Padding;
 use super::segment::SegmentHint;
 use super::stream::{view_stream, Reopen, SegmentFetch, StreamUpload};
-use super::symbol_items::{
-    build_symbol_range_response_with_path, SymbolRangeRequest, VerifiedSymbolItem,
-    MAX_SYMBOLS_PER_REQUEST,
-};
+use super::symbol_items::{VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST};
 use super::wallet_data::DataRoot;
 use serde_json::Value;
 
@@ -536,13 +533,7 @@ pub(crate) fn share_items(
         .segment_path(share.segment)
         .ok_or(ClientError::ShareOutOfRange)?;
     let hints = prepared.segment_hints();
-    cut_share(
-        &prepared.record.commitment,
-        symbols,
-        &path,
-        hints.get(index),
-        share,
-    )
+    cut_share(symbols, &path, hints.get(index), share)
 }
 
 /// `share_items` for one segment a streaming upload hands over: its
@@ -556,40 +547,32 @@ pub(crate) fn share_items(
 ///
 /// Convenience: `src/bin/budlum-gateway.rs` cuts its test shares with it.
 pub fn cut_share(
-    object: &ObjectKey,
     symbols: &[Symbol],
     path: &[PathStep],
     hint: Option<&SegmentHint>,
     share: &Share,
 ) -> Result<Vec<Vec<VerifiedSymbolItem>>, ClientError> {
-    Cutter::new(object, symbols, path, hint).cut(share)
+    Cutter::new(symbols, path, hint).cut(share)
 }
 
 /// One coded segment, ready to be cut into the shares of its holders: the
 /// symbols are hashed once, however many holders there are.
 pub struct Cutter<'s> {
-    object: ObjectKey,
     symbols: &'s [Symbol],
-    leaves: Vec<(u32, [u8; 32])>,
+    tree: SymbolTree,
     path: &'s [PathStep],
     hint: Option<&'s SegmentHint>,
 }
 
 impl<'s> Cutter<'s> {
-    /// The committed `symbols` of a segment of `object` in ESI order, the
+    /// The committed `symbols` of a segment in ESI order, the
     /// `path` from its root to the record's segments root, and the digest
     /// hint every batch starts with.
     #[must_use]
-    pub fn new(
-        object: &ObjectKey,
-        symbols: &'s [Symbol],
-        path: &'s [PathStep],
-        hint: Option<&'s SegmentHint>,
-    ) -> Self {
+    pub fn new(symbols: &'s [Symbol], path: &'s [PathStep], hint: Option<&'s SegmentHint>) -> Self {
         Self {
-            object: *object,
             symbols,
-            leaves: symbol_leaves(symbols),
+            tree: SymbolTree::new(&symbol_leaves(symbols)),
             path,
             hint,
         }
@@ -608,27 +591,31 @@ impl<'s> Cutter<'s> {
         if u64::from(end) > self.symbols.len() as u64 {
             return Err(ClientError::ShareOutOfRange);
         }
+        let range = share.first_esi as usize..end as usize;
+        let mine = self
+            .symbols
+            .get(range)
+            .ok_or(ClientError::ShareOutOfRange)?;
         let mut batches = Vec::new();
-        let mut first = share.first_esi;
-        while first < end {
-            let count = (end - first).min(MAX_SYMBOLS_PER_REQUEST);
-            let req = SymbolRangeRequest {
-                object: self.object,
-                segment: share.segment,
-                first_esi: first,
-                count,
+        for some in mine.chunks(MAX_SYMBOLS_PER_REQUEST as usize) {
+            let item = |symbol: &Symbol| {
+                let at = self.tree.position(symbol.esi)?;
+                let proof = self.tree.prove(share.segment, at, &symbol.data, 0)?;
+                (symbol.segment == share.segment).then(|| VerifiedSymbolItem {
+                    symbol: symbol.clone(),
+                    proof: proof.with_segment_path(self.path.to_vec()),
+                    hint: None,
+                })
             };
-            let mut resp =
-                build_symbol_range_response_with_path(&req, &self.leaves, self.path, self.symbols)
-                    .map_err(|_| ClientError::ShareOutOfRange)?;
-            if u64::from(count) != resp.items.len() as u64 {
-                return Err(ClientError::ShareOutOfRange);
-            }
-            if let Some(head) = resp.items.first_mut() {
+            let mut items: Vec<VerifiedSymbolItem> = some
+                .iter()
+                .map(item)
+                .collect::<Option<_>>()
+                .ok_or(ClientError::ShareOutOfRange)?;
+            if let Some(head) = items.first_mut() {
                 head.hint = self.hint.cloned();
             }
-            batches.push(resp.items);
-            first = first.saturating_add(count);
+            batches.push(items);
         }
         Ok(batches)
     }

@@ -2532,7 +2532,7 @@ impl Session {
             }
             std::thread::sleep(POLL);
         };
-        let cutter = client::Cutter::new(object, symbols, path, hint);
+        let cutter = client::Cutter::new(symbols, path, hint);
         for share in &shares {
             for batch in cutter
                 .cut(share)

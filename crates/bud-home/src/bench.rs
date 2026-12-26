@@ -412,7 +412,7 @@ impl<'h, 'n> Bench<'h, 'n> {
             }
             let batches = out
                 .coded
-                .batches((object, &volume), segment, &plan, &shares)
+                .batches(&volume, segment, &plan, &shares)
                 .map_err(ShelfError)?;
             for (holder, items) in batches {
                 let params = json!({

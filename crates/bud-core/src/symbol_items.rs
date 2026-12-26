@@ -2,7 +2,7 @@
 //! makes before it uses one.
 
 use super::custody::{
-    prove, sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext,
+    sub_block_count, symbol_leaf, verify_symbol_root_path, CustodyProof, ProofContext, SymbolTree,
 };
 use super::fountain::verify::{self, VerifiedSymbol};
 use super::fountain::Symbol;
@@ -94,14 +94,15 @@ pub fn build_symbol_range_response_with_path(
     if req.count == 0 || req.count > MAX_SYMBOLS_PER_REQUEST {
         return Err(SymbolProtocolError::InvalidSymbolCount);
     }
+    let tree = SymbolTree::new(placed_leaves);
     let last_esi = req.first_esi.saturating_add(req.count);
     let mut items = Vec::new();
     for sym in held_symbols {
         if sym.segment != req.segment || sym.esi < req.first_esi || sym.esi >= last_esi {
             continue;
         }
-        if let Some(pos) = placed_leaves.iter().position(|(esi, _)| *esi == sym.esi) {
-            if let Some(proof) = prove(req.segment, placed_leaves, pos, &sym.data, 0) {
+        if let Some(pos) = tree.position(sym.esi) {
+            if let Some(proof) = tree.prove(req.segment, pos, &sym.data, 0) {
                 items.push(VerifiedSymbolItem {
                     symbol: sym.clone(),
                     proof: proof.with_segment_path(segment_path.to_vec()),

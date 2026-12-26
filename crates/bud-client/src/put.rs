@@ -348,7 +348,7 @@ async fn deliver<H: Host>(
             .ok_or(PipelineError::CommitmentMismatch)?;
         let hint = upload.segment_hint(segment);
         let shares = placement(host, object, segment, &mut waits).await?;
-        let cutter = Cutter::new(object, &symbols, &path, hint.as_ref());
+        let cutter = Cutter::new(&symbols, &path, hint.as_ref());
         for share in &shares {
             for some in cutter.cut(share)?.chunks(PARALLEL) {
                 let calls = some

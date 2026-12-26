@@ -86,5 +86,7 @@ fn a_phone_stores_a_file_and_reads_it_back() {
     storage_get(app.clone(), sealed.object, Some(vec![5; 32]), at("own")).unwrap();
     assert_eq!(std::fs::read(at("own")).unwrap(), content);
     let stages = app.stages.lock().unwrap();
-    assert_eq!(stages.first().map(String::as_str), Some("coding"));
+    // An open file is drawn as a film first, a sealed one never is.
+    assert_eq!(stages.first().map(String::as_str), Some("filming"));
+    assert!(stages.iter().any(|s| s == "coding"));
 }

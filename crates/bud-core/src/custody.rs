@@ -56,6 +56,17 @@ fn root_hash(tag: &[u8], count: u64, root: &[u8; 32]) -> [u8; 32] {
 /// sibling and moved up unchanged.
 pub type PathStep = Option<[u8; 32]>;
 
+fn level_above(tag: &[u8], level: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    level
+        .chunks(2)
+        .map(|pair| match pair {
+            [l, r] => node_hash(tag, l, r),
+            [one] => *one,
+            _ => [0u8; 32],
+        })
+        .collect()
+}
+
 /// Merkle root and the path of every leaf would be costly; this builds the
 /// root and, when asked, the path of one leaf.
 fn merkle(tag: &[u8], leaves: Vec<[u8; 32]>, want: Option<usize>) -> ([u8; 32], Vec<PathStep>) {
@@ -69,14 +80,7 @@ fn merkle(tag: &[u8], leaves: Vec<[u8; 32]>, want: Option<usize>) -> ([u8; 32], 
             path.push(level.get(sibling).copied());
             pos = Some(p / 2);
         }
-        level = level
-            .chunks(2)
-            .map(|pair| match pair {
-                [l, r] => node_hash(tag, l, r),
-                [one] => *one,
-                _ => [0u8; 32],
-            })
-            .collect();
+        level = level_above(tag, &level);
     }
     let top = level.first().copied().unwrap_or([0u8; 32]);
     (root_hash(tag, count, &top), path)
@@ -181,6 +185,76 @@ fn symbol_root_leaves(leaves: &[(u32, [u8; 32])]) -> Vec<[u8; 32]> {
         .collect()
 }
 
+/// The tree over the symbols of one segment, for whoever proves more than
+/// one of them: every level is hashed once.
+pub struct SymbolTree {
+    esis: Vec<u32>,
+    /// The levels, the leaves first.
+    levels: Vec<Vec<[u8; 32]>>,
+    root: [u8; 32],
+}
+
+impl SymbolTree {
+    /// The tree over `(esi, symbol_leaf)` pairs in ESI order.
+    #[must_use]
+    pub fn new(placed: &[(u32, [u8; 32])]) -> Self {
+        let mut levels = vec![symbol_root_leaves(placed)];
+        while let Some(level) = levels.last().filter(|l| l.len() > 1) {
+            levels.push(level_above(SYMBOLS_TAG, level));
+        }
+        let top = levels.last().and_then(|l| l.first()).copied();
+        Self {
+            esis: placed.iter().map(|(esi, _)| *esi).collect(),
+            levels,
+            root: root_hash(SYMBOLS_TAG, placed.len() as u64, &top.unwrap_or([0; 32])),
+        }
+    }
+
+    /// The symbol root: [`symbol_root`] of the same leaves.
+    #[must_use]
+    pub const fn root(&self) -> [u8; 32] {
+        self.root
+    }
+
+    /// Where the symbol `esi` stands.
+    #[must_use]
+    pub fn position(&self, esi: u32) -> Option<usize> {
+        self.esis.binary_search(&esi).ok()
+    }
+
+    /// As [`prove`], of the symbol at `position`.
+    #[must_use]
+    pub fn prove(
+        &self,
+        segment: u64,
+        position: usize,
+        symbol: &[u8],
+        sub_block: usize,
+    ) -> Option<CustodyProof> {
+        let esi = *self.esis.get(position)?;
+        let blocks = sub_blocks(symbol);
+        let bytes = *blocks.get(sub_block)?;
+        let (_, symbol_path) = merkle(SYMBOL_TAG, sub_leaves(symbol), Some(sub_block));
+        let mut at = position;
+        let mut root_path = Vec::new();
+        for level in self.levels.iter().filter(|l| l.len() > 1) {
+            root_path.push(level.get(at ^ 1).copied());
+            at /= 2;
+        }
+        Some(CustodyProof {
+            segment,
+            esi,
+            position: position as u64,
+            sub_block: sub_block as u64,
+            bytes,
+            symbol_path,
+            root_path,
+            segment_root: self.root,
+            segment_path: Vec::new(),
+        })
+    }
+}
+
 /// The symbol root over `(esi, symbol_leaf)` pairs in ESI order.
 #[must_use]
 pub fn symbol_root(leaves: &[(u32, [u8; 32])]) -> [u8; 32] {
@@ -278,22 +352,7 @@ pub fn prove(
     symbol: &[u8],
     sub_block: usize,
 ) -> Option<CustodyProof> {
-    let (esi, _) = *placed.get(position)?;
-    let blocks = sub_blocks(symbol);
-    let bytes = *blocks.get(sub_block)?;
-    let (_, symbol_path) = merkle(SYMBOL_TAG, sub_leaves(symbol), Some(sub_block));
-    let (segment_root, root_path) = merkle(SYMBOLS_TAG, symbol_root_leaves(placed), Some(position));
-    Some(CustodyProof {
-        segment,
-        esi,
-        position: position as u64,
-        sub_block: sub_block as u64,
-        bytes,
-        symbol_path,
-        root_path,
-        segment_root,
-        segment_path: Vec::new(),
-    })
+    SymbolTree::new(placed).prove(segment, position, symbol, sub_block)
 }
 
 impl CustodyProof {

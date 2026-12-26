@@ -207,7 +207,7 @@ fn a_sealed_map_opens_through_its_bases() {
             holder: [1; 32],
         };
         let object = up.record.commitment;
-        for items in bud_core::client::cut_share(&object, symbols, &path, None, &all).unwrap() {
+        for items in bud_core::client::cut_share(symbols, &path, None, &all).unwrap() {
             for item in items {
                 chain.held.lock().unwrap().insert(
                     (hex::encode(object), i, u64::from(item.symbol.esi)),

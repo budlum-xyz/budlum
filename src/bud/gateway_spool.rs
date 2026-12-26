@@ -671,7 +671,7 @@ impl SegmentJob {
         let path = prove_segment_root(&self.object.roots, place).ok_or("no such segment")?;
         let hint = SegmentHint::of(&self.object.digests, self.segment);
         let mut out = Vec::new();
-        let cutter = Cutter::new(&key, &symbols, &path, hint.as_ref());
+        let cutter = Cutter::new(&symbols, &path, hint.as_ref());
         for share in &self.shares {
             let batches = cutter.cut(share).map_err(|e| format!("{e:?}"))?;
             out.extend(batches.into_iter().map(|items| Push {
