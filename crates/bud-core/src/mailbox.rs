@@ -15,6 +15,11 @@ use zeroize::Zeroizing;
 
 /// The three lengths, in bytes: 1, 8 and 64 scenes.
 pub const ENVELOPE_SIZES: [usize; 3] = [SYMBOL, 8 * SYMBOL, 64 * SYMBOL];
+/// The longest envelope.
+pub const LONGEST_ENVELOPE: usize = {
+    let [_, _, long] = ENVELOPE_SIZES;
+    long
+};
 /// How many validators keep one.
 pub const KEEPERS: usize = 5;
 /// For how many days.

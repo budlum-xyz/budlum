@@ -9,7 +9,7 @@
 //! question and the relay. Neither writes a sealed object's name to its log.
 
 use crate::bud::mailbox::is_envelope;
-use crate::bud::relayed::{hear, ANSWER_SIZES, ASK_SIZES};
+use crate::bud::relayed::{hear, ANSWER_SIZES, ASK_SIZES, LONGEST_ANSWER, LONGEST_ASK};
 use crate::chain::chain_actor::ChainHandle;
 use crate::crypto::hpke::HpkeKeyPair;
 use crate::network::bud_protocol::{ed25519_key_to_peer_id, read_bounded_bytes};
@@ -51,21 +51,10 @@ pub enum RelayedResponse {
     Refused(String),
 }
 
-const fn largest(sizes: &[usize]) -> usize {
-    let (mut at, mut most) = (0, 0);
-    while at < sizes.len() {
-        if sizes[at] > most {
-            most = sizes[at];
-        }
-        at += 1;
-    }
-    most
-}
-
 /// The longest request on the wire.
-pub const MAX_RELAYED_REQUEST: usize = 1 + largest(&ASK_SIZES);
+pub const MAX_RELAYED_REQUEST: usize = 1 + LONGEST_ASK;
 /// The longest answer on the wire.
-pub const MAX_RELAYED_RESPONSE: usize = 1 + largest(&ANSWER_SIZES);
+pub const MAX_RELAYED_RESPONSE: usize = 1 + LONGEST_ANSWER;
 /// The longest reason a node gives.
 const MAX_REASON: usize = 200;
 

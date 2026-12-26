@@ -22,6 +22,7 @@ macro_rules! test_visible {
 pub mod armor;
 pub mod bof1;
 pub mod call;
+pub mod circle_book;
 pub mod class_table;
 pub mod client;
 #[cfg(not(target_family = "wasm"))]

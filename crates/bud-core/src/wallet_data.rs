@@ -58,6 +58,10 @@ const CONTENT_KEY_TAG: &[u8] = b"bud/content-key/v1";
 const CATALOG_TAG_TAG: &[u8] = b"bud/catalog-tag/v1";
 /// Domain of the catalog key.
 const CATALOG_KEY_TAG: &[u8] = b"bud/catalog-key/v1";
+/// Domain of the seed of the recovery box's receive pair.
+const RECOVERY_SEED_TAG: &[u8] = b"bud/recovery/v1";
+/// Domain of the root of the recovery box's tags.
+const RECOVERY_NAME_TAG: &[u8] = b"bud/recovery-name/v1";
 /// Domain of the receive seed.
 const RECEIVE_SEED_TAG: &[u8] = b"bud/receive/v1";
 /// Domain of a vault key.
@@ -206,6 +210,34 @@ impl DataRoot {
         hash_fields_bytes(&[NFT_META_TAG, &self.0, object, name.as_bytes()])
     }
 
+    /// The pair the recovery box is sealed to. A device keeps the public
+    /// half: it writes the box and cannot open it.
+    ///
+    /// # Errors
+    ///
+    /// [`HpkeError`] if the derived seed is refused.
+    pub fn recovery_key(&self) -> Result<HpkeKeyPair, HpkeError> {
+        HpkeKeyPair::from_seed(&hash_fields_bytes(&[RECOVERY_SEED_TAG, &self.0]))
+    }
+
+    /// The root of the recovery box's tags and volume keys. Devices keep it.
+    #[must_use]
+    pub fn recovery_name(&self) -> [u8; 32] {
+        hash_fields_bytes(&[RECOVERY_NAME_TAG, &self.0])
+    }
+
+    /// The root a person writes down, sealed, on the recovery sheet.
+    #[must_use]
+    pub fn to_bytes(&self) -> zeroize::Zeroizing<[u8; 32]> {
+        zeroize::Zeroizing::new(self.0)
+    }
+
+    /// The root a recovery sheet held.
+    #[must_use]
+    pub const fn from_bytes(root: [u8; 32]) -> Self {
+        Self(root)
+    }
+
     /// The key of a vault opened by `passphrase` on top of the seed.
     #[must_use]
     #[cfg(test)]
@@ -213,7 +245,6 @@ impl DataRoot {
         ContentKey(hash_fields_bytes(&[VAULT_KEY_TAG, &self.0, passphrase]))
     }
 
-    #[cfg(test)]
     fn guardian_check(&self) -> [u8; 16] {
         let digest = hash_fields_bytes(&[GUARDIAN_CHECK_TAG, &self.0]);
         let mut check = [0u8; 16];
@@ -228,8 +259,7 @@ impl DataRoot {
     /// # Errors
     ///
     /// [`GuardianError::BadThreshold`] unless `2 <= threshold <= count < 255`.
-    #[cfg(test)]
-    fn guardian_shares(
+    pub fn guardian_shares(
         &self,
         threshold: u8,
         count: u8,
@@ -260,8 +290,7 @@ impl DataRoot {
     ///
     /// [`GuardianError`] for shares of different roots, fewer than the
     /// threshold, or a set that does not rebuild the root its check names.
-    #[cfg(test)]
-    fn recover(shares: &[GuardianShare]) -> Result<Self, GuardianError> {
+    pub fn recover(shares: &[GuardianShare]) -> Result<Self, GuardianError> {
         let first = shares
             .first()
             .ok_or(GuardianError::TooFew { have: 0, need: 2 })?;
@@ -290,22 +319,18 @@ impl DataRoot {
 }
 
 /// Domain of a guardian share's root check.
-#[cfg(test)]
 const GUARDIAN_CHECK_TAG: &[u8] = b"bud/guardian-check/v1";
 
 /// The guardian share format this module writes and reads.
-#[cfg(test)]
 const GUARDIAN_SHARE_VERSION: u8 = 1;
 
 /// A guardian share's encoded length: version, threshold, point, value and
 /// the root check.
-#[cfg(test)]
-const GUARDIAN_SHARE_LEN: usize = 3 + 32 + 16;
+pub const GUARDIAN_SHARE_LEN: usize = 3 + 32 + 16;
 
 /// One guardian's share of a Data Root. Zeroed on drop.
 #[derive(Clone, PartialEq, Eq, zeroize::ZeroizeOnDrop)]
-#[cfg(test)]
-struct GuardianShare {
+pub struct GuardianShare {
     /// Shares needed to rebuild the root.
     pub threshold: u8,
     /// The share's evaluation point.
@@ -316,7 +341,6 @@ struct GuardianShare {
     pub check: [u8; 16],
 }
 
-#[cfg(test)]
 impl core::fmt::Debug for GuardianShare {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
@@ -327,7 +351,6 @@ impl core::fmt::Debug for GuardianShare {
     }
 }
 
-#[cfg(test)]
 impl GuardianShare {
     /// The share's bytes: version, threshold, point, value, check.
     #[must_use]
@@ -368,8 +391,7 @@ impl GuardianShare {
 
 /// Why guardian sharing or recovery failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[cfg(test)]
-enum GuardianError {
+pub enum GuardianError {
     /// A threshold below two, above the share count, or a count of 255.
     #[error("guardian shares need 2 <= threshold <= count < 255")]
     BadThreshold,
@@ -490,6 +512,8 @@ pub enum CatalogOp {
         /// The objects it is played with; none when it stands alone.
         sources: Vec<ObjectKey>,
     },
+    /// A row of a circle's journal.
+    Circle(crate::circle_book::CircleOp),
 }
 
 ///
@@ -658,6 +682,8 @@ impl Catalog {
                 } => {
                     view.leaning.insert(*object, (*name, sources.clone()));
                 }
+                // [`crate::circle_book::Files`] folds these.
+                CatalogOp::Circle(_) => {}
             }
         }
         view

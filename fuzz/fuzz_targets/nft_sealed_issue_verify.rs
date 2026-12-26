@@ -11,10 +11,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let (commitment, item) = head.split_at(32);
-    let (commitment, item) = (
-        commitment.try_into().unwrap(),
-        item.try_into().unwrap(),
-    );
+    let (commitment, item) = (commitment.try_into().unwrap(), item.try_into().unwrap());
     let (proof, owners) = rest.split_at(rest.len().min(BirthProof::BYTES));
     let Ok(proof) = BirthProof::decode(proof) else {
         return;

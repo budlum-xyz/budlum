@@ -9832,10 +9832,10 @@ impl BudlumApiServer for RpcServer {
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        use crate::bud::relayed::{ANSWER_SIZES, ASK_SIZES};
+        use crate::bud::relayed::{ASK_SIZES, FREE_ANSWER, LONGEST_ASK, SHORT_ASK};
         use crate::network::relayed_io::{RelayedRequest, RelayedResponse};
         let server = hex32(&request, "server").map_err(bad_params)?;
-        let sealed = hex_field(&request, "sealed", ASK_SIZES[2])?;
+        let sealed = hex_field(&request, "sealed", LONGEST_ASK)?;
         if !ASK_SIZES.contains(&sealed.len()) {
             return Err(bad_params("`sealed` has a length of no sealed question"));
         }
@@ -9850,13 +9850,13 @@ impl BudlumApiServer for RpcServer {
                 None => Err(meter_due("a meter pays for more than a scene".into())),
             }
         };
-        charge(sealed.len(), ASK_SIZES[0])?;
+        charge(sealed.len(), SHORT_ASK)?;
         match people
             .send(&self.chain, server, RelayedRequest::Ask(sealed))
             .await
         {
             Ok(RelayedResponse::Answer(answer)) => {
-                charge(answer.len(), ANSWER_SIZES[1])?;
+                charge(answer.len(), FREE_ANSWER)?;
                 Ok(serde_json::json!({ "sealed": hex::encode(answer) }))
             }
             Ok(RelayedResponse::Refused(e)) | Err(e) => Err(people_refusal(e)),
@@ -9868,10 +9868,10 @@ impl BudlumApiServer for RpcServer {
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        use crate::bud::mailbox::{is_envelope, keepers, ENVELOPE_SIZES};
+        use crate::bud::mailbox::{is_envelope, keepers, LONGEST_ENVELOPE};
         use crate::network::relayed_io::{RelayedRequest, RelayedResponse};
         let tag = hex32(&request, "tag").map_err(bad_params)?;
-        let envelope = hex_field(&request, "envelope", ENVELOPE_SIZES[2])?;
+        let envelope = hex_field(&request, "envelope", LONGEST_ENVELOPE)?;
         if !is_envelope(&envelope) {
             return Err(bad_params("an envelope has one of three lengths"));
         }

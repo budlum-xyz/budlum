@@ -1454,6 +1454,7 @@ jobs:
           workspaces: |
             crates/budl
             crates/bud-camera
+            crates/bud-circle
             crates/bud-call
             crates/bud-party
             crates/bud-codec
@@ -1489,6 +1490,9 @@ jobs:
       - name: Format (bud-camera)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-camera/Cargo.toml --all -- --check
+      - name: Format (bud-circle)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo fmt --manifest-path crates/bud-circle/Cargo.toml --all -- --check
       - name: Format (bud-call)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-call/Cargo.toml --all -- --check
@@ -1567,6 +1571,9 @@ jobs:
       - name: Clippy (bud-camera)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-camera/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy (bud-circle)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo clippy --manifest-path crates/bud-circle/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (bud-call)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-call/Cargo.toml --all-targets -- -D warnings
@@ -1645,6 +1652,9 @@ jobs:
       - name: Tests (bud-camera)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-camera/Cargo.toml
+      - name: Tests (bud-circle)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo test --manifest-path crates/bud-circle/Cargo.toml
       - name: Tests (bud-call)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-call/Cargo.toml

@@ -35,7 +35,10 @@ fuzz_target!(|data: &[u8]| {
             let at = usize::from(at[0]) * 3 * picture.width + usize::from(at[1]) * 4;
             picture.rgb[at + 200 * picture.width] = [at as u8; 3];
         }
-        assert_eq!(read(&CANDIDATES[2].1, &picture).unwrap().frames, [frame.clone()]);
+        assert_eq!(
+            read(&CANDIDATES[2].1, &picture).unwrap().frames,
+            [frame.clone()]
+        );
         let scene = session.data(&[frame.clone()]).unwrap();
         assert!(matches!(receiver.see(&scene), Ok(Seen::Frames(f, _)) if f == [frame]));
     }

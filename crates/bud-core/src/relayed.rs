@@ -19,7 +19,21 @@ pub const RELAYED_PROTOCOL: &str = "/budlum/bud/relayed/1";
 /// two larger sizes for what a device uploads.
 pub const ASK_SIZES: [usize; 3] = [SYMBOL, 16 * SYMBOL, 256 * SYMBOL];
 /// What an answer is as long as.
-pub const ANSWER_SIZES: [usize; 4] = [SYMBOL, 16 * SYMBOL, 256 * SYMBOL, 512 * SYMBOL];
+pub const ANSWER_SIZES: [usize; 4] = [SYMBOL, FREE_ANSWER, 256 * SYMBOL, LONGEST_ANSWER];
+/// The question of one scene: what a meter counts as one.
+pub const SHORT_ASK: usize = {
+    let [short, _, _] = ASK_SIZES;
+    short
+};
+/// The longest answer a relay carries without a meter: sixteen scenes.
+pub const FREE_ANSWER: usize = 16 * SYMBOL;
+/// The longest answer.
+pub const LONGEST_ANSWER: usize = 512 * SYMBOL;
+/// The longest question.
+pub const LONGEST_ASK: usize = {
+    let [_, _, long] = ASK_SIZES;
+    long
+};
 /// Symbols in every read of a sealed object: the whole of an S volume, and
 /// of a larger one a window.
 pub const WINDOW: u32 = 64;
