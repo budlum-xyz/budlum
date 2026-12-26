@@ -5549,7 +5549,7 @@
       "x-listener": "public"
     },
     {
-      "description": "Where a gateway upload's delivery stands: `{\"object\"}` answers its\nstage and the shares and symbols delivered.",
+      "description": "Where a gateway upload's delivery stands: `{\"object\", \"account\"?}`\nanswers its stage, the key it is registered as and the shares and\nsymbols delivered.",
       "name": "bud_storageUploadStatus",
       "paramStructure": "by-position",
       "params": [
@@ -5563,7 +5563,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "Where a gateway upload's delivery stands: `{\"object\"}` answers its stage and the shares and symbols delivered.",
+      "summary": "Where a gateway upload's delivery stands: `{\"object\", \"account\"?}` answers its stage, the key it is registered as and the shares and symbols delivered.",
       "x-effect": "read",
       "x-listener": "public"
     },

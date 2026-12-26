@@ -1560,7 +1560,7 @@ every device appends only to its own log, and merging is deterministic. Before
 an operation a device records how much of the other logs it had read, and the
 view replays each operation after what its device had seen: a deletion, a move
 or a revocation written on one machine holds for what another wrote before it
-(`what_one_device_does_to_anothers_entry_holds_whichever_number_is_lower`).
+(`what_one_device_does_to_an_entry_of_another_holds_whichever_number_is_lower`).
 `BudTx::SetCatalog` keeps one pointer per catalog tag, so a new device holding
 only the seed derives the tag, reads `bud_storageGetCatalog`, opens the
 catalog and reaches every object. The node never assembles frames

@@ -1047,7 +1047,7 @@ mod tests {
     /// Device numbers are random: what one machine writes about another's
     /// object holds whichever of the two numbers is lower.
     #[test]
-    fn what_one_device_does_to_anothers_entry_holds_whichever_number_is_lower() {
+    fn what_one_device_does_to_an_entry_of_another_holds_whichever_number_is_lower() {
         let grant = CatalogGrant {
             grant_tag: [6u8; 32],
             object: [1u8; 32],
