@@ -166,6 +166,6 @@ fn run(seed: u64) {
 #[test]
 fn two_nodes_agree_on_random_transactions() {
     for seed in 1..=2 {
-        run(seed);
+        run(super::random_history::salt() ^ seed);
     }
 }

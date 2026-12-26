@@ -79,19 +79,16 @@ fn lms(who: &Address, seed: u8, era_start: u64) -> LaneKey {
     }
 }
 
-/// The BUDL spare of a work-lane member.
+/// The BUDL spare of a work-lane member, which counts blocks as the lane does.
 fn work_standby(who: &Address, seed: u8, era_start: u64) -> LaneKey {
-    let LaneKey::Budl {
-        row, root, window, ..
-    } = lane_a(seed, era_start)
-    else {
+    let LaneKey::Budl { row, root, .. } = lane_a(seed, era_start) else {
         unreachable!("a lane A key")
     };
     LaneKey::Budl {
         row,
         param: standby_param(&who.0, &[seed; 32]),
         root,
-        window,
+        window: 1,
         era_start,
     }
 }
@@ -507,8 +504,11 @@ impl History {
         let ldf = &self.state.settlement.ldf;
         for (set, is_lane_a) in [(&ldf.lane_a, true), (&ldf.committee, false)] {
             for member in set.members.values() {
-                let row = (Address(member.id), is_lane_a, member.key.clone());
-                self.seated.insert(row, self.state.epoch_index);
+                // The next era's key signs for no slot of this seat.
+                for key in std::iter::once(&member.key).chain(&member.standby) {
+                    let row = (Address(member.id), is_lane_a, key.clone());
+                    self.seated.insert(row, self.state.epoch_index);
+                }
             }
         }
     }

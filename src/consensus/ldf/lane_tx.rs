@@ -429,12 +429,25 @@ fn seated_sets(state: &AccountState, lane: Lane) -> impl Iterator<Item = &LaneSe
 /// left out: once a family is broken, anybody can write both halves of an
 /// offence under its keys.
 pub(crate) fn lane_keys(state: &AccountState, lane: Lane, member: &[u8; 32]) -> Vec<LaneKey> {
+    let seated = seated_sets(state, lane)
+        .filter_map(|set| set.get(member))
+        .flat_map(|m| m.keys().cloned());
+    let dead = &state.settlement.ldf.dead_lane_schemes;
+    let mut distinct: Vec<LaneKey> = Vec::new();
+    for key in seated.chain(keys_on_record(state, lane, member)) {
+        if !dead.contains(&key.scheme_id().0) && !distinct.contains(&key) {
+            distinct.push(key);
+        }
+    }
+    distinct
+}
+
+/// The keys the account of `member` has on record for `lane`, apart from any
+/// seat: those it registered, and those it gave up within the evidence window.
+fn keys_on_record(state: &AccountState, lane: Lane, member: &[u8; 32]) -> Vec<LaneKey> {
     let ldf = &state.settlement.ldf;
     let work = &state.settlement.work_lane;
-    let mut keys: Vec<LaneKey> = seated_sets(state, lane)
-        .filter_map(|set| set.get(member))
-        .flat_map(|m| m.keys().cloned())
-        .collect();
+    let mut keys: Vec<LaneKey> = Vec::new();
     match lane {
         Lane::B => {
             if let Some(m) = work.members.get(member) {
@@ -471,13 +484,7 @@ pub(crate) fn lane_keys(state: &AccountState, lane: Lane, member: &[u8; 32]) -> 
             .filter(|past| past.lane == lane)
             .map(|past| past.key.clone()),
     );
-    let mut distinct: Vec<LaneKey> = Vec::with_capacity(keys.len());
-    for key in keys {
-        if !ldf.dead_lane_schemes.contains(&key.scheme_id().0) && !distinct.contains(&key) {
-            distinct.push(key);
-        }
-    }
-    distinct
+    keys
 }
 
 fn verify_conflicting(
@@ -624,14 +631,19 @@ pub fn apply(
             let release_epoch = evidence_until(state, ctx.epoch);
             // The exit keeps the current key. The member signs from its seat
             // until the lanes rotate, and with the other keys the seat holds.
-            let seated: Vec<LaneKey> = seated_sets(state, Lane::B)
+            // A seat that ended before the exit may have signed with the
+            // standby key, which the exit does not carry.
+            let work = &state.settlement.work_lane;
+            let standby = work.members.get(&member).and_then(|m| m.standby.clone());
+            let given_up: Vec<LaneKey> = seated_sets(state, Lane::B)
                 .filter_map(|set| set.get(&member))
                 .flat_map(|m| m.keys().cloned())
+                .chain(standby)
                 .collect();
             if !state.settlement.work_lane.exit(&member, release_epoch) {
                 return Err(LaneTxError::NotMember);
             }
-            for key in seated {
+            for key in given_up {
                 state
                     .settlement
                     .ldf
@@ -1411,19 +1423,23 @@ pub fn promote_lane_handovers(state: &mut AccountState, height: u64, epoch: u64)
             exit.release_epoch = exit.release_epoch.max(until);
         }
     }
-    let seated: Vec<([u8; 32], Lane, LaneKey)> = state
-        .settlement
-        .ldf
-        .past_keys
-        .iter()
-        .flat_map(|(member, kept)| kept.iter().map(move |past| (*member, past)))
-        .filter(|(member, past)| {
-            seated_sets(state, past.lane)
-                .filter_map(|set| set.get(member))
-                .any(|m| m.keys().any(|held| *held == past.key))
-        })
-        .map(|(member, past)| (member, past.lane, past.key.clone()))
-        .collect();
+    // Nor does a seat ask how its member came to give a key up. An era handed
+    // over once more after the next sets were committed drops the standby key
+    // of the first handover, and in lane B every era behind it, and the seat
+    // signs with them.
+    let mut seated: Vec<([u8; 32], Lane, LaneKey)> = Vec::new();
+    for lane in [Lane::A, Lane::B] {
+        for member in seated_sets(state, lane).flat_map(|set| set.members.values()) {
+            let past = state.settlement.ldf.past_keys.get(&member.id);
+            let registered = keys_on_record(state, lane, &member.id);
+            let given_up = |key: &LaneKey| {
+                let mut kept = past.into_iter().flatten();
+                kept.any(|past| past.lane == lane && past.key == *key) || !registered.contains(key)
+            };
+            let keys = member.keys().filter(|key| given_up(key));
+            seated.extend(keys.map(|key| (member.id, lane, key.clone())));
+        }
+    }
     let ldf = &mut state.settlement.ldf;
     for (member, lane, key) in seated {
         ldf.keep_past_key(member, lane, key, until);

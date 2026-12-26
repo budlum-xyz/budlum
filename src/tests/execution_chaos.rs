@@ -261,6 +261,6 @@ fn run(seed: u64) {
 #[test]
 fn random_transactions_keep_the_books_and_one_root() {
     for seed in 1..=3 {
-        run(seed);
+        run(super::random_history::salt() ^ seed);
     }
 }
