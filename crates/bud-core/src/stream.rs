@@ -354,6 +354,9 @@ impl ContentHasher {
     }
 }
 
+/// The codec, the spooled payload if there is one, and its length.
+type CodedContent = (CodecId, Option<Box<dyn ScratchFile>>, u64);
+
 /// Pass 1: read the content once, fold its id, and code it block by block
 /// the way [`bud_codec::select`] codes it in memory. Returns the codec, the
 /// spooled payload (`None`: the payload is the content) and its length.
@@ -361,7 +364,7 @@ fn code_content(
     source: &dyn Reopen,
     spool_dir: &(impl Scratch + ?Sized),
     hasher: &mut ContentHasher,
-) -> Result<(CodecId, Option<Box<dyn ScratchFile>>, u64), PipelineError> {
+) -> Result<CodedContent, PipelineError> {
     let len = source.content_len();
     let mut reader = source.reopen().map_err(|e| io_err(&e))?;
     let block = usize::try_from(bud_codec::MAX_BLOCK_BYTES).map_err(|_| PipelineError::TooLarge)?;
@@ -1089,6 +1092,9 @@ pub struct SegmentPass<'u> {
     plan: SpacePlan,
 }
 
+/// One coded segment: its index, its committed symbols and their root.
+type CodedSegment = (u64, Vec<Symbol>, [u8; 32]);
+
 impl SegmentPass<'_> {
     /// How many segments the object has.
     #[must_use]
@@ -1102,8 +1108,7 @@ impl SegmentPass<'_> {
     /// # Errors
     ///
     /// A coding error or the source's.
-    #[allow(clippy::type_complexity, reason = "one segment is these three")]
-    pub fn next_segment(&mut self) -> Result<Option<(u64, Vec<Symbol>, [u8; 32])>, PipelineError> {
+    pub fn next_segment(&mut self) -> Result<Option<CodedSegment>, PipelineError> {
         let index = self.next;
         if index >= self.seg.count() {
             return Ok(None);
@@ -1250,7 +1255,7 @@ pub enum Seen {
     Content(u64),
     /// A QR video (codec 29). The bytes are the object's; the content is
     /// not known before the machine has played them.
-    Film(HeldFilm),
+    Film(Box<HeldFilm>),
 }
 
 /// A QR video read from its object: what its content must be.
@@ -2178,11 +2183,11 @@ impl<'k> ObjectParser<'k> {
             return match sink.finish(out)? {
                 Sunk::Content(id) if id == self.record_id => Ok(Seen::Content(id.len)),
                 Sunk::Content(_) => Err(PipelineError::ContentMismatch),
-                Sunk::Film(content_len, hasher) => Ok(Seen::Film(HeldFilm {
+                Sunk::Film(content_len, hasher) => Ok(Seen::Film(Box::new(HeldFilm {
                     content_len,
                     digest: self.record_id.digest,
                     hasher,
-                })),
+                }))),
             };
         }
         let key = self
@@ -2209,11 +2214,11 @@ impl<'k> ObjectParser<'k> {
                 Ok(Seen::Content(id.len))
             }
             Sunk::Content(_) => Err(PipelineError::Seal(SealBudError::ContentIdMismatch)),
-            Sunk::Film(content_len, hasher) => Ok(Seen::Film(HeldFilm {
+            Sunk::Film(content_len, hasher) => Ok(Seen::Film(Box::new(HeldFilm {
                 content_len,
                 digest: header.content_digest,
                 hasher,
-            })),
+            }))),
         }
     }
 }

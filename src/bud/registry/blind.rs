@@ -889,7 +889,7 @@ impl BudRegistry {
         let mut atoms = self.spend(season, class, name)?;
         if class.purpose() == Purpose::Lane {
             // A lane costs its place, and nobody is paid for it.
-            self.to_pool(atoms);
+            self.pay_pool(atoms);
             atoms = 0;
         }
         let ends = epoch.saturating_add(self.params.epochs_for(LEDGER_SECS));
@@ -948,7 +948,7 @@ impl BudRegistry {
         row.steps = steps;
         self.blind.ledger.insert(*name, row);
         self.give_back(relay, paid);
-        self.to_pool(owed.saturating_sub(paid));
+        self.pay_pool(owed.saturating_sub(paid));
         Ok(paid)
     }
 
@@ -1249,7 +1249,7 @@ impl BudRegistry {
         self.blind.moves.insert(owner, next);
         if self.unused_size(&owner).is_ok() {
             let row = self.blind.drop_row(&owner);
-            self.to_pool(row.map_or(0, |r| r.atoms));
+            self.pay_pool(row.map_or(0, |r| r.atoms));
         }
         Ok(())
     }
@@ -1322,7 +1322,7 @@ impl BudRegistry {
             for name in entry.remove() {
                 // The volume it paid for, the bytes nobody carried: void.
                 let row = self.blind.drop_row(&name);
-                self.to_pool(row.map_or(0, |r| r.atoms));
+                self.pay_pool(row.map_or(0, |r| r.atoms));
             }
         }
     }
@@ -1354,7 +1354,7 @@ impl BudRegistry {
             .values()
             .flat_map(|s| s.counted.iter())
             .fold(0u64, |all, c| all.saturating_add(c.atoms));
-        self.to_pool(void);
+        self.pay_pool(void);
     }
 
     /// Draw the board of `season`, again if the one drawn left it short of

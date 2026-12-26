@@ -588,7 +588,7 @@ impl Session {
         };
         match held {
             Seen::Content(_) => Err("the object changed its codec".into()),
-            Seen::Film(held) => self.play_held(record, held, &film.0, out),
+            Seen::Film(held) => self.play_held(record, *held, &film.0, out),
         }
     }
 
@@ -618,7 +618,7 @@ impl Session {
                 std::io::copy(&mut r, out).map_err(|e| e.to_string())?;
                 Ok(len)
             }
-            Seen::Film(held) => self.play_held(record, held, &spool.0, out),
+            Seen::Film(held) => self.play_held(record, *held, &spool.0, out),
         }
     }
 

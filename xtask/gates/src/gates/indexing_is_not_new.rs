@@ -51,6 +51,9 @@ const SCAN_ROOTS: &[&str] = &["src", "crates/bud-core/src"];
 /// range slicing (`&buf[a..b]`) and the binaries under `src/bin`, which the
 /// `--lib` clippy run never reaches. 66 files carried the original frozen debt; fourteen more joined it on 2026-10-27, each measured against the bound beside it.
 const BASELINE: &[&str] = &[
+    // The log and exp tables of GF(2^8), filled by a `const fn` of constant
+    // bounds: an index out of range does not compile.
+    "crates/bud-core/src/outer.rs",
     "src/ai/execution/guest.rs",
     "src/ai/execution/verify.rs",
     "src/ai/mod.rs",

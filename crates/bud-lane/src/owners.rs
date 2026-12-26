@@ -359,7 +359,6 @@ pub fn holds(word: &Message, message: &[u8], mark: &Hash) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use bud_core::lane::Owner;

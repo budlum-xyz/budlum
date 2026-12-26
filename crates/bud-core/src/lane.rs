@@ -263,47 +263,73 @@ pub enum Act {
     Bind(Hash),
 }
 
+/// A message of a lane section, as its owner sends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "Vec<u8>", try_from = "Vec<u8>")]
-#[allow(missing_docs)]
 pub enum Message {
     /// 75 bytes: kind, owner, place, key, digest. The hour seal of a lane, or
     /// the word before an act.
     Word {
+        /// The owner's number.
         owner: u64,
+        /// The place of the key in its chain.
         at: u16,
+        /// The key of that place.
         key: Hash,
+        /// The digest of a word.
         digest: Hash,
     },
     /// 133 bytes: kind, class, season, nonce, anchor, digest of the first
     /// word, ticket (members, signature). The ticket names `owner_id`, so
     /// nobody else can open anything with it.
     Open {
+        /// The class of the ticket.
         class: u8,
+        /// The season of the ticket.
         season: u16,
+        /// What the chain is named by.
         nonce: [u8; 16],
+        /// The key of place 0.
         anchor: Hash,
+        /// The digest of a word.
         digest: Hash,
+        /// The board members that signed.
         members: u8,
+        /// The signature.
         ticket: [u8; 48],
     },
     /// 43 bytes and the act: 204 to register, 76 to move or to bind, 44 to
     /// delete.
     Act {
+        /// The owner's number.
         owner: u64,
+        /// The place of the key in its chain.
         at: u16,
+        /// The key of that place.
         key: Hash,
+        /// What is done.
         act: Act,
     },
     /// 43 bytes: the newest key a relay holds of a meter. The payment goes to
     /// the relay the meter names, whoever sends this.
-    Claim { owner: u64, at: u16, key: Hash },
+    Claim {
+        /// The owner's number.
+        owner: u64,
+        /// The place of the key in its chain.
+        at: u16,
+        /// The key of that place.
+        key: Hash,
+    },
     /// 60 bytes: a volume's next 90 days, with a ticket of its own class that
     /// names `renewal_id`. Whoever holds such a ticket may send it.
     Renew {
+        /// The owner's number.
         owner: u64,
+        /// The season of the ticket.
         season: u16,
+        /// The board members that signed.
         members: u8,
+        /// The signature.
         ticket: [u8; 48],
     },
 }
@@ -339,7 +365,7 @@ impl Act {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::Register(r) => [
-                &[1u8][..],
+                [1u8].as_slice(),
                 &r.content_id,
                 &r.commitment,
                 &r.segments_root,
@@ -347,9 +373,9 @@ impl Act {
                 &r.tag,
             ]
             .concat(),
-            Self::Move(next) => [&[2u8][..], next].concat(),
+            Self::Move(next) => [[2u8].as_slice(), next].concat(),
             Self::Delete => vec![3],
-            Self::Bind(relay) => [&[4u8][..], relay].concat(),
+            Self::Bind(relay) => [[4u8].as_slice(), relay].concat(),
         }
     }
     /// The act these bytes are.
@@ -394,7 +420,13 @@ impl Message {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let head = |kind: u8, owner: &u64, at: &u16, key: &Hash| {
-            [&[kind][..], &owner.to_le_bytes(), &at.to_le_bytes(), key].concat()
+            [
+                [kind].as_slice(),
+                &owner.to_le_bytes(),
+                &at.to_le_bytes(),
+                key,
+            ]
+            .concat()
         };
         match self {
             Self::Word {
@@ -412,7 +444,7 @@ impl Message {
                 members,
                 ticket,
             } => [
-                &[2, *class][..],
+                [2, *class].as_slice(),
                 &season.to_le_bytes(),
                 nonce,
                 anchor,
@@ -434,7 +466,7 @@ impl Message {
                 members,
                 ticket,
             } => [
-                &[5][..],
+                [5].as_slice(),
                 &owner.to_le_bytes(),
                 &season.to_le_bytes(),
                 &[*members],
@@ -852,7 +884,7 @@ impl Proof {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         [
-            &self.place.to_le_bytes()[..],
+            self.place.to_le_bytes().as_slice(),
             &self.leaves.to_le_bytes(),
             self.hashes.as_flattened(),
         ]
@@ -995,9 +1027,9 @@ impl Receipt {
         let shared = self
             .in_lane
             .as_ref()
-            .map(|(lane, p)| [&lane[..], &p.encode()].concat());
+            .map(|(lane, p)| [lane.as_slice(), &p.encode()].concat());
         [
-            &b"BRC1"[..],
+            b"BRC1".as_slice(),
             &[p.kind],
             &p.stream,
             &p.place.to_le_bytes(),

@@ -101,6 +101,9 @@ pub fn record_volume(
     Ok(key)
 }
 
+/// An owner in the history of a sealed item: its digest and its blind.
+type Owner = ([u8; 32], [u8; 16]);
+
 /// `IssueSealedNft`: the sealed NFT `item` becomes one of the chain's, with
 /// the birth epoch of the volume it was born in. Its metadata commitment is
 /// the item itself, so whoever has the item can open what the NFT is.
@@ -113,7 +116,7 @@ pub fn issue(
     state: &mut AccountState,
     signer: &Address,
     volume_nft: u64,
-    (item, proof, owners): (&[u8; 32], &[u8], &[([u8; 32], [u8; 16])]),
+    (item, proof, owners): (&[u8; 32], &[u8], &[Owner]),
     object: &ObjectKey,
 ) -> BudlumResult<u64> {
     let volume = state

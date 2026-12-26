@@ -275,8 +275,10 @@ pub(crate) mod tests {
             .enable_party(Box::new(kc.clone()), addr(3), &[3; 32], &cfg)
             .unwrap();
         assert!(relay.offer_relay(&[], 8_000).is_err());
-        assert!(relay.offer_relay(&[at.clone()], 0).is_err());
-        relay.offer_relay(&[at.clone()], 100_000).unwrap();
+        assert!(relay.offer_relay(std::slice::from_ref(&at), 0).is_err());
+        relay
+            .offer_relay(std::slice::from_ref(&at), 100_000)
+            .unwrap();
         relay.listen_multiaddr(&at).unwrap();
         let relay = tokio::spawn(async move { relay.run().await });
 

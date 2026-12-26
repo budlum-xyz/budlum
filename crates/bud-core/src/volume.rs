@@ -291,7 +291,7 @@ pub fn verify_member(set: &MemberSet, proof: &MemberProof) -> bool {
         let has_sibling = at % 2 == 1 || at + 1 < width;
         match (has_sibling, steps.next()) {
             (true, Some(Some(sibling))) => {
-                acc = if at % 2 == 0 {
+                acc = if at.is_multiple_of(2) {
                     node(&acc, sibling)
                 } else {
                     node(sibling, &acc)
@@ -455,7 +455,7 @@ impl VolumeBuilder {
         }
         let len32 = u32::try_from(len).map_err(|_| VolumeError::Full)?;
         let known = self.owners.get(&owner).copied();
-        let place = known.unwrap_or_else(|| self.owners.len() as u32);
+        let place = known.unwrap_or(self.owners.len() as u32);
         let row_bytes = varint::len(u64::from(place)) as u64
             + if known.is_some() { 0 } else { 32 }
             + varint::len(len) as u64

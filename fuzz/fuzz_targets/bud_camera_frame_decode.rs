@@ -37,9 +37,9 @@ fuzz_target!(|data: &[u8]| {
         }
         assert_eq!(
             read(&CANDIDATES[2].1, &picture).unwrap().frames,
-            [frame.clone()]
+            std::slice::from_ref(&frame)
         );
-        let scene = session.data(&[frame.clone()]).unwrap();
+        let scene = session.data(std::slice::from_ref(&frame)).unwrap();
         assert!(matches!(receiver.see(&scene), Ok(Seen::Frames(f, _)) if f == [frame]));
     }
 });

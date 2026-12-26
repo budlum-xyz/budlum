@@ -156,7 +156,7 @@ fn crc(data: &[u8]) -> u32 {
     !data.iter().fold(!0u32, |mut c, &b| {
         c ^= u32::from(b);
         for _ in 0..8 {
-            c = c >> 1 ^ (c & 1) * 0xEDB8_8320;
+            c = (c >> 1) ^ ((c & 1) * 0xEDB8_8320);
         }
         c
     })
@@ -190,7 +190,7 @@ impl Noise {
 
     /// A number below `n`.
     pub(crate) fn below(&mut self, n: usize) -> usize {
-        ((self.next() >> 32) * n as u64 >> 32) as usize
+        (((self.next() >> 32) * n as u64) >> 32) as usize
     }
 
     /// A number from 0 to 1.
@@ -229,7 +229,7 @@ impl Code {
             checks,
             blocks,
         };
-        let fits = (2..=128).contains(&checks) && checks % 2 == 0 && blocks > 0;
+        let fits = (2..=128).contains(&checks) && checks.is_multiple_of(2) && blocks > 0;
         (fits && total / blocks > checks && code.room() > 0).then_some(code)
     }
 
@@ -368,7 +368,6 @@ impl Spelling {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

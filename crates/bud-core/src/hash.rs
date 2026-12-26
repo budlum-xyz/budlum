@@ -88,9 +88,9 @@ impl FieldsHasher {
 #[must_use]
 pub fn presence_tagged(root: Option<[u8; 32]>) -> [u8; 33] {
     let mut tagged = [0u8; 33];
-    if let Some(root) = root {
-        tagged[0] = 1;
-        tagged[1..].copy_from_slice(&root);
+    if let (Some(root), [there, rest @ ..]) = (root, &mut tagged) {
+        *there = 1;
+        rest.copy_from_slice(&root);
     }
     tagged
 }

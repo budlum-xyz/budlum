@@ -417,7 +417,6 @@ impl<C: Carrier> Line<C> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};

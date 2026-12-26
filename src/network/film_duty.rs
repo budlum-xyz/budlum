@@ -351,18 +351,19 @@ fn write_shorter(opener: &Opener, old: ObjectKey, spool: &Path) -> Result<Option
         .rt
         .block_on(opener.chain.bud_rpc(
             "bud_storageFindBase",
-            serde_json::json!({ "traces": left["traces"], "looks": left["looks"] }),
+            serde_json::json!({ "traces": left.get("traces"), "looks": left.get("looks") }),
         ))
         .map_err(|e| Unread::Missing(e.to_owned()))?
         .map_err(Unread::Missing)?;
 
     // What leans on the object itself cannot make it shorter.
     let mut beside: Vec<(ObjectKey, Scrap)> = Vec::new();
-    for key in near["candidates"]
-        .as_array()
+    for key in near
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|c| hex::decode(c["object"].as_str()?).ok())
+        .filter_map(|c| hex::decode(c.get("object")?.as_str()?).ok())
         .filter_map(|b| ObjectKey::try_from(b).ok())
         .filter(|key| *key != old)
     {
@@ -478,6 +479,9 @@ enum Offered {
     Over,
 }
 
+/// The writing of one video beside the loop.
+type Work = JoinHandle<Result<Option<Written>, Unread>>;
+
 /// `[gateway] deepen`: while the machine has nothing else to do, look
 /// through the public objects one after the other for one that a content
 /// that came later makes shorter. A video that saves more than it costs is
@@ -494,7 +498,7 @@ pub async fn deepen(
     let node = *gateway.as_bytes();
     let mut after: Option<ObjectKey> = None;
     let mut offers: Vec<Offer> = Vec::new();
-    let mut work: Option<(ObjectKey, JoinHandle<Result<Option<Written>, Unread>>)> = None;
+    let mut work: Option<(ObjectKey, Work)> = None;
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(LOOK_SECS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {

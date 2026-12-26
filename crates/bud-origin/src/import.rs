@@ -492,6 +492,9 @@ fn seconds(text: Option<&str>) -> Result<Time, ImportRefusal> {
     Time::new(number(text)?, 1)
 }
 
+/// A format of the file: its id, its width and height, its rate.
+type Format = (String, (u32, u32), Option<(u16, u16)>);
+
 fn fcpxml(text: &str) -> Result<List, ImportRefusal> {
     let tags = tags(text)?;
     if !tags.iter().any(|t| t.name == "fcpxml") {
@@ -499,7 +502,7 @@ fn fcpxml(text: &str) -> Result<List, ImportRefusal> {
     }
     let mut left = Vec::new();
     let mut assets: Vec<(String, String, Time)> = Vec::new();
-    let mut formats: Vec<(String, (u32, u32), Option<(u16, u16)>)> = Vec::new();
+    let mut formats: Vec<Format> = Vec::new();
     for tag in tags.iter().filter(|t| t.opens) {
         let id = tag.word("id").unwrap_or("").to_owned();
         match tag.name {

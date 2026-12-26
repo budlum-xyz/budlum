@@ -109,18 +109,18 @@ impl Shown {
     /// Which step does not hold.
     pub fn verify(&self, hours_root: &Hash, content: Option<&[u8]>) -> Result<Says, ShownError> {
         let cut = |_: hex::FromHexError| ShownError::Cut;
-        let receipt = Receipt::decode(&self.scene()?).map_err(|e| ShownError::Receipt(e))?;
+        let receipt = Receipt::decode(&self.scene()?).map_err(ShownError::Receipt)?;
         let record = hex::decode(&self.record).map_err(cut)?;
         let Ok(Act::Register(volume)) = Act::decode(&record) else {
             return Err(ShownError::NoVolume);
         };
         let row = hex::decode(&self.row).map_err(cut)?;
-        let mut rows = decode_items(&row).map_err(|e| ShownError::Row(e))?;
+        let mut rows = decode_items(&row).map_err(ShownError::Row)?;
         let (Some(item), true) = (rows.pop(), rows.is_empty()) else {
             return Err(ShownError::NoFile);
         };
-        let birth = BirthProof::decode(&hex::decode(&self.birth).map_err(cut)?)
-            .map_err(|e| ShownError::Row(e))?;
+        let birth =
+            BirthProof::decode(&hex::decode(&self.birth).map_err(cut)?).map_err(ShownError::Row)?;
         if content.is_some_and(|c| ContentId::public(c).digest != item.digest) {
             return Err(ShownError::OtherFile);
         }

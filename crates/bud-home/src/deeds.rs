@@ -474,7 +474,7 @@ pub fn lineage(work: &mut Work<'_, '_>, circle: Option<&str>, name: &str) -> Did
         })
         .filter(|(shared, ..)| *shared > 0)
         .collect();
-    near.sort_by(|a, b| b.0.cmp(&a.0));
+    near.sort_by_key(|a| std::cmp::Reverse(a.0));
     near.truncate(MOST_RELATIVES);
     let mut sources = Vec::new();
     for (_, name, id) in &near {

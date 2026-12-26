@@ -85,13 +85,19 @@ pub struct Compaction {
 /// What the chain keeps for volumes, outer codes and upload tickets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeBook {
+    #[serde(with = "crate::core::map_keys")]
     pub(super) volumes: BTreeMap<ObjectKey, VolumeEntry>,
+    #[serde(with = "crate::core::map_keys")]
     pub(super) bound: BTreeMap<NftId, BoundMember>,
+    #[serde(with = "crate::core::map_keys")]
     pub(super) compactions: BTreeMap<ObjectKey, Compaction>,
     /// The parity object of each data object that has one.
+    #[serde(with = "crate::core::map_keys")]
     pub(super) outers: BTreeMap<ObjectKey, super::outer::OuterEntry>,
     /// The same pairs by parity object.
+    #[serde(with = "crate::core::map_keys")]
     pub(super) outer_of: BTreeMap<ObjectKey, ObjectKey>,
+    #[serde(with = "crate::core::map_keys")]
     pub(super) tickets: BTreeMap<[u8; 32], super::tickets::UploadTicket>,
     /// Tickets that ended with atoms left, for the epoch step to give back.
     pub(super) refunds: Vec<super::tickets::TicketRefund>,

@@ -439,7 +439,7 @@ impl Speaker {
         if let Some(saying) = &mut self.saying {
             saying.2 = Some(message);
         }
-        for refused in submit(net, &[message])?.into_iter().filter_map(Result::err) {
+        if let Some(refused) = submit(net, &[message])?.into_iter().find_map(Result::err) {
             self.lane = None;
             return Err(NetError::Refused(refused));
         }

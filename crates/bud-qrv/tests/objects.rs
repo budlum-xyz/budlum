@@ -1,5 +1,6 @@
 //! QR videos as B.U.D. objects: what a client puts and gets, with the helper
 //! this crate builds as the machine.
+#![allow(clippy::unwrap_used)]
 
 use bud_core::content_id::ContentId;
 use bud_core::custody::prove_segment_root;
@@ -152,7 +153,7 @@ fn two_sources_of_one_name_are_told_apart_by_the_check() {
     std::fs::write(&old, PACKAGE).unwrap();
     std::fs::write(&new, NEXT).unwrap();
     machine()
-        .write(&new, &[old.clone()], &film)
+        .write(&new, std::slice::from_ref(&old), &film)
         .unwrap()
         .unwrap();
     assert_eq!(cover_of(&film).unwrap().sources, vec![film_name(PACKAGE)]);
@@ -161,7 +162,7 @@ fn two_sources_of_one_name_are_told_apart_by_the_check() {
     // Of two contents a node may give for one name, the check tells which.
     let stranger = at("stranger");
     std::fs::write(&stranger, vec![7u8; PACKAGE.len()]).unwrap();
-    assert!(get(&stored, &[stranger.clone()], dir.path()).is_err());
+    assert!(get(&stored, std::slice::from_ref(&stranger), dir.path()).is_err());
     assert!(get(&stored, &[], dir.path()).is_err());
     assert!(get(&stored, &[stranger, old], dir.path()).unwrap() == NEXT);
 }

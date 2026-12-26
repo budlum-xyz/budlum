@@ -66,7 +66,7 @@ impl Unit {
             && packets.iter().any(|p| {
                 p.first().copied() != kind
                     || p.len() <= OVERHEAD
-                    || (p.len() - OVERHEAD) % VIDEO_STEP != 0
+                    || !(p.len() - OVERHEAD).is_multiple_of(VIDEO_STEP)
             })
         {
             return Err(CallError::Shape);

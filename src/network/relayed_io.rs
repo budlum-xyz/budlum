@@ -69,8 +69,8 @@ impl RelayedRequest {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Self::Ask(sealed) => [&[1][..], sealed].concat(),
-            Self::Mail { tag, envelope } => [&[2][..], tag, envelope].concat(),
+            Self::Ask(sealed) => [[1].as_slice(), sealed].concat(),
+            Self::Mail { tag, envelope } => [[2].as_slice(), tag, envelope].concat(),
         }
     }
 
@@ -97,7 +97,7 @@ impl RelayedResponse {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Self::Answer(sealed) => [&[1][..], sealed].concat(),
+            Self::Answer(sealed) => [[1].as_slice(), sealed].concat(),
             Self::Kept => vec![2],
             Self::Refused(reason) => {
                 let mut out = vec![3];
@@ -348,14 +348,14 @@ impl PeopleDesk {
         match request {
             RelayedRequest::Mail { tag, envelope } => self
                 .keep(peer.to_bytes(), &tag, &envelope)
-                .map_or_else(|e| RelayedResponse::Refused(e), |()| RelayedResponse::Kept),
+                .map_or_else(RelayedResponse::Refused, |()| RelayedResponse::Kept),
             RelayedRequest::Ask(sealed) => {
                 let Ok(_place) = self.room.try_acquire() else {
                     return refused("busy");
                 };
                 self.hear(&sealed)
                     .await
-                    .map_or_else(|e| RelayedResponse::Refused(e), RelayedResponse::Answer)
+                    .map_or_else(RelayedResponse::Refused, RelayedResponse::Answer)
             }
         }
     }

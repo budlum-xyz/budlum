@@ -6105,7 +6105,7 @@ impl Node {
                                                     }
                                                 }
                                             }
-                                            match self.chain.validate_and_add_block(block.clone()).await {
+                                            match self.chain.validate_and_add_block((*block).clone()).await {
                                                 Ok(()) => {
                                                     info!("Added block #{} to local chain", block.index);
                                                     {
@@ -11241,7 +11241,7 @@ mod identity_file_tests {
             .expect("validator produces block 1");
         let expected_hash = block.hash.clone();
         val_client
-            .broadcast("blocks".to_string(), NetworkMessage::Block(block))
+            .broadcast("blocks".to_string(), NetworkMessage::Block(Box::new(block)))
             .await;
 
         // Public follower P receives block #1 via Sentry S without ever connecting to V.

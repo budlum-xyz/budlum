@@ -514,20 +514,16 @@ pub(super) fn put_collection(
     }
     volumes_new.push(next);
     println!("{taken} files, {raw} bytes as {stored_all}");
-    let mut place = shelf
-        .volumes
-        .len()
-        .try_into()
-        .map_err(|_| "too many volumes")
-        .map(|n: u32| n + 1)?;
-    for v in volumes_new {
+    let first = u32::try_from(shelf.volumes.len())
+        .map_err(|_| "too many volumes")?
+        .saturating_add(1);
+    for (place, v) in (first..).zip(volumes_new) {
         let listed_as = if place == 1 {
             name.to_owned()
         } else {
             format!("{name}/{place}")
         };
         pack(s, &listed_as, &v.listed, v.contents, public, lifetime)?;
-        place += 1;
     }
     Ok(())
 }

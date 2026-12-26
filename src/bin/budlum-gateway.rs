@@ -1053,7 +1053,7 @@ impl BudRpcSource {
             let bases = answer
                 .get("bases")
                 .and_then(serde_json::Value::as_array)
-                .map_or(&[][..], Vec::as_slice)
+                .map_or([].as_slice(), Vec::as_slice)
                 .iter()
                 .map(|b| hex32(b.as_str().unwrap_or_default()))
                 .collect::<Result<Vec<_>, _>>()

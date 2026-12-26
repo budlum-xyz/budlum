@@ -170,9 +170,12 @@ fn a_birth_proof_names_one_nft_and_hides_the_count() {
     );
 }
 
+/// The secrets of the board, what was blinded, the answers and the ticket.
+type Sale = (Vec<Scalar>, [u8; 48], Vec<(u8, [u8; 48])>, Signed);
+
 /// Seven members, and a ticket of season 12 and class 1 on network 45261,
 /// signed by members 0, 2, 3, 5 and 6.
-fn sold(owner: &Hash) -> (Vec<Scalar>, [u8; 48], Vec<(u8, [u8; 48])>, Signed) {
+fn sold(owner: &Hash) -> Sale {
     let secrets: Vec<Scalar> = (0..7)
         .map(|m| ticket_secret(&fill("board", m), 12, 1))
         .collect();

@@ -118,7 +118,7 @@ fn ranked<'r>(relays: &'r [RelayPoint], party: &PeerId) -> Vec<&'r RelayPoint> {
             (h.finalize().into(), r)
         })
         .collect();
-    order.sort_by(|a, b| a.0.cmp(&b.0));
+    order.sort_by_key(|a| a.0);
     order.into_iter().map(|(_, r)| r).collect()
 }
 
@@ -146,7 +146,7 @@ impl<L: PartialEq> RelayKeeper<L> {
 
     /// The relays the directory offers now, one for each validator.
     pub fn offer(&mut self, mut relays: Vec<RelayPoint>) {
-        relays.sort_by(|a, b| a.peer.cmp(&b.peer));
+        relays.sort_by_key(|a| a.peer);
         relays.dedup_by(|a, b| a.peer == b.peer);
         self.rest
             .retain(|p, _| relays.binary_search_by(|r| r.peer.cmp(p)).is_ok());
@@ -262,7 +262,11 @@ mod tests {
             format!("/ip4/10.0.0.1/tcp/1/p2p/{other}/p2p-circuit"),
             format!("/ip4/10.0.0.1/tcp/1/p2p/{other}/p2p-circuit/p2p/{me}"),
         ] {
-            assert_eq!(RelayPoint::read(&public, &[bad.clone()]), None, "{bad}");
+            assert_eq!(
+                RelayPoint::read(&public, std::slice::from_ref(&bad)),
+                None,
+                "{bad}"
+            );
         }
         assert_eq!(relay(1).without(|_| true), None);
     }

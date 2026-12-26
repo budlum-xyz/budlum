@@ -567,7 +567,6 @@ fn evened(lessons: &[[f32; 4]], n: usize, m: usize, sigma: f64) -> Vec<[f32; 3]>
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::channel::Channel;

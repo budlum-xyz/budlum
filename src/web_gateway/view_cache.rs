@@ -77,9 +77,9 @@ impl ViewCache {
         let key = (*object, index);
         let path = self.path(&key);
         let kept = self.kept.get_mut(&key)?;
-        let bytes = std::fs::read(path)
-            .ok()
-            .filter(|b| b.len() as u64 == kept.len && Sha256::digest(b)[..] == kept.digest[..]);
+        let bytes = std::fs::read(path).ok().filter(|b| {
+            b.len() as u64 == kept.len && Sha256::digest(b).as_slice() == kept.digest.as_slice()
+        });
         if bytes.is_none() {
             self.drop_segment(&key);
             return None;

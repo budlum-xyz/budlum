@@ -3093,7 +3093,7 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
     )
     .map_err(|e| e.to_string())?;
     if !public {
-        let leans = film.as_ref().map_or(&[][..], |f| &f.sources);
+        let leans = film.as_ref().map_or([].as_slice(), |f| &f.sources);
         cat.append(s.device, s.leans(object, file, leans)?)
             .map_err(|e| e.to_string())?;
     }
@@ -3782,7 +3782,7 @@ fn change_visibility(
     let leans = film
         .as_ref()
         .filter(|_| to == EntryVisibility::Sealed)
-        .map_or(&[][..], |f| &f.sources);
+        .map_or([].as_slice(), |f| &f.sources);
     cat.append(s.device, s.leans(object, &plain, leans)?)
         .map_err(|e| e.to_string())?;
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;

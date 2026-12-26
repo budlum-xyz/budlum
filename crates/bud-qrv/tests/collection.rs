@@ -1,5 +1,6 @@
 //! Collections: files written one after another, each beside the nearest of
 //! those before it, and read back from what the volumes keep.
+#![allow(clippy::unwrap_used)]
 
 use bud_core::collection::{Kept, Reader, Writer, Written};
 use bud_core::film::Cover;

@@ -225,7 +225,7 @@ impl LiveStream {
         });
         self.whole.update(content);
         self.group.update(content);
-        if self.slices.len() as u64 % MAP_FANOUT == 0 {
+        if (self.slices.len() as u64).is_multiple_of(MAP_FANOUT) {
             self.groups.push(std::mem::take(&mut self.group).finish());
         }
         Ok(upload)

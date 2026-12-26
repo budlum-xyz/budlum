@@ -418,7 +418,9 @@ impl Space {
                 names.push(name.clone());
                 continue;
             };
-            let line = serde_json::to_vec(&(name, record)).unwrap_or_default();
+            let Ok(line) = serde_json::to_vec(&(name, record)) else {
+                continue;
+            };
             if message.len() + line.len() + 2 > MOST && message.len() > 1 {
                 break;
             }

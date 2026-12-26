@@ -101,7 +101,6 @@ impl<P: Ord + Clone> Rooms<P> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::listen::Listener;

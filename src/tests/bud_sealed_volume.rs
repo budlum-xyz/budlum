@@ -115,7 +115,7 @@ fn a_sealed_record_that_names_a_reference_is_refused() {
         r.set_params(params);
         for reference in &named {
             let telling = ObjectRecord {
-                reference: reference.clone(),
+                reference: *reference,
                 ..record.clone()
             };
             let refused = r.register_object(OWNER, telling, 0, 1_000);

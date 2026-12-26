@@ -92,7 +92,7 @@ impl BoxKey {
         let sealed = XChaCha20Poly1305::new((&*self.seal_key(&self.tag(day))).into())
             .encrypt(&XNonce::from(nonce), plain.as_slice())
             .map_err(|_| MailError::Sealed)?;
-        Ok([&nonce[..], &sealed].concat())
+        Ok([nonce.as_slice(), &sealed].concat())
     }
 
     /// The message in an envelope that waited at the tag of `day`.
@@ -150,7 +150,6 @@ pub fn push_body(token: &str) -> serde_json::Value {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

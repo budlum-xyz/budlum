@@ -485,7 +485,11 @@ fn listed(sources: &mut Vec<Source>, used: &mut Vec<Used>, source: &Source, at: 
 fn fit(canvas: (u16, u16), clip: (u16, u16), turn: u8) -> ([i32; 6], [u16; 4]) {
     let (cw, ch) = (i64::from(canvas.0), i64::from(canvas.1));
     let (sw, sh) = (i64::from(clip.0.max(1)), i64::from(clip.1.max(1)));
-    let (tw, th) = if turn % 2 == 0 { (sw, sh) } else { (sh, sw) };
+    let (tw, th) = if turn.is_multiple_of(2) {
+        (sw, sh)
+    } else {
+        (sh, sw)
+    };
     // The step in the source for one place on the canvas, Q16.
     let step = ((tw << 16) / cw.max(1)).max((th << 16) / ch.max(1)).max(1);
     let (w, h) = (((tw << 16) / step).min(cw), ((th << 16) / step).min(ch));

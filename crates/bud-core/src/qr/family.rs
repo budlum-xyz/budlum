@@ -251,7 +251,11 @@ impl QrFamily {
         let head = if self.version < 10 { 12 } else { 20 };
         let nibble = |i: usize| {
             let byte = data.get(i / 2)?;
-            Some(if i % 2 == 0 { byte >> 4 } else { byte & 15 })
+            Some(if i.is_multiple_of(2) {
+                byte >> 4
+            } else {
+                byte & 15
+            })
         };
         let payload = (0..self.payload_len)
             .map(|i| Some((nibble(head / 4 + 2 * i)? << 4) | nibble(head / 4 + 2 * i + 1)?))

@@ -57,7 +57,7 @@ fn a_content_is_put_as_a_video_and_played_back() {
 
     // The next version is found near the first and leans on it.
     let second = store(&chain, &pages(1), &PutOptions::default());
-    assert_eq!(second.sources, [first.object.clone()]);
+    assert_eq!(second.sources, std::slice::from_ref(&first.object));
     assert!(second.record.object_len * 4 < first.record.object_len);
     assert_eq!(read(&chain, &second, None).unwrap(), pages(1));
     // A range of a video is a range of what it plays.

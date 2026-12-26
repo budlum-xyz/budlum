@@ -159,7 +159,7 @@ pub fn unanswered(
             let one = Share {
                 first_esi: share.first_esi + draw % share.symbols.max(1),
                 symbols: 1,
-                ..(*share).clone()
+                ..*(*share)
             };
             let held = share_requests(object, &one)
                 .next()
@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn a_lost_scene_of_a_source_is_uploaded_again() {
         let plan = SpacePlan::of(&Profile::P0, &BudParams::NEW_CHAIN, 0, Durability::Kale).unwrap();
-        let content: Vec<u8> = (0..60_000u32).map(|i| (i * i >> 5) as u8).collect();
+        let content: Vec<u8> = (0..60_000u32).map(|i| ((i * i) >> 5) as u8).collect();
         let up = prepare_public_upload(&content, &Profile::P0, &BudLimits::TESTNET, plan).unwrap();
         let object = up.record.commitment;
         let count = up.segments[0].len() as u32;

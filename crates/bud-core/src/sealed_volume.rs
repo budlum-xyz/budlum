@@ -768,7 +768,7 @@ impl BirthProof {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let slot = self.slot.to_le_bytes();
-        [&self.binding[..], &slot, self.path.as_flattened()].concat()
+        [self.binding.as_slice(), &slot, self.path.as_flattened()].concat()
     }
 
     /// The proof these bytes are.

@@ -64,7 +64,7 @@ fuzz_target!(|data: &[u8]| {
     let mode = take(data, &mut i);
 
     // Mode 0: raw bincode deserialize of entire leftover buffer as ProofEnvelope.
-    if mode % 3 == 0 {
+    if mode.is_multiple_of(3) {
         let rest = if i < data.len() { &data[i..] } else { &[] };
         let _ = bincode::deserialize::<ProofEnvelope>(rest);
         // Also try ExecutionPublicInputs

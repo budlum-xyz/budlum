@@ -1,4 +1,5 @@
 //! Two phones and the relay between them, on one machine.
+#![allow(clippy::unwrap_used)]
 
 use bud_core::party::session::PartyKind;
 use bud_party::file_store::FileKv;

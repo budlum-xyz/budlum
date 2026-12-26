@@ -318,7 +318,6 @@ pub(crate) fn nearest(own: &[f32], known: &[f32]) -> usize {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::channel::Channel;

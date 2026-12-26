@@ -992,7 +992,7 @@ impl VolumeDesk {
             .copied()
             .collect();
         let (id, signed) = self.signed.iter_mut().find(|(id, s)| {
-            let ends = registry.ticket(*id).map_or(0, |t| t.ends);
+            let ends = registry.ticket(id).map_or(0, |t| t.ends);
             let late = epoch.saturating_add(margin) >= ends;
             let unused = s.used_at.saturating_add(idle) <= epoch && !waiting.contains(*id);
             (late || unused)

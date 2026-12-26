@@ -234,17 +234,17 @@ impl Machine {
         let mut back = film.as_os_str().to_owned();
         back.push(".back");
         let back = Gone(PathBuf::from(back));
-        for (way, flags) in [
-            (Way::Opened, &["--quick"][..]),
-            (Way::Checked, &["--checked"]),
-            (Way::Closed, &["--as-is"]),
+        for (way, flag) in [
+            (Way::Opened, "--quick"),
+            (Way::Checked, "--checked"),
+            (Way::Closed, "--as-is"),
         ] {
             let mut words = vec![Path::new("make"), content, film];
             for s in sources {
                 words.extend([Path::new("--with"), s.as_path()]);
             }
             let made = self
-                .run(&words, flags, len)
+                .run(&words, &[flag], len)
                 .and_then(|()| self.play(film, len, sources, &back.0))
                 .is_ok_and(|()| digest(&back.0).is_ok_and(|d| d == want));
             if made {

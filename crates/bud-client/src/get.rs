@@ -289,7 +289,7 @@ async fn straight<H: Host>(
             Ok(len)
         }
         Seen::Film(film) => {
-            let content = crate::film::play(host, (record, bases), held.0, film, row).await?;
+            let content = crate::film::play(host, (record, bases), held.0, *film, row).await?;
             write_out(out, &content)?;
             Ok(content.len() as u64)
         }

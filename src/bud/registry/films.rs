@@ -28,6 +28,9 @@ struct AdmittedFilm {
     shares: Vec<(ObjectKey, u64)>,
 }
 
+/// What the extensions of the sources cost, and what each source is owed.
+type SourceShares = (u64, Vec<(ObjectKey, u64)>);
+
 impl BudRegistry {
     /// Whether `key` is a reference map: it copies byte ranges, and a reader
     /// rebuilds it from the inside out. A video with sources is none.
@@ -270,13 +273,12 @@ impl BudRegistry {
     /// of it; what the part does not cover is paid on top, and what is left
     /// of it goes into the source's endowment. Returns the extensions' price
     /// and those rests.
-    #[allow(clippy::type_complexity, reason = "a price and a list")]
     fn source_shares(
         &self,
         storage: u64,
         sources: &[ObjectKey],
         expires_at: u64,
-    ) -> Result<(u64, Vec<(ObjectKey, u64)>), RegistryError> {
+    ) -> Result<SourceShares, RegistryError> {
         let extensions = self.extensions_fee(sources, expires_at)?;
         let Some(first) = sources.first() else {
             return Ok((0, Vec::new()));

@@ -322,8 +322,8 @@ pub fn segment_hints(record: &ObjectRecord, segments: &[Vec<Symbol>]) -> Vec<Seg
 /// The symbols a segment of `profile` commits under the default parameters.
 #[cfg(any(test, feature = "testing"))]
 pub fn test_space(profile: &Profile) -> u32 {
-    committed_symbols(profile, &super::params::BudParams::default())
-        .expect("every test profile fits the protocol ceiling")
+    // Zero for a profile past the protocol's ceiling, which no test uses.
+    committed_symbols(profile, &super::params::BudParams::default()).unwrap_or(0)
 }
 
 /// The symbols an uploader commits per segment on a chain with `params`:

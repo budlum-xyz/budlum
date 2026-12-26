@@ -246,7 +246,7 @@ fn the_read_budget_is_computed_from_records_without_decoding() {
     let mut params = BudParams::NEW_CHAIN;
     params.refs.read_budget_x = 0;
     params.refs.read_budget_min = both - 1;
-    r.set_params(params.clone());
+    r.set_params(params);
     assert_eq!(
         lean(&mut r, OWNER, &content(3), &[second]),
         Err(RegistryError::BadBase(

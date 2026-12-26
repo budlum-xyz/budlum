@@ -10,6 +10,7 @@
 //!   and is ranked by the weighted rendezvous rule: the score is
 //!   `-ln(u) / quota` with `u = (h + 1) / 2^64`, smaller first. The logarithm
 //!   is a Q32 fixed-point `log2` computed with integers only.
+//!
 //! A record says which placement rule reads it. Rule 2 is what a chain
 //! registers under once `activation.custody_rule_2` has come; rule 1 stays
 //! for the records registered before.

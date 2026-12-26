@@ -388,7 +388,10 @@ impl View<'_> {
             // the same for everyone.
             let u = uneven_shares(full, k, kept.faults);
             let symbols = u.each + u.one_more / full;
-            return (full == kept.full && mobile == 0 && u.one_more % full == 0 && symbols > 0)
+            return (full == kept.full
+                && mobile == 0
+                && u.one_more.is_multiple_of(full)
+                && symbols > 0)
                 .then_some(symbols);
         }
         let (_, s) = fault_base(full, k);

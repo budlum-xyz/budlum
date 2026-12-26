@@ -238,7 +238,7 @@ impl Heard {
             let cipher = XChaCha20Poly1305::new((&*self.reply).into())
                 .encrypt(&XNonce::from(nonce), padded.as_slice())
                 .map_err(|_| RelayedError::Sealed)?;
-            Ok([&nonce[..], &cipher].concat())
+            Ok([nonce.as_slice(), &cipher].concat())
         };
         let value = match answer {
             Ok(ok) => json!({ "ok": ok }),
@@ -252,7 +252,6 @@ impl Heard {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

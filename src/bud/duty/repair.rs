@@ -152,6 +152,9 @@ fn handed_over(job: &RepairJob, live: &[VerifiedSymbolItem]) -> Option<Vec<Verif
     (!out.is_empty()).then_some(out)
 }
 
+/// The first ESI of a space, its symbols and the leaves of its tree.
+type Space = (u32, Vec<VerifiedSymbol>, Vec<(u32, [u8; 32])>);
+
 /// One segment decoded from live symbols, its committed root proven: every
 /// renewal of the segment is served from it, so losing several holders
 /// costs one decoding.
@@ -162,7 +165,7 @@ pub struct RebuiltSegment {
     /// The segment's digest hint, when a source kept one.
     hint: Option<SegmentHint>,
     /// The symbols and leaves of the last space asked for, by first ESI.
-    space: Option<(u32, Vec<VerifiedSymbol>, Vec<(u32, [u8; 32])>)>,
+    space: Option<Space>,
 }
 
 impl RebuiltSegment {

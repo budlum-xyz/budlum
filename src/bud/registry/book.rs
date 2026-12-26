@@ -165,7 +165,9 @@ pub struct CustodyBook {
 impl CustodyBook {
     /// The digest the registry root folds. An empty book folds nothing.
     pub(super) fn digest(&self) -> [u8; 32] {
-        let bytes = bincode::serialize(self).unwrap_or_default();
+        // No field fails to encode. If one ever did, the root would still
+        // tell two books apart.
+        let bytes = bincode::serialize(self).unwrap_or_else(|_| format!("{self:?}").into_bytes());
         hash_fields_bytes(&[BOOK_TAG, &bytes])
     }
 
@@ -413,7 +415,7 @@ impl BudRegistry {
             .forfeits
             .values()
             .fold(0u64, |a, b| a.saturating_add(*b));
-        self.to_pool(forfeits);
+        self.pay_pool(forfeits);
     }
 
     // ---- the audit index ---------------------------------------------------
@@ -1442,7 +1444,7 @@ impl BudRegistry {
         CustodyBook::put(&mut self.book.payable, owner, amount);
     }
 
-    pub(super) fn to_pool(&mut self, amount: u64) {
+    pub(super) fn pay_pool(&mut self, amount: u64) {
         self.forfeited_pool_total = self.forfeited_pool_total.saturating_add(amount);
         self.book.pool_due = self.book.pool_due.saturating_add(amount);
     }
@@ -1582,7 +1584,7 @@ impl BudRegistry {
         for (holder, amount) in payouts {
             CustodyBook::put(&mut self.book.accrued, holder, amount);
         }
-        self.to_pool(unlock.saturating_sub(paid));
+        self.pay_pool(unlock.saturating_sub(paid));
     }
 
     /// The rewards vested since the last call and the atoms due to the

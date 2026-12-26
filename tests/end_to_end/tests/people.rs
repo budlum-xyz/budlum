@@ -178,7 +178,8 @@ fn a_private_month_leaves_only_volumes_on_chain() {
         me.online(&town, |w| deeds::fate(w, None, name, deeds::Fates::Gone))
             .unwrap();
     }
-    assert!(DELAY_SECS > 0, "a deletion shows at a drawn hour, not now");
+    // A deletion shows at a drawn hour, not now.
+    const { assert!(DELAY_SECS > 0) };
     settled(&town, &mut me);
     let gone = me.online(&town, |w| deeds::get(w, None, &names[0]));
     assert!(gone.is_err(), "a deleted file is not read");

@@ -89,7 +89,7 @@ impl Node {
             accounts: Some((&self.state, DEFAULT_CHAIN_ID)),
         };
         let network = MemorySymbolNetwork::default();
-        self.service.handle_in(method, &params, view, &network, NOW)
+        self.service.handle_in(method, params, view, &network, NOW)
     }
 
     fn open(&mut self, len: usize, ticket: bool) -> Result<Value, String> {

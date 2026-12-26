@@ -110,7 +110,10 @@ fn declared_ceilings(body: &str) -> Vec<u64> {
     let mut out = Vec::new();
     for line in body.lines() {
         let line = line.trim_start();
-        let rest = if let Some(r) = line.strip_prefix("pub(crate) const MAX_") {
+        // Who may name the ceiling does not change what it guards.
+        let rest = if let Some(r) = line.strip_prefix("const MAX_") {
+            r
+        } else if let Some(r) = line.strip_prefix("pub(crate) const MAX_") {
             r
         } else if let Some(r) = line.strip_prefix("pub const MAX_") {
             r
@@ -306,6 +309,13 @@ pub fn self_test() -> Result<String, String> {
         )?;
         if run(&dir).is_ok() {
             return Err(String::from("canary: an unshared pool passed"));
+        }
+        put(
+            "src/pool.rs",
+            "const MAX_ROWS: usize = 10_000;\nfn add(m: &mut std::collections::BTreeMap<u8, u8>) { m.insert(1, 1); }\n",
+        )?;
+        if run(&dir).is_ok() {
+            return Err(String::from("canary: a pool with a private ceiling passed"));
         }
         put(BASELINE, "src/pool.rs\n")?;
         if run(&dir).is_ok() {

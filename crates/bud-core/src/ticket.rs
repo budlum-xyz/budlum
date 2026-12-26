@@ -423,8 +423,13 @@ pub struct Shown {
 
 impl Shown {
     fn bytes(&self) -> Vec<u8> {
-        let head = [&self.season.to_le_bytes()[..], &[self.class], &self.names];
-        [&head.concat()[..], &[self.members], &self.signature].concat()
+        let head = [
+            self.season.to_le_bytes().as_slice(),
+            &[self.class],
+            &self.names,
+        ]
+        .concat();
+        [head.as_slice(), &[self.members], &self.signature].concat()
     }
 
     /// Its digest: two tickets that differ in a byte have two.

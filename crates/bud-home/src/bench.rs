@@ -159,6 +159,9 @@ impl Device for Reader<'_, '_> {
     }
 }
 
+/// The ticket a volume needs, its owner and the periods it had.
+type Wanting = (Ticket, (u64, u16));
+
 impl<'h, 'n> Bench<'h, 'n> {
     /// The door for the lane's questions.
     #[must_use]
@@ -231,7 +234,7 @@ impl<'h, 'n> Bench<'h, 'n> {
     /// Sends one message; the network's refusal is an error.
     fn send(&self, message: Message) -> Result<(), ShelfError> {
         let answers = submit(&mut self.lane(), &[message]).map_err(shelf)?;
-        for refused in answers.into_iter().filter_map(Result::err) {
+        if let Some(refused) = answers.into_iter().find_map(Result::err) {
             return Err(ShelfError(refused));
         }
         Ok(())
@@ -554,7 +557,7 @@ impl<'h, 'n> Bench<'h, 'n> {
     /// # Errors
     ///
     /// The network.
-    pub fn wanting(&self, objects: &[Hash]) -> Result<Vec<(Ticket, (u64, u16))>, ShelfError> {
+    pub fn wanting(&self, objects: &[Hash]) -> Result<Vec<Wanting>, ShelfError> {
         let mut all = Vec::new();
         for object in objects {
             let mine = self.kept.borrow().mine.get(&hex::encode(object)).cloned();

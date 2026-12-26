@@ -2589,14 +2589,13 @@ impl BudRegistry {
         for base in self.bases_of(&target_key) {
             // A base that is a map is renewed on its own, from the inside
             // out: it must already outlive the renewed map.
-            if self.is_map(&base) {
-                if self
+            if self.is_map(&base)
+                && self
                     .objects
                     .get(&base)
                     .is_none_or(|b| b.expires_at < new_expires)
-                {
-                    return Err(RegistryError::BadBase("a map base ends before the map"));
-                }
+            {
+                return Err(RegistryError::BadBase("a map base ends before the map"));
             }
         }
         total = total
@@ -3195,7 +3194,7 @@ impl BudRegistry {
                     self.public_index.remove_candidate(&digest, &old);
                     self.public_index.admit(digest, *key);
                 }
-                self.to_pool(obj.endowment.remaining_balance);
+                self.pay_pool(obj.endowment.remaining_balance);
                 if let Some(deps) = self.base_deps.remove(&old) {
                     self.base_deps.entry(*key).or_default().extend(deps);
                 }
@@ -3518,7 +3517,7 @@ impl BudRegistry {
             self.forget_sealed(key, &obj.owner);
             // Early burn or replacement never refunds prior storage fees; any
             // undistributed balance enters the Network Security Pool.
-            self.to_pool(obj.endowment.remaining_balance);
+            self.pay_pool(obj.endowment.remaining_balance);
             if obj.record.content_id.kind == ContentIdKind::Public {
                 self.public_index
                     .remove_candidate(&obj.record.content_id.digest, key);
@@ -6777,7 +6776,7 @@ impl BudRegistry {
             for (validator, amount) in settlement.holder_payouts {
                 self.vest(validator, amount);
             }
-            self.to_pool(settlement.forfeited_to_security_pool);
+            self.pay_pool(settlement.forfeited_to_security_pool);
         }
     }
 
@@ -7662,7 +7661,7 @@ impl BudRegistry {
                 .iter()
                 .zip(0u32..)
                 .map(|(h, i)| super::placement::Holder {
-                    domain: (i % domains.max(1)).into(),
+                    domain: (i % domains.max(1)),
                     ..*h
                 })
                 .collect(),

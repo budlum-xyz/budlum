@@ -409,7 +409,6 @@ pub fn suggestion(bytes_last_month: u64) -> Vec<(Ticket, usize)> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use bud_core::ticket::{sign_blinded, ticket_public, ticket_secret};

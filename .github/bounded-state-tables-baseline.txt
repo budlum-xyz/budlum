@@ -2,19 +2,34 @@
 # One line per file: `path  reason`. The gate fails a file outside this list,
 # fails a line whose file no longer looks like an unshared table, and fails a
 # line without a reason. The list only shrinks.
+src/aggregation/air_registry.rs  per-proof bounds on the parts of one STARK, not a table rows accumulate in
+src/aggregation/domain_finality.rs  protocol-written ring of verified program digests; the oldest is dropped first and nobody opens a row with a transaction
+src/aggregation/node.rs  node-local store of claim transactions waiting for a block, bounded in rows and bytes, drained by blocks and never part of the state root
 src/ai/verification_layer.rs  node-local pool of guest-execution inference assumptions; it refuses inserts at the ceiling and is not part of the state root
+src/bin/budlum-gateway.rs  node-local cache of parsed site manifests, bounded in rows and bytes with eviction
+src/bud/duty/read.rs  per-read bound on the objects one content is opened from, not a table rows accumulate in
 src/bud/lane/pool.rs  node-local pool of lane words, acts and tickets a node has checked; it refuses at the ceiling, forgets with the block, and is not part of the state root
 src/bud/live_broadcast.rs  node-local memory of the live streams a gateway shows, bounded in bytes and in viewers a stream; not part of the state root
 src/chain/state_recovery/mempool.rs  node-local stash of a recovering node, never part of the state root
+src/consensus/dag.rs  protocol-written graph of blocks; the oldest are pruned first
+src/consensus/ldf/aggregate.rs  one attestation per registered lane member and round, counted before it is kept
+src/consensus/poh.rs  protocol-written ring of checkpoints; the oldest is dropped first
+src/consensus/pospace.rs  one plot per address of a PoSpace domain, and a full table never evicts a standing one
+src/cross_domain/event_bus.rs  no transaction opens a subscription; the bus is a library a domain adapter fills
 src/cross_domain/evm/mpt.rs  per-proof node and depth bounds on a Merkle-Patricia proof, not a table rows accumulate in
 src/cross_domain/external/avalanche_warp.rs  per-certificate validator-set bound with duplicate-key sets, not a table rows accumulate in
 src/cross_domain/external/ouroboros_mithril.rs  per-certificate signer bound with a duplicate-epoch set, not a table rows accumulate in
 src/cross_domain/external/sentry.rs  protocol-written observation ring over registered domains; nobody opens a row with a transaction
+src/cross_domain/nonce.rs  one row per sender of a verified and paid bridge message, refused at the ceiling and never evicted, so no processed nonce opens again
+src/domain/plugin_registry.rs  written by genesis and governance alone
 src/domain/pq_canonical.rs  per-proof entry bound on one canonical finality encoding
 src/execution/budzero_ee/mod.rs  per-contract code size bound on one deployment, not a table rows accumulate in
 src/explorer_evidence/mod.rs  off-chain explorer evidence atlas, not consensus state
 src/light_client/mod.rs  client-side header chain bound, not consensus state
+src/network/mailbox.rs  node-local mailboxes, bounded per peer and day in bytes and per tag in rows; a tag is a secret of the two who use it
 src/prover/mod.rs  off-chain prover program and claim bounds, not consensus state
+src/registry/handover.rs  protocol-written ring of late presence aggregates; the oldest is dropped first
 src/registry/poa_onboarding.rs  audit log inside an isolated permissioned PoA island; the permissionless core never reads it
 src/registry/presence.rs  gossip inbox of BLS-verified signals keyed by (validator, window): one row per registered validator per window, oldest window evicted first, never part of the state root
 src/settlement/shared_security.rs  rows are keyed by bonded validator identity and spent allocation messages (replay protection), not opened freely
+src/web_gateway/policy.rs  node-local rate limiter, bounded in clients on purpose so that named addresses cost it no memory

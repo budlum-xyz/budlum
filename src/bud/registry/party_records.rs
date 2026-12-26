@@ -264,7 +264,7 @@ impl BudRegistry {
                 expires_at,
             },
         );
-        self.to_pool(fee);
+        self.pay_pool(fee);
         Ok(fee)
     }
 
@@ -402,7 +402,7 @@ impl BudRegistry {
         if let Some(record) = self.party_records.get_mut(key) {
             record.expires_at = record.expires_at.saturating_add(extra_epochs);
         }
-        self.to_pool(fee);
+        self.pay_pool(fee);
         Ok(fee)
     }
 

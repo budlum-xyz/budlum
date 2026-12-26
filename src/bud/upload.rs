@@ -505,7 +505,7 @@ impl UploadSessionManager {
                     "object_commitment": hex::encode(o.record.commitment),
                     "content_digest": hex::encode(o.record.content_id.digest),
                     "object_len": o.record.object_len,
-                    "record": serde_json::to_value(&o.record).unwrap_or_default(),
+                    "record": &o.record,
                     "level": o.level,
                     "index": o.index,
                     "content_offset": o.content.0,

@@ -72,7 +72,7 @@ pub enum NetworkMessage {
         supported_schemes: Vec<String>,
     },
 
-    Block(Block),
+    Block(Box<Block>),
     Transaction(Transaction),
 
     GetHeaders {

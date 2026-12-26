@@ -839,7 +839,7 @@ impl BudRegistry {
         // Too little for one more epoch still pays the holders.
         self.endow(&new, life.saturating_sub(cost));
         self.give_back(rec.proposer, proposer);
-        self.to_pool(pot.saturating_sub(life).saturating_sub(proposer));
+        self.pay_pool(pot.saturating_sub(life).saturating_sub(proposer));
     }
 
     /// Extend `key`, and what it leans on, to `until`.

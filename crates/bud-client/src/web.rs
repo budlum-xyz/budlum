@@ -356,7 +356,7 @@ fn bytes32(hexed: &str) -> Result<[u8; 32], JsValue> {
 
 fn whole(n: f64) -> Result<u64, JsValue> {
     // 2^53: every whole number up to it is exact.
-    if n >= 0.0 && n <= 9_007_199_254_740_992.0 && n.fract() == 0.0 {
+    if (0.0..=9_007_199_254_740_992.0).contains(&n) && n.fract() == 0.0 {
         Ok(n as u64)
     } else {
         Err(refused("not a position in a file"))
