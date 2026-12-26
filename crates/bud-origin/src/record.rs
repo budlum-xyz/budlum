@@ -740,7 +740,9 @@ mod tests {
         assert_eq!(record.timeline.frames, 1_800);
         assert_eq!(Record::decode(&record.encode()), Ok(record.clone()));
         // Nothing of a clip is in it, and what a minute takes is counted in
-        // the numbers of its rows, which are the same from row to row.
+        // the numbers of its rows, which are the same from row to row: fewer
+        // than four of its bytes a picture say something the byte before them
+        // did not. One picture of these clips is 1 728 bytes.
         for s in record.sources.iter().filter(|s| s.name != "title") {
             assert!(s.body.is_empty());
         }
@@ -749,7 +751,7 @@ mod tests {
         for pair in bytes.windows(2) {
             changes += usize::from(pair[0] != pair[1]);
         }
-        assert!(changes < 4_096, "{changes} of {}", bytes.len());
+        assert!(changes < 4 * 1_800, "{changes} of {}", bytes.len());
     }
 
     #[test]

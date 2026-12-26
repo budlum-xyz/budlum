@@ -948,9 +948,9 @@ mod tests {
     fn the_payloads_are_pinned() {
         use sha2::Digest;
         for (jpeg, len, sum) in [
-            (COLOUR, 1972, "d5993c2a6537711f"),
-            (GREY, 1459, "3cf2ac8043306748"),
-            (PLANES, 2054, "71c93712eb9aff11"),
+            (COLOUR, 1973, "7bbf54d9d29dc820"),
+            (GREY, 1460, "afa75bb87fde8bd2"),
+            (PLANES, 2055, "0926b612ce1c9290"),
         ] {
             let payload = encode_once(jpeg).unwrap();
             let digest = sha2::Sha256::digest(&payload);

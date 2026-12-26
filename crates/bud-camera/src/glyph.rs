@@ -154,6 +154,8 @@ impl GlyphProfile {
         match (lit, t < 4) {
             (true, _) => rgb,
             (false, true) => rgb.map(|v| (u16::from(v) * 2 / 5) as u8),
+            // Black stripes on black are no stripes.
+            (false, false) if rgb == [0; 3] => [255; 3],
             (false, false) => [0; 3],
         }
     }

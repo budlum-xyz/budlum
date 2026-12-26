@@ -229,7 +229,9 @@ pub(crate) fn finders(p: &Picture) -> Option<Quad> {
             last = dark;
         }
     }
-    found.retain(|f| f.times >= 3.0);
+    // The heart of a finder is three sevenths of it, and every row through it
+    // says so. Glyphs that look like one by chance do so in a few rows.
+    found.retain(|f| f.times >= (0.3 * f.size).max(3.0));
     found.sort_by(|a, b| b.times.total_cmp(&a.times));
     found.truncate(16);
     best_four(&found)
