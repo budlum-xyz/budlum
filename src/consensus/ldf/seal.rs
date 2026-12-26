@@ -14,7 +14,7 @@
 //! alone ([`seals_prove_double_sign`]): a broken classical key must not be
 //! able to burn a validator's bond.
 
-use super::sig::{LaneKey, LaneRole};
+use super::sig::{Lane, LaneKey, LaneRole};
 use super::LdfState;
 use crate::consensus::pos::SlashingEvidence;
 use crate::core::block::{Block, BlockHeader};
@@ -109,6 +109,7 @@ fn producer_keys(ldf: &LdfState, producer: &[u8; 32]) -> Vec<LaneKey> {
     keys.extend(ldf.lane_a_next.get(producer).cloned());
     keys.extend(ldf.lane_a_next_standby.get(producer).cloned());
     let past = ldf.past_keys.get(producer).into_iter().flatten();
+    let past = past.filter(|past| past.lane == Lane::A);
     keys.extend(past.map(|past| past.key.clone()));
     keys
 }

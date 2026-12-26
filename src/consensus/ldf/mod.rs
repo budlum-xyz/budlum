@@ -1146,19 +1146,43 @@ impl LdfState {
         u32::try_from(behind.checked_sub(1)?).ok()
     }
 
-    /// Keep `key`, which `member` signs with no longer, until `until_epoch`:
+    /// Keep `key`, which `member` signs with on `lane` no longer, until `until_epoch`:
     /// evidence under it is taken for as long. A member's next key takes over
     /// at the end of an era, and what it signed on both sides of a fork before
     /// that is no smaller an offence after it. Nothing is dropped to make room:
     /// a door a member opens itself asks [`Self::past_keys_full`] first, and
     /// the eras that end by themselves are few within one evidence window.
-    pub fn keep_past_key(&mut self, member: [u8; 32], key: sig::LaneKey, until_epoch: u64) {
+    pub fn keep_past_key(
+        &mut self,
+        member: [u8; 32],
+        lane: sig::Lane,
+        key: sig::LaneKey,
+        until_epoch: u64,
+    ) {
         let kept = self.past_keys.entry(member).or_default();
-        if let Some(known) = kept.iter_mut().find(|past| past.key == key) {
+        if let Some(known) = kept
+            .iter_mut()
+            .find(|past| past.lane == lane && past.key == key)
+        {
             known.until_epoch = known.until_epoch.max(until_epoch);
             return;
         }
-        kept.push(lanes::PastKey { key, until_epoch });
+        kept.push(lanes::PastKey {
+            lane,
+            key,
+            until_epoch,
+        });
+    }
+
+    /// Forget the keys `member` signed with on `lane`: the bond that answered
+    /// for them is gone. What it signed on the other lane stays evidence.
+    pub(crate) fn forget_past_keys(&mut self, member: &[u8; 32], lane: sig::Lane) {
+        if let Some(kept) = self.past_keys.get_mut(member) {
+            kept.retain(|past| past.lane != lane);
+            if kept.is_empty() {
+                self.past_keys.remove(member);
+            }
+        }
     }
 
     /// Whether `member` changed its keys so often that no further one can be
@@ -1184,7 +1208,11 @@ impl LdfState {
             let rows: Vec<[u8; 32]> = kept
                 .iter()
                 .map(|past| {
-                    hash_fields_bytes(&[&past.key.digest(), &past.until_epoch.to_le_bytes()])
+                    hash_fields_bytes(&[
+                        &[past.lane.tag()],
+                        &past.key.digest(),
+                        &past.until_epoch.to_le_bytes(),
+                    ])
                 })
                 .collect();
             let fields: Vec<&[u8]> = rows.iter().map(<[u8; 32]>::as_slice).collect();

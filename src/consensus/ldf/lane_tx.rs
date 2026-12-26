@@ -385,9 +385,9 @@ impl LaneEvidence {
 }
 
 /// The lanes `member` answers for: the work lane while it holds a membership
-/// or a seat there, and lane A while it holds a seat there or belongs to no
-/// work lane. A member that changed lanes after the next sets were committed
-/// answers for both.
+/// or a seat there, and lane A while it holds a seat there, has a validator row
+/// or belongs to no work lane. A member that changed lanes answers for both:
+/// its stake, bonded or on its way out, for what it signed as a validator.
 fn lanes_of(state: &AccountState, member: &[u8; 32]) -> Vec<Lane> {
     let work = &state.settlement.work_lane;
     let seated = |lane| seated_sets(state, lane).any(|set| set.get(member).is_some());
@@ -395,7 +395,7 @@ fn lanes_of(state: &AccountState, member: &[u8; 32]) -> Vec<Lane> {
     if work.members.contains_key(member) || work.exits.contains_key(member) || seated(Lane::B) {
         lanes.push(Lane::B);
     }
-    if lanes.is_empty() || seated(Lane::A) {
+    if lanes.is_empty() || seated(Lane::A) || state.validators.contains_key(&Address(*member)) {
         lanes.push(Lane::A);
     }
     lanes
@@ -468,6 +468,7 @@ pub(crate) fn lane_keys(state: &AccountState, lane: Lane, member: &[u8; 32]) -> 
             .get(member)
             .into_iter()
             .flatten()
+            .filter(|past| past.lane == lane)
             .map(|past| past.key.clone()),
     );
     let mut distinct: Vec<LaneKey> = Vec::with_capacity(keys.len());
@@ -634,7 +635,7 @@ pub fn apply(
                 state
                     .settlement
                     .ldf
-                    .keep_past_key(member, key, release_epoch);
+                    .keep_past_key(member, Lane::B, key, release_epoch);
             }
             drop_lane_b_votes(state, &ctx.sender);
             Ok(())
@@ -656,7 +657,7 @@ pub fn apply(
                 .checked_add(bond)
                 .ok_or(LaneTxError::BalanceOverflow)?;
             state.settlement.work_lane.end_membership(&member);
-            state.settlement.ldf.past_keys.remove(&member);
+            state.settlement.ldf.forget_past_keys(&member, Lane::B);
             state.get_or_create(&ctx.sender).balance = credited;
             Ok(())
         }
@@ -801,7 +802,7 @@ pub fn apply(
                         let Some(bond) = work.end_membership(&offender.member) else {
                             continue;
                         };
-                        settlement.ldf.past_keys.remove(&offender.member);
+                        settlement.ldf.forget_past_keys(&offender.member, Lane::B);
                         work.slashes.push(WorkSlash {
                             member: offender.member,
                             amount: bond,
@@ -956,7 +957,7 @@ fn keep_seated_key(
     if ldf.past_keys_full(&member) {
         return Err(TOO_MANY_KEYS);
     }
-    ldf.keep_past_key(member, replaced, until);
+    ldf.keep_past_key(member, lane, replaced, until);
     Ok(())
 }
 
@@ -1136,7 +1137,10 @@ pub(crate) fn replace_lane_a_key(
         return Ok(());
     }
     for key in given_up {
-        state.settlement.ldf.keep_past_key(owner.0, key, until);
+        state
+            .settlement
+            .ldf
+            .keep_past_key(owner.0, Lane::A, key, until);
     }
     if state.settlement.ldf.lane_a_next.contains_key(&owner.0) {
         let ldf = &mut state.settlement.ldf;
@@ -1388,7 +1392,7 @@ pub fn promote_lane_handovers(state: &mut AccountState, height: u64, epoch: u64)
     let until = evidence_until(state, epoch);
     let settlement = &mut state.settlement;
     for (member, key) in settlement.work_lane.promote_handovers(height) {
-        settlement.ldf.keep_past_key(member, key, until);
+        settlement.ldf.keep_past_key(member, Lane::B, key, until);
     }
     // A lane that cannot spare a member keeps it, with the key it was seated
     // with, for as many epochs as it takes: a key it gave up meanwhile still
@@ -1407,24 +1411,22 @@ pub fn promote_lane_handovers(state: &mut AccountState, height: u64, epoch: u64)
             exit.release_epoch = exit.release_epoch.max(until);
         }
     }
-    let seated: Vec<([u8; 32], LaneKey)> = state
+    let seated: Vec<([u8; 32], Lane, LaneKey)> = state
         .settlement
         .ldf
         .past_keys
         .iter()
-        .flat_map(|(member, kept)| kept.iter().map(move |past| (*member, &past.key)))
-        .filter(|(member, key)| {
-            [Lane::A, Lane::B]
-                .into_iter()
-                .flat_map(|lane| seated_sets(state, lane))
+        .flat_map(|(member, kept)| kept.iter().map(move |past| (*member, past)))
+        .filter(|(member, past)| {
+            seated_sets(state, past.lane)
                 .filter_map(|set| set.get(member))
-                .any(|m| m.keys().any(|held| held == *key))
+                .any(|m| m.keys().any(|held| *held == past.key))
         })
-        .map(|(member, key)| (member, key.clone()))
+        .map(|(member, past)| (member, past.lane, past.key.clone()))
         .collect();
     let ldf = &mut state.settlement.ldf;
-    for (member, key) in seated {
-        ldf.keep_past_key(member, key, until);
+    for (member, lane, key) in seated {
+        ldf.keep_past_key(member, lane, key, until);
     }
     ldf.prune_past_keys(epoch);
 }
@@ -1449,13 +1451,16 @@ fn promote_lane_a_handovers(state: &mut AccountState, height: u64, epoch: u64) {
         ldf.lane_a_next.remove(&member);
         if let Some(standby) = ldf.lane_a_next_standby.remove(&member) {
             if let Some(old) = ldf.lane_a_standby.insert(member, standby) {
-                ldf.keep_past_key(member, old, until);
+                ldf.keep_past_key(member, Lane::A, old, until);
             }
         }
         if let Some(v) = state.validators.get_mut(&Address(member)) {
             let old = std::mem::replace(&mut v.lane_key, key.to_bytes());
             if let Ok(old) = LaneKey::from_bytes(&old) {
-                state.settlement.ldf.keep_past_key(member, old, until);
+                state
+                    .settlement
+                    .ldf
+                    .keep_past_key(member, Lane::A, old, until);
             }
         }
     }
@@ -2740,6 +2745,81 @@ mod tests {
         assert_eq!(lane_keys(&state, Lane::A, &who.0), vec![second]);
     }
 
+    /// A validator that once worked in lane B takes its work bond back, or
+    /// loses it. Both once wiped every key it had given up, the ones a lane A
+    /// set still seated among them, and what it signed twice as a validator
+    /// was an offence no more.
+    #[test]
+    fn the_end_of_a_work_bond_leaves_the_keys_of_the_validator_seat_on_record() {
+        let who = Address([4; 32]);
+        let key = test_lane_a_key(4, 1, 0);
+        let sign = |message: &[u8]| {
+            let row = crate::consensus::ldf::sig::BudlRow::TestFast;
+            let mut signer = LaneSigner::lane_a_from_chain(row, [4; 32], 1, 0, None).unwrap();
+            SignedLaneMessage {
+                height: 5,
+                message: message.to_vec(),
+                signature: signer.sign(5, message).unwrap(),
+            }
+        };
+        let as_validator = LaneEvidence::LeafReuse(LeafReuse {
+            member: who.0,
+            first: sign(b"one"),
+            second: sign(b"two"),
+        });
+        let start = || {
+            let mut state = AccountState::new();
+            let (signer, _) = register(&mut state, who, 4);
+            lane_a_validator(&mut state, who, &test_lane_a_key(9, 1, 0));
+            let ldf = &mut state.settlement.ldf;
+            ldf.keep_past_key(who.0, Lane::A, key.clone(), 1_000);
+            ldf.keep_past_key(who.0, Lane::B, work_key(who, 0x60, 0).key(), 1_000);
+            (state, signer)
+        };
+        let convicts_the_validator = |state: &AccountState| {
+            let convicted = as_validator.bonded_offenders(state).unwrap();
+            assert_eq!(
+                convicted,
+                vec![Offender {
+                    lane: Lane::A,
+                    member: who.0
+                }]
+            );
+            let kept = &state.settlement.ldf.past_keys[&who.0];
+            assert!(kept.iter().any(|past| past.key == key));
+        };
+
+        // It answers as a validator while it works in lane B, too.
+        let (mut state, mut signer) = start();
+        convicts_the_validator(&state);
+
+        // The bond is taken back.
+        apply(&mut state, &ctx(who, 1), &LaneTx::ExitWork).unwrap();
+        let release = evidence_until(&state, 1);
+        apply(&mut state, &ctx(who, release), &LaneTx::WithdrawWork).unwrap();
+        convicts_the_validator(&state);
+        assert_eq!(state.settlement.ldf.past_keys[&who.0].len(), 1);
+
+        // The bond is burned.
+        let (mut state, _) = start();
+        let mut twin = work_key(who, 4, 0);
+        let at_work = |signer: &mut LaneSigner, message: &[u8]| SignedLaneMessage {
+            height: 9,
+            message: message.to_vec(),
+            signature: signer.sign(9, message).unwrap(),
+        };
+        let reuse = LaneEvidence::LeafReuse(LeafReuse {
+            member: who.0,
+            first: at_work(&mut signer, b"one"),
+            second: at_work(&mut twin, b"two"),
+        });
+        let submit = LaneTx::SubmitEvidence(Box::new(reuse));
+        apply(&mut state, &ctx(Address([9; 32]), 1), &submit).unwrap();
+        assert!(!state.settlement.work_lane.members.contains_key(&who.0));
+        convicts_the_validator(&state);
+        assert_eq!(state.settlement.ldf.past_keys[&who.0].len(), 1);
+    }
+
     /// A lane that would fall below its floor keeps a member that left it, and
     /// that member signs with the key it was seated with. Given up at the first
     /// of those epochs, the key was once forgotten one window later, while the
@@ -2753,7 +2833,7 @@ mod tests {
         let seated = derived_lane_a(&state);
         let ldf = &mut state.settlement.ldf;
         ldf.rotate_lanes(seated, LaneSet::new(Lane::B), Vec::new());
-        ldf.keep_past_key(who.0, key.clone(), 3);
+        ldf.keep_past_key(who.0, Lane::A, key.clone(), 3);
         let window = state.registry.params().unbonding_epochs;
         promote_lane_handovers(&mut state, 1, 3);
         let ldf = &mut state.settlement.ldf;

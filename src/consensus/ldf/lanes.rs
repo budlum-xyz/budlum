@@ -514,6 +514,9 @@ pub const MAX_WORK_ERAS_AHEAD: usize = 8;
 /// exposed for: the finality state's `past_keys`, which snapshots carry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PastKey {
+    /// The lane it signed on. A member that changed lanes keeps keys of both,
+    /// and each lane's bond answers for its own.
+    pub lane: Lane,
     /// The key.
     pub key: LaneKey,
     /// The epoch from which no evidence under it is taken any more.
