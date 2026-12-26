@@ -680,6 +680,7 @@ dependencies = [
  "bud-core",
  "bud-home",
  "bud-lane",
+ "bud-origin",
  "budlum-core",
  "hex",
  "image",

@@ -511,7 +511,9 @@ impl DeliveryQueue {
     /// again, and its status says why.
     pub fn fail(&mut self, object: &ObjectKey, reason: String, now_sec: u64) {
         if let Some(e) = self.entries.get_mut(object) {
-            tracing::error!("{} is not delivered: {reason}", hex::encode(object));
+            // Its status names it to who asks for it; a log names no object,
+            // for this one may be sealed.
+            tracing::error!("an upload is not delivered: {reason}");
             e.failed = Some(reason);
             e.delivered_at = Some(now_sec);
         }

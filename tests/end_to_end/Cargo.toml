@@ -24,6 +24,7 @@ tempfile = "3.10"
 bud-call = { path = "../../crates/bud-call" }
 bud-client = { path = "../../crates/bud-client", features = ["machine"] }
 bud-camera = { path = "../../crates/bud-camera" }
+bud-origin = { path = "../../crates/bud-origin" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 

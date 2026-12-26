@@ -318,6 +318,37 @@ fn branches_turn_there_and_back_for_every_input() {
     }
 }
 
+/// A second of two instruments in both ears, as a recorder writes it: 44 100
+/// samples a second, 16 bits, two channels, and a tag behind the sound.
+fn recording() -> Vec<u8> {
+    let sound = tone(44_100 * 4);
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + sound.len() as u32 + 18).to_le_bytes());
+    out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0\x44\xAC\0\0\x10\xB1\x02\0\x04\0\x10\0data");
+    out.extend((sound.len() as u32).to_le_bytes());
+    out.extend(sound);
+    out.extend(b"LIST\x0A\0\0\0INFOmusic ");
+    out
+}
+
+#[test]
+fn a_music_recording_comes_back_sample_for_sample() {
+    let wave = recording();
+    let film = Object::make(&wave, &[], &mut Blind).unwrap().to_bytes();
+    assert!(film.len() < wave.len() / 2, "{} bytes", film.len());
+    let mut read = Object::from_bytes(&film).unwrap();
+    let back = read.open(&[], &mut Blind).unwrap();
+    let samples = |file: &[u8]| -> Vec<i16> {
+        file[44..44 + 44_100 * 4]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect()
+    };
+    assert_eq!(samples(&back), samples(&wave));
+    // And with the file around them: the header and the recorder's own tag.
+    assert!(back == wave);
+}
+
 #[test]
 fn the_plane_is_found() {
     assert_eq!(plane::find(&Random(3).bytes(40_000)), None);

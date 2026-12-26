@@ -62,6 +62,10 @@ pub struct AccessTierTracker {
     #[serde(with = "crate::core::map_keys")]
     objects: BTreeMap<ObjectKey, ObjectAccessLog>,
     transitions: Vec<TierTransition>,
+    /// The bytes read of sealed objects, by the size class of the volume (0
+    /// for an object of no class). When, and of which, is written nowhere.
+    #[serde(default)]
+    sealed_bytes: BTreeMap<u8, u64>,
 }
 
 const MAX_TRACKED_OBJECTS: usize = 65_536;
@@ -102,14 +106,20 @@ impl AccessTierTracker {
     }
 
     /// Record a paid view or gateway read at `now_secs` and evaluate tier change.
-    /// Convenience: `src/bud/rpc.rs` records every read through it.
+    /// Convenience: `src/bud/rpc.rs` records every read through it. A sealed
+    /// object leaves no time and no entry: [`Self::record_sealed`] counts it.
     pub fn record_access(
         &mut self,
         object: ObjectKey,
         is_sealed: bool,
         now_secs: u64,
     ) -> AccessTier {
-        self.track_object(object, is_sealed);
+        if is_sealed {
+            self.objects.remove(&object);
+            self.transitions.retain(|t| t.object != object);
+            return AccessTier::Normal;
+        }
+        self.track_object(object, false);
         if let Some(entry) = self.objects.get_mut(&object) {
             let cutoff = now_secs.saturating_sub(COLD_WINDOW_SECS);
             entry.recent_access_secs.retain(|&ts| ts >= cutoff);
@@ -120,6 +130,22 @@ impl AccessTierTracker {
             entry.recent_access_secs.push(now_secs);
         }
         self.evaluate_tier(object, now_secs)
+    }
+
+    /// Count `bytes` read of a sealed object that is `object_len` long.
+    pub fn record_sealed(&mut self, object_len: u64, bytes: u64) {
+        let class = usize::try_from(object_len)
+            .ok()
+            .and_then(super::sealed_volume::Class::of_object)
+            .map_or(0, |class| class.ticket().class());
+        let sum = self.sealed_bytes.entry(class).or_default();
+        *sum = sum.saturating_add(bytes);
+    }
+
+    /// The bytes read of sealed objects, by size class.
+    #[must_use]
+    pub const fn sealed_bytes(&self) -> &BTreeMap<u8, u64> {
+        &self.sealed_bytes
     }
 
     /// Evaluate the current [`AccessTier`] of `object` at `now_secs` and append a

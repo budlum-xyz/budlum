@@ -252,7 +252,18 @@ impl Default for BudRpcService {
     }
 }
 
+/// Whether the content of an object is sealed.
+fn is_sealed(entry: &super::registry::ObjectEntry) -> bool {
+    entry.record.content_id.kind == super::content_id::ContentIdKind::Sealed
+}
+
 impl BudRpcService {
+    /// What this node counted of the reads it served.
+    #[must_use]
+    pub const fn access(&self) -> &AccessTierTracker {
+        &self.tiers
+    }
+
     /// Follow the operator's gateway settings, and take up what a former
     /// run left in the spool.
     pub fn set_gateway(&mut self, settings: GatewaySettings) {
@@ -293,7 +304,12 @@ impl BudRpcService {
             for object in objects {
                 let key = object.record.commitment;
                 if let Err(e) = self.delivery.enqueue_stored(object, ticket, now_sec) {
-                    tracing::error!("{} is not queued: {e:?}", hex::encode(key));
+                    // A sealed object's name is written into no log.
+                    if registry.object(&key).is_none_or(is_sealed) {
+                        tracing::error!("an upload is not queued: {e:?}");
+                    } else {
+                        tracing::error!("{} is not queued: {e:?}", hex::encode(key));
+                    }
                 }
             }
         }
@@ -884,6 +900,12 @@ impl BudRpcService {
                     .and_then(|(key, _)| registry.object_roots(&key))
                     .map(|r| super::registry::roots_json(&r));
                 let symbol_size = live.map(|(_, entry)| entry.record.profile.symbol_size);
+                if let Some((_, entry)) = live {
+                    if is_sealed(entry) {
+                        let bytes = syms.iter().map(|s| s.data.len() as u64).sum();
+                        self.tiers.record_sealed(entry.record.object_len, bytes);
+                    }
+                }
                 let encoded: Vec<Value> = syms
                     .into_iter()
                     .map(|s| json!({ "segment": s.segment, "esi": s.esi, "data_hex": hex::encode(s.data) }))

@@ -219,6 +219,7 @@ pub mod bud_outer;
 pub mod bud_reencode;
 mod bud_reencode_sealed;
 mod bud_scenes;
+mod bud_sealed_volume;
 #[cfg(test)]
 pub mod bud_tickets;
 pub mod bud_volumes;

@@ -9,6 +9,7 @@ use bud_core::wallet_data::{Catalog, DataRoot};
 use bud_end_to_end::{Hash, Town, CHAIN, EPOCH};
 use bud_home::deeds;
 use bud_home::home::Home;
+use bud_origin::record::{Clip, Editor, Place, Source};
 use budlum_core::crypto::primitives::KeyPair;
 use serde_json::Value;
 use std::path::Path;
@@ -301,4 +302,84 @@ fn call(town: &Town, me: &mut Home, friend: &mut Home) -> Vec<u8> {
     );
     assert!(listed.is_some(), "the call is under a leaf of its hour");
     sound[..16].to_vec()
+}
+
+#[test]
+fn an_edit_shows_its_sources_and_their_hours() {
+    let town = Town::new(12, 3).unwrap();
+    let mine = town.account(ME).unwrap();
+    let mut me = home(&town, "me", ME);
+    buy(&town, &mut me, &mine, Ticket::Carry64M, 4);
+    buy(&town, &mut me, &mine, Ticket::S, 8);
+    let files = town.room("clips");
+    std::fs::create_dir_all(&files).unwrap();
+
+    // Two clips, brought in two hours of the network.
+    let mut hours = Vec::new();
+    let mut clips = Vec::new();
+    for (n, name) in ["harbour.mov", "market.mov"].into_iter().enumerate() {
+        let content = [n as u8 + 1; 5_000];
+        write(&files, name, &content);
+        let begun = town.next_hour().unwrap();
+        let id = me
+            .online(&town, |w| {
+                let id = deeds::put(w, None, &files.join(name), name)?;
+                deeds::flush(w, None)?;
+                Ok(id)
+            })
+            .unwrap();
+        settled(&town, &mut me);
+        hours.push(begun..=town.next_hour().unwrap());
+        clips.push(Clip {
+            source: Source {
+                content_id: ContentId::public(&content).digest,
+                name: name.to_owned(),
+                place: Place::Own(id),
+                rate: (30, 1),
+                body: Vec::new(),
+            },
+            size: (32, 18),
+            first: 60,
+            count: 90,
+            turn: 0,
+            colour: bud_origin::PLAIN,
+            look: 0,
+        });
+    }
+    let edit = Editor {
+        size: (32, 18),
+        rate: (30, 1),
+        clips,
+        letters: Vec::new(),
+        looks: Vec::new(),
+        light: None,
+        score: None,
+        sounds: Vec::new(),
+    };
+    write(&files, "day.edit", &edit.record().unwrap().encode());
+    me.online(&town, |w| {
+        deeds::put(w, None, &files.join("day.edit"), "day.edit")
+    })
+    .unwrap();
+
+    // The receipts of the clips come with the rounds after their hours.
+    town.next_hour().unwrap();
+    me.online(&town, |w| w.round()).unwrap();
+    let shown = me
+        .online(&town, |w| deeds::lineage(w, None, "day.edit"))
+        .unwrap();
+    let spans = shown.as_array().unwrap();
+    assert_eq!(spans.len(), 2, "{shown}");
+    for (n, (span, name)) in spans.iter().zip(["harbour.mov", "market.mov"]).enumerate() {
+        let from = n as u64 * 3_000;
+        assert_eq!(span["source"], name);
+        assert_eq!(
+            (&span["from_ms"], &span["to_ms"]),
+            (&from.into(), &(from + 3_000).into())
+        );
+        assert_eq!(span["source_from_ms"], 2_000);
+        assert_eq!(span["source_to_ms"], 5_000);
+        let hour = span["hour"].as_u64().expect("the clip has its receipt");
+        assert!(hours[n].contains(&u32::try_from(hour).unwrap()), "{shown}");
+    }
 }
