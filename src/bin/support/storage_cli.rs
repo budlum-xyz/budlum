@@ -4070,7 +4070,7 @@ fn s3_call(
     }
 }
 
-fn create_private(path: &Path) -> Result<std::fs::File, String> {
+pub(super) fn create_private(path: &Path) -> Result<std::fs::File, String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }

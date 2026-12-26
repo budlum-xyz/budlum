@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::storage_cli::{party_step, promote, PartyStep, Promotion};
+use super::storage_cli::{create_private, party_step, promote, PartyStep, Promotion};
 use super::{hex32, rpc_call, V5Signer};
 
 /// What `bud party record` says before it puts a record on chain.
@@ -334,7 +334,9 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
             } else {
                 serde_json::to_vec_pretty(&r).map_err(|e| format!("export: {e}"))?
             };
-            std::fs::write(&out, &bytes)
+            // Unsealed, this is what the parties told each other.
+            create_private(&out)?
+                .write_all(&bytes)
                 .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
             print(&serde_json::json!({ "out": out.display().to_string(), "bytes": bytes.len() }));
         }
@@ -616,9 +618,16 @@ fn parties_and_heads(
 /// earlier one (another session has the same sender and number) is never
 /// written over.
 fn create_beside(dir: &std::path::Path, name: &str) -> Result<(PathBuf, std::fs::File), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
     let mut path = dir.join(name);
     for n in 1..=u32::MAX {
-        match std::fs::File::create_new(&path) {
+        match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 path = dir.join(format!("{name}.{n}"));
@@ -797,6 +806,14 @@ mod tests {
         let read = |name: String| std::fs::read_to_string(dir.join(name)).unwrap();
         assert_eq!(read(format!("{sender}-0")), "one");
         assert_eq!(read(format!("{sender}-0.1")), "two");
+        // What a party sent is for this user alone, not for every account of
+        // the machine.
+        #[cfg(unix)]
+        for name in [format!("{sender}-0"), format!("{sender}-0.1")] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join(name)).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o077, 0);
+        }
 
         // A node that answers a path instead writes nothing anywhere.
         let outside = root.path().join("out").display().to_string();
