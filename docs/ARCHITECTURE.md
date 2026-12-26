@@ -761,7 +761,7 @@ flowchart TD
     Proposer[Proposer address] --> Type{ProposalType?}
     Type -->|ChangeBlockReward| P1[value: new reward amount]
     Type -->|ChangeFeeParams| P2[value: new fee parameters]
-    Type -->|SetConstitutionParameter| P3["key + value bounded"]
+    Type -->|SetConstitutionParameter| P3["key + value bounded, in force from the epoch it names"]
     Type -->|SetEncryptionPolicy| P4["policy: version + suite + limits"]
     P1 --> Gov[governance.proposals.push]
     P2 --> Gov

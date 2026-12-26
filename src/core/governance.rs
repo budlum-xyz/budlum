@@ -1325,6 +1325,24 @@ impl GovernanceState {
         let activation_epoch = end_epoch
             .checked_add(activation_delay_epochs(&proposal.p_type))
             .ok_or_else(|| "Proposal activation_epoch overflow".to_string())?;
+        // An amendment names the epoch it takes effect from. The voters
+        // agreed to that epoch, so the parameter is not written before it. A
+        // passed proposal stays in state until it activates, so the epoch may
+        // not lie further ahead than the longest vote does.
+        let activation_epoch = match &proposal.p_type {
+            ProposalType::SetConstitutionParameter(parameter) => {
+                if parameter.effective_epoch
+                    > activation_epoch.saturating_add(MAX_PROPOSAL_DURATION)
+                {
+                    return Err(format!(
+                        "a constitution parameter may take effect at most {MAX_PROPOSAL_DURATION} \
+                         epochs after its vote activates"
+                    ));
+                }
+                activation_epoch.max(parameter.effective_epoch)
+            }
+            _ => activation_epoch,
+        };
         // Nothing below refuses, so a displaced proposal always makes room
         // for one that opens.
         if let Some(weakest) = displaced.and_then(|id| self.find_proposal_mut(id)) {
@@ -2130,6 +2148,47 @@ mod tests {
             actions,
             vec![GovernanceAction::SetConstitutionParameter(update)]
         );
+    }
+
+    /// An amendment is not in force before the epoch it names, and that epoch
+    /// may not hold the passed proposal in state without end.
+    #[test]
+    fn an_amendment_waits_for_the_epoch_it_names() {
+        let mut gov = GovernanceState::default();
+        let proposer = Address::from([0x01; 32]);
+        let amendment = |effective_epoch| {
+            ProposalType::SetConstitutionParameter(ConstitutionParameter::new(
+                ConstitutionParameterKey::MinConstitutionProposalEpochs,
+                ConstitutionValue::U64(50),
+                effective_epoch,
+                [2u8; 32],
+            ))
+        };
+        let late = gov
+            .create_proposal(proposer, amendment(500), 0, 10)
+            .unwrap();
+        let early = gov.create_proposal(proposer, amendment(1), 0, 10).unwrap();
+        for id in [late, early] {
+            gov.find_proposal_mut(id).unwrap().status = ProposalStatus::Passed;
+        }
+        let taken = |gov: &mut GovernanceState, epoch| -> Vec<u64> {
+            gov.take_passed_actions(epoch, |_| true)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        // An epoch that is already past changes nothing about the delay.
+        let own_delay = gov.find_proposal_mut(early).unwrap().activation_epoch();
+        assert!(own_delay > 10);
+        assert!(taken(&mut gov, own_delay - 1).is_empty());
+        assert_eq!(taken(&mut gov, own_delay), [early]);
+        assert!(taken(&mut gov, 499).is_empty());
+        assert_eq!(taken(&mut gov, 500), [late]);
+
+        let err = gov
+            .create_proposal(proposer, amendment(u64::MAX), 0, 10)
+            .unwrap_err();
+        assert!(err.contains("at most"), "{err}");
     }
 
     /// The constitution's `MinConstitutionProposalEpochs` binds
