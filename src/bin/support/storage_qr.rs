@@ -42,6 +42,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[path = "storage_camera.rs"]
+pub(super) mod camera;
 #[path = "storage_import.rs"]
 pub(super) mod film_import;
 #[path = "storage_text.rs"]
@@ -88,18 +90,24 @@ pub(crate) enum Optical {
     /// A derived optical profile: the object is reframed for a camera; the
     /// object and its record do not change.
     P1(OpticalProfile),
+    /// The object's own symbols in glyph pictures or a reference session.
+    Camera(camera::Camera),
 }
 
-/// Parse `p0`, `p1` or `p1:<qr version>,<symbol bytes>,<fps>`.
+/// Parse `p0`, `p1`, `p1:<qr version>,<symbol bytes>,<fps>`, `p2-<candidate>`
+/// or `reference[:<cell px>]`.
 pub(super) fn parse_optical(s: &str) -> Result<Optical, String> {
     match s {
         "p0" => return Ok(Optical::P0),
         "p1" => return Ok(Optical::P1(OpticalProfile::P1_DEFAULT)),
         _ => {}
     }
+    if let Some(camera) = camera::parse(s) {
+        return Ok(Optical::Camera(camera));
+    }
     let rest = s
         .strip_prefix("p1:")
-        .ok_or("--optical is p0, p1 or p1:<version>,<symbol>,<fps>")?;
+        .ok_or("--optical is p0, p1, p1:<version>,<symbol>,<fps>, p2-a to p2-f, reference or reference:<cell px>")?;
     let parts: Vec<&str> = rest.split(',').collect();
     let [v, sym, fps] = parts.as_slice() else {
         return Err("--optical p1 takes <version>,<symbol>,<fps>".into());
@@ -151,7 +159,7 @@ pub(super) struct Presentation {
 impl Presentation {
     fn framing(&self, record_profile: &Profile) -> Profile {
         match self.optical {
-            Optical::P0 => *record_profile,
+            Optical::P0 | Optical::Camera(_) => *record_profile,
             Optical::P1(o) => o.as_ephemeral_profile(),
         }
     }
@@ -233,6 +241,14 @@ pub(super) fn write_container(
     let mut video = VideoFolder::new();
     let frames = frame_count(object_len, &framing, pres.repair)?;
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dest.display());
+    let camera = match pres.optical {
+        Optical::Camera(c) if pres.format == QrFormat::PngDir => Some(c),
+        Optical::Camera(_) => return Err("glyph pictures are written with --format png-dir".into()),
+        Optical::P0 | Optical::P1(_) => None,
+    };
+    if camera.is_some() && pres.self_contained {
+        return Err("--self-contained writes QR codes: leave --optical out".into());
+    }
     let mut failure: Option<String> = None;
     let mut fail = |e: String| {
         failure = Some(e);
@@ -283,6 +299,15 @@ pub(super) fn write_container(
                 }
                 w.finish().map(|_| ()).map_err(|e| fail(e.to_string()))
             })
+        }
+        QrFormat::PngDir if camera.is_some() => {
+            let camera = camera.ok_or("no camera profile")?;
+            let mut drawer = camera::Drawer::new(camera, &framing, dest)?;
+            let r = stream_object_frames(object, object_len, &framing, pres.repair, |f| {
+                video.push(&f)?;
+                drawer.push(f.encode_wire()).map_err(&mut fail)
+            });
+            r.and_then(|_| drawer.finish().map_err(&mut fail))
         }
         QrFormat::PngDir => {
             let layout = pres.layout(&framing)?;

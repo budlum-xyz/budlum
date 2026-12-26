@@ -478,6 +478,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bud-camera"
+version = "0.1.0"
+
+[[package]]
 name = "bud-client"
 version = "0.1.0"
 dependencies = [
@@ -582,6 +586,7 @@ dependencies = [
  "async-trait",
  "bincode",
  "bls12_381",
+ "bud-camera",
  "bud-client",
  "bud-codec",
  "bud-core",

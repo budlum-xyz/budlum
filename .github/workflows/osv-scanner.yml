@@ -118,6 +118,7 @@ jobs:
             --lockfile=budzero/Cargo.lock \
             --lockfile=crates/ai-inference/Cargo.lock \
             --lockfile=crates/budl/Cargo.lock \
+            --lockfile=crates/bud-camera/Cargo.lock \
             --lockfile=crates/bud-codec/Cargo.lock \
             --lockfile=crates/bud-client/Cargo.lock \
             --lockfile=crates/bud-core/Cargo.lock \
@@ -160,6 +161,7 @@ jobs:
             --lockfile=budzero/Cargo.lock \
             --lockfile=crates/ai-inference/Cargo.lock \
             --lockfile=crates/budl/Cargo.lock \
+            --lockfile=crates/bud-camera/Cargo.lock \
             --lockfile=crates/bud-codec/Cargo.lock \
             --lockfile=crates/bud-client/Cargo.lock \
             --lockfile=crates/bud-core/Cargo.lock \

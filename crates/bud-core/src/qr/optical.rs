@@ -283,6 +283,16 @@ fn read_png_parts(png: &[u8]) -> Result<PngParts, String> {
 ///
 /// A message naming the refused part.
 pub fn decode_png_raster(png: &[u8]) -> Result<Raster, String> {
+    decode_png_raster_within(png, super::png::MAX_PNG_SIDE_PX)
+}
+
+/// [`decode_png_raster`] for a picture up to `max_side` pixels a side: a
+/// photo is larger than anything the encoder here draws.
+///
+/// # Errors
+///
+/// A message naming the refused part.
+pub fn decode_png_raster_within(png: &[u8], max_side: u32) -> Result<Raster, String> {
     let parts = read_png_parts(png)?;
     let (width, height, depth, color) = parts.ihdr;
     if width == 0 || height == 0 {
@@ -290,9 +300,9 @@ pub fn decode_png_raster(png: &[u8]) -> Result<Raster, String> {
     }
     // A hostile IHDR can declare any u32 geometry; the IDAT must then inflate
     // to `h * (1 + row bytes)` bytes, which is the unbounded allocation this
-    // ceiling closes. Our encoder never emits a side over `MAX_PNG_SIDE_PX`,
-    // so anything larger is refused before a single inflated byte is produced.
-    if width > super::png::MAX_PNG_SIDE_PX || height > super::png::MAX_PNG_SIDE_PX {
+    // ceiling closes: anything larger is refused before a single inflated
+    // byte is produced.
+    if width > max_side || height > max_side {
         return Err("png side too large".into());
     }
     let w = width as usize;

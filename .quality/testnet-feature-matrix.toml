@@ -451,6 +451,8 @@ gates = [
     "a_self_contained_directory_plays_without_the_network",
 ]
 
+# Beside the door test, `crates/bud-camera` reads glyph pictures and reference
+# sessions back through a modelled screen and camera. Phones decide the row.
 [[feature]]
 id = "optical_camera"
 state = "closed"

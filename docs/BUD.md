@@ -1413,6 +1413,7 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
 | `text <object>` | Prints the object's lines (`--from`, `--lines`); with `--bof` writes its canonical text byte for byte (`--out <file>` or standard output), with `--armor b94\|z85\|b32768` a shorter one; `--import <file\|-> --out <file>` reads a text back into the content (`--offline --expect <commitment>` with no node); `--explain` prints a map's entries. |
 | `qr <object>` | A public QR video is drawn as itself: `--out-dir` writes pictures of `--ust-uste 1\|3\|6\|9\|24` symbols each, `--play <dir> --out <file>` reads the content back from them. Any other object, and with `--broadcast` every object, is drawn as its fountain symbols: `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes; `--play <path> --text-out <file>` writes the object's text instead; `qr --from-text <file> --out <path>` renders the object a text carries with no node. |
+| `qr-measure` | Sets the glyph pictures and the reference mode side by side over a modelled screen and camera (`--channel good\|middle\|poor`, `--scenes <n>`); asks no node. |
 | `qr-import <input> --out <file>` | Reads a content back from any film of its symbols (a public one with no node): a directory of pictures, an APNG, a GIF, a frame stream, and any other film through `ffmpeg`. A film with a hole names the segment, the frames it lost and how many more it needs. |
 | `link <object>` | Prints a public object's Embedded Link and its Base45 corner text; `--resolve <link>` answers the object a link names; `--mark <preview.pgm> --out <marked.pgm>` marks a live public object's preview; `link <picture.pgm> --scan` reads the link a picture carries and resolves it. |
 | `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
@@ -1652,6 +1653,36 @@ a camera took and prints the slots read, the repeats and the symbols each
 segment still misses; a layout opens for cameras when at least three phones
 and two screens read 90 percent of its frames and `--repair` rebuilds the
 object. No rate is claimed for a layout no camera has read.
+
+Two more ways are prepared for that measurement, in `crates/bud-camera`, a
+crate no node links (it reckons with fractions):
+
+- **P2, glyph pictures** (`--optical p2-a` to `p2-d`, `p2-e27`, `p2-e64`,
+  `p2-f`). A 1 024 pixel picture is an anchor in every corner, a strip that
+  shows every glyph, and a grid of glyphs, each a shape in a colour. The
+  reader finds the anchors, straightens the photo and learns from the strip
+  what each glyph looks like through this screen and this lens.
+- **The reference mode** (`--optical reference[:<cell px>]`). A session shows
+  one lock scene, then two pilots for every colour; over them every cell
+  shows every colour twice, in an order that follows from the session's
+  seed. The receiver keeps how each cell shows each colour at its own place,
+  evened out over the cells beside it, and reads the data scenes against
+  that: they carry four small corner marks and nothing else that is not
+  data. A scene whose checks hold is one more lesson, the lesson is repeated
+  every 64 data scenes, and a receiver that comes late starts from the
+  colours it can tell apart.
+
+Both carry the wire frames of the object, so a lost picture costs repair
+symbols only. Pictures are written with `--format png-dir`; `--play` and
+`--score` need the same `--optical` word, and `--score` then prints the share
+read and the net bytes a second. `bud storage qr-measure` sets all of them
+side by side over a modelled screen and camera (`good`, `middle`, `poor`):
+
+<!-- camera-model:begin -->
+<!-- camera-model:end -->
+
+These are numbers of a model. Three phones and two screens have not been
+measured, so `optical_camera` stays closed.
 
 ### The object host
 

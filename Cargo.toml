@@ -186,6 +186,9 @@ budlum-note-packing = { path = "crates/note-packing" }
 budlum-uel-abi = { path = "crates/uel-abi" }
 # B.U.D. A0 codec registry.
 bud-codec = { path = "crates/bud-codec" }
+# Glyph pictures and reference scenes for a camera: `bud storage qr` alone
+# links it, never the library.
+bud-camera = { path = "crates/bud-camera" }
 # B.U.D. without a node; `src/bud` re-exports it.
 bud-core = { path = "crates/bud-core" }
 # The wire types the node and the mobile core both bind. The phone must

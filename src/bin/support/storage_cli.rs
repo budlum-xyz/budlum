@@ -404,7 +404,11 @@ pub(super) enum StorageAction {
         #[arg(long, default_value = "1x1", value_parser = qr::parse_tiles)]
         tiles: (u8, u8),
         /// Render: frame under the record's profile (`p0`) or reframe for a
-        /// camera (`p1`, `p1:<version>,<symbol>,<fps>`).
+        /// camera (`p1`, `p1:<version>,<symbol>,<fps>`), or draw the
+        /// record's symbols as glyph pictures (`p2-a` to `p2-d`, `p2-e27`,
+        /// `p2-e64`, `p2-f`) or a session read against taught colours
+        /// (`reference`, `reference:<cell px>`). Play and `--score` need the
+        /// same word for the last two kinds.
         #[arg(long, default_value = "p0", value_parser = qr::parse_optical)]
         optical: qr::Optical,
         /// Render: write every base's container beside the object's.
@@ -421,6 +425,16 @@ pub(super) enum StorageAction {
         /// what it read.
         #[arg(long)]
         score: Option<PathBuf>,
+    },
+    /// Set the glyph pictures and the reference mode side by side over a
+    /// modelled screen and camera. No rate it prints was read by a phone.
+    QrMeasure {
+        /// One model: `good`, `middle` or `poor`; all three by default.
+        #[arg(long)]
+        channel: Option<String>,
+        /// Data pictures a way shows.
+        #[arg(long, default_value_t = 4)]
+        scenes: usize,
     },
     /// Read a content back from QR codes somebody sent: a directory of
     /// pictures, a GIF, an APNG, a frame stream or a video. Asks no node
@@ -869,6 +883,9 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             }
             Ok(())
         }
+        StorageAction::QrMeasure { channel, scenes } => {
+            qr::camera::bench(channel.as_deref(), *scenes)
+        }
         StorageAction::QrImport {
             signer,
             input,
@@ -901,7 +918,10 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             broadcast,
         } => {
             if let Some(dir) = score {
-                return qr::score(dir, *planes);
+                return match optical {
+                    qr::Optical::Camera(c) => qr::camera::score(dir, *c),
+                    qr::Optical::P0 | qr::Optical::P1(_) => qr::score(dir, *planes),
+                };
             }
             let pres = qr::Presentation {
                 format: *format,
@@ -914,6 +934,21 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             };
             let s = Session::open(rpc_url, signer, 0)?;
             let expect = expect.as_deref().map(parse_key).transpose()?;
+            // Photos of glyphs become a frame stream first; from there on
+            // they are read as any other.
+            let mut photos = None;
+            if let (Some(path), qr::Optical::Camera(camera)) = (play, optical) {
+                std::fs::create_dir_all(&s.state_dir)
+                    .map_err(|e| format!("{}: {e}", s.state_dir.display()))?;
+                let read = s
+                    .state_dir
+                    .join(format!("camera-{}.budfrms", std::process::id()));
+                let hint = expect.unwrap_or_default();
+                let guard = qr::camera::transcribe(path, *camera, &hint, &read)?;
+                photos = Some((read, guard));
+            }
+            let read = photos.as_ref().map(|(path, _)| path.clone());
+            let play = if read.is_some() { &read } else { play };
             if let Some(input) = from_text {
                 let dest = out.as_ref().ok_or("--from-text needs --out")?;
                 let (commitment, frames) =
