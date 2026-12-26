@@ -2288,8 +2288,9 @@ impl<AB: PermutationAirBuilder> Air<AB> for BudAir {
 
             // Out of gas: gas_used + cost > gas_limit, with the cost taken
             // from the program table. The verifier checks `gas_used <=
-            // gas_limit` on the public inputs, so the difference is small and
-            // a 32-bit witness cannot hide a wrap.
+            // gas_limit` on the public inputs and refuses a limit so close to
+            // the modulus that the difference of a run with gas left would wrap
+            // into 32 bits (`MAX_STATEMENT_GAS_LIMIT`).
             let gas_limit =
                 public_inputs[32].into() + public_inputs[33].into() * two_pow_32.clone();
             builder.assert_zero(

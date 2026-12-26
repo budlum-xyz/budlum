@@ -659,6 +659,62 @@ fn out_of_gas_fault_is_proven() {
     );
 }
 
+/// Out of gas is read from a 32-bit witness of `gas_used + cost - gas_limit - 1`.
+/// A limit just below the modulus wraps that difference to a small number, so
+/// the fault row of a run with almost all of its gas left would satisfy the
+/// rule. The statement is refused instead.
+#[test]
+fn out_of_gas_cannot_be_claimed_under_a_limit_that_wraps() {
+    let program = vec![
+        inst(Opcode::Load, 1, 0, 0, 5),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ];
+    // The trace of a run that stops at its first instruction for want of gas.
+    let mut starved = Vm::with_gas_limit(8192, 2);
+    let receipt = starved.run_receipt(&program);
+    assert_eq!(
+        starved.trace.last().and_then(|s| s.fault),
+        Some(bud_vm::FaultKind::OutOfGas)
+    );
+    let cost = Vm::gas_cost(Opcode::Load);
+    let real = inputs_of(&starved, &receipt, &program);
+    let honest = Prover::prove(&starved.trace, &real, &program).expect("a real fault proves");
+    Prover::verify(&honest, &real, &program).expect("a real fault verifies");
+
+    // `short` is how far the claimed limit sits below the modulus.
+    let verdict = |short: u64| {
+        let pi = ExecutionPublicInputs {
+            gas_limit: bud_vm::GOLDILOCKS_P - short,
+            ..real.clone()
+        };
+        let (mut m, trace_len) = trace_matrix(&starved.trace, &program, &pi).expect("matrix");
+        let row = (starved.trace.len() - 1) * m.width();
+        let range = receipt.gas_used + cost + short - 1;
+        for b in 0..bud_proof::plonky3_air::FAULT_RANGE_BITS {
+            m.values[row + bud_proof::plonky3_air::COL_FAULT_RANGE_BITS_BASE + b] =
+                Goldilocks::from_u64((range >> b) & 1);
+        }
+        let env = bud_proof::plonky3_prover::prove_matrix_envelope(m, trace_len, &pi, &program)
+            .map_err(|e| format!("{e:?}"))?;
+        Prover::verify(&env, &pi, &program).map_err(|e| format!("{e:?}"))
+    };
+    for short in [1, 1 << 20, (1 << 32) - cost] {
+        let refused = verdict(short);
+        assert!(
+            refused.is_err(),
+            "a run with its gas left verified as out of gas, limit P - {short}"
+        );
+    }
+
+    // The largest limit that cannot wrap still carries an honest run.
+    let mut widest = Vm::with_gas_limit(8192, bud_vm::GOLDILOCKS_P - 1 - (1 << 32));
+    let receipt = widest.run_receipt(&program);
+    assert!(receipt.success);
+    let pi = inputs_of(&widest, &receipt, &program);
+    let envelope = Prover::prove(&widest.trace, &pi, &program).expect("an honest run proves");
+    Prover::verify(&envelope, &pi, &program).expect("an honest run verifies");
+}
+
 #[test]
 fn failed_assert_fault_is_proven() {
     let program = vec![

@@ -3046,6 +3046,15 @@ pub fn prove_matrix_envelope_hiding(
     })
 }
 
+/// The largest `gas_limit` a statement may name.
+///
+/// The out-of-gas rule of the fault block reads `gas_used + cost - gas_limit - 1`
+/// through a 32-bit witness. When the gas suffices the difference is negative
+/// and wraps to `P - 1 - (gas_limit - gas_used - cost)`, which has to stay out of
+/// reach of 32 bits. Under a limit closer to the modulus than this it does not,
+/// and a run with its gas left would prove as out of gas.
+const MAX_STATEMENT_GAS_LIMIT: u64 = bud_vm::GOLDILOCKS_P - 1 - (1 << FAULT_RANGE_BITS);
+
 /// True when every 64 bit scalar public input is below the Goldilocks
 /// modulus, so it is the canonical representative of its field element.
 fn has_canonical_scalars(pi: &ExecutionPublicInputs) -> bool {
@@ -3064,10 +3073,12 @@ fn has_canonical_scalars(pi: &ExecutionPublicInputs) -> bool {
     .all(|&v| v < bud_vm::GOLDILOCKS_P)
         // Statement rules the AIR relies on and cannot state itself: gas is
         // monotone, so the final `gas_used` bounds every row; the fault block
-        // reads the difference to `gas_limit` through a 32-bit witness. The
+        // reads the difference to `gas_limit` through a 32-bit witness, which
+        // is why the limit is bounded too. The
         // memory the statement names fits the 2^32 byte address space. The
         // exit code is a flag.
         && pi.gas_used <= pi.gas_limit
+        && pi.gas_limit <= MAX_STATEMENT_GAS_LIMIT
         && pi.memory_words <= bud_vm::MAX_MEMORY_BYTES / 8
         && pi.exit_code <= 1
         // The three chain digests are four field elements each. A lane at or
