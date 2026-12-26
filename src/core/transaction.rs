@@ -4290,6 +4290,19 @@ fn encode_member_proof(member: &crate::bud::volume::MemberProof, out: &mut Vec<u
     }
 }
 
+fn encode_film_head(head: &crate::bud::film::FilmHead, out: &mut Vec<u8>) {
+    put_bytes(out, &head.symbol);
+    put_u64(out, head.symbol_path.len() as u64);
+    for step in &head.symbol_path {
+        put_option_fixed32(out, *step);
+    }
+    put_fixed(out, &head.segment_root);
+    put_u64(out, head.segment_path.len() as u64);
+    for step in &head.segment_path {
+        put_option_fixed32(out, *step);
+    }
+}
+
 fn encode_bud_proof(proof: &crate::bud::custody::CustodyProof, out: &mut Vec<u8>) {
     put_u64(out, proof.segment);
     put_u32(out, proof.esi);
@@ -4948,6 +4961,23 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             encode_bud_record(record, out);
             put_fixed(out, outer_of);
             put_u8(out, *parity);
+        }
+        BudTx::RegisterFilm {
+            record,
+            sources,
+            head,
+            lifetime_epochs,
+            max_fee,
+        } => {
+            put_u8(out, 59);
+            encode_bud_placement(record, *max_fee, out);
+            encode_bud_record(record, out);
+            put_u64(out, sources.len() as u64);
+            for source in sources {
+                put_fixed(out, source);
+            }
+            encode_film_head(head, out);
+            put_u64(out, *lifetime_epochs);
         }
     }
 }

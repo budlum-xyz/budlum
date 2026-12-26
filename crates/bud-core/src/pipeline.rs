@@ -120,6 +120,9 @@ pub struct SpacePlan {
     pub full: u32,
     /// The space of the last segment.
     pub tail: TailSpace,
+    /// Whether public content carries its name
+    /// ([`super::reference::ReferenceFields::name`]).
+    pub named: bool,
 }
 
 /// What the last segment of a [`SpacePlan`] commits.
@@ -146,6 +149,7 @@ impl From<u32> for SpacePlan {
             class: Durability::Kale,
             full,
             tail: TailSpace::Full,
+            named: false,
         }
     }
 }
@@ -166,6 +170,7 @@ impl From<&ObjectRecord> for SpacePlan {
                     symbols: record.tail_symbols,
                 }
             },
+            named: record.reference.name.is_some(),
         }
     }
 }
@@ -185,13 +190,17 @@ impl SpacePlan {
         class: Durability,
     ) -> Result<Self, PipelineError> {
         if !params.custody_rule_2_at(epoch) {
-            return committed_symbols(profile, params).map(Self::from);
+            return committed_symbols(profile, params).map(|full| Self {
+                named: params.qrv_rule_1_at(epoch),
+                ..Self::from(full)
+            });
         }
         Ok(Self {
             rule: RULE_2,
             class,
             full: under_ceiling(segment_space(profile.k_max, class, &params.placement))?,
             tail: TailSpace::Of(params.placement),
+            named: params.qrv_rule_1_at(epoch),
         })
     }
 
@@ -369,6 +378,10 @@ pub enum PipelineError {
     Seal(super::seal::SealBudError),
     /// The object does not fit this platform.
     TooLarge,
+    /// The object is a QR video: the machine of `bud-qrv` plays it.
+    NeedsMachine,
+    /// A QR video does not fit its content or its record.
+    Film(super::film::FilmError),
     /// A volume refused a member or a view.
     Volume(super::volume::VolumeError),
 }
@@ -388,6 +401,12 @@ impl From<super::seal::SealBudError> for PipelineError {
 impl From<super::two_path::TwoPathError> for PipelineError {
     fn from(e: super::two_path::TwoPathError) -> Self {
         Self::TwoPath(e)
+    }
+}
+
+impl From<super::film::FilmError> for PipelineError {
+    fn from(e: super::film::FilmError) -> Self {
+        Self::Film(e)
     }
 }
 
@@ -442,16 +461,18 @@ fn prepare_public_upload_selected(
 ) -> Result<PreparedUpload, PipelineError> {
     let object = Object::public_coded(selected.codec, selected.payload, content)?;
     // Public content carries its sketch, so a later near copy finds it as
-    // a base.
+    // a base, and the name a QR video that leans on it calls it by.
+    let plan: SpacePlan = symbols_per_segment.into();
     let reference = super::reference::ReferenceFields {
         sketch: super::reference::sketch(content),
+        name: plan.named.then(|| super::film::film_name(content)),
         ..super::reference::ReferenceFields::default()
     };
     code_public_object(
         &object,
         ContentId::public(content),
         profile,
-        symbols_per_segment.into(),
+        plan,
         reference,
     )
 }

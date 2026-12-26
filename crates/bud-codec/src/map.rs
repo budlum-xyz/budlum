@@ -145,6 +145,7 @@ const fn literal_codec_allowed(codec: CodecId) -> bool {
             codec,
             BLOCK_FRAME
                 | REFERENCE_MAP
+                | crate::QRV
                 | codecs::DERIVATION
                 | codecs::VERSION_DELTA
                 | codecs::SHARED_DICTIONARY

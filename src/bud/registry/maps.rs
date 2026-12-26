@@ -104,7 +104,7 @@ impl BudRegistry {
 
     /// The key a map registers under for `owner`, and whether the same
     /// record already stands there (nothing new is stored, nothing paid).
-    fn map_key(
+    pub(super) fn map_key(
         &self,
         owner: &Address,
         record: &ObjectRecord,
@@ -170,7 +170,7 @@ impl BudRegistry {
             if !public && !own {
                 return Err(RegistryError::CrossOwnerDependency);
             }
-            let is_map = self.maps.get(base);
+            let is_map = self.maps.get(base).filter(|_| self.is_map(base));
             if self.volume(base).is_some() {
                 return Err(RegistryError::BadBase("a volume is not a base"));
             }
@@ -268,12 +268,7 @@ impl BudRegistry {
             &schedule,
         )
         .map_err(fee_error)?;
-        let mut extensions: u64 = 0;
-        for base in &extend {
-            extensions = extensions
-                .checked_add(self.base_extension_fee(base, expires_at)?)
-                .ok_or(RegistryError::FeeOverflow)?;
-        }
+        let extensions = self.extensions_fee(&extend, expires_at)?;
         let shares = if public {
             self.reference_shares(
                 (record.content_id.len, record.object_len),
@@ -395,7 +390,7 @@ impl BudRegistry {
             &self.fees_now(),
         )
         .map_err(fee_error)?;
-        let mut extensions: u64 = 0;
+        let extensions = self.extensions_fee(bases, expires_at)?;
         let mut owned_len: u64 = 0;
         let mut foreign = Vec::new();
         for base in bases {
@@ -406,11 +401,6 @@ impl BudRegistry {
                 owned_len = owned_len.saturating_add(entry.record.content_id.len);
             } else {
                 foreign.push(*base);
-            }
-            if !self.maps.contains_key(base) {
-                extensions = extensions
-                    .checked_add(self.base_extension_fee(base, expires_at)?)
-                    .ok_or(RegistryError::FeeOverflow)?;
             }
         }
         let reference_share = if public {
@@ -485,8 +475,8 @@ impl BudRegistry {
                 self.part_of.insert(*base, key);
             }
         }
-        for base in &extend {
-            self.bond_base_lifetime(base, expires_at);
+        for base in self.ending_before(&extend, expires_at) {
+            self.bond_base_lifetime(&base, expires_at);
         }
         for (base, fee) in shares {
             self.deposit_fee(&base, fee);
@@ -623,6 +613,11 @@ fn check_map_shape(
     {
         return Err(RegistryError::BadBase(
             "the bases are 1 to 1024, ascending, and bound by the record",
+        ));
+    }
+    if record.codec == bud_codec::QRV {
+        return Err(RegistryError::BadRecord(
+            "a QR video registers through RegisterFilm",
         ));
     }
     if !strictly_ascending(parts) || parts.iter().any(|p| usize::from(*p) >= bases.len()) {

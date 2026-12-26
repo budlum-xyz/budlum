@@ -648,6 +648,7 @@ pub fn space_from_plan(answer: &Value) -> Result<SpacePlan, ClientError> {
             serde_json::from_value(placement)
                 .map_err(|_| ClientError::Answer("an unreadable `placement`"))?,
         ),
+        named: answer.get("named").and_then(Value::as_bool) == Some(true),
     })
 }
 

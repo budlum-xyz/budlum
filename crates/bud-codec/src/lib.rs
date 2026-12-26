@@ -55,6 +55,10 @@ pub use map::{
 
 /// Raw: the payload is the content.
 pub const RAW: CodecId = 0;
+
+/// The QR video of a content (`BQV3`), played by `bud-qrv` on the reader's
+/// device and by no node.
+pub const QRV: CodecId = 29;
 /// zstd.
 pub const ZSTD: CodecId = 1;
 /// Lossless JPEG recompression.
@@ -96,6 +100,8 @@ pub enum CodecError {
     TooLong { max: u64 },
     /// The stream decodes to fewer bytes than declared.
     TooShort { want: u64, got: u64 },
+    /// A QR video: only the machine of `bud-qrv` plays it.
+    NeedsMachine,
     /// The encoder failed.
     Encode(String),
 }
@@ -162,6 +168,7 @@ fn decode_stream(codec: CodecId, payload: &[u8], content_len: u64) -> Result<Vec
             )))
         }
         REFERENCE_MAP => return Err(CodecError::NeedsBase(REFERENCE_MAP)),
+        QRV => return Err(CodecError::NeedsMachine),
         id if is_open(id) => codecs::decode_codec(id, payload, content_len)?,
         other => return Err(CodecError::Unknown(other)),
     };
@@ -217,6 +224,7 @@ fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'_>>,
         pos = pos.checked_add(len).ok_or_else(|| bad("offset"))?;
         if codec == BLOCK_FRAME
             || codec == REFERENCE_MAP
+            || codec == QRV
             || !is_open(codec)
             || matches!(
                 codec,
@@ -253,6 +261,7 @@ fn frame_blocks(payload: &[u8], content_len: u64) -> Result<Vec<FrameBlock<'_>>,
 pub fn decode_frame_block(codec: CodecId, payload: &[u8], len: u64) -> Result<Vec<u8>, CodecError> {
     if codec == BLOCK_FRAME
         || codec == REFERENCE_MAP
+        || codec == QRV
         || !is_open(codec)
         || matches!(
             codec,

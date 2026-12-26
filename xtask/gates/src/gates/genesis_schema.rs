@@ -116,6 +116,15 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
     ),
     ("reference", &["max_dependents"]),
     (
+        "refs",
+        &[
+            "max_refs",
+            "read_budget_x",
+            "read_budget_min",
+            "chain_max_differences",
+        ],
+    ),
+    (
         "party",
         &["max_parties", "max_records_per_account", "pending_secs"],
     ),
@@ -133,6 +142,10 @@ const BUD_POSITIVE: &[&str] = &[
     "ack_deadline_secs",
     "space_multiplier",
     "max_dependents",
+    "max_refs",
+    "read_budget_x",
+    "read_budget_min",
+    "chain_max_differences",
     "max_parties",
 ];
 
@@ -218,7 +231,7 @@ fn check_bud(bud: &Value, errs: &mut Vec<String>) {
 }
 
 /// The rules a chain opens by epoch.
-const BUD_ACTIVATIONS: &[&str] = &["custody_rule_2"];
+const BUD_ACTIVATIONS: &[&str] = &["custody_rule_2", "qrv_rule_1"];
 
 const INT_TOP: &[&str] = &["chain_id", "block_reward", "base_fee", "timestamp"];
 

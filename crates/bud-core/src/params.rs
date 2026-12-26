@@ -165,12 +165,17 @@ pub struct Activation {
     /// lost share's own range, fees and capacity by placed bytes.
     #[serde(default)]
     pub custody_rule_2: Option<u64>,
+    /// Codec 29, the QR video: an object that names the public contents it
+    /// was laid down on, and the share of its fee they take.
+    #[serde(default)]
+    pub qrv_rule_1: Option<u64>,
 }
 
 impl Activation {
     /// Every rule open from the first epoch: what a new chain is born with.
     pub const OPEN: Self = Self {
         custody_rule_2: Some(0),
+        qrv_rule_1: Some(0),
     };
 }
 
@@ -207,6 +212,49 @@ impl ReferenceParams {
 }
 
 impl Default for ReferenceParams {
+    fn default() -> Self {
+        Self::TESTNET
+    }
+}
+
+/// What a QR video may lean on.
+///
+/// Convenience: read as `BudParams::refs` by `src/bud/registry/films.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefParams {
+    /// Most sources one video names.
+    pub max_refs: u32,
+    /// A cold reader fetches at most so many times the content's length of
+    /// what the video leans on, near and far.
+    pub read_budget_x: u32,
+    /// And never less than this, so a small content may lean on a large one.
+    pub read_budget_min: u64,
+    /// The longest row of videos each leaning on the one before.
+    pub chain_max_differences: u32,
+}
+
+impl RefParams {
+    /// The public testnet's numbers.
+    pub const TESTNET: Self = Self {
+        max_refs: 16,
+        read_budget_x: 4,
+        read_budget_min: 64 << 20,
+        chain_max_differences: 63,
+    };
+
+    /// What a content of `content_len` bytes may make a cold reader fetch.
+    #[must_use]
+    pub const fn read_budget(&self, content_len: u64) -> u64 {
+        let times = content_len.saturating_mul(self.read_budget_x as u64);
+        if times > self.read_budget_min {
+            times
+        } else {
+            self.read_budget_min
+        }
+    }
+}
+
+impl Default for RefParams {
     fn default() -> Self {
         Self::TESTNET
     }
@@ -325,6 +373,9 @@ pub struct BudParams {
     /// The reference rules (retirement and dependents).
     #[serde(default)]
     pub reference: ReferenceParams,
+    /// What a QR video may lean on.
+    #[serde(default)]
+    pub refs: RefParams,
     /// Party-held record rules.
     #[serde(default)]
     pub party: PartyParams,
@@ -400,11 +451,24 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.retention.max_declines_per_validator",
     "bud.reference.retire_mode",
     "bud.reference.max_dependents",
+    "bud.refs.max_refs",
+    "bud.refs.read_budget_x",
+    "bud.refs.read_budget_min",
+    "bud.refs.chain_max_differences",
     "bud.party.max_parties",
     "bud.party.max_records_per_account",
     "bud.party.pending_secs",
     "bud.activation.custody_rule_2",
+    "bud.activation.qrv_rule_1",
 ];
+
+/// Whether a rule set to open at `from` is open at `epoch`.
+const fn come(from: Option<u64>, epoch: u64) -> bool {
+    match from {
+        Some(from) => epoch >= from,
+        None => false,
+    }
+}
 
 impl BudParams {
     /// The parameters of the public testnet: 3-second slots, 50 slots per
@@ -449,9 +513,11 @@ impl BudParams {
         },
         retention: RetentionParams::TESTNET,
         reference: ReferenceParams::TESTNET,
+        refs: RefParams::TESTNET,
         party: PartyParams::TESTNET,
         activation: Activation {
             custody_rule_2: None,
+            qrv_rule_1: None,
         },
         epoch_secs: TESTNET_EPOCH_SECS,
     };
@@ -471,10 +537,13 @@ impl BudParams {
     /// Whether custody rule 2 is open at `epoch`.
     #[must_use]
     pub const fn custody_rule_2_at(&self, epoch: u64) -> bool {
-        match self.activation.custody_rule_2 {
-            Some(from) => epoch >= from,
-            None => false,
-        }
+        come(self.activation.custody_rule_2, epoch)
+    }
+
+    /// Whether QR videos (codec 29) register at `epoch`.
+    #[must_use]
+    pub const fn qrv_rule_1_at(&self, epoch: u64) -> bool {
+        come(self.activation.qrv_rule_1, epoch)
     }
 
     /// The same parameters on a chain whose epoch lasts `epoch_secs`.
@@ -670,6 +739,16 @@ impl BudParams {
         if self.reference.max_dependents == 0 {
             return Err("bud.reference.max_dependents must be positive".into());
         }
+        // A cover counts sixteen sources and a row's length fits one byte.
+        let f = &self.refs;
+        if f.max_refs == 0
+            || f.max_refs as usize > super::film::MAX_SOURCES
+            || !(1..=255).contains(&f.chain_max_differences)
+            || !(1..=64).contains(&f.read_budget_x)
+            || f.read_budget_min == 0
+        {
+            return Err("bud.refs: a number is out of range".into());
+        }
         let y = &self.party;
         if y.max_parties < 2 || y.max_records_per_account == 0 || y.pending_secs == 0 {
             return Err("bud.party: two parties, one record and a positive wait at least".into());
@@ -770,13 +849,17 @@ impl BudParams {
             "bud.placement.mobile_extra_ppm" => {
                 next.placement.mobile_extra_ppm = small(value)?;
             }
-            "bud.activation.custody_rule_2" => {
+            "bud.activation.custody_rule_2" | "bud.activation.qrv_rule_1" => {
                 // Records are read by the rule they were registered under,
                 // so a rule never moves once it is set.
-                if self.activation.custody_rule_2.is_some() {
+                let rule = match key {
+                    "bud.activation.qrv_rule_1" => &mut next.activation.qrv_rule_1,
+                    _ => &mut next.activation.custody_rule_2,
+                };
+                if rule.is_some() {
                     return Err(format!("{key} is already set"));
                 }
-                next.activation.custody_rule_2 = Some(int(value)?);
+                *rule = Some(int(value)?);
             }
             "bud.repair.space_multiplier" => next.repair.space_multiplier = small(value)?,
             "bud.repair.repair_audit_ppm" => next.repair.repair_audit_ppm = small(value)?,
@@ -797,6 +880,12 @@ impl BudParams {
                 };
             }
             "bud.reference.max_dependents" => next.reference.max_dependents = small(value)?,
+            "bud.refs.max_refs" => next.refs.max_refs = small(value)?,
+            "bud.refs.read_budget_x" => next.refs.read_budget_x = small(value)?,
+            "bud.refs.read_budget_min" => next.refs.read_budget_min = int(value)?,
+            "bud.refs.chain_max_differences" => {
+                next.refs.chain_max_differences = small(value)?;
+            }
             "bud.party.max_parties" => next.party.max_parties = small(value)?,
             "bud.party.max_records_per_account" => {
                 next.party.max_records_per_account = small(value)?;
@@ -922,6 +1011,7 @@ mod tests {
         let obj = json.as_object_mut().unwrap();
         obj.remove("reference");
         obj.remove("party");
+        obj.remove("refs");
         let placement = obj["placement"].as_object_mut().unwrap();
         placement.remove("capacity_fill_ppm");
         placement.remove("class_fault_ppm");

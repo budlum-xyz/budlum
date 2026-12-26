@@ -29,13 +29,15 @@
 use super::bof1::{Bof1Error, CodecId, Flags, Header, CODEC_RAW};
 use super::content_id::{ContentId, ContentIdKind, ContentKey, PublicHasher, SealedHasher};
 use super::custody::{verify_segment_root, PathStep};
+use super::film::{Cover, FilmError, FilmHead, FilmName, VideoHasher};
 use super::fountain::verify::{verify_proven_segment, verify_segment, VerifiedSymbol};
 use super::fountain::{FountainError, SegmentEncoder, Symbol};
+use super::ids::ObjectKey;
 use super::limits::{BudLimits, Profile};
 use super::pipeline::{
     code_committed, ObjectRecord, PipelineError, SpacePlan, MAX_SYMBOLS_PER_SEGMENT,
 };
-use super::reference::{ReferenceFields, Sketch, SketchBuilder};
+use super::reference::{MapRef, ReferenceFields, Sketch, SketchBuilder};
 use super::roots::ObjectRoots;
 use super::seal::{
     open_sealed_chunk, padme_padded_len, parse_sealed_inner_prefix, sealed_id_key,
@@ -225,6 +227,13 @@ impl Scratch for Path {
     }
 }
 
+/// The file at `path`, written and closed, as a store: it is removed when
+/// the store is dropped.
+#[must_use]
+pub fn taken(path: PathBuf) -> Box<dyn ScratchFile> {
+    Box::new(Spool { path, writer: None })
+}
+
 impl Scratch for PathBuf {
     fn create(&self) -> io::Result<Box<dyn ScratchFile>> {
         self.as_path().create()
@@ -269,28 +278,53 @@ impl Drop for Spool {
 /// The content id being folded: public or keyed.
 #[derive(Clone)]
 enum ContentHasher {
-    /// Public content; an upload folds its sketch in the same pass.
-    Public(PublicHasher, Option<Box<SketchBuilder>>),
+    /// Public content; an upload folds its sketch and its name in the same
+    /// pass.
+    Public(PublicHasher, Option<Box<Marks>>),
     Sealed(SealedHasher),
+}
+
+/// What public content is found again by.
+#[derive(Clone, Default)]
+struct Marks {
+    sketch: SketchBuilder,
+    /// Only on a chain that carries names.
+    name: Option<VideoHasher>,
+}
+
+/// The two marks of a content, as its record carries them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Marked {
+    sketch: Option<Sketch>,
+    name: Option<FilmName>,
 }
 
 impl ContentHasher {
     fn update(&mut self, bytes: &[u8]) {
         match self {
-            Self::Public(h, sketch) => {
+            Self::Public(h, marks) => {
                 h.update(bytes);
-                if let Some(sketch) = sketch {
-                    sketch.update(bytes);
+                if let Some(marks) = marks {
+                    marks.sketch.update(bytes);
+                    if let Some(name) = marks.name.as_mut() {
+                        name.update(bytes);
+                    }
                 }
             }
             Self::Sealed(h) => h.update(bytes),
         }
     }
 
-    fn finish(self) -> (ContentId, Option<Sketch>) {
+    fn finish(self) -> (ContentId, Marked) {
         match self {
-            Self::Public(h, sketch) => (h.finish(), sketch.and_then(|s| s.finish())),
-            Self::Sealed(h) => (h.finish(), None),
+            Self::Public(h, marks) => (
+                h.finish(),
+                marks.map_or_else(Marked::default, |m| Marked {
+                    sketch: m.sketch.finish(),
+                    name: m.name.map(VideoHasher::name),
+                }),
+            ),
+            Self::Sealed(h) => (h.finish(), Marked::default()),
         }
     }
 }
@@ -366,6 +400,22 @@ fn code_content(
     }
 }
 
+/// Pass 1 over a content whose payload is written already: its id alone.
+fn hash_content(source: &dyn Reopen, hasher: &mut ContentHasher) -> Result<(), PipelineError> {
+    let mut reader = source.reopen().map_err(|e| io_err(&e))?;
+    let mut left = source.content_len();
+    let mut buf = vec![0u8; 1 << 16];
+    while left > 0 {
+        let n = usize::try_from(left.min(buf.len() as u64)).map_err(|_| PipelineError::TooLarge)?;
+        let chunk = buf.get_mut(..n).ok_or(PipelineError::TooLarge)?;
+        reader.read_exact(chunk).map_err(|e| io_err(&e))?;
+        hasher.update(chunk);
+        left -= n as u64;
+    }
+    buf.zeroize();
+    ensure_end(&mut reader)
+}
+
 /// Refuse a source longer than it said.
 fn ensure_end(reader: &mut dyn Read) -> Result<(), PipelineError> {
     let mut probe = [0u8; 1];
@@ -431,6 +481,28 @@ impl Read for SealingReader<'_> {
     }
 }
 
+/// The most bytes before the first scene that say what a video leans on.
+const FILM_HEAD: u64 = 256;
+
+/// A QR video a writer made of a content, for [`StreamUpload::film`].
+pub struct MadeFilm<'f> {
+    /// The video's bytes.
+    pub file: Box<dyn ScratchFile>,
+    /// How many they are.
+    pub len: u64,
+    /// The public objects it leans on, strictly ascending: what the record
+    /// binds. Empty for a sealed content, whatever its cover names.
+    pub sources: &'f [ObjectKey],
+}
+
+/// Where an upload's payload comes from.
+enum Coded<'s, S: Scratch + ?Sized> {
+    /// The codec register picks it; the spool goes to the scratch.
+    Here(&'s S),
+    /// A QR video of so many bytes.
+    Film(Box<dyn ScratchFile>, u64),
+}
+
 /// An upload coded in passes over its source.
 pub struct StreamUpload<'a> {
     source: &'a dyn Reopen,
@@ -439,7 +511,9 @@ pub struct StreamUpload<'a> {
     /// The segment digests, known after the first whole pass.
     digests: RefCell<Vec<[u8; 32]>>,
     content_id: ContentId,
-    sketch: Option<Sketch>,
+    marks: Marked,
+    /// The objects a public QR video leans on.
+    sources: Option<MapRef>,
     codec: CodecId,
     spool: Option<Box<dyn ScratchFile>>,
     payload_len: u64,
@@ -476,8 +550,8 @@ impl<'a> StreamUpload<'a> {
             Some((content_key.clone(), salt)),
             profile,
             limits,
-            symbols_per_segment,
-            spool_dir,
+            symbols_per_segment.into(),
+            Coded::Here(spool_dir),
         )
     }
 
@@ -499,31 +573,87 @@ impl<'a> StreamUpload<'a> {
             None,
             profile,
             limits,
-            symbols_per_segment,
-            spool_dir,
+            symbols_per_segment.into(),
+            Coded::Here(spool_dir),
         )
     }
 
-    fn coded(
+    /// Code `source` as the QR video `film` its writer made of it (codec
+    /// 29), sealed under `sealing` or public. The caller has read the
+    /// content back from `film`: nothing here can play it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sealed`], and [`PipelineError::Film`] for a video of
+    /// another length, sources a sealed record may not tell, or a list of
+    /// sources its cover does not count.
+    pub fn film(
+        source: &'a dyn Reopen,
+        sealing: Option<(ContentKey, [u8; SEAL_SALT_LEN])>,
+        film: MadeFilm<'_>,
+        profile: &Profile,
+        limits: &BudLimits,
+        plan: SpacePlan,
+    ) -> Result<Self, PipelineError> {
+        if sealing.as_ref().is_some_and(|s| s.1 == [0; SEAL_SALT_LEN]) {
+            return Err(PipelineError::Seal(SealBudError::EncryptFailed));
+        }
+        let mut head = Vec::new();
+        film.file
+            .reader()
+            .and_then(|r| r.take(FILM_HEAD).read_to_end(&mut head))
+            .map_err(|e| io_err(&e))?;
+        let cover = Cover::read(&head)?;
+        let told = if sealing.is_some() {
+            0
+        } else {
+            cover.sources.len()
+        };
+        if cover.len != source.content_len() {
+            return Err(FilmError::Content.into());
+        }
+        if film.sources.len() != told {
+            return Err(FilmError::Sources.into());
+        }
+        let sources = if told == 0 {
+            None
+        } else {
+            MapRef::of(film.sources)
+        };
+        let coded: Coded<'_, Path> = Coded::Film(film.file, film.len);
+        let mut up = Self::coded(source, sealing, profile, limits, plan, coded)?;
+        if up.marks.name.is_some_and(|n| !n.starts_with(&cover.check)) {
+            return Err(FilmError::Content.into());
+        }
+        up.sources = sources;
+        Ok(up)
+    }
+
+    fn coded<S: Scratch + ?Sized>(
         source: &'a dyn Reopen,
         sealing: Option<(ContentKey, [u8; SEAL_SALT_LEN])>,
         profile: &Profile,
         limits: &BudLimits,
-        symbols_per_segment: impl Into<SpacePlan>,
-        spool_dir: &(impl Scratch + ?Sized),
+        plan: SpacePlan,
+        coded: Coded<'_, S>,
     ) -> Result<Self, PipelineError> {
         let len = source.content_len();
         limits.admit_object(len).map_err(PipelineError::Limit)?;
-        let plan: SpacePlan = symbols_per_segment.into();
         if plan.full > MAX_SYMBOLS_PER_SEGMENT {
             return Err(PipelineError::TooManySymbols {
                 want: plan.full,
                 max: MAX_SYMBOLS_PER_SEGMENT,
             });
         }
-        let mut hasher = Self::hasher(sealing.as_ref());
-        let (codec, spool, payload_len) = code_content(source, spool_dir, &mut hasher)?;
-        let (content_id, sketch) = hasher.finish();
+        let mut hasher = Self::hasher(sealing.as_ref(), plan.named);
+        let (codec, spool, payload_len) = match coded {
+            Coded::Here(spool_dir) => code_content(source, spool_dir, &mut hasher)?,
+            Coded::Film(file, len) => {
+                hash_content(source, &mut hasher)?;
+                (bud_codec::QRV, Some(file), len)
+            }
+        };
+        let (content_id, marks) = hasher.finish();
         let header = match &sealing {
             Some(_) => {
                 let prefix = sealed_inner_prefix(len, codec, payload_len);
@@ -560,7 +690,8 @@ impl<'a> StreamUpload<'a> {
             padding: Padding::Padme,
             digests: RefCell::default(),
             content_id,
-            sketch,
+            marks,
+            sources: None,
             codec,
             spool,
             payload_len,
@@ -603,7 +734,8 @@ impl<'a> StreamUpload<'a> {
             padding: Padding::None,
             digests: RefCell::default(),
             content_id,
-            sketch: None,
+            marks: Marked::default(),
+            sources: None,
             codec: CODEC_RAW,
             spool: None,
             payload_len: len,
@@ -645,7 +777,7 @@ impl<'a> StreamUpload<'a> {
     {
         let seg = Segmentation::new(self.object_len(), &self.profile)
             .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
-        let check = Rc::new(RefCell::new(Self::hasher(self.sealing.as_ref())));
+        let check = Rc::new(RefCell::new(Self::hasher(self.sealing.as_ref(), false)));
         let mut reader = self.object_reader(&check)?;
         let mut buf = Vec::new();
         for index in 0..seg.count() {
@@ -680,12 +812,18 @@ impl<'a> StreamUpload<'a> {
         (prefix.len() as u64).saturating_add(self.payload_len)
     }
 
-    fn hasher(sealing: Option<&(ContentKey, [u8; SEAL_SALT_LEN])>) -> ContentHasher {
+    fn hasher(sealing: Option<&(ContentKey, [u8; SEAL_SALT_LEN])>, named: bool) -> ContentHasher {
         match sealing {
             Some((key, salt)) => {
                 ContentHasher::Sealed(SealedHasher::new(&sealed_id_key(key, salt)))
             }
-            None => ContentHasher::Public(PublicHasher::new(), Some(Box::default())),
+            None => ContentHasher::Public(
+                PublicHasher::new(),
+                Some(Box::new(Marks {
+                    sketch: SketchBuilder::new(),
+                    name: named.then(VideoHasher::new),
+                })),
+            ),
         }
     }
 
@@ -771,7 +909,7 @@ impl<'a> StreamUpload<'a> {
         let object_len = self.object_len();
         let seg = Segmentation::new(object_len, &self.profile)
             .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
-        let check = Rc::new(RefCell::new(Self::hasher(self.sealing.as_ref())));
+        let check = Rc::new(RefCell::new(Self::hasher(self.sealing.as_ref(), false)));
         Ok(SegmentPass {
             seg,
             reader: Some(self.object_reader(&check)?),
@@ -840,6 +978,27 @@ impl<'a> StreamUpload<'a> {
         Ok((self.record_of(&roots)?, roots))
     }
 
+    /// What a public QR video's registration shows of it: the first symbol
+    /// with its paths, from the roots a whole [`Self::pass`] handed out. The
+    /// first segment is coded once more.
+    ///
+    /// # Errors
+    ///
+    /// [`PipelineError::Film`] for an object that is no public video, and as
+    /// [`Self::for_each_segment`].
+    pub fn film_head(&self, roots: &[[u8; 32]]) -> Result<FilmHead, PipelineError> {
+        if self.header.codec != bud_codec::QRV {
+            return Err(FilmError::Cover.into());
+        }
+        let first = self.pass()?.next_segment()?;
+        let (_, symbols, _) = first.ok_or(PipelineError::SegmentMissing(0))?;
+        let leaves = super::custody::symbol_leaves(&symbols);
+        symbols
+            .first()
+            .and_then(|s| FilmHead::of(&s.data, &leaves, roots))
+            .ok_or(PipelineError::SegmentMissing(0))
+    }
+
     /// The record to register, from the segment roots a whole
     /// [`Self::pass`] handed out.
     ///
@@ -873,7 +1032,10 @@ impl<'a> StreamUpload<'a> {
             symbols_per_segment: self.plan.full,
             segments_root: super::custody::segments_root(roots),
             reference: ReferenceFields {
-                sketch: self.sketch,
+                // No delta stands on a video: it is found by its traces.
+                sketch: self.marks.sketch.filter(|_| self.codec != bud_codec::QRV),
+                name: self.marks.name,
+                map: self.sources,
                 ..ReferenceFields::default()
             },
             class: self.plan.class,
@@ -1031,6 +1193,80 @@ where
     view.finish(out)
 }
 
+/// [`view_stream`] of an object that may be a QR video: what reached `out`
+/// is then the video, still to be played.
+///
+/// # Errors
+///
+/// As [`view_stream`].
+pub fn view_stream_or_film<F>(
+    record: &ObjectRecord,
+    key: Option<&ContentKey>,
+    out: &mut dyn Write,
+    mut fetch: F,
+) -> Result<Seen, PipelineError>
+where
+    F: FnMut(u64) -> Result<SegmentFetch, PipelineError>,
+{
+    let mut view = ObjectView::new(record, key)?;
+    while let Some(index) = view.wants() {
+        view.push(fetch(index)?, out)?;
+    }
+    view.finish_or_film(out)
+}
+
+/// What a view wrote.
+#[derive(Debug)]
+pub enum Seen {
+    /// The content, held to its id: so many bytes.
+    Content(u64),
+    /// A QR video (codec 29). The bytes are the object's; the content is
+    /// not known before the machine has played them.
+    Film(HeldFilm),
+}
+
+/// A QR video read from its object: what its content must be.
+pub struct HeldFilm {
+    /// Bytes of the content.
+    pub content_len: u64,
+    digest: [u8; 32],
+    hasher: ContentHasher,
+}
+
+impl std::fmt::Debug for HeldFilm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldFilm")
+            .field("content_len", &self.content_len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HeldFilm {
+    /// Hold what the machine played to the object's content id.
+    ///
+    /// # Errors
+    ///
+    /// [`PipelineError::ContentMismatch`] for any other content, and the
+    /// reader's error.
+    pub fn accept(mut self, played: &mut dyn Read) -> Result<u64, PipelineError> {
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = played.read(&mut buf).map_err(|e| io_err(&e))?;
+            if n == 0 {
+                break;
+            }
+            self.hasher.update(buf.get(..n).unwrap_or_default());
+        }
+        buf.zeroize();
+        let id = self.hasher.finish().0;
+        if id.digest == self.digest && id.len == self.content_len {
+            Ok(id.len)
+        } else {
+            Err(PipelineError::ContentMismatch)
+        }
+    }
+}
+
 /// A view handed its segments from outside: a page asks the network for one
 /// while nothing of the view runs, then pushes it. [`view_stream`] is this
 /// view run to its end.
@@ -1111,6 +1347,15 @@ impl<'k> ObjectView<'k> {
     ///
     /// As [`view_stream`].
     pub fn finish(self, out: &mut dyn Write) -> Result<u64, PipelineError> {
+        content_of(self.finish_or_film(out)?)
+    }
+
+    /// [`Self::finish`] of an object that may be a QR video.
+    ///
+    /// # Errors
+    ///
+    /// As [`view_stream`].
+    pub fn finish_or_film(self, out: &mut dyn Write) -> Result<Seen, PipelineError> {
         if self
             .committer
             .finish()
@@ -1139,6 +1384,28 @@ pub fn view_object_reader(
     object: &mut dyn Read,
     out: &mut dyn Write,
 ) -> Result<u64, PipelineError> {
+    content_of(view_object_reader_or_film(record, key, object, out)?)
+}
+
+/// The length of a content that was written, never a video in its place.
+fn content_of(seen: Seen) -> Result<u64, PipelineError> {
+    match seen {
+        Seen::Content(len) => Ok(len),
+        Seen::Film(_) => Err(PipelineError::NeedsMachine),
+    }
+}
+
+/// [`view_object_reader`] of an object that may be a QR video.
+///
+/// # Errors
+///
+/// As [`view_object_reader`].
+pub fn view_object_reader_or_film(
+    record: &ObjectRecord,
+    key: Option<&ContentKey>,
+    object: &mut dyn Read,
+    out: &mut dyn Write,
+) -> Result<Seen, PipelineError> {
     let seg = Segmentation::new(record.object_len, &record.profile)
         .ok_or(PipelineError::Fountain(FountainError::InvalidProfile))?;
     let mut committer = SegmentStreamCommitter::new(record.object_len, &record.profile)
@@ -1502,6 +1769,8 @@ impl ContentSink {
         }
         match self.codec {
             CODEC_RAW => self.emit(out, bytes),
+            // The machine plays it from where it lands.
+            bud_codec::QRV => write_out(out, bytes),
             bud_codec::BLOCK_FRAME => {
                 while !bytes.is_empty() {
                     bytes = self.frame_step(bytes, out)?;
@@ -1593,9 +1862,12 @@ impl ContentSink {
         self.emit(out, &decoded)
     }
 
-    fn finish(mut self, out: &mut dyn Write) -> Result<ContentId, PipelineError> {
+    fn finish(mut self, out: &mut dyn Write) -> Result<Sunk, PipelineError> {
         if self.payload_seen != self.payload_len {
             return Err(PipelineError::ContentMismatch);
+        }
+        if self.codec == bud_codec::QRV {
+            return Ok(Sunk::Film(self.content_len, self.hasher));
         }
         match self.codec {
             CODEC_RAW => {}
@@ -1617,8 +1889,16 @@ impl ContentSink {
         if self.written != self.content_len {
             return Err(PipelineError::ContentMismatch);
         }
-        Ok(self.hasher.finish().0)
+        Ok(Sunk::Content(self.hasher.finish().0))
     }
+}
+
+/// What a payload came to.
+enum Sunk {
+    /// A content of this id.
+    Content(ContentId),
+    /// A QR video of a content so long, and what folds its id.
+    Film(u64, ContentHasher),
 }
 
 /// A sealed object's inner frame as it opens: its head, the payload, the
@@ -1849,17 +2129,21 @@ impl<'k> ObjectParser<'k> {
         fed
     }
 
-    fn finish(mut self, out: &mut dyn Write) -> Result<u64, PipelineError> {
+    fn finish(mut self, out: &mut dyn Write) -> Result<Seen, PipelineError> {
         let header = self.header.ok_or(PipelineError::ContentMismatch)?;
         if self.payload_seen != header.payload_len {
             return Err(PipelineError::CommitmentMismatch);
         }
         if let Some(sink) = self.public.take() {
-            let id = sink.finish(out)?;
-            if id != self.record_id {
-                return Err(PipelineError::ContentMismatch);
-            }
-            return Ok(id.len);
+            return match sink.finish(out)? {
+                Sunk::Content(id) if id == self.record_id => Ok(Seen::Content(id.len)),
+                Sunk::Content(_) => Err(PipelineError::ContentMismatch),
+                Sunk::Film(content_len, hasher) => Ok(Seen::Film(HeldFilm {
+                    content_len,
+                    digest: self.record_id.digest,
+                    hasher,
+                })),
+            };
         }
         let key = self
             .key
@@ -1878,11 +2162,19 @@ impl<'k> ObjectParser<'k> {
             return Err(malformed);
         }
         let sink = inner.sink.ok_or(malformed)?;
-        let id = sink.finish(out)?;
-        if id.digest != header.content_digest || id.len != inner.prefix_content_len {
-            return Err(PipelineError::Seal(SealBudError::ContentIdMismatch));
+        match sink.finish(out)? {
+            Sunk::Content(id)
+                if id.digest == header.content_digest && id.len == inner.prefix_content_len =>
+            {
+                Ok(Seen::Content(id.len))
+            }
+            Sunk::Content(_) => Err(PipelineError::Seal(SealBudError::ContentIdMismatch)),
+            Sunk::Film(content_len, hasher) => Ok(Seen::Film(HeldFilm {
+                content_len,
+                digest: header.content_digest,
+                hasher,
+            })),
         }
-        Ok(id.len)
     }
 }
 

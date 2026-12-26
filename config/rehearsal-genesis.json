@@ -167,6 +167,12 @@
       "retire_mode": "Handover",
       "max_dependents": 65536
     },
+    "refs": {
+      "max_refs": 16,
+      "read_budget_x": 4,
+      "read_budget_min": 67108864,
+      "chain_max_differences": 63
+    },
     "party": {
       "max_parties": 8,
       "max_records_per_account": 4096,
@@ -174,7 +180,8 @@
     },
     "epoch_secs": 10,
     "activation": {
-      "custody_rule_2": 0
+      "custody_rule_2": 0,
+      "qrv_rule_1": 0
     }
   }
 }

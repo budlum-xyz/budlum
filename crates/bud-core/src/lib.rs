@@ -29,6 +29,7 @@ pub mod content_ref;
 pub mod custody;
 pub mod embed;
 pub mod fees;
+pub mod film;
 pub mod fountain;
 pub mod frame;
 pub mod grants;

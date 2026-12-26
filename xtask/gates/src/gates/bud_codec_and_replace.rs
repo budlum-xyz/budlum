@@ -1,7 +1,7 @@
 //! Static gate: `bud-codec-and-replace` (6.6.2, 6.14).
 //!
 //! Verifies:
-//! 1. `crates/bud-codec/src/registry.rs` freezes the 29-slot A0 `REGISTER` table
+//! 1. `crates/bud-codec/src/registry.rs` freezes the 30-slot A0 `REGISTER` table
 //!    with `CodecState::{Open, Closed, Reserved}`.
 //! 2. `src/bud/replace.rs` enforces `MIN_REPLACE_ATTESTATIONS: usize = 3`
 //!    and `admit_object_replacement` slashing mismatched `ContentId` proposals.
@@ -23,8 +23,8 @@ fn production_text(src: &str) -> &str {
 pub fn run(root: &Path) -> Result<String, String> {
     let reg_src = fs::read_to_string(root.join("crates/bud-codec/src/registry.rs"))
         .map_err(|e| format!("missing crates/bud-codec/src/registry.rs: {e}"))?;
-    if !reg_src.contains("REGISTER: [CodecEntry; 29]") {
-        return Err("crates/bud-codec/src/registry.rs missing 29-entry REGISTER".to_owned());
+    if !reg_src.contains("REGISTER: [CodecEntry; 30]") {
+        return Err("crates/bud-codec/src/registry.rs missing 30-entry REGISTER".to_owned());
     }
 
     let replace_src = fs::read_to_string(root.join("src/bud/replace.rs"))
@@ -76,7 +76,7 @@ pub fn self_test() -> Result<String, String> {
 
     fs::write(
         dir.join("crates/bud-codec/src/registry.rs"),
-        "pub static REGISTER: [CodecEntry; 29] = [];",
+        "pub static REGISTER: [CodecEntry; 30] = [];",
     )
     .map_err(|e| e.to_string())?;
     let valid_replace = r"

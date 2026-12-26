@@ -526,6 +526,13 @@ pub struct StoragePlan {
     /// The chain's size and session limits, which a client codes and
     /// uploads within.
     pub limits: super::limits::BudLimits,
+    /// Whether public records carry their content's name and QR videos
+    /// register.
+    #[serde(default)]
+    pub named: bool,
+    /// What a QR video may lean on.
+    #[serde(default)]
+    pub refs: super::params::RefParams,
     /// The placement rule a record registered now must be coded for.
     pub placement_rule: u8,
     /// The durability class the plan prices.
@@ -767,6 +774,9 @@ pub enum RegistryError {
     BadRecord(&'static str),
     /// The record does not fit the placement rule (its committed space).
     BadPlacement(&'static str),
+    /// A QR video whose first symbol, content or sources are not its
+    /// record's.
+    BadFilm(super::film::FilmError),
     /// Fewer Full custodians than the fault base needs.
     NotEnoughHolders {
         /// Full custodians in the directory.
@@ -870,6 +880,7 @@ mod tickets;
 mod volumes;
 use book::BookPlaces;
 pub use book::{CustodyBook, MAX_ACK_EXCEPTIONS};
+mod films;
 pub use maps::{MapEntry, MapFees};
 pub use outer::OuterEntry;
 pub use tickets::{
@@ -1052,6 +1063,8 @@ struct LocalIndexes {
     awaiting_placement: BTreeMap<u64, BTreeSet<ObjectKey>>,
     /// Where the rows of the custody book are.
     places: BookPlaces,
+    /// Public objects by the name a QR video calls their content.
+    names: BTreeMap<super::film::FilmName, BTreeSet<ObjectKey>>,
 }
 
 impl PartialEq for LocalIndexes {
@@ -1076,6 +1089,24 @@ impl LocalIndexes {
             .saturating_add(u128::from(fee.decentralization_physical_bytes));
     }
 
+    fn name(&mut self, key: ObjectKey, entry: &ObjectEntry) {
+        if let Some(name) = entry.record.reference.name {
+            self.names.entry(name).or_default().insert(key);
+        }
+    }
+
+    fn unname(&mut self, key: &ObjectKey, entry: &ObjectEntry) {
+        let Some(name) = entry.record.reference.name else {
+            return;
+        };
+        if let Some(keys) = self.names.get_mut(&name) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.names.remove(&name);
+            }
+        }
+    }
+
     fn uncount(&mut self, entry: &ObjectEntry) {
         let fee = entry.endowment.fee_record;
         self.stored_object_bytes = self
@@ -1096,6 +1127,7 @@ impl LocalIndexes {
         let mut local = Self::default();
         for (key, entry) in objects {
             local.count(entry);
+            local.name(*key, entry);
             local
                 .expiry
                 .entry(entry.expires_at)
@@ -1380,6 +1412,28 @@ fn check_reference_fields(record: &ObjectRecord) -> Result<(), RegistryError> {
     if refs.base == Some(record.commitment) {
         return Err(RegistryError::BadBase("an object is not its own base"));
     }
+    // The name is what a cover calls public content by: a derivative or a
+    // map is no source, and a sealed content's name says what it is.
+    if refs.name.is_some()
+        && (record.content_id.kind == ContentIdKind::Sealed
+            || refs.base.is_some()
+            || record.codec == bud_codec::REFERENCE_MAP)
+    {
+        return Err(RegistryError::BadBase("only public content has a name"));
+    }
+    // A video is found by its traces, never by a sketch: no delta stands on
+    // it. What it leans on is in the map field.
+    if record.codec == bud_codec::QRV {
+        if record.content_id.kind == ContentIdKind::Sealed
+            || refs.sketch.is_some()
+            || refs.name.is_none()
+        {
+            return Err(RegistryError::BadBase(
+                "a public QR video has a name and no sketch",
+            ));
+        }
+        return Ok(());
+    }
     // A map names its bases through its own field and nothing else; codec
     // 28 is a map's public codec and only a map's.
     let map_codec = record.codec == bud_codec::REFERENCE_MAP;
@@ -1436,6 +1490,9 @@ fn check_record(
         return Err(RegistryError::BadRecord("zero segments root"));
     }
     check_reference_fields(record)?;
+    if record.reference.name.is_some() && !params.qrv_rule_1_at(epoch) {
+        return Err(RegistryError::BadRecord("names open with qrv_rule_1"));
+    }
     if record.spaces().widest() > super::pipeline::MAX_SYMBOLS_PER_SEGMENT {
         return Err(RegistryError::BadPlacement(
             "symbols_per_segment above the protocol ceiling",
@@ -1603,6 +1660,7 @@ impl BudRegistry {
     fn insert_object(&mut self, key: ObjectKey, entry: ObjectEntry) {
         self.take_object(&key);
         self.local.count(&entry);
+        self.local.name(key, &entry);
         self.local
             .expiry
             .entry(entry.expires_at)
@@ -1632,6 +1690,7 @@ impl BudRegistry {
         self.close_stream(key);
         let entry = self.objects.remove(key)?;
         self.local.uncount(&entry);
+        self.local.unname(key, &entry);
         self.forget_object(key, &entry);
         Some(entry)
     }
@@ -2155,6 +2214,11 @@ impl BudRegistry {
         {
             return Err(RegistryError::CodecNotOpen(record.codec));
         }
+        if record.codec == bud_codec::QRV {
+            return Err(RegistryError::BadRecord(
+                "a QR video registers through RegisterFilm",
+            ));
+        }
         check_record(&record, &self.params, epoch)?;
         if record.reference.map.is_some() {
             return Err(RegistryError::BadBase(
@@ -2306,6 +2370,10 @@ impl BudRegistry {
         }
         if self.maps.contains_key(base) {
             return Err(RegistryError::BadBase("a map is not a delta base"));
+        }
+        // A delta copies byte ranges, and a node may have to check it.
+        if entry.record.codec == bud_codec::QRV {
+            return Err(RegistryError::BadBase("a QR video is not a delta base"));
         }
         if self.shelf.volumes.contains_key(base) {
             return Err(RegistryError::BadBase("a volume is not a base"));
@@ -2480,7 +2548,7 @@ impl BudRegistry {
         for base in self.bases_of(&target_key) {
             // A base that is a map is renewed on its own, from the inside
             // out: it must already outlive the renewed map.
-            if self.maps.contains_key(&base) {
+            if self.is_map(&base) {
                 if self
                     .objects
                     .get(&base)
@@ -2488,12 +2556,11 @@ impl BudRegistry {
                 {
                     return Err(RegistryError::BadBase("a map base ends before the map"));
                 }
-                continue;
             }
-            total = total
-                .checked_add(self.base_extension_fee(&base, new_expires)?)
-                .ok_or(RegistryError::FeeOverflow)?;
         }
+        total = total
+            .checked_add(self.extensions_fee(&self.bases_of(&target_key), new_expires)?)
+            .ok_or(RegistryError::FeeOverflow)?;
         if let Some(outer) = self.outer(&target_key) {
             total = total
                 .checked_add(self.base_extension_fee(&outer.object, new_expires)?)
@@ -2618,6 +2685,8 @@ impl BudRegistry {
             reference_share_ppm: self.params.fees.reference_share_ppm,
             epoch_secs: self.params.epoch_secs,
             limits: self.params.limits,
+            named: space.named,
+            refs: self.params.refs,
             placement_rule: space.rule,
             class,
             placement: self.params.placement,
@@ -4686,8 +4755,9 @@ impl BudRegistry {
             .or_default()
             .insert(target_key);
         // A base outlives what stands on it: a renewed derivative extends
-        // each of its bases to its own new end.
-        for base in self.bases_of(&target_key) {
+        // each of its bases, and what videos among them lean on, to its own
+        // new end.
+        for base in self.ending_before(&self.bases_of(&target_key), new_expires) {
             self.bond_base_lifetime(&base, new_expires);
         }
         if let Some(parity) = self.outer(&target_key).map(|o| o.object) {

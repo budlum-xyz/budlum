@@ -308,6 +308,24 @@ pub enum BudTx {
         #[serde(default)]
         ticket: Option<[u8; 32]>,
     },
+    /// Register a QR video (codec 29): a public content as its differences
+    /// from what `sources` hold. The record binds the sources, `head` shows
+    /// the object's first symbol, and the names in its cover must be those
+    /// of the sources. Signed by the uploader, who pays the storage, the
+    /// sources' life up to the video's end and their share of its fee.
+    RegisterFilm {
+        /// The video's object record.
+        record: ObjectRecord,
+        /// The public objects it leans on, strictly ascending; none for a
+        /// video that stands alone.
+        sources: Vec<ObjectKey>,
+        /// The first symbol with its paths to the record.
+        head: super::film::FilmHead,
+        /// Paid lifetime in epochs.
+        lifetime_epochs: u64,
+        /// The most the signer pays for storage, in atoms.
+        max_fee: Option<u64>,
+    },
     /// Register the parity object of the signer's object `outer_of`
     /// ([`super::outer`]): its class, owner and end are the data object's,
     /// it is renewed and removed with it, and no other transaction names
@@ -896,6 +914,15 @@ pub(crate) fn apply_with_validators_and_nft_owner(
             ..
         } => registry
             .register_map(signer, record, &bases, &parts, epoch, lifetime_epochs)
+            .map(Applied::Registered),
+        BudTx::RegisterFilm {
+            record,
+            sources,
+            head,
+            lifetime_epochs,
+            ..
+        } => registry
+            .register_film(signer, record, &sources, &head, epoch, lifetime_epochs)
             .map(Applied::Registered),
         BudTx::RegisterOuter {
             record,

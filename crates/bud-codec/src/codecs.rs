@@ -933,6 +933,7 @@ pub fn encode_codec(codec: CodecId, content: &[u8]) -> Result<Vec<u8>, CodecErro
         DERIVATION | VERSION_DELTA | SHARED_DICTIONARY | crate::map::REFERENCE_MAP => {
             Err(CodecError::NeedsBase(codec))
         }
+        crate::QRV => Err(CodecError::NeedsMachine),
         other => Err(CodecError::Unknown(other)),
     }
 }
@@ -982,6 +983,7 @@ pub fn decode_codec(
         DERIVATION | VERSION_DELTA | SHARED_DICTIONARY | crate::map::REFERENCE_MAP => {
             Err(CodecError::NeedsBase(codec))
         }
+        crate::QRV => Err(CodecError::NeedsMachine),
         other => Err(CodecError::Unknown(other)),
     }
 }

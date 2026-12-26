@@ -277,11 +277,16 @@ pub struct ReferenceFields {
     /// The uploader keeps the content from serving as a base.
     #[serde(default)]
     pub no_base: bool,
-    /// The bases a reference map (codec 28) copies from, bound by their
-    /// root: the signed encoding carries the root and the count, the
-    /// transaction the list.
+    /// The bases a reference map (codec 28) copies from, or the sources a
+    /// QR video (codec 29) was laid down on, bound by their root: the
+    /// signed encoding carries the root and the count, the transaction the
+    /// list.
     #[serde(default)]
     pub map: Option<MapRef>,
+    /// What the content is called in the covers of the videos that lean on
+    /// it ([`super::film`]): public content only, from `qrv_rule_1` on.
+    #[serde(default)]
+    pub name: Option<super::film::FilmName>,
 }
 
 /// The bases of a reference map, as its record binds them.
@@ -324,8 +329,9 @@ impl ReferenceFields {
         *self == Self::default()
     }
 
-    /// One flags byte (bit0 base, bit1 sketch, bit2 `no_base`, bit3 map),
-    /// then the base, the sketch and the map's root and count when present:
+    /// One flags byte (bit0 base, bit1 sketch, bit2 `no_base`, bit3 map,
+    /// bit4 name), then the base, the sketch, the map's root and count and
+    /// the name when present:
     /// what a signed transaction and the record digest carry.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -342,6 +348,9 @@ impl ReferenceFields {
         if self.map.is_some() {
             flags |= 8;
         }
+        if self.name.is_some() {
+            flags |= 16;
+        }
         let mut out = vec![flags];
         if let Some(base) = &self.base {
             out.extend_from_slice(base);
@@ -352,6 +361,9 @@ impl ReferenceFields {
         if let Some(map) = &self.map {
             out.extend_from_slice(&map.bases_root);
             out.extend_from_slice(&map.base_count.to_le_bytes());
+        }
+        if let Some(name) = &self.name {
+            out.extend_from_slice(name);
         }
         out
     }
@@ -563,6 +575,7 @@ mod tests {
             sketch: Some(Sketch([5; 24])),
             no_base: true,
             map: None,
+            name: None,
         };
         assert_eq!(full.encode().len(), 1 + 32 + 24);
         assert_eq!(full.encode()[0], 7);
@@ -575,6 +588,11 @@ mod tests {
         };
         assert_eq!(map.encode().len(), 1 + 32 + 2);
         assert_eq!(map.encode()[0], 8);
+        let named = ReferenceFields {
+            name: Some([6; 8]),
+            ..ReferenceFields::default()
+        };
+        assert_eq!(named.encode(), [vec![16u8], vec![6; 8]].concat());
         assert_ne!(
             map_bases_root(&[[1; 32], [2; 32]]),
             map_bases_root(&[[2; 32], [1; 32]]),

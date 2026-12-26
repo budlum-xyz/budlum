@@ -220,6 +220,17 @@ pub fn admit_object_replacement(
     {
         return Err(ReplaceError::CodecNotOpen(new_record.codec));
     }
+    // A QR video leans on other objects, and only a committee of machines
+    // can say that it plays.
+    if new_record.codec == bud_codec::QRV {
+        return Err(ReplaceError::CodecNotOpen(new_record.codec));
+    }
+    if old_record.reference.name.is_some() && new_record.reference.name != old_record.reference.name
+    {
+        return Err(ReplaceError::InvalidReplacementRecord(
+            "the same content keeps its name",
+        ));
+    }
 
     if new_record.content_id != old_record.content_id {
         return Err(ReplaceError::ContentIdMismatch {

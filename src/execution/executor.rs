@@ -4543,6 +4543,33 @@ impl Executor {
                     }
                     // The ticket's atoms are locked in its own account.
                     BudTx::OpenUploadTicket { terms, .. } => terms.max_fee,
+                    // A QR video pays its storage, the life of what it
+                    // leans on up to its own end, and its sources' share.
+                    BudTx::RegisterFilm {
+                        record,
+                        sources,
+                        head,
+                        lifetime_epochs,
+                        ..
+                    } => {
+                        let refuse =
+                            |e| BudlumError::validation("bud_refused", format!("{e:?}"));
+                        let fees = state
+                            .bud
+                            .film_fees(
+                                tx.from.as_bytes(),
+                                (record, sources, head),
+                                *lifetime_epochs,
+                            )
+                            .map_err(refuse)?;
+                        if public_network && fees != crate::bud::registry::MapFees::default() {
+                            state
+                                .bud
+                                .check_public_registration(record, *lifetime_epochs)
+                                .map_err(refuse)?;
+                        }
+                        fees.total().map_err(refuse)?
+                    }
                     // A map pays its storage, the extension of its bases
                     // to its end and, when public, the reference share into
                     // the foreign bases' endowments; a map already standing
@@ -4726,6 +4753,9 @@ impl Executor {
                 | BudTx::RegisterOuter {
                     max_fee: Some(max), ..
                 }
+                | BudTx::RegisterFilm {
+                    max_fee: Some(max), ..
+                }
                 | BudTx::RenewObject {
                     max_fee: Some(max), ..
                 } = storage_tx.as_ref()
@@ -4833,6 +4863,7 @@ impl Executor {
                     | BudTx::RegisterMap { record, .. }
                     | BudTx::RegisterVolume { record, .. }
                     | BudTx::CompactVolume { record, .. }
+                    | BudTx::RegisterFilm { record, .. }
                     | BudTx::RegisterOuter { record, .. } => {
                         // Content bound to a Pollen asset is sold, so it must
                         // never enter the public class where anyone holding
