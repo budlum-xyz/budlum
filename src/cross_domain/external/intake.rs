@@ -3343,6 +3343,8 @@ impl IntakeState {
             bond_atoms,
             poster,
         )?;
+        self.quorum.forget(&key);
+        self.pending_fork_schedules.remove(&key);
         self.entries.insert(
             key,
             IntakeEntry {

@@ -562,6 +562,13 @@ impl QuorumRounds {
         });
     }
 
+    /// Forget the rule and the rounds of a domain registered anew: the seats
+    /// and the answers were those of provers that are gone.
+    pub(super) fn forget(&mut self, domain: &DomainKey) {
+        self.policies.remove(domain);
+        self.rounds.retain(|key, _| key.domain != *domain);
+    }
+
     /// Forget the agreement at `height`: what it agreed on was withdrawn from
     /// the book, and the height is open to the claim that is true.
     pub(crate) fn reopen(&mut self, domain: &DomainKey, height: u64) {

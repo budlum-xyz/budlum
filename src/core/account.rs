@@ -4500,6 +4500,7 @@ impl AccountState {
         tracing::info!("Epoch advanced to {}", self.epoch_index);
 
         self.process_unbonding();
+        crate::cross_domain::external::external_tx::release_retired_bonds(self);
 
         // Validator directory changes requested an epoch ago take effect here.
         self.activate_validator_changes(chain_id);

@@ -600,6 +600,37 @@ fn withdraw(
 
 /// The pairing implementation a spec needs, or none for a spec that needs
 /// no curve arithmetic.
+/// Pays the bonds of retired domains out once their window has passed. No
+/// transaction is asked for: the name of the chain is free again only when no
+/// bond is left on it, and a prover that never came for its bond would hold it.
+pub(crate) fn release_retired_bonds(state: &mut AccountState) {
+    let window = state.registry.params().unbonding_epochs;
+    let intake = &state.settlement.external_intake;
+    let due: Vec<(DomainKey, Address, u128)> = intake
+        .registry
+        .matured_retired_bonds(state.epoch_index, window)
+        .into_iter()
+        .filter(|(domain, prover, _)| !intake.awaits_decision(domain, prover))
+        .collect();
+    for (domain, prover, atoms) in due {
+        let paid = u64::try_from(atoms)
+            .map_err(|_| ExternalDomainTxError::BondTooLarge(atoms).to_string())
+            .and_then(|atoms| match atoms {
+                0 => Ok(()),
+                atoms => state.release_external_bond(&prover, atoms),
+            });
+        if let Err(reason) = paid {
+            tracing::error!(%prover, %reason, "the bond of a retired external domain stays");
+            continue;
+        }
+        let registry = &mut state.settlement.external_intake.registry;
+        if let Some(reg) = registry.domain_mut(&domain) {
+            reg.provers.remove(&prover);
+            reg.sync_record_bond_facts();
+        }
+    }
+}
+
 fn bls_for(spec: &AdapterSpec, ctx: &ExternalDomainTxContext) -> Option<Box<dyn BlsVerifier>> {
     matches!(spec, AdapterSpec::EthereumSync { .. }).then(ctx.bls)
 }
@@ -4670,5 +4701,448 @@ mod tests {
             .external_intake
             .certified_rollup_row(&key)
             .is_none());
+    }
+
+    /// The chain is the world's, not its first registrant's: retired and paid
+    /// out, its name is free. The offences judged before stay judged.
+    #[test]
+    fn a_retired_chain_is_registered_anew_once_its_bonds_are_out() {
+        let (mut state, key, poster) = registered();
+        let (idle, newcomer) = (addr(13), addr(14));
+        for who in [idle, newcomer] {
+            state.add_balance(&who, bond() * 2);
+        }
+        let bonding = ExternalDomainTx::BondProver {
+            domain: key,
+            bond_atoms: u128::from(bond()),
+        };
+        execute_external_domain_tx(&mut state, &ctx(idle), &bonding).expect("bonds");
+        let rule = ExternalDomainTx::SetQuorumPolicy {
+            domain: key,
+            policy: QuorumPolicy::strict(2, 2),
+        };
+        execute_external_domain_tx(&mut state, &ctx(poster), &rule).expect("a rule");
+        let total = held(&state, &[poster, idle, newcomer]);
+        let faulted = |state: &AccountState| {
+            let registry = &state.settlement.external_intake.registry;
+            let record = &registry.domain(&key).expect("domain").record;
+            let faults = record.history.iter();
+            faults.filter(|e| e.to == DomainState::Faulted).count()
+        };
+        state
+            .settlement
+            .external_intake
+            .registry
+            .mark_faulted(&key, "an offence")
+            .expect("fault");
+        let retire = ExternalDomainTx::Retire {
+            domain: key,
+            reason: "mine alone".into(),
+        };
+        execute_external_domain_tx(&mut state, &ctx(poster), &retire).expect("retires");
+
+        let late = execute_external_domain_tx(&mut state, &ctx(newcomer), &bonding);
+        assert!(late.is_err(), "a bond there would only hold the name");
+
+        let again = ExternalDomainTx::Register(Box::new(request(newcomer)));
+        let window = state.registry.params().unbonding_epochs;
+        state.epoch_index += window - 1;
+        release_retired_bonds(&mut state);
+        assert_eq!(held(&state, &[poster, idle, newcomer]), total);
+        let taken = execute_external_domain_tx(&mut state, &ctx(newcomer), &again);
+        assert!(taken.is_err(), "bonds still answer for the old one");
+
+        // The idle prover never comes for its bond, and holds nobody up.
+        state.epoch_index += 1;
+        release_retired_bonds(&mut state);
+        assert!(state.external_bond_escrow.is_empty());
+        assert_eq!(state.get_balance(&idle), bond() * 2);
+        assert_eq!(held(&state, &[poster, idle, newcomer]), total);
+        execute_external_domain_tx(&mut state, &ctx(newcomer), &again).expect("the name is free");
+        assert_eq!(faulted(&state), 1, "what was judged stays judged");
+        let intake = &state.settlement.external_intake;
+        assert_eq!(intake.entries[&key].registrant, newcomer);
+        assert!(intake.quorum.policy_of(&key).is_none(), "the old rule");
+        let shown = ExternalDomainTx::SubmitEvidence(Box::new(evidence(newcomer, 128, [1; 32])));
+        execute_external_domain_tx(&mut state, &ctx(newcomer), &shown).expect("it serves");
+    }
+
+    /// A registrant cannot end a dispute, or an isolation, by leaving.
+    #[test]
+    fn a_stopped_chain_stays_stopped_when_it_is_retired() {
+        for (state_of_chain, serves) in [
+            (DomainState::Active, true),
+            (DomainState::Faulted, false),
+            (DomainState::QuantumIsolated, false),
+        ] {
+            let (mut state, key, poster) = registered();
+            let fact = with_a_bound_domain(&mut state, 91, &key);
+            let registry = &mut state.settlement.external_intake.registry;
+            registry.domain_mut(&key).expect("domain").record.state = state_of_chain;
+            let retire = ExternalDomainTx::Retire {
+                domain: key,
+                reason: "leaving".into(),
+            };
+            execute_external_domain_tx(&mut state, &ctx(poster), &retire).expect("retires");
+            let usable = state.settlement.usable_fact(&fact, 5).is_ok();
+            assert_eq!(usable, serves, "{state_of_chain:?}");
+        }
+    }
+
+    /// The sample a domain registered with is of the format its fork ended.
+    #[test]
+    fn a_domain_that_forked_comes_back_from_a_fault() {
+        use crate::cross_domain::external::intake::FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS as WINDOW;
+        let poster = addr(9);
+        let (mut state, key) = registered_for_forks(request(poster), 16, 20);
+        execute_external_domain_tx(&mut state, &ctx(poster), &fork(key, 500, 10)).expect("queued");
+        let mut height = 20 + WINDOW;
+        let intake = &mut state.settlement.external_intake;
+        intake.on_block_committed(height);
+        let versions = &intake.registry.domain(&key).expect("domain").versions;
+        assert_eq!(
+            versions.window(2).and_then(|w| w.sunset_height),
+            Some(510),
+            "the fork is in force"
+        );
+        intake
+            .registry
+            .mark_faulted(&key, "a dispute")
+            .expect("fault");
+        height += crate::cross_domain::external::intake_guard::BASE_COOLDOWN_BLOCKS;
+        intake.on_block_committed(height);
+        let readmit = ExternalDomainTx::Readmit {
+            domain: key,
+            reason: "the dispute is over".into(),
+        };
+        execute_external_domain_tx(&mut state, &ctx(poster), &readmit).expect("it comes back");
+    }
+
+    /// The people, domains and clock of one random history of the external
+    /// domain doors.
+    struct ExternalHistory {
+        state: AccountState,
+        people: Vec<Address>,
+        networks: Vec<&'static str>,
+        seed: u64,
+        /// The transactions accepted, by kind.
+        accepted: std::collections::BTreeMap<String, u32>,
+    }
+
+    impl ExternalHistory {
+        fn new(seed: u64) -> Self {
+            let mut state = AccountState::new();
+            let people: Vec<Address> = (1..=6).map(addr).collect();
+            for who in &people {
+                state.add_balance(who, bond() * 30);
+            }
+            let networks = vec!["testnet", "second", "third"];
+            for network in &networks {
+                let AdapterSpec::EthereumSync {
+                    committee: Some(committee),
+                    ..
+                } = spec()
+                else {
+                    panic!("the fixture spec pins a committee");
+                };
+                state
+                    .settlement
+                    .external_intake
+                    .pin_ethereum_committee(*network, committee);
+            }
+            Self {
+                state,
+                people,
+                networks,
+                seed,
+                accepted: std::collections::BTreeMap::new(),
+            }
+        }
+
+        fn draw(&mut self, below: u64) -> u64 {
+            self.seed = self.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % below
+        }
+
+        fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+            let n = self.draw(of.len() as u64);
+            of[usize::try_from(n).expect("small")]
+        }
+
+        fn shown(&mut self, network: &str, by: Address, height: u64) -> RawConsensusEvidence {
+            let root = [self.pick(&[0xaa, 0xaa, 0xaa, 0xbb, 0xcc]); 32];
+            Self::on_network(evidence(by, height, root), network)
+        }
+
+        /// The fixture spec for another network.
+        fn spec_of(network: &str) -> AdapterSpec {
+            let mut spec = spec();
+            if let AdapterSpec::EthereumSync { network: n, .. } = &mut spec {
+                *n = network.to_string();
+            }
+            spec
+        }
+
+        fn on_network(mut shown: RawConsensusEvidence, network: &str) -> RawConsensusEvidence {
+            shown.adapter = Self::spec_of(network).build(None, None).descriptor().id;
+            shown.network = network.to_string();
+            shown
+        }
+
+        fn key_of(network: &str) -> DomainKey {
+            let adapter = Self::spec_of(network).build(None, None).descriptor().id;
+            DomainKey::from_parts(&adapter, network)
+        }
+
+        fn registration(&mut self, network: &'static str, poster: Address) -> RegistrationRequest {
+            let mut request = request(poster);
+            request.spec = Self::spec_of(network);
+            request.golden = Self::on_network(request.golden, network);
+            request.versions = VersionPolicy::single(request.golden.adapter, 2, 16);
+            request.bond_atoms += u128::from(self.draw(3));
+            request
+        }
+
+        fn rollup(&mut self, parent: DomainKey) -> super::super::rollup_l1::RollupDomainSpec {
+            use crate::cross_domain::external::rollup_l1::{
+                RollupDaBinding, RollupDomainSpec, RollupProofModel,
+            };
+            RollupDomainSpec {
+                rollup_network: self.pick(&["r1", "r2"]).to_string(),
+                parent_domain: parent,
+                l1_rollup_contract: [0x31; 20],
+                expected_code_hash: None,
+                state_root_slot: [0x01; 32],
+                batch_height_slot: [0x02; 32],
+                proof_model: RollupProofModel::ValidityProof {
+                    verifier_program_commitment: [0x99; 32],
+                    program_commitment_slot: None,
+                },
+                da_binding: RollupDaBinding::ParentL1,
+            }
+        }
+
+        fn write(&mut self) -> (Address, ExternalDomainTx) {
+            let mut who = self.pick(&self.people.clone());
+            let network = self.pick(&self.networks.clone());
+            let domain = Self::key_of(network);
+            if self.draw(3) == 0 {
+                let entries = &self.state.settlement.external_intake.entries;
+                who = entries.get(&domain).map_or(who, |entry| entry.registrant);
+            }
+            // Heights a few apart, so that two people speak of the same one.
+            let height = 64 + 32 * self.draw(6);
+            let tx = match self.draw(44) {
+                0..=2 => ExternalDomainTx::Register(Box::new(self.registration(network, who))),
+                3..=12 => {
+                    ExternalDomainTx::SubmitEvidence(Box::new(self.shown(network, who, height)))
+                }
+                13..=17 => ExternalDomainTx::BondProver {
+                    domain,
+                    bond_atoms: u128::from(bond() - 1 + self.draw(4)),
+                },
+                18..=19 => ExternalDomainTx::Readmit {
+                    domain,
+                    reason: self.pick(&["the dispute is over", " "]).to_string(),
+                },
+                20 => fork(domain, 500 + self.draw(600), self.draw(20)),
+                21..=22 => {
+                    let seats = self.pick(&[1, 2, 3, 5]);
+                    ExternalDomainTx::SetQuorumPolicy {
+                        domain,
+                        policy: QuorumPolicy::strict(seats / 2 + 1, seats),
+                    }
+                }
+                23..=25 => ExternalDomainTx::ChallengeContradiction(Box::new(
+                    self.shown(network, who, height),
+                )),
+                26 => {
+                    ExternalDomainTx::ChallengeAncestry(Box::new(self.shown(network, who, height)))
+                }
+                27..=29 => ExternalDomainTx::Unbond { domain },
+                30..=33 => ExternalDomainTx::Withdraw { domain },
+                34 if self.draw(3) == 0 => ExternalDomainTx::Retire {
+                    domain,
+                    reason: "done".to_string(),
+                },
+                34 | 35 => {
+                    let height = 500 + 32 * self.draw(40);
+                    let refuting_evidence = self.shown(network, who, height);
+                    ExternalDomainTx::ChallengeScheduledFork(Box::new(ScheduledForkChallenge {
+                        domain,
+                        refuting_evidence,
+                        challenger: who,
+                    }))
+                }
+                36..=37 => ExternalDomainTx::RegisterRollup(Box::new(
+                    crate::cross_domain::external::rollup_l1::RollupRegistrationRequest {
+                        spec: self.rollup(domain),
+                        economics: IntakeState::conservative_economics(1_000_000),
+                        bond_atoms: u128::from(bond() + self.draw(3)),
+                        poster: who,
+                    },
+                )),
+                38..=39 => ExternalDomainTx::RetireRollup {
+                    domain: self.rollup(domain).domain_key(),
+                },
+                40..=41 => fork(domain, 500 + self.draw(600), self.draw(20)),
+                _ => ExternalDomainTx::Readmit {
+                    domain,
+                    reason: "again".to_string(),
+                },
+            };
+            (who, tx)
+        }
+
+        fn apply(&mut self, who: Address, tx: &ExternalDomainTx) -> bool {
+            let before = self.state.clone();
+            let outcome = execute_external_domain_tx(&mut self.state, &ctx(who), tx);
+            if let Err(refused) = &outcome {
+                let (now, then) = (&self.state, &before);
+                assert_eq!(
+                    now.settlement.external_intake, then.settlement.external_intake,
+                    "refused ({refused}) and still written: {tx:?}"
+                );
+                assert_eq!(now.settlement.root(), then.settlement.root());
+                assert_eq!(now.external_bond_escrow, then.external_bond_escrow);
+                assert_eq!(now.burned_total, then.burned_total);
+                for who in &self.people {
+                    assert_eq!(now.get_balance(who), then.get_balance(who));
+                }
+                return false;
+            }
+            let debug = format!("{tx:?}");
+            let mut kind = debug.split([' ', '(', '{']).next().unwrap_or_default();
+            if let ExternalDomainTx::Register(request) = tx {
+                let key = Self::key_of(request.spec.network());
+                if before.settlement.external_intake.entries.contains_key(&key) {
+                    kind = "RegisterAgain";
+                }
+            }
+            *self.accepted.entry(kind.to_string()).or_default() += 1;
+            true
+        }
+
+        /// What each person holds in escrow is what their bonds say.
+        fn check(&self, supply: u128) {
+            let state = &self.state;
+            assert_eq!(
+                state.total_bud_committed() + u128::from(state.burned_total),
+                supply
+            );
+            let intake = &state.settlement.external_intake;
+            for who in &self.people {
+                let bonded: u128 = intake
+                    .entries
+                    .keys()
+                    .filter_map(|key| intake.registry.domain(key)?.provers.get(who))
+                    .map(|bond| bond.live_atoms())
+                    .sum();
+                let posted: u128 = intake
+                    .rollup_domains
+                    .values()
+                    .filter(|entry| entry.poster == *who)
+                    .map(|entry| entry.bond_atoms)
+                    .sum();
+                let escrow = state.external_bond_escrow.get(who).copied().unwrap_or(0);
+                assert_eq!(u128::from(escrow), bonded + posted, "{who}");
+            }
+        }
+
+        /// Everybody leaves, and nothing stays behind.
+        fn close(&mut self, height: u64) {
+            let keys: Vec<DomainKey> = {
+                let intake = &self.state.settlement.external_intake;
+                intake.entries.keys().copied().collect()
+            };
+            let rollups: Vec<(DomainKey, Address)> = {
+                let intake = &self.state.settlement.external_intake;
+                let rows = intake.rollup_domains.iter();
+                rows.map(|(key, entry)| (*key, entry.poster)).collect()
+            };
+            for (domain, poster) in rollups {
+                assert!(self.apply(poster, &ExternalDomainTx::RetireRollup { domain }));
+            }
+            for domain in &keys {
+                let registrant = self.state.settlement.external_intake.entries[domain].registrant;
+                self.apply(
+                    registrant,
+                    &ExternalDomainTx::Retire {
+                        domain: *domain,
+                        reason: "closing".to_string(),
+                    },
+                );
+            }
+            self.state.epoch_index += self.state.registry.params().unbonding_epochs;
+            let intake = &mut self.state.settlement.external_intake;
+            intake.on_block_committed(
+                height + 2 * crate::cross_domain::external::ROUND_RETENTION_BLOCKS,
+            );
+            release_retired_bonds(&mut self.state);
+            assert!(
+                self.state.external_bond_escrow.is_empty(),
+                "a bond nobody can take out: {:?}",
+                self.state.external_bond_escrow
+            );
+        }
+    }
+
+    /// Bonds, exits, disputes, forks, readmissions and rollups in any order
+    /// keep every atom: the escrow is what the bonds say, a refusal writes
+    /// nothing, and once everybody left the escrow is empty.
+    #[test]
+    fn a_random_history_of_external_domains_keeps_every_bond() {
+        let steps: u64 = std::env::var("HISTORY_STEPS")
+            .ok()
+            .and_then(|steps| steps.parse().ok())
+            .unwrap_or(1_000);
+        let mut accepted = std::collections::BTreeMap::<String, u32>::new();
+        for seed in 1..=8 {
+            let mut history = ExternalHistory::new(seed);
+            let supply = history.state.total_bud_committed();
+            let mut height = 1;
+            for _ in 0..steps {
+                let (who, tx) = history.write();
+                history.apply(who, &tx);
+                if history.draw(3) == 0 {
+                    height += history.pick(&[1, 1, 1, 5, 20, 120]);
+                    let intake = &mut history.state.settlement.external_intake;
+                    intake.on_block_committed(height);
+                    history.state.epoch_index += history.pick(&[0, 1, 1, 60]);
+                    release_retired_bonds(&mut history.state);
+                }
+                history.check(supply);
+            }
+            history.close(height);
+            history.check(supply);
+            for (kind, n) in history.accepted {
+                *accepted.entry(kind).or_default() += n;
+            }
+        }
+        let kinds = [
+            "Register",
+            "RegisterAgain",
+            "SubmitEvidence",
+            "BondProver",
+            "Readmit",
+            "ScheduleFork",
+            "SetQuorumPolicy",
+            "ChallengeContradiction",
+            "Unbond",
+            "Withdraw",
+            "Retire",
+            "ChallengeScheduledFork",
+            "RegisterRollup",
+            "RetireRollup",
+        ];
+        for kind in kinds {
+            assert!(
+                accepted.contains_key(kind),
+                "no {kind} was accepted: {accepted:?}"
+            );
+        }
     }
 }

@@ -230,23 +230,17 @@ impl SettlementRegistries {
 
     /// Whether `domain` reads an external chain the intake took out of
     /// service: its provers dispute one height, or the quantum alarm isolated
-    /// it. It ends when the intake readmits the chain. A proven contradiction
+    /// it. It ends when the intake readmits the chain, or registers it anew
+    /// after its registrant retired it. A proven contradiction
     /// freezes the domain itself, and that ends by governance alone.
     fn external_chain_stopped(&self, domain: &crate::domain::ConsensusDomain) -> bool {
-        use crate::cross_domain::external::{
-            DomainKey, DomainState, EXTERNAL_DOMAIN_FINALITY_ADAPTER,
-        };
+        use crate::cross_domain::external::{DomainKey, EXTERNAL_DOMAIN_FINALITY_ADAPTER};
         domain.finality_adapter == EXTERNAL_DOMAIN_FINALITY_ADAPTER
             && self
                 .external_intake
                 .registry
                 .domain(&DomainKey(domain.config_hash))
-                .is_some_and(|chain| {
-                    matches!(
-                        chain.record.state,
-                        DomainState::Faulted | DomainState::QuantumIsolated
-                    )
-                })
+                .is_some_and(|chain| chain.record.is_stopped())
     }
 
     /// Whether hub height `height` is LDF-final: always on a chain whose

@@ -285,7 +285,15 @@ impl ExternalDomainRegistry {
             });
         }
         let domain = DomainKey::from_parts(&descriptor.id, network);
-        if self.domains.contains_key(&domain) {
+        // A retired domain whose last bond was paid out holds its name no
+        // longer. The name is the external chain's own: kept for ever, one
+        // account that registered a chain and retired it would have shut
+        // everybody else out of that chain, at the price of a wait.
+        let is_taken = self
+            .domains
+            .get(&domain)
+            .is_some_and(|reg| reg.record.state != DomainState::Retired || !reg.provers.is_empty());
+        if is_taken {
             return Err(RegistryError::AlreadyRegistered(hex(domain.as_bytes())));
         }
         Ok(domain)
@@ -339,6 +347,27 @@ impl ExternalDomainRegistry {
             bond_atoms,
         )?;
 
+        // What a retired registration of the chain leaves behind: its history,
+        // where the faults judged already are (a fault proof stays valid, and
+        // would freeze the new domain with an old offence), and the schemes it
+        // was seen to use. Its attestations go, since no bond answers for them.
+        let (mut history, crypto_facts, from) = match self.domains.remove(&domain) {
+            Some(retired) => (
+                retired.record.history,
+                retired.record.crypto_facts,
+                DomainState::Retired,
+            ),
+            None => (Vec::new(), CryptoFacts::new(), DomainState::Registered),
+        };
+        history.push(StateEvent {
+            at_height: self.height,
+            from,
+            to: DomainState::Admitted,
+            reason: format!(
+                "admitted with {} probes, bond {bond_atoms}",
+                admission.total()
+            ),
+        });
         let record = DomainRecord {
             domain,
             descriptor: descriptor.clone(),
@@ -352,16 +381,8 @@ impl ExternalDomainRegistry {
             last_accepted_height: None,
             last_verified_at: None,
             last_backing: None,
-            crypto_facts: CryptoFacts::new(),
-            history: vec![StateEvent {
-                at_height: self.height,
-                from: DomainState::Registered,
-                to: DomainState::Admitted,
-                reason: format!(
-                    "admitted with {} probes, bond {bond_atoms}",
-                    admission.total()
-                ),
-            }],
+            crypto_facts,
+            history,
         };
 
         let mut provers = BTreeMap::new();
@@ -478,15 +499,15 @@ impl ExternalDomainRegistry {
                 found: admission.adapter_version,
             });
         }
-        let version_live = reg
+        // The sample is the one the domain registered with. A fork ends its
+        // format for new evidence, and the adapter still has to verify it: asked
+        // for a format without an end, no domain came back once it had forked.
+        let version_known = reg
             .record
             .accepted_evidence_versions
             .contains(&admission.evidence_version)
-            && reg
-                .versions
-                .window(admission.evidence_version)
-                .is_some_and(|w| w.sunset_height.is_none());
-        if !version_live {
+            && reg.versions.window(admission.evidence_version).is_some();
+        if !version_known {
             return Err(RegistryError::AdmissionEvidenceVersionMismatch {
                 version: admission.evidence_version,
             });
@@ -859,6 +880,13 @@ impl ExternalDomainRegistry {
         let Some(reg) = self.domains.get_mut(domain) else {
             return Err(RegistryError::UnknownDomain(hex(domain.as_bytes())));
         };
+        // A retired domain has nothing to carry, and a bond posted on it would
+        // keep the name of its chain taken.
+        if reg.record.state == DomainState::Retired {
+            return Err(RegistryError::NotServing {
+                state: reg.record.state.as_str().to_string(),
+            });
+        }
         let required = reg.economics.required_bond_atoms();
         if bond_atoms < required {
             return Err(RegistryError::InsufficientBond {
@@ -971,10 +999,26 @@ impl ExternalDomainRegistry {
         Ok(freed)
     }
 
+    /// The bonds of retired domains whose window has passed at `epoch`.
+    pub(crate) fn matured_retired_bonds(
+        &self,
+        epoch: u64,
+        window_epochs: u64,
+    ) -> Vec<(DomainKey, Address, u128)> {
+        self.domains
+            .iter()
+            .filter(|(_, reg)| reg.record.state == DomainState::Retired)
+            .flat_map(|(key, reg)| reg.provers.values().map(move |bond| (*key, bond)))
+            .filter(|(_, bond)| bond.unbonding_matured(epoch, window_epochs))
+            .map(|(key, bond)| (key, bond.prover, bond.live_atoms()))
+            .collect()
+    }
+
     /// Retires a domain at its registrant's request, at `epoch`.
     ///
-    /// Terminal: the domain never serves again, and the transition is kept in
-    /// its history. Every bond that was not already leaving begins its exit
+    /// Terminal for this registration: it never serves again, and the
+    /// transition is kept in its history. Once every bond is paid out anybody
+    /// may register the chain anew. Every bond that was not already leaving begins its exit
     /// at `epoch`, so the registrant's bond (and every prover's) comes back
     /// only once the unbonding window after retirement has passed. A faulted
     /// or isolated domain retires too, and that is no way out of a dispute:
@@ -1424,7 +1468,7 @@ impl ExternalDomainRegistry {
 }
 
 impl DomainRegistration {
-    fn sync_record_bond_facts(&mut self) {
+    pub(super) fn sync_record_bond_facts(&mut self) {
         self.record.bond_atoms = self
             .provers
             .values()
