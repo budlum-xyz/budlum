@@ -120,6 +120,7 @@ jobs:
             --lockfile=crates/budl/Cargo.lock \
             --lockfile=crates/bud-camera/Cargo.lock \
             --lockfile=crates/bud-circle/Cargo.lock \
+            --lockfile=crates/bud-sync/Cargo.lock \
             --lockfile=crates/bud-call/Cargo.lock \
             --lockfile=crates/bud-party/Cargo.lock \
             --lockfile=crates/bud-codec/Cargo.lock \
@@ -167,6 +168,7 @@ jobs:
             --lockfile=crates/budl/Cargo.lock \
             --lockfile=crates/bud-camera/Cargo.lock \
             --lockfile=crates/bud-circle/Cargo.lock \
+            --lockfile=crates/bud-sync/Cargo.lock \
             --lockfile=crates/bud-call/Cargo.lock \
             --lockfile=crates/bud-party/Cargo.lock \
             --lockfile=crates/bud-codec/Cargo.lock \
