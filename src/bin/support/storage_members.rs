@@ -130,8 +130,11 @@ pub(crate) enum VolumeAction {
 }
 
 /// How a command names a member.
+///
+/// Convenience: the arguments of a member, which `src/bin/bud.rs` takes
+/// through `storage_members`.
 #[derive(clap::Args)]
-pub(crate) struct MemberArgs {
+pub struct MemberArgs {
     /// The content digest `put` printed.
     #[arg(long, conflicts_with_all = ["volume", "index", "file"], required_unless_present = "volume")]
     content: Option<String>,
@@ -664,7 +667,7 @@ fn mint(s: &mut Session, args: &MemberArgs) -> Result<(), String> {
 
 impl Session {
     /// What the chain keeps of a volume's members, and the volume's owner.
-    pub(super) fn member_set(&self, volume: &ObjectKey) -> Result<(MemberSet, [u8; 32]), String> {
+    fn member_set(&self, volume: &ObjectKey) -> Result<(MemberSet, [u8; 32]), String> {
         let answer = self.call(
             "bud_storageGetObject",
             json!({ "object": hex::encode(volume) }),
@@ -686,7 +689,7 @@ impl Session {
 
     /// The plan of a volume of `object_len` bytes and `members`, and its fee
     /// to the end of its thirty-day bucket.
-    pub(super) fn plan_volume(
+    fn plan_volume(
         &self,
         object_len: u64,
         members: u32,

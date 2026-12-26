@@ -14,9 +14,9 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits, Rgba, RgbaImage};
 use std::io::{self, Cursor};
 
 /// The originals of the last thirty days stay.
-pub const RECENT_DAYS: u64 = 30;
+const RECENT_DAYS: u64 = 30;
 /// The longest edge of a picture that stays.
-pub const PREVIEW: u32 = 1_024;
+const PREVIEW: u32 = 1_024;
 const MAX_PIXELS: u64 = 256_000_000;
 const MAX_ALLOC: u64 = 1 << 30;
 
@@ -65,6 +65,9 @@ pub trait Phone {
 }
 
 /// Why room could not be made.
+///
+/// Convenience: the refusal of what a room does; `crates/bud-sync/tests/room.rs`
+/// keeps one.
 #[derive(Debug, thiserror::Error)]
 pub enum RoomError {
     /// The circle.

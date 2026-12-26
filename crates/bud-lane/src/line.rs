@@ -80,6 +80,8 @@ impl Way {
 }
 
 /// Why bytes did not leave.
+///
+/// Convenience: the refusal of `Line`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LineError {
     /// No way reaches the other device now.
@@ -97,6 +99,9 @@ pub enum LineError {
 }
 
 /// A connection of one way. The line owns it.
+///
+/// WIRING: an app implements it over its radio, its local network and its
+/// relay.
 pub trait Carrier {
     /// Whether it reaches the other device now.
     fn reaches(&self) -> bool;
@@ -220,6 +225,8 @@ impl<C: Carrier> Default for Line<C> {
 }
 
 /// What left, and by which way.
+///
+/// Convenience: what a step of `Line` sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Left {
     /// The class.
@@ -246,6 +253,8 @@ impl<C: Carrier> Line<C> {
     }
 
     /// A measure of the way: `bytes` took `ms`.
+    ///
+    /// WIRING: a `Carrier` of an app reports what it measured.
     pub fn measured(&mut self, bytes: u64, ms: u64) {
         let now = bytes.saturating_mul(1_000) / ms.max(1);
         // Falls at once and rises slowly: a call must not wait for the line
@@ -273,6 +282,9 @@ impl<C: Carrier> Line<C> {
 
     /// Drops the pictures that wait: a call keeps its voice and its newest
     /// picture.
+    ///
+    /// WIRING: a call screen drops the pictures that wait when a newer one is
+    /// ready.
     pub fn drop_video(&mut self) -> usize {
         self.waiting
             .get_mut(Class::Video.place())
@@ -366,7 +378,7 @@ impl<C: Carrier> Line<C> {
                 .ok_or(LineError::Hour)?;
             if matches!(class, Class::File | Class::Backup) {
                 let spare = self.speed.spare().max(LEAST_SPEED / 8);
-                self.bulk_from = now.saturating_add(bytes.saturating_mul(1_000) / spare);
+                self.bulk_from = now.saturating_add(bytes.saturating_mul(1_000).div_ceil(spare));
             }
         }
         queue.pop_front();
@@ -396,6 +408,9 @@ impl<C: Carrier> Line<C> {
     /// # Errors
     ///
     /// [`LineError::Hour`] when the hour is closed already.
+    ///
+    /// WIRING: an app lists the last seconds of a call with it before it
+    /// closes the hour.
     pub fn end_hour(&mut self, hours: &mut Hours, hour: u32) -> Result<(), LineError> {
         self.end_seconds(hours, hour, u64::MAX)
     }
@@ -570,7 +585,17 @@ mod tests {
                     }
                     let text = std::fs::read_to_string(&path).unwrap();
                     read += 1;
+                    // The page of an app on this device is answered here, and
+                    // to this device alone.
+                    let local = path.ends_with("bud-app/src/http.rs")
+                        && text.contains("ip().is_loopback()")
+                        && text.contains("TcpListener::bind((\"127.0.0.1\", port))")
+                        && text.matches("TcpListener::bind").count() == 1
+                        && !text.contains("TcpStream::connect");
                     for door in doors {
+                        if local && door == "TcpStream" {
+                            continue;
+                        }
                         assert!(!text.contains(door), "{} uses {door}", path.display());
                     }
                 }

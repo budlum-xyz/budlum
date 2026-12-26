@@ -212,7 +212,52 @@ fn strip_cfg_test(src: &str) -> String {
 }
 
 /// Attribute openers that mark an item as compiled only under test.
-const TEST_ATTRS: &[&str] = &["#[cfg(test)]", "#[cfg(all(test))]", "#[cfg(all(test,"];
+///
+/// The `testing` feature is the test build of a library crate: only the
+/// `[dev-dependencies]` of another crate may turn it on, which
+/// [`testing_outside_tests`] holds them to.
+const TEST_ATTRS: &[&str] = &[
+    "#[cfg(test)]",
+    "#[cfg(all(test))]",
+    "#[cfg(all(test,",
+    "#[cfg(any(test, feature = \"testing\"))]",
+];
+
+/// The manifests that turn a `testing` feature on for a shipped build.
+fn testing_outside_tests(root: &Path, dir: &Path, found: &mut Vec<String>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+            .path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if path.is_dir() {
+            if !path.is_symlink() && !matches!(&*name, ".git" | "target" | "node_modules") {
+                testing_outside_tests(root, &path, found)?;
+            }
+            continue;
+        }
+        if name != "Cargo.toml" {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut section = "";
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                section = line;
+            }
+            let dependency = section.contains("dependencies") && !section.contains("dev-");
+            let default = section == "[features]" && line.starts_with("default");
+            if (dependency || default) && line.contains("\"testing\"") {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                found.push(format!("{}: {line}", rel.display()));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The earliest test-only attribute at or after `from`: its start and the
 /// offset just past the marker text.
@@ -1106,6 +1151,15 @@ pub fn run(root: &Path) -> Result<String, String> {
         ));
     }
 
+    let mut shipped = Vec::new();
+    testing_outside_tests(root, root, &mut shipped)?;
+    if !shipped.is_empty() {
+        return Err(format!(
+            "the `testing` feature belongs to [dev-dependencies]:\n  {}",
+            shipped.join("\n  ")
+        ));
+    }
+
     let baseline = read_baseline(root);
     // Unreached ambiguous items are the same finding as an idle item and ride
     // the same baseline. They are folded in here rather than reported
@@ -1916,6 +1970,21 @@ pub fn self_test() -> Result<String, String> {
     )? {
         let _ = fs::remove_dir_all(&tmp);
         return Err(String::from("canary: an idle pub fn was not detected"));
+    }
+
+    // The `testing` feature hides an item from this gate, so a shipped build
+    // may not have it.
+    if accepts_with(
+        &clean,
+        &tmp,
+        "testing_shipped",
+        &[(
+            "crates/one/Cargo.toml",
+            "[dependencies]\ntwo = { path = \"../two\", features = [\"testing\"] }\n",
+        )],
+    )? {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(String::from("canary: a shipped `testing` feature passed"));
     }
 
     // Idle types and constants count too, or a dead struct hides behind the

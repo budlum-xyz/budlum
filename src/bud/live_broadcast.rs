@@ -35,10 +35,10 @@ pub const WINDOW: usize = 8;
 pub const MAX_LIVE_STREAMS: usize = 16;
 
 /// The bytes of all slices a hub keeps.
-pub const MAX_HUB_BYTES: usize = 256 << 20;
+const MAX_HUB_BYTES: usize = 256 << 20;
 
 /// The viewers of one stream at one gateway, of each kind ([`Viewer`]).
-pub const MAX_LIVE_SUBSCRIBERS: usize = 1_024;
+const MAX_LIVE_SUBSCRIBERS: usize = 1_024;
 
 /// A viewer silent for this long has left.
 const VIEWER_IDLE: Duration = Duration::from_secs(30);
@@ -60,7 +60,7 @@ pub const MAX_LIVE_RESPONSE_BYTES: usize = MAX_BATCH_BYTES + 1_024;
 
 /// The door every live slice passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LiveGateway {
+struct LiveGateway {
     activation: LiveActivation,
 }
 
@@ -133,6 +133,9 @@ pub enum Viewer {
 }
 
 /// What follows the slice a viewer has.
+///
+/// Convenience: what a viewer is given, inside `LiveResponse`, which
+/// `src/network/live.rs` sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveBatch {
     /// The place of the first of `slices` in the stream.

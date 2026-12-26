@@ -67,6 +67,9 @@ pub const METHODS: &[&str] = &[
 ];
 
 /// Why a sealed question or answer was refused.
+///
+/// Convenience: the refusal of `ask` and `hear`, which
+/// `src/network/relayed_io.rs` and `crates/bud-home/src/ways.rs` call.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RelayedError {
     /// Longer than the largest size.

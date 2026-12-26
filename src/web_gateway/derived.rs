@@ -21,7 +21,7 @@ use std::time::Instant;
 pub const DERIVED_HEADER: &str = "BUD-Derived";
 
 /// The lengths the longest edge may have.
-pub const WIDTHS: [u32; 5] = [64, 128, 256, 512, 1_024];
+const WIDTHS: [u32; 5] = [64, 128, 256, 512, 1_024];
 
 /// The most pixels a picture may have to be decoded.
 pub const MAX_PIXELS: u64 = 64_000_000;
@@ -39,6 +39,9 @@ const QUALITY: u8 = 80;
 const DERIVED_TAG: &[u8] = b"bud/view/jpeg/v1";
 
 /// Why there is no thumbnail.
+///
+/// Convenience: the refusal of `thumbnail`, which `src/bin/budlum-gateway.rs`
+/// answers with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DerivedError {
     /// The content is no PNG, JPEG, GIF or WebP.

@@ -512,7 +512,7 @@ pub struct Head {
 }
 
 /// Whether a unit's first two bytes are those of a slice of the first layer.
-pub fn is_slice(head: [u8; 2]) -> bool {
+fn is_slice(head: [u8; 2]) -> bool {
     head[0] & 0x81 == 0 && matches!(head[0] >> 1, 0..=9 | 16..=21) && matches!(head[1], 1..=7)
 }
 
@@ -725,6 +725,8 @@ fn weights(r: &mut BitReader<'_>, refs: &[u32], chroma: bool) -> Res<()> {
 }
 
 /// The parameter sets of one film, and the record they came in.
+///
+/// Convenience: the parameter sets of a HEVC film, inside the crate.
 #[derive(Clone, Default)]
 pub struct Sets {
     pub sps: Vec<Sps>,
@@ -779,6 +781,8 @@ impl Sets {
 // --- decisions ----------------------------------------------------------------------
 
 /// How the film codes a decision.
+///
+/// Convenience: the bound of a slice walker, inside the crate.
 #[derive(Clone, Copy)]
 pub enum How {
     /// By one of its contexts.
@@ -788,6 +792,8 @@ pub enum How {
 }
 
 /// Where decisions come from, and where they go.
+///
+/// Convenience: the bound of a slice walker, inside the crate.
 pub trait Flow {
     /// Whether what stands around matters.
     const LEARNS: bool;
@@ -875,7 +881,7 @@ impl Learned {
 }
 
 /// Reads a film and writes it again: what is the same can be opened.
-pub struct Echo<'a> {
+struct Echo<'a> {
     pub from: CabacReader<'a, CONTEXTS>,
     pub to: CabacWriter<CONTEXTS>,
 }
@@ -2578,7 +2584,9 @@ const MOST_RECORDS: usize = 64;
 
 /// The parameter sets of a file: of its `hvcC` boxes; where it has none, of
 /// the same records without a name, or else those behind start codes.
-pub fn sets_of(file: &[u8]) -> Vec<Sets> {
+///
+/// Convenience: the parameter sets of a HEVC film, inside the crate.
+pub(crate) fn sets_of(file: &[u8]) -> Vec<Sets> {
     let mut all: Vec<Sets> = Vec::new();
     let mut add = |sets: Option<Sets>| {
         if let Some(s) = sets {

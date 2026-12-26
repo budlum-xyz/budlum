@@ -13,7 +13,7 @@ use bud_core::circle_book::{Fate, Files, Id};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The media type of a part of the index.
-pub const INDEX_KIND: &str = "application/vnd.budlum.index";
+const INDEX_KIND: &str = "application/vnd.budlum.index";
 /// A device joins its own parts when it has more than so many.
 const MOST_PARTS: usize = 8;
 const MAGIC: &[u8] = b"BSI1";

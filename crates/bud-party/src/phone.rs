@@ -281,6 +281,8 @@ impl Phone {
     /// # Errors
     ///
     /// [`PartyService::push_segment`].
+    ///
+    /// Convenience: `mobile/ffi/src/party.rs` calls it.
     pub fn call_push(&self, session: &[u8; 32], segment: &[u8]) -> Result<u64, String> {
         self.wait(self.service.push_segment(session, segment))?
     }
@@ -290,6 +292,8 @@ impl Phone {
     /// # Errors
     ///
     /// [`PartyService::next_segments`].
+    ///
+    /// Convenience: `mobile/ffi/src/party.rs` calls it.
     pub fn call_next(&self, session: &[u8; 32], max: u32) -> Result<Vec<PartyMessage>, String> {
         self.service.next_segments(session, max)
     }

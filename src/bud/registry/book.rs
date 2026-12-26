@@ -38,12 +38,18 @@ const ESCALATION_TRIES: u32 = 64;
 const RETURN_TRIES: u32 = 512;
 /// Segments whose audit was asked for and paid, waiting for the next epoch.
 const MAX_REQUESTS: usize = 4_096;
+/// Audits asked for in one epoch of one object: nobody fills the epoch over
+/// one object of their own.
+const MAX_REQUESTS_PER_OBJECT: usize = 64;
 /// The most objects an epoch acknowledgment may leave out.
 pub const MAX_ACK_EXCEPTIONS: usize = 1_024;
 
 const PPM: u64 = 1_000_000;
 
 /// An audit opened on a drawn segment.
+///
+/// Convenience: a row of the audits `sampled_audits_for` reads in
+/// `src/bud/registry.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SampledAudit {
     /// The object.
@@ -96,8 +102,10 @@ impl Score {
 }
 
 /// Where the sweep over the objects of lost holders stands.
+///
+/// Convenience: a field of the `book` of `src/bud/registry.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Sweep {
+pub(crate) struct Sweep {
     /// The last object visited; `None` at the start.
     pub after: Option<ObjectKey>,
     /// A holder was lost after the pass began, so another follows.
@@ -684,7 +692,12 @@ impl BudRegistry {
         if self.book.requests.contains(&(*key, segment)) {
             return Err(RegistryError::BadRecord("this audit is already asked for"));
         }
-        if self.book.requests.len() >= MAX_REQUESTS {
+        let of_object = self
+            .book
+            .requests
+            .range((*key, 0)..=(*key, u64::MAX))
+            .count();
+        if self.book.requests.len() >= MAX_REQUESTS || of_object >= MAX_REQUESTS_PER_OBJECT {
             return Err(RegistryError::BadRecord("the epoch takes no more requests"));
         }
         self.book.requests.insert((*key, segment));

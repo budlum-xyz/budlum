@@ -57,6 +57,9 @@ pub struct Did {
 }
 
 /// Why a run stopped. What it had done stays done, and the next run goes on.
+///
+/// Convenience: the refusal of a `folder` round, which
+/// `crates/bud-home/src/deeds.rs` runs.
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
     /// The circle.

@@ -39,7 +39,10 @@ const MORE_PLACES: usize = 4 * MAX_SCANS;
 pub(super) type Coefs = [i16; 64];
 
 /// One component of the frame.
-pub(super) struct Component {
+///
+/// Convenience: the type of a public field of `Photograph`, which
+/// `crates/bud-mix/src/photo.rs` reads.
+pub struct Component {
     id: u8,
     h: usize,
     v: usize,
@@ -726,7 +729,9 @@ impl Photograph {
 
 /// A file taken apart: every byte outside its scans' data, the places where
 /// their runs end, and the coefficients.
-pub(super) struct Apart {
+///
+/// Convenience: the parts `apart` returns and `pack` takes.
+pub struct Apart {
     pub(super) header: Header,
     pub(super) coefs: Vec<Vec<Coefs>>,
     head: Vec<u8>,

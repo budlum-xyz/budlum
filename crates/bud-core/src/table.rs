@@ -35,11 +35,11 @@ use std::collections::BTreeMap;
 /// Values from one checkpoint to the next.
 pub const WHOLE_EVERY: u64 = 64;
 /// The longest value read, a checkpoint included.
-pub const MAX_VALUE_BYTES: usize = 256 << 20;
+const MAX_VALUE_BYTES: usize = 256 << 20;
 /// The longest key.
 pub const MAX_KEY_BYTES: usize = 1_024;
 /// The most members one table is shared with.
-pub const MAX_MEMBERS: usize = 1_024;
+const MAX_MEMBERS: usize = 1_024;
 
 const MAGIC: &str = "BUD-COLLECTION-1";
 const COPY: &str = "BUD-COLLECTION-COPY-1";
@@ -49,6 +49,9 @@ const MEMBERS_TAG: &[u8] = b"bud/table/members/v1";
 const GRANT_INFO: &[u8] = b"bud/table/grant/v1";
 
 /// Why a value was refused.
+///
+/// Convenience: the refusal of `Table`, which
+/// `src/bin/support/storage_table.rs` drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableError {
     /// Not a value of this format, or one that is not in its canonical form.

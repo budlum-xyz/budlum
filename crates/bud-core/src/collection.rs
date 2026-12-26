@@ -312,7 +312,9 @@ pub struct Reader<'m> {
 
 /// Finds a member by the digest of its stored bytes: the bytes and the line
 /// of that member, or of the one its content was written again as.
-pub type Find<'f> = dyn FnMut(&ObjectKey) -> Result<(Vec<u8>, Kept), String> + 'f;
+///
+/// Convenience: what `content` takes from `src/bin/support/storage_cli.rs`.
+pub(crate) type Find<'f> = dyn FnMut(&ObjectKey) -> Result<(Vec<u8>, Kept), String> + 'f;
 
 impl<'m> Reader<'m> {
     /// A reader whose spools stand in `dir`, which the caller removes.

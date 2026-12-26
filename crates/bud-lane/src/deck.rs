@@ -2,8 +2,8 @@
 //!
 //! A ticket bought and spent in the same minute would show who bought it. So
 //! a deck holds at least [`LEAST`] of a kind, a ticket rests an epoch before
-//! it is used, which one is used is drawn, and every renewal goes at a
-//! moment of its own in the last thirty days of its volume.
+//! it is used, and which one is used is drawn. When a volume is renewed is
+//! drawn too, by `renewal_is_due` of `bud-circle`.
 
 use crate::owners::{OwnerError, Owners};
 use crate::Hash;
@@ -18,8 +18,6 @@ use serde::{Deserialize, Serialize};
 pub const LEAST: usize = 16;
 /// Epochs a ticket rests before it is used.
 pub const REST: u64 = 1;
-/// The last days of a volume's 90 its renewal is drawn from.
-pub const RENEWAL_DAYS: u64 = 30;
 
 /// Why a deck gave nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -390,15 +388,6 @@ fn point_of(
     ))
 }
 
-/// The epoch a volume that ends at `end` is renewed at: drawn once, from its
-/// last thirty days, so no two renewals of a wallet show each other.
-#[must_use]
-pub fn renewal_moment(end: u64, epochs_a_day: u64) -> u64 {
-    let span = RENEWAL_DAYS.saturating_mul(epochs_a_day).max(1);
-    // The last epoch is no moment: a late block would end the volume.
-    end.saturating_sub(1 + rand::rng().random_range(0..span))
-}
-
 /// How many tickets of each carrying kind last month's bytes ask for, with a
 /// fifth to spare.
 #[must_use]
@@ -483,16 +472,6 @@ mod tests {
         assert!(deck.renewal(volume, 1).is_some());
         assert!(deck.renewal(volume, 1).is_none(), "a ticket renews once");
         assert_eq!(deck.left(Ticket::S), LEAST - 1);
-    }
-
-    #[test]
-    fn renewals_of_one_day_go_on_different_ones() {
-        let moments: std::collections::BTreeSet<u64> =
-            (0..50).map(|_| renewal_moment(51_840, 576)).collect();
-        assert!(moments.len() > 25);
-        assert!(moments
-            .iter()
-            .all(|m| (51_840 - 30 * 576 - 1..51_840).contains(m)));
     }
 
     #[test]

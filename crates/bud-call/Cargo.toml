@@ -8,7 +8,7 @@ description = "B.U.D.: calls as live QR film, sealed device to device, and voice
 
 [dependencies]
 bud-core = { path = "../bud-core", default-features = false }
-opusic-sys = { version = "=0.7.9", optional = true, default-features = false, features = ["bundled"] }
+opusic-c = { version = "=1.6.1", optional = true }
 rand = "0.10.1"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2"
@@ -16,13 +16,13 @@ zeroize = "=1.9.2"
 
 [features]
 # The Opus encoder of a phone or a desktop; a browser has its own.
-opus = ["dep:opusic-sys"]
+opus = ["dep:opusic-c"]
 
 [dev-dependencies]
 serde_json = "1.0"
 
 [lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
 missing_docs = "deny"
 trivial_casts = "deny"
 trivial_numeric_casts = "deny"

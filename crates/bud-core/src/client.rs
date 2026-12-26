@@ -543,6 +543,8 @@ pub(crate) fn share_items(
 ///
 /// [`ClientError::ShareOutOfRange`] for a range past the segment's
 /// committed space.
+///
+/// Convenience: `src/bin/budlum-gateway.rs` cuts its test shares with it.
 pub fn cut_share(
     object: &ObjectKey,
     symbols: &[Symbol],

@@ -5,6 +5,9 @@
 //! sealed bytes and never sees the key. A link may ask for a passphrase and
 //! may name its last day; both are part of the key's making, so neither can
 //! be taken off the address.
+//!
+//! WIRING: library - `crates/bud-circle` writes links and `crates/bud-client`
+//! opens them in a page; a node only carries what is sealed.
 
 use crate::content_id::{ContentId, ContentKey};
 use crate::hash::hash_fields_bytes;
@@ -62,6 +65,9 @@ pub struct Given {
 }
 
 /// Why a link opens nothing.
+///
+/// Convenience: the refusal of a link, which `crates/bud-circle/src/link.rs`
+/// returns.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LinkError {
     /// Its last day is over.

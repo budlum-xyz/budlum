@@ -4,7 +4,7 @@ use std::io::{Cursor, Read};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// The most text one file gives the index.
-pub const MOST_TEXT: usize = 8 << 20;
+const MOST_TEXT: usize = 8 << 20;
 /// The most a part of an office file is opened to.
 const MOST_PART: u64 = 32 << 20;
 /// Pages of one PDF that are read.

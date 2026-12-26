@@ -17,6 +17,9 @@ const MAX_EVENTS: usize = 100_000;
 const MAX_DEPTH: usize = 64;
 
 /// Why no record was made.
+///
+/// Convenience: the refusal of `read` and `record`, which
+/// `crates/bud-home/src/deeds.rs` imports edits with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportRefusal {
     /// None of the three kinds.
@@ -60,6 +63,8 @@ pub struct List {
 }
 
 /// A time in seconds, as a fraction.
+///
+/// Convenience: the type of the times of an `Event`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Time {
     /// Over.

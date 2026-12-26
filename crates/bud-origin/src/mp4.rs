@@ -8,6 +8,9 @@
 use std::ops::Range;
 
 /// Why no file was made.
+///
+/// Convenience: the refusal of `read` and `join`, which
+/// `src/bin/support/storage_film.rs` calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mp4Refusal {
     /// Not an MP4 or MOV, or one with a broken table.
@@ -39,6 +42,9 @@ struct Sample {
 }
 
 /// One track.
+///
+/// Convenience: a track of a film, which `crates/bud-origin/src/import.rs`
+/// measures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
     /// Units a second.

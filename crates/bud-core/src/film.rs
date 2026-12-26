@@ -14,7 +14,7 @@
 use super::bof1::Header;
 use super::content_id::ContentIdKind;
 use super::custody::{symbol_leaf, verify_segment_root, verify_symbol_root_path, PathStep};
-use super::pipeline::{ObjectRecord, PreparedUpload};
+use super::pipeline::ObjectRecord;
 use super::reference::ReferenceFields;
 use super::segment::Segmentation;
 use serde::{Deserialize, Serialize};
@@ -305,14 +305,6 @@ impl FilmHead {
         })
     }
 
-    /// The head of an upload held in memory.
-    #[must_use]
-    pub fn of_upload(up: &PreparedUpload) -> Option<Self> {
-        let symbols = up.segments.first()?;
-        let leaves = super::custody::symbol_leaves(symbols);
-        Self::of(&symbols.first()?.data, &leaves, &up.segment_roots)
-    }
-
     /// The cover of the video `record` registers, once the symbol is proven
     /// to be the object's first and its header to be the record's.
     ///
@@ -355,7 +347,7 @@ impl FilmHead {
 ///
 /// [`FilmError::Content`] for a header of another content or codec, and
 /// [`FilmError::Cover`].
-pub fn cover_in(record: &ObjectRecord, first: &[u8]) -> Result<Cover, FilmError> {
+fn cover_in(record: &ObjectRecord, first: &[u8]) -> Result<Cover, FilmError> {
     let (header, used) = Header::decode_prefix(first).map_err(|_| FilmError::Content)?;
     let id = &record.content_id;
     if id.kind != ContentIdKind::Public

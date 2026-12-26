@@ -29,6 +29,9 @@ pub struct Channel {
 
 impl Channel {
     /// A close camera on a bright screen.
+    ///
+    /// Convenience: `tests/end_to_end/tests/receipt.rs` and
+    /// `crates/bud-camera/src/measure.rs` photograph through it.
     pub const GOOD: Self = Self {
         scale: 1.9,
         blur: 0.7,
@@ -40,6 +43,9 @@ impl Channel {
         halved: true,
     };
     /// An arm's length.
+    ///
+    /// Convenience: `tests/end_to_end/tests/receipt.rs` photographs through
+    /// it.
     pub const MIDDLE: Self = Self {
         scale: 1.5,
         blur: 1.0,
@@ -51,7 +57,7 @@ impl Channel {
         halved: true,
     };
     /// A dim room and an unsteady hand.
-    pub const POOR: Self = Self {
+    const POOR: Self = Self {
         scale: 1.2,
         blur: 1.5,
         noise: 8.0,

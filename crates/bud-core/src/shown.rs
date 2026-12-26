@@ -14,6 +14,9 @@ use crate::sealed_volume::{
 use serde::{Deserialize, Serialize};
 
 /// The step of a receipt that does not hold.
+///
+/// Convenience: the refusal of `verify`, which `src/bin/budlum-light.rs`
+/// calls.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ShownError {
     /// Bytes are missing.

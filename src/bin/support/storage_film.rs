@@ -873,9 +873,7 @@ impl LeftBehind {
 }
 
 /// The sketch of a file's content, in one pass.
-pub(super) fn sketch_of(
-    source: &FileSource,
-) -> Result<Option<budlum_core::bud::reference::Sketch>, String> {
+fn sketch_of(source: &FileSource) -> Result<Option<budlum_core::bud::reference::Sketch>, String> {
     let mut reader = source.reopen().map_err(|e| e.to_string())?;
     let mut builder = budlum_core::bud::reference::SketchBuilder::new();
     let mut buf = vec![0u8; 1 << 20];

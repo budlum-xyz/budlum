@@ -123,6 +123,9 @@ struct Moving {
 const LEAVES_PER_TX: usize = 1_024;
 
 /// A volume opened for reads.
+///
+/// Convenience: an open volume in the memory of `VolumeDesk`, which
+/// `src/bud/rpc.rs` keeps.
 #[derive(Debug)]
 pub struct Cached {
     key: ObjectKey,
@@ -132,6 +135,8 @@ pub struct Cached {
 }
 
 /// One coding or indexing job for the worker, off the chain actor.
+///
+/// Convenience: what `VolumeWork` hands to `src/network/volume_duty.rs`.
 #[derive(Debug)]
 pub enum VolumeJob {
     /// Close and code a volume.
@@ -244,6 +249,9 @@ pub struct MemberAnswer {
 }
 
 /// Why a member did not read.
+///
+/// Convenience: the refusal of `read_carried`, which
+/// `src/bin/support/storage_members.rs` calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberReadError {
     /// The answer does not hang together.
@@ -297,7 +305,10 @@ impl MemberAnswer {
     /// # Errors
     ///
     /// [`MemberReadError::Shape`].
-    pub fn source_esis(&self) -> Result<Range<u32>, MemberReadError> {
+    ///
+    /// Convenience: `src/tests/bud_volumes.rs` asks which symbols a member
+    /// needs.
+    pub(crate) fn source_esis(&self) -> Result<Range<u32>, MemberReadError> {
         let bytes = self.bytes()?;
         let size = u64::from(self.symbol_size);
         let esi = |v: u64| u32::try_from(v).map_err(|_| MemberReadError::Shape);
@@ -370,6 +381,7 @@ impl MemberAnswer {
     /// # Errors
     ///
     /// As [`Self::read`].
+    #[cfg(test)]
     pub fn read_from_object(
         &self,
         set: &MemberSet,
@@ -394,6 +406,8 @@ fn source_symbol(object: &[u8], esi: u32, size: u16) -> Option<Vec<u8>> {
 }
 
 /// A member taken in, for the uploader.
+///
+/// Convenience: what `take` returns; `src/bud/rpc.rs` answers with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberTaken {
     /// Its content digest: what finds it once its volume is registered.

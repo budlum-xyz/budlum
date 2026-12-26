@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Content bytes a gateway spools unless its operator says otherwise.
-pub const DEFAULT_SPOOL_MAX_BYTES: u64 = 64 << 30;
+const DEFAULT_SPOOL_MAX_BYTES: u64 = 64 << 30;
 
 /// What the operator of a gateway sets (`[gateway]`). None of it is
 /// consensus: a gateway that takes less is not wrong, only smaller.
@@ -365,6 +365,8 @@ pub fn sweep<'a>(
 }
 
 /// Where a coded object stands in its content.
+///
+/// Convenience: what a `SpoolJob` leaves, which `src/bud/rpc.rs` takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodedObject {
     /// The object.

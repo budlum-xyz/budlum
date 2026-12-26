@@ -16,10 +16,15 @@ use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
 
 /// What the system is told a packet may have.
+///
+/// WIRING: the size the phone app sets on the interface it opens for
+/// `Tunnel`.
 pub const MTU: usize = 1_280;
 const HEAD: usize = 40;
 
 /// Why a packet stayed where it was.
+///
+/// Convenience: the refusal of `Tunnel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TunnelError {
     /// No IPv6 packet, or one whose length is not its own.
@@ -62,6 +67,9 @@ fn ends(packet: &[u8]) -> Result<(Ipv6Addr, Ipv6Addr), TunnelError> {
 }
 
 /// This device's end of the tunnel.
+///
+/// WIRING: a phone app runs it between its system's tunnel interface and the
+/// packets of `crates/bud-call/src/tunnel.rs`; the command line opens none.
 pub struct Tunnel {
     me: Ipv6Addr,
     peers: BTreeMap<Ipv6Addr, u16>,

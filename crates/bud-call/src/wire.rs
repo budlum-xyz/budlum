@@ -12,7 +12,10 @@ pub const MAX_UNIT: usize = 2 << 20;
 /// The head of a unit.
 pub const HEAD: usize = 10;
 /// A sealed voice packet.
-pub const SEALED_VOICE: usize = VOICE + OVERHEAD;
+///
+/// Convenience: the length `crates/bud-call/src/listen.rs` reserves for
+/// voice.
+pub(crate) const SEALED_VOICE: usize = VOICE + OVERHEAD;
 const SEALED_VIDEO: usize = VIDEO + OVERHEAD;
 
 /// One voice packet, one picture, one report or one packet of a tunnel.
@@ -73,12 +76,6 @@ impl Unit {
             session: *session,
             packets,
         })
-    }
-
-    /// Whether it carries voice.
-    #[must_use]
-    pub fn is_voice(&self) -> bool {
-        self.packets.first().and_then(|p| p.first()) == Some(&0)
     }
 }
 

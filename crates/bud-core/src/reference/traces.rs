@@ -21,7 +21,7 @@ use bud_codec::jpeg::copy::Look;
 use std::collections::{BTreeMap, VecDeque};
 
 /// Traces one content keeps in the index.
-pub const KEPT: usize = 1_024;
+const KEPT: usize = 1_024;
 /// Traces one question sends.
 pub const ASKED: usize = 4_096;
 /// Looks one content leaves, and one question sends.
@@ -37,8 +37,11 @@ const MOST_LOOKS: usize = 1 << 14;
 const STRANGER: u32 = 320;
 
 /// The smallest `most` of `traces`, each once.
+///
+/// Convenience: the traces kept of a long content; the tests of
+/// `crates/bud-core/src/reference/traces.rs` call it too.
 #[must_use]
-pub fn smallest(mut traces: Vec<u64>, most: usize) -> Vec<u64> {
+pub(crate) fn smallest(mut traces: Vec<u64>, most: usize) -> Vec<u64> {
     traces.sort_unstable();
     traces.dedup();
     traces.truncate(most);

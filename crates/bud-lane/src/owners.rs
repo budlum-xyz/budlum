@@ -160,11 +160,6 @@ impl Owners {
         self.held.iter().map(|(n, held)| (*n, held))
     }
 
-    /// Forgets an owner that has nothing left to say.
-    pub fn drop_owner(&mut self, n: u64) {
-        self.held.remove(&n);
-    }
-
     /// Whom its ticket names.
     ///
     /// # Errors
@@ -253,8 +248,9 @@ impl Owners {
         let final_at = held.final_at.ok_or(OwnerError::Wait)?;
         let chain = self.chain_of(n, held);
         let at = final_at.checked_add(1).ok_or(OwnerError::Spent)?;
-        // The place is given twice when the first sending was lost.
-        if at < held.at {
+        // The place is given twice when the first sending was lost, and never
+        // once the network has something there.
+        if at < held.at || held.seen.is_some_and(|(seen, _)| at <= seen) {
             return Err(OwnerError::Wait);
         }
         if at >= chain.last() {

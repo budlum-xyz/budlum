@@ -15,7 +15,7 @@ pub const HEAD: usize = 8;
 const VERSION: u16 = 1;
 const KHZ: u16 = 48;
 /// The longest message: two hours.
-pub const MAX_PACKETS: usize = 120_000;
+const MAX_PACKETS: usize = 120_000;
 /// Samples the decoder drops at the start: what libopus and the browsers
 /// look ahead at 48 kHz.
 const PRE_SKIP: u16 = 312;
@@ -66,6 +66,8 @@ impl VoiceMessage {
 
     /// The same packets in an Ogg Opus file, for any player. `serial` names
     /// the stream in the file.
+    ///
+    /// WIRING: an app exports a voice message with it.
     #[must_use]
     pub fn to_ogg(&self, serial: u32) -> Vec<u8> {
         let mut head = b"OpusHead\x01\x01".to_vec();
@@ -144,6 +146,9 @@ pub enum Kept {
 }
 
 /// 16-bit samples as a WAV file, the form a music recording is kept in.
+///
+/// WIRING: an app writes a music recording with it before the machine takes
+/// it.
 #[must_use]
 pub fn wav(samples: &[i16], channels: u16, rate: u32) -> Vec<u8> {
     let data = u32::try_from(samples.len() * 2).unwrap_or(u32::MAX);
@@ -168,26 +173,19 @@ pub fn wav(samples: &[i16], channels: u16, rate: u32) -> Vec<u8> {
 pub use encoder::Encoder;
 
 #[cfg(feature = "opus")]
-#[allow(unsafe_code)]
 mod encoder {
     use super::{CallError, VOICE};
-    use core::ptr::NonNull;
+    use opusic_c::{Application, Bitrate, Channels, ErrorCode, SampleRate, Signal};
 
     /// Samples of one packet: 60 ms of one channel at 48 kHz.
     pub const SAMPLES: usize = 2_880;
 
     /// Opus at a constant 32 kb/s, one channel. Its own networks that make
     /// sound up are not in the build.
-    pub struct Encoder(NonNull<opusic_sys::OpusEncoder>);
+    pub struct Encoder(opusic_c::Encoder);
 
-    // SAFETY: the state is a plain block of memory that only its owner uses.
-    unsafe impl Send for Encoder {}
-
-    impl Drop for Encoder {
-        fn drop(&mut self) {
-            // SAFETY: created by `opus_encoder_create` and freed once.
-            unsafe { opusic_sys::opus_encoder_destroy(self.0.as_ptr()) }
-        }
+    const fn refused(error: ErrorCode) -> CallError {
+        CallError::Encoder(error as i32)
     }
 
     impl Encoder {
@@ -197,42 +195,16 @@ mod encoder {
         ///
         /// [`CallError::Encoder`] with the library's number.
         pub fn new() -> Result<Self, CallError> {
-            let mut error = 0;
-            // SAFETY: plain numbers, and a pointer to a local for the error.
-            let state = unsafe {
-                opusic_sys::opus_encoder_create(
-                    48_000,
-                    1,
-                    opusic_sys::OPUS_APPLICATION_VOIP,
-                    &raw mut error,
-                )
-            };
-            let state = NonNull::new(state)
-                .filter(|_| error == 0)
-                .ok_or(CallError::Encoder(error))?;
-            let mut encoder = Self(state);
-            for (request, value) in [
-                (opusic_sys::OPUS_SET_BITRATE_REQUEST, 32_000),
-                (opusic_sys::OPUS_SET_VBR_REQUEST, 0),
-                (opusic_sys::OPUS_SET_COMPLEXITY_REQUEST, 9),
-                (
-                    opusic_sys::OPUS_SET_SIGNAL_REQUEST,
-                    opusic_sys::OPUS_SIGNAL_VOICE,
-                ),
-            ] {
-                encoder.set(request, value)?;
-            }
-            Ok(encoder)
-        }
-
-        fn set(&mut self, request: i32, value: i32) -> Result<(), CallError> {
-            // SAFETY: each request takes one `i32`.
-            let answer = unsafe { opusic_sys::opus_encoder_ctl(self.0.as_ptr(), request, value) };
-            if answer == 0 {
-                Ok(())
-            } else {
-                Err(CallError::Encoder(answer))
-            }
+            let mut encoder =
+                opusic_c::Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip)
+                    .map_err(refused)?;
+            encoder
+                .set_bitrate(Bitrate::Value(32_000))
+                .and_then(|()| encoder.set_vbr(false))
+                .and_then(|()| encoder.set_complexity(9))
+                .and_then(|()| encoder.set_signal(Signal::Voice))
+                .map_err(refused)?;
+            Ok(Self(encoder))
         }
 
         /// The packet of 60 ms.
@@ -242,20 +214,12 @@ mod encoder {
         /// [`CallError::Encoder`], also for a packet of another length.
         pub fn packet(&mut self, samples: &[i16; SAMPLES]) -> Result<[u8; VOICE], CallError> {
             let mut out = [0; VOICE];
-            // SAFETY: both buffers have the lengths that are given.
-            let len = unsafe {
-                opusic_sys::opus_encode(
-                    self.0.as_ptr(),
-                    samples.as_ptr(),
-                    SAMPLES as i32,
-                    out.as_mut_ptr(),
-                    VOICE as i32,
-                )
-            };
-            if len == VOICE as i32 {
-                Ok(out)
-            } else {
-                Err(CallError::Encoder(len))
+            // The library takes the bits of each sample.
+            let bits = samples.map(i16::cast_unsigned);
+            match self.0.encode_to_slice(&bits, &mut out) {
+                Ok(VOICE) => Ok(out),
+                Ok(len) => Err(CallError::Encoder(i32::try_from(len).unwrap_or(i32::MAX))),
+                Err(error) => Err(refused(error)),
             }
         }
     }
@@ -337,7 +301,7 @@ mod tests {
         // One encoder, configured once; and never the browser's own recorder,
         // whose files begin anew each time.
         assert_eq!(page.matches("new AudioEncoder").count(), 1);
-        assert_eq!(page.matches(".configure(").count(), 1);
+        assert_eq!(page.matches("encoder.configure(").count(), 1);
         assert!(!page.contains("new MediaRecorder"));
         for fixed in ["48000", "60000", "32000", "constant"] {
             assert!(page.contains(fixed), "{fixed}");

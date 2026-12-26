@@ -58,7 +58,7 @@ pub const VOLUME_BLOCK_BYTES: usize = 64 * 1024;
 /// The most members one volume carries.
 pub const MAX_VOLUME_MEMBERS: u64 = 1 << 20;
 /// The longest member path: enough for [`MAX_VOLUME_MEMBERS`].
-pub const MAX_MEMBER_PATH: usize = 20;
+const MAX_MEMBER_PATH: usize = 20;
 /// The member is a sealed object.
 pub const MEMBER_SEALED: u8 = 1;
 /// Every flag a member may carry.
@@ -66,7 +66,7 @@ const MEMBER_FLAGS: u8 = MEMBER_SEALED;
 /// Room for the object header around a volume's content.
 pub const OBJECT_HEADER_ROOM: u64 = 128;
 /// Days one expiry bucket covers.
-pub const EXPIRY_BUCKET_DAYS: u64 = 30;
+const EXPIRY_BUCKET_DAYS: u64 = 30;
 
 const VARINT_COUNT: usize = 4;
 const VARINT_BYTES: usize = 5;
@@ -88,6 +88,8 @@ pub const fn bucket_end(expires_at: u64, epochs_per_day: u64) -> u64 {
 }
 
 /// What a table keeps of one member.
+///
+/// Convenience: a row of `OpenVolume`, which `src/bud/volume_desk.rs` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemberRow {
     /// Who may delete it.
@@ -245,6 +247,9 @@ impl Frontier {
 }
 
 /// The path of the leaf at `index`, and the root of `set` it leads to.
+///
+/// Convenience: re-exported by `src/bud/mod.rs` for clients that build a
+/// volume.
 #[must_use]
 pub fn member_path(leaves: &[[u8; 32]], index: usize) -> Option<Vec<PathStep>> {
     leaves.get(index)?;
@@ -302,6 +307,9 @@ pub fn verify_member(set: &MemberSet, proof: &MemberProof) -> bool {
 }
 
 /// Codes one block of a volume on its own.
+///
+/// Convenience: what `open_blocks` reads blocks with;
+/// `src/bud/volume_desk.rs` gives the coder.
 pub trait BlockCoder {
     /// The codec the volume names.
     fn codec(&self) -> CodecId;

@@ -8,9 +8,9 @@ use bud_core::call::{join_video, CallStream, VOICE};
 use std::collections::BTreeMap;
 
 /// The least and the most the buffer waits, milliseconds.
-pub const WAIT_MS: (u64, u64) = (80, 200);
+const WAIT_MS: (u64, u64) = (80, 200);
 /// How often a receiver reports.
-pub const REPORT_MS: u64 = 250;
+const REPORT_MS: u64 = 250;
 /// The milliseconds of one voice packet.
 pub const VOICE_MS: u64 = 60;
 /// Units one sender may have waiting: more than the buffer's time holds.

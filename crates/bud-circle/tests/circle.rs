@@ -459,6 +459,13 @@ fn eight_small_volumes_become_one_and_the_old_ones_expire() {
             .count(),
         1
     );
+    // Beside it only the record of the members: b has written nothing since.
+    let record: Vec<_> = renew
+        .iter()
+        .filter(|o| net.volumes[*o].standing.class == Class::S)
+        .copied()
+        .collect();
+    assert_eq!(record.len(), 1);
     for object in renew {
         let end = net.renew(&object).unwrap();
         a.renewed(&object, end);
@@ -469,11 +476,12 @@ fn eight_small_volumes_become_one_and_the_old_ones_expire() {
     net.with(&M, |kit| b.tidy(kit)).unwrap();
     assert!(old.iter().all(|at| !a.has_key(*at) && !b.has_key(*at)));
     net.now += TERM;
-    assert_eq!(
-        class(&net, Class::S),
-        0,
-        "records and small volumes ran out"
-    );
+    let left: Vec<_> = net
+        .standing()
+        .filter(|v| v.standing.class == Class::S)
+        .map(|v| v.standing.object)
+        .collect();
+    assert_eq!(left, record, "the small volumes ran out");
     for (n, id) in &ids {
         assert_eq!(read(&mut net, &mut b, id).unwrap(), noise(*n, 100_000));
     }

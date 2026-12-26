@@ -1216,7 +1216,10 @@ pub fn encode(content: &[u8]) -> Result<Vec<u8>, CodecError> {
 ///
 /// [`CodecError::Encode`] for a file this codec does not cover or whose scan
 /// another writer wrote.
-pub fn encode_once(content: &[u8]) -> Result<Vec<u8>, CodecError> {
+///
+/// Convenience: `encode` proves what this wrote; the tests of
+/// `crates/bud-codec/src/jpeg/scans.rs` call it alone.
+pub(crate) fn encode_once(content: &[u8]) -> Result<Vec<u8>, CodecError> {
     let refused = |e: CodecError| CodecError::Encode(format!("{e:?}"));
     if content.len() as u64 > MAX_BLOCK_BYTES {
         return Err(CodecError::Encode(String::from(

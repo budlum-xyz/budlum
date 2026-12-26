@@ -326,7 +326,7 @@ const GUARDIAN_SHARE_VERSION: u8 = 1;
 
 /// A guardian share's encoded length: version, threshold, point, value and
 /// the root check.
-pub const GUARDIAN_SHARE_LEN: usize = 3 + 32 + 16;
+const GUARDIAN_SHARE_LEN: usize = 3 + 32 + 16;
 
 /// One guardian's share of a Data Root. Zeroed on drop.
 #[derive(Clone, PartialEq, Eq, zeroize::ZeroizeOnDrop)]
@@ -390,6 +390,9 @@ impl GuardianShare {
 }
 
 /// Why guardian sharing or recovery failed.
+///
+/// Convenience: the refusal of `guardian_shares`, which
+/// `crates/wallet-core/src/data_root.rs` returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum GuardianError {
     /// A threshold below two, above the share count, or a count of 255.

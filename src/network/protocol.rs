@@ -11,7 +11,7 @@ pub const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
 pub const MAX_BLOCK_SIZE: usize = 1024 * 1024;
 /// The block with its lane section, whose words have a budget beside the
 /// block's own.
-pub const MAX_BLOCK_WIRE_SIZE: usize = MAX_BLOCK_SIZE + crate::bud::lane::WORD_WIRE_BYTES;
+const MAX_BLOCK_WIRE_SIZE: usize = MAX_BLOCK_SIZE + crate::bud::lane::WORD_WIRE_BYTES;
 pub const MAX_TX_SIZE: usize = crate::consensus::budget::MAX_TX_BYTES;
 /// Maximum number of full blocks returned in one range-sync response.
 ///

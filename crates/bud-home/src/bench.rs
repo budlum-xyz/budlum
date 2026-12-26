@@ -655,10 +655,9 @@ impl<'h, 'n> Bench<'h, 'n> {
             if self.urge(n, &act)?.is_none() && !self.kept.borrow().opening.contains_key(&n) {
                 let mut kept = self.kept.borrow_mut();
                 let kept = &mut *kept;
-                let card = kept
-                    .deck
-                    .holder(n, self.tick.epoch)
-                    .ok_or_else(|| shelf("its ticket is not here yet, or still rests: try again in an hour"))?;
+                let card = kept.deck.holder(n, self.tick.epoch).ok_or_else(|| {
+                    shelf("its ticket is not here yet, or still rests: try again in an hour")
+                })?;
                 let signed = card.signed().map_err(shelf)?;
                 let message = kept
                     .owners

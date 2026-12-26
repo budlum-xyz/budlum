@@ -69,6 +69,9 @@ pub enum ReencodeStage {
 }
 
 /// One proposal to replace an object by a shorter one.
+///
+/// Convenience: what `reencoding` returns; `src/network/film_duty.rs` reads
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReencodeRecord {
     /// The shorter object of the same content.
@@ -132,6 +135,8 @@ impl ReencodeRecord {
 }
 
 /// Atoms leaving the bonds' account: to an account, or burned.
+///
+/// Convenience: what `take_bonds` returns; `src/core/account.rs` pays it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BondOut {
     /// Who gets them; nobody when they are burned.
@@ -179,6 +184,8 @@ impl ReencodeBook {
 }
 
 /// What a proposal locks and what its object would save now.
+///
+/// Convenience: what `reencode_quote` returns; `src/bud/tx.rs` reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReencodeQuote {
     /// The bond.
@@ -189,6 +196,9 @@ pub struct ReencodeQuote {
 }
 
 /// What offering a shorter video costs its proposer.
+///
+/// Convenience: what `reencode_offer` takes; `src/network/film_duty.rs` makes
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReencodeOffer {
     /// How long the video is registered for: every stage and a margin.

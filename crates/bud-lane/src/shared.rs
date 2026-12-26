@@ -16,9 +16,11 @@ pub const MAX_DEVICES: usize = 65_536;
 /// Seconds a relay waits for roots once an hour is over.
 pub const GATHER_SECS: u64 = 60;
 /// Seconds a device gives a relay before it turns to another way.
-pub const PATIENCE_SECS: u64 = 600;
+const PATIENCE_SECS: u64 = 600;
 /// The hours a relay keeps to answer late askers.
-pub const KEPT_HOURS: u32 = 24;
+///
+/// Convenience: the hours a shared lane keeps its lists; its tests read it.
+pub(crate) const KEPT_HOURS: u32 = 24;
 
 /// Where a device stands in a shared lane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +49,9 @@ impl Place {
 }
 
 /// Why a relay takes no root.
+///
+/// Convenience: the refusal of `Desk`, which `src/network/shared_lane.rs`
+/// runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DeskError {
     /// The lane is full or the hour has been said.

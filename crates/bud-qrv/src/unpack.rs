@@ -166,10 +166,13 @@ impl Stands {
 }
 
 /// Says where bytes stand in B.U.D. already.
-pub type Where<'a> = &'a dyn Fn(&[u8]) -> Stands;
+///
+/// Convenience: where a package stood, as the readers inside the crate tell
+/// it.
+pub(crate) type Where<'a> = &'a dyn Fn(&[u8]) -> Stands;
 
 /// Says what content a photograph is a copy of.
-pub type Whose<'a> = &'a dyn Fn(&[u8]) -> Option<Original>;
+type Whose<'a> = &'a dyn Fn(&[u8]) -> Option<Original>;
 
 /// What a writer wants opened.
 #[derive(Clone, Copy)]
@@ -1387,7 +1390,7 @@ impl Place<'_> {
 
     /// The same on up to `threads` processors.
     #[must_use]
-    pub fn close_wide(&self, threads: usize) -> Option<Vec<u8>> {
+    fn close_wide(&self, threads: usize) -> Option<Vec<u8>> {
         let shown = self.shown;
         let inner = match self.kind {
             Kind::Bytes => std::borrow::Cow::Borrowed(shown),

@@ -143,6 +143,9 @@ impl AccessTierTracker {
     }
 
     /// The bytes read of sealed objects, by size class.
+    ///
+    /// Convenience: `src/tests/bud_sealed_volume.rs` reads the count; it
+    /// names no object.
     #[must_use]
     pub const fn sealed_bytes(&self) -> &BTreeMap<u8, u64> {
         &self.sealed_bytes

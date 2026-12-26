@@ -9,7 +9,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 /// The longest body: a file is held whole while it is taken in.
-pub const LONGEST_BODY: u64 = 4 << 30;
+const LONGEST_BODY: u64 = 4 << 30;
 const LONGEST_HEAD: u64 = 64 << 10;
 const PATIENCE: Duration = Duration::from_secs(20);
 

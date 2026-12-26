@@ -25,6 +25,8 @@ use std::io::{self, Write};
 /// Data segments of one group.
 pub const GROUP: u64 = 64;
 /// Parity segments a group may have.
+///
+/// Convenience: `fuzz/fuzz_targets/bud_outer_decode.rs` draws within it.
 pub const MAX_PARITY: u8 = 3;
 
 /// GF(2^8) over x^8 + x^4 + x^3 + x^2 + 1.
@@ -156,6 +158,9 @@ pub struct GroupCode {
 }
 
 /// What a group's loss gave back, by place in the group.
+///
+/// Convenience: what `GroupCode::recover` returns; `src/bud/duty/group.rs`
+/// calls it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Recovered {
     /// Data segments, zero-padded to the row width.

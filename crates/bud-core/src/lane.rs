@@ -65,7 +65,7 @@ pub const VOLUME_KEYS: u16 = 64;
 /// Keys of a lane: 90 days of 24 hours, and as many for lost words.
 pub const LANE_KEYS: u16 = 2 * 90 * 24;
 /// The longest walk one message may ask of a validator.
-pub const MAX_GAP: u16 = 64;
+const MAX_GAP: u16 = 64;
 /// Words the network takes from one owner in one hour.
 pub const HOUR_WORDS: u8 = 4;
 /// The hours a lane and a meter live.

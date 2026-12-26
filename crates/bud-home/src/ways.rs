@@ -429,6 +429,8 @@ impl<'n> Ways<'n> {
 }
 
 /// The door of one relay that keeps a shared lane.
+///
+/// Convenience: what `Ways::door` returns to `crates/bud-home/src/clock.rs`.
 pub struct Door<'w, 'n>(&'w Ways<'n>, usize);
 
 impl<'n> Ways<'n> {

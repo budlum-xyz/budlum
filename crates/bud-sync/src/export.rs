@@ -16,6 +16,9 @@ use std::collections::BTreeSet;
 use std::io::{self, Write};
 
 /// Why an export stopped.
+///
+/// Convenience: the refusal of `export`, which `crates/bud-home/src/deeds.rs`
+/// calls.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
     /// The circle.
@@ -27,6 +30,9 @@ pub enum ExportError {
 }
 
 /// What an export holds.
+///
+/// Convenience: what `export` returns; `crates/bud-home/src/deeds.rs` tells
+/// it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Exported {
     /// Files under their names.

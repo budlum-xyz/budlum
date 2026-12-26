@@ -65,7 +65,7 @@ pub const CUBIC_THREE_QUARTERS: u8 = 2;
 
 pub const CLEAR: u8 = 0;
 pub const EXTEND: u8 = 1;
-pub const MIRROR: u8 = 2;
+const MIRROR: u8 = 2;
 
 /// A look, as every editing app has them: a table of 9 by 9 by 9 colours, one
 /// every 128 steps of Y, U and V, with straight lines between them. Point
@@ -73,7 +73,7 @@ pub const MIRROR: u8 = 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look(pub Vec<[u16; 3]>);
 
-pub const LOOK_POINTS: usize = 729;
+const LOOK_POINTS: usize = 729;
 
 impl Look {
     /// The look that changes nothing.
@@ -398,7 +398,7 @@ const COLUMNS: usize = 34;
 pub const MAX_LAYERS: usize = 16;
 pub const MAX_FRAMES: u32 = 1 << 20;
 pub const MAX_SOURCES: usize = 1 << 12;
-pub const MAX_LOOKS: usize = 64;
+const MAX_LOOKS: usize = 64;
 pub const MAX_SIDE: u16 = 8_192;
 
 impl Row {

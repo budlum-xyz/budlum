@@ -11,7 +11,7 @@ pub(crate) type Quad = [Point; 4];
 /// Pixels of one step of a finder.
 pub(crate) const STEP: usize = 5;
 /// White around a finder.
-pub(crate) const APART: usize = 4;
+const APART: usize = 4;
 /// From a picture's corner to its finder's middle.
 pub(crate) const FINDER_AT: f64 = APART as f64 + 3.5 * STEP as f64;
 /// The side of a finder and the white around it.

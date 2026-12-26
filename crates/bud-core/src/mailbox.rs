@@ -14,6 +14,8 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
 /// The three lengths, in bytes: 1, 8 and 64 scenes.
+///
+/// Convenience: the lengths `src/rpc/tests.rs` expects of an envelope.
 pub const ENVELOPE_SIZES: [usize; 3] = [SYMBOL, 8 * SYMBOL, 64 * SYMBOL];
 /// The longest envelope.
 pub const LONGEST_ENVELOPE: usize = {
@@ -21,7 +23,7 @@ pub const LONGEST_ENVELOPE: usize = {
     long
 };
 /// How many validators keep one.
-pub const KEEPERS: usize = 5;
+const KEEPERS: usize = 5;
 /// For how many days.
 pub const KEPT_DAYS: u64 = 30;
 /// Seconds of a day, the unit of a tag.
@@ -31,6 +33,9 @@ const NONCE: usize = 24;
 const OVER: usize = NONCE + 16 + 4;
 
 /// Why an envelope was refused.
+///
+/// Convenience: the refusal of `BoxKey`, which `crates/bud-app/src/space.rs`
+/// opens boxes with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MailError {
     /// Longer than the largest envelope holds.
@@ -136,6 +141,9 @@ pub fn keepers(tag: &[u8; 32], validators: &[Address]) -> Vec<Address> {
 }
 
 /// All a push service is told: which phone to wake.
+///
+/// WIRING: what the push server of an app posts. No node sends one; a test in
+/// `crates/bud-core/src/mailbox.rs` shows that it says nothing.
 #[must_use]
 pub fn push_body(token: &str) -> serde_json::Value {
     serde_json::json!({ "token": token, "data": { "look": "1" } })

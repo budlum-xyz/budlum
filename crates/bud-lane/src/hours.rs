@@ -10,9 +10,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The hours a device keeps the leaves of.
-pub const KEPT_HOURS: u32 = 30 * 24;
+///
+/// Convenience: the hours a device keeps its lists; its tests read it.
+pub(crate) const KEPT_HOURS: u32 = 30 * 24;
 /// The most pieces of one hour. A call lists one a second.
-pub const MAX_PIECES: usize = 1 << 20;
+const MAX_PIECES: usize = 1 << 20;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Leaf {

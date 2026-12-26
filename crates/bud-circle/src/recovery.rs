@@ -6,7 +6,7 @@
 //! into the recovery box: it can put in and cannot take out. A thief with a
 //! phone has that phone's epochs and none that began after it was taken out.
 
-use crate::circle::{plain_item, sealed, CircleError, EpochKeys};
+use crate::circle::{plain_item, renewal_is_due, sealed, CircleError, EpochKeys};
 use crate::shelf::{Found, Kit, Put};
 use bud_core::content_id::ContentKey;
 use bud_core::hash::hash_fields_bytes;
@@ -104,7 +104,7 @@ impl RecoveryBox {
     #[must_use]
     pub fn to_renew(&self, now: u64) -> Option<Hash> {
         self.standing
-            .filter(|(_, end)| *end > now && end.saturating_sub(now) <= crate::circle::RENEW_SECS)
+            .filter(|(object, end)| renewal_is_due(&self.name, object, *end, now))
             .map(|(object, _)| object)
     }
 

@@ -8,12 +8,14 @@ use crate::CallError;
 use std::collections::BTreeMap;
 
 /// Members one room holds.
-pub const MAX_SEATS: usize = 64;
+const MAX_SEATS: usize = 64;
 /// Rooms one relay holds.
-pub const MAX_ROOMS: usize = 4_096;
+const MAX_ROOMS: usize = 4_096;
 /// How long a seat stands without a word, milliseconds.
-pub const SEAT_MS: u64 = 15_000;
+const SEAT_MS: u64 = 15_000;
 /// Members that still send to each other themselves.
+///
+/// WIRING: an app asks for a relay when a call grows past it.
 pub const MESH: usize = 4;
 
 struct Seat {

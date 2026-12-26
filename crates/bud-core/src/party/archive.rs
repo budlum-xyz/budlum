@@ -10,6 +10,9 @@
 //! Reading an archive recomputes every link's commitment and follows every
 //! chain from its origin, so an archive is checked against the heads it was
 //! made from, not trusted for them.
+//!
+//! WIRING: library - `crates/bud-party` keeps a party with it on a phone and on
+//! the command line.
 
 use super::chain::PartyHead;
 use super::session::{check_parties, session_id};

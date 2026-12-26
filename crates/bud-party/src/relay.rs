@@ -17,11 +17,11 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// The relays a party keeps a reservation at.
-pub const RESERVED: usize = 2;
+const RESERVED: usize = 2;
 
 /// The relays tried for a reservation, and for a party that is not
 /// connected.
-pub const TRIED: usize = 4;
+const TRIED: usize = 4;
 
 /// The addresses read from one relay's offer.
 const MAX_ADDRS: usize = 8;
@@ -30,10 +30,10 @@ const MAX_ADDRS: usize = 8;
 const REST: Duration = Duration::from_mins(1);
 
 /// The most bytes one circuit carries.
-pub const CIRCUIT_BYTES: u64 = 64 << 20;
+const CIRCUIT_BYTES: u64 = 64 << 20;
 
 /// The longest a circuit stays open.
-pub const CIRCUIT_TIME: Duration = Duration::from_mins(10);
+const CIRCUIT_TIME: Duration = Duration::from_mins(10);
 
 /// The most circuits any relay holds open.
 const MAX_CIRCUITS: usize = 64;

@@ -158,6 +158,9 @@ pub struct LiveStream {
 }
 
 /// A map to register, bases first.
+///
+/// Convenience: what `finish` returns; `src/bin/budlum-gateway.rs` publishes
+/// it.
 #[derive(Debug, Clone)]
 pub struct LiveMap {
     /// The map's object and record.

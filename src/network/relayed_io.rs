@@ -58,9 +58,9 @@ pub enum RelayedResponse {
 }
 
 /// The longest request on the wire.
-pub const MAX_RELAYED_REQUEST: usize = 1 + LONGEST_ASK;
+const MAX_RELAYED_REQUEST: usize = 1 + LONGEST_ASK;
 /// The longest answer on the wire.
-pub const MAX_RELAYED_RESPONSE: usize = 1 + LONGEST_ANSWER;
+const MAX_RELAYED_RESPONSE: usize = 1 + LONGEST_ANSWER;
 /// The longest reason a node gives.
 const MAX_REASON: usize = 200;
 

@@ -14,11 +14,11 @@ use crate::execution::lanes::{check_message, LaneOffer};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Words a node keeps, one an owner.
-pub const MAX_WORDS: usize = 200_000;
+const MAX_WORDS: usize = 200_000;
 /// Other messages it keeps.
-pub const MAX_BODY: usize = 50_000;
+const MAX_BODY: usize = 50_000;
 /// Tickets that wait for their check.
-pub const MAX_UNCHECKED: usize = 4_096;
+const MAX_UNCHECKED: usize = 4_096;
 /// Messages one gossip message holds.
 pub const BATCH: usize = 1_024;
 

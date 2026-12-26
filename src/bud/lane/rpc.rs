@@ -11,6 +11,8 @@ use crate::core::chain_config::slot_ms_for_chain_id;
 use serde_json::{json, Value};
 
 /// The methods this module answers.
+///
+/// Convenience: the methods `tests/end_to_end/src/lib.rs` hands to `answer`.
 pub const LANE_METHODS: &[&str] = &[
     "bud_laneSubmit",
     "bud_laneOwner",

@@ -29,15 +29,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 /// The circles that stop taking in what others wrote after a year away.
+///
+/// Convenience: `crates/bud-circle/tests/circle.rs` moves its clock by it.
 pub const AWAY_SECS: u64 = 365 * DAY;
 /// A finished volume leaves within six hours, at a moment nobody can tell.
+///
+/// Convenience: `crates/bud-circle/tests/circle.rs` moves its clock by it.
 pub const DELAY_SECS: u64 = 6 * 3_600;
 /// So many volumes of a class are written as one of the next.
-pub const JOIN: usize = 8;
+const JOIN: usize = 8;
 /// A volume is renewed within this time before its end.
+///
+/// Convenience: the window `renewal_is_due` draws from.
 pub const RENEW_SECS: u64 = 30 * DAY;
 /// So many empty tags in a row end an epoch for a device that reads it from
 /// its start.
+///
+/// Convenience: `crates/bud-circle/tests/circle.rs` counts with it.
 pub const LAST_TAGS: u32 = 1_024;
 /// The volumes one body leans on.
 const MAX_LEANS: usize = 3;
@@ -182,6 +190,9 @@ pub struct New {
 }
 
 /// What a sync brought.
+///
+/// Convenience: what `Circle::sync` returns; `crates/bud-home/src/home.rs`
+/// calls it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct News {
     /// Volumes read.
@@ -249,6 +260,9 @@ struct Kept {
     synced: u64,
     /// The signing key of every device this one has seen in the circle.
     signers: BTreeMap<u32, Vec<u8>>,
+    /// What this device draws the days of its renewals with.
+    #[serde(default = "rand::random")]
+    dice: Hash,
     out: bool,
 }
 
@@ -268,6 +282,7 @@ mod b64 {
 const OPEN: usize = 4;
 
 const STATE_TAG: &[u8] = b"BDLM_CIRCLE_STATE_V1";
+const RENEWAL_TAG: &[u8] = b"BDLM_CIRCLE_RENEWAL_V1";
 const JOURNAL_TAG: &[u8] = b"BDLM_CIRCLE_JOURNAL_V1";
 /// The bytes of files one volume is filled with, before they are coded.
 const ROOM: usize = Class::M.inner_len() - (1 << 16);
@@ -305,6 +320,7 @@ impl Circle {
             seen: BTreeMap::new(),
             synced: now,
             signers: tree.signers(),
+            dice: rand::random(),
             out: false,
         };
         for (device, log) in &catalog.logs {
@@ -348,6 +364,7 @@ impl Circle {
                 // Reads every epoch from its start, across the holes.
                 synced: now.saturating_sub(HOLES_AFTER),
                 signers: BTreeMap::new(),
+                dice: rand::random(),
                 out: false,
             },
             open: Vec::new(),
@@ -391,6 +408,7 @@ impl Circle {
                     now
                 },
                 signers: tree.signers(),
+                dice: rand::random(),
                 out: false,
             },
             tree: Some(tree),
@@ -464,7 +482,12 @@ impl Circle {
                 circle: self.kept.circle,
                 personal: self.kept.personal,
                 called: self.kept.called.clone(),
-                epoch: epoch.clone(),
+                // Whoever opens these keys has read nothing yet.
+                epoch: Epoch {
+                    next: 1,
+                    ended: false,
+                    ..epoch.clone()
+                },
             })
             .collect()
     }
@@ -1983,6 +2006,9 @@ impl Circle {
     }
 
     /// Whether this device can still derive the key of a volume.
+    ///
+    /// Convenience: `crates/bud-circle/tests/circle.rs` asks whether a key is
+    /// gone.
     #[must_use]
     pub fn has_key(&self, at: VolumeAt) -> bool {
         self.epoch_at(at.epoch)
@@ -1990,12 +2016,13 @@ impl Circle {
     }
 
     /// The volumes this device renews now: those with something that stands,
-    /// within 30 days of their end, and the records of the members for a
+    /// at a moment of their own within 30 days of their end, and the records of
+    /// the members for a
     /// year, until every device has gone past them.
     #[must_use]
     pub fn to_renew(&self, now: u64) -> Vec<Hash> {
         let files = self.files();
-        let near = |s: &Standing| s.end.saturating_sub(now) <= RENEW_SECS && s.end > now;
+        let near = |s: &Standing| renewal_is_due(&self.kept.dice, &s.object, s.end, now);
         let volumes = self.kept.volumes.iter().filter(|v| {
             near(&v.standing)
                 && !files.forgetting.contains_key(&v.at)
@@ -2328,9 +2355,38 @@ pub(crate) fn sealed(
     Ok((seal(class, &bytes, key, &rand::random())?, meta))
 }
 
-/// A name for bytes of this device's own, never sent.
+/// Whether the volume `object`, which ends at `end`, is renewed at `now`:
+/// from a moment within the [`RENEW_SECS`] before its end that `secret`
+/// draws. Volumes written on one day are renewed on different ones, so their
+/// renewals do not show that they are one person's. Five days are left for a
+/// ticket and for a device that was away.
 #[must_use]
-pub fn local_name(tag: &str, id: &Hash) -> String {
-    let name = hash_fields_bytes(&[tag.as_bytes(), id]);
-    hex::encode(name.get(..16).unwrap_or(&name))
+pub(crate) fn renewal_is_due(secret: &Hash, object: &Hash, end: u64, now: u64) -> bool {
+    let drawn = hash_fields_bytes(&[RENEWAL_TAG, secret, object, &end.to_le_bytes()]);
+    let drawn = drawn.first_chunk().map_or(0, |b| u64::from_le_bytes(*b));
+    let from = end.saturating_sub(RENEW_SECS) + drawn % (RENEW_SECS - 5 * DAY);
+    (from..end).contains(&now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renewals_of_one_day_go_on_different_ones() {
+        let end = 400 * DAY;
+        let day = |secret: &Hash, n: u8| {
+            (0..=400)
+                .find(|d| renewal_is_due(secret, &[n; 32], end, d * DAY))
+                .unwrap_or(0)
+        };
+        let days: BTreeSet<u64> = (0..50).map(|n| day(&[1; 32], n)).collect();
+        assert!(days.len() > 12, "{days:?}");
+        assert!(days.iter().all(|d| (370..=395).contains(d)), "{days:?}");
+        // Another person's dice fall otherwise, and nothing is renewed twice
+        // at once or after its end.
+        assert!((0..50).any(|n| day(&[1; 32], n) != day(&[2; 32], n)));
+        assert!(!renewal_is_due(&[1; 32], &[1; 32], end, end));
+        assert!(!renewal_is_due(&[1; 32], &[1; 32], end + 90 * DAY, end));
+    }
 }

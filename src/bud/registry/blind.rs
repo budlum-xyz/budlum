@@ -62,6 +62,8 @@ pub struct Counted {
 }
 
 /// One season.
+///
+/// Convenience: what `season` returns; `src/network/board_duty.rs` reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Season {
     /// Its board, ascending.
@@ -155,6 +157,9 @@ impl RadixRow for Opened {
 }
 
 /// A validator's word on the two prices.
+///
+/// Convenience: a vote of `BudRegistry`; `src/bud/registry.rs` exports the
+/// type with the state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PriceVote {
     /// The prices it wants.
@@ -796,7 +801,7 @@ impl BudRegistry {
     ///
     /// [`RegistryError::BadTicket`] for a season that is over or not yet
     /// here, a name that was used, or more tickets than were sold.
-    pub fn check_spend(
+    fn check_spend(
         &self,
         season: u16,
         class: Ticket,

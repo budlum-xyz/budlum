@@ -496,7 +496,10 @@ pub fn seal_object(
 /// # Errors
 ///
 /// As [`seal_object`].
-pub fn seal_object_as(
+///
+/// Convenience: `crates/bud-core/src/stream.rs` seals a stream's twin with
+/// it.
+pub(crate) fn seal_object_as(
     content: &[u8],
     content_key: &ContentKey,
     object_salt: [u8; SEAL_SALT_LEN],
@@ -573,6 +576,7 @@ pub fn seal_object_raw(
     })
 }
 
+/// Convenience: the tests of `src/bud/seal.rs` compare with it.
 pub fn sealed_salt(object: &Object) -> Result<[u8; SEAL_SALT_LEN], SealBudError> {
     let mut salt = [0u8; SEAL_SALT_LEN];
     salt.copy_from_slice(
@@ -661,7 +665,7 @@ pub fn encode_inner_padme(content: &[u8], cid: &ContentId) -> Result<Vec<u8>, Se
     encode_inner_frame(&bud_codec::select(content), cid, Padding::Padme)
 }
 
-pub fn encode_inner_frame(
+fn encode_inner_frame(
     selected: &bud_codec::Selected,
     cid: &ContentId,
     padding: Padding,
@@ -681,6 +685,7 @@ pub fn encode_inner_frame(
     Ok(inner)
 }
 
+/// Convenience: the tests of `src/bud/seal.rs` open a frame with it.
 pub fn decode_inner_frame(
     inner: &[u8],
     content_digest: [u8; 32],

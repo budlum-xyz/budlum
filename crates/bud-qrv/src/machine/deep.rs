@@ -16,7 +16,7 @@ use super::{
 /// machine knows what the text under a token need not say: a few languages,
 /// papers, data, pages and code, written for this. Its bytes belong to the
 /// format; a test holds their digest.
-pub const BOOK: [&str; 9] = [
+const BOOK: [&str; 9] = [
     include_str!("../../okuma/10_diller.txt"),
     include_str!("../../okuma/20_ingilizce.txt"),
     include_str!("../../okuma/21_ingilizce.txt"),

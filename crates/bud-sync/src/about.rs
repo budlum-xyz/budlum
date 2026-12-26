@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Its media type.
-pub const ABOUT_KIND: &str = "application/vnd.budlum.about";
+const ABOUT_KIND: &str = "application/vnd.budlum.about";
 
 /// What is known of one file.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

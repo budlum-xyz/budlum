@@ -321,7 +321,7 @@ impl Phase {
 
 /// One object of a coded session, for its uploader to register.
 #[derive(Debug, Clone)]
-pub struct SessionObject {
+struct SessionObject {
     /// The record.
     pub record: ObjectRecord,
     /// 0 for a part or a whole content, else the map's level.
@@ -559,14 +559,6 @@ impl UploadSessionManager {
         Ok(())
     }
 
-    /// Whether a session is with the coder now.
-    #[must_use]
-    pub fn is_coding(&self) -> bool {
-        self.sessions
-            .values()
-            .any(|s| matches!(s.phase, Phase::Coding))
-    }
-
     /// The next complete session to code.
     pub fn next_job(&mut self, params: &super::params::BudParams, epoch: u64) -> Option<SpoolJob> {
         let dir = self.settings.spool_dir.clone()?;
@@ -719,6 +711,9 @@ impl UploadSessionManager {
     /// # Errors
     ///
     /// [`UploadError`] if any gateway, account, IP, daily, or content-size limit is exceeded.
+    ///
+    /// Convenience: the tests of `src/bud/delivery.rs` open a session with
+    /// it; a gateway opens one for days.
     pub fn open_session(
         &mut self,
         client: (Address, [u8; 16]),
@@ -861,6 +856,9 @@ impl UploadSessionManager {
     ///
     /// [`UploadError::LifetimeTooShort`] below the floor, or any refusal of
     /// [`Self::open_session`].
+    ///
+    /// Convenience: `src/bin/budlum-gateway.rs` and `tests/churn/main.rs`
+    /// open a session with it.
     pub fn open_session_for_days(
         &mut self,
         client: (Address, [u8; 16]),
@@ -887,6 +885,9 @@ impl UploadSessionManager {
     /// # Errors
     ///
     /// [`UploadError`] if the session is unknown/expired or `chunk` exceeds `declared_len`.
+    ///
+    /// Convenience: `src/bin/budlum-gateway.rs` and `src/bin/bud.rs` upload
+    /// with it in their tests; a gateway appends from a file.
     pub fn append_chunk(
         &mut self,
         session_id: u64,

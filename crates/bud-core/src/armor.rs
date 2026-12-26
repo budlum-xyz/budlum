@@ -31,7 +31,7 @@ use std::io::{BufRead, Read, Write};
 /// its frame header.
 pub const SCENE_BYTES: usize = 2_911;
 /// What the text of a QR video of one scene starts with.
-pub const SHORT: &str = "BQV3:";
+const SHORT: &str = "BQV3:";
 
 const HEAD: &str = "BUD-ARMOR 1 ";
 const FOOT: &str = "end commitment=";
@@ -52,6 +52,9 @@ pub enum Armor {
 }
 
 /// Why a text was refused.
+///
+/// Convenience: the refusal of `Armor`, which
+/// `src/bin/support/storage_text.rs` drives.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ArmorError {
     /// The first or the last line is not one of an armor.

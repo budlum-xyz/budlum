@@ -333,6 +333,8 @@ pub fn test_space(profile: &Profile) -> u32 {
 ///
 /// [`PipelineError::TooManySymbols`] when the space is above the protocol
 /// ceiling.
+///
+/// Convenience: `benches/bud_measure.rs` cuts shares with it.
 pub fn committed_symbols(
     profile: &Profile,
     params: &super::params::BudParams,

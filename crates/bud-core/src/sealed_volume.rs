@@ -47,7 +47,7 @@ pub const TAG: usize = 16;
 /// The frame version this module writes.
 pub const FRAME_VERSION: u8 = 3;
 /// References a frame may name.
-pub const MAX_REFS: usize = 64;
+const MAX_REFS: usize = 64;
 /// The codec of a body that is a QR video.
 pub const CODEC_FILM: u16 = 29;
 
@@ -524,6 +524,8 @@ impl Frame {
 /// The slots of a volume's tree.
 pub const SLOTS: usize = 4_096;
 /// Its height.
+///
+/// Convenience: the depth `src/network/reports.rs` holds a report's path to.
 pub const DEPTH: usize = 12;
 
 /// One file, or one part of a file that spans volumes, with its NFT.
@@ -837,6 +839,8 @@ pub fn verify_birth(
 }
 
 /// The most owners the history of one sealed NFT names.
+///
+/// Convenience: `src/tests/bud_tickets.rs` moves an NFT that many times.
 pub const MAX_OWNERS: usize = 64;
 
 /// Checks the whole history of a sealed NFT: born in the volume that

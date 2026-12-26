@@ -8,8 +8,11 @@ use super::Refusal;
 /// between them.
 pub const STEP: u64 = 960;
 /// The gain that changes nothing.
+///
+/// Convenience: the gain of a voice that is heard as it is, for who writes a
+/// score.
 pub const UNITY: i16 = 512;
-pub const MAX_VOICES: usize = 64;
+const MAX_VOICES: usize = 64;
 
 /// One source: at sample `t` of the edit it plays its sample `t + shift`.
 #[derive(Debug, Clone, PartialEq, Eq)]

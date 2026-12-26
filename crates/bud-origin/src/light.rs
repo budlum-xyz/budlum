@@ -7,8 +7,8 @@
 use super::{cubic, Picture, Refusal, MAX_FRAMES};
 
 /// Cells of the grid along the short side of the picture and the long one.
-pub const SHORT: usize = 9;
-pub const LONG: usize = 16;
+const SHORT: usize = 9;
+const LONG: usize = 16;
 pub const CELLS: usize = SHORT * LONG;
 /// The furthest a cell moves the light, in half steps of 10 bits.
 pub const MOST_LIGHT: i16 = 2_046;

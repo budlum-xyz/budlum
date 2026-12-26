@@ -469,6 +469,9 @@ pub struct PlanQuote {
 }
 
 /// What one durability class costs and gives for the planned object.
+///
+/// Convenience: the prices of `StoragePlan`, which `src/bud/rpc.rs` answers
+/// with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClassQuote {
     /// The class.
@@ -1774,7 +1777,7 @@ impl BudRegistry {
 
     /// The fullness the epoch is priced by, in ppm; zero before rule 2.
     #[must_use]
-    pub const fn price_fullness_ppm(&self) -> u32 {
+    const fn price_fullness_ppm(&self) -> u32 {
         if self.custody_rule_2() {
             self.book.filled_ppm
         } else {

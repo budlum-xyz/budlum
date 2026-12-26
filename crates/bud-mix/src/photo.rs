@@ -44,6 +44,8 @@ const COS: [[i32; 8]; 8] = [
 ];
 
 /// What a coded block leaves for its neighbours.
+///
+/// Convenience: what a band left, inside the crate.
 #[derive(Clone)]
 pub struct Left {
     /// Coefficients in natural order.
@@ -177,6 +179,8 @@ pub struct Around<'a> {
 }
 
 /// The quantiser of a component and what divides by it.
+///
+/// Convenience: the type of a public field of a photograph, inside the crate.
 pub struct Quant {
     q: [i32; 64],
     /// 2^k over the step and the cosine at the left and the upper edge.
@@ -1175,6 +1179,8 @@ fn band<C: Coder>(c: &mut C, planes: &mut [Stretch]) {
 /// What every photo eye has seen before the photograph it is asked for: a cup
 /// of coffee and a cat. Their bytes belong to the format; a test holds their
 /// digests.
+///
+/// Convenience: `crates/bud-mix/tests/eyes.rs` holds its digest.
 pub const ALBUM: [&[u8]; 2] = [
     include_bytes!("../album/kahve.jpg"),
     include_bytes!("../album/kedi.jpg"),
@@ -1590,14 +1596,14 @@ pub fn decode(payload: &[u8], want: usize, threads: usize) -> Option<Vec<u8>> {
     d.finish(&bands.into_iter().collect::<Option<Vec<_>>>()?)
 }
 
-pub fn natural(z: &Coefs) -> Coefs {
+fn natural(z: &Coefs) -> Coefs {
     let mut n = [0; 64];
     for (i, &p) in ZIGZAG.iter().enumerate() {
         n[usize::from(p)] = z[i];
     }
     n
 }
-pub fn zigzag(n: &Coefs) -> Coefs {
+fn zigzag(n: &Coefs) -> Coefs {
     let mut z = [0; 64];
     for (i, &p) in ZIGZAG.iter().enumerate() {
         z[i] = n[usize::from(p)];

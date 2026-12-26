@@ -1,6 +1,9 @@
 //! Sealed packets of a call, a voice note and a tunnel. Every voice packet
 //! has one length, so its size says nothing of what is said; a video frame
 //! shows its size in steps of 256 bytes.
+//!
+//! WIRING: library - `crates/bud-call` seals calls, voice messages and tunnels
+//! with it on a device; a node only carries what is sealed.
 
 use crate::hash::hash_fields_bytes as h;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};

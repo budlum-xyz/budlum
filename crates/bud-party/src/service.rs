@@ -30,6 +30,8 @@ use bud_core::seal::SEAL_SALT_LEN;
 
 /// The most content one link carries: the rest of [`MAX_LINK_BYTES`] is the
 /// object's framing and the seal.
+///
+/// Convenience: the tests of `src/network/party.rs` cut a link by it.
 pub const MAX_LINK_CONTENT: usize = 3 << 20;
 
 /// The first byte of a link's content when a message goes on in the next

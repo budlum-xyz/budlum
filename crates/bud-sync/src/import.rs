@@ -145,6 +145,9 @@ pub fn beside(side: &str) -> Option<String> {
 }
 
 /// iCloud's `Photo Details.csv`: a picture's name, its date and its star.
+///
+/// Convenience: `fuzz/fuzz_targets/bud_import_sidecar_decode.rs` reads with
+/// it.
 #[must_use]
 pub fn details(text: &str) -> BTreeMap<String, About> {
     let mut lines = text.lines();

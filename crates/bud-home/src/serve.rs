@@ -140,6 +140,9 @@ fn carry(bench: &Bench<'_, '_>, apps: &mut Apps, look: bool) -> Did<()> {
 }
 
 /// The drive of a circle, and the address a person gives their system.
+///
+/// Convenience: what `open` returns; `crates/bud-home/src/main.rs` serves
+/// with it.
 pub struct Served {
     listener: TcpListener,
     port: u16,

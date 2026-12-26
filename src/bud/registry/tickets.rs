@@ -240,7 +240,7 @@ impl BudRegistry {
     ///
     /// [`RegistryError::BadTicket`] when the uploader signed more than the
     /// ticket holds, or [`RegistryError::FeeOverflow`].
-    pub fn ticket_worth(
+    fn ticket_worth(
         &self,
         ticket: &UploadTicket,
         claim: TicketClaim,

@@ -12,7 +12,7 @@ use crate::sealed_volume::{
 use serde::{Deserialize, Serialize};
 
 /// The longest reason a report gives.
-pub const LONGEST_REASON: usize = 1_024;
+const LONGEST_REASON: usize = 1_024;
 
 /// A report of one file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

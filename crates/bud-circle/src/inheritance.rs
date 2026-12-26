@@ -27,12 +27,15 @@ pub const WILL_KIND: &str = "application/vnd.budlum.will";
 /// The days between two wills.
 pub const EVERY_DAYS: u64 = 30;
 /// The days the heirs have once a will has opened.
-pub const OPEN_DAYS: u64 = 28;
+const OPEN_DAYS: u64 = 28;
 /// The longest silence a person can choose, in days: a board capsule lives
 /// ninety days and the heirs need the last of them.
 pub const LONGEST_SILENCE: u64 = MAX_BOARD_CAPSULE_DAYS - OPEN_DAYS;
 
 /// Why no will was written or opened.
+///
+/// Convenience: the refusal of `write`, which `crates/bud-home/src/deeds.rs`
+/// calls.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WillError {
     /// A silence shorter than two wills or longer than the board keeps one.

@@ -8,6 +8,8 @@ use bud_core::sealed_volume::{Class, Hash};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The days a volume stands after it was paid for.
+///
+/// Convenience: `crates/bud-circle/tests/circle.rs` moves its clock by it.
 pub const TERM: u64 = 90 * 86_400;
 
 /// What the network keeps of a volume.

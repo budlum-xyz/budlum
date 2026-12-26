@@ -17,6 +17,9 @@ type Hash = [u8; 32];
 const TAG: &[u8] = b"BDLM_RADIX_NODE_V1";
 
 /// A key read four bits at a time.
+///
+/// Convenience: the bound of `Radix`, which `src/bud/lane/book.rs` keeps its
+/// lanes in.
 pub trait RadixKey: Copy + Eq {
     /// The four bits at `depth`.
     fn nibble(&self, depth: usize) -> usize;

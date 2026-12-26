@@ -374,6 +374,8 @@ pub fn encode_small_block(block: &[u8]) -> Option<Vec<u8>> {
 /// whole block under the fastest zstd stays above [`SAMPLE_RAW_PERCENT`]
 /// percent. Samples of the block missed a body that compresses between two
 /// ends that do not.
+///
+/// Convenience: the bytes `benches/bud_measure.rs` measures with.
 #[must_use]
 pub fn incompressible(content: &[u8]) -> bool {
     zstd_encode(content, SAMPLE_LEVEL, false).map_or(true, |p| {

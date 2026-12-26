@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Id = [u8; 16];
 
 /// The days a file stays in the bin.
-pub const BIN_DAYS: u64 = 30;
+const BIN_DAYS: u64 = 30;
 /// The days within which what shares a volume with a deleted file moves out
 /// of it and the volume's key is forgotten.
 pub const FORGET_DAYS: u64 = 7;
@@ -108,6 +108,9 @@ pub enum Holder {
 }
 
 /// The key of one volume, handed to another circle.
+///
+/// Convenience: a key inside a `CatalogOp`, which
+/// `crates/bud-circle/src/circle.rs` writes and reads.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GivenKey(Hash);
 

@@ -1430,6 +1430,8 @@ impl Object {
     }
 
     /// Whether the content went to its QR video without the machine.
+    ///
+    /// Convenience: `crates/bud-qrv/tests/video.rs` asks it.
     #[must_use]
     pub fn is_straight(&self) -> bool {
         self.writing == Writing::Straight && !self.opened
@@ -2362,7 +2364,7 @@ pub const fn stacks(len: usize) -> usize {
 /// # Errors
 ///
 /// [`VideoError::Missing`] for a symbol that names another place.
-pub fn read_stack(video: &[u8], k: usize) -> Result<Vec<u8>, VideoError> {
+fn read_stack(video: &[u8], k: usize) -> Result<Vec<u8>, VideoError> {
     let count = video.len().div_ceil(SCENE_BYTES) as u64;
     let stack = video.chunks(STACK * SCENE_BYTES).nth(k).unwrap_or_default();
     read_scenes(stack, (k * STACK) as u64, count)

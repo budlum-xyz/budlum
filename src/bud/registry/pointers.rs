@@ -9,7 +9,7 @@ use super::{Address, BudRegistry, ObjectKey, RegistryError};
 use crate::bud::table::WHOLE_EVERY;
 
 /// The most pointers one account keeps.
-pub const MAX_POINTERS: usize = 1_024;
+const MAX_POINTERS_PER_OWNER: usize = 1_024;
 
 /// Where one pointer stands.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -43,7 +43,7 @@ impl BudRegistry {
     ///
     /// [`RegistryError::BadRecord`] before `pointer_1` opens, for a zero tag,
     /// a `prev` that is not the pointer's value, a whole value that leans on
-    /// others, and past [`MAX_POINTERS`]; [`RegistryError::UnknownObject`]
+    /// others, and past [`MAX_POINTERS_PER_OWNER`]; [`RegistryError::UnknownObject`]
     /// and [`RegistryError::NotAuthorized`] for the object.
     pub fn set_pointer(
         &mut self,
@@ -87,7 +87,7 @@ impl BudRegistry {
         let key = (signer, tag);
         if !self.pointers.contains_key(&key) {
             let own = (signer, [0; 32])..=(signer, [0xFF; 32]);
-            if self.pointers.range(own).count() >= MAX_POINTERS {
+            if self.pointers.range(own).count() >= MAX_POINTERS_PER_OWNER {
                 return Err(RegistryError::BadRecord("too many pointers"));
             }
         }

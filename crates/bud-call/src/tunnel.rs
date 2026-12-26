@@ -10,12 +10,12 @@ use crate::CallError;
 use bud_core::call::{join_video, split_video, CallStream};
 use std::collections::BTreeMap;
 
-pub(crate) const TUNNEL_STREAM: u8 = 3;
+const TUNNEL_STREAM: u8 = 3;
 /// The longest packet: what IPv6 passes everywhere, and room for more.
 pub const LONGEST: usize = 16 * 1_024;
 /// A packet older or newer than this is not taken, milliseconds. The clocks
 /// of two devices may differ by as much.
-pub const FRESH_MS: u64 = 60_000;
+const FRESH_MS: u64 = 60_000;
 /// Sessions of one sender a device remembers.
 const SESSIONS: usize = 4;
 

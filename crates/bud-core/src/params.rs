@@ -159,6 +159,9 @@ const fn default_mobile_extra_ppm() -> u32 {
 /// so a genesis file written before a rule existed runs without it. A new
 /// chain opens them at epoch 0; a running one through governance, once: a
 /// rule that is set is never set again.
+///
+/// Convenience: the type of `BudParams::activation`; `src/bud/registry.rs`
+/// reads it through the `_at` functions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activation {
     /// Durability classes, uneven shares, the domain bound, repairs in the
@@ -203,6 +206,9 @@ impl Activation {
 
 /// What blind tickets cost when the first season opens; the validators'
 /// votes move the price from one season to the next.
+///
+/// Convenience: the type of `BudParams::tickets`; `src/bud/registry/blind.rs`
+/// reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketParams {
     /// Atoms to carry a terabyte once.

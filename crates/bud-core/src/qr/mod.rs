@@ -99,7 +99,7 @@ impl From<OpticalError> for BudQrError {
 ///
 /// Returns [`BudQrError`] if QR encoding or PNG rasterization fails.
 #[cfg(any(test, feature = "testing"))]
-pub fn frame_to_png(frame: &BudFrame) -> Result<Vec<u8>, BudQrError> {
+pub(crate) fn frame_to_png(frame: &BudFrame) -> Result<Vec<u8>, BudQrError> {
     let wire = frame.encode_wire();
     Ok(frame_to_qr_png(&wire)?)
 }

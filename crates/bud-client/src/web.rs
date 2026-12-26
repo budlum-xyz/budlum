@@ -18,6 +18,8 @@ const PIECE: usize = 1 << 20;
 #[wasm_bindgen]
 extern "C" {
     /// What `js/host.js` implements.
+    ///
+    /// exposed for the page: the calls a host object answers.
     pub type BudHost;
 
     /// The answers to JSON-RPC calls, each as its response text, in order.
@@ -457,6 +459,8 @@ pub async fn read_range(
 
 /// What an opened link holds: the items of its volume, or the QR video that
 /// plays back into them.
+///
+/// Convenience: what `open_link` returns to a page.
 #[wasm_bindgen]
 pub struct LinkInside {
     film: bool,
@@ -479,6 +483,8 @@ impl LinkInside {
 }
 
 /// The file a link leads to.
+///
+/// Convenience: what `link_file` returns to a page.
 #[wasm_bindgen]
 pub struct LinkFile(bud_core::link::Given);
 
@@ -531,6 +537,8 @@ pub fn open_link(
 /// # Errors
 ///
 /// The items hold no single file, as a JavaScript `Error`.
+///
+/// exposed for the page `src/web_gateway/link_page.js`, as `linkFile`.
 #[wasm_bindgen(js_name = linkFile)]
 pub fn link_file(items: &[u8]) -> Result<LinkFile, JsValue> {
     bud_core::link::given(items)

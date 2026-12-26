@@ -53,6 +53,9 @@ fn commitment(object: &[u8]) -> String {
 
 /// Characters of the armor's lines for an object of `len` bytes, without
 /// the first line, the last one and the line ends.
+///
+/// Convenience: the characters a content takes;
+/// `crates/bud-qrv/tests/text.rs` counts with it.
 #[must_use]
 pub const fn characters(len: usize) -> usize {
     len / SCENE_BYTES * in_line(SCENE_BYTES) + in_line(len % SCENE_BYTES)

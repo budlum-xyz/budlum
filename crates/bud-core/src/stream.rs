@@ -1071,6 +1071,9 @@ impl<'a> StreamUpload<'a> {
 }
 
 /// One pass over an upload's object ([`StreamUpload::pass`]).
+///
+/// Convenience: what `pass` returns; `src/bin/support/storage_cli.rs` uploads
+/// with it.
 pub struct SegmentPass<'u> {
     seg: Segmentation,
     reader: Option<Box<dyn Read + 'u>>,

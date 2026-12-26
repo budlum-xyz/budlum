@@ -240,6 +240,9 @@ pub fn check_board_capsule(capsule: &Capsule, selected: &[Address]) -> Result<()
 ///
 /// [`KeyReleaseError::NotFinal`] before a final checkpoint covers the
 /// request, and what [`reseal_share`] refuses.
+///
+/// Convenience: the tests of `src/bud/registry.rs` release a share with it; a
+/// node answers through `may_release` in `src/network/relayed_io.rs`.
 pub fn release_share(
     capsule: &Capsule,
     member: (&Address, &HpkeKeyPair),

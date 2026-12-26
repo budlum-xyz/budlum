@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 /// The one suite of a circle: `0x004D`.
-pub const SUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+const SUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
 /// The most devices a circle has.
 pub const MAX_DEVICES: usize = 1_024;
 
@@ -356,6 +356,8 @@ impl Tree {
     }
 
     /// Whether this device is still in the circle.
+    ///
+    /// Convenience: `fuzz/fuzz_targets/bud_circle_commit_apply.rs` asks it.
     #[must_use]
     pub fn is_in(&self) -> bool {
         self.group.is_active()
@@ -377,6 +379,8 @@ impl Tree {
 
     /// The public signing key of every device: it is drawn for this circle
     /// alone.
+    ///
+    /// Convenience: `crates/bud-circle/tests/circle.rs` reads it.
     #[must_use]
     pub fn signing_keys(&self) -> Vec<Vec<u8>> {
         self.group.members().map(|m| m.signature_key).collect()

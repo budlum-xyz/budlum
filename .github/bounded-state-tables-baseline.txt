@@ -3,6 +3,8 @@
 # fails a line whose file no longer looks like an unshared table, and fails a
 # line without a reason. The list only shrinks.
 src/ai/verification_layer.rs  node-local pool of guest-execution inference assumptions; it refuses inserts at the ceiling and is not part of the state root
+src/bud/lane/pool.rs  node-local pool of lane words, acts and tickets a node has checked; it refuses at the ceiling, forgets with the block, and is not part of the state root
+src/bud/live_broadcast.rs  node-local memory of the live streams a gateway shows, bounded in bytes and in viewers a stream; not part of the state root
 src/chain/state_recovery/mempool.rs  node-local stash of a recovering node, never part of the state root
 src/cross_domain/evm/mpt.rs  per-proof node and depth bounds on a Merkle-Patricia proof, not a table rows accumulate in
 src/cross_domain/external/avalanche_warp.rs  per-certificate validator-set bound with duplicate-key sets, not a table rows accumulate in

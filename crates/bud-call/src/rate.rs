@@ -13,6 +13,8 @@ use bud_core::call::VOICE;
 pub const STEPS: [u8; 4] = [24, 15, 8, 4];
 /// What a call of one person may take each second, voice and seal included:
 /// 640 by 360 at 24 pictures.
+///
+/// Convenience: the speed `Camera::shot` holds a call to.
 pub const GATE_BITS: u32 = 150_000;
 /// Reports without a loss before the next step up.
 const CALM: u8 = 12;
@@ -43,6 +45,8 @@ impl Codec {
     }
 
     /// The first codec this device encodes and every listener decodes.
+    ///
+    /// WIRING: the call screen of an app asks it.
     #[must_use]
     pub fn choose(encodes: &[Self], listeners: &[&[Self]]) -> Option<Self> {
         Self::ALL
@@ -52,6 +56,8 @@ impl Codec {
 }
 
 /// What the camera is told for one moment.
+///
+/// Convenience: the answer of `Camera::shot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shot {
     /// No picture now.
@@ -86,6 +92,8 @@ impl Default for Camera {
 
 impl Camera {
     /// The pictures a second now.
+    ///
+    /// WIRING: the call screen of an app reads it to set its camera.
     #[must_use]
     pub fn pictures_a_second(&self) -> u8 {
         STEPS.get(self.step).copied().unwrap_or(4)
@@ -114,19 +122,27 @@ impl Camera {
 
     /// What to do with the picture the camera has at `now` milliseconds.
     /// `waiting`: bytes the line still has to send.
+    ///
+    /// WIRING: the call screen of an app asks it for every picture its camera
+    /// has.
     pub fn shot(&mut self, now: u64, waiting: usize) -> Shot {
         let gap = 1_000 / u64::from(self.pictures_a_second());
         // A tenth early is on time: cameras are not exact.
         let early = self
             .last_ms
-            .is_some_and(|last| now.saturating_sub(last) < gap - gap / 10);
+            .is_some_and(|last| now < last.saturating_add(gap - gap / 10));
         // Half a second of the gate's speed is waiting: another picture
         // would only grow old.
         let full = waiting > GATE_BITS as usize / 16;
         if (early || full) && !(self.key_due && !full) {
             return Shot::Skip;
         }
-        self.last_ms = Some(now);
+        // The next one is due a gap after this one was, so a camera that is
+        // a little early each time does not send more than the step says.
+        self.last_ms = Some(match self.last_ms {
+            Some(last) if !early && now < last + 2 * gap => last + gap,
+            _ => now,
+        });
         if core::mem::take(&mut self.key_due) {
             Shot::Key
         } else {
@@ -138,6 +154,8 @@ impl Camera {
 /// A recording of what this device sent, when everybody agreed: the packets
 /// of its voice and its pictures in the order they were sealed, those the
 /// line passed over included.
+///
+/// Convenience: what a recorded call leaves; `to_ivf` exports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recording {
     /// The codec of its pictures.
@@ -149,6 +167,8 @@ pub struct Recording {
 }
 
 /// Who agreed that a call is kept.
+///
+/// WIRING: an app keeps one while a call may be recorded.
 #[derive(Debug, Clone, Default)]
 pub struct Consent {
     seats: Vec<u16>,
@@ -207,6 +227,8 @@ impl Recording {
 
     /// The pictures as an IVF film, which every player and the machine
     /// reads; the codec's bytes are untouched.
+    ///
+    /// WIRING: an app exports a recorded call with it.
     #[must_use]
     pub fn to_ivf(&self, width: u16, height: u16) -> Vec<u8> {
         let four: &[u8; 4] = match self.codec {
@@ -333,17 +355,18 @@ mod tests {
             camera.heard(&CALM_REPORT);
         }
         assert_eq!(camera.pictures_a_second(), 24);
-        // A second at the lowest step is four pictures, and a camera has no
-        // other wheel to turn: there is no quality to set.
+        // Ten seconds at the lowest step are forty pictures and the one the
+        // next second begins with, and a camera has no other wheel to turn:
+        // there is no quality to set.
         for _ in 0..3 {
             camera.heard(&bad);
         }
-        let sent = (0..1_000)
+        let sent = (0..10_000)
             .step_by(33)
             .filter(|now| camera.shot(*now, 0) != Shot::Skip)
             .count();
-        assert_eq!(sent, 4);
-        assert_eq!(camera.shot(9_000, 1 << 20), Shot::Skip, "the line is full");
+        assert_eq!(sent, 41);
+        assert_eq!(camera.shot(19_000, 1 << 20), Shot::Skip, "the line is full");
     }
 
     #[test]

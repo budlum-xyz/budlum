@@ -1640,7 +1640,7 @@ impl Transaction {
     /// The digest and the number of custody proofs the body commits to;
     /// `None` for a transaction that takes no custody proof.
     #[must_use]
-    pub fn committed_custody_proofs(&self) -> Option<([u8; 32], Option<usize>)> {
+    fn committed_custody_proofs(&self) -> Option<([u8; 32], Option<usize>)> {
         use crate::bud::tx::BudTx;
         let TransactionType::Bud(payload) = &self.tx_type else {
             return None;

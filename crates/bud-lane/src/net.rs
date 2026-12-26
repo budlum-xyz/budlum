@@ -327,6 +327,9 @@ pub struct Speaker {
 }
 
 /// What a word needed to stand.
+///
+/// Convenience: what `place` returns; `tests/end_to_end/tests/network.rs`
+/// reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stood {
     /// The word.

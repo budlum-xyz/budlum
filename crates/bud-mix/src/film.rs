@@ -46,6 +46,8 @@ pub fn escape(payload: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Parameter sets seen so far.
+///
+/// Convenience: the parameter sets of an H.264 film, inside the crate.
 #[derive(Default, Clone)]
 pub struct Sets {
     pub sps: Vec<Sps>,
@@ -95,7 +97,7 @@ impl Sets {
             .collect()
     }
     /// The sets of an `avcC` box; gives how much of it was read.
-    pub fn take_config(&mut self, b: &[u8]) -> Option<usize> {
+    fn take_config(&mut self, b: &[u8]) -> Option<usize> {
         if *b.first()? != 1 {
             return None;
         }
@@ -224,7 +226,7 @@ pub fn take_slice(
 }
 
 /// Writes a slice macroblock by macroblock.
-pub enum SliceWriter {
+enum SliceWriter {
     Cabac(CabacWriter),
     Cavlc(BitWriter, u32),
 }
@@ -376,7 +378,9 @@ const MOST_BOXES: usize = 64;
 
 /// The parameter sets of a film: those of its `avcC` boxes; where it has none,
 /// those of the same records without a name, or else those behind start codes.
-pub fn sets_of(file: &[u8]) -> Sets {
+///
+/// Convenience: the parameter sets of an H.264 film, inside the crate.
+pub(crate) fn sets_of(file: &[u8]) -> Sets {
     let mut sets = Sets::default();
     let mut from = 0;
     while let Some(k) = find(&file[from..], b"avcC") {
@@ -703,6 +707,8 @@ fn piece<C: Coder>(
 
 /// A film whose slices were found and give the same bytes again. Its pieces
 /// are written beside each other, each by whoever is free.
+///
+/// Convenience: the pictures a slice is read against, inside the crate.
 pub struct Old {
     behind: Behind,
     /// Everything that is no slice, and the heads of the slices.
@@ -1181,6 +1187,8 @@ pub fn is(payload: &[u8]) -> bool {
 
 /// A film on its way back: its pieces are read beside each other, and one is
 /// all it takes to begin to play.
+///
+/// Convenience: the pictures a slice is read against, inside the crate.
 pub struct OldBack {
     want: usize,
     behind: Behind,

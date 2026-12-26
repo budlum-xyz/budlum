@@ -46,6 +46,8 @@ impl VolumeEntry {
 }
 
 /// The member an NFT is bound to.
+///
+/// Convenience: what `bound_members` lists; `src/bud/rpc.rs` serves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BoundMember {
     /// The volume it stands in now.
@@ -62,6 +64,8 @@ pub struct BoundMember {
 }
 
 /// A compaction on its way.
+///
+/// Convenience: what `compaction` returns; `src/bud/volume_desk.rs` reads it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Compaction {
     /// The volume the live members move to.
@@ -175,6 +179,7 @@ impl BudRegistry {
     }
 
     /// The member `nft` is bound to.
+    #[cfg(test)]
     #[must_use]
     pub fn nft_member(&self, nft: &NftId) -> Option<&BoundMember> {
         self.shelf.bound.get(nft)

@@ -20,6 +20,9 @@ use std::process::{Command, Stdio};
 const HELPER_ENV: &str = "BUD_HOME_HELPER";
 
 /// The words after a command, for `bud-home`.
+///
+/// Convenience: the words of a command `src/bin/bud.rs` hands on through
+/// `storage_home`.
 #[derive(clap::Args)]
 pub(crate) struct Words {
     /// `--help` lists them.

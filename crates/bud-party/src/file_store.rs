@@ -19,6 +19,8 @@ const UNFINISHED: &str = "new";
 const MAX_KEY: usize = 120;
 
 /// The folder.
+///
+/// Convenience: the store `mobile/ffi/src/party.rs` opens.
 #[derive(Debug)]
 pub struct FileKv {
     dir: PathBuf,

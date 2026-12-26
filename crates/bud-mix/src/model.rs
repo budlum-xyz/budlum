@@ -13,6 +13,8 @@ use crate::syntax::{
 use crate::tables::ZIGZAG8;
 
 /// What the model keeps of a macroblock.
+///
+/// Convenience: the type of a public field of the mixer, inside the crate.
 #[derive(Clone)]
 pub struct Trace {
     /// 0: not there.

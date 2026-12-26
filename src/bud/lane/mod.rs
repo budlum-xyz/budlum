@@ -314,7 +314,7 @@ impl LaneSection {
 /// The bytes the words of a full block take on the wire.
 pub const WORD_WIRE_BYTES: usize = WORD_BUDGET_BYTES / WORD_BYTES * (WORD_BYTES + 1) + 4;
 /// The most bytes a section takes on the wire.
-pub const MAX_WIRE_BYTES: usize = crate::consensus::budget::BODY_BUDGET_BYTES + 4 + WORD_WIRE_BYTES;
+const MAX_WIRE_BYTES: usize = crate::consensus::budget::BODY_BUDGET_BYTES + 4 + WORD_WIRE_BYTES;
 /// The bytes of a word.
 pub const WORD_BYTES: usize = 75;
 

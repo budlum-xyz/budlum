@@ -49,7 +49,7 @@ const PLACEMENT_TAG: &[u8] = b"BDLM_BUD_PLACEMENT_V2";
 const DIRECTORY_TAG: &[u8] = b"BDLM_BUD_DIRECTORY_V1";
 
 /// Holders up to which a class lets a fixed fraction go.
-pub const FRACTION_HOLDERS: u32 = 128;
+const FRACTION_HOLDERS: u32 = 128;
 
 /// Full holders one segment may have at most: the length of the class table.
 pub const MOST_FULL_HOLDERS: u32 = 1_024;
@@ -153,7 +153,7 @@ impl Durability {
     /// Extra Mobile symbols a segment of `k` source symbols takes: only the
     /// strongest class has any.
     #[must_use]
-    pub fn mobile_room(self, k: u32, params: &super::params::PlacementParams) -> u32 {
+    fn mobile_room(self, k: u32, params: &super::params::PlacementParams) -> u32 {
         match self {
             Self::Kale => mobile_room(k, params.mobile_extra_ppm),
             Self::Denge | Self::Yalin => 0,
@@ -168,7 +168,7 @@ fn mobile_room(k: u32, ppm: u32) -> u32 {
 /// The failures `n` Full holders tolerate at `ppm`:
 /// `max(1, floor(n * ppm / 10^6))`. At 333 333 it is `floor((n - 1) / 3)`.
 #[must_use]
-pub fn class_faults(n: u32, ppm: u32) -> u32 {
+fn class_faults(n: u32, ppm: u32) -> u32 {
     u32::try_from(u64::from(n) * u64::from(ppm) / 1_000_000)
         .unwrap_or(u32::MAX)
         .max(1)
@@ -179,7 +179,7 @@ pub fn class_faults(n: u32, ppm: u32) -> u32 {
 /// past that the class keeps its aim with fewer, read from
 /// [`super::class_table::CLASS_F`], so redundancy falls as holders join.
 #[must_use]
-pub fn holder_faults(n: u32, class: Durability, ppm: u32) -> u32 {
+fn holder_faults(n: u32, class: Durability, ppm: u32) -> u32 {
     if n <= FRACTION_HOLDERS {
         return class_faults(n, ppm);
     }
@@ -194,6 +194,8 @@ pub fn holder_faults(n: u32, class: Durability, ppm: u32) -> u32 {
 }
 
 /// How `k + 2` symbols go out to `n` holders of which `f` may vanish.
+///
+/// Convenience: what `uneven_shares` returns; `src/bud/holdings.rs` calls it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnevenShares {
     /// Symbols of every holder: `a`.

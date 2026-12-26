@@ -28,7 +28,7 @@ const DONE: &[u8; 4] = b"BAD1";
 
 /// The most sources a film may lean on over the air: their names fit one
 /// code beside the file's.
-pub const MOST_SOURCES: usize = 32;
+const MOST_SOURCES: usize = 32;
 /// The longest name and the longest media type.
 const LONGEST_NAME: usize = 200;
 /// The most that is played in one go.
@@ -37,6 +37,9 @@ pub const LONGEST: u64 = 256 << 20;
 const CODE: usize = 2_953;
 
 /// Why the two do not understand each other.
+///
+/// Convenience: the refusal of `Sender` and `Receiver`, which an app shows;
+/// `crates/bud-sync/tests/air.rs` reads it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AirError {
     /// Bytes that are no frame of this session.

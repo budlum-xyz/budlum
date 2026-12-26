@@ -378,13 +378,16 @@ impl Record {
 const SLACK_MS: u64 = 100;
 
 /// A place on the canvas is the same place in the source.
-pub const STRAIGHT: [i32; 6] = [1 << 16, 0, 0, 0, 1 << 16, 0];
+const STRAIGHT: [i32; 6] = [1 << 16, 0, 0, 0, 1 << 16, 0];
 
 fn ms(frame: u64, rate: (u32, u32)) -> u64 {
     frame * 1_000 * u64::from(rate.1) / u64::from(rate.0.max(1))
 }
 
 /// A stretch of an edit and where it came from, in milliseconds.
+///
+/// Convenience: what `Record::lineage` lists; `crates/bud-home/src/deeds.rs`
+/// shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     /// Where it begins in the edit.
@@ -613,6 +616,8 @@ pub fn stamp(picture: &Picture, opacity: &[u8]) -> Vec<u8> {
 /// # Errors
 ///
 /// [`Refusal::Shape`].
+///
+/// Convenience: `fuzz/fuzz_targets/bud_edit_record_decode.rs` reads with it.
 pub fn read_stamp(bytes: &[u8]) -> Result<(Picture, Vec<u8>), Refusal> {
     let mut b = Bytes(bytes);
     if &b.array::<4>()? != b"BST1" {

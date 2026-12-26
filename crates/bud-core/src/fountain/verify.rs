@@ -128,6 +128,9 @@ pub fn verify_proven(
 }
 
 /// A segment put together from symbols that each passed their own path.
+///
+/// Convenience: what `verify_proven_segment` returns to
+/// `crates/bud-core/src/stream.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvenSegment {
     bytes: Vec<u8>,

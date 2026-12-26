@@ -121,12 +121,18 @@ impl QrFamily {
     }
 
     /// The modules of the data bits, in the order of the stream.
+    ///
+    /// Convenience: the place of the data bits; the tests of
+    /// `crates/bud-core/src/qr/family.rs` read it.
     #[must_use]
     pub fn data_cells(&self) -> &[usize] {
         self.order.get(..self.data_bits).unwrap_or_default()
     }
 
     /// The modules of the check bits, in the order of the stream.
+    ///
+    /// Convenience: the place of the check bits; the tests of
+    /// `crates/bud-core/src/qr/family.rs` read it.
     #[must_use]
     pub fn check_cells(&self) -> &[usize] {
         self.order.get(self.data_bits..).unwrap_or_default()
@@ -168,6 +174,8 @@ impl QrFamily {
     }
 
     /// The symbol whose payload is all zeros.
+    ///
+    /// Convenience: `fuzz/fuzz_targets/bud_qr_family_read.rs` starts from it.
     #[must_use]
     pub fn zero_scene(&self) -> QrMatrix {
         self.drawn(&self.zero)
@@ -254,6 +262,10 @@ impl QrFamily {
     /// Whether a symbol is a whole one of the family: its checks are what
     /// its data gives, and everything its payload does not decide is as the
     /// encoder draws it. One module changed anywhere is enough to fail.
+    ///
+    /// WIRING: for a reader that only asks whether a frame is whole;
+    /// `QrFamily` in `crates/bud-core/src/qr/layout.rs` reads the payload in
+    /// the same step.
     #[must_use]
     pub fn syndrome_ok(&self, m: &QrMatrix) -> bool {
         self.read(m).is_some()

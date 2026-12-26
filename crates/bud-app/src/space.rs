@@ -23,11 +23,13 @@ use subtle::ConstantTimeEq;
 /// A record of this length or more is a file.
 pub const SMALL: usize = 2_048;
 /// Changes within this time leave together, milliseconds.
+///
+/// Convenience: `crates/bud-app/tests/app.rs` moves its clock by it.
 pub const TOGETHER_MS: u64 = 2_000;
 /// The longest name of a record.
 pub const LONGEST_NAME: usize = 512;
 /// The media type of the volume of small records.
-pub const RECORDS_KIND: &str = "application/vnd.budlum.records";
+const RECORDS_KIND: &str = "application/vnd.budlum.records";
 /// The media type of a large record.
 const LARGE_KIND: &str = "application/vnd.budlum.record";
 /// What one envelope of records holds at most, with room for its frame.

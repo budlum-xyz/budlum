@@ -25,6 +25,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Room left under the object ceiling for a part's header and coding.
+///
+/// Convenience: `src/tests/bud_composite.rs` cuts its parts by it.
 pub const PART_HEADROOM: u64 = 1 << 20;
 
 /// Children under one map.

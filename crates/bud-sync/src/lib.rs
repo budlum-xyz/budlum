@@ -20,7 +20,7 @@ pub mod room;
 pub mod search;
 
 /// Files the wallet keeps for itself: they are in no folder and no list.
-pub const OWN_KINDS: &str = "application/vnd.budlum.";
+const OWN_KINDS: &str = "application/vnd.budlum.";
 
 /// Whether a file is one of the wallet's own.
 #[must_use]
