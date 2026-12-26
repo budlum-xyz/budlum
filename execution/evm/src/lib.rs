@@ -105,9 +105,11 @@ impl BudlumEvmInspector {
         } else {
             // Host checkpoint_rollback undoes the cross-VM host transfer; restore the
             // direct caller balance deduction on the reverting sub-frame.
+            // revm already took back what the frame had been paid, so a balance
+            // that was sent on is below zero here: the sum has to come round.
             for d in debits.into_iter().rev() {
                 if let Some(acc) = context.journaled_state.evm_state_mut().get_mut(&d.caller) {
-                    acc.info.balance = acc.info.balance.saturating_add(d.amount);
+                    acc.info.balance = acc.info.balance.wrapping_add(d.amount);
                 }
             }
         }
@@ -1434,6 +1436,97 @@ mod tests {
             host.logs[0].topics[0].as_slice(),
             crate::precompile_universal::UNIVERSAL_CALL_EXECUTED_TOPIC0.as_slice()
         );
+    }
+
+    /// A sub-call that was paid, sent the money on to another environment and
+    /// then failed. revm takes the payment back before the debit is given
+    /// back, so the balance is below zero in between. The refund stopped at
+    /// the largest number instead of coming round, the callee held it all, and
+    /// a caller that had caught the failure lost its whole transaction.
+    #[test]
+    fn a_caught_failure_after_forwarding_received_value_leaves_the_balances() {
+        use revm::primitives::U256;
+        let id = |byte: u8| EeIdentity {
+            ee: EeId::EVM,
+            id: vec![byte; 20],
+        };
+        let (payer, router, forwarder) = (id(0x61), id(0x62), id(0x63));
+        let mut host = MemoryHost::new(50_000_000);
+        host.balances.insert(payer.clone(), 1_000);
+        let ctx = BlockContext {
+            chain_id: BUDLUM_EVM_CHAIN_ID,
+            height: 9,
+            timestamp_ms: 1_762_000_000_000,
+        };
+
+        // Passes its input on to `to` with `value`.
+        let pass_on = |to: [u8; 20], value: u8| {
+            let mut code = Asm::default();
+            code.op(opcode::CALLDATASIZE)
+                .push1(0)
+                .push1(0)
+                .op(opcode::CALLDATACOPY)
+                .push1(0)
+                .push1(0)
+                .op(opcode::CALLDATASIZE)
+                .push1(0)
+                .push1(value)
+                .push20(to)
+                .op(opcode::GAS)
+                .op(opcode::CALL);
+            code
+        };
+        let mut forward = pass_on(UNIVERSAL_CALL_PRECOMPILE.into_array(), 0);
+        forward.push1(0).push1(0).op(opcode::REVERT);
+        // Returns whether the sub-call held, and what each of the two holds.
+        let mut route = pass_on([0x63; 20], 5);
+        route
+            .push1(0)
+            .op(opcode::MSTORE)
+            .op(opcode::SELFBALANCE)
+            .push1(0x20)
+            .op(opcode::MSTORE)
+            .push20([0x63; 20])
+            .op(opcode::BALANCE)
+            .push1(0x40)
+            .op(opcode::MSTORE)
+            .push1(0x60)
+            .push1(0)
+            .op(opcode::RETURN);
+
+        let mut send = |kind, target: &EeIdentity, attos, input| {
+            host.bud_transfer(&payer, target, attos).unwrap();
+            let call = EeCall {
+                kind,
+                caller: payer.clone(),
+                target: target.clone(),
+                value: BudAmount(attos),
+                input,
+                gas_limit: 900_000,
+                depth: 0,
+                tx_hash: [0x61; 32],
+            };
+            EvmWorker.execute(&ctx, &call, &mut host).unwrap()
+        };
+        for (target, code) in [(&router, &route), (&forwarder, &forward)] {
+            let out = send(
+                EeCallKind::Deploy,
+                target,
+                0,
+                wrap_initcode(&[], &code.finish()),
+            );
+            assert_eq!(out.status, OutcomeStatus::Success);
+        }
+        let input = encode_universal_call_input(EeId::WASM.0, b"cosmos1contract", b"x", 5, 50_000);
+        let out = send(EeCallKind::Call, &router, 5, input);
+        assert_eq!(out.status, OutcomeStatus::Success);
+        let word = |at: usize| U256::from_be_slice(&out.output[at..at + 32]);
+        assert_eq!(word(0), U256::ZERO, "the sub-call failed");
+        assert_eq!(word(32), U256::from(5), "the router has its money back");
+        assert_eq!(word(64), U256::ZERO, "the forwarder holds none of it");
+        assert_eq!(host.universal_calls.len(), 1, "the money was sent on");
+        assert_eq!(host.balances.get(&router).copied(), Some(5));
+        assert_eq!(host.balances.get(&payer).copied(), Some(995));
     }
 
     #[test]
