@@ -822,12 +822,13 @@ impl DomainFinalityAdapter for ClaimedDomainFinalityAdapter {
                 )));
             }
         } else {
-            // No adapter tip yet: the predecessor may not sit below what the
-            // domain already committed, and a genesis predecessor must be the
-            // registered genesis root.
-            if *prev_height < domain.last_committed_height {
+            // No adapter tip yet: the predecessor is what the domain last
+            // committed, or its registered genesis root. A predecessor above
+            // that height names a state nobody committed, with a root the
+            // prover picked, and the domain would jump onto it.
+            if *prev_height != domain.last_committed_height {
                 return Ok(FinalityStatus::Rejected(format!(
-                    "AggregatedProg predecessor height {prev_height} is below the domain's committed height {}",
+                    "AggregatedProg predecessor height {prev_height} is not the domain's committed height {}",
                     domain.last_committed_height
                 )));
             }

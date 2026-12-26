@@ -2124,6 +2124,26 @@ impl Executor {
                     ));
                 }
 
+                // An author name is a B.N.S. name, and every client that shows
+                // the post shows it beside the content. Only who holds the
+                // name now may put it there: with no check anybody signed
+                // their post with somebody else's name.
+                if let crate::socialfi::NftMeta::Public {
+                    author_name: Some(name),
+                    ..
+                } = &data.meta
+                {
+                    if !state
+                        .bns_registry
+                        .is_live_owned_by(name, &tx.from, state.epoch_index)
+                    {
+                        return Err(BudlumError::validation(
+                            "nft_author_name_not_held",
+                            "the author name is not a live B.N.S. name of the sender",
+                        ));
+                    }
+                }
+
                 // `mint` refuses metadata that does not fit the content and
                 // a duplicate id (the registry's counter disagreeing with
                 // its own contents) rather than overwriting somebody's NFT.
@@ -8323,6 +8343,39 @@ mod tests {
         );
         assert!(Executor::apply_transaction_checked(&mut state, &sealed_over_public).is_err());
         assert!(state.nft_registry.nfts.is_empty());
+
+        // The author name on a post is a name its author holds now: not one
+        // nobody holds, not somebody else's, not one that has run out.
+        let named = mint_with(
+            1,
+            key,
+            crate::socialfi::NftMeta::Public {
+                author_name: Some("alice.bud".into()),
+                tags: Vec::new(),
+            },
+        );
+        let epoch = state.epoch_index;
+        for held in [None, Some((bob, epoch + 1)), Some((alice, epoch))] {
+            let mut forged = state.clone();
+            if let Some((owner, expires_at)) = held {
+                forged
+                    .bns_registry
+                    .force_record_for_tests("alice.bud", owner, expires_at);
+            }
+            let refused = Executor::apply_transaction_checked(&mut forged, &named).unwrap_err();
+            assert!(
+                refused.to_string().contains("author name"),
+                "{held:?}: {refused}"
+            );
+            assert!(forged.nft_registry.nfts.is_empty());
+        }
+        let mut signed = state.clone();
+        signed
+            .bns_registry
+            .force_record_for_tests("alice.bud", alice, epoch + 1);
+        Executor::apply_transaction_checked(&mut signed, &named).unwrap();
+        let post = signed.nft_registry.nfts.values().next().unwrap();
+        assert_eq!(post.author_name(), Some("alice.bud"));
 
         let mint_tx = mint_with(1, key, public);
         Executor::apply_transaction_checked(&mut state, &mint_tx).unwrap();

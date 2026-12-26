@@ -414,7 +414,17 @@ fn claimed_finality_refuses_a_mismatched_commitment_and_keeps_its_tip() {
     frozen.status = DomainStatus::Frozen;
     assert!(refusal(&frozen, &honest, &proof(10, [0x11; 32])).contains("not Active"));
 
-    assert!(refusal(&domain, &honest, &proof(5, [0x11; 32])).contains("below"));
+    // The predecessor is the height the domain committed (10): neither an
+    // older one nor a later one that nobody committed, whatever root the
+    // prover gives it.
+    let later = test_commitment(41, [0x77; 32]);
+    for (commitment, prev_height) in [(&honest, 5), (&later, 40)] {
+        let reason = refusal(&domain, commitment, &proof(prev_height, [0x11; 32]));
+        assert!(
+            reason.contains("not the domain's committed height"),
+            "{reason}"
+        );
+    }
 
     let mut tips = ClaimedDomainFinalityAdapter::new(DOMAIN);
     tips.register_domain_program(domain.id, program_hash);

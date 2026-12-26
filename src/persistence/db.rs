@@ -430,10 +430,18 @@ impl Storage {
         let partial = std::path::PathBuf::from(partial);
         // Never truncate an existing partial file or follow a pre-existing
         // symlink. A stale partial needs operator inspection before retrying.
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&partial)?;
+        //
+        // The database holds session secrets of the party store, so its copy
+        // is readable by this account alone, whatever the umask says. The
+        // link below names the same inode and keeps the mode.
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&partial)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
@@ -2334,6 +2342,12 @@ mod tests {
         let storage = Storage::new(dir.path().join("db").to_str().unwrap()).unwrap();
         let out = dir.path().join("backup.bin");
         storage.create_snapshot(&out).expect("quiet db snapshots");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "a backup is its owner's alone");
+        }
         storage.db().insert(b"IN_PROGRESS_HEIGHT", b"5").unwrap();
         let err = storage
             .create_snapshot(dir.path().join("b2.bin"))
