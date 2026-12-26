@@ -483,6 +483,8 @@ fn self_shrinking_network_is_open_on_testnet() {
             old,
             max_deposit: 1,
         },
+        BudTx::ReencodeSealed { old, new },
+        BudTx::RollbackReencode { old },
     ]);
 }
 

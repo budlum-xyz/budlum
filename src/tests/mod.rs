@@ -214,6 +214,7 @@ pub mod bud_film;
 pub mod bud_gateway_sessions;
 pub mod bud_outer;
 pub mod bud_reencode;
+mod bud_reencode_sealed;
 pub mod bud_volumes;
 
 // B.U.D. content facts, mirrors and deletion notices.

@@ -2,8 +2,9 @@
 //!
 //! The machine runs as a process of its own ([`Machine`]). A public content
 //! is written as its differences from the contents the network names as its
-//! nearest, or from the version `--version-of` gives; a sealed one stands
-//! alone, for nothing outside the wallet may be asked about it. The writer
+//! nearest, or from the version `--version-of` gives; a sealed one leans on
+//! nothing but the wallet's own contents, for nothing outside the wallet may
+//! be asked about it. The writer
 //! lets go of the content and reads it back from the video before anything
 //! is registered; one that does not come back is stored as it is.
 
@@ -35,13 +36,19 @@ pub(super) struct FilmHow {
     pub raw: bool,
     /// The object this content is the next version of.
     pub version_of: Option<ObjectKey>,
+    /// Lean on nothing: somebody else is to open the content.
+    pub alone: bool,
+    /// Contents about to go: neither they nor what stands on them is leaned
+    /// on.
+    pub without: Vec<ObjectKey>,
 }
 
 /// A video the machine wrote and read back. Its file goes with it unless
 /// the upload it belongs to is not delivered yet.
 pub(super) struct Film {
     path: PathBuf,
-    /// The public objects it leans on, ascending.
+    /// The objects it leans on, ascending: a sealed one's are told only in
+    /// the catalog.
     pub sources: Vec<ObjectKey>,
     stays: bool,
 }
@@ -67,14 +74,15 @@ pub(super) const fn fits(len: u64) -> bool {
 }
 
 impl Film {
-    fn made(&self) -> Result<MadeFilm<'_>, String> {
+    fn made(&self, sealed: bool) -> Result<MadeFilm<'_>, String> {
         let len = std::fs::metadata(&self.path)
             .map_err(|e| format!("{}: {e}", self.path.display()))?
             .len();
         Ok(MadeFilm {
             file: held(self.path.clone()),
             len,
-            sources: &self.sources,
+            // A sealed record tells none: the cover inside the seal does.
+            sources: if sealed { &[] } else { &self.sources },
         })
     }
 
@@ -132,7 +140,7 @@ impl Film {
         let up = StreamUpload::film(
             source,
             sealing,
-            self.made()?,
+            self.made(sealed)?,
             &Profile::P0,
             s.limits()?,
             space,
@@ -197,7 +205,7 @@ impl Session {
                 let near = if sealed_at.is_none() {
                     self.near(source, &mut hold)?
                 } else {
-                    Vec::new()
+                    self.near_own(source, &mut hold)?
                 };
                 self.film_of(machine, source.path(), &near)?
             }
@@ -394,7 +402,7 @@ impl Session {
         Ok(out)
     }
 
-    fn source_path(&self, key: &ObjectKey) -> PathBuf {
+    pub(super) fn source_path(&self, key: &ObjectKey) -> PathBuf {
         self.state_dir.join(format!(
             ".bud-source-{}-{}",
             hex::encode(key.get(..8).unwrap_or_default()),
@@ -403,7 +411,7 @@ impl Session {
     }
 
     /// What a reader of a content of `len` bytes may fetch besides it.
-    fn refs_budget(&self, len: u64) -> u64 {
+    pub(super) fn refs_budget(&self, len: u64) -> u64 {
         self.refs
             .get()
             .copied()
@@ -508,7 +516,7 @@ impl Session {
     }
 
     /// What a public content leaves behind for later ones to find it by.
-    fn left_behind(&self, source: &FileSource) -> Option<LeftBehind> {
+    pub(super) fn left_behind(&self, source: &FileSource) -> Option<LeftBehind> {
         let machine = Machine::find().ok()?;
         let path = self
             .state_dir
@@ -624,11 +632,23 @@ impl Session {
         if named.is_empty() {
             return Ok(Vec::new());
         }
+        let mut keys = std::collections::BTreeMap::new();
         let bases = if record.reference.map.is_some() {
             self.map_bases(&record.commitment)?
         } else {
-            // A sealed video tells its sources only inside its seal.
-            self.by_name(named)?
+            // A sealed video names its sources inside its seal, and the
+            // wallet's catalog says which objects they are. Nobody else is
+            // asked: the names would tell what is under the seal.
+            let view = self.load_catalog()?.0.view();
+            let (_, sources) = view
+                .leaning
+                .get(&record.commitment)
+                .filter(|(_, s)| s.len() == named.len())
+                .ok_or("the video leans on contents this wallet's catalog does not list")?;
+            for key in sources {
+                keys.insert(*key, view.entries.get(key).and_then(|e| self.key_of(e)));
+            }
+            sources.clone()
         };
         let mut files = Vec::new();
         for key in bases {
@@ -636,7 +656,8 @@ impl Session {
             // A row of versions meets the same source more than once.
             if !path.is_file() {
                 let guard = TempFile::new(&path);
-                self.view_into(&key, None, &path)?;
+                let content_key = keys.get(&key).and_then(Option::as_ref);
+                self.view_into(&key, content_key, &path)?;
                 hold.push(guard);
             }
             files.push(path);
@@ -749,38 +770,32 @@ impl Session {
         std::io::copy(&mut played, out).map_err(|e| e.to_string())?;
         Ok(len)
     }
-
-    /// The public contents called `names`, asked of the network by name.
-    /// Two contents of one name are both given: only the one that opens the
-    /// video passes its check.
-    pub(super) fn by_name(&self, names: &[FilmName]) -> Result<Vec<ObjectKey>, String> {
-        let mut out = Vec::new();
-        for name in names {
-            let answer = self.call("bud_storageFindRoot", json!({ "name": hex::encode(name) }))?;
-            let found: Vec<ObjectKey> = answer
-                .get("objects")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|o| parse_key(o.as_str()?).ok())
-                .collect();
-            if found.is_empty() {
-                return Err(format!(
-                    "the video leans on {}, which no live public object is called",
-                    hex::encode(name)
-                ));
-            }
-            out.extend(found);
-        }
-        Ok(out)
-    }
 }
 
 /// `bud-qrv traces` as JSON: the smallest window hashes and the looks.
-#[derive(serde::Deserialize)]
-struct LeftBehind {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct LeftBehind {
     traces: Vec<String>,
     looks: Vec<String>,
+}
+
+impl LeftBehind {
+    /// The traces and looks as the index takes them.
+    pub(super) fn read(&self) -> (Vec<u64>, Vec<bud_codec::jpeg::copy::Look>) {
+        (
+            self.traces
+                .iter()
+                .filter_map(|t| u64::from_str_radix(t, 16).ok())
+                .collect(),
+            self.looks
+                .iter()
+                .filter_map(|l| {
+                    let bytes = hex::decode(l).ok()?.try_into().ok()?;
+                    bud_codec::jpeg::copy::Look::from_bytes(&bytes)
+                })
+                .collect(),
+        )
+    }
 }
 
 /// The sketch of a file's content, in one pass.

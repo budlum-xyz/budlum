@@ -539,6 +539,14 @@ id = "self_shrinking_network"
 state = "open"
 evidence = "self_shrinking_network_is_open_on_testnet"
 
+# Beside the door test, `src/tests/bud_reencode_sealed.rs` holds the seal and
+# the owner's way back, and `crates/bud-core/src/source_life.rs` the order in
+# which sources leave.
+[[feature]]
+id = "sealed_difference"
+state = "open"
+evidence = "self_shrinking_network_is_open_on_testnet"
+
 # Beside the door test, `crates/bud-client` puts and gets against a chain in
 # memory, natively, on a 32-bit target and in WebAssembly (CI, `bud-client`).
 [[feature]]

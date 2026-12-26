@@ -68,6 +68,8 @@ mod qr;
 mod refs_put;
 #[path = "storage_site.rs"]
 mod site;
+#[path = "storage_sources.rs"]
+mod sources;
 
 /// The lifetime every catalog version is paid for. A new version replaces
 /// the last one at each change, so this bounds only a wallet left alone.
@@ -166,6 +168,47 @@ pub(super) enum StorageAction {
     Volume {
         #[command(subcommand)]
         action: members::VolumeAction,
+    },
+    /// Write one of this wallet's sealed objects again: over its nearest
+    /// contents, over the one `--version-of` names, or alone. The key stays,
+    /// so grants stay; the old object is kept for a probation.
+    Rewrite {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The object: catalog name or commitment.
+        target: String,
+        /// Lean on nothing.
+        #[arg(long, conflicts_with = "version_of")]
+        alone: bool,
+        /// The content it is the next version of.
+        #[arg(long)]
+        version_of: Option<String>,
+        /// Seconds to wait for the holders and the transactions.
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Take a rewriting back within its probation: the old object stands.
+    Rollback {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The old object's commitment.
+        object: String,
+        /// Seconds to wait for the transactions.
+        #[arg(long, default_value_t = 600)]
+        wait_secs: u64,
+    },
+    /// Look after what this wallet's contents lean on: renew the sources
+    /// with them, copy a public source thirty days before it ends, and once
+    /// a month sample the sources' shares and upload again what is missing.
+    Keep {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Sample now, whenever the last time was.
+        #[arg(long)]
+        now: bool,
+        /// Seconds to wait for the holders and the transactions.
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
     },
     /// Store the files of a directory as one collection: by name, each as a
     /// QR video that leans on the nearest of those before it. Run again, it
@@ -607,7 +650,13 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             s.outer = *outer;
             s.film = film::FilmHow {
                 raw: *raw,
-                version_of: version_of.as_deref().map(parse_key).transpose()?,
+                version_of: match version_of {
+                    Some(of) => Some(resolve(&s.load_catalog()?.0.view(), of)?.object),
+                    None => None,
+                },
+                // An NFT may leave the wallet: what it holds opens alone.
+                alone: *mint && !*public,
+                without: Vec::new(),
             };
             if *no_pad {
                 s.padding = Padding::None;
@@ -1045,6 +1094,16 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                 .ok_or("the object is not live")?
                 .saturating_add(extra_epochs);
             composite_put::renew_to(&mut s, &t.object, end, 0)?;
+            // What it is played with lives as long.
+            let also = match &t.entry {
+                Some(e) if e.kind == members::BATCH_KIND => {
+                    collection::renewed_together(&s, &t.object)?
+                }
+                _ => sources::beneath(&cat.view(), &t.object),
+            };
+            for source in also {
+                composite_put::renew_to(&mut s, &source, end, 0)?;
+            }
             println!("renewed {} by {extra_epochs} epochs", hex::encode(t.object));
             Ok(())
         }
@@ -1054,7 +1113,49 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             wait_secs,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            let object = resolve(&s.load_catalog()?.0.view(), target)?.object;
+            sources::free_dependents(&mut s, &object)?;
             delete(&mut s, target)
+        }
+        StorageAction::Rewrite {
+            signer,
+            target,
+            alone,
+            version_of,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            let view = s.load_catalog()?.0.view();
+            let object = resolve(&view, target)?.object;
+            let how = film::FilmHow {
+                alone: *alone,
+                version_of: match version_of {
+                    Some(of) => Some(resolve(&view, of)?.object),
+                    None => None,
+                },
+                // Not over what stands on it: a row of videos has an end.
+                without: vec![object],
+                raw: false,
+            };
+            let new = sources::rewrite(&mut s, &object, how)?;
+            println!("object: {}", hex::encode(new));
+            Ok(())
+        }
+        StorageAction::Rollback {
+            signer,
+            object,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            sources::rollback(&mut s, object)
+        }
+        StorageAction::Keep {
+            signer,
+            now,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            sources::keep(&mut s, *now)
         }
         StorageAction::Grant {
             signer,
@@ -1067,8 +1168,9 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             wait_secs,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            let target = sources::whole(&mut s, target)?;
             let req = GrantArgs {
-                target,
+                target: &target,
                 to,
                 once: *once,
                 until: *until,
@@ -1113,7 +1215,8 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             wait_secs,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
-            sell(&mut s, target, *price, bond.unwrap_or(*price))
+            let target = sources::whole(&mut s, target)?;
+            sell(&mut s, &target, *price, bond.unwrap_or(*price))
         }
         StorageAction::Buy {
             signer,
@@ -2799,6 +2902,11 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
         }),
     )
     .map_err(|e| e.to_string())?;
+    if !public {
+        let leans = film.as_ref().map_or(&[][..], |f| &f.sources);
+        cat.append(s.device, s.leans(object, file, leans)?)
+            .map_err(|e| e.to_string())?;
+    }
     let mut pending = Vec::new();
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
     s.wait_included(&pending)?;
@@ -2816,6 +2924,8 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
     }
     if public {
         s.leave_traces(&source, &object);
+    } else {
+        s.keep_traces(&source, &object);
     }
     s.finish_catalog(&cat_prepared, head)?;
     println!("object: {}", hex::encode(object));
@@ -3478,6 +3588,13 @@ fn change_visibility(
         },
     )
     .map_err(|e| e.to_string())?;
+    // A public one's sources stand on the chain, a sealed one's only here.
+    let leans = film
+        .as_ref()
+        .filter(|_| to == EntryVisibility::Sealed)
+        .map_or(&[][..], |f| &f.sources);
+    cat.append(s.device, s.leans(object, &plain, leans)?)
+        .map_err(|e| e.to_string())?;
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
     s.wait_included(&pending)?;
     s.deliver_stream(&stream, &object, &roots)?;
@@ -3486,6 +3603,8 @@ fn change_visibility(
     }
     if to == EntryVisibility::Public {
         s.leave_traces(&source, &object);
+    } else {
+        s.keep_traces(&source, &object);
     }
     s.finish_catalog(&cat_prepared, head)?;
     let hash = s.send_bud(BudTx::DeleteObject { object: t.object })?;

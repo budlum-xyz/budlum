@@ -40,6 +40,7 @@
 
 use super::bof1::{Flags, Object};
 use super::content_id::ContentKey;
+use super::film::FilmName;
 use super::ids::ObjectKey;
 use super::meter::Meter;
 use super::seal::{open_sealed_object, seal_object, SealBudError, SEAL_SALT_LEN};
@@ -474,6 +475,16 @@ pub enum CatalogOp {
         /// The grant tag.
         grant_tag: [u8; 32],
     },
+    /// What a sealed content is called in a video and what its own video
+    /// leans on. Only this log says so: the chain sees neither.
+    Leans {
+        /// The object.
+        object: ObjectKey,
+        /// The content's name in a video's cover.
+        name: FilmName,
+        /// The objects it is played with; none when it stands alone.
+        sources: Vec<ObjectKey>,
+    },
 }
 
 ///
@@ -492,6 +503,9 @@ pub enum CatalogError {
     /// More operations than `MAX_CATALOG_OPS`.
     #[error("the catalog holds more operations than it may")]
     TooLarge,
+    /// A content an older object leans on left the wallet.
+    #[error("a content it leans on left the wallet")]
+    SourceGone,
 }
 
 /// The wallet catalog: one append-only log per device.
@@ -512,6 +526,8 @@ pub struct CatalogView {
     pub given: BTreeMap<[u8; 32], CatalogGrant>,
     /// Grants received and not revoked, by tag.
     pub received: BTreeMap<[u8; 32], CatalogGrant>,
+    /// The name of each sealed content and what its video leans on.
+    pub leaning: BTreeMap<ObjectKey, (FilmName, Vec<ObjectKey>)>,
 }
 
 impl Catalog {
@@ -604,10 +620,21 @@ impl Catalog {
                 }
                 CatalogOp::Remove { object } => {
                     view.entries.remove(object);
+                    view.leaning.remove(object);
                 }
                 CatalogOp::Move { from, to } => {
                     view.entries.remove(from);
                     view.entries.insert(to.object, to.clone());
+                    // The content is the same, so what leaned on the one
+                    // leans on the other.
+                    if let Some(l) = view.leaning.remove(from) {
+                        view.leaning.insert(to.object, l);
+                    }
+                    for (_, sources) in view.leaning.values_mut() {
+                        for source in sources.iter_mut().filter(|s| *s == from) {
+                            *source = to.object;
+                        }
+                    }
                 }
                 CatalogOp::GrantGiven(g) => {
                     view.given.insert(g.grant_tag, g.clone());
@@ -619,9 +646,60 @@ impl Catalog {
                     view.given.remove(grant_tag);
                     view.received.remove(grant_tag);
                 }
+                CatalogOp::Leans {
+                    object,
+                    name,
+                    sources,
+                } => {
+                    view.leaning.insert(*object, (*name, sources.clone()));
+                }
             }
         }
         view
+    }
+
+    /// What `object`, which may have been replaced since, leaned on when it
+    /// was written, each source as the wallet holds it now. `None` when the
+    /// logs say nothing of it.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::SourceGone`] when the wallet let go of one of them.
+    pub fn leaned(
+        &self,
+        object: &ObjectKey,
+    ) -> Result<Option<(FilmName, Vec<ObjectKey>)>, CatalogError> {
+        let mut said: BTreeMap<ObjectKey, (FilmName, &Vec<ObjectKey>)> = BTreeMap::new();
+        for op in self.logs.values().flatten() {
+            if let CatalogOp::Leans {
+                object,
+                name,
+                sources,
+            } = op
+            {
+                said.insert(*object, (*name, sources));
+            }
+        }
+        let Some((name, sources)) = said.get(object) else {
+            return Ok(None);
+        };
+        let view = self.view();
+        let now = |source: &ObjectKey| {
+            if view.entries.contains_key(source) || !said.contains_key(source) {
+                return Some(*source);
+            }
+            let (called, _) = said.get(source)?;
+            view.leaning
+                .iter()
+                .find(|(k, (name, _))| name == called && view.entries.contains_key(*k))
+                .map(|(k, _)| *k)
+        };
+        sources
+            .iter()
+            .map(now)
+            .collect::<Option<Vec<_>>>()
+            .map(|sources| Some((*name, sources)))
+            .ok_or(CatalogError::SourceGone)
     }
 
     /// The canonical bytes of the catalog.

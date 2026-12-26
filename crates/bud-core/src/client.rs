@@ -250,7 +250,7 @@ pub fn absorb_answer(fetch: &mut SegmentFetch, answer: &Value) -> u64 {
 /// The symbols of a `bud_storageGetSymbols` answer: those with a custody
 /// proof, and the rest. The reader checks both against the record.
 #[must_use]
-fn symbols_from_answer(answer: &Value) -> (Vec<VerifiedSymbolItem>, Vec<Symbol>) {
+pub(crate) fn symbols_from_answer(answer: &Value) -> (Vec<VerifiedSymbolItem>, Vec<Symbol>) {
     let items: Vec<VerifiedSymbolItem> = answer
         .get("items")
         .and_then(Value::as_array)
@@ -513,7 +513,7 @@ pub fn prepare_sealed(
 /// [`ClientError::ShareOutOfRange`] for a segment the upload does not have
 /// or a range past its committed space.
 #[cfg(test)]
-fn share_items(
+pub(crate) fn share_items(
     prepared: &PreparedUpload,
     share: &Share,
 ) -> Result<Vec<Vec<VerifiedSymbolItem>>, ClientError> {

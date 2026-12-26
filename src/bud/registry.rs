@@ -891,10 +891,12 @@ pub use tickets::{
 pub use volumes::{BoundMember, Compaction, VolumeBook, VolumeEntry};
 
 mod reencode;
+mod reencode_sealed;
 pub use reencode::{
     reencode_account, BondOut, ReencodeBook, ReencodeOffer, ReencodeQuote, ReencodeRecord,
     ReencodeStage,
 };
+pub use reencode_sealed::SealedReencode;
 
 mod party_records;
 pub use party_records::{party_record_key, PartyClaim, PartyRecord};
@@ -7055,6 +7057,10 @@ impl BudRegistry {
                             .map(|r| hex::encode(r.new)),
                         // A shorter object proposed for this one. Once it
                         // is accepted a reader may take it first.
+                        "sealed_reencoding": self.sealed_reencoding(key).map(|r| serde_json::json!({
+                            "new": hex::encode(r.new),
+                            "due": r.due,
+                        })),
                         "reencoding": self.reencoding(key).map(|r| serde_json::json!({
                             "new": hex::encode(r.new),
                             "stage": match r.stage {

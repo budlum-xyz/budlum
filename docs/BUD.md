@@ -906,8 +906,8 @@ as members of this wallet's volumes. The manifest of a volume names what each
 member leans on by the SHA-256 of the stored bytes, so a compaction breaks
 nothing. Every sixty-fourth member stands alone, and a member leans only on
 one that is paid for at least as long. Run again, the command writes the new
-files of the folder beside what stands. A member others are played with is not
-deleted before them. Renew the volumes of a collection together.
+files of the folder beside what stands. `renew` renews the volumes of a
+collection together.
 
 **Finding one.** A content leaves four traces a scene, the smallest hashes of
 its 16-byte windows, and each photograph in it a look of 264 bytes.
@@ -918,10 +918,29 @@ checks nothing by it. Two contents may share a name; the reader tries both,
 and the one that plays the content the record names is the source.
 
 **Sealed content.** The video lies inside the seal, so the record says
-nothing of it: codec 0, no sources, no name. A sealed content stands alone,
-because asking for its nearest would tell a node about it. Its salt binds the
-video's bytes as well as the content, so two videos of one content never
-share a key stream.
+nothing of it: codec 0, no sources, no name. Asking a node for its nearest
+would tell the node about it, so a sealed content leans only on what the
+wallet holds: the device keeps the traces of its own contents, and the catalog
+says which objects a video is played with. Its salt binds the video's bytes as
+well as the content, so two videos of one content never share a key stream.
+
+`bud storage rewrite` writes a sealed object again under the same key, so
+grants go on (`ReencodeSealed`, signed by the owner of both objects). No
+committee looks: nobody else could tell. The old object is kept for the 28
+days of the probation and `bud storage rollback` brings it back
+(`RollbackReencode`). An NFT on it is moved first.
+
+**How long a source lives.** What a video leans on must not go before it. For
+public objects the chain knows the edges, hands a source over instead of
+deleting it, extends it with what leans on it, and repairs it before an object
+with the same fault margin that nothing leans on. For sealed ones and for
+collections the wallet keeps the order: `delete` first writes what leans on
+the content again without it and prints the new sizes; `grant`, `sell` and a
+mint first write the content alone, so whoever receives it opens it with
+nothing else; `renew` renews the sources too. `bud storage keep` renews the
+sources that would end first, copies into the wallet a public source that ends
+within thirty days, and once a month asks each holder of a source for one
+random symbol of its share and hands the share out again where it is missing.
 
 **The network makes itself smaller.** A content that came later may make an
 older one shorter. Anyone may register a public object again as a shorter
@@ -1365,8 +1384,11 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `status <object>` | Custody, expiry and placement; the time left in epochs, hours and as the UTC moment it ends. |
 | `renew <object> --days N` (or `--hours`, `--epochs`, `--until`) | `RenewObject`; the fee covers the object and every base whose paid life it extends. |
 | `challenge-reencode <object> --max-deposit <atoms>` | `ChallengeReencode`: a second committee opens the shorter encoding accepted for the object. The deposit is lost when it opens. |
+| `rewrite <object>` | Writes a sealed object again over its nearest contents, over `--version-of <object>` or `--alone` (`ReencodeSealed`). Same key; the old object is kept for the probation. |
+| `rollback <old object>` | `RollbackReencode`: the old object stands again. |
+| `keep` | Looks after what this wallet's contents lean on ("How long a source lives" above); `--now` samples the sources at once. Run it at least once a month. |
 | `put-collection <folder> --name <name>` | Writes a folder's files by name as members of this wallet's volumes, each beside the nearest sixteen before it ("Collections" above). Run again, it adds the new files. |
-| `delete <object>` | `DeleteObject`, and the catalog drops the entry. |
+| `delete <object>` | `DeleteObject`, and the catalog drops the entry. What leans on the object is written again without it first. |
 | `grant <object> --to <receive key>` | `IssueViewGrant` (`--once`, `--until <epoch>`); mints an NFT first when the object has none, and writes the capsule for the grantee (`--out`). |
 | `revoke <grant tag>` | `RevokeViewGrant` with the secret the Data Root rederives. |
 | `publish <object>` | Sealed to public: a new public object, `MoveNft`, the sealed object deleted. |

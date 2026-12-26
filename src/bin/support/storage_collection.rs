@@ -7,9 +7,10 @@
 //! leaning on what stands.
 
 use super::members::{pack, Batch, Listed, Reached, BATCH_KIND};
-use super::{create_private_dir, parse_key, Lifetime, ObjectKey, Session, Value};
+use super::{create_private_dir, parse_key, BudTx, Lifetime, ObjectKey, Session, Value};
 use budlum_core::bud::collection::{Kept, Reader, Writer};
 use budlum_core::bud::film_process::{digest, Machine};
+use budlum_core::bud::source_life::Leaning;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -102,6 +103,7 @@ impl Shelf {
                 hex::encode(stored)
             )
         };
+        let stored = &self.now(stored);
         let (volume, index) = self.at.get(stored).ok_or_else(gone)?;
         let (batch, listed) = self.volumes.get(*volume).ok_or_else(gone)?;
         let kept = usize::try_from(*index)
@@ -124,6 +126,7 @@ pub(super) fn played(s: &Session, member: &Reached, stored: Vec<u8>) -> Result<V
     let spool = room.0.join("asked");
     std::fs::write(&spool, &stored).map_err(|e| e.to_string())?;
     let digest = digest(&spool).map_err(|e| e.to_string())?;
+    // The bytes asked for are the ones at hand, whatever was written since.
     if !shelf.at.contains_key(&digest) {
         // The bytes of a video somebody stored as such.
         return Ok(stored);
@@ -134,38 +137,245 @@ pub(super) fn played(s: &Session, member: &Reached, stored: Vec<u8>) -> Result<V
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
-/// Refuse to delete a member that others of its collection are played with.
-pub(super) fn refuse_if_leaned_on(s: &Session, member: &Reached) -> Result<(), String> {
+/// The collection `volume` belongs to, with every member it holds. `None`
+/// for a volume that is no collection of this wallet.
+fn collection_of(s: &Session, volume: &ObjectKey) -> Result<Option<(String, Shelf)>, String> {
     let view = s.load_catalog()?.0.view();
-    let Some(entry) = view.entries.get(&member.volume) else {
-        return Ok(());
+    let Some(entry) = view.entries.get(volume).filter(|e| e.kind == BATCH_KIND) else {
+        return Ok(None);
     };
-    let volumes = volumes(s, base_of(&entry.name))?
-        .into_iter()
-        .map(|v| Ok((v.object, v.manifest().unwrap_or_default())))
-        .collect::<Result<Vec<_>, String>>()?;
-    let own = usize::try_from(member.proof.index)
-        .ok()
-        .and_then(|i| i.checked_sub(1));
-    let line = volumes
-        .iter()
-        .find(|(object, _)| *object == member.volume)
-        .and_then(|(_, listed)| listed.get(own?)?.kept.as_ref());
-    let Some(line) = line else {
-        return Ok(());
-    };
-    let leaning = volumes.iter().flat_map(|(_, listed)| listed).find(|l| {
-        l.kept
-            .as_ref()
-            .is_some_and(|k| k.sources.contains(&line.stored))
-    });
-    match leaning {
-        Some(l) => Err(format!(
-            "`{}` is played with this member: delete it first",
-            l.name
-        )),
-        None => Ok(()),
+    let name = base_of(&entry.name).to_owned();
+    let volumes = volumes(s, &name)?;
+    // A batch without a manifest, or with plain members, leans on nothing.
+    if volumes.iter().any(|v| v.manifest().is_err()) {
+        return Ok(None);
     }
+    let shelf = Shelf::new(volumes)?;
+    Ok((!shelf.at.is_empty()).then_some((name, shelf)))
+}
+
+impl Shelf {
+    /// The digest and the line of member `index` of `volume`.
+    fn line(&self, volume: &ObjectKey, index: u32) -> Option<&Listed> {
+        let i = usize::try_from(index).ok()?.checked_sub(1)?;
+        self.volumes
+            .iter()
+            .find(|(b, _)| b.object == *volume)
+            .and_then(|(_, listed)| listed.get(i))
+    }
+
+    /// What leans on what, by the digest of the stored bytes. A member that
+    /// was written again counts as it is written now.
+    fn leaning(&self) -> Result<Leaning, String> {
+        let mut out = Leaning::default();
+        for l in self.volumes.iter().flat_map(|(_, listed)| listed) {
+            let Some(kept) = &l.kept else { continue };
+            let stored = self.now(&parse_key(&kept.stored)?);
+            if stored != parse_key(&kept.stored)? {
+                continue;
+            }
+            let sources = kept
+                .sources
+                .iter()
+                .map(|s| parse_key(s).map(|s| self.now(&s)))
+                .collect::<Result<_, _>>()?;
+            out.holds(stored, sources, 0);
+        }
+        Ok(out)
+    }
+
+    /// The bytes the content stored as `stored` is stored as now.
+    fn now(&self, stored: &ObjectKey) -> ObjectKey {
+        let content = |(v, i): &(usize, u32)| {
+            let i = usize::try_from(*i).ok()?.checked_sub(1)?;
+            Some(
+                self.volumes
+                    .get(*v)?
+                    .1
+                    .get(i)?
+                    .kept
+                    .as_ref()?
+                    .content
+                    .clone(),
+            )
+        };
+        let Some(asked) = self.at.get(stored).and_then(content) else {
+            return *stored;
+        };
+        // Later volumes hold what was written later.
+        self.at
+            .iter()
+            .filter(|(_, place)| content(place).as_ref() == Some(&asked))
+            .max_by_key(|(_, place)| **place)
+            .map_or(*stored, |(k, _)| *k)
+    }
+}
+
+/// Write `members` of the collection again into a new volume, leaning on
+/// nothing that is `without` or stands on it, or on nothing at all, and take
+/// the old ones out. The sizes are printed before anything goes.
+fn write_again(
+    s: &mut Session,
+    name: &str,
+    shelf: &Shelf,
+    members: &[ObjectKey],
+    without: Option<&ObjectKey>,
+) -> Result<Option<ObjectKey>, String> {
+    if members.is_empty() {
+        return Ok(None);
+    }
+    let machine = s
+        .machine()?
+        .cloned()
+        .ok_or("a member of a collection is a QR video: install `bud-qrv` beside this program")?;
+    let refs = s.refs.get().copied().unwrap_or_default();
+    let room = Room::new(s, "again")?;
+    let read = Room::new(s, "read")?;
+    let mut reader = Reader::new(Some(&machine), &read.0);
+    let mut writer = Writer::new(&machine, &room.0, refs);
+    if let Some(gone) = without {
+        // What leans on a member that is not told here is not leaned on.
+        for l in shelf.volumes.iter().flat_map(|(_, listed)| listed) {
+            let Some(kept) = &l.kept else { continue };
+            let stored = parse_key(&kept.stored)?;
+            if stored == *gone || members.contains(&stored) || shelf.now(&stored) != stored {
+                continue;
+            }
+            let content = reader.content(&stored, &mut |d| shelf.find(d))?;
+            writer.stands(&content, shelf.find(&stored)?.0.len() as u64, kept)?;
+        }
+    }
+    let mut next = Next::default();
+    let mut old = Vec::new();
+    let mut ends = 0;
+    for stored in members {
+        let (volume, index) = *shelf.at.get(stored).ok_or("the member is gone")?;
+        let (batch, listed) = shelf.volumes.get(volume).ok_or("the member is gone")?;
+        let line = shelf
+            .line(&batch.object, index)
+            .ok_or("the member is gone")?;
+        let content = reader.content(stored, &mut |d| shelf.find(d))?;
+        let written = if without.is_some() {
+            writer.write(&content)?
+        } else {
+            Writer::new(&machine, &room.0, refs).write(&content)?
+        };
+        println!(
+            "{}: {} bytes, {} bytes written again beside {}",
+            line.name,
+            shelf.find(stored)?.0.len(),
+            written.stored.len(),
+            written.kept.sources.len()
+        );
+        debug_assert!(!listed.is_empty());
+        next.listed.push(Listed {
+            name: line.name.clone(),
+            len: line.len,
+            kept: Some(written.kept),
+        });
+        next.contents.push(written.stored);
+        ends = ends.max(ends_of(s, &batch.object)?);
+        old.push(batch.reached(index)?);
+    }
+    let epoch = s.plan(1, Lifetime::Epochs(1))?.epoch;
+    let place = shelf
+        .volumes
+        .len()
+        .checked_add(1)
+        .ok_or("too many volumes")?;
+    let object = pack(
+        s,
+        &format!("{name}/{place}"),
+        &next.listed,
+        next.contents,
+        !old.iter().any(Reached::is_sealed),
+        Lifetime::Epochs(ends.saturating_sub(epoch).max(1)),
+    )?;
+    let mut gone = Vec::new();
+    for member in old {
+        gone.push(s.send_bud(BudTx::DeleteMember {
+            volume: member.volume,
+            member: member.proof,
+        })?);
+    }
+    s.wait_included(&gone)?;
+    Ok(Some(object))
+}
+
+fn ends_of(s: &Session, volume: &ObjectKey) -> Result<u64, String> {
+    s.object_of(volume)?
+        .get("expires_at_epoch")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{} is not live", hex::encode(volume)))
+}
+
+/// Before `member` goes, write what is played with it again without it.
+pub(super) fn free_dependents(s: &mut Session, member: &Reached) -> Result<(), String> {
+    let Some((name, shelf)) = collection_of(s, &member.volume)? else {
+        return Ok(());
+    };
+    let Some(kept) = shelf
+        .line(&member.volume, member.proof.index)
+        .and_then(|l| l.kept.as_ref())
+    else {
+        return Ok(());
+    };
+    let gone = parse_key(&kept.stored)?;
+    let members = shelf.leaning()?.before_it_goes(&gone);
+    write_again(s, &name, &shelf, &members, Some(&gone)).map(drop)
+}
+
+/// `member` as somebody else can open it: itself when it leans on nothing,
+/// else its content written again alone, in a volume of its own.
+pub(super) fn whole(s: &mut Session, member: Reached) -> Result<Reached, String> {
+    let Some((name, shelf)) = collection_of(s, &member.volume)? else {
+        return Ok(member);
+    };
+    let Some(kept) = shelf
+        .line(&member.volume, member.proof.index)
+        .and_then(|l| l.kept.as_ref())
+    else {
+        return Ok(member);
+    };
+    let stored = parse_key(&kept.stored)?;
+    if shelf.leaning()?.is_whole(&stored) {
+        return Ok(member);
+    }
+    let volume = write_again(s, &name, &shelf, &[stored], None)?
+        .ok_or("the member was not written again")?;
+    Batch::open(s, &hex::encode(volume))?.reached(1)
+}
+
+/// The volumes of the wallet's collections: each holds what others are
+/// played with.
+pub(super) fn volumes_leaned_on(s: &Session) -> Result<Vec<ObjectKey>, String> {
+    let view = s.load_catalog()?.0.view();
+    let mut out = Vec::new();
+    for e in view.entries.values().filter(|e| e.kind == BATCH_KIND) {
+        let batch = Batch::open(s, &hex::encode(e.object))?;
+        if batch
+            .manifest()
+            .is_ok_and(|m| m.iter().any(|l| l.kept.is_some()))
+        {
+            out.push(e.object);
+        }
+    }
+    Ok(out)
+}
+
+/// The other volumes of `volume`'s collection: they are renewed together,
+/// for a member may be played with one of any volume.
+pub(super) fn renewed_together(s: &Session, volume: &ObjectKey) -> Result<Vec<ObjectKey>, String> {
+    Ok(
+        collection_of(s, volume)?.map_or_else(Vec::new, |(_, shelf)| {
+            shelf
+                .volumes
+                .iter()
+                .map(|(b, _)| b.object)
+                .filter(|k| k != volume)
+                .collect()
+        }),
+    )
 }
 
 /// The files of `dir` by name.
@@ -235,18 +445,14 @@ pub(super) fn put_collection(
     let mut held: BTreeMap<String, String> = BTreeMap::new();
     let mut reader = Reader::new(Some(&machine), &room.0);
     for (volume, listed) in &shelf.volumes {
-        let expires = s
-            .object_of(&volume.object)?
-            .get("expires_at")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let expires = ends_of(s, &volume.object)?;
         for l in listed {
             let kept = l.kept.as_ref().ok_or_else(|| {
                 format!("the wallet already lists `{name}`, and it is no collection")
             })?;
             held.insert(l.name.clone(), kept.content.clone());
-            if expires >= ends {
-                let stored = parse_key(&kept.stored)?;
+            let stored = parse_key(&kept.stored)?;
+            if expires >= ends && shelf.now(&stored) == stored {
                 let content = reader.content(&stored, &mut |d| shelf.find(d))?;
                 writer.stands(&content, shelf.find(&stored)?.0.len() as u64, kept)?;
             }

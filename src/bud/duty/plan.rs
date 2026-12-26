@@ -527,6 +527,7 @@ pub fn plan(registry: &BudRegistry, store: &dyn ShareStore, at: &DutyAt) -> Duty
                 segment,
                 max_lost_shares: faults,
                 lost_shares: u64::try_from(renewing).unwrap_or(u64::MAX),
+                leaned_on: registry.dependents(&object) > 0,
             });
         }
         repairs.push((object, renewal));

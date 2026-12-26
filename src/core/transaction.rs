@@ -4996,6 +4996,15 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_fixed(out, old);
             put_u64(out, *max_deposit);
         }
+        BudTx::ReencodeSealed { old, new } => {
+            put_u8(out, 63);
+            put_fixed(out, old);
+            put_fixed(out, new);
+        }
+        BudTx::RollbackReencode { old } => {
+            put_u8(out, 64);
+            put_fixed(out, old);
+        }
     }
 }
 

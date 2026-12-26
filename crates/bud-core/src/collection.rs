@@ -310,8 +310,8 @@ pub struct Reader<'m> {
     played: BTreeMap<Digest, PathBuf>,
 }
 
-/// Finds a member by the digest of its stored bytes: those bytes and its
-/// line.
+/// Finds a member by the digest of its stored bytes: the bytes and the line
+/// of that member, or of the one its content was written again as.
 pub type Find<'f> = dyn FnMut(&ObjectKey) -> Result<(Vec<u8>, Kept), String> + 'f;
 
 impl<'m> Reader<'m> {
@@ -346,7 +346,9 @@ impl<'m> Reader<'m> {
         let name = hex::encode(stored);
         let raw = self.dir.join(format!("stored-{name}"));
         std::fs::write(&raw, &bytes).map_err(text)?;
-        if digest(&raw).map_err(text)? != *stored || kept.stored != name {
+        // A member written again keeps its content under other bytes; what
+        // leans on it asks for the content, and its video checks it.
+        if hex::encode(digest(&raw).map_err(text)?) != kept.stored {
             return Err(format!("the member {name} is other bytes"));
         }
         let path = if kept.is_film() {

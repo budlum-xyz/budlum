@@ -146,6 +146,9 @@ pub struct ReencodeBook {
     /// Proposals by the object they would replace.
     #[serde(with = "crate::core::map_keys")]
     pub(super) pending: BTreeMap<ObjectKey, ReencodeRecord>,
+    /// Sealed objects their owners wrote again, by the old object.
+    #[serde(with = "crate::core::map_keys")]
+    pub(super) sealed: BTreeMap<ObjectKey, super::reencode_sealed::SealedReencode>,
     /// Bonds the last step let go.
     pub(super) out: Vec<BondOut>,
 }
@@ -165,7 +168,7 @@ impl ReencodeBook {
                 &o.atoms.to_le_bytes(),
             ]);
         }
-        acc
+        self.sealed_digest(acc)
     }
 
     fn pay(&mut self, to: Option<Address>, atoms: u64) {
@@ -671,6 +674,7 @@ impl BudRegistry {
     /// The epoch step: draw waiting committees, end what ran out and settle
     /// what stood its probation.
     pub(super) fn step_reencodings(&mut self, epoch: u64) {
+        self.step_sealed_reencodings(epoch);
         let keys: Vec<ObjectKey> = self.reencode.pending.keys().copied().collect();
         let mut settled = 0;
         for old in keys {

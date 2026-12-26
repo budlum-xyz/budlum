@@ -539,6 +539,19 @@ pub enum BudTx {
         /// The most the signer locks, in atoms.
         max_deposit: u64,
     },
+    /// The owner wrote a sealed object again: `new` stands for `old`, which
+    /// is kept for a probation. Signed by the owner of both.
+    ReencodeSealed {
+        /// The sealed object.
+        old: ObjectKey,
+        /// The sealed object that stands for it.
+        new: ObjectKey,
+    },
+    /// Take a `ReencodeSealed` back: `old` stands again. Signed by its owner.
+    RollbackReencode {
+        /// The sealed object that was written again.
+        old: ObjectKey,
+    },
 }
 
 /// What an applied transaction did.
@@ -620,6 +633,8 @@ pub enum Applied {
     ReencodeLocked(u64),
     /// A committee member's vote was counted.
     ReencodeVoted,
+    /// A sealed object was written again, or that was taken back.
+    SealedReencoded,
     /// A ticket was closed; what it pays.
     TicketClosed(TicketPayout),
 }
@@ -1061,6 +1076,12 @@ pub(crate) fn apply_with_validators_and_nft_owner(
                 .challenge_reencode(signer, &old)
                 .map(Applied::ReencodeLocked)
         }
+        BudTx::ReencodeSealed { old, new } => registry
+            .reencode_sealed(&signer, &old, &new)
+            .map(|()| Applied::SealedReencoded),
+        BudTx::RollbackReencode { old } => registry
+            .rollback_reencode(&signer, &old)
+            .map(|()| Applied::SealedReencoded),
     }
 }
 

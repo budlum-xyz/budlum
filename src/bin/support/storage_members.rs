@@ -232,7 +232,7 @@ pub(super) fn run(rpc_url: &str, action: &VolumeAction) -> Result<(), String> {
         VolumeAction::Delete { signer, member } => {
             let mut s = Session::open(rpc_url, signer, 0)?;
             let m = reach(&s, member)?;
-            super::collection::refuse_if_leaned_on(&s, &m)?;
+            super::collection::free_dependents(&mut s, &m)?;
             let hash = s.send_bud(BudTx::DeleteMember {
                 volume: m.volume,
                 member: m.proof.clone(),
@@ -401,7 +401,7 @@ fn batch(
         });
         contents.push(content);
     }
-    pack(s, name, &listed, contents, public, lifetime)
+    pack(s, name, &listed, contents, public, lifetime).map(drop)
 }
 
 /// Register one volume of `contents`, its manifest before them, list it as
@@ -413,7 +413,7 @@ pub(super) fn pack(
     mut contents: Vec<Vec<u8>>,
     public: bool,
     lifetime: Lifetime,
-) -> Result<(), String> {
+) -> Result<ObjectKey, String> {
     contents.insert(0, serde_json::to_vec(listed).map_err(|e| e.to_string())?);
     let (mut cat, head) = s.load_catalog()?;
     if cat.view().entries.values().any(|e| e.name == name) {
@@ -487,7 +487,7 @@ pub(super) fn pack(
     s.deliver(&prepared)?;
     s.finish_catalog(&catalog, head)?;
     println!("volume: {}", hex::encode(object));
-    Ok(())
+    Ok(object)
 }
 
 /// A whole volume, read back and held to the chain.
@@ -535,6 +535,11 @@ impl Batch {
 }
 
 impl Reached {
+    /// Whether the volume keeps it sealed.
+    pub(super) fn is_sealed(&self) -> bool {
+        self.proof.row.is_sealed()
+    }
+
     /// The bytes the volume keeps of the member, opened when it is sealed.
     pub(super) fn content(&self) -> Result<Vec<u8>, String> {
         if !self.proof.row.is_sealed() {
@@ -622,7 +627,9 @@ fn reach(s: &Session, args: &MemberArgs) -> Result<Reached, String> {
 }
 
 fn mint(s: &mut Session, args: &MemberArgs) -> Result<(), String> {
+    // The NFT may leave the wallet: what it holds opens with nothing else.
     let m = reach(s, args)?;
+    let m = super::collection::whole(s, m)?;
     let meta = if m.proof.row.is_sealed() {
         NftMeta::Sealed {
             meta_commitment: s
