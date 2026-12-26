@@ -145,7 +145,7 @@ fn a_get_reads_only_symbols() {
 }
 
 #[test]
-fn a_video_opens_with_its_source_and_with_no_other() {
+fn two_sources_of_one_name_are_told_apart_by_the_check() {
     let dir = tempfile::tempdir().unwrap();
     let at = |n: &str| dir.path().join(n);
     let (old, new, film) = (at("old"), at("new"), at("new.bqv"));

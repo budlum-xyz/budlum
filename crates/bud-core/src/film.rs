@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The first bytes of a QR video.
-const MAGIC: [u8; 4] = *b"BQV3";
+pub const MAGIC: [u8; 4] = *b"BQV3";
 /// Bytes one scene carries.
 const SCENE_BYTES: usize = 2_911;
 /// The longest content one video carries.

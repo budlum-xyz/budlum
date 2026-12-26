@@ -54,6 +54,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "storage_collection.rs"]
+mod collection;
 #[path = "storage_composite.rs"]
 mod composite_put;
 #[path = "storage_film.rs"]
@@ -164,6 +166,30 @@ pub(super) enum StorageAction {
     Volume {
         #[command(subcommand)]
         action: members::VolumeAction,
+    },
+    /// Store the files of a directory as one collection: by name, each as a
+    /// QR video that leans on the nearest of those before it. Run again, it
+    /// adds the files that are new. `volume get --volume <name> --file` reads
+    /// one.
+    PutCollection {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The directory.
+        dir: PathBuf,
+        /// The name the catalog lists the collection under.
+        #[arg(long, required = true)]
+        name: String,
+        /// Store the files in the open: anyone reads them.
+        #[arg(long)]
+        public: bool,
+        /// How many holders may vanish: kale, denge or yalin.
+        #[arg(long, value_parser = parse_class, default_value = "kale")]
+        class: Durability,
+        #[command(flatten)]
+        lifetime: LifetimeArgs,
+        /// Seconds to wait for the placement and the transactions.
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
     },
     /// Train a shared dictionary for one class of small public objects from
     /// sample files, and write it out to publish with `put --public`.
@@ -618,6 +644,20 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             put(&mut s, file, &how, &name, kind)
         }
         StorageAction::Volume { action } => members::run(rpc_url, action),
+        StorageAction::PutCollection {
+            signer,
+            dir,
+            name,
+            public,
+            class,
+            lifetime,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            s.class = *class;
+            let lifetime = lifetime.resolve(unix_now())?;
+            collection::put_collection(&mut s, dir, name, *public, lifetime)
+        }
         StorageAction::Dictionary {
             class,
             out,
@@ -3980,6 +4020,21 @@ fn s3_call(
             }
         }
     }
+}
+
+/// A new directory only this user reads.
+fn create_private_dir(path: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let _ = std::fs::remove_dir_all(path);
+    builder
+        .create(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn create_private(path: &Path) -> Result<std::fs::File, String> {

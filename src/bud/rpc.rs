@@ -1009,6 +1009,10 @@ impl BudRpcService {
                         .map_err(|e| format!("{e:?}"))?;
                     if let Some(map) = answer.as_object_mut() {
                         map.insert("volume_fee_atoms".to_owned(), json!(fee));
+                        let ends = registry
+                            .volume_end(view.epoch, lifetime_epochs)
+                            .map_err(|e| format!("{e:?}"))?;
+                        map.insert("volume_ends_epoch".to_owned(), json!(ends));
                     }
                 }
                 Ok(answer)

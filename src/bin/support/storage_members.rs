@@ -17,6 +17,7 @@ use super::{
     CatalogOp, ContentKey, Durability, EntryVisibility, Lifetime, LifetimeArgs, Meter, Object,
     ObjectKey, Session, V5Signer, Value,
 };
+use budlum_core::bud::collection::Kept;
 use budlum_core::bud::content_id::ContentId;
 use budlum_core::bud::fees::fee_bound;
 use budlum_core::bud::pipeline::prepare_volume;
@@ -147,15 +148,18 @@ pub(crate) struct MemberArgs {
 
 /// One line of a batch's manifest; the member after it in the table.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct Listed {
-    name: String,
-    len: u64,
+pub(super) struct Listed {
+    pub(super) name: String,
+    pub(super) len: u64,
+    /// How a collection stores it; a batch stores the content itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) kept: Option<Kept>,
 }
 
 /// A member as a command reached it.
-struct Reached {
-    volume: ObjectKey,
-    proof: MemberProof,
+pub(super) struct Reached {
+    pub(super) volume: ObjectKey,
+    pub(super) proof: MemberProof,
     /// The bytes it stores: the content, or a sealed object.
     stored: Vec<u8>,
     /// The batch's content key, when the wallet's catalog names it.
@@ -220,7 +224,7 @@ pub(super) fn run(rpc_url: &str, action: &VolumeAction) -> Result<(), String> {
             out,
         } => {
             let s = Session::open(rpc_url, signer, 0)?;
-            let content = reach(&s, member)?.content()?;
+            let content = reach(&s, member)?.played(&s)?;
             write_private(out, &content)?;
             println!("{} bytes to {}", content.len(), out.display());
             Ok(())
@@ -228,6 +232,7 @@ pub(super) fn run(rpc_url: &str, action: &VolumeAction) -> Result<(), String> {
         VolumeAction::Delete { signer, member } => {
             let mut s = Session::open(rpc_url, signer, 0)?;
             let m = reach(&s, member)?;
+            super::collection::refuse_if_leaned_on(&s, &m)?;
             let hash = s.send_bud(BudTx::DeleteMember {
                 volume: m.volume,
                 member: m.proof.clone(),
@@ -392,11 +397,24 @@ fn batch(
         listed.push(Listed {
             name,
             len: content.len() as u64,
+            kept: None,
         });
         contents.push(content);
     }
-    contents.insert(0, serde_json::to_vec(&listed).map_err(|e| e.to_string())?);
+    pack(s, name, &listed, contents, public, lifetime)
+}
 
+/// Register one volume of `contents`, its manifest before them, list it as
+/// `name` and hand its shares out.
+pub(super) fn pack(
+    s: &mut Session,
+    name: &str,
+    listed: &[Listed],
+    mut contents: Vec<Vec<u8>>,
+    public: bool,
+    lifetime: Lifetime,
+) -> Result<(), String> {
+    contents.insert(0, serde_json::to_vec(listed).map_err(|e| e.to_string())?);
     let (mut cat, head) = s.load_catalog()?;
     if cat.view().entries.values().any(|e| e.name == name) {
         return Err(format!("the wallet already lists `{name}`"));
@@ -419,8 +437,8 @@ fn batch(
                 .map_err(|e| format!("sealing: {e:?}"))?
         };
         builder.push(owner, !public, &stored).map_err(|e| {
-            match i.checked_sub(1).and_then(|i| files.get(i)) {
-                Some(file) => format!("{}: {e:?}; put the rest in another batch", file.display()),
+            match i.checked_sub(1).and_then(|i| listed.get(i)) {
+                Some(l) => format!("{}: {e:?}; put the rest in another batch", l.name),
                 None => format!("the manifest: {e:?}"),
             }
         })?;
@@ -437,7 +455,7 @@ fn batch(
     println!(
         "{} {} files as {}, fee {fee} atoms",
         if public { "packing" } else { "sealing" },
-        files.len(),
+        listed.len(),
         hex::encode(object),
     );
     super::composite_put::covers(fee, s.spendable()?)?;
@@ -473,14 +491,14 @@ fn batch(
 }
 
 /// A whole volume, read back and held to the chain.
-struct Batch {
-    object: ObjectKey,
+pub(super) struct Batch {
+    pub(super) object: ObjectKey,
     volume: OpenVolume,
     key: Option<ContentKey>,
 }
 
 impl Batch {
-    fn open(s: &Session, target: &str) -> Result<Self, String> {
+    pub(super) fn open(s: &Session, target: &str) -> Result<Self, String> {
         let view = s.load_catalog()?.0.view();
         let t = super::resolve(&view, target)?;
         let (set, owner) = s.member_set(&t.object)?;
@@ -494,7 +512,7 @@ impl Batch {
         })
     }
 
-    fn reached(&self, index: u32) -> Result<Reached, String> {
+    pub(super) fn reached(&self, index: u32) -> Result<Reached, String> {
         let (proof, stored) = self
             .volume
             .proof(index)
@@ -508,7 +526,7 @@ impl Batch {
         })
     }
 
-    fn manifest(&self) -> Result<Vec<Listed>, String> {
+    pub(super) fn manifest(&self) -> Result<Vec<Listed>, String> {
         let bytes = self.reached(0)?.content()?;
         serde_json::from_slice(&bytes).map_err(|_| {
             String::from("the volume carries no manifest: name its members with --index")
@@ -517,8 +535,8 @@ impl Batch {
 }
 
 impl Reached {
-    /// The member's content, opened when it is sealed.
-    fn content(&self) -> Result<Vec<u8>, String> {
+    /// The bytes the volume keeps of the member, opened when it is sealed.
+    pub(super) fn content(&self) -> Result<Vec<u8>, String> {
         if !self.proof.row.is_sealed() {
             return Ok(self.stored.clone());
         }
@@ -530,6 +548,19 @@ impl Reached {
         let object =
             Object::decode(&self.stored, &mut meter).map_err(|e| format!("the member: {e:?}"))?;
         open_sealed_object(&object, key, &mut meter).map_err(|e| format!("the member: {e:?}"))
+    }
+}
+
+impl Reached {
+    /// The member's content: a member of a collection that is stored as a QR
+    /// video is played with what it leans on.
+    fn played(&self, s: &Session) -> Result<Vec<u8>, String> {
+        let stored = self.content()?;
+        if stored.starts_with(&budlum_core::bud::film::MAGIC) {
+            super::collection::played(s, self, stored)
+        } else {
+            Ok(stored)
+        }
     }
 }
 
@@ -626,7 +657,7 @@ fn mint(s: &mut Session, args: &MemberArgs) -> Result<(), String> {
 
 impl Session {
     /// What the chain keeps of a volume's members, and the volume's owner.
-    fn member_set(&self, volume: &ObjectKey) -> Result<(MemberSet, [u8; 32]), String> {
+    pub(super) fn member_set(&self, volume: &ObjectKey) -> Result<(MemberSet, [u8; 32]), String> {
         let answer = self.call(
             "bud_storageGetObject",
             json!({ "object": hex::encode(volume) }),
@@ -648,12 +679,23 @@ impl Session {
 
     /// The plan of a volume of `object_len` bytes and `members`, and its fee
     /// to the end of its thirty-day bucket.
-    fn plan_volume(
+    pub(super) fn plan_volume(
         &self,
         object_len: u64,
         members: u32,
         lifetime: Lifetime,
     ) -> Result<(super::Plan, u64), String> {
+        let (plan, fee, _) = self.plan_volume_to(object_len, members, lifetime)?;
+        Ok((plan, fee))
+    }
+
+    /// [`Self::plan_volume`] and the epoch the volume ends in.
+    pub(super) fn plan_volume_to(
+        &self,
+        object_len: u64,
+        members: u32,
+        lifetime: Lifetime,
+    ) -> Result<(super::Plan, u64, u64), String> {
         let (field, value) = lifetime.request_field();
         let mut request = json!({
             "object_len": object_len,
@@ -670,7 +712,11 @@ impl Session {
             .ok_or("bud_storagePlan answered no `volume_fee_atoms`")?;
         let (plan, limits) = super::parse_plan(&answer)?;
         let _ = self.limits.set(limits);
-        Ok((plan, fee))
+        let ends = answer
+            .get("volume_ends_epoch")
+            .and_then(Value::as_u64)
+            .ok_or("bud_storagePlan answered no `volume_ends_epoch`")?;
+        Ok((plan, fee, ends))
     }
 }
 
@@ -683,6 +729,7 @@ mod tests {
         let listed = vec![Listed {
             name: "a b.txt".into(),
             len: 7,
+            kept: None,
         }];
         let bytes = serde_json::to_vec(&listed).unwrap();
         assert_eq!(

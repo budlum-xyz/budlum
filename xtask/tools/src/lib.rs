@@ -68,6 +68,7 @@ pub mod placement_table;
 pub mod pq_measure;
 pub mod prepush;
 pub mod propagation;
+pub mod qrv_corpus;
 pub mod report;
 pub mod resource_sample;
 pub mod rpc;

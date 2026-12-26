@@ -36,7 +36,8 @@
 use budlum_tools::{
     ai_test_verifier, audit_deps, backup_drill, checked_repo_root, class_table, contracts,
     dep_snapshot, devnet, docker_smoke, multinode_smoke, placement_table, prepush, propagation,
-    resource_sample, sarif, sbom, seed_corpus, smoke_rpc, testnet_genesis, testnet_rehearsal,
+    qrv_corpus, resource_sample, sarif, sbom, seed_corpus, smoke_rpc, testnet_genesis,
+    testnet_rehearsal,
 };
 use budlum_tools::{
     audit_guard, clippy_extra_report, fsf_fit, merge_gate, pq_measure, stark_soundness,
@@ -72,6 +73,7 @@ fn usage() -> String {
      \x20 propagation-sim       p95 block propagation and the witness budget\n\
      \x20 placement-table       B.U.D. fault base per Full-holder count, checked against the chain\n\
      \x20 class-table [--write] B.U.D. failures per class and holder count: check or write the table\n\
+     \x20 qrv-corpus            measure the QR video machine on its corpus and the git history\n\
      \x20 sarif                 convert JSON/text scanner reports to SARIF 2.1.0\n\
      \x20 dependency-snapshot   build or submit Cargo.lock GitHub dependency snapshot\n\
      \x20 --self-test           run the tool canaries, including testnet-rehearsal\n\
@@ -95,6 +97,7 @@ fn run_self_tests() {
         ("propagation-sim", propagation::self_test()),
         ("placement-table", placement_table::self_test()),
         ("class-table", class_table::self_test()),
+        ("qrv-corpus", qrv_corpus::self_test()),
         ("resource-sample", resource_sample::self_test()),
         ("ai-test-verifier", ai_test_verifier::self_test()),
         ("sarif", sarif::self_test()),
@@ -180,6 +183,7 @@ fn main() {
                 "propagation-sim",
                 "placement-table",
                 "class-table",
+                "qrv-corpus",
                 "resource-sample",
                 "ai-test-verifier",
                 "sarif",
@@ -224,6 +228,7 @@ fn main() {
         Some(&"propagation-sim") => propagation::run(&root, refs.get(1..).unwrap_or_default()),
         Some(&"placement-table") => placement_table::run(&root, refs.get(1..).unwrap_or_default()),
         Some(&"class-table") => class_table::run(&root, refs.get(1..).unwrap_or_default()),
+        Some(&"qrv-corpus") => qrv_corpus::run(&root, refs.get(1..).unwrap_or_default()),
         Some(&"testnet-rehearsal") => {
             testnet_rehearsal::run(&root, refs.get(1..).unwrap_or_default())
         }

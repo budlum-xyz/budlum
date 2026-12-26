@@ -235,27 +235,39 @@ fn a_hostile_video_never_closes_into_something_else() {
     }
 }
 
+/// `held` holds the copy of a photograph: beside the original it takes less
+/// than half of what it takes alone, and it opens with the original only.
+fn leans_on_the_original(held: &[u8]) -> Result<(), VideoError> {
+    let alone = there_and_back(COPY)?.to_bytes().len();
+    let made = Object::make(held, &[PHOTO, COLOUR, ORIGINAL], &mut Blind)?;
+    let bytes = made.to_bytes();
+    assert!(bytes.len() * 2 < alone, "{} of {alone}", bytes.len());
+    // Only the original is named, and nothing opens without it.
+    assert_eq!(made.references, [name(&video_root(ORIGINAL))]);
+    let mut read = Object::from_bytes(&bytes)?;
+    assert!(read.open(&[COLOUR, ORIGINAL], &mut Blind)? == held);
+    assert!(Object::from_bytes(&bytes)?
+        .open(&[COLOUR], &mut Blind)
+        .is_err());
+    Ok(())
+}
+
 #[test]
 fn a_copy_of_a_photo_leans_on_its_original() -> Result<(), VideoError> {
-    let (original, copy) = (ORIGINAL, COPY);
-    let alone = there_and_back(copy)?.to_bytes().len();
-    let known = [PHOTO, COLOUR, original];
-    // By itself, in a package, and in a package of a package.
-    let inner = zipped(b"copy.jpg", copy);
-    for held in [copy.to_vec(), inner.clone(), zipped(b"copies.zip", &inner)] {
-        let made = Object::make(&held, &known, &mut Blind)?;
-        let bytes = made.to_bytes();
-        assert!(bytes.len() * 2 < alone, "{} of {alone}", bytes.len());
-        // Only the original is named, and nothing opens without it.
-        assert_eq!(made.references, [name(&video_root(original))]);
-        let mut read = Object::from_bytes(&bytes)?;
-        assert!(read.open(&[COLOUR, original], &mut Blind)? == held);
-        assert!(Object::from_bytes(&bytes)?
-            .open(&[COLOUR], &mut Blind)
-            .is_err());
-    }
-    // Beside a stranger it is written by itself.
-    let made = Object::make(copy, &[LARGER], &mut Blind)?;
+    leans_on_the_original(COPY)
+}
+
+#[test]
+fn a_copy_in_a_package_of_a_package_finds_its_original() -> Result<(), VideoError> {
+    let inner = zipped(b"copy.jpg", COPY);
+    leans_on_the_original(&inner)?;
+    leans_on_the_original(&zipped(b"copies.zip", &inner))
+}
+
+#[test]
+fn a_stranger_is_written_by_itself() -> Result<(), VideoError> {
+    let alone = there_and_back(COPY)?.to_bytes().len();
+    let made = Object::make(COPY, &[LARGER], &mut Blind)?;
     assert!(made.references.is_empty() && made.to_bytes().len() == alone);
     Ok(())
 }

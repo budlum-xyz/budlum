@@ -900,6 +900,15 @@ first. A part first extends its source to the video's end; what the part does
 not cover is paid on top, and what is left of it goes to the source's
 endowment. A source whose owner deletes it is handed over as a map's base is.
 
+**Collections.** `bud storage put-collection <folder> --name <name>` writes the
+files of a folder by name, each beside the nearest sixteen of those before it,
+as members of this wallet's volumes. The manifest of a volume names what each
+member leans on by the SHA-256 of the stored bytes, so a compaction breaks
+nothing. Every sixty-fourth member stands alone, and a member leans only on
+one that is paid for at least as long. Run again, the command writes the new
+files of the folder beside what stands. A member others are played with is not
+deleted before them. Renew the volumes of a collection together.
+
 **Finding one.** A content leaves four traces a scene, the smallest hashes of
 its 16-byte windows, and each photograph in it a look of 264 bytes.
 `bud_storageOfferTraces` gives them to a node after an upload and
@@ -972,6 +981,30 @@ are this host's; a phone is another host and is not measured here.
 
 Already compressed media (photographs, video, compressed audio) barely
 move; text and code shrink to a fifth to a third.
+
+#### QR videos
+
+`benches/qrv_corpus.toml` lists the corpus: 112 files with their source,
+license and SHA-256, 12 of them part of this repository. Two commands measure
+it, and both stop at a file that does not come back bit for bit from its
+symbols alone:
+
+```
+cargo run --release --manifest-path xtask/tools/Cargo.toml -- qrv-corpus measure <folder>
+cargo run --release --manifest-path xtask/tools/Cargo.toml -- qrv-corpus history 1000
+```
+
+Two drops stand side by side in every row and never for each other: the
+symbols stored against the symbols of the file's own QR video, and the bytes
+stored against the file's bytes. A file of one symbol cannot drop in symbols
+however small it becomes.
+
+<!-- qrv-corpus:begin -->
+<!-- qrv-corpus:end -->
+
+Not measured: a phone's time and memory, films and photographs taken with an
+iPhone or a Samsung of the project, a tiled HEVC film, and the 21 files whose
+`license` is "unverified", which no public copy was found of.
 
 #### Codec 5 on JPEG
 

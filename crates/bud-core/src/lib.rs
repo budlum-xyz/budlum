@@ -22,6 +22,8 @@ macro_rules! test_visible {
 pub mod bof1;
 pub mod class_table;
 pub mod client;
+#[cfg(not(target_family = "wasm"))]
+pub mod collection;
 pub mod composite;
 pub mod compression_context;
 pub mod content_id;
