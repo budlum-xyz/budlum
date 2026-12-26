@@ -1836,6 +1836,88 @@ mod tests {
     }
 
     #[test]
+    fn bridge_is_open_on_testnet() {
+        let genesis: crate::chain::genesis::GenesisConfig =
+            serde_json::from_str(include_str!("../../config/testnet-genesis.json")).unwrap();
+        let mut state = AccountState::new();
+        for domain in genesis.bootstrap_consensus_domains().unwrap() {
+            crate::settlement::domains::register_domain(&mut state, domain).unwrap();
+        }
+        register_asset(&mut state, ASSET, 1).unwrap();
+        let owner = Address::from([0x33; 32]);
+        state.add_balance(&owner, 1_000 + FEE);
+        let on_testnet = BridgeTxContext {
+            chain_id: genesis.chain_id,
+            ..ctx(owner)
+        };
+        // Domain 4 has no bridge; the first three have one.
+        let mut closed = lock_request(1_000);
+        closed.target_domain = 4;
+        assert!(execute_bridge_tx(&mut state, &on_testnet, &BridgeTx::Lock(closed)).is_err());
+        let open = BridgeTx::Lock(lock_request(1_000));
+        execute_bridge_tx(&mut state, &on_testnet, &open).unwrap();
+        assert_eq!(state.get_balance(&owner), FEE);
+        // An abandoned lock comes back to its owner.
+        let back = state.bridge_state.sweep_expired_locks(500);
+        assert_eq!(back, vec![(owner, crate::core::money::Bud::new(1_000))]);
+    }
+
+    #[test]
+    fn a_lock_or_burn_the_message_registry_refuses_changes_nothing() {
+        let (mut state, _) = bridged();
+        let owner = Address::from([0x33; 32]);
+        state.add_balance(&owner, 10_000);
+        let other_asset = AssetId::for_domain(1, b"another");
+        register_asset(&mut state, other_asset, 1).unwrap();
+        let (transfer, event) = lock(&mut state, owner, &lock_request(1_000), 0, 10).unwrap();
+        state
+            .bridge_state
+            .mint(event.message.as_ref().unwrap(), 11)
+            .unwrap();
+        // The registry takes no more messages of either sender.
+        for sender in [owner, transfer.recipient] {
+            for nonce in 0.. {
+                let filler = CrossDomainMessage::new(
+                    crate::cross_domain::message::CrossDomainMessageParams {
+                        source_domain: 7,
+                        target_domain: 8,
+                        source_height: 1,
+                        event_index: 0,
+                        nonce,
+                        sender,
+                        recipient: owner,
+                        payload_hash: [9; 32],
+                        kind: MessageKind::BridgeLock,
+                        expiry_height: 400,
+                    },
+                );
+                if state.message_registry.insert(filler).is_err() {
+                    break;
+                }
+            }
+        }
+        state.add_balance(&transfer.recipient, 1_000);
+        let before = (state.bridge_state.root(), state.bridge_state.replay_root());
+        let mut second = lock_request(1_000);
+        second.asset_id = other_asset;
+        assert!(lock(&mut state, owner, &second, 0, 12).is_err());
+        let burn = BurnRequest {
+            message_id: transfer.message_id,
+            domain: 2,
+            domain_height: 12,
+            event_index: 0,
+            expiry_height: 300,
+            recipient_eth: [0; 20],
+        };
+        let refused = burn_with_event(&mut state, &burn, 0, 12).unwrap_err();
+        assert!(refused.contains("maximum"), "{refused}");
+        let after = (state.bridge_state.root(), state.bridge_state.replay_root());
+        assert_eq!(before, after);
+        assert_eq!(state.get_balance(&owner), 9_000);
+        assert_eq!(state.get_balance(&transfer.recipient), 1_000);
+    }
+
+    #[test]
     fn an_unfunded_lock_changes_nothing() {
         let (mut state, _) = bridged();
         let owner = Address::from([0x33; 32]);

@@ -62,6 +62,19 @@ gates = [
 ]
 
 [[feature]]
+id = "bridge"
+state = "open"
+evidence = "bridge_is_open_on_testnet"
+gates = [
+    "bridge_e2e_lock_mint_burn_unlock",
+    "a_mint_lands_only_once_the_domain_is_priced_backed_and_bonded",
+    "a_bonded_prover_pins_once_and_a_double_root_report_slashes_it",
+    "a_lock_or_burn_the_message_registry_refuses_changes_nothing",
+    "a_full_table_of_marks_empties_and_takes_new_senders",
+    "a_dropped_counter_never_gives_a_nonce_twice",
+]
+
+[[feature]]
 id = "custody_duty_worker"
 state = "open"
 evidence = "custody_duty_worker_is_open_on_testnet"
