@@ -19,6 +19,7 @@ macro_rules! test_visible {
     };
 }
 
+pub mod armor;
 pub mod bof1;
 pub mod class_table;
 pub mod client;

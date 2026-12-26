@@ -27,7 +27,9 @@ fn content_survives_object_film_and_text() {
             .iter()
             .map(|p| layouts.read(&gif::sample(p).unwrap()).unwrap().0)
             .collect();
-        let off_screen = Object::from_frames(seen.iter().map(Vec::as_slice)).unwrap().to_bytes();
+        let off_screen = Object::from_frames(seen.iter().map(Vec::as_slice))
+            .unwrap()
+            .to_bytes();
         assert!(off_screen == object, "{name}: the film");
         // Written as letters and read from them.
         let written = text::write(&off_screen);

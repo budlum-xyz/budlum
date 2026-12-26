@@ -22,6 +22,7 @@ use super::{
     open_key_entropy, parse_rpc_u64, rpc_call, send_v5_hash, v5_template, TransactionType,
     V5Signer, WalletKey,
 };
+use budlum_core::bud::armor::Armor;
 use budlum_core::bud::bof1::Object;
 use budlum_core::bud::client::{self, GrantRequest, Share};
 use budlum_core::bud::content_id::{ContentIdKind, ContentKey};
@@ -316,7 +317,12 @@ pub(super) enum StorageAction {
         /// byte: to `--out`, or to standard output.
         #[arg(long)]
         bof: bool,
-        /// With `--bof`: write the text here. With `--import`: write the
+        /// Write the object's bytes in one of three alphabets instead, one
+        /// line a scene: b94 where bytes are counted, z85 for source text,
+        /// b32768 where characters are.
+        #[arg(long, conflicts_with_all = ["bof", "explain", "import"], value_parser = parse_armor)]
+        armor: Option<Armor>,
+        /// With `--bof` or `--armor`: write the text here. With `--import`: write the
         /// content here.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -463,6 +469,23 @@ pub(super) enum StorageAction {
         /// Price sealed storage (the default prices it in the open).
         #[arg(long)]
         sealed: bool,
+        #[command(flatten)]
+        lifetime: LifetimeArgs,
+    },
+    /// Write a file as a QR video without storing it, and say how many bytes,
+    /// QR codes and characters it takes, what of it B.U.D. already holds and
+    /// what storing it costs.
+    Scenes {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The file.
+        file: PathBuf,
+        /// As it would be stored sealed: only over the wallet's own contents.
+        #[arg(long)]
+        sealed: bool,
+        /// How many holders may vanish: kale, denge or yalin.
+        #[arg(long, value_parser = parse_class, default_value = "kale")]
+        class: Durability,
         #[command(flatten)]
         lifetime: LifetimeArgs,
     },
@@ -776,6 +799,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             from,
             lines,
             bof,
+            armor,
             out,
             import,
             offline,
@@ -807,6 +831,9 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let target = target.as_deref().ok_or("name the object")?;
             let (cat, _) = s.load_catalog()?;
             let t = resolve(&cat.view(), target)?;
+            if let Some(armor) = armor {
+                return qr::text::print_armor(&s, &t.object, *armor, out.as_deref());
+            }
             if *bof {
                 return qr::text::print_text(&s, &t.object, out.as_deref());
             }
@@ -1050,6 +1077,17 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                 (None, None) => return Err("name a file or --bytes N".into()),
             };
             price(rpc_url, len, *sealed, lifetime.resolve(unix_now())?)
+        }
+        StorageAction::Scenes {
+            signer,
+            file,
+            sealed,
+            class,
+            lifetime,
+        } => {
+            let mut s = Session::open(rpc_url, signer, 0)?;
+            s.class = *class;
+            film::scenes(&s, file, *sealed, lifetime.resolve(unix_now())?)
         }
         StorageAction::ChallengeReencode {
             signer,
@@ -1762,6 +1800,11 @@ fn parse_stack(raw: &str) -> Result<u8, String> {
         .ok()
         .filter(|n| [1, 3, 6, 9, 24].contains(n))
         .ok_or_else(|| "one of: 1, 3, 6, 9, 24".to_owned())
+}
+
+/// `--armor`: b94, z85 or b32768.
+fn parse_armor(raw: &str) -> Result<Armor, String> {
+    Armor::by_name(raw).ok_or_else(|| "one of: b94, z85, b32768".to_owned())
 }
 
 fn parse_class(raw: &str) -> Result<Durability, String> {

@@ -127,6 +127,30 @@ into frames and `qr --play <path> --text-out <file>` frames into the text,
 both with no node. `text <map> --explain` prints a map's entries (base,
 range, literal bytes); that output is a presentation, not the text.
 
+**Armors.** The canonical text is the one a reader follows by hand. Where
+only the length counts, `text --armor` writes the bytes in one of three
+alphabets, one line a scene of 2 911 bytes, behind a line that names the
+armor and before a last line `end commitment=<hex>`:
+
+| Armor | Characters | A full scene | Where |
+|-------|------------|--------------|-------|
+| `b94` | 11 for 9 bytes, printable ASCII | 3 558 | bytes are counted |
+| `z85` | 5 for 4 bytes, quotes well in source text | 3 639 | code, configuration |
+| `b32768` | 1 for 15 bits, one UTF-16 unit each | 1 553 | characters are counted |
+
+A public QR video is written without the object's header, and one that fits a
+scene is a single `b94` line: `BQV3:` and the rest of it. It carries no
+digest line; the video holds the check of its own content, so a changed
+character is found when it plays. `text --import` knows an armor by its first
+characters. What a video leans on comes from B.U.D. One spelling is accepted
+for each object (`crates/bud-core/src/armor.rs`; `crates/bud-qrv/src/text.rs`
+writes the same `b94`).
+
+`bud storage scenes <file>` writes the QR video without storing it and prints
+what `bud_storagePlan` answers for it under `scenes`: bytes and scenes of the
+content, bytes and QR codes stored, characters of text, bytes that stand in
+B.U.D. already, and the fee.
+
 A map's text is the text of its `BUD-OBJECT 1` object: no second format.
 A content standing whole in one public base has a text under one kibibyte
 (`the_text_of_a_fully_referenced_content_fits_in_one_kibibyte`), and a map
@@ -1373,11 +1397,12 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | command | what it does |
 |---|---|
 | `put <file>` | Seals the file on this machine (or `--public`), registers it for the lifetime named by `--days`, `--hours`, `--epochs` or `--until <date>` (30 days by default, rounded up to whole epochs; below the chain's floor of seed lag plus acknowledgment window plus one epoch it is refused before anything is sent), waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT; with `--public --dictionary <object>` it codes the file against that shared dictionary when that pays. Content longer than one object goes as parts under a map; `--dedup`, `--ref <object>` and `--ref-file <file>:<object>` store it as a map over what it repeats when that costs less. With `bud-qrv` beside the program the content is stored as a QR video: `--version-of <object>` names the version it follows, `--raw` stores it without one, and `--qr-video <out>` writes the video to a file and sends nothing. The whole fee is checked against the spendable balance first. The catalog gains the entry and the chain's pointer moves to the new version. |
+| `scenes <file>` (`--sealed`) | Writes the file's QR video without storing it: scenes, QR codes, characters of text, bytes already in B.U.D., fee. |
 | `price <file>` (or `--bytes N`, `--sealed`) | The fee for a lifetime, the physical bytes, the parts and the capacity left; sends nothing. |
 | `dictionary --class <class> --out <file> <samples...>` | Trains a shared dictionary for one class of small public objects from sample files (at most `--max-bytes`, 64 KiB by default) and writes it out to publish with `put --public`. |
 | `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. A composite continues from its journal. Also finishes the catalog version this machine sealed last. |
 | `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
-| `text <object>` | Prints the object's lines (`--from`, `--lines`); with `--bof` writes its canonical text byte for byte (`--out <file>` or standard output); `--import <file\|-> --out <file>` reads a text back into the content (`--offline --expect <commitment>` with no node); `--explain` prints a map's entries. |
+| `text <object>` | Prints the object's lines (`--from`, `--lines`); with `--bof` writes its canonical text byte for byte (`--out <file>` or standard output), with `--armor b94\|z85\|b32768` a shorter one; `--import <file\|-> --out <file>` reads a text back into the content (`--offline --expect <commitment>` with no node); `--explain` prints a map's entries. |
 | `qr <object>` | A public QR video is drawn as itself: `--out-dir` writes pictures of `--ust-uste 1\|3\|6\|9\|24` symbols each, `--play <dir> --out <file>` reads the content back from them. Any other object, and with `--broadcast` every object, is drawn as its fountain symbols: `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes; `--play <path> --text-out <file>` writes the object's text instead; `qr --from-text <file> --out <path>` renders the object a text carries with no node. |
 | `link <object>` | Prints a public object's Embedded Link and its Base45 corner text; `--resolve <link>` answers the object a link names; `--mark <preview.pgm> --out <marked.pgm>` marks a live public object's preview; `link <picture.pgm> --scan` reads the link a picture carries and resolves it. |
 | `ls` | The wallet's objects and the grants it gave and received, from the catalog. |

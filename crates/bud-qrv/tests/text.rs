@@ -45,6 +45,24 @@ fn an_object_reads_back_from_its_text() {
 }
 
 #[test]
+fn the_wallet_and_the_machine_write_the_same_text() {
+    use bud_core::armor::{read, Armor};
+    let mut r = Random(9);
+    let content = b"one line under an NFT, and the same in both".repeat(3);
+    let film = Object::make(&content, &[], &mut Blind).unwrap().to_bytes();
+    for object in [film, r.bytes(0), r.bytes(700), r.bytes(3 * SCENE_BYTES + 5)] {
+        let mut wallet = Vec::new();
+        Armor::B94
+            .write(&mut object.as_slice(), &mut wallet)
+            .unwrap();
+        assert_eq!(wallet, text::write(&object).into_bytes());
+        let mut back = Vec::new();
+        read(&mut wallet.as_slice(), &mut back).unwrap();
+        assert_eq!(back, object);
+    }
+}
+
+#[test]
 fn the_text_of_a_short_content_is_one_line_and_nothing_more() {
     let content = "{\"name\":\"Kız Kulesi #12\",\"image\":\"ipfs://QmZbWN/12.jpg\"}".as_bytes();
     let object = Object::make(content, &[], &mut Blind).unwrap().to_bytes();

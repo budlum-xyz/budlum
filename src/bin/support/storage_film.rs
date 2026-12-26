@@ -742,6 +742,80 @@ impl Session {
         Ok(())
     }
 
+    /// Play a video that came as text. What it leans on is found by name:
+    /// in the wallet's catalog, or among the public contents of the network
+    /// unless `expect` says that no node is asked. The video holds its own
+    /// content; `expect` is the SHA-256 it must have as well.
+    pub(super) fn play_text(
+        &self,
+        film: &Path,
+        expect: Option<&ObjectKey>,
+        out: &mut dyn Write,
+    ) -> Result<u64, String> {
+        let machine = Machine::find().map_err(|e| e.to_string())?;
+        let cover = cover_of(film).map_err(|e| e.to_string())?;
+        let mut hold = Vec::new();
+        let mut files = Vec::new();
+        for name in &cover.sources {
+            if expect.is_some() {
+                return Err(
+                    "the video leans on other contents: import it without --offline".into(),
+                );
+            }
+            for (key, content_key) in self.called(name)? {
+                let path = self.source_path(&key);
+                if !path.is_file() {
+                    let guard = TempFile::new(&path);
+                    self.view_into(&key, content_key.as_ref(), &path)?;
+                    hold.push(guard);
+                }
+                files.push(path);
+            }
+        }
+        let spool = Spool::new(self, "text", &[0; 32])?;
+        machine
+            .play(film, cover.len, &files, &spool.0)
+            .map_err(|e| e.to_string())?;
+        if let Some(expect) = expect {
+            if digest(&spool.0).map_err(|e| e.to_string())? != *expect {
+                return Err("the video plays another content than the expected one".into());
+            }
+        }
+        let mut played = std::fs::File::open(&spool.0).map_err(|e| e.to_string())?;
+        std::io::copy(&mut played, out).map_err(|e| e.to_string())
+    }
+
+    /// The contents a video calls `name`, with the key of each: the wallet's
+    /// own, else the public ones. Two may share a name; only the one that
+    /// opens the video passes its check.
+    fn called(&self, name: &FilmName) -> Result<Vec<(ObjectKey, Option<ContentKey>)>, String> {
+        let view = self.load_catalog()?.0.view();
+        let own: Vec<_> = view
+            .leaning
+            .iter()
+            .filter(|(_, (n, _))| n == name)
+            .map(|(k, _)| (*k, view.entries.get(k).and_then(|e| self.key_of(e))))
+            .collect();
+        if !own.is_empty() {
+            return Ok(own);
+        }
+        let answer = self.call("bud_storageFindRoot", json!({ "name": hex::encode(name) }))?;
+        let found: Vec<_> = answer
+            .get("objects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|o| Some((parse_key(o.as_str()?).ok()?, None)))
+            .collect();
+        if found.is_empty() {
+            return Err(format!(
+                "the video leans on {}, which no live public object is called",
+                hex::encode(name)
+            ));
+        }
+        Ok(found)
+    }
+
     /// Play the video in `film` and hold what comes out to the object. Its
     /// sources come from the network: a public record binds them.
     fn play_held(
@@ -857,6 +931,80 @@ impl Drop for Spool {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// `bud storage scenes`: what a file is as a QR video, from writing it, and
+/// what storing it costs. Nothing is sent.
+pub(super) fn scenes(
+    s: &Session,
+    file: &Path,
+    sealed: bool,
+    lifetime: super::Lifetime,
+) -> Result<(), String> {
+    let source =
+        FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let len = source.content_len();
+    let space = s.plan(len, lifetime)?.space;
+    let sealed_at = sealed.then_some((s.device, 0));
+    let (stream, film) = s.code_best(&source, sealed_at, space)?;
+    let (stored, sources) = match &film {
+        Some(film) => {
+            let len = std::fs::metadata(&film.path)
+                .map_err(|e| e.to_string())?
+                .len();
+            (len, film.sources.clone())
+        }
+        None => (stream.object_len(), Vec::new()),
+    };
+    let mut held = Vec::new();
+    for key in &sources {
+        held.push(s.record_of(key)?.0.content_id.len);
+    }
+    let (field, value) = lifetime.request_field();
+    let mut request = json!({
+        "object_len": stream.object_len(),
+        "content_bytes": len,
+        "stored_bytes": stored,
+        "is_video": film.is_some(),
+        "held_bytes": held.iter().fold(0u64, |a, n| a.saturating_add(*n)),
+        "class": s.class.name(),
+    });
+    if let Some(map) = request.as_object_mut() {
+        map.insert(field.to_string(), json!(value));
+        if !sources.is_empty() && !sealed {
+            let keys: Vec<String> = sources.iter().map(hex::encode).collect();
+            map.insert("film_sources".into(), json!(keys));
+        }
+    }
+    let answer = s.call("bud_storagePlan", request)?;
+    let view = answer
+        .get("scenes")
+        .filter(|v| !v.is_null())
+        .ok_or("the node does not count scenes")?;
+    let read = |f: &str| view.get(f).and_then(Value::as_u64).unwrap_or(0);
+    println!(
+        "content     {:>12} bytes, {} scenes",
+        len,
+        read("content_scenes")
+    );
+    println!(
+        "stored      {:>12} bytes, {} QR codes{}",
+        stored,
+        read("stored_scenes"),
+        if film.is_some() {
+            ""
+        } else {
+            " (no shorter as a QR video)"
+        }
+    );
+    println!("text        {:>12} characters", read("text_characters"));
+    println!(
+        "in B.U.D.   {:>12} bytes of {} contents it leans on",
+        read("held_bytes"),
+        sources.len()
+    );
+    println!("fee         {:>12} atoms", read("fee_atoms"));
+    Ok(())
 }
 
 /// `bud storage put --qr-video`: the file's QR video in a file, read back

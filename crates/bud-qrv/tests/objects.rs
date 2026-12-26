@@ -243,3 +243,13 @@ fn a_content_that_does_not_come_back_is_stored_raw() {
     let falls = Machine::at(PathBuf::from("/bin/false"));
     assert_eq!(falls.write(&content, &[], &film).unwrap(), None);
 }
+
+/// `src/tests/bud_scenes.rs` prices this video through the node's RPC, which
+/// never carries the machine: it must be what the machine writes.
+#[test]
+fn the_stored_video_is_what_the_machine_writes() {
+    let content: &[u8] = include_bytes!("data/larger.jpg");
+    let film: &[u8] = include_bytes!("data/larger.bqv3");
+    let object = Object::make_wide(content, &[], bud_qrv::video::Care::default()).unwrap();
+    assert_eq!(object.to_bytes(), film);
+}

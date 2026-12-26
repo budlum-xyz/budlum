@@ -1019,6 +1019,35 @@ impl BudRpcService {
                     );
                 }
                 let mut answer = serde_json::to_value(plan).map_err(|e| e.to_string())?;
+                // What the writer of a QR video measured, as scenes and text.
+                if let Some(content) = params.get("content_bytes").and_then(Value::as_u64) {
+                    let read = |field: &str| params.get(field).and_then(Value::as_u64);
+                    let stored = read("stored_bytes").unwrap_or(object_len);
+                    let video = params.get("is_video").and_then(Value::as_bool) == Some(true);
+                    let scene = super::armor::SCENE_BYTES as u64;
+                    let fee = answer
+                        .get("map_fees")
+                        .filter(|m| !m.is_null())
+                        .map(|m| {
+                            ["storage", "extensions", "reference_share"]
+                                .iter()
+                                .filter_map(|f| m.get(*f)?.as_u64())
+                                .fold(0u64, u64::saturating_add)
+                        })
+                        .or_else(|| answer.pointer("/standalone/fee_atoms")?.as_u64());
+                    let scenes = json!({
+                        "content_bytes": content,
+                        "content_scenes": content.div_ceil(scene),
+                        "stored_bytes": stored,
+                        "stored_scenes": stored.div_ceil(scene),
+                        "text_characters": super::armor::Armor::B94.length(stored, video),
+                        "held_bytes": read("held_bytes").unwrap_or(0),
+                        "fee_atoms": fee,
+                    });
+                    if let Some(map) = answer.as_object_mut() {
+                        map.insert("scenes".to_owned(), scenes);
+                    }
+                }
                 // The same bytes as a volume of `members`.
                 if let Some(members) = params.get("members").and_then(Value::as_u64) {
                     let members = u32::try_from(members)

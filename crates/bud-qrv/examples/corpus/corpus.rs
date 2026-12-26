@@ -146,7 +146,8 @@ pub fn measure(content: &[u8], known: &[&[u8]], threads: usize) -> Result<Row, F
         drop(made);
         let write = clock.elapsed().as_secs_f64();
         let clock = Instant::now();
-        let back = Object::from_frames(frames.iter().map(Vec::as_slice)).and_then(|mut o| o.open_wide(known, threads));
+        let back = Object::from_frames(frames.iter().map(Vec::as_slice))
+            .and_then(|mut o| o.open_wide(known, threads));
         match back {
             Ok(back) if back == content => {
                 return Ok(Row {
