@@ -946,12 +946,24 @@ impl Executor {
                 .map_err(|e| {
                     BudlumError::validation("hcle_registration_refused", format!("{e:?}"))
                 })?;
+                crate::consensus::ldf::lane_tx::may_replace_bls_key(
+                    state,
+                    &tx.from,
+                    &registration.bls_public_key,
+                )
+                .map_err(|error| BudlumError::validation("bls_key_refused", error))?;
                 crate::consensus::ldf::lane_tx::replace_lane_a_key(
                     state,
                     &tx.from,
                     &registration.lane_key,
                 )
                 .map_err(|error| BudlumError::validation("lane_key_refused", error))?;
+                crate::consensus::ldf::lane_tx::keep_replaced_bls_key(
+                    state,
+                    &tx.from,
+                    &registration.bls_public_key,
+                )
+                .map_err(|error| BudlumError::validation("bls_key_refused", error))?;
                 let validator = state
                     .get_validator_mut(&tx.from)
                     .ok_or_else(not_bonded)?;

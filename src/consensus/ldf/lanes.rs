@@ -523,6 +523,18 @@ pub struct PastKey {
     pub until_epoch: u64,
 }
 
+/// A BLS vote key a validator replaced: what it voted twice under it stays an
+/// offence for as long as its bond can be taken.
+///
+/// exposed for: the finality state's `past_bls_keys`, which snapshots carry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastBlsKey {
+    /// The public key.
+    pub key: Vec<u8>,
+    /// The epoch from which no evidence under it is taken any more.
+    pub until_epoch: u64,
+}
+
 /// How far below a member's highest accepted lane B leaf another leaf of it
 /// is still taken (once).
 const LEAF_REORDER_WINDOW: u64 = 64;

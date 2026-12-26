@@ -163,6 +163,10 @@ pub struct LdfState {
     #[serde(default)]
     #[serde(with = "crate::core::map_keys")]
     pub past_keys: BTreeMap<[u8; 32], Vec<lanes::PastKey>>,
+    /// The BLS vote keys validators replaced, for as long.
+    #[serde(default)]
+    #[serde(with = "crate::core::map_keys")]
+    pub past_bls_keys: BTreeMap<[u8; 32], Vec<lanes::PastBlsKey>>,
     /// The lane key schemes disabled as of the last checkpoint: from that
     /// checkpoint on the lanes sign with their members' standby keys.
     #[serde(default)]
@@ -342,6 +346,7 @@ impl Default for LdfState {
             lane_a_standby: BTreeMap::new(),
             lane_a_next_standby: BTreeMap::new(),
             past_keys: BTreeMap::new(),
+            past_bls_keys: BTreeMap::new(),
             dead_lane_schemes: BTreeSet::new(),
             reveal_digests: EpochSeeds::default(),
             epoch_seed: [0u8; 32],
@@ -1194,9 +1199,44 @@ impl LdfState {
             .is_some_and(|kept| kept.len() >= MAX_PAST_KEYS)
     }
 
+    /// Keep the BLS `key` that `member` votes with no longer until
+    /// `until_epoch`: [`Self::keep_past_key`] for the votes.
+    pub(crate) fn keep_past_bls_key(&mut self, member: [u8; 32], key: Vec<u8>, until_epoch: u64) {
+        let kept = self.past_bls_keys.entry(member).or_default();
+        if let Some(known) = kept.iter_mut().find(|past| past.key == key) {
+            known.until_epoch = known.until_epoch.max(until_epoch);
+            return;
+        }
+        kept.push(lanes::PastBlsKey { key, until_epoch });
+    }
+
+    /// [`Self::past_keys_full`] for the BLS keys.
+    pub(crate) fn past_bls_keys_full(&self, member: &[u8; 32]) -> bool {
+        self.past_bls_keys
+            .get(member)
+            .is_some_and(|kept| kept.len() >= MAX_PAST_KEYS)
+    }
+
+    fn past_bls_keys_root(&self) -> [u8; 32] {
+        let mut tree = KeyedMerkle::new(b"BDLM_PAST_BLS_KEYS_V1");
+        for (member, kept) in &self.past_bls_keys {
+            let rows: Vec<[u8; 32]> = kept
+                .iter()
+                .map(|past| hash_fields_bytes(&[&past.key, &past.until_epoch.to_le_bytes()]))
+                .collect();
+            let fields: Vec<&[u8]> = rows.iter().map(<[u8; 32]>::as_slice).collect();
+            tree.insert(member.to_vec(), hash_fields_bytes(&fields));
+        }
+        tree.root()
+    }
+
     /// Drop the past keys no evidence needs from `epoch` on.
     pub fn prune_past_keys(&mut self, epoch: u64) {
         self.past_keys.retain(|_, kept| {
+            kept.retain(|past| past.until_epoch > epoch);
+            !kept.is_empty()
+        });
+        self.past_bls_keys.retain(|_, kept| {
             kept.retain(|past| past.until_epoch > epoch);
             !kept.is_empty()
         });
@@ -1766,6 +1806,12 @@ impl LdfState {
             core
         } else {
             hash_fields_bytes(&[b"BDLM_LDF_PAST_KEYS_V1", &core, &self.past_keys_root()])
+        };
+        let core = if self.past_bls_keys.is_empty() {
+            core
+        } else {
+            let past = self.past_bls_keys_root();
+            hash_fields_bytes(&[b"BDLM_LDF_PAST_BLS_KEYS_V1", &core, &past])
         };
         let core = if self.succession == succession::SuccessionState::default() {
             core

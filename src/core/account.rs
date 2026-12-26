@@ -3129,6 +3129,11 @@ impl AccountState {
                     &tx.from,
                     &registration.lane_key,
                 )?;
+                crate::consensus::ldf::lane_tx::may_replace_bls_key(
+                    self,
+                    &tx.from,
+                    &registration.bls_public_key,
+                )?;
             }
             TransactionType::Redelegate {
                 from_validator,

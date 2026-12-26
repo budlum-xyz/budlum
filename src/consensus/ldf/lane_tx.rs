@@ -1162,6 +1162,80 @@ pub(crate) fn replace_lane_a_key(
     Ok(())
 }
 
+/// The BLS key `owner` gives up by registering `new`, when it may have voted
+/// with it: its row was once bonded to the floor.
+///
+/// # Errors
+///
+/// The refusal of a member that changed its keys too often within one evidence
+/// window.
+fn bls_key_given_up(
+    state: &AccountState,
+    owner: &Address,
+    new: &[u8],
+) -> Result<Option<Vec<u8>>, &'static str> {
+    let given_up = state
+        .validators
+        .get(owner)
+        .map(|v| &v.bls_public_key)
+        .filter(|old| !old.is_empty() && old.as_slice() != new)
+        .filter(|_| reached_the_floor(&state.registry, owner));
+    if given_up.is_some() && state.settlement.ldf.past_bls_keys_full(&owner.0) {
+        return Err(TOO_MANY_KEYS);
+    }
+    Ok(given_up.cloned())
+}
+
+/// Whether `owner` may register the BLS vote key `new`.
+///
+/// # Errors
+///
+/// The refusal of [`keep_replaced_bls_key`].
+pub(crate) fn may_replace_bls_key(
+    state: &AccountState,
+    owner: &Address,
+    new: &[u8],
+) -> Result<(), &'static str> {
+    bls_key_given_up(state, owner, new).map(|_| ())
+}
+
+/// Keep the BLS key `owner` replaces with `new`. A double vote is proven under
+/// the key that cast it. The chain once asked the key of the row alone, so a
+/// validator that had voted for two blocks left the active set, registered
+/// another key and was free of it.
+///
+/// # Errors
+///
+/// A member that changed its keys too often within one evidence window.
+pub(crate) fn keep_replaced_bls_key(
+    state: &mut AccountState,
+    owner: &Address,
+    new: &[u8],
+) -> Result<(), &'static str> {
+    if let Some(old) = bls_key_given_up(state, owner, new)? {
+        let until = evidence_until(state, state.epoch_index);
+        let ldf = &mut state.settlement.ldf;
+        ldf.keep_past_bls_key(owner.0, old, until);
+    }
+    Ok(())
+}
+
+/// Whether `signature` over `message` is one of `validator`, under the BLS key
+/// it votes with or one it replaced within the evidence window.
+pub(crate) fn bls_signed(
+    state: &AccountState,
+    validator: &Address,
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    let current = state.validators.get(validator).map(|v| &v.bls_public_key);
+    let past = state.settlement.ldf.past_bls_keys.get(&validator.0);
+    current
+        .into_iter()
+        .chain(past.into_iter().flatten().map(|past| &past.key))
+        .any(|key| crate::chain::finality::verify_bls_sig(key, message, signature).is_ok())
+}
+
 /// Refuse an era handover that would leave the sender without a key, on a
 /// key the network does not take, or on a key another member holds.
 fn check_handover(

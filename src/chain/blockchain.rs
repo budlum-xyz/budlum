@@ -6929,8 +6929,22 @@ impl Blockchain {
                     .state
                     .check_lane_a_key(&tx.from, tx.chain_id, &registration.lane_key)
                     .is_err()
+                    || crate::consensus::ldf::lane_tx::may_replace_lane_a_key(
+                        &self.state,
+                        &tx.from,
+                        &registration.lane_key,
+                    )
+                    .is_err()
                 {
                     reasons.push("lane_key_refused".to_string());
+                } else if crate::consensus::ldf::lane_tx::may_replace_bls_key(
+                    &self.state,
+                    &tx.from,
+                    &registration.bls_public_key,
+                )
+                .is_err()
+                {
+                    reasons.push("bls_key_refused".to_string());
                 }
             }
             crate::core::transaction::TransactionType::AiOperatorBond => {
@@ -11053,6 +11067,7 @@ impl Blockchain {
         chain_id: u64,
         raw_report: &crate::registry::evidence::SlashingReport,
     ) -> Result<(), String> {
+        use crate::consensus::ldf::lane_tx::bls_signed;
         raw_report
             .validate_shape()
             .map_err(|e| format!("Invalid slashing report shape in block: {e}"))?;
@@ -11117,18 +11132,16 @@ impl Blockchain {
                             auth_sig: Vec::new(),
                         }
                         .signing_message();
-                        crate::chain::finality::verify_bls_sig(
-                            &validator.bls_public_key,
-                            &msg1,
-                            signature_1,
-                        )
-                        .map_err(|_| "Prevote double-sign signature_1 failed verification")?;
-                        crate::chain::finality::verify_bls_sig(
-                            &validator.bls_public_key,
-                            &msg2,
-                            signature_2,
-                        )
-                        .map_err(|_| "Prevote double-sign signature_2 failed verification")?;
+                        if !bls_signed(state, &raw_report.offender, &msg1, signature_1) {
+                            return Err(
+                                "Prevote double-sign signature_1 failed verification".into()
+                            );
+                        }
+                        if !bls_signed(state, &raw_report.offender, &msg2, signature_2) {
+                            return Err(
+                                "Prevote double-sign signature_2 failed verification".into()
+                            );
+                        }
                     }
                     crate::registry::evidence::DoubleSignKind::Precommit => {
                         let ep = epoch.ok_or_else(|| {
@@ -11146,18 +11159,16 @@ impl Blockchain {
                             *height,
                             block_hash_2,
                         );
-                        crate::chain::finality::verify_bls_sig(
-                            &validator.bls_public_key,
-                            &msg1,
-                            signature_1,
-                        )
-                        .map_err(|_| "Precommit double-sign signature_1 failed verification")?;
-                        crate::chain::finality::verify_bls_sig(
-                            &validator.bls_public_key,
-                            &msg2,
-                            signature_2,
-                        )
-                        .map_err(|_| "Precommit double-sign signature_2 failed verification")?;
+                        if !bls_signed(state, &raw_report.offender, &msg1, signature_1) {
+                            return Err(
+                                "Precommit double-sign signature_1 failed verification".into()
+                            );
+                        }
+                        if !bls_signed(state, &raw_report.offender, &msg2, signature_2) {
+                            return Err(
+                                "Precommit double-sign signature_2 failed verification".into()
+                            );
+                        }
                     }
                     crate::registry::evidence::DoubleSignKind::BlockHeader => {
                         // Bare block-hash signatures do not commit to a height inside
@@ -17557,10 +17568,110 @@ mod bond_and_reorg_tests {
         assert!(block.transactions.is_empty());
     }
 
-    /// A queued report or proof that no longer stands, because the accused
-    /// changed the key it was signed with, leaves the queue instead of the
+    /// A validator votes for two blocks, leaves the active set and registers
+    /// another BLS key. The votes were once read under the key of its row
+    /// alone, and it kept its bond.
+    #[test]
+    fn a_double_vote_is_slashed_after_its_key_was_replaced() {
+        use crate::crypto::primitives::{BlsKeypair, ValidatorKeys};
+        use crate::registry::evidence::{DoubleSignKind, SlashingProof, SlashingReport};
+        const CHAIN: u64 = 45262;
+        let mut chain = Blockchain::new(
+            std::sync::Arc::new(crate::consensus::PoWEngine::new(0)),
+            None,
+            CHAIN,
+            None,
+        );
+        let keys = ValidatorKeys::generate().unwrap();
+        let who = Address::from(keys.sig_key.public_key_bytes());
+        let floor = chain.state.validator_stake_floor(CHAIN);
+        chain.state.add_balance(&who, 1_000_000);
+        chain.state.add_validator(who, floor);
+        let register = |chain: &mut Blockchain, bls: &BlsKeypair| {
+            let registration = crate::core::transaction::ConsensusKeyRegistration {
+                scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
+                bls_public_key: bls.public_key.clone(),
+                pop_signature: bls.generate_pop(CHAIN, &who),
+                lane_key: keys.lane_key_bytes(CHAIN).unwrap(),
+                hcle_commitment: [7; 32],
+                hcle_length: 1_024,
+            };
+            // Out of the set, with no leader commitment still waiting.
+            let seat = chain.state.get_validator_mut(&who).unwrap();
+            (seat.active, seat.hcle) = (false, None);
+            let (fee, nonce) = (chain.state.base_fee.max(1), chain.state.get_nonce(&who));
+            let mut tx =
+                Transaction::new_consensus_key_registration(who, fee, nonce, CHAIN, registration);
+            tx.sign(&keys.sig_key);
+            chain.state.validate_transaction(&tx)?;
+            Executor::apply_transaction(&mut chain.state, &tx)
+        };
+        let voted = BlsKeypair::generate().unwrap();
+        register(&mut chain, &voted).unwrap();
+        assert!(chain.state.settlement.ldf.past_bls_keys.is_empty());
+        let report = |kind| {
+            let vote = |hash: &str| {
+                let message = match kind {
+                    DoubleSignKind::Prevote => Prevote {
+                        epoch: 0,
+                        checkpoint_height: 10,
+                        checkpoint_hash: hash.into(),
+                        chain_id: CHAIN,
+                        voter_id: who,
+                        sig_bls: Vec::new(),
+                        auth_sig: Vec::new(),
+                    }
+                    .signing_message(),
+                    _ => crate::chain::finality::checkpoint_signing_message(CHAIN, 0, 10, hash),
+                };
+                crate::chain::finality::sign_bls(&voted.secret_key, &message)
+            };
+            SlashingReport::consensus_double_sign(
+                who,
+                SlashingProof::DoubleSign {
+                    height: 10,
+                    kind,
+                    epoch: Some(0),
+                    block_hash_1: "a".into(),
+                    block_hash_2: "b".into(),
+                    signature_1: vote("a"),
+                    signature_2: vote("b"),
+                },
+                None,
+            )
+        };
+        let without = chain.state.settlement.ldf.root();
+        register(&mut chain, &BlsKeypair::generate().unwrap()).unwrap();
+        assert_ne!(chain.state.settlement.ldf.root(), without);
+        for kind in [DoubleSignKind::Prevote, DoubleSignKind::Precommit] {
+            Blockchain::check_slashing_report(&chain.state, CHAIN, &report(kind)).unwrap();
+        }
+
+        // The record goes with the window, and holds no more keys than eight.
+        let mut later = chain.state.clone();
+        let window = later.registry.params().unbonding_epochs;
+        crate::consensus::ldf::lane_tx::promote_lane_handovers(&mut later, 1, window);
+        assert!(later.settlement.ldf.past_bls_keys.is_empty());
+        let late =
+            Blockchain::check_slashing_report(&later, CHAIN, &report(DoubleSignKind::Prevote));
+        assert!(late.is_err());
+        let mut often = chain.clone();
+        for _ in 1..8 {
+            register(&mut often, &BlsKeypair::generate().unwrap()).unwrap();
+        }
+        let refusal = register(&mut often, &BlsKeypair::generate().unwrap()).unwrap_err();
+        assert!(refusal.contains("too many key changes"), "{refusal}");
+
+        chain.enqueue_pending_slashing_report(report(DoubleSignKind::Precommit));
+        let block = chain.produce_block(Address::from([9; 32])).unwrap();
+        assert_eq!(block.slashing_reports.map(|reports| reports.len()), Some(1));
+        assert!(chain.state.get_validator(&who).unwrap().slashed);
+    }
+
+    /// A queued report or proof that no longer stands, because the chain has
+    /// no record of the key it was signed with, leaves the queue instead of the
     /// chain. Every node hears a double vote, so every producer held the same
-    /// report: the accused only had to register another key to stop them all.
+    /// report, and one that no block takes would stop them all.
     #[test]
     fn an_accused_that_changes_its_key_does_not_stop_production() {
         use crate::registry::evidence::{DoubleSignKind, SlashingProof, SlashingReport};
