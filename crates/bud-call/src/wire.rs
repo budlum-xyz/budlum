@@ -15,7 +15,7 @@ pub const HEAD: usize = 10;
 pub const SEALED_VOICE: usize = VOICE + OVERHEAD;
 const SEALED_VIDEO: usize = VIDEO + OVERHEAD;
 
-/// One voice packet, one picture or one report.
+/// One voice packet, one picture, one report or one packet of a tunnel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
     /// The sender's seat in its circle.
@@ -52,16 +52,16 @@ impl Unit {
         let (session, sealed) = rest.split_first_chunk::<8>().ok_or(CallError::Shape)?;
         let packets = match sealed.first() {
             Some(0) if sealed.len() == SEALED_VOICE => vec![sealed.to_vec()],
-            Some(1) => sealed.chunks(SEALED_VIDEO).map(<[u8]>::to_vec).collect(),
+            Some(1 | 3) => sealed.chunks(SEALED_VIDEO).map(<[u8]>::to_vec).collect(),
             Some(2) if sealed.len() > OVERHEAD && sealed.len() <= SEALED_VIDEO => {
                 vec![sealed.to_vec()]
             }
             _ => return Err(CallError::Shape),
         };
-        let picture = sealed.first() == Some(&1);
-        if picture
+        let kind = sealed.first().copied();
+        if matches!(kind, Some(1 | 3))
             && packets.iter().any(|p| {
-                p.first() != Some(&1)
+                p.first().copied() != kind
                     || p.len() <= OVERHEAD
                     || (p.len() - OVERHEAD) % VIDEO_STEP != 0
             })

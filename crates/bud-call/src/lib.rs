@@ -13,6 +13,7 @@ pub mod listen;
 pub mod rate;
 pub mod room;
 pub mod talk;
+pub mod tunnel;
 pub mod voice;
 pub mod wire;
 

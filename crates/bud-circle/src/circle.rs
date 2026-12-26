@@ -18,6 +18,7 @@ use bud_core::circle_book::{
 };
 use bud_core::content_id::{ContentId, ContentKey};
 use bud_core::hash::hash_fields_bytes;
+use bud_core::mailbox::BoxKey;
 use bud_core::sealed_volume::{
     birth_proof, circle_tag, decode_items, encode_items, item_kind, open, seal, BirthProof, Class,
     Frame, Hash, Item, RefKind, VolumeKeys, VolumeRefusal, CODEC_FILM, SLOTS,
@@ -437,6 +438,20 @@ impl Circle {
     #[must_use]
     pub fn call_key(&self) -> Option<Zeroizing<Hash>> {
         self.kept.epochs.last().map(|e| e.call.clone())
+    }
+
+    /// The mailboxes of the circle for one purpose, a tag of its own: that
+    /// of this epoch, and that of the one before for a device that has not
+    /// seen the last change of the members.
+    #[must_use]
+    pub fn boxes(&self, purpose: &[u8]) -> Vec<BoxKey> {
+        self.kept
+            .epochs
+            .iter()
+            .rev()
+            .take(2)
+            .map(|e| BoxKey(hash_fields_bytes(&[purpose, &*e.name])))
+            .collect()
     }
 
     /// The keys of every epoch, for the recovery box.
