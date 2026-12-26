@@ -841,6 +841,13 @@ pub const MAX_ACK_BATCH: usize = 1_024;
 /// The most objects one custody page carries.
 pub const MAX_CUSTODY_PAGE: usize = 256;
 
+/// The most rows one custody page looks at.
+const MAX_CUSTODY_SCAN: usize = 65_536;
+
+/// The most segments one custody page works out the shares of, but for its
+/// first object: each ranks the whole directory.
+const MAX_CUSTODY_SEGMENTS: u64 = 2_048;
+
 /// What a registration did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Registered {
@@ -4902,7 +4909,7 @@ impl BudRegistry {
             .filter(|(_, o)| o.record.content_id.digest == content.digest)
             .filter(|(_, o)| {
                 self.view(o)
-                    .is_some_and(|v| !v.holder_shares(&validator).is_empty())
+                    .is_some_and(|v| !v.segments_held_by(&BTreeSet::from([validator])).is_empty())
             })
             .map(|(k, _)| *k)
             .collect();
@@ -5037,13 +5044,19 @@ impl BudRegistry {
         epoch: u64,
     ) -> Result<usize, RegistryError> {
         let obj = self.objects.get(key).ok_or(RegistryError::UnknownObject)?;
-        let released: Vec<LiveShare> = self
-            .view(obj)
-            .map(|v| v.holder_shares(holder))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| segment.is_none_or(|want| s.segment == want))
-            .collect();
+        // Any account can sign this, and reading an object's shares ranks the
+        // directory for each segment: one segment is read alone, a holder that
+        // gave up everything already has nothing more to give, and a stranger
+        // is answered without a walk.
+        let released: Vec<LiveShare> = match (self.view(obj), segment) {
+            (Some(view), Some(want)) if view.may_hold(holder) => view
+                .live_shares(want)
+                .into_iter()
+                .filter(|s| s.share.validator == *holder)
+                .collect(),
+            (Some(view), None) if !obj.custody.is_lost(holder) => view.holder_shares(holder),
+            _ => Vec::new(),
+        };
         let waits = |share: &LiveShare| {
             obj.custody
                 .renewals
@@ -5069,10 +5082,10 @@ impl BudRegistry {
                 }
             }
         }
-        if lower_quota_bytes > 0 {
-            let current = self.validator_quotas.get(holder).copied().unwrap_or(0);
-            self.validator_quotas
-                .insert(*holder, current.saturating_sub(lower_quota_bytes));
+        // Only a declared quota is lowered: a row for whoever asks would grow
+        // the rooted table for the price of a transaction.
+        if let Some(quota) = self.validator_quotas.get_mut(holder) {
+            *quota = quota.saturating_sub(lower_quota_bytes);
         }
         Ok(released.len())
     }
@@ -5093,7 +5106,9 @@ impl BudRegistry {
                 .view(obj)
                 .ok_or(RegistryError::BadRecord("the placement is not drawn yet"))?;
             let index = view.directory.index_of(holder);
-            let first_holder = index.is_some() && view.first_holders().contains(holder);
+            let first_holder = index.is_some_and(|i| !obj.custody.acked(i))
+                && !obj.custody.is_lost(holder)
+                && view.first_holds(holder);
             let renewals: Vec<usize> = obj
                 .custody
                 .renewals
@@ -5161,9 +5176,7 @@ impl BudRegistry {
             return false;
         };
         let first = view.directory.index_of(holder).is_some_and(|i| {
-            view.first_holders().contains(holder)
-                && !obj.custody.is_lost(holder)
-                && !obj.custody.acked(i)
+            !obj.custody.is_lost(holder) && !obj.custody.acked(i) && view.first_holds(holder)
         });
         first
             || obj
@@ -6347,7 +6360,7 @@ impl BudRegistry {
             .filter(|(_, obj)| {
                 obj.custody.flag(holder).is_none()
                     && self.view(obj).is_some_and(|v| {
-                        v.first_holders().contains(holder)
+                        v.first_holds(holder)
                             || obj
                                 .custody
                                 .renewals
@@ -6396,9 +6409,34 @@ impl BudRegistry {
     /// space run out, or a lost holder's share not renewed yet.
     #[must_use]
     pub fn segments_at_risk(&self, key: &ObjectKey) -> usize {
-        let Some(obj) = self.objects.get(key) else {
-            return 0;
-        };
+        self.objects.get(key).map_or(0, |o| {
+            usize::try_from(self.custody_totals(o)[2]).unwrap_or(usize::MAX)
+        })
+    }
+
+    /// The Full and Mobile custody bytes of a row and its segments at risk.
+    /// All three follow from the row alone (its placement names its directory
+    /// snapshot and its bounds), so they are kept with it until it changes:
+    /// the metrics ask for every row on every block, and one lost holder
+    /// marks every object it holds.
+    fn custody_totals(&self, row: &Shared<ObjectEntry>) -> [u64; 3] {
+        row.totals_of(|obj| {
+            let [mut full, mut mobile] = [0u64; 2];
+            if let Some(view) = self.view(obj) {
+                let symbol_size = u64::from(obj.record.profile.symbol_size);
+                for (class, symbols) in view.holder_symbols().into_values() {
+                    let bytes = symbols.saturating_mul(symbol_size);
+                    match class {
+                        Class::Full => full = full.saturating_add(bytes),
+                        Class::Mobile => mobile = mobile.saturating_add(bytes),
+                    }
+                }
+            }
+            [full, mobile, self.count_at_risk(obj) as u64]
+        })
+    }
+
+    fn count_at_risk(&self, obj: &ObjectEntry) -> usize {
         let mut at_risk: BTreeSet<u64> = obj
             .custody
             .renewals
@@ -6408,11 +6446,14 @@ impl BudRegistry {
             .collect();
         at_risk.extend(obj.custody.exhausted.iter().copied());
         if let Some(view) = self.view(obj) {
-            for (h, flag) in &obj.custody.flags {
-                if matches!(flag, HolderFlag::Lost { .. }) {
-                    at_risk.extend(view.holder_shares(h).iter().map(|s| s.segment));
-                }
-            }
+            let lost: BTreeSet<Address> = obj
+                .custody
+                .flags
+                .iter()
+                .filter(|(_, flag)| matches!(flag, HolderFlag::Lost { .. }))
+                .map(|(h, _)| *h)
+                .collect();
+            at_risk.extend(view.segments_held_by(&lost));
         }
         at_risk.len()
     }
@@ -6443,17 +6484,9 @@ impl BudRegistry {
         let mut full = 0u64;
         let mut mobile = 0u64;
         for object in self.objects.values() {
-            let Some(view) = self.view(object) else {
-                continue;
-            };
-            let symbol_size = u64::from(object.record.profile.symbol_size);
-            for (class, symbols) in view.holder_symbols().into_values() {
-                let bytes = symbols.saturating_mul(symbol_size);
-                match class {
-                    Class::Full => full = full.saturating_add(bytes),
-                    Class::Mobile => mobile = mobile.saturating_add(bytes),
-                }
-            }
+            let [f, m, _] = self.custody_totals(object);
+            full = full.saturating_add(f);
+            mobile = mobile.saturating_add(m);
         }
         (full, mobile)
     }
@@ -6492,7 +6525,9 @@ impl BudRegistry {
     /// [`MAX_CUSTODY_PAGE`]) objects. With `pending_only`, only objects that
     /// wait on this validator: an unacknowledged share, a renewal assigned
     /// to it, or an open audit. `next_cursor` names where the next page
-    /// starts, or is null at the end.
+    /// starts, or is null at the end. The work of a page is bounded as its
+    /// size is, so a page can carry fewer objects than asked, or none, and
+    /// still name a next one.
     #[must_use]
     pub fn custody_page(
         &self,
@@ -6505,11 +6540,27 @@ impl BudRegistry {
         let first = cursor.unwrap_or_default();
         let mut objects: Vec<serde_json::Value> = Vec::new();
         let mut next_cursor: Option<ObjectKey> = None;
+        let mut scanned: Option<ObjectKey> = None;
+        let mut rows = 0usize;
+        let mut segments = 0u64;
         for (k, o) in self.objects.iter_from(&first) {
             if cursor == Some(*k) {
                 continue;
             }
-            let Some(view) = self.view(o) else {
+            let view = self.view(o).filter(|v| v.may_hold(validator));
+            let cost = view.as_ref().map_or(0, View::segments);
+            if scanned.is_some()
+                && (objects.len() == limit
+                    || rows == MAX_CUSTODY_SCAN
+                    || segments.saturating_add(cost) > MAX_CUSTODY_SEGMENTS)
+            {
+                next_cursor = scanned;
+                break;
+            }
+            scanned = Some(*k);
+            rows += 1;
+            segments = segments.saturating_add(cost);
+            let Some(view) = view else {
                 continue;
             };
             let shares = view.holder_shares(validator);
@@ -6529,15 +6580,6 @@ impl BudRegistry {
                 && shares.iter().all(|s| s.acked)
             {
                 continue;
-            }
-            if objects.len() == limit {
-                next_cursor = objects
-                    .last()
-                    .and_then(|v| v.get("commitment"))
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|h| hex::decode(h).ok())
-                    .and_then(|b| <[u8; 32]>::try_from(b).ok());
-                break;
             }
             objects.push(serde_json::json!({
                 "commitment": hex::encode(k),
@@ -11148,6 +11190,235 @@ mod tests {
         }
         assert_eq!(r.custody_page(&holder, None, 256, true)["count"], 0);
         assert_eq!(r.custody_page(&holder, None, 100_000, false)["count"], 5);
+    }
+
+    /// Every answer read off a view without ranking its segments is the one
+    /// the segments give, and the sums kept with a row are the row's own,
+    /// through random releases, losses, renewals and acknowledgements.
+    #[test]
+    fn what_a_view_answers_without_a_walk_is_what_the_walk_says() {
+        use super::super::placement::Holder;
+        let directory = |full: u8, mobile: u16| {
+            let mut holders = BudRegistry::full_directory(full).holders().to_vec();
+            holders.extend((0..mobile).map(|i| {
+                let mut address = [0xC0; 32];
+                address[1..3].copy_from_slice(&i.to_be_bytes());
+                Holder {
+                    address,
+                    class: Class::Mobile,
+                    quota_bytes: 1 << 40,
+                    domain: 0,
+                }
+            }));
+            Directory::new(holders)
+        };
+        let check = |r: &BudRegistry| -> bool {
+            let mut uniform = true;
+            let mut sums = (0u64, 0u64, 0usize);
+            for (key, obj) in r.objects.iter() {
+                let Some(view) = r.view(obj) else {
+                    continue;
+                };
+                let live: Vec<LiveShare> = (0..view.segments())
+                    .flat_map(|s| view.live_shares(s))
+                    .collect();
+                let mut symbols: BTreeMap<Address, u64> = BTreeMap::new();
+                for s in &live {
+                    *symbols.entry(s.share.validator).or_default() += u64::from(s.share.symbols);
+                    let bytes = u64::from(s.share.symbols) * u64::from(P.symbol_size);
+                    match s.share.class {
+                        Class::Full => sums.0 += bytes,
+                        Class::Mobile => sums.1 += bytes,
+                    }
+                }
+                let told: BTreeMap<Address, u64> = view
+                    .holder_symbols()
+                    .into_iter()
+                    .map(|(h, (_, n))| (h, n))
+                    .collect();
+                assert_eq!(told, symbols);
+                let first: BTreeSet<Address> = (0..view.segments())
+                    .flat_map(|s| view.first_placement(s).unwrap().shares)
+                    .map(|s| s.validator)
+                    .collect();
+                assert_eq!(view.first_holders(), first);
+                let asked: Vec<Address> = view
+                    .directory
+                    .holders()
+                    .iter()
+                    .map(|h| h.address)
+                    .chain(obj.custody.renewals.iter().map(|n| n.share.validator))
+                    .chain([[0xEE; 32]])
+                    .collect();
+                // A crowd is sampled: each question walks the object.
+                let step = asked.len().div_ceil(24);
+                for h in asked.iter().rev().step_by(step) {
+                    let held: BTreeSet<u64> = live
+                        .iter()
+                        .filter(|s| s.share.validator == *h)
+                        .map(|s| s.segment)
+                        .collect();
+                    assert_eq!(view.segments_held_by(&BTreeSet::from([*h])), held);
+                    assert_eq!(view.first_holds(h), first.contains(h));
+                    assert!(view.may_hold(h) || held.is_empty());
+                }
+                let lost: BTreeSet<Address> = obj
+                    .custody
+                    .flags
+                    .iter()
+                    .filter(|(_, f)| matches!(f, HolderFlag::Lost { .. }))
+                    .map(|(h, _)| *h)
+                    .collect();
+                let mut risk: BTreeSet<u64> = live
+                    .iter()
+                    .filter(|s| lost.contains(&s.share.validator))
+                    .map(|s| s.segment)
+                    .collect();
+                risk.extend(
+                    obj.custody
+                        .renewals
+                        .iter()
+                        .filter(|n| !n.acked)
+                        .map(|n| n.segment),
+                );
+                risk.extend(obj.custody.exhausted.iter().copied());
+                assert_eq!(r.segments_at_risk(key), risk.len());
+                sums.2 += risk.len();
+                uniform &= first.len() == view.directory.holders().len()
+                    && live.len() >= first.len() * view.segments() as usize;
+            }
+            assert_eq!(r.custody_bytes_by_class(), (sums.0, sums.1));
+            assert_eq!(r.total_segments_at_risk(), sums.2);
+            uniform
+        };
+        let mut shapes = [0u32; 2];
+        // Four Full holders and few Mobile ones hold every segment; with
+        // ninety Mobile ones a segment has no room for them all.
+        for (seed, mobile, steps) in [(1u32, 0u16, 40), (2, 3, 40), (3, 90, 12)] {
+            let mut x = seed.wrapping_mul(2_654_435_761);
+            let mut draw = move |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as usize % n
+            };
+            let mut r = BudRegistry {
+                directory: directory(5, mobile),
+                ..BudRegistry::default()
+            };
+            let mut keys = Vec::new();
+            for i in 0..2u8 {
+                let up = upload(&noise(120 + i, 300 + 9_000 * usize::from(i)));
+                keys.push(up.record.commitment);
+                placed(&mut r, addr(1), up.record, 0, 100_000).unwrap();
+            }
+            let mut epoch = r.epoch();
+            for _ in 0..steps {
+                let key = keys[draw(keys.len())];
+                let view = r.object_view(&key).unwrap();
+                let mut who: Vec<Address> = view.first_holders().into_iter().take(9).collect();
+                who.extend(view.custody.renewals.iter().map(|n| n.share.validator));
+                let segments = view.segments() as usize;
+                let holder = who[draw(who.len())];
+                match draw(6) {
+                    0 | 1 => {
+                        let segment = Some(draw(segments) as u64);
+                        r.release_shares(&holder, &key, segment, 0, epoch).unwrap();
+                    }
+                    2 => {
+                        r.release_shares(&holder, &key, None, 0, epoch).unwrap();
+                    }
+                    3 | 4 => {
+                        for h in who {
+                            r.ack(&key, &h).unwrap();
+                        }
+                    }
+                    _ => {
+                        epoch += 1;
+                        let joined = 5 + draw(4) as u8;
+                        r.begin_epoch(
+                            epoch,
+                            [epoch as u8; 32],
+                            [epoch as u8; 32],
+                            directory(joined, mobile),
+                        );
+                    }
+                }
+                shapes[usize::from(check(&r))] += 1;
+            }
+            assert!(r
+                .objects
+                .values()
+                .any(|o| o.custody.renewals.iter().any(|n| n.acked)));
+        }
+        assert!(shapes.iter().all(|n| *n > 0), "{shapes:?}");
+    }
+
+    /// Any account signs `ReleaseShares`. One without a share changes no
+    /// byte of the state, and a holder that gave everything up has nothing
+    /// more to give.
+    #[test]
+    fn a_stranger_releases_nothing_and_leaves_no_row() {
+        let mut r = BudRegistry::with_full_custodians(5);
+        let up = upload(&noise(77, 3_000));
+        let key = up.record.commitment;
+        placed(&mut r, addr(1), up.record, 0, 50).unwrap();
+        r.ack_all(&key);
+        let before = r.state_root();
+        for segment in [None, Some(0), Some(u64::MAX)] {
+            assert_eq!(r.release_shares(&[0xEE; 32], &key, segment, 1, 4), Ok(0));
+        }
+        assert_eq!(r.state_root(), before);
+        // A holder's own quota still falls, and never below zero.
+        let holder = addr(10);
+        r.set_validator_quota(holder, 100);
+        let held = r.release_shares(&holder, &key, None, 40, 4).unwrap();
+        assert!(held > 0);
+        assert_eq!(r.validator_quota(&holder), 60);
+        let after = r.state_root();
+        assert_eq!(r.release_shares(&holder, &key, None, 0, 4), Ok(0));
+        assert_eq!(r.state_root(), after);
+        r.release_shares(&holder, &key, None, 1_000, 4).unwrap();
+        assert_eq!(r.validator_quota(&holder), 0);
+    }
+
+    /// A page is bounded by the segments it works out, not only by the rows
+    /// it returns, and following its cursors still finds every object.
+    #[test]
+    fn a_custody_page_bounds_its_work_and_the_cursors_lose_nothing() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let mut up = upload(b"one record of many segments");
+        // 900 segments of the test profile: two objects fit a page.
+        up.record.object_len = 900 * P.segment_bytes();
+        for i in 0..7u8 {
+            let mut record = up.record.clone();
+            record.commitment = [i + 1; 32];
+            record.content_id.digest = [i + 1; 32];
+            placed(&mut r, addr(1), record, 0, 50).unwrap();
+        }
+        let holder = addr(10);
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        let mut pages = 0;
+        loop {
+            let page = r.custody_page(&holder, cursor, 256, false);
+            pages += 1;
+            for o in page["objects"].as_array().unwrap() {
+                assert_eq!(o["shares"].as_array().unwrap().len(), 900);
+                seen.push(o["commitment"].as_str().unwrap().to_owned());
+            }
+            let Some(next) = page["next_cursor"].as_str() else {
+                break;
+            };
+            cursor = Some(hex::decode(next).unwrap().try_into().unwrap());
+        }
+        let all: Vec<String> = r.objects.keys().map(hex::encode).collect();
+        assert_eq!(seen, all);
+        assert_eq!(pages, 4);
+        // Whoever has no share is answered in one page, without a walk.
+        let none = r.custody_page(&[0xEE; 32], None, 256, false);
+        assert_eq!(none["count"], 0);
+        assert!(none["next_cursor"].is_null());
     }
 
     /// A base `x` of `alice` on the testnet rules, placed and acknowledged.

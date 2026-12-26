@@ -1137,7 +1137,7 @@ or refused request answers `-32602`; any other refusal `-32000`.
 |---|---|
 | `bud_storageGetObject` | the record: status, content digest and length, sealed flag, codec, segments and their root, placement |
 | `bud_storageGetPlacement` | the rule-drawn holders of each segment, their health and renewals in flight; with `segment`, each holder's first ESI and count in that segment |
-| `bud_storageGetCustody` | what one validator holds |
+| `bud_storageGetCustody` | what one validator holds, a page at a time: a page bounds its work as well as its size, so follow `next_cursor` until it is null, past pages with no object too |
 | `bud_storageGetGrant` | a 112-byte grant row and its status at the live epoch |
 | `bud_storageGetLineage` | an NFT's lineage links, checked against the head its record carries |
 | `bud_storageGetNftObject` | the record an NFT names |

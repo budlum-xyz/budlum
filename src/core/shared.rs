@@ -18,6 +18,8 @@ pub struct Shared<T> {
     value: Arc<T>,
     /// Emptied by every mutable borrow, the only way the value can change.
     root: OnceLock<[u8; 32]>,
+    /// Emptied with the root.
+    totals: OnceLock<[u64; 3]>,
 }
 
 impl<T> Shared<T> {
@@ -25,6 +27,13 @@ impl<T> Shared<T> {
     /// has one root here: every caller passes the same function.
     pub(crate) fn root_of(&self, of: impl FnOnce(&T) -> [u8; 32]) -> [u8; 32] {
         *self.root.get_or_init(|| of(&self.value))
+    }
+
+    /// Three sums `of` reads off the value, computed once per write: what a
+    /// node measures over every row on every block. They must depend on the
+    /// value alone, and every caller passes the same function.
+    pub(crate) fn totals_of(&self, of: impl FnOnce(&T) -> [u64; 3]) -> [u64; 3] {
+        *self.totals.get_or_init(|| of(&self.value))
     }
 }
 
@@ -48,6 +57,7 @@ impl<T> From<T> for Shared<T> {
         Self {
             value: Arc::new(value),
             root: OnceLock::new(),
+            totals: OnceLock::new(),
         }
     }
 }
@@ -63,6 +73,7 @@ impl<T> Deref for Shared<T> {
 impl<T: Clone> DerefMut for Shared<T> {
     fn deref_mut(&mut self) -> &mut T {
         self.root.take();
+        self.totals.take();
         Arc::make_mut(&mut self.value)
     }
 }
@@ -119,6 +130,11 @@ mod tests {
         held.push(2);
         assert_eq!(held.root_of(|v| root(v)), root(&[1, 2]));
         assert_eq!(copy.root_of(|v| root(v)), before);
+        // So do the sums read off it.
+        assert_eq!(held.totals_of(|v| [v.len() as u64, 0, 0]), [2, 0, 0]);
+        assert_eq!(held.totals_of(|_| unreachable!("known")), [2, 0, 0]);
+        held.push(3);
+        assert_eq!(held.totals_of(|v| [v.len() as u64, 0, 0]), [3, 0, 0]);
         // Assignment replaces the root with the value.
         held = copy;
         assert_eq!(held.root_of(|v| root(v)), before);
