@@ -73,6 +73,43 @@ impl ReportBox {
             .and_then(|()| std::fs::rename(&part, &path))
             .map_err(|e| e.to_string())
     }
+
+    /// Every kept report by its name, for the operator. A file that is no
+    /// report is left out.
+    ///
+    /// # Errors
+    ///
+    /// The directory cannot be read.
+    pub fn all(&self) -> io::Result<Vec<(String, Report)>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            if let Ok(report) = serde_json::from_slice(&std::fs::read(&path)?) {
+                out.push((name.to_owned(), report));
+            }
+        }
+        out.sort_by(|a: &(String, Report), b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Takes the report `name` away: the operator has judged it.
+    ///
+    /// # Errors
+    ///
+    /// No kept report has this name, or the disk.
+    pub fn drop_one(&self, name: &str) -> Result<(), String> {
+        let known = self.all().map_err(|e| e.to_string())?;
+        if !known.iter().any(|(one, _)| one == name) {
+            return Err(format!("no report is called {name:?}"));
+        }
+        std::fs::remove_file(self.dir.join(format!("{name}.json"))).map_err(|e| e.to_string())
+    }
 }
 
 /// The report in the parameters of `bud_reportContent`.
@@ -88,16 +125,13 @@ pub fn asked(params: &mut Value) -> Result<Report, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bud::sealed_volume::BirthProof;
+    use crate::bud::sealed_volume::{birth_proof, item_kind, BirthProof, Frame, Item, DEPTH};
 
-    #[test]
-    fn a_report_the_volume_does_not_hold_is_not_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let kept = ReportBox::open(dir.path()).unwrap();
-        let item = crate::bud::sealed_volume::Item {
+    fn item() -> Item {
+        Item {
             slot: 5,
             salt: [1; 16],
-            kind: crate::bud::sealed_volume::item_kind::FILE,
+            kind: item_kind::FILE,
             part: 0,
             parts: 1,
             digest: crate::bud::content_id::ContentId::public(b"x").digest,
@@ -106,11 +140,47 @@ mod tests {
             owner_blind: [3; 16],
             meta: Vec::new(),
             body: b"x".to_vec(),
+        }
+    }
+
+    #[test]
+    fn an_operator_reads_a_kept_report_and_takes_it_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = ReportBox::open(dir.path()).unwrap();
+        let frame = Frame {
+            volume_no: 1,
+            blind: [6; 32],
+            refs: Vec::new(),
+            codec: 0,
+            raw_len: 0,
+            payload: Vec::new(),
         };
+        let items = [item()];
+        let meta = frame.meta_commitment(&items).unwrap();
+        let proof = birth_proof(&frame, &items, &items[0]).unwrap();
+        let report = Report::new(&items[0], [2; 32], proof, "why");
+        kept.keep(&report, &meta).unwrap();
+        kept.keep(&report, &meta).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "mine").unwrap();
+        let all = kept.all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].1, report);
+        assert_eq!(all[0].1.check(&meta).unwrap().body, b"x");
+        assert!(kept.drop_one("../notes").is_err());
+        kept.drop_one(&all[0].0).unwrap();
+        assert!(kept.all().unwrap().is_empty());
+        assert!(dir.path().join("notes.txt").exists());
+    }
+
+    #[test]
+    fn a_report_the_volume_does_not_hold_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = ReportBox::open(dir.path()).unwrap();
+        let item = item();
         let proof = BirthProof {
             binding: [1; 32],
             slot: item.slot,
-            path: [[0; 32]; crate::bud::sealed_volume::DEPTH],
+            path: [[0; 32]; DEPTH],
         };
         let report = Report::new(&item, [2; 32], proof, "why");
         assert!(kept.keep(&report, &[3; 32]).is_err());

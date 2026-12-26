@@ -42,6 +42,22 @@ impl Report {
         }
     }
 
+    /// The file as the report shows it, for a report whose proof was checked.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal::Table`] for bytes that are not one file with its row.
+    pub fn item(&self) -> Result<Item, VolumeRefusal> {
+        let bytes = hex::decode(&self.item).map_err(|_| VolumeRefusal::Table)?;
+        let mut items = decode_items(&bytes)?;
+        let item = items.pop().ok_or(VolumeRefusal::Table)?;
+        if items.is_empty() {
+            Ok(item)
+        } else {
+            Err(VolumeRefusal::Table)
+        }
+    }
+
     /// The file, when the volume whose `meta_commitment` the chain keeps
     /// holds it.
     ///
@@ -50,11 +66,8 @@ impl Report {
     /// [`VolumeRefusal::Table`] for bytes the row does not name, and
     /// [`VolumeRefusal::Proof`] for a row the volume does not hold.
     pub fn check(&self, meta_commitment: &Hash) -> Result<Item, VolumeRefusal> {
-        let bytes = hex::decode(&self.item).map_err(|_| VolumeRefusal::Table)?;
-        let mut items = decode_items(&bytes)?;
-        let item = items.pop().ok_or(VolumeRefusal::Table)?;
-        if !items.is_empty()
-            || self.reason.len() > LONGEST_REASON
+        let item = self.item()?;
+        if self.reason.len() > LONGEST_REASON
             || (item.parts == 1 && ContentId::public(&item.body).digest != item.digest)
         {
             return Err(VolumeRefusal::Table);
