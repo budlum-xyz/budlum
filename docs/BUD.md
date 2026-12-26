@@ -1550,7 +1550,11 @@ roots a holder claims, which a view proves before it trusts them.
 content key per `(device, object index)`, the catalog tag and key, the receive
 seed and vault keys. The catalog is a sealed object listing the wallet's
 objects and grants; each version names the previous one in `prev_object`,
-every device appends only to its own log, and merging is deterministic.
+every device appends only to its own log, and merging is deterministic. Before
+an operation a device records how much of the other logs it had read, and the
+view replays each operation after what its device had seen: a deletion, a move
+or a revocation written on one machine holds for what another wrote before it
+(`what_one_device_does_to_anothers_entry_holds_whichever_number_is_lower`).
 `BudTx::SetCatalog` keeps one pointer per catalog tag, so a new device holding
 only the seed derives the tag, reads `bud_storageGetCatalog`, opens the
 catalog and reaches every object. The node never assembles frames
