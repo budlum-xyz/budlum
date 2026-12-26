@@ -216,7 +216,7 @@ impl Story {
             .flat_map(|domain| (1..=HEIGHTS).map(move |height| (domain, height)))
             .flat_map(|(domain, height)| self.state.settlement.relayer.pending_of(domain, height))
             .map(|relay| relay.source_event.clone())
-            .filter(|event| {
+            .find(|event| {
                 let id = event.message.as_ref().expect("a message").message_id;
                 about(event)
                     && self
@@ -224,7 +224,6 @@ impl Story {
                         .iter()
                         .all(|old| old.event.message.as_ref().unwrap().message_id != id)
             })
-            .next()
             .expect("the door queues what it sent")
     }
 
