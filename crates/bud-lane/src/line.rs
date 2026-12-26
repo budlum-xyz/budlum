@@ -143,11 +143,7 @@ pub fn second_digest(before: &Hash, packet: &[u8]) -> Hash {
     hash_fields_bytes(&[b"BDLM_CALL_SECOND_V1", before, packet])
 }
 
-/// The digest an envelope or a file is listed under.
-#[must_use]
-pub fn piece_digest(sealed: &[u8]) -> Hash {
-    hash_fields_bytes(&[b"BDLM_LINE_PIECE_V1", sealed])
-}
+pub use bud_core::lane::piece_digest;
 
 /// The share of a second one parcel of a backup may take while a call runs.
 const SLICE_MS: u64 = 20;

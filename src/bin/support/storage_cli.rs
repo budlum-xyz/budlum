@@ -61,6 +61,8 @@ mod collection;
 mod composite_put;
 #[path = "storage_film.rs"]
 mod film;
+#[path = "storage_home.rs"]
+pub(crate) mod home;
 #[path = "storage_live.rs"]
 mod live;
 #[path = "storage_members.rs"]
@@ -156,6 +158,12 @@ pub(super) enum StorageAction {
         /// video.
         #[arg(long)]
         raw: bool,
+        /// Store the file as an object of its own, registered by this
+        /// account. On a device that is a home (`bud home start`) a sealed
+        /// file goes into the open volume of the personal circle otherwise,
+        /// and `bud storage flush` records it.
+        #[arg(long)]
+        alone: bool,
         /// The object this file is the next version of (its commitment): it
         /// is stored as its differences from that version.
         #[arg(
@@ -299,6 +307,17 @@ pub(super) enum StorageAction {
         /// Seconds an upload waits for its placement and transactions.
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
+    },
+    /// Close the open volume of the personal circle and record it.
+    Flush,
+    /// Put the content of an older sealed object into the open volume, where
+    /// neither its length nor its owner shows. Worth it when the object would
+    /// be renewed.
+    ToVolume {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
     },
     /// Download an object to a file.
     Get {
@@ -570,7 +589,8 @@ pub(super) enum StorageAction {
         signer: V5Signer,
         /// Catalog name or commitment.
         target: String,
-        /// The grantee's receive key (`bud storage receive-key`).
+        /// The grantee's receive key (`bud storage receive-key`), or the
+        /// name of a circle.
         #[arg(long, required = true)]
         to: String,
         /// The grantee may open it once.
@@ -592,8 +612,12 @@ pub(super) enum StorageAction {
     Revoke {
         #[command(flatten)]
         signer: V5Signer,
-        /// The grant tag (`bud storage ls` lists them).
+        /// The grant tag (`bud storage ls` lists them), or with `--to` the
+        /// file.
         grant_tag: String,
+        /// The circle a file is taken back from.
+        #[arg(long)]
+        to: Option<String>,
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
     },
@@ -707,11 +731,27 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             ref_budget,
             outer,
             raw,
+            alone,
             version_of,
             qr_video,
         } => {
             if let Some(out) = qr_video {
                 return film::write_local(file, out);
+            }
+            // What asks for an object of its own gets one.
+            let own = *public
+                || *alone
+                || *mint
+                || *no_pad
+                || *raw
+                || *dedup
+                || outer.is_some()
+                || lifetime.is_given();
+            if !own && home::is_home() {
+                let path = file.to_string_lossy();
+                let mut words = vec!["file", "put", path.as_ref()];
+                words.extend(name.iter().flat_map(|n| ["--name", n.as_str()]));
+                return home::hand(&words);
             }
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             s.class = *class;
@@ -814,12 +854,24 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             serve_s3(&mut s, bucket, listen, lifetime)
         }
+        StorageAction::Flush => home::hand(&["file", "flush"]),
+        StorageAction::ToVolume { signer, target } => {
+            home::to_volume(&Session::open(rpc_url, signer, 0)?, target)
+        }
         StorageAction::Get {
             signer,
             target,
             out,
             grant,
         } => {
+            // A file of a circle opens with the circle's keys; what does not
+            // is an object of its own.
+            if let (None, Some(name)) = (grant, target) {
+                if parse_key(name).is_err() && home::is_home() && home::get(name, out)? {
+                    println!("wrote {}", out.display());
+                    return Ok(());
+                }
+            }
             let s = Session::open(rpc_url, signer, 0)?;
             let (object, key) = match grant {
                 Some(path) => {
@@ -1220,6 +1272,16 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                 composite_put::renew_to(&mut s, &source, end, 0)?;
             }
             println!("renewed {} by {extra_epochs} epochs", hex::encode(t.object));
+            let sealed = t
+                .entry
+                .as_ref()
+                .is_some_and(|e| e.visibility != EntryVisibility::Public);
+            if sealed && home::is_home() {
+                println!(
+                    "its length and its owner show on the chain; `bud storage to-volume {target}` \
+                     puts it where they do not"
+                );
+            }
             Ok(())
         }
         StorageAction::Delete {
@@ -1282,6 +1344,10 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             out,
             wait_secs,
         } => {
+            // Another circle is named, not a key: the file is shared there.
+            if hex::decode(to.trim_start_matches("0x")).is_err() && home::is_home() {
+                return home::hand(&["file", "grant", target, "--to", to]);
+            }
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             let target = sources::whole(&mut s, target)?;
             let req = GrantArgs {
@@ -1297,8 +1363,12 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
         StorageAction::Revoke {
             signer,
             grant_tag,
+            to,
             wait_secs,
         } => {
+            if let Some(to) = to {
+                return home::hand(&["file", "revoke", grant_tag, "--to", to]);
+            }
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             revoke(&mut s, grant_tag)
         }

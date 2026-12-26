@@ -12,15 +12,13 @@ use crate::kept::{Kept, Waiting};
 use crate::ways::Lane;
 use crate::{no, Did, HomeError};
 use bud_circle::shelf::ShelfError;
-use bud_core::content_id::ContentId;
-use bud_core::lane::{Act, Message, Receipt};
-use bud_core::sealed_volume::{decode_items, encode_items, verify_birth, BirthProof, Hash, Item};
+use bud_core::lane::{Message, Receipt};
+use bud_core::sealed_volume::Hash;
 use bud_lane::deck::DeckError;
 use bud_lane::hours::Said;
 use bud_lane::line::piece_digest;
 use bud_lane::net::{give, place, way, NetError};
 use bud_lane::shared::{Asking, Checked, Turn};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// Whether `word` stands in a final block; `None` when that is not known.
@@ -253,103 +251,5 @@ impl Bench<'_, '_> {
             receipt = led;
         }
         Ok((receipt, mine.record))
-    }
-}
-
-/// A receipt as a file: the hour of a volume, and one file's place in it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Shown {
-    /// The network's number.
-    pub chain_id: u64,
-    /// The receipt (`BRC1`), hex.
-    receipt: String,
-    /// What the network was told of the volume, hex: the receipt's piece.
-    record: String,
-    /// The proof that the file was born in it, hex.
-    birth: String,
-    /// The file's row without its bytes, hex.
-    row: String,
-}
-
-/// What a receipt says once it holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Says {
-    /// The hour of the network the file existed by.
-    pub hour: u32,
-    /// The digest of the file.
-    pub digest: Hash,
-    /// Its length.
-    pub len: u64,
-    /// The volume, as it was recorded.
-    pub volume: Hash,
-}
-
-impl Shown {
-    /// The receipt of `item`, which lies in the volume of `record`.
-    #[must_use]
-    pub fn new(
-        chain_id: u64,
-        (receipt, record): (&Receipt, &[u8]),
-        (item, birth): (&Item, &BirthProof),
-    ) -> Self {
-        let mut row = item.clone();
-        row.body.clear();
-        Self {
-            chain_id,
-            receipt: hex::encode(receipt.encode()),
-            record: hex::encode(record),
-            birth: hex::encode(birth.encode()),
-            row: hex::encode(encode_items(&[row])),
-        }
-    }
-
-    /// The bytes one printed scene holds: the receipt alone.
-    ///
-    /// # Errors
-    ///
-    /// The file is cut.
-    pub fn scene(&self) -> Did<Vec<u8>> {
-        hex::decode(&self.receipt).map_err(|_| HomeError::Asked("the receipt is cut".into()))
-    }
-
-    /// Checks every step from the file to `hours_root`. With `content`, the
-    /// file in hand has to be the one the receipt is of.
-    ///
-    /// # Errors
-    ///
-    /// Which step does not hold.
-    pub fn verify(&self, hours_root: &Hash, content: Option<&[u8]>) -> Did<Says> {
-        let cut = |_| HomeError::Asked("the receipt is cut".into());
-        let receipt = Receipt::decode(&self.scene()?)
-            .map_err(|e| HomeError::Asked(format!("the receipt: {e:?}")))?;
-        let record = hex::decode(&self.record).map_err(cut)?;
-        let Ok(Act::Register(volume)) = Act::decode(&record) else {
-            return no("the receipt names no volume");
-        };
-        let row = hex::decode(&self.row).map_err(cut)?;
-        let mut rows = decode_items(&row).map_err(|e| HomeError::Asked(e.to_string()))?;
-        let (Some(item), true) = (rows.pop(), rows.is_empty()) else {
-            return no("the receipt names no file");
-        };
-        let birth = BirthProof::decode(&hex::decode(&self.birth).map_err(cut)?)
-            .map_err(|e| HomeError::Asked(e.to_string()))?;
-        if content.is_some_and(|c| ContentId::public(c).digest != item.digest) {
-            return no("the receipt is of another file");
-        }
-        if verify_birth(&volume.meta_commitment, &item.state(), &birth).is_err() {
-            return no("the volume does not hold the file");
-        }
-        if piece_digest(&record) != receipt.piece.digest {
-            return no("the hour does not list the volume");
-        }
-        let hour = receipt.verify(self.chain_id, hours_root).map_err(|e| {
-            HomeError::Asked(format!("the receipt does not lead to the network: {e:?}"))
-        })?;
-        Ok(Says {
-            hour,
-            digest: item.digest,
-            len: item.content_len,
-            volume: volume.commitment,
-        })
     }
 }

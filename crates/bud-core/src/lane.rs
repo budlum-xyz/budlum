@@ -951,6 +951,12 @@ pub struct Receipt {
     pub in_network: Proof,
 }
 
+/// The digest an envelope or a file is listed under.
+#[must_use]
+pub fn piece_digest(sealed: &[u8]) -> Hash {
+    h(&[b"BDLM_LINE_PIECE_V1", sealed])
+}
+
 impl Receipt {
     /// Which hour of the network the piece existed by. The caller compares
     /// `piece.digest` with the bytes in hand; nothing else is taken on trust.

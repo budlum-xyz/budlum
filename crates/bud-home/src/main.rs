@@ -6,8 +6,9 @@
 //! input, for the few commands that need it, and is written nowhere.
 
 use bud_circle::recovery::{open_sheet, sheet};
+use bud_core::lane::Receipt;
+use bud_core::shown::Shown;
 use bud_core::wallet_data::{Catalog, DataRoot};
-use bud_home::clock::Shown;
 use bud_home::deeds::{self, print_code, read_code, Fates};
 use bud_home::kept::write_private;
 use bud_home::serve::{self, Rig};
@@ -173,8 +174,11 @@ enum Command {
     },
     /// Check a receipt against a root of the network's hours.
     VerifyReceipt {
-        /// The receipt.
+        /// The receipt, or a photo or scan of its printed code (PNG).
         receipt: PathBuf,
+        /// The network's number, for a printed code, which does not name it.
+        #[arg(long, default_value_t = 45_261)]
+        chain_id: u64,
         /// The file it speaks of; without it the receipt alone is checked.
         #[arg(long)]
         file: Option<PathBuf>,
@@ -712,16 +716,29 @@ fn run(cli: Cli) -> Did<()> {
         }
         Command::VerifyReceipt {
             receipt,
+            chain_id,
             file,
             hours_root,
         } => {
-            let bytes = std::fs::read(&receipt).map_err(disk(&receipt))?;
+            let bytes = read_code(&receipt)?;
+            let root = hash(&hours_root)?;
+            if let Ok(alone) = Receipt::decode(&bytes) {
+                let hour = alone
+                    .verify(chain_id, &root)
+                    .map_err(|e| wrong(format!("the receipt does not hold: {e:?}")))?;
+                say(&json!({
+                    "hour": hour,
+                    "piece": hex::encode(alone.piece.digest),
+                    "file_checked": false,
+                }));
+                return Ok(());
+            }
             let shown: Shown =
                 serde_json::from_slice(&bytes).map_err(|_| wrong("this is no receipt"))?;
             let content = file
                 .map(|p| std::fs::read(&p).map_err(disk(&p)))
                 .transpose()?;
-            let says = shown.verify(&hash(&hours_root)?, content.as_deref())?;
+            let says = shown.verify(&root, content.as_deref()).map_err(wrong)?;
             say(&json!({
                 "hour": says.hour,
                 "content": hex::encode(says.digest),
@@ -795,7 +812,7 @@ fn at_home(home: &mut Home, node: &dyn Node, command: Command) -> Did<()> {
                 home.online(node, |w| deeds::receipt(w, within.circle.as_deref(), &file))?;
             write_private(&out, &serde_json::to_vec_pretty(&shown).map_err(wrong)?)?;
             if let Some(qr) = qr {
-                print_code(&shown.scene()?, &qr)?;
+                print_code(&shown.scene().map_err(wrong)?, &qr)?;
             }
             println!("the receipt is in {}", out.display());
             Ok(())

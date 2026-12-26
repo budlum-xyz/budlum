@@ -151,6 +151,8 @@ enum Command {
         #[command(subcommand)]
         action: party_cli::PartyAction,
     },
+    #[command(flatten)]
+    Home(storage_cli::home::HomeAction),
     /// Request testnet BUD after solving the faucet's work challenge.
     Faucet {
         #[command(subcommand)]
@@ -5309,6 +5311,7 @@ fn main() {
         },
         Command::Faucet { action } => run_faucet(action),
         Command::Storage { action } => storage_cli::run(&cli.rpc_url, action),
+        Command::Home(action) => storage_cli::home::run(&cli.rpc_url, action),
         Command::Party { action } => party_cli::run(&cli.rpc_url, action),
         Command::Alias { address } => run_cli_alias(address),
         Command::Conformance { samples } => run_cli_conformance(*samples),

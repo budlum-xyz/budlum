@@ -67,6 +67,7 @@ pub mod seal;
 pub mod sealed_volume;
 pub mod segment;
 pub mod shamir;
+pub mod shown;
 pub mod single_frame;
 pub mod source_life;
 pub mod stream;

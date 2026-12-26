@@ -55,8 +55,8 @@ pub use bud_core::{
     armor, bof1, call, class_table, collection, composite, compression_context, content_id,
     content_ref, custody, embed, film, film_process, fountain, frame, grants, keys, limits,
     mailbox, meter, outer, params, party, pipeline, placement, public_read, qr, reference, relayed,
-    repair, report, sealed_volume, segment, single_frame, source_life, stream, table, text, ticket,
-    two_path, varint, video, volume, wallet_data,
+    repair, report, sealed_volume, segment, shown, single_frame, source_life, stream, table, text,
+    ticket, two_path, varint, video, volume, wallet_data,
 };
 
 pub mod access_tiering;

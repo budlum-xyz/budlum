@@ -1,7 +1,6 @@
 //! What a person asks of their home, one function a deed.
 
 use crate::bench::word_of;
-use crate::clock::Shown;
 use crate::home::{kit, Home, Work};
 use crate::kept::{write_private, Folder, Given, Heirs, Shared};
 use crate::{no, Did, HomeError};
@@ -22,6 +21,7 @@ use bud_core::qr::matrix::QrMatrix;
 use bud_core::qr::optical::read_photo;
 use bud_core::qr::png::matrix_to_png;
 use bud_core::sealed_volume::Hash;
+use bud_core::shown::Shown;
 use bud_core::ticket::Ticket;
 use bud_core::wallet_data::{DataRoot, GuardianShare};
 use bud_lane::deck::suggestion;
