@@ -235,7 +235,7 @@ fn the_two_runtime_indexes_are_panic_free() {
 /// loads the package.
 #[test]
 fn the_key_backup_parser_indexes_nothing() {
-    let keys = read("src/bud/keys.rs");
+    let keys = read("crates/bud-core/src/keys.rs");
     assert!(
         keys.contains("pair.as_chunks::<32>().0"),
         "the backup pair must be split by pattern, not by range"
@@ -254,7 +254,7 @@ fn bud_source_shapes_match_the_formatter() {
         codec.contains("0x20, // single segment, one-byte content size"),
         "the codec vector is not rustfmt-shaped"
     );
-    let bof1 = read("src/bud/bof1.rs");
+    let bof1 = read("crates/bud-core/src/bof1.rs");
     assert!(
         bof1.contains("bud_codec::decode(codec, &payload, id.len).map_err"),
         "the BOF-1 decoder call is not rustfmt-shaped"
@@ -323,4 +323,48 @@ fn pool_deposit_amounts_come_only_from_the_single_table() {
         forked.is_empty(),
         "inline deposit amounts at src/execution/executor.rs lines {forked:?}: take the value from pool_deposit::policy_of"
     );
+}
+
+/// `bud-core` is what a browser and a phone build: nothing in its lock file
+/// is a node, a socket, a runtime or a database, and its sources open none.
+#[test]
+fn bud_core_holds_no_node_dependency() {
+    let lock = read("crates/bud-core/Cargo.lock");
+    assert!(
+        lock.contains("name = \"bud-core\""),
+        "the lock file is its own"
+    );
+    for barred in [
+        "budlum-core",
+        "tokio",
+        "libp2p",
+        "sled",
+        "jsonrpsee",
+        "reqwest",
+        "hyper",
+        "rustls",
+        "aws-lc-sys",
+    ] {
+        assert!(
+            !lock.contains(&format!("name = \"{barred}\"")),
+            "bud-core reaches `{barred}`"
+        );
+    }
+    let mut open = vec![root().join("crates/bud-core/src")];
+    let mut seen = 0;
+    while let Some(dir) = open.pop() {
+        for entry in std::fs::read_dir(&dir).expect("bud-core sources").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                open.push(path);
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            seen += 1;
+            for barred in ["std::net", "std::process::Command", "std::os::unix::net"] {
+                assert!(!text.contains(barred), "{}: {barred}", path.display());
+            }
+        }
+    }
+    assert!(seen > 30, "only {seen} sources were read");
 }

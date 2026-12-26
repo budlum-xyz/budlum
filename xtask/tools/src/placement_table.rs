@@ -5,7 +5,7 @@
 //! `s = ceil((k + 2) / (n - f))` symbols, so any `n - f` of them still hold
 //! `k + 2` symbols and the segment decodes. Redundancy is `n * s / k`, at most
 //! 1.5x. This tool computes the published rows for `k = 4096`, checks that
-//! `src/bud/placement.rs` carries the same formula, and reports, off chain and
+//! `crates/bud-core/src/placement.rs` carries the same formula, and reports, off chain and
 //! in floating point (consensus code never touches floats), the probability
 //! that more than `f` holders of one segment are lost inside one loss-and-
 //! repair window at a given annual Full loss rate.
@@ -182,7 +182,7 @@ pub fn compute_canonical_table(inputs: &PlacementModelInputs) -> Result<Vec<Base
     Ok(rows)
 }
 
-/// Run the `placement-table` tool and check `src/bud/placement.rs` uses the
+/// Run the `placement-table` tool and check `crates/bud-core/src/placement.rs` uses the
 /// same fault base.
 ///
 /// # Errors
@@ -190,8 +190,8 @@ pub fn compute_canonical_table(inputs: &PlacementModelInputs) -> Result<Vec<Base
 /// A broken row, or a `placement.rs` whose formula drifted.
 pub fn run(root: &Path, _args: &[&str]) -> Result<String, String> {
     let rows = compute_canonical_table(&PlacementModelInputs::default())?;
-    let placement_src = std::fs::read_to_string(root.join("src/bud/placement.rs"))
-        .map_err(|e| format!("src/bud/placement.rs: {e}"))?;
+    let placement_src = std::fs::read_to_string(root.join("crates/bud-core/src/placement.rs"))
+        .map_err(|e| format!("crates/bud-core/src/placement.rs: {e}"))?;
     for needle in [
         "pub const fn fault_base",
         "let f = (n - 1) / 3;",
@@ -202,7 +202,7 @@ pub fn run(root: &Path, _args: &[&str]) -> Result<String, String> {
     ] {
         if !placement_src.contains(needle) {
             return Err(format!(
-                "src/bud/placement.rs no longer computes the base as `{needle}`"
+                "crates/bud-core/src/placement.rs no longer computes the base as `{needle}`"
             ));
         }
     }

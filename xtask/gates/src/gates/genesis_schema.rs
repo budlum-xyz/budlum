@@ -199,9 +199,9 @@ fn check_bud(bud: &Value, errs: &mut Vec<String>) {
                     None => errs.push(format!("bud.activation.{name} is missing")),
                     Some(Value::Null) => {}
                     Some(v) if as_u64(v).is_some() => {}
-                    Some(_) => errs.push(format!(
-                        "bud.activation.{name}: must be an epoch or null"
-                    )),
+                    Some(_) => {
+                        errs.push(format!("bud.activation.{name}: must be an epoch or null"))
+                    }
                 }
             }
             for name in keys.keys() {

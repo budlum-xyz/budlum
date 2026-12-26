@@ -53,11 +53,11 @@ whole of it.
 
 | Stage | Where | What it produces |
 |---|---|---|
-| BOF-1 object | `src/bud/bof1.rs` | The canonical binary object: header and payload |
-| Text form | `src/bud/text.rs` | The canonical text of an object, for showing and copying |
-| Segmentation | `src/bud/segment.rs` | Segment layout, segment digest, object commitment |
-| Fountain code | `src/bud/fountain.rs` | RFC 6330 source and repair symbols per segment |
-| Upload and view | `src/bud/pipeline.rs` | `ObjectRecord`, symbols, checked content |
+| BOF-1 object | `crates/bud-core/src/bof1.rs` | The canonical binary object: header and payload |
+| Text form | `crates/bud-core/src/text.rs` | The canonical text of an object, for showing and copying |
+| Segmentation | `crates/bud-core/src/segment.rs` | Segment layout, segment digest, object commitment |
+| Fountain code | `crates/bud-core/src/fountain.rs` | RFC 6330 source and repair symbols per segment |
+| Upload and view | `crates/bud-core/src/pipeline.rs` | `ObjectRecord`, symbols, checked content |
 | Chain state | `src/bud/registry.rs` | Objects, references, shares, audits, repairs |
 | Transaction door | `src/bud/tx.rs` | `BudTx` |
 
@@ -77,7 +77,7 @@ whole of it.
  repair symbols have an ESI at or above `k` and are derived, never stored.
  Symbol identity is the 24-bit ESI; there is no degree counter to saturate.
 
-- A decoder takes only a `VerifiedSymbol` (`src/bud/fountain/verify.rs`). The
+- A decoder takes only a `VerifiedSymbol` (`crates/bud-core/src/fountain/verify.rs`). The
  type has no constructor outside that module; its functions build one only
  after a check against a commitment the chain holds: a symbol's Merkle path to
  a proven symbol root, or a segment recovered from candidates whose committed
@@ -133,7 +133,7 @@ A content standing whole in one public base has a text under one kibibyte
 over 1 024 parts of 16 GiB each has one under 64 KiB
 (`a_thousand_part_map_text_fits_in_sixty_four_kibibytes`).
 
-**Single Frame** (`src/bud/single_frame.rs`). An object of at most 2 861
+**Single Frame** (`crates/bud-core/src/single_frame.rs`). An object of at most 2 861
 bytes after its codec is written whole into one version-40 level-L symbol:
 `BUD:` and the object in Base45 (RFC 9285), the alphabet of the QR
 alphanumeric mode, so the payload grows by about 3 % in the symbol instead
@@ -141,7 +141,7 @@ of 33 %. The picture is the symbol and the symbol is the object: an NFT's
 image may be the symbol itself or carry it visibly, and reading it back
 checks the object against its record.
 
-**Embedded Link** (`src/bud/embed.rs`). A picture cannot carry an object's
+**Embedded Link** (`crates/bud-core/src/embed.rs`). A picture cannot carry an object's
 whole text (a robust mark holds a few hundred bits, and a marked picture is
 a new picture), so it carries the location: 128 bits, the first 96 of the
 commitment, a 4-bit version and a 28-bit check. Objects are kept in
@@ -192,7 +192,7 @@ point are checked, and the peak memory is not claimed.
 
 ### Custody: placement, audits, loss and repair
 
-Every number below is a field of `BudParams` (`src/bud/params.rs`), read from
+Every number below is a field of `BudParams` (`crates/bud-core/src/params.rs`), read from
 the genesis file's `bud` set and changed only by governance. Durations are
 written in seconds and turned into epochs by `BudParams::epochs_for` at the
 chain's epoch length (150 seconds on the testnet), so the same set means the
@@ -227,7 +227,7 @@ set the chain does not run.
  a fortieth (Yalın) of all quota holds more than `f` of a segment's holders
  with probability at most 2^-41, 2^-29 or 2^-25. So redundancy falls as
  holders join. The numbers are the constant `CLASS_F`
- (`src/bud/class_table.rs`), which `budlum-tools class-table` writes and
+ (`crates/bud-core/src/class_table.rs`), which `budlum-tools class-table` writes and
  checks in whole-number arithmetic. For `k` = 4096:
 
  | Full holders `n` | Kale `f`, times | Denge `f`, times | Yalın `f`, times |
@@ -245,7 +245,7 @@ set the chain does not run.
  rule 1: `f = floor((n - 1) / 3)` and every holder takes
  `s = ceil((k + 2) / (n - f))`. The `placement-table` tool
  (`xtask/tools/src/placement_table.rs`) prints both rules' rows and checks
- that `src/bud/placement.rs` computes the same. Rule 1's:
+ that `crates/bud-core/src/placement.rs` computes the same. Rule 1's:
 
  | Full holders `n` | Tolerated `f` | Symbols each `s` (`k` = 4096) | Redundancy |
  |---:|---:|---:|---:|
@@ -336,7 +336,7 @@ set the chain does not run.
 ### The outer code: when a whole segment is lost
 
 A segment lives as long as enough of its own holders stand. `bud storage put
---outer P` adds a second line behind it (`src/bud/outer.rs`). The object's
+--outer P` adds a second line behind it (`crates/bud-core/src/outer.rs`). The object's
 segments go in groups of 64, and every group gets `P` parity segments (1, 2 or
 3): any `P` segments of a group come back from the rest. Byte `j` of a parity
 segment is a Reed–Solomon parity over GF(2⁸), with Cauchy coefficients, of the
@@ -380,8 +380,8 @@ the Rust suite, nightly corpus, proof network or availability targets have run.
 ## 2. Sealed objects: encryption, unlinkable grants and cryptographic shredding
 
 This document specifies the B.U.D. sealed-object encryption pipeline
-(`src/bud/seal.rs`), post-quantum hybrid key packages (`src/bud/keys.rs`), <!-- claim:S-I0 -->
-unlinkable view grants (`src/bud/grants.rs`), and cryptographic erasure
+(`src/bud/seal.rs`), post-quantum hybrid key packages (`crates/bud-core/src/keys.rs`), <!-- claim:S-I0 -->
+unlinkable view grants (`crates/bud-core/src/grants.rs`), and cryptographic erasure
 (`src/bud/delete.rs`).
 
 ### Order of Operations and Padme Length Bucketing
@@ -432,7 +432,7 @@ unlinkable view grants (`src/bud/grants.rs`), and cryptographic erasure
 
 ### One grant system: a 112-byte row and its capsule
 
-There is one grant type, `GrantRow` (`src/bud/grants.rs`). The chain keeps
+There is one grant type, `GrantRow` (`crates/bud-core/src/grants.rs`). The chain keeps
 exactly 112 bytes per grant and nothing that names the content, the issuer or <!-- claim:S-I0 -->
 the grantee:
 
@@ -561,7 +561,7 @@ section below lists.
 - `Retired` is refused while `ref_count > 0`.
 
 
-### Shared dictionaries (`src/bud/compression_context.rs`)
+### Shared dictionaries (`crates/bud-core/src/compression_context.rs`)
 
 A shared dictionary is a public object whose content is a trained zstd
 dictionary. A small public object of its kind (a post, a JSON record) codes
@@ -598,7 +598,7 @@ base, so there is one dependency path, not two.
 
 ### Reference Fabric: bases, retirement and succession
 
-Public content is stored once at three levels (`src/bud/reference/`). An
+Public content is stored once at three levels (`crates/bud-core/src/reference/`). An
 exact copy is found through the public index and deduplicated. A near copy is
 stored as a derivative of a base: codec 11 (`VERSION_DELTA`, copy and insert
 operations against the base, zstd) or codec 10 (`DERIVATION`, one byte range
@@ -758,7 +758,7 @@ coded and registered as an ordinary object through the streaming path; a
 sealed part opens under `part_key(map_key, i) = H("BDLM_BUD_PART_KEY_V1",
 map_key, i as u64 LE)`, so one grant of the map opens every part. More than
 1 024 parts go under intermediate maps of 1 024 each, at most three levels
-(`src/bud/composite.rs`). The top map is registered last and the catalog lists
+(`crates/bud-core/src/composite.rs`). The top map is registered last and the catalog lists
 it alone. A journal beside the file, readable by its owner alone, names each
 registered part and map (and a sealed one's salt): `bud storage deliver`
 continues an interrupted upload and registers nothing twice. A part that
@@ -786,7 +786,7 @@ read (`bud_codec::decode_with_base_at`). The tests that state this:
 
 `put --dedup` stores what a file repeats of itself once, and `put --public
 --ref <object>` (repeatable) or `--ref-file <file>:<object>` copies what it
-repeats of named public objects (`src/bud/composite/refs.rs`). The content and
+repeats of named public objects (`crates/bud-core/src/composite/refs.rs`). The content and
 the named objects are cut by the content-defined chunker (16 KiB average,
 4 KiB least, 64 KiB most); one chunk in 16, chosen by its digest, is an anchor
 in a table of at most 4 Mi entries. A chunk that meets an anchor is compared
@@ -1094,7 +1094,7 @@ above a 0.97 ratio under fast zstd.
 
 | Metric | Prototype Reference Value | Verification Lock in Rust Tree |
 | --- | --- | --- |
-| QR framing overhead at `1 MiB` | `11` bytes | `src/bud/bof1.rs` & `segment.rs` |
+| QR framing overhead at `1 MiB` | `11` bytes | `crates/bud-core/src/bof1.rs` & `segment.rs` |
 | A 146-byte JSON post against a 4 KiB dictionary trained on 400 posts of its kind (measured, host of section 4) | `35` bytes against `112` stored alone (`0.31x`); the version delta against the same base takes `48` | `a_trained_dictionary_shrinks_small_objects_of_its_kind` |
 | `ContentId` invariance across dictionary generations | `100%` invariant (`SHA-256(plaintext)`) | `bud_context_rotation_keeps_content_id` |
 | Burned corpus object on the next generation | Left out of the corpus and the manifest | `bud_context_burned_corpus_leaves` |
@@ -1258,7 +1258,7 @@ the file when they return.
 
 ### Streaming upload and view
 
-`src/bud/stream.rs` codes, seals and views an object of any length with one
+`crates/bud-core/src/stream.rs` codes, seals and views an object of any length with one
 segment of it in memory. An upload reads its source (`Reopen`: a file, or any
 content that can be opened again) in passes:
 
@@ -1343,7 +1343,7 @@ and `gateway_upload_is_open_on_testnet`.
 ### Shared volumes
 
 An object of at most one mebibyte need not be placed on its own. It can be a
-member of a volume (`src/bud/volume.rs`): a public object of one segment that
+member of a volume (`crates/bud-core/src/volume.rs`): a public object of one segment that
 starts with a member table and holds the joined members in blocks of 64 KiB,
 each coded alone. The chain keeps the volume's record, the Merkle root of its
 members and, once a member is deleted, one bit a member
@@ -1384,7 +1384,7 @@ bud storage volume batch  --key-file me.json --name notes a.txt b.txt
 bud storage volume get    --key-file me.json --volume notes --file a.txt --out a.txt
 ```
 
-The tests: `src/bud/volume_tests.rs`, `src/tests/bud_volumes.rs` and
+The tests: `crates/bud-core/src/volume_tests.rs`, `src/tests/bud_volumes.rs` and
 `small_object_volumes_is_open_on_testnet`.
 
 ### Sites
@@ -1488,7 +1488,7 @@ cache header and the gateway's rate and fill budgets. `bud` is a reserved
 label: the object host is answered before any name is looked at, so no
 site can stand there (`a_site_name_cannot_shadow_the_object_host`).
 
-`content` reads only what a range needs (`src/bud/public_read.rs`): of a raw
+`content` reads only what a range needs (`crates/bud-core/src/public_read.rs`): of a raw
 object the segments that hold it, of a block frame the blocks that cover it,
 of a map its literals and the same ranges of its bases. Every segment is held
 to its object's commitment before a byte of it is used. The digest of the
@@ -1673,7 +1673,7 @@ streaming forms, `prepare_upload_stream`, `seal_stream` and
 from the segment a stream hands over; `roots_from_answer` reads the segment
 roots a holder claims, which a view proves before it trusts them.
 
-`src/bud/wallet_data.rs` holds the key hierarchy under the Data Root
+`crates/bud-core/src/wallet_data.rs` holds the key hierarchy under the Data Root
 (`KDF(seed, "bud/data-root/v1")`, which grants no spending authority): one
 content key per `(device, object index)`, the catalog tag and key, the receive
 seed and vault keys. The catalog is a sealed object listing the wallet's

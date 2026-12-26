@@ -488,6 +488,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "bud-core"
+version = "0.1.0"
+dependencies = [
+ "bud-codec",
+ "chacha20poly1305",
+ "flate2",
+ "hex",
+ "hpke",
+ "qrcode",
+ "rand 0.10.4",
+ "rand_core 0.6.4",
+ "raptorq",
+ "rayon",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "bud-isa"
 version = "0.1.0"
 
@@ -546,6 +569,7 @@ dependencies = [
  "bincode",
  "bls12_381",
  "bud-codec",
+ "bud-core",
  "bud-isa",
  "bud-proof",
  "bud-vm",

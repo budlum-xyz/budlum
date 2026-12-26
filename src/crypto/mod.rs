@@ -4,7 +4,6 @@ pub mod ctx;
 pub mod domain_tags;
 pub mod facts;
 pub mod hmac;
-pub mod hpke;
 pub mod key_derivation;
 pub mod key_file;
 pub mod key_set_preimage;
@@ -18,6 +17,7 @@ pub mod service_key;
 pub mod signer;
 pub mod tls;
 
+pub use bud_core::hpke;
 pub use domain_tags::{
     BUDLUM_PREFIXED_DOMAIN_TAGS, BUDLUM_PREFIXED_NON_DOMAIN_LITERALS, CRITICAL_DOMAIN_TAGS,
     DOMAIN_TAGS,

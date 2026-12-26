@@ -1,4 +1,4 @@
-//! `class-table`: write or check `src/bud/class_table.rs`, the failures each
+//! `class-table`: write or check `crates/bud-core/src/class_table.rs`, the failures each
 //! durability class tolerates at every holder count.
 
 use crate::class_rule::{faults, AIMS, MOST_HOLDERS};
@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 /// Where the table lives, from the repository root.
-const TABLE: &str = "src/bud/class_table.rs";
+const TABLE: &str = "crates/bud-core/src/class_table.rs";
 
 /// The numbers of every class, as the rule makes them.
 fn rows() -> Vec<Vec<u32>> {

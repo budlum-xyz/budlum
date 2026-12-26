@@ -63,7 +63,7 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
 use crate::ai::types::AiRequestId;
-use crate::bud::ContentId;
+use crate::bud::{ContentId, ContentIdKind};
 use crate::core::Address;
 use crate::domain::types::DomainId;
 
@@ -245,6 +245,26 @@ impl MapKey for (AiRequestId, [u8; 32]) {
     fn from_key_string(s: &str) -> Result<Self, String> {
         let [request, hash] = parts::<2>(s)?;
         Ok((AiRequestId(parse_hex32(request)?), parse_hex32(hash)?))
+    }
+}
+
+impl MapKey for ContentId {
+    fn to_key_string(&self) -> String {
+        self.to_string()
+    }
+
+    fn from_key_string(s: &str) -> Result<Self, String> {
+        let [tag, digest, len] = parts::<3>(s)?;
+        let kind = match tag {
+            "public" => ContentIdKind::Public,
+            "sealed" => ContentIdKind::Sealed,
+            other => return Err(format!("invalid bud ContentId kind `{other}`")),
+        };
+        Ok(Self {
+            kind,
+            digest: parse_hex32(digest)?,
+            len: parse_uint(len, "len")?,
+        })
     }
 }
 

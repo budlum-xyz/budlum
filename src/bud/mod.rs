@@ -49,69 +49,47 @@ macro_rules! test_visible {
     };
 }
 
+// The parts no node state reaches live in `crates/bud-core`, where a browser
+// and a phone build them too; every path below stays what it was.
+pub use bud_core::{
+    bof1, class_table, composite, compression_context, content_id, content_ref, custody, embed,
+    fountain, frame, grants, keys, limits, meter, outer, params, pipeline, placement, public_read,
+    qr, reference, repair, segment, single_frame, stream, text, two_path, varint, video, volume,
+    wallet_data,
+};
+
 pub mod access_tiering;
 pub mod app_bundle;
 pub mod assemble;
-pub mod bof1;
-pub mod class_table;
 pub mod client;
-pub mod composite;
-pub mod compression_context;
 pub mod content_gateway;
-pub mod content_id;
-pub mod content_ref;
-pub mod custody;
 pub mod dedup_index;
 pub mod delete;
 pub mod delivery;
 pub mod duty;
-pub mod embed;
 pub mod fees;
-pub mod fountain;
-pub mod frame;
 pub mod gateway_spool;
-pub mod grants;
 pub mod holdings;
 pub mod key_release;
-pub mod keys;
-pub mod limits;
 pub mod lineage;
 #[cfg(test)]
 pub mod live;
 #[cfg(test)]
 pub mod live_broadcast;
 pub mod maintenance;
-pub mod meter;
-pub mod outer;
-pub mod params;
 pub mod party;
-pub mod pipeline;
-pub mod placement;
 pub mod private_dedup;
-pub mod public_read;
-pub mod qr;
-pub mod reference;
 pub mod registry;
-pub mod repair;
 pub mod replace;
 pub mod rpc;
 pub mod s3_face;
 pub mod seal;
-pub mod segment;
-pub mod single_frame;
-pub mod stream;
 pub mod symbol_protocol;
-pub mod text;
-pub mod two_path;
 pub mod tx;
 pub mod upload;
-pub mod varint;
-pub mod video;
 pub mod view;
 pub mod visibility;
-pub mod volume;
 pub mod volume_desk;
-pub mod wallet_data;
 
 pub use access_tiering::AccessTierTracker;
 pub use bof1::{Bof1Error, Flags, Header, Object};

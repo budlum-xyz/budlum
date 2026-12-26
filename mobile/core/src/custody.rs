@@ -1,4 +1,4 @@
-//! Custody proofs: the same Merkle rule as `src/bud/custody.rs`.
+//! Custody proofs: the same Merkle rule as `crates/bud-core/src/custody.rs`.
 //!
 //! `crates/budlum-types` will own these types once that crate lands.
 
@@ -6,9 +6,9 @@ use crate::hash::hash_fields_bytes;
 
 /// Sub-block size in bytes.
 pub const SUB_BLOCK: usize = 64;
-/// Symbol leaf tag. Must equal `src/bud/custody.rs`.
+/// Symbol leaf tag. Must equal `crates/bud-core/src/custody.rs`.
 pub const SYMBOL_TAG: &[u8] = b"BDLM_BUD_SYMBOL_V1";
-/// Symbol root tag. Must equal `src/bud/custody.rs`.
+/// Symbol root tag. Must equal `crates/bud-core/src/custody.rs`.
 pub const SYMBOLS_TAG: &[u8] = b"BDLM_BUD_SYMBOLS_V1";
 /// The longest Merkle path a proof may carry (2^32 leaves).
 pub const MAX_PATH: usize = 32;

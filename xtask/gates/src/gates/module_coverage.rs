@@ -35,6 +35,7 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("budlum:bat3", "src/bat3/"),
     ("budlum:bns", "src/bns/"),
     ("budlum:bud", "src/bud/"),
+    ("budlum:bud", "crates/bud-core/src/"),
     ("budlum:budlumxyz", "src/budlumxyz/"),
     ("budlum:chain", "src/chain/"),
     ("budlum:cli", "src/cli/"),

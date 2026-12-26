@@ -10,7 +10,7 @@
 //! exactly the bases its record's root binds.
 
 use super::*;
-use crate::bud::reference::{map_bases_root, MapRef};
+use crate::bud::reference::map_bases_root;
 
 /// Most parts the cascade deletes at one epoch step.
 const CASCADE_PER_EPOCH: usize = 4_096;
@@ -593,15 +593,6 @@ impl BudRegistry {
             .all(|(base, d)| self.maps.get(d).is_some_and(|e| e.bases.contains(base)));
         maps_ok && parts_ok && deps_ok
     }
-
-    /// The map field of `record` for `bases`.
-    #[must_use]
-    pub fn map_ref(bases: &[ObjectKey]) -> Option<MapRef> {
-        Some(MapRef {
-            bases_root: map_bases_root(bases),
-            base_count: u16::try_from(bases.len()).ok()?,
-        })
-    }
 }
 
 /// What a map's bases add up to, before its fees.
@@ -695,7 +686,7 @@ mod tests {
         // A map names its bases in its own field only: the sketch a public
         // upload computes for its content does not belong on it.
         record.reference = Default::default();
-        record.reference.map = BudRegistry::map_ref(bases);
+        record.reference.map = crate::bud::reference::MapRef::of(bases);
         record
     }
 

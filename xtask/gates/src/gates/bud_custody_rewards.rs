@@ -121,17 +121,18 @@ pub fn run(root: &Path) -> Result<String, String> {
 
     let mut files = Vec::new();
     scan_bud_dir(&root.join("src/bud"), &mut files)?;
+    scan_bud_dir(&root.join("crates/bud-core/src"), &mut files)?;
     for (name, raw) in &files {
         let prod = strip_line_comments(strip_cfg_test(raw));
         if prod.contains("try_mint_balance") {
             problems.push(format!(
-                "`src/bud/{name}` calls `try_mint_balance`; custody rewards must never mint supply."
+                "`{name}` calls `try_mint_balance`; custody rewards must never mint supply."
             ));
         }
         for slash_tok in ["SlashingProof", "slash_validator", "slash_stake"] {
             if prod.contains(slash_tok) {
                 problems.push(format!(
-                    "`src/bud/{name}` references `{slash_tok}`; missed custody audits withhold reward and trigger suspension/repair, never stake slashing."
+                    "`{name}` references `{slash_tok}`; missed custody audits withhold reward and trigger suspension/repair, never stake slashing."
                 ));
             }
         }

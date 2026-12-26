@@ -37,7 +37,7 @@
 //! records consumption and reports; `bud_storageGetBoard` answers the
 //! selection a wallet seals to.
 
-pub mod shamir;
+pub use bud_core::shamir;
 
 #[cfg(test)]
 use super::content_id::ContentKey;

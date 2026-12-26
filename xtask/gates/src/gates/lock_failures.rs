@@ -14,6 +14,7 @@ const SCAN_ROOTS: &[&str] = &[
     "crates/ai-inference",
     "crates/budl",
     "crates/bud-codec",
+    "crates/bud-core",
     "crates/bud-mix",
     "crates/bud-origin",
     "crates/bud-qrv",

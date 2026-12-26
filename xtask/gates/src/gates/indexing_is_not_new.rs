@@ -42,7 +42,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Roots holding shipped library code.
-const SCAN_ROOTS: &[&str] = &["src"];
+const SCAN_ROOTS: &[&str] = &["src", "crates/bud-core/src"];
 
 /// Files that carried a panicking index when the gate was written.
 ///
@@ -110,7 +110,7 @@ const BASELINE: &[&str] = &[
     "src/bin/budlum-indexer.rs", // serde_json string-key indexing on Value never panics: objects insert, anything else reads null
     "src/consensus/hash_chain_election.rs", // checkpoints[k] = x_{k*interval} up to x_L with interval dividing length; every caller passes j <= L
     "src/cross_domain/evm/outbound.rs", // w is [u8; 32] from word(); [..24] and [24..] split a fixed word
-    "src/crypto/hpke.rs", // minimum-length guard above is SUITE_HEADER_LEN + HPKE_ENCAPPED_KEY_LEN + AEAD_TAG_LEN
+    "crates/bud-core/src/hpke.rs", // minimum-length guard above is SUITE_HEADER_LEN + HPKE_ENCAPPED_KEY_LEN + AEAD_TAG_LEN
     "src/crypto/secp256k1_recover.rs", // "signature.len() != 65" guard above; [..32] and [32..64] split 65
     "src/domain/producer.rs", // bitmap is vec![0; members.len().div_ceil(8)] and members.get(index)? bounds the signer index first
     "src/network/witness_protocol.rs", // "bytes.len() < 12" guard above; [..8] and [8..12] read the 12-byte header
@@ -118,8 +118,8 @@ const BASELINE: &[&str] = &[
     "src/settlement/app_binding.rs",  // "origin.len() <= 32" guard in origin_emitter
     "src/persistence/db.rs",          // &[1u8][..] is a one-byte literal
     "src/bud/key_release/mod.rs", // share plaintexts are [u8; 33] or refused unless 33 bytes long; the key package is refused unless KEYPKG_PLAINTEXT_LEN (64) bytes long
-    "src/bud/wallet_data.rs", // guardian shares are [u8; GUARDIAN_SHARE_LEN] (51): to_bytes writes a fixed array, from_bytes converts with try_into first
-    "src/bud/reference/mod.rs", // GEAR is filled in a const block, where an out-of-range index is a compile error; reads index it with a u8 into 256 entries
+    "crates/bud-core/src/wallet_data.rs", // guardian shares are [u8; GUARDIAN_SHARE_LEN] (51): to_bytes writes a fixed array, from_bytes converts with try_into first
+    "crates/bud-core/src/reference/mod.rs", // GEAR is filled in a const block, where an out-of-range index is a compile error; reads index it with a u8 into 256 entries
 ];
 
 /// Strip every `#[cfg(test)]` item. A body-less item (`use`, `mod tests;`)

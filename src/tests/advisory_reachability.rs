@@ -691,7 +691,7 @@ mod tests {
             ("RUSTSEC-2026-0173", "proc-macro-error2"),
             ("RUSTSEC-2026-0374", "basic-toml"),
         ];
-        let locks: [(&str, &str); 22] = [
+        let locks: [(&str, &str); 23] = [
             ("Cargo.lock", include_str!("../../Cargo.lock")),
             (
                 "budzero/Cargo.lock",
@@ -708,6 +708,10 @@ mod tests {
             (
                 "crates/bud-codec/Cargo.lock",
                 include_str!("../../crates/bud-codec/Cargo.lock"),
+            ),
+            (
+                "crates/bud-core/Cargo.lock",
+                include_str!("../../crates/bud-core/Cargo.lock"),
             ),
             (
                 "crates/bud-mix/Cargo.lock",

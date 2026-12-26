@@ -1,11 +1,11 @@
 //! B.U.D. custody-proof and symbol-protocol gate (`bud-custody-proofs`).
 //!
 //! Enforces statically that:
-//! 1. `src/bud/custody.rs` builds 64-byte sub-block Merkle trees under
+//! 1. `crates/bud-core/src/custody.rs` builds 64-byte sub-block Merkle trees under
 //!    `BDLM_BUD_SYMBOL_V1` and `BDLM_BUD_SYMBOLS_V1` and verifies `CustodyProof`.
-//! 2. `src/bud/symbol_protocol.rs` defines `/budlum/bud/symbols/1`
+//! 2. `src/bud/symbol_protocol.rs` defines `/budlum/bud/symbols/2`
 //!    (`MAX_SYMBOLS_PER_REQUEST = 64`, `MAX_SYMBOL_REQUESTS_PER_SEC = 16`) and
-//!    `/budlum/bud/custody/1` (`MAX_CUSTODY_STREAMS_PER_PEER = 4`), plus
+//!    `/budlum/bud/custody/2` (`MAX_CUSTODY_STREAMS_PER_PEER = 4`), plus
 //!    Wi-Fi-by-default `MobileServePolicy`.
 //! 3. `src/bud/registry.rs` verifies `submit_proofs` atomically and
 //!    never slashes stake in `close_windows` on missed audits.
@@ -57,7 +57,10 @@ fn strip_line_comments(src: &str) -> String {
 /// Returns an error if any  sub-block proof, symbol protocol cap, or
 /// non-slashing missed-audit invariant is missing.
 pub fn run(root: &Path) -> Result<String, String> {
-    let custody_src = strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/custody.rs")?));
+    let custody_src = strip_line_comments(strip_cfg_test(&read_rel(
+        root,
+        "crates/bud-core/src/custody.rs",
+    )?));
     for required in [
         "SUB_BLOCK: usize = 64",
         "BDLM_BUD_SYMBOL_V1",
@@ -68,18 +71,23 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !custody_src.contains(required) {
             return Err(format!(
-                "bud-custody-proofs: src/bud/custody.rs missing `{required}`"
+                "bud-custody-proofs: crates/bud-core/src/custody.rs missing `{required}`"
             ));
         }
     }
 
-    let proto_src = strip_line_comments(strip_cfg_test(&read_rel(
+    let mut proto_src = strip_line_comments(strip_cfg_test(&read_rel(
         root,
         "src/bud/symbol_protocol.rs",
     )?));
+    // The proven items and their checks are the reader's too.
+    proto_src.push_str(&strip_line_comments(strip_cfg_test(&read_rel(
+        root,
+        "crates/bud-core/src/symbol_items.rs",
+    )?)));
     for required in [
-        "\"/budlum/bud/symbols/1\"",
-        "\"/budlum/bud/custody/1\"",
+        "\"/budlum/bud/symbols/2\"",
+        "\"/budlum/bud/custody/2\"",
         "MAX_SYMBOLS_PER_REQUEST: u32 = 64",
         "MAX_SYMBOL_REQUESTS_PER_SEC: u32 = 16",
         "MAX_CUSTODY_STREAMS_PER_PEER: u32 = 4",
@@ -94,7 +102,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
 
     Ok(String::from(
-        "bud-custody-proofs OK: 64B sub-block Merkle proofs and /budlum/bud/{symbols,custody}/1 bounds verified.",
+        "bud-custody-proofs OK: 64B sub-block Merkle proofs and /budlum/bud/{symbols,custody}/2 bounds verified.",
     ))
 }
 
@@ -124,16 +132,17 @@ pub struct CustodyProof;
 impl CustodyProof { pub fn verify(&self) {} }
 ";
         let clean_proto = "\
-pub const P1: &str = \"/budlum/bud/symbols/1\";
-pub const P2: &str = \"/budlum/bud/custody/1\";
+pub const P1: &str = \"/budlum/bud/symbols/2\";
+pub const P2: &str = \"/budlum/bud/custody/2\";
 pub const MAX_SYMBOLS_PER_REQUEST: u32 = 64;
 pub const MAX_SYMBOL_REQUESTS_PER_SEC: u32 = 16;
 pub const MAX_CUSTODY_STREAMS_PER_PEER: u32 = 4;
 pub struct MobileServePolicy;
 pub fn verify_symbol_range_response() {}
 ";
-        put("src/bud/custody.rs", clean_custody)?;
+        put("crates/bud-core/src/custody.rs", clean_custody)?;
         put("src/bud/symbol_protocol.rs", clean_proto)?;
+        put("crates/bud-core/src/symbol_items.rs", "pub struct Item;\n")?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
         put(

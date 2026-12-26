@@ -204,6 +204,7 @@ pub mod regression_ops_crypto;
 pub mod validator_classes;
 
 // The B.U.D. storage door end to end.
+pub mod bud_composite;
 #[cfg(test)]
 pub mod bud_door;
 #[cfg(test)]

@@ -114,7 +114,10 @@ fn extract_struct_body<'a>(code: &'a str, marker: &str) -> Option<&'a str> {
 /// Returns an actionable message if any  sealing, unlinkability, or
 /// cryptographic-erasure invariant is violated.
 pub fn run(root: &Path) -> Result<String, String> {
-    let seal_src = strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/seal.rs")?));
+    let seal_src = strip_line_comments(strip_cfg_test(&read_rel(
+        root,
+        "crates/bud-core/src/seal.rs",
+    )?));
     for required in [
         "pub fn padme_padded_len",
         "XChaCha20Poly1305",
@@ -125,12 +128,15 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !seal_src.contains(required) {
             return Err(format!(
-                "bud-sealed-and-deletion: src/bud/seal.rs missing required token `{required}`"
+                "bud-sealed-and-deletion: crates/bud-core/src/seal.rs missing required token `{required}`"
             ));
         }
     }
 
-    let grants_src = strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/grants.rs")?));
+    let grants_src = strip_line_comments(strip_cfg_test(&read_rel(
+        root,
+        "crates/bud-core/src/grants.rs",
+    )?));
     let grant_row_body = extract_struct_body(&grants_src, "pub struct GrantRow")
         .ok_or_else(|| String::from("bud-sealed-and-deletion: missing `pub struct GrantRow`"))?;
     for required_field in [
@@ -166,7 +172,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !grants_src.contains(required) {
             return Err(format!(
-                "bud-sealed-and-deletion: src/bud/grants.rs missing `{required}`"
+                "bud-sealed-and-deletion: crates/bud-core/src/grants.rs missing `{required}`"
             ));
         }
     }
@@ -176,7 +182,10 @@ pub fn run(root: &Path) -> Result<String, String> {
         ));
     }
 
-    let keys_src = strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/keys.rs")?));
+    let keys_src = strip_line_comments(strip_cfg_test(&read_rel(
+        root,
+        "crates/bud-core/src/keys.rs",
+    )?));
     for required in [
         "HpkeEnvelope::seal",
         "HpkeEnvelope::from_bytes",
@@ -185,7 +194,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !keys_src.contains(required) {
             return Err(format!(
-                "bud-sealed-and-deletion: src/bud/keys.rs missing `{required}`"
+                "bud-sealed-and-deletion: crates/bud-core/src/keys.rs missing `{required}`"
             ));
         }
     }
@@ -255,15 +264,15 @@ pub fn revoke_view_grant() { let _ = revoked_grants; }
 pub fn social_delete() { let _ = check_same_owner_dependency; }
 ";
 
-        put("src/bud/seal.rs", clean_seal)?;
-        put("src/bud/grants.rs", clean_grants)?;
-        put("src/bud/keys.rs", clean_keys)?;
+        put("crates/bud-core/src/seal.rs", clean_seal)?;
+        put("crates/bud-core/src/grants.rs", clean_grants)?;
+        put("crates/bud-core/src/keys.rs", clean_keys)?;
         put("src/bud/registry.rs", clean_reg)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
         // Canary 1: GrantRow leaking grantee / content_id must fail.
         put(
-            "src/bud/grants.rs",
+            "crates/bud-core/src/grants.rs",
             &clean_grants.replace("pub reserved: u32,", "pub grantee: [u8; 32],"),
         )?;
         if run(&dir).is_ok() {
@@ -271,7 +280,7 @@ pub fn social_delete() { let _ = check_same_owner_dependency; }
         }
         // Canary 2: a row holding a key package on chain must fail.
         put(
-            "src/bud/grants.rs",
+            "crates/bud-core/src/grants.rs",
             &clean_grants.replace("pub reserved: u32,", "pub sealed_key_package: Vec<u8>,"),
         )?;
         if run(&dir).is_ok() {
@@ -279,7 +288,7 @@ pub fn social_delete() { let _ = check_same_owner_dependency; }
                 "canary: GrantRow with a variable-length key package passed",
             ));
         }
-        put("src/bud/grants.rs", clean_grants)?;
+        put("crates/bud-core/src/grants.rs", clean_grants)?;
 
         // Canary 3: a second grant system anywhere under src/ must fail.
         put("src/storage/view_grant.rs", "pub struct Row;\n")?;
@@ -296,7 +305,7 @@ pub fn social_delete() { let _ = check_same_owner_dependency; }
 
         // Canary 4: seal.rs leaking non-zero content_len must fail.
         put(
-            "src/bud/seal.rs",
+            "crates/bud-core/src/seal.rs",
             "pub fn padme_padded_len() {}\npub fn seal() { let _ = (XChaCha20Poly1305, SEAL_AAD_TAG, Flags::SEALED, CODEC_RAW); Header { content_len: 42 }; }\n",
         )?;
         if run(&dir).is_ok() {

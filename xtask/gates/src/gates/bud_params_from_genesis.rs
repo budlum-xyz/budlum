@@ -24,7 +24,7 @@ use syn::visit::Visit;
 use syn::Attribute;
 
 /// The directories on the B.U.D. consensus path.
-const SCAN_DIRS: &[&str] = &["src/bud"];
+const SCAN_DIRS: &[&str] = &["src/bud", "crates/bud-core/src"];
 
 /// Files outside them that run the storage state machine: the account
 /// state's epoch step, the genesis loader and the executor.
@@ -263,7 +263,7 @@ pub fn self_test() -> Result<String, String> {
         crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-bud-params-from-genesis")?;
     let result = (|| {
         let put = |body: &str| -> Result<(), String> {
-            let p = dir.join("src/bud/params.rs");
+            let p = dir.join("crates/bud-core/src/params.rs");
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }

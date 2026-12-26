@@ -199,7 +199,7 @@ fn reference_map_is_open_on_testnet() {
     // A map names its bases in its own field only: the sketch a public
     // upload computes for its content does not belong on it.
     map.reference = Default::default();
-    map.reference.map = BudRegistry::map_ref(&bases);
+    map.reference.map = crate::bud::reference::MapRef::of(&bases);
     let tx = BudTx::RegisterMap {
         record: map.clone(),
         bases: bases.clone(),

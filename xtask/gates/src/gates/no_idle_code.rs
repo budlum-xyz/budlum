@@ -131,7 +131,7 @@ const EXEMPT_TOKENS: &[&str] = &["WIRING:", "Convenience:", "exposed for"];
 /// own doc line and names a file the tree holds. The storage layer once
 /// carried the same blanket sentence at the top of thirteen files, and every
 /// unwired item under it passed.
-const STRICT_EXEMPT_PREFIX: &str = "src/bud/";
+const STRICT_EXEMPT_PREFIXES: &[&str] = &["src/bud/", "crates/bud-core/src/"];
 
 /// Whether `line` names a file that exists under `root`: a path-shaped word
 /// such as `src/bin/support/storage_qr.rs`, backticks allowed around it.
@@ -826,7 +826,7 @@ fn has_reasoned_token(line: &str) -> bool {
 /// approximation in this reader can only exempt an item the scan itself
 /// reported.
 fn exemptions_in(text: &str, rel: &str, root: &Path) -> Exempt {
-    let strict = rel.starts_with(STRICT_EXEMPT_PREFIX);
+    let strict = STRICT_EXEMPT_PREFIXES.iter().any(|p| rel.starts_with(p));
     let lines: Vec<&str> = text.lines().collect();
     let mut module = false;
     for line in &lines {

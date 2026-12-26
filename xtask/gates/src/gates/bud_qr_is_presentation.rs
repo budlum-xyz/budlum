@@ -1,7 +1,7 @@
 //! B.U.D. QR-is-presentation gate (`bud-qr-is-presentation`).
 //!
 //! Enforces that:
-//! 1. Video commitments in `src/bud/video.rs` are computed strictly
+//! 1. Video commitments in `crates/bud-core/src/video.rs` are computed strictly
 //!    from logical frames via `fold_frame_digests` and `chain_segment_video_digests`
 //!    and never touch PNG, BDLV, or H.264 bytes.
 //! 2. Identity, commitment, and chain-state modules (`content_id.rs`,
@@ -51,11 +51,11 @@ fn strip_line_comments(src: &str) -> String {
 }
 
 const AUTHORITATIVE_MODULES: &[&str] = &[
-    "src/bud/content_id.rs",
-    "src/bud/segment.rs",
-    "src/bud/bof1.rs",
-    "src/bud/text.rs",
-    "src/bud/video.rs",
+    "crates/bud-core/src/content_id.rs",
+    "crates/bud-core/src/segment.rs",
+    "crates/bud-core/src/bof1.rs",
+    "crates/bud-core/src/text.rs",
+    "crates/bud-core/src/video.rs",
     "src/bud/registry.rs",
 ];
 
@@ -79,8 +79,8 @@ const PRESENTATION_TOKENS: &[&str] = &[
 pub fn run(root: &Path) -> Result<String, String> {
     let mut problems: Vec<String> = Vec::new();
 
-    let video_raw = read_rel(root, "src/bud/video.rs")?;
-    let qr_raw = read_rel(root, "src/bud/qr/mod.rs")?;
+    let video_raw = read_rel(root, "crates/bud-core/src/video.rs")?;
+    let qr_raw = read_rel(root, "crates/bud-core/src/qr/mod.rs")?;
     let video_prod = strip_line_comments(strip_cfg_test(&video_raw));
     let qr_prod = strip_line_comments(strip_cfg_test(&qr_raw));
 
@@ -91,7 +91,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !video_prod.contains(token) {
             problems.push(format!(
-                "`src/bud/video.rs` is missing required logical commitment function `{token}`."
+                "`crates/bud-core/src/video.rs` is missing required logical commitment function `{token}`."
             ));
         }
     }
@@ -99,7 +99,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     for token in ["frame_to_png", "png_to_frame", "render_optical_seconds"] {
         if !qr_prod.contains(token) {
             problems.push(format!(
-                "`src/bud/qr/mod.rs` is missing optical presentation function `{token}`."
+                "`crates/bud-core/src/qr/mod.rs` is missing optical presentation function `{token}`."
             ));
         }
     }
@@ -156,24 +156,33 @@ pub fn frame_to_png() {}
 pub fn png_to_frame() {}
 pub fn render_optical_seconds() {}
 ";
-        put("src/bud/content_id.rs", "pub struct ContentId;\n")?;
-        put("src/bud/segment.rs", "pub struct Segmentation;\n")?;
-        put("src/bud/bof1.rs", "pub struct Object;\n")?;
-        put("src/bud/text.rs", "pub const TEXT_MAGIC: &str = \"\";\n")?;
-        put("src/bud/video.rs", clean_video)?;
+        put(
+            "crates/bud-core/src/content_id.rs",
+            "pub struct ContentId;\n",
+        )?;
+        put(
+            "crates/bud-core/src/segment.rs",
+            "pub struct Segmentation;\n",
+        )?;
+        put("crates/bud-core/src/bof1.rs", "pub struct Object;\n")?;
+        put(
+            "crates/bud-core/src/text.rs",
+            "pub const TEXT_MAGIC: &str = \"\";\n",
+        )?;
+        put("crates/bud-core/src/video.rs", clean_video)?;
         put("src/bud/registry.rs", "pub struct BudRegistry;\n")?;
-        put("src/bud/qr/mod.rs", clean_qr)?;
+        put("crates/bud-core/src/qr/mod.rs", clean_qr)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
         // Canary 1: PNG / QR presentation symbol in video.rs must fail.
         put(
-            "src/bud/video.rs",
+            "crates/bud-core/src/video.rs",
             &format!("{clean_video}\npub fn bad() {{ let _ = frame_to_qr_png; }}\n"),
         )?;
         if run(&dir).is_ok() {
             return Err(String::from("canary: frame_to_qr_png in video.rs passed"));
         }
-        put("src/bud/video.rs", clean_video)?;
+        put("crates/bud-core/src/video.rs", clean_video)?;
 
         // Canary 2: OpticalSecond in registry.rs must fail.
         put(

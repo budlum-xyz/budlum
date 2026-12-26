@@ -46,6 +46,7 @@ COPY crates/note-packing/ ./crates/note-packing/
 COPY crates/uel-abi/ ./crates/uel-abi/
 COPY crates/budlum-types/ ./crates/budlum-types/
 COPY crates/bud-codec/ ./crates/bud-codec/
+COPY crates/bud-core/ ./crates/bud-core/
 # Optional feature-gated research crate (`budl-research`); path dependencies
 # must exist in the build context even when their feature is off.
 COPY crates/budl/ ./crates/budl/

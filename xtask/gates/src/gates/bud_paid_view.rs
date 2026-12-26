@@ -7,7 +7,7 @@
 //!    refuses `ContentIdKind::Sealed` (`SealedFallbackForbidden`).
 //! 2. Symbol collection (`collect_symbols_full_then_mobile`) fetches symbols strictly
 //!    via `NetworkSymbolSource` rather than caller-supplied raw content bytes.
-//! 3. `src/bud/content_ref.rs` carries zero `BudNotReady` placeholders.
+//! 3. `crates/bud-core/src/content_ref.rs` carries zero `BudNotReady` placeholders.
 
 use std::path::Path;
 
@@ -86,7 +86,10 @@ pub fn run(root: &Path) -> Result<String, String> {
         }
     }
 
-    let cref_src = strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/content_ref.rs")?));
+    let cref_src = strip_line_comments(strip_cfg_test(&read_rel(
+        root,
+        "crates/bud-core/src/content_ref.rs",
+    )?));
     if cref_src.contains("BudNotReady") {
         return Err(String::from(
             "bud-paid-view: content_ref.rs still contains forbidden `BudNotReady` rejection",
@@ -129,14 +132,17 @@ pub fn h() { let _ = (\"bud_storageGetContent\", fallback_decode_public, PaidVie
 
         put("src/bud/view.rs", clean_view)?;
         put("src/bud/rpc.rs", clean_rpc)?;
-        put("src/bud/content_ref.rs", clean_cref)?;
+        put("crates/bud-core/src/content_ref.rs", clean_cref)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
-        put("src/bud/content_ref.rs", "pub enum E { BudNotReady }\n")?;
+        put(
+            "crates/bud-core/src/content_ref.rs",
+            "pub enum E { BudNotReady }\n",
+        )?;
         if run(&dir).is_ok() {
             return Err(String::from("canary: BudNotReady in content_ref.rs passed"));
         }
-        put("src/bud/content_ref.rs", clean_cref)?;
+        put("crates/bud-core/src/content_ref.rs", clean_cref)?;
 
         put("src/bud/view.rs", "pub fn fallback_decode_public() {}\n")?;
         if run(&dir).is_ok() {

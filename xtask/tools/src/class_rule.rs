@@ -1,4 +1,4 @@
-//! The rule behind `src/bud/class_table.rs`, in whole numbers.
+//! The rule behind `crates/bud-core/src/class_table.rs`, in whole numbers.
 //!
 //! Up to 128 Full holders a class lets a fixed fraction of them go. Past
 //! that the fraction would pay for more than the class promises, so `f` is

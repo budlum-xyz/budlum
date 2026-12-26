@@ -269,6 +269,7 @@ fn ci_runs_every_standalone_package_test_suite() {
         "crates/ai-inference",
         "crates/budl",
         "crates/bud-codec",
+        "crates/bud-core",
         "crates/bud-mix",
         "crates/bud-origin",
         "crates/bud-qrv",

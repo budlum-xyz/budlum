@@ -406,12 +406,7 @@ impl BudObjectInclusion {
     }
 }
 
-/// An object is named by its commitment.
-pub type ObjectKey = [u8; 32];
-/// A validator or account address.
-pub type Address = [u8; 32];
-/// An NFT id.
-pub type NftId = [u8; 32];
+pub use bud_core::ids::{Address, NftId, ObjectKey};
 
 /// Why a commitment was retired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -6806,9 +6801,7 @@ impl BudRegistry {
     /// The roots a reader checks symbols of `key` against.
     #[must_use]
     pub fn object_roots(&self, key: &ObjectKey) -> Option<ObjectRoots> {
-        self.objects
-            .get(key)
-            .map(|o| ObjectRoots::of(&o.record, &o.custody))
+        self.objects.get(key).map(|o| o.custody.roots_of(&o.record))
     }
 
     /// The live shares of `segment` of `key`.
@@ -7086,7 +7079,7 @@ impl BudRegistry {
                 let Some(o) = self.objects.get(key) else {
                     return self.query_json(&BudQuery::Object(*key));
                 };
-                let roots = ObjectRoots::of(&o.record, &o.custody);
+                let roots = o.custody.roots_of(&o.record);
                 let shares: Vec<serde_json::Value> = self
                     .segment_shares(key, *segment)
                     .iter()

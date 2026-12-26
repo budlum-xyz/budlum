@@ -1,0 +1,56 @@
+[package]
+name = "bud-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "B.U.D. without a node: objects, symbols, placement, fees, sealing and the client's steps"
+
+# Every dependency here is one a browser and a phone inherit. The versions are
+# the node's own: one lock-step definition per primitive.
+[dependencies]
+bud-codec = { path = "../bud-codec" }
+# RFC 6330 (RaptorQ), pinned exactly so the golden symbol vectors lock the
+# encoder version.
+raptorq = { version = "=2.0.2", default-features = false, features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "getrandom", "chacha", "mlkem", "x25519", "hkdfsha2"] }
+qrcode = { version = "0.15", default-features = false, features = [] }
+rqrr = "0.11"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+rand = "0.10.1"
+rand_core = { version = "0.6", features = ["getrandom"] }
+subtle = "2"
+thiserror = "2"
+zeroize = { version = "=1.9.2", features = ["alloc"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rayon = "1.10"
+
+[dev-dependencies]
+bincode = "1.3"
+sha3 = "0.12"
+tempfile = "3.10"
+
+[features]
+default = []
+# Items only tests reach, for the tests of the node that stand on them.
+testing = []
+
+[lints.rust]
+unsafe_code = "forbid"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_import_braces = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"

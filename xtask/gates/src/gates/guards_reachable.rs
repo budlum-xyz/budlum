@@ -59,7 +59,8 @@ fn pub_fn_name(line: &str) -> Option<String> {
 /// Collect production `.rs` files (tests excluded).
 fn prod_files(root: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let mut stack: Vec<std::path::PathBuf> = vec![root.join("src")];
+    let mut stack: Vec<std::path::PathBuf> =
+        vec![root.join("src"), root.join("crates/bud-core/src")];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
