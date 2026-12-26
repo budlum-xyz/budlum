@@ -173,7 +173,7 @@ impl SharedLane {
             if let Some((due, root)) = root {
                 let stood = speaker.say(&mut net, (owners, deck), (due, root), epoch);
                 if let Some(stood) = stood.map_err(text)? {
-                    desk.said(due, stood.word, stood.mark);
+                    desk.said(due, (stood.word, stood.mark), stood.height);
                     // The next hours go under the name of the lane that
                     // speaks now; this one's tree is made already.
                     if let Some(lane) = speaker.lane() {

@@ -291,6 +291,7 @@ pub fn place(relay: &mut impl Network, hour: u32, root: &Hash) -> Result<Option<
             way: proof(answer.get("way"))?,
             word,
             mark: hash(answer.get("mark"))?,
+            height: int(answer.get("height"))?,
         })
     };
     read()
@@ -306,6 +307,7 @@ pub fn place_answer(place: &Place) -> Value {
         "way": hex::encode(place.way.encode()),
         "word": hex::encode(place.word.encode()),
         "mark": hex::encode(place.mark),
+        "height": place.height,
     })
 }
 

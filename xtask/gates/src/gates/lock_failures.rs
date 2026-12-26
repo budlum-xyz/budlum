@@ -17,6 +17,7 @@ const SCAN_ROOTS: &[&str] = &[
     "crates/bud-circle",
     "crates/bud-sync",
     "crates/bud-app",
+    "crates/bud-home",
     "crates/bud-call",
     "crates/bud-party",
     "crates/bud-client",

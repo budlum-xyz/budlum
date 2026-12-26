@@ -45,7 +45,7 @@ impl From<Place> for Said {
 }
 
 /// The network's half of a receipt, as a node answers it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkWay {
     /// The word in its block.
     pub in_block: Proof,
@@ -147,6 +147,13 @@ impl Hours {
         root
     }
 
+    /// The hours before `now` that still take pieces.
+    #[must_use]
+    pub fn open_before(&self, now: u32) -> Vec<u32> {
+        let open = self.all.range(..now).filter(|(_, h)| h.root.is_none());
+        open.map(|(at, _)| *at).collect()
+    }
+
     /// The closed hours nobody has said a word over yet.
     pub fn unsaid(&self) -> impl Iterator<Item = (u32, Hash)> + '_ {
         self.all
@@ -182,6 +189,13 @@ impl Hours {
                 .filter_map(|p| h.piece(p))
                 .collect()
         })
+    }
+
+    /// The bytes that left since `hour`.
+    #[must_use]
+    pub fn bytes_since(&self, hour: u32) -> u64 {
+        let leaves = self.all.range(hour..).flat_map(|(_, h)| &h.leaves);
+        leaves.map(|l| l.bytes).sum()
     }
 
     /// Where the piece of these bytes is listed.

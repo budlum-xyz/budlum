@@ -280,6 +280,18 @@ impl Track {
         self.order.len()
     }
 
+    /// Every frame in the order it is shown: where its packet lies in the
+    /// file, how long the packet is, and when it is shown in milliseconds.
+    #[must_use]
+    pub fn packets(&self) -> Vec<(u64, u32, u64)> {
+        (0..self.order.len())
+            .filter_map(|n| {
+                let sample = self.samples.get(*self.order.get(n)?)?;
+                Some((sample.at, sample.size, self.when(n)?))
+            })
+            .collect()
+    }
+
     /// When frame `n` is shown, from the first, in milliseconds.
     #[must_use]
     pub fn when(&self, n: usize) -> Option<u64> {

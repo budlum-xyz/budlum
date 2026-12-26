@@ -1618,6 +1618,21 @@ impl Circle {
     }
 
     /// One item, and the volume it lies in.
+    /// The object that holds the first bytes of a file.
+    #[must_use]
+    pub fn object_of(&self, version: &Version) -> Option<Hash> {
+        let Place::Volumes(parts) = &version.at else {
+            return None;
+        };
+        match &parts.first()?.volume {
+            Holder::Own(at) => {
+                let volume = self.kept.volumes.iter().find(|v| v.at == *at)?;
+                Some(volume.standing.object)
+            }
+            Holder::Given { object, .. } => Some(*object),
+        }
+    }
+
     fn part(&mut self, kit: &mut Kit<'_>, part: &PartAt) -> Result<(Item, Hash), CircleError> {
         let (object, raw) = match &part.volume {
             Holder::Own(at) => {

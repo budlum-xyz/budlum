@@ -32,6 +32,25 @@ pub fn png_to_optical_frame(png: &[u8]) -> Result<Vec<u8>, OpticalError> {
     detect_in_plane(&raster, 0).ok_or_else(|| OpticalError::Decode("no qr grid".into()))
 }
 
+/// The longest side of a photo this module reads, in pixels.
+const LONGEST_PHOTO_SIDE: u32 = 8_192;
+
+/// The bytes of every code the detector finds in a photo, a scan or a
+/// screenshot saved as a PNG.
+///
+/// # Errors
+///
+/// `OpticalError::Decode` when the PNG is malformed or shows no readable
+/// code.
+pub fn read_photo(png: &[u8]) -> Result<Vec<Vec<u8>>, OpticalError> {
+    let raster = decode_png_raster_within(png, LONGEST_PHOTO_SIDE).map_err(OpticalError::Decode)?;
+    let found = detect_all(&raster, 0);
+    if found.is_empty() {
+        return Err(OpticalError::Decode("no qr grid".into()));
+    }
+    Ok(found)
+}
+
 /// Read a screenshot or camera picture of one symbol per colour plane
 /// through the detector: each of the first `planes` channels is handed to
 /// it as its own grey picture. A picture whose layout chunk names more than
@@ -60,6 +79,19 @@ pub fn detect_plane_frames(png: &[u8], planes: u8) -> Result<Vec<Option<Vec<u8>>
 }
 
 fn detect_in_plane(raster: &Raster, plane: usize) -> Option<Vec<u8>> {
+    detect(raster, plane, 1).into_iter().next().flatten()
+}
+
+fn detect_all(raster: &Raster, plane: usize) -> Vec<Vec<u8>> {
+    detect(raster, plane, usize::MAX)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// What the first `most` codes of `plane` say; `None` for one that is found
+/// and cannot be read.
+fn detect(raster: &Raster, plane: usize, most: usize) -> Vec<Option<Vec<u8>>> {
     let w = raster.width;
     let mut img = rqrr::PreparedImage::prepare_from_greyscale(w, raster.height, |x, y| {
         raster
@@ -69,11 +101,14 @@ fn detect_in_plane(raster: &Raster, plane: usize) -> Option<Vec<u8>> {
             .copied()
             .unwrap_or(255)
     });
-    let grids = img.detect_grids();
-    let grid = grids.first()?;
-    let mut data = Vec::new();
-    grid.decode_to(&mut data).ok()?;
-    Some(data)
+    img.detect_grids()
+        .iter()
+        .take(most)
+        .map(|grid| {
+            let mut data = Vec::new();
+            grid.decode_to(&mut data).ok().map(|_| data)
+        })
+        .collect()
 }
 
 /// A decoded PNG: one red, green, blue triple per pixel, row-major, and the

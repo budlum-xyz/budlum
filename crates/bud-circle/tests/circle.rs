@@ -6,7 +6,7 @@ use bud_circle::link::{Given, Inside, Link, LinkError};
 use bud_circle::memory::{Lines, Network, TERM};
 use bud_circle::nft::{next_state, Handover, HandoverError};
 use bud_circle::recovery::{open_sheet, restore, sheet, RecoveryBox};
-use bud_circle::report::Report;
+use bud_circle::report::{self, Report};
 use bud_circle::share::{share, unshare, Shared};
 use bud_circle::tree::{Applied, Change, Joiner, Tree};
 use bud_core::circle_book::{Fate, Id, Place, DAY};
@@ -954,7 +954,7 @@ fn a_report_opens_one_item_and_no_other() {
     stage(&mut net, &mut a, "private", b"nobody sees this");
     let bad = put(&mut net, &mut a, "bad", b"reported");
     let report = net
-        .with(&M, |kit| Report::new(kit, &mut a, &bad, "it is stolen"))
+        .with(&M, |kit| report::of(kit, &mut a, &bad, "it is stolen"))
         .unwrap();
     let meta = net.volumes[&report.object].meta;
     let item = report.check(&meta).unwrap();
@@ -971,7 +971,7 @@ fn a_report_cannot_show_content_the_seal_does_not_hold() {
     let mut a = founded(&net, true);
     let good = put(&mut net, &mut a, "good", b"innocent");
     let report = net
-        .with(&M, |kit| Report::new(kit, &mut a, &good, ""))
+        .with(&M, |kit| report::of(kit, &mut a, &good, ""))
         .unwrap();
     let meta = net.volumes[&report.object].meta;
     let text = serde_json::to_string(&report).unwrap();
@@ -982,7 +982,7 @@ fn a_report_cannot_show_content_the_seal_does_not_hold() {
     let mut b = founded(&net, true);
     let evil = put(&mut net, &mut b, "evil", b"criminal");
     let mut other = net
-        .with(&M, |kit| Report::new(kit, &mut b, &evil, ""))
+        .with(&M, |kit| report::of(kit, &mut b, &evil, ""))
         .unwrap();
     other.object = report.object;
     assert!(other.check(&meta).is_err());

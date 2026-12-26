@@ -31,6 +31,9 @@ pub struct Place {
     pub word: Message,
     /// Its mark.
     pub mark: Hash,
+    /// The block the relay says it stands in. A receipt shows whether it
+    /// does.
+    pub height: u64,
 }
 
 impl Place {
@@ -62,7 +65,7 @@ struct Tray {
     roots: BTreeSet<Hash>,
     /// Rows of the tree, the roots first; empty until the tray is closed.
     rows: Vec<Vec<Hash>>,
-    said: Option<(Message, Hash)>,
+    said: Option<(Message, Hash, u64)>,
 }
 
 /// What a relay keeps of its shared lane.
@@ -158,10 +161,10 @@ impl Desk {
         Some(Tree::of(&leaves).root(&self.lane))
     }
 
-    /// Keeps the word said over `hour` and its mark.
-    pub fn said(&mut self, hour: u32, word: Message, mark: Hash) {
+    /// Keeps the word said over `hour`, its mark and the block it stands in.
+    pub fn said(&mut self, hour: u32, (word, mark): (Message, Hash), height: u64) {
         if let Some(tray) = self.trays.get_mut(&hour) {
-            tray.said = Some((word, mark));
+            tray.said = Some((word, mark, height));
         }
     }
 
@@ -169,7 +172,7 @@ impl Desk {
     #[must_use]
     pub fn place(&self, hour: u32, root: &Hash) -> Option<Place> {
         let tray = self.trays.get(&hour)?;
-        let (word, mark) = tray.said?;
+        let (word, mark, height) = tray.said?;
         let row = tray.rows.first()?;
         let at = row.binary_search(root).ok()?;
         let hashes = tray
@@ -188,6 +191,7 @@ impl Desk {
             },
             word,
             mark,
+            height,
         })
     }
 }
@@ -328,7 +332,7 @@ mod tests {
             let all = self.desk.gather(hour).unwrap();
             let word = self.owners.word(self.n, &all).unwrap();
             let mark = self.owners.mark(self.n, 1, &all).unwrap();
-            self.desk.said(hour, word, mark);
+            self.desk.said(hour, (word, mark), 9);
             self.word = Some(word);
         }
 

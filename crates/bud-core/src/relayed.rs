@@ -58,9 +58,12 @@ pub const METHODS: &[&str] = &[
     "bud_laneReceipt",
     "bud_laneHour",
     "bud_ticketSeason",
+    "bud_ticketPurchase",
+    "bud_storageGetBoard",
     "bud_sealedMove",
     "bud_mailboxWait",
     "bud_boardRelease",
+    "bud_reportContent",
 ];
 
 /// Why a sealed question or answer was refused.

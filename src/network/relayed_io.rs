@@ -14,11 +14,13 @@ use crate::bud::mailbox::is_envelope;
 use crate::bud::registry::BudRegistry;
 use crate::bud::relayed::{hear, ANSWER_SIZES, ASK_SIZES, LONGEST_ANSWER, LONGEST_ASK};
 use crate::chain::chain_actor::ChainHandle;
+use crate::core::address::Address;
 use crate::crypto::hpke::HpkeKeyPair;
 use crate::network::bud_protocol::{ed25519_key_to_peer_id, read_bounded_bytes};
 use crate::network::call::CallDesk;
 use crate::network::mailbox::Mailbox;
 use crate::network::node::NodeCommand;
+use crate::network::reports::{self, ReportBox};
 use crate::network::shared_lane::{CarryBook, SharedLane};
 use futures::future::BoxFuture;
 use futures::prelude::*;
@@ -196,6 +198,7 @@ struct Serving {
     address: [u8; 32],
     keys: HpkeKeyPair,
     chain: Option<ChainHandle>,
+    reports: ReportBox,
 }
 
 /// The desk at which a node serves people.
@@ -272,6 +275,7 @@ impl PeopleDesk {
             address,
             keys,
             chain,
+            reports: ReportBox::open(&mail.with_extension("reports"))?,
         });
         Ok(())
     }
@@ -377,6 +381,8 @@ impl PeopleDesk {
             self.waiting(&params)
         } else if heard.method == "bud_boardRelease" {
             self.release(serving, &params).await
+        } else if heard.method == "bud_reportContent" {
+            Self::report(serving, params).await
         } else {
             answerer(heard.method.clone(), params).await
         };
@@ -421,6 +427,27 @@ impl PeopleDesk {
             "member": hex::encode(serving.address),
             "share": hex::encode(share),
         }))
+    }
+
+    /// `bud_reportContent`: keeps the report of one file for the operator,
+    /// once the volume on the chain is seen to hold that file.
+    async fn report(serving: &Serving, mut params: Value) -> Result<Value, String> {
+        let report = reports::asked(&mut params)?;
+        let chain = serving.chain.as_ref().ok_or("this node keeps no chain")?;
+        let object = report.object;
+        let meta = chain
+            .chain_read(move |chain| {
+                let (_, record) = chain.state.bud.resolve_live_object(&object)?;
+                let nfts = &chain.state.nft_registry;
+                let owner = Address::from(record.owner);
+                let id = *nfts.ids_over_object(&owner, &object).first()?;
+                nfts.get_nft(id).map(|nft| nft.meta_commitment)
+            })
+            .await
+            .flatten()
+            .ok_or("the network keeps no such volume")?;
+        serving.reports.keep(&report, &meta)?;
+        Ok(serde_json::json!({ "kept": true }))
     }
 
     /// The reports this member owes the chain for shares it gave out.

@@ -206,7 +206,8 @@ fn receipt(chain: &Blockchain, params: &Value) -> Result<Value, String> {
     Ok(answer)
 }
 
-/// `{}` or `{"season"}`: the prices, and the board with its keys.
+/// `{}` or `{"season"}`: the prices, the board with its keys, and the clock a
+/// device needs before it says a word.
 fn season(chain: &Blockchain, params: &Value) -> Result<Value, String> {
     let registry = &chain.state.bud;
     let now = registry.season_at(chain.state.epoch_index);
@@ -234,6 +235,10 @@ fn season(chain: &Blockchain, params: &Value) -> Result<Value, String> {
     Ok(json!({
         "season": asked,
         "now": now,
+        "hour": chain.state.lanes.hours.hour(),
+        "epoch": chain.state.epoch_index,
+        "height": chain.chain.len().saturating_sub(1),
+        "final_height": chain.state.settlement.ldf.final_height,
         "carry_tb": price.carry_tb,
         "keep_tb_month": price.keep_tb_month,
         "classes": classes,

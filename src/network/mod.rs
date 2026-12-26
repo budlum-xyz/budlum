@@ -17,6 +17,7 @@ pub mod peer_manager;
 pub mod proto_conversions;
 pub mod protocol;
 pub mod relayed_io;
+pub mod reports;
 pub mod sentry;
 pub mod sentry_gate;
 pub mod shared_lane;

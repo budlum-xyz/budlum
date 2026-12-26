@@ -1,0 +1,45 @@
+[package]
+name = "bud-home"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "B.U.D. on a person's own machine: their circles, volumes, folder, receipts and links, without an account and without a signature"
+
+[dependencies]
+bud-app = { path = "../bud-app" }
+bud-circle = { path = "../bud-circle" }
+bud-client = { path = "../bud-client", features = ["machine"] }
+bud-core = { path = "../bud-core", default-features = false, features = ["link"] }
+bud-lane = { path = "../bud-lane" }
+bud-origin = { path = "../bud-origin" }
+bud-qrv = { path = "../bud-qrv" }
+bud-sync = { path = "../bud-sync" }
+clap = { version = "4.6", features = ["derive"] }
+hex = "0.4"
+rand = "0.10.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+zeroize = { version = "=1.9.2", features = ["alloc", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.10"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_import_braces = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+overflow-checks = true
+
+[profile.test]
+opt-level = 1

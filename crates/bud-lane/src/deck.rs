@@ -208,6 +208,18 @@ impl Deck {
         self.asked.retain(|a| a.id.as_ref() != Some(id));
     }
 
+    /// Whether the ticket that renews owner `n` after `periods` is in hand or
+    /// was asked for.
+    #[must_use]
+    pub fn renews(&self, n: u64, periods: u16) -> bool {
+        let one = For::Renewal(n, periods);
+        self.cards.iter().any(|c| c.names == one)
+            || self
+                .asked
+                .iter()
+                .any(|a| a.blanks.iter().any(|b| b.names == one))
+    }
+
     /// Takes the board's answers to purchase `id`, each member's place with
     /// what it signed, and checks every ticket against the board's keys. A
     /// ticket may be used [`REST`] epochs after `epoch`.

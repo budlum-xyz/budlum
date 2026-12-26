@@ -61,6 +61,7 @@ pub mod qr;
 pub mod reference;
 pub mod relayed;
 pub mod repair;
+pub mod report;
 pub mod roots;
 pub mod seal;
 pub mod sealed_volume;
