@@ -1535,6 +1535,23 @@ pub fn picture(content: &[u8]) -> Option<Picture> {
     eight.then(|| Picture::flat(row / channels, height, channels, rows))?
 }
 
+/// The pixels of a PNG of eight bits a channel, not of a palette: pixels in a
+/// row, rows, bytes a pixel, and the rows one after another.
+#[must_use]
+pub fn picture_rows(png: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
+    if !png.starts_with(PNG) {
+        return None;
+    }
+    let (row, height, step, depth, kind) = shape(png)?;
+    if depth != 8 || kind == 3 {
+        return None;
+    }
+    let (mut video, _) = pixels(png)?;
+    let from = video.len().checked_sub(row * height)?;
+    video.drain(..from);
+    Some((row / step, height, step, video))
+}
+
 /// What a content that is a picture looks like from far away.
 #[must_use]
 pub fn look(content: &[u8]) -> Option<Look> {

@@ -687,6 +687,9 @@ pub(super) fn view_local(
     mut file: File,
     out: &mut dyn Write,
 ) -> Result<u64, String> {
+    if record.codec == bud_codec::QRV {
+        return s.view_played_file((object, record), key, &mut file, out);
+    }
     if record.reference.map.is_some() {
         return s.view_map(object, record, key, Some(&mut file), out);
     }
@@ -713,6 +716,9 @@ pub(super) fn view_local(
             .map_err(|e| format!("{e:?}"))?;
         out.write_all(&content).map_err(|e| e.to_string())?;
         return u64::try_from(content.len()).map_err(|e| e.to_string());
+    }
+    if record.content_id.kind == ContentIdKind::Sealed {
+        return s.view_played_file((object, record), key, &mut file, out);
     }
     view_object_reader(record, key, &mut BufReader::new(file), out).map_err(|e| format!("{e:?}"))
 }
@@ -787,6 +793,8 @@ struct OfflineIndex {
     dir: PathBuf,
     spool_dir: PathBuf,
     by_digest: Option<BTreeMap<[u8; 32], (ObjectKey, PathBuf)>>,
+    /// The containers being opened: a video never leans on itself.
+    opening: Vec<ObjectKey>,
 }
 
 impl OfflineIndex {
@@ -795,6 +803,7 @@ impl OfflineIndex {
             dir: dir.to_path_buf(),
             spool_dir: spool_dir.to_path_buf(),
             by_digest: None,
+            opening: Vec::new(),
         }
     }
 
@@ -842,12 +851,71 @@ impl OfflineIndex {
         })
     }
 
+    /// The content a QR video calls `name`, opened into a file from the
+    /// container that holds it.
+    fn content_named(
+        &mut self,
+        name: &budlum_core::bud::film::FilmName,
+    ) -> Result<(PathBuf, TempFile), String> {
+        let all: Vec<(ObjectKey, PathBuf)> = self.entries()?.values().cloned().collect();
+        let spool_dir = self.spool_dir.clone();
+        for (key, container) in all {
+            if self.opening.contains(&key) {
+                continue;
+            }
+            let object = spool_path(&spool_dir, "named-object", &key);
+            let _object_guard = TempFile::new(&object);
+            let path = spool_path(&spool_dir, "named", &key);
+            let guard = TempFile::new(&path);
+            let Ok((file, played)) = assemble(&container, 1, None, &key, &Profile::P0, &object)
+            else {
+                continue;
+            };
+            self.opening.push(key);
+            let opened = open_spool(&path).and_then(|f| {
+                let mut w = Naming {
+                    out: BufWriter::new(f),
+                    hasher: budlum_core::bud::film::VideoHasher::new(),
+                };
+                open_offline(self, file, played.object_len, &key, &mut w)?;
+                w.out.flush().map_err(|e| e.to_string())?;
+                Ok(w.hasher.name())
+            });
+            self.opening.pop();
+            if opened.is_ok_and(|n| n == *name) {
+                return Ok((path, guard));
+            }
+        }
+        Err(format!(
+            "the video leans on {}, and no container beside it holds that",
+            hex::encode(name)
+        ))
+    }
+
     fn by_key(&mut self, key: &ObjectKey) -> Result<([u8; 32], PathBuf), String> {
         self.entries()?
             .iter()
             .find(|(_, (k, _))| k == key)
             .map(|(d, (_, p))| (*d, p.clone()))
             .ok_or_else(|| format!("no container beside the played one is {}", hex::encode(key)))
+    }
+}
+
+/// Writes a content and takes its name as it passes.
+struct Naming {
+    out: BufWriter<File>,
+    hasher: budlum_core::bud::film::VideoHasher,
+}
+
+impl Write for Naming {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.out.write_all(buf)?;
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
     }
 }
 
@@ -922,6 +990,9 @@ fn open_offline(
         placement_rule: 1,
         tail_symbols: 0,
     };
+    if header.codec == bud_codec::QRV {
+        return play_film_offline(index, &record, file, out);
+    }
     if header.codec == bud_codec::REFERENCE_MAP {
         let digests = map_digests_of_object(&mut file)?;
         file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
@@ -961,6 +1032,53 @@ fn open_offline(
         return u64::try_from(content.len()).map_err(|e| e.to_string());
     }
     view_object_reader(&record, None, &mut BufReader::new(file), out).map_err(|e| format!("{e:?}"))
+}
+
+/// The content of a QR video with no node: what its cover names is looked
+/// for among the containers beside it, by the name of what each holds.
+fn play_film_offline(
+    index: &mut OfflineIndex,
+    record: &ObjectRecord,
+    file: File,
+    out: &mut dyn Write,
+) -> Result<u64, String> {
+    use budlum_core::bud::film_process::{cover_of, Machine};
+    use budlum_core::bud::stream::{view_object_reader_or_film, Seen};
+    let spool_dir = index.spool_dir.clone();
+    let film = spool_path(&spool_dir, "film", &record.commitment);
+    let _film_guard = TempFile::new(&film);
+    let seen = {
+        let mut w = BufWriter::new(open_spool(&film)?);
+        let seen = view_object_reader_or_film(record, None, &mut BufReader::new(file), &mut w)
+            .map_err(|e| format!("{e:?}"))?;
+        w.flush().map_err(|e| e.to_string())?;
+        seen
+    };
+    let Seen::Film(held) = seen else {
+        return Err("the object changed its codec".into());
+    };
+    let cover = cover_of(&film).map_err(|e| e.to_string())?;
+    let mut hold = Vec::new();
+    let mut files = Vec::new();
+    index.opening.push(record.commitment);
+    for name in &cover.sources {
+        let (path, guard) = index.content_named(name)?;
+        files.push(path);
+        hold.push(guard);
+    }
+    index.opening.pop();
+    let content = spool_path(&spool_dir, "film-content", &record.commitment);
+    let _content_guard = TempFile::new(&content);
+    Machine::find()
+        .and_then(|m| m.play(&film, held.content_len, &files, &content))
+        .map_err(|e| e.to_string())?;
+    let mut played = File::open(&content).map_err(|e| e.to_string())?;
+    let len = held
+        .accept(&mut played)
+        .map_err(|_| "the QR video plays another content than its object names".to_owned())?;
+    played.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    std::io::copy(&mut played, out).map_err(|e| e.to_string())?;
+    Ok(len)
 }
 
 /// Play `path` into `out` with no node, held to `expect`.

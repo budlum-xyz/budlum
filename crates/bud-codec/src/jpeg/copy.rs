@@ -328,6 +328,29 @@ impl Look {
         })
     }
 
+    /// Bytes of a look: its sides and its greys.
+    pub const BYTES: usize = 8 + GRID * GRID;
+
+    /// The look as bytes: width, height, then the greys row by row.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+        let mut out = [0u8; Self::BYTES];
+        out[..4].copy_from_slice(&self.w.to_le_bytes());
+        out[4..8].copy_from_slice(&self.h.to_le_bytes());
+        out[8..].copy_from_slice(&self.grid);
+        out
+    }
+
+    /// Read a look back. `None` for a picture without a side.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8; Self::BYTES]) -> Option<Self> {
+        let side = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|k| bytes[at + k]));
+        let mut grid = [0u8; GRID * GRID];
+        grid.copy_from_slice(&bytes[8..]);
+        let (w, h) = (side(0), side(4));
+        (w > 0 && h > 0).then_some(Self { w, h, grid })
+    }
+
     /// How far `copy` is from this picture, in sixteenths of a grey step a
     /// place, and the turn that brings it nearest. `None` when it cannot be
     /// a copy.

@@ -33,6 +33,7 @@ pub mod machine;
 pub mod map;
 pub mod plane;
 pub mod qr;
+pub mod sheet;
 pub mod straight;
 pub mod text;
 pub mod unpack;

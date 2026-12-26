@@ -1,9 +1,11 @@
 //! `bud-qrv`: a file becomes its QR video, and the video the file.
 
+use bud_qrv::colour::Line;
 use bud_qrv::gif;
 use bud_qrv::machine::Blind;
 use bud_qrv::map::{traces, Traces};
 use bud_qrv::qr::Layouts;
+use bud_qrv::sheet;
 use bud_qrv::unpack::{self, Wish};
 use bud_qrv::video::{content_frames, draw, Care, Object, Writing, MOST_REFERENCES};
 use std::io::Write as _;
@@ -14,10 +16,14 @@ use std::time::Instant;
 const USAGE: &str = "\
 bud-qrv make <file> <object>            write the file's QR video as differences
 bud-qrv show <object> <video.gif>       draw the difference video
+bud-qrv show --stack <n> <object> <dir> draw it as pictures of 1, 3, 6, 9 or 24
 bud-qrv film <file> <video.gif>         draw the content video, every scene whole
-bud-qrv open <object or video.gif> <file>   play the video and read the file from it
+bud-qrv open <object, video.gif or dir> <file>   play the video and read the file from it
+bud-qrv traces <file> <file.json>       what the content leaves to be found by
 bud-qrv info <object>                   the cover and the size of every scene
   --with <file>   a content that stands in B.U.D. already; repeat for more
+  --quick         open packages without packing them again to see
+  --checked       pack every opened package again at once (as without it)
   --as-is         film the file itself, not what is inside it
   --threads <n>   processors to use (all)
   --scale <n>     pixels a module, 1 to 32 (4)";
@@ -28,6 +34,29 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
 
 fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(Path::new(path), bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The object in a file, or in a directory of coloured pictures.
+fn object_at(path: &str) -> Result<Object, String> {
+    if !Path::new(path).is_dir() {
+        return object_of(&read(path)?);
+    }
+    let mut files: Vec<_> = std::fs::read_dir(path)
+        .map_err(|e| format!("{path}: {e}"))?
+        .filter_map(|f| Some(f.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "png"))
+        .collect();
+    files.sort();
+    let mut layouts = Layouts::default();
+    let mut payloads = Vec::new();
+    for file in files {
+        let png = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        payloads.extend(sheet::read(&png, &mut layouts).unwrap_or_default());
+    }
+    if payloads.is_empty() {
+        return Err("no picture shows a symbol of a QR video".to_owned());
+    }
+    Object::from_frames(payloads.iter().map(Vec::as_slice)).map_err(|e| e.to_string())
 }
 
 fn object_of(bytes: &[u8]) -> Result<Object, String> {
@@ -70,6 +99,7 @@ fn run() -> Result<(), String> {
     let mut words = Vec::new();
     let mut known = Vec::new();
     let mut scale = 4usize;
+    let mut stack = None;
     let mut care = Care {
         threads: std::thread::available_parallelism().map_or(1, usize::from),
         ..Care::default()
@@ -82,8 +112,11 @@ fn run() -> Result<(), String> {
         };
         match a.as_str() {
             "--with" => known.push(read(&args.next().ok_or("--with needs a file")?)?),
+            "--quick" => care.checked = false,
+            "--checked" => care.checked = true,
             "--as-is" => care.closed = true,
             "--threads" => care.threads = number("--threads")?.max(1),
+            "--stack" => stack = Some(number("--stack")?),
             "--scale" => scale = number("--scale")?,
             _ => words.push(a),
         }
@@ -111,7 +144,28 @@ fn run() -> Result<(), String> {
         }
         ["show", from, to] => {
             let mut o = object_of(&read(from)?)?;
-            o.open_wide(&all, care.threads).map_err(text)?;
+            // Opened, the scenes say where they end and each symbol holds
+            // whole ones; a video whose sources are not here still shows.
+            let opened = o.open_wide(&all, care.threads).map_err(text);
+            if let Some(n) = stack {
+                let line = Line::new(n).ok_or("--stack takes 1, 3, 6, 9 or 24")?;
+                std::fs::create_dir_all(to).map_err(|e| format!("{to}: {e}"))?;
+                let mut layouts = Layouts::default();
+                let frames = o.frames();
+                for (i, few) in frames.chunks(n).enumerate() {
+                    let few: Vec<&[u8]> = few.iter().map(Vec::as_slice).collect();
+                    let png = sheet::write(&line, &few, scale, &mut layouts)
+                        .map_err(|e| e.to_string())?;
+                    write(&format!("{to}/{i:08}.png"), &png)?;
+                }
+                println!(
+                    "{} symbols in {} pictures",
+                    frames.len(),
+                    frames.len().div_ceil(n)
+                );
+                return Ok(());
+            }
+            opened?;
             let symbols = draw(&o.frames(), &mut Layouts::default()).map_err(|e| e.to_string())?;
             write(to, &gif::write(&symbols, scale, 12))?;
             println!("{} symbols", symbols.len());
@@ -134,8 +188,39 @@ fn run() -> Result<(), String> {
             write(to, &gif::write(&symbols, scale, 12))?;
             println!("{} symbols", symbols.len());
         }
+        ["traces", from, to] => {
+            let content = read(from)?;
+            let mut left = traces(&content);
+            let shelf = unpack::shelf(&content);
+            if shelf != content {
+                left.extend(traces(&shelf));
+            }
+            // The smallest: a node keeps 1 024 and is asked with 4 096.
+            left.sort_unstable();
+            left.dedup();
+            left.truncate(4_096);
+            let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let traces: Vec<String> = left.iter().map(|t| format!("\"{t:016x}\"")).collect();
+            let own = unpack::look(&content);
+            let inner = if own.is_none() {
+                unpack::looks(&content, 4)
+            } else {
+                Vec::new()
+            };
+            let looks: Vec<String> = own
+                .into_iter()
+                .chain(inner)
+                .map(|l| format!("\"{}\"", hex(&l.to_bytes())))
+                .collect();
+            let json = format!(
+                "{{\"traces\":[{}],\"looks\":[{}]}}\n",
+                traces.join(","),
+                looks.join(",")
+            );
+            write(to, json.as_bytes())?;
+        }
         ["open", from, to] => {
-            let mut o = object_of(&read(from)?)?;
+            let mut o = object_at(from)?;
             let content = o.open_wide(&all, care.threads).map_err(text)?;
             write(to, &content)?;
             println!(

@@ -83,6 +83,12 @@ impl FileSource {
             len: std::fs::metadata(path)?.len(),
         })
     }
+
+    /// Where the file is.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 impl Reopen for FileSource {
@@ -203,6 +209,8 @@ pub trait ScratchFile {
 struct Spool {
     path: PathBuf,
     writer: Option<io::BufWriter<std::fs::File>>,
+    /// The file outlives the store.
+    stays: bool,
 }
 
 impl Scratch for Path {
@@ -223,6 +231,7 @@ impl Scratch for Path {
         Ok(Box::new(Spool {
             path,
             writer: Some(io::BufWriter::with_capacity(1 << 20, file)),
+            stays: false,
         }))
     }
 }
@@ -231,7 +240,21 @@ impl Scratch for Path {
 /// the store is dropped.
 #[must_use]
 pub fn taken(path: PathBuf) -> Box<dyn ScratchFile> {
-    Box::new(Spool { path, writer: None })
+    Box::new(Spool {
+        path,
+        writer: None,
+        stays: false,
+    })
+}
+
+/// [`taken`], but the file stays when the store is dropped.
+#[must_use]
+pub fn held(path: PathBuf) -> Box<dyn ScratchFile> {
+    Box::new(Spool {
+        path,
+        writer: None,
+        stays: true,
+    })
 }
 
 impl Scratch for PathBuf {
@@ -271,7 +294,9 @@ impl ScratchFile for Spool {
 impl Drop for Spool {
     fn drop(&mut self) {
         self.writer = None;
-        let _ = std::fs::remove_file(&self.path);
+        if !self.stays {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1348,6 +1373,18 @@ impl<'k> ObjectView<'k> {
     /// As [`view_stream`].
     pub fn finish(self, out: &mut dyn Write) -> Result<u64, PipelineError> {
         content_of(self.finish_or_film(out)?)
+    }
+
+    /// Whether the object is a QR video; `None` before the bytes that say
+    /// so were pushed.
+    #[must_use]
+    pub fn is_film(&self) -> Option<bool> {
+        let sink = self
+            .parser
+            .public
+            .as_ref()
+            .or_else(|| self.parser.inner.as_ref()?.sink.as_ref())?;
+        Some(sink.codec == bud_codec::QRV)
     }
 
     /// [`Self::finish`] of an object that may be a QR video.

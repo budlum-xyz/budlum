@@ -30,6 +30,7 @@ pub mod custody;
 pub mod embed;
 pub mod fees;
 pub mod film;
+pub mod film_process;
 pub mod fountain;
 pub mod frame;
 pub mod grants;

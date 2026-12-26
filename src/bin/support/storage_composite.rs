@@ -8,6 +8,7 @@
 //! alone, names each registered part, so a second run registers none twice;
 //! it is removed once every share is delivered.
 
+use super::film::{AtHand, Film};
 use super::{
     check_lifetime, client, parse_key, parse_plan, parse_rpc_u64, rpc_call, write_private, BudTx,
     CatalogEntry, CatalogOp, ContentKey, EntryVisibility, FileSource, FountainError, Lifetime,
@@ -15,11 +16,10 @@ use super::{
 };
 use budlum_core::bud::bof1::Header;
 use budlum_core::bud::composite::{
-    self, key_at, leaf_key, map_over, part_ranges, part_span, BaseViewer, CompositeQuote,
-    CompositeShape, MapChild, ObjectAt, ResumeJournal, SpooledBases, MAP_FANOUT,
+    self, key_at, leaf_key, map_over, part_ranges, BaseViewer, CompositeQuote, CompositeShape,
+    MapChild, ObjectAt, ResumeJournal, SpooledBases, MAP_FANOUT,
 };
 use budlum_core::bud::content_id::{ContentId, ContentIdKind, PublicHasher};
-use budlum_core::bud::fees::fee_bound;
 use budlum_core::bud::limits::Profile;
 use budlum_core::bud::outer::Layout;
 use budlum_core::bud::pipeline::{
@@ -68,7 +68,12 @@ impl Session {
         sealed: bool,
         lifetime: Lifetime,
     ) -> Result<(Plan, Option<CompositeQuote>), String> {
-        let mut request = json!({ "object_len": 1, "content_len": content_len, "sealed": sealed });
+        let mut request = json!({
+            "object_len": 1,
+            "content_len": content_len,
+            "sealed": sealed,
+            "part_len": self.part_len(sealed)?,
+        });
         let (field, value) = lifetime.request_field();
         if let Some(map) = request.as_object_mut() {
             map.insert(field.to_string(), json!(value));
@@ -493,24 +498,30 @@ fn lay_parts(
             _ => {
                 let range = FileRange::open(ctx.file, offset, plen).map_err(|e| e.to_string())?;
                 let salt = part_key.as_ref().map(|_| fresh_sealed_salt());
-                let stream = code_part(&range, part_key.as_ref(), salt, &ctx.limits, sps, s)?;
-                let (record, _) = stream
+                // Each public part may lean on the one before it.
+                let before = level
+                    .last()
+                    .filter(|r| part_key.is_none() && r.child.own)
+                    .and_then(|r| Some((r.child.key, offset.checked_sub(r.child.len)?)));
+                let film = film_part(s, ctx.file, (offset, plen), before)?;
+                let stream = match &film {
+                    Some(film) => film.upload(s, &range, part_key.clone().zip(salt), sps)?,
+                    None => code_part(&range, part_key.as_ref(), salt, &ctx.limits, sps, s)?,
+                };
+                let (record, roots) = stream
                     .record()
                     .map_err(|e| format!("coding part {i}: {e:?}"))?;
                 let key = record.commitment;
-                let fee = s
-                    .plan(
-                        record.object_len,
-                        Lifetime::Epochs(ctx.plan.lifetime_epochs),
-                    )?
-                    .fee_atoms;
-                s.register_and_wait(BudTx::RegisterObject {
-                    record,
-                    lifetime_epochs: ctx.plan.lifetime_epochs,
-                    gateway: None,
-                    max_fee: Some(fee_bound(fee)),
-                    ticket: None,
-                })?;
+                let (tx, _) = s.registration(
+                    &stream,
+                    (&record, &roots),
+                    film.as_ref(),
+                    ctx.plan.lifetime_epochs,
+                )?;
+                if let Some(film) = &film {
+                    film.keep_for(s, &key)?;
+                }
+                s.register_and_wait(tx)?;
                 journal.record(i, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
                 write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;
                 (key, salt)
@@ -551,6 +562,54 @@ fn lay_parts(
         println!("part {}/{}: {}", i + 1, shape.parts, hex::encode(key));
     }
     Ok(level)
+}
+
+/// The part of `file` at `offset` as a QR video that may lean on the part
+/// `before` it (its object and where it starts). `None` without a machine,
+/// and for a part that does not come back.
+fn film_part(
+    s: &Session,
+    file: &Path,
+    (offset, len): (u64, u64),
+    before: Option<(ObjectKey, u64)>,
+) -> Result<Option<Film>, String> {
+    let Some(machine) = s.machine()? else {
+        return Ok(None);
+    };
+    let cut = |at: u64, len: u64, what: &str| -> Result<super::TempFile, String> {
+        let path = part_path(s, what);
+        let guard = super::TempFile::new(&path);
+        let mut out = super::create_private(&path)?;
+        let range = FileRange::open(file, at, len).map_err(|e| e.to_string())?;
+        range
+            .reopen()
+            .and_then(|mut r| std::io::copy(&mut r, &mut out))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(guard)
+    };
+    let content = cut(offset, len, "part")?;
+    let mut near = Vec::new();
+    let mut hold = None;
+    if let Some((key, at)) = before {
+        // One that already stands on a full row begins a new one.
+        if let Some(name) = s.stands_for_own(&key)? {
+            hold = Some(cut(at, offset - at, "part-before")?);
+            near.push(AtHand {
+                key,
+                path: part_path(s, "part-before"),
+                name,
+            });
+        }
+    }
+    let film = s.film_of(machine, &part_path(s, "part"), &near);
+    drop(hold);
+    drop(content);
+    film
+}
+
+fn part_path(s: &Session, what: &str) -> std::path::PathBuf {
+    s.state_dir
+        .join(format!(".bud-{what}-{}", std::process::id()))
 }
 
 /// Map `g` at `depth` over `children`, registered unless the journal names
@@ -687,10 +746,10 @@ fn ready(s: &Session, file: &Path, sealed: bool, lifetime: Lifetime) -> Result<R
         ));
     }
     let max = s.limits()?.max_object_bytes;
-    let span = part_span(max, sealed).map_err(|e| e.to_string())?;
+    let span = s.part_len(sealed)?;
     let quote = quote.ok_or("the node did not price the parts: it predates composite plans")?;
     println!(
-        "{len} bytes exceed one object ({max} bytes): {} parts under {} level(s) of maps, \
+        "{len} bytes exceed one part ({span} bytes): {} parts under {} level(s) of maps, \
          {} atoms in all",
         quote.parts, quote.levels, quote.fee_atoms
     );
@@ -829,10 +888,8 @@ pub(super) fn deliver_composite(
     entry: &CatalogEntry,
 ) -> Result<(), String> {
     let sealed = entry.visibility == EntryVisibility::Sealed;
-    let max = s.limits()?.max_object_bytes;
-    let span = part_span(max, sealed).map_err(|e| e.to_string())?;
     let journal_path = ResumeJournal::path_for(file);
-    let mut journal = ResumeJournal::load(&journal_path, entry.len, span)?
+    let mut journal = ResumeJournal::load(&journal_path, entry.len, s.part_len(sealed)?)?
         .ok_or("no unfinished upload of this file: its journal is gone or for another file")?;
     if journal.unpadded {
         s.padding = Padding::None;
@@ -907,12 +964,19 @@ fn deliver_one(
         } => {
             let limits = *s.limits()?;
             let range = FileRange::open(file, *offset, *len).map_err(|e| e.to_string())?;
-            let stream = code_part(&range, key.as_ref(), *salt, &limits, space, s)?;
+            let film = Film::waiting(s, &r.child.key)?;
+            let stream = match &film {
+                Some(film) => film.upload(s, &range, key.clone().zip(*salt), space)?,
+                None => code_part(&range, key.as_ref(), *salt, &limits, space, s)?,
+            };
             let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
             if record.commitment != r.child.key {
                 return Err("the file no longer rebuilds a part it registered".into());
             }
             s.deliver_stream(&stream, &r.child.key, &roots)?;
+            if film.is_some() {
+                let _ = std::fs::remove_file(super::film::kept(s, &r.child.key));
+            }
             // A part keeps its parity like any object; the maps are small
             // and are what `renew` and `deliver` rebuild from the parts.
             let answer = s.call(

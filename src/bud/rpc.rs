@@ -68,6 +68,8 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetCatalog",
     "bud_storageGetBoard",
     "bud_storageFindBase",
+    "bud_storageFindRoot",
+    "bud_storageOfferTraces",
     "bud_storageGetRetirement",
     "bud_storageResolveLink",
     "bud_storageGetSale",
@@ -123,6 +125,56 @@ fn parse_hex32(val: Option<&Value>, field: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+/// `traces` (16 hex digits each) and `looks` (528 hex digits each) of a
+/// request, no more than one question may send.
+fn parse_traces(params: &Value) -> Result<(Vec<u64>, Vec<bud_codec::jpeg::copy::Look>), String> {
+    use super::reference::traces::{ASKED, LOOKS};
+    use bud_codec::jpeg::copy::Look;
+    let list = |name: &str, most: usize| -> Result<Vec<&str>, String> {
+        let Some(items) = params.get(name) else {
+            return Ok(Vec::new());
+        };
+        let items = items
+            .as_array()
+            .ok_or_else(|| format!("invalid `{name}`: expected a list"))?;
+        if items.len() > most {
+            return Err(format!("invalid `{name}`: at most {most}"));
+        }
+        items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| format!("invalid `{name}`: expected hex strings"))
+            })
+            .collect()
+    };
+    let traces = list("traces", ASKED)?
+        .into_iter()
+        .map(|t| {
+            Some(t)
+                .filter(|t| t.len() == 16)
+                .and_then(|t| u64::from_str_radix(t, 16).ok())
+                .ok_or_else(|| "invalid `traces`: expected 16 hex digits each".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let looks = list("looks", LOOKS)?
+        .into_iter()
+        .map(|l| {
+            hex::decode(l)
+                .ok()
+                .and_then(|b| <[u8; Look::BYTES]>::try_from(b).ok())
+                .and_then(|b| Look::from_bytes(&b))
+                .ok_or_else(|| {
+                    format!(
+                        "invalid `looks`: expected {} hex digits each",
+                        Look::BYTES * 2
+                    )
+                })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((traces, looks))
+}
+
 fn parse_hex_bytes(val: Option<&Value>, field: &str) -> Result<Vec<u8>, String> {
     let raw = val
         .and_then(Value::as_str)
@@ -168,6 +220,8 @@ pub struct BudRpcService {
     desk: super::volume_desk::VolumeDesk,
     tiers: AccessTierTracker,
     limiter: SymbolPeerLimiter,
+    /// What public contents left behind, as their uploaders told it.
+    traces: super::reference::traces::TraceIndex,
     metrics: BudStorageMetrics,
     consumed_paid_views: BTreeSet<[u8; 32]>,
     /// When the spool was last cleared of files nobody names.
@@ -188,6 +242,7 @@ impl Default for BudRpcService {
             desk: super::volume_desk::VolumeDesk::default(),
             tiers: AccessTierTracker::default(),
             limiter: SymbolPeerLimiter::default(),
+            traces: super::reference::traces::TraceIndex::default(),
             metrics: BudStorageMetrics::default(),
             consumed_paid_views: BTreeSet::new(),
             swept_at: 0,
@@ -313,6 +368,26 @@ impl BudRpcService {
                 );
             }
         })
+    }
+
+    /// `bud_storageFindBase` by traces and looks: at most sixteen live
+    /// public objects a QR video may lean on, the nearest first.
+    fn near_by_traces(&mut self, params: &Value, registry: &BudRegistry) -> Result<Value, String> {
+        let (traces, looks) = parse_traces(params)?;
+        let mut candidates = Vec::new();
+        for key in self.traces.near(traces, &looks) {
+            if registry.object(&key).is_none() {
+                self.traces.remove(&key);
+                continue;
+            }
+            if let Some(found) = registry.source_candidate(&key) {
+                candidates.push(found);
+            }
+            if candidates.len() == super::film::MAX_SOURCES {
+                break;
+            }
+        }
+        Ok(json!({ "candidates": candidates }))
     }
 
     /// `bud_storageGetTicket`, `bud_storagePutMember`,
@@ -855,9 +930,18 @@ impl BudRpcService {
                 // maps, each at its worst-case length.
                 if let Some(content_len) = params.get("content_len").and_then(Value::as_u64) {
                     let max = registry.params().limits.max_object_bytes;
-                    if crate::bud::composite::needs_parts(content_len, max) {
+                    // A client that writes QR videos cuts shorter parts.
+                    let part_len = params
+                        .get("part_len")
+                        .and_then(Value::as_u64)
+                        .filter(|n| *n >= 1 << 20)
+                        .unwrap_or(u64::MAX);
+                    if crate::bud::composite::needs_parts(content_len, max)
+                        || content_len > part_len
+                    {
                         let span = crate::bud::composite::part_span(max, sealed)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| e.to_string())?
+                            .min(part_len);
                         plan.composite = Some(
                             crate::bud::composite::composite_quote(
                                 content_len,
@@ -892,6 +976,21 @@ impl BudRpcService {
                                 lifetime_epochs,
                                 class,
                             )
+                            .map_err(|e| format!("{e:?}"))?,
+                    );
+                }
+                // The same three items of a QR video over its sources.
+                if let Some(sources) = params.get("film_sources").and_then(Value::as_array) {
+                    if sources.len() > super::film::MAX_SOURCES {
+                        return Err("a QR video leans on at most 16 contents".into());
+                    }
+                    let sources = sources
+                        .iter()
+                        .map(|b| parse_hex32(Some(b), "film_sources"))
+                        .collect::<Result<Vec<ObjectKey>, _>>()?;
+                    plan.map_fees = Some(
+                        registry
+                            .film_fee_items(object_len, &sources, lifetime_epochs, class)
                             .map_err(|e| format!("{e:?}"))?,
                     );
                 }
@@ -997,6 +1096,9 @@ impl BudRpcService {
                 // Bases for a near copy: public, standalone, live objects
                 // sharing a super-feature with the sketch. The index is
                 // this node's own, rebuilt from the records.
+                if params.get("traces").is_some() || params.get("looks").is_some() {
+                    return self.near_by_traces(params, registry);
+                }
                 let sketch = params
                     .get("sketch")
                     .and_then(Value::as_str)
@@ -1019,6 +1121,31 @@ impl BudRpcService {
                     })
                     .collect();
                 Ok(json!({ "candidates": candidates }))
+            }
+            "bud_storageFindRoot" => {
+                // The public contents a QR video calls by this name.
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|h| hex::decode(h.strip_prefix("0x").unwrap_or(h)).ok())
+                    .and_then(|b| super::film::FilmName::try_from(b).ok())
+                    .ok_or_else(|| "invalid `name`: expected 16 hex digits".to_string())?;
+                let objects: Vec<String> =
+                    registry.find_root(&name).iter().map(hex::encode).collect();
+                Ok(json!({ "objects": objects }))
+            }
+            "bud_storageOfferTraces" => {
+                let object = parse_hex32(params.get("object"), "object")?;
+                let entry = registry
+                    .object(&object)
+                    .ok_or_else(|| "the object is not live".to_string())?;
+                if entry.record.content_id.kind != super::content_id::ContentIdKind::Public
+                    || entry.record.reference.name.is_none()
+                {
+                    return Err("only a public content with a name is found by traces".into());
+                }
+                let (traces, looks) = parse_traces(params)?;
+                Ok(json!({ "taken": self.traces.add(object, traces, looks) }))
             }
             "bud_storageGetSale" => {
                 // A Polen listing or sale by id, or the listing and sale

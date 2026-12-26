@@ -316,6 +316,44 @@ impl BudRegistry {
             .unwrap_or_default())
     }
 
+    /// The three fee items of a video of `object_len` bytes over `sources`,
+    /// before its record exists: what a client is quoted. No admission rule
+    /// is checked.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError::FeeOverflow`] and the fee schedule's refusals.
+    pub fn film_fee_items(
+        &self,
+        object_len: u64,
+        sources: &[ObjectKey],
+        lifetime_epochs: u64,
+        class: Durability,
+    ) -> Result<MapFees, RegistryError> {
+        let expires_at = self
+            .epoch
+            .checked_add(lifetime_epochs)
+            .ok_or(RegistryError::LifetimeOverflow)?;
+        let uneven = self.custody_rule_2().then(|| self.uneven_for(class));
+        let profile = super::super::limits::Profile::P0;
+        let storage = storage_fee_for_epochs(
+            FeeRecord::from_layout(object_len, &profile, uneven.as_ref()).user_physical_bytes,
+            lifetime_epochs,
+            &self.fees_now(),
+        )
+        .map_err(fee_error)?;
+        let (extensions, shares) = self.source_shares(storage, sources, expires_at)?;
+        let reference_share = shares
+            .iter()
+            .try_fold(0u64, |t, (_, fee)| t.checked_add(*fee))
+            .ok_or(RegistryError::FeeOverflow)?;
+        Ok(MapFees {
+            storage,
+            extensions,
+            reference_share,
+        })
+    }
+
     /// `RegisterFilm`: store a video, write its edges, extend what it leans
     /// on to its end and pay the sources their share. Every rule is checked
     /// first.
@@ -380,6 +418,46 @@ impl BudRegistry {
             );
         }
         Ok(Registered::New(key))
+    }
+
+    /// What a writer asks before it leans a video on `key`: its content's
+    /// name, the row of videos it stands on, the bytes a cold reader fetches
+    /// for it, and whether another account may name it now. All from
+    /// records; no object is opened.
+    pub(super) fn standing_of(&self, key: &ObjectKey) -> Option<serde_json::Value> {
+        let name = self.objects.get(key)?.record.reference.name?;
+        let row = if self.is_film(key) {
+            self.maps.get(key).map_or(0, |m| m.depth)
+        } else {
+            0
+        };
+        // No owner is the zero address, so this holds it to a stranger's rules.
+        let may = self.walk_sources(&[0; 32], &[*key]).is_ok();
+        Some(serde_json::json!({
+            "name": hex::encode(name),
+            "row": row,
+            "cold_bytes": self.cold_bytes(&[*key], u64::MAX).ok(),
+            "may_be_source": may,
+        }))
+    }
+
+    /// One answer of `bud_storageFindBase` by traces: `None` for an object
+    /// no video of another account may lean on now.
+    #[must_use]
+    pub fn source_candidate(&self, key: &ObjectKey) -> Option<serde_json::Value> {
+        let entry = self.objects.get(key)?;
+        let film = self.standing_of(key)?;
+        let stands = film.get("may_be_source") == Some(&serde_json::Value::Bool(true));
+        (stands && !self.takedowns.contains(&entry.record.content_id.digest)).then(|| {
+            serde_json::json!({
+                "object": hex::encode(key),
+                "content_len": entry.record.content_id.len,
+                "object_len": entry.record.object_len,
+                "expires_at": entry.expires_at,
+                "dependents": self.dependents(key),
+                "film": film,
+            })
+        })
     }
 
     /// `bud_storageFindRoot`: the live public contents called `name`, at

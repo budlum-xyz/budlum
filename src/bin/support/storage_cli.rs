@@ -56,6 +56,8 @@ use std::time::{Duration, Instant};
 
 #[path = "storage_composite.rs"]
 mod composite_put;
+#[path = "storage_film.rs"]
+mod film;
 #[path = "storage_members.rs"]
 mod members;
 #[path = "storage_qr.rs"]
@@ -141,6 +143,21 @@ pub(super) enum StorageAction {
             conflicts_with_all = ["dictionary", "dedup", "refs", "ref_files"]
         )]
         outer: Option<u8>,
+        /// Store the content as the codec register codes it, not as a QR
+        /// video.
+        #[arg(long)]
+        raw: bool,
+        /// The object this file is the next version of (its commitment): it
+        /// is stored as its differences from that version.
+        #[arg(
+            long,
+            requires = "public",
+            conflicts_with_all = ["raw", "dictionary", "dedup", "refs", "ref_files", "outer"]
+        )]
+        version_of: Option<String>,
+        /// Write the file's QR video here and send nothing.
+        #[arg(long, conflicts_with_all = ["raw", "mint"])]
+        qr_video: Option<PathBuf>,
     },
     /// Small files that share one placed segment, through a gateway's ticket
     /// or in this wallet's own volumes.
@@ -287,6 +304,20 @@ pub(super) enum StorageAction {
         /// Render: the container.
         #[arg(long, value_enum, default_value = "png-dir")]
         format: qr::QrFormat,
+        /// QR codes one picture of a QR video holds: 1, 3, 6, 9 or 24. The
+        /// video is the object's own: each picture is what one scene adds.
+        #[arg(
+            long = "ust-uste",
+            visible_alias = "stack",
+            value_parser = parse_stack,
+            conflicts_with_all = ["broadcast", "offline", "single", "text_out"]
+        )]
+        stack: Option<u8>,
+        /// Every picture stands alone: the object's fountain symbols, for a
+        /// channel nobody answers on. What every object but a public QR
+        /// video is drawn as.
+        #[arg(long)]
+        broadcast: bool,
         /// Render: `screen` (RGB, 4 pixels a module) or `dense` (1 pixel a
         /// module, 1 bit grey or a 4 bit palette).
         #[arg(long, value_enum, default_value = "screen")]
@@ -526,10 +557,20 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             ref_files,
             ref_budget,
             outer,
+            raw,
+            version_of,
+            qr_video,
         } => {
+            if let Some(out) = qr_video {
+                return film::write_local(file, out);
+            }
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             s.class = *class;
             s.outer = *outer;
+            s.film = film::FilmHow {
+                raw: *raw,
+                version_of: version_of.as_deref().map(parse_key).transpose()?,
+            };
             if *no_pad {
                 s.padding = Padding::None;
                 println!("no padding: the object's real length will be visible on the chain");
@@ -563,10 +604,11 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let len = std::fs::metadata(file)
                 .map_err(|e| format!("cannot read {}: {e}", file.display()))?
                 .len();
-            if (args.dedup
-                || !args.refs.is_empty()
-                || !args.ref_files.is_empty()
-                || refs_put::wants_discovery(how.public, len, args.budget))
+            let by_hand = args.dedup || !args.refs.is_empty() || !args.ref_files.is_empty();
+            // A QR video finds its own sources.
+            s.film.raw |= by_hand || how.dictionary.is_some() || s.outer.is_some();
+            let filmed = s.machine()?.is_some();
+            if (by_hand || !filmed && refs_put::wants_discovery(how.public, len, args.budget))
                 && how.dictionary.is_none()
                 && s.outer.is_none()
                 && refs_put::put_referenced(&mut s, file, &how, &name, kind, &args)?
@@ -702,6 +744,8 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             offline,
             expect,
             score,
+            stack,
+            broadcast,
         } => {
             if let Some(dir) = score {
                 return qr::score(dir, *planes);
@@ -767,6 +811,21 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                     "{target} is {}, not the expected commitment",
                     hex::encode(t.object)
                 ));
+            }
+            let film = stack.is_some()
+                || !broadcast && !self_contained && text_out.is_none() && {
+                    let (record, _) = s.record_of(&t.object)?;
+                    record.codec == bud_codec::QRV
+                };
+            match (out_dir, play, single) {
+                (Some(dir), None, None) if film => {
+                    return s.draw_film(&t.object, stack.unwrap_or(1), dir);
+                }
+                (None, Some(path), None) if film && path.is_dir() => {
+                    let out = out.as_ref().ok_or("--play needs --out")?;
+                    return s.play_pictures(&t.object, path, out);
+                }
+                _ => {}
             }
             match (out_dir, play, single) {
                 (Some(dir), None, None) => qr::render(&s, &t.object, dir, &pres),
@@ -1524,6 +1583,13 @@ fn parse_plan(v: &Value) -> Result<(Plan, BudLimits), String> {
     Ok((plan, limits))
 }
 
+fn parse_stack(raw: &str) -> Result<u8, String> {
+    raw.parse()
+        .ok()
+        .filter(|n| [1, 3, 6, 9, 24].contains(n))
+        .ok_or_else(|| "one of: 1, 3, 6, 9, 24".to_owned())
+}
+
 fn parse_class(raw: &str) -> Result<Durability, String> {
     Durability::by_name(raw).ok_or_else(|| "one of: kale, denge, yalin".to_owned())
 }
@@ -1704,6 +1770,14 @@ struct Session {
     /// The directory a played container sits in: a base's container there
     /// is read before the network.
     local: std::cell::RefCell<Option<PathBuf>>,
+    /// What this run asks of the QR video machine.
+    film: film::FilmHow,
+    /// The machine, looked for once.
+    machine: std::cell::OnceCell<Option<budlum_core::bud::film_process::Machine>>,
+    /// What the chain lets a QR video lean on, from the first plan.
+    refs: std::cell::OnceCell<budlum_core::bud::params::RefParams>,
+    /// How many videos deep the running view is.
+    playing: std::cell::Cell<usize>,
 }
 
 impl Session {
@@ -1728,6 +1802,10 @@ impl Session {
             wait: Duration::from_secs(wait_secs),
             limits: std::cell::OnceCell::new(),
             local: std::cell::RefCell::new(None),
+            film: film::FilmHow::default(),
+            machine: std::cell::OnceCell::new(),
+            refs: std::cell::OnceCell::new(),
+            playing: std::cell::Cell::new(0),
         })
     }
 
@@ -1811,8 +1889,15 @@ impl Session {
             map.insert(field.to_string(), json!(value));
             map.insert("class".to_owned(), json!(self.class.name()));
         }
-        let (plan, limits) = parse_plan(&self.call("bud_storagePlan", request)?)?;
+        let answer = self.call("bud_storagePlan", request)?;
+        let (plan, limits) = parse_plan(&answer)?;
         let _ = self.limits.set(limits);
+        if let Some(refs) = answer
+            .get("refs")
+            .and_then(|r| serde_json::from_value(r.clone()).ok())
+        {
+            let _ = self.refs.set(refs);
+        }
         Ok(plan)
     }
 
@@ -2034,7 +2119,7 @@ impl Session {
             Some(_) => return Err("the object has another parity on the chain".to_owned()),
             None => {
                 let end = answer
-                    .get("expires_at")
+                    .get("expires_at_epoch")
                     .and_then(Value::as_u64)
                     .ok_or("the object is not live")?;
                 let now = self.outer_plan(record, rows, 1)?.epoch;
@@ -2168,7 +2253,7 @@ impl Session {
             return len;
         }
         // A map reads its bases through one spool file at a time.
-        if record.reference.map.is_some() {
+        if record.reference.map.is_some() && record.codec != bud_codec::QRV {
             return self.view_map(object, &record, key, None, out);
         }
         // A derivative is small (one base-codec block): its base is viewed
@@ -2207,11 +2292,9 @@ impl Session {
             out.write_all(&content).map_err(|e| e.to_string())?;
             return u64::try_from(content.len()).map_err(|e| e.to_string());
         }
-        client::open_view_stream(&record, key, out, |segment| {
+        self.view_played((object, &record), key, out, |segment| {
             self.fetch_segment(object, &seg, segment)
-                .map_err(|e| PipelineError::Fountain(FountainError::Io(e)))
         })
-        .map_err(|e| e.to_string())
     }
 
     /// [`Self::view_to`] into a new file at `path`, readable by this user
@@ -2538,7 +2621,8 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
         FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let len = source.content_len();
     // Content longer than one object goes as parts and a map.
-    if budlum_core::bud::composite::needs_parts(len, s.limits()?.max_object_bytes) {
+    let long = budlum_core::bud::composite::needs_parts(len, s.limits()?.max_object_bytes);
+    if long || len > budlum_core::bud::film::MAX_FILM_CONTENT && s.machine()?.is_some() {
         if dictionary.is_some() {
             return Err("a shared dictionary codes objects of at most 8 MiB".to_owned());
         }
@@ -2559,14 +2643,15 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
     } else {
         EntryVisibility::Sealed
     };
-    let stream = code(s, &source, visibility, (s.device, index), plan.space)?;
+    let sealed_at = (!public).then_some((s.device, index));
+    let (stream, film) = s.code_best(&source, sealed_at, plan.space)?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
     // Public content coded against a named shared dictionary, or close to
     // a base already held, is stored as a derivative.
     let derived = match (public, dictionary) {
         (true, Some(dict)) => s.derive_from_dictionary(&source, &dict, plan.space)?,
         // Parity keeps the object it is made of, so that is the one stored.
-        _ if s.outer.is_some() => None,
+        _ if s.outer.is_some() || film.is_some() => None,
         (true, None) => s.derive_from_base(&source, &record, plan.space)?,
         (false, _) => None,
     };
@@ -2578,13 +2663,19 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
             hex::encode(object)
         ));
     }
+    let (tx, fee) = s.registration(
+        &stream,
+        (&record, &roots),
+        film.as_ref(),
+        plan.lifetime_epochs,
+    )?;
     println!(
         "{} {} bytes as {} for {} epochs, fee {} atoms",
         if public { "uploading" } else { "sealing" },
         len,
         hex::encode(object),
         plan.lifetime_epochs,
-        plan.fee_atoms
+        fee
     );
     // Public content the network already holds under another owner
     // deduplicates onto that object: the uploader stands on it only
@@ -2611,15 +2702,12 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
     if parity_fee > 0 {
         println!("and its parity, fee {parity_fee} atoms");
     }
-    composite_put::covers(plan.fee_atoms.saturating_add(parity_fee), s.spendable()?)?;
-    let data_record = record.clone();
-    let hash = s.send_bud(BudTx::RegisterObject {
-        record,
-        lifetime_epochs: plan.lifetime_epochs,
-        gateway: None,
-        max_fee: Some(fee_bound(plan.fee_atoms)),
-        ticket: None,
-    })?;
+    composite_put::covers(fee.saturating_add(parity_fee), s.spendable()?)?;
+    let data_record = record;
+    if let Some(film) = &film {
+        film.keep_for(s, &object)?;
+    }
+    let hash = s.send_bud(tx)?;
     s.wait_included(&[hash])?;
     let nft = if mint {
         Some(s.mint_and_bind(&object, name, visibility)?)
@@ -2651,6 +2739,12 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
                 s.put_outer(&stream, &data_record, rows)?;
             }
         }
+    }
+    if film.is_some() {
+        let _ = std::fs::remove_file(film::kept(s, &object));
+    }
+    if public {
+        s.leave_traces(&source, &object);
     }
     s.finish_catalog(&cat_prepared, head)?;
     println!("object: {}", hex::encode(object));
@@ -2717,6 +2811,29 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
         "bud_storageGetObject",
         json!({ "object": hex::encode(t.object) }),
     )?;
+    // A QR video waits beside the wallet until its shares are out.
+    if let Some(film) = film::Film::waiting(s, &t.object)? {
+        let sealed_at =
+            (entry.visibility == EntryVisibility::Sealed).then_some((entry.device, entry.index));
+        let space = coded_space(&answer)?;
+        let mut stream = s.film_at(&film, &source, sealed_at, space)?;
+        let (mut record, mut roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+        if record.commitment != t.object && sealed_at.is_some() {
+            s.padding = Padding::None;
+            stream = s.film_at(&film, &source, sealed_at, space)?;
+            (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+        }
+        if record.commitment != t.object {
+            return Err(format!(
+                "{} is not the content of {}",
+                file.display(),
+                hex::encode(t.object)
+            ));
+        }
+        s.deliver_stream(&stream, &t.object, &roots)?;
+        let _ = std::fs::remove_file(film::kept(s, &t.object));
+        return Ok(());
+    }
     // A composite is delivered from its file and the journal beside it.
     if answer.get("bases").is_some_and(|b| !b.is_null()) {
         return composite_put::deliver_composite(s, file, &entry);
@@ -3251,16 +3368,20 @@ fn change_visibility(
     let plan = s.plan(len, lifetime)?;
     check_lifetime(&plan)?;
     let index = cat.next_index(s.device);
-    let stream = code(s, &source, to, (s.device, index), plan.space)?;
+    let sealed_at = (to == EntryVisibility::Sealed).then_some((s.device, index));
+    let (stream, film) = s.code_best(&source, sealed_at, plan.space)?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
     let object = record.commitment;
-    let mut pending = vec![s.send_bud(BudTx::RegisterObject {
-        record,
-        lifetime_epochs: plan.lifetime_epochs,
-        gateway: None,
-        max_fee: Some(fee_bound(plan.fee_atoms)),
-        ticket: None,
-    })?];
+    let (tx, _) = s.registration(
+        &stream,
+        (&record, &roots),
+        film.as_ref(),
+        plan.lifetime_epochs,
+    )?;
+    if let Some(film) = &film {
+        film.keep_for(s, &object)?;
+    }
+    let mut pending = vec![s.send_bud(tx)?];
     if let Some(id) = entry.nft {
         pending.push(
             s.send_bud(BudTx::MoveNft {
@@ -3289,6 +3410,12 @@ fn change_visibility(
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
     s.wait_included(&pending)?;
     s.deliver_stream(&stream, &object, &roots)?;
+    if film.is_some() {
+        let _ = std::fs::remove_file(film::kept(s, &object));
+    }
+    if to == EntryVisibility::Public {
+        s.leave_traces(&source, &object);
+    }
     s.finish_catalog(&cat_prepared, head)?;
     let hash = s.send_bud(BudTx::DeleteObject { object: t.object })?;
     s.wait_included(&[hash])?;

@@ -7020,6 +7020,8 @@ impl BudRegistry {
                         "bases": self.maps.get(key).map(|m| m.bases.iter().map(hex::encode).collect::<Vec<_>>()),
                         "parts": self.maps.get(key).map(|m| m.parts.clone()),
                         "depth": self.maps.get(key).map(|m| m.depth),
+                        // What a QR video that would lean on it asks first.
+                        "film": self.standing_of(key),
                         "part_of": self.part_of.get(key).map(hex::encode),
                         "dependents": self.dependents(key),
                         "custody_confirmed": o.custody_confirmed,

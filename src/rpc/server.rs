@@ -9336,6 +9336,20 @@ impl BudlumApiServer for RpcServer {
         self.forward_bud("bud_storageFindBase", request).await
     }
 
+    async fn storage_find_root(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageFindRoot", request).await
+    }
+
+    async fn storage_offer_traces(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.forward_bud("bud_storageOfferTraces", request).await
+    }
+
     async fn storage_get_retirement(
         &self,
         request: serde_json::Value,

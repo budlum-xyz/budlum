@@ -982,6 +982,11 @@ impl BudRpcSource {
             {
                 return Err(format!("{url}: the record names another object"));
             }
+            // The machine never runs behind this door: whoever asked plays
+            // the video.
+            if record.codec == bud_codec::QRV {
+                return Err("a QR video is played by its reader, from its symbols".into());
+            }
             if record.reference.base.is_some() || record.reference.map.is_some() {
                 return Err("a derivative or a map is read through the paid decode".into());
             }

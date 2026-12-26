@@ -47,6 +47,8 @@
 //! `bud storage put` sketches public content and stores a delta when one
 //! pays.
 
+pub mod traces;
+
 use super::ids::{Address, ObjectKey};
 use crate::hash::hash_fields_bytes;
 use serde::{Deserialize, Serialize};

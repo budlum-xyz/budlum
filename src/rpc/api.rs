@@ -1633,9 +1633,29 @@ pub trait BudlumApi {
 
     /// Bases for a near copy: `{"sketch"}` (48 hex digits) answers the
     /// public, standalone, live objects sharing a super-feature with it,
-    /// from this node's own similarity index.
+    /// from this node's own similarity index. `{"traces"?, "looks"?}` (at
+    /// most 4 096 of 16 and 4 of 528 hex digits) answers up to sixteen
+    /// public objects a QR video may lean on, the nearest first.
     #[method(name = "bud_storageFindBase")]
     async fn storage_find_base(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The sources a QR video names: `{"name"}` (16 hex digits) answers the
+    /// live public objects whose content's video root starts with it. More
+    /// than one may; the video's own check tells them apart.
+    #[method(name = "bud_storageFindRoot")]
+    async fn storage_find_root(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// What a public content leaves to be found by: `{"object", "traces",
+    /// "looks"}`, computed where the content is open. Kept in this node's
+    /// own index as a hint; the first offer of an object stands.
+    #[method(name = "bud_storageOfferTraces")]
+    async fn storage_offer_traces(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;

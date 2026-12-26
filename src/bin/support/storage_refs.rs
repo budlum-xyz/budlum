@@ -93,7 +93,7 @@ struct LocalBase {
 }
 
 /// The content id of the file at `path`, in one pass.
-fn public_id(path: &Path) -> Result<budlum_core::bud::content_id::ContentId, String> {
+pub(super) fn public_id(path: &Path) -> Result<budlum_core::bud::content_id::ContentId, String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = PublicHasher::new();
     let mut buf = vec![0u8; 1 << 20];
