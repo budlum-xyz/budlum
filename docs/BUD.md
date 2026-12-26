@@ -1782,7 +1782,7 @@ of `src/bud/app_bundle.rs` is accepted by no door
 
 ### Party custody: messages and calls between validators
 
-A party session (`src/bud/party/`) is 2 to 8 validators that keep their
+A party session (`crates/bud-core/src/party/`) is 2 to 8 validators that keep their
 messages, voice messages and calls themselves. The network stores none of
 it: no placement is drawn, no storage fee is charged, and a node that is not
 a party holds no byte of the session (`no_third_node_ever_holds_a_party_object`).
@@ -1800,7 +1800,7 @@ a party holds no byte of the session (`no_third_node_ever_holds_a_party_object`)
   commitment with the link count and bytes; a reordered or dropped link
   breaks the chain (`a_reordered_or_dropped_link_breaks_the_chain`).
 - **Wire.** `/budlum/bud/party/1` carries `Hello`, `Key`, `Push`, `Fetch`
-  and `Close` in a canonical bounded encoding (`src/bud/party/wire.rs`,
+  and `Close` in a canonical bounded encoding (`crates/bud-core/src/party/wire.rs`,
   fuzzed by `bud_party_wire_decode`). A peer is a party only as the
   validator whose registered transport key is its libp2p identity; a push
   from any other peer is refused before the store reads it
@@ -1857,17 +1857,51 @@ The commands use the operator RPC (`bud_partyOpen`, `bud_partySend`,
 `bud_partyCallPush`, `bud_partyCallNext`, `bud_partyCheckArchive`); the public
 listener refuses them.
 
-Two nodes that reach each other directly run every part of party custody
-(`party_custody_is_open_on_testnet`). Two parts are closed. Nodes behind NAT
-(`party_relay_is_closed_on_testnet`): the network layer has no relay, hole
-punching or reachability probe; the row opens with libp2p `relay`, `dcutr`
-and `autonat`, a bounded relay server on Full validators that offer one, a
-relay client on party nodes, and a rehearsal in which two unreachable nodes
-complete a session through a relay that carries only the encrypted stream.
-Phones (`party_mobile_is_closed_on_testnet`): the mobile core has no
-peer-to-peer layer; the row opens with a connection and a store there,
-`open`, `send`, `call_push`, `call_next` and `close` in `mobile/ffi`, and two
-phone emulators completing a voice message through a relay.
+Two nodes that reach each other directly need nothing else
+(`party_custody_is_open_on_testnet`).
+
+#### Behind NAT
+
+A party nobody can dial is reached through a relay
+(`party_relay_is_open_on_testnet`). A Full validator offers one in its
+registration (`relay_offer`: its public IP addresses and kilobits a second)
+and in its node file:
+
+```toml
+[p2p]
+relay_offer_kbps = 8000
+relay_offer_addrs = ["/ip4/203.0.113.7/tcp/5001"]
+# When this node itself is reached through relays: "auto" (when its peers
+# cannot dial it), "always" or "never".
+relay = "auto"
+```
+
+Two parties meet at a relay without telling each other which: both read the
+offers from the validator directory and rank them by a hash of the relay and
+the party being reached (`crates/bud-party/src/relay.rs`). The party keeps a
+reservation at two of its first four relays, and whoever wants it tries those
+four. A node learns from its peers whether it can be dialed (libp2p `autonat`),
+and a relayed connection becomes a direct one where both networks let a hole
+be punched (`dcutr`).
+
+A relay joins connections the two ends encrypt between themselves. It sees
+whom it joins and how much passes, and keeps nothing. One circuit carries at
+most 64 MiB in at most 10 minutes; the capacity offered sets how many are open
+at once, never over 64, and 12 parties may wait at one relay. A longer session
+takes the next circuit. A node hidden behind sentries uses no relay.
+
+#### On a phone
+
+A phone is a validator with a registered transport key, so it is a party like
+any other (`party_mobile_is_open_on_testnet`). `PartyPhone` in `mobile/ffi`
+gives the app `open`, `send`, `next`, `call_push`, `call_next`, `close`,
+`network_changed` and `stop`. Behind it runs the same service a node runs
+(`crates/bud-party`), over a folder of its own, and a connection that speaks
+the party protocol and no other. The app answers for the validator directory:
+a directory that lies about a transport key puts another peer in that party's
+place, so the app must ask a node its owner trusts. Two such phones exchange a
+voice message, a call and what one missed while it was off, through a relay, in
+`two_phone_emulators_complete_a_voice_message`; no real phone has run it.
 
 #### Party records on chain
 

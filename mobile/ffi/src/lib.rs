@@ -20,6 +20,7 @@
 
 uniffi::setup_scaffolding!();
 
+pub mod party;
 pub mod storage;
 
 use std::fmt;

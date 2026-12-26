@@ -733,6 +733,14 @@ pub struct BudlumBehaviour {
     bud_symbols: request_response::Behaviour<crate::network::bud_protocol::BudSymbolsCodec>,
     /// `/budlum/bud/custody/2`: B.U.D. verified custody share delivery.
     bud_custody: request_response::Behaviour<crate::network::bud_protocol::BudCustodyCodec>,
+    /// The relay this node offers, when it offers one.
+    relay: libp2p::swarm::behaviour::toggle::Toggle<libp2p::relay::Behaviour>,
+    /// Being reached, and reaching, through a relay another node offers.
+    relay_client: libp2p::relay::client::Behaviour,
+    /// A direct connection made out of a relayed one.
+    dcutr: libp2p::dcutr::Behaviour,
+    /// Whether anyone can dial this node, asked of its peers.
+    autonat: libp2p::autonat::Behaviour,
     /// `/budlum/bud/party/1`: party sessions, kept by their parties alone.
     bud_party: request_response::Behaviour<crate::network::bud_protocol::BudPartyCodec>,
     /// `/budlum/bud/live/1`: the slices of live streams, node to node.
@@ -811,6 +819,8 @@ pub enum NodeCommand {
         request: crate::network::bud_protocol::BudCustodyRequest,
         response: oneshot::Sender<Result<usize, String>>,
     },
+    /// The relays the validator directory offers now.
+    PartyRelays(Vec<bud_party::relay::RelayPoint>),
     /// Send one party request over `/budlum/bud/party/1`.
     PartyRequest {
         peer_id: PeerId,
@@ -1089,6 +1099,23 @@ fn handshake_requires_rfc9380_bls_scheme() {
 }
 
 pub const MAX_PEERS: usize = 50;
+
+/// The parties that may wait at a relay this node offers: each holds a
+/// connection, and the node's own peers keep the rest.
+const MAX_RELAY_RESERVATIONS: usize = MAX_PEERS / 4;
+
+/// When a node with party sessions is reached through relays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayUse {
+    /// When its peers cannot dial it.
+    #[default]
+    Auto,
+    /// Whatever its peers say.
+    Always,
+    /// Never.
+    Never,
+}
 pub const DHT_BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Writes the identity key file. On unix the file is created with mode 0600,
@@ -1498,6 +1525,13 @@ pub struct Node {
     bud_live_requests: HashMap<request_response::OutboundRequestId, PendingLiveRequest>,
     /// The live streams this node hands out.
     live: Arc<crate::network::live::LiveDesk>,
+    /// The relays this node is reached through, and those it reaches a
+    /// party through.
+    relays: bud_party::relay::RelayKeeper<libp2p::core::transport::ListenerId>,
+    relay_use: RelayUse,
+    /// The peers that hold a reservation at this node: a phone among them
+    /// speaks no other protocol, so it never handshakes.
+    relay_clients: std::collections::HashSet<PeerId>,
     /// The party service of a validator that keeps party sessions.
     pub party: Option<Arc<crate::network::party::PartyService>>,
     /// Per-peer rate and custody stream limits for B.U.D. protocols.
@@ -3172,6 +3206,7 @@ impl Node {
             mdns::tokio::Behaviour,
         >,
         mobile_mode: bool,
+        relay_client: libp2p::relay::client::Behaviour,
     ) -> BudlumBehaviour {
         let kad_store = MemoryStore::new(key.public().to_peer_id());
         // Lightweight Kademlia for mobile
@@ -3259,6 +3294,13 @@ impl Node {
             witness,
             bud_symbols,
             bud_custody,
+            relay: None.into(),
+            relay_client,
+            dcutr: libp2p::dcutr::Behaviour::new(key.public().to_peer_id()),
+            autonat: libp2p::autonat::Behaviour::new(
+                key.public().to_peer_id(),
+                libp2p::autonat::Config::default(),
+            ),
             bud_party,
             bud_live,
             limits: libp2p::connection_limits::Behaviour::new(
@@ -3316,7 +3358,8 @@ impl Node {
         macro_rules! finish_swarm {
             ($builder:expr, $gossipsub:expr) => {
                 $builder
-                    .with_behaviour(|key| {
+                    .with_relay_client((tls::Config::new, noise::Config::new), yamux_config)?
+                    .with_behaviour(|key, relay_client| {
                         #[cfg(feature = "p2p-mdns")]
                         let mdns = if mdns_enabled {
                             Some(mdns::tokio::Behaviour::new(
@@ -3334,6 +3377,7 @@ impl Node {
                                 #[cfg(feature = "p2p-mdns")]
                                 mdns,
                                 mobile_mode,
+                                relay_client,
                             ),
                         )
                     })?
@@ -3496,6 +3540,9 @@ impl Node {
             bud_party_requests: HashMap::new(),
             bud_live_requests: HashMap::new(),
             live,
+            relays: bud_party::relay::RelayKeeper::new(peer_id),
+            relay_use: RelayUse::default(),
+            relay_clients: std::collections::HashSet::new(),
             party: None,
             bud_peer_limiter: crate::bud::symbol_protocol::SymbolPeerLimiter::default(),
             reorg_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3698,12 +3745,73 @@ impl Node {
             me,
             data_root,
             config,
-            self.chain.clone(),
-            self.command_tx.clone(),
-        )?
-        .with_metrics(self.metrics.clone());
+            Arc::new(crate::network::party::NodeParty {
+                chain: self.chain.clone(),
+                net: self.command_tx.clone(),
+                metrics: self.metrics.clone(),
+            }),
+        )?;
         self.party = Some(Arc::new(service));
         Ok(())
+    }
+
+    /// When this node is reached through relays.
+    pub const fn use_relays(&mut self, relay_use: RelayUse) {
+        self.relay_use = relay_use;
+    }
+
+    /// Offer a relay of `capacity_kbps` kilobits a second at `addrs`, the
+    /// addresses the validator's registration names. It joins two parties
+    /// that reach this node and not each other; what passes is encrypted
+    /// between them and is not kept.
+    ///
+    /// # Errors
+    ///
+    /// No capacity, no address, or one that does not parse.
+    pub fn offer_relay(&mut self, addrs: &[String], capacity_kbps: u64) -> Result<(), String> {
+        if capacity_kbps == 0 || addrs.is_empty() {
+            return Err("a relay needs a capacity and its public addresses".into());
+        }
+        for addr in addrs {
+            let at: Multiaddr = addr.parse().map_err(|e| format!("relay `{addr}`: {e}"))?;
+            self.swarm.add_external_address(at);
+        }
+        let config = bud_party::relay::server_config(capacity_kbps, MAX_RELAY_RESERVATIONS);
+        self.swarm.behaviour_mut().relay =
+            Some(libp2p::relay::Behaviour::new(self.peer_id, config)).into();
+        Ok(())
+    }
+
+    /// Whether this node keeps reservations at relays: it has party
+    /// sessions, is not hidden behind sentries, and cannot be dialed.
+    fn needs_relays(&self) -> bool {
+        self.party.is_some()
+            && !self.sentry_shield.is_validator_shielded()
+            && match self.relay_use {
+                RelayUse::Always => true,
+                RelayUse::Never => false,
+                RelayUse::Auto => matches!(
+                    self.swarm.behaviour().autonat.nat_status(),
+                    libp2p::autonat::NatStatus::Private
+                ),
+            }
+    }
+
+    /// Ask for the reservations this node lacks.
+    fn reserve_relays(&mut self) {
+        if !self.needs_relays() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        for (relay, at) in self.relays.wanted(now) {
+            match self.swarm.listen_on(at) {
+                Ok(listener) => self.relays.listening(listener, relay),
+                Err(e) => {
+                    warn!("Cannot be reached through relay {relay}: {e}");
+                    self.relays.refused(relay, now);
+                }
+            }
+        }
     }
 
     /// Configures the sentry-node architecture policy (shielded validator or
@@ -4292,6 +4400,10 @@ impl Node {
         info!("Node running...");
         if let Some(party) = self.party.clone() {
             tokio::spawn(party.run_delivery());
+            tokio::spawn(crate::network::party::read_relays(
+                self.chain.clone(),
+                self.command_tx.clone(),
+            ));
         }
 
         // Load durable banned peers
@@ -4371,6 +4483,11 @@ impl Node {
                         // manager is read through its recovering helper,
                         // which borrows the whole node.
                         let mut connected_at = std::mem::take(&mut self.peer_connected_at);
+                        for client in &self.relay_clients {
+                            if let Some(at) = connected_at.get_mut(client) {
+                                *at = std::time::Instant::now();
+                            }
+                        }
                         let expired = drain_expired_unhandshaked_peers(
                             &mut connected_at,
                             &self.peer_manager_lock(),
@@ -4415,6 +4532,7 @@ impl Node {
                 }
                 _ = sentry_reconnect_interval.tick() => {
                     self.maintain_sentry_shield_links();
+                    self.reserve_relays();
                 }
                 _ = discovery_interval.tick() => {
                     if self.sentry_policy.role() == crate::network::sentry::SentryRole::ShieldedValidator {
@@ -5167,6 +5285,20 @@ impl Node {
                                     );
                                 }
                             }
+                            NodeCommand::PartyRelays(offered) => {
+                                let private_ok = self.accept_private_peer_addresses;
+                                self.relays.offer(
+                                    offered
+                                        .into_iter()
+                                        .filter_map(|r| {
+                                            r.without(|a| {
+                                                !advertised_address_is_allowed(a, private_ok)
+                                            })
+                                        })
+                                        .collect(),
+                                );
+                                self.reserve_relays();
+                            }
                             NodeCommand::PartyRequest {
                                 peer_id,
                                 request,
@@ -5185,11 +5317,17 @@ impl Node {
                                         "party request limit reached",
                                     )));
                                 } else {
+                                    // Used only if the peer is not connected.
+                                    let ways = if self.sentry_shield.is_validator_shielded() {
+                                        Vec::new()
+                                    } else {
+                                        self.relays.ways_to(&peer_id)
+                                    };
                                     let req_id = self
                                         .swarm
                                         .behaviour_mut()
                                         .bud_party
-                                        .send_request(&peer_id, request);
+                                        .send_request_with_addresses(&peer_id, request, ways);
                                     self.bud_party_requests.insert(
                                         req_id,
                                         PendingPartyRequest {
@@ -5282,8 +5420,13 @@ impl Node {
                         SwarmEvent::ListenerClosed {
                             listener_id,
                             addresses,
-                            reason: Err(err),
+                            reason,
                         } => {
+                            if self.relays.closed(&listener_id, std::time::Instant::now()) {
+                                info!("A relay reservation ended: {reason:?}");
+                                continue;
+                            }
+                            let Err(err) = reason else { continue };
                             warn!(
                                 "Listener {listener_id:?} on {addresses:?} closed with error: {err}"
                             );
@@ -8142,6 +8285,38 @@ impl Node {
                                 }
                                 _ => {}
                             }
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Relay(event)) => {
+                            use libp2p::relay::Event as Relay;
+                            match event {
+                                Relay::ReservationReqAccepted { src_peer_id, .. } => {
+                                    if self.peer_manager_lock().is_banned(&src_peer_id) {
+                                        let _ = self.swarm.disconnect_peer_id(src_peer_id);
+                                    } else {
+                                        self.relay_clients.insert(src_peer_id);
+                                    }
+                                }
+                                Relay::ReservationClosed { src_peer_id }
+                                | Relay::ReservationTimedOut { src_peer_id } => {
+                                    self.relay_clients.remove(&src_peer_id);
+                                }
+                                _ => {}
+                            }
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::RelayClient(
+                            libp2p::relay::client::Event::ReservationReqAccepted {
+                                relay_peer_id,
+                                renewal: false,
+                                ..
+                            },
+                        )) => {
+                            info!("Reached through relay {relay_peer_id}");
+                        }
+                        SwarmEvent::Behaviour(BudlumBehaviourEvent::Autonat(
+                            libp2p::autonat::Event::StatusChanged { new, .. },
+                        )) => {
+                            info!("This node's reachability: {new:?}");
+                            self.reserve_relays();
                         }
                         SwarmEvent::Behaviour(BudlumBehaviourEvent::BudParty(event)) => {
                             match event {

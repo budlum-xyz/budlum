@@ -12,9 +12,9 @@ use super::chain::{seal_link, LinkCodec, PartyHead};
 use super::session::{PartyKind, PartySession, SenderKey, SessionSecret};
 use super::wire::{PartyResponse, RejectReason};
 use super::{PartyError, MAX_FETCH_LINKS};
-use crate::bud::registry::Address;
-use crate::bud::seal::SEAL_SALT_LEN;
-use crate::core::hash::hash_fields_bytes;
+use crate::hash::hash_fields_bytes;
+use crate::ids::Address;
+use crate::seal::SEAL_SALT_LEN;
 
 /// The store key tag: the key a node keeps session secrets under, from its
 /// wallet's data root.
@@ -24,7 +24,7 @@ pub const PARTY_STORE_KEY_TAG: &[u8] = b"BDLM_BUD_PARTY_STORE_KEY_V1";
 const KEY_PREFIX: &[u8] = b"BUD_PARTY:";
 
 /// [`KEY_PREFIX`], for the tests that read the node's database.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub const PARTY_PREFIX: &[u8] = KEY_PREFIX;
 
 /// The default store bound, in bytes (64 GiB).
@@ -66,11 +66,11 @@ impl<T: PartyKv + ?Sized> PartyKv for Box<T> {
 }
 
 /// An in-memory key-value space for the tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Default, Clone)]
 pub struct MemoryKv(pub std::collections::BTreeMap<Vec<u8>, Vec<u8>>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl PartyKv for MemoryKv {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.0.get(key).cloned()
@@ -417,8 +417,7 @@ impl<K: PartyKv> PartyStore<K> {
             // A repeated push of a stored link is answered again.
             return match self.link(id, sender, seq) {
                 Some(stored) if stored == link => {
-                    match crate::bud::segment::commit_object(link, &crate::bud::limits::Profile::P0)
-                    {
+                    match crate::segment::commit_object(link, &crate::limits::Profile::P0) {
                         Some(commitment) => PartyResponse::Receipt { seq, commitment },
                         None => PartyResponse::Reject {
                             reason: RejectReason::BadLink,

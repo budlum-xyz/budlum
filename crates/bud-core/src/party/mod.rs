@@ -27,7 +27,7 @@ pub mod session;
 pub mod store;
 pub mod wire;
 
-use super::registry::Address;
+use crate::ids::Address;
 
 /// The fewest parties a session has.
 pub const MIN_PARTIES: usize = 2;

@@ -82,6 +82,11 @@ libp2p = { version = "0.57.1", features = [
     "gossipsub",
     "kad",
     "request-response",
+    # Party sessions between nodes nobody can dial: a relay, a punched hole,
+    # and a probe that says whether this node needs them.
+    "relay",
+    "dcutr",
+    "autonat",
 ] }
 futures = "0.3"
 tracing = "0.1"
@@ -193,6 +198,7 @@ bud-codec = { path = "crates/bud-codec" }
 bud-camera = { path = "crates/bud-camera" }
 # B.U.D. without a node; `src/bud` re-exports it.
 bud-core = { path = "crates/bud-core" }
+bud-party = { path = "crates/bud-party" }
 # The wire types the node and the mobile core both bind. The phone must
 # not link the whole node to read an address (7.9.5), so the shared definitions
 # live below both and `core::address` re-exports them.
@@ -207,6 +213,7 @@ prost-build = "0.14.3"
 # The client a page and a phone run, tested against this node's answers.
 bud-client = { path = "crates/bud-client" }
 bud-core = { path = "crates/bud-core", features = ["testing"] }
+bud-party = { path = "crates/bud-party", features = ["testing"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tempfile = "3.10"
 proptest = "1.5"

@@ -14,7 +14,7 @@
 use super::chain::PartyHead;
 use super::session::{check_parties, session_id};
 use super::{PartyError, MAX_LINK_BYTES, MAX_PARTIES_CEILING};
-use crate::bud::registry::Address;
+use crate::ids::Address;
 use std::io::{Read, Write};
 
 /// The archive's magic.

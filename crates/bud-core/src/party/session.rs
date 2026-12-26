@@ -10,10 +10,10 @@
 //! seq)`. The secret is kept with the history: there is no forward secrecy.
 
 use super::{PartyError, PeerDirectory, MAX_PARTIES_CEILING, MIN_PARTIES};
-use crate::bud::content_id::ContentKey;
-use crate::bud::registry::Address;
-use crate::core::hash::hash_fields_bytes;
-use crate::crypto::hpke::{HpkeEnvelope, HpkeKeyPair};
+use crate::content_id::ContentKey;
+use crate::hash::hash_fields_bytes;
+use crate::hpke::{HpkeEnvelope, HpkeKeyPair};
+use crate::ids::Address;
 use zeroize::Zeroizing;
 
 /// The session id tag.

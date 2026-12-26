@@ -306,6 +306,7 @@ pub enum ChainCommand {
         reply: oneshot::Sender<crate::chain::blockchain::DutyView>,
     },
     ValidatorPeerId([u8; 32], oneshot::Sender<Option<[u8; 32]>>),
+    RelayOffers(oneshot::Sender<Vec<([u8; 32], Vec<String>)>>),
     GetValidatorAddress(oneshot::Sender<Option<Address>>),
     GetAggregatorState(oneshot::Sender<crate::chain::finality::AggregatorState>),
     GetStateRoot(u64, oneshot::Sender<Option<String>>),
@@ -1679,6 +1680,21 @@ impl ChainHandle {
             .await
             .map_err(|_| "B.U.D. chain actor is unavailable")?;
         rx.await.map_err(|_| "B.U.D. chain actor reply was lost")
+    }
+
+    /// The relays the validators offer: each one's transport key and
+    /// addresses.
+    pub async fn relay_offers(&self) -> Vec<([u8; 32], Vec<String>)> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(ChainCommand::RelayOffers(reply))
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
     }
 
     /// The quantum alarm and the observed crypto facts of the native domains.
@@ -3653,6 +3669,18 @@ impl ChainActor {
                         .validator_directory
                         .get(&Address(owner));
                     let _ = reply.send(record.map(|r| r.peer_id));
+                }
+                ChainCommand::RelayOffers(reply) => {
+                    let offers = self
+                        .blockchain
+                        .state
+                        .validator_directory
+                        .relays()
+                        .filter_map(|r| {
+                            Some((r.peer_id, r.relay_offer.as_ref()?.multiaddrs.clone()))
+                        })
+                        .collect();
+                    let _ = reply.send(offers);
                 }
                 ChainCommand::GetValidatorDirectory(query, tx) => {
                     let state = &self.blockchain.state;

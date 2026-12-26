@@ -503,23 +503,25 @@ gates = [
     "a_promoted_nft_moves_from_the_record_to_the_object",
 ]
 
-# Opens when libp2p relay, dcutr and autonat are in (behind the dependency
-# gates), a Full validator offering a relay serves a bounded relay, a party
-# node dials through one, and the rehearsal stack shows two nodes whose
-# listen addresses are not reachable completing a session through a relay.
-# The relay carries the encrypted stream only and keeps no link.
 [[feature]]
 id = "party_relay"
-state = "closed"
-evidence = "party_relay_is_closed_on_testnet"
+state = "open"
+evidence = "party_relay_is_open_on_testnet"
+gates = [
+    "two_unreachable_nodes_complete_a_session_through_a_relay",
+    "a_party_is_looked_for_where_it_waits",
+    "a_relay_gives_no_more_than_it_offered",
+]
 
-# Opens when the mobile core has a peer-to-peer connection and a store, and
-# `mobile/ffi` exposes open, send, call_push, call_next and close; and two
-# phone emulators complete a voice message through a relay.
 [[feature]]
 id = "party_mobile"
-state = "closed"
-evidence = "party_mobile_is_closed_on_testnet"
+state = "open"
+evidence = "party_mobile_is_open_on_testnet"
+gates = [
+    "two_phone_emulators_complete_a_voice_message",
+    "a_phone_that_restarts_finds_what_it_put",
+    "a_stopped_phone_answers_that_it_is_stopped",
+]
 
 [[feature]]
 id = "storage_mirror"

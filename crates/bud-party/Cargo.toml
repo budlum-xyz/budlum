@@ -1,0 +1,56 @@
+[package]
+name = "bud-party"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "Party custody on the network: the service a node and a phone both run, its protocol, and the relays two of them meet at"
+publish = false
+
+[dependencies]
+bud-core = { path = "../bud-core", default-features = false }
+futures = "0.3"
+hex = "0.4"
+libp2p = { version = "0.57.1", default-features = false, features = [
+    "dcutr",
+    "ed25519",
+    "identify",
+    "macros",
+    "noise",
+    "ping",
+    "quic",
+    "relay",
+    "request-response",
+    "tcp",
+    "tls",
+    "tokio",
+    "yamux",
+] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[features]
+# Items only tests reach, for the tests of the node that stand on them.
+testing = ["bud-core/testing"]
+
+[dev-dependencies]
+tempfile = "3.10"
+
+[lints.rust]
+unsafe_code = "forbid"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_import_braces = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+overflow-checks = true
+
+[profile.dev.package."*"]
+opt-level = 3

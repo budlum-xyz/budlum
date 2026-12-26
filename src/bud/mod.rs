@@ -54,7 +54,7 @@ macro_rules! test_visible {
 pub use bud_core::{
     armor, bof1, class_table, collection, composite, compression_context, content_id, content_ref,
     custody, embed, film, film_process, fountain, frame, grants, keys, limits, meter, outer,
-    params, pipeline, placement, public_read, qr, reference, repair, segment, single_frame,
+    params, party, pipeline, placement, public_read, qr, reference, repair, segment, single_frame,
     source_life, stream, table, text, two_path, varint, video, volume, wallet_data,
 };
 
@@ -75,7 +75,6 @@ pub mod lineage;
 pub mod live;
 pub mod live_broadcast;
 pub mod maintenance;
-pub mod party;
 pub mod private_dedup;
 pub mod registry;
 pub mod replace;

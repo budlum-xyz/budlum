@@ -12,13 +12,13 @@
 
 use super::session::SenderKey;
 use super::{PartyError, MAX_LINK_BYTES};
-use crate::bud::bof1::{Flags, Object};
-use crate::bud::limits::Profile;
-use crate::bud::meter::Meter;
-use crate::bud::registry::Address;
-use crate::bud::seal::{open_sealed_object, seal_object, seal_object_raw, SEAL_SALT_LEN};
-use crate::bud::segment::commit_object;
-use crate::core::hash::hash_fields_bytes;
+use crate::bof1::{Flags, Object};
+use crate::hash::hash_fields_bytes;
+use crate::ids::Address;
+use crate::limits::Profile;
+use crate::meter::Meter;
+use crate::seal::{open_sealed_object, seal_object, seal_object_raw, SEAL_SALT_LEN};
+use crate::segment::commit_object;
 
 /// The chain origin tag.
 const PARTY_CHAIN_TAG: &[u8] = b"BDLM_BUD_PARTY_CHAIN_V1";

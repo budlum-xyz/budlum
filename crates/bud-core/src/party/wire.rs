@@ -10,7 +10,7 @@
 use super::chain::PartyHead;
 use super::session::PartyKind;
 use super::{PartyError, MAX_FETCH_LINKS, MAX_LINK_BYTES, MAX_PARTIES_CEILING};
-use crate::bud::registry::Address;
+use crate::ids::Address;
 
 /// The protocol id.
 pub const PARTY_PROTOCOL: &str = "/budlum/bud/party/1";

@@ -1775,6 +1775,13 @@ async fn async_main() {
             std::process::exit(1);
         }
     }
+    node.use_relays(config.relay);
+    if let Some(kbps) = config.relay_offer_kbps {
+        if let Err(e) = node.offer_relay(&config.relay_offer_addrs, kbps) {
+            eprintln!("Error: [p2p] {e}");
+            std::process::exit(1);
+        }
+    }
     // Party custody: a validator keeps the sessions it is a party to, in
     // its own database, and no byte of anyone else's.
     if let Err(e) = config.party.validate() {

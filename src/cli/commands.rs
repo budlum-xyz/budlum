@@ -354,6 +354,15 @@ pub struct NodeConfig {
     /// `allowed_private_cidrs` (defaults to `true` for shielded validators).
     #[arg(long)]
     pub strict_private_network: Option<bool>,
+    /// `[p2p] relay`.
+    #[arg(skip)]
+    pub relay: crate::network::node::RelayUse,
+    /// `[p2p] relay_offer_kbps`.
+    #[arg(skip)]
+    pub relay_offer_kbps: Option<u64>,
+    /// `[p2p] relay_offer_addrs`.
+    #[arg(skip)]
+    pub relay_offer_addrs: Vec<String>,
 
     #[arg(long)]
     pub rpc_public_listener: Option<String>,
@@ -535,6 +544,9 @@ impl Default for NodeConfig {
             allowed_private_cidrs: Vec::new(),
             disable_peer_discovery: None,
             strict_private_network: None,
+            relay: crate::network::node::RelayUse::default(),
+            relay_offer_kbps: None,
+            relay_offer_addrs: Vec::new(),
             rpc_public_listener: None,
             rpc_operator_listener: None,
             rpc_trusted_proxies: Vec::new(),
@@ -707,6 +719,14 @@ pub struct P2pSection {
     pub allowed_private_cidrs: Option<Vec<String>>,
     pub disable_peer_discovery: Option<bool>,
     pub strict_private_network: Option<bool>,
+    /// When party sessions are reached through relays: `auto`, `always` or
+    /// `never`.
+    pub relay: Option<crate::network::node::RelayUse>,
+    /// The relay this node offers, in kilobits a second; its registration
+    /// names the same.
+    pub relay_offer_kbps: Option<u64>,
+    /// The public addresses of that relay.
+    pub relay_offer_addrs: Option<Vec<String>>,
 }
 
 #[derive(Debug, serde::Deserialize, Default, Clone)]
@@ -1010,6 +1030,9 @@ impl NodeConfig {
             if self.strict_private_network.is_none() {
                 self.strict_private_network = p2p.strict_private_network;
             }
+            self.relay = p2p.relay.unwrap_or_default();
+            self.relay_offer_kbps = p2p.relay_offer_kbps;
+            self.relay_offer_addrs = p2p.relay_offer_addrs.unwrap_or_default();
             if self.bootstrap.is_none() {
                 self.bootstrap = self.bootnodes.first().cloned();
             }

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::io;
 
 use futures::prelude::*;
-use libp2p::{identity, request_response, PeerId, StreamProtocol};
+use libp2p::{identity, request_response, StreamProtocol};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::bud::registry::{Address, ObjectKey, ObjectRoots};
@@ -14,6 +14,9 @@ use crate::bud::symbol_protocol::{
     SymbolRangeRequest, SymbolRangeResponse, VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST,
 };
 use crate::core::hash::hash_fields_bytes;
+pub use bud_party::codec::{read_bounded_bytes, BudPartyCodec};
+pub use bud_party::ed25519_key_to_peer_id;
+
 use crate::network::bounded_bincode::decode_bounded_bincode;
 
 /// Maximum serialized byte size of one `/budlum/bud/symbols/2` request.
@@ -88,12 +91,6 @@ pub fn custody_receipt_digest(
     ])
 }
 
-/// Convert a validator's 32-byte Ed25519 transport public key (`ValidatorRecord::peer_id`)
-/// into its libp2p [`PeerId`].
-///
-/// # Errors
-///
-/// Returns an error if `key` is zero or not a valid Ed25519 public key.
 /// The 32-byte Ed25519 public key of a node identity: what a validator's
 /// directory record names as its peer ([`ed25519_key_to_peer_id`] turns it
 /// back into the node's `PeerId`). `None` for a key of another type.
@@ -104,15 +101,6 @@ pub fn identity_peer_key(keypair: &identity::Keypair) -> Option<[u8; 32]> {
         .try_into_ed25519()
         .ok()
         .map(|key| key.to_bytes())
-}
-
-pub fn ed25519_key_to_peer_id(key: &[u8; 32]) -> Result<PeerId, String> {
-    if *key == [0u8; 32] {
-        return Err(String::from("validator peer_id is zero"));
-    }
-    let pk = identity::ed25519::PublicKey::try_from_bytes(key)
-        .map_err(|e| format!("invalid validator Ed25519 peer key: {e}"))?;
-    Ok(PeerId::from(identity::PublicKey::from(pk)))
 }
 
 /// Verify a `/budlum/bud/symbols/2` response against the original request and
@@ -201,23 +189,6 @@ pub fn verify_bud_custody_response(
             "remote holder rejected B.U.D. custody push: {reason}"
         )),
     }
-}
-
-async fn read_bounded_bytes<T>(io: &mut T, limit: usize) -> io::Result<Vec<u8>>
-where
-    T: AsyncRead + Unpin + Send,
-{
-    let mut buf = Vec::new();
-    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    let mut limited = io.take(cap);
-    limited.read_to_end(&mut buf).await?;
-    if buf.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("B.U.D. frame exceeds {limit} bytes"),
-        ));
-    }
-    Ok(buf)
 }
 
 fn decode_bounded_frame<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> io::Result<T> {
@@ -386,75 +357,6 @@ impl request_response::Codec for BudCustodyCodec {
     {
         let bytes = encode_bounded_frame(&resp, MAX_BUD_CUSTODY_RESPONSE_BYTES)?;
         io.write_all(&bytes).await?;
-        io.close().await?;
-        Ok(())
-    }
-}
-
-/// `/budlum/bud/party/1`: party requests and answers in their canonical
-/// encoding, each bounded before it is read.
-#[derive(Debug, Clone, Default)]
-pub struct BudPartyCodec;
-
-fn party_wire(e: crate::bud::party::PartyError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-}
-
-impl request_response::Codec for BudPartyCodec {
-    type Protocol = StreamProtocol;
-    type Request = crate::bud::party::wire::PartyRequest;
-    type Response = crate::bud::party::wire::PartyResponse;
-
-    async fn read_request<T>(
-        &mut self,
-        _protocol: &Self::Protocol,
-        io: &mut T,
-    ) -> io::Result<Self::Request>
-    where
-        T: AsyncRead + Unpin + Send,
-    {
-        let bytes =
-            read_bounded_bytes(io, crate::bud::party::wire::MAX_PARTY_REQUEST_BYTES).await?;
-        crate::bud::party::wire::PartyRequest::decode(&bytes).map_err(party_wire)
-    }
-
-    async fn read_response<T>(
-        &mut self,
-        _protocol: &Self::Protocol,
-        io: &mut T,
-    ) -> io::Result<Self::Response>
-    where
-        T: AsyncRead + Unpin + Send,
-    {
-        let bytes =
-            read_bounded_bytes(io, crate::bud::party::wire::MAX_PARTY_RESPONSE_BYTES).await?;
-        crate::bud::party::wire::PartyResponse::decode(&bytes).map_err(party_wire)
-    }
-
-    async fn write_request<T>(
-        &mut self,
-        _protocol: &Self::Protocol,
-        io: &mut T,
-        req: Self::Request,
-    ) -> io::Result<()>
-    where
-        T: AsyncWrite + Unpin + Send,
-    {
-        io.write_all(&req.encode()).await?;
-        io.close().await?;
-        Ok(())
-    }
-
-    async fn write_response<T>(
-        &mut self,
-        _protocol: &Self::Protocol,
-        io: &mut T,
-        resp: Self::Response,
-    ) -> io::Result<()>
-    where
-        T: AsyncWrite + Unpin + Send,
-    {
-        io.write_all(&resp.encode()).await?;
         io.close().await?;
         Ok(())
     }
