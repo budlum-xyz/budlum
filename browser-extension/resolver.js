@@ -81,7 +81,7 @@ async function verifySiteBundle(wasm, book, endpoints, name, height, siteUrl) {
       line: "The gateway names app bundle " + (served || "(none)") + ", the chain binds " + verified.digest
     };
   }
-  return { ok: true, line: "App bundle " + verified.digest + " verified and served by the gateway", bundle: verified };
+  return { ok: true, line: "App bundle " + verified.digest + " verified; the gateway says it serves the same one", bundle: verified };
 }
 
 async function loadWalletCoreWasm() {

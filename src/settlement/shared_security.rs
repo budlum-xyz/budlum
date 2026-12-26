@@ -639,18 +639,17 @@ fn observe(
             "shared-security consensus BLS key is permanently slashed on this external chain",
         ));
     }
+    // An expired row carries no weight, so it holds no key either: its operator
+    // may never come back to say that it left.
+    let registry = &state.settlement.shared_security;
     if allocation.allocated_units > 0
-        && state
-            .settlement
-            .shared_security
-            .validators
-            .values()
-            .any(|row| {
-                row.budlum_validator != allocation.budlum_validator
-                    && row.status == RestakeStatus::Active
-                    && row.bls_public_key == allocation.bls_public_key
-                    && (row.source != source || row.eth_operator != allocation.eth_operator)
-            })
+        && registry.validators.iter().any(|(validator, row)| {
+            row.budlum_validator != allocation.budlum_validator
+                && row.status == RestakeStatus::Active
+                && registry.row_stands(validator, row, state.epoch_index)
+                && row.bls_public_key == allocation.bls_public_key
+                && (row.source != source || row.eth_operator != allocation.eth_operator)
+        })
     {
         return Err(refused(
             "shared-security consensus BLS key is already bound to another active operator or source",
@@ -1267,6 +1266,8 @@ mod tests {
     use super::*;
     use crate::core::account::Validator;
     use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams};
+
+    mod history;
 
     const DOMAIN: u32 = 1;
     const FEE: u64 = 5;
