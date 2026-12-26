@@ -4230,6 +4230,13 @@ impl BudRegistry {
             return Err(RegistryError::Grant(GrantBudError::DuplicateOrRevokedTag));
         }
         row.validate_for_issue(epoch)?;
+        // Before these rows a time-lock bit was kept and never enforced: a
+        // chain that has it on record reads it as it did.
+        if self.params.sealed_moves_at(epoch) {
+            row.check_time_lock(epoch)?;
+        } else if row.opens_at_epoch != 0 {
+            return Err(RegistryError::Grant(GrantBudError::ReservedNotZero));
+        }
         let capsule = super::grants::check_capsule(row, capsule)?;
         if capsule.is_board() {
             // A board capsule names exactly the members the rule selects for
@@ -4331,6 +4338,9 @@ impl BudRegistry {
             .ok_or(RegistryError::Grant(GrantBudError::UnknownGrant))?;
         if !row.policy.contains(GrantPolicy::BOARD) || !self.board_grants.contains_key(grant_tag) {
             return Err(RegistryError::Grant(GrantBudError::PolicyNeedsBoard));
+        }
+        if u64::from(row.opens_at_epoch) > epoch {
+            return Err(RegistryError::Grant(GrantBudError::NotOpenYet));
         }
         // A sold capsule opens for the buyer who paid for it, and no one
         // else: the purchase, not the request, decides.
@@ -7802,6 +7812,7 @@ mod tests {
             capsule: &capsule,
             policy: GrantPolicy::DIRECT,
             expires_at_epoch,
+            opens_at_epoch: 0,
         };
         let (row, bytes) = build_grant(nft, nonce, &terms, epoch).unwrap();
         (row, bytes, secret)
@@ -8948,6 +8959,7 @@ mod tests {
                 .with(GrantPolicy::SALE)
                 .with(GrantPolicy::ONCE),
             expires_at_epoch: 50,
+            opens_at_epoch: 0,
         };
         let (row, bytes) = build_grant(&nft, &nonce, &terms, 1).unwrap();
         r.issue_view_grant(&nft, &nonce, &addr(1), (row, &bytes), 1)
@@ -9037,6 +9049,87 @@ mod tests {
     }
 
     #[test]
+    fn an_inheritance_opens_only_after_the_silence() {
+        use super::super::content_id::ContentKey;
+        use super::super::grants::{build_grant, compute_grant_tag, GrantBudError, GrantTerms};
+        use super::super::key_release::{
+            may_release, open_released, reseal_share, seal_board_capsule,
+        };
+
+        let mut r = BudRegistry::with_full_custodians(4);
+        r.set_params(BudParams::NEW_CHAIN);
+        let up = upload(b"what the heirs read");
+        let key = up.record.commitment;
+        placed(&mut r, addr(1), up.record, 0, 100).unwrap();
+        let nft = [0x32; 32];
+        r.bind_nft(nft, addr(1), Some(addr(1)), &key).unwrap();
+        let pairs = seat_board(&mut r);
+        let mut n = 1u8;
+        let mut fill = |buf: &mut [u8]| {
+            for b in buf {
+                n = n.wrapping_mul(37).wrapping_add(5);
+                *b = n;
+            }
+        };
+        let will = ContentKey([0x77; 32]);
+        let policy = GrantPolicy::BOARD.with(GrantPolicy::TIMELOCK);
+        let mut write = |r: &mut BudRegistry, nonce: [u8; 32], (epoch, opens): (u64, u32)| {
+            let tag = compute_grant_tag(&nft, &nonce);
+            let members: Vec<(Address, Vec<u8>)> = r
+                .board_selection(&tag)
+                .unwrap()
+                .into_iter()
+                .map(|m| (m, r.board_key(&m).unwrap().kem_public.clone()))
+                .collect();
+            let capsule = seal_board_capsule(&members, &tag, (&key, &will), &mut fill).unwrap();
+            let terms = GrantTerms {
+                revoke_secret: &[0x46; 32],
+                capsule: &capsule,
+                policy,
+                expires_at_epoch: 90,
+                opens_at_epoch: opens,
+            };
+            let (row, bytes) = build_grant(&nft, &nonce, &terms, epoch).unwrap();
+            r.issue_view_grant(&nft, &nonce, &addr(1), (row, &bytes), epoch)
+                .unwrap();
+            (tag, capsule)
+        };
+        // Each month the device writes a new one and takes the old one back.
+        let (old, _) = write(&mut r, [1; 32], (1, 20));
+        let (tag, capsule) = write(&mut r, [2; 32], (11, 30));
+        r.revoke_view_grant(&old, &[0x46; 32]).unwrap();
+        let heir = crate::crypto::hpke::HpkeKeyPair::from_seed(&[0x5E; 32]).unwrap();
+        let asked = |r: &BudRegistry, tag: &[u8; 32], epoch: u64| {
+            may_release(r, tag, Some(heir.public_key()), (epoch, 0))
+        };
+        assert!(asked(&r, &old, 25).is_err(), "the device was heard since");
+        assert!(asked(&r, &tag, 29).is_err());
+        assert_eq!(
+            r.consume_grant(addr(9), &tag, heir.public_key().to_vec(), (0, 1, 29)),
+            Err(RegistryError::Grant(GrantBudError::NotOpenYet))
+        );
+        // The device is silent: at epoch 30 the board opens it to the heirs.
+        let (_, to) = asked(&r, &tag, 30).unwrap();
+        let released: Vec<(Address, Vec<u8>)> = r
+            .board_selection(&tag)
+            .unwrap()
+            .into_iter()
+            .take(5)
+            .map(|m| {
+                (
+                    m,
+                    reseal_share(&capsule, (&m, &pairs[&m]), &tag, &to).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            open_released(&capsule, &heir, &tag, &released).unwrap(),
+            (key, will.clone())
+        );
+        assert!(asked(&r, &tag, 90).is_err(), "it has ended");
+    }
+
+    #[test]
     fn a_once_grant_is_released_by_the_board_once_and_pays_who_answered() {
         use super::super::content_id::ContentKey;
         use super::super::grants::{build_grant, compute_grant_tag, GrantBudError, GrantTerms};
@@ -9088,6 +9181,7 @@ mod tests {
             capsule: &capsule,
             policy,
             expires_at_epoch: 50,
+            opens_at_epoch: 0,
         };
         let (row, bytes) = build_grant(&nft, &nonce, &terms, 1).unwrap();
 

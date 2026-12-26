@@ -8,6 +8,7 @@
 //! sealed NFT on and [`report`] shows one file and no other.
 
 pub mod circle;
+pub mod inheritance;
 pub mod keep;
 pub mod link;
 pub mod memory;

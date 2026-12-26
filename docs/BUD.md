@@ -467,7 +467,7 @@ the grantee:
 | `capsule` | 32 | the capsule's B.U.D. object commitment (P0) |
 | `expires_at_epoch` | 8 | the epoch the grant stops at |
 | `policy` | 4 | `ONCE`, `BOARD`, `SALE`, `TIMELOCK` bits |
-| reserved | 4 | zero |
+| `opens_at_epoch` | 4 | with `TIMELOCK` the epoch the board opens it at; zero for every other |
 
 - The **capsule** is a small B.U.D. object (`Capsule`, magic `BGC1`). In the
   direct modes it is the `(object commitment, content key)` package sealed to
@@ -485,8 +485,9 @@ the grantee:
   the earlier design carried a large one-time authorization key and a 1,206-byte
   key package, costing about 3.2 KB.
 - `ONCE` and `TIMELOCK` need `BOARD`: only the board can release a capsule
-  while its owner is away. Unknown policy bits and a non-zero reserved word
-  are refused.
+  while its owner is away. Unknown policy bits, an opening epoch without
+  `TIMELOCK`, and a time lock that is over at issue or outlives its grant are
+  refused; `ConsumeGrant` before the opening epoch is refused too.
 - `bud_storageGetGrant` returns a row's status (`active`, `expired`,
   `revoked`), its capsule commitment, policy and expiry. A grantee checks the
   capsule it was handed against the commitment before opening it. Grants are
@@ -527,6 +528,8 @@ reaches it.
 | selection | per capsule, 7 members ranked by `H(tag, HCLE epoch seed, grant tag, member)`; each lane holds 3 or 4 seats, so with threshold 5 neither lane alone rebuilds the mask |
 | capsule | a fresh 32-byte mask is split with Shamir over GF(2^8) (`key_release/shamir.rs`), each share sealed to its member, and the key package wrapped under `KDF(mask, grant tag)`; `IssueViewGrant` refuses a capsule that names other members or another threshold, or lives longer than 90 days |
 | claim | `ConsumeGrant` carries an ephemeral receive key and the release fee; a board grant is consumed once, so a `ONCE` row's second claim is refused. The executor stamps the including block's height |
+| release | a member answers `bud_boardRelease` through a relay: given the capsule, it opens its share and seals it again to the key in the final claim, then reports with `ReportRelease`; the chain has the row, the member never sees the content |
+| time lock | from `opens_at_epoch` on, members release a `TIMELOCK` capsule to whoever asks, with no claim and no fee: the key it holds opens a will that only the heirs' circle has, so nobody can take it before them |
 | release | a member opens its share and seals it again to the ephemeral key only once a final checkpoint covers that height (`release_share`); five shares rebuild the mask and the key (`open_released`) |
 | fee | escrowed in an account of its own per grant (`escrow_account`), paid in equal parts to the first five members that send `ReportRelease`; after the grant ends the payer takes back the rest. There is no pool |
 

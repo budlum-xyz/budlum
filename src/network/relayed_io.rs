@@ -8,7 +8,10 @@
 //! A relay sees who asks and a sealed scene; the node that answers sees the
 //! question and the relay. Neither writes a sealed object's name to its log.
 
+use crate::bud::grants::check_capsule;
+use crate::bud::key_release::{may_release, reseal_share};
 use crate::bud::mailbox::is_envelope;
+use crate::bud::registry::BudRegistry;
 use crate::bud::relayed::{hear, ANSWER_SIZES, ASK_SIZES, LONGEST_ANSWER, LONGEST_ASK};
 use crate::chain::chain_actor::ChainHandle;
 use crate::crypto::hpke::HpkeKeyPair;
@@ -21,6 +24,7 @@ use futures::future::BoxFuture;
 use futures::prelude::*;
 use libp2p::{request_response, PeerId, StreamProtocol};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -191,6 +195,7 @@ const AT_ONCE: usize = 64;
 struct Serving {
     address: [u8; 32],
     keys: HpkeKeyPair,
+    chain: Option<ChainHandle>,
 }
 
 /// The desk at which a node serves people.
@@ -205,6 +210,8 @@ pub struct PeopleDesk {
     /// The lane and the meters of a node that offers a relay.
     lane: tokio::sync::Mutex<Option<SharedLane>>,
     carry: Mutex<Option<CarryBook>>,
+    /// Paid requests this member released its share for, until it reported.
+    released: Mutex<BTreeSet<[u8; 32]>>,
     /// The rooms of the calls it copies for.
     pub calls: CallDesk,
 }
@@ -241,19 +248,31 @@ impl PeopleDesk {
             mail: Mutex::new(None),
             lane: tokio::sync::Mutex::new(None),
             carry: Mutex::new(None),
+            released: Mutex::new(BTreeSet::new()),
             calls: CallDesk::default(),
         }
     }
 
     /// Serves with the receive key of the validator `address` from now on,
-    /// and keeps envelopes under `mail`.
+    /// keeps envelopes under `mail` and releases board shares by what `chain`
+    /// says.
     ///
     /// # Errors
     ///
     /// The mail directory cannot be used.
-    pub fn serve(&self, address: [u8; 32], keys: HpkeKeyPair, mail: &Path) -> io::Result<()> {
+    pub fn serve(
+        &self,
+        address: [u8; 32],
+        keys: HpkeKeyPair,
+        mail: &Path,
+        chain: Option<ChainHandle>,
+    ) -> io::Result<()> {
         *held(&self.mail) = Some(Mailbox::open(mail, now_secs())?);
-        let _ = self.serving.set(Serving { address, keys });
+        let _ = self.serving.set(Serving {
+            address,
+            keys,
+            chain,
+        });
         Ok(())
     }
 
@@ -356,10 +375,67 @@ impl PeopleDesk {
         let params = std::mem::take(&mut heard.params);
         let answer = if heard.method == "bud_mailboxWait" {
             self.waiting(&params)
+        } else if heard.method == "bud_boardRelease" {
+            self.release(serving, &params).await
         } else {
             answerer(heard.method.clone(), params).await
         };
         heard.answer(answer).map_err(|e| e.to_string())
+    }
+
+    /// `bud_boardRelease`: this member's share of a capsule, sealed again to
+    /// the one who asked for the grant on the chain, or, of a time-locked
+    /// grant whose hour has come, to `ephemeral`.
+    async fn release(&self, serving: &Serving, params: &Value) -> Result<Value, String> {
+        let tag = crate::rpc::server::hex32(params, "tag")?;
+        let bytes = |name: &str| {
+            params
+                .get(name)
+                .and_then(Value::as_str)
+                .map(hex::decode)
+                .transpose()
+                .map_err(|_| format!("bad `{name}`"))
+        };
+        let capsule = bytes("capsule")?.ok_or("missing `capsule`")?;
+        let ephemeral = bytes("ephemeral")?;
+        let chain = serving.chain.as_ref().ok_or("this node sits on no board")?;
+        let (row, to, paid) = chain
+            .chain_read(move |chain| {
+                let registry = &chain.state.bud;
+                let now = (
+                    chain.state.epoch_index,
+                    chain.state.settlement.ldf.final_height,
+                );
+                may_release(registry, &tag, ephemeral.as_deref(), now)
+                    .map(|(row, to)| (row, to, registry.consumption(&tag).is_some()))
+            })
+            .await
+            .ok_or("the chain does not answer")??;
+        let capsule = check_capsule(&row, &capsule).map_err(|e| format!("{e:?}"))?;
+        let share = reseal_share(&capsule, (&serving.address, &serving.keys), &tag, &to)
+            .map_err(|e| e.to_string())?;
+        if paid {
+            held(&self.released).insert(tag);
+        }
+        Ok(serde_json::json!({
+            "member": hex::encode(serving.address),
+            "share": hex::encode(share),
+        }))
+    }
+
+    /// The reports this member owes the chain for shares it gave out.
+    #[must_use]
+    pub fn to_report(&self, registry: &BudRegistry) -> Vec<[u8; 32]> {
+        let Some(serving) = self.serving.get() else {
+            return Vec::new();
+        };
+        let mut released = held(&self.released);
+        released.retain(|tag| {
+            registry
+                .consumption(tag)
+                .is_some_and(|c| !c.reported.contains(&serving.address))
+        });
+        released.iter().copied().collect()
     }
 
     /// `bud_mailboxWait`: the envelopes at a tag after a name.
@@ -456,7 +532,7 @@ mod tests {
             .answer(&peer, RelayedRequest::Ask(sealed.clone()))
             .await;
         assert!(matches!(early, RelayedResponse::Refused(_)));
-        desk.serve([1; 32], keys, dir.path()).unwrap();
+        desk.serve([1; 32], keys, dir.path(), None).unwrap();
         desk.answer_with(Arc::new(|method, params| {
             Box::pin(async move { Ok(json!([method, params])) })
         }));

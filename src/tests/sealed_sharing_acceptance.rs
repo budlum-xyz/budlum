@@ -274,6 +274,7 @@ fn after_a_reseal_under_a_new_key_the_old_grant_holder_opens_nothing_new() {
         capsule: &capsule,
         policy: GrantPolicy::DIRECT,
         expires_at_epoch: 50,
+        opens_at_epoch: 0,
     };
     let (row, bytes) = build_grant(&nft, &nonce, &terms, 1).unwrap();
     r.issue_view_grant(&nft, &nonce, &ALICE, (row, &bytes), 1)

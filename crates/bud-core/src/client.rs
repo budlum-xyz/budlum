@@ -791,6 +791,7 @@ pub fn grant_row(
         capsule: &capsule,
         policy: req.policy,
         expires_at_epoch: req.expires_at_epoch,
+        opens_at_epoch: 0,
     };
     build_grant(&req.nft, &req.grant_nonce, &terms, current_epoch).map_err(ClientError::Grant)
 }

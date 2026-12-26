@@ -595,6 +595,17 @@ pub async fn run(
                 .tasks
                 .splice(0..0, signed.await.unwrap_or_default());
         }
+        if fresh {
+            let people = client.people().clone();
+            let owed = chain
+                .bud_read(move |registry| people.to_report(registry))
+                .await
+                .unwrap_or_default();
+            view.plan.tasks.extend(owed.into_iter().map(|grant_tag| {
+                let tx = crate::bud::tx::BudTx::ReportRelease { grant_tag };
+                crate::bud::duty::DutyTask::Board(Box::new(tx))
+            }));
+        }
         // The lane of a relay is bought like any ticket: from the open
         // account, among the duties so that no nonce is used twice.
         let mut buys = if fresh {
@@ -636,8 +647,8 @@ pub async fn run(
         for (at, duty) in (nonce..).zip(&txs) {
             let mut signed = view.transaction(node, duty, at);
             let purchase = matches!(duty.tx, crate::bud::tx::BudTx::BuyTickets { .. });
-            if purchase {
-                // It is no duty, so it pays the pool's floor.
+            if !crate::mempool::duty_lane::is_duty(&signed) {
+                // What is no duty pays the pool's floor.
                 signed.fee = signed.fee.max(1);
             }
             if let Err(e) = key.sign(&mut signed) {
@@ -696,7 +707,7 @@ async fn serve_people(
     if let Some(board) = board {
         let served = board.receive_keys().and_then(|keys| {
             people
-                .serve(node, keys, &beside("mail"))
+                .serve(node, keys, &beside("mail"), Some(chain.clone()))
                 .map_err(|e| e.to_string())
         });
         if let Err(e) = served {

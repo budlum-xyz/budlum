@@ -60,6 +60,7 @@ pub const METHODS: &[&str] = &[
     "bud_ticketSeason",
     "bud_sealedMove",
     "bud_mailboxWait",
+    "bud_boardRelease",
 ];
 
 /// Why a sealed question or answer was refused.

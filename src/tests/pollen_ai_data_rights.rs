@@ -118,6 +118,7 @@ fn live_bud_row(state: &mut AccountState, owner: Address, content: &ContentId) -
         capsule: &capsule,
         policy: GrantPolicy::DIRECT,
         expires_at_epoch: 1_000,
+        opens_at_epoch: 0,
     };
     let (row, bytes) = build_grant(&nft, &nonce, &terms, 0).expect("grant row");
     state

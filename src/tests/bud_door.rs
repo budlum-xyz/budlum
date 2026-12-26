@@ -476,6 +476,7 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
             capsule: &capsule,
             policy: GrantPolicy::DIRECT,
             expires_at_epoch: 15,
+            opens_at_epoch: 0,
         },
         0,
     )
@@ -676,6 +677,7 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
             capsule: &capsule,
             policy: GrantPolicy::DIRECT,
             expires_at_epoch: 20,
+            opens_at_epoch: 0,
         },
         0,
     )

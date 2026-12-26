@@ -2704,6 +2704,7 @@ mod rpc_tests {
             capsule: &capsule,
             policy: GrantPolicy::DIRECT,
             expires_at_epoch: 25,
+            opens_at_epoch: 0,
         };
         let (grant_row, capsule_bytes) = build_grant(&bud_nft, &grant_nonce, &terms, 10).unwrap();
         bc.state

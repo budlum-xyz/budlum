@@ -1080,3 +1080,69 @@ fn a_receiver_walks_the_whole_way_before_it_takes_an_nft() {
         Err(HandoverError::NotYou)
     );
 }
+
+// --------------------------------------------------------- inheritance
+
+#[test]
+fn a_will_opens_with_five_of_seven_and_restores_what_was_left() {
+    use bud_circle::inheritance::{wills, write, Clock, Will, WillError, WILL_KIND};
+    use bud_core::board::reseal_share;
+    use bud_core::grants::Capsule;
+    use bud_core::hpke::HpkeKeyPair;
+
+    let mut net = network();
+    let mut home = founded(&net, true);
+    let mut heirs = founded(&net, false);
+    let mut heir = joined(&mut net, &mut heirs, false);
+    let deed = put(&mut net, &mut home, "deed", b"the house is yours");
+    let members: Vec<([u8; 32], HpkeKeyPair)> = (1..=7u8)
+        .map(|n| ([n; 32], HpkeKeyPair::from_seed(&[n; 32]).unwrap()))
+        .collect();
+    let named: Vec<([u8; 32], Vec<u8>)> = members
+        .iter()
+        .map(|(m, k)| (*m, k.public_key().to_vec()))
+        .collect();
+    let clock = Clock {
+        epoch: 1_000,
+        per_day: 576,
+    };
+    let circles = home.epoch_keys();
+    let new = |days| write(&circles, (&[3; 32], &[4; 32]), &named, days, clock);
+    assert_eq!(new(10).err(), Some(WillError::Silence));
+    assert_eq!(new(80).err(), Some(WillError::Silence));
+    let (will, grant) = new(60).unwrap();
+    assert_eq!(u64::from(grant.row.opens_at_epoch), 1_000 + 60 * 576);
+    assert!(grant.row.expires_at_epoch <= 1_000 + 90 * 576);
+    let id = net
+        .with(&M, |kit| {
+            let new = New {
+                name: "will".into(),
+                kind: WILL_KIND.into(),
+                time: 0,
+                over: Vec::new(),
+            };
+            heirs.add(kit, new, serde_json::to_vec(&will).unwrap())
+        })
+        .unwrap();
+    net.with(&M, |kit| heirs.flush(kit)).unwrap();
+    sync(&mut net, &mut heir);
+    assert_eq!(wills(&heir), [id]);
+    let read = read(&mut net, &mut heir, &id).unwrap();
+    let will: Will = serde_json::from_slice(&read).unwrap();
+    // The board releases to the heir's key once the silence is over.
+    let mine = HpkeKeyPair::from_seed(&[9; 32]).unwrap();
+    let capsule = Capsule::from_bytes(&hex::decode(will.capsule()).unwrap()).unwrap();
+    let shares: Vec<([u8; 32], Vec<u8>)> = members
+        .iter()
+        .map(|(m, k)| {
+            let share = reseal_share(&capsule, (m, k), &will.tag, mine.public_key());
+            (*m, share.unwrap())
+        })
+        .collect();
+    assert!(will.open(&mine, &shares[..4]).is_err());
+    let left = will.open(&mine, &shares[1..6]).unwrap();
+    let mut again = Circle::recovered(left[home.id()].clone(), net.now).unwrap();
+    sync(&mut net, &mut again);
+    let deed = net.with(&M, |kit| again.read(kit, &deed)).unwrap();
+    assert_eq!(deed, b"the house is yours");
+}

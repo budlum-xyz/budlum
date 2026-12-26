@@ -2363,7 +2363,7 @@ mod tests {
             capsule: [3; 32],
             expires_at_epoch: 0x0102_0304_0506_0708,
             policy: crate::bud::grants::GrantPolicy(0x0A0B_0C0D),
-            reserved: 0x1122_3344,
+            opens_at_epoch: 0x1122_3344,
         };
         let mut out = Vec::new();
         encode_grant_row(&row, &mut out);
@@ -2776,14 +2776,14 @@ fn encode_grant_row(row: &crate::bud::grants::GrantRow, out: &mut Vec<u8>) {
         capsule: _,
         expires_at_epoch: _,
         policy: _,
-        reserved: _,
+        opens_at_epoch: _,
     } = row;
     put_fixed(out, &row.grant_tag);
     put_fixed(out, &row.revoke_lock);
     put_fixed(out, &row.capsule);
     put_fixed(out, &row.expires_at_epoch.to_le_bytes());
     put_fixed(out, &row.policy.0.to_le_bytes());
-    put_fixed(out, &row.reserved.to_le_bytes());
+    put_fixed(out, &row.opens_at_epoch.to_le_bytes());
 }
 
 fn put_u8(out: &mut Vec<u8>, value: u8) {

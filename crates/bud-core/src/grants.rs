@@ -13,7 +13,7 @@
 //! | `capsule` | 32 | the capsule's B.U.D. object commitment |
 //! | `expires_at_epoch` | 8 | the epoch the grant stops at |
 //! | `policy` | 4 | [`GrantPolicy`] bits: `ONCE`, `BOARD`, `SALE`, `TIMELOCK` |
-//! | reserved | 4 | zero |
+//! | `opens_at_epoch` | 4 | with `TIMELOCK` the epoch the board opens it at, else zero |
 //!
 //! Revoking reveals the lock's preimage: hash based and single use, where the
 //! row used to hold a 1,952-byte one-time disabled signature profile public key. The capsule is
@@ -120,7 +120,7 @@ impl GrantPolicy {
     /// The grant settles a sale.
     pub const SALE: Self = Self(1 << 2);
     /// The board releases the capsule only after a time condition.
-    const TIMELOCK: Self = Self(1 << 3);
+    pub const TIMELOCK: Self = Self(1 << 3);
 
     const KNOWN: u32 = 0b1111;
 
@@ -174,8 +174,9 @@ pub struct GrantRow {
     pub expires_at_epoch: u64,
     /// `ONCE`, `BOARD`, `SALE` and `TIMELOCK` bits.
     pub policy: GrantPolicy,
-    /// Zero.
-    pub reserved: u32,
+    /// The epoch from which the board releases a `TIMELOCK` capsule; zero
+    /// for every other.
+    pub opens_at_epoch: u32,
 }
 
 /// Errors refused when issuing, revoking or opening a grant.
@@ -195,8 +196,13 @@ pub enum GrantBudError {
     WrongRevokeSecret,
     /// The row has an all-zero tag, lock or capsule.
     ZeroField,
-    /// The reserved word is not zero.
+    /// An opening epoch on a row that is not time-locked.
     ReservedNotZero,
+    /// A time lock that is over at issue, that opens after the grant ends, or
+    /// that names no epoch.
+    BadTimeLock,
+    /// The time lock is not over.
+    NotOpenYet,
     /// A policy bit no release path knows.
     UnknownPolicy,
     /// `ONCE` or `TIMELOCK` without `BOARD`.
@@ -212,7 +218,7 @@ pub enum GrantBudError {
 
 impl GrantRow {
     /// The row in its 112-byte chain form: three 32-byte fields, then the
-    /// expiry, the policy and the reserved word, little-endian.
+    /// expiry, the policy and the opening epoch, little-endian.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; GRANT_ROW_BYTES] {
         let mut out = [0u8; GRANT_ROW_BYTES];
@@ -222,7 +228,7 @@ impl GrantRow {
             &self.capsule,
             &self.expires_at_epoch.to_le_bytes(),
             &self.policy.0.to_le_bytes(),
-            &self.reserved.to_le_bytes(),
+            &self.opens_at_epoch.to_le_bytes(),
         ];
         let mut at = 0usize;
         for field in fields {
@@ -253,13 +259,13 @@ impl GrantRow {
         };
         let mut word8 = [0u8; 8];
         let mut policy = [0u8; 4];
-        let mut reserved = [0u8; 4];
+        let mut opens = [0u8; 4];
         if let (Some(e), Some(p), Some(r)) =
             (bytes.get(96..104), bytes.get(104..108), bytes.get(108..112))
         {
             word8.copy_from_slice(e);
             policy.copy_from_slice(p);
-            reserved.copy_from_slice(r);
+            opens.copy_from_slice(r);
         }
         let row = Self {
             grant_tag: take32(0),
@@ -267,9 +273,9 @@ impl GrantRow {
             capsule: take32(64),
             expires_at_epoch: u64::from_le_bytes(word8),
             policy: GrantPolicy(u32::from_le_bytes(policy)),
-            reserved: u32::from_le_bytes(reserved),
+            opens_at_epoch: u32::from_le_bytes(opens),
         };
-        if row.reserved != 0 {
+        if row.opens_at_epoch != 0 && !row.policy.contains(GrantPolicy::TIMELOCK) {
             return Err(GrantBudError::ReservedNotZero);
         }
         Ok(row)
@@ -280,7 +286,7 @@ impl GrantRow {
     /// # Errors
     ///
     /// Returns [`GrantBudError`] for an expired row, a zero tag, lock or capsule,
-    /// a non-zero reserved word or a policy no release path knows.
+    /// an opening epoch without `TIMELOCK` or a policy no release path knows.
     pub fn validate_for_issue(&self, current_epoch: u64) -> Result<(), GrantBudError> {
         if self.expires_at_epoch <= current_epoch {
             return Err(GrantBudError::ExpiredGrant);
@@ -289,10 +295,25 @@ impl GrantRow {
         {
             return Err(GrantBudError::ZeroField);
         }
-        if self.reserved != 0 {
+        if self.opens_at_epoch != 0 && !self.policy.contains(GrantPolicy::TIMELOCK) {
             return Err(GrantBudError::ReservedNotZero);
         }
         self.policy.validate()
+    }
+
+    /// Check that a time-locked row opens after `current_epoch` and before it
+    /// ends.
+    ///
+    /// # Errors
+    ///
+    /// [`GrantBudError::BadTimeLock`].
+    pub fn check_time_lock(&self, current_epoch: u64) -> Result<(), GrantBudError> {
+        let opens = u64::from(self.opens_at_epoch);
+        let locked = self.policy.contains(GrantPolicy::TIMELOCK);
+        if locked && (opens <= current_epoch || opens >= self.expires_at_epoch) {
+            return Err(GrantBudError::BadTimeLock);
+        }
+        Ok(())
     }
 
     /// Check a revealed revocation secret against the row's lock.
@@ -523,6 +544,8 @@ pub struct GrantTerms<'a> {
     pub policy: GrantPolicy,
     /// The epoch the grant stops at.
     pub expires_at_epoch: u64,
+    /// The epoch a `TIMELOCK` capsule opens at; zero for every other.
+    pub opens_at_epoch: u32,
 }
 
 /// Build and check a row for `(nft_id, grant_nonce)` at `current_epoch`, with
@@ -546,9 +569,10 @@ pub fn build_grant(
         capsule,
         expires_at_epoch: terms.expires_at_epoch,
         policy: terms.policy,
-        reserved: 0,
+        opens_at_epoch: terms.opens_at_epoch,
     };
     row.validate_for_issue(current_epoch)?;
+    row.check_time_lock(current_epoch)?;
     check_capsule(&row, &capsule_bytes)?;
     Ok((row, capsule_bytes))
 }
@@ -575,6 +599,7 @@ mod tests {
                 capsule: &capsule,
                 policy,
                 expires_at_epoch: 50,
+                opens_at_epoch: 0,
             },
             10,
         )
