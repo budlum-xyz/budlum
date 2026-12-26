@@ -680,6 +680,11 @@ fn observe(
     }
     let message_id = message.message_id;
     let attested_at = state.epoch_index;
+    let registered_key = state
+        .validators
+        .get(&allocation.budlum_validator)
+        .map(|validator| validator.bls_public_key.clone())
+        .filter(|key| !key.is_empty());
     let op_key = source.operator_map_key(&allocation.eth_operator);
     let registry = &mut state.settlement.shared_security;
     if registry.used_messages.contains(&message_id) {
@@ -697,25 +702,41 @@ fn observe(
             ));
         }
     }
-    let validator_exists =
-        if let Some(previous) = registry.validators.get(&allocation.budlum_validator) {
-            if previous.status == RestakeStatus::Slashed
-                && previous.source == source
-                && previous.eth_operator == allocation.eth_operator
-            {
-                return Err(refused(
-                    "shared-security validator backing is permanently slashed",
-                ));
-            }
-            if allocation.observed_epoch <= previous.observed_epoch {
-                return Err(refused(
-                    "shared security allocation is not newer than the recorded one",
-                ));
-            }
-            true
-        } else {
-            false
-        };
+    let mut same_clock = false;
+    let row_exists = if let Some(previous) = registry.validators.get(&allocation.budlum_validator) {
+        if previous.status == RestakeStatus::Slashed
+            && previous.source == source
+            && previous.eth_operator == allocation.eth_operator
+        {
+            return Err(refused(
+                "shared-security validator backing is permanently slashed",
+            ));
+        }
+        // An observed epoch is a height of the chain that attested it, so
+        // only two reports of one chain have an order. A row of another
+        // chain gives way once it says nothing any more, or when its key
+        // is not the one the validator registered.
+        same_clock = previous.source.external_chain() == attested_on;
+        if same_clock && allocation.observed_epoch <= previous.observed_epoch {
+            return Err(refused(
+                "shared security allocation is not newer than the recorded one",
+            ));
+        }
+        let claimed_by_another_key = registered_key
+            .as_ref()
+            .is_some_and(|key| *key != previous.bls_public_key);
+        if !same_clock
+            && !claimed_by_another_key
+            && registry.row_stands(&allocation.budlum_validator, previous, attested_at)
+        {
+            return Err(refused(
+                "the validator has a standing allocation on another external chain",
+            ));
+        }
+        true
+    } else {
+        false
+    };
     let operator_has_other_active = registry.validators.values().any(|row| {
         row.budlum_validator != allocation.budlum_validator
             && row.source == source
@@ -723,14 +744,14 @@ fn observe(
             && row.status == RestakeStatus::Active
     });
     // Refuse cold zero-unit observations (where neither the target validator
-    // nor the operator holds any live row) so zero-stake events cannot squat
+    // has a row of this chain nor the operator holds any live row) so zero-stake events cannot squat
     // and exhaust MAX_RESTAKED_VALIDATORS.
-    if allocation.allocated_units == 0 && !validator_exists && !operator_has_other_active {
+    if allocation.allocated_units == 0 && !same_clock && !operator_has_other_active {
         return Err(refused(
             "shared-security zero-unit allocation retires no live validator or operator binding",
         ));
     }
-    let crowded = !validator_exists && registry.validators.len() >= MAX_RESTAKED_VALIDATORS;
+    let crowded = !row_exists && registry.validators.len() >= MAX_RESTAKED_VALIDATORS;
     if crowded && registry.standing_rows(attested_at) >= MAX_RESTAKED_VALIDATORS {
         return Err(refused("shared security validator table is full"));
     }
@@ -1712,7 +1733,7 @@ mod tests {
     /// allocation claimed before the validator registers - or while it is
     /// bonded without consensus keys - is therefore stored with whatever key
     /// its claimant chose, and the Ethereum registrar lets an operator bind any
-    /// key to any validator address. Crediting that row handed the claiming
+    /// key it holds to any validator address. Crediting that row handed the claiming
     /// operator restaked weight towards a validator it does not run, and the
     /// ETH behind the allocation was never slashable: the slasher checks double
     /// votes against the operator's bound key, not the validator's.
@@ -2170,6 +2191,130 @@ mod tests {
             ),
             Err(SettlementTxError::Refused(_))
         ));
+    }
+
+    /// Observed epochs are heights of the attesting chain. Compared across
+    /// chains, a row written at an Ethereum height (millions) shut out every
+    /// later Bitcoin report (hundreds of thousands) for good: anybody could
+    /// name a validator before it registered, and a validator that left
+    /// Ethereum could never come back through another chain.
+    #[test]
+    fn a_row_of_another_chain_neither_orders_nor_bars_a_report() {
+        const ETHEREUM_HEIGHT: u64 = 22_000_000;
+        const BITCOIN_HEIGHT: u64 = 900_000;
+        let owner = Address::from([1u8; 32]);
+        let carrier = ctx(Address::from([3u8; 32]), devnet());
+        let mut state = state_with_registrar(owner);
+        let bitcoin = crate::core::transaction::ExternalChain::Bitcoin.domain_id();
+        let mut domain = crate::domain::default_domain(
+            bitcoin,
+            crate::domain::ConsensusKind::PoW,
+            20_002,
+            crate::domain::POW_HEADER_CHAIN_ADAPTER,
+            6,
+        );
+        domain.operator = Some(owner);
+        state.add_balance(&owner, domain.operator_bond.saturating_add(FEE));
+        crate::settlement::domains::register_domain(&mut state, domain).expect("domain");
+        let registrar = [0xBBu8; 20];
+        execute_shared_security_tx(
+            &mut state,
+            &ctx(owner, devnet()),
+            &SharedSecurityTx::SetRegistrar {
+                domain_key: bitcoin,
+                registrar: registrar.to_vec(),
+            },
+        )
+        .expect("registrar");
+        let babylon = |state: &mut AccountState, allocation: &AllocationClaim, nonce: u64| {
+            let source = RestakeSource::Babylon;
+            let evidence =
+                anchored_for_source(state, bitcoin, &registrar, source, allocation, nonce);
+            SharedSecurityTx::Observe {
+                domain_key: bitcoin,
+                source,
+                allocation: allocation.clone(),
+                evidence,
+            }
+        };
+        let validator = Address::from([2u8; 32]);
+        let own_key = vec![0xB1; BLS_PUBLIC_KEY_BYTES];
+        let source_of = |state: &AccountState| {
+            let row = state.settlement.shared_security.active(&validator);
+            row.map(|row| (row.source, row.eth_operator))
+        };
+
+        // A stranger names the validator with a key of its own, before the
+        // validator registers one.
+        let mut squat = claim(validator, 1, ETHEREUM_HEIGHT);
+        squat.eth_operator = [0x5A; 20];
+        squat.bls_public_key = vec![0x5A; BLS_PUBLIC_KEY_BYTES];
+        let squat = observe_tx(&mut state, &squat, 0);
+        execute_shared_security_tx(&mut state, &carrier, &squat).expect("a claim");
+        let mut joined = Validator::new(validator, 1_000);
+        joined.active = true;
+        joined.bls_public_key = own_key;
+        state.validators.insert(validator, joined);
+
+        let mut real = claim(validator, 5_000, BITCOIN_HEIGHT);
+        real.eth_operator = [0x0D; 20];
+        let first = babylon(&mut state, &real, 1);
+        execute_shared_security_tx(&mut state, &carrier, &first)
+            .expect("the validator's own key outranks a stranger's row");
+        assert_eq!(
+            source_of(&state),
+            Some((RestakeSource::Babylon, [0x0D; 20]))
+        );
+
+        // While that row stands, a height of another chain does not outrank
+        // it, and one of its own chain is still ordered.
+        let moved = observe_tx(&mut state, &claim(validator, 9_000, ETHEREUM_HEIGHT + 1), 2);
+        let refusal = execute_shared_security_tx(&mut state, &carrier, &moved)
+            .expect_err("the Bitcoin row stands");
+        assert!(refusal.to_string().contains("standing"), "{refusal}");
+        let mut older = real.clone();
+        older.eth_operator = [0x0E; 20];
+        older.observed_epoch = BITCOIN_HEIGHT - 1;
+        let older = babylon(&mut state, &older, 3);
+        let refusal = execute_shared_security_tx(&mut state, &carrier, &older)
+            .expect_err("older on its own chain");
+        assert!(refusal.to_string().contains("not newer"), "{refusal}");
+
+        // It exits, moves to Ethereum, and comes back after that row expired.
+        real.allocated_units = 0;
+        real.observed_epoch += 1;
+        let exit = babylon(&mut state, &real, 4);
+        execute_shared_security_tx(&mut state, &carrier, &exit).expect("exits");
+        execute_shared_security_tx(&mut state, &carrier, &moved).expect("moves");
+        assert_eq!(
+            source_of(&state).map(|(source, _)| source),
+            Some(RestakeSource::EigenLayer)
+        );
+        real.observed_epoch += 1;
+        let empty = babylon(&mut state, &real, 5);
+        state.epoch_index += MAX_ALLOCATION_AGE_EPOCHS + 1;
+        execute_shared_security_tx(&mut state, &carrier, &empty)
+            .expect_err("nothing allocated on Bitcoin says nothing about Ethereum");
+        real.allocated_units = 7;
+        real.observed_epoch += 1;
+        let back = babylon(&mut state, &real, 6);
+        execute_shared_security_tx(&mut state, &carrier, &back).expect("comes back");
+        assert_eq!(
+            source_of(&state).map(|(source, _)| source),
+            Some(RestakeSource::Babylon)
+        );
+
+        // A slashed backing under the validator's own key stays on record.
+        state
+            .settlement
+            .shared_security
+            .validators
+            .get_mut(&validator)
+            .expect("row")
+            .status = RestakeStatus::Slashed;
+        let launder = observe_tx(&mut state, &claim(validator, 9_000, ETHEREUM_HEIGHT + 2), 7);
+        execute_shared_security_tx(&mut state, &carrier, &launder)
+            .expect_err("another chain does not erase a slash");
     }
 
     #[test]
