@@ -4600,24 +4600,29 @@ impl BudRegistry {
                 super::replace::ReplaceError::ReplacementAlreadyPending,
             ));
         }
-        let pg_full: BTreeSet<Address> = self
-            .view(&old_entry)
-            .map(|v| {
-                v.first_holders()
-                    .into_iter()
-                    .filter(|h| {
-                        v.directory
-                            .get_custodian(h)
-                            .is_some_and(|c| c.class == Class::Full)
-                    })
-                    .collect()
+        // Who may propose is settled before the placement is worked out: that
+        // ranks the directory for each segment, and anyone can sign this.
+        let view = self.view(&old_entry);
+        let full = |h: &Address| {
+            view.as_ref().is_some_and(|v| {
+                v.directory
+                    .get_custodian(h)
+                    .is_some_and(|c| c.class == Class::Full)
             })
+        };
+        let may_propose = if old_entry.record.content_id.kind == ContentIdKind::Sealed {
+            sender == old_entry.owner
+        } else {
+            full(&sender)
+        };
+        if !may_propose {
+            return Err(RegistryError::NotAuthorized);
+        }
+        let pg_full: BTreeSet<Address> = view
+            .as_ref()
+            .map(|v| v.first_holders().into_iter().filter(|h| full(h)).collect())
             .unwrap_or_default();
-        if old_entry.record.content_id.kind == ContentIdKind::Sealed {
-            if sender != old_entry.owner {
-                return Err(RegistryError::NotAuthorized);
-            }
-        } else if !pg_full.contains(&sender) {
+        if old_entry.record.content_id.kind != ContentIdKind::Sealed && !pg_full.contains(&sender) {
             return Err(RegistryError::NotAuthorized);
         }
         super::replace::admit_object_replacement(
