@@ -46,6 +46,8 @@ hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "ge
 qrcode = { version = "0.15", default-features = false, features = [] }
 # Decode QR modules from our deterministic PNGs (MIT/Apache).
 rqrr = "0.11"
+# Thumbnails at the gateway (`web_gateway::derived`): plain Rust decoders.
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

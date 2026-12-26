@@ -67,6 +67,7 @@ use budlum_core::web_gateway::content_path::{
     accepts_gzip, etag as content_etag, gzip_body, gzip_etag, not_modified, open_redirect,
     parse_bud_path, parse_range, range_headers, range_status, ByteRange, OPEN_PATH,
 };
+use budlum_core::web_gateway::derived;
 use budlum_core::web_gateway::host::DEFAULT_GATEWAY_SUFFIX;
 use budlum_core::web_gateway::manifest::{RouteError as RouteErrorKind, SiteManifest};
 use budlum_core::web_gateway::object_views::{
@@ -309,6 +310,8 @@ struct GatewayState {
     /// The machine's module, for the page of a QR video.
     machine: Option<Bytes>,
     streams: Arc<Semaphore>,
+    /// Thumbnails being made.
+    pictures: Semaphore,
     blocklist: BlockList,
     identity: http_support::ClientIdentity,
     limiter: std::sync::Mutex<RateLimiter>,
@@ -1176,6 +1179,7 @@ impl BudRpcSource {
             }
             ObjectView::Content => Err("content is answered by range".into()),
             ObjectView::Film => Err("a film is answered with its sources".into()),
+            ObjectView::Derived => Err("a thumbnail is no view of the bytes".into()),
             ObjectView::Qr => Err("the canvas page is static".into()),
         }
     }
@@ -1997,6 +2001,9 @@ fn answer_object_view(
         let headers = content_headers_with_csp(view.mime(), IMMUTABLE_CACHE, None);
         return answer_long(request, state, &commitment, None, headers);
     }
+    if view == ObjectView::Derived {
+        return answer_derived(request, state, objects, &commitment);
+    }
     let mut leans = Vec::new();
     let seen = if view == ObjectView::Film {
         match BudRpcSource::film_view(objects, &commitment) {
@@ -2043,6 +2050,92 @@ fn answer_object_view(
         body,
         hex::encode(commitment),
     )
+}
+
+/// How long making a thumbnail may take, its content's collection included.
+const DERIVED_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `GET /o/<commitment>/view?w=<width>`: a JPEG made from a public picture
+/// and kept in this gateway's view cache alone.
+fn answer_derived(
+    request: &Request<hyper::body::Incoming>,
+    state: &GatewayState,
+    objects: &Arc<BudRpcSource>,
+    commitment: &ObjectKey,
+) -> Response<BoxBody> {
+    let Some(width) = derived::width_of(request.uri().query()) else {
+        return plain(
+            StatusCode::BAD_REQUEST,
+            "w is one of 64, 128, 256, 512, 1024",
+        );
+    };
+    let tag = format!("\"{}-view-{width}\"", hex::encode(commitment));
+    let mut headers = content_headers_with_csp(ObjectView::Derived.mime(), IMMUTABLE_CACHE, None);
+    headers.push((derived::DERIVED_HEADER.to_owned(), "1".to_owned()));
+    headers.push(("etag".to_owned(), tag.clone()));
+    let held = request
+        .headers()
+        .get(hyper::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
+    if not_modified(held, &tag) {
+        let mut response = Response::new(BoxBody::from(Bytes::new()));
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        apply_headers(&mut response, headers);
+        return response;
+    }
+    // A picture being made holds up to half a gigabyte.
+    let Ok(_permit) = state.pictures.try_acquire() else {
+        return plain(StatusCode::SERVICE_UNAVAILABLE, "busy, try again");
+    };
+    let jpeg = match tokio::task::block_in_place(|| derived_view(objects, commitment, width)) {
+        Ok(jpeg) => jpeg,
+        Err((status, e)) => {
+            tracing::debug!(object = %hex::encode(commitment), "no thumbnail: {e}");
+            return plain(status, "no thumbnail of this object");
+        }
+    };
+    headers.push(("content-length".to_owned(), jpeg.len().to_string()));
+    let body = if request.method() == hyper::Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from(jpeg)
+    };
+    let mut response = Response::new(BoxBody::from(body));
+    apply_headers(&mut response, headers);
+    response
+}
+
+/// The thumbnail of `commitment` at `width`: the one kept, or a new one.
+fn derived_view(
+    objects: &Arc<BudRpcSource>,
+    commitment: &ObjectKey,
+    width: u32,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    let away = |e: String| (StatusCode::BAD_GATEWAY, e);
+    let record = objects.agreed_record(commitment).map_err(away)?;
+    let id = record.content_id;
+    if id.kind != budlum_core::bud::content_id::ContentIdKind::Public {
+        return Err((StatusCode::NOT_FOUND, "the object is sealed".to_owned()));
+    }
+    if id.len > derived::MAX_SOURCE_BYTES {
+        return Err((StatusCode::NOT_FOUND, "the content is too long".to_owned()));
+    }
+    let views = || match objects.views.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let key = derived::cache_key(&id.digest, width);
+    if let Some(kept) = views().get(&key, 0) {
+        return Ok(kept);
+    }
+    let deadline = std::time::Instant::now() + DERIVED_WITHIN;
+    let (_, _, body) = content_view(objects, commitment, Some(&id), None).map_err(away)?;
+    let mut content = derived::Gathered::until(deadline);
+    (body.write)(&mut content).map_err(away)?;
+    let jpeg = derived::thumbnail(content.bytes(), width, deadline)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    views().put(&key, 0, &jpeg);
+    Ok(jpeg)
 }
 
 /// Answer `headers` and stream `body` behind them from a blocking thread.
@@ -2530,6 +2623,7 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
         objects,
         machine,
         streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+        pictures: Semaphore::new(2),
         blocklist,
         identity,
         limiter: std::sync::Mutex::new(RateLimiter::new(rate, 60)),
@@ -3421,6 +3515,73 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_thumbnail_is_derived_and_never_stored() {
+        budlum_core::crypto::tls::install_default_provider();
+        let mut picture = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(300, 200, |x, y| {
+            image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }))
+        .write_to(&mut picture, image::ImageFormat::Png)
+        .unwrap();
+        let profile = budlum_core::bud::limits::Profile::P0;
+        let registry = testnet_registry();
+        let up = session_upload(&picture.into_inner(), &profile, &registry);
+        let text = session_upload(b"no picture at all", &profile, &registry);
+        let tamper = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let uploads = vec![up.clone(), text.clone()];
+        let (addr, server) = holder_node(uploads, Arc::clone(&tamper)).await;
+        let cache = tempfile::tempdir().unwrap();
+        let source = symbols_source(addr, cache.path());
+        let key = up.record.commitment;
+        let view = |key: ObjectKey, w: u32| {
+            let source = Arc::clone(&source);
+            tokio::task::spawn_blocking(move || derived_view(&source, &key, w))
+        };
+        let jpeg = view(key, 128).await.unwrap().unwrap();
+        let small = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((small.width(), small.height()), (128, 85));
+        // The holders' symbols are not asked for again: this gateway keeps
+        // what it made, and nobody else has an object of it.
+        tamper.store(true, Ordering::Relaxed);
+        assert_eq!(view(key, 128).await.unwrap().unwrap(), jpeg);
+        let id = up.record.content_id;
+        let kept = derived::cache_key(&id.digest, 128);
+        assert!(source.agreed_record(&kept).is_err());
+        tamper.store(false, Ordering::Relaxed);
+        let (status, _) = view(text.record.commitment, 128)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sealed_object_has_no_derived_view() {
+        budlum_core::crypto::tls::install_default_provider();
+        let sealed = budlum_core::bud::seal::seal_object(
+            b"\x89PNG\r\n\x1a\n",
+            &budlum_core::bud::content_id::ContentKey([4; 32]),
+            [5; 32],
+        )
+        .unwrap();
+        let plan = budlum_core::bud::pipeline::SpacePlan::from(&noise_upload(9, 1).record);
+        let up = budlum_core::bud::client::prepare_sealed(&sealed, plan).unwrap();
+        let key = up.record.commitment;
+        let tamper = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (addr, server) = holder_node(vec![up], tamper).await;
+        let cache = tempfile::tempdir().unwrap();
+        let source = symbols_source(addr, cache.path());
+        let answer = tokio::task::spawn_blocking(move || derived_view(&source, &key, 64));
+        let (status, why) = answer.await.unwrap().unwrap_err();
+        assert_eq!(
+            (status, why.as_str()),
+            (StatusCode::NOT_FOUND, "the object is sealed")
+        );
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

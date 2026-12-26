@@ -301,6 +301,41 @@ console.log("a_browser_object_matches_the_node_object_byte_for_byte: ok");
 console.log("the_gateway_page_restores_from_symbols: ok");
 
 {
+  // One picture shows 24 QR codes at once: symbol k is the bit 7 - k / 3 of
+  // the channel k mod 3, dark where the bit is 0. A film is 24 times shorter
+  // and every code is read by its own repair.
+  assert.equal(LINES[0], 24);
+  const desk = await Desk.open(machineModule);
+  const content = fs.readFileSync(noiseFile(150_000));
+  const film = await desk.write(content);
+  const count = desk.hold(film);
+  assert.ok(count > 24, "the content takes more than one picture");
+  const alone = [];
+  await restore(desk, film, [], 1, (side, cells) => {
+    alone.push({ side, cells: cells.slice() });
+    return cells;
+  });
+  assert.equal(alone.length, count);
+  const together = [];
+  const back = await restore(desk, film, [], 24, (side, cells) => {
+    together.push({ side, cells: cells.slice() });
+    return cells;
+  });
+  assert.deepEqual(Buffer.from(back), Buffer.from(content));
+  assert.equal(together.length, Math.ceil(count / 24));
+  const first = together[0];
+  for (let k = 0; k < 24; k++) {
+    const one = alone[k];
+    assert.equal(one.side, first.side);
+    for (let i = 0; i < one.cells.length; i += 4) {
+      const bit = (first.cells[i + (k % 3)] >> (7 - Math.floor(k / 3))) & 1;
+      assert.equal(bit === 0, one.cells[i] < 128, `code ${k}, cell ${i / 4}`);
+    }
+  }
+}
+console.log("a_page_plays_and_reads_twenty_four_at_once: ok");
+
+{
   // Workers that answer, and one that falls at its first work.
   let started = 0;
   let fallen = 0;

@@ -1703,6 +1703,7 @@ no name and no command line:
 | `GET /o/<commitment>/frames` | The frame stream file, `52 + frames x (4 + 26 + symbol)` bytes, two repair frames a segment |
 | `GET /o/<commitment>/content` | The content of a public object, whole or the `Range` asked for. Of a QR video, the bytes that went straight (a song, an AV1 film) come out of their own symbols; what the machine wrote is refused with 502, for the gateway runs no machine |
 | `GET /o/<commitment>/film` | The QR video a public object stores, with the objects it leans on in `X-Bud-Sources` and its content's length in `X-Bud-Content-Length`; 404 for any other object |
+| `GET /o/<commitment>/view?w=<width>` | A JPEG of a public PNG, JPEG, GIF or WebP whose longest edge is 64, 128, 256, 512 or 1 024, made by the gateway and marked `BUD-Derived: 1`: it is not held to the commitment. It is kept in the view cache (`view_cache_bytes`) and nowhere else. 404 for a sealed object, content over 64 MiB, a picture over 64 million pixels and anything that is no picture; 20 seconds to make one |
 | `GET /o/<commitment>/qr` | A static page that reads the frame stream and draws it on a canvas (`?planes=3&tiles=2x2&px=4&fps=10`); the gateway draws no picture |
 
 With `machine_module = "<path>/bud_web.wasm"` in its configuration (built by

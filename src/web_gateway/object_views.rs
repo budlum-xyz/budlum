@@ -117,6 +117,8 @@ pub enum ObjectView {
     Content,
     /// The stored QR video of a public object.
     Film,
+    /// A thumbnail made from a public picture ([`super::derived`]).
+    Derived,
     /// The canvas page.
     Qr,
 }
@@ -128,13 +130,15 @@ impl ObjectView {
         match self {
             Self::Text => "text/plain; charset=utf-8",
             Self::Frames | Self::Content | Self::Film => "application/octet-stream",
+            Self::Derived => "image/jpeg",
             Self::Qr => "text/html; charset=utf-8",
         }
     }
 }
 
 /// The commitment and view a `/o/<commitment>/<view>` path names: 64 hex
-/// digits (an optional `0x`), then `text`, `frames`, `content`, `film` or `qr`,
+/// digits (an optional `0x`), then `text`, `frames`, `content`, `film`,
+/// `view` or `qr`,
 /// nothing after.
 #[must_use]
 pub fn parse_object_view(path: &str) -> Option<(ObjectKey, ObjectView)> {
@@ -154,6 +158,7 @@ pub fn parse_object_view(path: &str) -> Option<(ObjectKey, ObjectView)> {
         "frames" => ObjectView::Frames,
         "content" => ObjectView::Content,
         "film" => ObjectView::Film,
+        "view" => ObjectView::Derived,
         "qr" => ObjectView::Qr,
         _ => return None,
     };
@@ -235,6 +240,10 @@ mod tests {
         assert_eq!(
             parse_object_view(&format!("/o/{hex}/film")),
             Some(([0xab; 32], ObjectView::Film))
+        );
+        assert_eq!(
+            parse_object_view(&format!("/o/{hex}/view")),
+            Some(([0xab; 32], ObjectView::Derived))
         );
         assert_eq!(
             parse_object_view(&format!("/o/{hex}/qr")),

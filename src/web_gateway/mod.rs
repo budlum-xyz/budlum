@@ -59,6 +59,7 @@
 //! these modules cannot serve a byte that did not fold to a verified root.
 
 pub mod content_path;
+pub mod derived;
 pub mod host;
 pub mod manifest;
 pub mod object_views;
