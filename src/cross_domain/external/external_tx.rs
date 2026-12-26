@@ -2407,6 +2407,93 @@ mod tests {
         }
     }
 
+    /// A lock shown by a chain that went out of service afterwards commits no
+    /// bundle: the other steps would complete on the word of a chain whose
+    /// provers dispute it.
+    #[test]
+    fn a_lock_of_a_stopped_chain_commits_no_bundle() {
+        use crate::cross_domain::{DomainEvent, DomainEventKind};
+        use crate::settlement::binding_proof::event_subject;
+        use crate::settlement::bundle::{
+            execute_bundle_tx, step_lock_digest, BundleSpec, BundleStep, BundleTx, Outcome,
+        };
+        use crate::settlement::registries::{Fact, FactKind};
+
+        for (state_of_chain, serves) in [
+            (DomainState::Active, true),
+            (DomainState::Faulted, false),
+            (DomainState::QuantumIsolated, false),
+        ] {
+            let (mut state, key, _) = registered();
+            with_a_bound_domain(&mut state, 91, &key);
+            state.current_block_height = 5;
+            let opener = addr(50);
+            let by_opener = crate::settlement::domains::SettlementTxContext {
+                sender: opener,
+                chain_id: 45_262,
+                fee: 0,
+                bls: crate::cross_domain::external::IntakeState::production_bls,
+            };
+            let spec = BundleSpec {
+                steps: vec![BundleStep {
+                    domain: 91,
+                    action_digest: [1; 32],
+                    emitter: addr(51),
+                }],
+                deadline: 20,
+            };
+            let bundle = spec.id(&opener);
+            let event = DomainEvent {
+                domain_id: 91,
+                domain_height: 7,
+                event_index: 0,
+                kind: DomainEventKind::Custom(b"lock".to_vec()),
+                emitter: addr(51),
+                message: None,
+                payload_hash: step_lock_digest(&bundle, 0, &spec.steps[0]),
+            };
+            let shown = Fact {
+                domain: 91,
+                height: 7,
+                kind: FactKind::Event,
+                subject: event_subject(0),
+                value_hash: event.leaf_hash(),
+                finality_ref: [6; 32],
+                guarantee: crate::consensus::universal_finality::FinalityGuarantee::settlement_hub(
+                ),
+            };
+            let fact = shown.id();
+            let facts = &mut state.settlement.facts;
+            facts.record(shown, opener, 5, None).expect("the lock fact");
+            let open = BundleTx::Open { spec };
+            execute_bundle_tx(&mut state, &by_opener, &open).expect("open");
+            let prepare = BundleTx::Prepare {
+                bundle,
+                step: 0,
+                fact,
+                event: Box::new(event),
+            };
+            execute_bundle_tx(&mut state, &by_opener, &prepare).expect("prepared");
+
+            let intake = &mut state.settlement.external_intake;
+            let chain = intake.registry.domain_mut(&key).expect("the chain");
+            chain.record.state = state_of_chain;
+            state.settlement.ldf.certificates.insert(20, [0xCE; 32]);
+            let decide = BundleTx::Decide { bundle };
+            let decided = execute_bundle_tx(&mut state, &by_opener, &decide);
+            assert_eq!(decided.is_ok(), serves, "{state_of_chain:?}: {decided:?}");
+            state.settlement.on_block_end(21);
+            let held = state.settlement.bundles.get(&bundle).expect("held");
+            let outcome = held.decision.expect("decided past the deadline").0;
+            let expected = if serves {
+                Outcome::Committed
+            } else {
+                Outcome::Aborted
+            };
+            assert_eq!(outcome, expected, "{state_of_chain:?}");
+        }
+    }
+
     #[test]
     fn challenge_contradiction_slashes_carrier_freezes_domain_and_refuses_self_or_forged() {
         use crate::cross_domain::external::profile::DomainState;

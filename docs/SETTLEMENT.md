@@ -391,7 +391,7 @@ in three phases:
    nothing. The bundle's id binds the contracts, so every party checks them
    before it locks.
 2. **Decide.** Anyone may ask. With every step prepared, no step's domain
-   frozen or gone and an LDF certificate on the checkpoint that holds the last
+   frozen, out of service or gone and an LDF certificate on the checkpoint that holds the last
    preparation, the hub writes a `BundleDecision` fact that says committed.
    With the deadline passed without that and a checkpoint at or past the
    deadline LDF final, it says aborted. Before LDF finality there is no

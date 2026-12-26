@@ -11,8 +11,8 @@
 //!    by the domain's block producer, by the user, or pulled),
 //!    `BundleTx::Prepare` records it against the step, before the deadline.
 //! 2. **Decide.** Anyone may ask the hub to decide. When every step is
-//!    prepared, no step's domain is frozen or gone, and the checkpoint that
-//!    holds the last preparation is LDF final, the hub writes a
+//!    prepared, no step's domain is frozen, out of service or gone, and the
+//!    checkpoint that holds the last preparation is LDF final, the hub writes a
 //!    `BundleDecision` fact that says committed. When the deadline has passed
 //!    without that, and a checkpoint at or past the deadline is LDF final, it
 //!    writes one that says aborted. Before LDF finality there is no decision.
@@ -188,6 +188,16 @@ pub struct BundleBook {
     bundles: BTreeMap<BundleId, BundleState>,
 }
 
+/// Whether the hub takes the word of `domain` now: it is registered and
+/// active, and the outside chain it reads, if any, is in service.
+fn vouches(settlement: &SettlementRegistries, domain: DomainId) -> bool {
+    settlement
+        .domains
+        .get(domain)
+        .is_some_and(crate::domain::types::ConsensusDomain::is_active)
+        && !settlement.domain_frozen(domain)
+}
+
 impl BundleBook {
     /// Whether no bundle is held.
     #[must_use]
@@ -285,14 +295,10 @@ fn outcome(
     if entry.decision.is_some() {
         return Err(refused("the bundle is decided"));
     }
-    // A lock on a chain whose history is contradicted may never have been
-    // taken, and a chain that is gone completes nothing.
-    let broken = entry.spec.steps.iter().map(|step| step.domain).find(|id| {
-        settlement
-            .domains
-            .get(*id)
-            .is_none_or(|domain| !domain.is_active())
-    });
+    // A lock on a chain whose history is contradicted or disputed may never
+    // have been taken, and a chain that is gone completes nothing.
+    let mut touched = entry.spec.steps.iter().map(|step| step.domain);
+    let broken = touched.find(|id| !vouches(settlement, *id));
     let deadline = entry.spec.deadline;
     if entry.prepared.len() == entry.spec.steps.len() && broken.is_none() {
         let last = entry.prepared.values().map(|(_, at)| *at).max();
@@ -393,8 +399,7 @@ pub fn execute_bundle_tx(
                 )));
             }
             for step in &spec.steps {
-                let domain = state.settlement.domains.get(step.domain);
-                if !domain.is_some_and(crate::domain::types::ConsensusDomain::is_active) {
+                if !vouches(&state.settlement, step.domain) {
                     return Err(refused(format!(
                         "domain {} is unknown or not active",
                         step.domain
