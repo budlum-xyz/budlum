@@ -178,7 +178,20 @@ fn draw(
         ];
         all[dice.roll(all.len() as u64) as usize].0
     };
-    match dice.roll(130) {
+    match dice.roll(134) {
+        130 => {
+            let mut payload = (10 + dice.roll(20)).to_le_bytes().to_vec();
+            let address = dice.person();
+            let proposal = crate::core::governance::ProposalType::WhitelistVerifier { address };
+            payload.extend(serde_json::to_vec(&proposal).expect("a proposal"));
+            (dice.validator(), zero, 0, T::Vote, payload)
+        }
+        131..134 => {
+            let next = state.governance.next_proposal_id;
+            let mut payload = vec![u8::from(dice.roll(3) > 0)];
+            payload.extend(next.saturating_sub(1 + dice.roll(4)).to_le_bytes());
+            (dice.validator(), zero, 0, T::Vote, payload)
+        }
         110..130 => draw_settlement(dice, state, from),
         60..80 => draw_bud(dice, state, from),
         80..85 => draw_references(dice, state, from),
@@ -1822,6 +1835,7 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
                 "step {step}: {what} made or lost money"
             );
             ledgers_agree(&state, step);
+            super::seat_history::ballots_are_backed(&state, step);
             if step % 50 == 0 {
                 assert_eq!(
                     read_back(&state).calculate_state_root(),
@@ -1833,7 +1847,12 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
     }
     println!("{taken:?}");
     // The history is worth nothing if the doors stay shut.
-    for name in ["BnsSetContent", "BnsSetSubdomainContent", "BnsSetStorage"] {
+    for name in [
+        "BnsSetContent",
+        "BnsSetSubdomainContent",
+        "BnsSetStorage",
+        "Vote",
+    ] {
         assert!(taken.contains_key(name), "no {name} was taken: {taken:?}");
     }
     assert!(taken.len() >= 70, "{taken:?}");

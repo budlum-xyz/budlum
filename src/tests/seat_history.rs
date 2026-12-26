@@ -5,6 +5,10 @@
 //! used in: no unit is made or lost, a refused transaction writes nothing, one
 //! signer sits behind one bonded member, a dust bond holds nobody's key, and
 //! a key the lanes seated stays on record while a bond answers for it.
+//!
+//! The same members vote on proposals meanwhile. A ballot weighs what its
+//! voter holds and never more than it still holds: a stake that voted and
+//! then left, to be bonded again behind another name, would vote twice.
 
 use std::collections::BTreeMap;
 
@@ -109,6 +113,38 @@ struct History {
     /// was the member's there.
     seated: BTreeMap<(Address, bool, LaneKey), u64>,
     taken: BTreeMap<String, u32>,
+    /// The proposals two thirds of both lanes carried.
+    passed: std::collections::BTreeSet<u64>,
+}
+
+/// Every open tally is the sum of its ballots, and no ballot weighs more
+/// than its voter holds in that lane by now.
+pub(super) fn ballots_are_backed(state: &AccountState, step: u32) {
+    for proposal in state.governance.active_proposals() {
+        let (mut lane_a, mut lane_b) = ([0u64; 2], [0u128; 2]);
+        for (voter, vote_for) in &proposal.voters {
+            let (stake, bond) = state.governance_weights_of(voter);
+            let cast = proposal.vote_weight_of(voter);
+            let cast_b = proposal.lane_b_weights.get(voter).copied().unwrap_or(0);
+            assert!(
+                cast <= stake && cast_b <= bond,
+                "step {step}: {voter} holds {stake} and {bond}, and its ballot on proposal \
+                 {} weighs {cast} and {cast_b}",
+                proposal.id
+            );
+            lane_a[usize::from(*vote_for)] += cast;
+            lane_b[usize::from(*vote_for)] += cast_b;
+        }
+        assert_eq!(
+            (lane_a, lane_b),
+            (
+                [proposal.votes_against, proposal.votes_for],
+                [proposal.lane_b_against, proposal.lane_b_for]
+            ),
+            "step {step}: the tally of proposal {} is not the sum of its ballots",
+            proposal.id
+        );
+    }
 }
 
 impl History {
@@ -140,6 +176,7 @@ impl History {
             height: 1,
             seated: BTreeMap::new(),
             taken: BTreeMap::new(),
+            passed: std::collections::BTreeSet::new(),
         }
     }
 
@@ -149,6 +186,17 @@ impl History {
     }
 
     fn send(&mut self, n: u64, amount: u64, kind: TransactionType) -> Result<(), String> {
+        self.send_with(n, amount, 1, Vec::new(), kind)
+    }
+
+    fn send_with(
+        &mut self,
+        n: u64,
+        amount: u64,
+        fee: u64,
+        data: Vec<u8>,
+        kind: TransactionType,
+    ) -> Result<(), String> {
         let who = self.people[n as usize].who;
         let name = format!("{kind:?}");
         let name = name
@@ -161,9 +209,9 @@ impl History {
             who,
             Address::zero(),
             amount,
-            1,
+            fee,
             nonce,
-            Vec::new(),
+            data,
             DEFAULT_CHAIN_ID,
             kind,
         );
@@ -207,6 +255,9 @@ impl History {
             return self.squat();
         }
         let n = self.dice.roll(MEMBERS);
+        if self.dice.roll(4) == 0 {
+            return self.govern(n);
+        }
         let who = self.people[n as usize].who;
         let floor = self.state.full_validator_stake_floor(DEFAULT_CHAIN_ID);
         match self.dice.roll(22) {
@@ -292,6 +343,31 @@ impl History {
             }
             _ => self.directory(n),
         }
+    }
+
+    /// Open a proposal, or vote on one that is open or is not.
+    fn govern(&mut self, n: u64) {
+        use crate::core::governance::ProposalType;
+        let who = self.people[n as usize].who;
+        let next = self.state.governance.next_proposal_id;
+        if self.dice.roll(6) == 0 {
+            let mut data = (10 + self.dice.roll(8)).to_le_bytes().to_vec();
+            let address = address(self.dice.roll(MEMBERS));
+            let proposal = ProposalType::WhitelistVerifier { address };
+            data.extend(serde_json::to_vec(&proposal).expect("a proposal"));
+            let fee = self.state.required_governance_proposal_fee(&who);
+            if self
+                .send_with(n, 0, fee, data, TransactionType::Vote)
+                .is_ok()
+            {
+                *self.taken.entry("Propose".into()).or_default() += 1;
+            }
+            return;
+        }
+        let id = next.saturating_sub(1 + self.dice.roll(5));
+        let mut data = vec![u8::from(self.dice.roll(5) > 0)];
+        data.extend(id.to_le_bytes());
+        let _ = self.send_with(n, 0, 1, data, TransactionType::Vote);
     }
 
     /// Register consensus keys, mostly with the signer at hand and now and
@@ -419,6 +495,14 @@ impl History {
             self.state
                 .advance_epoch(u128::from(height), DEFAULT_CHAIN_ID);
             assert_eq!(self.state.epoch_index, epoch);
+            self.passed.extend(
+                self.state
+                    .governance
+                    .proposals
+                    .iter()
+                    .filter(|p| p.status == crate::core::governance::ProposalStatus::Passed)
+                    .map(|p| p.id),
+            );
         }
         let ldf = &self.state.settlement.ldf;
         for (set, is_lane_a) in [(&ldf.lane_a, true), (&ldf.committee, false)] {
@@ -450,6 +534,7 @@ impl History {
             "step {step}: money was made or lost"
         );
         self.one_signer_one_member(step);
+        ballots_are_backed(state, step);
         // What it signed in the last epoch it was seated in is evidence for
         // one window.
         let window = state.registry.params().unbonding_epochs;
@@ -544,6 +629,7 @@ fn a_random_history_of_seats_and_lane_keys_keeps_the_money_and_the_evidence() {
             history.next_block();
             history.check(step);
         }
+        *taken.entry("Passed".into()).or_default() += history.passed.len() as u32;
         for (name, count) in history.taken {
             *taken.entry(name).or_default() += count;
         }
@@ -564,6 +650,8 @@ fn a_random_history_of_seats_and_lane_keys_keeps_the_money_and_the_evidence() {
         "RotateOperatorKey",
         "Leave",
         "Squat",
+        "Propose",
+        "Vote",
     ] {
         assert!(taken.get(name).is_some_and(|n| *n > 5), "{name}: {taken:?}");
     }
