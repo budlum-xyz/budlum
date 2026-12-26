@@ -9,7 +9,11 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(list) = read(data) else { return };
-    if list.events.len() > 64 {
+    // An edit of hours is honest and has a row for every frame: under the
+    // sanitizer one takes the budget of a thousand short ones.
+    let seconds = |e: &bud_origin::import::Event| e.lasts.over / e.lasts.under;
+    let long = list.events.iter().map(seconds).sum::<u64>() > 600;
+    if long || list.events.len() > 64 {
         return;
     }
     let find = |name: &str| {

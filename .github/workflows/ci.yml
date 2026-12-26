@@ -2153,6 +2153,12 @@ jobs:
     name: Fuzz Quick (60s x 13 targets)
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # The C parts carry the sanitizer too, and it has to be the one the Rust
+    # parts have. gcc 13 marks a constant table of libzstd as a stack variable
+    # out of scope, and every input that reaches the slow encoder "crashes".
+    env:
+      CC: clang
+      CXX: clang++
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

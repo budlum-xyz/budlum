@@ -757,7 +757,7 @@ impl Plan {
 
 /// The codeword stream of `payload` in byte mode at `version`.
 pub(super) fn codewords(payload: &[u8], version: u8) -> Result<Vec<u8>, QrError> {
-    if capacity_bytes(version) < payload.len() {
+    if cap_l(version).is_none() || capacity_bytes(version) < payload.len() {
         return Err(QrError::TooLong(payload.len()));
     }
     build_codewords_at(payload, version).map(|(stream, _)| stream)

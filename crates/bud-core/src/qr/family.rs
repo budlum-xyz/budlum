@@ -378,6 +378,8 @@ mod tests {
         }
         assert!(QrFamily::new(1, 18).is_err());
         assert!(QrFamily::new(41, 1).is_err());
+        assert!(QrFamily::new(0, 0).is_err());
+        assert!(QrFamily::new(41, 0).is_err());
     }
 
     #[test]
