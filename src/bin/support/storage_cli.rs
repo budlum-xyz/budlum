@@ -3415,13 +3415,15 @@ fn settled_key(
     })
 }
 
-/// A line of someone's object as a terminal may show it: a control character
+/// A line somebody else wrote as a terminal may show it: a control character
 /// other than a tab is spelled out, so the text cannot move the cursor,
-/// rewrite what stands above it or set the window title.
-fn shown_line(line: &str) -> String {
+/// rewrite what stands above it or set the window title. So is a character
+/// that turns the reading direction of what follows it.
+pub(super) fn shown_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for c in line.chars() {
-        if c.is_control() && c != '\t' {
+        let turns = matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if turns || (c.is_control() && c != '\t') {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -4439,6 +4441,7 @@ mod tests {
     #[test]
     fn a_text_object_cannot_steer_the_terminal() {
         assert_eq!(shown_line("a\tpäivä ☕"), "a\tpäivä ☕");
+        assert_eq!(shown_line("a\u{202e}b"), "a\\u{202e}b");
         assert_eq!(
             shown_line("\u{1b}]0;x\u{7}\u{9b}2J\rok"),
             "\\u{1b}]0;x\\u{7}\\u{9b}2J\\rok"

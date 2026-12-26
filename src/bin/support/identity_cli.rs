@@ -301,7 +301,7 @@ pub(super) fn run(rpc_url: &str, action: &IdentityAction) -> Result<(), String> 
         } => {
             let credential = read_credential(credential)?;
             let door = signer.open()?;
-            print_credential(&credential);
+            println!("{}", credential_line(&credential));
             let digest = issue_consent_digest(&credential, node_chain_id(rpc_url)?);
             let said = statement(rpc_url, &door, &digest)?;
             let consent = SubjectConsent {
@@ -325,7 +325,7 @@ pub(super) fn run(rpc_url: &str, action: &IdentityAction) -> Result<(), String> 
                 None => return Err("a credential about somebody else needs their --consent".into()),
             };
             let door = signer.open()?;
-            print_credential(&credential);
+            println!("{}", credential_line(&credential));
             let issue = IdentityTx::Issue {
                 credential,
                 consent,
@@ -335,7 +335,7 @@ pub(super) fn run(rpc_url: &str, action: &IdentityAction) -> Result<(), String> 
         IdentityAction::Revoke { signer, credential } => {
             let credential = read_credential(credential)?;
             let door = signer.open()?;
-            print_credential(&credential);
+            println!("{}", credential_line(&credential));
             send(rpc_url, &door, IdentityTx::Revoke { credential })
         }
         IdentityAction::Present {
@@ -402,12 +402,14 @@ pub(super) fn run(rpc_url: &str, action: &IdentityAction) -> Result<(), String> 
                 println!(
                     "valid: {} presents {}",
                     did_of(&receipt.subject),
-                    receipt
-                        .entries
-                        .iter()
-                        .map(|entry| entry.field.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    super::storage_cli::shown_line(
+                        &receipt
+                            .entries
+                            .iter()
+                            .map(|entry| entry.field.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
                 );
                 return Ok(());
             }
@@ -705,9 +707,11 @@ fn read_credential(path: &std::path::Path) -> Result<CredentialCommitment, Strin
     Ok(credential)
 }
 
-/// What a signer is about to sign or send.
-fn print_credential(credential: &CredentialCommitment) {
-    println!(
+/// What a signer is about to sign or send. The names come from the issuer's
+/// file: one that rewrites the terminal would show another credential than the
+/// one signed.
+fn credential_line(credential: &CredentialCommitment) -> String {
+    super::storage_cli::shown_line(&format!(
         "credential 0x{}: {} about {}, issued by {}, fields {}, expires {}",
         hex::encode(credential_id(credential)),
         credential.schema,
@@ -722,7 +726,7 @@ fn print_credential(credential: &CredentialCommitment) {
         credential
             .expires_at
             .map_or_else(|| "never".into(), |epoch| format!("in epoch {epoch}"))
-    );
+    ))
 }
 
 /// What a signer reads about a DID before it signs over it.
@@ -854,6 +858,19 @@ mod tests {
         assert!(commit(issuer, subject, "kyc/v1", &values, 40, Some(0)).is_err());
         assert!(commit(issuer, subject, "", &values, 40, None).is_err());
         assert!(commit(issuer, subject, "kyc/v1", &BTreeMap::new(), 40, None).is_err());
+    }
+
+    /// The subject reads what it signs: a schema that clears the line would
+    /// show another credential.
+    #[test]
+    fn a_credential_file_cannot_rewrite_what_the_signer_reads() {
+        let values = BTreeMap::from([("age\u{202e}".to_string(), "7".to_string())]);
+        let (issuer, subject) = (Address::from([1; 32]), Address::from([2; 32]));
+        let schema = "loan\r\u{1b}[2Kkyc/v1";
+        let (credential, _) = commit(issuer, subject, schema, &values, 40, None).expect("commits");
+        let line = credential_line(&credential);
+        assert!(line.contains(r"loan\r\u{1b}[2Kkyc/v1") && line.contains(r"age\u{202e}"));
+        assert!(!line.chars().any(char::is_control));
     }
 
     /// The account that registers a DID speaks for it, once.

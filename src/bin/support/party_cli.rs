@@ -292,9 +292,19 @@ pub(super) fn run(rpc_url: &str, action: &PartyAction) -> Result<(), String> {
                     }
                     print(&serde_json::json!({ "messages": written }));
                 }
-                None => std::io::stdout()
-                    .write_all(&content_of(&message)?)
-                    .map_err(|e| format!("stdout: {e}"))?,
+                None => {
+                    let content = content_of(&message)?;
+                    let stdout = std::io::stdout();
+                    let content = if std::io::IsTerminal::is_terminal(&stdout) {
+                        shown(&content).into_bytes()
+                    } else {
+                        content
+                    };
+                    stdout
+                        .lock()
+                        .write_all(&content)
+                        .map_err(|e| format!("stdout: {e}"))?;
+                }
             }
         }
         PartyAction::Ls => print(&rpc_call(rpc_url, "bud_partyList", serde_json::json!([]))?),
@@ -638,6 +648,19 @@ fn create_beside(dir: &std::path::Path, name: &str) -> Result<(PathBuf, std::fs:
     Err(format!("no free name for {name} in {}", dir.display()))
 }
 
+/// Another party's message as a terminal may show it.
+fn shown(content: &[u8]) -> String {
+    let mut out = String::with_capacity(content.len());
+    for line in String::from_utf8_lossy(content).split_inclusive('\n') {
+        let text = line.strip_suffix('\n');
+        out.push_str(&super::storage_cli::shown_line(text.unwrap_or(line)));
+        if text.is_some() {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Write one message into `dir` as `<sender>-<first seq>`: what was
 /// written. The two come from the node's answer and make a file name, so
 /// they are read as an address and a number, never taken as text.
@@ -780,6 +803,12 @@ fn call(rpc_url: &str, session: &str, segment_ms: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_cannot_steer_the_terminal() {
+        assert_eq!(shown(b"one\ntwo\n"), "one\ntwo\n");
+        assert_eq!(shown(b"a\r\x1b[2Jb\n\xff"), "a\\r\\u{1b}[2Jb\n\u{fffd}");
+    }
 
     #[test]
     fn a_message_lands_in_its_folder_and_never_on_another_message() {
