@@ -211,6 +211,15 @@ impl DedupIndex {
         self.map.iter()
     }
 
+    /// The contents of one basket, each with the first object that holds it.
+    #[must_use]
+    pub fn basket(&self, prefix: DigestPrefix) -> Vec<([u8; 32], ObjectKey)> {
+        self.map
+            .range(prefix.range())
+            .filter_map(|(digest, row)| Some((*digest, *row.first()?)))
+            .collect()
+    }
+
     /// The candidates claiming `digest`, in canonical order. A filter "no"
     /// answers without the lookup; a "maybe" always consults the exact index.
     #[must_use]
@@ -296,6 +305,35 @@ impl DedupIndex {
             filter.insert(digest);
         }
         self.filter = filter;
+    }
+}
+
+/// The first 20 bits of a content digest: about a million baskets, so the
+/// one who asks for a basket has named no file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DigestPrefix([u8; 3]);
+
+impl DigestPrefix {
+    /// Reads five hex digits.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() != 5 {
+            return None;
+        }
+        let mut out = [0; 3];
+        hex::decode_to_slice(format!("{text}0"), &mut out).ok()?;
+        Some(Self(out))
+    }
+
+    /// The lowest and the highest digest of the basket.
+    #[must_use]
+    pub fn range(self) -> std::ops::RangeInclusive<[u8; 32]> {
+        let [a, b, c] = self.0;
+        let (mut low, mut high) = ([0; 32], [0xff; 32]);
+        if let (Some(from), Some(to)) = (low.first_chunk_mut(), high.first_chunk_mut()) {
+            (*from, *to) = ([a, b, c], [a, b, c | 0x0f]);
+        }
+        low..=high
     }
 }
 
@@ -425,5 +463,37 @@ mod tests {
         assert_eq!(a.words, b.words);
         // And the mixer has no floating point state to diverge.
         assert_eq!(mix(0), 0);
+    }
+
+    #[test]
+    fn a_basket_holds_what_shares_twenty_bits() {
+        let mut index = DedupIndex::default();
+        for (digest, key) in [
+            ([0xab; 32], 1u8),
+            ([0xac; 32], 2),
+            (
+                {
+                    let mut d = [0; 32];
+                    (d[0], d[1], d[2]) = (0xab, 0xab, 0xa0);
+                    d
+                },
+                3,
+            ),
+            (
+                {
+                    let mut d = [0; 32];
+                    (d[0], d[1], d[2]) = (0xab, 0xab, 0xb0);
+                    d
+                },
+                4,
+            ),
+        ] {
+            assert!(index.admit(digest, [key; 32]));
+        }
+        let basket = index.basket(DigestPrefix::parse("ababa").unwrap());
+        let keys: Vec<u8> = basket.iter().map(|(_, k)| k[0]).collect();
+        assert_eq!(keys, [3, 1]);
+        assert!(DigestPrefix::parse("abab").is_none());
+        assert!(DigestPrefix::parse("ababg").is_none());
     }
 }

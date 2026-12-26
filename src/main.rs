@@ -1781,7 +1781,13 @@ async fn async_main() {
             eprintln!("Error: [p2p] {e}");
             std::process::exit(1);
         }
+        node.get_client().people().set_relay();
     }
+    // Sealed questions that come through another node are answered as this
+    // node's own door answers them.
+    node.get_client()
+        .people()
+        .answer_with(RpcServer::new(chain.clone(), node.get_client()).answerer());
     // Party custody: a validator keeps the sessions it is a party to, in
     // its own database, and no byte of anyone else's.
     if let Err(e) = config.party.validate() {

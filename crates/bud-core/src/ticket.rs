@@ -43,6 +43,8 @@ pub const MAX_PURCHASE: usize = 64;
 
 /// The keys of one class of one season, in the order of the board.
 pub type BoardKeys = [G2Affine; TICKET_BOARD];
+/// A point a ticket signs, before it is blinded.
+pub type Point = G1Projective;
 
 /// Why a ticket step was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -303,6 +305,12 @@ fn g1(bytes: &[u8; 48]) -> Result<G1Affine, TicketError> {
     Option::<G1Affine>::from(G1Affine::from_compressed(bytes))
         .filter(|p| !bool::from(p.is_identity()))
         .ok_or(TicketError::Shape)
+}
+
+/// The id a purchase of `buyer` has when its transaction carries `nonce`.
+#[must_use]
+pub fn purchase_id(buyer: &Hash, nonce: u64) -> Hash {
+    h(&[b"BDLM_BUD_TICKET_PURCHASE_V1", buyer, &nonce.to_le_bytes()])
 }
 
 /// The factor a buyer blinds a point with.

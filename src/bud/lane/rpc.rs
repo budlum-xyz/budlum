@@ -117,6 +117,8 @@ fn owner(chain: &Blockchain, params: &Value) -> Result<Value, String> {
         "object": row.and_then(|r| r.object).map(hex::encode),
         "relay": o.relay.map(hex::encode),
         "paid_steps": row.map(|r| r.steps),
+        "height": chain.chain.len().saturating_sub(1),
+        "epoch": chain.state.epoch_index,
         "final_height": chain.state.settlement.ldf.final_height,
     }))
 }

@@ -1915,6 +1915,68 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The public contents whose digest begins with `{"prefix"}` (hex of the
+    /// first 20 bits, the last digit alone in its byte): a wallet finds out
+    /// that a file is public already without saying which file it has.
+    #[method(name = "bud_publicDigestPrefix")]
+    async fn public_digest_prefix(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The validators that answer sealed questions and keep envelopes, each
+    /// with the key a question is sealed to.
+    #[method(name = "bud_relayedServers")]
+    async fn relayed_servers(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Passes a sealed question on, `{"server", "sealed", "meter"?}`, and
+    /// gives the sealed answer back. One scene with a short answer is free;
+    /// more is counted on the meter.
+    #[method(name = "bud_relayed")]
+    async fn relayed(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Leaves an envelope, `{"tag", "envelope", "meter"}`, with the five
+    /// validators nearest to its tag.
+    #[method(name = "bud_mailboxPut")]
+    async fn mailbox_put(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Tells a relay of a meter, `{"owner"}`; whether it is bound to it for
+    /// good, and what it has carried and been paid.
+    #[method(name = "bud_meterOpen")]
+    async fn meter_open(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Pays a relay the steps of a meter up to `{"owner", "at", "key"}`.
+    #[method(name = "bud_meterPay")]
+    async fn meter_pay(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Gives a relay the blinded root of a device's last hour,
+    /// `{"hour", "root"}`.
+    #[method(name = "bud_sharedLaneGive")]
+    async fn shared_lane_give(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The way from a root that was given, `{"hour", "root"}`, to the word
+    /// of the relay's lane, with the word and its mark; null before it.
+    #[method(name = "bud_sharedLanePlace")]
+    async fn shared_lane_place(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// Validators that offer a relay.
     #[method(name = "bud_listRelays")]
     async fn list_relays(&self) -> Result<serde_json::Value, ErrorObjectOwned>;

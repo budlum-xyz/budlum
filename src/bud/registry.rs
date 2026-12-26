@@ -4262,6 +4262,16 @@ impl BudRegistry {
         select_members(&self.board_keys, grant_tag, &self.selection_seed)
     }
 
+    /// The public contents whose digest begins with these 20 bits, each with
+    /// an object that holds it.
+    #[must_use]
+    pub fn public_digests(
+        &self,
+        prefix: super::dedup_index::DigestPrefix,
+    ) -> Vec<([u8; 32], ObjectKey)> {
+        self.public_index.basket(prefix)
+    }
+
     /// A seated board key.
     #[must_use]
     pub fn board_key(&self, member: &Address) -> Option<&BoardKey> {

@@ -478,6 +478,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bud-call"
+version = "0.1.0"
+dependencies = [
+ "bud-core",
+ "rand 0.10.4",
+ "serde",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "bud-camera"
 version = "0.1.0"
 
@@ -533,6 +544,19 @@ dependencies = [
 [[package]]
 name = "bud-isa"
 version = "0.1.0"
+
+[[package]]
+name = "bud-lane"
+version = "0.1.0"
+dependencies = [
+ "bud-core",
+ "hex",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zeroize",
+]
 
 [[package]]
 name = "bud-party"
@@ -603,11 +627,13 @@ dependencies = [
  "async-trait",
  "bincode",
  "bls12_381",
+ "bud-call",
  "bud-camera",
  "bud-client",
  "bud-codec",
  "bud-core",
  "bud-isa",
+ "bud-lane",
  "bud-party",
  "bud-proof",
  "bud-vm",
@@ -6767,6 +6793,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

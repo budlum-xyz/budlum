@@ -21,15 +21,14 @@ use crate::bud::fees::FeeSplit;
 use crate::bud::lane::{VolumeRecord, METER_STEPS};
 use crate::bud::sealed_volume::Class as Size;
 use crate::bud::ticket::{
-    check_answers, check_possession, g2, is_blinded, lane_price, purchase_price, verify_tickets,
-    wrong_tickets, BoardKeys, Price, Purpose, Shown, Ticket, TicketError, MAX_PURCHASE,
-    TICKET_BOARD, TICKET_CLASSES, TICKET_QUORUM,
+    check_answers, check_possession, g2, is_blinded, lane_price, purchase_id, purchase_price,
+    verify_tickets, wrong_tickets, BoardKeys, Price, Purpose, Shown, Ticket, TicketError,
+    MAX_PURCHASE, TICKET_BOARD, TICKET_CLASSES, TICKET_QUORUM,
 };
 use crate::core::radix::{Radix, RadixRow};
 
 const BOOK_TAG: &[u8] = b"BDLM_BUD_BLIND_BOOK_V1";
 const BOARD_TAG: &[u8] = b"BDLM_BUD_TICKET_BOARD_V1";
-const PURCHASE_TAG: &[u8] = b"BDLM_BUD_TICKET_PURCHASE_V1";
 const ISSUED_TAG: &[u8] = b"BDLM_NFT_SEALED_ISSUED_V1";
 
 /// Epochs a board has to answer a purchase before it is refunded.
@@ -707,7 +706,7 @@ impl BudRegistry {
         epoch: u64,
     ) -> Result<([u8; 32], u64), RegistryError> {
         let (class, atoms) = self.check_purchase(season, class, &blinded, epoch)?;
-        let id = hash_fields_bytes(&[PURCHASE_TAG, &buyer, &nonce.to_le_bytes()]);
+        let id = purchase_id(&buyer, nonce);
         let purchase = Purchase {
             buyer,
             season,

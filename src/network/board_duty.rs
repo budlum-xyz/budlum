@@ -13,6 +13,7 @@ use crate::bud::ticket::{prove_possession, sign_blinded, ticket_public, ticket_s
 use crate::bud::tx::BudTx;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
+use crate::crypto::hpke::HpkeKeyPair;
 use zeroize::Zeroizing;
 
 /// The most points one transaction signs: well inside a transaction.
@@ -21,6 +22,7 @@ const MAX_POINTS: usize = 2_048;
 /// The secrets of a board member.
 pub struct BoardSecrets {
     kem_public: Vec<u8>,
+    receive: Zeroizing<[u8; 32]>,
     tickets: Zeroizing<[u8; 32]>,
 }
 
@@ -45,13 +47,23 @@ impl BoardSecrets {
         Self::from_seed(&seed).map_err(|e| at(&e))
     }
 
+    /// The pair a question to this node is sealed to.
+    ///
+    /// # Errors
+    ///
+    /// The seed gives no key.
+    pub fn receive_keys(&self) -> Result<HpkeKeyPair, String> {
+        HpkeKeyPair::from_seed(&*self.receive).map_err(|e| format!("{e:?}"))
+    }
+
     fn from_seed(seed: &[u8; 32]) -> Result<Self, String> {
         let part =
             |what: &[u8]| Zeroizing::new(hash_fields_bytes(&[b"BDLM_BOARD_SECRET_V1", what, seed]));
-        let kem = crate::crypto::hpke::HpkeKeyPair::from_seed(&*part(b"receive"))
-            .map_err(|e| format!("{e:?}"))?;
+        let receive = part(b"receive");
+        let kem = HpkeKeyPair::from_seed(&*receive).map_err(|e| format!("{e:?}"))?;
         Ok(Self {
             kem_public: kem.public_key().to_vec(),
+            receive,
             tickets: part(b"tickets"),
         })
     }

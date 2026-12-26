@@ -1454,11 +1454,13 @@ jobs:
           workspaces: |
             crates/budl
             crates/bud-camera
+            crates/bud-call
             crates/bud-party
             crates/bud-codec
             crates/bud-core
             crates/bud-mix
             crates/bud-origin
+            crates/bud-lane
             crates/bud-qrv
             crates/bud-web
             crates/budlum-nipopow
@@ -1487,6 +1489,9 @@ jobs:
       - name: Format (bud-camera)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-camera/Cargo.toml --all -- --check
+      - name: Format (bud-call)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo fmt --manifest-path crates/bud-call/Cargo.toml --all -- --check
       - name: Format (bud-party)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-party/Cargo.toml --all -- --check
@@ -1502,6 +1507,9 @@ jobs:
       - name: Format (bud-origin)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-origin/Cargo.toml -- --check
+      - name: Format (bud-lane)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo fmt --manifest-path crates/bud-lane/Cargo.toml -- --check
       - name: Format (bud-qrv)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-qrv/Cargo.toml -- --check
@@ -1559,6 +1567,9 @@ jobs:
       - name: Clippy (bud-camera)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-camera/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy (bud-call)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo clippy --manifest-path crates/bud-call/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (bud-party)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-party/Cargo.toml --all-targets -- -D warnings
@@ -1574,6 +1585,9 @@ jobs:
       - name: Clippy (bud-origin)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-origin/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy (bud-lane)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo clippy --manifest-path crates/bud-lane/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (bud-qrv)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-qrv/Cargo.toml --all-targets -- -D warnings -A clippy::needless-range-loop
@@ -1631,6 +1645,9 @@ jobs:
       - name: Tests (bud-camera)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-camera/Cargo.toml
+      - name: Tests (bud-call)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo test --manifest-path crates/bud-call/Cargo.toml
       - name: Tests (bud-party)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-party/Cargo.toml
@@ -1646,6 +1663,9 @@ jobs:
       - name: Tests (bud-origin)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-origin/Cargo.toml
+      - name: Tests (bud-lane)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo test --manifest-path crates/bud-lane/Cargo.toml
       - name: Tests (bud-qrv)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-qrv/Cargo.toml

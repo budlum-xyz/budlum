@@ -75,8 +75,20 @@ impl std::fmt::Debug for BudReader {
     }
 }
 
+/// A look at the chain that answers its asker itself.
+pub struct ChainReader(Box<dyn FnOnce(&Blockchain) + Send>);
+
+impl std::fmt::Debug for ChainReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChainReader")
+    }
+}
+
 #[derive(Debug)]
 pub enum ChainCommand {
+    /// Read the chain on the actor's turn, as [`Self::BudRead`] does the
+    /// registry.
+    ChainRead(ChainReader),
     /// Read the B.U.D. registry on the actor's turn. Node-local workers ask
     /// with it; the closure sends its own answer.
     BudRead(BudReader),
@@ -1498,6 +1510,20 @@ impl ChainHandle {
             .await
             .map_err(|e| e.to_string())?;
         rx.await.map_err(gone)?
+    }
+
+    /// What `read` finds in the chain. It runs on the actor's turn, so it
+    /// looks and does no work.
+    pub async fn chain_read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Blockchain) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (reply, rx) = oneshot::channel();
+        let reader = ChainReader(Box::new(move |chain| {
+            let _ = reply.send(read(chain));
+        }));
+        self.tx.send(ChainCommand::ChainRead(reader)).await.ok()?;
+        rx.await.ok()
     }
 
     /// What `read` finds in the B.U.D. registry. It runs on the actor's
@@ -3558,6 +3584,7 @@ impl ChainActor {
                 ChainCommand::GetQuantumView(tx) => {
                     let _ = tx.send(self.blockchain.quantum_view());
                 }
+                ChainCommand::ChainRead(ChainReader(read)) => read(&self.blockchain),
                 ChainCommand::BudRead(BudReader(read)) => read(&self.blockchain.state.bud),
                 ChainCommand::SubmitLanes(messages, from, reply) => {
                     let became = self.blockchain.submit_lane_messages(&messages, from);

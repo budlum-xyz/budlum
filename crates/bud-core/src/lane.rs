@@ -719,7 +719,9 @@ pub fn block_leaf(height: u64, block: &Hash, lane_root: &Hash) -> Hash {
         lane_root,
     ])
 }
-fn node(l: &Hash, r: &Hash) -> Hash {
+/// The hash above two others in every tree of this module.
+#[must_use]
+pub fn node(l: &Hash, r: &Hash) -> Hash {
     h(&[b"BDLM_HOUR_NODE_V1", l, r])
 }
 /// The root of a list. `under` is the public name of the list, or for a

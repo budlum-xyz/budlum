@@ -512,6 +512,14 @@ pub async fn run(
             None
         }
     };
+    serve_people(
+        &chain,
+        &client,
+        *node.as_bytes(),
+        board.as_deref(),
+        &board_key,
+    )
+    .await;
     let mut judge = Judge::new(films);
     let mut worker = DutyWorker::new();
     let mut repairs = RepairLog::default();
@@ -587,11 +595,37 @@ pub async fn run(
                 .tasks
                 .splice(0..0, signed.await.unwrap_or_default());
         }
+        // The lane of a relay is bought like any ticket: from the open
+        // account, among the duties so that no nonce is used twice.
+        let mut buys = if fresh {
+            crate::network::shared_lane::relay_duty(&chain, client.people()).await
+        } else {
+            None
+        };
+        if let Some((season, class, blinded)) = buys.clone() {
+            let quote = chain
+                .bud_read(|r| r.ticket_quote(crate::bud::ticket::Ticket::Lane, 1))
+                .await;
+            if let Some(Ok(max_fee)) = quote {
+                let tx = crate::bud::tx::BudTx::BuyTickets {
+                    season,
+                    class,
+                    blinded,
+                    max_fee: Some(max_fee),
+                    nonce: 0,
+                };
+                view.plan
+                    .tasks
+                    .insert(0, crate::bud::duty::DutyTask::Board(Box::new(tx)));
+            }
+        }
         let step = worker.step(view.height, view.nonce, &view.plan, view.batches);
         let DutyStep::Send { txs, nonce } = step else {
+            forget_purchase(&client, buys.is_some()).await;
             continue;
         };
         if !view.duty_signer {
+            forget_purchase(&client, buys.is_some()).await;
             metrics.bud_duty_last_error.set(unix_now());
             tracing::warn!(
                 "custody duty: {node} is not an active validator, so the duty lane does not \
@@ -601,6 +635,11 @@ pub async fn run(
         }
         for (at, duty) in (nonce..).zip(&txs) {
             let mut signed = view.transaction(node, duty, at);
+            let purchase = matches!(duty.tx, crate::bud::tx::BudTx::BuyTickets { .. });
+            if purchase {
+                // It is no duty, so it pays the pool's floor.
+                signed.fee = signed.fee.max(1);
+            }
             if let Err(e) = key.sign(&mut signed) {
                 metrics.bud_duty_last_error.set(unix_now());
                 tracing::error!("custody duty: the duty key cannot sign: {e}");
@@ -614,6 +653,12 @@ pub async fn run(
                 break;
             }
             worker.sent(at, view.height);
+            if purchase && buys.take().is_some() {
+                let id = crate::bud::ticket::purchase_id(node.as_bytes(), at);
+                if let Some(lane) = client.people().lane().await.as_mut() {
+                    lane.bought(id, view.height);
+                }
+            }
             metrics.bud_duty_acks_total.inc_by(duty.acks);
             metrics.bud_duty_proofs_total.inc_by(duty.answers);
             client
@@ -623,6 +668,52 @@ pub async fn run(
                 )
                 .await;
         }
+        forget_purchase(&client, buys.is_some()).await;
+    }
+}
+
+/// The lane's points did not go out: they are drawn again at the next block.
+async fn forget_purchase(client: &NodeClient, waits: bool) {
+    if waits {
+        if let Some(lane) = client.people().lane().await.as_mut() {
+            lane.not_bought();
+        }
+    }
+}
+
+/// Opens this validator's desk for people: sealed questions and envelopes,
+/// and, on a node that offers a relay, the shared lane and the meters. Their
+/// files lie beside the board key.
+async fn serve_people(
+    chain: &ChainHandle,
+    client: &NodeClient,
+    node: [u8; 32],
+    board: Option<&crate::network::board_duty::BoardSecrets>,
+    board_key: &std::path::Path,
+) {
+    let people = client.people();
+    let beside = |kind: &str| board_key.with_extension(kind);
+    if let Some(board) = board {
+        let served = board.receive_keys().and_then(|keys| {
+            people
+                .serve(node, keys, &beside("mail"))
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = served {
+            tracing::error!("this node answers no sealed question: {e}");
+        }
+    }
+    if !people.is_relay() {
+        return;
+    }
+    let Some(chain_id) = chain.chain_read(|chain| chain.chain_id).await else {
+        return;
+    };
+    let offered = people
+        .offer(chain_id, node, &beside("lane"), &beside("carry"))
+        .await;
+    if let Err(e) = offered {
+        tracing::error!("this node carries nothing for pay: {e}");
     }
 }
 

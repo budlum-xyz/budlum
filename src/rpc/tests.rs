@@ -3047,6 +3047,27 @@ mod rpc_tests {
             .lane_submit(serde_json::json!({ "messages": [] }))
             .await
             .is_err());
+        let basket = serde_json::json!({ "prefix": "abcde" });
+        assert_eq!(
+            server.public_digest_prefix(basket).await.unwrap(),
+            serde_json::json!([])
+        );
+        assert!(server.relayed_servers().await.unwrap().is_array());
+        // A node that offers no relay carries nothing and seals no hour.
+        let meter = serde_json::json!({ "owner": 0, "at": 2, "key": "00".repeat(32) });
+        assert!(server.meter_open(meter.clone()).await.is_err());
+        assert!(server.meter_pay(meter).await.is_err());
+        let hour = serde_json::json!({ "hour": 0, "root": "00".repeat(32) });
+        assert!(server.shared_lane_give(hour.clone()).await.is_err());
+        assert!(server.shared_lane_place(hour).await.is_err());
+        let envelope = serde_json::json!({
+            "tag": "00".repeat(32),
+            "envelope": "00".repeat(crate::bud::mailbox::ENVELOPE_SIZES[0]),
+            "meter": 0,
+        });
+        assert!(server.mailbox_put(envelope).await.is_err());
+        let question = serde_json::json!({ "server": "00".repeat(32), "sealed": "00" });
+        assert!(server.relayed(question).await.is_err());
         assert!(
             record_answered(&server.market_get_offers(None, None).await.unwrap()),
             "bud_marketGetOffers"

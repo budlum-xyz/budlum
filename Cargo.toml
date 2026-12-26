@@ -197,7 +197,9 @@ bud-codec = { path = "crates/bud-codec" }
 # links it, never the library.
 bud-camera = { path = "crates/bud-camera" }
 # B.U.D. without a node; `src/bud` re-exports it.
+bud-call = { path = "crates/bud-call" }
 bud-core = { path = "crates/bud-core" }
+bud-lane = { path = "crates/bud-lane" }
 bud-party = { path = "crates/bud-party" }
 # The wire types the node and the mobile core both bind. The phone must
 # not link the whole node to read an address (7.9.5), so the shared definitions
