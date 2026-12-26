@@ -86,6 +86,14 @@ fn start() -> AccountState {
         .bns_registry
         .set_primary_sellers(sellers)
         .expect("everybody may list a new name");
+    // Three of the five names have a holder from the start: a name is bought
+    // too seldom to meet the doors that write to it.
+    for n in 1..=3u8 {
+        state
+            .bns_registry
+            .register(format!("name{n}.bud"), Address([n; 32]), 0, 365)
+            .expect("a free name");
+    }
     for n in 1..=VALIDATORS {
         state.add_validator(Address([n; 32]), 20_000 * BUD_UNIT);
     }
@@ -134,6 +142,7 @@ fn start() -> AccountState {
     ethereum.operator = Some(operator);
     state.add_balance(&operator, ethereum.operator_bond);
     crate::settlement::domains::register_domain(&mut state, ethereum).expect("a chain");
+    state.external_roots.insert(ETHEREUM, [0x7F; 32]);
     state.install_bud_directory();
     state.execution_domain = crate::domain::ConsensusKind::PoA;
     state.current_block_height = 1;
@@ -453,13 +462,65 @@ fn draw_ai(dice: &mut Dice, state: &AccountState, from: Address) -> Drawn {
     (from, zero, amount, kind, Vec::new())
 }
 
+/// What a name or a subdomain is told to serve: an object that is stored or
+/// not, with a token bound to it, a token of something else, or none.
+fn draw_site(dice: &mut Dice, state: &AccountState) -> Option<crate::bud::content_ref::ContentRef> {
+    if dice.roll(5) == 0 {
+        return None;
+    }
+    let (record, _) = &contents()[dice.roll(6) as usize];
+    let wanted = if dice.roll(4) == 0 {
+        [0xEE; 32]
+    } else {
+        record.commitment
+    };
+    let mut tokens: Vec<u64> = state.nft_registry.nfts.keys().copied().collect();
+    tokens.sort_unstable();
+    let token = tokens
+        .into_iter()
+        .map(crate::socialfi::derive_bud_nft_id)
+        .find(|id| state.bud.nft_object(id) == Some(wanted));
+    Some(crate::bud::content_ref::ContentRef {
+        content_id: record.content_id,
+        object_commitment: record.commitment,
+        nft_id: token,
+    })
+}
+
 /// The name records and the listings, with their deposits.
 fn draw_market(dice: &mut Dice, state: &AccountState, from: Address) -> Drawn {
     use TransactionType as T;
     let zero = Address::zero();
     let label = || "sub".to_string();
     let name = dice.name();
-    let (amount, kind, payload) = match dice.roll(11) {
+    // Most writes to a name come from whoever holds it.
+    let held = state.bns_registry.names().get(&name);
+    let mut from = from;
+    let mut as_owner = |dice: &mut Dice, owner: Option<Address>| {
+        from = owner.filter(|_| dice.roll(4) > 0).unwrap_or(from);
+    };
+    let (amount, kind, payload) = match dice.roll(15) {
+        11 | 12 => {
+            as_owner(dice, held.map(|record| record.owner));
+            let site = draw_site(dice, state);
+            (0, T::BnsSetContent, data(&(name, site)))
+        }
+        13 => {
+            let sub = held.and_then(|record| record.subdomains.get("sub"));
+            as_owner(dice, sub.map(|sub| sub.owner));
+            let site = draw_site(dice, state);
+            (0, T::BnsSetSubdomainContent, data(&(name, label(), site)))
+        }
+        14 => {
+            as_owner(dice, held.map(|record| record.owner));
+            // The root the chain holds for the domain, or one nobody finalized.
+            let root = state
+                .finalized_external_root(ETHEREUM)
+                .copied()
+                .filter(|_| dice.roll(4) > 0)
+                .unwrap_or([0x7E; 32]);
+            (0, T::BnsSetStorage, data(&(name, root, ETHEREUM)))
+        }
         0 | 1 => {
             let cid = crate::bud::ContentId::public(&[dice.roll(200) as u8]);
             let price = dice.amount();
@@ -493,11 +554,11 @@ fn draw_market(dice: &mut Dice, state: &AccountState, from: Address) -> Drawn {
             let records = std::collections::BTreeMap::from([("url".to_string(), value)]);
             (0, T::BnsSetRecords, data(&(name, records)))
         }
-        9 => (
-            0,
-            T::BnsRegisterSubdomain,
-            data(&(name, label(), dice.person())),
-        ),
+        9 => {
+            as_owner(dice, held.map(|record| record.owner));
+            let member = dice.person();
+            (0, T::BnsRegisterSubdomain, data(&(name, label(), member)))
+        }
         _ => (0, T::BnsRemoveSubdomain, data(&(name, label()))),
     };
     (from, zero, amount, kind, payload)
@@ -1772,6 +1833,9 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
     }
     println!("{taken:?}");
     // The history is worth nothing if the doors stay shut.
+    for name in ["BnsSetContent", "BnsSetSubdomainContent", "BnsSetStorage"] {
+        assert!(taken.contains_key(name), "no {name} was taken: {taken:?}");
+    }
     assert!(taken.len() >= 70, "{taken:?}");
 }
 
