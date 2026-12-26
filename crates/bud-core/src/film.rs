@@ -260,6 +260,23 @@ pub fn cover_in(record: &ObjectRecord, first: &[u8]) -> Result<Cover, FilmError>
     Cover::read(rest.get(..rest.len().min(payload)).unwrap_or_default())
 }
 
+/// Domain of the salt a sealed video is sealed under.
+const FILM_SALT_TAG: &[u8] = b"bud/film-salt/v1";
+
+/// The salt a video of SHA-256 `film` is sealed under in place of `salt`,
+/// which seals the content itself: one salt never seals two plaintexts, and
+/// another machine may write the same content as another video.
+#[must_use]
+pub fn film_salt(salt: &[u8; 32], film: &[u8; 32]) -> [u8; 32] {
+    super::hash::hash_fields_bytes(&[FILM_SALT_TAG, salt, film])
+}
+
+/// [`film_salt`] of a video held in memory.
+#[must_use]
+pub fn film_salt_of(salt: &[u8; 32], film: &[u8]) -> [u8; 32] {
+    film_salt(salt, &Sha256::digest(film).into())
+}
+
 /// Hold a video to the records of the objects it leans on.
 ///
 /// # Errors

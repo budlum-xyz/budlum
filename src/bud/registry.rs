@@ -7548,6 +7548,16 @@ impl BudRegistry {
         }
     }
 
+    /// Take the first placement of `key` as reported whole, as the epoch
+    /// step does once every holder answered for it.
+    #[cfg(test)]
+    pub(crate) fn confirm_for_tests(&mut self, key: &ObjectKey) {
+        if let Some(obj) = self.objects.get_mut(key) {
+            obj.custody_confirmed = true;
+        }
+        self.confirm(key);
+    }
+
     /// Open `audit` of `holder` on `key`, answerable through `deadline`.
     #[cfg(test)]
     pub(crate) fn open_audit(

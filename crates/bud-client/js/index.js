@@ -4,8 +4,13 @@
 //   const stored = await bud.put(file, { class: "kale", days: 365, sealed: true });
 //   const stream = bud.get(stored.object, { key: stored.key });
 //
+// With `machine: openMachine()` a content is stored as a QR video and a
+// stored one is played, on the device.
+//
 // The file is coded and sealed in a worker of this page. The gateway
 // carries symbols and learns no key.
+
+export { openMachine } from "./machine.js";
 
 const HEX_KEY = /^(0x)?[0-9a-f]{64}$/i;
 
@@ -14,9 +19,11 @@ function fresh32() {
 }
 
 // `gateway`: the URL of a node's JSON-RPC. `register(registration)`: sign
-// and send a `RegisterObject` with the wallet and resolve once a block holds
-// it; `registration` names the record, the lifetime and the most to pay.
-export function openBud({ gateway, register }) {
+// and send a `RegisterObject`, or a `RegisterFilm` when `registration.head`
+// is there, with the wallet and resolve once a block holds
+// it; `registration` names the record, the lifetime and the most to pay, and
+// for a QR video the public objects it leans on (`sources`).
+export function openBud({ gateway, register, machine }) {
   function start(message, on) {
     const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     const done = new Promise((resolve, reject) => {
@@ -29,11 +36,14 @@ export function openBud({ gateway, register }) {
           worker.terminate();
           if (data.kind === "done") resolve(data.value);
           else reject(new Error(data.error));
-        } else if (data.kind === "register" || data.kind === "room") {
+        } else if (["register", "room", "film"].includes(data.kind)) {
           try {
-            const value = data.kind === "room"
-              ? await on.room()
-              : await register(JSON.parse(data.registration));
+            const answers = {
+              room: () => on.room(),
+              register: () => register(JSON.parse(data.registration)),
+              film: () => machine[data.verb](...data.args),
+            };
+            const value = await answers[data.kind]();
             worker.postMessage({ kind: "answer", id: data.id, value: value ?? null });
           } catch (e) {
             worker.postMessage({ kind: "answer", id: data.id, error: String(e?.message ?? e) });
@@ -43,7 +53,7 @@ export function openBud({ gateway, register }) {
         }
       };
     });
-    worker.postMessage({ gateway, ...message });
+    worker.postMessage({ gateway, filmLimit: machine?.limit ?? 0, ...message });
     return { done, stop: () => worker.terminate() };
   }
 
@@ -77,7 +87,9 @@ export function openBud({ gateway, register }) {
     // hex. `onSeal({ key, salt })` runs before a byte leaves the device: the
     // key alone opens the object, and with both an upload that was cut off
     // is finished (`sealed: key, salt, registered: true`).
-    async put(file, { class: durability, days, sealed = false, salt, registered = false, onProgress, onSeal }) {
+    // `sources` names the public objects its QR video leans on: the version
+    // before, or, to finish an upload, those its registration named.
+    async put(file, { class: durability, days, sealed = false, salt, sources, registered = false, onProgress, onSeal }) {
       let key;
       if (sealed) {
         key = sealed === true ? fresh32() : sealed;
@@ -88,7 +100,7 @@ export function openBud({ gateway, register }) {
         await onSeal?.({ key, salt });
       }
       const { done } = start(
-        { kind: "put", file, options: { class: durability, days, key, salt, registered } },
+        { kind: "put", file, options: { class: durability, days, key, salt, sources, registered } },
         { progress: ({ progress }) => onProgress?.(progress) },
       );
       const stored = await done;

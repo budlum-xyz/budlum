@@ -1,13 +1,13 @@
 //! `bud-qrv`: a file becomes its QR video, and the video the file.
 
 use bud_qrv::colour::Line;
+use bud_qrv::found::{nearest_first, LeftBehind};
 use bud_qrv::gif;
 use bud_qrv::machine::Blind;
-use bud_qrv::map::{traces, Traces};
 use bud_qrv::qr::Layouts;
 use bud_qrv::sheet;
 use bud_qrv::unpack::{self, Wish};
-use bud_qrv::video::{content_frames, draw, Care, Object, Writing, MOST_REFERENCES};
+use bud_qrv::video::{content_frames, draw, Care, Object, Writing};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
@@ -78,23 +78,6 @@ fn object_of(bytes: &[u8]) -> Result<Object, String> {
     Object::from_frames(payloads.iter().map(Vec::as_slice)).map_err(|e| e.to_string())
 }
 
-/// The contents nearest to `content` by their traces, the nearest first.
-fn nearest<'a>(content: &[u8], known: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
-    let mut all = Traces::default();
-    for (k, i) in known.iter().zip(0u32..) {
-        all.add(i, &traces(k));
-    }
-    let mut order = all.nearest(content);
-    order.extend(0..known.len() as u32);
-    let mut out: Vec<u32> = Vec::new();
-    for i in order {
-        if !out.contains(&i) && out.len() < MOST_REFERENCES {
-            out.push(i);
-        }
-    }
-    out.iter().map(|i| known[*i as usize].as_slice()).collect()
-}
-
 fn run() -> Result<(), String> {
     let mut words = Vec::new();
     let mut known = Vec::new();
@@ -128,7 +111,7 @@ fn run() -> Result<(), String> {
     match words.as_slice() {
         ["make", from, to] => {
             let content = read(from)?;
-            let near = nearest(&content, &known);
+            let near = nearest_first(&content, &known);
             let o = Object::make_wide(&content, &near, care).map_err(text)?;
             let bytes = o.to_bytes();
             write(to, &bytes)?;
@@ -190,32 +173,15 @@ fn run() -> Result<(), String> {
         }
         ["traces", from, to] => {
             let content = read(from)?;
-            let mut left = traces(&content);
-            let shelf = unpack::shelf(&content);
-            if shelf != content {
-                left.extend(traces(&shelf));
-            }
-            // The smallest: a node keeps 1 024 and is asked with 4 096.
-            left.sort_unstable();
-            left.dedup();
-            left.truncate(4_096);
-            let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            let traces: Vec<String> = left.iter().map(|t| format!("\"{t:016x}\"")).collect();
-            let own = unpack::look(&content);
-            let inner = if own.is_none() {
-                unpack::looks(&content, 4)
-            } else {
-                Vec::new()
+            let left = LeftBehind::of(&content);
+            let quoted = |all: Vec<String>| {
+                let all: Vec<String> = all.iter().map(|t| format!("\"{t}\"")).collect();
+                all.join(",")
             };
-            let looks: Vec<String> = own
-                .into_iter()
-                .chain(inner)
-                .map(|l| format!("\"{}\"", hex(&l.to_bytes())))
-                .collect();
             let json = format!(
                 "{{\"traces\":[{}],\"looks\":[{}]}}\n",
-                traces.join(","),
-                looks.join(",")
+                quoted(left.traces()),
+                quoted(left.looks())
             );
             write(to, json.as_bytes())?;
         }

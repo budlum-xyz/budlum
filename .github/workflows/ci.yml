@@ -1326,12 +1326,12 @@ jobs:
         if: always() && steps.rust.outcome == 'success'
         run: |
           set -euo pipefail
-          cargo clippy --manifest-path crates/bud-client/Cargo.toml --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/bud-client/Cargo.toml --locked --all-targets --features machine -- -D warnings
           cargo clippy --manifest-path crates/bud-client/Cargo.toml --locked \
             --target wasm32-unknown-unknown --features wasm -- -D warnings
       - name: Tests
         if: always() && steps.rust.outcome == 'success'
-        run: cargo test --manifest-path crates/bud-client/Cargo.toml --locked --release
+        run: cargo test --manifest-path crates/bud-client/Cargo.toml --locked --release --features machine
       - name: Decoders on a 32-bit target
         if: always() && steps.rust.outcome == 'success'
         run: |
@@ -1354,7 +1354,7 @@ jobs:
         working-directory: crates/bud-client
         run: |
           set -euo pipefail
-          cargo run --release --locked --features zstd-c --example node_answers > "$RUNNER_TEMP/answers.json"
+          cargo run --release --locked --features zstd-c,machine --example node_answers > "$RUNNER_TEMP/answers.json"
           node js/test.mjs pkg "$RUNNER_TEMP/answers.json"
 
   # ============================ Budlum Explorer (web3 tarayici cekirdegi) ============================

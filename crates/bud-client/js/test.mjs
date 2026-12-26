@@ -9,6 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { Desk } from "./desk.js";
+import { Machine } from "./machine.js";
 
 const [pkg, answersFile] = process.argv.slice(2);
 const answers = JSON.parse(fs.readFileSync(answersFile, "utf8"));
@@ -47,8 +49,9 @@ const HOLDER = "11".repeat(32);
 // The host of a page, with files for the page's file and scratch, and the
 // chain and its one holder behind `callAll`. `keep`: hold the symbols.
 class Host {
-  constructor({ file, keep = true, chain = { records: new Map(), held: new Map(), put: 0 } }) {
+  constructor({ file, machine = null, keep = true, chain = { records: new Map(), held: new Map(), put: 0 } }) {
     this.chain = chain;
+    this.machine = machine;
     this.keep = keep;
     this.source = file ? fs.openSync(file, "r") : null;
     this.scratch = fs.openSync(path.join(dir, "scratch"), "w+");
@@ -78,7 +81,11 @@ class Host {
         return answers.plans[p.class];
       case "bud_storageGetObject": {
         const record = this.chain.records.get(p.object);
-        return record ? { status: "live", record } : { status: "unknown" };
+        if (!record) return { status: "unknown" };
+        const film = {
+          name: "", row: 0, cold_bytes: record.object_len, may_be_source: true,
+        };
+        return { status: "live", record, film, bases: this.chain.bases?.get(p.object) ?? null };
       }
       case "bud_storageGetPlacement": {
         const r = this.chain.records.get(p.object);
@@ -115,8 +122,9 @@ class Host {
   }
 
   async register(registration) {
-    const { object, record } = JSON.parse(registration);
+    const { object, record, sources } = JSON.parse(registration);
     this.chain.records.set(object, record);
+    if (sources) (this.chain.bases ??= new Map()).set(object, sources);
   }
 
   async wait() {}
@@ -140,6 +148,22 @@ class Host {
 
   readScratch(offset, len) {
     return positioned(this.scratch, offset, len);
+  }
+
+  get filmLimit() {
+    return this.machine ? 64 << 20 : 0;
+  }
+
+  writeFilm(content, sources) {
+    return this.machine.write(content, sources);
+  }
+
+  playFilm(film, sources) {
+    return this.machine.play(film, sources);
+  }
+
+  traces(content) {
+    return this.machine.traces(content);
   }
 
   output(bytes) {
@@ -189,6 +213,87 @@ console.log("a_browser_build_codes_the_same_record_as_the_node: ok");
   assert.deepEqual(Buffer.concat(part.out), fs.readFileSync(file).subarray(1_000, 5_000));
 }
 console.log("a page reads back what it sealed: ok");
+
+// The bytes `tests/support/mod.rs` calls `pages(version)`.
+function pages(version) {
+  let x = 0x2545f491;
+  let out = "";
+  for (let line = 0; line < 2000; line++) {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    const edition = line % 500 === 250 ? version : 0;
+    out += `${line}: holder ${(x >>> 0) % 97} keeps ${x >>> 20} symbols, edition ${edition}\n`;
+  }
+  return new TextEncoder().encode(out);
+}
+
+const machineModule = await WebAssembly.compile(fs.readFileSync(path.join(pkg, "bud_web.wasm")));
+{
+  const desk = await Desk.open(machineModule);
+  assert.ok(answers.films.length > 0, "run the example with --features machine");
+  for (const { version, lean, film } of answers.films) {
+    const near = lean === null ? [] : [pages(lean)];
+    const made = await desk.write(pages(version), near);
+    assert.equal(Buffer.from(made).toString("hex"), film, `the video of version ${version}`);
+    assert.deepEqual(Buffer.from(await desk.play(made, near)), Buffer.from(pages(version)));
+  }
+
+  // Through the client: put as a video, played back from the symbols.
+  const store = async (version, chain, sources) => {
+    const file = path.join(dir, `pages-${version}`);
+    fs.writeFileSync(file, pages(version));
+    const host = new Host({ file, machine: desk, chain });
+    const stored = JSON.parse(await wasm.put(host, JSON.stringify({ ...options, sources })));
+    const reader = new Host({ machine: desk, chain: host.chain });
+    await wasm.get(reader, stored.object, undefined);
+    assert.deepEqual(Buffer.concat(reader.out), fs.readFileSync(file));
+    return { stored, chain: host.chain };
+  };
+  const first = await store(0, undefined, []);
+  assert.equal(first.stored.record.codec, 29);
+  const second = await store(1, first.chain, [first.stored.object]);
+  assert.deepEqual(second.stored.sources, [first.stored.object]);
+}
+console.log("a_browser_object_matches_the_node_object_byte_for_byte: ok");
+
+{
+  // Workers that answer, and one that falls at its first work.
+  let started = 0;
+  let fallen = 0;
+  class Fake {
+    postMessage(data) {
+      queueMicrotask(() => {
+        if (data.role) this.onmessage({ data: { ready: true } });
+        else if (started <= 3) {
+          fallen++;
+          this.onerror({ message: "out of memory" });
+        } else this.onmessage({ data: { id: data.id, value: data.args[0] } });
+      });
+    }
+
+    terminate() {
+      this.gone = true;
+    }
+  }
+  const made = [];
+  const machine = new Machine({
+    module: Promise.resolve(machineModule),
+    hands: 2,
+    start: () => {
+      started++;
+      made.push(new Fake());
+      return made.at(-1);
+    },
+  });
+  await assert.rejects(machine.play(pages(0), []), /out of memory/);
+  assert.equal(fallen, 1);
+  assert.ok(made.every((w) => w.gone), "its whole crew goes");
+  // The next work finds a new crew: two hands and a desk.
+  assert.deepEqual(await machine.play(pages(0), []), pages(0));
+  assert.equal(started, 6);
+}
+console.log("a_worker_that_falls_is_replaced: ok");
 
 {
   // Four segments and a 1 GiB file leave the module's memory the same size,

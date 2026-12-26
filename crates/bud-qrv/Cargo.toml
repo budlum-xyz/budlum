@@ -14,11 +14,17 @@ crate-type = ["rlib"]
 # Pinned: the corrections' bytes belong to this version.
 preflate-rs = "=0.7.6"
 # Codec 5, the lossless JPEG codec.
-bud-codec = { path = "../bud-codec" }
+bud-codec = { path = "../bud-codec", default-features = false }
 bud-mix = { path = "../bud-mix" }
 sha2 = { version = "0.10", default-features = false }
 # Reads a deflate stream quickly, to see whether opening it can pay.
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
+# The objects the videos are stored as, for the tests: nothing that ships
+# links the two.
+[dev-dependencies]
+bud-core = { path = "../bud-core", default-features = false }
+tempfile = "3.10"
 
 [lints.rust]
 unsafe_code = "forbid"

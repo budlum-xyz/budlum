@@ -26,6 +26,7 @@
 pub mod branch;
 pub mod colour;
 pub mod font;
+pub mod found;
 pub mod gif;
 pub mod letters;
 pub mod lzw;

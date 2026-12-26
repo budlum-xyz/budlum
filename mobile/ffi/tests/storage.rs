@@ -59,6 +59,7 @@ fn a_phone_stores_a_file_and_reads_it_back() {
                 salt: key.as_ref().map(|_| vec![4; 32]),
                 key,
                 registered: false,
+                sources: None,
             },
         )
         .unwrap()

@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Memory one run may take, in KiB, as `ulimit -v` counts it.
+#[cfg(unix)]
 const MEMORY_KIB: u64 = 2 << 20;
 /// Seconds any run may take.
 const LEAST_SECS: u64 = 60;

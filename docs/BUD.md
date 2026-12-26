@@ -855,6 +855,73 @@ The test computes the fee from the physical bytes of the coded layout
 (`FeeRecord::from_layout`); `the_plan_prices_a_composite_as_the_sum_of_its_parts`
 checks the plan's total.
 
+### QR videos
+
+A content is stored as a video of QR codes, each scene written as its
+difference from the scene nearest to it: in the content itself, or in a
+public content that stands already (codec 29, `BQV3`, `crates/bud-qrv`). The
+reader has the machine and the sources; the object holds what differs.
+
+**No node opens one.** The node, the gateway and the wallet's binary link
+neither the machine nor what it stands on
+(`a_node_never_opens_an_object` reads that from the lock file). `bud storage`
+runs `bud-qrv` as a process of its own (`crates/bud-core/src/film_process.rs`): 2 GiB of
+memory, 60 seconds and one more for every 100 000 bytes of content. A helper
+that falls or runs out of time costs a download and nothing else. It is looked for in `BUD_QRV` and beside the
+program; without it contents are stored under the other codecs.
+
+**Writing.** The writer makes the video, lets go of the file, plays the video
+from its bytes alone and compares SHA-256. A video that does not give the
+content back is written again with every opened place checked, then with
+packages left closed; after that the content is stored without a video. A
+content the machine would shorten by less than three percent is written
+straight: its scenes are its bytes, and the machine never runs for them.
+
+**The cover.** A video starts with a cover: the content's length, the first
+bytes of its video root, and the names of its sources. A content's name is
+the first eight bytes of its video root, and from `qrv_rule_1` on every
+public record carries it (`reference.name`). `BudTx::RegisterFilm` carries
+the object's first symbol with its paths to the record, and the chain refuses
+a record whose sources are not exactly those the cover names. Nothing past
+the cover is read.
+
+**Sources.** A public video leans on at most 16 live public contents
+(`bud.refs.max_refs`). It never leans on a sealed object, a volume, a map, a
+parity object or a derivative. It may lean on another video, in a row of at most 63
+(`bud.refs.chain_max_differences`): the sixty-fourth version of a file stands
+alone. What a reader with nothing fetches besides the video, near and far,
+stays within four times the content or 64 MiB, whichever is more
+(`bud.refs.read_budget_x`, `bud.refs.read_budget_min`). The registry counts
+that from the records' lengths and opens nothing.
+
+**What a source gets.** A video pays a tenth of its storage fee for its
+sources (`bud.fees.reference_share_ppm`), split evenly, the remainder to the
+first. A part first extends its source to the video's end; what the part does
+not cover is paid on top, and what is left of it goes to the source's
+endowment. A source whose owner deletes it is handed over as a map's base is.
+
+**Finding one.** A content leaves four traces a scene, the smallest hashes of
+its 16-byte windows, and each photograph in it a look of 264 bytes.
+`bud_storageOfferTraces` gives them to a node after an upload and
+`bud_storageFindBase` asks for the nearest. The index is a hint that a node
+keeps in memory: a wrong answer costs the writer a download, and the chain
+checks nothing by it. Two contents may share a name; the reader tries both,
+and the one that plays the content the record names is the source.
+
+**Sealed content.** The video lies inside the seal, so the record says
+nothing of it: codec 0, no sources, no name. A sealed content stands alone,
+because asking for its nearest would tell a node about it. Its salt binds the
+video's bytes as well as the content, so two videos of one content never
+share a key stream.
+
+**On screen.** A picture holds 1, 3, 6, 9 or 24 symbols (`bud storage qr
+--ust-uste`), each owning one bit of every cell's colour. These pictures
+depend on each other. `--broadcast` draws the object's fountain symbols
+instead, of which any `k + 2` are enough.
+
+A content above 1 GiB is a composite of videos of 1 GiB, and each public part
+may lean on the one before.
+
 ## 4. Measurements
 
 ### Measurement status
@@ -1067,6 +1134,8 @@ algorithm its name says and vectors from an independent implementation.
 | `27` | block frame | Open | Independent blocks of at most 8 MiB, each with its own codec |
 | `28` | reference map | Open | Copies of byte ranges of up to 1 024 named bases and coded literals; decoded as a stream against a base reader (`decode_map`), never selected, never inside a frame; pinned vector `the_golden_map_decodes_to_its_digest`, fuzz target `bud_codec_map_decode` |
 
+| `29` | QR video (`BQV3`) | Open from `bud.activation.qrv_rule_1`, 0 on testnet | Played by the reader alone (`crates/bud-qrv`), never by a node; `RegisterFilm` holds its cover to its record; fuzz targets `bud_qrv_*` and `bud_mix_*` |
+
 Size: one codec stream decodes at most 8 MiB (one block); raw content has no
 limit, and larger content travels in the block frame, decoded block by block by
 the same decoder on the sealed and the public path. Selection routes by magic
@@ -1190,8 +1259,11 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageGetPartyRecords` | a party record (`record`) or every record an address is a party to (`address`): its session, parties, heads, confirmations, registration, confirmation window and end epochs, and the NFTs bound to it |
 | `bud_storageGetCatalog` | where a wallet catalog stands: the owner and the latest catalog object of a catalog tag |
 | `bud_storageGetBoard` | the Key Release Board for one grant tag: the members a board capsule must name under the current epoch seed, their receive keys, and the consumption once claimed |
-| `bud_storagePlan` | for a length and one lifetime (`lifetime_epochs`, `lifetime_days` or `lifetime_secs`, rounded up to whole epochs): the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta, with the chain's limits, lifetime floor, epoch length and capacity left; with `members`, the fee of the same bytes as a volume; clients code within the limits it names |
+| `bud_storagePlan` | for a length and one lifetime (`lifetime_epochs`, `lifetime_days` or `lifetime_secs`, rounded up to whole epochs): the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta, with the chain's limits, lifetime floor, epoch length and capacity left; with `members`, the fee of the same bytes as a volume; with `film_sources`, the fee of a QR video that leans on them, item by item (`map_fees`); clients code within the limits it names |
 | `bud_storageFindBase` | for a 24-byte sketch: the bases that share a super-feature with it, most shared first, with their lengths, end of life and dependents |
+| `bud_storageFindBase` with `traces` (16 hex digits each) and `looks` (528 hex digits each) | the public contents a QR video may lean on, at most 16, nearest first: length, end of life, dependents, name, the row of videos it stands on and the bytes a cold reader fetches for it |
+| `bud_storageFindRoot` | the live public objects whose content is called `name` (16 hex digits), at most 16 |
+| `bud_storageOfferTraces` | operator only: takes the traces and looks of a live public object into this node's index; a hint, gone at restart |
 | `bud_storageGetRetirement` | a retiring base: its kind, start, burning NFT, successor, whether it is overdue, the dependents still to move with the worker each has after `elapsed_blocks`, the rebases so far, the moves `CompleteRetire` must prove and the checkpoint epochs |
 | `bud_storageResolveLink` | an Embedded Link (32 hex digits or its 24-character Base45 text): the live public object it names, its content digest and lengths, and whether it fits a Single Frame |
 | `bud_storageGetSale` | a Polen sale (`sale`), a listing (`listing`) or an object's listing and `sale_lock_until` (`object`): price, key digest, mode, bond and reservation; a sale's stage, deadline and masked key |
@@ -1221,13 +1293,13 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 
 | command | what it does |
 |---|---|
-| `put <file>` | Seals the file on this machine (or `--public`), registers it for the lifetime named by `--days`, `--hours`, `--epochs` or `--until <date>` (30 days by default, rounded up to whole epochs; below the chain's floor of seed lag plus acknowledgment window plus one epoch it is refused before anything is sent), waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT; with `--public --dictionary <object>` it codes the file against that shared dictionary when that pays. Content longer than one object goes as parts under a map; `--dedup`, `--ref <object>` and `--ref-file <file>:<object>` store it as a map over what it repeats when that costs less. The whole fee is checked against the spendable balance first. The catalog gains the entry and the chain's pointer moves to the new version. |
+| `put <file>` | Seals the file on this machine (or `--public`), registers it for the lifetime named by `--days`, `--hours`, `--epochs` or `--until <date>` (30 days by default, rounded up to whole epochs; below the chain's floor of seed lag plus acknowledgment window plus one epoch it is refused before anything is sent), waits for the placement and hands each holder its share through `bud_storagePutSymbols`; `--mint` mints and binds a `SocialFi` NFT; with `--public --dictionary <object>` it codes the file against that shared dictionary when that pays. Content longer than one object goes as parts under a map; `--dedup`, `--ref <object>` and `--ref-file <file>:<object>` store it as a map over what it repeats when that costs less. With `bud-qrv` beside the program the content is stored as a QR video: `--version-of <object>` names the version it follows, `--raw` stores it without one, and `--qr-video <out>` writes the video to a file and sends nothing. The whole fee is checked against the spendable balance first. The catalog gains the entry and the chain's pointer moves to the new version. |
 | `price <file>` (or `--bytes N`, `--sealed`) | The fee for a lifetime, the physical bytes, the parts and the capacity left; sends nothing. |
 | `dictionary --class <class> --out <file> <samples...>` | Trains a shared dictionary for one class of small public objects from sample files (at most `--max-bytes`, 64 KiB by default) and writes it out to publish with `put --public`. |
 | `deliver [<object>] --file <file>` | Finishes a delivery `put` gave up waiting for: the sealing salt derives from the root, the path and the content, so the file rebuilds the same object. A composite continues from its journal. Also finishes the catalog version this machine sealed last. |
 | `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
 | `text <object>` | Prints the object's lines (`--from`, `--lines`); with `--bof` writes its canonical text byte for byte (`--out <file>` or standard output); `--import <file\|-> --out <file>` reads a text back into the content (`--offline --expect <commitment>` with no node); `--explain` prints a map's entries. |
-| `qr <object>` | `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes; `--play <path> --text-out <file>` writes the object's text instead; `qr --from-text <file> --out <path>` renders the object a text carries with no node. |
+| `qr <object>` | A public QR video is drawn as itself: `--out-dir` writes pictures of `--ust-uste 1\|3\|6\|9\|24` symbols each, `--play <dir> --out <file>` reads the content back from them. Any other object, and with `--broadcast` every object, is drawn as its fountain symbols: `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes; `--play <path> --text-out <file>` writes the object's text instead; `qr --from-text <file> --out <path>` renders the object a text carries with no node. |
 | `link <object>` | Prints a public object's Embedded Link and its Base45 corner text; `--resolve <link>` answers the object a link names; `--mark <preview.pgm> --out <marked.pgm>` marks a live public object's preview; `link <picture.pgm> --scan` reads the link a picture carries and resolves it. |
 | `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
 | `status <object>` | Custody, expiry and placement; the time left in epochs, hours and as the UTC moment it ends. |
@@ -1678,7 +1750,7 @@ the wallet that signs the registration, a clock and a progress report.
 A page has one entry, `js/index.js`:
 
 ```js
-const bud = openBud({ gateway, register });
+const bud = openBud({ gateway, register, machine: openMachine() });
 const { object } = await bud.put(file, { class: "kale", days: 365, sealed: true, onSeal, onProgress });
 bud.get(object, { key });         // a ReadableStream of checked bytes
 bud.read(object, start, end);     // a range of a public object
@@ -1697,10 +1769,22 @@ trust neither: each symbol is held to its segment root, the root to the
 record, and the whole to its content id. A range fetches the segments that
 hold it and no others.
 
+**QR videos on the device.** A content the device can hold (160 MB on a phone,
+500 MB on a desktop browser) is put as a QR video and played back here, with
+the sources fetched as symbols. A page runs the machine in workers of their
+own (`js/machine.js`): a desk that holds the contents and up to eight hands
+that each do one lane or place. A worker that falls takes its crew with it,
+the file is then stored without a video, and the next file finds a new crew.
+The jobs are cut the same everywhere, so a page writes the bytes the command
+line writes. A phone links the machine (`--features machine`). Without one,
+`get` names the command that plays the object. `put` accepts `sources`, the
+objects to lean on; to finish an upload it takes what the registration named.
+A sealed content asks no node what it is near to.
+
 A WebAssembly build links no C library (`bud-codec` without its `zstd-c`
 feature): it compresses with the pure-Rust encoder, which is fast and
-shortens less than libzstd at the CLI's levels, so one file may give two
-objects. Both read everywhere. `build-web.sh` writes the module, `js/test.mjs`
+shortens less than libzstd at the CLI's levels, so a file stored without a
+video may give two objects. Both read everywhere. `build-web.sh` writes the module, `js/test.mjs`
 puts 1 GiB through it with the memory of a four-segment file, and the codec's
 and the client's tests run on a 32-bit target in CI.
 

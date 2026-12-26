@@ -8,7 +8,10 @@ const SCRATCH = "bud-client-scratch";
 export class BudHost {
   // `register(json)` answers a promise that settles once a block holds the
   // registration; `room()` settles when the reader wants more bytes.
-  constructor({ gateway, file, scratch, register, progress, output, room }) {
+  // `machine`: `{ limit, write, play, traces }`, or nothing where no QR video
+  // is written or played.
+  constructor({ gateway, file, scratch, register, progress, output, room, machine }) {
+    this.machine = machine ?? null;
     this.gateway = gateway;
     this.file = file ?? null;
     this.scratch = scratch ?? null;
@@ -75,6 +78,22 @@ export class BudHost {
   readScratch(offset, len) {
     const bytes = new Uint8Array(len);
     return bytes.subarray(0, this.scratch.read(bytes, { at: offset }));
+  }
+
+  get filmLimit() {
+    return this.machine?.limit ?? 0;
+  }
+
+  writeFilm(content, sources) {
+    return this.machine.write(content, sources);
+  }
+
+  playFilm(film, sources) {
+    return this.machine.play(film, sources);
+  }
+
+  traces(content) {
+    return this.machine.traces(content);
   }
 
   output(bytes) {

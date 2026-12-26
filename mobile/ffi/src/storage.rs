@@ -5,10 +5,10 @@
 //! at a time. The calls block: run them off the main thread.
 
 use bud_client::blocking::{run, Device, Threads};
-use bud_client::{PutOptions, Seal};
+use bud_client::{Lean, PutOptions, Seal};
 use bud_core::content_id::ContentKey;
 use bud_core::placement::Durability;
-use bud_core::stream::FileSource;
+use bud_core::stream::{FileSource, Reopen};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -45,7 +45,7 @@ fn failed(why: impl std::fmt::Display) -> StorageError {
 /// How far an upload or a view is.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct StorageProgress {
-    /// `coding`, `registering`, `placing`, `sending` or `reading`.
+    /// `filming`, `coding`, `registering`, `placing`, `sending` or `reading`.
     pub stage: String,
     /// Steps done of this stage.
     pub done: u64,
@@ -76,7 +76,16 @@ pub trait StorageDevice: Send + Sync {
     fn progress(&self, progress: StorageProgress);
 }
 
+/// The longest content this phone writes and plays as a QR video: the video
+/// and all it leans on are in memory together.
+const FILM_BYTES: u64 = 160 << 20;
+
 struct Phone<'d>(&'d dyn StorageDevice);
+
+/// Run the machine so that a fall is an answer, not the app's end.
+fn machine<T>(job: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok()
+}
 
 impl Device for Phone<'_> {
     fn call(&self, method: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -99,6 +108,23 @@ impl Device for Phone<'_> {
             total: progress.total,
         });
     }
+
+    fn film_limit(&self) -> u64 {
+        FILM_BYTES
+    }
+
+    fn write_film(&self, content: &dyn Reopen, sources: &[Vec<u8>]) -> Option<Vec<u8>> {
+        machine(|| bud_client::machine::write(content, sources))?
+    }
+
+    fn play_film(&self, film: &[u8], sources: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+        machine(|| bud_client::machine::play(film, sources))
+            .unwrap_or_else(|| Err("the QR video machine fell".to_owned()))
+    }
+
+    fn traces(&self, content: &dyn Reopen) -> Option<bud_client::Traces> {
+        machine(|| bud_client::machine::traces(content))?
+    }
 }
 
 /// How to store a file.
@@ -116,6 +142,11 @@ pub struct StoragePut {
     pub salt: Option<Vec<u8>>,
     /// The object is on the chain already: only hand out its shares.
     pub registered: bool,
+    /// The public objects a public content's QR video leans on, in hex: the
+    /// version before, or, to finish an upload, [`StoredObject::sources`] of
+    /// its registration. The nearest ones when none is given.
+    #[uniffi(default = None)]
+    pub sources: Option<Vec<String>>,
 }
 
 /// A stored object.
@@ -127,6 +158,8 @@ pub struct StoredObject {
     pub lifetime_epochs: u64,
     /// The price, in atoms.
     pub fee_atoms: u64,
+    /// The public objects its QR video leans on, in hex.
+    pub sources: Vec<String>,
     /// Batches a holder did not take.
     pub undelivered: u64,
 }
@@ -173,6 +206,14 @@ pub fn storage_put(
             key: ContentKey(key),
             salt,
         });
+    let lean = match &options.sources {
+        None => Lean::Search,
+        Some(list) => Lean::On(
+            list.iter()
+                .map(|k| object_key(k))
+                .collect::<Result<_, _>>()?,
+        ),
+    };
     let source = FileSource::open(Path::new(&path)).map_err(failed)?;
     let phone = Phone(device.as_ref());
     let stored = run(bud_client::put(
@@ -183,6 +224,7 @@ pub fn storage_put(
             days: options.days,
             seal,
             registered: options.registered,
+            lean,
             ..PutOptions::default()
         },
         Path::new(&cache_dir),
@@ -192,6 +234,7 @@ pub fn storage_put(
         object: stored.object,
         lifetime_epochs: stored.lifetime_epochs,
         fee_atoms: stored.fee_atoms,
+        sources: stored.sources,
         undelivered: stored.undelivered,
     })
 }

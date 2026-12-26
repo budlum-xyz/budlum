@@ -15,8 +15,16 @@ function ask(kind, body) {
   });
 }
 
+// The page's machine, over messages: the page owns its workers.
+function machineOf(limit) {
+  const over = (verb) => (...args) => ask("film", { verb, args });
+  return limit > 0
+    ? { limit, write: over("write"), play: over("play"), traces: over("traces") }
+    : undefined;
+}
+
 const jobs = {
-  async put({ gateway, file, options }) {
+  async put({ gateway, file, options, filmLimit }) {
     const scratch = await openScratch();
     try {
       const host = new BudHost({
@@ -25,27 +33,29 @@ const jobs = {
         scratch: scratch.handle,
         register: (registration) => ask("register", { registration }),
         progress: (progress) => postMessage({ kind: "progress", progress }),
+        machine: machineOf(filmLimit),
       });
       return JSON.parse(await wasm.put(host, JSON.stringify(options)));
     } finally {
       await scratch.close();
     }
   },
-  get({ gateway, object, key }) {
-    return wasm.get(reading(gateway), object, key ?? undefined);
+  get({ gateway, object, key, filmLimit }) {
+    return wasm.get(reading(gateway, filmLimit), object, key ?? undefined);
   },
-  range({ gateway, object, start, end }) {
-    return wasm.readRange(reading(gateway), object, start, end);
+  range({ gateway, object, start, end, filmLimit }) {
+    return wasm.readRange(reading(gateway, filmLimit), object, start, end);
   },
 };
 
-function reading(gateway) {
+function reading(gateway, filmLimit) {
   return new BudHost({
     gateway,
     register: () => Promise.reject(new Error("a reader registers nothing")),
     progress: (progress) => postMessage({ kind: "progress", progress }),
     output: (bytes) => postMessage({ kind: "bytes", bytes }, [bytes.buffer]),
     room: () => ask("room", {}),
+    machine: machineOf(filmLimit),
   });
 }
 

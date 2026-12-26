@@ -6,6 +6,7 @@
 //! jobs out, any number of others only [`work`].
 
 use bud_qrv::colour::Line;
+use bud_qrv::found::{self, LeftBehind};
 use bud_qrv::machine::{
     self, Blind, Geometry, Haste, Number, Scene, Setup, Watch, Written, SCENE_BYTES,
 };
@@ -412,6 +413,38 @@ pub extern "C" fn nearest() -> u32 {
             out
         };
         d.near.len() as u32
+    })
+}
+
+/// Lay CONTENT beside every content of the archive, in the order the command
+/// line and the phone lay it, so all three write the same video. Returns how
+/// many there are.
+#[no_mangle]
+pub extern "C" fn beside_all() -> u32 {
+    with(|d| {
+        let known: Vec<&[u8]> = d.archive.iter().map(|k| k.bytes.as_slice()).collect();
+        d.near = found::order(&d.buffers[CONTENT], &known);
+        d.near.len() as u32
+    })
+}
+
+/// What CONTENT leaves to be found by, into ANSWER: its traces and looks as
+/// `bud_storageFindBase` takes them.
+#[no_mangle]
+pub extern "C" fn leave() -> u32 {
+    with(|d| {
+        let left = LeftBehind::of(&d.buffers[CONTENT]);
+        let quoted = |all: Vec<String>| {
+            let all: Vec<String> = all.iter().map(|t| format!("\"{t}\"")).collect();
+            all.join(",")
+        };
+        d.buffers[ANSWER] = format!(
+            "{{\"traces\":[{}],\"looks\":[{}]}}",
+            quoted(left.traces()),
+            quoted(left.looks())
+        )
+        .into_bytes();
+        d.buffers[ANSWER].len() as u32
     })
 }
 

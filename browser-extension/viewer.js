@@ -19,13 +19,15 @@ async function view() {
   if (!Array.isArray(rpcEndpoints) || rpcEndpoints.length === 0) {
     throw new Error("no RPC endpoint is set");
   }
-  const { openBud } = await import("./bud-client/js/index.js").catch(() => {
+  const { openBud, openMachine } = await import("./bud-client/js/index.js").catch(() => {
     throw new Error("build the client first: see browser-extension/README.md");
   });
+  // A QR video is played here as well.
+  const machine = openMachine();
   let last;
   for (const gateway of rpcEndpoints) {
     try {
-      const bud = openBud({ gateway, register: () => Promise.reject(new Error("read only")) });
+      const bud = openBud({ gateway, machine, register: () => Promise.reject(new Error("read only")) });
       const stream = bud.get(asked.object, {
         key: asked.key,
         onProgress: ({ done, total }) => {

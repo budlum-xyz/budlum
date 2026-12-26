@@ -18,6 +18,9 @@ hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
+# The QR video machine, for a device with threads (`machine`). A page runs it
+# in workers of its own (`crates/bud-web`), so the module links none.
+bud-qrv = { path = "../bud-qrv", optional = true }
 wasm-bindgen = { version = "=0.2.131", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 js-sys = { version = "0.3", optional = true }
@@ -26,10 +29,16 @@ js-sys = { version = "0.3", optional = true }
 bud-core = { path = "../bud-core", default-features = false, features = ["testing"] }
 tempfile = "3.10"
 
+[[test]]
+name = "film"
+required-features = ["machine"]
+
 [features]
 default = []
 # The browser binding: `cargo build --target wasm32-unknown-unknown --features wasm`.
 wasm = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys"]
+# QR videos written and played in this process: a phone, a desktop.
+machine = ["dep:bud-qrv"]
 # libzstd as the encoder, for a phone or a desktop that may link C.
 zstd-c = ["bud-core/zstd-c", "bud-codec/zstd-c"]
 

@@ -6,6 +6,7 @@
 //! the attempt lacked and asking again ([`Fed`]): what was checked is kept,
 //! so an attempt costs a lookup.
 
+use crate::film::MAX_ROW;
 use crate::host::PARALLEL;
 use crate::host::{call, call_all, object_answer, Call, Host, Progress, Stage};
 use crate::Error;
@@ -20,7 +21,7 @@ use bud_core::ids::ObjectKey;
 use bud_core::pipeline::{ObjectRecord, PipelineError};
 use bud_core::public_read::{PublicContent, PublicObjects};
 use bud_core::segment::Segmentation;
-use bud_core::stream::{fetch_verified_segment, ObjectView, SegmentFetch};
+use bud_core::stream::{fetch_verified_segment, ObjectView, Seen, SegmentFetch};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -41,8 +42,9 @@ const PIECE: u64 = 1 << 20;
 /// fewer than this many at once.
 const MAX_MISSES: u32 = 64;
 
-/// A live object: its record and, for a map or a derivative, its bases.
-async fn live<H: Host>(
+/// A live object: its record and, for a map, a derivative or a QR video, its
+/// bases.
+pub(crate) async fn live<H: Host>(
     host: &H,
     object: &ObjectKey,
 ) -> Result<(ObjectRecord, Vec<ObjectKey>), Error> {
@@ -151,12 +153,12 @@ impl Write for Window<'_> {
     }
 }
 
-/// A sealed map as it opens, refused past [`MAX_MAP_BYTES`].
-struct Held(Vec<u8>);
+/// What is held in memory, refused past so many bytes.
+struct Held(Vec<u8>, usize);
 
 impl Write for Held {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.0.len() + buf.len() > MAX_MAP_BYTES {
+        if self.0.len() + buf.len() > self.1 {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         self.0.extend_from_slice(buf);
@@ -185,7 +187,22 @@ pub async fn get<H: Host>(
     key: Option<&ContentKey>,
     out: &mut dyn Write,
 ) -> Result<u64, Error> {
-    view(host, *object, key.cloned(), out, MAX_DEPTH).await
+    view(host, *object, key.cloned(), out, (MAX_DEPTH, MAX_ROW)).await
+}
+
+/// The public content of `object` in memory, at most `room` bytes of it:
+/// what a QR video leans on. `row` more videos may stand under it.
+pub(crate) fn gather<'a, H: Host>(
+    host: &'a H,
+    object: ObjectKey,
+    room: u64,
+    row: u8,
+) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + 'a>> {
+    Box::pin(async move {
+        let mut out = Held(Vec::new(), usize::try_from(room).unwrap_or(usize::MAX));
+        view(host, object, None, &mut out, (MAX_DEPTH, row)).await?;
+        Ok(out.0)
+    })
 }
 
 type Viewed<'a> = Pin<Box<dyn Future<Output = Result<u64, Error>> + 'a>>;
@@ -195,7 +212,7 @@ fn view<'a, H: Host>(
     object: ObjectKey,
     key: Option<ContentKey>,
     out: &'a mut dyn Write,
-    depth: u8,
+    (depth, row): (u8, u8),
 ) -> Viewed<'a> {
     Box::pin(async move {
         let depth = depth
@@ -213,39 +230,51 @@ fn view<'a, H: Host>(
                 read_range(host, &object, 0, end, out).await?;
                 Ok(end)
             }
-            ContentIdKind::Public => straight(host, &record, None, out).await,
+            ContentIdKind::Public => straight(host, (&record, &bases), None, out, row).await,
             ContentIdKind::Sealed => {
                 let key = key.ok_or_else(|| Error::Content("the object is sealed".to_owned()))?;
                 if bases.is_empty() {
-                    return straight(host, &record, Some(&key), out).await;
+                    return straight(host, (&record, &[]), Some(&key), out, row).await;
                 }
-                let mut map = Held(Vec::new());
-                straight(host, &record, Some(&key), &mut map).await?;
-                sealed_map(host, &map.0, &bases, &key, out, depth).await
+                let mut map = Held(Vec::new(), MAX_MAP_BYTES);
+                straight(host, (&record, &[]), Some(&key), &mut map, row).await?;
+                sealed_map(host, &map.0, &bases, &key, out, (depth, row)).await
             }
         }
     })
 }
 
-/// An object whose content stands in it, segment by segment.
+/// An object whose content stands in it, segment by segment. The bytes of a
+/// QR video stay in memory and the device plays them.
 async fn straight<H: Host>(
     host: &H,
-    record: &ObjectRecord,
+    (record, bases): (&ObjectRecord, &[ObjectKey]),
     key: Option<&ContentKey>,
     out: &mut dyn Write,
+    row: u8,
 ) -> Result<u64, Error> {
     let seg = Segmentation::new(record.object_len, &record.profile)
         .ok_or_else(|| Error::Content("the record names no segmentation".to_owned()))?;
     let mut open = ObjectView::new(record, key)?;
+    // The first segment says whether the object is a video. One is never
+    // much longer than its content.
+    let most = host.film_limit().saturating_add(seg.segment_bytes());
+    let mut held = Held(Vec::new(), usize::try_from(most).unwrap_or(usize::MAX));
+    let mut waits = true;
     while let Some(segment) = open.wants() {
         let some = fetch(host, record, &seg, segment, false).await?;
-        match open.push(some, out) {
+        let to: &mut dyn Write = if waits { &mut held } else { &mut *out };
+        match open.push(some, to) {
             Err(PipelineError::SegmentMissing(_)) => {
                 // A forged symbol was dropped, or a holder kept back.
                 let all = fetch(host, record, &seg, segment, true).await?;
-                open.push(all, out)?;
+                open.push(all, to)?;
             }
             other => other?,
+        }
+        if waits && open.is_film() == Some(false) {
+            waits = false;
+            write_out(out, &std::mem::take(&mut held.0))?;
         }
         host.progress(Progress {
             stage: Stage::Reading,
@@ -253,7 +282,23 @@ async fn straight<H: Host>(
             total: seg.count(),
         });
     }
-    Ok(open.finish(out)?)
+    let to: &mut dyn Write = if waits { &mut held } else { &mut *out };
+    match open.finish_or_film(to)? {
+        Seen::Content(len) => {
+            write_out(out, &held.0)?;
+            Ok(len)
+        }
+        Seen::Film(film) => {
+            let content = crate::film::play(host, (record, bases), held.0, film, row).await?;
+            write_out(out, &content)?;
+            Ok(content.len() as u64)
+        }
+    }
+}
+
+fn write_out(out: &mut dyn Write, bytes: &[u8]) -> Result<(), Error> {
+    out.write_all(bytes)
+        .map_err(|e| Error::Content(e.to_string()))
 }
 
 /// The content a sealed map names: its literals, and ranges of its bases.
@@ -265,7 +310,7 @@ async fn sealed_map<H: Host>(
     bases: &[ObjectKey],
     key: &ContentKey,
     out: &mut dyn Write,
-    depth: u8,
+    levels: (u8, u8),
 ) -> Result<u64, Error> {
     let bad = |why: &str| Error::Content(format!("the map {why}"));
     let mut entries = Vec::new();
@@ -296,7 +341,14 @@ async fn sealed_map<H: Host>(
                     left: len,
                     out: &mut *out,
                 };
-                view(host, base, Some(part_key(key, ordinal)), &mut window, depth).await?;
+                view(
+                    host,
+                    base,
+                    Some(part_key(key, ordinal)),
+                    &mut window,
+                    levels,
+                )
+                .await?;
                 if window.left != 0 {
                     return Err(bad("copies past its base"));
                 }
@@ -408,6 +460,21 @@ pub async fn read_range<H: Host>(
     end: u64,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
+    let (record, _) = live(host, object).await?;
+    if record.codec == bud_codec::QRV {
+        // A video plays from its start: the whole, and the range of it.
+        if end < start || end > record.content_id.len {
+            return Err(Error::Content("a range past the content".to_owned()));
+        }
+        let mut window = Window {
+            skip: start,
+            left: end - start,
+            out,
+        };
+        let levels = (MAX_DEPTH, MAX_ROW);
+        view(host, *object, None, &mut window, levels).await?;
+        return Ok(());
+    }
     let fed = Fed::default();
     let mut content = PublicContent::new(fed.clone());
     let mut at = start;

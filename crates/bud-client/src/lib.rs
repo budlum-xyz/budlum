@@ -11,8 +11,11 @@
 //! wallet, a clock) is behind [`Host`]: a page answers with `fetch`, a phone
 //! with threads ([`blocking`]).
 
+mod film;
 mod get;
 mod host;
+#[cfg(feature = "machine")]
+pub mod machine;
 mod put;
 #[cfg(all(feature = "wasm", target_family = "wasm"))]
 mod web;
@@ -21,8 +24,8 @@ mod web;
 pub mod blocking;
 
 pub use get::{get, read_range};
-pub use host::{Call, Host, Progress, Registration, Stage};
-pub use put::{put, PutOptions, Seal, Stored};
+pub use host::{Call, Host, Progress, Registration, Stage, Traces};
+pub use put::{put, Lean, PutOptions, Seal, Stored};
 
 /// Why a client step failed.
 #[derive(Debug, thiserror::Error)]

@@ -54,9 +54,6 @@ impl Drop for Film {
     }
 }
 
-/// Domain of the salt a sealed video is sealed under.
-const FILM_SALT_TAG: &[u8] = b"bud/film-salt/v1";
-
 /// A source at hand: its object, its content in a file, its name.
 pub(super) struct AtHand {
     pub key: ObjectKey,
@@ -81,16 +78,10 @@ impl Film {
         })
     }
 
-    /// The salt this video is sealed under in place of `salt`, which seals
-    /// the content itself: one salt never seals two plaintexts, and another
-    /// machine may write the same content as another video.
+    /// The salt this video is sealed under in place of the content's.
     fn salt(&self, salt: [u8; 32]) -> Result<[u8; 32], String> {
         let film = digest(&self.path).map_err(|e| e.to_string())?;
-        Ok(budlum_core::core::hash::hash_fields_bytes(&[
-            FILM_SALT_TAG,
-            &salt,
-            &film,
-        ]))
+        Ok(budlum_core::bud::film::film_salt(&salt, &film))
     }
 
     /// Keep the video until the shares of `object` are delivered.
@@ -864,5 +855,83 @@ pub(super) fn write_local(file: &Path, out: &Path) -> Result<(), String> {
             Ok(())
         }
         None => Err("the content does not come back from its QR video".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use budlum_core::bud::limits::BudLimits;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A node that answers every call with an error and counts them.
+    fn silent_node() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 503 no\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        (url, asked)
+    }
+
+    fn session(rpc: String, dir: &Path) -> Session {
+        let entropy = [7u8; 32];
+        let session = Session {
+            rpc,
+            key: super::super::WalletKey::from_entropy(&entropy).unwrap(),
+            root: super::super::DataRoot::from_seed(&entropy),
+            device: 1,
+            state_dir: dir.to_path_buf(),
+            fee: None,
+            class: super::super::Durability::Kale,
+            padding: super::super::Padding::Padme,
+            outer: None,
+            next_nonce: None,
+            wait: std::time::Duration::from_secs(1),
+            limits: std::cell::OnceCell::new(),
+            local: std::cell::RefCell::new(None),
+            film: FilmHow::default(),
+            machine: std::cell::OnceCell::new(),
+            refs: std::cell::OnceCell::new(),
+            playing: std::cell::Cell::new(0),
+        };
+        session.limits.set(BudLimits::TESTNET).unwrap();
+        // A machine that writes nothing: what is asked comes before it.
+        let none = Machine::at(PathBuf::from("/bin/false"));
+        session.machine.set(Some(none)).unwrap();
+        session
+    }
+
+    #[test]
+    fn a_private_trace_never_leaves_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, asked) = silent_node();
+        let s = session(url, dir.path());
+        let file = dir.path().join("content");
+        let text: Vec<u8> = (0..60_000u32)
+            .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+            .collect();
+        std::fs::write(&file, text).unwrap();
+        let source = FileSource::open(&file).unwrap();
+        let space = SpacePlan::from(4_900);
+        drop(s.code_best(&source, Some((1, 0)), space).unwrap());
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            0,
+            "a sealed content asks nobody"
+        );
+        // The same content in public is looked for: the count does count.
+        drop(s.code_best(&source, None, space).unwrap());
+        assert!(asked.load(Ordering::SeqCst) > 0);
     }
 }

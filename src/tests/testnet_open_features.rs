@@ -412,6 +412,41 @@ fn gateway_upload_is_open_on_testnet() {
 }
 
 #[test]
+fn qr_video_is_open_on_testnet() {
+    use crate::bud::film::FilmHead;
+    use crate::bud::rpc::BUD_RPC_METHODS;
+    assert!(BUD_RPC_METHODS.contains(&"bud_storageFindRoot"));
+    assert!(BUD_RPC_METHODS.contains(&"bud_storageFindBase"));
+    assert!(BUD_RPC_METHODS.contains(&"bud_storageOfferTraces"));
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(params.qrv_rule_1_at(0), "testnet is born with QR videos");
+    // The codec register never picks one: only the machine writes it.
+    let text = b"a page of text, and the same page of text again. ".repeat(200);
+    assert_ne!(bud_codec::select(&text).codec, bud_codec::QRV);
+    let mut record = crate::bud::pipeline::prepare_public_upload(
+        b"a film",
+        &crate::bud::limits::Profile::P0,
+        &crate::bud::limits::BudLimits::TESTNET,
+        4_900,
+    )
+    .unwrap()
+    .record;
+    record.codec = bud_codec::QRV;
+    admitted(vec![BudTx::RegisterFilm {
+        record,
+        sources: Vec::new(),
+        head: FilmHead {
+            symbol: Vec::new(),
+            symbol_path: Vec::new(),
+            segment_root: [0; 32],
+            segment_path: Vec::new(),
+        },
+        lifetime_epochs: 100,
+        max_fee: None,
+    }]);
+}
+
+#[test]
 fn small_object_volumes_is_open_on_testnet() {
     use crate::bud::limits::BudLimits;
     use crate::bud::placement::Durability;
@@ -426,7 +461,7 @@ fn small_object_volumes_is_open_on_testnet() {
     ] {
         assert!(BUD_RPC_METHODS.contains(&method), "{method} is served");
     }
-    let params = crate::bud::params::BudParams::TESTNET;
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
     assert!(
         params.custody_rule_2_at(0),
         "volumes open with custody rule 2, and the testnet is born with it"

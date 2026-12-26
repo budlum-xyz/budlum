@@ -29,7 +29,7 @@ budlum-mobile-core = { path = "../core" }
 # The class table, exported so the apps hold no copy.
 budlum-types = { path = "../../crates/budlum-types" }
 # Storing and reading content: what a page runs, on the phone's threads.
-bud-client = { path = "../../crates/bud-client" }
+bud-client = { path = "../../crates/bud-client", features = ["machine"] }
 bud-core = { path = "../../crates/bud-core" }
 hex = "0.4"
 uniffi = { version = "=0.32.2", default-features = false }
@@ -46,6 +46,8 @@ unsafe_op_in_unsafe_fn = "deny"
 trivial_casts = "deny"
 trivial_numeric_casts = "deny"
 unused_import_braces = "deny"
+# The client's test support, shared by path, asks for this feature of its own.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("machine"))'] }
 
 [lints.clippy]
 unwrap_used = "deny"

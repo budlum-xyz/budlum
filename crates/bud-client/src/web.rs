@@ -1,8 +1,8 @@
 //! The browser binding: `js/worker.js` runs this module in a worker, where
 //! a file is read and the private file system is written synchronously.
 
-use crate::host::{Call, Host, Progress, Registration};
-use crate::{Error, PutOptions, Seal};
+use crate::host::{Call, Host, Progress, Registration, Traces};
+use crate::{Error, Lean, PutOptions, Seal};
 use bud_core::content_id::ContentKey;
 use bud_core::placement::Durability;
 use bud_core::stream::{Reopen, Scratch, ScratchFile};
@@ -50,6 +50,23 @@ extern "C" {
 
     #[wasm_bindgen(method, catch, js_name = readScratch)]
     fn read_scratch(this: &BudHost, offset: f64, len: u32) -> Result<Uint8Array, JsValue>;
+
+    /// The longest content whose QR video the page writes and plays; 0 for
+    /// a page without the machine.
+    #[wasm_bindgen(method, getter, js_name = filmLimit)]
+    fn film_limit(this: &BudHost) -> f64;
+
+    /// The video of a content, or `null`.
+    #[wasm_bindgen(method, catch, js_name = writeFilm)]
+    fn write_film(this: &BudHost, content: Uint8Array, sources: Array) -> Result<Promise, JsValue>;
+
+    /// The content of a video.
+    #[wasm_bindgen(method, catch, js_name = playFilm)]
+    fn play_film(this: &BudHost, film: Uint8Array, sources: Array) -> Result<Promise, JsValue>;
+
+    /// What a content is found by, as JSON.
+    #[wasm_bindgen(method, catch)]
+    fn traces(this: &BudHost, content: Uint8Array) -> Result<Promise, JsValue>;
 
     /// Take the next bytes of what is read.
     #[wasm_bindgen(method, catch)]
@@ -119,6 +136,48 @@ impl Host for BudHost {
             BudHost::progress(self, &text);
         }
     }
+
+    fn film_limit(&self) -> u64 {
+        // A double casts to the nearest whole number, and never wraps.
+        BudHost::film_limit(self) as u64
+    }
+
+    async fn write_film(&self, content: &dyn Reopen, sources: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+        let answer = BudHost::write_film(self, page_bytes(content)?, page_list(sources));
+        // A machine that fell writes nothing: the content is stored as it is.
+        let film = done(answer).await.ok()?;
+        film.dyn_into::<Uint8Array>().ok().map(|b| b.to_vec())
+    }
+
+    async fn play_film(&self, film: Vec<u8>, sources: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
+        let film = Uint8Array::from(film.as_slice());
+        let answer = BudHost::play_film(self, film, page_list(sources));
+        done(answer)
+            .await?
+            .dyn_into::<Uint8Array>()
+            .map(|b| b.to_vec())
+            .map_err(|_| "the page's machine gave no bytes".to_owned())
+    }
+
+    async fn traces(&self, content: &dyn Reopen) -> Option<Traces> {
+        let answer = done(BudHost::traces(self, page_bytes(content)?))
+            .await
+            .ok()?;
+        serde_json::from_str(&answer.as_string()?).ok()
+    }
+}
+
+/// A content as one array of the page.
+fn page_bytes(content: &dyn Reopen) -> Option<Uint8Array> {
+    let mut bytes = Vec::new();
+    content.reopen().ok()?.read_to_end(&mut bytes).ok()?;
+    Some(Uint8Array::from(bytes.as_slice()))
+}
+
+fn page_list(all: Vec<Vec<u8>>) -> Array {
+    all.into_iter()
+        .map(|b| Uint8Array::from(b.as_slice()))
+        .collect()
 }
 
 /// Bytes read by position through one of the host's two readers.
@@ -272,6 +331,10 @@ struct PageOptions {
     salt: Option<String>,
     #[serde(default)]
     registered: bool,
+    /// The public objects its QR video leans on, in hex; the nearest ones
+    /// when it is not given.
+    #[serde(default)]
+    sources: Option<Vec<String>>,
 }
 
 fn thrown(e: &Error) -> JsValue {
@@ -323,6 +386,10 @@ pub async fn put(host: BudHost, options: String) -> Result<String, JsValue> {
             key: ContentKey(key),
             salt,
         });
+    let lean = match &asked.sources {
+        None => Lean::Search,
+        Some(list) => Lean::On(list.iter().map(|k| bytes32(k)).collect::<Result<_, _>>()?),
+    };
     let file = PageFile {
         host: &host,
         len: whole(host.source_length())?,
@@ -336,6 +403,7 @@ pub async fn put(host: BudHost, options: String) -> Result<String, JsValue> {
             days: asked.days,
             seal,
             registered: asked.registered,
+            lean,
             ..PutOptions::default()
         },
         &scratch,

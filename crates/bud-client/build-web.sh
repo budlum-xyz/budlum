@@ -7,3 +7,4 @@ cd "$(dirname "$0")"
 cargo build --release --locked --target wasm32-unknown-unknown --features wasm
 wasm-bindgen --target web --out-dir pkg \
   target/wasm32-unknown-unknown/release/bud_client.wasm
+../bud-web/build.sh pkg

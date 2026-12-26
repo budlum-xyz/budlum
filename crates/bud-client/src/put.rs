@@ -1,6 +1,7 @@
 //! Upload: code on the device, register through the wallet, hand each
 //! holder its share.
 
+use crate::film;
 use crate::host::PARALLEL;
 use crate::host::{call, call_all, object_answer, Call, Host, Progress, Registration, Stage};
 use crate::Error;
@@ -8,12 +9,14 @@ use bud_core::client::{shares_from_answer, space_from_plan, Cutter, Share};
 use bud_core::content_id::ContentKey;
 use bud_core::custody::prove_segment_root;
 use bud_core::fees::fee_bound;
+use bud_core::film::film_salt_of;
 use bud_core::ids::ObjectKey;
 use bud_core::limits::{BudLimits, Profile};
+use bud_core::params::RefParams;
 use bud_core::pipeline::{fresh_sealed_salt, ObjectRecord, PipelineError};
 use bud_core::placement::Durability;
 use bud_core::seal::SEAL_SALT_LEN;
-use bud_core::stream::{Reopen, Scratch, StreamUpload};
+use bud_core::stream::{MadeFilm, Reopen, Scratch, StreamUpload};
 use serde_json::{json, Value};
 
 /// The wait between two looks at a placement that is not drawn.
@@ -28,6 +31,17 @@ pub struct Seal {
     pub salt: Option<[u8; SEAL_SALT_LEN]>,
 }
 
+/// Which public contents a public upload's QR video may lean on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Lean {
+    /// The nearest ones the gateway names.
+    #[default]
+    Search,
+    /// These and no others: the version before, or what the registration of
+    /// an upload that was cut off named. None at all makes it stand alone.
+    On(Vec<ObjectKey>),
+}
+
 /// What [`put`] is asked for.
 #[derive(Clone)]
 pub struct PutOptions {
@@ -39,6 +53,9 @@ pub struct PutOptions {
     pub seal: Option<Seal>,
     /// The object is registered already: only hand out its shares.
     pub registered: bool,
+    /// What a public content's QR video leans on. An upload that is
+    /// finished later names what [`crate::Registration::sources`] did.
+    pub lean: Lean,
     /// How long to wait for the placement, in seconds.
     pub placement_wait_secs: u64,
 }
@@ -50,6 +67,7 @@ impl Default for PutOptions {
             days: 365,
             seal: None,
             registered: false,
+            lean: Lean::Search,
             placement_wait_secs: 3_600,
         }
     }
@@ -68,6 +86,9 @@ pub struct Stored {
     pub lifetime_epochs: u64,
     /// The price, in atoms.
     pub fee_atoms: u64,
+    /// The public objects its QR video leans on, in hex.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
     /// Batches a holder did not take. Repair makes them again; so does a
     /// [`put`] with [`PutOptions::registered`].
     pub undelivered: u64,
@@ -78,19 +99,25 @@ struct Plan {
     space: bud_core::pipeline::SpacePlan,
     lifetime_epochs: u64,
     fee_atoms: u64,
+    refs: RefParams,
 }
 
-async fn plan<H: Host>(host: &H, len: u64, options: &PutOptions) -> Result<Plan, Error> {
-    let answer = call(
-        host,
-        "bud_storagePlan",
-        json!({
-            "object_len": len.max(1),
-            "lifetime_days": options.days,
-            "class": options.class.name(),
-        }),
-    )
-    .await?;
+/// The price of `len` bytes, leaning on `sources` when it is a QR video.
+async fn plan<H: Host>(
+    host: &H,
+    len: u64,
+    options: &PutOptions,
+    sources: &[String],
+) -> Result<Plan, Error> {
+    let mut request = json!({
+        "object_len": len.max(1),
+        "lifetime_days": options.days,
+        "class": options.class.name(),
+    });
+    if let Some(map) = request.as_object_mut().filter(|_| !sources.is_empty()) {
+        map.insert("film_sources".to_owned(), json!(sources));
+    }
+    let answer = call(host, "bud_storagePlan", request).await?;
     let number = |at: &str| {
         answer
             .pointer(at)
@@ -116,7 +143,21 @@ async fn plan<H: Host>(host: &H, len: u64, options: &PutOptions) -> Result<Plan,
         limits,
         space: space_from_plan(&answer)?,
         lifetime_epochs: number("/lifetime_epochs")?,
-        fee_atoms: number("/standalone/fee_atoms")?,
+        fee_atoms: if sources.is_empty() {
+            number("/standalone/fee_atoms")?
+        } else {
+            ["storage", "extensions", "reference_share"]
+                .iter()
+                .try_fold(0u64, |sum, item| {
+                    let one = number(&format!("/map_fees/{item}"))?;
+                    sum.checked_add(one)
+                        .ok_or_else(|| Error::Host("the fee does not fit".to_owned()))
+                })?
+        },
+        refs: answer
+            .get("refs")
+            .and_then(|r| serde_json::from_value(r.clone()).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -136,9 +177,41 @@ pub async fn put<H: Host, S: Scratch + ?Sized>(
     options: &PutOptions,
     scratch: &S,
 ) -> Result<Stored, Error> {
-    let first = plan(host, source.content_len(), options).await?;
-    let (upload, salt) = match &options.seal {
-        Some(seal) => {
+    let first = plan(host, source.content_len(), options, &[]).await?;
+    let made = if first.space.named {
+        let sealed = options.seal.is_some();
+        film::write(host, source, sealed, &options.lean, &first.refs).await?
+    } else {
+        None
+    };
+    let sources: Vec<String> = made
+        .iter()
+        .flat_map(|f| f.sources.iter().map(hex::encode))
+        .collect();
+    let (upload, salt) = match (&options.seal, &made) {
+        (seal, Some(made)) => {
+            let salt = seal
+                .as_ref()
+                .map(|s| s.salt.unwrap_or_else(fresh_sealed_salt));
+            let file =
+                film::stored(scratch, &made.bytes).map_err(|e| Error::Content(e.to_string()))?;
+            let upload = StreamUpload::film(
+                source,
+                seal.as_ref()
+                    .zip(salt)
+                    .map(|(seal, salt)| (seal.key.clone(), film_salt_of(&salt, &made.bytes))),
+                MadeFilm {
+                    file,
+                    len: made.bytes.len() as u64,
+                    sources: &made.sources,
+                },
+                &Profile::P0,
+                &first.limits,
+                first.space,
+            )?;
+            (upload, salt)
+        }
+        (Some(seal), None) => {
             let salt = seal.salt.unwrap_or_else(fresh_sealed_salt);
             let upload = StreamUpload::sealed(
                 source,
@@ -151,7 +224,7 @@ pub async fn put<H: Host, S: Scratch + ?Sized>(
             )?;
             (upload, Some(salt))
         }
-        None => (
+        (None, None) => (
             StreamUpload::public(source, &Profile::P0, &first.limits, first.space, scratch)?,
             None,
         ),
@@ -176,13 +249,18 @@ pub async fn put<H: Host, S: Scratch + ?Sized>(
     let record = upload.record_of(&roots)?;
     let object = record.commitment;
     // The price is of the coded object, whose length is known only now.
-    let priced = plan(host, record.object_len, options).await?;
+    let priced = plan(host, record.object_len, options, &sources).await?;
     if priced.space != first.space {
         return Err(Error::Host(
             "the chain's placement changed while the content was coded: run it again".to_owned(),
         ));
     }
     if !options.registered {
+        let head = if record.codec == bud_codec::QRV {
+            Some(upload.film_head(&roots)?)
+        } else {
+            None
+        };
         host.progress(Progress {
             stage: Stage::Registering,
             done: 0,
@@ -194,6 +272,8 @@ pub async fn put<H: Host, S: Scratch + ?Sized>(
             lifetime_epochs: priced.lifetime_epochs,
             fee_atoms: priced.fee_atoms,
             max_fee_atoms: fee_bound(priced.fee_atoms),
+            sources: sources.clone(),
+            head,
         })
         .await
         .map_err(Error::Host)?;
@@ -212,6 +292,7 @@ pub async fn put<H: Host, S: Scratch + ?Sized>(
         salt: salt.map(hex::encode),
         lifetime_epochs: priced.lifetime_epochs,
         fee_atoms: priced.fee_atoms,
+        sources,
         undelivered,
     })
 }

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 /// Bytes of pseudo-random content: no codec shortens it, so every encoder
 /// makes the same object of it. `js/test.mjs` makes the same bytes.
+#[allow(dead_code, reason = "not every test makes noise")]
 pub fn noise(len: usize) -> Vec<u8> {
     let mut x = 0x9E37_79B9u32;
     let mut out = Vec::with_capacity(len + 4);
@@ -26,6 +27,29 @@ pub fn noise(len: usize) -> Vec<u8> {
     out.truncate(len);
     out
 }
+
+/// One version of a long text: lines of numbers, a few of them of this
+/// version alone. `js/test.mjs` makes the same bytes.
+#[allow(dead_code, reason = "not every test films")]
+pub fn pages(version: u32) -> Vec<u8> {
+    let mut x = 0x2545_F491u32;
+    let mut out = String::new();
+    for line in 0..2_000 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let edition = if line % 500 == 250 { version } else { 0 };
+        out += &format!(
+            "{line}: holder {} keeps {} symbols, edition {edition}\n",
+            x % 97,
+            x >> 20
+        );
+    }
+    out.into_bytes()
+}
+
+/// The codec of a QR video, by its number on the chain.
+const QR_VIDEO: u16 = 29;
 
 /// How that chain codes an object of `class`.
 pub fn plan_of(params: &BudParams, class: Durability) -> SpacePlan {
@@ -47,6 +71,9 @@ pub fn plan(params: &BudParams, class: Durability) -> Value {
         "placement_rule": 2,
         "class": class,
         "placement": params.placement,
+        "named": true,
+        "refs": params.refs,
+        "map_fees": { "storage": 12_345, "extensions": 0, "reference_share": 1_234 },
     })
 }
 
@@ -66,6 +93,11 @@ pub struct Chain {
     pub refusals: AtomicU32,
     /// The first holder answers forged symbols.
     pub forging: AtomicBool,
+    /// The device writes and plays QR videos.
+    #[allow(dead_code, reason = "read with the machine")]
+    pub films: AtomicBool,
+    /// Every method called.
+    pub methods: Mutex<Vec<String>>,
     /// The second holder's node is away.
     pub away: AtomicBool,
 }
@@ -85,6 +117,14 @@ impl Chain {
         if !bases.is_empty() {
             row["bases"] = bases.iter().map(hex::encode).collect();
         }
+        if let Some(name) = record.reference.name {
+            row["film"] = json!({
+                "name": hex::encode(name),
+                "row": bases.len(),
+                "cold_bytes": record.object_len,
+                "may_be_source": true,
+            });
+        }
         self.records
             .lock()
             .unwrap()
@@ -102,7 +142,17 @@ impl Device for Chain {
     fn call(&self, method: &str, p: &Value) -> Result<Value, String> {
         let object = p["object"].as_str().unwrap_or_default().to_owned();
         let segment = p["segment"].as_u64().unwrap_or(0);
+        self.methods.lock().unwrap().push(method.to_owned());
         match method {
+            // The index of this chain names every public object.
+            "bud_storageFindBase" => {
+                let rows = self.records.lock().unwrap();
+                let public = rows
+                    .iter()
+                    .filter(|(_, row)| row.get("film").is_some())
+                    .map(|(key, _)| json!({ "object": key }));
+                Ok(json!({ "candidates": public.collect::<Vec<_>>() }))
+            }
             "bud_storagePlan" => {
                 let class = Durability::ALL
                     .into_iter()
@@ -185,7 +235,27 @@ impl Device for Chain {
             hex::encode(registration.record.commitment)
         );
         assert!(registration.max_fee_atoms >= registration.fee_atoms);
-        self.include(&registration.record, &[]);
+        assert_eq!(
+            registration.head.is_some(),
+            registration.record.codec == QR_VIDEO
+        );
+        let bases: Vec<[u8; 32]> = registration
+            .sources
+            .iter()
+            .map(|s| hex::decode(s).unwrap().try_into().unwrap())
+            .collect();
+        if let Some(head) = &registration.head {
+            // What the chain holds a registration to.
+            let cover = head.cover(&registration.record).unwrap();
+            let rows: Vec<ObjectRecord> = registration
+                .sources
+                .iter()
+                .map(|s| self.record(s).unwrap().0)
+                .collect();
+            let named = rows.iter().map(|r| &r.reference);
+            bud_core::film::check_sources(&registration.record, &cover, named).unwrap();
+        }
+        self.include(&registration.record, &bases);
         Ok(())
     }
 
@@ -197,4 +267,32 @@ impl Device for Chain {
     }
 
     fn wait(&self, _: Duration) {}
+
+    #[cfg(feature = "machine")]
+    fn film_limit(&self) -> u64 {
+        if self.films.load(Ordering::SeqCst) {
+            64 << 20
+        } else {
+            0
+        }
+    }
+
+    #[cfg(feature = "machine")]
+    fn write_film(
+        &self,
+        content: &dyn bud_core::stream::Reopen,
+        sources: &[Vec<u8>],
+    ) -> Option<Vec<u8>> {
+        bud_client::machine::write(content, sources)
+    }
+
+    #[cfg(feature = "machine")]
+    fn play_film(&self, film: &[u8], sources: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+        bud_client::machine::play(film, sources)
+    }
+
+    #[cfg(feature = "machine")]
+    fn traces(&self, content: &dyn bud_core::stream::Reopen) -> Option<bud_client::Traces> {
+        bud_client::machine::traces(content)
+    }
 }

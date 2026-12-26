@@ -1,9 +1,11 @@
 //! What the client asks of the device it runs on.
 
+use bud_core::film::FilmHead;
 use bud_core::ids::ObjectKey;
 use bud_core::pipeline::ObjectRecord;
+use bud_core::stream::Reopen;
 use serde_json::Value;
-use std::future::Future;
+use std::future::{ready, Future};
 
 /// Calls the client hands a host at once: what is in flight together, and
 /// so what is in memory as JSON together.
@@ -18,7 +20,8 @@ pub struct Call {
     pub params: Value,
 }
 
-/// A record for the wallet to sign and send in a `RegisterObject`.
+/// A record for the wallet to sign and send: in a `RegisterFilm` when it
+/// has a head, else in a `RegisterObject`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Registration {
     /// The object's commitment, in hex.
@@ -31,12 +34,30 @@ pub struct Registration {
     pub fee_atoms: u64,
     /// The most to name as `max_fee`, in atoms.
     pub max_fee_atoms: u64,
+    /// The public objects a QR video leans on, in hex, ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    /// The first symbol of a public QR video with its paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<FilmHead>,
+}
+
+/// What a public content leaves to be found by: `bud_storageFindBase` takes
+/// both as they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Traces {
+    /// The smallest window hashes, 16 hex digits each.
+    pub traces: Vec<String>,
+    /// The looks of its photographs, 528 hex digits each.
+    pub looks: Vec<String>,
 }
 
 /// What a step works at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
+    /// The machine writes or plays a QR video.
+    Filming,
     /// The content is coded and its commitment computed.
     Coding,
     /// The wallet signs and the chain includes.
@@ -54,6 +75,7 @@ impl Stage {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Filming => "filming",
             Self::Coding => "coding",
             Self::Registering => "registering",
             Self::Placing => "placing",
@@ -89,6 +111,42 @@ pub trait Host {
     /// Show how far the work is.
     fn progress(&self, progress: Progress) {
         let _ = progress;
+    }
+
+    /// The longest content whose QR video this device writes and plays; 0
+    /// for a device without the machine. A video and all it leans on are in
+    /// memory together.
+    fn film_limit(&self) -> u64 {
+        0
+    }
+
+    /// Write `content` as a QR video that leans on contents of `sources`,
+    /// and read it back from the video alone. `None` when it does not come
+    /// back: it is then stored without one.
+    fn write_film(
+        &self,
+        content: &dyn Reopen,
+        sources: Vec<Vec<u8>>,
+    ) -> impl Future<Output = Option<Vec<u8>>> {
+        let _ = (content, sources);
+        ready(None)
+    }
+
+    /// Play `film` with the contents it leans on, in any order. What comes
+    /// back is held to the object's content id by the caller.
+    fn play_film(
+        &self,
+        film: Vec<u8>,
+        sources: Vec<Vec<u8>>,
+    ) -> impl Future<Output = Result<Vec<u8>, String>> {
+        let _ = (film, sources);
+        ready(Err("this device plays no QR videos".to_owned()))
+    }
+
+    /// What `content` is found by. Asked for public contents alone.
+    fn traces(&self, content: &dyn Reopen) -> impl Future<Output = Option<Traces>> {
+        let _ = content;
+        ready(None)
     }
 }
 

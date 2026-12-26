@@ -2,7 +2,8 @@
 //! device answers one call at a time and the calls given together run on
 //! their own threads.
 
-use crate::host::{Call, Host, Progress, Registration};
+use crate::host::{Call, Host, Progress, Registration, Traces};
+use bud_core::stream::Reopen;
 use serde_json::Value;
 use std::future::{ready, Future};
 use std::pin::pin;
@@ -33,6 +34,33 @@ pub trait Device: Sync {
     /// Wait.
     fn wait(&self, time: Duration) {
         std::thread::sleep(time);
+    }
+
+    /// As [`Host::film_limit`].
+    fn film_limit(&self) -> u64 {
+        0
+    }
+
+    /// As [`Host::write_film`]; `crate::machine::write` answers it.
+    fn write_film(&self, content: &dyn Reopen, sources: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let _ = (content, sources);
+        None
+    }
+
+    /// As [`Host::play_film`]; `crate::machine::play` answers it.
+    ///
+    /// # Errors
+    ///
+    /// The machine's refusal.
+    fn play_film(&self, film: &[u8], sources: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+        let _ = (film, sources);
+        Err("this device plays no QR videos".to_owned())
+    }
+
+    /// As [`Host::traces`]; `crate::machine::traces` answers it.
+    fn traces(&self, content: &dyn Reopen) -> Option<Traces> {
+        let _ = content;
+        None
     }
 }
 
@@ -70,6 +98,30 @@ impl<D: Device + ?Sized> Host for Threads<'_, D> {
 
     fn progress(&self, progress: Progress) {
         self.0.progress(progress);
+    }
+
+    fn film_limit(&self) -> u64 {
+        self.0.film_limit()
+    }
+
+    fn write_film(
+        &self,
+        content: &dyn Reopen,
+        sources: Vec<Vec<u8>>,
+    ) -> impl Future<Output = Option<Vec<u8>>> {
+        ready(self.0.write_film(content, &sources))
+    }
+
+    fn play_film(
+        &self,
+        film: Vec<u8>,
+        sources: Vec<Vec<u8>>,
+    ) -> impl Future<Output = Result<Vec<u8>, String>> {
+        ready(self.0.play_film(&film, &sources))
+    }
+
+    fn traces(&self, content: &dyn Reopen) -> impl Future<Output = Option<Traces>> {
+        ready(self.0.traces(content))
     }
 }
 
