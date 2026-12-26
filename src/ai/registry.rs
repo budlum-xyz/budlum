@@ -1603,21 +1603,16 @@ impl AiRegistry {
                     && agreeing_verifiers.binary_search(&r.verifier).is_ok()
             })
             .map_or_else(BoundedBytes::empty, |r| r.output_ref.clone());
-        let finalized_at_block = entries
-            .iter()
-            .filter(|r| {
-                r.output_commitment == output_commitment
-                    && agreeing_verifiers.binary_search(&r.verifier).is_ok()
-            })
-            .map(|r| r.submitted_at_block)
-            .max()
-            .unwrap_or(0);
         let outcome = AiInferenceOutcome {
             request_id: *request_id,
             output_commitment,
             output_ref,
             agreeing_verifiers,
-            finalized_at_block,
+            // The block of the proof, not of the answers it completes: the
+            // outcome's retention runs from here. Counted from an old answer,
+            // an outcome could be pruned in the block that made it, with every
+            // payment that waits for it.
+            finalized_at_block: current_block,
             callback: request.callback,
         };
         self.outcomes.insert(*request_id, outcome.clone());
@@ -2378,8 +2373,8 @@ mod tests {
 mod registry_security_regression_tests {
     use super::*;
     use crate::ai::types::{
-        AiExecutionProof, AiInferenceRequest, AiInferenceResult, AiModelId, AiModelSpec,
-        AiRequestId, BoundedBytes,
+        AiAgentPayment, AiExecutionProof, AiInferenceRequest, AiInferenceResult, AiModelId,
+        AiModelSpec, AiRequestId, BoundedBytes,
     };
     use crate::ai_inference::effort::EffortTier;
 
@@ -2605,5 +2600,76 @@ mod registry_security_regression_tests {
         let (_, seized) = reg.slash_equivocator(&req_id, &v_byz, 16).unwrap();
         assert_eq!(seized, MIN_VERIFIER_STAKE);
         assert!(!reg.verifier_whitelist.contains(&v_byz));
+    }
+
+    /// A proof may land long after the answer it proves. The outcome stands
+    /// from the block of the proof, so a payment that waits for it can still
+    /// be collected.
+    #[test]
+    fn an_outcome_a_late_proof_completes_outlives_its_own_block() {
+        let mut reg = AiRegistry::new();
+        let owner = addr(0x80);
+        let operator = addr(0x81);
+        let mut spec = build_spec(owner, 1);
+        spec.request_deadline_blocks = 5 * DISPUTE_WINDOW_BLOCKS;
+        spec.result_deadline_blocks = 5 * DISPUTE_WINDOW_BLOCKS;
+        let model_id = reg.register_model(spec).unwrap();
+        // The door takes no such model yet: the flag is set on the row.
+        let model = reg.models.get_mut(&model_id).unwrap();
+        model.require_execution_proof = true;
+        model.execution_program_hash = Some([0x11; 32]);
+        model.execution_weights_digest = Some([0x22; 32]);
+        reg.lock_verifier_stake(&operator, MIN_VERIFIER_STAKE)
+            .unwrap();
+        let mut request = build_req(owner, model_id, EffortTier::BASELINE, 10);
+        request.deadline_block = 10 + 5 * DISPUTE_WINDOW_BLOCKS;
+        request.request_id = request.calculate_id();
+        let input_commitment = request.input_commitment;
+        let request_id = reg.submit_request(request, 10).unwrap();
+        let payment = AiAgentPayment {
+            payment_id: [0x99; 32],
+            from_agent: owner,
+            to_agent: operator,
+            amount: 700,
+            request_id: Some(request_id),
+            require_proof: true,
+            submitted_at_block: 11,
+            expiry_block: 10 + 5 * DISPUTE_WINDOW_BLOCKS,
+        };
+        reg.submit_agent_payment(payment, 11).unwrap();
+        assert!(reg
+            .submit_result(build_res(request_id, operator, b"yes", 1, 20), 20)
+            .unwrap()
+            .is_none());
+
+        let proven_at = 20 + 2 * DISPUTE_WINDOW_BLOCKS;
+        let proof = AiExecutionProof {
+            model_id,
+            input_commitment,
+            output_commitment: crate::ai::types::canonical_output_commitment(b"yes"),
+            program_hash: [0x11; 32],
+            proof_bytes: vec![1, 2, 3, 4],
+            steps: 8,
+            gas_used: 16,
+            weights_digest: Some([0x22; 32]),
+            public_inputs: None,
+            model_weights: None,
+        };
+        reg.attach_execution_proof(&request_id, &operator, proof, true)
+            .unwrap();
+        let outcome = reg
+            .try_finalize_with_proofs(&request_id, proven_at)
+            .expect("the proof completes the agreement");
+        assert_eq!(outcome.finalized_at_block, proven_at);
+
+        reg.prune_expired(proven_at, DISPUTE_WINDOW_BLOCKS);
+        let paid = reg.release_agent_payment(&[0x99; 32], proven_at + 1);
+        assert_eq!(paid, Ok(operator));
+
+        let last = proven_at + DISPUTE_WINDOW_BLOCKS;
+        reg.prune_expired(last, DISPUTE_WINDOW_BLOCKS);
+        assert!(reg.outcomes.contains_key(&request_id));
+        reg.prune_expired(last + 1, DISPUTE_WINDOW_BLOCKS);
+        assert!(!reg.outcomes.contains_key(&request_id));
     }
 }
