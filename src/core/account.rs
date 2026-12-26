@@ -3104,6 +3104,11 @@ impl AccountState {
                 }
                 registration.validate(tx.from, tx.chain_id)?;
                 self.check_lane_a_key(&tx.from, tx.chain_id, &registration.lane_key)?;
+                crate::consensus::ldf::lane_tx::may_replace_lane_a_key(
+                    self,
+                    &tx.from,
+                    &registration.lane_key,
+                )?;
             }
             TransactionType::Redelegate {
                 from_validator,
@@ -3686,7 +3691,9 @@ impl AccountState {
         // A validator that left whole keeps its seat in lane A while the lane
         // cannot spare it (`lanes::hold_floor`). Its signature counts as long
         // as it sits there, and while a checkpoint of the set it sat in is
-        // open, so what it can lose for it stays with it.
+        // open, so what it can lose for it stays with it, and for a whole
+        // window after the last of those epochs: a wait that ran from the
+        // exit alone let it sign two forks and leave an epoch later.
         let ldf = &self.settlement.ldf;
         let retired = ldf.retired_sets.as_ref().map(|sets| &sets.lane_a);
         let validators = &self.validators;
@@ -3694,10 +3701,21 @@ impl AccountState {
             std::iter::once(&ldf.lane_a)
                 .chain(retired)
                 .any(|lane| lane.get(&address.0).is_some())
-                && validators.get(address).is_none_or(|v| v.stake == 0)
+                // Out of the active set, and not only at zero: one unit put
+                // back would otherwise free the stake that left.
+                && validators
+                    .get(address)
+                    .is_none_or(|v| v.stake == 0 || !v.active)
         };
+        let window = self.registry.params().unbonding_epochs;
+        for entry in &mut self.unbonding_queue {
+            if still_seated(&entry.address) {
+                let answers_until = current_epoch.saturating_add(window);
+                entry.release_epoch = entry.release_epoch.max(answers_until);
+            }
+        }
         self.unbonding_queue.retain(|entry| {
-            if entry.release_epoch <= current_epoch && !still_seated(&entry.address) {
+            if entry.release_epoch <= current_epoch {
                 let balance = balances
                     .get(&entry.address)
                     .map_or(0, |account| account.balance);

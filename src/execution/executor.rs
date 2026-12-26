@@ -928,12 +928,13 @@ impl Executor {
                 let min_stake = Self::validator_active_floor(state, &tx.from, tx.chain_id);
                 let liveness_suspended = state.liveness.is_suspended(&tx.from);
                 let epoch = state.epoch_index;
-                let validator = state.get_validator_mut(&tx.from).ok_or_else(|| {
+                let not_bonded = || {
                     BudlumError::validation(
                         "validator_not_bonded",
                         "Stake must be bonded before consensus keys are registered",
                     )
-                })?;
+                };
+                let validator = state.get_validator(&tx.from).ok_or_else(not_bonded)?;
                 if validator.active {
                     return Err(BudlumError::validation(
                         "active_validator_key_rotation_forbidden",
@@ -954,6 +955,15 @@ impl Executor {
                 .map_err(|e| {
                     BudlumError::validation("hcle_registration_refused", format!("{e:?}"))
                 })?;
+                crate::consensus::ldf::lane_tx::replace_lane_a_key(
+                    state,
+                    &tx.from,
+                    &registration.lane_key,
+                )
+                .map_err(|error| BudlumError::validation("lane_key_refused", error))?;
+                let validator = state
+                    .get_validator_mut(&tx.from)
+                    .ok_or_else(not_bonded)?;
                 validator.hcle = Some(hcle);
                 validator.bls_public_key = registration.bls_public_key.clone();
                 validator.pop_signature = registration.pop_signature.clone();

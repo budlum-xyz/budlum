@@ -175,6 +175,8 @@ pub mod relayer_worker_locks;
 #[cfg(test)]
 pub mod replay_audit;
 #[cfg(test)]
+pub mod seat_history;
+#[cfg(test)]
 pub mod security_auditor;
 pub mod security_invariant_tests;
 #[cfg(test)]

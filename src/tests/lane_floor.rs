@@ -258,6 +258,13 @@ fn a_validator_that_left_is_paid_out_once_its_seat_is_taken() {
     assert_eq!(state.get_balance(&leaver), 0);
     assert_eq!(state.unbonding_queue.len(), 1);
 
+    // One unit staked again does not give it its seat back, and frees nothing.
+    let row = state.validators.get_mut(&leaver).unwrap();
+    (row.stake, row.active) = (1, false);
+    state.epoch_index = 7;
+    state.process_unbonding();
+    assert_eq!(state.get_balance(&leaver), 0);
+
     state
         .settlement
         .ldf
@@ -265,6 +272,12 @@ fn a_validator_that_left_is_paid_out_once_its_seat_is_taken() {
         .members
         .remove(&leaver.0)
         .unwrap();
+    // What it signed in its last epoch there is evidence for a whole window.
+    let window = state.registry.params().unbonding_epochs;
+    state.epoch_index = 6 + window;
+    state.process_unbonding();
+    assert_eq!(state.get_balance(&leaver), 0);
+    state.epoch_index = 7 + window;
     state.process_unbonding();
     assert_eq!(state.get_balance(&leaver), 500);
     assert!(state.unbonding_queue.is_empty());

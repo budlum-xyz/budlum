@@ -428,7 +428,7 @@ fn seated_sets(state: &AccountState, lane: Lane) -> impl Iterator<Item = &LaneSe
 /// it gave up within the evidence window. A key whose scheme is disabled is
 /// left out: once a family is broken, anybody can write both halves of an
 /// offence under its keys.
-fn lane_keys(state: &AccountState, lane: Lane, member: &[u8; 32]) -> Vec<LaneKey> {
+pub(crate) fn lane_keys(state: &AccountState, lane: Lane, member: &[u8; 32]) -> Vec<LaneKey> {
     let ldf = &state.settlement.ldf;
     let work = &state.settlement.work_lane;
     let mut keys: Vec<LaneKey> = seated_sets(state, lane)
@@ -900,9 +900,38 @@ fn evidence_until(state: &AccountState, epoch: u64) -> u64 {
     epoch.saturating_add(state.registry.params().unbonding_epochs)
 }
 
-/// Keep the key the sender replaces with `by` when a set of `lane` holds it: the
-/// member signs with it until the lanes rotate, and answers for that as long
-/// as its bond can be taken.
+const TOO_MANY_KEYS: &str = "too many key changes within one evidence window";
+
+/// Whether `member` may have signed on `lane` with `key`, which its account
+/// has on record: a set of the lane holds it.
+///
+/// A member no set seats any more keeps the keys of its last seat on record
+/// until it replaces them, and nothing tells how long ago that seat ended. So
+/// every key whose era has begun at `height` counts, unless it is of a validator
+/// row that never had a seat to lose.
+fn evidence_may_name(
+    state: &AccountState,
+    lane: Lane,
+    member: &[u8; 32],
+    key: &LaneKey,
+    height: u64,
+) -> bool {
+    let mut seats = seated_sets(state, lane)
+        .filter_map(|set| set.get(member))
+        .peekable();
+    if seats.peek().is_none() {
+        let had_a_seat = lane == Lane::B || reached_the_floor(&state.registry, &Address(*member));
+        return had_a_seat
+            && key
+                .chain_epoch(height)
+                .is_some_and(|slot| slot >= key.era_start());
+    }
+    seats.any(|m| m.keys().any(|held| held == key))
+}
+
+/// Keep the key the sender replaces with `by` when it may have signed on `lane`
+/// with it: it signs until the lanes rotate, and answers for that as long as its
+/// bond can be taken.
 ///
 /// # Errors
 ///
@@ -919,16 +948,13 @@ fn keep_seated_key(
     let Some(replaced) = replaced.filter(|key| key != by) else {
         return Ok(());
     };
-    let seated = seated_sets(state, lane)
-        .filter_map(|set| set.get(&member))
-        .any(|m| m.keys().any(|key| *key == replaced));
-    if !seated {
+    if !evidence_may_name(state, lane, &member, &replaced, ctx.height) {
         return Ok(());
     }
     let until = evidence_until(state, ctx.epoch);
     let ldf = &mut state.settlement.ldf;
     if ldf.past_keys_full(&member) {
-        return Err("too many key changes within one evidence window");
+        return Err(TOO_MANY_KEYS);
     }
     ldf.keep_past_key(member, replaced, until);
     Ok(())
@@ -953,28 +979,32 @@ fn tree_serves_another_era(state: &AccountState, member: &[u8; 32], key: &LaneKe
 /// possession, so a second seat on a public key would be paid and counted for
 /// signatures its owner never made. A row that never reached the validator
 /// floor does not hold a key against anybody: otherwise a bond of one unit,
-/// sent ahead of every registration it sees, would keep newcomers out.
-/// [`release_unbonded_lane_a_key`] takes the key away from such a row.
+/// sent ahead of every registration it sees, would keep newcomers out. The
+/// next-era key such a row announces holds nobody off either.
+/// [`release_unbonded_lane_a_key`] takes both keys away from such a row.
 #[must_use]
 pub(crate) fn lane_a_key_held_elsewhere(
     state: &AccountState,
     owner: &Address,
     key: &LaneKey,
 ) -> bool {
+    let next = &state.settlement.ldf.lane_a_next;
     state.validators.iter().any(|(address, v)| {
         address != owner
-            && state
-                .registry
-                .get(address, crate::registry::role::roles::VALIDATOR)
-                .is_some()
-            && LaneKey::from_bytes(&v.lane_key).is_ok_and(|k| k.same_signer(key))
-    }) || state
-        .settlement
-        .ldf
-        .lane_a_next
-        .iter()
-        .any(|(member, k)| *member != owner.0 && k.same_signer(key))
-        || work_standby_held_elsewhere(state, &owner.0, key)
+            && reached_the_floor(&state.registry, address)
+            && (LaneKey::from_bytes(&v.lane_key).is_ok_and(|k| k.same_signer(key))
+                || next.get(&address.0).is_some_and(|k| k.same_signer(key)))
+    }) || work_standby_held_elsewhere(state, &owner.0, key)
+}
+
+/// Whether the validator row of `address` was ever bonded to the floor.
+fn reached_the_floor(
+    registry: &crate::registry::permissionless::PermissionlessRegistry,
+    address: &Address,
+) -> bool {
+    registry
+        .get(address, crate::registry::role::roles::VALIDATOR)
+        .is_some()
 }
 
 /// Whether a work-lane member other than `owner` stands by with `key`, now or
@@ -992,8 +1022,10 @@ fn work_standby_held_elsewhere(state: &AccountState, owner: &[u8; 32], key: &Lan
 }
 
 /// Clear the lane A `key`, now registered by `owner`, from every validator
-/// row that never reached the validator floor. Such a row has to register a
-/// key of its own before it can be activated.
+/// row that never reached the validator floor, and the next era such a row
+/// announced on it: that era would put the key back into the row when it
+/// begins, and refuse the owner its own handover from then on. Such a row has
+/// to register a key of its own before it can be activated.
 pub(crate) fn release_unbonded_lane_a_key(state: &mut AccountState, owner: &Address, key: &[u8]) {
     let Ok(key) = LaneKey::from_bytes(key) else {
         return;
@@ -1001,19 +1033,117 @@ pub(crate) fn release_unbonded_lane_a_key(state: &mut AccountState, owner: &Addr
     let AccountState {
         validators,
         registry,
+        settlement,
         ..
     } = state;
+    let next = &settlement.ldf.lane_a_next;
+    let announced: Vec<[u8; 32]> = next
+        .iter()
+        .filter(|(member, next)| {
+            **member != owner.0
+                && !reached_the_floor(registry, &Address(**member))
+                && next.same_signer(&key)
+        })
+        .map(|(member, _)| *member)
+        .collect();
+    if !announced.is_empty() {
+        let ldf = &mut settlement.ldf;
+        for member in announced {
+            ldf.lane_a_next.remove(&member);
+            ldf.lane_a_next_standby.remove(&member);
+        }
+    }
     for (address, v) in validators.iter_mut() {
         if address != owner
-            && registry
-                .get(address, crate::registry::role::roles::VALIDATOR)
-                .is_none()
+            && !reached_the_floor(registry, address)
             && LaneKey::from_bytes(&v.lane_key).is_ok_and(|k| k.same_signer(&key))
         {
             v.lane_key = Vec::new();
             v.active = false;
         }
     }
+}
+
+/// The keys on record for `owner` that its registration of the lane A key
+/// `new` replaces, and that evidence may still name: the key of its row, and the
+/// era it announced on that one.
+///
+/// # Errors
+///
+/// The refusal of a member that changed its keys too often within one evidence
+/// window.
+fn lane_a_keys_given_up(
+    state: &AccountState,
+    owner: &Address,
+    new: &[u8],
+) -> Result<Vec<LaneKey>, &'static str> {
+    let Some(row) = state.validators.get(owner).filter(|v| v.lane_key != new) else {
+        return Ok(Vec::new());
+    };
+    let ldf = &state.settlement.ldf;
+    let keys: Vec<LaneKey> = LaneKey::from_bytes(&row.lane_key)
+        .ok()
+        .into_iter()
+        .chain(ldf.lane_a_next.get(&owner.0).cloned())
+        .chain(ldf.lane_a_next_standby.get(&owner.0).cloned())
+        .filter(|key| evidence_may_name(state, Lane::A, &owner.0, key, state.current_block_height))
+        .collect();
+    if !keys.is_empty() && ldf.past_keys_full(&owner.0) {
+        return Err(TOO_MANY_KEYS);
+    }
+    Ok(keys)
+}
+
+/// Whether `owner` may register the lane A key `new` over the one its row
+/// holds.
+///
+/// # Errors
+///
+/// The refusals of [`replace_lane_a_key`].
+pub(crate) fn may_replace_lane_a_key(
+    state: &AccountState,
+    owner: &Address,
+    new: &[u8],
+) -> Result<(), &'static str> {
+    lane_a_keys_given_up(state, owner, new).map(|_| ())
+}
+
+/// What has to happen before `owner` registers the lane A key `new` over the
+/// one its row holds.
+///
+/// A validator that is out of the active set sits in the lane it was seated in
+/// until the lanes rotate, and signed there with the key it now replaces, so
+/// that key stays on record for as long as evidence is taken. The next era it
+/// announced belongs to the key it gives up: installed later, it would put a key
+/// back that its owner has replaced, often because it was lost.
+///
+/// # Errors
+///
+/// A member that changed its keys too often within one evidence window: there is
+/// no room to keep another one, and none is dropped for it.
+pub(crate) fn replace_lane_a_key(
+    state: &mut AccountState,
+    owner: &Address,
+    new: &[u8],
+) -> Result<(), &'static str> {
+    let given_up = lane_a_keys_given_up(state, owner, new)?;
+    let until = evidence_until(state, state.epoch_index);
+    if state
+        .validators
+        .get(owner)
+        .is_none_or(|v| v.lane_key == new)
+    {
+        return Ok(());
+    }
+    for key in given_up {
+        state.settlement.ldf.keep_past_key(owner.0, key, until);
+    }
+    if state.settlement.ldf.lane_a_next.contains_key(&owner.0) {
+        let ldf = &mut state.settlement.ldf;
+        ldf.lane_a_next.remove(&owner.0);
+        ldf.lane_a_next_standby.remove(&owner.0);
+    }
+    Ok(())
 }
 
 /// Refuse an era handover that would leave the sender without a key, on a
@@ -1260,7 +1390,43 @@ pub fn promote_lane_handovers(state: &mut AccountState, height: u64, epoch: u64)
     for (member, key) in settlement.work_lane.promote_handovers(height) {
         settlement.ldf.keep_past_key(member, key, until);
     }
-    settlement.ldf.prune_past_keys(epoch);
+    // A lane that cannot spare a member keeps it, with the key it was seated
+    // with, for as many epochs as it takes: a key it gave up meanwhile still
+    // signs there, and its evidence window opens when the seat ends. So does
+    // the wait of the bond of a member on its way out.
+    let leaving: Vec<[u8; 32]> = state
+        .settlement
+        .work_lane
+        .exits
+        .keys()
+        .filter(|member| seated_sets(state, Lane::B).any(|set| set.get(member).is_some()))
+        .copied()
+        .collect();
+    for member in leaving {
+        if let Some(exit) = state.settlement.work_lane.exits.get_mut(&member) {
+            exit.release_epoch = exit.release_epoch.max(until);
+        }
+    }
+    let seated: Vec<([u8; 32], LaneKey)> = state
+        .settlement
+        .ldf
+        .past_keys
+        .iter()
+        .flat_map(|(member, kept)| kept.iter().map(move |past| (*member, &past.key)))
+        .filter(|(member, key)| {
+            [Lane::A, Lane::B]
+                .into_iter()
+                .flat_map(|lane| seated_sets(state, lane))
+                .filter_map(|set| set.get(member))
+                .any(|m| m.keys().any(|held| held == *key))
+        })
+        .map(|(member, key)| (member, key.clone()))
+        .collect();
+    let ldf = &mut state.settlement.ldf;
+    for (member, key) in seated {
+        ldf.keep_past_key(member, key, until);
+    }
+    ldf.prune_past_keys(epoch);
 }
 
 /// The lane A half of [`promote_lane_handovers`]. It also runs before a lane A
@@ -2499,6 +2665,134 @@ mod tests {
         assert!(!lane_a_key_held_elsewhere(&state, &owner, &next));
         let unrelated = test_lane_a_key(7, 1, 0);
         assert!(!lane_a_key_held_elsewhere(&state, &other, &unrelated));
+    }
+
+    /// A row of one unit copies the lane A key of a pending registration and
+    /// announces a next era on it. The parameter of the key is public and the
+    /// tree of the next era is anybody's word, so nothing tells the copy from
+    /// an honest handover. The chain once held that next era against the
+    /// newcomer, and one unit kept a validator of any size out.
+    #[test]
+    fn a_next_era_on_a_copied_key_holds_nobody_off() {
+        let (owner, squatter) = (Address([4; 32]), Address([5; 32]));
+        let window = crate::consensus::ldf::params::LdfParams::lane_a_window(CHAIN);
+        let key = test_lane_a_key(4, window, 0);
+        let mut state = AccountState::new();
+        lane_a_validator(&mut state, squatter, &key);
+        let mut copied_next = test_lane_a_key(4, window, key.era_end() - 2);
+        if let LaneKey::Budl { root, .. } = &mut copied_next {
+            root[0] ^= 1;
+        }
+        let mut at = ctx(squatter, 0);
+        at.height = 2 * window;
+        let hand = LaneTx::HandoverLaneA {
+            next_key: copied_next,
+            next_standby: Some(work_key(squatter, 0x47, key.era_end() - 2).key()),
+        };
+        assert_eq!(apply(&mut state, &at, &hand), Ok(()));
+        assert!(!lane_a_key_held_elsewhere(&state, &owner, &key));
+
+        // The owner's registration takes the key back, coming eras included:
+        // installed at their start they would refuse the owner its handover.
+        release_unbonded_lane_a_key(&mut state, &owner, &key.to_bytes());
+        assert!(state.settlement.ldf.lane_a_next.is_empty());
+        assert!(state.settlement.ldf.lane_a_next_standby.is_empty());
+        promote_lane_handovers(&mut state, key.era_end() * window, 0);
+        assert!(state.validators[&squatter].lane_key.is_empty());
+    }
+
+    /// A validator below its floor registers another lane A key while the lane
+    /// still seats it with the first. What it signs with that one stays
+    /// evidence after the lanes have rotated, and the next era it announced on
+    /// the first key does not come back over the second.
+    #[test]
+    fn a_replaced_lane_a_key_stays_on_record_and_its_next_era_does_not_return() {
+        let who = Address([4; 32]);
+        let window = crate::consensus::ldf::params::LdfParams::lane_a_window(CHAIN);
+        let (first, second) = (test_lane_a_key(4, window, 0), test_lane_a_key(9, window, 0));
+        let mut state = AccountState::new();
+        lane_a_validator(&mut state, who, &first);
+        let seated = derived_lane_a(&state);
+        let empty = || LaneSet::new(Lane::B);
+        let ldf = &mut state.settlement.ldf;
+        ldf.rotate_lanes(seated, empty(), Vec::new());
+        ldf.lane_a_next
+            .insert(who.0, test_lane_a_key(4, window, first.era_end() - 2));
+
+        // The key it holds already: nothing is replaced.
+        replace_lane_a_key(&mut state, &who, &first.to_bytes()).unwrap();
+        assert!(state.settlement.ldf.lane_a_next.contains_key(&who.0));
+        assert!(state.settlement.ldf.past_keys.is_empty());
+
+        replace_lane_a_key(&mut state, &who, &second.to_bytes()).unwrap();
+        state.validators.get_mut(&who).unwrap().lane_key = second.to_bytes();
+        let ldf = &mut state.settlement.ldf;
+        for _ in 0..2 {
+            ldf.rotate_lanes(LaneSet::new(Lane::A), empty(), Vec::new());
+        }
+        ldf.retired_sets = None;
+        let keys = lane_keys(&state, Lane::A, &who.0);
+        assert!(keys.contains(&first) && keys.contains(&second));
+        promote_lane_handovers(&mut state, first.era_end() * window, 0);
+        assert_eq!(state.validators[&who].lane_key, second.to_bytes());
+        let window_ends = evidence_until(&state, 0);
+        promote_lane_handovers(&mut state, first.era_end() * window, window_ends);
+        assert_eq!(lane_keys(&state, Lane::A, &who.0), vec![second]);
+    }
+
+    /// A lane that would fall below its floor keeps a member that left it, and
+    /// that member signs with the key it was seated with. Given up at the first
+    /// of those epochs, the key was once forgotten one window later, while the
+    /// member still sat there with it.
+    #[test]
+    fn a_key_given_up_stays_on_record_while_a_lane_still_seats_it() {
+        let who = Address([4; 32]);
+        let key = test_lane_a_key(4, 1, 0);
+        let mut state = AccountState::new();
+        lane_a_validator(&mut state, who, &key);
+        let seated = derived_lane_a(&state);
+        let ldf = &mut state.settlement.ldf;
+        ldf.rotate_lanes(seated, LaneSet::new(Lane::B), Vec::new());
+        ldf.keep_past_key(who.0, key.clone(), 3);
+        let window = state.registry.params().unbonding_epochs;
+        promote_lane_handovers(&mut state, 1, 3);
+        let ldf = &mut state.settlement.ldf;
+        assert_eq!(ldf.past_keys[&who.0][0].until_epoch, 3 + window);
+
+        ldf.rotate_lanes(LaneSet::new(Lane::A), LaneSet::new(Lane::B), Vec::new());
+        promote_lane_handovers(&mut state, 1, 2 + window);
+        assert_eq!(state.settlement.ldf.past_keys[&who.0][0].key, key);
+        promote_lane_handovers(&mut state, 1, 3 + window);
+        assert!(state.settlement.ldf.past_keys.is_empty());
+    }
+
+    /// A member the lane keeps seated signs after its exit, and its bond
+    /// answers for the last of that as long as for anything else. The wait once
+    /// ran from the exit alone: a member held over it could sign two forks and
+    /// take its bond out an epoch later.
+    #[test]
+    fn a_bond_waits_a_whole_window_after_the_last_seat() {
+        let mut state = AccountState::new();
+        let who = Address([3; 32]);
+        register(&mut state, who, 3);
+        let seated = state.settlement.work_lane.lane_set();
+        let rotate = |state: &mut AccountState, lane_b| {
+            let ldf = &mut state.settlement.ldf;
+            ldf.rotate_lanes(LaneSet::new(Lane::A), lane_b, Vec::new());
+        };
+        rotate(&mut state, seated);
+        apply(&mut state, &ctx(who, 1), &LaneTx::ExitWork).unwrap();
+        let window = state.registry.params().unbonding_epochs;
+        promote_lane_handovers(&mut state, 1, 5);
+        rotate(&mut state, LaneSet::new(Lane::B));
+        promote_lane_handovers(&mut state, 1, 6);
+        let withdraw =
+            |state: &mut AccountState, epoch| apply(state, &ctx(who, epoch), &LaneTx::WithdrawWork);
+        assert_eq!(
+            withdraw(&mut state, 4 + window),
+            Err(LaneTxError::ExitNotMatured)
+        );
+        assert_eq!(withdraw(&mut state, 5 + window), Ok(()));
     }
 
     /// Whoever copies the keys of a pending handover and gets its own

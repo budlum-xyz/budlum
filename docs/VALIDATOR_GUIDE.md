@@ -143,8 +143,9 @@ bud --rpc-url http://127.0.0.1:18545 work status --address <wallet address>
 keeps the seats it holds until the epoch ends, so keep its node running until
 then. A lane that has nobody to spare (eight members on the testnet) keeps the
 seat until another member joins: the node goes on until then, and
-`bud work withdraw` answers `StillSeated`. Otherwise it returns the bond after
-the unbonding delay. The key
+`bud work withdraw` answers `StillSeated`. It returns the bond one unbonding
+delay after the exit, or after the last epoch the member still held a seat, if
+that is later: the bond answers for what the member signed there. The key
 file is spent with that: the chain drops the leaf record of the membership and
 refuses its key from then on, so joining again needs a fresh `bud work init`.
 
