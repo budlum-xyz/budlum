@@ -336,7 +336,11 @@ impl BudRpcService {
             }
             "bud_storageUploadStatus" => {
                 let object: ObjectKey = parse_hex32(params.get("object"), "object")?;
-                Ok(self.delivery.status(&object, registry))
+                let account: Option<Address> = match params.get("account") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(parse_hex32(params.get("account"), "account")?),
+                };
+                Ok(self.delivery.status(&object, account.as_ref(), registry))
             }
             "bud_storageGetObject" => {
                 let key: ObjectKey = parse_hex32(params.get("object"), "object")?;

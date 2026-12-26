@@ -128,6 +128,7 @@ mod tests {
 
     fn push(holder: u8, object: u8, segment: u64) -> Push {
         Push {
+            upload: ([object; 32], [0; 32]),
             holder: [holder; 32],
             object: [object; 32],
             segment,

@@ -34,7 +34,7 @@ use budlum_core::bud::pipeline::{
     decode_object, fresh_sealed_salt, verify_object_symbols, ObjectRecord, PipelineError,
     PreparedUpload,
 };
-use budlum_core::bud::registry::ObjectKey;
+use budlum_core::bud::registry::{BudRegistry, ObjectKey};
 use budlum_core::bud::segment::{commit_object, Segmentation};
 use budlum_core::bud::stream::{FileSource, Reopen, SegmentFetch, StreamUpload};
 use budlum_core::bud::tx::BudTx;
@@ -811,12 +811,17 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let bytes = s.open_content(&t)?;
             let text = std::str::from_utf8(&bytes).map_err(|_| "the object is not UTF-8 text")?;
             let take = lines.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            let on_terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
             for line in text
                 .lines()
                 .skip(usize::try_from(*from).unwrap_or(usize::MAX))
                 .take(take)
             {
-                println!("{line}");
+                if on_terminal {
+                    println!("{}", shown_line(line));
+                } else {
+                    println!("{line}");
+                }
             }
             Ok(())
         }
@@ -2104,12 +2109,26 @@ impl Session {
 
     /// Deliver a new catalog version, then delete the version it replaced:
     /// each version holds every device's whole log.
+    /// The key this wallet's registration of `commitment` stands under. The
+    /// commitment is public from the moment the transaction is sent, and an
+    /// account that registers it first takes the key: the chain then keeps
+    /// this wallet's own object under a key scoped to the wallet. Delivering
+    /// to the other one would confirm an object its owner can delete.
+    fn settled_key(&self, commitment: &ObjectKey) -> Result<ObjectKey, String> {
+        settled_key(commitment, &self.key.address().0, &|key| {
+            self.call(
+                "bud_storageGetObject",
+                json!({ "object": hex::encode(key) }),
+            )
+        })
+    }
+
     fn finish_catalog(
         &mut self,
         prepared: &PreparedUpload,
         prev: Option<ObjectKey>,
     ) -> Result<(), String> {
-        self.deliver(prepared)?;
+        self.deliver(prepared, &prepared.record.commitment)?;
         if let Some(prev) = prev.filter(|p| *p != prepared.record.commitment) {
             if let Err(e) = self.send_bud(BudTx::DeleteObject { object: prev }) {
                 eprintln!("note: the previous catalog version stays until it expires: {e}");
@@ -2119,8 +2138,7 @@ impl Session {
     }
 
     /// Wait for each segment's placement and hand every holder its share.
-    fn deliver(&self, prepared: &PreparedUpload) -> Result<(), String> {
-        let object = prepared.record.commitment;
+    fn deliver(&self, prepared: &PreparedUpload, object: &ObjectKey) -> Result<(), String> {
         let started = Instant::now();
         let mut wait = Wait::until(started + self.wait);
         let total = prepared.segments.len();
@@ -2128,7 +2146,7 @@ impl Session {
             let path = prepared
                 .segment_path(segment)
                 .ok_or("the upload has no path for a segment")?;
-            self.deliver_segment(&object, segment, symbols, &path, &mut wait)?;
+            self.deliver_segment(object, segment, symbols, &path, &mut wait)?;
             segment_progress(segment, total, started);
         }
         println!("delivered {}", hex::encode(object));
@@ -2141,6 +2159,7 @@ impl Session {
     fn deliver_stream(
         &self,
         stream: &StreamUpload<'_>,
+        commitment: &ObjectKey,
         object: &ObjectKey,
         roots: &[[u8; 32]],
     ) -> Result<(), String> {
@@ -2165,7 +2184,7 @@ impl Session {
             return Err(e);
         }
         match coded {
-            Ok(commitment) if commitment == *object => {
+            Ok(coded) if coded == *commitment => {
                 println!("delivered {}", hex::encode(object));
                 Ok(())
             }
@@ -2715,7 +2734,8 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
         (false, _) => None,
     };
     let record = derived.as_ref().map_or(record, |d| d.record.clone());
-    let object = record.commitment;
+    let commitment = record.commitment;
+    let object = s.settled_key(&commitment)?;
     if cat.view().entries.contains_key(&object) {
         return Err(format!(
             "the wallet already holds this object ({}); `bud storage deliver` finishes it",
@@ -2755,6 +2775,7 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
         gateway: None,
     })?;
     s.wait_included(&[hash])?;
+    let object = s.settled_key(&commitment)?;
     let nft = if mint {
         Some(s.mint_and_bind(&object, name, visibility)?)
     } else {
@@ -2778,8 +2799,8 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
     s.wait_included(&pending)?;
     match &derived {
-        Some(prepared) => s.deliver(prepared)?,
-        None => s.deliver_stream(&stream, &object, &roots)?,
+        Some(prepared) => s.deliver(prepared, &object)?,
+        None => s.deliver_stream(&stream, &commitment, &object, &roots)?,
     }
     s.finish_catalog(&cat_prepared, head)?;
     println!("object: {}", hex::encode(object));
@@ -2828,7 +2849,7 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
         {
             let sps = record_sps(&answer)?;
             let prepared = client::prepare_sealed(&object, sps).map_err(|e| e.to_string())?;
-            s.deliver(&prepared)?;
+            s.deliver(&prepared, &key)?;
         }
     }
     let Some(target) = target else {
@@ -2860,14 +2881,14 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
         record_sps(&answer)?,
     )?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
-    if record.commitment != t.object {
+    if s.settled_key(&record.commitment)? != t.object {
         return Err(format!(
             "{} does not rebuild object {}",
             file.display(),
             hex::encode(t.object)
         ));
     }
-    s.deliver_stream(&stream, &t.object, &roots)
+    s.deliver_stream(&stream, &record.commitment, &t.object, &roots)
 }
 
 fn record_sps(answer: &Value) -> Result<u32, String> {
@@ -3373,8 +3394,112 @@ fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// See [`Session::settled_key`]; `ask` reads one object's answer.
+fn settled_key(
+    commitment: &ObjectKey,
+    me: &[u8; 32],
+    ask: &dyn Fn(&ObjectKey) -> Result<Value, String>,
+) -> Result<ObjectKey, String> {
+    let mine = |answer: &Value| {
+        answer.get("status").and_then(Value::as_str) == Some("live")
+            && answer.get("owner").and_then(Value::as_str) == Some(hex::encode(me).as_str())
+    };
+    if mine(&ask(commitment)?) {
+        return Ok(*commitment);
+    }
+    let scoped = BudRegistry::claimant_scoped_key(commitment, me);
+    Ok(if mine(&ask(&scoped)?) {
+        scoped
+    } else {
+        *commitment
+    })
+}
+
+/// A line of someone's object as a terminal may show it: a control character
+/// other than a tab is spelled out, so the text cannot move the cursor,
+/// rewrite what stands above it or set the window title.
+fn shown_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if c.is_control() && c != '\t' {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Where the new copy of `publish` and `reseal` stands on the chain.
+#[derive(Debug, PartialEq, Eq)]
+enum NewCopy {
+    /// Not registered.
+    Absent,
+    /// Live and this wallet's own.
+    Own { confirmed: bool, expires: u64 },
+}
+
+/// Read the chain's answer about the new copy `object`, for the wallet `me`.
+///
+/// The old object goes only once the new one replaces it for this wallet. A
+/// copy another account owns does not: its owner may delete it or let it
+/// expire, and the content would be gone with it.
+fn new_copy(answer: &Value, object: &ObjectKey, me: &str) -> Result<NewCopy, String> {
+    if answer.get("status").and_then(Value::as_str) != Some("live") {
+        return Ok(NewCopy::Absent);
+    }
+    let kept = "the object this wallet holds is left as it is";
+    let owner = answer.get("owner").and_then(Value::as_str).unwrap_or("?");
+    if owner != me {
+        return Err(format!(
+            "this content already stands as {}, owned by {owner}, who may delete it or let it \
+             expire: {kept}",
+            hex::encode(object)
+        ));
+    }
+    if answer.get("retiring").and_then(Value::as_bool) != Some(false) {
+        return Err(format!(
+            "{} is being handed over to another owner: {kept}",
+            hex::encode(object)
+        ));
+    }
+    Ok(NewCopy::Own {
+        confirmed: answer.get("custody_confirmed").and_then(Value::as_bool) == Some(true),
+        expires: answer
+            .get("expires_at_epoch")
+            .and_then(Value::as_u64)
+            .ok_or("the node names no expiry for the object")?,
+    })
+}
+
+/// Wait until the holders confirmed the new copy `object`.
+fn wait_confirmed(s: &Session, object: &ObjectKey) -> Result<(), String> {
+    let object_hex = hex::encode(object);
+    let deadline = Instant::now() + s.wait.max(Duration::from_secs(60));
+    loop {
+        let answer = s.call("bud_storageGetObject", json!({ "object": object_hex }))?;
+        match new_copy(&answer, object, &s.address_hex())? {
+            NewCopy::Own {
+                confirmed: true, ..
+            } => return Ok(()),
+            NewCopy::Absent => return Err(format!("{object_hex} is not live")),
+            NewCopy::Own { .. } => {}
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the holders have not confirmed {object_hex} yet; the old object is kept, run \
+                 the same command again to finish"
+            ));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 /// `publish` and `reseal`: the content moves to a new object of the other
-/// visibility, the NFT follows, the old object is deleted.
+/// visibility, the NFT follows, the old object is deleted. Everything of the
+/// old object, its catalog line with the key included, stays until the
+/// holders confirmed the new one, so a step that fails loses nothing and the
+/// same command goes on from there.
 fn change_visibility(
     s: &mut Session,
     target: &str,
@@ -3412,12 +3537,48 @@ fn change_visibility(
     let index = cat.next_index(s.device);
     let stream = code(s, &source, to, (s.device, index), plan.symbols_per_segment)?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
-    let object = record.commitment;
-    let mut pending = vec![s.send_bud(BudTx::RegisterObject {
-        record,
-        lifetime_epochs: plan.lifetime_epochs,
-        gateway: None,
-    })?];
+    let commitment = record.commitment;
+    let mut object = s.settled_key(&commitment)?;
+    if let Some(held) = cat.view().entries.get(&object) {
+        return Err(format!(
+            "the wallet already holds this content as `{}` ({}); `bud storage delete` removes \
+             the other",
+            held.name,
+            hex::encode(object)
+        ));
+    }
+    let answer = s.call(
+        "bud_storageGetObject",
+        json!({ "object": hex::encode(object) }),
+    )?;
+    let confirmed = match new_copy(&answer, &object, &s.address_hex())? {
+        NewCopy::Absent => {
+            composite_put::covers(plan.fee_atoms, s.spendable()?)?;
+            let hash = s.send_bud(BudTx::RegisterObject {
+                record,
+                lifetime_epochs: plan.lifetime_epochs,
+                gateway: None,
+            })?;
+            s.wait_included(&[hash])?;
+            object = s.settled_key(&commitment)?;
+            false
+        }
+        // An earlier run registered it, or the wallet stored it by itself:
+        // it still lives as long as this command promises.
+        NewCopy::Own { confirmed, expires } => {
+            let end = plan.epoch.saturating_add(plan.lifetime_epochs);
+            let extra = end.saturating_sub(expires);
+            if extra > 0 {
+                composite_put::renew_to(s, &object, end, extra, 0)?;
+            }
+            confirmed
+        }
+    };
+    if !confirmed {
+        s.deliver_stream(&stream, &commitment, &object, &roots)?;
+        wait_confirmed(s, &object)?;
+    }
+    let mut pending = Vec::new();
     if let Some(id) = entry.nft {
         pending.push(
             s.send_bud(BudTx::MoveNft {
@@ -3445,7 +3606,6 @@ fn change_visibility(
     .map_err(|e| e.to_string())?;
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
     s.wait_included(&pending)?;
-    s.deliver_stream(&stream, &object, &roots)?;
     s.finish_catalog(&cat_prepared, head)?;
     let hash = s.send_bud(BudTx::DeleteObject { object: t.object })?;
     s.wait_included(&[hash])?;
@@ -3755,7 +3915,8 @@ impl S3Reply {
             S3Body::File { len, .. } => *len,
         };
         let mut head = format!(
-            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {len}\r\nConnection: close\r\n",
+            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {len}\r\n\
+             X-Content-Type-Options: nosniff\r\nConnection: close\r\n",
             self.status, self.content_type
         );
         if let Some(etag) = self.etag {
@@ -3784,6 +3945,8 @@ const CHUNKED: &str = "the face takes a plain body, not aws-chunked: set the cli
 
 /// How long the face waits on one read or write: it serves one call at a
 /// time, so a silent connection must not hold it.
+const FROM_A_PAGE: &str = "the face does not answer a request made by a web page";
+
 const S3_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The request line, headers and the rest of the stream of one call.
@@ -3848,6 +4011,13 @@ fn read_s3_request(stream: Box<dyn Read>) -> Result<S3Request, String> {
                     return Err(String::from("the request names two hosts"));
                 }
                 "host" => host = Some(value.trim().to_string()),
+                // A page of another site can make the browser on this machine
+                // ask, and learn from the outcome which keys exist. A program
+                // that speaks S3 sends neither header.
+                "origin" => return Err(String::from(FROM_A_PAGE)),
+                "sec-fetch-site" if !value.trim().eq_ignore_ascii_case("none") => {
+                    return Err(String::from(FROM_A_PAGE));
+                }
                 "content-encoding" if value.to_ascii_lowercase().contains("aws-chunked") => {
                     return Err(String::from(CHUNKED));
                 }
@@ -4236,6 +4406,87 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_is_delivered_to_the_wallets_own_registration() {
+        let (commitment, me, other) = ([7; 32], [1; 32], [2; 32]);
+        let scoped = BudRegistry::claimant_scoped_key(&commitment, &me);
+        let owned = |owner: Option<[u8; 32]>| match owner {
+            Some(o) => json!({ "status": "live", "owner": hex::encode(o) }),
+            None => json!({ "status": "unknown" }),
+        };
+        let settled = |at_commitment, at_scoped| {
+            settled_key(&commitment, &me, &|key| {
+                Ok(owned(if *key == commitment {
+                    at_commitment
+                } else {
+                    assert_eq!(*key, scoped);
+                    at_scoped
+                }))
+            })
+        };
+        // The usual registration, whoever else looked at it.
+        assert_eq!(settled(Some(me), None), Ok(commitment));
+        // Another account got the commitment first: ours is the scoped one,
+        // also once the other one is gone.
+        assert_eq!(settled(Some(other), Some(me)), Ok(scoped));
+        assert_eq!(settled(None, Some(me)), Ok(scoped));
+        // Deduplicated onto a public copy, or not registered yet.
+        assert_eq!(settled(Some(other), None), Ok(commitment));
+        assert_eq!(settled(None, None), Ok(commitment));
+        // A node that shows nothing readable is not guessed around.
+        assert!(settled_key(&commitment, &me, &|_| Err(String::from("no answer"))).is_err());
+    }
+
+    #[test]
+    fn a_text_object_cannot_steer_the_terminal() {
+        assert_eq!(shown_line("a\tpäivä ☕"), "a\tpäivä ☕");
+        assert_eq!(
+            shown_line("\u{1b}]0;x\u{7}\u{9b}2J\rok"),
+            "\\u{1b}]0;x\\u{7}\\u{9b}2J\\rok"
+        );
+    }
+
+    #[test]
+    fn the_old_object_goes_only_for_a_copy_the_wallet_owns() {
+        let (object, me) = ([7; 32], hex::encode([1; 32]));
+        let read = |answer: &Value| new_copy(answer, &object, &me);
+        for absent in [
+            Value::Null,
+            json!({ "status": "unknown" }),
+            json!({ "status": "replaced" }),
+        ] {
+            assert_eq!(read(&absent), Ok(NewCopy::Absent));
+        }
+        let own = json!({
+            "status": "live",
+            "owner": me,
+            "retiring": false,
+            "custody_confirmed": true,
+            "expires_at_epoch": 90,
+        });
+        let standing = |confirmed| NewCopy::Own {
+            confirmed,
+            expires: 90,
+        };
+        assert_eq!(read(&own), Ok(standing(true)));
+        for unsaid in [json!(false), Value::Null, json!("true")] {
+            let mut shown = own.clone();
+            shown["custody_confirmed"] = unsaid;
+            assert_eq!(read(&shown), Ok(standing(false)));
+        }
+        for (field, value) in [
+            ("owner", json!(hex::encode([2; 32]))),
+            ("owner", Value::Null),
+            ("retiring", json!(true)),
+            ("retiring", Value::Null),
+            ("expires_at_epoch", Value::Null),
+        ] {
+            let mut shown = own.clone();
+            shown[field] = value;
+            assert!(read(&shown).is_err(), "{field}: {shown}");
+        }
+    }
+
+    #[test]
     fn a_second_purchase_never_replaces_a_ticket() {
         let dir = tempfile::tempdir().expect("temp dir");
         let ticket = dir.path().join("ticket.json");
@@ -4393,11 +4644,16 @@ mod tests {
             "Host: evil.example:9000\r\n",
             "Host: 127.0.0.1.evil.example\r\n",
             "Host: localhost\r\nHost: evil.example\r\n",
+            "Host: localhost\r\nOrigin: https://evil.example\r\n",
+            "Host: localhost\r\nOrigin: null\r\n",
+            "Host: localhost\r\nSec-Fetch-Site: cross-site\r\n",
+            "Host: localhost\r\nsec-fetch-site: same-site\r\n",
             "Host: localhost\r\nContent-Encoding: aws-chunked\r\n",
             "Host: localhost\r\nx-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER\r\n",
         ] {
             assert!(with(headers).is_err(), "{headers}");
         }
+        assert!(with("Host: localhost\r\nSec-Fetch-Site: none\r\n").is_ok());
         // A head that ends early or never ends is no request.
         assert!(read("GET /a.bud/k HTTP/1.1\r\nHost: localhost\r\n").is_err());
         assert!(read(&"x".repeat(1 << 20)).is_err());

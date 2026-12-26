@@ -241,6 +241,9 @@ where
 /// Outcome of finishing an upload session (`bud_storageUploadFinish`).
 #[derive(Debug, Clone)]
 pub struct FinishedUploadSession {
+    /// The account the session was opened for: the one that registers the
+    /// object.
+    pub account: Address,
     /// Deduplicated existing commitment (`Some(key)`) if Y3 matched an existing public object.
     pub deduplicated_existing: Option<ObjectKey>,
     /// Prepared `ObjectRecord` for `RegisterObject`.
@@ -633,6 +636,7 @@ impl UploadSessionManager {
                 }) {
                     let record = existing.record.clone();
                     return Ok(FinishedUploadSession {
+                        account: session.account,
                         deduplicated_existing: Some(key),
                         unsigned_tx: BudTx::RegisterObject {
                             record: record.clone(),
@@ -729,6 +733,7 @@ impl UploadSessionManager {
             gateway: None,
         };
         Ok(FinishedUploadSession {
+            account: session.account,
             deduplicated_existing,
             record,
             unsigned_tx,

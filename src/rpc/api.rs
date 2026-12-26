@@ -1833,8 +1833,9 @@ pub(crate) trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Where a gateway upload's delivery stands: `{"object"}` answers its
-    /// stage and the shares and symbols delivered.
+    /// Where a gateway upload's delivery stands: `{"object", "account"?}`
+    /// answers its stage, the key it is registered as and the shares and
+    /// symbols delivered.
     #[method(name = "bud_storageUploadStatus")]
     async fn storage_upload_status(
         &self,

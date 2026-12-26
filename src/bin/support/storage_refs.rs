@@ -528,7 +528,7 @@ fn register_and_deliver(
         gateway: None,
     })?;
     s.wait_included(&[hash])?;
-    let object = laid.prepared.record.commitment;
+    let object = s.settled_key(&laid.prepared.record.commitment)?;
     let visibility = if job.sealed {
         EntryVisibility::Sealed
     } else {
@@ -570,9 +570,9 @@ fn register_and_deliver(
         if record.commitment != p.base.key {
             return Err("the file changed while it was uploaded".into());
         }
-        s.deliver_stream(&stream, &record.commitment, &roots)?;
+        s.deliver_stream(&stream, &record.commitment, &p.base.key, &roots)?;
     }
-    s.deliver(&laid.prepared)?;
+    s.deliver(&laid.prepared, &object)?;
     s.finish_catalog(&cat_prepared, head)?;
     let _ = std::io::stdout().flush();
     println!("object: {}", hex::encode(object));

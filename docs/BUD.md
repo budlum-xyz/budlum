@@ -619,7 +619,12 @@ and the holders do not change through a handover; `bud storage delete` and
 `bud storage status` say "waiting for the successor draw at epoch N" or
 "handed over at epoch E to <owner>". `bud storage put --public` says when the
 content deduplicated onto an object someone else owns, and suggests `--mint`:
-the uploader stands on it only through an NFT. A taken-down object with
+the uploader stands on it only through an NFT. `bud storage publish` stops
+there: it deletes the sealed object only after the holders confirmed a public
+copy this wallet owns. An account that registers a record first holds the
+commitment; the uploader's own registration then stands under a key scoped to
+its account, and the wallet and the gateway's delivery queue send the shares
+there. A taken-down object with
 dependents is not handed over: it stays `retiring`, is not served by its
 content id, resolves only its dependents and is deleted when the last leaves.
 

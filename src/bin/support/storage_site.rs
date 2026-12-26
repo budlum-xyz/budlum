@@ -148,7 +148,8 @@ fn walk_dir(root: &Path, dir: &Path, out: &mut BTreeMap<String, SiteFile>) -> Re
 /// What the chain holds of an object a site names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Held {
-    /// Not live: it is registered and delivered.
+    /// Not live, or another wallet's registration whose custody nobody
+    /// confirmed: it is registered and delivered.
     Absent,
     /// Live under this wallet. Unconfirmed custody is delivered again.
     Own { confirmed: bool },
@@ -308,6 +309,17 @@ fn publish<B: SiteBackend>(
         }
     }
     b.register(&register)?;
+    // The manifest names each file by the key it was laid out with. Another
+    // account that registered a file first keeps that key, and may delete
+    // what stands there: the site is then laid out again.
+    for (path, content, _) in objects.values() {
+        if register.contains(&path.as_path()) && !matches!(b.held(content)?, Held::Own { .. }) {
+            return Err(format!(
+                "another account registered {} at the same time; run the same command again",
+                path.display()
+            ));
+        }
+    }
     for path in &deliver {
         b.deliver(path)?;
     }
@@ -430,7 +442,8 @@ impl SiteBackend for SessionSite<'_> {
             plan.symbols_per_segment,
         )?;
         let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
-        let content = ContentRef::new(record.content_id, record.commitment, None)
+        let object = self.s.settled_key(&record.commitment)?;
+        let content = ContentRef::new(record.content_id, object, None)
             .map_err(|e| format!("{}: {e:?}", path.display()))?;
         self.coded.insert(path.to_path_buf(), (record, roots));
         Ok(content)
@@ -446,7 +459,10 @@ impl SiteBackend for SessionSite<'_> {
         }
         let owner = answer.get("owner").and_then(Value::as_str);
         if owner != Some(self.s.address_hex().as_str()) {
-            return Ok(Held::Other);
+            // An unconfirmed registration of another wallet keeps nothing
+            // yet: this wallet registers its own beside it.
+            let kept = answer.get("custody_confirmed").and_then(Value::as_bool) == Some(true);
+            return Ok(if kept { Held::Other } else { Held::Absent });
         }
         Ok(Held::Own {
             confirmed: answer
@@ -499,7 +515,9 @@ impl SiteBackend for SessionSite<'_> {
             (0, 0),
             record.symbols_per_segment,
         )?;
-        self.s.deliver_stream(&stream, &record.commitment, &roots)
+        let object = self.s.settled_key(&record.commitment)?;
+        self.s
+            .deliver_stream(&stream, &record.commitment, &object, &roots)
     }
 
     fn align(&mut self, objects: &[ObjectKey]) -> Result<(), String> {
@@ -726,6 +744,8 @@ mod tests {
         name: Option<ContentRef>,
         log: Vec<String>,
         max: u64,
+        /// The object another account registers just before this wallet.
+        raced: Option<ObjectKey>,
     }
 
     fn reference(bytes: &[u8]) -> ContentRef {
@@ -761,6 +781,10 @@ mod tests {
         fn register(&mut self, paths: &[&Path]) -> Result<(), String> {
             for path in paths {
                 let r = reference(&std::fs::read(path).map_err(|e| e.to_string())?);
+                if self.raced == Some(r.object_commitment) {
+                    self.live.insert(r.object_commitment, Held::Other);
+                    continue;
+                }
                 self.live
                     .insert(r.object_commitment, Held::Own { confirmed: false });
                 self.log
@@ -909,6 +933,27 @@ mod tests {
             fake.log.last().map(String::as_str),
             Some("bind with 0 undelivered")
         );
+    }
+
+    #[test]
+    fn a_file_another_account_registered_first_does_not_reach_the_name() {
+        let dir = site_dir(&[("index.html", b"<h1>alice</h1>")]);
+        let mut fake = fake();
+        fake.raced = Some(reference(b"<h1>alice</h1>").object_commitment);
+        let (index, files) = walk(dir.path()).expect("walk");
+        let manifest = tempfile::NamedTempFile::new().expect("manifest file");
+        let error = publish(
+            &mut fake,
+            "alice.bud",
+            &index,
+            &files,
+            None,
+            false,
+            manifest.path(),
+        )
+        .expect_err("the key belongs to another account");
+        assert!(error.contains("run the same command again"), "{error}");
+        assert!(fake.name.is_none() && fake.delivered.is_empty());
     }
 
     #[test]

@@ -2422,9 +2422,10 @@ impl BudRegistry {
     }
 
     /// Deterministic owner-scoped object key used when deduplicating/isolating
-    /// a claimant registration under a contested raw commitment.
+    /// a claimant registration under a contested raw commitment. An uploader
+    /// computes it to find where its own registration stands.
     #[must_use]
-    pub(crate) fn claimant_scoped_key(raw_key: &ObjectKey, owner: &Address) -> ObjectKey {
+    pub fn claimant_scoped_key(raw_key: &ObjectKey, owner: &Address) -> ObjectKey {
         hash_fields_bytes(&[b"BDLM_BUD_CLAIMANT_KEY_V1", raw_key, owner])
     }
 

@@ -292,6 +292,8 @@ struct Registered {
 enum Source {
     /// A part: coded again from its file range.
     Part {
+        /// What the range codes to; the child's key is where it stands.
+        commitment: ObjectKey,
         offset: u64,
         len: u64,
         salt: Option<[u8; 32]>,
@@ -532,6 +534,8 @@ fn lay_parts(
                 (key, salt)
             }
         };
+        let commitment = key;
+        let key = s.settled_key(&commitment)?;
         let answer = s.object_answer(&key)?;
         let owner = answer
             .get("owner")
@@ -555,6 +559,7 @@ fn lay_parts(
             },
             source: if own {
                 Source::Part {
+                    commitment,
                     offset,
                     len: plen,
                     salt,
@@ -650,6 +655,7 @@ fn lay_map(
         journal.record_map(depth, g, &key, salt.as_ref().map(<[u8; 32]>::as_slice));
         write_private(&ctx.journal_path, journal.encode()?.as_bytes())?;
     }
+    let key = s.settled_key(&key)?;
     println!(
         "{} {g} over {} children: {}",
         if top { "map" } else { "intermediate map" },
@@ -858,8 +864,9 @@ fn deliver_one(
 ) -> Result<(), String> {
     match &r.source {
         Source::Foreign => Ok(()),
-        Source::Map(prepared) => s.deliver(prepared),
+        Source::Map(prepared) => s.deliver(prepared, &r.child.key),
         Source::Part {
+            commitment,
             offset,
             len,
             salt,
@@ -876,10 +883,10 @@ fn deliver_one(
                 &s.state_dir,
             )?;
             let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
-            if record.commitment != r.child.key {
+            if record.commitment != *commitment {
                 return Err("the file no longer rebuilds a part it registered".into());
             }
-            s.deliver_stream(&stream, &r.child.key, &roots)
+            s.deliver_stream(&stream, &record.commitment, &r.child.key, &roots)
         }
     }
 }
