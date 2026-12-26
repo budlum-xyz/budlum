@@ -255,9 +255,12 @@ pub(crate) fn handle_sui_rpc(
                 return SuiRpcResponse::err(req.id, -32602, "invalid hex envelope");
             };
             match decode_and_recover_sui_tx(&raw, policy) {
-                Ok(dec) => SuiRpcResponse::ok(
+                // The envelope is good, but this handler hands it to no
+                // mempool: a digest would tell a wallet it was sent.
+                Ok(_) => SuiRpcResponse::err(
                     req.id,
-                    json!({ "digest": format!("0x{}", hex::encode(dec.tx_digest)) }),
+                    -32004,
+                    "sui_executeTransactionBlock: nothing was submitted; use bud_sendRawTransaction",
                 ),
                 Err(e) => SuiRpcResponse::err(req.id, -32002, &e.to_string()),
             }
@@ -428,5 +431,54 @@ mod tests {
         let oversized = " ".repeat(MAX_SUI_RPC_REQUEST_BYTES + 1);
         let raw_over = handle_sui_jsonrpc(&state, policy, &oversized);
         assert!(raw_over.contains("-32005"), "raw_over: {raw_over}");
+    }
+
+    /// A good envelope is refused after it is read: a digest would say it was
+    /// submitted, and this handler submits nothing.
+    #[test]
+    fn a_valid_sui_envelope_is_not_reported_as_sent() {
+        use crate::execution::coordinator::foreign::sui::{
+            sui_address_from_ed25519_pubkey, sui_transaction_signing_digest, SignedSuiEnvelope,
+            SuiTransactionData, SUI_ED25519_FLAG,
+        };
+        use ed25519_dalek::Signer as _;
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let tx_data_bytes = serde_json::to_vec(&SuiTransactionData {
+            sender: sui_address_from_ed25519_pubkey(&pk),
+            nonce: 0,
+            ptb_json: br#"{"commands":[]}"#.to_vec(),
+            gas_budget: 100_000,
+            gas_price_mist: 1_000,
+            chain_id: BUDLUM_TESTNET_CHAIN_ID,
+        })
+        .unwrap();
+        let mut sui_signature = vec![SUI_ED25519_FLAG];
+        let digest = sui_transaction_signing_digest(&tx_data_bytes);
+        sui_signature.extend_from_slice(&sk.sign(&digest).to_bytes());
+        sui_signature.extend_from_slice(&pk);
+        let raw = serde_json::to_vec(&SignedSuiEnvelope {
+            tx_data_bytes,
+            sui_signature,
+        })
+        .unwrap();
+        let policy = SuiActivationPolicy {
+            chain_id: BUDLUM_TESTNET_CHAIN_ID,
+            block_height: 100,
+            activation_height: Some(100),
+        };
+        assert!(decode_and_recover_sui_tx(&raw, policy).is_ok());
+        let resp = handle_sui_rpc(
+            &AccountState::new(),
+            policy,
+            SuiRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: json!(1),
+                method: "sui_executeTransactionBlock".into(),
+                params: vec![json!(hex::encode(raw))],
+            },
+        );
+        assert!(resp.result.is_none());
+        assert_eq!(resp.error.unwrap()["code"].as_i64(), Some(-32004));
     }
 }

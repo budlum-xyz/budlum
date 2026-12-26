@@ -701,15 +701,10 @@ impl EthereumCompatGateway {
                     }),
                 )
             }
-            "debug_traceTransaction" | "debug_traceCall" => JsonRpcResponse::ok(
-                id,
-                serde_json::json!({
-                    "gas": 21000,
-                    "failed": false,
-                    "returnValue": "",
-                    "structLogs": [],
-                }),
-            ),
+            "debug_traceTransaction" => {
+                ee_refusal(id, "debug_traceTransaction", "bud_getTransactionReceipt")
+            }
+            "debug_traceCall" => ee_refusal(id, "debug_traceCall", "bud_txPrecheck"),
             _ => JsonRpcResponse::err(id, JSONRPC_METHOD_NOT_FOUND, "Method not found"),
         }
     }

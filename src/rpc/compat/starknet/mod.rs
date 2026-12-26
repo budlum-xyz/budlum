@@ -182,7 +182,12 @@ pub fn handle_starknet_rpc(
             let Some(_felt) = parse_felt_hex(addr_str) else {
                 return StarknetRpcResponse::err(req.id, -32602, "invalid Starknet felt252");
             };
-            StarknetRpcResponse::ok(req.id, json!("0x0"))
+            // No Cairo state is read here: a zero would be an invented one.
+            StarknetRpcResponse::err(
+                req.id,
+                -32004,
+                "Cairo state is not served on this RPC surface; use bud_getAccountProof",
+            )
         }
         "starknet_getStorageAt" => {
             let Some(addr_str) = req.params.first().and_then(Value::as_str) else {
@@ -194,7 +199,12 @@ pub fn handle_starknet_rpc(
             if parse_felt_hex(addr_str).is_none() || parse_felt_hex(key_str).is_none() {
                 return StarknetRpcResponse::err(req.id, -32602, "invalid Starknet felt252");
             }
-            StarknetRpcResponse::ok(req.id, json!("0x0"))
+            // No Cairo state is read here: a zero would be an invented one.
+            StarknetRpcResponse::err(
+                req.id,
+                -32004,
+                "Cairo state is not served on this RPC surface; use bud_getAccountProof",
+            )
         }
         "starknet_getClassHashAt" => {
             let Some(addr_str) = req.params.get(1).and_then(Value::as_str) else {

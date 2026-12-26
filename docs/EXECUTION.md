@@ -134,8 +134,10 @@ STARK proving on every call.
  (`docs/RPC_COMPAT.md`). The gateway module `src/rpc/compat/ethereum.rs` is a
  library the tests drive; no node opens a socket for it.
 - Method classification table: `src/rpc/compat/ethereum/method_class.rs`
- (`ETH_METHOD_CLASSES`). `debug_traceTransaction` and `debug_traceCall` are served
- exclusively on the loopback operator listener (`127.0.0.1:18557`).
+ (`ETH_METHOD_CLASSES`). `debug_traceTransaction` and `debug_traceCall` are
+ classed for the loopback operator listener (`127.0.0.1:18557`) and refuse there:
+ no re-execution trace exists, so the answer names `bud_getTransactionReceipt`
+ and `bud_txPrecheck` instead of an invented gas figure.
 - Block `stateRoot` semantics: the `stateRoot` field
  returned by `eth_getBlockByNumber`, `eth_getBlockByHash`, and `newHeads` is
  Budlum's sparse-Merkle `execution_root` (`BDLM_UEL_ROOT_V1`), **not** an Ethereum
