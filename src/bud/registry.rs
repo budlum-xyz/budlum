@@ -4880,6 +4880,7 @@ impl BudRegistry {
     ///
     /// # Errors
     ///
+    /// [`RegistryError::NotAuthorized`] for an account no directory names, or
     /// [`RegistryError::DeclineLimit`] when the validator already holds as
     /// many declines as the chain allows.
     pub fn decline(
@@ -4888,7 +4889,22 @@ impl BudRegistry {
         content: &ContentId,
         epoch: u64,
     ) -> Result<(), RegistryError> {
+        // Shares go to custodians: of this epoch's directory, or of one an
+        // object was placed under. Anyone else has no share to refuse, and
+        // would fill the table and make the chain read every object for it.
+        if !std::iter::once(&self.directory)
+            .chain(self.snapshots.values())
+            .any(|d| d.index_of(&validator).is_some())
+        {
+            return Err(RegistryError::NotAuthorized);
+        }
         let key = (content.digest, validator);
+        let until = epoch.saturating_add(self.params.decline_epochs());
+        if self.declines.get(&key) == Some(&until) {
+            // Said in this epoch already: its shares were handed on then, and
+            // none were drawn for it since.
+            return Ok(());
+        }
         if !self.declines.contains_key(&key) {
             let held = self
                 .declines
@@ -4901,8 +4917,7 @@ impl BudRegistry {
                 return Err(RegistryError::DeclineLimit);
             }
         }
-        self.declines
-            .insert(key, epoch.saturating_add(self.params.decline_epochs()));
+        self.declines.insert(key, until);
         let keys: Vec<ObjectKey> = self
             .objects
             .iter()
@@ -10077,8 +10092,20 @@ mod tests {
             digest: [b; 32],
             len: 1,
         };
+        // Only a custodian has shares to refuse; anyone else leaves no row.
+        let root = r.state_root();
+        assert_eq!(
+            r.decline(addr(40), &id(1), 21),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert_eq!(r.state_root(), root);
+        r.set_directory(BudRegistry::full_directory(40));
         r.decline(addr(40), &id(1), 21).unwrap();
         r.decline(addr(40), &id(2), 21).unwrap();
+        // Said again in the same epoch it changes nothing.
+        let root = r.state_root();
+        r.decline(addr(40), &id(1), 21).unwrap();
+        assert_eq!(r.state_root(), root);
         assert_eq!(
             r.decline(addr(40), &id(3), 21),
             Err(RegistryError::DeclineLimit)
