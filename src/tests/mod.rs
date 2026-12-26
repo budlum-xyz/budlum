@@ -238,9 +238,10 @@ pub mod content_facts;
 // Atomic bundles across domains, decided under LDF finality.
 #[cfg(test)]
 pub mod atomic_bundle;
-#[cfg(test)]
 pub mod bridge_history;
 pub mod bundle_history;
+#[cfg(test)]
+pub mod intent_history;
 
 // Accounts on other chains bound through the identity door.
 #[cfg(test)]

@@ -1079,6 +1079,92 @@ mod tests {
         assert_eq!(mint_door(&state, 42), Ok(()));
     }
 
+    /// A closed circuit refuses a solver as a frozen record does, so it stops
+    /// the clock of the intents on the domain as well, and the clock runs again
+    /// once the circuit is open.
+    #[test]
+    fn a_closed_circuit_stops_the_clock_of_the_open_intents() {
+        use crate::core::address::Address;
+        use crate::relayer::{PolicyEnvelope, RelayerActionKind, SolverBid, UserIntent};
+
+        let (owner, solver) = (Address([1; 32]), Address([2; 32]));
+        let mut state = crate::core::account::AccountState::new();
+        for id in [41, 42] {
+            let domain = domain_at(id, 5);
+            state.settlement.domains.register(domain).expect("register");
+        }
+        state.current_block_height = 1;
+        state.refresh_consensus_sentry(1_000);
+        assert!(state.settlement.relayer_policy.frozen_domains.is_empty());
+
+        let policy = PolicyEnvelope {
+            owner,
+            session_key: None,
+            spending_cap: 100,
+            allowed_domains: vec![],
+            requires_multisig: false,
+            requires_hsm: false,
+            expires_at_block: 1_000,
+        };
+        let action = RelayerActionKind::ExternalTransaction {
+            chain: crate::core::transaction::ExternalChain::Custom(42),
+            target_address: "0x00000000000000000000000000000000000000B2".into(),
+            payload_hash: [0x51; 32],
+        };
+        let hash = policy.policy_hash();
+        let intent = UserIntent::new(owner, 41, 42, action, 50, 60, 7, hash, Address([9; 32]));
+        let registry = &mut state.settlement.relayer_policy;
+        let id = registry.submit_intent(intent, &policy, 1).expect("intent");
+        registry.lock_escrow(id, 40).expect("escrow");
+        let bid = SolverBid {
+            intent_id: id,
+            relayer: solver,
+            quoted_fee: 10,
+            proof_commitment: [1; 32],
+            bond: 1,
+            expires_at_block: 61,
+        };
+        registry.submit_bid(bid, 1).expect("bid");
+        registry.award_intent(id, owner, solver, 1).expect("award");
+
+        // Domain 42 falls silent; 41 goes on. The doors are shut from block 20
+        // to block 58, two blocks before the deadline.
+        let show = |state: &mut crate::core::account::AccountState, domain: u32, height: u8| {
+            let row = state.settlement.domains.get_mut(domain).expect("domain");
+            row.last_committed_height = u64::from(height);
+            row.last_committed_hash = [height; 32];
+        };
+        show(&mut state, 41, 6);
+        state.current_block_height = 20;
+        state.refresh_consensus_sentry(10_000);
+        assert!(mint_door(&state, 42).is_err());
+        let suspended = |state: &crate::core::account::AccountState| {
+            let marks = &state.settlement.relayer_policy.frozen_domains;
+            marks
+                .iter()
+                .map(|(id, since)| (*id, *since))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(suspended(&state), [(42, 20)]);
+        state.current_block_height = 30;
+        state.refresh_consensus_sentry(10_003);
+        assert_eq!(suspended(&state), [(42, 20)], "one suspension, one start");
+        show(&mut state, 42, 6);
+        state.current_block_height = 58;
+        state.refresh_consensus_sentry(10_006);
+        assert_eq!(mint_door(&state, 42), Ok(()));
+        assert!(suspended(&state).is_empty());
+
+        // 38 closed blocks carry the deadline from 60 to 98.
+        let registry = &mut state.settlement.relayer_policy;
+        let early = registry
+            .expire_intent(id, 97)
+            .expect_err("the solver still has its blocks");
+        assert!(early.contains("not expired"), "{early}");
+        let (_, escrow, unhonoured) = registry.expire_intent(id, 98).expect("overdue");
+        assert_eq!((escrow, unhonoured.len()), (40, 1));
+    }
+
     /// The canary book holds the quantum alarm. It never reached the Sentry:
     /// the posture question was asked of a flag nothing set, and the health
     /// surface answered "no alarm" under one.

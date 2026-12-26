@@ -3358,10 +3358,11 @@ fn enforce_relayer_route_finality_and_ceiling(
 }
 
 /// The doors the hub itself holds before `RelayerIntentTx::Settle`: the
-/// target is not refuted, its Sentry circuit is clear, and the route admits
-/// `paid` more atoms under its outflow ceiling (K4-C O-C.10). `Expire` asks
-/// with zero whether a bidder could have delivered: a ceiling spent now opens
-/// again with the epoch, and would let a late bidder choose its moment.
+/// target is not refuted, the Sentry circuits of both legs are clear, and the
+/// route admits `paid` more atoms under its outflow ceiling (K4-C O-C.10).
+/// `Expire` asks with zero whether a bidder could have delivered: a ceiling
+/// spent now opens again with the epoch, and would let a late bidder choose
+/// its moment.
 fn relayer_settlement_doors(
     state: &AccountState,
     source_domain: u32,
@@ -3379,8 +3380,11 @@ fn relayer_settlement_doors(
         target_domain,
     )
     .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
-    enforce_sentry_circuit_clear(&state.bridge_state.consensus_sentry, gate, target_domain)
-        .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+    // Both legs, as the route below and the clock of the intent read them.
+    for leg in [source_domain, target_domain] {
+        enforce_sentry_circuit_clear(&state.bridge_state.consensus_sentry, gate, leg)
+            .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
+    }
     enforce_relayer_route_finality_and_ceiling(state, source_domain, target_domain, paid)
 }
 

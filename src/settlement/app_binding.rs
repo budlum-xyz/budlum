@@ -1332,6 +1332,9 @@ pub fn execute_app_binding_tx(
                 return Err(refused("AppBinding application is not active"));
             }
             ensure_serving_origin(state, app.domain_key)?;
+            // The doors of `Fulfill`: work is not taken on where none can be
+            // handed in, and an intent is suspended only for blocks it lived.
+            gate_app_binding_value(state, block, app.domain_key)?;
             let executor = state
                 .settlement
                 .app_binding

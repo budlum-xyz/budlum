@@ -7437,7 +7437,46 @@ impl AccountState {
         for domain_id in sentry.complete_approved_recoveries(block_unix_secs) {
             tracing::info!("the sentry opens {domain_id} after its governance recovery");
         }
-        emitted.saturating_add(sentry.check_liveness(block_unix_secs).len())
+        emitted = emitted.saturating_add(sentry.check_liveness(block_unix_secs).len());
+        self.suspend_work_on_closed_domains();
+        emitted
+    }
+
+    /// Suspend the open intents on every domain that takes no delivery from
+    /// this block on, and let the clock of those on a domain that opened run
+    /// again. A closed circuit refuses a solver exactly as a frozen record
+    /// does, and nobody froze the record: without this the deadline ran on
+    /// while the solver stood at a shut door, and whoever expired the intent
+    /// after the door opened burned its bond.
+    fn suspend_work_on_closed_domains(&mut self) {
+        use crate::cross_domain::external::sentry::ConsensusSentry;
+        let sentry = &self.bridge_state.consensus_sentry;
+        let suspended = &self.settlement.relayer_policy.frozen_domains;
+        let turned: Vec<(crate::domain::DomainId, bool)> = self
+            .settlement
+            .domains
+            .domains()
+            .iter()
+            .map(|domain| {
+                let circuit_open = sentry
+                    .domain(&ConsensusSentry::domain_key_for_id(domain.id))
+                    .is_none_or(|watched| watched.circuit.accepts_settlement());
+                (domain.id, !domain.is_active() || !circuit_open)
+            })
+            .filter(|(id, closed)| suspended.contains_key(id) != *closed)
+            .collect();
+        let height = self.current_block_height;
+        for (domain, closed) in turned {
+            if !closed {
+                crate::settlement::app_binding::credit_suspension(self, domain);
+            }
+            let policy = &mut self.settlement.relayer_policy;
+            if closed {
+                policy.record_domain_freeze(domain, height);
+            } else {
+                policy.record_domain_unfreeze(domain, height);
+            }
+        }
     }
 }
 impl Default for AccountState {
