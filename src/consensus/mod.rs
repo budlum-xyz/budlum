@@ -559,6 +559,19 @@ pub trait ConsensusEngine: Send + Sync {
         // transactions: a large lane A set must not crowd them out or make
         // a block unbuildable.
         let without_certificate;
+        let lane_bytes = block.lane_body_bytes();
+        // The words of the lanes have a budget of their own
+        // (`LaneSection::check_shape`); the lane messages of the body count
+        // by their bytes.
+        let without_lanes;
+        let block = if block.lane_section.is_some() {
+            let mut b = block.clone();
+            b.lane_section = None;
+            without_lanes = b;
+            &without_lanes
+        } else {
+            block
+        };
         let block = if let Some(cert) = &block.ldf_certificate {
             let wire = cert.to_wire().map_err(|e| {
                 ConsensusError(format!("Failed to encode the block's LDF certificate: {e}"))
@@ -586,7 +599,7 @@ pub trait ConsensusEngine: Send + Sync {
         // A transaction with custody proofs counts in binary
         // ([`crate::core::transaction::Transaction::block_bytes`]): its JSON
         // comes out of the sum and its binary length goes in.
-        let mut size = serialized.len();
+        let mut size = serialized.len().saturating_add(lane_bytes);
         for tx in &block.transactions {
             if !tx.custody_proofs.is_empty() {
                 let json = serde_json::to_vec(tx).map_err(|e| {

@@ -104,6 +104,8 @@ pub enum DutyTask {
         /// Whether the content came back.
         accept: bool,
     },
+    /// A step of a board the node sits on: its keys, or tickets it signs.
+    Board(Box<BudTx>),
 }
 
 impl DutyTask {
@@ -138,6 +140,7 @@ impl DutyTask {
                 new: *new,
                 accept: *accept,
             }),
+            Self::Board(tx) => Some(tx.as_ref().clone()),
             Self::Repair { .. } => None,
         }
     }
@@ -152,7 +155,7 @@ impl DutyTask {
             Self::Prove(proofs) => (0, count(proofs.len())),
             Self::Answer(answers) => (0, count(answers.len())),
             Self::Reclaim { proofs, .. } | Self::Return(proofs) => (0, count(proofs.len())),
-            Self::Repair { .. } | Self::Vote { .. } => (0, 0),
+            Self::Repair { .. } | Self::Vote { .. } | Self::Board(_) => (0, 0),
         };
         self.transaction().map(|tx| super::DutySend {
             tx,

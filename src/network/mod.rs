@@ -1,3 +1,4 @@
+pub mod board_duty;
 pub(crate) mod bounded_bincode;
 pub mod bud_protocol;
 pub mod custody_duty;

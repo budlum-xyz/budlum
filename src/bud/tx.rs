@@ -9,11 +9,14 @@ use super::content_id::ContentId;
 use super::custody::CustodyProof;
 use super::delete::{GrantShredAuth, ShredOutcome};
 use super::grants::GrantRow;
+use super::lane::VolumeRecord;
 use super::pipeline::ObjectRecord;
 use super::registry::{
     Address, BudRegistry, LineageEvidence, NftId, ObjectKey, Registered, RegistryError,
     TicketClaim, TicketPayout, TicketTerms,
 };
+use super::sealed_volume::Class as SealedClass;
+use super::ticket::Price;
 use super::volume::{MemberProof, MemberSet};
 
 /// The `BudTx` transactions.
@@ -563,6 +566,82 @@ pub enum BudTx {
         /// The sealed object that was written again.
         old: ObjectKey,
     },
+    /// Publish the keys a ticket board member signs a season with, one a
+    /// class. Signed by the member.
+    RegisterTicketKeys {
+        /// The season.
+        season: u16,
+        /// Eight keys of 96 bytes, in the order of the classes.
+        keys: Vec<u8>,
+        /// Eight proofs of 48 bytes that the member holds their secrets.
+        proofs: Vec<u8>,
+    },
+    /// Say what carrying and keeping should cost from the next season on.
+    /// Signed by a validator.
+    VoteTicketPrice {
+        /// The prices.
+        price: Price,
+        /// The signer's stake, filled by the executor.
+        stake: u64,
+        /// The stake of every validator, filled by the executor.
+        electorate: u64,
+    },
+    /// Buy tickets nobody can read: a board signs these points and sees
+    /// whom none of them names. Signed by the buyer.
+    BuyTickets {
+        /// The running season.
+        season: u16,
+        /// The class.
+        class: u8,
+        /// One to 64 points of 48 bytes.
+        blinded: Vec<u8>,
+        /// The most the signer pays, in atoms.
+        #[serde(default)]
+        max_fee: Option<u64>,
+        /// The signer's nonce, filled by the executor: the purchase's id
+        /// binds it.
+        nonce: u64,
+    },
+    /// Sign purchases. Signed by a member of their season's board.
+    AnswerTickets {
+        /// Each purchase with one signature of 48 bytes a point, in their
+        /// order. One that was settled meanwhile is passed over.
+        answers: Vec<([u8; 32], Vec<u8>)>,
+    },
+    /// Record a sealed volume for 90 days, paid by the signer: its NFT is
+    /// minted to the signer and bound, and its catalog tag is written, all
+    /// in this one step. The class gives every other field of the record,
+    /// so none of them can tell one volume from another. A volume paid with
+    /// a blind ticket needs no transaction.
+    RegisterSealedVolume {
+        /// The class.
+        class: SealedClass,
+        /// What the class does not give.
+        record: VolumeRecord,
+        /// The most the signer pays, in atoms.
+        #[serde(default)]
+        max_fee: Option<u64>,
+    },
+    /// Hand a sealed NFT on: 32 bytes that name neither it nor who has it
+    /// now. An account does this once. Signed by who has it.
+    MoveSealedNft {
+        /// The digest of the next state.
+        next: [u8; 32],
+    },
+    /// Take a sealed NFT out onto the chain, with the birth epoch of the
+    /// volume it was born in. Signed by who has it.
+    IssueSealedNft {
+        /// The NFT of the volume it was born in.
+        volume_nft: u64,
+        /// The sealed NFT's id.
+        item: [u8; 32],
+        /// Its birth proof.
+        proof: Vec<u8>,
+        /// Every owner it had with the blind of its state, the first first.
+        moves: Vec<([u8; 32], [u8; 16])>,
+        /// A live object of the signer the new NFT names.
+        object: ObjectKey,
+    },
 }
 
 /// What an applied transaction did.
@@ -650,6 +729,15 @@ pub enum Applied {
     SealedReencoded,
     /// A ticket was closed; what it pays.
     TicketClosed(TicketPayout),
+    /// A board member published its keys or answered a purchase, or a
+    /// validator voted on the price.
+    TicketStep,
+    /// Blind tickets were paid for: the purchase and its price.
+    TicketsBought([u8; 32], u64),
+    /// A sealed volume was recorded, and what it paid.
+    SealedVolumeStored(ObjectKey, u64),
+    /// A sealed NFT was moved or issued.
+    SealedMoved,
 }
 
 /// Apply a transaction governance decided: a passed two-lane vote with LDF
@@ -1098,6 +1186,41 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::RollbackReencode { old } => registry
             .rollback_reencode(&signer, &old)
             .map(|()| Applied::SealedReencoded),
+        BudTx::RegisterTicketKeys {
+            season,
+            keys,
+            proofs,
+        } => registry
+            .register_ticket_keys((chain_id, epoch), &signer, season, keys, &proofs)
+            .map(|()| Applied::TicketStep),
+        BudTx::VoteTicketPrice {
+            price,
+            stake,
+            electorate,
+        } => registry
+            .vote_ticket_price(signer, price, (stake, electorate), epoch)
+            .map(|()| Applied::TicketStep),
+        BudTx::BuyTickets {
+            season,
+            class,
+            blinded,
+            nonce,
+            ..
+        } => registry
+            .buy_tickets((signer, nonce), (season, class), blinded, epoch)
+            .map(|(id, atoms)| Applied::TicketsBought(id, atoms)),
+        BudTx::AnswerTickets { answers } => registry
+            .answer_tickets(&signer, answers)
+            .map(|()| Applied::TicketStep),
+        BudTx::RegisterSealedVolume { class, record, .. } => registry
+            .register_sealed_volume(signer, class, &record, epoch)
+            .map(|(key, fee)| Applied::SealedVolumeStored(key, fee)),
+        BudTx::MoveSealedNft { next } => registry
+            .move_sealed_nft(signer, next, epoch)
+            .map(|()| Applied::SealedMoved),
+        // The executor checks the history against the NFT registry and marks
+        // the owner itself.
+        BudTx::IssueSealedNft { .. } => Err(RegistryError::NotAuthorized),
     }
 }
 

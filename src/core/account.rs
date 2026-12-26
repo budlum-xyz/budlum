@@ -929,6 +929,11 @@ pub struct AccountState {
     /// The B.U.D. registry: objects, references, shares and audits.
     /// Rooted and snapshotted.
     pub bud: crate::bud::registry::BudRegistry,
+    /// Every lane, volume owner and meter, and the hours of the network. Its
+    /// root is in the header beside the state root, not under it: the words
+    /// of a pruned block are gone, and the state root still follows from the
+    /// block's body.
+    pub lanes: crate::bud::lane::LaneBook,
     /// Universal Execution Layer state: per-environment namespaces, alias table,
     /// asset registry, deploy freeze flags and UEL base fee.
     pub execution_state: crate::execution::coordinator::state::ExecutionState,
@@ -1065,6 +1070,7 @@ impl AccountState {
             poa_compliance: crate::registry::PoaComplianceRegistry::new(),
             validator_directory: crate::validators::ValidatorDirectory::new(),
             bud: crate::bud::registry::BudRegistry::default(),
+            lanes: crate::bud::lane::LaneBook::default(),
             execution_state: crate::execution::coordinator::state::ExecutionState::new(),
             burned_total: 0,
             pending_poa_freezes: Vec::new(),
@@ -1138,6 +1144,7 @@ impl AccountState {
             poa_compliance: crate::registry::PoaComplianceRegistry::new(),
             validator_directory: crate::validators::ValidatorDirectory::new(),
             bud: crate::bud::registry::BudRegistry::default(),
+            lanes: crate::bud::lane::LaneBook::default(),
             execution_state: crate::execution::coordinator::state::ExecutionState::new(),
             burned_total: 0,
             pending_poa_freezes: Vec::new(),
@@ -1221,6 +1228,7 @@ impl AccountState {
             poa_compliance: crate::registry::PoaComplianceRegistry::new(),
             validator_directory: crate::validators::ValidatorDirectory::new(),
             bud: crate::bud::registry::BudRegistry::default(),
+            lanes: crate::bud::lane::LaneBook::default(),
             execution_state: crate::execution::coordinator::state::ExecutionState::new(),
             burned_total: 0,
             pending_poa_freezes: Vec::new(),
@@ -1376,6 +1384,7 @@ impl AccountState {
             poa_compliance: snapshot.poa_compliance.clone().unwrap_or_default(),
             validator_directory: snapshot.validator_directory.clone().unwrap_or_default(),
             bud: snapshot.bud.clone().unwrap_or_default(),
+            lanes: snapshot.lanes.clone().unwrap_or_default(),
             execution_state: crate::execution::coordinator::state::ExecutionState::new(),
             burned_total: snapshot.burned_total,
             pending_poa_freezes: Vec::new(),

@@ -1860,6 +1860,61 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Hand in lane messages: `{"messages": [hex]}`, at most 1024. Answers
+    /// what became of each; a ticket is checked with others within a second.
+    #[method(name = "bud_laneSubmit")]
+    async fn lane_submit(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// One lane, volume owner or meter, by `{"owner"}`, its number, or by
+    /// `{"id"}`, the name its ticket was written to; null when none stands.
+    #[method(name = "bud_laneOwner")]
+    async fn lane_owner(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The network half of a receipt, once its hour has closed: `{"height",
+    /// "leaf"}`. A node that pruned the words of the block has it no more.
+    #[method(name = "bud_laneReceipt")]
+    async fn lane_receipt(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The way from `{"hour"}` to the newest root of the network's hours: an
+    /// old receipt is carried to it.
+    #[method(name = "bud_laneHour")]
+    async fn lane_hour(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The board, keys and prices of the running ticket season, or of
+    /// `{"season"}`.
+    #[method(name = "bud_ticketSeason")]
+    async fn ticket_season(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// A ticket purchase, `{"purchase"}`, with the board's answers so far.
+    #[method(name = "bud_ticketPurchase")]
+    async fn ticket_purchase(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The state the owner of a sealed NFT, `{"owner"}`, gave it on to; null
+    /// while it did not.
+    #[method(name = "bud_sealedMove")]
+    async fn sealed_move(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// Validators that offer a relay.
     #[method(name = "bud_listRelays")]
     async fn list_relays(&self) -> Result<serde_json::Value, ErrorObjectOwned>;

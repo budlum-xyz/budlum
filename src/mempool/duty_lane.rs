@@ -160,8 +160,8 @@ pub fn window_at(now_ms: u128) -> u64 {
 /// validator's duty batch.
 ///
 /// The batch carries the items that have a transaction envelope: a custody
-/// acknowledgement, a batch of them, a custody proof batch and a vote on a
-/// re-encoding. Anything else,
+/// acknowledgement, a batch of them, a custody proof batch, a vote on a
+/// re-encoding and what a board member publishes and signs. Anything else,
 /// including the legacy `Storage` transaction and every envelope that is not a
 /// `BudTx`, is an ordinary transaction and pays the fee floor.
 #[must_use]
@@ -178,6 +178,9 @@ pub fn is_duty(tx: &Transaction) -> bool {
             | BudTx::CustodyAnswers { .. }
             | BudTx::ReclaimHolder { .. }
             | BudTx::VoteReencode { .. }
+            | BudTx::RegisterBoardKey { .. }
+            | BudTx::RegisterTicketKeys { .. }
+            | BudTx::AnswerTickets { .. }
     )
 }
 

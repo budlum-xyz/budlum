@@ -3039,6 +3039,14 @@ mod rpc_tests {
             record_answered(&server.list_gateways().await.unwrap()),
             "bud_listGateways"
         );
+        let season = server.ticket_season(serde_json::json!({})).await.unwrap();
+        assert!(season.is_null() || season.get("season").is_some());
+        let none = serde_json::json!({ "owner": 0 });
+        assert!(server.lane_owner(none).await.unwrap().is_null());
+        assert!(server
+            .lane_submit(serde_json::json!({ "messages": [] }))
+            .await
+            .is_err());
         assert!(
             record_answered(&server.market_get_offers(None, None).await.unwrap()),
             "bud_marketGetOffers"

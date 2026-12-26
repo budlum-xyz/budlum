@@ -809,7 +809,13 @@ impl Storage {
     /// # Errors
     ///
     /// Propagates `std::io::Error` from the read, the encode or the write.
-    pub fn prune_block_witnesses(&self, height: u64) -> std::io::Result<bool> {
+    /// `owners` are the lanes' owners after the block, for the newest pruned
+    /// one: they stand for the words of every block up to it.
+    pub fn prune_block_witnesses(
+        &self,
+        height: u64,
+        owners: Option<crate::bud::lane::LaneBook>,
+    ) -> std::io::Result<bool> {
         let marker = format!("WITNESS_PRUNED:{height}");
         if self.db.get(marker.as_bytes())?.is_some() {
             return Ok(false);
@@ -817,12 +823,33 @@ impl Storage {
         let Some(block) = self.get_block_by_height(height)? else {
             return Ok(false);
         };
+        let mut pruned = block.without_witnesses();
+        if let Some(section) = &mut pruned.lane_section {
+            section.owners = owners;
+        }
         let mut batch = sled::Batch::default();
-        batch.insert(block.hash.as_bytes(), encode(&block.without_witnesses())?);
+        batch.insert(block.hash.as_bytes(), encode(&pruned)?);
         batch.insert(marker.as_bytes(), &[1u8][..]);
         self.db.apply_batch(batch)?;
         self.db.flush()?;
         Ok(true)
+    }
+
+    /// Drop the lane owners of a pruned block: a newer one has them.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `std::io::Error` from the read, the encode or the write.
+    pub fn drop_lane_owners(&self, height: u64) -> std::io::Result<()> {
+        let Some(mut block) = self.get_block_by_height(height)? else {
+            return Ok(());
+        };
+        if let Some(section) = &mut block.lane_section {
+            section.owners = None;
+        }
+        self.db.insert(block.hash.as_bytes(), encode(&block)?)?;
+        self.db.flush()?;
+        Ok(())
     }
 
     /// Whether the witnesses of the block at `height` were pruned.
@@ -3283,9 +3310,9 @@ mod tests {
         let storage = Storage::new(dir.path().to_str().unwrap()).unwrap();
         let blocks = commit_chain(&storage, 3);
         assert!(!storage.is_witness_pruned(1).unwrap());
-        assert!(storage.prune_block_witnesses(1).unwrap());
+        assert!(storage.prune_block_witnesses(1, None).unwrap());
         assert!(storage.is_witness_pruned(1).unwrap());
-        assert!(!storage.prune_block_witnesses(1).unwrap());
+        assert!(!storage.prune_block_witnesses(1, None).unwrap());
         let kept = storage.get_block_by_height(1).unwrap().expect("body kept");
         assert_eq!(kept.hash, blocks[1].hash);
         assert!(kept.transactions.iter().all(|tx| tx.signature.is_none()));

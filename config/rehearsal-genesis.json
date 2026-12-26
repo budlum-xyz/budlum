@@ -191,11 +191,20 @@
       "max_records_per_account": 4096,
       "pending_secs": 86400
     },
+    "tickets": {
+      "carry_tb": 23200000,
+      "keep_tb_month": 116000000,
+      "lane_places": 15999600
+    },
     "epoch_secs": 10,
     "activation": {
       "custody_rule_2": 0,
       "qrv_rule_1": 0,
-      "pointer_1": 0
+      "pointer_1": 0,
+      "sealed_tickets": 0,
+      "sealed_moves": 0,
+      "data_lanes": 0,
+      "lane_owners": 0
     }
   }
 }

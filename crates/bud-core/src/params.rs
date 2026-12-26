@@ -173,6 +173,19 @@ pub struct Activation {
     /// objects.
     #[serde(default)]
     pub pointer_1: Option<u64>,
+    /// Blind storage tickets and the registration of sealed volumes.
+    #[serde(default)]
+    pub sealed_tickets: Option<u64>,
+    /// Moves of sealed NFTs and their way out onto the chain.
+    #[serde(default)]
+    pub sealed_moves: Option<u64>,
+    /// Lanes and relay meters: messages without a signature, sealed by the
+    /// network's hour.
+    #[serde(default)]
+    pub data_lanes: Option<u64>,
+    /// Volume owners behind a chain of keys instead of an account.
+    #[serde(default)]
+    pub lane_owners: Option<u64>,
 }
 
 impl Activation {
@@ -181,7 +194,40 @@ impl Activation {
         custody_rule_2: Some(0),
         qrv_rule_1: Some(0),
         pointer_1: Some(0),
+        sealed_tickets: Some(0),
+        sealed_moves: Some(0),
+        data_lanes: Some(0),
+        lane_owners: Some(0),
     };
+}
+
+/// What blind tickets cost when the first season opens; the validators'
+/// votes move the price from one season to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketParams {
+    /// Atoms to carry a terabyte once.
+    pub carry_tb: u64,
+    /// Atoms to keep a sealed terabyte for a month.
+    pub keep_tb_month: u64,
+    /// Lanes the network's blocks have room for: the words of an hour.
+    pub lane_places: u64,
+}
+
+impl TicketParams {
+    /// The public testnet: keeping is priced as [`FeeParams`] price the
+    /// placed bytes of a sealed object, carrying at a fifth of it. A block
+    /// of three seconds takes 13 333 words.
+    pub const TESTNET: Self = Self {
+        carry_tb: 23_200_000,
+        keep_tb_month: 116_000_000,
+        lane_places: 15_999_600,
+    };
+}
+
+impl Default for TicketParams {
+    fn default() -> Self {
+        Self::TESTNET
+    }
 }
 
 /// What happens to an object others stand on when its owner deletes it or
@@ -428,6 +474,9 @@ pub struct BudParams {
     /// Party-held record rules.
     #[serde(default)]
     pub party: PartyParams,
+    /// What blind tickets cost at first.
+    #[serde(default)]
+    pub tickets: TicketParams,
     /// When each later rule opens.
     #[serde(default)]
     pub activation: Activation,
@@ -516,7 +565,12 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.party.pending_secs",
     "bud.activation.custody_rule_2",
     "bud.activation.qrv_rule_1",
+    "bud.tickets.lane_places",
     "bud.activation.pointer_1",
+    "bud.activation.sealed_tickets",
+    "bud.activation.sealed_moves",
+    "bud.activation.data_lanes",
+    "bud.activation.lane_owners",
 ];
 
 /// Whether a rule set to open at `from` is open at `epoch`.
@@ -573,10 +627,15 @@ impl BudParams {
         refs: RefParams::TESTNET,
         reencode: ReencodeParams::TESTNET,
         party: PartyParams::TESTNET,
+        tickets: TicketParams::TESTNET,
         activation: Activation {
             custody_rule_2: None,
             qrv_rule_1: None,
             pointer_1: None,
+            sealed_tickets: None,
+            sealed_moves: None,
+            data_lanes: None,
+            lane_owners: None,
         },
         epoch_secs: TESTNET_EPOCH_SECS,
     };
@@ -609,6 +668,43 @@ impl BudParams {
     #[must_use]
     pub const fn pointer_1_at(&self, epoch: u64) -> bool {
         come(self.activation.pointer_1, epoch)
+    }
+
+    /// Whether blind tickets and sealed volumes are taken at `epoch`. Both
+    /// are placed by rule 2.
+    #[must_use]
+    pub const fn sealed_tickets_at(&self, epoch: u64) -> bool {
+        come(self.activation.sealed_tickets, epoch) && self.custody_rule_2_at(epoch)
+    }
+
+    /// Whether sealed NFTs move at `epoch`.
+    #[must_use]
+    pub const fn sealed_moves_at(&self, epoch: u64) -> bool {
+        come(self.activation.sealed_moves, epoch)
+    }
+
+    /// Whether lanes and meters open at `epoch`. A blind ticket opens them.
+    #[must_use]
+    pub const fn data_lanes_at(&self, epoch: u64) -> bool {
+        come(self.activation.data_lanes, epoch) && self.sealed_tickets_at(epoch)
+    }
+
+    /// Whether volume owners open at `epoch`. A blind ticket opens them.
+    #[must_use]
+    pub const fn lane_owners_at(&self, epoch: u64) -> bool {
+        come(self.activation.lane_owners, epoch) && self.sealed_tickets_at(epoch)
+    }
+
+    /// Whether the blocks of `epoch` carry lane messages.
+    #[must_use]
+    pub const fn lanes_at(&self, epoch: u64) -> bool {
+        self.data_lanes_at(epoch) || self.lane_owners_at(epoch)
+    }
+
+    /// Epochs of a ticket season, the 90 days a storing ticket pays for.
+    #[must_use]
+    pub const fn season_epochs(&self) -> u64 {
+        self.epochs_for(90 * DAY_SECS)
     }
 
     /// The same parameters on a chain whose epoch lasts `epoch_secs`.
@@ -834,6 +930,11 @@ impl BudParams {
         if y.max_parties < 2 || y.max_records_per_account == 0 || y.pending_secs == 0 {
             return Err("bud.party: two parties, one record and a positive wait at least".into());
         }
+        // Votes move a price by a factor, so a price of zero stays zero: a
+        // private network that charges nothing sets it so.
+        if self.tickets.lane_places == 0 || self.tickets.lane_places > 1 << 40 {
+            return Err("bud.tickets.lane_places is 1..=2^40".into());
+        }
         let r = &self.repair;
         if r.space_multiplier < 2 {
             return Err(
@@ -932,12 +1033,20 @@ impl BudParams {
             }
             "bud.activation.custody_rule_2"
             | "bud.activation.qrv_rule_1"
-            | "bud.activation.pointer_1" => {
+            | "bud.activation.pointer_1"
+            | "bud.activation.sealed_tickets"
+            | "bud.activation.sealed_moves"
+            | "bud.activation.data_lanes"
+            | "bud.activation.lane_owners" => {
                 // Records are read by the rule they were registered under,
                 // so a rule never moves once it is set.
                 let rule = match key {
                     "bud.activation.qrv_rule_1" => &mut next.activation.qrv_rule_1,
                     "bud.activation.pointer_1" => &mut next.activation.pointer_1,
+                    "bud.activation.sealed_tickets" => &mut next.activation.sealed_tickets,
+                    "bud.activation.sealed_moves" => &mut next.activation.sealed_moves,
+                    "bud.activation.data_lanes" => &mut next.activation.data_lanes,
+                    "bud.activation.lane_owners" => &mut next.activation.lane_owners,
                     _ => &mut next.activation.custody_rule_2,
                 };
                 if rule.is_some() {
@@ -945,6 +1054,7 @@ impl BudParams {
                 }
                 *rule = Some(int(value)?);
             }
+            "bud.tickets.lane_places" => next.tickets.lane_places = int(value)?,
             "bud.repair.space_multiplier" => next.repair.space_multiplier = small(value)?,
             "bud.repair.repair_audit_ppm" => next.repair.repair_audit_ppm = small(value)?,
             "bud.repair.sweep_objects_per_epoch" => {

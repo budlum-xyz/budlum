@@ -4559,6 +4559,23 @@ impl Executor {
                             .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?
                             .bond
                     }
+                    // Points for the board, or a sealed volume: both are
+                    // priced by their bytes alone.
+                    BudTx::BuyTickets {
+                        season,
+                        class,
+                        blinded,
+                        ..
+                    } => {
+                        state
+                            .bud
+                            .check_purchase(*season, *class, blinded, state.epoch_index)
+                            .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?
+                            .1
+                    }
+                    BudTx::RegisterSealedVolume { class, .. } => {
+                        state.bud.sealed_volume_fee(*class)
+                    }
                     BudTx::ChallengeReencode { old, .. } => state
                         .bud
                         .challenge_deposit(old)
@@ -4774,6 +4791,12 @@ impl Executor {
                     max_fee: Some(max), ..
                 }
                 | BudTx::RegisterFilm {
+                    max_fee: Some(max), ..
+                }
+                | BudTx::BuyTickets {
+                    max_fee: Some(max), ..
+                }
+                | BudTx::RegisterSealedVolume {
                     max_fee: Some(max), ..
                 }
                 | BudTx::RenewObject {
@@ -5001,7 +5024,18 @@ impl Executor {
                         // this block, so the height is the chain's own.
                         *height = state.current_block_height;
                     }
-                    BudTx::OpenUploadTicket { nonce, .. } => *nonce = tx.nonce,
+                    BudTx::OpenUploadTicket { nonce, .. } | BudTx::BuyTickets { nonce, .. } => {
+                        *nonce = tx.nonce;
+                    }
+                    BudTx::VoteTicketPrice {
+                        stake, electorate, ..
+                    } => {
+                        *stake = state
+                            .get_validator(&tx.from)
+                            .filter(|v| v.is_eligible(state.epoch_index))
+                            .map_or(0, |v| v.stake);
+                        *electorate = state.get_total_stake();
+                    }
                     BudTx::CloseUploadTicket {
                         ticket,
                         claim,
@@ -5108,6 +5142,30 @@ impl Executor {
                     BudTx::BindNft { nft, object } => plan_party_promotion(state, &tx.from, nft, object, epoch)?,
                     _ => None,
                 };
+                // A sealed volume and its NFT are one step, and a sealed NFT
+                // is issued against the NFT registry.
+                let sealed = match &verified_storage_tx {
+                    BudTx::RegisterSealedVolume { class, record, .. } => Some(
+                        super::sealed::store_volume(state, *tx.from.as_bytes(), *class, record)?,
+                    ),
+                    BudTx::IssueSealedNft {
+                        volume_nft,
+                        item,
+                        proof,
+                        moves,
+                        object,
+                    } => {
+                        super::sealed::issue(
+                            state,
+                            &tx.from,
+                            *volume_nft,
+                            (item, proof, moves),
+                            object,
+                        )?;
+                        Some(Applied::SealedMoved)
+                    }
+                    _ => None,
+                };
                 let witnessed = crate::bud::tx::apply_with_witness(
                     &mut state.bud,
                     tx.from.as_bytes(),
@@ -5115,9 +5173,10 @@ impl Executor {
                     (!stripped).then_some(tx.custody_proofs.as_slice()),
                     epoch,
                 );
-                let applied = match witnessed {
-                    Some(applied) => applied,
-                    None => crate::bud::tx::apply_with_validators_and_nft_owner(
+                let applied = match (sealed, witnessed) {
+                    (Some(applied), _) => Ok(applied),
+                    (None, Some(applied)) => applied,
+                    (None, None) => crate::bud::tx::apply_with_validators_and_nft_owner(
                         &mut state.bud,
                         *tx.from.as_bytes(),
                         verified_storage_tx,
@@ -5154,7 +5213,9 @@ impl Executor {
                     Applied::BoundPaying(fee)
                     | Applied::HandedOver(fee)
                     | Applied::PartyPaid(fee)
-                    | Applied::AuditRequested(fee) => fee,
+                    | Applied::AuditRequested(fee)
+                    | Applied::TicketsBought(_, fee)
+                    | Applied::SealedVolumeStored(_, fee) => fee,
                     _ => 0,
                 };
                 // A board grant's release fee sits in that grant's own

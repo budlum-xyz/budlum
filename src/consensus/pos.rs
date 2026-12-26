@@ -955,7 +955,8 @@ impl PoSEngine {
                                     block.transactions.iter().fold(2usize, |sum, tx| {
                                         sum.saturating_add(tx.block_bytes())
                                     }),
-                                );
+                                )
+                                .saturating_sub(block.lane_body_bytes());
                             let mut taken = Vec::new();
                             let mut used = 0usize;
                             for evidence in evidences.iter() {

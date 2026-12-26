@@ -80,6 +80,20 @@ pub enum ChainCommand {
     /// Read the B.U.D. registry on the actor's turn. Node-local workers ask
     /// with it; the closure sends its own answer.
     BudRead(BudReader),
+    /// Lane messages from a peer; answers whether one of them was false.
+    SubmitLanes(
+        Vec<crate::bud::lane::Message>,
+        crate::bud::lane::pool::Source,
+        oneshot::Sender<bool>,
+    ),
+    /// Check the tickets that wait and hand out what may be relayed.
+    CheckLanes(oneshot::Sender<crate::bud::lane::pool::Checked>),
+    /// One of [`crate::bud::lane::rpc::LANE_METHODS`].
+    LaneRpc(
+        &'static str,
+        serde_json::Value,
+        oneshot::Sender<Result<serde_json::Value, String>>,
+    ),
     /// Take a coded object of this node into the delivery queue.
     BudKeepObject {
         object: Box<crate::bud::gateway_spool::StoredObject>,
@@ -1443,6 +1457,47 @@ impl ChainHandle {
             .await
             .ok()?;
         rx.await.ok().flatten()
+    }
+
+    /// Hands lane messages to the pool. Whether one of them was false, so
+    /// that its sender loses the connection.
+    pub async fn submit_lanes(
+        &self,
+        messages: Vec<crate::bud::lane::Message>,
+        from: crate::bud::lane::pool::Source,
+    ) -> bool {
+        let (reply, rx) = oneshot::channel();
+        let sent = self
+            .tx
+            .send(ChainCommand::SubmitLanes(messages, from, reply))
+            .await;
+        sent.is_ok() && rx.await.unwrap_or(false)
+    }
+
+    /// One round of the lane pool. `None` when the actor is gone.
+    pub async fn check_lanes(&self) -> Option<crate::bud::lane::pool::Checked> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(ChainCommand::CheckLanes(reply)).await.ok()?;
+        rx.await.ok()
+    }
+
+    /// Answers one of [`crate::bud::lane::rpc::LANE_METHODS`].
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the request, or an actor that is gone.
+    pub async fn lane_rpc(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let gone = |_| "the chain actor is gone".to_string();
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::LaneRpc(method, params, reply))
+            .await
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(gone)?
     }
 
     /// What `read` finds in the B.U.D. registry. It runs on the actor's
@@ -3504,6 +3559,24 @@ impl ChainActor {
                     let _ = tx.send(self.blockchain.quantum_view());
                 }
                 ChainCommand::BudRead(BudReader(read)) => read(&self.blockchain.state.bud),
+                ChainCommand::SubmitLanes(messages, from, reply) => {
+                    let became = self.blockchain.submit_lane_messages(&messages, from);
+                    let _ = reply.send(
+                        became
+                            .iter()
+                            .any(crate::bud::lane::pool::Admission::is_false),
+                    );
+                }
+                ChainCommand::CheckLanes(reply) => {
+                    let _ = reply.send(self.blockchain.check_lane_pool());
+                }
+                ChainCommand::LaneRpc(method, params, reply) => {
+                    let _ = reply.send(crate::bud::lane::rpc::answer(
+                        &mut self.blockchain,
+                        method,
+                        &params,
+                    ));
+                }
                 ChainCommand::BudKeepObject { object, reply } => {
                     let now_sec = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)

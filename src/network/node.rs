@@ -535,6 +535,10 @@ fn refusal_is_benign_fork_or_lag(error: &str) -> bool {
 /// The gossip topics of the aggregation layer: objects on their way to the
 /// aggregators and the frames the aggregators publish. A node joins them
 /// when it runs the aggregation side of its chain.
+/// How often a node checks the tickets it was sent, all at once, and relays
+/// the lane messages it took.
+const LANE_ROUND: Duration = Duration::from_millis(250);
+
 const AGGREGATION_TOPICS: [&str; 2] = [
     crate::network::protocol::TOPIC_AGG_OBJECT,
     crate::network::protocol::TOPIC_AGG_FRAME,
@@ -1334,7 +1338,8 @@ fn plan_sync_headers(
             from,
             final_to,
             fork_recovery: true,
-            max_chunks: 12,
+            // An answer full of lane words holds fewer blocks than it may.
+            max_chunks: 32,
         }
     } else {
         let max_chunks = 4u32;
@@ -2368,6 +2373,36 @@ impl Node {
             .report_message_validation_result(id, source, verdict);
     }
 
+    /// A peer sent a key off its chain, or a ticket no board signed. It
+    /// passed the same check before it relayed the message, or skipped it.
+    fn drop_false_lane_peer(&mut self, peer: PeerId) {
+        if self.sentry_shield.is_protected_peer(&peer) {
+            return;
+        }
+        warn!("{peer} sent a false lane message; disconnecting");
+        self.peer_manager_lock().report_invalid_tx(&peer);
+        let _ = self.swarm.disconnect_peer_id(peer);
+    }
+
+    /// One round of the lane pool: false tickets cost their senders the
+    /// connection, and everything new and checked goes out.
+    async fn relay_lanes(&mut self) {
+        let Some(checked) = self.chain.check_lanes().await else {
+            return;
+        };
+        for peer in checked.false_peers {
+            self.drop_false_lane_peer(peer);
+        }
+        if checked.relay.is_empty() {
+            return;
+        }
+        let topic = gossipsub::IdentTopic::new(crate::network::protocol::TOPIC_LANES);
+        let bytes = NetworkMessage::Lanes(checked.relay).to_bytes();
+        if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, bytes) {
+            tracing::debug!("lane messages found no peer: {e}");
+        }
+    }
+
     /// Open a sync round: ask one peer for headers over `/sync`.
     ///
     /// Sync requests go over the peer-bound `request_response` protocol and
@@ -3185,6 +3220,10 @@ impl Node {
                 budlum_topic_score_params(),
             );
         }
+        score_params.topics.insert(
+            gossipsub::IdentTopic::new(crate::network::protocol::TOPIC_LANES).hash(),
+            budlum_topic_score_params(),
+        );
         // The two topics of the aggregation layer, scored like the others.
         for topic in AGGREGATION_TOPICS {
             score_params.topics.insert(
@@ -4439,6 +4478,8 @@ impl Node {
         let mut gc_interval = tokio::time::interval(Duration::from_mins(1));
         let mut sentry_reconnect_interval = tokio::time::interval(Duration::from_secs(5));
         let mut discovery_interval = tokio::time::interval(Duration::from_mins(5));
+        let mut lane_interval = tokio::time::interval(LANE_ROUND);
+        lane_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         discovery_interval.reset();
         // The vote beat. A checkpoint is `finality_checkpoint_interval` blocks
         // away (two on the devnet, about 2.4 s) and an aggregator holds one
@@ -4562,6 +4603,9 @@ impl Node {
                     // Every node checks its own view, validator or not,
                     // so the health tick runs on a beat of its own.
                     self.state_recovery_tick().await;
+                }
+                _ = lane_interval.tick() => {
+                    self.relay_lanes().await;
                 }
                 _ = finality_interval.tick() => {
                     // Resolve validator address lazily
@@ -6083,6 +6127,16 @@ impl Node {
                                         }
                                     }
 
+                                    NetworkMessage::Lanes(messages) => {
+                                        // Never passed on as it came: each
+                                        // node relays what it checked itself.
+                                        self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                        if self.chain.submit_lanes(messages, Some(peer_id)).await {
+                                            self.drop_false_lane_peer(peer_id);
+                                        }
+                                        continue;
+                                    }
+
                                     NetworkMessage::AggObject { envelope, transaction } => {
                                         if !self.aggregation {
                                             self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
@@ -7380,6 +7434,7 @@ impl Node {
                                                                 }
                                                             }
                                                         }
+                                                        blocks.truncate(crate::network::protocol::fits_one_frame(&blocks));
                                                         let response = NetworkMessage::Blocks(blocks);
                                                         let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_bytes());
                                                     }
@@ -10052,7 +10107,7 @@ mod finality_publish_tests {
                 from: 8,
                 final_to: 28,
                 fork_recovery: true,
-                max_chunks: 12,
+                max_chunks: 32,
             }
         );
         assert_eq!(

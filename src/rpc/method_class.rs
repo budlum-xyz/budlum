@@ -39,7 +39,7 @@ pub(crate) enum Listener {
 pub(crate) enum Effect {
     /// Reads state, or computes from its arguments. Changes nothing.
     Read,
-    /// Hands a signed transaction to the mempool, or returns an unsigned
+    /// Hands a signed transaction or lane message to its pool, or returns an unsigned
     /// transaction template for the caller to sign. State changes only when
     /// a block carries the transaction.
     TxSubmit,
@@ -321,6 +321,13 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_storagePutMember", Public, LocalAdmin),
     row("bud_storageGetMember", Public, Read),
     row("bud_storageFindMember", Public, Read),
+    row("bud_laneSubmit", Public, TxSubmit),
+    row("bud_laneOwner", Public, Read),
+    row("bud_laneReceipt", Public, Read),
+    row("bud_laneHour", Public, Read),
+    row("bud_ticketSeason", Public, Read),
+    row("bud_ticketPurchase", Public, Read),
+    row("bud_sealedMove", Public, Read),
     row("bud_listRelays", Public, Read),
     row("bud_listGateways", Public, Read),
     row("bud_getDomainInfo", Public, Read),

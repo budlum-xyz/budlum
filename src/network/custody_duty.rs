@@ -502,11 +502,20 @@ pub async fn run(
     metrics: Arc<Metrics>,
     slot_ms: u64,
     films: std::path::PathBuf,
+    board_key: std::path::PathBuf,
 ) {
     let node = key.address();
+    let board = match crate::network::board_duty::BoardSecrets::open(&board_key) {
+        Ok(secrets) => Some(Arc::new(secrets)),
+        Err(e) => {
+            tracing::error!("this node sits on no board: {e}");
+            None
+        }
+    };
     let mut judge = Judge::new(films);
     let mut worker = DutyWorker::new();
     let mut repairs = RepairLog::default();
+    let mut signed_at = None;
     let mut group_repair: Option<tokio::task::JoinHandle<_>> = None;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(slot_ms.max(250)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -567,6 +576,17 @@ pub async fn run(
             )
             .await;
         view.plan.tasks.splice(0..0, votes);
+        let fresh = signed_at.replace(view.height) != Some(view.height);
+        if let Some(secrets) = board.clone().filter(|_| fresh) {
+            let (chain_id, work) = (view.chain_id, std::mem::take(&mut view.board));
+            // Thousands of points take a second to sign.
+            let signed = tokio::task::spawn_blocking(move || {
+                crate::network::board_duty::tasks(&secrets, chain_id, &work)
+            });
+            view.plan
+                .tasks
+                .splice(0..0, signed.await.unwrap_or_default());
+        }
         let step = worker.step(view.height, view.nonce, &view.plan, view.batches);
         let DutyStep::Send { txs, nonce } = step else {
             continue;

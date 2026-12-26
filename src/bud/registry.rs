@@ -875,11 +875,13 @@ impl From<GrantBudError> for RegistryError {
     }
 }
 
+mod blind;
 mod book;
 mod maps;
 mod outer;
 mod tickets;
 mod volumes;
+pub use blind::{BlindBook, Counted, Opened, PriceVote, Purchase, Season};
 use book::BookPlaces;
 pub use book::{CustodyBook, MAX_ACK_EXCEPTIONS};
 mod films;
@@ -1045,6 +1047,8 @@ pub struct BudRegistry {
     shelf: VolumeBook,
     /// Shorter objects proposed for those that stand.
     reencode: ReencodeBook,
+    /// Blind tickets, and what they pay for by the name of its owner.
+    blind: BlindBook,
     /// Objects removed since the block-end step last drained them
     /// ([`BudRegistry::take_deletions`]).
     deletions: PendingDeletions,
@@ -1273,6 +1277,8 @@ struct FlatRegistry {
     shelf: VolumeBook,
     #[serde(default)]
     reencode: ReencodeBook,
+    #[serde(default)]
+    blind: BlindBook,
 }
 
 impl From<BudRegistry> for FlatRegistry {
@@ -1321,6 +1327,7 @@ impl From<BudRegistry> for FlatRegistry {
             book: r.book,
             shelf: r.shelf,
             reencode: r.reencode,
+            blind: r.blind,
         }
     }
 }
@@ -1374,6 +1381,7 @@ impl From<FlatRegistry> for BudRegistry {
             book: f.book,
             shelf: f.shelf,
             reencode: f.reencode,
+            blind: f.blind.indexed(),
             deletions: PendingDeletions::default(),
             nft_burns: PendingBurns::default(),
             local: LocalIndexes::default(),
@@ -1750,6 +1758,7 @@ impl BudRegistry {
     fn physical_left(&self) -> u128 {
         self.fillable(directory_quota(&self.directory))
             .saturating_sub(self.local.physical_bytes)
+            .saturating_sub(self.held_by_tickets())
     }
 
     /// The fee schedule of the epoch: under rule 2 its price follows how
@@ -1788,7 +1797,12 @@ impl BudRegistry {
     #[must_use]
     pub fn utilization_ppm(&self) -> u32 {
         if self.custody_rule_2() {
-            share_ppm(self.local.physical_bytes, directory_quota(&self.directory))
+            share_ppm(
+                self.local
+                    .physical_bytes
+                    .saturating_add(self.held_by_tickets()),
+                directory_quota(&self.directory),
+            )
         } else {
             share_ppm(
                 self.local.stored_object_bytes,
@@ -3498,6 +3512,7 @@ impl BudRegistry {
         if let Some(obj) = self.take_object(key) {
             self.unlink_map(key, obj.owner);
             self.forget_volume(key);
+            self.forget_sealed(key, &obj.owner);
             // Early burn or replacement never refunds prior storage fees; any
             // undistributed balance enters the Network Security Pool.
             self.to_pool(obj.endowment.remaining_balance);
@@ -5724,6 +5739,7 @@ impl BudRegistry {
         self.step_volumes(epoch);
         self.expire_tickets(epoch);
         self.step_reencodings(epoch);
+        self.step_tickets(epoch);
         self.prune_snapshots();
         self.price_epoch();
     }
@@ -7325,6 +7341,7 @@ impl BudRegistry {
             && self.book == CustodyBook::default()
             && self.shelf == VolumeBook::default()
             && self.reencode == ReencodeBook::default()
+            && self.blind == BlindBook::default()
     }
 
     /// The registry state root over every serialized field, in deterministic order.
@@ -7556,6 +7573,9 @@ impl BudRegistry {
         }
         if self.reencode != ReencodeBook::default() {
             fold(&[b"reencode_book", &self.reencode.digest()]);
+        }
+        if self.blind != BlindBook::default() {
+            fold(&[b"blind_book", &self.blind.digest()]);
         }
         // Parameters and the custody directory are consensus state. Each
         // folds only when it differs from the empty registry, so a registry

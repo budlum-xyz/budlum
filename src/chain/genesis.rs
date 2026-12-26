@@ -1153,7 +1153,9 @@ impl GenesisConfig {
             ),
             claim_frame: None,
             ldf_certificate_digest: None,
+            lanes: None,
             ldf_certificate: None,
+            lane_section: None,
         };
 
         block.tx_root = block.calculate_tx_root();

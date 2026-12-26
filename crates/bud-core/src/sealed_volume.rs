@@ -836,6 +836,46 @@ pub fn verify_birth(
     }
 }
 
+/// The most owners the history of one sealed NFT names.
+pub const MAX_OWNERS: usize = 64;
+
+/// Checks the whole history of a sealed NFT: born in the volume that
+/// recorded `meta_commitment`, and handed on by each owner in `owners` to
+/// the next. `moved` gives the state an owner wrote on the chain. Returns
+/// who has it now.
+///
+/// A receiver runs this on its own device before it takes an NFT, and the
+/// chain runs it before it issues one.
+///
+/// # Errors
+///
+/// [`VolumeRefusal::Proof`] for a birth elsewhere, a move the chain does not
+/// hold, no owner or more than [`MAX_OWNERS`], and one who has moved it on.
+pub fn verify_history(
+    meta_commitment: &Hash,
+    item: &Hash,
+    proof: &BirthProof,
+    owners: &[(Hash, [u8; 16])],
+    moved: impl Fn(&Hash) -> Option<Hash>,
+) -> Result<Hash, VolumeRefusal> {
+    if owners.len() > MAX_OWNERS {
+        return Err(VolumeRefusal::Proof);
+    }
+    let (first, _) = owners.split_first().ok_or(VolumeRefusal::Proof)?;
+    let state = |(owner, blind): &(Hash, [u8; 16])| owner_state(item, owner, blind);
+    verify_birth(meta_commitment, &state(first), proof)?;
+    for (from, to) in owners.iter().zip(owners.iter().skip(1)) {
+        if moved(&from.0) != Some(state(to)) {
+            return Err(VolumeRefusal::Proof);
+        }
+    }
+    let (last, _) = owners.last().ok_or(VolumeRefusal::Proof)?;
+    if moved(last).is_some() {
+        return Err(VolumeRefusal::Proof);
+    }
+    Ok(*last)
+}
+
 // ----------------------------------------------------------- circle names
 
 /// The volume keys of one circle epoch: a binary tree over the volume

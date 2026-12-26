@@ -41,6 +41,7 @@ const REQUIRED_TOP: &[&str] = &[
 
 /// Every numeric field of the `bud` set, by group.
 const BUD_GROUPS: &[(&str, &[&str])] = &[
+    ("tickets", &["carry_tb", "keep_tb_month", "lane_places"]),
     (
         "limits",
         &[
@@ -164,6 +165,7 @@ const BUD_POSITIVE: &[&str] = &[
     "challenge_epochs",
     "probation_epochs",
     "max_parties",
+    "lane_places",
 ];
 
 /// The `bud` set: every group, every field an integer, the positive ones
@@ -248,7 +250,15 @@ fn check_bud(bud: &Value, errs: &mut Vec<String>) {
 }
 
 /// The rules a chain opens by epoch.
-const BUD_ACTIVATIONS: &[&str] = &["custody_rule_2", "qrv_rule_1", "pointer_1"];
+const BUD_ACTIVATIONS: &[&str] = &[
+    "custody_rule_2",
+    "qrv_rule_1",
+    "pointer_1",
+    "sealed_tickets",
+    "sealed_moves",
+    "data_lanes",
+    "lane_owners",
+];
 
 const INT_TOP: &[&str] = &["chain_id", "block_reward", "base_fee", "timestamp"];
 

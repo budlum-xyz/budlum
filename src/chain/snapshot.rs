@@ -625,7 +625,7 @@ pub const MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 /// dropped a registered account would compute a different root, which is why
 /// the field enters the digest under the `>= 16` gate rather than being left
 /// for serde defaults to silently restore as empty.
-pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 18;
+pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateSnapshotV2MigrationReport {
@@ -775,6 +775,11 @@ pub struct StateSnapshotV2 {
     /// that predates the B.U.D. door had.
     #[serde(default)]
     pub bud: Option<crate::bud::registry::BudRegistry>,
+    /// The lanes, volume owners, meters and hours. `None` reads as empty,
+    /// what a chain before the lanes had. The header of the snapshot's block
+    /// names their roots.
+    #[serde(default)]
+    pub lanes: Option<crate::bud::lane::LaneBook>,
     /// Proof tasks and unpaid receipts.
     ///
     /// `#[serde(default)]` like its neighbours: a snapshot taken before this
@@ -1037,6 +1042,7 @@ impl StateSnapshotV2 {
             reward_pool_enabled: Some(account_state.reward_pool_enabled),
             validator_directory: Some(account_state.validator_directory.clone()),
             bud: Some(account_state.bud.clone()),
+            lanes: Some(account_state.lanes.clone()),
             proof_market: Some(account_state.proof_market.clone()),
             identity: Some(account_state.identity.clone()),
             vault: Some(account_state.vault.clone()),
@@ -1306,6 +1312,10 @@ impl StateSnapshotV2 {
         if self.schema_version >= 14 {
             hash_opt_serializable(&mut hasher, &self.bud);
         }
+        // Schema 19: the lanes, owners, meters and hours.
+        if self.schema_version >= 19 {
+            hash_opt_serializable(&mut hasher, &self.lanes);
+        }
 
         hasher.finalize().into()
     }
@@ -1361,7 +1371,15 @@ impl StateSnapshotV2 {
                 return false;
             }
         }
-        true
+        // The lanes are outside an older digest, so an older snapshot must
+        // not carry any; a new one says so even when it has none.
+        if self.schema_version < 19 {
+            self.lanes
+                .as_ref()
+                .is_none_or(|lanes| *lanes == crate::bud::lane::LaneBook::default())
+        } else {
+            self.lanes.is_some()
+        }
     }
 
     pub fn verify(&self) -> bool {
@@ -1542,6 +1560,7 @@ impl StateSnapshotV2 {
             // above refuses nonempty copies; only a provably empty historical
             // registry may be materialized into the required schema-14 field.
             snapshot.bud.get_or_insert_with(Default::default);
+            snapshot.lanes.get_or_insert_with(Default::default);
             snapshot.schema_version = CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION;
             snapshot.snapshot_hash = snapshot.calculate_hash();
         }

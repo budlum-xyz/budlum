@@ -5014,6 +5014,85 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_u8(out, 64);
             put_fixed(out, old);
         }
+        BudTx::RegisterTicketKeys {
+            season,
+            keys,
+            proofs,
+        } => {
+            put_u8(out, 66);
+            put_u64(out, u64::from(*season));
+            put_bytes(out, keys);
+            put_bytes(out, proofs);
+        }
+        BudTx::VoteTicketPrice {
+            price,
+            stake,
+            electorate,
+        } => {
+            put_u8(out, 67);
+            put_u64(out, price.carry_tb);
+            put_u64(out, price.keep_tb_month);
+            put_u64(out, *stake);
+            put_u64(out, *electorate);
+        }
+        BudTx::BuyTickets {
+            season,
+            class,
+            blinded,
+            max_fee,
+            nonce,
+        } => {
+            put_u8(out, 68);
+            put_u64(out, u64::from(*season));
+            put_u8(out, *class);
+            put_bytes(out, blinded);
+            put_option_u64(out, *max_fee);
+            put_u64(out, *nonce);
+        }
+        BudTx::AnswerTickets { answers } => {
+            put_u8(out, 69);
+            put_u64(out, answers.len() as u64);
+            for (purchase, signed) in answers {
+                put_fixed(out, purchase);
+                put_bytes(out, signed);
+            }
+        }
+        BudTx::RegisterSealedVolume {
+            class,
+            record,
+            max_fee,
+        } => {
+            put_u8(out, 70);
+            put_u8(out, *class as u8);
+            put_fixed(out, &record.content_id);
+            put_fixed(out, &record.commitment);
+            put_fixed(out, &record.segments_root);
+            put_fixed(out, &record.meta_commitment);
+            put_fixed(out, &record.tag);
+            put_option_u64(out, *max_fee);
+        }
+        BudTx::MoveSealedNft { next } => {
+            put_u8(out, 71);
+            put_fixed(out, next);
+        }
+        BudTx::IssueSealedNft {
+            volume_nft,
+            item,
+            proof,
+            moves,
+            object,
+        } => {
+            put_u8(out, 72);
+            put_u64(out, *volume_nft);
+            put_fixed(out, item);
+            put_bytes(out, proof);
+            put_u64(out, moves.len() as u64);
+            for (owner, blind) in moves {
+                put_fixed(out, owner);
+                put_fixed(out, blind);
+            }
+            put_fixed(out, object);
+        }
     }
 }
 

@@ -1107,6 +1107,18 @@ impl RpcServer {
         Ok(answer)
     }
 
+    /// One of [`crate::bud::lane::rpc::LANE_METHODS`].
+    async fn lane_answer(
+        &self,
+        method: &'static str,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.chain
+            .lane_rpc(method, request)
+            .await
+            .map_err(|e| ErrorObjectOwned::owned(-32602, e, None::<()>))
+    }
+
     #[must_use]
     pub fn new(chain: ChainHandle, node: NodeClient) -> Self {
         Self {
@@ -9641,6 +9653,55 @@ impl BudlumApiServer for RpcServer {
             "object": hex::encode(object),
             "segment": segment,
         }))
+    }
+
+    async fn lane_submit(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_laneSubmit", request).await
+    }
+
+    async fn lane_owner(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_laneOwner", request).await
+    }
+
+    async fn lane_receipt(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_laneReceipt", request).await
+    }
+
+    async fn lane_hour(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_laneHour", request).await
+    }
+
+    async fn ticket_season(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_ticketSeason", request).await
+    }
+
+    async fn ticket_purchase(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_ticketPurchase", request).await
+    }
+
+    async fn sealed_move(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned> {
+        self.lane_answer("bud_sealedMove", request).await
     }
 
     async fn list_relays(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
