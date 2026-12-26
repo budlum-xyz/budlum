@@ -1365,7 +1365,7 @@ or refused request answers `-32602`; any other refusal `-32000`.
 
 | method | answers |
 |---|---|
-| `bud_storageGetObject` | the record: status, content digest and length, sealed flag, codec, segments and their root, placement, and a shorter encoding proposed for it (`reencoding`: its object, stage, end, committee and votes) |
+| `bud_storageGetObject` | the record (and `meta_commitment`, what a volume's births are proved against): status, content digest and length, sealed flag, codec, segments and their root, placement, and a shorter encoding proposed for it (`reencoding`: its object, stage, end, committee and votes) |
 | `bud_storageGetPlacement` | the rule-drawn holders of each segment, their health and renewals in flight; with `segment`, each holder's first ESI and count in that segment |
 | `bud_storageGetCustody` | what one validator holds |
 | `bud_storageGetGrant` | a 112-byte grant row and its status at the live epoch |
@@ -2082,3 +2082,206 @@ vector).
 keys and appends only to its own catalog log, so a lost device is dropped by
 ceasing to read its log; per-device signing policy belongs to the account
 layer, not to the data keys.
+
+## 7. Private files: circles, volumes and the hour seal
+
+What a person keeps for themselves and shares with a few others never appears
+on the chain as a file. The chain records sealed volumes of four fixed
+lengths, opened with tickets that name nobody, and one root an hour. This
+section says what each part is; `docs/OPERATIONS.md` says how a node takes
+part.
+
+### What an observer sees
+
+| who | sees | does not see |
+|---|---|---|
+| the chain and every node | a volume of 64, 512, 4 096 or 262 144 scenes, a random tag, three commitments, an owner of one use | how many files, which, of what kind, whose |
+| a holder | sealed symbols | the content, its reader |
+| a relay | who asks, how many bytes went by | the question and its answer |
+| the node that answers | the question | who asks |
+| the board that sells tickets | an account bought tickets of a class | which volume, lane or meter each opened |
+
+What stays visible: an account buys tickets at a certain time, the number of
+volumes recorded in an hour, and the sizes. A deck of at least 16 tickets a
+class, a rest of one epoch before use, a drawn ticket at each use and a
+renewal at a moment of its own in the last 30 days keep a purchase from
+being matched to a use; they do not make it impossible when few people use
+the network. Members of one circle hold the same circle keys, so inside a
+circle a member could write a call or tunnel packet in another's name; the
+key tree itself (RFC 9420) is signed by each device.
+
+### Tickets (`crates/bud-core/src/ticket.rs`)
+
+`BuyTickets` pays for up to 64 blinded names of one-time owners. The seven
+board members of the season sign them with BLS12-381 without being able to
+read them; five answers, unblinded and summed, are a ticket of 49 bytes. The
+chain never counts more tickets of a class spent than it sold.
+
+| class | opens | priced on |
+|---|---|---|
+| `s`, `m`, `l`, `xl` | a volume of 64, 512, 4 096 or 262 144 scenes for 90 days | its bytes, three months kept |
+| `carry64m`, `carry4g`, `carry256g` | a meter that pays a relay for so many bytes | its bytes, carried once |
+| `lane` | a lane for 90 days | 4 GiB carried once; doubles with every tenth of the network's lanes that is taken |
+
+There are two prices, a terabyte carried and a terabyte kept for a month.
+Validators vote for the next season's (`bud tickets price`,
+`VoteTicketPrice`).
+
+### Sealed volumes (`crates/bud-core/src/sealed_volume.rs`)
+
+A volume is a sealed BOF-1 object like any other: it is placed, audited and
+served unchanged. Inside is a frame with a table of items, each a file with
+the NFT it was born with, then their bodies as one QR video. Small files share
+a volume; a file for a link has one of its own. `meta_commitment` commits to
+the table, so an NFT that leaves its volume shows twelve hashes and nothing of
+the others. `bud_storageGetObject` gives a volume's `meta_commitment`.
+
+Three transactions of an account exist beside tickets:
+`RegisterSealedVolume` records a volume for a price, `MoveSealedNft` moves an
+NFT of it, and `IssueSealedNft` takes one out onto the chain with its birth
+epoch. An owner of one use does the same with lane messages and no
+account.
+
+### The hour seal (`crates/bud-core/src/lane.rs`, `src/bud/lane/`)
+
+A device lists every piece that leaves it under one root an hour. At the end
+of the hour it says one *word* of 75 bytes: owner, place, key, digest. The key
+is the next of a hash chain, so it proves the word before it and no signature
+is needed. A key leaves the device only when the place before it stands in a
+final block. An *act* (record a volume, move a sealed NFT, give a volume up,
+bind a meter to a relay) needs a word that announced it, final by then.
+
+Up to 65 536 devices share one relay's lane: a device hands over 32 blinded
+bytes and gets back a way to the relay's word, which it checks. An hour in
+which nothing left sends a random root. A device whose relay fails it asks
+another after ten minutes and then speaks on its own lane.
+
+The words stand beside the witnesses of a block and are pruned with them. The
+hours stay: 32 bytes an hour, one tree over all of them, whose root is under
+the state root. So `bud receipt <file> --out <receipt>` proves for ever which
+hour of the network a file existed by. `bud verify-receipt` checks one against
+`--hours-root`; `budlum-light --receipt` takes that root from a finality
+certificate.
+
+An owner of one use writes its volume again by recording a new one and giving
+the old one up; `ReencodeSealed` and `RollbackReencode` are for objects of an
+account.
+
+### Questions and envelopes
+
+`/budlum/bud/relayed/1`: a question is sealed to the X-Wing key of the node
+that answers and carried by another. Both ways are padded to a few lengths.
+One scene with a short answer is free; more is paid from a meter, 64 steps
+long, one key a step. A relay lends one mebibyte before the meter names it in
+a final block and after that carries one step ahead of the keys it holds. What
+may be asked is `METHODS` in `crates/bud-core/src/relayed.rs`; no method in it
+names an account.
+
+An envelope for a device that is off waits thirty days with the five
+validators nearest to a tag of its box and the day. The chain hears nothing of
+it.
+
+A node writes no sealed object's name into its log and no time at which one
+was read. It counts the bytes it served of sealed objects by size class.
+
+### Circles (`crates/bud-circle`)
+
+A circle is a key tree (RFC 9420 with the X-Wing key exchange) and nothing
+else: no server, no administrator, no address. Its journal and its files lie
+in volumes under tags only its members can compute; the chain's first-come
+rule on tags puts them in order. A device taken out has no key of the next
+epoch. A deleted file's volume is written anew without it within seven days
+and the old volume's key is forgotten by every device.
+
+| lost | what brings it back |
+|---|---|
+| one device | another device of the person, which takes the lost one out |
+| every device | the wallet's 24 words, the recovery sheet with its passphrase, or enough guardians' shares: `bud home restore` |
+| the person | the heirs' circle opens the last monthly will after the days of silence the person chose |
+
+Removing a guardian gives the others new shares. The old share still counts
+towards the old root: whoever could gather enough old shares can still use
+them. `bud guardians remove` says so.
+
+### Reporting a file
+
+`bud report <file> --to <validator>` shows one file: its row, its bytes and
+the proof that the volume holds it. The validator's node checks the proof and
+keeps the report beside its mail; it judges nothing. The operator reads the
+reports with `bud validator reports --dir <mail>.reports` and may decline the
+volume with `bud validator decline --object <commitment>` (`DeclineContent`);
+its shares are renewed elsewhere.
+
+### Commands
+
+`bud home start` makes a device a home; the work is done by `bud-home`
+(`crates/bud-home`), which `bud` finds beside itself or in `BUD_HOME_HELPER`.
+It keeps its state in `--home`, `BUD_HOME` or `~/.bud`, sealed under the
+device's key, never sees the account key and signs nothing. The Data Root
+reaches it on standard input for the commands that need it and is not kept.
+
+| command | what it does |
+|---|---|
+| `bud home start --key-file <wallet>`, then `--relay <url>=<address>` or `--own <node>` | Makes this device a home. `restore` brings everything back; `way` changes how it reaches the network. |
+| `bud circle new\|join\|invite\|remove\|leave\|list` | Circles and their devices. An invitation opens for the device that asked and no other. |
+| `bud file put\|get\|list\|flush\|bin\|restore` | Files of a circle; `bin` keeps one 30 days, `bin --for-good` does not. |
+| `bud file grant\|revoke <file> --to <circle>` | Gives a file to another circle. A small file is written into its volume; a large one is shared by its key. |
+| `bud file taker`, `bud tickets buy --hand-over <file>`, `bud file hand-over`, `bud file take-over` | Hands a sealed NFT on. The one who takes writes a name, the owner buys a ticket for that file and writes a sealed letter, the taker's device checks every owner since the birth before it takes the file. |
+| `bud tick` | Everything that is due: send, read, tidy, renew, seal the hour. Run it at least once an hour while files leave the device. |
+| `bud sync <folder>` | A folder and a circle hold the same files. Changed on both sides, both stand. |
+| `bud search <words>` | Names and texts, answered on the device. |
+| `bud import <archives>`, `bud export <out>` | Google Takeout and iCloud archives, or an edit list; the whole circle as a tar archive. |
+| `bud lineage <video>` | Which second came from which second of which file, and the hour each source was sealed. |
+| `bud receipt`, `bud verify-receipt` | See the hour seal above. |
+| `bud report` | See above. |
+| `bud link new\|list\|revoke` | A file for somebody without a wallet: `/c/<tag>#<key>`. The key stays in the browser, which opens the volume itself. `--passphrase-file`, `--days`. Who downloaded the file keeps it. |
+| `bud tickets list\|buy\|price` | Tickets in hand, buying them, a validator's price vote. |
+| `bud guardians`, `bud sheet`, `bud heirs` | Recovery and inheritance. |
+| `bud drive` | The files as a network drive (WebDAV) on this device, and the door for apps. |
+| `bud app give\|invite\|take\|list` | A circle of its own for an app; the pass is shown once. |
+| `bud air send\|receive` | A file from this screen to a camera with no network. Not sealed: who sees the screen sees the file. |
+
+### Edits (`crates/bud-origin`)
+
+An edit is stored as a record over its sources: a timeline (KMR1), light
+(KIK1) and sound (KSC1), all in whole numbers, so every device draws the same
+frames. No frame of a source is stored again. A record is packed with its
+sources when it is handed on. An edit that only cuts and joins is exported by
+copying packets. Lists of other programs (OpenTimelineIO, FCPXML, EDL) become
+records; what a list says and a record cannot is named to the person.
+
+### Calls (`crates/bud-call`)
+
+A call goes device to device or through a relay's `/budlum/call/1`, which
+copies sealed packets. Every voice packet has one length; a video frame shows
+its size in steps of 256 bytes. A recording is the packets that were sent. A
+node with `bud-party` keeps its older party calls (section 6).
+
+### RPC of this section
+
+| method | answers |
+|---|---|
+| `bud_laneSubmit` | takes at most 1 024 lane messages and says what became of each |
+| `bud_laneOwner` | an owner by number or by the name its ticket was written to |
+| `bud_laneReceipt`, `bud_laneHour` | the network half of a receipt; an hour's way to the newest root |
+| `bud_ticketSeason`, `bud_ticketPurchase` | a season's board, keys and prices; a purchase with the board's answers |
+| `bud_sealedMove` | the state an owner gave a sealed NFT on to |
+| `bud_publicDigestPrefix` | public contents whose digest begins with 20 given bits, so a wallet learns that a file is public without naming it |
+| `bud_relayedServers`, `bud_relayed` | who answers sealed questions; passes one on |
+| `bud_mailboxPut` | leaves an envelope |
+| `bud_meterOpen`, `bud_meterPay` | tells a relay of a meter; pays it |
+| `bud_sharedLaneGive`, `bud_sharedLanePlace` | gives a relay an hour's root; the way to its word |
+| `bud_listRelays` | validators that offer a relay |
+
+### Tests that state the above
+
+`tests/end_to_end` runs people's homes, relays and validators in one process:
+a day of a thousand devices without a transaction
+(`a_thousand_devices_live_a_day_without_a_transaction`), a month of two people
+whose names, digests and words are then looked for in the chain's state, its
+blocks and every line a node could log
+(`a_private_month_leaves_only_volumes_on_chain`), a printed receipt read by
+cameras, and the hours of an edit's clips. The archives of
+`tests/archives.rs` are read from `BUD_ARCHIVES` and `BUD_MESSENGER`; without
+them the tests make contents of their own and print `SIMULATION`.
+`benches/lane.rs` times the checks of words, acts, tickets and claims.

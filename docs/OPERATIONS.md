@@ -105,6 +105,30 @@ loopback listeners the node, the faucet and the indexer bind. The operator
 listener and the metrics listener are never proxied. `src/tests/caddy_edges_match_the_services.rs`
 holds the ports on both sides to each other.
 
+### What a validator keeps for people
+
+A validator answers sealed questions, keeps envelopes for devices that are
+off and takes reports (`docs/BUD.md`, section 7). Its files stand beside the
+board key, all under that file's name with another ending. None of it is
+part of the chain; only the board key cannot be made again.
+
+| ending | holds | when it is lost |
+|---|---|---|
+| `.board` | 32 random bytes: the node's ticket and release keys | the node leaves the boards it sits on without answering; back it up like a key |
+| `.mail` | envelopes, one directory a day, for thirty days | the other four keepers of each envelope have it |
+| `.reports` | files people reported, each proved to lie in its volume | the reports are gone; a person can send one again |
+| `.lane`, `.carry` | a relay's lane and the meters that owe it | what the meters still owed is not paid |
+
+The reports hold what a stranger sent, opened. Read them with
+`bud validator reports --dir <board key name>.reports`; `--open <name> --out
+<file>` writes the file, `--drop <name>` removes a report. Nothing is
+declined by itself: `bud validator decline --key-file <key> --object
+<commitment>` refuses the volume, and the shares this validator holds of it
+move to others without a penalty.
+
+A node becomes a relay for people with `[p2p] relay_offer_kbps`, the setting
+that also offers it for calls. It buys its lane with the validator's account.
+
 ### RPC transport security
 
 The public RPC listener can terminate TLS itself: set `rpc.tls_cert_file` and

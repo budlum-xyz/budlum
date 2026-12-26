@@ -257,6 +257,13 @@ Send an `Unstake` transaction. The stake enters the unbonding queue and is
 released after the unbonding period. Stake in the queue stays slashable: a
 fault proven during unbonding cuts the queue entry by the same ratio.
 
+### Refusing one object
+
+`bud validator reports` shows what people reported to this node and
+`bud validator decline` refuses to hold a reported volume
+(`docs/OPERATIONS.md`, "What a validator keeps for people"). A decline costs
+no stake; the chain limits how many one validator holds at a time.
+
 ## 9. Faults
 
 | Fault | Evidence | Result |

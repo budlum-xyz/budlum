@@ -136,7 +136,7 @@ enum Command {
         #[command(flatten)]
         within: In,
     },
-    /// Write a circle as an ordinary archive (`.zip`).
+    /// Write a circle as an ordinary archive (`.tar`).
     Export {
         /// The new archive.
         out: PathBuf,
