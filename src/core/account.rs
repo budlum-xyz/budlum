@@ -4398,6 +4398,20 @@ impl AccountState {
         (stake, bond)
     }
 
+    /// Lower the lane A weight of every open ballot of `voter` to what its
+    /// seat carries now, zero once it holds none. The governance total counts
+    /// the same seats, so a ballot that kept more would weigh against a total
+    /// its stake has left. The address stays among the voters.
+    pub(crate) fn trim_ballots_to_seat(&mut self, voter: &Address) {
+        let (seat, _) = self.governance_weights_of(voter);
+        for proposal in &mut self.governance.proposals {
+            if proposal.status == crate::core::governance::ProposalStatus::Active {
+                let cast = proposal.vote_weight_of(voter);
+                proposal.reduce_vote_weight(voter, cast.saturating_sub(seat));
+            }
+        }
+    }
+
     /// The live eligible stake of `proposer` and of everyone with a governance
     /// proposal open, which is what decides who keeps a proposal slot
     /// ([`crate::core::governance::GovernanceState::open_proposal`]).

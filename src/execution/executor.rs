@@ -333,20 +333,7 @@ impl Executor {
             }
         }
 
-        let live_eligible_stake = state
-            .get_validator(validator)
-            .filter(|v| v.is_eligible(state.epoch_index))
-            .map_or(0, |v| v.stake);
-        for proposal in &mut state.governance.proposals {
-            if proposal.status == crate::core::governance::ProposalStatus::Active {
-                let snapshot = proposal.vote_weight_of(validator);
-                proposal.reduce_vote_weight(
-                    validator,
-                    snapshot.saturating_sub(snapshot.min(live_eligible_stake)),
-                );
-            }
-        }
-
+        state.trim_ballots_to_seat(validator);
         state.sync_validator_registration_with_floor(validator, floor);
         floor
     }
@@ -751,6 +738,10 @@ impl Executor {
                     }
                 }
                 state.sync_validator_registration_with_floor(&tx.from, min_stake);
+                // A top-up that stays below a floor raised since the seat was
+                // taken ends the seat: its stake leaves the governance total,
+                // and so do the ballots it cast.
+                state.trim_ballots_to_seat(&tx.from);
             }
             TransactionType::Delegate { validator } => {
                 if tx.amount == 0 || tx.to != Address::zero() || !tx.data.is_empty() {
@@ -8480,6 +8471,51 @@ mod tests {
         assert!(state.bud.nft_binding(&bud_nft_id).is_none());
         assert!(state.bud.object(&key).is_none());
         assert!(state.bud.is_tombstoned(&key));
+    }
+
+    /// A voted floor rises above a seated validator that has a ballot on an
+    /// open proposal. Its next top-up, still below the floor, ends the seat;
+    /// the ballot must not outlive the stake it was weighed by.
+    #[test]
+    fn a_top_up_that_ends_a_seat_takes_its_ballots_along() {
+        let mut state = AccountState::new();
+        let network = crate::core::chain_config::Network::Testnet;
+        let chain_id = network.chain_id().value();
+        let floor = network.min_stake();
+        let val = Address::from([0x79u8; 32]);
+        state.add_balance(&val, 1_000);
+        state.add_validator_with_floor(val, floor, floor);
+        assert_eq!(state.governance_weights_of(&val).0, floor);
+
+        let mut proposal = crate::core::governance::Proposal::new(
+            0,
+            val,
+            crate::core::governance::ProposalType::ChangeBaseFee(1),
+            0,
+            10,
+        );
+        proposal.cast_vote(val, floor, 0, true, 0).unwrap();
+        state.governance.proposals.push(proposal);
+
+        let mut params = *state.registry.params();
+        params.min_stake = floor + 100;
+        state.registry.set_params(params);
+        let top_up = Transaction::new_with_chain_id(
+            val,
+            Address::zero(),
+            1,
+            10,
+            0,
+            Vec::new(),
+            chain_id,
+            TransactionType::Stake,
+        );
+        Executor::apply_transaction_checked(&mut state, &top_up).unwrap();
+
+        assert_eq!(state.governance_weights_of(&val), (0, 0));
+        let open = &state.governance.proposals[0];
+        assert_eq!((open.vote_weight_of(&val), open.votes_for), (0, 0));
+        assert!(open.voters.contains_key(&val), "it cannot vote twice");
     }
 
     #[test]
