@@ -95,8 +95,8 @@ fn work_standby(who: &Address, seed: u8, era_start: u64) -> LaneKey {
 
 struct Person {
     who: Address,
-    bls_key: Vec<u8>,
-    bls_pop: Vec<u8>,
+    /// The BLS keys it votes with in turn, each with its proof of possession.
+    bls: Vec<(Vec<u8>, Vec<u8>)>,
     /// How many lane A signers it has made: each is a new seed.
     signers: u8,
 }
@@ -109,6 +109,10 @@ struct History {
     /// Every key a lane seated: whose, on which lane, and the last epoch it
     /// was the member's there.
     seated: BTreeMap<(Address, bool, LaneKey), u64>,
+    /// Every BLS key an active validator could vote with, and until when.
+    voted: BTreeMap<(Address, Vec<u8>), u64>,
+    /// How often a key it could vote with was no longer the row's.
+    rekeyed: u32,
     taken: BTreeMap<String, u32>,
     /// The proposals two thirds of both lanes carried.
     passed: std::collections::BTreeSet<u64>,
@@ -151,12 +155,14 @@ impl History {
             .map(|n| {
                 let who = address(n);
                 state.add_balance(&who, FUNDS);
-                let keys = crate::crypto::primitives::ValidatorKeys::generate().expect("keys");
-                let bls = keys.bls_key.as_ref().expect("a BLS key");
+                let bls = (0..3).map(|_| {
+                    let bls = crate::crypto::primitives::BlsKeypair::generate().expect("a key");
+                    let pop = bls.generate_pop(DEFAULT_CHAIN_ID, &who);
+                    (bls.public_key.clone(), pop)
+                });
                 Person {
                     who,
-                    bls_key: bls.public_key.clone(),
-                    bls_pop: bls.generate_pop(DEFAULT_CHAIN_ID, &who),
+                    bls: bls.collect(),
                     signers: 0,
                 }
             })
@@ -172,6 +178,8 @@ impl History {
             people,
             height: 1,
             seated: BTreeMap::new(),
+            voted: BTreeMap::new(),
+            rekeyed: 0,
             taken: BTreeMap::new(),
             passed: std::collections::BTreeSet::new(),
         }
@@ -235,10 +243,11 @@ impl History {
 
     fn registration(&self, n: u64, lane_key: &LaneKey) -> ConsensusKeyRegistration {
         let person = &self.people[n as usize];
+        let (bls_key, bls_pop) = &person.bls[(self.height / 40 % 3) as usize];
         ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
-            bls_public_key: person.bls_key.clone(),
-            pop_signature: person.bls_pop.clone(),
+            bls_public_key: bls_key.clone(),
+            pop_signature: bls_pop.clone(),
             lane_key: lane_key.to_bytes(),
             hcle_commitment: [7; 32],
             hcle_length: 1_024,
@@ -408,8 +417,8 @@ impl History {
                     owner: who,
                     class,
                     operator_key: vec![n as u8 + 1; 64],
-                    bls_key: person.bls_key.clone(),
-                    bls_pop: person.bls_pop.clone(),
+                    bls_key: person.bls[0].0.clone(),
+                    bls_pop: person.bls[0].1.clone(),
                     seat,
                     custody_quota_bytes: 1 << 30,
                     relay_offer: None,
@@ -501,6 +510,10 @@ impl History {
                     .map(|p| p.id),
             );
         }
+        for (who, row) in self.state.validators.iter().filter(|(_, v)| v.active) {
+            let key = (*who, row.bls_public_key.clone());
+            self.voted.insert(key, self.state.epoch_index);
+        }
         let ldf = &self.state.settlement.ldf;
         for (set, is_lane_a) in [(&ldf.lane_a, true), (&ldf.committee, false)] {
             for member in set.members.values() {
@@ -552,6 +565,16 @@ impl History {
                 on_record.contains(key),
                 "step {step}: {who} was seated on {lane:?} with a key the record lost: {key:?}, \
                  last in epoch {last} of {epoch}, not in {on_record:?}"
+            );
+        }
+        self.voted.retain(|_, last| *last + window > epoch);
+        for ((who, key), last) in &self.voted {
+            let past = state.settlement.ldf.past_bls_keys.get(&who.0);
+            let is_current = state.validators[who].bls_public_key == *key;
+            self.rekeyed += u32::from(!is_current);
+            assert!(
+                is_current || past.is_some_and(|kept| kept.iter().any(|past| past.key == *key)),
+                "step {step}: {who} voted in epoch {last} with a key the record lost"
             );
         }
         for record in state.validator_directory.iter() {
@@ -630,6 +653,7 @@ fn a_random_history_of_seats_and_lane_keys_keeps_the_money_and_the_evidence() {
             history.check(step);
         }
         *taken.entry("Passed".into()).or_default() += history.passed.len() as u32;
+        *taken.entry("Rekeyed".into()).or_default() += history.rekeyed;
         for (name, count) in history.taken {
             *taken.entry(name).or_default() += count;
         }
@@ -652,6 +676,7 @@ fn a_random_history_of_seats_and_lane_keys_keeps_the_money_and_the_evidence() {
         "Squat",
         "Propose",
         "Vote",
+        "Rekeyed",
     ] {
         assert!(taken.get(name).is_some_and(|n| *n > 5), "{name}: {taken:?}");
     }
