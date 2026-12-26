@@ -71,3 +71,12 @@ expect_used = "deny"
 [profile.release]
 overflow-checks = true
 panic = "abort"
+
+# The erasure code is minutes in a build without it.
+[profile.test]
+opt-level = 2
+
+# Its own checks are quadratic in the symbols.
+[profile.test.package.raptorq]
+opt-level = 3
+debug-assertions = false
