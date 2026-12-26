@@ -2280,9 +2280,10 @@ async fn async_main() {
     // The gateway's spool: sessions above the free allowance wait on disk
     // beside the database and are coded one after the other.
     let gateway = budlum_core::bud::gateway_spool::GatewaySettings::DEFAULT;
+    let beside_db = |kind: &str| std::path::Path::new(&config.db_path).with_extension(kind);
     chain
         .bud_set_gateway(budlum_core::bud::gateway_spool::GatewaySettings {
-            spool_dir: Some(std::path::Path::new(&config.db_path).with_extension("spool")),
+            spool_dir: Some(beside_db("spool")),
             spool_max_bytes: config
                 .gateway_spool_max_bytes
                 .unwrap_or(gateway.spool_max_bytes),
@@ -2306,11 +2307,22 @@ async fn async_main() {
         config.gateway_password_file.as_deref(),
     ) {
         Ok(Some(key)) => {
+            let (send, more) = tokio::sync::mpsc::channel(16);
+            if config.gateway_deepen == Some(true) {
+                tokio::spawn(budlum_core::network::film_duty::deepen(
+                    chain.clone(),
+                    client.clone(),
+                    key.address(),
+                    (beside_db("deepen"), beside_db("spool")),
+                    send,
+                ));
+            }
             tokio::spawn(budlum_core::network::volume_duty::run(
                 chain.clone(),
                 client.clone(),
                 key,
                 network_params.slot_ms,
+                more,
             ));
         }
         Ok(None) => {}
@@ -2340,6 +2352,7 @@ async fn async_main() {
                 key,
                 metrics.clone(),
                 network_params.slot_ms,
+                beside_db("films"),
             ));
         }
     }

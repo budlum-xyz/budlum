@@ -125,6 +125,17 @@ const BUD_GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "reencode",
+        &[
+            "committee_size",
+            "committee_quorum",
+            "committee_domains",
+            "bond_x",
+            "challenge_epochs",
+            "probation_epochs",
+        ],
+    ),
+    (
         "party",
         &["max_parties", "max_records_per_account", "pending_secs"],
     ),
@@ -146,6 +157,12 @@ const BUD_POSITIVE: &[&str] = &[
     "read_budget_x",
     "read_budget_min",
     "chain_max_differences",
+    "committee_size",
+    "committee_quorum",
+    "committee_domains",
+    "bond_x",
+    "challenge_epochs",
+    "probation_epochs",
     "max_parties",
 ];
 

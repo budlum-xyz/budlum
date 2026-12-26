@@ -4114,6 +4114,9 @@ impl AccountState {
                 account.balance = account.balance.saturating_sub(atoms);
             }
         }
+        // Bonds of re-encodings that ended: back to who locked them, or
+        // burned.
+        self.pay_bonds();
         // A handover drawn at this boundary burned the former owner's NFT:
         // it leaves the NFT registry in the same step.
         for (nft, holder) in self.bud.take_nft_burns() {
@@ -4131,6 +4134,26 @@ impl AccountState {
             bud.object(object)
                 .is_some_and(super::super::bud::registry::ObjectEntry::custody_stands)
         });
+    }
+
+    /// Pay out of the bonds' account what the registry let go. A bond of a
+    /// proven fault leaves the supply.
+    pub(crate) fn pay_bonds(&mut self) {
+        let escrow = Address::from(crate::bud::registry::reencode_account());
+        for bond in self.bud.take_bonds() {
+            let atoms = bond.atoms.min(self.get_balance(&escrow));
+            if atoms == 0 {
+                continue;
+            }
+            let paid = match bond.to {
+                Some(to) => self.try_add_balance(&Address::from(to), atoms).is_ok(),
+                None => true,
+            };
+            if paid {
+                let account = self.get_or_create(&escrow);
+                account.balance = account.balance.saturating_sub(atoms);
+            }
+        }
     }
 
     /// Pay what the epoch step settled out of the custody endowment

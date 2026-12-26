@@ -11240,6 +11240,12 @@ pub struct DutyView {
         crate::bud::duty::RepairJob,
         Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>,
     )>,
+    /// Re-encodings this node was drawn to open and has not voted on: the
+    /// object that stands and the shorter one.
+    pub votes_due: Vec<(
+        crate::bud::registry::ObjectKey,
+        crate::bud::registry::ObjectKey,
+    )>,
 }
 
 impl DutyView {
@@ -11312,6 +11318,7 @@ impl Blockchain {
             plan,
             batches: at.batches,
             repairs,
+            votes_due: self.state.bud.reencode_votes_due(&holder),
         }
     }
 

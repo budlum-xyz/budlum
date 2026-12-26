@@ -95,6 +95,15 @@ pub enum DutyTask {
         /// The renewal to fill.
         renewal: Renewal,
     },
+    /// Say what this node found when it opened a proposed re-encoding.
+    Vote {
+        /// The object that stands.
+        old: ObjectKey,
+        /// The shorter one it opened.
+        new: ObjectKey,
+        /// Whether the content came back.
+        accept: bool,
+    },
 }
 
 impl DutyTask {
@@ -124,6 +133,11 @@ impl DutyTask {
                 epoch: *epoch,
                 except: except.clone(),
             }),
+            Self::Vote { old, new, accept } => Some(BudTx::VoteReencode {
+                old: *old,
+                new: *new,
+                accept: *accept,
+            }),
             Self::Repair { .. } => None,
         }
     }
@@ -138,7 +152,7 @@ impl DutyTask {
             Self::Prove(proofs) => (0, count(proofs.len())),
             Self::Answer(answers) => (0, count(answers.len())),
             Self::Reclaim { proofs, .. } | Self::Return(proofs) => (0, count(proofs.len())),
-            Self::Repair { .. } => (0, 0),
+            Self::Repair { .. } | Self::Vote { .. } => (0, 0),
         };
         self.transaction().map(|tx| super::DutySend {
             tx,

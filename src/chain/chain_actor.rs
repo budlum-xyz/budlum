@@ -66,8 +66,25 @@ pub type Deliveries = (
     Vec<crate::bud::gateway_spool::SegmentJob>,
 );
 
+/// A look into the B.U.D. registry that answers its asker itself.
+pub struct BudReader(Box<dyn FnOnce(&crate::bud::registry::BudRegistry) + Send>);
+
+impl std::fmt::Debug for BudReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BudReader")
+    }
+}
+
 #[derive(Debug)]
 pub enum ChainCommand {
+    /// Read the B.U.D. registry on the actor's turn. Node-local workers ask
+    /// with it; the closure sends its own answer.
+    BudRead(BudReader),
+    /// Take a coded object of this node into the delivery queue.
+    BudKeepObject {
+        object: Box<crate::bud::gateway_spool::StoredObject>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     GetHeight(oneshot::Sender<u64>),
     GetFinalizedHeight(oneshot::Sender<u64>),
     GetBlock(u64, oneshot::Sender<Option<Block>>),
@@ -1425,6 +1442,46 @@ impl ChainHandle {
             .await
             .ok()?;
         rx.await.ok().flatten()
+    }
+
+    /// What `read` finds in the B.U.D. registry. It runs on the actor's
+    /// turn, so it only looks things up. `None` when the actor is gone.
+    pub async fn bud_read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&crate::bud::registry::BudRegistry) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudRead(BudReader(Box::new(
+                move |registry| {
+                    let _ = reply.send(read(registry));
+                },
+            ))))
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
+    /// Deliver `object`, whose bytes wait in this node's spool, once its
+    /// registration is on chain.
+    ///
+    /// # Errors
+    ///
+    /// The queue's refusal, or an actor that is gone.
+    pub async fn bud_keep_object(
+        &self,
+        object: crate::bud::gateway_spool::StoredObject,
+    ) -> Result<(), String> {
+        let gone = || String::from("B.U.D. chain actor is unavailable");
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ChainCommand::BudKeepObject {
+                object: Box::new(object),
+                reply,
+            })
+            .await
+            .map_err(|_| gone())?;
+        rx.await.map_err(|_| gone())?
     }
 
     /// Answer one `bud_storage*` request through the node's B.U.D. RPC
@@ -3429,6 +3486,13 @@ impl ChainActor {
                 }
                 ChainCommand::GetQuantumView(tx) => {
                     let _ = tx.send(self.blockchain.quantum_view());
+                }
+                ChainCommand::BudRead(BudReader(read)) => read(&self.blockchain.state.bud),
+                ChainCommand::BudKeepObject { object, reply } => {
+                    let now_sec = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let _ = reply.send(self.bud_rpc.keep_object(*object, now_sec));
                 }
                 ChainCommand::GetBudObjectRecord(key, tx) => {
                     // A shared borrow: the lookup cannot write the registry.

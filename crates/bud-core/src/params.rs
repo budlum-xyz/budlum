@@ -254,6 +254,47 @@ impl RefParams {
     }
 }
 
+/// How a public object is replaced by a shorter one of the same content.
+///
+/// Convenience: read as `BudParams::reencode` by `src/bud/registry/reencode.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReencodeParams {
+    /// Where the saved fee goes, in ppm: the object's lifetime, the
+    /// proposer, the Network Security Pool.
+    pub split_ppm: [u32; 3],
+    /// Members that open the new object.
+    pub committee_size: u32,
+    /// Votes that decide.
+    pub committee_quorum: u32,
+    /// Consensus domains the members come from, at least.
+    pub committee_domains: u32,
+    /// The bond, in times the new object's storage fee.
+    pub bond_x: u32,
+    /// Epochs a committee has to vote.
+    pub challenge_epochs: u64,
+    /// Epochs the old object stays after the new one is accepted.
+    pub probation_epochs: u64,
+}
+
+impl ReencodeParams {
+    /// The public testnet's numbers.
+    pub const TESTNET: Self = Self {
+        split_ppm: [500_000, 400_000, 100_000],
+        committee_size: 8,
+        committee_quorum: 6,
+        committee_domains: 3,
+        bond_x: 2,
+        challenge_epochs: 576,
+        probation_epochs: 4_032,
+    };
+}
+
+impl Default for ReencodeParams {
+    fn default() -> Self {
+        Self::TESTNET
+    }
+}
+
 impl Default for RefParams {
     fn default() -> Self {
         Self::TESTNET
@@ -376,6 +417,9 @@ pub struct BudParams {
     /// What a QR video may lean on.
     #[serde(default)]
     pub refs: RefParams,
+    /// How a public object is replaced by a shorter one.
+    #[serde(default)]
+    pub reencode: ReencodeParams,
     /// Party-held record rules.
     #[serde(default)]
     pub party: PartyParams,
@@ -455,6 +499,13 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.refs.read_budget_x",
     "bud.refs.read_budget_min",
     "bud.refs.chain_max_differences",
+    "bud.reencode.split_ppm",
+    "bud.reencode.committee_size",
+    "bud.reencode.committee_quorum",
+    "bud.reencode.committee_domains",
+    "bud.reencode.bond_x",
+    "bud.reencode.challenge_epochs",
+    "bud.reencode.probation_epochs",
     "bud.party.max_parties",
     "bud.party.max_records_per_account",
     "bud.party.pending_secs",
@@ -514,6 +565,7 @@ impl BudParams {
         retention: RetentionParams::TESTNET,
         reference: ReferenceParams::TESTNET,
         refs: RefParams::TESTNET,
+        reencode: ReencodeParams::TESTNET,
         party: PartyParams::TESTNET,
         activation: Activation {
             custody_rule_2: None,
@@ -749,6 +801,22 @@ impl BudParams {
         {
             return Err("bud.refs: a number is out of range".into());
         }
+        let r = &self.reencode;
+        if r.split_ppm.iter().map(|p| u64::from(*p)).sum::<u64>() != 1_000_000 {
+            return Err("bud.reencode.split_ppm adds up to 1000000".into());
+        }
+        if r.committee_size == 0
+            || r.committee_size > 64
+            || r.committee_quorum > r.committee_size
+            || r.committee_quorum <= r.committee_size / 2
+            || r.committee_domains == 0
+            || r.committee_domains > r.committee_size
+            || !(1..=1_000).contains(&r.bond_x)
+            || r.challenge_epochs < 2
+            || r.probation_epochs == 0
+        {
+            return Err("bud.reencode: a number is out of range".into());
+        }
         let y = &self.party;
         if y.max_parties < 2 || y.max_records_per_account == 0 || y.pending_secs == 0 {
             return Err("bud.party: two parties, one record and a positive wait at least".into());
@@ -886,6 +954,21 @@ impl BudParams {
             "bud.refs.chain_max_differences" => {
                 next.refs.chain_max_differences = small(value)?;
             }
+            "bud.reencode.split_ppm" => {
+                let read = value
+                    .split(',')
+                    .map(|v| small(v.trim()))
+                    .collect::<Result<Vec<u32>, String>>()?;
+                next.reencode.split_ppm = read
+                    .try_into()
+                    .map_err(|_| format!("invalid {key}: three values, comma separated"))?;
+            }
+            "bud.reencode.committee_size" => next.reencode.committee_size = small(value)?,
+            "bud.reencode.committee_quorum" => next.reencode.committee_quorum = small(value)?,
+            "bud.reencode.committee_domains" => next.reencode.committee_domains = small(value)?,
+            "bud.reencode.bond_x" => next.reencode.bond_x = small(value)?,
+            "bud.reencode.challenge_epochs" => next.reencode.challenge_epochs = int(value)?,
+            "bud.reencode.probation_epochs" => next.reencode.probation_epochs = int(value)?,
             "bud.party.max_parties" => next.party.max_parties = small(value)?,
             "bud.party.max_records_per_account" => {
                 next.party.max_records_per_account = small(value)?;
@@ -955,6 +1038,12 @@ mod tests {
                 let moved = serde_json::to_value(next).unwrap();
                 assert_eq!(moved[group][field].as_u64(), Some(7), "{key}");
                 assert!(next.with_update(key, "8").is_err(), "{key} moved twice");
+                continue;
+            }
+            if *key == "bud.reencode.split_ppm" {
+                let next = base.with_update(key, "600000,300000,100000").unwrap();
+                assert_eq!(next.reencode.split_ppm, [600_000, 300_000, 100_000]);
+                assert!(base.with_update(key, "600000,300000,200000").is_err());
                 continue;
             }
             if *key == "bud.placement.class_fault_ppm" {

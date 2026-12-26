@@ -312,6 +312,30 @@ impl BudRpcService {
         self.uploads.next_job(registry.params(), epoch)
     }
 
+    /// Take an object this node coded on its own into the delivery queue.
+    ///
+    /// # Errors
+    ///
+    /// The node has no spool, the object's file is not whole in it, or the
+    /// queue does not take it.
+    pub fn keep_object(
+        &mut self,
+        object: super::gateway_spool::StoredObject,
+        now_sec: u64,
+    ) -> Result<(), String> {
+        let settings = self.uploads.settings();
+        let dir = settings
+            .spool_dir
+            .as_deref()
+            .ok_or("this node has no spool")?;
+        if !object.is_whole(dir) {
+            return Err("the object's file is not in the spool".into());
+        }
+        self.delivery
+            .enqueue_stored(object, None, now_sec)
+            .map_err(|e| format!("{e:?}"))
+    }
+
     /// The pushes due now from the delivery queue
     /// ([`DeliveryQueue::due`]), and the stored segments to code and send
     /// ([`DeliveryQueue::due_segments`]).

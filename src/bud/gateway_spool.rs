@@ -186,6 +186,34 @@ impl StoredObject {
         })
     }
 
+    /// Keep an object coded in passes in a new file of `dir`: its record and
+    /// its bytes.
+    ///
+    /// # Errors
+    ///
+    /// The coder's error, or the file system's.
+    pub fn of_stream(dir: &Path, upload: StreamUpload<'_>) -> Result<Self, String> {
+        let (record, roots) = upload.record().map_err(|e| format!("{e:?}"))?;
+        let digests = upload.segment_digests();
+        let file = fresh_name("object");
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let (head, spooled, len) = upload
+            .into_stored(&dir.join(&file))
+            .map_err(|e| e.to_string())?;
+        if !spooled {
+            return Err("the object left no file of its own".into());
+        }
+        Ok(Self {
+            record,
+            roots,
+            digests,
+            head,
+            file,
+            offset: 0,
+            len,
+        })
+    }
+
     /// Segments of the object.
     #[must_use]
     pub const fn segments(&self) -> usize {
@@ -199,7 +227,7 @@ impl StoredObject {
     }
 
     /// Whether the file still holds the object's bytes.
-    fn is_whole(&self, dir: &Path) -> bool {
+    pub(super) fn is_whole(&self, dir: &Path) -> bool {
         let end = self.offset.checked_add(self.len);
         let object_len = (self.head.len() as u64).checked_add(self.len);
         is_plain_name(&self.file)

@@ -432,6 +432,18 @@ pub(super) enum StorageAction {
         #[command(flatten)]
         lifetime: LifetimeArgs,
     },
+    /// Say that the shorter encoding accepted for an object does not open: a
+    /// second committee looks. Locks half the proposer's bond, which is lost
+    /// when the committee finds nothing wrong.
+    ChallengeReencode {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment of the object that stands.
+        target: String,
+        /// The most to lock, in atoms.
+        #[arg(long)]
+        max_deposit: u64,
+    },
     /// Delete an object and drop it from the catalog.
     Delete {
         #[command(flatten)]
@@ -989,6 +1001,25 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                 (None, None) => return Err("name a file or --bytes N".into()),
             };
             price(rpc_url, len, *sealed, lifetime.resolve(unix_now())?)
+        }
+        StorageAction::ChallengeReencode {
+            signer,
+            target,
+            max_deposit,
+        } => {
+            let mut s = Session::open(rpc_url, signer, 600)?;
+            let (cat, _) = s.load_catalog()?;
+            let old = resolve(&cat.view(), target)?.object;
+            let hash = s.send_bud(BudTx::ChallengeReencode {
+                old,
+                max_deposit: *max_deposit,
+            })?;
+            s.wait_included(&[hash])?;
+            println!(
+                "challenged the shorter encoding of {}; `status` shows the vote",
+                hex::encode(old)
+            );
+            Ok(())
         }
         StorageAction::Renew {
             signer,
@@ -3494,6 +3525,7 @@ fn status(s: &Session, t: &Target) -> Result<(), String> {
         "repairs_due": answer.get("repairs_due"),
         "owner": answer.get("owner"),
         "handover": handover_line(&answer),
+        "reencoding": answer.get("reencoding"),
         "placement": placement,
     });
     println!(

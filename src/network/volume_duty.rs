@@ -54,8 +54,15 @@ const fn may_send(sent: Option<(u64, u64)>, nonce: u64, height: u64) -> bool {
     }
 }
 
-/// Run the volume loop for ever, one round every `slot_ms`.
-pub async fn run(chain: ChainHandle, client: NodeClient, key: SigningKey, slot_ms: u64) {
+/// Run the volume loop for ever, one round every `slot_ms`. `more` are the
+/// transactions other workers of the gateway want sent under its key.
+pub async fn run(
+    chain: ChainHandle,
+    client: NodeClient,
+    key: SigningKey,
+    slot_ms: u64,
+    mut more: tokio::sync::mpsc::Receiver<crate::bud::tx::BudTx>,
+) {
     let gateway = key.address();
     tracing::info!("volume gateway active for {gateway}");
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(slot_ms.max(250)));
@@ -90,7 +97,7 @@ pub async fn run(chain: ChainHandle, client: NodeClient, key: SigningKey, slot_m
         if let Some(next) = round.work.job {
             job = Some(tokio::task::spawn_blocking(move || next.run()));
         }
-        waiting = waiting.or(round.work.send);
+        waiting = waiting.or(round.work.send).or_else(|| more.try_recv().ok());
         if !may_send(sent, round.nonce, round.height) {
             continue;
         }

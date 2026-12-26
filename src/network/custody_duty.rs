@@ -16,9 +16,9 @@
 //! disk, and the worker does not start.
 
 use crate::bud::duty::{
-    rebuild_renewal, DutyStep, DutyWorker, GroupJob, GroupRebuild, MemberSource, RebuiltSegment,
-    RepairJob,
+    rebuild_renewal, DutyStep, DutyWorker, GroupRebuild, MemberSource, RebuiltSegment, RepairJob,
 };
+use crate::bud::pipeline::ObjectRecord;
 use crate::bud::registry::ObjectKey;
 use crate::bud::repair::{RepairError, REPAIR_HANDOVER_BLOCKS};
 use crate::bud::symbol_protocol::{
@@ -31,6 +31,7 @@ use crate::core::metrics::Metrics;
 use crate::core::transaction::Transaction;
 use crate::crypto::primitives::KeyPair;
 use crate::network::bud_protocol::{ed25519_key_to_peer_id, BudCustodyRequest, BudSymbolsRequest};
+use crate::network::film_duty::Judge;
 use crate::network::node::NodeClient;
 use crate::network::protocol::NetworkMessage;
 use crate::wallet::SigningKey;
@@ -310,17 +311,16 @@ async fn push_share(
     Ok(pushed)
 }
 
-/// The symbols of `member` of `group`, from its holders and from this
+/// The symbols of a segment of `object`, from its holders and from this
 /// node's own store; the first one alone when `one` is set.
-async fn gather_member(
+pub(super) async fn gather_member(
     chain: &ChainHandle,
     client: &NodeClient,
     node: &[u8; 32],
-    group: &GroupJob,
+    (object, record): &(ObjectKey, ObjectRecord),
     member: &MemberSource,
     one: bool,
 ) -> Vec<VerifiedSymbolItem> {
-    let (object, record) = group.object_of(member);
     let roots = crate::bud::registry::ObjectRoots::of_record(record);
     let enough = |items: &[VerifiedSymbolItem]| {
         if one {
@@ -396,7 +396,8 @@ async fn rebuild_group(
         if rebuild.is_enough() {
             break;
         }
-        let items = gather_member(chain, client, node, &group, member, false).await;
+        let items =
+            gather_member(chain, client, node, group.object_of(member), member, false).await;
         if items.is_empty() {
             continue;
         }
@@ -409,7 +410,8 @@ async fn rebuild_group(
         .map_err(|_| lost())?;
     }
     if let Some(witness) = &group.witness {
-        let items = gather_member(chain, client, node, &group, witness, true).await;
+        let items =
+            gather_member(chain, client, node, group.object_of(witness), witness, true).await;
         rebuild.take_witness(&items);
     }
     let job = job.clone();
@@ -491,15 +493,18 @@ fn note_repair(
 }
 
 /// Run the duty loop for ever: one step per new block, checked every
-/// `slot_ms`.
+/// `slot_ms`. Re-encodings it was drawn to open are played in the
+/// directory `films`.
 pub async fn run(
     chain: ChainHandle,
     client: NodeClient,
     key: Box<DutySigner>,
     metrics: Arc<Metrics>,
     slot_ms: u64,
+    films: std::path::PathBuf,
 ) {
     let node = key.address();
+    let mut judge = Judge::new(films);
     let mut worker = DutyWorker::new();
     let mut repairs = RepairLog::default();
     let mut group_repair: Option<tokio::task::JoinHandle<_>> = None;
@@ -553,6 +558,15 @@ pub async fn run(
                 grouped,
             )));
         }
+        let votes = judge
+            .votes(
+                (&chain, &client),
+                *node.as_bytes(),
+                &view.votes_due,
+                view.height,
+            )
+            .await;
+        view.plan.tasks.splice(0..0, votes);
         let step = worker.step(view.height, view.nonce, &view.plan, view.batches);
         let DutyStep::Send { txs, nonce } = step else {
             continue;

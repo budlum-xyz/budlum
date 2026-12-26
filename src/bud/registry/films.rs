@@ -82,7 +82,11 @@ impl BudRegistry {
     /// The bytes a reader with nothing fetches of what `sources` are and
     /// lean on, each object once. Refused above `budget`: the walk ends
     /// there, so its work is bounded by the budget and the rows' length.
-    fn cold_bytes(&self, sources: &[ObjectKey], budget: u64) -> Result<u64, RegistryError> {
+    pub(super) fn cold_bytes(
+        &self,
+        sources: &[ObjectKey],
+        budget: u64,
+    ) -> Result<u64, RegistryError> {
         let most = usize::try_from(
             u64::from(self.params.refs.max_refs)
                 * u64::from(self.params.refs.chain_max_differences),

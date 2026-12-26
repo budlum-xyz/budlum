@@ -14,11 +14,11 @@ const OWNER: [u8; 32] = [1; 32];
 const OTHER: [u8; 32] = [2; 32];
 const LIFE: u64 = 500;
 
-fn plan() -> SpacePlan {
+pub(super) fn plan() -> SpacePlan {
     SpacePlan::of(&Profile::P0, &BudParams::NEW_CHAIN, 0, Durability::Kale).unwrap()
 }
 
-fn registry() -> BudRegistry {
+pub(super) fn registry() -> BudRegistry {
     let mut r = BudRegistry::with_full_custodians(40);
     r.set_params(BudParams::NEW_CHAIN);
     r
@@ -37,13 +37,13 @@ fn content(seed: u32) -> Vec<u8> {
 }
 
 /// A plain public object.
-fn plain(content: &[u8]) -> PreparedUpload {
+pub(super) fn plain(content: &[u8]) -> PreparedUpload {
     prepare_public_upload(content, &Profile::P0, &BudLimits::TESTNET, plan()).unwrap()
 }
 
 /// A video of `content` whose cover names `names`: a cover as `bud-qrv`
 /// writes it, and scenes nothing on a node looks into.
-fn video(content: &[u8], names: &[FilmName]) -> Vec<u8> {
+pub(super) fn video(content: &[u8], names: &[FilmName]) -> Vec<u8> {
     let own = film_name(content);
     let mut out = b"BQV3".to_vec();
     out.push(match names.len() {
@@ -67,7 +67,7 @@ fn video(content: &[u8], names: &[FilmName]) -> Vec<u8> {
 }
 
 /// The upload of that video, its record leaning on `sources`.
-fn film(
+pub(super) fn film(
     content: &[u8],
     names: &[FilmName],
     sources: &[[u8; 32]],

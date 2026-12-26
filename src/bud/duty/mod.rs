@@ -14,12 +14,14 @@
 
 pub mod group;
 pub mod plan;
+pub mod read;
 pub mod repair;
 
 pub use group::{GroupJob, GroupRebuild, MemberSource};
 #[cfg(test)]
 pub use plan::repairer_at;
 pub use plan::{plan, DutyAt, DutyPlan, DutyTask, ShareStore};
+pub use read::{read_plan, ReadObject};
 pub use repair::{rebuild_renewal, repair_job, RebuiltSegment, RepairJob};
 
 use super::custody::CustodyProof;

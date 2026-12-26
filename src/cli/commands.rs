@@ -151,6 +151,12 @@ pub struct NodeConfig {
     #[arg(long)]
     pub gateway_daily_bytes_per_account: Option<u64>,
 
+    /// While idle, look for public objects that a content that came later
+    /// makes shorter, and propose them (needs the gateway key and the
+    /// `bud-qrv` helper).
+    #[arg(long)]
+    pub gateway_deepen: Option<bool>,
+
     /// Turn the custody duty worker off even with a duty key.
     #[arg(long)]
     pub custody_enabled: Option<bool>,
@@ -467,6 +473,7 @@ impl Default for NodeConfig {
             gateway_sessions: None,
             gateway_sessions_per_account: None,
             gateway_daily_bytes_per_account: None,
+            gateway_deepen: None,
             party: crate::network::party::PartyConfig::default(),
             gen_key: None,
             rpc_host: "127.0.0.1".to_string(),
@@ -605,6 +612,9 @@ pub struct GatewaySection {
     /// Bytes one account may upload in a day; no bound unless set.
     #[serde(alias = "daily_upload_bytes_per_account")]
     pub daily_bytes_per_account: Option<u64>,
+    /// Whether the gateway looks for shorter videos of public objects while
+    /// it is idle and proposes them; off unless set.
+    pub deepen: Option<bool>,
 }
 
 /// Ecosystem compatibility RPC gateway sections (`[compat.*]`).
@@ -1179,6 +1189,7 @@ impl NodeConfig {
             self.gateway_daily_bytes_per_account = self
                 .gateway_daily_bytes_per_account
                 .or(gateway.daily_bytes_per_account);
+            self.gateway_deepen = self.gateway_deepen.or(gateway.deepen);
         }
 
         if let Some(features) = fc.features {

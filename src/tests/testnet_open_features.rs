@@ -447,6 +447,46 @@ fn qr_video_is_open_on_testnet() {
 }
 
 #[test]
+fn collections_is_open_on_testnet() {
+    // A collection is members of volumes that name what they lean on inside
+    // the volume, so the doors are those of volumes and videos.
+    use crate::bud::collection::Kept;
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(params.custody_rule_2_at(0) && params.qrv_rule_1_at(0));
+    let kept = Kept {
+        content: "aa".repeat(32),
+        stored: "bb".repeat(32),
+        sources: vec!["cc".repeat(32)],
+    };
+    let told = serde_json::to_string(&kept).unwrap();
+    assert_eq!(serde_json::from_str::<Kept>(&told).unwrap(), kept);
+}
+
+#[test]
+fn self_shrinking_network_is_open_on_testnet() {
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert_eq!(params.reencode.split_ppm.iter().sum::<u32>(), 1_000_000);
+    assert!(params.qrv_rule_1_at(0));
+    let (old, new) = ([1; 32], [2; 32]);
+    admitted(vec![
+        BudTx::ReencodeObject {
+            old,
+            new,
+            max_bond: 1,
+        },
+        BudTx::VoteReencode {
+            old,
+            new,
+            accept: true,
+        },
+        BudTx::ChallengeReencode {
+            old,
+            max_deposit: 1,
+        },
+    ]);
+}
+
+#[test]
 fn small_object_volumes_is_open_on_testnet() {
     use crate::bud::limits::BudLimits;
     use crate::bud::placement::Durability;

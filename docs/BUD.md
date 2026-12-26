@@ -923,6 +923,33 @@ because asking for its nearest would tell a node about it. Its salt binds the
 video's bytes as well as the content, so two videos of one content never
 share a key stream.
 
+**The network makes itself smaller.** A content that came later may make an
+older one shorter. Anyone may register a public object again as a shorter
+video of the same content id and propose it (`ReencodeObject`), locking twice
+its storage fee. The next epoch's seed draws eight Full holders in at least
+three domains. Each opens the video with the machine beside its node and
+votes; six votes for it and none against accept it. For 28 days both objects
+stand and the old one answers under its key. `ChallengeReencode` draws a
+second committee; six votes against, or the loss of the new object, burn the
+bond, and the old object was never touched. Then the new object takes the old
+one's owner, NFTs, dependents and lifetime, and the old key leads to it. What
+the old one had not spent, less what the new one needs to live as long, is
+split: half extends the object's lifetime, four tenths go to the proposer and
+a tenth to the Network Security Pool (`bud.reencode.*`). The chain counts
+votes and opens nothing; a node without the machine does not vote, and one
+that could not fetch the object says nothing rather than no.
+
+An object keeps its encoding when its owner refuses dependents
+(`no_base`), when a delta or a map copies its bytes, when it is a volume, a
+part or a parity object, and when a domain publishes its data in it. The new
+video never leans on what leans on the old object, and no reader of a video
+above it fetches more than before.
+
+`[gateway] deepen = true` makes a gateway look for such videos while it is
+idle: it opens one public object after another, asks its trace index what is
+near, writes the difference and proposes it when its part of the gain covers
+the registration.
+
 **On screen.** A picture holds 1, 3, 6, 9 or 24 symbols (`bud storage qr
 --ust-uste`), each owning one bit of every cell's colour. These pictures
 depend on each other. `--broadcast` draws the object's fountain symbols
@@ -1283,7 +1310,7 @@ or refused request answers `-32602`; any other refusal `-32000`.
 
 | method | answers |
 |---|---|
-| `bud_storageGetObject` | the record: status, content digest and length, sealed flag, codec, segments and their root, placement |
+| `bud_storageGetObject` | the record: status, content digest and length, sealed flag, codec, segments and their root, placement, and a shorter encoding proposed for it (`reencoding`: its object, stage, end, committee and votes) |
 | `bud_storageGetPlacement` | the rule-drawn holders of each segment, their health and renewals in flight; with `segment`, each holder's first ESI and count in that segment |
 | `bud_storageGetCustody` | what one validator holds |
 | `bud_storageGetGrant` | a 112-byte grant row and its status at the live epoch |
@@ -1292,7 +1319,7 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageGetPartyRecords` | a party record (`record`) or every record an address is a party to (`address`): its session, parties, heads, confirmations, registration, confirmation window and end epochs, and the NFTs bound to it |
 | `bud_storageGetCatalog` | where a wallet catalog stands: the owner and the latest catalog object of a catalog tag |
 | `bud_storageGetBoard` | the Key Release Board for one grant tag: the members a board capsule must name under the current epoch seed, their receive keys, and the consumption once claimed |
-| `bud_storagePlan` | for a length and one lifetime (`lifetime_epochs`, `lifetime_days` or `lifetime_secs`, rounded up to whole epochs): the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta, with the chain's limits, lifetime floor, epoch length and capacity left; with `members`, the fee of the same bytes as a volume; with `film_sources`, the fee of a QR video that leans on them, item by item (`map_fees`); clients code within the limits it names |
+| `bud_storagePlan` | for a length and one lifetime (`lifetime_epochs`, `lifetime_days` or `lifetime_secs`, rounded up to whole epochs): the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta, with the chain's limits, lifetime floor, epoch length and capacity left; with `members`, the fee of the same bytes as a volume and the epoch it ends (`volume_ends_epoch`); with `film_sources`, the fee of a QR video that leans on them, item by item (`map_fees`); clients code within the limits it names |
 | `bud_storageFindBase` | for a 24-byte sketch: the bases that share a super-feature with it, most shared first, with their lengths, end of life and dependents |
 | `bud_storageFindBase` with `traces` (16 hex digits each) and `looks` (528 hex digits each) | the public contents a QR video may lean on, at most 16, nearest first: length, end of life, dependents, name, the row of videos it stands on and the bytes a cold reader fetches for it |
 | `bud_storageFindRoot` | the live public objects whose content is called `name` (16 hex digits), at most 16 |
@@ -1337,6 +1364,8 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
 | `status <object>` | Custody, expiry and placement; the time left in epochs, hours and as the UTC moment it ends. |
 | `renew <object> --days N` (or `--hours`, `--epochs`, `--until`) | `RenewObject`; the fee covers the object and every base whose paid life it extends. |
+| `challenge-reencode <object> --max-deposit <atoms>` | `ChallengeReencode`: a second committee opens the shorter encoding accepted for the object. The deposit is lost when it opens. |
+| `put-collection <folder> --name <name>` | Writes a folder's files by name as members of this wallet's volumes, each beside the nearest sixteen before it ("Collections" above). Run again, it adds the new files. |
 | `delete <object>` | `DeleteObject`, and the catalog drops the entry. |
 | `grant <object> --to <receive key>` | `IssueViewGrant` (`--once`, `--until <epoch>`); mints an NFT first when the object has none, and writes the capsule for the grantee (`--out`). |
 | `revoke <grant tag>` | `RevokeViewGrant` with the secret the Data Root rederives. |
@@ -1434,7 +1463,8 @@ An abandoned session lapses six hours after its last chunk; the gateway then
 redeems the ticket for five percent of what storing the signed bytes would
 have cost, the share it earns on a finished upload, and the rest goes back.
 A gateway's operator sets `[gateway] spool_max_bytes` (64 GiB), `sessions`
-(64), `sessions_per_account` (4) and, if wanted, `daily_bytes_per_account`;
+(64), `sessions_per_account` (4) and, if wanted, `daily_bytes_per_account`
+and `deepen` ("The network makes itself smaller" above);
 none of them is a chain rule. The tests: `a_gateway_upload_reaches_every_first_holder`,
 `an_upload_finish_before_registration_delivers_nothing`,
 `a_full_delivery_queue_refuses_new_sessions`, `a_failed_push_is_sent_again`,

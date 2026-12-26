@@ -104,6 +104,19 @@
       "read_budget_min": 67108864,
       "chain_max_differences": 63
     },
+    "reencode": {
+      "split_ppm": [
+        500000,
+        400000,
+        100000
+      ],
+      "committee_size": 8,
+      "committee_quorum": 6,
+      "committee_domains": 3,
+      "bond_x": 2,
+      "challenge_epochs": 576,
+      "probation_epochs": 4032
+    },
     "party": {
       "max_parties": 8,
       "max_records_per_account": 4096,

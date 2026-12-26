@@ -2,6 +2,7 @@ pub(crate) mod bounded_bincode;
 pub mod bud_protocol;
 pub mod custody_duty;
 pub mod deferred_votes;
+pub mod film_duty;
 pub mod fork_rewalk;
 pub mod gateway_delivery;
 pub mod gossip_dedup;

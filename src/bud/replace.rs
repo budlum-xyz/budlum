@@ -221,7 +221,7 @@ pub fn admit_object_replacement(
         return Err(ReplaceError::CodecNotOpen(new_record.codec));
     }
     // A QR video leans on other objects, and only a committee of machines
-    // can say that it plays.
+    // can say that it plays: `ReencodeObject` is its door.
     if new_record.codec == bud_codec::QRV {
         return Err(ReplaceError::CodecNotOpen(new_record.codec));
     }

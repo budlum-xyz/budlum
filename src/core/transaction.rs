@@ -4979,6 +4979,23 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             encode_film_head(head, out);
             put_u64(out, *lifetime_epochs);
         }
+        BudTx::ReencodeObject { old, new, max_bond } => {
+            put_u8(out, 60);
+            put_fixed(out, old);
+            put_fixed(out, new);
+            put_u64(out, *max_bond);
+        }
+        BudTx::VoteReencode { old, new, accept } => {
+            put_u8(out, 61);
+            put_fixed(out, old);
+            put_fixed(out, new);
+            put_u8(out, u8::from(*accept));
+        }
+        BudTx::ChallengeReencode { old, max_deposit } => {
+            put_u8(out, 62);
+            put_fixed(out, old);
+            put_u64(out, *max_deposit);
+        }
     }
 }
 

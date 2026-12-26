@@ -865,6 +865,8 @@ pub enum RegistryError {
     Party(&'static str),
     /// The NFT is bound to a party record and does not move.
     PartyBound,
+    /// A shorter object may not take the place of the one named, and why.
+    Reencode(&'static str),
 }
 
 impl From<GrantBudError> for RegistryError {
@@ -887,6 +889,12 @@ pub use tickets::{
     ticket_account, ticket_id, TicketClaim, TicketPayout, TicketRefund, TicketTerms, UploadTicket,
 };
 pub use volumes::{BoundMember, Compaction, VolumeBook, VolumeEntry};
+
+mod reencode;
+pub use reencode::{
+    reencode_account, BondOut, ReencodeBook, ReencodeOffer, ReencodeQuote, ReencodeRecord,
+    ReencodeStage,
+};
 
 mod party_records;
 pub use party_records::{party_record_key, PartyClaim, PartyRecord};
@@ -1028,6 +1036,8 @@ pub struct BudRegistry {
     book: CustodyBook,
     /// Volumes, the members NFTs are bound to, and upload tickets.
     shelf: VolumeBook,
+    /// Shorter objects proposed for those that stand.
+    reencode: ReencodeBook,
     /// Objects removed since the block-end step last drained them
     /// ([`BudRegistry::take_deletions`]).
     deletions: PendingDeletions,
@@ -1252,6 +1262,8 @@ struct FlatRegistry {
     book: CustodyBook,
     #[serde(default)]
     shelf: VolumeBook,
+    #[serde(default)]
+    reencode: ReencodeBook,
 }
 
 impl From<BudRegistry> for FlatRegistry {
@@ -1298,6 +1310,7 @@ impl From<BudRegistry> for FlatRegistry {
             sales: r.sales,
             book: r.book,
             shelf: r.shelf,
+            reencode: r.reencode,
         }
     }
 }
@@ -1349,6 +1362,7 @@ impl From<FlatRegistry> for BudRegistry {
             sales: f.sales,
             book: f.book,
             shelf: f.shelf,
+            reencode: f.reencode,
             deletions: PendingDeletions::default(),
             nft_burns: PendingBurns::default(),
             local: LocalIndexes::default(),
@@ -1906,7 +1920,6 @@ impl BudRegistry {
 
     /// Whether `key` was taken down and waits for its dependents to go.
     #[must_use]
-    #[cfg(test)]
     pub fn is_retiring(&self, key: &ObjectKey) -> bool {
         self.retiring.contains(key)
     }
@@ -5698,6 +5711,7 @@ impl BudRegistry {
         self.expire_party_records(epoch);
         self.step_volumes(epoch);
         self.expire_tickets(epoch);
+        self.step_reencodings(epoch);
         self.prune_snapshots();
         self.price_epoch();
     }
@@ -7039,6 +7053,21 @@ impl BudRegistry {
                             .replacement(key)
                             .filter(|r| !r.finalized)
                             .map(|r| hex::encode(r.new)),
+                        // A shorter object proposed for this one. Once it
+                        // is accepted a reader may take it first.
+                        "reencoding": self.reencoding(key).map(|r| serde_json::json!({
+                            "new": hex::encode(r.new),
+                            "stage": match r.stage {
+                                ReencodeStage::Voting => "voting",
+                                ReencodeStage::Probation => "probation",
+                                ReencodeStage::Challenged { .. } => "challenged",
+                            },
+                            "due_epoch": r.due,
+                            "bond": r.bond,
+                            "committee": r.committee.iter().map(hex::encode).collect::<Vec<_>>(),
+                            "yes": r.yes.len(),
+                            "no": r.no.len(),
+                        })),
                         "pending_fallback_commitment": self
                             .pending_confirmed_fallback(key)
                             .map(hex::encode),
@@ -7279,6 +7308,7 @@ impl BudRegistry {
             && self.selection_seed == [0u8; 32]
             && self.book == CustodyBook::default()
             && self.shelf == VolumeBook::default()
+            && self.reencode == ReencodeBook::default()
     }
 
     /// The registry state root over every serialized field, in deterministic order.
@@ -7498,6 +7528,9 @@ impl BudRegistry {
         if self.shelf != VolumeBook::default() {
             fold(&[b"volume_book", &self.shelf.digest()]);
         }
+        if self.reencode != ReencodeBook::default() {
+            fold(&[b"reencode_book", &self.reencode.digest()]);
+        }
         // Parameters and the custody directory are consensus state. Each
         // folds only when it differs from the empty registry, so a registry
         // without storage keeps its root.
@@ -7546,6 +7579,33 @@ impl BudRegistry {
             directory: Self::full_directory(n),
             ..Self::default()
         }
+    }
+
+    /// The step of open re-encodings alone, at `epoch`, over `n` Full
+    /// custodians in `domains` domains.
+    #[cfg(test)]
+    pub(crate) fn step_reencodings_for_tests(&mut self, epoch: u64, n: u8, domains: u32) {
+        self.epoch = epoch;
+        self.selection_seed = [u8::try_from(epoch % 251).unwrap_or(0); 32];
+        self.directory = Directory::new(
+            Self::full_directory(n)
+                .holders()
+                .iter()
+                .zip(0u32..)
+                .map(|(h, i)| super::placement::Holder {
+                    domain: (i % domains.max(1)).into(),
+                    ..*h
+                })
+                .collect(),
+        );
+        self.step_reencodings(epoch);
+    }
+
+    /// Take the object as lost, as a sweep of its holders would.
+    #[cfg(test)]
+    pub(crate) fn drop_for_tests(&mut self, key: &ObjectKey) {
+        let epoch = self.epoch;
+        self.drop_object(key, epoch, TombstoneKind::Expired);
     }
 
     /// Take the first placement of `key` as reported whole, as the epoch

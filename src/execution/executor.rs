@@ -4543,6 +4543,26 @@ impl Executor {
                     }
                     // The ticket's atoms are locked in its own account.
                     BudTx::OpenUploadTicket { terms, .. } => terms.max_fee,
+                    // A bond or a deposit is locked in the bonds' account. An
+                    // object a domain publishes its data as is read by its
+                    // own bytes, so it stays as it was written.
+                    BudTx::ReencodeObject { old, new, .. } => {
+                        if state.settlement.domain_data.holds(old) {
+                            return Err(BudlumError::validation(
+                                "bud_refused",
+                                "a domain's data object is not re-encoded",
+                            ));
+                        }
+                        state
+                            .bud
+                            .reencode_quote(tx.from.as_bytes(), old, new)
+                            .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?
+                            .bond
+                    }
+                    BudTx::ChallengeReencode { old, .. } => state
+                        .bud
+                        .challenge_deposit(old)
+                        .map_err(|e| BudlumError::validation("bud_refused", format!("{e:?}")))?,
                     // A QR video pays its storage, the life of what it
                     // leans on up to its own end, and its sources' share.
                     BudTx::RegisterFilm {
@@ -5177,7 +5197,7 @@ impl Executor {
                     None => charged_storage_fee,
                 };
                 let ticket_lock = match applied {
-                    Applied::TicketOpened(_, atoms) => atoms,
+                    Applied::TicketOpened(_, atoms) | Applied::ReencodeLocked(atoms) => atoms,
                     _ => 0,
                 };
                 let final_debit = total_cost
@@ -5202,6 +5222,13 @@ impl Executor {
                         ));
                         account.balance = account.balance.checked_add(atoms).ok_or_else(|| {
                             BudlumError::validation("balance_overflow", "ticket balance overflow")
+                        })?;
+                    }
+                    Applied::ReencodeLocked(atoms) => {
+                        let account = state
+                            .get_or_create(&Address::from(crate::bud::registry::reencode_account()));
+                        account.balance = account.balance.checked_add(atoms).ok_or_else(|| {
+                            BudlumError::validation("balance_overflow", "bond balance overflow")
                         })?;
                     }
                     Applied::TicketClosed(pay) => {

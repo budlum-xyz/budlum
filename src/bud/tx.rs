@@ -511,6 +511,34 @@ pub enum BudTx {
         /// The uploader's signature over [`TicketClaim::digest`].
         signature: Vec<u8>,
     },
+    /// Propose `new`, a shorter QR video of the same public content the
+    /// signer registered, for `old`. Locks a bond. Signed by anyone.
+    ReencodeObject {
+        /// The object that stands.
+        old: ObjectKey,
+        /// The shorter one.
+        new: ObjectKey,
+        /// The most the signer locks, in atoms.
+        max_bond: u64,
+    },
+    /// A committee member opened `new` and says whether it is the content of
+    /// `old`. Signed by the member.
+    VoteReencode {
+        /// The object that stands.
+        old: ObjectKey,
+        /// The shorter one the member opened.
+        new: ObjectKey,
+        /// Whether the content came back.
+        accept: bool,
+    },
+    /// Say that the object accepted for `old` does not open: a second
+    /// committee looks. Locks half the bond. Signed by anyone.
+    ChallengeReencode {
+        /// The object that stands.
+        old: ObjectKey,
+        /// The most the signer locks, in atoms.
+        max_deposit: u64,
+    },
 }
 
 /// What an applied transaction did.
@@ -588,6 +616,10 @@ pub enum Applied {
     MemberMoved,
     /// A ticket was opened: its id and the atoms it locks.
     TicketOpened([u8; 32], u64),
+    /// A re-encoding was proposed or challenged: the atoms it locks.
+    ReencodeLocked(u64),
+    /// A committee member's vote was counted.
+    ReencodeVoted,
     /// A ticket was closed; what it pays.
     TicketClosed(TicketPayout),
 }
@@ -1006,6 +1038,29 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::CloseUploadTicket { ticket, claim, .. } => registry
             .close_ticket(&signer, &ticket, claim)
             .map(Applied::TicketClosed),
+        BudTx::ReencodeObject { old, new, max_bond } => {
+            if registry.reencode_quote(&signer, &old, &new)?.bond > max_bond {
+                return Err(RegistryError::Reencode(
+                    "the bond is above the signed bound",
+                ));
+            }
+            registry
+                .reencode_object(signer, &old, &new)
+                .map(Applied::ReencodeLocked)
+        }
+        BudTx::VoteReencode { old, new, accept } => registry
+            .vote_reencode(&signer, &old, &new, accept)
+            .map(|()| Applied::ReencodeVoted),
+        BudTx::ChallengeReencode { old, max_deposit } => {
+            if registry.challenge_deposit(&old)? > max_deposit {
+                return Err(RegistryError::Reencode(
+                    "the deposit is above the signed bound",
+                ));
+            }
+            registry
+                .challenge_reencode(signer, &old)
+                .map(Applied::ReencodeLocked)
+        }
     }
 }
 

@@ -5,6 +5,7 @@
 //! the symbols alone and compared; the run stops at the first that is not
 //! the same. Files that are not here are named, never estimated.
 
+#[allow(dead_code, reason = "the tests use the rest")]
 mod corpus;
 
 use corpus::{beside, hard, listed, measure, table, Failed, Row};
