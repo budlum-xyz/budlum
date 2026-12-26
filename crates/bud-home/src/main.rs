@@ -369,6 +369,33 @@ enum FileAction {
         #[command(flatten)]
         within: In,
     },
+    /// Name yourself to somebody who will hand an NFT over: good for one.
+    Taker {
+        /// Where it goes.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Hand the NFT of a file over. The network learns neither which nor to
+    /// whom. Needs a ticket: `bud tickets buy --hand-over <file>`.
+    HandOver {
+        /// The file.
+        name: String,
+        /// What the one who takes wrote with `taker`.
+        #[arg(long)]
+        to: PathBuf,
+        /// The sealed letter for them.
+        #[arg(long)]
+        out: PathBuf,
+        #[command(flatten)]
+        within: In,
+    },
+    /// Take the NFT a letter brings, once all of it is checked.
+    TakeOver {
+        /// The letter.
+        letter: PathBuf,
+        #[command(flatten)]
+        within: In,
+    },
 }
 
 #[derive(Subcommand)]
@@ -405,7 +432,7 @@ enum TicketAction {
     /// Draw tickets for the wallet to buy (used by `bud tickets buy`).
     Ask {
         /// The class.
-        #[arg(required_unless_present = "renew")]
+        #[arg(required_unless_present_any = ["renew", "hand_over"])]
         class: Option<String>,
         /// How many.
         #[arg(default_value_t = 16)]
@@ -413,6 +440,11 @@ enum TicketAction {
         /// Those that volumes which end soon need.
         #[arg(long, conflicts_with = "class")]
         renew: bool,
+        /// The one that hands the NFT of this file over.
+        #[arg(long, conflicts_with_all = ["class", "renew"])]
+        hand_over: Option<String>,
+        #[command(flatten)]
+        within: In,
     },
     /// The wallet bought them under this id.
     Bought {
@@ -1005,6 +1037,38 @@ fn file(home: &mut Home, node: &dyn Node, action: FileAction) -> Did<()> {
         FileAction::Grant { name, to, within } => home.online(node, |w| {
             deeds::grant(w, within.circle.as_deref(), &name, &to)
         }),
+        FileAction::Taker { out } => {
+            write_private(&out, &deeds::taker(home)?)?;
+            println!("give {} to who hands the NFT over", out.display());
+            Ok(())
+        }
+        FileAction::HandOver {
+            name,
+            to,
+            out,
+            within,
+        } => {
+            let to = read_code(&to)?;
+            let letter = home.online(node, |w| {
+                deeds::hand_over(w, within.circle.as_deref(), (&name, &to))
+            })?;
+            let letter = letter.ok_or_else(|| {
+                wrong("the network is not done: say the same again in a few minutes")
+            })?;
+            write_private(&out, &letter)?;
+            println!("the NFT is theirs: give them {}", out.display());
+            Ok(())
+        }
+        FileAction::TakeOver { letter, within } => {
+            let bytes = std::fs::read(&letter).map_err(disk(&letter))?;
+            let name = home.online(node, |w| {
+                let name = deeds::take_over(w, within.circle.as_deref(), &bytes)?;
+                deeds::flush(w, within.circle.as_deref())?;
+                Ok(name)
+            })?;
+            println!("{name} is yours");
+            Ok(())
+        }
         FileAction::Revoke { name, to, within } => home.online(node, |w| {
             deeds::revoke(w, within.circle.as_deref(), &name, &to)
         }),
@@ -1059,9 +1123,12 @@ fn tickets(home: &mut Home, node: &dyn Node, action: TicketAction) -> Did<()> {
             class,
             count,
             renew,
+            hand_over,
+            within,
         } => {
-            let order = home.online(node, |w| match &class {
-                Some(class) if !renew => deeds::ask_tickets(w, deeds::ticket(class)?, count),
+            let order = home.online(node, |w| match (&class, &hand_over) {
+                (Some(class), _) if !renew => deeds::ask_tickets(w, deeds::ticket(class)?, count),
+                (_, Some(name)) => deeds::ask_holder(w, within.circle.as_deref(), name),
                 _ => deeds::ask_renewals(w),
             })?;
             say(&order);

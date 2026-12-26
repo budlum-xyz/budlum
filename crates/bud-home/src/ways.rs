@@ -300,7 +300,7 @@ impl<'n> Ways<'n> {
             .map_err(|e| {
                 if e.starts_with(DUE) && meter.is_none() {
                     "the relay carries this for a meter only: buy one with \
-                     `bud ticket buy carry64m`"
+                     `bud tickets buy carry64m`"
                         .to_owned()
                 } else {
                     e
@@ -374,7 +374,7 @@ impl<'n> Ways<'n> {
         let bytes = (envelope.len() as u64).saturating_mul(MAILBOX_TIMES);
         let meter = self
             .count(bytes)?
-            .ok_or("an envelope is paid from a meter: `bud ticket buy carry64m`")?;
+            .ok_or("an envelope is paid from a meter: `bud tickets buy carry64m`")?;
         let params = json!({
             "tag": hex::encode(tag),
             "envelope": hex::encode(envelope),

@@ -48,6 +48,9 @@ pub enum For {
     Owner(u64),
     /// The volume of an owner gets 90 days, after this many periods.
     Renewal(u64, u16),
+    /// The owner of an NFT inside a volume opens with it, to hand the NFT
+    /// over. It is drawn for nothing else.
+    Holder(u64),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -151,6 +154,25 @@ impl Deck {
             names.push(For::Owner(owners.draw(class)));
         }
         self.ask_for(owners, (class, season), names)
+    }
+
+    /// Asks for the ticket that owner `n` of an NFT hands it over with,
+    /// among others for new owners.
+    ///
+    /// # Errors
+    ///
+    /// [`DeckError::Owner`].
+    pub fn ask_holder(
+        &mut self,
+        owners: &mut Owners,
+        season: u16,
+        n: u64,
+    ) -> Result<Vec<u8>, DeckError> {
+        let mut names = vec![For::Holder(n)];
+        while names.len() < LEAST {
+            names.push(For::Owner(owners.draw(Ticket::S)));
+        }
+        self.ask_for(owners, (Ticket::S, season), names)
     }
 
     fn ask_for(
@@ -321,6 +343,26 @@ impl Deck {
         Some(self.cards.swap_remove(at))
     }
 
+    /// Whether the ticket of the NFT's owner `n` is in hand or was asked for.
+    #[must_use]
+    pub fn holds(&self, n: u64) -> bool {
+        let one = For::Holder(n);
+        self.cards.iter().any(|c| c.names == one)
+            || self
+                .asked
+                .iter()
+                .any(|a| a.blanks.iter().any(|b| b.names == one))
+    }
+
+    /// The ticket that opens the NFT's owner `n`, once it has rested.
+    pub fn holder(&mut self, n: u64, epoch: u64) -> Option<Card> {
+        let at = self
+            .cards
+            .iter()
+            .position(|c| c.names == For::Holder(n) && c.ready <= epoch)?;
+        Some(self.cards.swap_remove(at))
+    }
+
     /// Puts a card back whose message the network refused.
     pub fn put_back(&mut self, card: Card) {
         self.cards.push(card);
@@ -329,7 +371,7 @@ impl Deck {
 
 fn name_of(owners: &Owners, names: For) -> Result<Hash, OwnerError> {
     match names {
-        For::Owner(n) => owners.id(n),
+        For::Owner(n) | For::Holder(n) => owners.id(n),
         For::Renewal(n, periods) => owners.renewal(n, periods),
     }
 }

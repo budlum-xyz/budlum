@@ -250,7 +250,7 @@ impl<'h, 'n> Bench<'h, 'n> {
             .draw(ticket, self.tick.season, self.tick.epoch)
             .map_err(|e| match e {
                 DeckError::Empty => shelf(format!(
-                    "no ticket for this is in hand: `bud ticket buy {}`",
+                    "no ticket for this is in hand: `bud tickets buy {}`",
                     word_of(ticket)
                 )),
                 e => shelf(e),
@@ -602,6 +602,71 @@ impl<'h, 'n> Bench<'h, 'n> {
                 Err(OwnerError::Wait) => {}
                 Err(e) => return Err(shelf(e)),
             }
+            self.ways.rest(REST);
+        }
+        Ok(false)
+    }
+
+    /// What the NFT's owner `id` wrote on the network when it handed the NFT
+    /// over; `None` while it has it.
+    ///
+    /// # Errors
+    ///
+    /// The network.
+    pub fn moved(&self, id: &Hash) -> Result<Option<Hash>, ShelfError> {
+        let asked = json!({ "owner": hex::encode(id) });
+        let answer = self.ways.call("bud_sealedMove", &asked).map_err(shelf)?;
+        let mut state = [0; 32];
+        Ok(answer
+            .as_str()
+            .and_then(|text| hex::decode_to_slice(text, &mut state).ok())
+            .map(|()| state))
+    }
+
+    /// The commitment the network keeps for a volume.
+    ///
+    /// # Errors
+    ///
+    /// The network, or there is no such volume.
+    pub fn meta(&self, volume: &Hash) -> Result<Hash, ShelfError> {
+        hash_at(&self.object(volume)?, "meta_commitment")
+            .ok_or_else(|| shelf("the network keeps no such volume"))
+    }
+
+    /// Owner `n` of an NFT writes the state `next` on the network: the NFT
+    /// is another owner's from then on. `false` while its word is not final.
+    ///
+    /// # Errors
+    ///
+    /// The network, no ticket for it, or it was handed over before.
+    pub fn hand_over(&self, n: u64, next: &Hash) -> Result<bool, ShelfError> {
+        let id = self.kept.borrow().owners.id(n).map_err(shelf)?;
+        let act = Act::Move(*next).encode();
+        for _ in 0..LOOKS {
+            match self.moved(&id)? {
+                Some(state) if state == *next => {
+                    self.kept.borrow_mut().owners.done(n);
+                    self.save()?;
+                    return Ok(true);
+                }
+                Some(_) => return Err(shelf("this NFT was handed over before")),
+                None => {}
+            }
+            if self.urge(n, &act)?.is_none() && !self.kept.borrow().opening.contains_key(&n) {
+                let mut kept = self.kept.borrow_mut();
+                let kept = &mut *kept;
+                let card = kept
+                    .deck
+                    .holder(n, self.tick.epoch)
+                    .ok_or_else(|| shelf("its ticket is not here yet, or rests until tomorrow"))?;
+                let signed = card.signed().map_err(shelf)?;
+                let message = kept
+                    .owners
+                    .open(n, (card.season, &signed), &act)
+                    .map_err(shelf)?;
+                kept.opening.insert(n, message);
+            }
+            self.save()?;
             self.ways.rest(REST);
         }
         Ok(false)

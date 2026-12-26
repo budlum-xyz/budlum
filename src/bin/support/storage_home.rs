@@ -57,7 +57,7 @@ pub(crate) enum HomeAction {
     #[command(disable_help_flag = true)]
     Circle(Words),
     /// Files of a circle: `put`, `get`, `list`, `flush`, `bin`, `restore`,
-    /// `grant`, `revoke`.
+    /// `grant`, `revoke`; `taker`, `hand-over`, `take-over` for its NFT.
     #[command(disable_help_flag = true)]
     File(Words),
     /// Do everything that is due: send, read, tidy, renew, seal the hour.
@@ -139,7 +139,7 @@ pub(crate) enum TicketAction {
         #[command(flatten)]
         signer: V5Signer,
         /// The class, as `list` names them.
-        #[arg(required_unless_present = "renew")]
+        #[arg(required_unless_present_any = ["renew", "hand_over"])]
         class: Option<String>,
         /// How many, at most 64. Buy a season's worth at once: the more
         /// tickets are around, the less one says.
@@ -148,6 +148,9 @@ pub(crate) enum TicketAction {
         /// Those the volumes that end soon need, all classes.
         #[arg(long, conflicts_with = "class")]
         renew: bool,
+        /// The one that hands the NFT of this file over.
+        #[arg(long, conflicts_with_all = ["class", "renew"])]
+        hand_over: Option<String>,
     },
     /// Vote for the prices of the next season, as a validator.
     Price {
@@ -351,12 +354,14 @@ fn tickets(rpc_url: &str, action: &TicketAction) -> Result<(), String> {
             class,
             count,
             renew,
+            hand_over,
         } => {
             let mut s = Session::open(rpc_url, signer, 600)?;
             let count = count.to_string();
             loop {
-                let order = match class {
-                    Some(class) if !renew => ask(&["tickets", "ask", class, &count])?,
+                let order = match (class, hand_over) {
+                    (Some(class), _) if !renew => ask(&["tickets", "ask", class, &count])?,
+                    (_, Some(file)) => ask(&["tickets", "ask", "--hand-over", file])?,
                     _ => ask(&["tickets", "ask", "--renew"])?,
                 };
                 if order.is_null() {
@@ -396,13 +401,24 @@ fn buy(s: &mut Session, order: &Value) -> Result<(), String> {
         let nonce = s.nonce()?;
         let id = hex::encode(purchase_id(&s.key.address().0, nonce));
         println!("purchase {id}");
-        match s.send_bud(tx) {
-            Ok(hash) => Ok((id, hash)),
-            Err(e) => Err(e),
-        }
+        Ok((id, s.send_bud(tx)))
     });
     let (id, hash) = match sent {
-        Ok(sent) => sent,
+        Ok((id, Ok(hash))) => (id, hash),
+        Ok((id, Err(e))) => {
+            // The answer may have been lost on its way back, and the purchase
+            // not: the blinds of a paid one are never thrown away.
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            let there = s.call("bud_ticketPurchase", json!({ "purchase": &id }));
+            let word = match there {
+                Ok(Value::Null) => return hand(&["tickets", "not-bought"]).and(Err(e)),
+                Ok(_) => "the purchase stands, though its sending failed",
+                Err(_) => "whether the purchase stands is not known: `bud tick` takes the tickets in if it does",
+            };
+            hand(&["tickets", "bought", &id])?;
+            println!("{word}: {e}");
+            return Ok(());
+        }
         Err(e) => {
             hand(&["tickets", "not-bought"])?;
             return Err(e);

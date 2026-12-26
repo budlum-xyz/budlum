@@ -762,7 +762,18 @@ impl BudRpcService {
             }
             "bud_storageGetObject" => {
                 let key: ObjectKey = parse_hex32(params.get("object"), "object")?;
-                Ok(registry.query_json(&BudQuery::Object(key)))
+                let mut answer = registry.query_json(&BudQuery::Object(key));
+                // What a volume was recorded with: who is given an NFT born
+                // in it checks the proof of that birth against this.
+                let meta = registry.object(&key).and_then(|entry| {
+                    let nfts = view.nfts?;
+                    let ids = nfts.ids_over_object(&entry.owner.into(), &key);
+                    nfts.get_nft(*ids.first()?).map(|nft| nft.meta_commitment)
+                });
+                if let (Some(meta), Some(map)) = (meta, answer.as_object_mut()) {
+                    map.insert("meta_commitment".to_owned(), json!(hex::encode(meta)));
+                }
+                Ok(answer)
             }
             "bud_storageGetPlacement" => {
                 // The placement is drawn by rule; the read names its holders,

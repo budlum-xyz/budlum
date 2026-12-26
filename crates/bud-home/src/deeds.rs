@@ -2,11 +2,12 @@
 
 use crate::bench::word_of;
 use crate::home::{kit, Home, Work};
-use crate::kept::{write_private, Folder, Given, Heirs, Shared};
+use crate::kept::{write_private, Folder, Given, Heirs, Shared, Taking};
 use crate::{no, Did, HomeError};
 use bud_circle::circle::New;
 use bud_circle::inheritance::{self, wills, Clock, Will, WILL_KIND};
 use bud_circle::link;
+use bud_circle::nft::{next_state, Handover, Owned};
 use bud_circle::recovery;
 use bud_circle::report::{self, Report};
 use bud_circle::tree::Joiner;
@@ -35,6 +36,9 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const INVITE_INFO: &[u8] = b"BDLM_HOME_INVITE_V1";
+const LETTER_INFO: &[u8] = b"BDLM_HOME_HANDOVER_V1";
+/// The record of an NFT this wallet was given: whose it was before.
+const GIVEN_KIND: &str = "application/vnd.budlum.handover";
 const SHARE_TAG: &[u8] = b"BDLM_HOME_GUARDIAN_V1";
 /// The guardians that restore a wallet, when nothing else is said.
 const THRESHOLD: u8 = 3;
@@ -546,6 +550,198 @@ pub fn receipt(work: &mut Work<'_, '_>, circle: Option<&str>, name: &str) -> Did
     Ok(Shown::new(chain_id, (&receipt, &record), (&item, &birth)))
 }
 
+// ------------------------------------------------------------------ NFTs
+
+/// Whom an NFT is handed to: a fresh owner, the blind of the state it gets
+/// and the key the letter is sealed to.
+#[derive(Serialize, Deserialize)]
+struct Taker {
+    owner: String,
+    blind: String,
+    receive: String,
+}
+
+/// What the giver writes to the one who takes.
+#[derive(Serialize, Deserialize)]
+struct Letter {
+    name: String,
+    kind: String,
+    time: u64,
+    handover: Handover,
+}
+
+/// Names a fresh owner to somebody who will hand an NFT over. It is good for
+/// one NFT.
+///
+/// # Errors
+///
+/// The disk.
+pub fn taker(home: &Home) -> Did<Vec<u8>> {
+    let seed: Zeroizing<Hash> = Zeroizing::new(rand::random());
+    let pair = HpkeKeyPair::from_seed(&*seed).map_err(|e| HomeError::Asked(format!("{e:?}")))?;
+    let blind: [u8; 16] = rand::random();
+    let mut kept = home.kept.borrow_mut();
+    let owner = kept.owners.draw(Ticket::S);
+    let id = kept.owners.id(owner).map_err(asked)?;
+    kept.taking.push(Taking {
+        owner,
+        blind,
+        seed: *seed,
+    });
+    home.rooms.save(&kept)?;
+    serde_json::to_vec(&Taker {
+        owner: hex::encode(id),
+        blind: hex::encode(blind),
+        receive: hex::encode(pair.public_key()),
+    })
+    .map_err(asked)
+}
+
+/// The record of an NFT that was given to this wallet, by its version.
+fn given(circle: &Circle, version: &Id) -> Option<Id> {
+    let name = hex::encode(version);
+    let files = circle.files();
+    let row = files.named().remove(name.as_str())?;
+    (row.version.kind == GIVEN_KIND).then_some(row.version.version)
+}
+
+/// The NFT of `name` with the volume and the proof of its birth, and every
+/// owner up to this wallet.
+fn history(
+    work: &mut Work<'_, '_>,
+    circle: Option<&str>,
+    name: &str,
+) -> Did<(Row, Handover, Vec<Owned>)> {
+    let bench = work.bench;
+    let circle = work.circle(circle)?;
+    kit(&bench, |kit| circle.sync(kit))?;
+    let row = named(circle, name)?;
+    let version = row.version.version;
+    if let Some(record) = given(circle, &version) {
+        let bytes = kit(&bench, |kit| circle.read(kit, &record))?;
+        let before = Handover::from_bytes(&bytes)?;
+        let owners = before.owners.clone();
+        return Ok((row, before, owners));
+    }
+    let (item, volume, proof) = kit(&bench, |kit| circle.born(kit, &version))?;
+    let first = (item.owner, item.owner_blind);
+    let born = Handover::new(&item, volume, proof, &[], first);
+    Ok((row, born, vec![first]))
+}
+
+/// The number of the last of `owners` in this wallet.
+fn holder(work: &Work<'_, '_>, owners: &[Owned]) -> Did<u64> {
+    let last = owners.last().map(|(id, _)| *id);
+    let kept = work.bench.kept.borrow();
+    let found = kept
+        .owners
+        .iter()
+        .map(|(n, _)| n)
+        .find(|n| kept.owners.id(*n).ok() == last);
+    found.ok_or_else(|| HomeError::Asked("another device holds this NFT: do it there".into()))
+}
+
+/// Hands the NFT of `name` over: writes the next state on the network, which
+/// names neither the NFT nor who takes it, and returns the sealed letter that
+/// lets the taker check all of it. `None` while the network is not done: the
+/// same call goes on.
+///
+/// The file stays readable here; the NFT is no longer this wallet's.
+///
+/// # Errors
+///
+/// The NFT is not this wallet's, its ticket is missing, or the network.
+pub fn hand_over(
+    work: &mut Work<'_, '_>,
+    circle: Option<&str>,
+    (name, to): (&str, &[u8]),
+) -> Did<Option<Vec<u8>>> {
+    let bad = |_| HomeError::Asked("this names nobody who takes an NFT".into());
+    let to: Taker = serde_json::from_slice(to).map_err(|_| bad(()))?;
+    let mut next: Owned = ([0; 32], [0; 16]);
+    hex::decode_to_slice(&to.owner, &mut next.0).map_err(|_| bad(()))?;
+    hex::decode_to_slice(&to.blind, &mut next.1).map_err(|_| bad(()))?;
+    let receive = hex::decode(&to.receive).map_err(|_| bad(()))?;
+
+    let (row, born, owners) = history(work, circle, name)?;
+    let n = holder(work, &owners)?;
+    let mut item = born.item().map_err(asked)?;
+    // Read first: what cannot be sent is not handed over.
+    item.body = get(work, circle, name)?;
+    if !work.bench.hand_over(n, &next_state(&item, &next))? {
+        return Ok(None);
+    }
+    let letter = Letter {
+        name: row.version.name.clone(),
+        kind: row.version.kind.clone(),
+        time: row.version.time,
+        handover: Handover::new(&item, born.volume, born.proof, &owners, next),
+    };
+    let letter = Zeroizing::new(serde_json::to_vec(&letter).map_err(asked)?);
+    let sealed = HpkeEnvelope::seal(&receive, LETTER_INFO, &next.0, &letter)
+        .map_err(|e| HomeError::Asked(format!("{e:?}")))?;
+    Ok(Some(sealed.to_bytes()))
+}
+
+/// Takes the NFT a letter brings: its birth is checked against the volume on
+/// the network and every step against what its owners wrote there. The file
+/// goes into the circle with the record of its owners.
+///
+/// # Errors
+///
+/// What does not hold; nothing is taken then.
+pub fn take_over(work: &mut Work<'_, '_>, circle: Option<&str>, letter: &[u8]) -> Did<String> {
+    let bench = work.bench;
+    let envelope = HpkeEnvelope::from_bytes(letter)
+        .map_err(|_| HomeError::Asked("this is no letter".into()))?;
+    let waiting = bench.kept.borrow().taking.clone();
+    let mut opened = None;
+    for one in &waiting {
+        let id = bench.kept.borrow().owners.id(one.owner).map_err(asked)?;
+        let pair =
+            HpkeKeyPair::from_seed(&one.seed).map_err(|e| HomeError::Asked(format!("{e:?}")))?;
+        if let Ok(plain) = pair.open(LETTER_INFO, &id, &envelope) {
+            opened = Some((one.owner, (id, one.blind), Zeroizing::new(plain)));
+            break;
+        }
+    }
+    let Some((owner, me, plain)) = opened else {
+        return no("this letter is for another device");
+    };
+    let letter: Letter =
+        serde_json::from_slice(&plain).map_err(|_| HomeError::Asked("this is no letter".into()))?;
+    let meta = bench.meta(&letter.handover.volume)?;
+    let mut moves = std::collections::BTreeMap::new();
+    for (id, _) in &letter.handover.owners {
+        if let Some(state) = bench.moved(id)? {
+            moves.insert(*id, state);
+        }
+    }
+    let item = letter
+        .handover
+        .receive(&meta, &me, |id| moves.get(id).copied())
+        .map_err(asked)?;
+    let name = letter.name;
+    let record = letter.handover.without_content().map_err(asked)?;
+    let record = record.to_bytes()?;
+    let circle = work.circle(circle)?;
+    // Beside a file of that name, never over it: the name is the giver's.
+    let new = |name: &str, kind: &str, time| New {
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        time,
+        over: Vec::new(),
+    };
+    kit(&bench, |kit| {
+        let version = circle.add(kit, new(&name, &letter.kind, letter.time), item.body)?;
+        let record_name = hex::encode(version);
+        circle.add(kit, new(&record_name, GIVEN_KIND, kit.now), record)
+    })?;
+    bench.kept.borrow_mut().taking.retain(|t| t.owner != owner);
+    bench.save()?;
+    Ok(name)
+}
+
 /// Reports one file: its row, its bytes and the proof that the volume holds
 /// it, and nothing else of the volume.
 ///
@@ -893,6 +1089,29 @@ pub fn ask_tickets(work: &Work<'_, '_>, class: Ticket, count: usize) -> Did<Valu
             .map_err(asked)?
     };
     order(work, (class, &points))
+}
+
+/// Draws the ticket the NFT of `name` is handed over with; null when it is in
+/// hand already.
+///
+/// # Errors
+///
+/// The NFT is another wallet's, or the network.
+pub fn ask_holder(work: &mut Work<'_, '_>, circle: Option<&str>, name: &str) -> Did<Value> {
+    let (_, _, owners) = history(work, circle, name)?;
+    let n = holder(work, &owners)?;
+    let season = work.bench.tick.season;
+    let points = {
+        let mut kept = work.bench.kept.borrow_mut();
+        let kept = &mut *kept;
+        if kept.deck.holds(n) {
+            return Ok(Value::Null);
+        }
+        kept.deck
+            .ask_holder(&mut kept.owners, season, n)
+            .map_err(asked)?
+    };
+    order(work, (Ticket::S, &points))
 }
 
 /// Draws the tickets for the volumes that end soon, one class at a time;

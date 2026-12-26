@@ -62,6 +62,38 @@ impl Handover {
         }
     }
 
+    /// The same without the file, for a wallet that keeps the file already.
+    ///
+    /// # Errors
+    ///
+    /// [`HandoverError::Content`] when it holds no NFT.
+    pub fn without_content(&self) -> Result<Self, HandoverError> {
+        let bare = Item {
+            body: Vec::new(),
+            ..self.item()?
+        };
+        Ok(Self {
+            item: hex::encode(encode_items(&[bare])),
+            ..self.clone()
+        })
+    }
+
+    /// The NFT as it is written here, unchecked.
+    ///
+    /// # Errors
+    ///
+    /// [`HandoverError::Content`] when it holds none.
+    pub fn item(&self) -> Result<Item, HandoverError> {
+        let bytes = hex::decode(&self.item).map_err(|_| HandoverError::Content)?;
+        let mut items = decode_items(&bytes).map_err(|_| HandoverError::Content)?;
+        let item = items.pop().ok_or(HandoverError::Content)?;
+        if items.is_empty() {
+            Ok(item)
+        } else {
+            Err(HandoverError::Content)
+        }
+    }
+
     /// Its bytes.
     ///
     /// # Errors
@@ -93,11 +125,8 @@ impl Handover {
         me: &Owned,
         moved: impl Fn(&Hash) -> Option<Hash>,
     ) -> Result<Item, HandoverError> {
-        let bytes = hex::decode(&self.item).map_err(|_| HandoverError::Content)?;
-        let mut items = decode_items(&bytes).map_err(|_| HandoverError::Content)?;
-        let item = items.pop().ok_or(HandoverError::Content)?;
-        if !items.is_empty()
-            || item.content_len != item.body.len() as u64
+        let item = self.item()?;
+        if item.content_len != item.body.len() as u64
             || ContentId::public(&item.body).digest != item.digest
         {
             return Err(HandoverError::Content);

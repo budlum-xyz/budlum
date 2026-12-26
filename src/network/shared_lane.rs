@@ -135,22 +135,22 @@ impl SharedLane {
     }
 
     /// Does what is due at this block: takes tickets in, says the hour that
-    /// waits, and returns the purchase the lane needs. Runs beside the
-    /// node's loop; `runtime` is where the chain answers.
+    /// waits, and returns the purchase the lane needs. It waits for the
+    /// answers of `net`, so it runs beside the node's loop; `now` is when it
+    /// looks.
     ///
     /// # Errors
     ///
     /// What the chain refused; it is tried again at the next block.
     pub fn step(
         &mut self,
-        chain: &ChainHandle,
-        runtime: tokio::runtime::Handle,
+        net: &mut impl Network,
         (hour, height, epoch): (u32, u64, u64),
+        now: Instant,
     ) -> Result<Option<Purchase>, String> {
-        let mut net = Here { chain, runtime };
         let text = |e: NetError| e.to_string();
         let first = self.seen.filter(|(h, _)| *h == hour);
-        let since = first.map_or_else(Instant::now, |(_, at)| at);
+        let since = first.map_or(now, |(_, at)| at);
         self.seen = Some((hour, since));
 
         let Kept {
@@ -159,7 +159,7 @@ impl SharedLane {
             speaker,
             desk,
         } = &mut self.kept;
-        let (_, unknown) = collect(&mut net, owners, deck, epoch).map_err(text)?;
+        let (_, unknown) = collect(net, owners, deck, epoch).map_err(text)?;
         for id in unknown {
             let at = *self.sent.entry(id).or_insert(height);
             if height > at.saturating_add(PURCHASE_BLOCKS) {
@@ -167,11 +167,11 @@ impl SharedLane {
                 self.sent.remove(&id);
             }
         }
-        if since.elapsed() >= Duration::from_secs(GATHER_SECS) {
+        if now.saturating_duration_since(since) >= Duration::from_secs(GATHER_SECS) {
             let due: Vec<u32> = desk.unsaid().filter(|h| *h < hour).collect();
             let root = due.first().and_then(|due| Some((*due, desk.gather(*due)?)));
             if let Some((due, root)) = root {
-                let stood = speaker.say(&mut net, (owners, deck), (due, root), epoch);
+                let stood = speaker.say(net, (owners, deck), (due, root), epoch);
                 if let Some(stood) = stood.map_err(text)? {
                     desk.said(due, (stood.word, stood.mark), stood.height);
                     // The next hours go under the name of the lane that
@@ -184,7 +184,7 @@ impl SharedLane {
         }
         let mut wants = None;
         if speaker.wants_ticket(deck, hour) {
-            if let Some((now, true)) = season(&mut net).map_err(text)? {
+            if let Some((now, true)) = season(net).map_err(text)? {
                 let points = deck
                     .ask(owners, Ticket::Lane, now, 1)
                     .map_err(|e| e.to_string())?;
@@ -367,8 +367,12 @@ pub async fn relay_duty(
     let done = tokio::task::spawn_blocking(move || {
         let mut lane = runtime.block_on(people.lane());
         let at = (look.hour, look.height, look.epoch);
+        let mut net = Here {
+            chain: &chain,
+            runtime: runtime.clone(),
+        };
         lane.as_mut()
-            .map_or(Ok(None), |l| l.step(&chain, runtime.clone(), at))
+            .map_or(Ok(None), |l| l.step(&mut net, at, Instant::now()))
     });
     match done.await {
         Ok(Ok(wants)) => wants,

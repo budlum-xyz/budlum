@@ -191,6 +191,20 @@ pub struct Kept {
     pub apps: BTreeMap<String, Hash>,
     /// The secret in the drive's address.
     pub drive: String,
+    /// Owners named to somebody who will hand an NFT over.
+    #[serde(default)]
+    pub taking: Vec<Taking>,
+}
+
+/// An owner of this device that waits for an NFT.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Taking {
+    /// Its number in the wallet.
+    pub owner: u64,
+    /// The blind of the state it will have.
+    pub blind: [u8; 16],
+    /// The seed of the key the letter is sealed to.
+    pub seed: Hash,
 }
 
 /// The directory of a home.

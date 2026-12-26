@@ -302,6 +302,7 @@ impl Home {
             boxed: BTreeMap::new(),
             apps: BTreeMap::new(),
             drive: hex::encode(rand::random::<[u8; 16]>()),
+            taking: Vec::new(),
         };
         rooms.save(&kept)?;
         Ok(Self {
