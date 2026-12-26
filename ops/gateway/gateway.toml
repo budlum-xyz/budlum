@@ -22,7 +22,8 @@ rpc = [
 ]
 
 # The durable content cache. Objects are addressed by `ContentId`, so an entry
-# never goes stale; the budget is what bounds it.
+# never goes stale; the budget is what bounds it. At most 256 MiB of bodies are
+# kept in memory besides.
 cache_dir = "/var/lib/budlum-gateway"
 cache_max_bytes = 10000000000
 

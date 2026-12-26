@@ -386,10 +386,14 @@ pub fn cache_key(content: &ContentRef) -> [u8; 32] {
     content.object_commitment
 }
 
+/// What one cached row takes besides its body: key, vector and tree node.
+const CACHE_ROW_BYTES: usize = 256;
+
 /// A verified-answer cache, keyed by `(ContentId, object_commitment)`.
 ///
-/// Bounded by total bytes, not by entry count, because one entry can be a
-/// 10 MB page and a thousand entries can be a thousand favicons. Every byte is
+/// Bounded by total bytes first, because one entry can be a 10 MB page and a
+/// thousand entries can be a thousand favicons. The rows are held to the same
+/// budget, because the bytes of a tiny object are less than its row. Every byte is
 /// checked against the `ContentId` digest before it is stored, and again when
 /// it is served, so a cache that was written by a buggy or hostile source can
 /// still not serve a body that does not hash to the id the manifest named, nor
@@ -445,7 +449,8 @@ impl ContentCache {
         if let Some(old) = self.entries.remove(&key) {
             self.held_bytes = self.held_bytes.saturating_sub(old.len());
         }
-        while self.held_bytes + bytes.len() > self.max_bytes {
+        let rows = (self.max_bytes / CACHE_ROW_BYTES).max(1);
+        while self.held_bytes + bytes.len() > self.max_bytes || self.entries.len() >= rows {
             let Some(victim) = self.entries.keys().next().copied() else {
                 break;
             };
@@ -1027,6 +1032,23 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert!(cache.get(&first).is_none());
         assert!(cache.get(&second).is_some());
+    }
+
+    /// Tiny objects cost more in rows than in bytes, so the rows are held to
+    /// the budget too, and the newest object is always one that is held.
+    #[test]
+    fn the_rows_of_tiny_objects_count_against_the_cache_budget() {
+        const ROWS: usize = 8;
+        let mut cache = ContentCache::new(ROWS * CACHE_ROW_BYTES);
+        for n in 0..100u8 {
+            let bytes = vec![n];
+            let id = crate::bud::content_id::ContentId::public(&bytes);
+            let content = ContentRef::new(id, [0x01; 32], None).unwrap();
+            cache.insert(&content, bytes.clone()).unwrap();
+            assert_eq!(cache.get(&content), Some(bytes.as_slice()));
+            assert_eq!(cache.len(), ROWS.min(usize::from(n) + 1));
+            assert_eq!(cache.held_bytes(), cache.len());
+        }
     }
 
     #[test]

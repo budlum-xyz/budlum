@@ -103,7 +103,8 @@ struct GatewayConfig {
     rpc: Vec<String>,
     /// Where the durable content cache lives.
     cache_dir: PathBuf,
-    /// The cache budget in bytes.
+    /// The budget of `cache_dir` in bytes. The bodies kept in memory take at
+    /// most [`MAX_MEMORY_CACHE_BYTES`] of it.
     #[serde(default = "default_cache_bytes")]
     cache_max_bytes: usize,
     /// Requests per minute per client address.
@@ -218,6 +219,12 @@ fn default_suffix() -> String {
 fn default_listen() -> String {
     "0.0.0.0:8080".to_string()
 }
+
+/// What the process keeps in memory of the bodies it served.
+/// `cache_max_bytes` is the budget of the disk: taken as the memory budget
+/// too, its default let the clients of a public gateway fill 10 GB of memory
+/// with the objects they asked for.
+const MAX_MEMORY_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 const fn default_cache_bytes() -> usize {
     10_000_000_000
@@ -2239,7 +2246,7 @@ fn build_state(config: GatewayConfig) -> Result<GatewayState, String> {
     let suffix = config.suffix.clone();
     let rate = config.rate_per_minute;
     let fill_rate = config.fill_per_minute;
-    let cache_max = config.cache_max_bytes;
+    let cache_max = config.cache_max_bytes.min(MAX_MEMORY_CACHE_BYTES);
     Ok(GatewayState {
         config,
         suffix,
