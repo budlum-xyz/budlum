@@ -212,11 +212,15 @@ pub mod bud_door;
 pub mod bud_film;
 #[cfg(test)]
 pub mod bud_gateway_sessions;
+#[cfg(test)]
+pub mod bud_lanes;
 mod bud_live;
 pub mod bud_outer;
 pub mod bud_reencode;
 mod bud_reencode_sealed;
 mod bud_scenes;
+#[cfg(test)]
+pub mod bud_tickets;
 pub mod bud_volumes;
 
 // B.U.D. content facts, mirrors and deletion notices.

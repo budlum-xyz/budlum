@@ -371,6 +371,48 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bud_lane_message_decode"
+path = "fuzz_targets/bud_lane_message_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_receipt_decode"
+path = "fuzz_targets/bud_receipt_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_ticket_verify"
+path = "fuzz_targets/bud_ticket_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nft_sealed_issue_verify"
+path = "fuzz_targets/nft_sealed_issue_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_sealed_volume_open"
+path = "fuzz_targets/bud_sealed_volume_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_sealed_volume_items"
+path = "fuzz_targets/bud_sealed_volume_items.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "bud_text_armor_b94_decode"
 path = "fuzz_targets/bud_text_armor_b94_decode.rs"
 test = false
