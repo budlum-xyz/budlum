@@ -694,6 +694,7 @@ pub const DOMAIN_TAGS: &[&str] = &[
     "BDLM_SWAP_BOOK_V1",
     "BDLM_SWAP_ID_V1",
     "BDLM_SWAP_ROW_V1",
+    "BDLM_TEXT_V1",
     "BDLM_TON_CATCHAIN_V1",
     "BDLM_TON_FILE_V1",
     "BDLM_TON_KEYBLOCK_V1",

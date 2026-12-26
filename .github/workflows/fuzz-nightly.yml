@@ -85,6 +85,7 @@ jobs:
           # decoder, all over untrusted bytes.
           - bud_qr_frame_decode
           - bud_qr_layout_read
+          - bud_qr_family_read
           - bud_frame_stream_decode
           - bud_party_wire_decode
           - bud_apng_decode

@@ -3,9 +3,9 @@
 
 use crate::bud::armor::{Armor, SCENE_BYTES};
 use crate::bud::composite::public_object_bound;
-use crate::bud::custody::MemorySymbolNetwork;
 use crate::bud::registry::BudRegistry;
 use crate::bud::rpc::BudRpcService;
+use crate::bud::view::MemorySymbolNetwork;
 use serde_json::json;
 
 /// A photo and the video the machine writes of it; the machine's own tests

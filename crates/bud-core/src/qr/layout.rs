@@ -17,6 +17,7 @@
 //! The layout is presentation only: it enters no object, record, text or
 //! commitment.
 
+use super::family::QrFamily;
 use super::matrix::{QrMatrix, QUIET_ZONE};
 use super::optical::{decode_png_raster, png_to_optical_frame, Raster};
 use super::png::{plane_palette, write_png, PngShape, QrPngError, MAX_PNG_SIDE_PX};
@@ -384,7 +385,7 @@ pub fn read_png(png: &[u8]) -> Result<PictureRead, LayoutError> {
         )));
     }
     let slots = (0..layout.symbols())
-        .map(|i| sample_slot(&raster, &layout, i))
+        .map(|i| whole_frame(&raster, &layout, i).or_else(|| sample_slot(&raster, &layout, i)))
         .collect();
     Ok(PictureRead {
         layout: Some(layout),
@@ -408,6 +409,29 @@ fn sample_slot(raster: &Raster, layout: &OpticalLayout, i: usize) -> Option<Vec<
     let mut data = Vec::new();
     rqrr::Grid::new(grid).decode_to(&mut data).ok()?;
     Some(data)
+}
+
+/// The broadcast frame a grid holds, checked without decoding: a whole
+/// symbol of the family every P0 frame is of. A hurt or foreign one goes to
+/// the decoder.
+fn whole_frame(raster: &Raster, layout: &OpticalLayout, i: usize) -> Option<Vec<u8>> {
+    let family = QrFamily::broadcast().filter(|f| f.version == layout.qr_version)?;
+    let (plane, tx, ty) = layout.slot(i)?;
+    let side = u32::try_from(family.side()).ok()?;
+    let mut dark = Vec::with_capacity(family.side() * family.side());
+    for my in 0..side {
+        for mx in 0..side {
+            let (x, y) = layout.module_centre(tx, ty, mx, my);
+            dark.push(raster.is_dark(x as usize, y as usize, plane));
+        }
+    }
+    family.read(&QrMatrix {
+        version: i16::from(family.version),
+        width: side,
+        dark,
+        ec: family.ec,
+        mask: family.mask,
+    })
 }
 
 /// The frames a picture holds, slot by slot; a slot that is not a frame is

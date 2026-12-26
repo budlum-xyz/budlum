@@ -124,34 +124,104 @@ impl Blocks {
 const NINES: Blocks = Blocks { bytes: 9, base: 94 };
 const FOURS: Blocks = Blocks { bytes: 4, base: 85 };
 
-/// The character of 15 bits: CJK ideographs of extension A and of the
-/// unified block, then Hangul syllables. No normalization changes any.
-fn wide(v: u16) -> char {
-    let v = u32::from(v);
-    let at = match v {
-        0..6_592 => 0x3400 + v,
-        6_592..27_584 => 0x4E00 + v - 6_592,
-        _ => 0xAC00 + v - 27_584,
-    };
-    char::from_u32(at).unwrap_or('\u{3400}')
+/// The characters of 15 bits in order, as first and last of each run, and
+/// those of the seven bits a tail of at most seven takes. The table is that
+/// of the `base32768` package by qntm (MIT license), so its readers read a
+/// line: every character is one UTF-16 unit and no normalization changes it.
+const WIDE: [(u16, u16); 52] = [
+    (0x04A0, 0x04BF),
+    (0x0500, 0x051F),
+    (0x0680, 0x06BF),
+    (0x0760, 0x079F),
+    (0x07C0, 0x07DF),
+    (0x1000, 0x101F),
+    (0x10A0, 0x10BF),
+    (0x1100, 0x115F),
+    (0x1180, 0x119F),
+    (0x11E0, 0x123F),
+    (0x1260, 0x127F),
+    (0x12E0, 0x12FF),
+    (0x1320, 0x133F),
+    (0x13A0, 0x13DF),
+    (0x1420, 0x165F),
+    (0x16A0, 0x16DF),
+    (0x1780, 0x179F),
+    (0x1820, 0x185F),
+    (0x18C0, 0x18DF),
+    (0x1980, 0x199F),
+    (0x19E0, 0x19FF),
+    (0x1A20, 0x1A3F),
+    (0x1BC0, 0x1BDF),
+    (0x1C00, 0x1C1F),
+    (0x1D00, 0x1D1F),
+    (0x21E0, 0x21FF),
+    (0x22C0, 0x22DF),
+    (0x2340, 0x23DF),
+    (0x2400, 0x241F),
+    (0x2500, 0x275F),
+    (0x2780, 0x27BF),
+    (0x2800, 0x297F),
+    (0x29A0, 0x29BF),
+    (0x2A20, 0x2A5F),
+    (0x2A80, 0x2ABF),
+    (0x2AE0, 0x2B5F),
+    (0x2C00, 0x2C1F),
+    (0x2C80, 0x2CDF),
+    (0x2D00, 0x2D1F),
+    (0x2D40, 0x2D5F),
+    (0x2EA0, 0x2EDF),
+    (0x31C0, 0x31DF),
+    (0x3400, 0x4D9F),
+    (0x4DC0, 0x9FBF),
+    (0xA000, 0xA47F),
+    (0xA4A0, 0xA4BF),
+    (0xA500, 0xA5FF),
+    (0xA640, 0xA65F),
+    (0xA6A0, 0xA6DF),
+    (0xA700, 0xA75F),
+    (0xA780, 0xA79F),
+    (0xA840, 0xA85F),
+];
+const NARROW: [(u16, u16); 2] = [(0x0180, 0x019F), (0x0240, 0x029F)];
+
+/// The character number `v` of `runs`.
+fn nth(runs: &[(u16, u16)], mut v: u16) -> char {
+    for &(first, last) in runs {
+        let n = last - first + 1;
+        if v < n {
+            return char::from_u32(u32::from(first + v)).unwrap_or('?');
+        }
+        v -= n;
+    }
+    '?'
 }
 
-/// Seven bits, for a tail of at most seven: a Braille pattern.
+/// The number of `c` in `runs`.
+fn place(runs: &[(u16, u16)], c: u16) -> Option<u16> {
+    let mut before = 0;
+    for &(first, last) in runs {
+        if (first..=last).contains(&c) {
+            return Some(before + (c - first));
+        }
+        before += last - first + 1;
+    }
+    None
+}
+
+fn wide(v: u16) -> char {
+    nth(&WIDE, v)
+}
+
 fn narrow(v: u16) -> char {
-    char::from_u32(0x2800 + u32::from(v & 127)).unwrap_or('\u{2800}')
+    nth(&NARROW, v)
 }
 
 /// The value of a character and how many bits it has.
 fn bits_of(c: char) -> Option<(u16, u32)> {
-    let c = u32::from(c);
-    let (v, bits) = match c {
-        0x2800..=0x287F => (c - 0x2800, 7),
-        0x3400..=0x4DBF => (c - 0x3400, 15),
-        0x4E00..=0x9FFF => (c - 0x4E00 + 6_592, 15),
-        0xAC00..=0xC03F => (c - 0xAC00 + 27_584, 15),
-        _ => return None,
-    };
-    Some((u16::try_from(v).ok()?, bits))
+    let c = u16::try_from(u32::from(c)).ok()?;
+    place(&WIDE, c)
+        .map(|v| (v, 15))
+        .or_else(|| place(&NARROW, c).map(|v| (v, 7)))
 }
 
 fn put_wide(scene: &[u8], out: &mut String) {
@@ -165,7 +235,9 @@ fn put_wide(scene: &[u8], out: &mut String) {
         }
         held &= (1 << bits) - 1;
     }
-    let tail = |to: u32| u16::try_from(held << (to - bits)).unwrap_or(0);
+    // What the last character has over is ones.
+    let tail =
+        |to: u32| u16::try_from((held << (to - bits)) | ((1 << (to - bits)) - 1)).unwrap_or(0);
     match bits {
         0 => {}
         1..=7 => out.push(narrow(tail(7))),
@@ -193,8 +265,8 @@ fn take_wide(line: &str) -> Option<Vec<u8>> {
         }
         held &= (1 << bits) - 1;
     }
-    // What is left only fills the last character, and is zero.
-    (held == 0 && bits < last.max(1)).then_some(out)
+    // What is left only fills the last character, and is ones.
+    (held == (1 << bits) - 1 && bits < last.max(1)).then_some(out)
 }
 
 impl Armor {
@@ -446,20 +518,43 @@ mod tests {
 
     #[test]
     fn one_tail_has_one_spelling() {
-        // Bits past the last byte are zero, and seven bits alone are no byte.
+        // Bits past the last byte are ones, and seven bits alone are no byte.
         let two = [0xABu8, 0xCD];
         let mut held = String::new();
         put_wide(&two, &mut held);
         assert_eq!(held.chars().count(), 2);
         let first = held.chars().next().unwrap();
-        for wrong in [narrow(0b100_0001), narrow(1)] {
+        for wrong in [narrow(0b011_1110), narrow(0)] {
             assert_eq!(take_wide(&format!("{first}{wrong}")), None);
         }
         assert_eq!(take_wide(&held).unwrap(), two);
-        assert_eq!(take_wide(&narrow(0).to_string()), None);
+        assert_eq!(take_wide(&narrow(127).to_string()), None);
         // Every value of 15 bits is one character and comes back.
         for v in 0..=0x7FFF {
             assert_eq!(bits_of(wide(v)), Some((v, 15)));
+        }
+    }
+
+    /// Written by version 5.0.1 of the `base32768` package.
+    #[test]
+    fn the_wide_line_is_the_one_its_package_writes() {
+        let long: Vec<u8> = (0..16).chain(250..254).collect();
+        for (bytes, line) in [
+            (&[0xAB, 0xCD][..], &[0x7C46u32, 0x029F][..]),
+            (&[1, 2, 3, 4, 5, 6, 7], &[0x0761, 0x07C1, 0x0780, 0x86DF]),
+            (
+                &long,
+                &[
+                    0x04A0, 0x66E0, 0x86E0, 0x76C0, 0x5EA0, 0x4A68, 0x3C58, 0x2CCE, 0x259D, 0x655F,
+                    0x45FF,
+                ],
+            ),
+        ] {
+            let mut out = String::new();
+            put_wide(bytes, &mut out);
+            let codes: Vec<u32> = out.chars().map(u32::from).collect();
+            assert_eq!(codes, line);
+            assert_eq!(take_wide(&out).as_deref(), Some(bytes));
         }
     }
 

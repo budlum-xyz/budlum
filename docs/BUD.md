@@ -998,6 +998,15 @@ the registration.
 depend on each other. `--broadcast` draws the object's fountain symbols
 instead, of which any `k + 2` are enough.
 
+**A family of symbols.** Every symbol of a B.U.D. film has one version, one
+level and one mask, so a symbol is a linear picture of its payload. The sum
+of two symbols and the symbol of zeros is itself a symbol, of the sum of
+the payloads. A reader uses that three ways: it checks a frame's blocks
+without decoding them, it takes a clean frame without the decoder, and it
+brings one lost frame of a group back from the frame that holds their sum
+(`crates/bud-core/src/qr/family.rs`). A code of any other version, level
+or mask is not written into the family: it is kept as it was seen.
+
 A content above 1 GiB is a composite of videos of 1 GiB, and each public part
 may lean on the one before.
 
@@ -1404,6 +1413,7 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `get <name\|commitment> --out <file>` | Fetches each segment's symbols in turn, accepts the segment under a root proven against the record and writes its bytes to `<file>.part`, renamed once the whole content checks; `--grant <file>` opens one another wallet granted. |
 | `text <object>` | Prints the object's lines (`--from`, `--lines`); with `--bof` writes its canonical text byte for byte (`--out <file>` or standard output), with `--armor b94\|z85\|b32768` a shorter one; `--import <file\|-> --out <file>` reads a text back into the content (`--offline --expect <commitment>` with no node); `--explain` prints a map's entries. |
 | `qr <object>` | A public QR video is drawn as itself: `--out-dir` writes pictures of `--ust-uste 1\|3\|6\|9\|24` symbols each, `--play <dir> --out <file>` reads the content back from them. Any other object, and with `--broadcast` every object, is drawn as its fountain symbols: `--out-dir` renders one QR PNG per frame; `--single <png>` writes a small object as one Single Frame symbol; `--play <dir or png> --out <file>` reads frames, or the one symbol, back into the bytes; `--play <path> --text-out <file>` writes the object's text instead; `qr --from-text <file> --out <path>` renders the object a text carries with no node. |
+| `qr-import <input> --out <file>` | Reads a content back from any film of its symbols (a public one with no node): a directory of pictures, an APNG, a GIF, a frame stream, and any other film through `ffmpeg`. A film with a hole names the segment, the frames it lost and how many more it needs. |
 | `link <object>` | Prints a public object's Embedded Link and its Base45 corner text; `--resolve <link>` answers the object a link names; `--mark <preview.pgm> --out <marked.pgm>` marks a live public object's preview; `link <picture.pgm> --scan` reads the link a picture carries and resolves it. |
 | `ls` | The wallet's objects and the grants it gave and received, from the catalog. |
 | `status <object>` | Custody, expiry and placement; the time left in epochs, hours and as the UTC moment it ends. |

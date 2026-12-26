@@ -22,6 +22,7 @@ use super::{
 };
 pub mod container;
 pub mod encode;
+pub mod family;
 pub mod layout;
 pub mod matrix;
 pub mod optical;

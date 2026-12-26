@@ -26,6 +26,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 /// The most segments decoding at once.
 const MAX_OPEN_SEGMENTS: usize = 4;
+/// The most lost frames an error names.
+const NAMED_FRAMES: usize = 16;
 
 /// What became of one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,15 @@ pub enum AssembleError {
     BadProfile,
     /// Segment `0` .. this one never decoded.
     MissingSegment(u64),
+    /// Too few frames of a segment came.
+    MissingFrames {
+        /// The segment.
+        segment: u64,
+        /// Its source frames that did not come, the first few.
+        lost: Vec<u32>,
+        /// How many more it needs, of any of its frames.
+        need: u32,
+    },
     /// The rebuilt bytes are not the object the commitment names.
     CommitmentMismatch,
     /// The target file failed.
@@ -64,6 +75,15 @@ impl std::fmt::Display for AssembleError {
         match self {
             Self::BadProfile => write!(f, "the framing profile cannot code"),
             Self::MissingSegment(i) => write!(f, "segment {i} is missing"),
+            Self::MissingFrames {
+                segment,
+                lost,
+                need,
+            } => write!(
+                f,
+                "segment {segment} lacks {need} more frames: any of its own, or its source \
+                 frames {lost:?}"
+            ),
             Self::CommitmentMismatch => {
                 write!(
                     f,
@@ -267,11 +287,31 @@ impl<T: Read + Write + Seek> FrameAssembler<T> {
 
     /// The object length the written segments make, when they are every
     /// segment of the object.
+    /// What segment `index` still needs.
+    fn missing(&self, index: u64) -> AssembleError {
+        let Some(open) = self.open.get(&index) else {
+            return AssembleError::MissingSegment(index);
+        };
+        let source = open
+            .len
+            .div_ceil(u32::from(self.framing.symbol_size))
+            .max(1);
+        let have = u32::try_from(open.esis.len()).unwrap_or(u32::MAX);
+        AssembleError::MissingFrames {
+            segment: index,
+            lost: (0..source)
+                .filter(|esi| !open.esis.contains(esi))
+                .take(NAMED_FRAMES)
+                .collect(),
+            need: source.saturating_sub(have).max(1),
+        }
+    }
+
     fn object_len(&self) -> Result<u64, AssembleError> {
         if let Some(seg) = &self.known {
             for index in 0..seg.count() {
                 if !self.done.contains_key(&index) {
-                    return Err(AssembleError::MissingSegment(index));
+                    return Err(self.missing(index));
                 }
             }
             return Ok(seg.object_len());
@@ -281,13 +321,17 @@ impl<T: Read + Write + Seek> FrameAssembler<T> {
         let last = self.done.len() as u64;
         for (expect, (index, len)) in (0u64..).zip(self.done.iter()) {
             if *index != expect {
-                return Err(AssembleError::MissingSegment(expect));
+                return Err(self.missing(expect));
             }
             // Every segment but the last is full.
             if expect + 1 < last && u64::from(*len) != full {
                 return Err(AssembleError::MissingSegment(expect + 1));
             }
             total = total.saturating_add(u64::from(*len));
+        }
+        // A segment that began and did not close is part of the object.
+        if let Some(index) = self.open.keys().next() {
+            return Err(self.missing(*index));
         }
         if last == 0 {
             return Err(AssembleError::MissingSegment(0));
@@ -304,10 +348,30 @@ impl<T: Read + Write + Seek> FrameAssembler<T> {
     /// [`AssembleError::CommitmentMismatch`] for bytes that are another
     /// object, and the target's error.
     pub fn finish(
-        mut self,
+        self,
         commitment: &ObjectCommitment,
         profile: &Profile,
     ) -> Result<(T, u64), AssembleError> {
+        let (target, object_len, got) = self.finish_unnamed(profile)?;
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(
+            got.as_slice(),
+            commitment.as_slice(),
+        )) {
+            return Err(AssembleError::CommitmentMismatch);
+        }
+        Ok((target, object_len))
+    }
+
+    /// Close an object nobody named: the target rewound, its length and the
+    /// commitment its bytes make under `profile`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::finish`], without the mismatch.
+    pub fn finish_unnamed(
+        mut self,
+        profile: &Profile,
+    ) -> Result<(T, u64, ObjectCommitment), AssembleError> {
         let object_len = self.object_len()?;
         let mut committer =
             SegmentStreamCommitter::new(object_len, profile).ok_or(AssembleError::BadProfile)?;
@@ -330,16 +394,10 @@ impl<T: Read + Write + Seek> FrameAssembler<T> {
         let got = committer
             .finish()
             .map_err(|_| AssembleError::CommitmentMismatch)?;
-        if !bool::from(subtle::ConstantTimeEq::ct_eq(
-            got.as_slice(),
-            commitment.as_slice(),
-        )) {
-            return Err(AssembleError::CommitmentMismatch);
-        }
         self.target
             .seek(SeekFrom::Start(0))
             .map_err(|e| io_err(&e))?;
-        Ok((self.target, object_len))
+        Ok((self.target, object_len, got))
     }
 }
 
@@ -389,6 +447,27 @@ mod tests {
     }
 
     #[test]
+    fn a_film_with_a_hole_says_which_frames_are_missing() {
+        let bytes = object(SMALL.segment_bytes() * 2 + 100);
+        let mut frames = frames_for_object_bytes(&bytes, &SMALL, 0).unwrap();
+        frames.retain(|f| f.segment != 1 || !matches!(f.esi, 2 | 5));
+        for object_len in [Some(bytes.len() as u64), None] {
+            let mut asm =
+                FrameAssembler::new(SMALL, object_len, 1 << 20, Cursor::new(Vec::new())).unwrap();
+            play(&mut asm, &frames);
+            let said = asm.finish_unnamed(&SMALL).err().unwrap();
+            assert_eq!(
+                said,
+                AssembleError::MissingFrames {
+                    segment: 1,
+                    lost: vec![2, 5],
+                    need: 2
+                }
+            );
+        }
+    }
+
+    #[test]
     fn frames_in_any_order_rebuild_the_object() {
         let bytes = object(SMALL.segment_bytes() * 9 + 77);
         let commitment = commit_object(&bytes, &SMALL).unwrap();
@@ -412,6 +491,11 @@ mod tests {
         // Another commitment is refused.
         let mut asm = FrameAssembler::new(SMALL, None, 1 << 20, Cursor::new(Vec::new())).unwrap();
         play(&mut asm, &frames);
+        let mut unnamed =
+            FrameAssembler::new(SMALL, None, 1 << 20, Cursor::new(Vec::new())).unwrap();
+        play(&mut unnamed, &frames);
+        let (_, len, got) = unnamed.finish_unnamed(&SMALL).unwrap();
+        assert_eq!((len, got), (bytes.len() as u64, commitment));
         assert_eq!(
             asm.finish(&[9u8; 32], &SMALL).err(),
             Some(AssembleError::CommitmentMismatch)

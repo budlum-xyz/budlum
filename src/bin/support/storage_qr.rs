@@ -42,6 +42,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[path = "storage_import.rs"]
+pub(super) mod film_import;
 #[path = "storage_text.rs"]
 pub(super) mod text;
 
@@ -506,6 +508,21 @@ fn assemble(
             },
         ));
     }
+    let asm = collect(path, planes, object_len, spool)?;
+    let frames = asm.frames_seen();
+    let (file, object_len) = asm
+        .finish(commitment, record_profile)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((file, Played { frames, object_len }))
+}
+
+/// Every frame a container holds, assembled into `spool`.
+fn collect(
+    path: &Path,
+    planes: u8,
+    object_len: Option<u64>,
+    spool: &Path,
+) -> Result<FrameAssembler<File>, String> {
     let mut source = FrameSource::open(path, planes)?;
     let mut target = Some(open_spool(spool)?);
     let mut asm: Option<FrameAssembler<File>> = None;
@@ -542,12 +559,7 @@ fn assemble(
             break;
         }
     }
-    let asm = asm.ok_or_else(|| format!("{}: no frame read", path.display()))?;
-    let frames = asm.frames_seen();
-    let (file, object_len) = asm
-        .finish(commitment, record_profile)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok((file, Played { frames, object_len }))
+    asm.ok_or_else(|| format!("{}: no frame read", path.display()))
 }
 
 /// A spool path under `dir` for `what` of `commitment`.

@@ -422,6 +422,22 @@ pub(super) enum StorageAction {
         #[arg(long)]
         score: Option<PathBuf>,
     },
+    /// Read a content back from QR codes somebody sent: a directory of
+    /// pictures, a GIF, an APNG, a frame stream or a video. Asks no node
+    /// unless what the pictures show leans on other contents or is sealed.
+    /// Any other video needs `ffmpeg` on the path.
+    QrImport {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The pictures or the film.
+        input: PathBuf,
+        /// Where to write the content.
+        #[arg(long)]
+        out: PathBuf,
+        /// Symbols a picture carries in colour planes: 1 or 3.
+        #[arg(long, default_value = "1", value_parser = qr::parse_planes)]
+        planes: u8,
+    },
     /// Print a public object's Embedded Link (hex and its Base45 corner
     /// text), or with `--resolve` the object a link names. With `--mark`
     /// the link goes into a preview picture; with `--scan` it is read off
@@ -852,6 +868,15 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                 println!("{line}");
             }
             Ok(())
+        }
+        StorageAction::QrImport {
+            signer,
+            input,
+            out,
+            planes,
+        } => {
+            let s = Session::open(rpc_url, signer, 0)?;
+            qr::film_import::import(&s, input, *planes, out)
         }
         StorageAction::Qr {
             signer,

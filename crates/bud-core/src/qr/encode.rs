@@ -681,6 +681,93 @@ pub fn encode_alphanumeric(text: &str) -> Result<EncodedMatrix, QrError> {
     place_and_mask(&stream, version, text.as_bytes())
 }
 
+/// The cells no function pattern takes, in the order the bits of the codeword
+/// stream fill them: two modules wide, up and down in turn, column 6 skipped.
+fn codeword_cells(reserved: &[Vec<bool>]) -> Vec<(usize, usize)> {
+    let side = reserved.len();
+    let free = |r: usize, c: usize| {
+        reserved
+            .get(r)
+            .and_then(|row| row.get(c))
+            .is_some_and(|taken| !*taken)
+    };
+    let mut cells = Vec::with_capacity(side * side);
+    let mut right = side.saturating_sub(1);
+    let mut upward = true;
+    while right > 0 {
+        if right == 6 {
+            right = 5;
+        }
+        for i in 0..side {
+            let row = if upward { side - 1 - i } else { i };
+            cells.extend(
+                [right, right - 1]
+                    .into_iter()
+                    .filter(|&c| free(row, c))
+                    .map(|c| (row, c)),
+            );
+        }
+        upward = !upward;
+        right = right.saturating_sub(2);
+    }
+    cells
+}
+
+/// How one version of the pinned encoder lays a symbol out, for the family of
+/// symbols that share it.
+pub(super) struct Plan {
+    /// Modules on a side.
+    pub(super) side: usize,
+    /// The symbol whose codewords are all zero, under the family's mask.
+    pub(super) base: Vec<Vec<bool>>,
+    /// Which modules are function patterns, format and version words.
+    pub(super) function: Vec<Vec<bool>>,
+    /// Where the bits of the codeword stream stand, in order.
+    pub(super) cells: Vec<(usize, usize)>,
+    /// Data codewords of every block, in order.
+    pub(super) blocks: Vec<usize>,
+    /// Check codewords of a block.
+    pub(super) checks: usize,
+}
+
+impl Plan {
+    pub(super) fn new(version: u8, mask: u8) -> Option<Self> {
+        let (total, checks, short, shorts, long, longs) = cap_l(version)?;
+        let side = side_len(version);
+        let mut base = vec![vec![false; side]; side];
+        let mut function = vec![vec![false; side]; side];
+        place_function_patterns(&mut base, &mut function, version, side);
+        let mut cells = codeword_cells(&function);
+        cells.truncate(usize::from(total) * 8);
+        apply_data_mask(&mut base, &function, mask);
+        write_format_and_dark_module(&mut base, side, mask);
+        let blocks = std::iter::repeat_n(usize::from(short), usize::from(shorts))
+            .chain(std::iter::repeat_n(usize::from(long), usize::from(longs)))
+            .collect();
+        Some(Self {
+            side,
+            base,
+            function,
+            cells,
+            blocks,
+            checks: usize::from(checks),
+        })
+    }
+}
+
+/// The codeword stream of `payload` in byte mode at `version`.
+pub(super) fn codewords(payload: &[u8], version: u8) -> Result<Vec<u8>, QrError> {
+    if capacity_bytes(version) < payload.len() {
+        return Err(QrError::TooLong(payload.len()));
+    }
+    build_codewords_at(payload, version).map(|(stream, _)| stream)
+}
+
+/// The check codewords of one block.
+pub(super) fn block_checks(data: &[u8], checks: usize) -> Vec<u8> {
+    rs_encode(data, checks)
+}
+
 /// Place a codeword stream and pick the first mask whose symbol decodes
 /// back to `expect`.
 fn place_and_mask(stream: &[u8], version: u8, expect: &[u8]) -> Result<EncodedMatrix, QrError> {
@@ -689,41 +776,16 @@ fn place_and_mask(stream: &[u8], version: u8, expect: &[u8]) -> Result<EncodedMa
     let mut reserved = vec![vec![false; side]; side];
     place_function_patterns(&mut dark, &mut reserved, version, side);
 
-    // data placement: two-module-wide zigzag, column 6 skipped
-    let total_bits = stream.len() * 8;
-    let mut bit_at = 0usize;
-    let mut col_cursor = Some(side - 1);
-    let mut upward = true;
-    while let Some(mut col) = col_cursor {
-        if col == 0 {
-            break;
+    let cells = codeword_cells(&reserved);
+    debug_assert!(cells.len() >= stream.len() * 8);
+    let bits = stream
+        .iter()
+        .flat_map(|byte| (0..8).map(move |q| (byte >> (7 - q)) & 1 != 0));
+    for (&(row, col), bit) in cells.iter().zip(bits) {
+        if let Some(slot) = dark.get_mut(row).and_then(|r| r.get_mut(col)) {
+            *slot = bit;
         }
-        if col == 6 {
-            col = 5;
-        }
-        for i in 0..side {
-            let row = if upward { side - 1 - i } else { i };
-            for dx in 0..2usize {
-                let c = col - dx;
-                if reserved.get(row).and_then(|r| r.get(c)).is_some_and(|v| *v) {
-                    continue;
-                }
-                if bit_at < total_bits {
-                    let bit = stream
-                        .get(bit_at / 8)
-                        .copied()
-                        .is_some_and(|byte| (byte >> (7 - bit_at % 8)) & 1 != 0);
-                    if let Some(slot) = dark.get_mut(row).and_then(|r| r.get_mut(c)) {
-                        *slot = bit;
-                    }
-                    bit_at += 1;
-                }
-            }
-        }
-        col_cursor = col.checked_sub(2);
-        upward = !upward;
     }
-    debug_assert_eq!(bit_at, total_bits);
 
     for mask in 0..8u8 {
         let mut candidate = dark.clone();
