@@ -1250,12 +1250,25 @@ pub struct BeaconForkSchedule {
 
 impl BeaconForkSchedule {
     /// Resolve exact [`BeaconChainParams`] (`fork_version` + `finalized_root_gindex`)
-    /// active at `signature_slot`.
+    /// a sync aggregate included at `signature_slot` is signed under: those of
+    /// the slot before it. The committee signs the previous slot's block with
+    /// that slot's fork version, so the last block before a fork is signed
+    /// under the old one though its aggregate stands in the new fork's first
+    /// block (`validate_light_client_update` of the consensus specification).
     ///
     /// Convenience: exposed for fork-boundary light-client verification.
     #[must_use]
     pub const fn params_for_signature_slot(&self, signature_slot: u64) -> BeaconChainParams {
-        let epoch = signature_slot / 32;
+        self.params_for_state_slot(signature_slot.saturating_sub(1))
+    }
+
+    /// Resolve [`BeaconChainParams`] active at a header's own `slot`, for
+    /// branches rooted in its state root.
+    ///
+    /// Convenience: exposed for cross-fork period rotation checks.
+    #[must_use]
+    pub const fn params_for_state_slot(&self, state_slot: u64) -> BeaconChainParams {
+        let epoch = state_slot / 32;
         if epoch >= self.electra_fork_epoch {
             BeaconChainParams {
                 fork_version: self.electra_fork_version,
@@ -1269,16 +1282,6 @@ impl BeaconForkSchedule {
                 finalized_root_gindex: FINALIZED_ROOT_GINDEX_DENEB,
             }
         }
-    }
-
-    /// Resolve [`BeaconChainParams`] active at a finalized header's own `slot`
-    /// (for branches rooted in `finalized_header.state_root`, such as
-    /// `next_sync_committee`).
-    ///
-    /// Convenience: exposed for cross-fork period rotation checks.
-    #[must_use]
-    pub const fn params_for_state_slot(&self, state_slot: u64) -> BeaconChainParams {
-        self.params_for_signature_slot(state_slot)
     }
 }
 
@@ -3558,6 +3561,32 @@ mod tests {
             zero_state.hash_tree_root(),
             Err(SyncCommitteeError::InvalidExecutionPayload(_))
         ));
+    }
+
+    /// The committee signs the last block before a fork under the old fork
+    /// version, though the aggregate stands in the new fork's first block.
+    #[test]
+    fn the_last_block_before_a_fork_is_signed_under_the_old_version() {
+        let schedule = BeaconForkSchedule {
+            genesis_validators_root: [0x4B; 32],
+            deneb_fork_version: [4, 0, 0, 0],
+            electra_fork_version: [5, 0, 0, 0],
+            electra_fork_epoch: 512,
+        };
+        let first = 512 * 32;
+        for (attested, version) in [
+            (0, schedule.deneb_fork_version),
+            (first - 1, schedule.deneb_fork_version),
+            (first, schedule.electra_fork_version),
+        ] {
+            let signed = schedule.params_for_signature_slot(attested + 1);
+            assert_eq!(signed.fork_version, version, "slot {attested}");
+            assert_eq!(signed, schedule.params_for_state_slot(attested));
+        }
+        assert_eq!(
+            schedule.params_for_signature_slot(0),
+            schedule.params_for_state_slot(0)
+        );
     }
 
     #[test]
