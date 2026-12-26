@@ -913,7 +913,7 @@ flowchart TD
     Score --> Ban{score <= -100?}
     Ban -->|yes| BanPeer["Ban peer + disconnect"]
     Ban -->|no| Continue[Continue connection]
-    Eclipse[max_peers_per_subnet /24 = 4] --> Score
+    Eclipse[max_peers_per_subnet /24 or /48 = 4] --> Score
     Eclipse --> Idempotent[note_connected/disconnected idempotent]
   end
 
@@ -1127,7 +1127,7 @@ flowchart TB
   Gossip --> Finality[Finality certificates]
   Node --> Peers[PeerManager]
   Peers --> MaxPeers[MAX_PEERS = 50]
-  Peers --> Subnet[max_peers_per_subnet /24 = 4]
+  Peers --> Subnet[max_peers_per_subnet /24 or /48 = 4]
   Peers --> Score[Reputation scoring]
   Score --> Ban["Ban threshold <= -100"]
   Node --> Snap[Snapshot sync]

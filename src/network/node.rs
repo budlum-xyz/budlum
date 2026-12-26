@@ -4583,22 +4583,46 @@ impl Node {
         // every ban recorded in this run was lost on restart. The recovered
         // state still holds the ban list.
         let banned_peers = self.peer_manager_lock().get_persisted_banned_peers();
-        if banned_peers.is_empty() {
+        // No bans is a list too: left unwritten, the file kept the peer whose
+        // ban was lifted, and the next start banned it again.
+        if banned_peers.is_empty() && !db_path.exists() {
             return;
         }
         let json = serde_json::json!({ "banned_peers": banned_peers });
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
-            // Serializing an already-built serde_json::Value cannot fail
-            // In practice, but log if it ever does instead of writing empty.
-            let json_str = serde_json::to_string_pretty(&json).unwrap_or_else(|e| {
-                warn!("Failed to serialize banned peers JSON: {e}");
-                String::new()
-            });
-            if let Err(e) = std::fs::write(db_path, json_str) {
+            // One rename, so a crash in the middle leaves the old list rather
+            // than half of a new one.
+            if let Err(e) = crate::crypto::key_file::write_atomic_owner_only(
+                db_path,
+                format!("{json:#}").as_bytes(),
+            ) {
                 warn!("Failed to persist banned peers: {e}");
             }
         }
+    }
+
+    /// Ban a peer on the operator's word: recorded, on disk and off the wire
+    /// before the answer goes out.
+    fn admin_ban(&mut self, peer_id: &PeerId) -> Result<(), String> {
+        {
+            let mut pm = self.peer_manager_lock();
+            pm.ban_peer(peer_id);
+            if !pm.is_banned(peer_id) {
+                return Err(format!(
+                    "peer {peer_id} was not banned: it is a protected peer, or the peer table is full"
+                ));
+            }
+        }
+        self.save_banned_peers_to_db();
+        let _ = self.swarm.disconnect_peer_id(*peer_id);
+        Ok(())
+    }
+
+    /// Lift a ban on the operator's word, on disk as well.
+    fn admin_unban(&self, peer_id: &PeerId) {
+        self.peer_manager_lock().unban_peer(peer_id);
+        self.save_banned_peers_to_db();
     }
 
     pub async fn run(&mut self) {
@@ -5319,20 +5343,11 @@ impl Node {
                                 }
                             }
                             NodeCommand::AdminBanPeer { peer_id, response } => {
-                                let result = self
-                                    .peer_manager
-                                    .lock()
-                                    .map_err(|_| "peer manager lock poisoned".to_string())
-                                    .map(|mut pm| pm.ban_peer(&peer_id));
-                                let _ = response.send(result);
+                                let _ = response.send(self.admin_ban(&peer_id));
                             }
                             NodeCommand::AdminUnbanPeer { peer_id, response } => {
-                                let result = self
-                                    .peer_manager
-                                    .lock()
-                                    .map_err(|_| "peer manager lock poisoned".to_string())
-                                    .map(|mut pm| pm.unban_peer(&peer_id));
-                                let _ = response.send(result);
+                                self.admin_unban(&peer_id);
+                                let _ = response.send(Ok(()));
                             }
                             NodeCommand::AdminListBannedPeers { response } => {
                                 let result = self
@@ -8812,6 +8827,33 @@ mod vote_history_wiring_tests {
         }
     }
 
+    /// An operator's ban and its end both hold across a restart, and a ban
+    /// that was not recorded is not reported as one.
+    #[tokio::test]
+    async fn an_operator_ban_and_its_end_are_on_disk_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("banned-peers.json");
+        let start = || {
+            let mut node = node_of_chain(0);
+            node.banned_peer_db = Some(file.clone());
+            node.load_banned_peers_from_db();
+            node
+        };
+        let peer = libp2p::PeerId::random();
+        let mut node = start();
+        node.save_banned_peers_to_db();
+        assert!(!file.exists(), "a node that never banned writes no list");
+        node.admin_ban(&peer).expect("banned");
+        assert!(start().peer_manager_lock().is_banned(&peer));
+        node.admin_unban(&peer);
+        assert!(!start().peer_manager_lock().is_banned(&peer));
+
+        let sentry = libp2p::PeerId::random();
+        node.peer_manager_lock().set_protected_peers([sentry]);
+        let refused = node.admin_ban(&sentry).unwrap_err();
+        assert!(refused.contains("not banned"), "{refused}");
+    }
+
     /// Marks written before the file named its key are found by the identity
     /// that wrote them, and move to the file of the key with the next vote.
     #[tokio::test]
@@ -9975,14 +10017,14 @@ mod subnet_policy_tests {
         );
     }
 
-    /// Two addresses inside one IPv6 `/64` are one subscriber and one bucket.
+    /// Two addresses inside one IPv6 `/48` are one site and one bucket.
     #[test]
-    fn ipv6_peers_in_one_slash64_share_a_bucket() {
+    fn ipv6_peers_in_one_slash48_share_a_bucket() {
         let first = subnet_bucket(&addr("/ip6/2001:db8:1:2::1/tcp/4001"));
-        let second = subnet_bucket(&addr("/ip6/2001:db8:1:2:ffff::2/tcp/4001"));
-        let other = subnet_bucket(&addr("/ip6/2001:db8:1:3::1/tcp/4001"));
-        assert_eq!(first, second, "one /64 is one bucket");
-        assert_ne!(first, other, "a different /64 is a different bucket");
+        let second = subnet_bucket(&addr("/ip6/2001:db8:1:3:ffff::2/tcp/4001"));
+        let other = subnet_bucket(&addr("/ip6/2001:db8:2:2::1/tcp/4001"));
+        assert_eq!(first, second, "one /48 is one bucket");
+        assert_ne!(first, other, "a different /48 is a different bucket");
         assert!(first.is_some(), "an IPv6 peer must be bucketed at all");
     }
 

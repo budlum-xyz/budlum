@@ -279,11 +279,11 @@ impl PeerScore {
 }
 /// The bucket a peer's address is counted in for eclipse protection.
 ///
-/// IPv4 peers share a `/24`. IPv6 peers share a `/64`, the smallest prefix a
-/// single subscriber is normally delegated, so one host cannot buy extra
-/// admission slots by walking its own `/64`. The family is a leading tag byte
-/// so an IPv4 `/24` and an IPv6 `/64` that happen to share their first bytes
-/// never collapse into one bucket.
+/// IPv4 peers share a `/24`. IPv6 peers share a `/48`, the prefix one site is
+/// delegated and a tunnel broker gives away for free: it holds 65,536 `/64`s,
+/// and counted by the `/64` one such site filled the whole peer table. The
+/// family is a leading tag byte so an IPv4 `/24` and an IPv6 `/48` that happen
+/// to share their first bytes never collapse into one bucket.
 ///
 /// An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) *is* the IPv4 address: it is
 /// normalised back to the `/24`. Before this type the mapped form was bucketed
@@ -301,7 +301,7 @@ impl SubnetKey {
 
     /// Tag for an IPv4 `/24` bucket.
     const FAMILY_V4: u8 = 4;
-    /// Tag for an IPv6 `/64` bucket.
+    /// Tag for an IPv6 `/48` bucket.
     const FAMILY_V6: u8 = 6;
 
     /// The `/24` an IPv4 address belongs to, keyed by its first three octets.
@@ -310,9 +310,9 @@ impl SubnetKey {
         Self([Self::FAMILY_V4, a, b, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     }
 
-    /// The `/64` an IPv6 address belongs to, keyed by its first eight octets.
+    /// The `/48` an IPv6 address belongs to, keyed by its first six octets.
     #[must_use]
-    const fn ipv6([p0, p1, p2, p3, p4, p5, p6, p7]: [u8; 8]) -> Self {
+    const fn ipv6([p0, p1, p2, p3, p4, p5]: [u8; 6]) -> Self {
         Self([
             Self::FAMILY_V6,
             p0,
@@ -321,8 +321,8 @@ impl SubnetKey {
             p3,
             p4,
             p5,
-            p6,
-            p7,
+            0,
+            0,
             0,
             0,
             0,
@@ -346,8 +346,8 @@ impl SubnetKey {
                     let [a, b, c, _] = v4.octets();
                     Self::ipv4([a, b, c])
                 } else {
-                    let [p0, p1, p2, p3, p4, p5, p6, p7, ..] = v6.octets();
-                    Self::ipv6([p0, p1, p2, p3, p4, p5, p6, p7])
+                    let [p0, p1, p2, p3, p4, p5, ..] = v6.octets();
+                    Self::ipv6([p0, p1, p2, p3, p4, p5])
                 }
             }
         }
@@ -374,7 +374,7 @@ pub struct PeerManager {
     /// Soft ceiling on tracked peer score entries (memory `DoS` guard).
     pub(crate) max_tracked_peers: usize,
     /// H5.1 eclipse protection: max concurrent connections per subnet bucket
-    /// (IPv4 `/24`, IPv6 `/64`).
+    /// (IPv4 `/24`, IPv6 `/48`).
     pub(crate) max_peers_per_subnet: usize,
     /// Live connection count per subnet bucket.
     subnet_counts: HashMap<SubnetKey, usize>,
@@ -912,7 +912,7 @@ impl PeerManager {
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
-        score.invalid_blocks += 1;
+        score.invalid_blocks = score.invalid_blocks.saturating_add(1);
         let floor = if protected { 0 } else { MIN_SCORE };
         score.score = (score.score + INVALID_BLOCK_PENALTY).max(floor);
         score.last_seen = Some(Instant::now());
@@ -925,7 +925,7 @@ impl PeerManager {
         let Some(score) = self.get_or_create(peer_id) else {
             return;
         };
-        score.invalid_txs += 1;
+        score.invalid_txs = score.invalid_txs.saturating_add(1);
         let floor = if protected { 0 } else { MIN_SCORE };
         score.score = (score.score + INVALID_TX_PENALTY).max(floor);
         score.last_seen = Some(Instant::now());
@@ -962,7 +962,7 @@ impl PeerManager {
             return;
         };
         let now = Instant::now();
-        score.valid_contributions += 1;
+        score.valid_contributions = score.valid_contributions.saturating_add(1);
         score.score = (score.score + GOOD_BEHAVIOR_REWARD).min(MAX_SCORE);
         score.last_seen = Some(now);
         score.last_valid_at = Some(now);
@@ -974,7 +974,7 @@ impl PeerManager {
             return;
         };
         let now = Instant::now();
-        score.valid_contributions += 1;
+        score.valid_contributions = score.valid_contributions.saturating_add(1);
         score.unanswered_sync_strikes = 0;
         score.sync_rest_until = None;
         score.sync_rests = 0;
@@ -1724,21 +1724,21 @@ mod tests {
         pm.set_max_peers_per_subnet(1);
         let first = SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 1)));
         let same_site = SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(
-            0x2001, 0xdb8, 1, 2, 0xffff, 0, 0, 2,
+            0x2001, 0xdb8, 1, 3, 0xffff, 0, 0, 2,
         )));
         let other_site =
-            SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 3, 0, 0, 0, 1)));
-        assert_eq!(first, same_site, "one /64 is one bucket");
-        assert_ne!(first, other_site, "a different /64 is a different bucket");
+            SubnetKey::from_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 2, 2, 0, 0, 0, 1)));
+        assert_eq!(first, same_site, "one /48 is one bucket");
+        assert_ne!(first, other_site, "a different /48 is a different bucket");
         assert!(pm.can_admit_subnet(Some(first)));
         assert!(pm.note_connected(test_peer_id(), Some(first)));
         assert!(
             !pm.can_admit_subnet(Some(same_site)),
-            "a second peer from the same IPv6 /64 must be refused"
+            "a second peer from the same IPv6 /48 must be refused"
         );
         assert!(
             pm.can_admit_subnet(Some(other_site)),
-            "a peer from another /64 must still be admitted"
+            "a peer from another /48 must still be admitted"
         );
         assert_eq!(pm.subnet_connection_count(first), 1);
     }
@@ -1759,7 +1759,7 @@ mod tests {
         assert!(!pm.can_admit_subnet(Some(mapped)));
     }
 
-    /// The family tag keeps an IPv4 `/24` and an IPv6 `/64` that share their
+    /// The family tag keeps an IPv4 `/24` and an IPv6 `/48` that share their
     /// leading bytes in separate buckets.
     #[test]
     fn subnet_keys_do_not_collapse_across_families() {
@@ -2436,24 +2436,24 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_slash64_and_ipv4_mapped_share_eclipse_ceiling() {
+    fn ipv6_slash48_and_ipv4_mapped_share_eclipse_ceiling() {
         let mut pm = PeerManager::new();
         pm.set_max_peers_per_subnet(2);
         let v6_a: libp2p::Multiaddr = "/ip6/2001:db8:cafe:1::1/tcp/30333".parse().unwrap();
-        let v6_b: libp2p::Multiaddr = "/ip6/2001:db8:cafe:1:ffff::9/tcp/30333".parse().unwrap();
+        let v6_b: libp2p::Multiaddr = "/ip6/2001:db8:cafe:2:ffff::9/tcp/30333".parse().unwrap();
         let v6_other: libp2p::Multiaddr = "/ip6/2001:db8:beef:1::1/tcp/30333".parse().unwrap();
         let key_a = crate::network::node::subnet_bucket(&v6_a);
         let key_b = crate::network::node::subnet_bucket(&v6_b);
-        assert_eq!(key_a, key_b, "two hosts inside the same /64 share one key");
+        assert_eq!(key_a, key_b, "two hosts inside the same /48 share one key");
         assert!(pm.note_connected(test_peer_id(), key_a));
         assert!(pm.note_connected(test_peer_id(), key_b));
         assert!(
             !pm.can_admit_subnet(key_a),
-            "third IPv6 peer from the same /64 must be rejected"
+            "third IPv6 peer from the same /48 must be rejected"
         );
         assert!(
             pm.can_admit_subnet(crate::network::node::subnet_bucket(&v6_other)),
-            "distinct IPv6 /64 remains admissible"
+            "distinct IPv6 /48 remains admissible"
         );
 
         let v4: libp2p::Multiaddr = "/ip4/203.0.113.7/tcp/30333".parse().unwrap();
@@ -2465,6 +2465,29 @@ mod tests {
         );
         let v6_lo: libp2p::Multiaddr = "/ip6/::1/tcp/30333".parse().unwrap();
         assert_eq!(crate::network::node::subnet_bucket(&v6_lo), None);
+    }
+
+    /// The release build stops the node on an overflow, and a protected
+    /// peer's messages are not rate limited: its counters end at their limit.
+    #[test]
+    fn peer_counters_stop_at_their_limit() {
+        let mut pm = PeerManager::new();
+        let peer = test_peer_id();
+        pm.set_protected_peers([peer]);
+        pm.report_good_behavior(&peer);
+        let score = pm.peers.get_mut(&peer).expect("tracked");
+        score.valid_contributions = u32::MAX;
+        score.invalid_blocks = u32::MAX;
+        score.invalid_txs = u32::MAX;
+        pm.report_good_behavior(&peer);
+        pm.report_sync_success(&peer);
+        pm.report_invalid_block(&peer);
+        pm.report_invalid_tx(&peer);
+        let score = pm.get_peer_info(&peer).expect("tracked");
+        assert_eq!(score.valid_contributions, u32::MAX);
+        assert_eq!(score.invalid_blocks, u32::MAX);
+        assert_eq!(score.invalid_txs, u32::MAX);
+        assert!(!pm.is_banned(&peer));
     }
 
     #[test]

@@ -1416,7 +1416,10 @@ a party holds no byte of the session (`no_third_node_ever_holds_a_party_object`)
   connects (`an_offline_party_receives_its_messages_when_it_returns`). A
   full store refuses with `StoreFull` and the sender's status says so
   (`a_full_store_refuses_and_says_so`). A node whose disk lost its links
-  fetches them back from another party (`a_lost_store_is_refilled_from_the_other_party`).
+  fetches them back from the other parties
+  (`a_lost_store_is_refilled_from_the_other_party`): each chain from its own
+  sender first, whose answer is final, because every party holds the secret
+  its links open with (`a_refill_takes_a_chain_from_its_own_sender`).
 - **Calls.** `bud party call --segment-ms N` (default 250, 100 to 2000)
   reads u32-length-prefixed records from stdin and pushes every window's
   records as one raw link. While a party has 32 links still to take, no new

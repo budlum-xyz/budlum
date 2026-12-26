@@ -208,6 +208,16 @@ struct PartyState {
     refusals: BTreeMap<([u8; 32], Address), RejectReason>,
 }
 
+/// How a party's answers to a refill ended.
+enum RefillEnd {
+    /// It gave what it has.
+    Answered,
+    /// It gave no links: it is away, or it refused.
+    Silent,
+    /// It gave a link that does not follow.
+    Broken(String),
+}
+
 /// The node's party service: the store, the receive key and the way out to
 /// the network.
 pub struct PartyService {
@@ -850,9 +860,17 @@ impl PartyService {
     /// Fetch back from the other parties every link of `id` this node
     /// lacks: how many links were taken.
     ///
+    /// A chain is asked from its own sender first, and its sender's answer
+    /// is final: the secret of a session is shared, so any other party could
+    /// write links that open in the sender's name. The others are asked for
+    /// this node's own chain and when the sender does not answer. A party
+    /// whose links do not follow is passed over; it must not keep back what
+    /// the rest would give.
+    ///
     /// # Errors
     ///
-    /// An unknown session, or a party whose links do not follow.
+    /// An unknown session, a store that takes no more, or nothing taken and
+    /// a party whose links do not follow.
     pub async fn refill(&self, id: &[u8; 32]) -> Result<u64, String> {
         let (parties, me) = {
             let st = self.lock();
@@ -863,43 +881,62 @@ impl PartyService {
             (s.parties, *st.store.me())
         };
         let mut taken = 0u64;
+        let mut broken = None;
         for sender in &parties {
-            for source in parties.iter().filter(|p| **p != me) {
-                loop {
-                    let from = {
-                        let st = self.lock();
-                        st.store.head(id, sender).map_or(0, |hd| hd.objects)
-                    };
-                    let answer = self
-                        .request(
-                            source,
-                            PartyRequest::Fetch {
-                                session_id: *id,
-                                sender: *sender,
-                                from_seq: from,
-                                count: MAX_FETCH_LINKS,
-                            },
-                        )
-                        .await;
-                    let Ok(PartyResponse::Objects { from_seq, objects }) = answer else {
-                        break;
-                    };
-                    if objects.is_empty() {
-                        break;
-                    }
-                    let n = self
-                        .lock()
-                        .store
-                        .refill(id, sender, from_seq, &objects)
-                        .map_err(store_err)?;
-                    taken += n;
-                    if n == 0 {
-                        break;
-                    }
+            let mut sources: Vec<&Address> = parties.iter().filter(|p| **p != me).collect();
+            sources.sort_by_key(|p| *p != sender);
+            for source in sources {
+                let (n, end) = self.refill_from(id, sender, source).await?;
+                taken = taken.saturating_add(n);
+                match end {
+                    RefillEnd::Answered if source == sender => break,
+                    RefillEnd::Broken(e) => broken = Some(e),
+                    RefillEnd::Answered | RefillEnd::Silent => {}
                 }
             }
         }
-        Ok(taken)
+        match broken {
+            Some(e) if taken == 0 => Err(e),
+            _ => Ok(taken),
+        }
+    }
+
+    /// Take from `source` what follows this node's copy of `sender`'s chain:
+    /// how many links, and how the source's answers ended.
+    async fn refill_from(
+        &self,
+        id: &[u8; 32],
+        sender: &Address,
+        source: &Address,
+    ) -> Result<(u64, RefillEnd), String> {
+        let mut taken = 0u64;
+        loop {
+            let head = self.lock().store.head(id, sender);
+            let answer = self
+                .request(
+                    source,
+                    PartyRequest::Fetch {
+                        session_id: *id,
+                        sender: *sender,
+                        from_seq: head.map_or(0, |hd| hd.objects),
+                        count: MAX_FETCH_LINKS,
+                    },
+                )
+                .await;
+            let Ok(PartyResponse::Objects { from_seq, objects }) = answer else {
+                return Ok((taken, RefillEnd::Silent));
+            };
+            if objects.is_empty() {
+                return Ok((taken, RefillEnd::Answered));
+            }
+            let n = self.lock().store.refill(id, sender, from_seq, &objects);
+            match n {
+                Ok(0) => return Ok((taken, RefillEnd::Answered)),
+                Ok(n) => taken = taken.saturating_add(n),
+                Err(e @ PartyError::Store(_)) => return Err(store_err(e)),
+                Err(e) => return Ok((taken, RefillEnd::Broken(store_err(e)))),
+            }
+        }
     }
 
     /// Close session `id` with every other party: `Closed` when every head
@@ -1744,6 +1781,59 @@ pub(crate) mod tests {
             .heads(&id)
             .unwrap();
         parsed.verify(&heads).unwrap();
+    }
+
+    /// The secret of a session is shared, so any party can write a link that
+    /// opens in another's name. A chain is refilled from its own sender, and
+    /// a forger among the parties neither replaces it nor stops the refill.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refill_takes_a_chain_from_its_own_sender() {
+        let ids = [1, 2, 3];
+        let (ka, kb, kc) = (
+            SharedKv::default(),
+            SharedKv::default(),
+            SharedKv::default(),
+        );
+        let cfg = PartyConfig::default();
+        let a = up(1, &ids, &ka, &cfg, &[]);
+        let b = up(2, &ids, &kb, &cfg, &[&a.multiaddr]);
+        let c = up(3, &ids, &kc, &cfg, &[&a.multiaddr, &b.multiaddr]);
+        // The forger is the party that is asked first in party order.
+        let mut all = [&a, &b, &c];
+        all.sort_by_key(|n| n.party.me());
+        let [forger, lost, sender] = all;
+        let others = [forger.party.me(), lost.party.me()];
+        let id = sender
+            .party
+            .open(&others, PartyKind::Message)
+            .await
+            .unwrap();
+        sender.party.send(&id, b"what was said").await.unwrap();
+        eventually("both take the link", || taken_by_all(&sender.party, &id)).await;
+
+        let name = sender.party.me();
+        forger.party.forget_links(&id).unwrap();
+        {
+            let mut st = forger.party.lock();
+            let key = st.store.secret(&id).unwrap().sender_key(&id, &name);
+            let head = st.store.head(&id, &name).unwrap().head;
+            let (link, _) = crate::bud::party::chain::seal_link(
+                b"\x01what was not",
+                &key,
+                0,
+                &head,
+                salt(),
+                LinkCodec::Chosen,
+            )
+            .unwrap();
+            assert_eq!(st.store.refill(&id, &name, 0, &[link]).unwrap(), 1);
+        }
+        lost.party.forget_links(&id).unwrap();
+        assert_eq!(lost.party.refill(&id).await.unwrap(), 1);
+        let read = lost.party.export_open(&id).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].sender, name);
+        assert_eq!(read[0].content, b"what was said");
     }
 
     /// A promoted session is an ordinary sealed object: its archive is
