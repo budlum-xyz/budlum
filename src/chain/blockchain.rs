@@ -13088,6 +13088,10 @@ struct BlockchainSymbolSource<'a> {
 }
 
 impl crate::bud::view::NetworkSymbolSource for BlockchainSymbolSource<'_> {
+    fn proven(&self) -> bool {
+        true
+    }
+
     fn fetch_holder_symbols(
         &self,
         holder: &crate::bud::registry::Address,
@@ -18539,6 +18543,7 @@ mod bond_and_reorg_tests {
         // Reconstruct directly from verified symbol source.
         let recovered = {
             let src = chain.bud_symbol_source();
+            assert!(crate::bud::view::NetworkSymbolSource::proven(&src));
             view_from_network(&chain.state.bud, &obj, None, &src).unwrap()
         };
         assert_eq!(recovered, payload);

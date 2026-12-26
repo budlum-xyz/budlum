@@ -48,7 +48,7 @@ use super::repair::verify_repaired_symbol;
 use super::symbol_protocol::SymbolPeerLimiter;
 use super::tx::BudTx;
 use super::upload::UploadSessionManager;
-use super::view::{fallback_decode_public, NetworkSymbolSource, PaidViewReceipt};
+use super::view::{fallback_decode_public, NetworkSymbolSource, PaidViewReceipt, ViewBudError};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -883,8 +883,18 @@ impl BudRpcService {
         if !registry.verify_paid_view_at(&receipt, effective_epoch) {
             return Err(String::from("paid view receipt expired or unpaid"));
         }
-        let content = fallback_decode_public(registry, &object, &receipt, network)
-            .map_err(|e| format!("{e:?}"))?;
+        let content = match fallback_decode_public(registry, &object, &receipt, network) {
+            Ok(content) => content,
+            Err(e) => {
+                // The node did the whole decode and the object can never
+                // open: a receipt that stayed good would buy that work again
+                // without end.
+                if matches!(e, ViewBudError::InconsistentCoding(_)) {
+                    self.consumed_paid_views.insert(receipt_id);
+                }
+                return Err(format!("{e:?}"));
+            }
+        };
         self.consumed_paid_views.insert(receipt_id);
         let _ = self.tiers.record_access(object, false, now_sec);
         Ok((object, content))
@@ -1283,6 +1293,89 @@ mod upload_delivery_tests {
         let reply = upload_from_rpc(&mut BudRpcService::default(), &registry, content).unwrap();
         assert_eq!(reply["deduplicated_existing"], hex::encode(key));
         assert_eq!(reply["object_commitment"], hex::encode(key));
+    }
+
+    /// A receipt pays one decode. For an object no symbols can open the node
+    /// decodes and refuses, and the receipt was good again for the next call.
+    #[test]
+    fn a_receipt_for_an_object_that_never_opens_is_spent_by_the_decode() {
+        use super::super::custody::{segments_root, symbol_leaf, symbol_root};
+        use super::super::view::MIN_PAID_VIEW_FEE_ATOMS;
+
+        struct Bad(Vec<Symbol>, [u8; 32]);
+        impl NetworkSymbolSource for Bad {
+            fn proven(&self) -> bool {
+                true
+            }
+            fn fetch_holder_symbols(
+                &self,
+                _: &Address,
+                _: &ObjectKey,
+                _: u64,
+                first: u32,
+                count: u32,
+            ) -> Vec<Symbol> {
+                let range = first..first.saturating_add(count);
+                let kept = self.0.iter().filter(|s| range.contains(&s.esi));
+                kept.cloned().collect()
+            }
+            fn fetch_segment_path(
+                &self,
+                _: &Address,
+                _: &ObjectKey,
+                _: u64,
+            ) -> Option<([u8; 32], Vec<super::super::custody::PathStep>)> {
+                Some((self.1, Vec::new()))
+            }
+        }
+        let mut up = prepare_public_upload(
+            &b"content behind a false commitment".repeat(4),
+            &Profile::P0,
+            &BudLimits::default(),
+            crate::bud::pipeline::test_space(&Profile::P0),
+        )
+        .unwrap();
+        up.segments[0].last_mut().unwrap().data[0] ^= 1;
+        let leaves: Vec<_> = up.segments[0]
+            .iter()
+            .map(|s| (s.esi, symbol_leaf(&s.data)))
+            .collect();
+        let root = symbol_root(&leaves);
+        up.record.segments_root = segments_root(&[root]);
+        let key = up.record.commitment;
+        let mut registry = BudRegistry::with_full_custodians(4);
+        registry
+            .register_placed([1; 32], up.record, 0, 1_000)
+            .unwrap();
+        let (payer, receipt_id) = ([2u8; 32], [0xD7; 32]);
+        registry
+            .record_paid_view(payer, key, receipt_id, MIN_PAID_VIEW_FEE_ATOMS, 1)
+            .unwrap();
+        let mut rpc = BudRpcService::default();
+        let mut call = |net: &Bad| {
+            rpc.handle(
+                "bud_storageGetContent",
+                &json!({
+                    "payer": hex::encode(payer),
+                    "object": hex::encode(key),
+                    "receipt_id": hex::encode(receipt_id),
+                    "fee_paid_atoms": MIN_PAID_VIEW_FEE_ATOMS,
+                    "current_epoch": 1,
+                }),
+                &registry,
+                net,
+                10,
+            )
+            .unwrap_err()
+        };
+        // Too few symbols: the reader keeps the receipt.
+        let few = Bad(up.segments[0][..1].to_vec(), root);
+        for _ in 0..2 {
+            assert!(call(&few).contains("InsufficientNetworkSymbols"));
+        }
+        let all = Bad(up.segments[0].clone(), root);
+        assert!(call(&all).contains("InconsistentCoding"));
+        assert!(call(&all).contains("already consumed"));
     }
 
     #[test]
