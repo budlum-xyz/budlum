@@ -27,6 +27,8 @@ use crate::object_layer::tx::{
     ObjectLayerActivation, ObjectLayerTx, TxContext, TxRefusal, ACTIVATION,
 };
 
+mod history;
+
 const DOMAIN: DomainId = 42;
 const CANON_ENDPOINT: [u8; 32] = [0xc1; 32];
 const CANON_VERIFIER: [u8; 32] = [0xc2; 32];
@@ -1465,7 +1467,7 @@ fn uol_k2_guest_placement_preserves_custody_and_returns_on_proof() {
     );
     assert_eq!(w.reg.recorded_custody(&class), 1);
 
-    let ret_raw = guest_fx.call(&guest_endpoint, &guest_holder_addr, 1, b"return");
+    let ret_raw = guest_fx.call(&guest_endpoint, &guest_holder_addr, 1, &asset.0);
     let ret_proof = HomeEventProof {
         domain: guest_domain,
         home_height: 55,
@@ -1483,9 +1485,19 @@ fn uol_k2_guest_placement_preserves_custody_and_returns_on_proof() {
     );
     // An unrelated guest sender cannot authorize returning another holder's guest asset.
     let wrong_sender_proof = HomeEventProof {
-        event: guest_fx.call(&guest_endpoint, &guest_fx.address(0xee), 1, b"return"),
+        event: guest_fx.call(&guest_endpoint, &guest_fx.address(0xee), 1, &asset.0),
         ..ret_proof.clone()
     };
+    // Another call of the holder does not ask for this asset.
+    let other_call = HomeEventProof {
+        event: guest_fx.call(&guest_endpoint, &guest_holder_addr, 1, b"something else"),
+        ..ret_proof.clone()
+    };
+    assert_eq!(
+        w.reg
+            .guest_return(bob(), class, &native, guest_home, &other_call, &YES),
+        Err(Refusal::NotAuthorized)
+    );
     assert_eq!(
         w.reg
             .guest_return(bob(), class, &native, guest_home, &wrong_sender_proof, &YES),

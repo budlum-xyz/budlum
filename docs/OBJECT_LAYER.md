@@ -35,7 +35,8 @@ All writes enter exclusively through `SettlementTx::ObjectLayer(Box<ObjectLayerT
 - `Arrive` / `SetTentativeConsent` / `Resolve`: processes proven home arrivals. `Phase::Tentative` requires explicit recipient opt-in (`SetTentativeConsent { consent: true }`), obeys the **single-dependency rule** (at most one unresolved `TentativeDependency` per recipient), blocks `Depart` until `Resolve`, and clears upon finality resolution.
 - `Call` / `Offer` / `Accept` / `HomeCall`: runs failure-atomic composites (`<= 16` calls) and standing offers with `Payment`, `Holds`, `SignedBy`, and `EscapeAddress` conditions.
 - `Depart` / `ConfirmDeparture` (a `Released` or an `Escaped` event) / `SetEscapeAddress` / `Adopt`: returns assets to their home chain, binds per-account home escape addresses (`<= 128` bytes), and adopts `Holder::Home` balances into a native Budlum `Holder::Account`.
-- `Challenge` / `Rebut`: opens a 200-block rule-fidelity challenge (`DEFAULT_CHALLENGE_WINDOW_BLOCKS = 200`) against an active class; timely registrant rebuttal clears the challenge, whereas expiry freezes the class (`FreezeReason::UnrebuttedChallenge`).
+- `Challenge` / `Rebut`: opens a 200-block rule-fidelity challenge (`DEFAULT_CHALLENGE_WINDOW_BLOCKS = 200`) against an active class; timely registrant rebuttal clears the challenge, whereas expiry freezes the class (`FreezeReason::UnrebuttedChallenge`). A class frozen for another reason keeps that reason, which no rebuttal lifts.
+- `GuestPlace` / `GuestReturn`: places a unique asset on another chartered domain and takes it back on a `HomeCall` event of its guest holder whose payload is the asset's id.
 
 ### Testnet `45261` Posture
 

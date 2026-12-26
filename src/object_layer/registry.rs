@@ -1520,7 +1520,11 @@ impl ObjectLayerRegistry {
                 {
                     r.challenges.remove(&class);
                     let entry = r.classes.get_mut(&class).ok_or(Refusal::UnknownClass)?;
-                    entry.status = ClassStatus::Frozen(FreezeReason::UnrebuttedChallenge);
+                    // A rebuttal lifts this freeze, so it never takes the
+                    // place of one a rebuttal does not answer.
+                    if entry.status == ClassStatus::Active {
+                        entry.status = ClassStatus::Frozen(FreezeReason::UnrebuttedChallenge);
+                    }
                     return Ok(entry.status);
                 }
                 return Err(Refusal::ChallengeAlreadyOpen);
@@ -1614,7 +1618,9 @@ impl ObjectLayerRegistry {
 
     /// `ObjectLayerTx::GuestReturn` (`UOL-K2`): return a unique asset from
     /// [`Location::Guest`] back to [`Location::ObjectLayer`] upon a finalized
-    /// `Call` event emitted by the guest domain.
+    /// `Call` event emitted by the guest domain whose payload is the id of
+    /// the returning asset. Any other call of the holder says nothing about
+    /// this asset, and anybody could have carried it here.
     ///
     /// Authorization binds the return to the recorded guest holder:
     /// - `recipient` must match the recorded guest `holder`.
@@ -1641,11 +1647,14 @@ impl ObjectLayerRegistry {
         finality: &dyn HomeFinality,
     ) -> Result<AssetId, Refusal> {
         let (family, event) = self.read_event(proof, finality, false)?;
-        let EndpointEvent::Call { sender, .. } = event else {
+        let EndpointEvent::Call { sender, calls, .. } = event else {
             return Err(Refusal::UnexpectedEvent);
         };
         profile_for(family).validate_address(&sender)?;
         let asset = AssetId::derive(&class, native_id);
+        if calls.as_slice() != asset.0.as_slice() {
+            return Err(Refusal::NotAuthorized);
+        }
         self.atomic(|r| {
             let scoped_key = ArrivalKey::derive_scoped(
                 b"GUEST_RETURN",
