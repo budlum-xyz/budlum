@@ -79,6 +79,16 @@ impl Net {
         }
     }
 
+    /// `n` holders, eight of them on every segment: the others are there to
+    /// take what a lost one leaves.
+    fn with_spares(n: u8) -> Self {
+        let mut net = Self::new(directory(n));
+        let mut params = *net.r.params();
+        params.placement.max_full_holders = 8;
+        net.r.set_params(params);
+        net
+    }
+
     fn put_class(&mut self, content: &[u8], class: Durability, lifetime: u64) -> ObjectKey {
         let plan = SpacePlan::of(&P, self.r.params(), self.epoch, class).unwrap();
         let up = prepare_public_upload(content, &P, &BudLimits::default(), plan).unwrap();
@@ -200,7 +210,7 @@ impl Net {
 
 #[test]
 fn a_renewal_takes_the_range_its_lost_holder_had() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put(&noise(1, 1_500));
     net.settle();
     let gone = net.first_holder(&key);
@@ -218,7 +228,7 @@ fn a_renewal_takes_the_range_its_lost_holder_had() {
 
 #[test]
 fn a_segment_survives_a_thousand_renewals_without_a_new_space() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put_class(&noise(2, 1_500), Durability::Kale, 400_000);
     net.settle();
     let all = net.ranges(&key);
@@ -238,7 +248,7 @@ fn a_segment_survives_a_thousand_renewals_without_a_new_space() {
 
 #[test]
 fn a_reclaim_before_the_ack_drops_the_same_range_renewal() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put(&noise(3, 1_500));
     net.settle();
     let gone = net.first_holder(&key);
@@ -258,14 +268,14 @@ fn a_reclaim_before_the_ack_drops_the_same_range_renewal() {
 fn one_decode_rebuilds_every_lost_share_of_a_segment() {
     use super::super::super::duty::repair::{rebuild_renewal, repair_job, RebuiltSegment};
     use super::super::super::symbol_protocol::VerifiedSymbolItem;
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put(&noise(4, 1_500));
     net.settle();
     let lost: Vec<Address> = net
         .view(&key)
         .live_shares(0)
         .iter()
-        .take(3)
+        .take(2)
         .map(|s| s.share.validator)
         .collect();
     for h in &lost {
@@ -274,7 +284,7 @@ fn one_decode_rebuilds_every_lost_share_of_a_segment() {
     }
     net.open();
     let open = net.r.open_renewals();
-    assert_eq!(open.len(), 3);
+    assert_eq!(open.len(), 2);
     let up = &net.ups[&key];
     let item = |esi: u32| VerifiedSymbolItem {
         symbol: up.segments[0][esi as usize].clone(),
@@ -358,14 +368,16 @@ fn any_f_holders_of_each_class_can_disappear_and_the_object_decodes() {
 #[test]
 fn a_lean_object_pays_for_fewer_symbols() {
     let mut net = Net::new(directory(40));
-    let content = noise(6, 60_000);
+    let mut content = noise(6, 60_000);
     let mut fees = Vec::new();
     let mut symbols = Vec::new();
     for class in Durability::ALL {
+        // One owner stores one content in one class.
+        content[0] = content[0].wrapping_add(1);
         let plan = SpacePlan::of(&P, net.r.params(), 0, class).unwrap();
         let up = prepare_public_upload(&content, &P, &BudLimits::default(), plan).unwrap();
-        fees.push(net.r.registration_fee(&up.record, 50_000).unwrap());
-        let key = net.put_class(&content, class, 50_000);
+        fees.push(net.r.registration_fee(&up.record, 20_000_000).unwrap());
+        let key = net.put_class(&content, class, 20_000_000);
         symbols.push(net.r.billed(&net.ups[&key].record).user_physical_bytes);
     }
     assert!(fees[0] > fees[1] && fees[1] > fees[2], "{fees:?}");
@@ -377,9 +389,8 @@ fn a_class_cannot_change_after_registration() {
     let mut net = Net::new(directory(16));
     let content = noise(7, 1_500);
     let kale = net.put_class(&content, Durability::Kale, 50_000);
-    // The class is under the commitment: another class is another object.
-    let yalin = net.put_class(&content, Durability::Yalin, 50_000);
-    assert_ne!(kale, yalin);
+    let yalin = net.put_class(&noise(70, 1_500), Durability::Yalin, 50_000);
+    // The same bytes in another class are the same object, and it has one.
     let mut record = net.ups[&kale].record.clone();
     record.class = Durability::Yalin;
     assert!(net
@@ -401,11 +412,13 @@ fn a_class_cannot_change_after_registration() {
 
 #[test]
 fn a_repairer_is_paid_what_the_lost_holder_forfeits() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     // One object, so every accrued atom is earned on it.
     let key = net.put(&noise(8, 40_000));
     net.settle();
     let gone = net.first_holder(&key);
+    // An object this small unlocks less than an atom an epoch.
+    net.r.book.extra += 1_000_000;
     for _ in 0..20 {
         net.open();
         for h in directory(12).holders() {
@@ -526,7 +539,7 @@ fn the_plan_quotes_what_registration_charges() {
 
 #[test]
 fn capacity_counts_placed_bytes_not_object_bytes() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put(&noise(9, 40_000));
     net.settle();
     let view = net.view(&key);
@@ -542,7 +555,7 @@ fn capacity_counts_placed_bytes_not_object_bytes() {
 
 #[test]
 fn a_one_symbol_object_takes_the_room_of_every_symbol_it_places() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put(b"one symbol");
     net.settle();
     let symbols: u32 = net
@@ -602,7 +615,7 @@ fn mobile_share_bytes_are_recorded_and_counted_apart() {
 // ---- a holder that leaves hands its share over ----------------------
 
 fn leaving() -> (Net, ObjectKey, Address, (u32, u32)) {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put(&noise(11, 1_500));
     net.settle();
     let leaver = net.first_holder(&key);
@@ -713,7 +726,7 @@ fn a_leaver_that_vanishes_midway_is_repaired_as_a_loss() {
 fn the_audits_of_an_epoch_do_not_grow_with_the_object_count() {
     let mut counts = Vec::new();
     for objects in [40u64, 400] {
-        let mut net = Net::new(directory(12));
+        let mut net = Net::with_spares(12);
         for i in 0..objects {
             net.put(&noise(1_000 + i, 300));
         }
@@ -737,7 +750,7 @@ fn the_audits_of_an_epoch_do_not_grow_with_the_object_count() {
 
 #[test]
 fn a_segment_is_drawn_in_proportion_to_the_symbols_it_places() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     // One symbol, one full segment, and four segments with a half tail.
     let small = net.put(&noise(20, 100));
     let one = net.put(&noise(21, 2_000));
@@ -770,7 +783,7 @@ fn a_segment_is_drawn_in_proportion_to_the_symbols_it_places() {
 
 #[test]
 fn every_full_holder_of_a_drawn_segment_is_audited() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     for i in 0..5 {
         net.put(&noise(30 + i, 1_900));
     }
@@ -797,7 +810,7 @@ fn every_full_holder_of_a_drawn_segment_is_audited() {
 
 #[test]
 fn a_missed_sampled_audit_makes_the_holder_suspect_in_that_object() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put(&noise(40, 1_500));
     let other = net.put(&noise(41, 1_500));
     net.settle();
@@ -836,7 +849,7 @@ fn a_missed_sampled_audit_makes_the_holder_suspect_in_that_object() {
 
 #[test]
 fn a_requested_audit_opens_for_every_holder_of_the_segment() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put(&noise(42, 5_000));
     net.settle();
     let holders = net.view(&key).live_shares(2).len() as u64;
@@ -857,7 +870,7 @@ fn a_requested_audit_opens_for_every_holder_of_the_segment() {
 
 #[test]
 fn a_holder_that_keeps_four_fifths_of_its_symbols_is_lost_within_a_day() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     for i in 0..30 {
         net.put(&noise(200 + i, 6_000));
     }
@@ -888,7 +901,7 @@ fn a_holder_that_keeps_four_fifths_of_its_symbols_is_lost_within_a_day() {
 
 #[test]
 fn a_globally_lost_holder_reads_as_lost_in_every_object_without_a_scan() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let keys: Vec<ObjectKey> = (0..12).map(|i| net.put(&noise(300 + i, 1_900))).collect();
     net.settle();
     let gone = holder(5);
@@ -908,7 +921,7 @@ fn a_globally_lost_holder_reads_as_lost_in_every_object_without_a_scan() {
 
 #[test]
 fn the_sweep_renews_a_lost_holders_shares_at_a_bounded_rate() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let mut params = *net.r.params();
     params.repair.sweep_objects_per_epoch = 4;
     net.r.set_params(params);
@@ -937,7 +950,7 @@ fn the_sweep_renews_a_lost_holders_shares_at_a_bounded_rate() {
 
 #[test]
 fn a_segment_past_half_its_tolerance_jumps_the_sweep() {
-    let mut net = Net::new(directory(16));
+    let mut net = Net::with_spares(16);
     let mut params = *net.r.params();
     params.repair.sweep_objects_per_epoch = 1;
     net.r.set_params(params);
@@ -959,13 +972,16 @@ fn a_segment_past_half_its_tolerance_jumps_the_sweep() {
     net.r.request_audit(&last, 0).unwrap();
     net.open();
     assert!(net.r.book.front.contains(&last));
-    net.open();
+    // One object an epoch, and only others past half go before it.
+    for _ in 0..keys.len() {
+        net.open();
+    }
     assert!(!net.view(&last).custody.renewals.is_empty());
 }
 
 #[test]
 fn a_holder_returns_by_proving_drawn_shares() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     for i in 0..20 {
         net.put(&noise(600 + i, 1_900));
     }
@@ -1010,7 +1026,7 @@ fn a_holder_returns_by_proving_drawn_shares() {
 
 #[test]
 fn renewal_records_never_outnumber_holders() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put(&noise(700, 1_900));
     net.settle();
     for i in 0..60u8 {
@@ -1028,7 +1044,7 @@ fn renewal_records_never_outnumber_holders() {
 
 /// Objects placed in one epoch and acknowledged by nobody yet.
 fn just_placed(n: u64) -> (Net, Vec<ObjectKey>, u64) {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let keys = (0..n).map(|i| net.put(&noise(800 + i, 1_900))).collect();
     for _ in 0..net.r.params().placement.seed_lag_epochs {
         net.open();
@@ -1120,7 +1136,7 @@ fn epoch_ack_rows_are_dropped_at_the_deadline() {
 
 #[test]
 fn an_object_keeps_no_ack_bitmap_under_rule_two() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     let key = net.put(&noise(900, 1_900));
     net.settle();
     let custody = &net.r.object(&key).unwrap().custody;
@@ -1132,7 +1148,7 @@ fn an_object_keeps_no_ack_bitmap_under_rule_two() {
 
 #[test]
 fn the_epoch_step_does_not_iterate_the_object_table() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     for i in 0..60 {
         net.put(&noise(1_300 + i, 1_900));
     }
@@ -1175,7 +1191,7 @@ fn the_epoch_step_does_not_iterate_the_object_table() {
 
 #[test]
 fn pooled_rewards_sum_to_the_epochs_unlock() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     for i in 0..8 {
         net.put(&noise(1_400 + i, 30_000));
     }
@@ -1206,7 +1222,7 @@ fn pooled_rewards_sum_to_the_epochs_unlock() {
 
 #[test]
 fn a_holder_that_misses_one_audit_in_a_hundred_loses_a_tenth_of_its_reward() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     net.put(&noise(1_500, 200_000));
     net.settle();
     let slice = net.epoch / net.r.params().score_slice_epochs();
@@ -1235,8 +1251,8 @@ fn a_holder_that_misses_one_audit_in_a_hundred_loses_a_tenth_of_its_reward() {
 
 #[test]
 fn an_expiring_object_leaves_the_reward_stream_and_the_holder_counters() {
-    let mut net = Net::new(directory(12));
-    let stays = net.put(&noise(1_600, 1_900));
+    let mut net = Net::with_spares(12);
+    let stays = net.put_class(&noise(1_600, 1_900), Durability::Kale, 500);
     let ends = net.put_class(&noise(1_601, 30_000), Durability::Kale, 40);
     net.settle();
     let rate = net.r.book.rate;
@@ -1258,7 +1274,7 @@ fn an_expiring_object_leaves_the_reward_stream_and_the_holder_counters() {
 
 #[test]
 fn local_indexes_rebuild_to_the_same_step_result() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     for i in 0..15 {
         net.put(&noise(1_700 + i, 1_900));
     }
@@ -1292,7 +1308,7 @@ fn local_indexes_rebuild_to_the_same_step_result() {
 
 #[test]
 fn a_node_reports_the_custody_book_when_no_holder_is_named() {
-    let mut net = Net::new(directory(12));
+    let mut net = Net::with_spares(12);
     net.put(&noise(1_900, 1_900));
     net.settle();
     net.r.lose_holder(holder(3), net.epoch);

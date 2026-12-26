@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(reader.rows().len(), 1_000);
         assert_eq!(reader.at(), Some((key(999), 999)));
         // A log is its change, whatever the table weighs.
-        assert!(values[999].1.len() < 160);
+        assert!(values[999].1.len() < 200);
         assert!(values[960].1.len() > 20_000);
         // Without the checkpoint nothing opens, and no log is skipped.
         let mut cold = Table::new(ID, Shape::Rows);

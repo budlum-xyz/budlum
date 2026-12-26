@@ -6424,6 +6424,7 @@ impl BudRegistry {
         for i in stale {
             self.reassign_renewal(key, i, epoch);
         }
+        self.replace_vanished_repairers(key);
     }
 
     /// The holders a renewal of `segment` must avoid: the segment's live
@@ -6604,18 +6605,6 @@ impl BudRegistry {
             ) else {
                 return;
             };
-            let repairers: Vec<Address> = view
-                .live_shares(segment)
-                .iter()
-                .filter(|s| {
-                    s.acked
-                        && s.share.class == Class::Full
-                        && s.share.validator != lost.share.validator
-                        && obj.custody.flag(&s.share.validator).is_none()
-                        && !view.lost(&s.share.validator)
-                })
-                .map(|s| s.share.validator)
-                .collect();
             // A holder that leaves in good order still has the symbols: it
             // hands them over itself, and nobody decodes the segment.
             let hands_over =
@@ -6623,7 +6612,8 @@ impl BudRegistry {
             let repairer = if hands_over {
                 lost.share.validator
             } else {
-                super::repair::assign_repairer(key, segment, &repairers, 0).unwrap_or(next.address)
+                Self::standing_repairer(&view, key, segment, &lost.share.validator)
+                    .unwrap_or(next.address)
             };
             Renewal {
                 segment,
@@ -6653,6 +6643,65 @@ impl BudRegistry {
             obj.custody.renewals.push(renewal);
         }
         self.note_unsettled(key);
+    }
+
+    /// The sound Full holder that rebuilds `segment` of `key` for whoever
+    /// takes the share of `replaced`.
+    fn standing_repairer(
+        view: &View<'_>,
+        key: &ObjectKey,
+        segment: u64,
+        replaced: &Address,
+    ) -> Option<Address> {
+        let sound: Vec<Address> = view
+            .live_shares(segment)
+            .iter()
+            .filter(|s| {
+                s.acked
+                    && s.share.class == Class::Full
+                    && s.share.validator != *replaced
+                    && view.custody.flag(&s.share.validator).is_none()
+                    && !view.lost(&s.share.validator)
+            })
+            .map(|s| s.share.validator)
+            .collect();
+        super::repair::assign_repairer(key, segment, &sound, 0)
+    }
+
+    /// A holder that was handing its share over and went missing midway
+    /// hands nothing over: a sound holder rebuilds the share instead.
+    fn replace_vanished_repairers(&mut self, key: &ObjectKey) {
+        let next: Vec<(usize, Address)> = {
+            let Some(obj) = self.objects.get(key) else {
+                return;
+            };
+            let gone = |r: &Renewal| {
+                !r.acked && r.repairer == r.replaces && !obj.custody.serves(&r.replaces)
+            };
+            if !obj.custody.renewals.iter().any(gone) {
+                return;
+            }
+            let Some(view) = self.view(obj) else {
+                return;
+            };
+            obj.custody
+                .renewals
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| gone(r))
+                .map(|(i, r)| {
+                    let who = Self::standing_repairer(&view, key, r.segment, &r.replaces);
+                    (i, who.unwrap_or(r.share.validator))
+                })
+                .collect()
+        };
+        if let Some(obj) = self.objects.get_mut(key) {
+            for (i, who) in next {
+                if let Some(r) = obj.custody.renewals.get_mut(i) {
+                    r.repairer = who;
+                }
+            }
+        }
     }
 
     /// Hand renewal `index` of `key`, unacknowledged past its deadline, to
@@ -8105,9 +8154,11 @@ mod tests {
         assert_eq!(copy.state_root(), r.state_root());
         // It goes with the last object it named.
         r.expire(163);
+        assert!(r.pointer(&owner, &tag).is_some(), "its last paid epoch");
+        r.expire(164);
         assert!(r.pointer(&owner, &tag).is_none());
         assert!(r.pointers.is_empty());
-        r.set_pointer(tag, owner, &own[69], None, 163).unwrap();
+        r.set_pointer(tag, owner, &own[69], None, 164).unwrap();
         assert_eq!(r.pointer(&owner, &tag).unwrap().serial, 0);
     }
 
@@ -9059,7 +9110,10 @@ mod tests {
         };
 
         let mut r = BudRegistry::with_full_custodians(4);
-        r.set_params(BudParams::NEW_CHAIN);
+        let mut params = BudParams::NEW_CHAIN;
+        // The upload below is coded for the first placement rule.
+        params.activation.custody_rule_2 = None;
+        r.set_params(params);
         let up = upload(b"what the heirs read");
         let key = up.record.commitment;
         placed(&mut r, addr(1), up.record, 0, 100).unwrap();
@@ -11590,16 +11644,16 @@ mod tests {
             .record
         };
         let (first, second) = (up(1), up(2));
-        assert_eq!(r.check_public_registration(&first, 1_000), Ok(()));
-        let empty = r.registration_fee(&first, 1_000).unwrap();
+        assert_eq!(r.check_public_registration(&first, 600_000), Ok(()));
+        let empty = r.registration_fee(&first, 600_000).unwrap();
         let key = first.commitment;
-        r.register_object(addr(1), first, 0, 1_000).unwrap();
+        r.register_object(addr(1), first, 0, 600_000).unwrap();
         assert!(matches!(
-            r.check_public_registration(&second, 1_000),
+            r.check_public_registration(&second, 600_000),
             Err(RegistryError::CapacityExceeded { .. })
         ));
         // The epoch is priced by what it found; the next one sees the object.
-        assert_eq!(r.renewal_fee(&key, 1_000).unwrap(), empty);
+        assert_eq!(r.renewal_fee(&key, 600_000).unwrap(), empty);
         let directory = r.directory.clone();
         r.begin_epoch(1, [1; 32], [1; 32], directory);
         let quota = 4u128 << 40;
@@ -11614,18 +11668,18 @@ mod tests {
             u128::from(r.price_fullness_ppm()),
             taken * 1_000_000 / quota
         );
-        let dearer = r.renewal_fee(&key, 1_000).unwrap();
+        let dearer = r.renewal_fee(&key, 600_000).unwrap();
         assert!(dearer > empty, "{dearer} against {empty}");
-        assert!(r.renew(&key, 1_000).is_ok());
+        assert!(r.renew(&key, 600_000).is_ok());
         let plan = r
-            .storage_plan(1 << 20, 1_000, 1, None, Durability::Kale)
+            .storage_plan(1 << 20, 600_000, 1, None, Durability::Kale)
             .unwrap();
         assert_eq!(plan.price_fullness_ppm, r.price_fullness_ppm());
         assert!(plan.price_x100 > 100);
         // The price is state: a node that restarts charges the same.
         let bytes = bincode::serialize(&r).unwrap();
         let back: BudRegistry = bincode::deserialize(&bytes).unwrap();
-        assert_eq!(back.renewal_fee(&key, 1_000), Ok(dearer));
+        assert_eq!(back.renewal_fee(&key, 600_000), Ok(dearer));
         assert_eq!(back.state_root(), r.state_root());
     }
 

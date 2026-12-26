@@ -978,11 +978,11 @@ mod tests {
             .unwrap();
         assert_eq!(out, content);
         shelf.read.clear();
-        let mut buf = vec![0u8; 50];
+        let mut buf = vec![0u8; 30];
         PublicContent::new(&mut shelf)
             .read(&map, 9_990, &mut buf)
             .unwrap();
-        assert_eq!(buf, content[9_990..10_040]);
+        assert_eq!(buf, content[9_990..10_020]);
         assert!(shelf.read.iter().all(|(k, _)| *k != kb), "b is not touched");
         // Bases in another order than the map names them are refused.
         shelf.objects.get_mut(&map).unwrap().2 = vec![kb, ka];

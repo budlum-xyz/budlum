@@ -591,7 +591,14 @@ impl BudRegistry {
             let shares = view.live_shares(segment);
             let lost = shares
                 .iter()
-                .filter(|s| view.lost(&s.share.validator))
+                .filter(|s| {
+                    // One already on its way elsewhere needs no second
+                    // visit: it would keep others from their first.
+                    let moving = o.custody.renewals.iter().any(|r| {
+                        !r.acked && r.segment == segment && r.replaces == s.share.validator
+                    });
+                    view.lost(&s.share.validator) && !moving
+                })
                 .count();
             Some((shares, lost, o.custody.uneven.map_or(0, |u| u.faults)))
         }) else {
@@ -728,7 +735,17 @@ impl BudRegistry {
         Ok(self.params.audit.request_fee.saturating_mul(holders))
     }
 
-    /// The open audits of `holder` under rule 2.
+    /// Whether `holder` keeps an acknowledged share of `segment`: one whose
+    /// share moved on answers nothing for it.
+    fn keeps_acked(view: &View<'_>, holder: &Address, segment: u64) -> bool {
+        view.live_shares(segment)
+            .iter()
+            .any(|s| s.acked && s.share.validator == *holder)
+    }
+
+    /// The open audits `holder` can still answer under rule 2. One of a share
+    /// that moved on since is left out: it would fail the holder's whole
+    /// message.
     pub(super) fn sampled_audits_for(&self, holder: &Address) -> Vec<(ObjectKey, Audit, u64)> {
         self.local
             .places
@@ -737,6 +754,10 @@ impl BudRegistry {
             .into_iter()
             .flatten()
             .filter_map(|at| self.book.audits.get(at).map(|a| (a.object, a.audit, at.0)))
+            .filter(|(key, audit, _)| {
+                self.object_view(key)
+                    .is_some_and(|view| Self::keeps_acked(&view, holder, audit.segment))
+            })
             .collect()
     }
 
@@ -771,11 +792,7 @@ impl BudRegistry {
                 .filter(|(_, a)| epoch <= a.deadline)
                 .ok_or(RegistryError::BadProof)?;
             let view = self.object_view(key).ok_or(RegistryError::UnknownObject)?;
-            // A share that moved on after the audit opened answers nothing.
-            let owns = view
-                .live_shares(*segment)
-                .iter()
-                .any(|s| s.acked && s.share.validator == *holder);
+            let owns = Self::keeps_acked(&view, holder, *segment);
             let good = proofs.is_none_or(|p| {
                 p.get(i)
                     .is_some_and(|proof| view.verify(&open.audit, proof))

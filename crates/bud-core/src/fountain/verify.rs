@@ -48,8 +48,8 @@ const MAX_SPACE: u32 = crate::pipeline::MAX_SYMBOLS_PER_SEGMENT;
 /// A viewer checks what it collected, then decodes what passed:
 ///
 /// ```
-/// use budlum_core::bud::fountain::{Symbol, VerifiedSymbol};
-/// use budlum_core::bud::pipeline::{verify_object_symbols, view_public, ObjectRecord};
+/// use bud_core::fountain::{Symbol, VerifiedSymbol};
+/// use bud_core::pipeline::{verify_object_symbols, view_public, ObjectRecord};
 /// fn view(record: &ObjectRecord, raw: Vec<Symbol>) {
 ///     if let Ok(checked) = verify_object_symbols(record, raw) {
 ///         let _: Vec<VerifiedSymbol> = checked.clone();
@@ -62,14 +62,14 @@ const MAX_SPACE: u32 = crate::pipeline::MAX_SYMBOLS_PER_SEGMENT;
 /// viewer:
 ///
 /// ```compile_fail
-/// use budlum_core::bud::fountain::{Symbol, VerifiedSymbol};
+/// use bud_core::fountain::{Symbol, VerifiedSymbol};
 /// let raw = Symbol { segment: 0, esi: 0, data: vec![0; 64] };
 /// let _forged = VerifiedSymbol(raw);
 /// ```
 ///
 /// ```compile_fail
-/// use budlum_core::bud::fountain::Symbol;
-/// use budlum_core::bud::pipeline::{view_public, ObjectRecord};
+/// use bud_core::fountain::Symbol;
+/// use bud_core::pipeline::{view_public, ObjectRecord};
 /// fn view(record: &ObjectRecord, raw: Vec<Symbol>) {
 ///     let _ = view_public(record, raw);
 /// }

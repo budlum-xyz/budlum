@@ -345,9 +345,19 @@ fn bud_core_holds_no_node_dependency() {
         "rustls",
         "aws-lc-sys",
     ] {
+        // `js-sys` names tokio for Emscripten under an unstable switch; no
+        // build here turns it on.
+        let users: Vec<&str> = lock
+            .split("[[package]]")
+            .filter(|p| p.lines().any(|l| l.trim() == format!("\"{barred}\",")))
+            .filter_map(|p| p.lines().find_map(|l| l.strip_prefix("name = ")))
+            .collect();
+        if barred == "tokio" && users == ["\"js-sys\""] {
+            continue;
+        }
         assert!(
             !lock.contains(&format!("name = \"{barred}\"")),
-            "bud-core reaches `{barred}`"
+            "bud-core reaches `{barred}` through {users:?}"
         );
     }
     let mut open = vec![root().join("crates/bud-core/src")];
@@ -361,10 +371,21 @@ fn bud_core_holds_no_node_dependency() {
             }
             let text = std::fs::read_to_string(&path).expect("a source file");
             seen += 1;
+            let runner = path.ends_with("bud-core/src/film_process.rs");
             for barred in ["std::net", "std::process::Command", "std::os::unix::net"] {
+                if runner && barred == "std::process::Command" {
+                    continue;
+                }
                 assert!(!text.contains(barred), "{}: {barred}", path.display());
             }
         }
     }
     assert!(seen > 30, "only {seen} sources were read");
+    // The one that runs a program: the QR video helper beside a node or a
+    // wallet. A page is built without it.
+    let lib = read("crates/bud-core/src/lib.rs");
+    assert!(
+        lib.contains("#[cfg(not(target_family = \"wasm\"))]\npub mod film_process;"),
+        "a page would build the module that runs the helper"
+    );
 }

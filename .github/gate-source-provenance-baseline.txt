@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: b2360f146c6f43272c3bd7dd69f92ee71169c9b00f11c208f06b51e96afe812c
+digest: 5089444af3ab94794127115e9a45fc1190a3a5b10cb806ea0bc5a70af59bff9a
 files: 190
 Cargo.lock	2c1e2b56880550632a91e9d793aa7b7d9265311b12a7146159ff68c434ce7bee
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -193,5 +193,5 @@ src/gates/zkvm_refuses_untrusted_proofs.rs	dfca412c7a6bbc72aba195ebaffcd9f759406
 src/main.rs	7e94553910c985a174aeafd1217c8ac30bff7cc57eb00c874fa5125134369cf7
 src/sha256.rs	3ef55877efa1dca52ed2af6e3ec695eb0c05b1f286df36bdeca16fb8f38f8e9e
 tests/full_battery_parity.rs	45d4d61e77587d6ea4a73a5f4d90e5d6d1ed9ce70558fbd7ed93afb1766e227d
-tests/repository_locks.rs	4670798b7fdcbe0801595f00f7576f4f6c164b4bd0879c1783c4c2ace23f6bb2
+tests/repository_locks.rs	23b388ad688983c4bc04611507b85cbfbb84560fa81039fe8b03ccbe5cfdc35f
 

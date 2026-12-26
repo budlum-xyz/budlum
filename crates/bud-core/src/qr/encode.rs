@@ -294,7 +294,7 @@ fn data_codewords(version: u8) -> usize {
 /// mode indicator and the 8- or 16-bit character count.
 fn capacity_bytes(version: u8) -> usize {
     let header_bits = if version < 10 { 12 } else { 20 };
-    (data_codewords(version) * 8 - header_bits) / 8
+    (data_codewords(version) * 8).saturating_sub(header_bits) / 8
 }
 
 /// Alphanumeric-mode character count width of a version.
