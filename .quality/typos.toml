@@ -40,6 +40,7 @@ extend-exclude = [
 [default]
 # Do not scan long identifier/hash-like alphanumeric strings (SHA, PeerID, address).
 extend-ignore-re = [
+  "\\b\\d+ths\\b",                       # 64ths, 16ths
   "\\b[0-9a-fA-F]{7,}\\b",              # git SHA / hex hash / hex address
   "\\b12D3Koo[A-Za-z0-9]+\\b",          # libp2p PeerID
   "sha256:[0-9a-f]+",                   # docker digest
@@ -166,3 +167,17 @@ paeth = "paeth"
 flate = "flate"
 # loca  : the TrueType glyph location table tag in the font parser test data.
 loca = "loca"
+# ue     : `ue(v)`, the unsigned Exp-Golomb code as H.264 and H.265 write it.
+# trak   : the track box of MP4.
+# iy     : the row beside `ix` in the interpolation of crates/bud-origin.
+# ND     : the PDF operator that ends an inline image's data, in a glyph stream.
+# Parms  : `/DecodeParms`, a PDF key.
+# thr    : a write cut short, in crates/bud-party/src/file_store.rs.
+# retur  : the start of a word a search is typed with.
+ue = "ue"
+trak = "trak"
+iy = "iy"
+ND = "ND"
+Parms = "Parms"
+thr = "thr"
+retur = "retur"

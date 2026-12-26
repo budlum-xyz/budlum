@@ -60,7 +60,9 @@ fn scan_bud_dir(dir: &Path, out: &mut Vec<(String, String)>) -> Result<(), Strin
     let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() && path.extension().is_some_and(|e| e == "rs") {
+        if path.is_dir() {
+            scan_bud_dir(&path, out)?;
+        } else if path.is_file() && path.extension().is_some_and(|e| e == "rs") {
             let name = entry.file_name().to_string_lossy().to_string();
             let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
             out.push((name, text));
@@ -187,6 +189,7 @@ pub const REPAIR_RELAY_REWARD_SHARE_BPS: u64 = 1_000;
 ";
         put("src/bud/fees.rs", clean_fees)?;
         put("src/bud/registry.rs", clean_reg)?;
+        put("crates/bud-core/src/lib.rs", "")?;
         put("src/tokenomics/mod.rs", clean_tok)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
@@ -198,6 +201,16 @@ pub const REPAIR_RELAY_REWARD_SHARE_BPS: u64 = 1_000;
         if run(&dir).is_ok() {
             return Err(String::from("canary: try_mint_balance in bud passed"));
         }
+
+        put("src/bud/registry.rs", clean_reg)?;
+        put(
+            "src/bud/lane/book.rs",
+            "pub fn bad() { try_mint_balance(); }\n",
+        )?;
+        if run(&dir).is_ok() {
+            return Err(String::from("canary: try_mint_balance below bud passed"));
+        }
+        put("src/bud/lane/book.rs", "")?;
 
         // Canary 2: stake slashing on custody audit must fail.
         put(

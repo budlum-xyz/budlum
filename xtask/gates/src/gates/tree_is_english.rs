@@ -1279,7 +1279,7 @@ const CANARY_GROUPS: [CanaryGroup; 5] = [
 /// Hard-coded on purpose. A group that stops testing anything still returns
 /// `Ok`, so the only way to notice is to know the number beforehand. Raise it
 /// deliberately when a canary is added; a drop is a defect.
-const EXPECTED_CANARIES: usize = 76;
+const EXPECTED_CANARIES: usize = 78;
 
 pub fn self_test() -> Result<String, String> {
     let tmp = scratch_dir()?;

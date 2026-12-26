@@ -128,6 +128,8 @@ const CALLS: &[(&str, Class)] = &[
     ("sign_precommit", NodeLocal),
     ("sign_prevote", NodeLocal),
     ("start_pending_finality_round", NodeLocal),
+    // Puts messages in the lane pool; a block's section takes them from there.
+    ("submit_lane_messages", NodeLocal),
     // Verifies symbols against `self.state.bud` through a shared borrow and
     // writes only the node's symbol cache and, with `persist`, its own `sled`
     // tree.
