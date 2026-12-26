@@ -1173,6 +1173,104 @@ mod tests {
             .collect()
     }
 
+    fn testnet(class: Durability) -> SpacePlan {
+        let params = super::super::params::BudParams::NEW_CHAIN;
+        SpacePlan::of(&Profile::P0, &params, 0, class).unwrap()
+    }
+
+    #[test]
+    fn a_one_symbol_object_commits_forty_five_symbols() {
+        let up = prepare_public_upload(
+            b"one symbol",
+            &Profile::P0,
+            &BudLimits::default(),
+            testnet(Durability::Kale),
+        )
+        .unwrap();
+        assert_eq!(up.record.space_of(0), 45);
+        assert_eq!(up.segments[0].len(), 45);
+    }
+
+    #[test]
+    fn the_tail_space_is_derived_from_its_own_k() {
+        let params = super::super::params::BudParams::NEW_CHAIN;
+        for class in Durability::ALL {
+            let plan = SpacePlan::of(&SMALL, &params, 0, class).unwrap();
+            // Two full segments and a tail of five symbols.
+            let len = 128 * 16 * 2 + 128 * 5 - bof1_overhead();
+            let up =
+                prepare_public_upload(&content(len), &SMALL, &BudLimits::default(), plan).unwrap();
+            let k = |s: usize| up.record.object_len.div_ceil(128) as usize - 16 * s;
+            assert_eq!(up.segments.len(), 3);
+            assert_eq!(
+                up.segments[2].len(),
+                plan.space(k(2) as u32).unwrap() as usize
+            );
+            assert_eq!(up.segments[2].len(), up.record.space_of(2) as usize);
+            assert!(up.record.space_of(2) < up.record.space_of(0));
+            assert_eq!(up.record.symbols_per_segment, up.record.space_of(0));
+        }
+    }
+
+    /// Bytes the object format adds to content nothing shortens.
+    fn bof1_overhead() -> usize {
+        let len = 128 * 16 * 2 + 128 * 5;
+        let up = prepare_public_upload(&content(len), &SMALL, &BudLimits::default(), 40).unwrap();
+        up.record.object_len as usize - len
+    }
+
+    #[test]
+    fn every_reader_asks_the_record_for_a_segments_space() {
+        // The record answers for every segment and the roots a reader is
+        // handed answer the same.
+        let up = prepare_public_upload(
+            &content(128 * 16 + 300),
+            &SMALL,
+            &BudLimits::default(),
+            SpacePlan::of(
+                &SMALL,
+                &super::super::params::BudParams::NEW_CHAIN,
+                0,
+                Durability::Kale,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let roots = super::super::roots::ObjectRoots::of_record(&up.record);
+        for (i, symbols) in (0u64..).zip(&up.segments) {
+            assert_eq!(up.record.space_of(i) as usize, symbols.len());
+            assert_eq!(roots.space_of(i), up.record.space_of(i));
+        }
+        // No module that reads a stored segment takes the full segment's
+        // number for it.
+        for (name, text) in [
+            ("stream", include_str!("stream.rs")),
+            ("client", include_str!("client.rs")),
+            ("repair", include_str!("repair.rs")),
+            ("custody", include_str!("custody.rs")),
+            ("verify", include_str!("fountain/verify.rs")),
+        ] {
+            let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
+            assert!(
+                !code.contains("record.symbols_per_segment"),
+                "{name} reads the full segment's space"
+            );
+        }
+    }
+
+    #[test]
+    fn leaves_hashed_in_parallel_fold_to_the_same_root() {
+        let up = prepare_public_upload(&content(5_000), &SMALL, &BudLimits::default(), 60).unwrap();
+        for (symbols, root) in up.segments.iter().zip(&up.segment_roots) {
+            let serial: Vec<(u32, [u8; 32])> = symbols
+                .iter()
+                .map(|s| (s.esi, super::super::custody::symbol_leaf(&s.data)))
+                .collect();
+            assert_eq!(symbol_leaves(symbols), serial);
+            assert_eq!(symbol_root(&serial), *root);
+        }
+    }
+
     #[test]
     fn upload_then_view_with_loss_across_segments() {
         let data = content(128 * 16 * 2 + 999);

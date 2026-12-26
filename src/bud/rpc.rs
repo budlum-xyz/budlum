@@ -703,6 +703,11 @@ impl BudRpcService {
                 Ok(val)
             }
             "bud_storageGetCustody" => {
+                // Without a holder, the whole network's: open audits, scores
+                // and the holders lost everywhere.
+                if params.get("validator").is_none_or(Value::is_null) {
+                    return Ok(registry.book_json());
+                }
                 let validator: Address = parse_hex32(params.get("validator"), "validator")?;
                 let cursor = match params.get("cursor") {
                     None | Some(Value::Null) => None,

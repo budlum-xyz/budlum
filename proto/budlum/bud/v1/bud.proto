@@ -93,6 +93,15 @@ message ObjectRecord {
   // The object's reference fields: the base it is a delta against, its
   // sketch, its `no_base` flag and the bases a reference map copies from.
   Reference reference = 9;
+  // The durability class: 0 strong (kale), 1 balanced (denge), 2 lean
+  // (yalin). It is under the commitment.
+  uint32 class = 10;
+  // The placement rule the symbol space was sized by: 0 for rule 1, 2 for
+  // rule 2.
+  uint32 placement_rule = 11;
+  // Symbols of the last segment under rule 2, from its own `k`; 0 when it
+  // commits `symbols_per_segment` like the others.
+  uint32 tail_symbols = 12;
 }
 
 // The reference fields of an object record (`ReferenceFields` in

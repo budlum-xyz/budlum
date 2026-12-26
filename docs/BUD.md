@@ -309,10 +309,10 @@ set the chain does not run.
  A renewal the node is the repairer of at this height (the one the chain
  named, then the next healthy Full holder every 20 blocks) is rebuilt: the
  worker reads `k + 2` live symbols, its own first and then from the other
- holders over `/budlum/bud/symbols/1`, checks each against the object's
+ holders over `/budlum/bud/symbols/2`, checks each against the object's
  roots, decodes the segment, which must code back to its committed root,
  and pushes the fresh range with its proofs to the new holder over
- `/budlum/bud/custody/1`. A repairer that cannot decode sends nothing and
+ `/budlum/bud/custody/2`. A repairer that cannot decode sends nothing and
  counts it in `budlum_bud_repair_undecodable_total`; the duty then moves on.
  Without either key the node logs that it does no custody duty and runs on; its
  shares are then lost and renewed elsewhere. Mainnet refuses a signing key on
@@ -567,7 +567,7 @@ A shared dictionary is a public object whose content is a trained zstd
 dictionary. A small public object of its kind (a post, a JSON record) codes
 against it with codec 12 and names it as its base, so the dictionary is a
 base like any other: the registry writes the dependency edge, the dictionary
-lives at least as long as the objects coded against it, takes at most 1 024
+lives at least as long as the objects coded against it, takes at most 65 536
 of them and retires through a successor. It is the uploader's object, paid
 like any other; there is no pool and no separate fee. Sealed content never
 codes against a dictionary: BOF-1 and the registry refuse codec 12 on a
@@ -616,7 +616,7 @@ content streams, never from a sealed object, and the chain refuses a sealed
 record that carries one. The node keeps a local `SketchIndex`, rebuilt from
 the records on load, and `bud_storageFindBase` answers the candidates sharing
 a super-feature: public, standalone, confirmed, not retiring, not opted out
-(`reference.no_base`) and under 1 024 dependents, at most 16. The client takes
+(`reference.no_base`) and under 65 536 dependents, at most 16. The client takes
 a candidate only when the delta is less than half the standalone object
 (`delta_pays`); `bud storage put --public` does this on its own.
 
@@ -1126,7 +1126,7 @@ Every saving claimed for a storage layout has to be weighted by the unit the
 layout is billed in. Early totals here were wrong for exactly that reason: the
 measurements were right; the weights were guesses.
 
-A published crawl of a comparable content-addressed network (Trautwein et al.,
+A published crawl of a comparable content-addressed network (Shi et al.,
 *A Closer Look into IPFS*, ACM POMACS 2024) measured the same corpus two ways:
 
 | class | share of files | share of bytes |
@@ -1164,7 +1164,7 @@ refused for this reason.
 
 ### Measurement reference
 
-Trautwein et al., *A Closer Look into IPFS: Accessibility, Content, and
+Shi et al., *A Closer Look into IPFS: Accessibility, Content, and
 Performance*, ACM POMACS 2024 (DOI 10.1145/3656015): measured corpus
 composition, by file count and by volume.
 
@@ -1307,7 +1307,7 @@ signs its `RegisterObject` with their own wallet and names the gateway in its
 delivery queue (`src/bud/delivery.rs`) with `delivery: pending`; once the
 registration is on chain and the placement is drawn, the node's delivery loop
 (`src/network/gateway_delivery.rs`) pushes each holder its share on
-`/budlum/bud/custody/1`, and a failed push goes again on a later round.
+`/budlum/bud/custody/2`, and a failed push goes again on a later round.
 `bud_storageUploadStatus` answers the stage and the shares and symbols
 delivered. An object whose registration does not come within an hour is
 dropped, and so is a delivered one an hour after its delivery.

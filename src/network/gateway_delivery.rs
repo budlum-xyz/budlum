@@ -1,6 +1,6 @@
 //! The gateway's delivery loop: once a slot, the node takes the pushes its
 //! delivery queue has due ([`crate::bud::delivery::DeliveryQueue::due`]) and
-//! hands each holder its share on `/budlum/bud/custody/1`. A share this node
+//! hands each holder its share on `/budlum/bud/custody/2`. A share this node
 //! holds itself is checked and kept as the holder keeps it. Each outcome
 //! goes back to the queue; a failed push is sent again on a later round.
 

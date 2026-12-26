@@ -157,9 +157,50 @@ pub struct CustodyProof {
     pub symbol_path: Vec<PathStep>,
     /// Path from the symbol leaf to the symbol root.
     pub root_path: Vec<PathStep>,
+    /// The symbol root the path leads to.
+    pub segment_root: [u8; 32],
+    /// Path from the symbol root to the record's segments root, as the
+    /// holder received it with the share.
+    pub segment_path: Vec<PathStep>,
 }
 
-/// Build the proof a holder sends.
+/// Domain of [`custody_proofs_digest`]. Must equal the node's.
+const PROOFS_TAG: &[u8] = b"BDLM_TX_CUSTODY_PROOFS_V1";
+
+/// The digest a `CustodyAnswers` body carries for the proofs in its witness:
+/// the bytes and the domain of `custody_proofs_digest` in
+/// `src/core/transaction.rs`.
+#[must_use]
+pub fn custody_proofs_digest(proofs: &[CustodyProof]) -> [u8; 32] {
+    fn steps(path: &[PathStep], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(path.len() as u64).to_le_bytes());
+        for step in path {
+            match step {
+                Some(sibling) => {
+                    out.push(1);
+                    out.extend_from_slice(sibling);
+                }
+                None => out.push(0),
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    for p in proofs {
+        bytes.extend_from_slice(&p.segment.to_le_bytes());
+        bytes.extend_from_slice(&p.esi.to_le_bytes());
+        bytes.extend_from_slice(&p.position.to_le_bytes());
+        bytes.extend_from_slice(&p.sub_block.to_le_bytes());
+        bytes.extend_from_slice(&p.bytes);
+        steps(&p.symbol_path, &mut bytes);
+        steps(&p.root_path, &mut bytes);
+        bytes.extend_from_slice(&p.segment_root);
+        steps(&p.segment_path, &mut bytes);
+    }
+    hash_fields_bytes(&[PROOFS_TAG, &(proofs.len() as u64).to_le_bytes(), &bytes])
+}
+
+/// Build the proof a holder sends. The segment path is left empty: the store
+/// adds the one it received with the share.
 #[must_use]
 pub fn prove(
     segment: u64,
@@ -172,7 +213,7 @@ pub fn prove(
     let blocks = sub_blocks(symbol);
     let bytes = *blocks.get(sub_block)?;
     let (_, symbol_path) = merkle(SYMBOL_TAG, sub_leaves(symbol), Some(sub_block));
-    let (_, root_path) = merkle(SYMBOLS_TAG, symbol_root_leaves(placed), Some(position));
+    let (segment_root, root_path) = merkle(SYMBOLS_TAG, symbol_root_leaves(placed), Some(position));
     Some(CustodyProof {
         segment,
         esi,
@@ -181,6 +222,8 @@ pub fn prove(
         bytes,
         symbol_path,
         root_path,
+        segment_root,
+        segment_path: Vec::new(),
     })
 }
 

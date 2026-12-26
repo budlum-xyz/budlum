@@ -1,7 +1,7 @@
 //! The gateway's delivery queue: an object coded by an upload session
 //! (`bud_storageUploadFinish`) waits here until its owner's registration is
 //! on chain and its placement is drawn; its shares are then cut and handed
-//! out as pushes the node sends to each holder on `/budlum/bud/custody/1`
+//! out as pushes the node sends to each holder on `/budlum/bud/custody/2`
 //! (`crate::network::gateway_delivery`). `bud_storageUploadStatus` reports
 //! how many shares reached their holders.
 //!

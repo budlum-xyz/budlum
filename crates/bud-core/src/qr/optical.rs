@@ -301,7 +301,7 @@ pub fn decode_png_raster(png: &[u8]) -> Result<Raster, String> {
     let row = 1 + (w * bits).div_ceil(8);
     let filter_bpp = (bits / 8).max(1);
     let expected = h.checked_mul(row).ok_or("png dims overflow")?;
-    let mut raw = inflate_zlib_stored(&parts.idat, expected)?;
+    let mut raw = inflate_zlib(&parts.idat, expected)?;
     if raw.len() != expected {
         return Err(format!("raw len {} != {}", raw.len(), expected));
     }
@@ -402,8 +402,8 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn inflate_zlib_stored(z: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    // Our encoder writes zlib stored only - parse that; also accept flate2 for safety.
+fn inflate_zlib(z: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    // The encoder may deflate or store the rows; any zlib stream is read.
     // `limit` is the IHDR-derived byte count the caller expects; reading one
     // past it turns a zip-bomb IDAT (tiny input, huge stream) into a bounded
     // error instead of a multi-gigabyte allocation.

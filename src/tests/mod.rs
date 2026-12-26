@@ -46,6 +46,7 @@ pub mod bud_custody_acceptance;
 pub mod bud_fuzz_seeds;
 #[cfg(test)]
 pub mod bud_party_records;
+pub mod bud_proof_witness;
 #[cfg(test)]
 pub mod byzantine_settlement;
 #[cfg(test)]

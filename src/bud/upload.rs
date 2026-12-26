@@ -1,5 +1,5 @@
 //! B.U.D. upload sessions (`bud_storageUploadOpen`, `bud_storageUploadAppend`,
-//! `bud_storageUploadFinish`), `/budlum/bud/upload/1` limits, pixel-verification
+//! `bud_storageUploadFinish`), `/budlum/bud/upload/1` limits, frame-check
 //! sampling rule, and a fail-closed bound on the still-eager upload path (Sections 6.4 & 6.21.1).
 //! `src/bud/rpc.rs` and `src/bud/delivery.rs` run sessions through it.
 
@@ -31,10 +31,10 @@ pub const MAX_BUFFERED_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum concurrent `/budlum/bud/upload/1` sessions per client IP.
 const MAX_CONCURRENT_SESSIONS_PER_IP: usize = 2;
 
-/// Threshold up to which 100% of frames undergo pixel QR verification (64 MiB).
-const FULL_PIXEL_VERIFY_CEILING_BYTES: u64 = 64 * 1024 * 1024;
+/// Threshold up to which 100% of frames have their wire bytes read back (64 MiB).
+const FULL_FRAME_CHECK_CEILING_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Minimum pixel-verified frames per segment above 64 MiB.
+/// Fewest checked frames per segment above 64 MiB.
 const LARGE_OBJECT_MIN_SAMPLE_PER_SEGMENT: usize = 32;
 
 /// Closed BOF-1 flag bit 3 refused on testnet (`bud_closed_features_refuse`, T41).
@@ -93,8 +93,8 @@ pub enum UploadError {
     Bof1(Bof1Error),
     /// Fountain coding failure.
     Fountain(FountainError),
-    /// Pixel QR round-trip verification failed on frame `(segment, esi)`.
-    PixelVerifyFailed { segment: u64, esi: u32 },
+    /// The wire bytes of a frame did not read back as `(segment, esi)`.
+    FrameCheckFailed { segment: u64, esi: u32 },
     /// Placement failed.
     Placement(PlacementError),
     /// Platform size conversion failed.
@@ -143,7 +143,7 @@ impl From<PlacementError> for UploadError {
 
 impl From<BudQrError> for UploadError {
     fn from(_: BudQrError) -> Self {
-        Self::PixelVerifyFailed { segment: 0, esi: 0 }
+        Self::FrameCheckFailed { segment: 0, esi: 0 }
     }
 }
 
@@ -168,13 +168,13 @@ test_visible! {
     }
 }
 
-/// Deterministically choose which frame indices of a segment must undergo pixel
-/// QR round-trip verification:
+/// Deterministically choose which frame indices of a segment must have
+/// their wire bytes read back:
 /// - `payload_len <= 64 MiB`: every frame (`0..frame_count`).
 /// - `payload_len > 64 MiB`: at least `32` frames per segment AND at least `1%`
 ///   of `frame_count`, derived deterministically from `(commitment, segment)`.
 #[must_use]
-fn deterministic_pixel_sample_indices(
+fn frame_sample_indices(
     payload_len: u64,
     commitment: &ObjectKey,
     segment: u64,
@@ -183,7 +183,7 @@ fn deterministic_pixel_sample_indices(
     if frame_count == 0 {
         return Vec::new();
     }
-    if payload_len <= FULL_PIXEL_VERIFY_CEILING_BYTES {
+    if payload_len <= FULL_FRAME_CHECK_CEILING_BYTES {
         return (0..frame_count).collect();
     }
     let one_percent = frame_count.div_ceil(100);
@@ -210,7 +210,7 @@ fn deterministic_pixel_sample_indices(
     picked.into_iter().collect()
 }
 
-fn verify_pixel_samples<F>(
+fn check_frame_samples<F>(
     payload_len: u64,
     commitment: &ObjectKey,
     segment: u64,
@@ -223,16 +223,16 @@ where
     F: FnMut(&BudFrame) -> Result<BudFrame, BudQrError>,
 {
     let mut checked = 0;
-    for idx in deterministic_pixel_sample_indices(payload_len, commitment, segment, symbols.len()) {
+    for idx in frame_sample_indices(payload_len, commitment, segment, symbols.len()) {
         let sym = symbols.get(idx).ok_or(UploadError::TooLarge)?.clone();
         let frame = BudFrame::from_symbol(sym, segment_len, source_symbols)
             .map_err(|_| UploadError::TooLarge)?;
-        let back = round_trip(&frame).map_err(|_| UploadError::PixelVerifyFailed {
+        let back = round_trip(&frame).map_err(|_| UploadError::FrameCheckFailed {
             segment: frame.segment,
             esi: frame.esi,
         })?;
         if back != frame {
-            return Err(UploadError::PixelVerifyFailed {
+            return Err(UploadError::FrameCheckFailed {
                 segment: frame.segment,
                 esi: frame.esi,
             });
@@ -251,7 +251,7 @@ pub struct FinishedUploadSession {
     pub record: ObjectRecord,
     /// Unsigned `BudTx::RegisterObject` ready for client signature (Y15).
     pub unsigned_tx: BudTx,
-    /// Per-segment symbols to push to holders via `/budlum/bud/custody/1`.
+    /// Per-segment symbols to push to holders via `/budlum/bud/custody/2`.
     pub segments: Vec<Vec<Symbol>>,
     /// The root of every segment, in segment order. Holders receive theirs
     /// with their share, and readers prove it against the record's
@@ -937,14 +937,14 @@ impl UploadSessionManager {
     }
 
     /// `bud_storageUploadFinish`: execute Y3 deduplication, A0/A1 BOF-1 framing,
-    /// segment-by-segment RFC 6330 coding, pixel QR sample verification (rule 2),
+    /// segment-by-segment RFC 6330 coding, frame sample check (rule 2),
     /// and Y14 zeroization. A0 still buffers the bounded input. Each segment
     /// commits the chain's repair space; the holders are drawn later by rule,
     /// so the registration transaction names none.
     ///
     /// # Errors
     ///
-    /// [`UploadError`] if length mismatches, closed flags appear, the pixel
+    /// [`UploadError`] if length mismatches, closed flags appear, the frame
     /// check fails, or the repair space does not fit the protocol ceiling.
     /// PARTIAL: allowed - consumes and zeroizes the upload session buffer after verifying chunk completeness so whole-object plaintext is freed before fountain coding.
     pub fn finish_session(
@@ -1086,10 +1086,10 @@ impl UploadSessionManager {
 
             // Verify every frame of a small object, or the deterministic sample
             // for each large-object segment, by its wire bytes: the frame
-            // decodes back to itself. Rendering pixels is a compatibility
+            // decodes back to itself. Drawing the QR picture is a compatibility
             // test, never work the upload path does before it is paid.
             let seg_len = u32::try_from(len).map_err(|_| UploadError::TooLarge)?;
-            verify_pixel_samples(
+            check_frame_samples(
                 payload_len,
                 &commitment,
                 index,
@@ -1279,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn pixel_verification_checks_every_small_frame_and_detects_late_corruption() {
+    fn the_frame_check_reads_every_small_frame_and_detects_late_corruption() {
         let syms: Vec<Symbol> = (0..17)
             .map(|esi| Symbol {
                 segment: 3,
@@ -1289,7 +1289,7 @@ mod tests {
             .collect();
         let mut seen = Vec::new();
         assert_eq!(
-            verify_pixel_samples(1024, &[7; 32], 3, 128 * 17, 17, &syms, |frame| {
+            check_frame_samples(1024, &[7; 32], 3, 128 * 17, 17, &syms, |frame| {
                 seen.push(frame.esi);
                 Ok(frame.clone())
             }),
@@ -1299,7 +1299,7 @@ mod tests {
 
         let mut checked = 0;
         assert_eq!(
-            verify_pixel_samples(1024, &[7; 32], 3, 128 * 17, 17, &syms, |frame| {
+            check_frame_samples(1024, &[7; 32], 3, 128 * 17, 17, &syms, |frame| {
                 checked += 1;
                 let mut back = frame.clone();
                 if checked == 10 {
@@ -1307,12 +1307,12 @@ mod tests {
                 }
                 Ok(back)
             }),
-            Err(UploadError::PixelVerifyFailed { segment: 3, esi: 9 })
+            Err(UploadError::FrameCheckFailed { segment: 3, esi: 9 })
         );
     }
 
     #[test]
-    fn large_object_pixel_sample_covers_every_segment_and_one_percent() {
+    fn large_object_frame_sample_covers_every_segment_and_one_percent() {
         let syms: Vec<Symbol> = (0..4000)
             .map(|esi| Symbol {
                 segment: 2,
@@ -1321,8 +1321,8 @@ mod tests {
             })
             .collect();
         let mut seen = Vec::new();
-        let checked = verify_pixel_samples(
-            FULL_PIXEL_VERIFY_CEILING_BYTES + 1,
+        let checked = check_frame_samples(
+            FULL_FRAME_CHECK_CEILING_BYTES + 1,
             &[8; 32],
             2,
             4000,

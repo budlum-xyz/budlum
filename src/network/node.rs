@@ -725,9 +725,9 @@ pub struct BudlumBehaviour {
     /// `/budlum/witness/1.0.0`: witnesses of a block for a node that
     /// pruned them, checked against the block's `witness_root`.
     witness: request_response::Behaviour<crate::network::witness_protocol::WitnessCodec>,
-    /// `/budlum/bud/symbols/1`: B.U.D. bounded symbol range serving & Merkle verification.
+    /// `/budlum/bud/symbols/2`: B.U.D. bounded symbol range serving & Merkle verification.
     bud_symbols: request_response::Behaviour<crate::network::bud_protocol::BudSymbolsCodec>,
-    /// `/budlum/bud/custody/1`: B.U.D. verified custody share delivery.
+    /// `/budlum/bud/custody/2`: B.U.D. verified custody share delivery.
     bud_custody: request_response::Behaviour<crate::network::bud_protocol::BudCustodyCodec>,
     /// `/budlum/bud/party/1`: party sessions, kept by their parties alone.
     bud_party: request_response::Behaviour<crate::network::bud_protocol::BudPartyCodec>,
@@ -790,7 +790,7 @@ pub enum NodeCommand {
     AdminSentryStatus {
         response: oneshot::Sender<Result<crate::network::sentry::SentryStatus, String>>,
     },
-    /// Fetch and Merkle-verify B.U.D. symbols from a specific custody peer over `/budlum/bud/symbols/1`.
+    /// Fetch and Merkle-verify B.U.D. symbols from a specific custody peer over `/budlum/bud/symbols/2`.
     BudFetchSymbols {
         peer_id: PeerId,
         request: crate::network::bud_protocol::BudSymbolsRequest,
@@ -799,7 +799,7 @@ pub enum NodeCommand {
         response:
             oneshot::Sender<Result<Vec<crate::bud::symbol_protocol::VerifiedSymbolItem>, String>>,
     },
-    /// Push Merkle-verified B.U.D. custody symbols to a validator peer over `/budlum/bud/custody/1`.
+    /// Push Merkle-verified B.U.D. custody symbols to a validator peer over `/budlum/bud/custody/2`.
     BudPushCustody {
         peer_id: PeerId,
         request: crate::network::bud_protocol::BudCustodyRequest,
@@ -979,7 +979,7 @@ impl NodeClient {
             .map_err(|e| format!("failed to receive sentry status response: {e}"))?
     }
 
-    /// Fetch and Merkle-verify B.U.D. symbols from `peer_id` over `/budlum/bud/symbols/1`.
+    /// Fetch and Merkle-verify B.U.D. symbols from `peer_id` over `/budlum/bud/symbols/2`.
     ///
     /// # Errors
     ///
@@ -1010,7 +1010,7 @@ impl NodeClient {
             .map_err(|e| format!("failed to receive B.U.D. symbol response: {e}"))?
     }
 
-    /// Push verified B.U.D. custody symbols to `peer_id` over `/budlum/bud/custody/1`.
+    /// Push verified B.U.D. custody symbols to `peer_id` over `/budlum/bud/custody/2`.
     ///
     /// # Errors
     ///
@@ -1469,9 +1469,9 @@ pub struct Node {
             PeerId,
         ),
     >,
-    /// B.U.D. symbol fetch requests in flight on `/budlum/bud/symbols/1`.
+    /// B.U.D. symbol fetch requests in flight on `/budlum/bud/symbols/2`.
     bud_symbol_requests: HashMap<request_response::OutboundRequestId, PendingBudSymbolRequest>,
-    /// B.U.D. custody push requests in flight on `/budlum/bud/custody/1`.
+    /// B.U.D. custody push requests in flight on `/budlum/bud/custody/2`.
     bud_custody_requests: HashMap<request_response::OutboundRequestId, PendingBudCustodyRequest>,
     /// Party requests in flight on `/budlum/bud/party/1`.
     bud_party_requests: HashMap<request_response::OutboundRequestId, PendingPartyRequest>,

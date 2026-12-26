@@ -11,10 +11,10 @@ use super::roots::{ObjectRoots, SymbolRoot};
 use super::segment::SegmentHint;
 use std::collections::BTreeSet;
 
-/// Maximum symbols a peer may request in one `/budlum/bud/symbols/1` message.
+/// Maximum symbols a peer may request in one `/budlum/bud/symbols/2` message.
 pub const MAX_SYMBOLS_PER_REQUEST: u32 = 64;
 
-/// Request message on `/budlum/bud/symbols/1`.
+/// Request message on `/budlum/bud/symbols/2`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SymbolRangeRequest {
     /// Target object commitment.
@@ -40,7 +40,7 @@ pub struct VerifiedSymbolItem {
     pub hint: Option<SegmentHint>,
 }
 
-/// Response message on `/budlum/bud/symbols/1`.
+/// Response message on `/budlum/bud/symbols/2`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SymbolRangeResponse {
     /// Returned symbols and Merkle proofs.
@@ -62,7 +62,7 @@ pub enum SymbolProtocolError {
     BadMerkleProof,
 }
 
-/// Build a verified `/budlum/bud/symbols/1` response for `req` from `placed_leaves`
+/// Build a verified `/budlum/bud/symbols/2` response for `req` from `placed_leaves`
 /// (`(esi, symbol_leaf)` in root order) and the holder's local symbols, for
 /// an object of one segment or a space opened later (no segment path).
 ///
@@ -78,7 +78,7 @@ pub fn build_symbol_range_response(
     build_symbol_range_response_with_path(req, placed_leaves, &[], held_symbols)
 }
 
-/// Build a verified `/budlum/bud/symbols/1` response whose proofs carry the
+/// Build a verified `/budlum/bud/symbols/2` response whose proofs carry the
 /// segment root's `segment_path` to the record's segments root, so a reader
 /// checks them against consensus without the per-segment root on chain.
 ///

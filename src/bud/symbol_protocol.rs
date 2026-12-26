@@ -1,12 +1,12 @@
-//! B.U.D. request-response symbol protocols (`/budlum/bud/symbols/1` and
-//! `/budlum/bud/custody/1`) and Mobile Wi-Fi-by-default serving policy.
+//! B.U.D. request-response symbol protocols (`/budlum/bud/symbols/2` and
+//! `/budlum/bud/custody/2`) and Mobile Wi-Fi-by-default serving policy.
 //! `src/bud/rpc.rs`, `src/bud/delivery.rs` and `src/bud/duty/repair.rs` use it.
 //!
 //! Protocols and bounds:
-//! * `/budlum/bud/symbols/1`: client requests an ESI range from a segment
+//! * `/budlum/bud/symbols/2`: client requests an ESI range from a segment
 //!   (capped at `64` symbols per request and `16` requests/second per peer);
 //!   holder responds with symbols and sub-block/root Merkle proofs.
-//! * `/budlum/bud/custody/1`: gateway or repairer pushes a share's symbols to
+//! * `/budlum/bud/custody/2`: gateway or repairer pushes a share's symbols to
 //!   a new holder (`1` stream per share, at most `4` concurrent streams per peer).
 //! * Mobile validators serve symbols only on unmetered networks (Wi-Fi) by
 //!   default; operators may opt into a bounded daily cellular byte ceiling.
@@ -23,11 +23,11 @@ pub const SYMBOLS_PROTOCOL_ID: &str = "/budlum/bud/symbols/2";
 pub const CUSTODY_PROTOCOL_ID: &str = "/budlum/bud/custody/2";
 
 test_visible! {
-    /// Maximum `/budlum/bud/symbols/1` requests permitted per peer per second.
+    /// Maximum `/budlum/bud/symbols/2` requests permitted per peer per second.
     const MAX_SYMBOL_REQUESTS_PER_SEC: u32 = 16;
 }
 
-/// Maximum concurrent `/budlum/bud/custody/1` streams per peer.
+/// Maximum concurrent `/budlum/bud/custody/2` streams per peer.
 const MAX_CUSTODY_STREAMS_PER_PEER: u32 = 4;
 
 /// Maximum distinct peer identifiers tracked concurrently in [`SymbolPeerLimiter`].
@@ -83,7 +83,7 @@ pub struct SymbolPeerLimiter {
 }
 
 impl SymbolPeerLimiter {
-    /// Check and record one `/budlum/bud/symbols/1` request from `peer` at `now_sec`.
+    /// Check and record one `/budlum/bud/symbols/2` request from `peer` at `now_sec`.
     ///
     /// # Errors
     ///
@@ -115,7 +115,7 @@ impl SymbolPeerLimiter {
         Ok(())
     }
 
-    /// Open a `/budlum/bud/custody/1` stream from `peer` (capped at 4 per peer).
+    /// Open a `/budlum/bud/custody/2` stream from `peer` (capped at 4 per peer).
     ///
     /// # Errors
     ///
@@ -137,7 +137,7 @@ impl SymbolPeerLimiter {
         Ok(())
     }
 
-    /// Close one `/budlum/bud/custody/1` stream from `peer`.
+    /// Close one `/budlum/bud/custody/2` stream from `peer`.
     pub fn close_custody_stream(&mut self, peer: &[u8; 32]) {
         if let Some(count) = self.active_custody_streams.get_mut(peer) {
             *count = count.saturating_sub(1);

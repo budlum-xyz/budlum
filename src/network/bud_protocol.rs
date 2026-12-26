@@ -1,6 +1,6 @@
 //! Wire codecs and cryptographic response verification for B.U.D. P2P
-//! symbol transfer (`/budlum/bud/symbols/1`) and custody share delivery
-//! (`/budlum/bud/custody/1`).
+//! symbol transfer (`/budlum/bud/symbols/2`) and custody share delivery
+//! (`/budlum/bud/custody/2`).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -16,16 +16,16 @@ use crate::bud::symbol_protocol::{
 use crate::core::hash::hash_fields_bytes;
 use crate::network::bounded_bincode::decode_bounded_bincode;
 
-/// Maximum serialized byte size of one `/budlum/bud/symbols/1` request.
+/// Maximum serialized byte size of one `/budlum/bud/symbols/2` request.
 const MAX_BUD_SYMBOL_REQUEST_BYTES: usize = 1_024;
-/// Maximum serialized byte size of one `/budlum/bud/symbols/1` response (up to 64 P0 symbols + proofs).
+/// Maximum serialized byte size of one `/budlum/bud/symbols/2` response (up to 64 P0 symbols + proofs).
 const MAX_BUD_SYMBOL_RESPONSE_BYTES: usize = 512 * 1024;
-/// Maximum serialized byte size of one `/budlum/bud/custody/1` share push request.
+/// Maximum serialized byte size of one `/budlum/bud/custody/2` share push request.
 const MAX_BUD_CUSTODY_REQUEST_BYTES: usize = 512 * 1024;
-/// Maximum serialized byte size of one `/budlum/bud/custody/1` receipt response.
+/// Maximum serialized byte size of one `/budlum/bud/custody/2` receipt response.
 const MAX_BUD_CUSTODY_RESPONSE_BYTES: usize = 1_024;
 
-/// Request payload on `/budlum/bud/symbols/1`.
+/// Request payload on `/budlum/bud/symbols/2`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudSymbolsRequest {
     /// Validator address expected to hold the requested share.
@@ -34,7 +34,7 @@ pub struct BudSymbolsRequest {
     pub range: SymbolRangeRequest,
 }
 
-/// Response payload on `/budlum/bud/symbols/1`.
+/// Response payload on `/budlum/bud/symbols/2`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BudSymbolsResponse {
     /// Merkle-authenticated symbols held for the requested range.
@@ -43,7 +43,7 @@ pub enum BudSymbolsResponse {
     Unavailable(String),
 }
 
-/// Request payload on `/budlum/bud/custody/1`.
+/// Request payload on `/budlum/bud/custody/2`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudCustodyRequest {
     /// Target validator holder whose custody slot receives the symbols.
@@ -56,7 +56,7 @@ pub struct BudCustodyRequest {
     pub items: Vec<VerifiedSymbolItem>,
 }
 
-/// Response payload on `/budlum/bud/custody/1`.
+/// Response payload on `/budlum/bud/custody/2`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BudCustodyResponse {
     /// Holder verified the symbols against consensus roots and persisted them locally.
@@ -115,7 +115,7 @@ pub fn ed25519_key_to_peer_id(key: &[u8; 32]) -> Result<PeerId, String> {
     Ok(PeerId::from(identity::PublicKey::from(pk)))
 }
 
-/// Verify a `/budlum/bud/symbols/1` response against the original request and
+/// Verify a `/budlum/bud/symbols/2` response against the original request and
 /// the object's consensus roots (`symbol_size`, [`ObjectRoots`]) before
 /// accepting any symbol bytes: each proof carries its segment root and the
 /// path to the record's segments root.
@@ -168,7 +168,7 @@ pub fn verify_bud_symbols_response(
     Ok(range_resp.items.clone())
 }
 
-/// Verify a `/budlum/bud/custody/1` response against the original custody push request.
+/// Verify a `/budlum/bud/custody/2` response against the original custody push request.
 ///
 /// # Errors
 ///
@@ -236,7 +236,7 @@ fn encode_bounded_frame<T: Serialize>(value: &T, limit: usize) -> io::Result<Vec
     Ok(bytes)
 }
 
-/// libp2p codec for `/budlum/bud/symbols/1`.
+/// libp2p codec for `/budlum/bud/symbols/2`.
 #[derive(Debug, Clone, Default)]
 pub struct BudSymbolsCodec;
 
@@ -319,7 +319,7 @@ impl request_response::Codec for BudSymbolsCodec {
     }
 }
 
-/// libp2p codec for `/budlum/bud/custody/1`.
+/// libp2p codec for `/budlum/bud/custody/2`.
 #[derive(Debug, Clone, Default)]
 pub struct BudCustodyCodec;
 

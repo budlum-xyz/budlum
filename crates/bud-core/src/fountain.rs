@@ -912,7 +912,7 @@ mod tests {
         let got = hex::encode(h.finalize());
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/vectors/bud/fountain/p0_k17.sha256"
+            "/../../tests/vectors/bud/fountain/p0_k17.sha256"
         );
         let want = std::fs::read_to_string(path).unwrap();
         assert_eq!(

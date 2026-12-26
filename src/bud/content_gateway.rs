@@ -141,7 +141,7 @@ impl BudContentGateway {
     }
 
     /// Enforce peer symbol-request rate limits, Mobile Wi-Fi/cellular link policy,
-    /// and Merkle range verification on `/budlum/bud/symbols/1`.
+    /// and Merkle range verification on `/budlum/bud/symbols/2`.
     ///
     /// # Errors
     ///

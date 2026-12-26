@@ -820,6 +820,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_governance_key_cannot_make_storage_free() {
+        let priced = BudParams::NEW_CHAIN;
+        for key in ["bud.fees.min_fee", "bud.fees.price_per_gib_year"] {
+            assert!(priced.with_update(key, "0").is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn windows_are_wall_clock_whatever_the_epoch() {
         let testnet = BudParams::TESTNET;
         let a = testnet.audit_epochs();
