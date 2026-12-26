@@ -115,8 +115,10 @@ pub enum ExternalDomainTx {
     /// Return the sender's bond once its exit has served the unbonding
     /// window. APPENDED LAST (tag `11`).
     Withdraw { domain: DomainKey },
-    /// Retire a domain at its registrant's request. Terminal: the
-    /// domain never serves again and every bond begins its exit.
+    /// Retire a domain at its registrant's request, or at anybody's once it
+    /// stayed faulted for as long as an idle settlement domain keeps its
+    /// place. This registration never serves again and every bond begins its
+    /// exit; the chain can be registered anew when they are paid out.
     /// APPENDED LAST (tag `12`).
     Retire { domain: DomainKey, reason: String },
     /// Refute a fork that `ScheduleFork` queued, inside its challenge window,
@@ -462,7 +464,9 @@ pub fn execute_external_domain_tx(
         ExternalDomainTx::Unbond { domain } => unbond(state, ctx, domain),
         ExternalDomainTx::Withdraw { domain } => withdraw(state, ctx, domain),
         ExternalDomainTx::Retire { domain, reason } => {
-            require_registrant(state, ctx, domain)?;
+            if !is_abandoned(state, domain) {
+                require_registrant(state, ctx, domain)?;
+            }
             let epoch = state.epoch_index;
             let intake = &mut state.settlement.external_intake;
             intake.registry.retire(domain, reason, epoch)?;
@@ -600,6 +604,10 @@ fn withdraw(
 
 /// The pairing implementation a spec needs, or none for a spec that needs
 /// no curve arithmetic.
+/// How long a faulted domain waits for its registrant alone: as long as an
+/// idle settlement domain keeps its place.
+const ABANDONED_AFTER_BLOCKS: u64 = crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS;
+
 /// Pays the bonds of retired domains out once their window has passed. No
 /// transaction is asked for: the name of the chain is free again only when no
 /// bond is left on it, and a prover that never came for its bond would hold it.
@@ -676,6 +684,21 @@ fn require_registrant(
 /// Who may schedule a fork: the registrant, or, for the exact canonical
 /// activation the spec's network pins, any prover with a live bond on the
 /// domain, so a public network's hard fork never waits on the registrant.
+/// Whether a faulted domain waited [`ABANDONED_AFTER_BLOCKS`] for the
+/// readmission that is its registrant's alone to ask for. Anybody may retire
+/// it then, or a registrant that is gone would hold the chain for ever.
+fn is_abandoned(state: &AccountState, domain: &DomainKey) -> bool {
+    use crate::cross_domain::external::profile::DomainState;
+    let registry = &state.settlement.external_intake.registry;
+    registry.domain(domain).is_some_and(|reg| {
+        let last = reg.record.history.last();
+        reg.record.state == DomainState::Faulted
+            && last.is_some_and(|event| {
+                registry.height().saturating_sub(event.at_height) >= ABANDONED_AFTER_BLOCKS
+            })
+    })
+}
+
 fn require_fork_proposer(
     state: &AccountState,
     ctx: &ExternalDomainTxContext,
@@ -4765,6 +4788,33 @@ mod tests {
         assert!(intake.quorum.policy_of(&key).is_none(), "the old rule");
         let shown = ExternalDomainTx::SubmitEvidence(Box::new(evidence(newcomer, 128, [1; 32])));
         execute_external_domain_tx(&mut state, &ctx(newcomer), &shown).expect("it serves");
+    }
+
+    #[test]
+    fn a_faulted_chain_its_registrant_left_behind_is_retired_by_anybody() {
+        let (mut state, key, _) = registered();
+        let stranger = addr(14);
+        let retire = ExternalDomainTx::Retire {
+            domain: key,
+            reason: "nobody answers".into(),
+        };
+        let intake = &mut state.settlement.external_intake;
+        intake.on_block_committed(ABANDONED_AFTER_BLOCKS * 2);
+        let refused = |state: &mut AccountState| {
+            execute_external_domain_tx(state, &ctx(stranger), &retire)
+                == Err(ExternalDomainTxError::NotTheRegistrant)
+        };
+        assert!(refused(&mut state), "a serving domain is its registrant's");
+        let intake = &mut state.settlement.external_intake;
+        intake
+            .registry
+            .mark_faulted(&key, "a dispute")
+            .expect("fault");
+        intake.on_block_committed(ABANDONED_AFTER_BLOCKS * 3 - 1);
+        assert!(refused(&mut state), "its registrant still has time");
+        let intake = &mut state.settlement.external_intake;
+        intake.on_block_committed(ABANDONED_AFTER_BLOCKS * 3);
+        execute_external_domain_tx(&mut state, &ctx(stranger), &retire).expect("nobody answered");
     }
 
     /// A registrant cannot end a dispute, or an isolation, by leaving.

@@ -147,7 +147,8 @@ classical scheme in later evidence is isolated by that transaction. Only a
 governance decision (`LiftQuantumAlarm`) lowers the alarm; the domains it
 isolated then become faulted and return through `Readmit`.
 
-A registrant leaves by `Retire`. Every bond on the domain then waits one
+A registrant leaves by `Retire`; a domain that stayed faulted for 100,000 hub
+blocks is retired by anybody. Every bond on the domain then waits one
 unbonding window and is paid out by the chain itself; after that anybody may
 register the external chain again, with a new bond and a new exam. The new
 registration keeps the history of the old one, so an offence that was judged is
