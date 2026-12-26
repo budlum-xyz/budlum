@@ -157,6 +157,17 @@ pub(super) struct Presentation {
 }
 
 impl Presentation {
+    /// One symbol a picture, for a screen and a camera.
+    pub(super) const SCREEN: Self = Self {
+        format: QrFormat::PngDir,
+        raster: QrRaster::Screen,
+        planes: 1,
+        tiles: (1, 1),
+        optical: Optical::P0,
+        repair: 2,
+        self_contained: false,
+    };
+
     fn framing(&self, record_profile: &Profile) -> Profile {
         match self.optical {
             Optical::P0 | Optical::Camera(_) => *record_profile,
@@ -539,6 +550,41 @@ fn assemble(
         .finish(commitment, record_profile)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((file, Played { frames, object_len }))
+}
+
+/// The bytes of the small object a container holds, held to `commitment`.
+pub(super) fn played_object(
+    room: &Path,
+    path: &Path,
+    commitment: &ObjectKey,
+) -> Result<Vec<u8>, String> {
+    let spool = spool_path(room, "value", commitment);
+    let guard = TempFile::new(&spool);
+    let (mut file, played) = assemble(path, 1, None, commitment, &Profile::P0, &spool)?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let bytes = read_small_object(&mut file, played.object_len)?;
+    drop(guard);
+    Ok(bytes)
+}
+
+/// Draw the object of the bytes `bof` into `dest`.
+#[cfg(test)]
+pub(super) fn draw_object(
+    bof: &[u8],
+    commitment: &ObjectKey,
+    dest: &Path,
+    pres: &Presentation,
+) -> Result<(), String> {
+    let mut from = bof;
+    write_container(
+        &mut from,
+        bof.len() as u64,
+        commitment,
+        &Profile::P0,
+        pres,
+        dest,
+    )
+    .map(|_| ())
 }
 
 /// Every frame a container holds, assembled into `spool`.

@@ -173,6 +173,17 @@ pub enum BudTx {
         /// The latest catalog object, a sealed object the signer owns.
         object: ObjectKey,
     },
+    /// Move the signer's pointer `tag` to `object`, a live object the signer
+    /// owns, from `prev`, the value it has: a value that does not name the
+    /// one before it is refused.
+    SetPointer {
+        /// The pointer's name within the account.
+        tag: [u8; 32],
+        /// The new value.
+        object: ObjectKey,
+        /// The value it follows; none for a pointer's first.
+        prev: Option<ObjectKey>,
+    },
     /// Seat a Key Release Board receive key. The executor sets `lane` from
     /// the validator sets, never from the signer.
     RegisterBoardKey {
@@ -592,6 +603,8 @@ pub enum Applied {
     PaidFallbackView,
     /// The wallet catalog pointer moved.
     CatalogSet,
+    /// A pointer moved.
+    PointerSet,
     /// The NFT moved; the object it named before.
     NftMoved(ObjectKey),
     /// A board key was seated.
@@ -878,6 +891,9 @@ pub(crate) fn apply_with_validators_and_nft_owner(
         BudTx::SetCatalog { tag, object } => registry
             .set_catalog(tag, signer, &object, epoch)
             .map(|()| Applied::CatalogSet),
+        BudTx::SetPointer { tag, object, prev } => registry
+            .set_pointer(tag, signer, &object, prev, epoch)
+            .map(|()| Applied::PointerSet),
         BudTx::RegisterBoardKey { kem_public, lane } => registry
             .register_board_key(signer, lane, kem_public)
             .map(|()| Applied::BoardKeySeated),

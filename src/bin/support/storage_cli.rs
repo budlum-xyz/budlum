@@ -71,6 +71,8 @@ mod refs_put;
 mod site;
 #[path = "storage_sources.rs"]
 mod sources;
+#[path = "storage_table.rs"]
+mod table;
 
 /// The lifetime every catalog version is paid for. A new version replaces
 /// the last one at each change, so this bounds only a wallet left alone.
@@ -210,6 +212,12 @@ pub(super) enum StorageAction {
         /// Seconds to wait for the holders and the transactions.
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
+    },
+    /// Collections that grow by their changes: keys and values, or rows. Each
+    /// write stores what changed; every 64th stores the whole.
+    Coll {
+        #[command(subcommand)]
+        action: table::TableAction,
     },
     /// Store the files of a directory as one collection: by name, each as a
     /// QR video that leans on the nearest of those before it. Run again, it
@@ -758,6 +766,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             put(&mut s, file, &how, &name, kind)
         }
         StorageAction::Volume { action } => members::run(rpc_url, action),
+        StorageAction::Coll { action } => table::run(rpc_url, action),
         StorageAction::PutCollection {
             signer,
             dir,

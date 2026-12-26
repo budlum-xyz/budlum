@@ -899,7 +899,9 @@ pub use reencode::{
 pub use reencode_sealed::SealedReencode;
 
 mod party_records;
+mod pointers;
 pub use party_records::{party_record_key, PartyClaim, PartyRecord};
+pub use pointers::Pointer;
 
 /// An RPC read of the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -982,6 +984,9 @@ pub struct BudRegistry {
     /// Wallet catalog pointers by catalog tag.
     #[serde(with = "crate::core::map_keys")]
     catalogs: BTreeMap<[u8; 32], CatalogPointer>,
+    /// Pointers by account and tag.
+    #[serde(with = "crate::core::map_keys")]
+    pointers: BTreeMap<(Address, [u8; 32]), Pointer>,
     /// Seated Key Release Board keys.
     board_keys: BTreeMap<Address, BoardKey>,
     /// The members a board grant's capsule names, by grant tag.
@@ -1225,6 +1230,8 @@ struct FlatRegistry {
     #[serde(default)]
     catalogs: Vec<([u8; 32], CatalogPointer)>,
     #[serde(default)]
+    pointers: Vec<((Address, [u8; 32]), Pointer)>,
+    #[serde(default)]
     board_keys: Vec<(Address, BoardKey)>,
     #[serde(default)]
     board_grants: Vec<([u8; 32], Vec<Address>)>,
@@ -1292,6 +1299,7 @@ impl From<BudRegistry> for FlatRegistry {
             replacements: r.replacements.into_iter().collect(),
             paid_views: r.paid_views.into_iter().collect(),
             catalogs: r.catalogs.into_iter().collect(),
+            pointers: r.pointers.into_iter().collect(),
             board_keys: r.board_keys.into_iter().collect(),
             board_grants: r.board_grants.into_iter().collect(),
             consumptions: r.consumptions.into_iter().collect(),
@@ -1343,6 +1351,7 @@ impl From<FlatRegistry> for BudRegistry {
             replacements: f.replacements.into_iter().collect(),
             paid_views: f.paid_views.into_iter().collect(),
             catalogs: f.catalogs.into_iter().collect(),
+            pointers: f.pointers.into_iter().collect(),
             board_keys: f.board_keys.into_iter().collect(),
             board_grants: f.board_grants.into_iter().collect(),
             consumptions: f.consumptions.into_iter().collect(),
@@ -5036,6 +5045,7 @@ impl BudRegistry {
         for k in &due {
             self.delete(k, epoch, TombstoneKind::Expired);
         }
+        self.drop_dead_pointers();
         // A paid view receipt authorizes one decode and is otherwise dead
         // weight in the state root and the snapshot. Drop the ones past the
         // retention window, and the ones whose object is gone, so the map is
@@ -7482,6 +7492,16 @@ impl BudRegistry {
                 &ptr.epoch.to_le_bytes(),
             ]);
         }
+        for ((owner, tag), p) in &self.pointers {
+            fold(&[
+                b"pointer",
+                owner,
+                tag,
+                &p.serial.to_le_bytes(),
+                &p.epoch.to_le_bytes(),
+                p.row.as_flattened(),
+            ]);
+        }
         for (key, r) in &self.retirements {
             let burning = r.burning.map_or_else(Vec::new, |(n, h)| [n, h].concat());
             let successor = r.successor.map_or_else(Vec::new, |(s, at)| {
@@ -7988,6 +8008,118 @@ mod tests {
             Err(RegistryError::UnknownObject)
         );
         assert_eq!(r.nft_object(&[4; 32]), Some(b));
+    }
+
+    #[test]
+    fn a_pointer_moves_only_onto_an_object_that_names_its_previous() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        let own: Vec<ObjectKey> = (0..70u32)
+            .map(|n| {
+                let record = upload(format!("value {n}").as_bytes()).record;
+                let key = record.commitment;
+                // The latest lives longest.
+                placed(&mut r, addr(1), record, 0, 100 + u64::from(n)).unwrap();
+                key
+            })
+            .collect();
+        let (owner, tag) = (addr(1), [3; 32]);
+        let refused = |e: Result<(), RegistryError>| matches!(e, Err(RegistryError::BadRecord(_)));
+        r.params.activation.pointer_1 = None;
+        assert!(refused(r.set_pointer(tag, owner, &own[0], None, 1)));
+        r.params.activation.pointer_1 = Some(1);
+        assert!(refused(r.set_pointer(tag, owner, &own[0], None, 0)));
+        assert!(refused(r.set_pointer([0; 32], owner, &own[0], None, 1)));
+        assert!(refused(r.set_pointer(tag, owner, &own[0], Some(own[1]), 1)));
+        assert_eq!(
+            r.set_pointer(tag, addr(2), &own[0], None, 1),
+            Err(RegistryError::NotAuthorized)
+        );
+        assert_eq!(
+            r.set_pointer(tag, owner, &[0xEE; 32], None, 1),
+            Err(RegistryError::UnknownObject)
+        );
+        let root = r.state_root();
+        r.set_pointer(tag, owner, &own[0], None, 1).unwrap();
+        assert_ne!(r.state_root(), root);
+        // Neither no name nor a wrong one moves it, nor does the same value.
+        assert!(refused(r.set_pointer(tag, owner, &own[1], None, 1)));
+        assert!(refused(r.set_pointer(tag, owner, &own[1], Some(own[2]), 1)));
+        assert!(refused(r.set_pointer(tag, owner, &own[0], Some(own[0]), 1)));
+        for n in 1..64 {
+            r.set_pointer(tag, owner, &own[n], Some(own[n - 1]), 1)
+                .unwrap();
+        }
+        // A reader takes what it lacks; one from elsewhere takes the row.
+        let (p, values) = r.since(&owner, &tag, Some(&own[61])).unwrap();
+        assert_eq!((p.serial, values), (63, &own[62..64]));
+        assert!(r.since(&owner, &tag, Some(&own[63])).unwrap().1.is_empty());
+        assert_eq!(r.since(&owner, &tag, Some(&[9; 32])).unwrap().1.len(), 64);
+        // The same tag of another account is another pointer.
+        assert!(r.pointer(&addr(2), &tag).is_none());
+
+        // The snapshot carries it.
+        let copy: BudRegistry = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(copy.state_root(), r.state_root());
+        // It goes with the last object it named.
+        r.expire(163);
+        assert!(r.pointer(&owner, &tag).is_none());
+        assert!(r.pointers.is_empty());
+        r.set_pointer(tag, owner, &own[69], None, 163).unwrap();
+        assert_eq!(r.pointer(&owner, &tag).unwrap().serial, 0);
+    }
+
+    #[test]
+    fn a_cold_reader_starts_from_the_last_whole_version() {
+        let mut r = BudRegistry::with_full_custodians(4);
+        r.params.activation.pointer_1 = Some(0);
+        let (owner, tag) = (addr(1), [3; 32]);
+        let mut prev = None;
+        let mut row = Vec::new();
+        for n in 0..70u32 {
+            let record = upload(format!("version {n}").as_bytes()).record;
+            let key = record.commitment;
+            placed(&mut r, owner, record, 0, 100).unwrap();
+            r.set_pointer(tag, owner, &key, prev, 0).unwrap();
+            prev = Some(key);
+            row.push(key);
+        }
+        // Version 64 is whole: a cold reader starts there, and so does one
+        // whose version is older than it.
+        for have in [None, Some(&row[10]), Some(&row[63])] {
+            assert_eq!(r.since(&owner, &tag, have).unwrap().1, &row[64..]);
+        }
+        assert_eq!(r.since(&owner, &tag, Some(&row[66])).unwrap().1, &row[67..]);
+    }
+
+    #[test]
+    fn a_reader_with_the_pointer_alone_finds_every_row() {
+        use crate::bud::table::{public_tag, table_id, Change, Shape, Table};
+        let mut r = BudRegistry::with_full_custodians(4);
+        r.params.activation.pointer_1 = Some(0);
+        let (owner, tag) = (addr(1), public_tag("readings"));
+        let id = table_id(&owner, &tag);
+        let mut writer = Table::new(id, Shape::Rows);
+        let mut stored: BTreeMap<ObjectKey, Vec<u8>> = BTreeMap::new();
+        for n in 0..150u32 {
+            let row = Change::Row(format!("reading {n}").into_bytes());
+            let value = writer.next(&[row]).unwrap();
+            let up = upload(&value);
+            let key = up.record.commitment;
+            placed(&mut r, owner, up.record, 0, 100).unwrap();
+            let prev = writer.at().map(|(k, _)| k);
+            r.set_pointer(tag, owner, &key, prev, 0).unwrap();
+            writer.apply(key, &value).unwrap();
+            stored.insert(key, value);
+        }
+        // The account and the name are all the reader has.
+        let mut reader = Table::new(id, Shape::Rows);
+        let (_, values) = r.since(&owner, &tag, None).unwrap();
+        assert_eq!(values.len(), 150 - 128);
+        for value in values {
+            reader.apply(*value, &stored[value]).unwrap();
+        }
+        assert_eq!(reader, writer);
+        assert_eq!(reader.rows().len(), 150);
     }
 
     #[test]

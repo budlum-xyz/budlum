@@ -307,6 +307,17 @@ fn wallet_catalog_is_open_on_testnet() {
 }
 
 #[test]
+fn pointers_are_open_on_testnet() {
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(params.pointer_1_at(0) && !crate::bud::params::BudParams::TESTNET.pointer_1_at(9));
+    admitted(vec![BudTx::SetPointer {
+        tag: [1; 32],
+        object: [2; 32],
+        prev: Some([3; 32]),
+    }]);
+}
+
+#[test]
 fn reference_fabric_is_open_on_testnet() {
     admitted(vec![
         BudTx::BurnReference { nft: [1; 32] },

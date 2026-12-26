@@ -66,6 +66,8 @@ pub const BUD_RPC_METHODS: &[&str] = &[
     "bud_storageGetNftObject",
     "bud_storageGetPartyRecords",
     "bud_storageGetCatalog",
+    "bud_storageGetPointer",
+    "bud_storageSince",
     "bud_storageGetBoard",
     "bud_storageFindBase",
     "bud_storageFindRoot",
@@ -1112,6 +1114,39 @@ impl BudRpcService {
             "bud_storageGetCatalog" => {
                 let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
                 Ok(registry.query_json(&BudQuery::Catalog(tag)))
+            }
+            "bud_storageGetPointer" => {
+                let owner: Address = parse_hex32(params.get("owner"), "owner")?;
+                let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
+                Ok(registry.pointer(&owner, &tag).map_or(Value::Null, |p| {
+                    json!({
+                        "object": p.row.last().map(hex::encode),
+                        "serial": p.serial,
+                        "epoch": p.epoch,
+                    })
+                }))
+            }
+            "bud_storageSince" => {
+                let owner: Address = parse_hex32(params.get("owner"), "owner")?;
+                let tag: [u8; 32] = parse_hex32(params.get("tag"), "tag")?;
+                let have = params
+                    .get("have")
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_hex32(Some(v), "have"))
+                    .transpose()?;
+                Ok(registry.since(&owner, &tag, have.as_ref()).map_or(
+                    Value::Null,
+                    |(p, values)| {
+                        json!({
+                            "object": p.row.last().map(hex::encode),
+                            "serial": p.serial,
+                            "epoch": p.epoch,
+                            // Whether the row starts over from a whole value.
+                            "whole": values.len() == p.row.len(),
+                            "values": values.iter().map(hex::encode).collect::<Vec<_>>(),
+                        })
+                    },
+                ))
             }
             "bud_storageGetBoard" => {
                 // The members a board capsule for this tag must name under

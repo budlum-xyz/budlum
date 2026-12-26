@@ -169,6 +169,10 @@ pub struct Activation {
     /// was laid down on, and the share of its fee they take.
     #[serde(default)]
     pub qrv_rule_1: Option<u64>,
+    /// `SetPointer`: an account's named pointer to the latest of a row of
+    /// objects.
+    #[serde(default)]
+    pub pointer_1: Option<u64>,
 }
 
 impl Activation {
@@ -176,6 +180,7 @@ impl Activation {
     pub const OPEN: Self = Self {
         custody_rule_2: Some(0),
         qrv_rule_1: Some(0),
+        pointer_1: Some(0),
     };
 }
 
@@ -511,6 +516,7 @@ pub const BUD_GOVERNANCE_KEYS: &[&str] = &[
     "bud.party.pending_secs",
     "bud.activation.custody_rule_2",
     "bud.activation.qrv_rule_1",
+    "bud.activation.pointer_1",
 ];
 
 /// Whether a rule set to open at `from` is open at `epoch`.
@@ -570,6 +576,7 @@ impl BudParams {
         activation: Activation {
             custody_rule_2: None,
             qrv_rule_1: None,
+            pointer_1: None,
         },
         epoch_secs: TESTNET_EPOCH_SECS,
     };
@@ -596,6 +603,12 @@ impl BudParams {
     #[must_use]
     pub const fn qrv_rule_1_at(&self, epoch: u64) -> bool {
         come(self.activation.qrv_rule_1, epoch)
+    }
+
+    /// Whether `SetPointer` is taken at `epoch`.
+    #[must_use]
+    pub const fn pointer_1_at(&self, epoch: u64) -> bool {
+        come(self.activation.pointer_1, epoch)
     }
 
     /// The same parameters on a chain whose epoch lasts `epoch_secs`.
@@ -917,11 +930,14 @@ impl BudParams {
             "bud.placement.mobile_extra_ppm" => {
                 next.placement.mobile_extra_ppm = small(value)?;
             }
-            "bud.activation.custody_rule_2" | "bud.activation.qrv_rule_1" => {
+            "bud.activation.custody_rule_2"
+            | "bud.activation.qrv_rule_1"
+            | "bud.activation.pointer_1" => {
                 // Records are read by the rule they were registered under,
                 // so a rule never moves once it is set.
                 let rule = match key {
                     "bud.activation.qrv_rule_1" => &mut next.activation.qrv_rule_1,
+                    "bud.activation.pointer_1" => &mut next.activation.pointer_1,
                     _ => &mut next.activation.custody_rule_2,
                 };
                 if rule.is_some() {

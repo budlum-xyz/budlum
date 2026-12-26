@@ -97,6 +97,11 @@ impl DataRoot {
         Self(hash_fields_bytes(&[DATA_ROOT_TAG, seed]))
     }
 
+    /// A key under `domain` for `name`.
+    pub(crate) fn derive(&self, domain: &[u8], name: &[u8]) -> [u8; 32] {
+        hash_fields_bytes(&[domain, &self.0, name])
+    }
+
     /// The content key of object `index` written by `device`.
     #[must_use]
     pub fn content_key(&self, device: u32, index: u64) -> ContentKey {

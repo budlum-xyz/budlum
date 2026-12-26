@@ -1370,6 +1370,8 @@ or refused request answers `-32602`; any other refusal `-32000`.
 | `bud_storageGetNftObject` | the record an NFT names |
 | `bud_storageGetPartyRecords` | a party record (`record`) or every record an address is a party to (`address`): its session, parties, heads, confirmations, registration, confirmation window and end epochs, and the NFTs bound to it |
 | `bud_storageGetCatalog` | where a wallet catalog stands: the owner and the latest catalog object of a catalog tag |
+| `bud_storageGetPointer` | where the pointer `tag` of the account `owner` stands: its latest object, how many values came before it, the epoch it moved |
+| `bud_storageSince` | the values of a pointer after `have`, oldest first; without `have`, or when the row no longer holds it, from the last whole value on (`whole`) |
 | `bud_storageGetBoard` | the Key Release Board for one grant tag: the members a board capsule must name under the current epoch seed, their receive keys, and the consumption once claimed |
 | `bud_storagePlan` | for a length and one lifetime (`lifetime_epochs`, `lifetime_days` or `lifetime_secs`, rounded up to whole epochs): the canonical layout, the fault base, the placement epoch and the fee, standalone and as a delta, with the chain's limits, lifetime floor, epoch length and capacity left; with `members`, the fee of the same bytes as a volume and the epoch it ends (`volume_ends_epoch`); with `film_sources`, the fee of a QR video that leans on them, item by item (`map_fees`); clients code within the limits it names |
 | `bud_storageFindBase` | for a 24-byte sketch: the bases that share a super-feature with it, most shared first, with their lengths, end of life and dependents |
@@ -1423,6 +1425,9 @@ only the CLI and a wallet key file. Every command takes `--key-file` (and
 | `rewrite <object>` | Writes a sealed object again over its nearest contents, over `--version-of <object>` or `--alone` (`ReencodeSealed`). Same key; the old object is kept for the probation. |
 | `rollback <old object>` | `RollbackReencode`: the old object stands again. |
 | `keep` | Looks after what this wallet's contents lean on ("How long a source lives" above); `--now` samples the sources at once. Run it at least once a month. |
+| `coll put\|get\|scan <name>` | A collection of keys and values, or with `--rows` of rows: a write stores what changed, every 64th the whole. `<account>/<name>` reads a public one, `<account>/sealed-<tag>` a shared one. |
+| `coll share <name> --to <receive key>` | Lets somebody read a sealed collection. |
+| `coll have\|play\|take <name>` | Brings a second device up to date from screen to camera: what it has, the values after that, and taking them. |
 | `put-collection <folder> --name <name>` | Writes a folder's files by name as members of this wallet's volumes, each beside the nearest sixteen before it ("Collections" above). Run again, it adds the new files. |
 | `delete <object>` | `DeleteObject`, and the catalog drops the entry. What leans on the object is written again without it first. |
 | `grant <object> --to <receive key>` | `IssueViewGrant` (`--once`, `--until <epoch>`); mints an NFT first when the object has none, and writes the capsule for the grantee (`--out`). |
@@ -1967,7 +1972,30 @@ objects and grants; each version names the previous one in `prev_object`,
 every device appends only to its own log, and merging is deterministic.
 `BudTx::SetCatalog` keeps one pointer per catalog tag, so a new device holding
 only the seed derives the tag, reads `bud_storageGetCatalog`, opens the
-catalog and reaches every object. The node never assembles frames
+catalog and reaches every object.
+
+**Pointers and collections.** `BudTx::SetPointer { tag, object, prev }`
+(open from `bud.activation.pointer_1`, 0 on testnet) names the latest of a row
+of objects under a tag of the signer's account. The new value names the one
+the pointer has, so two devices never lose each other's write; the object is
+live and the signer's. The registry keeps the row back to its last whole
+value: values 0, 64, 128, … lean on nothing before them. A pointer goes with
+the last object it named, and an account keeps at most 1 024. A re-encoded or
+replaced value keeps its place in the row under its first commitment.
+
+`BUD-COLLECTION-1` (`crates/bud-core/src/table.rs`) is a table under such a
+pointer: a checkpoint holds the whole table, a log what changed since the
+value it names. It holds keys and values, or rows. `bud_storageSince` gives a
+follower only the logs it lacks, and a cold reader the last checkpoint and
+what came after. Unless it is public, a collection is sealed under one key
+derived from its name; its tag gives the name away to nobody. `coll share`
+publishes that key sealed to each member's receive key, so all of them open
+every value, those written later included; taking a member out needs a new
+collection. Two devices also sync with no network: `coll have` shows what one
+has as a QR code, `coll play` draws only the values after it, `coll take`
+reads them.
+
+The node never assembles frames
 of an object for a viewer and never holds a sealed object's plaintext: coding
 and sealing happen on the client. `every_storage_method_is_answered_by_the_storage_service`
 (`src/rpc/method_class.rs`) holds the declared set equal to the service's.

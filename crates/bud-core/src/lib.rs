@@ -60,6 +60,7 @@ pub mod single_frame;
 pub mod source_life;
 pub mod stream;
 pub mod symbol_items;
+pub mod table;
 pub mod text;
 pub mod two_path;
 pub mod varint;

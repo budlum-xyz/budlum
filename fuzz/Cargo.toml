@@ -27,6 +27,7 @@ bud-codec = { path = "../crates/bud-codec" }
 # none of these; a client reads them from strangers.
 bud-mix = { path = "../crates/bud-mix" }
 bud-origin = { path = "../crates/bud-origin" }
+bud-camera = { path = "../crates/bud-camera" }
 bud-qrv = { path = "../crates/bud-qrv" }
 # zk_verifier target needs ProofEnvelope + DefaultAdapter.
 bud-proof = { path = "../budzero/bud-proof" }
@@ -344,6 +345,20 @@ bench = false
 [[bin]]
 name = "bud_qr_family_read"
 path = "fuzz_targets/bud_qr_family_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_table_value_decode"
+path = "fuzz_targets/bud_table_value_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bud_camera_frame_decode"
+path = "fuzz_targets/bud_camera_frame_decode.rs"
 test = false
 doc = false
 bench = false

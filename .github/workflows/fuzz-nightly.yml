@@ -76,6 +76,8 @@ jobs:
           - bud_qrv_letters
           - bud_qrv_colour
           - bud_qrv_map_decode
+          - bud_table_value_decode
+          - bud_camera_frame_decode
           - bud_text_armor_b94_decode
           - bud_outer_decode
           - bud_timeline_decode

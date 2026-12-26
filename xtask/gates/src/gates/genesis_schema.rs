@@ -248,7 +248,7 @@ fn check_bud(bud: &Value, errs: &mut Vec<String>) {
 }
 
 /// The rules a chain opens by epoch.
-const BUD_ACTIVATIONS: &[&str] = &["custody_rule_2", "qrv_rule_1"];
+const BUD_ACTIVATIONS: &[&str] = &["custody_rule_2", "qrv_rule_1", "pointer_1"];
 
 const INT_TOP: &[&str] = &["chain_id", "block_reward", "base_fee", "timestamp"];
 

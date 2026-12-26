@@ -296,6 +296,8 @@ pub(crate) const METHOD_CLASSES: &[MethodClass] = &[
     row("bud_storagePrepareBurn", Public, TxSubmit),
     row("bud_storagePrepareRenew", Public, TxSubmit),
     row("bud_storageGetCatalog", Public, Read),
+    row("bud_storageGetPointer", Public, Read),
+    row("bud_storageSince", Public, Read),
     row("bud_storageGetBoard", Public, Read),
     row("bud_storageFindBase", Public, Read),
     row("bud_storageFindRoot", Public, Read),

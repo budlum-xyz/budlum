@@ -125,7 +125,8 @@
     "epoch_secs": 150,
     "activation": {
       "custody_rule_2": 0,
-      "qrv_rule_1": 0
+      "qrv_rule_1": 0,
+      "pointer_1": 0
     }
   }
 }

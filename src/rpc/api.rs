@@ -1622,6 +1622,23 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Where the pointer `{"owner", "tag"}` stands: its latest object, how
+    /// many values came before, and the epoch it moved; null for none.
+    #[method(name = "bud_storageGetPointer")]
+    async fn storage_get_pointer(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The values of the pointer `{"owner", "tag"}` after `have`, oldest
+    /// first. Without `have`, or when the row no longer holds it, the answer
+    /// starts at the last whole value.
+    #[method(name = "bud_storageSince")]
+    async fn storage_since(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The Key Release Board for one grant: `{"grant_tag"}` answers the
     /// members a board capsule must name under the current epoch seed, their
     /// receive keys, and the consumption once the grant was claimed.

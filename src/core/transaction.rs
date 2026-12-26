@@ -4607,6 +4607,15 @@ fn encode_bud_tx(tx: &crate::bud::tx::BudTx, out: &mut Vec<u8>) {
             put_fixed(out, tag);
             put_fixed(out, object);
         }
+        BudTx::SetPointer { tag, object, prev } => {
+            put_u8(out, 65);
+            put_fixed(out, tag);
+            put_fixed(out, object);
+            put_u8(out, u8::from(prev.is_some()));
+            if let Some(prev) = prev {
+                put_fixed(out, prev);
+            }
+        }
         BudTx::MoveNft {
             nft,
             object,

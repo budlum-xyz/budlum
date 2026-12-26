@@ -212,6 +212,20 @@ gates = [
 ]
 
 [[feature]]
+id = "pointers"
+state = "open"
+evidence = "pointers_are_open_on_testnet"
+gates = [
+    "a_pointer_moves_only_onto_an_object_that_names_its_previous",
+    "a_cold_reader_starts_from_the_last_whole_version",
+    "a_reader_with_the_pointer_alone_finds_every_row",
+    "a_collection_reads_back_after_a_thousand_appends",
+    "a_follower_applies_only_the_new_difference",
+    "a_shared_catalog_opens_for_each_member_grant",
+    "a_camera_sync_plays_only_the_scenes_after_have",
+]
+
+[[feature]]
 id = "wallet_catalog"
 state = "open"
 evidence = "wallet_catalog_is_open_on_testnet"
