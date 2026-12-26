@@ -598,7 +598,7 @@ struct SpentLeaf {
 /// signs with a key file at a time.
 ///
 /// exposed for: `budlum-domain-producer`, which holds the one
-/// [`bft_members`] or [`poa_signers`] returns until its block is signed.
+/// [`bft_members`] or [`authority_signers`] returns until its block is signed.
 #[derive(Debug)]
 pub struct LaneJournal {
     path: PathBuf,
@@ -859,8 +859,8 @@ pub fn bft_members(
     Ok((members, journal))
 }
 
-/// The `PoA` authorities whose keys the file at `key_file` holds, ready to
-/// sign the block of `spec`. The block's height is reserved for it in the
+/// The authorities whose keys the file at `key_file` holds, ready to sign the
+/// block of `spec` in a `PoA`, DAG, `PoH` or `PoSpace` domain. The block's height is reserved for it in the
 /// journal first; the caller holds the journal until it has signed. With
 /// `admitted`, only those authorities sign: the hub refuses a block that
 /// carries the signature of any other.
@@ -869,7 +869,7 @@ pub fn bft_members(
 ///
 /// A key file that does not load, no admitted authority in it, or an
 /// authority that signed another block at the height or a later one.
-pub fn poa_signers(
+pub fn authority_signers(
     key_file: &Path,
     spec: &crate::domain::producer::QuorumBlockSpec,
     admitted: Option<&std::collections::BTreeSet<Address>>,
@@ -1067,7 +1067,7 @@ mod tests {
                 at,
             )
             .expect("builds");
-            poa_signers(&file, &block, None).map(|(signers, _journal)| signers.len())
+            authority_signers(&file, &block, None).map(|(signers, _journal)| signers.len())
         };
         domain.last_committed_height = 6;
         assert_eq!(sign(&domain, 1), Ok(3));

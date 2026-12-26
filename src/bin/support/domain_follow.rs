@@ -40,8 +40,8 @@ use budlum_core::domain::producer::{
     BftShare, QuorumBlockSpec,
 };
 use budlum_core::domain::quorum_keys::{
-    bft_members, bft_validator_set_hash, held_validators, lane_blocks_left, poa_authority_keys,
-    poa_signers, DomainQuorumRecord, QuorumKeys,
+    authority_signers, bft_members, bft_validator_set_hash, held_validators, lane_blocks_left,
+    poa_authority_keys, DomainQuorumRecord, QuorumKeys,
 };
 use budlum_core::domain::{ConsensusDomain, ConsensusKind, VerifiedDomainCommitment};
 use budlum_core::settlement::delivery::WaitingList;
@@ -466,7 +466,7 @@ impl Members {
             Self::Poa(authorities) => {
                 // The journal keeps the key file locked until the block is
                 // signed.
-                let (signers, _journal) = poa_signers(key_file, block, admitted)?;
+                let (signers, _journal) = authority_signers(key_file, block, admitted)?;
                 sign_poa_shares(schemes, block, authorities, &signers).map(BlockShare::Poa)
             }
             Self::Bft(entries) => {

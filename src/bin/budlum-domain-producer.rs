@@ -371,7 +371,7 @@ fn sign_poa(
     job: &PoaJob,
 ) -> Result<Vec<budlum_core::domain::finality_adapter::PoAAuthoritySignature>, String> {
     // The journal keeps the key file locked until the block is signed.
-    let (signers, _journal) = budlum_core::domain::quorum_keys::poa_signers(
+    let (signers, _journal) = budlum_core::domain::quorum_keys::authority_signers(
         quorum_key_file(cli)?,
         &job.block,
         job.admitted.as_ref(),
@@ -437,10 +437,18 @@ fn write_share(cli: &Cli, out: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-fn load_authority_signers(
-    cli: &Cli,
-) -> Result<Vec<budlum_core::crypto::authority::AuthorityKeypair>, String> {
-    QuorumKeys::load(quorum_key_file(cli)?)?.authority_keypairs()
+/// The address of authority `index` in the key file: the `PoSpace` prover. Its
+/// address decides the plot, so the block is mined before anything signs it.
+fn prover_address(cli: &Cli, index: usize) -> Result<Address, String> {
+    let keys = QuorumKeys::load(quorum_key_file(cli)?)?.authority_keypairs()?;
+    keys.get(index)
+        .map(|prover| Address::from(prover.public_key().ed))
+        .ok_or_else(|| {
+            format!(
+                "PoSpace prover_index {index} is out of range for {} signers",
+                keys.len()
+            )
+        })
 }
 
 fn build_poa(
@@ -480,7 +488,12 @@ fn build_dag(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let job: DagJob = read_json(path, "DagJob")?;
-    let signers = load_authority_signers(cli)?;
+    // The journal keeps the key file locked until the block is signed.
+    let (signers, _journal) = budlum_core::domain::quorum_keys::authority_signers(
+        quorum_key_file(cli)?,
+        &job.block,
+        None,
+    )?;
     budlum_core::domain::producer::build_dag_commitment(
         &job_schemes(cli)?,
         &job.block,
@@ -495,7 +508,12 @@ fn build_poh(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let job: PohJob = read_json(path, "PohJob")?;
-    let signers = load_authority_signers(cli)?;
+    // The journal keeps the key file locked until the block is signed.
+    let (signers, _journal) = budlum_core::domain::quorum_keys::authority_signers(
+        quorum_key_file(cli)?,
+        &job.block,
+        None,
+    )?;
     budlum_core::domain::producer::build_poh_commitment(
         &job_schemes(cli)?,
         &job.block,
@@ -511,19 +529,16 @@ fn build_pospace(
     path: &PathBuf,
 ) -> Result<budlum_core::domain::VerifiedDomainCommitment, String> {
     let mut job: PospaceJob = read_json(path, "PospaceJob")?;
-    let signers = load_authority_signers(cli)?;
+    let prover = prover_address(cli, job.prover_index)?;
     if job.mine_block_hash {
-        let prover_kp = signers.get(job.prover_index).ok_or_else(|| {
-            format!(
-                "PoSpace prover_index {} is out of range for {} signers",
-                job.prover_index,
-                signers.len()
-            )
-        })?;
-        let prover_pub = prover_kp.public_key();
-        let prover_addr = Address::from(prover_pub.ed);
-        budlum_core::domain::producer::mine_pospace_block_hash(&mut job.block, &prover_addr)?;
+        budlum_core::domain::producer::mine_pospace_block_hash(&mut job.block, &prover)?;
     }
+    // The journal keeps the key file locked until the block is signed.
+    let (signers, _journal) = budlum_core::domain::quorum_keys::authority_signers(
+        quorum_key_file(cli)?,
+        &job.block,
+        None,
+    )?;
     budlum_core::domain::producer::build_pospace_commitment(
         &job_schemes(cli)?,
         &job.block,
@@ -860,7 +875,7 @@ mod tests {
             follow: domain_follow::FollowArgs::default(),
             signing_chain_id: None,
         };
-        let err = load_authority_signers(&cli).expect_err("0644 quorum keys file must be refused");
+        let err = prover_address(&cli, 0).expect_err("0644 quorum keys file must be refused");
         let _ = std::fs::remove_file(&path);
         assert!(err.contains("chmod 600"), "unexpected error: {err}");
     }
@@ -1421,6 +1436,41 @@ mod tests {
                 .unwrap(),
             FinalityStatus::Finalized
         );
+
+        // One block per height: the key file signs no second one.
+        let mut second_dag = dag_job;
+        second_dag.block.block_hash = [0x23; 32];
+        let mut second_poh = poh_job;
+        second_poh.block.block_hash = [0x23; 32];
+        let mut second_pos: PospaceJob =
+            serde_json::from_slice(&std::fs::read(&pos_spec_path).unwrap()).unwrap();
+        second_pos.block.block_hash = [0x23; 32];
+        for (flag, job) in [
+            ("--dag-spec", serde_json::to_vec(&second_dag).unwrap()),
+            ("--poh-spec", serde_json::to_vec(&second_poh).unwrap()),
+            ("--pospace-spec", serde_json::to_vec(&second_pos).unwrap()),
+        ] {
+            let path = dir.path().join("second_job.json");
+            std::fs::write(&path, job).unwrap();
+            let refused = super::run(
+                Cli::try_parse_from([
+                    "budlum-domain-producer",
+                    flag,
+                    path.to_str().unwrap(),
+                    "--quorum-keys",
+                    keys_path.to_str().unwrap(),
+                    "--write-payload",
+                    dir.path().join("second.json").to_str().unwrap(),
+                ])
+                .unwrap(),
+            )
+            .await
+            .expect_err("a second block at one height");
+            assert!(
+                refused.contains("already signed another block"),
+                "{flag}: {refused}"
+            );
+        }
 
         // 4. Out-of-bounds prover_index fails closed
         let mut bad_pos_job = pos_job;
