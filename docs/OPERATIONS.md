@@ -36,6 +36,8 @@ The node writes verified backups of its database on a schedule
 
 - One backup now: `budlum-core --config config/testnet.toml --backup-now`
   writes one verified backup and exits.
+- A flag typed on the command line wins over the environment, and the
+  environment over the config file.
 - Check the database: `budlum-core --db-path <path> --check-db`; add
   `--repair-db` to rebuild the index after a failed check.
 - The drill (backup, restore into an empty directory, integrity check):

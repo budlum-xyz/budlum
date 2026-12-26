@@ -1,6 +1,6 @@
 use crate::core::address::Address;
 use crate::core::chain_config::Network;
-use clap::Parser;
+use clap::{CommandFactory as _, FromArgMatches as _, Parser};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum, Default)]
@@ -83,6 +83,11 @@ const MAINNET_MIN_ARCHIVE_BOOTNODES: usize = 5;
 #[command(name = "budlum-core")]
 #[command(about = "Budlum privacy-focused blockchain node")]
 pub struct NodeConfig {
+    /// The flags the operator typed, by field name. They win over the config
+    /// file and the environment (`keep_given_flags`).
+    #[arg(skip)]
+    pub given_flags: std::collections::BTreeSet<String>,
+
     #[arg(long, default_value = "devnet")]
     pub network: Network,
 
@@ -244,7 +249,8 @@ pub struct NodeConfig {
     #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
     pub mobile_charging: bool,
 
-    #[arg(long)]
+    /// The directory of the node database; `--db-path` under another name.
+    #[arg(long, conflicts_with = "db_path")]
     pub data_dir: Option<String>,
 
     #[arg(long)]
@@ -448,6 +454,7 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
+            given_flags: std::collections::BTreeSet::new(),
             network: Network::Devnet,
             consensus: None,
             difficulty: 2,
@@ -758,8 +765,83 @@ impl NodeConfig {
         self.rpc_allowed_ips = secure.rpc_allowed_ips;
     }
 
+    /// The configuration of this process's command line. Clap's own `parse`
+    /// does not tell a typed flag from its default, so a config file replaced
+    /// both.
+    #[must_use]
+    pub fn from_command_line() -> Self {
+        Self::from_matches(&Self::command().get_matches()).unwrap_or_else(|e| e.exit())
+    }
+
+    fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let mut config = Self::from_arg_matches(matches)?;
+        config.given_flags = Self::command()
+            .get_arguments()
+            .map(|arg| arg.get_id().as_str())
+            .filter(|id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+            .map(ToOwned::to_owned)
+            .collect();
+        if let Some(data_dir) = &config.data_dir {
+            config.db_path.clone_from(data_dir);
+            config.given_flags.insert("db_path".into());
+        }
+        Ok(config)
+    }
+
+    /// Puts back every flag of `typed` that the file or the environment
+    /// replaced. An operator who restores a backup into `--db-path`, or shuts
+    /// the RPC with `--role validator`, gets that and not the file's answer.
+    fn keep_given_flags(&mut self, typed: &Self) {
+        let given = |name: &str| typed.given_flags.contains(name);
+        macro_rules! keep {
+            ($($field:ident),+ $(,)?) => {
+                $(if given(stringify!($field)) {
+                    self.$field.clone_from(&typed.$field);
+                })+
+            };
+        }
+        keep!(
+            network,
+            role,
+            chain_id,
+            db_path,
+            difficulty,
+            min_stake,
+            validator_key_file,
+            sentry_peers,
+            validator_peers,
+            mobile_mode,
+            backup_interval_secs,
+            backup_retention_count,
+            hsm_socket_path,
+            features_pruning,
+            features_verify_merkle,
+            features_archive_mode,
+            rpc_host,
+            rpc_port,
+            rpc_public_listener,
+            metrics_port,
+            metrics_listener,
+        );
+        if given("rpc_public_listener") {
+            if let Some((host, port)) = self.rpc_public_listener.as_deref().and_then(parse_listener)
+            {
+                self.rpc_host = host;
+                self.rpc_port = port;
+            }
+        } else if self.rpc_public_listener.is_some() && (given("rpc_host") || given("rpc_port")) {
+            self.rpc_public_listener = Some(listener_string(&self.rpc_host, self.rpc_port));
+        }
+        if given("metrics_port") && !given("metrics_listener") {
+            let listener = self.metrics_listener.as_deref().and_then(parse_listener);
+            self.metrics_listener =
+                listener.map(|(host, _)| listener_string(&host, self.metrics_port));
+        }
+    }
+
     pub fn load_with_file(&mut self) {
         self.apply_secure_rpc_defaults();
+        let typed = self.clone();
         if let Some(path) = self.config.clone() {
             let content = read_to_string_bounded(Path::new(&path), MAX_CONFIG_FILE_BYTES)
                 .unwrap_or_else(|e| {
@@ -794,6 +876,9 @@ impl NodeConfig {
 
         // Environment values override file configuration and also work without a config file.
         self.load_from_env();
+
+        // What the operator typed for this start wins over both.
+        self.keep_given_flags(&typed);
 
         // Strict runtime rules apply equally to file-based and CLI-only starts.
         self.validate_strict_rules();
@@ -1740,19 +1825,18 @@ impl NodeConfig {
         Ok(config.validators)
     }
 
-    pub fn load_validator_addresses(&self) -> Vec<Address> {
-        let validators = self.load_validators().unwrap_or_else(|e| {
-            eprintln!("CRITICAL: {e}");
-            std::process::exit(1);
-        });
-        validators
-            .into_iter()
-            .filter_map(|validator| match Address::from_hex(&validator) {
-                Ok(address) => Some(address),
-                Err(err) => {
-                    println!("Skipping invalid validator address {validator}: {err}");
-                    None
-                }
+    /// A set with one entry left out is another set: this node would refuse
+    /// the blocks the rest accept.
+    pub fn load_validator_addresses(&self) -> Result<Vec<Address>, String> {
+        self.load_validators()?
+            .iter()
+            .map(|validator| {
+                Address::from_hex(validator).map_err(|e| {
+                    format!(
+                        "invalid address {validator} in {}: {e}",
+                        self.validators_file
+                    )
+                })
             })
             .collect()
     }
@@ -1967,6 +2051,10 @@ mod tests {
         assert!(cfg.load_validators().is_err());
         std::fs::write(&file, r#"{"validators":["aa"]}"#).unwrap();
         assert_eq!(cfg.load_validators(), Ok(vec!["aa".to_string()]));
+        let error = cfg
+            .load_validator_addresses()
+            .expect_err("an address that does not read is not left out");
+        assert!(error.contains("invalid address aa"), "{error}");
         assert!(read_to_string_bounded(&file, 4).is_err());
     }
 
@@ -2185,6 +2273,63 @@ mod tests {
         assert_eq!(parse_env_chain_id(" 7 "), Ok(7));
         assert!(parse_env_chain_id("main").is_err());
         assert!(parse_env_chain_id("").is_err());
+    }
+
+    /// The file and the environment used to replace a typed flag, so
+    /// `--restore-backup` wrote into the file's database and
+    /// `--role validator` still opened the RPC.
+    #[test]
+    fn a_typed_flag_wins_over_the_config_file() {
+        let load = |flags: &[&str]| {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let file = dir.path().join("node.toml");
+            std::fs::write(
+                &file,
+                "[network]\nprofile = \"testnet\"\n[node]\nrole = \"rpc\"\n\
+                 [storage]\ndata_dir = \"/file/db\"\n\
+                 [rpc]\npublic_listener = \"0.0.0.0:9999\"\n\
+                 [metrics]\nlistener = \"127.0.0.1:7070\"\n",
+            )
+            .expect("writes");
+            let args = ["budlum-core", "--config", file.to_str().expect("utf-8")];
+            let matches = NodeConfig::command()
+                .try_get_matches_from(args.iter().chain(flags))
+                .expect("parses");
+            let mut cfg = NodeConfig::from_matches(&matches).expect("reads");
+            cfg.load_with_file();
+            cfg
+        };
+
+        let file = load(&[]);
+        assert_eq!(
+            (file.network, file.role.as_str()),
+            (Network::Testnet, "rpc")
+        );
+        assert_eq!(file.db_path, "/file/db");
+        assert_eq!(file.rpc_public_listener.as_deref(), Some("0.0.0.0:9999"));
+
+        let typed = load(&[
+            "--network=devnet",
+            "--role=validator",
+            "--db-path=/typed/db",
+            "--rpc-host=127.0.0.1",
+            "--metrics-port=7171",
+        ]);
+        assert_eq!(typed.network, Network::Devnet);
+        assert_eq!(typed.role, "validator");
+        assert!(!typed.rpc_enabled, "a validator opens no RPC");
+        assert_eq!(typed.db_path, "/typed/db");
+        assert_eq!(typed.rpc_public_listener.as_deref(), Some("127.0.0.1:9999"));
+        assert_eq!(typed.metrics_listener.as_deref(), Some("127.0.0.1:7171"));
+
+        // A flag typed with its default value counts as typed, too.
+        assert_eq!(load(&["--network=devnet"]).network, Network::Devnet);
+        let listener = load(&["--rpc-public-listener=127.0.0.1:1"]);
+        assert_eq!(
+            (listener.rpc_host.as_str(), listener.rpc_port),
+            ("127.0.0.1", 1)
+        );
+        assert_eq!(load(&["--data-dir=/typed/db"]).db_path, "/typed/db");
     }
 
     #[test]

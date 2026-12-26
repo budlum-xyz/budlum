@@ -14,7 +14,6 @@ use budlum_core::network::protocol::NetworkMessage;
 use budlum_core::persistence::db::Storage;
 use budlum_core::rpc::{RpcMode, RpcSecurityConfig, RpcServer};
 
-use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::Level;
@@ -668,7 +667,7 @@ async fn async_main() {
         return;
     }
 
-    let mut config = NodeConfig::parse();
+    let mut config = NodeConfig::from_command_line();
     if config.print_openrpc {
         match budlum_core::rpc::openrpc::document_text() {
             Ok(text) => print!("{text}"),
@@ -882,7 +881,10 @@ async fn async_main() {
         std::process::exit(1);
     }
     let poa_validators = if consensus_type == ConsensusType::PoA {
-        config.load_validator_addresses()
+        config.load_validator_addresses().unwrap_or_else(|error| {
+            eprintln!("CRITICAL: {error}");
+            std::process::exit(1);
+        })
     } else {
         Vec::new()
     };
