@@ -180,6 +180,9 @@ impl bud_circle::shelf::Shelf for Slow<'_> {
         self.old = None;
         self.real.put(tag, meta, volume)
     }
+    fn is_safe(&mut self, o: &bud_circle::Hash) -> Result<bool, bud_circle::shelf::ShelfError> {
+        self.real.is_safe(o)
+    }
     fn public(&mut self, o: &bud_circle::Hash) -> Result<Vec<u8>, bud_circle::shelf::ShelfError> {
         self.real.public(o)
     }

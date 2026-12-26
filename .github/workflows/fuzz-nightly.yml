@@ -91,6 +91,10 @@ jobs:
           - bud_voice_message_decode
           - bud_circle_commit_apply
           - bud_recovery_sheet_open
+          - bud_import_sidecar_decode
+          - bud_edit_list_decode
+          - bud_edit_record_decode
+          - bud_film_tables_read
           - bud_text_armor_b94_decode
           - bud_outer_decode
           - bud_timeline_decode

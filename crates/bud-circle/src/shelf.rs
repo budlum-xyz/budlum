@@ -63,6 +63,14 @@ pub trait Shelf {
     /// [`ShelfError`] when it is not known whether it stands.
     fn put(&mut self, tag: &Hash, meta: &Hash, volume: &[u8]) -> Result<Put, ShelfError>;
 
+    /// Whether an object is there to stay: its registration is final and its
+    /// holders said that they keep its shares.
+    ///
+    /// # Errors
+    ///
+    /// [`ShelfError`] when nobody answered.
+    fn is_safe(&mut self, object: &Hash) -> Result<bool, ShelfError>;
+
     /// The content of a public object.
     ///
     /// # Errors

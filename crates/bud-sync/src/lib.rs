@@ -6,10 +6,15 @@
 //! * [`export`]: everything as an ordinary archive, its history included.
 //! * [`search`]: an index of three letters each, made on the device, kept in
 //!   the circle. What a person looks for leaves the device in no form.
+//! * [`import`]: the archive another service gives, read as it streams.
+//! * [`room`]: what leaves a full phone, and what has to be true before.
 
+pub mod about;
 pub mod export;
 pub mod folder;
+pub mod import;
 pub mod read_text;
+pub mod room;
 pub mod search;
 
 /// Files the wallet keeps for itself: they are in no folder and no list.

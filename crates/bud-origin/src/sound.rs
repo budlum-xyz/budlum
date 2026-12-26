@@ -204,19 +204,19 @@ mod tests {
             .flatten()
             .flat_map(|s| s.to_le_bytes())
             .collect();
-        println!(
-            "S1 played  {}",
+        assert_eq!(
             Sha256::digest(bytes)
                 .iter()
                 .map(|x| format!("{x:02x}"))
-                .collect::<String>()
+                .collect::<String>(),
+            "a3f517e99c1fe82d8a559ad60e89b98d7d684d577a4313fb2b8945315108ce70"
         );
-        println!(
-            "S2 record  {}",
+        assert_eq!(
             Sha256::digest(s.encode())
                 .iter()
                 .map(|x| format!("{x:02x}"))
-                .collect::<String>()
+                .collect::<String>(),
+            "cae9e014f0d70086162d0a052d40f6e1cacf54118f57f719345d72b8f0b18f22"
         );
     }
 

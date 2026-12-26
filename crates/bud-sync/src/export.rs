@@ -2,9 +2,11 @@
 //! any computer opens.
 //!
 //! `files/` holds what stands under its name, `versions/` what was written
-//! over or lies in the bin, and `journal.json` says when each was written
+//! over or lies in the bin, `about.json` what an import knew of a picture,
+//! and `journal.json` says when each was written
 //! and by which device.
 
+use crate::about::About;
 use crate::is_own;
 use bud_circle::circle::{Circle, CircleError};
 use bud_circle::shelf::Kit;
@@ -139,6 +141,8 @@ pub fn export(
         journal.push(line(row, Some(&path)));
         done.versions = done.versions.saturating_add(1);
     }
+    let about = serde_json::to_vec_pretty(&About::all(kit, circle)?).map_err(io::Error::other)?;
+    append(&mut tar, "about.json", kit.now, &about)?;
     let journal = serde_json::to_vec_pretty(&journal).map_err(io::Error::other)?;
     append(&mut tar, "journal.json", kit.now, &journal)?;
     tar.into_inner()?.flush()?;

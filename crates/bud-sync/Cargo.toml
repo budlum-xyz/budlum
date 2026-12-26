@@ -9,7 +9,9 @@ description = "B.U.D.: a folder and a circle that hold the same files, an export
 [dependencies]
 bud-circle = { path = "../bud-circle" }
 bud-core = { path = "../bud-core", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 # Text out of a PDF.
 lopdf = { version = "0.48.0", default-features = false }
 serde = { version = "1.0", features = ["derive"] }

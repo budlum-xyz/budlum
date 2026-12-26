@@ -12,7 +12,10 @@
 //! Nothing here makes a picture up: every sample comes from a source, from the
 //! light grid or from the residual. There is no seed and no noise.
 
+pub mod import;
 pub mod light;
+pub mod mp4;
+pub mod record;
 pub mod sound;
 
 use sha2::{Digest, Sha256};

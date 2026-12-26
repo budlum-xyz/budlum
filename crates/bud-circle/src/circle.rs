@@ -1525,6 +1525,98 @@ impl Circle {
         Ok(content)
     }
 
+    /// In how many pieces a file lies: each opens without the others, so a
+    /// long film starts before its end is here. 0 for a public one, which
+    /// is read by its object.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::Unknown`].
+    pub fn pieces(&self, version: &Id) -> Result<usize, CircleError> {
+        let files = self.files();
+        let row = files.row(version).ok_or(CircleError::Unknown)?;
+        Ok(match &row.version.at {
+            Place::Volumes(parts) => parts.len(),
+            _ => 0,
+        })
+    }
+
+    /// One piece of a file, in the order they are played.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError`].
+    pub fn piece(
+        &mut self,
+        kit: &mut Kit<'_>,
+        version: &Id,
+        n: usize,
+    ) -> Result<Vec<u8>, CircleError> {
+        let files = self.files();
+        let row = files.row(version).ok_or(CircleError::Unknown)?;
+        let Place::Volumes(parts) = &row.version.at else {
+            return Err(CircleError::Unknown);
+        };
+        let part = parts.get(n).ok_or(CircleError::Unknown)?;
+        Ok(self.part(kit, part)?.0.body)
+    }
+
+    /// Whether the network gives back what this device holds: every volume
+    /// of the file is there to stay, and a random piece of it, fetched now
+    /// and from nowhere else, is a piece of `local`, which is the file.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError`] when the piece did not come or does not open.
+    pub fn is_kept(
+        &mut self,
+        kit: &mut Kit<'_>,
+        version: &Id,
+        local: &[u8],
+    ) -> Result<bool, CircleError> {
+        if self.staged(version).is_some() {
+            return Ok(false);
+        }
+        let files = self.files();
+        let row = files.row(version).ok_or(CircleError::Unknown)?;
+        if row.fate != Fate::Kept || ContentId::public(local).digest != row.version.digest {
+            return Ok(false);
+        }
+        let Place::Volumes(parts) = &row.version.at else {
+            // An open object can end without this person's word.
+            return Ok(false);
+        };
+        let mut objects = Vec::new();
+        for part in parts {
+            objects.push(match &part.volume {
+                Holder::Given { object, .. } => *object,
+                Holder::Own(at) => self
+                    .kept
+                    .volumes
+                    .iter()
+                    .find(|v| v.at == *at)
+                    .map(|v| v.standing.object)
+                    .ok_or(CircleError::Unknown)?,
+            });
+        }
+        for object in objects {
+            if !kit.shelf.is_safe(&object)? {
+                return Ok(false);
+            }
+        }
+        if parts.is_empty() {
+            return Ok(false);
+        }
+        self.open.clear();
+        let n = rand::random_range(0..parts.len());
+        let piece = self.piece(kit, version, n)?;
+        let first = piece.first().copied();
+        Ok(piece.is_empty()
+            || local
+                .windows(piece.len())
+                .any(|w| w.first().copied() == first && w == piece.as_slice()))
+    }
+
     /// One item, and the volume it lies in.
     fn part(&mut self, kit: &mut Kit<'_>, part: &PartAt) -> Result<(Item, Hash), CircleError> {
         let (object, raw) = match &part.volume {

@@ -5,7 +5,7 @@ use crate::shelf::{Found, Kit, Machine, OwnerSource, Put, Shelf, ShelfError, Sta
 use bud_core::content_id::ContentId;
 use bud_core::hash::hash_fields_bytes;
 use bud_core::sealed_volume::{Class, Hash};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The days a volume stands after it was paid for.
 pub const TERM: u64 = 90 * 86_400;
@@ -38,6 +38,8 @@ pub struct Network {
     pub brought: u64,
     /// The clock.
     pub now: u64,
+    /// Objects whose shares were not acknowledged yet.
+    pub unsure: BTreeSet<Hash>,
     /// How many owners were drawn.
     pub owners: u64,
 }
@@ -122,6 +124,10 @@ impl Shelf for Network {
             },
         );
         Ok(Put::Stands(standing))
+    }
+
+    fn is_safe(&mut self, object: &Hash) -> Result<bool, ShelfError> {
+        Ok(self.volumes.contains_key(object) && !self.unsure.contains(object))
     }
 
     fn public(&mut self, object: &Hash) -> Result<Vec<u8>, ShelfError> {

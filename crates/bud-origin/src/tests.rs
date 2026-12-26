@@ -403,14 +403,32 @@ fn a_broken_timeline_is_refused_and_never_panics() {
     assert_eq!(bad(|t| t.looks[0].0[5][1] = 1_025), Err(Refusal::Bounds));
 }
 
+/// K1 to K13 of the directive's appendix F.
+const GOLDEN: [&str; 13] = [
+    "795da2cc8c47636c3cc63deb94de6f689759448368422d9b242f5e1c6559f654",
+    "48243241312fa7cc295d264f3e586d39f849cfb12028fd8a59139e9f2a5a72c6",
+    "c3be63a288db380f5598cb9ca6b86ea3ddca5da1df4211472ae43d73f69fd073",
+    "0acc7cb9f785dfb1f4d0d8caf23d0102e737e804c59d65fe6fb25d1eecb5cd87",
+    "15c5e49acb15b1eb62303eb037927b61e75bc4e5fd3bd2861a9c0e7b65ae2148",
+    "895ccbbe38baef84b634df44b26234135a0253ff5fe14e5b2f925b03b9e7b28c",
+    "8f84589bfa53e7805bf0270badefec4e8b995fd07fb477fb5ed1923c72754bcd",
+    "ad15227c5969fed9f903395a00c080de85cbd9c6e28da7483c91f2ad2be66730",
+    "b4b1165a99d99ec589cbe7289231c0a062aab6c2d87b4604683bde1efb44fbf1",
+    "708fad7771944ad6ac60960c245bc6226f145a5012a746ae17e9b8ef60e4b352",
+    "18916876648874d3ac32f90811869617b985ba65ba4dec26c26f32a986e749f3",
+    "435a55246311c47d17061b60e6022fa719ba68ec76c1687327ed3afdb67c621f",
+    "d3ab0dee6751df6552ad617fc279804dca8ec3e164e74c9e6f9578f1f8e642c2",
+];
+
 #[test]
 fn golden() {
     let (a, w, h) = (picture(80, 60, 2), 70, 50);
-    println!("K1 source            {}", hex(&picture_hash(&a)));
-    for (i, l) in cases(w, h).iter().enumerate() {
+    let mut found = Vec::new();
+    found.push(hex(&picture_hash(&a)));
+    for l in &cases(w, h) {
         let mut d = picture(w, h, 6);
         draw(plain(&a), l, None, &mut d);
-        println!("K{} layer {i}           {}", i + 2, hex(&picture_hash(&d)));
+        found.push(hex(&picture_hash(&d)));
     }
     let stamp: Vec<u8> = (0..80 * 60).map(|i| (i * 7 % 256) as u8).collect();
     let mut d = picture(w, h, 6);
@@ -423,24 +441,25 @@ fn golden() {
         None,
         &mut d,
     );
-    println!("K8 stamp             {}", hex(&picture_hash(&d)));
+    found.push(hex(&picture_hash(&d)));
     let t = timeline();
     let c = picture(90, 70, 5);
     let f = t
         .render(25, |s, _| Some(plain(if s == 0 { &a } else { &c })))
         .unwrap()
         .unwrap();
-    println!("K9 frame 25          {}", hex(&picture_hash(&f)));
-    println!("K10 timeline         {}", hex(&Sha256::digest(t.encode())));
+    found.push(hex(&picture_hash(&f)));
+    found.push(hex(&Sha256::digest(t.encode())));
     // the three steps of a frame, upright and lying
     let t = leak();
-    for (i, (w, h)) in [(90, 160), (161, 91)].into_iter().enumerate() {
+    for (w, h) in [(90, 160), (161, 91)] {
         let mut d = picture(w, h, 6);
         t.shine(&mut d, 8);
         add_residual(&mut d, &picture(w, h, 7)).unwrap();
-        println!("K{} finished {i}       {}", 11 + i, hex(&picture_hash(&d)));
+        found.push(hex(&picture_hash(&d)));
     }
-    println!("K13 light            {}", hex(&Sha256::digest(t.encode())));
+    found.push(hex(&Sha256::digest(t.encode())));
+    assert_eq!(found, GOLDEN);
 }
 
 #[test]
