@@ -1056,6 +1056,26 @@ impl AccountState {
         filed(self.nft_registry.lineages_open(), "NFT lineages")?;
         filed(self.proof_market.tasks_open(), "proof tasks")?;
         filed(domains.filed_by_id(), "settlement domains")?;
+        filed(self.bridge_state.rows_agree(), "bridge transfers")?;
+        filed(self.message_registry.filed_by_id(), "cross-domain messages")?;
+        filed(
+            self.settlement.global_headers.filed_by_height(),
+            "global headers",
+        )?;
+        filed(self.settlement.proof_claims.filed_by_key(), "proof claims")?;
+        filed(self.settlement.relayer.filed_by_message(), "waiting relays")?;
+        filed(
+            self.settlement.commitments.rows_agree(),
+            "domain commitments",
+        )?;
+        filed(
+            self.settlement.sovereign.templates_agree(),
+            "domain templates",
+        )?;
+        filed(
+            self.settlement.outbox.filed_by_sequence(),
+            "outbound messages",
+        )?;
         filed(
             market.offers.iter().all(|(id, row)| row.id == *id)
                 && market.name_offers.iter().all(|(id, row)| row.id == *id),

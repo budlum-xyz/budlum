@@ -534,7 +534,7 @@ impl AiInferenceResult {
     #[must_use]
     pub fn calculate_leaf(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hasher.update(b"BDLM_AI_RESULT_LEAF_V1");
+        hasher.update(b"BDLM_AI_RESULT_LEAF_V2");
         hasher.update(self.request_id.0);
         hasher.update(self.verifier.as_bytes());
         hasher.update(self.output_commitment);
@@ -542,6 +542,8 @@ impl AiInferenceResult {
         hasher.update(self.output_ref.as_slice());
         hasher.update(self.result_nonce.to_le_bytes());
         hasher.update(self.submitted_at_block.to_le_bytes());
+        hasher.update((self.signature.len() as u64).to_le_bytes());
+        hasher.update(&self.signature);
         hasher.finalize().into()
     }
 }

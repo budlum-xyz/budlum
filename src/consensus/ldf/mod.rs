@@ -1832,6 +1832,9 @@ impl LdfState {
         if signed != self.deep_lock_committee.as_ref().map(LaneSet::root) {
             return Err("the deep lock's committee is not the one that signed it".into());
         }
+        if !self.echo_signers.keys().eq(self.echoes.keys()) {
+            return Err("the echo signers are not those of the echoes".into());
+        }
         Ok(())
     }
 

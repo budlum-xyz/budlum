@@ -772,10 +772,19 @@ impl ConsensusDomainRegistry {
         self.domains.values().cloned().collect()
     }
 
-    /// Whether every domain is filed under its own id. The leaf names the id
-    /// of the row, and every lookup goes by the key.
+    /// Whether every domain is filed under its own id, and what is kept beside
+    /// the domains is about one of them. The leaf names the id of the row,
+    /// every lookup goes by the key, and the roots walk the domains: a row
+    /// about an id nobody holds would wait unseen for whoever registers it.
     pub(crate) fn filed_by_id(&self) -> bool {
         self.domains.iter().all(|(id, domain)| domain.id == *id)
+            && self
+                .observed
+                .keys()
+                .chain(self.caip2_by_domain.keys())
+                .chain(self.last_activity_block.keys())
+                .chain(self.signer_set_changes.keys())
+                .all(|id| self.domains.contains_key(id))
     }
 
     /// The Merkle root over every domain record in id order, with one more

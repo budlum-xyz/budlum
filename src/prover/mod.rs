@@ -483,6 +483,12 @@ impl ProofClaimRegistry {
         self.claims.is_empty()
     }
 
+    /// Whether every claim is filed under its own key, which the root takes
+    /// from the row.
+    pub(crate) fn filed_by_key(&self) -> bool {
+        self.claims.iter().all(|(key, claim)| claim.key == *key)
+    }
+
     /// The writes behind the root `domain` stands on, when the proof that
     /// took it there published them.
     #[must_use]

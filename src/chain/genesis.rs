@@ -2739,12 +2739,13 @@ mod tests {
     /// `BDLM_MARKETPLACE_REGISTRY_V3` and the tag of the protected-content
     /// root): with the three old tags the previous pin comes out unchanged.
     /// It moved once more when the account policies got one leaf each
-    /// (`BDLM_AUTH_POLICY_ROOT_V6`).
+    /// (`BDLM_AUTH_POLICY_ROOT_V6`), and when the settlement root took in what
+    /// a waiting relay carries whole (`BDLM_RELAYER_STATE_V2`).
     #[test]
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "91aa08726ca3d0d4cf60fb6d5e5cec5fc19032c06bd378f4c98b65c4564bf7f8",
+            block.hash, "bd06106590d612fad9704bf3e4cf25692f6fe4c6770ac9cd6c8850762113554d",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
     }

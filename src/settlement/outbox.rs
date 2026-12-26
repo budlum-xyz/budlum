@@ -189,6 +189,14 @@ impl ExternalOutbox {
         hash_fields_bytes(&fields)
     }
 
+    /// Whether every message is filed under its own target and sequence, which
+    /// the root takes from the row.
+    pub(crate) fn filed_by_sequence(&self) -> bool {
+        self.in_flight
+            .iter()
+            .all(|(key, m)| (m.target, m.sequence) == *key)
+    }
+
     fn in_flight_from(&self, sender: &Address) -> usize {
         self.in_flight
             .values()

@@ -582,22 +582,32 @@ impl SentryAlert {
         action: SentryAction,
         resulting_state: SentryCircuitState,
     ) -> Self {
-        let mut h = Sha256::new();
-        update_lp(&mut h, DOMAIN_SENTRY_EVENT);
-        update_lp(&mut h, domain_id.as_bytes());
-        h.update(observed_at_secs.to_le_bytes());
-        h.update([severity.code(), action.code(), resulting_state.code()]);
-        kind.hash_into(&mut h);
-        let event_id: [u8; 32] = h.finalize().into();
-        Self {
+        let mut alert = Self {
             domain_id,
             observed_at_secs,
             severity,
             kind,
             action,
             resulting_state,
-            event_id,
-        }
+            event_id: [0u8; 32],
+        };
+        alert.event_id = alert.digest();
+        alert
+    }
+
+    /// The id the alert's own fields give it.
+    fn digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        update_lp(&mut h, DOMAIN_SENTRY_EVENT);
+        update_lp(&mut h, self.domain_id.as_bytes());
+        h.update(self.observed_at_secs.to_le_bytes());
+        h.update([
+            self.severity.code(),
+            self.action.code(),
+            self.resulting_state.code(),
+        ]);
+        self.kind.hash_into(&mut h);
+        h.finalize().into()
     }
 }
 
@@ -715,6 +725,18 @@ impl ConsensusSentry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty() && self.alerts.is_empty() && !self.crqc_alarm_active
+    }
+
+    /// Whether every alert is the one its id names, and the ids that keep an
+    /// alert from being raised twice are those of the alerts. The root binds
+    /// the ids of the alerts alone.
+    pub(crate) fn alerts_agree(&self) -> bool {
+        let ids: BTreeSet<[u8; 32]> = self.alerts.iter().map(|alert| alert.event_id).collect();
+        ids == self.seen_event_ids
+            && self
+                .alerts
+                .iter()
+                .all(|alert| alert.digest() == alert.event_id)
     }
 
     /// Borrow all deterministically tracked watched domains.

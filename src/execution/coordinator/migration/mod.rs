@@ -542,7 +542,7 @@ impl MigrationPlan {
     pub fn commitment(&self) -> [u8; 32] {
         let mut h = sha2::Sha256::new();
         use sha2::Digest;
-        h.update(b"BDLM_UEL_MIGRATIONS_V1");
+        h.update(b"BDLM_UEL_MIGRATIONS_V2");
         h.update((self.source.domain.len() as u64).to_le_bytes());
         h.update(self.source.domain.as_bytes());
         h.update(self.source.block.to_le_bytes());
@@ -551,6 +551,7 @@ impl MigrationPlan {
         h.update(self.source_chain_id.to_le_bytes());
         h.update(self.source_root);
         h.update(self.account.nonce.to_le_bytes());
+        h.update(self.account.balance_be);
         h.update(self.account.storage_root);
         h.update(self.account.code_hash);
         h.update((self.code.len() as u64).to_le_bytes());

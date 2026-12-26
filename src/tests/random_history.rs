@@ -1790,6 +1790,9 @@ const FREE_TO_DIFFER: &[&str] = &[
     "snapshot_hash",
     // Fixed by the genesis and checked against it.
     "reward_pool_enabled",
+    // Computed again from the restored rows, whatever the file says.
+    "bridge_root.*",
+    "message_root.*",
     // Read by no rule of the chain.
     "ai_registry.requests.*.perception.content_id.kind",
     "ai_registry.requests.*.perception.content_id.len",
@@ -1851,6 +1854,195 @@ fn places(
         places(child, path, out);
         path.pop();
     }
+}
+
+/// Up to two rows of every table: the pointer of the table and the row's key.
+fn rows(
+    value: &serde_json::Value,
+    path: &mut Vec<String>,
+    out: &mut std::collections::BTreeMap<String, Vec<(String, String)>>,
+) {
+    use serde_json::Value;
+    let children: Vec<(String, &Value)> = match value {
+        Value::Object(table) => {
+            for key in table.keys() {
+                if shape(std::slice::from_ref(key)) == "*" {
+                    let seen = out.entry(shape(path)).or_default();
+                    if seen.len() < 2 {
+                        let at = path.iter().map(|part| format!("/{part}")).collect();
+                        seen.push((at, key.clone()));
+                    }
+                }
+            }
+            table
+                .iter()
+                .map(|(key, row)| (key.replace('~', "~0").replace('/', "~1"), row))
+                .collect()
+        }
+        Value::Array(list) => list
+            .iter()
+            .enumerate()
+            .map(|(at, row)| (at.to_string(), row))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for (key, child) in children {
+        path.push(key);
+        rows(child, path, out);
+        path.pop();
+    }
+}
+
+/// The keys next to `key`: each of its parts changed in the last character.
+fn other_keys(key: &str) -> Vec<String> {
+    let parts: Vec<&str> = key.split(':').collect();
+    (0..parts.len())
+        .map(|changed| {
+            let part = |(at, part): (usize, &&str)| {
+                let mut part = (*part).to_string();
+                if at == changed {
+                    let end = part.pop();
+                    part.push(if end == Some('0') { '1' } else { '0' });
+                }
+                part
+            };
+            let parts: Vec<String> = parts.iter().enumerate().map(part).collect();
+            parts.join(":")
+        })
+        .collect()
+}
+
+/// Rows of the tables between domains, which no transaction of the history
+/// reaches.
+fn fill_between_domains(state: &mut AccountState) {
+    use crate::consensus::ldf::echo::EchoAttestation;
+    use crate::consensus::universal_finality::{FinalityFamily, FinalityGuarantee};
+    use crate::cross_domain::event_tree::{DomainEvent, DomainEventKind};
+    use crate::cross_domain::external::sentry::{DomainQuantumPosture, SentryDomainPolicy};
+    use crate::cross_domain::message::{CrossDomainMessage, CrossDomainMessageParams, MessageKind};
+    use crate::domain::types::{ConsensusKind, DomainCommitment};
+    use crate::domain::DomainLifecycleState;
+    use crate::prover::{AcceptedProofClaim, ProofClaimKey};
+
+    let sender = Address([0x21; 32]);
+    let bridge = &mut state.bridge_state;
+    bridge.replay.next_nonce(1, 2, sender);
+    bridge
+        .replay
+        .mark_processed_at(2, 1, &sender, 0, 7)
+        .expect("a first message");
+    let policy = SentryDomainPolicy::standard("work", DomainQuantumPosture::ClassicalOnly);
+    bridge
+        .consensus_sentry
+        .register_domain("domain:1", policy)
+        .expect("a first watch");
+    bridge.consensus_sentry.activate_crqc_alarm(500);
+    assert!(
+        !bridge.consensus_sentry.alerts().is_empty(),
+        "a classical domain is watched"
+    );
+
+    let payload_hash = [0x22; 32];
+    let message = CrossDomainMessage::new(CrossDomainMessageParams {
+        source_domain: 1,
+        target_domain: 2,
+        source_height: 5,
+        event_index: 0,
+        nonce: 0,
+        sender,
+        recipient: sender,
+        payload_hash,
+        kind: MessageKind::BridgeLock,
+        expiry_height: 900,
+    });
+    let event = DomainEvent {
+        domain_id: 1,
+        domain_height: 5,
+        event_index: 0,
+        kind: DomainEventKind::BridgeLocked,
+        emitter: sender,
+        message: Some(message.clone()),
+        payload_hash,
+    };
+    let settlement = &mut state.settlement;
+    settlement
+        .relayer
+        .enqueue_relay(event, &message, 5)
+        .expect("a first relay");
+    state.message_registry.insert(message).expect("a message");
+    settlement
+        .commitments
+        .insert_at_height(
+            DomainCommitment {
+                domain_id: 1,
+                domain_height: 3,
+                domain_block_hash: [1; 32],
+                parent_domain_block_hash: [2; 32],
+                state_root: [3; 32],
+                tx_root: [4; 32],
+                event_root: [5; 32],
+                finality_proof_hash: [6; 32],
+                consensus_kind: ConsensusKind::PoW,
+                validator_set_hash: [7; 32],
+                timestamp_ms: 8,
+                sequence: 0,
+                producer: None,
+                state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
+            },
+            4,
+        )
+        .expect("a first commitment");
+    settlement
+        .proof_claims
+        .record(AcceptedProofClaim {
+            key: ProofClaimKey {
+                domain_id: 1,
+                target_height: 3,
+            },
+            final_state_root: [9; 32],
+            prover: sender,
+            rewarded: true,
+            state: vec![(1, 2)],
+        })
+        .expect("a first claim");
+    settlement
+        .sovereign
+        .register_template(crate::domain::sovereign::SovereignDomainTemplate::new(
+            1,
+            crate::domain::sovereign::SovereignDomainClass::Consortium,
+            ConsensusKind::PoA,
+            sender,
+            true,
+            crate::domain::sovereign::ComplianceEvidence {
+                policy_hash: [1; 32],
+                authority_set_hash: [2; 32],
+                jurisdiction_hash: [3; 32],
+                audit_commitment: [4; 32],
+            },
+            DomainLifecycleState::Active,
+        ))
+        .expect("a template");
+    settlement.ldf.record_echo_attestation(
+        &EchoAttestation {
+            checkpoint: 10,
+            checkpoint_hash: [1; 32],
+            certificate_digest: [2; 32],
+            domain_id: 1,
+            family: FinalityFamily::Work,
+            domain_height: 1,
+            commitment_digest: [3; 32],
+            domain_finality_digest: [4; 32],
+            confirmations: 6,
+            guarantee: FinalityGuarantee::settlement_hub(),
+        },
+        &[([0x11; 32], 5), ([0x12; 32], 7)].into(),
+    );
+    // What the end of a block does.
+    state.bridge_root = state.bridge_state.root();
+    state.message_root = state.message_registry.root();
 }
 
 /// What a file could hold in place of `value`.
@@ -1916,8 +2108,7 @@ fn every_value_of_a_snapshot_file_is_bound() {
     // so only one above it is a value of its own.
     state.execution_state.base_fee_per_bgu_attos =
         8 * crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
-    let signers = vec![([0x11; 32], 5), ([0x12; 32], 7)];
-    state.settlement.ldf.echo_signers.insert((10, 1), signers);
+    fill_between_domains(&mut state);
     let params = StateSnapshotV2Params {
         height: state.current_block_height,
         block_hash: "aa".repeat(32),
@@ -1954,6 +2145,31 @@ fn every_value_of_a_snapshot_file_is_bound() {
                 }
             }
             *file.pointer_mut(path).expect("the place exists") = held;
+        }
+    }
+    let mut tables = std::collections::BTreeMap::new();
+    rows(&file, &mut Vec::new(), &mut tables);
+    assert!(tables.len() > 45, "the history filled {}", tables.len());
+    for (name, at) in &tables {
+        for (path, key) in at {
+            let held = file.pointer(path).expect("the table exists").clone();
+            let filed = held.as_object().expect("a table");
+            let elsewhere = other_keys(key).into_iter().map(Some);
+            for new in std::iter::once(None).chain(elsewhere) {
+                if new.as_ref().is_some_and(|new| filed.contains_key(new)) {
+                    continue;
+                }
+                let mut table = filed.clone();
+                let row = table.remove(key).expect("the row exists");
+                if let Some(new) = &new {
+                    table.insert(new.clone(), row);
+                }
+                *file.pointer_mut(path).expect("the table exists") = table.into();
+                if believed(&file) {
+                    unbound.push(format!("{name}: the row {key} under {new:?}"));
+                }
+            }
+            *file.pointer_mut(path).expect("the table exists") = held;
         }
     }
     assert!(unbound.is_empty(), "{unbound:#?}");

@@ -394,7 +394,7 @@ impl SettlementRegistries {
             .unwrap_or_else(|_| unencodable_marker());
         let domains = self.domains.root_of(|rows| rows.root());
         let progress = self.domains.progress_root();
-        let commitments = self.commitments.root_of(|rows| rows.root());
+        let commitments = self.commitments.root_of(|rows| rows.state_root());
         let sovereign = self.sovereign.root_of(|rows| rows.root());
         let proof_claims = self.proof_claims.root_of(|rows| rows.root());
         let relayer = self.relayer.root_of(|rows| rows.state_root());

@@ -1,5 +1,6 @@
 use crate::core::address::Address;
 use crate::core::chunk_map::ChunkMap;
+use crate::core::shared::Shared;
 use crate::domain::types::DomainId;
 use serde::{Deserialize, Serialize};
 
@@ -243,10 +244,11 @@ impl ReplayNonceStore {
     ///
     /// A mark past half of [`MAX_NONCE_GAP`] stays: a channel without a mark
     /// may only begin inside the gap, and its next nonce would be outside.
-    pub(crate) fn drop_outlived(&mut self, current_height: u64, lifetime: u64) {
-        // Only the rows that go are written: a pass that drops none leaves the
-        // table shared with every copy of the state.
-        let outlived: Vec<_> = self
+    ///
+    /// The rows that go are written, nothing else: a pass that drops none
+    /// leaves the table and its root as they are.
+    pub(crate) fn drop_outlived(store: &mut Shared<Self>, current_height: u64, lifetime: u64) {
+        let outlived: Vec<_> = store
             .processed_high_water
             .iter()
             .filter(|(_, (high_water, height))| {
@@ -255,8 +257,14 @@ impl ReplayNonceStore {
             .map(|(channel, _)| *channel)
             .collect();
         for channel in outlived {
-            self.processed_high_water.remove(&channel);
+            store.processed_high_water.remove(&channel);
         }
+    }
+
+    /// Whether no channel was ever used.
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.outbound_nonces.is_empty() && self.processed_high_water.is_empty()
     }
 
     #[must_use]
@@ -485,14 +493,14 @@ mod tests {
             bytes[..8].copy_from_slice(&n.to_le_bytes());
             Address::from(bytes)
         };
-        let mut store = ReplayNonceStore::new();
+        let mut store = Shared::from(ReplayNonceStore::new());
         for n in 0..MAX_PROCESSED_CHANNELS {
             store
                 .mark_processed_at(1, 2, &numbered(n), 0, 10)
                 .expect("room");
         }
         let late = numbered(MAX_PROCESSED_CHANNELS);
-        store.drop_outlived(110, 100);
+        ReplayNonceStore::drop_outlived(&mut store, 110, 100);
         store
             .mark_processed_at(1, 2, &late, 0, 110)
             .expect_err("every mark still stands before a live message");
@@ -505,7 +513,7 @@ mod tests {
             .mark_returned_at(2, 1, &numbered(0), 0, 110)
             .expect_err("a burn comes home once");
 
-        store.drop_outlived(111, 100);
+        ReplayNonceStore::drop_outlived(&mut store, 111, 100);
         assert_eq!(
             store.processed_count(),
             1,
@@ -536,7 +544,7 @@ mod tests {
 
     #[test]
     fn a_mark_the_next_nonce_needs_is_kept() {
-        let mut store = ReplayNonceStore::new();
+        let mut store = Shared::from(ReplayNonceStore::new());
         let (busy, quiet) = (sender(1), sender(2));
         for nonce in [MAX_NONCE_GAP / 2, MAX_NONCE_GAP] {
             store.mark_processed_at(1, 2, &busy, nonce, 1).unwrap();
@@ -544,7 +552,7 @@ mod tests {
         store
             .mark_processed_at(1, 2, &quiet, MAX_NONCE_GAP / 2, 1)
             .unwrap();
-        store.drop_outlived(1_000_000, 100);
+        ReplayNonceStore::drop_outlived(&mut store, 1_000_000, 100);
         store
             .mark_processed_at(1, 2, &busy, MAX_NONCE_GAP + 1, 1_000_000)
             .expect("the channel goes on");

@@ -291,6 +291,12 @@ impl UniversalRelayer {
         self.pending.is_empty() && self.ledger.relayed.is_empty()
     }
 
+    /// Whether every waiting relay is filed under its own message, which the
+    /// root takes from the row.
+    pub(crate) fn filed_by_message(&self) -> bool {
+        self.pending.iter().all(|(id, row)| row.message_id == *id)
+    }
+
     /// The commitment the settlement registries fold into the state root:
     /// the ledger root and every pending relay in key order. The relayer is
     /// consensus state, so two nodes that disagree
@@ -302,13 +308,17 @@ impl UniversalRelayer {
             pending.extend_from_slice(&relay.message_id);
             pending.extend_from_slice(&relay.source_domain.to_le_bytes());
             pending.extend_from_slice(&relay.target_domain.to_le_bytes());
-            pending.extend_from_slice(&relay.source_event.leaf_hash());
+            // Whole, not as its event leaf: the leaf names the message by its
+            // id, and a carrier reads the message.
+            let event =
+                bincode::serialize(&relay.source_event).unwrap_or_else(|_| b"unencodable".to_vec());
+            pending.extend_from_slice(&hash_fields_bytes(&[&event]));
             pending.extend_from_slice(&relay.created_height.to_le_bytes());
             pending.extend_from_slice(&relay.expiry_height.to_le_bytes());
         }
         let count = u64::try_from(self.pending.len()).unwrap_or(u64::MAX);
         hash_fields_bytes(&[
-            b"BDLM_RELAYER_STATE_V1",
+            b"BDLM_RELAYER_STATE_V2",
             &self.ledger.root(),
             &count.to_le_bytes(),
             &pending,

@@ -238,6 +238,12 @@ impl CrossDomainMessageRegistry {
         self.messages.is_empty()
     }
 
+    /// Whether every message is filed under its own id, which the root takes
+    /// from the row.
+    pub(crate) fn filed_by_id(&self) -> bool {
+        self.messages.iter().all(|(id, row)| row.message_id == *id)
+    }
+
     pub fn messages(&self) -> impl Iterator<Item = &CrossDomainMessage> {
         self.messages.values().map(|message| &**message)
     }

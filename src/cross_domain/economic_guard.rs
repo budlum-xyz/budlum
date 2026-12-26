@@ -2095,6 +2095,22 @@ impl BridgeEconomicGuard {
         if self.replay_pruned_before_epoch > 0 {
             fields.push(&pruned_epoch_le);
         }
+        // The epoch of a row decides when it is pruned.
+        let epochs: Vec<Vec<u8>> = [
+            &self.consumed_evidence_epochs,
+            &self.slashed_offender_epochs,
+        ]
+        .into_iter()
+        .map(|rows| {
+            rows.iter()
+                .flat_map(|(key, epoch)| key.iter().copied().chain(epoch.to_le_bytes()))
+                .collect()
+        })
+        .collect();
+        if epochs.iter().any(|rows| !rows.is_empty()) {
+            fields.push(b"epochs");
+            fields.extend(epochs.iter().map(Vec::as_slice));
+        }
         hash_fields_bytes(&fields)
     }
 }
@@ -3330,6 +3346,22 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The epoch a row was written in decides when it is pruned, so a file
+    /// that names another epoch must not carry the same root.
+    #[test]
+    fn the_root_binds_the_epoch_of_every_replay_row() {
+        let mut guard = BridgeEconomicGuard::new();
+        guard.consumed_evidence.insert([1; 32]);
+        guard.slashed_offenders.insert([2; 32]);
+        let mut roots = std::collections::BTreeSet::new();
+        for (evidence, offender) in [(3, 3), (4, 3), (3, 4)] {
+            guard.consumed_evidence_epochs.insert([1; 32], evidence);
+            guard.slashed_offender_epochs.insert([2; 32], offender);
+            roots.insert(guard.root());
+        }
+        assert_eq!(roots.len(), 3);
     }
 
     #[test]

@@ -316,7 +316,7 @@ pub struct BridgeState {
     /// Expiry queue: `expiry_height` -> `[message_id]`
     /// Fix O(N) sweep `DoS` by indexing by height.
     expiry_queue: ChunkMap<u64, Shared<Vec<MessageId>>>,
-    pub replay: ReplayNonceStore,
+    pub replay: Shared<ReplayNonceStore>,
     /// Adaptive escrow ceiling and permissionless contradiction slashing guard.
     #[serde(default)]
     pub economic_guard: super::economic_guard::BridgeEconomicGuard,
@@ -1099,6 +1099,16 @@ impl BridgeState {
         // same reason: a loaded state whose queue lost or gained an entry
         // has the same rows as its peers and a different root at expiry.
         leaves.extend(queue_leaves(&self.expiry_queue, b"BDLM_BRIDGE_EXPIRY_V2"));
+        // Which messages were taken in, and the number the next one gets. The
+        // global header carries this root as well, but a node that starts from
+        // a snapshot compares state roots: without this leaf a file could
+        // forget a processed message, and the node would take it in again.
+        if !self.replay.is_empty() {
+            leaves.push(hash_fields_bytes(&[
+                b"BDLM_BRIDGE_REPLAY_V1",
+                &self.replay_root(),
+            ]));
+        }
         if !self.economic_guard.is_empty() {
             leaves.push(hash_fields_bytes(&[
                 b"BDLM_ECON_GUARD_ROOT_V1",
@@ -1114,9 +1124,16 @@ impl BridgeState {
         crate::settlement::commitment_tree::merkle_root(&leaves)
     }
 
+    /// Whether every transfer is filed under its own message id, which the
+    /// root takes from the row, and the sentry's alerts are what their ids say.
+    pub(crate) fn rows_agree(&self) -> bool {
+        self.transfers.iter().all(|(id, row)| row.message_id == *id)
+            && self.consensus_sentry.alerts_agree()
+    }
+
     #[must_use]
     pub fn replay_root(&self) -> Hash32 {
-        self.replay.root()
+        self.replay.root_of(ReplayNonceStore::root)
     }
 
     #[must_use]
@@ -1352,7 +1369,8 @@ impl BridgeState {
         }
         self.drop_settled_rows(current_height);
         // The longest a lock or a burn message lives, and a reorg on top.
-        self.replay.drop_outlived(
+        ReplayNonceStore::drop_outlived(
+            &mut self.replay,
             current_height,
             MAX_BURN_EXPIRY_BLOCKS
                 .max(super::bridge_tx::MAX_BRIDGE_LOCK_EXPIRY_BLOCKS)

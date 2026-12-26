@@ -279,6 +279,14 @@ impl GlobalHeaderWindow {
         self.headers.values()
     }
 
+    /// Whether every header is filed under its own height, which the root
+    /// takes from the header.
+    pub(crate) fn filed_by_height(&self) -> bool {
+        self.headers
+            .iter()
+            .all(|(height, header)| header.global_height == *height)
+    }
+
     /// Append a header, dropping the oldest past the window.
     ///
     /// # Errors

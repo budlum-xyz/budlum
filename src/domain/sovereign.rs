@@ -476,6 +476,14 @@ impl SovereignDomainRegistry {
             .map(|t| (t.domain_id, t.operator))
     }
 
+    /// Whether every template is the one its id names, filed under its own
+    /// domain. The root binds the id and not the fields behind it.
+    pub(crate) fn templates_agree(&self) -> bool {
+        self.templates
+            .iter()
+            .all(|(id, row)| row.domain_id == *id && row.verify_id())
+    }
+
     #[must_use]
     pub fn root(&self) -> Hash32 {
         let mut hasher = Sha256::new();

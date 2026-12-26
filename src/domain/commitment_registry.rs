@@ -301,6 +301,47 @@ impl DomainCommitmentRegistry {
         self.commitments.is_empty()
     }
 
+    /// What the state root commits: [`Self::root`], which headers carry and
+    /// light clients open, and the hub height every commitment was accepted
+    /// at. The height decides which commitments a finality certificate stands
+    /// on and which waiting ones are overdue.
+    #[must_use]
+    pub(crate) fn state_root(&self) -> Hash32 {
+        let root = self.root();
+        if self.accepted_at_height.is_empty() {
+            return root;
+        }
+        let mut heights = Vec::with_capacity(self.accepted_at_height.len().saturating_mul(28));
+        for ((domain, height, sequence), accepted) in &self.accepted_at_height {
+            heights.extend_from_slice(&domain.to_le_bytes());
+            heights.extend_from_slice(&height.to_le_bytes());
+            heights.extend_from_slice(&sequence.to_le_bytes());
+            heights.extend_from_slice(&accepted.to_le_bytes());
+        }
+        crate::core::hash::hash_fields_bytes(&[
+            b"BDLM_DOMAIN_COMMITMENTS_ACCEPTED_V1",
+            &root,
+            &heights,
+        ])
+    }
+
+    /// Whether every commitment is filed under its own place and the block
+    /// markers are those of the commitments. A marker with no commitment
+    /// behind it would close its block for good.
+    pub(crate) fn rows_agree(&self) -> bool {
+        self.commitments
+            .iter()
+            .all(|(key, row)| (row.domain_id, row.domain_height, row.sequence) == *key)
+            && self.commitments.len() == self.seen_blocks.len()
+            && self.commitments.values().all(|row| {
+                self.seen_blocks.contains(&(
+                    row.domain_id,
+                    row.domain_height,
+                    row.domain_block_hash,
+                ))
+            })
+    }
+
     pub fn root(&self) -> Hash32 {
         crate::settlement::commitment_tree::merkle_root(&self.leaves())
     }
