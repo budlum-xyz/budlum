@@ -3,6 +3,7 @@
 //! * [`folder`]: what changed in the folder goes into the journal, what came
 //!   into the journal goes into the folder. Two devices that changed one
 //!   file keep both.
+//! * [`air`]: a file from screen to camera, without a network.
 //! * [`export`]: everything as an ordinary archive, its history included.
 //! * [`search`]: an index of three letters each, made on the device, kept in
 //!   the circle. What a person looks for leaves the device in no form.
@@ -10,6 +11,7 @@
 //! * [`room`]: what leaves a full phone, and what has to be true before.
 
 pub mod about;
+pub mod air;
 pub mod export;
 pub mod folder;
 pub mod import;

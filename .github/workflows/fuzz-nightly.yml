@@ -95,6 +95,7 @@ jobs:
           - bud_edit_list_decode
           - bud_edit_record_decode
           - bud_film_tables_read
+          - bud_air_frame_decode
           - bud_text_armor_b94_decode
           - bud_outer_decode
           - bud_timeline_decode
