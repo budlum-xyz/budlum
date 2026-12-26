@@ -1,5 +1,5 @@
 //! Folders of two devices over one network in memory.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used)]
 
 use bud_circle::circle::Circle;
 use bud_circle::memory::{Lines, Network};
@@ -309,7 +309,10 @@ fn a_search_finds_a_word_inside_a_pdf() {
 #[test]
 fn a_new_device_gets_the_index_from_the_circle() {
     let (mut net, mut a, mut b) = two();
-    a.write("tale.txt", "Bir varmış bir yokmuş".as_bytes());
+    a.write(
+        "tale.txt",
+        "Bir varm\u{131}\u{15f} bir yokmu\u{15f}".as_bytes(),
+    );
     a.write("list.txt", b"bread and butter");
     a.sync(&mut net);
     let mut index = Index::default();

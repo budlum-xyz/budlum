@@ -1,5 +1,5 @@
 //! Room on a phone, and archives of other services.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used)]
 
 use bud_circle::circle::{Circle, New};
 use bud_circle::memory::{Lines, Network};

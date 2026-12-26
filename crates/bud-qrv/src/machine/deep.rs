@@ -17,15 +17,15 @@ use super::{
 /// papers, data, pages and code, written for this. Its bytes belong to the
 /// format; a test holds their digest.
 const BOOK: [&str; 9] = [
-    include_str!("../../okuma/10_diller.txt"),
-    include_str!("../../okuma/20_ingilizce.txt"),
-    include_str!("../../okuma/21_ingilizce.txt"),
-    include_str!("../../okuma/30_turkce.txt"),
-    include_str!("../../okuma/31_turkce.txt"),
-    include_str!("../../okuma/40_belge.txt"),
-    include_str!("../../okuma/50_veri.txt"),
-    include_str!("../../okuma/60_sayfa.txt"),
-    include_str!("../../okuma/70_kod.txt"),
+    include_str!("../../reading/10_languages.txt"),
+    include_str!("../../reading/20_english.txt"),
+    include_str!("../../reading/21_english.txt"),
+    include_str!("../../reading/30_turkish.txt"),
+    include_str!("../../reading/31_turkish.txt"),
+    include_str!("../../reading/40_document.txt"),
+    include_str!("../../reading/50_data.txt"),
+    include_str!("../../reading/60_page.txt"),
+    include_str!("../../reading/70_code.txt"),
 ];
 
 /// A deep reader that has read the book and the near bytes. The book is read

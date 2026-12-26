@@ -129,15 +129,6 @@ impl QrFamily {
         self.order.get(..self.data_bits).unwrap_or_default()
     }
 
-    /// The modules of the check bits, in the order of the stream.
-    ///
-    /// Convenience: the place of the check bits; the tests of
-    /// `crates/bud-core/src/qr/family.rs` read it.
-    #[must_use]
-    pub fn check_cells(&self) -> &[usize] {
-        self.order.get(self.data_bits..).unwrap_or_default()
-    }
-
     fn matrix(&self, dark: Vec<bool>) -> QrMatrix {
         QrMatrix {
             version: i16::from(self.version),
@@ -380,7 +371,7 @@ mod tests {
                 assert_eq!(family.scene(&p).unwrap(), drawn);
             }
             assert_eq!(reader(&family.scene(&p).unwrap()).unwrap(), p);
-            let cells = family.data_cells().len() + family.check_cells().len();
+            let cells = family.order.len();
             let patterns = family.function().iter().filter(|f| **f).count();
             let left = family.side() * family.side() - cells - patterns;
             assert!(left < 8, "{version}: {left}");

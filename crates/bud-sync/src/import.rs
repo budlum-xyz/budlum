@@ -88,7 +88,7 @@ impl Point {
         let known = self.latitude.abs() <= 90.0
             && self.longitude.abs() <= 180.0
             && (self.latitude != 0.0 || self.longitude != 0.0);
-        #[allow(clippy::cast_possible_truncation, reason = "both are below 2^31")]
+        // Both are below 2^31.
         known.then(|| {
             (
                 (self.latitude * 1e6).round() as i32,

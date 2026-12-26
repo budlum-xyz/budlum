@@ -142,7 +142,8 @@ impl<'ast> Visit<'ast> for Finder {
     }
 
     fn visit_lit_int(&mut self, literal: &'ast syn::LitInt) {
-        if literal.base10_parse::<u64>().ok() == Some(FORBIDDEN_INT) {
+        // A hexadecimal literal is a code point or a mask, never a day.
+        if int_value(&literal.to_string()) == Some(FORBIDDEN_INT) {
             self.report(
                 "epochs-per-day literal: write the duration in seconds and convert it with `epochs_for`",
             );

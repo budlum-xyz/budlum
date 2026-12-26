@@ -1,10 +1,6 @@
 //! QR videos through the client: the device writes and plays them, the
 //! network carries symbols. Needs `--features machine`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    reason = "a test stops where it fails"
-)]
+#![allow(clippy::unwrap_used)]
 
 mod support;
 

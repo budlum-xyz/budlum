@@ -11,7 +11,7 @@ use bud_core::lane::Receipt;
 use bud_core::ticket::Ticket;
 use bud_core::wallet_data::{Catalog, DataRoot};
 use bud_end_to_end::{Hash, Town, CHAIN, EPOCH};
-use bud_home::deeds;
+use bud_home::acts;
 use bud_home::home::Home;
 
 fn png(p: &Picture) -> Vec<u8> {
@@ -47,10 +47,10 @@ fn a_printed_receipt_is_read_by_two_phones() {
     home.found(true, "home", &Catalog::new()).unwrap();
     for class in [Ticket::Carry64M, Ticket::S] {
         let order = home
-            .online(&town, |w| deeds::ask_tickets(w, class, 16))
+            .online(&town, |w| acts::ask_tickets(w, class, 16))
             .unwrap();
         let id = town.buy(&key, &order).unwrap();
-        deeds::bought(&home, Some(id));
+        acts::bought(&home, Some(id));
         home.save().unwrap();
         town.blocks(10).unwrap();
         home.online(&town, |w| w.round()).unwrap();
@@ -61,8 +61,8 @@ fn a_printed_receipt_is_read_by_two_phones() {
     let words = b"The house by the river goes to the two of them.";
     std::fs::write(&file, words).unwrap();
     home.online(&town, |w| {
-        deeds::put(w, None, &file, "deed.txt")?;
-        deeds::flush(w, None)
+        acts::put(w, None, &file, "deed.txt")?;
+        acts::flush(w, None)
     })
     .unwrap();
     let mut shown = None;
@@ -74,7 +74,7 @@ fn a_printed_receipt_is_read_by_two_phones() {
             town.blocks(40).unwrap();
         }
         shown = home
-            .online(&town, |w| deeds::receipt(w, None, "deed.txt"))
+            .online(&town, |w| acts::receipt(w, None, "deed.txt"))
             .ok();
         if shown.is_some() {
             break;
@@ -86,8 +86,8 @@ fn a_printed_receipt_is_read_by_two_phones() {
 
     let paper = town.room("receipt.png");
     let scene = shown.scene().unwrap();
-    deeds::print_code(&scene, &paper).unwrap();
-    assert_eq!(deeds::read_code(&paper).unwrap(), scene);
+    acts::print_code(&scene, &paper).unwrap();
+    assert_eq!(acts::read_code(&paper).unwrap(), scene);
     let sheet = sheet(&paper);
     // One close and one at arm's length. A photo that is not sharp is taken
     // again, as a person does.
@@ -103,7 +103,7 @@ fn a_printed_receipt_is_read_by_two_phones() {
         let read = (0..10).find_map(|shot| {
             let photo = town.room("photo.png");
             std::fs::write(&photo, png(&channel.shoot(&sheet, shot))).unwrap();
-            deeds::read_code(&photo).ok()
+            acts::read_code(&photo).ok()
         });
         let read = read.unwrap_or_else(|| panic!("the {phone} phone reads the sheet"));
         assert_eq!(read, scene, "{phone}");

@@ -24,7 +24,7 @@ wasm-pack build crates/wallet-core \
 The viewer needs the storage client as well:
 
 ```bash
-crates/bud-client/build-web.sh
+cargo run --release --locked --manifest-path xtask/tools/Cargo.toml -- web-client
 mkdir -p browser-extension/bud-client
 cp -r crates/bud-client/js crates/bud-client/pkg browser-extension/bud-client/
 ```

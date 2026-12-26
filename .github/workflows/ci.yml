@@ -1348,7 +1348,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo install wasm-bindgen-cli --version 0.2.131 --locked
-          crates/bud-client/build-web.sh
+          cargo run --release --locked --manifest-path xtask/tools/Cargo.toml -- web-client
       - name: Upload 1 GiB from WebAssembly
         if: always() && steps.web.outcome == 'success'
         working-directory: crates/bud-client

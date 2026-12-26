@@ -1,4 +1,4 @@
-//! An edit as B.U.D. keeps it: a recipe over its sources.
+//! An edit as B.U.D. keeps it: a list of places in its sources.
 //!
 //! A record holds the timeline, the light, the sound and, for every source,
 //! what the person calls it and where it lies. No frame of a source is in
@@ -386,7 +386,7 @@ fn ms(frame: u64, rate: (u32, u32)) -> u64 {
 
 /// A stretch of an edit and where it came from, in milliseconds.
 ///
-/// Convenience: what `Record::lineage` lists; `crates/bud-home/src/deeds.rs`
+/// Convenience: what `Record::lineage` lists; `crates/bud-home/src/acts.rs`
 /// shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {

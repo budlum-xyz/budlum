@@ -22,7 +22,7 @@ extend-exclude = [
   "proto/",          # the wire schema - changing a word breaks the protocol
   "fuzz/corpus/",    # fuzzer produced binary seeds, not text
   "fuzz/artifacts/",
-  "crates/bud-qrv/okuma/",  # the reading book: 19 languages, its bytes are the format
+  "crates/bud-qrv/reading/",  # the reading book: 19 languages, its bytes are the format
   "crates/bud-web/page/",   # the machine's page, in Turkish
   "repo-lubot/patches/",  # git format-patch output: the text is another repo's
                           # commit message, re-verified verbatim by `git am`, not

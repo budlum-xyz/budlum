@@ -7,7 +7,7 @@ use bud_core::lane::LEAF_CALL_SECOND;
 use bud_core::ticket::Ticket;
 use bud_core::wallet_data::{Catalog, DataRoot};
 use bud_end_to_end::{Hash, Town, CHAIN, EPOCH};
-use bud_home::deeds;
+use bud_home::acts;
 use bud_home::home::Home;
 use bud_origin::record::{Clip, Editor, Place, Source};
 use budlum_core::crypto::primitives::KeyPair;
@@ -28,14 +28,14 @@ fn home(town: &Town, name: &str, seed: u8) -> Home {
 /// the board and for the tickets to rest.
 fn buy(town: &Town, home: &mut Home, key: &KeyPair, class: Ticket, count: usize) {
     let order = home
-        .online(town, |w| deeds::ask_tickets(w, class, count))
+        .online(town, |w| acts::ask_tickets(w, class, count))
         .unwrap();
     paid(town, home, key, &order);
 }
 
 fn paid(town: &Town, home: &mut Home, key: &KeyPair, order: &Value) {
     let id = town.buy(key, order).unwrap();
-    deeds::bought(home, Some(id));
+    acts::bought(home, Some(id));
     home.save().unwrap();
     town.blocks(10).unwrap();
     home.online(town, |w| w.round()).unwrap();
@@ -118,70 +118,70 @@ fn a_private_month_leaves_only_volumes_on_chain() {
     }
     me.online(&town, |w| {
         for name in &names {
-            deeds::put(w, None, &files.join(name), name)?;
+            acts::put(w, None, &files.join(name), name)?;
         }
-        deeds::flush(w, None)
+        acts::flush(w, None)
     })
     .unwrap();
     settled(&town, &mut me);
     let mut digests = Vec::new();
     for (name, content) in names.iter().zip(&contents) {
-        let back = me.online(&town, |w| deeds::get(w, None, name)).unwrap();
+        let back = me.online(&town, |w| acts::get(w, None, name)).unwrap();
         assert_eq!(&back, content, "{name}");
         digests.push(ContentId::public(content).digest);
     }
 
     // A circle with a friend, and one file for it.
     me.found(false, "family", &Catalog::new()).unwrap();
-    let wish = deeds::wish(&friend).unwrap();
+    let wish = acts::wish(&friend).unwrap();
     let invitation = me
-        .online(&town, |w| deeds::invite(w, Some("family"), &wish, true))
+        .online(&town, |w| acts::invite(w, Some("family"), &wish, true))
         .unwrap();
-    assert_eq!(deeds::enter(&mut friend, &invitation).unwrap(), "family");
-    me.online(&town, |w| deeds::grant(w, None, &names[3], "family"))
+    assert_eq!(acts::enter(&mut friend, &invitation).unwrap(), "family");
+    me.online(&town, |w| acts::grant(w, None, &names[3], "family"))
         .unwrap();
-    me.online(&town, |w| deeds::flush(w, Some("family")))
+    me.online(&town, |w| acts::flush(w, Some("family")))
         .unwrap();
     settled(&town, &mut me);
     let read = friend
-        .online(&town, |w| deeds::get(w, Some("family"), &names[3]))
+        .online(&town, |w| acts::get(w, Some("family"), &names[3]))
         .unwrap();
     assert_eq!(read, contents[3]);
 
     // The NFT of another file goes to the friend.
     let sold = &names[7];
     let order = me
-        .online(&town, |w| deeds::ask_holder(w, None, sold))
+        .online(&town, |w| acts::ask_holder(w, None, sold))
         .unwrap();
     paid(&town, &mut me, &mine, &order);
-    let to = deeds::taker(&friend).unwrap();
+    let to = acts::taker(&friend).unwrap();
     let letter = me
-        .online(&town, |w| deeds::hand_over(w, None, (sold, &to)))
+        .online(&town, |w| acts::hand_over(w, None, (sold, &to)))
         .unwrap()
         .expect("the network takes the move");
     let name = friend
-        .online(&town, |w| deeds::take_over(w, None, &letter))
+        .online(&town, |w| acts::take_over(w, None, &letter))
         .unwrap();
     assert_eq!(&name, sold);
-    let again = me.online(&town, |w| deeds::hand_over(w, None, (sold, &to)));
+    let again = me.online(&town, |w| acts::hand_over(w, None, (sold, &to)));
     assert!(again.is_err(), "an NFT is handed over once");
-    let twice = friend.online(&town, |w| deeds::take_over(w, None, &letter));
+    let twice = friend.online(&town, |w| acts::take_over(w, None, &letter));
     assert!(twice.is_err(), "a letter brings its NFT once");
     settled(&town, &mut friend);
-    let read = friend.online(&town, |w| deeds::get(w, None, sold)).unwrap();
+    let read = friend.online(&town, |w| acts::get(w, None, sold)).unwrap();
     assert_eq!(read, contents[7]);
 
     let sounds = call(&town, &mut me, &mut friend);
 
     // Three files go for good.
     for name in &names[..3] {
-        me.online(&town, |w| deeds::fate(w, None, name, deeds::Fates::Gone))
+        me.online(&town, |w| acts::fate(w, None, name, acts::Fates::Gone))
             .unwrap();
     }
     // A deletion shows at a drawn hour, not now.
     const { assert!(DELAY_SECS > 0) };
     settled(&town, &mut me);
-    let gone = me.online(&town, |w| deeds::get(w, None, &names[0]));
+    let gone = me.online(&town, |w| acts::get(w, None, &names[0]));
     assert!(gone.is_err(), "a deleted file is not read");
 
     // Now everything that anybody but the two could have written down.
@@ -324,8 +324,8 @@ fn an_edit_shows_its_sources_and_their_hours() {
         let begun = town.next_hour().unwrap();
         let id = me
             .online(&town, |w| {
-                let id = deeds::put(w, None, &files.join(name), name)?;
-                deeds::flush(w, None)?;
+                let id = acts::put(w, None, &files.join(name), name)?;
+                acts::flush(w, None)?;
                 Ok(id)
             })
             .unwrap();
@@ -359,7 +359,7 @@ fn an_edit_shows_its_sources_and_their_hours() {
     };
     write(&files, "day.edit", &edit.record().unwrap().encode());
     me.online(&town, |w| {
-        deeds::put(w, None, &files.join("day.edit"), "day.edit")
+        acts::put(w, None, &files.join("day.edit"), "day.edit")
     })
     .unwrap();
 
@@ -367,7 +367,7 @@ fn an_edit_shows_its_sources_and_their_hours() {
     town.next_hour().unwrap();
     me.online(&town, |w| w.round()).unwrap();
     let shown = me
-        .online(&town, |w| deeds::lineage(w, None, "day.edit"))
+        .online(&town, |w| acts::lineage(w, None, "day.edit"))
         .unwrap();
     let spans = shown.as_array().unwrap();
     assert_eq!(spans.len(), 2, "{shown}");

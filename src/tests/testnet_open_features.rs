@@ -307,7 +307,7 @@ fn wallet_catalog_is_open_on_testnet() {
 }
 
 #[test]
-fn pointers_are_open_on_testnet() {
+fn pointers_is_open_on_testnet() {
     let params = crate::bud::params::BudParams::NEW_CHAIN;
     assert!(params.pointer_1_at(0) && !crate::bud::params::BudParams::TESTNET.pointer_1_at(9));
     admitted(vec![BudTx::SetPointer {
@@ -494,6 +494,17 @@ fn self_shrinking_network_is_open_on_testnet() {
             old,
             max_deposit: 1,
         },
+    ]);
+}
+
+/// A sealed object leaves for a smaller one of its owner, and comes back
+/// within the probation.
+#[test]
+fn sealed_difference_is_open_on_testnet() {
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(params.reencode.probation_epochs > 0);
+    let (old, new) = ([1; 32], [2; 32]);
+    admitted(vec![
         BudTx::ReencodeSealed { old, new },
         BudTx::RollbackReencode { old },
     ]);

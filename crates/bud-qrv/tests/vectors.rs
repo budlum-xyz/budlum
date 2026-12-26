@@ -134,9 +134,9 @@ fn two_lanes() -> Vec<u8> {
 
 /// The data of a token, short as they are.
 fn token() -> Vec<u8> {
-    "{\"name\":\"Boğazda Sabah #7\",\"description\":\"İstanbul Boğazı'nda gün doğarken.\",\
+    "{\"name\":\"Bo\u{11f}azda Sabah #7\",\"description\":\"\u{130}stanbul Bo\u{11f}az\u{131}'nda g\u{fc}n do\u{11f}arken.\",\
      \"image\":\"ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWWPbdG/7.jpg\",\"attributes\":\
-     [{\"trait_type\":\"Mevsim\",\"value\":\"Kış\"},{\"trait_type\":\"Yıl\",\"value\":\"2026\"}]}"
+     [{\"trait_type\":\"Mevsim\",\"value\":\"K\u{131}\u{15f}\"},{\"trait_type\":\"Y\u{131}l\",\"value\":\"2026\"}]}"
         .into()
 }
 

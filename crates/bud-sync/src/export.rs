@@ -17,7 +17,7 @@ use std::io::{self, Write};
 
 /// Why an export stopped.
 ///
-/// Convenience: the refusal of `export`, which `crates/bud-home/src/deeds.rs`
+/// Convenience: the refusal of `export`, which `crates/bud-home/src/acts.rs`
 /// calls.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
@@ -31,7 +31,7 @@ pub enum ExportError {
 
 /// What an export holds.
 ///
-/// Convenience: what `export` returns; `crates/bud-home/src/deeds.rs` tells
+/// Convenience: what `export` returns; `crates/bud-home/src/acts.rs` tells
 /// it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Exported {

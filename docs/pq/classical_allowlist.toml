@@ -12,6 +12,9 @@
 #   f  UEL foreign Compatibility Lane (`src/execution/coordinator/foreign/`),
 #      where a classical account is tagged `Classical`, moves only its own
 #      classical holdings, and closes under Quantum Alert Levels 2 and 3.
+#   g  a use whose loss moves no balance and opens no content: blind storage
+#      tickets, of which the chain never accepts more than it sold, and the
+#      links of a phone, under which everything is sealed already.
 #
 # The gate (xtask/gates/src/gates/classical_crypto_is_paired.rs) turns every use of
 # ed25519_dalek, schnorrkel, bls12_381, x25519 and libp2p::noise in production code
@@ -135,3 +138,15 @@ path = "src/registry/account_binding.rs"
 function = "verify_control"
 pq_companion = "none: a Solana account signs with its own Ed25519 key; the binding proves control of an external account and moves nothing on the hub"
 category = "d"
+
+[[entry]]
+path = "crates/bud-core/src/ticket.rs"
+function = "*"
+pq_companion = "none: a blind signature that is unlinkable against any computer; a forged ticket needs BLS12-381 broken, and the chain still accepts no more tickets of a season and class than it sold"
+category = "g"
+
+[[entry]]
+path = "crates/bud-party/src/phone.rs"
+function = "swarm"
+pq_companion = "the envelopes, volumes and calls carried inside are sealed with keys agreed by the hybrid KEM; the link hides them from a stranger on the way and nothing rests on it"
+category = "g"

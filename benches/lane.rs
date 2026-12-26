@@ -5,7 +5,6 @@
 //! block, the tree of a relay's devices, and a receipt as a phone checks it.
 //! Every measured step also has its result checked, so a fast wrong answer
 //! ends the run.
-
 #![allow(clippy::expect_used)]
 
 use budlum_core::bud::lane::{

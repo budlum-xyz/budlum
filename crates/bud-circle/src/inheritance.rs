@@ -34,7 +34,7 @@ pub const LONGEST_SILENCE: u64 = MAX_BOARD_CAPSULE_DAYS - OPEN_DAYS;
 
 /// Why no will was written or opened.
 ///
-/// Convenience: the refusal of `write`, which `crates/bud-home/src/deeds.rs`
+/// Convenience: the refusal of `write`, which `crates/bud-home/src/acts.rs`
 /// calls.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WillError {

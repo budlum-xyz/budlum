@@ -134,7 +134,7 @@ fn lean(
 }
 
 /// The dependency rule, read from the lock files: what the node, the gateway
-/// and the wallet are built from holds nothing that opens a video.
+/// and the wallet are built from has no part that opens a video.
 #[test]
 fn a_node_never_opens_an_object() {
     let root = include_str!("../../Cargo.lock");

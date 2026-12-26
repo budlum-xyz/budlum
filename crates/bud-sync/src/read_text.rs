@@ -180,7 +180,10 @@ mod tests {
 
     #[test]
     fn text_is_read_and_bytes_are_not() {
-        assert_eq!(text_of("", "çay\n".as_bytes()).as_deref(), Some("çay\n"));
+        assert_eq!(
+            text_of("", "\u{e7}ay\n".as_bytes()).as_deref(),
+            Some("\u{e7}ay\n")
+        );
         assert_eq!(text_of("", b"\x00\x01\x02"), None);
         assert_eq!(text_of("", b"\xff\xfe"), None);
         assert_eq!(text_of("application/pdf", b"%PDF-1.4 nothing"), None);
@@ -193,6 +196,6 @@ mod tests {
         let xml =
             "<w:p><w:r><w:t>bir</w:t></w:r><w:r><w:t>lik &amp; g&#252;&#xe7;</w:t></w:r></w:p>";
         words_of_xml(xml, &mut out);
-        assert_eq!(out.trim(), "birlik & güç");
+        assert_eq!(out.trim(), "birlik & g\u{fc}\u{e7}");
     }
 }

@@ -116,7 +116,7 @@ pub struct BlockHeader {
     /// checkpoints. Folded into the block hash when present.
     #[serde(default)]
     pub ldf_certificate_digest: Option<[u8; 32]>,
-    /// What the block's lanes come to (Saat Mührü): the root of its lane
+    /// What the block's lanes come to: the root of its lane
     /// messages, the hours of the network and the owners' keys. `None`
     /// before the lanes open. Folded into the block hash when present.
     #[serde(default)]
@@ -532,7 +532,7 @@ pub struct Block {
     /// `ldf_certificate_digest`.
     #[serde(default)]
     pub ldf_certificate: Option<Box<crate::consensus::ldf::certificate::LdfCertificate>>,
-    /// What the block's lanes come to (Saat Mührü): the root of its lane
+    /// What the block's lanes come to: the root of its lane
     /// messages, the hours of the network and the owners' keys. `None`
     /// before the lanes open. Folded into the block hash when present.
     #[serde(default)]

@@ -64,7 +64,8 @@ fn the_wallet_and_the_machine_write_the_same_text() {
 
 #[test]
 fn the_text_of_a_short_content_is_one_line_and_nothing_more() {
-    let content = "{\"name\":\"Kız Kulesi #12\",\"image\":\"ipfs://QmZbWN/12.jpg\"}".as_bytes();
+    let content =
+        "{\"name\":\"K\u{131}z Kulesi #12\",\"image\":\"ipfs://QmZbWN/12.jpg\"}".as_bytes();
     let object = Object::make(content, &[], &mut Blind).unwrap().to_bytes();
     let text = text::write(&object);
     assert_eq!(text.len(), text::length(object.len()));

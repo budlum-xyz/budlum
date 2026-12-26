@@ -214,7 +214,7 @@ gates = [
 [[feature]]
 id = "pointers"
 state = "open"
-evidence = "pointers_are_open_on_testnet"
+evidence = "pointers_is_open_on_testnet"
 gates = [
     "a_pointer_moves_only_onto_an_object_that_names_its_previous",
     "a_cold_reader_starts_from_the_last_whole_version",
@@ -570,7 +570,7 @@ evidence = "self_shrinking_network_is_open_on_testnet"
 [[feature]]
 id = "sealed_difference"
 state = "open"
-evidence = "self_shrinking_network_is_open_on_testnet"
+evidence = "sealed_difference_is_open_on_testnet"
 
 # Beside the door test, `crates/bud-client` puts and gets against a chain in
 # memory, natively, on a 32-bit target and in WebAssembly (CI, `bud-client`).

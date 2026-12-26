@@ -36,7 +36,7 @@ const OBJECT_VIEW_PREFIX: &str = "/o/";
 /// Where a link starts: `/c/<tag>`.
 const LINK_PREFIX: &str = "/c/";
 
-/// The client's module, which `crates/bud-client/build-web.sh` writes beside
+/// The client's module, which `budlum-tools web-client` writes beside
 /// the machine's: it opens a link's volume in the browser.
 pub const CLIENT_MODULE_PATH: &str = "/machine/bud_client_bg.wasm";
 /// The script that runs it, from the same build.
@@ -67,7 +67,7 @@ pub const SOURCES_HEADER: &str = "x-bud-sources";
 pub const CONTENT_LENGTH_HEADER: &str = "x-bud-content-length";
 
 /// The machine's module, which the operator builds with
-/// `crates/bud-web/build.sh` and names in the gateway's configuration.
+/// `budlum-tools web-client` and names in the gateway's configuration.
 pub const MACHINE_MODULE_PATH: &str = "/machine/bud_web.wasm";
 
 /// The scripts the page's machine runs in, the same `crates/bud-client`

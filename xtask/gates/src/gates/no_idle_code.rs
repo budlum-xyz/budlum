@@ -1949,6 +1949,30 @@ const WIRING_CANARIES: &[WiringCanary] = &[
     },
 ];
 
+/// The control group.
+fn called_canary(clean: &Path, tmp: &Path) -> Result<(), String> {
+    // The control group: a real caller must clear the finding, or the gate is
+    // simply always red and teaches nothing.
+    if !accepts_with(
+        clean,
+        tmp,
+        "wired",
+        &[
+            ("src/idle.rs", "pub fn genuinely_called() -> u32 { 4 }\n"),
+            (
+                "src/caller.rs",
+                "fn c() -> u32 { crate::idle::genuinely_called() }\n",
+            ),
+        ],
+    )? {
+        let _ = fs::remove_dir_all(tmp);
+        return Err(String::from(
+            "canary: a genuinely called item was reported idle; the gate is too wide",
+        ));
+    }
+    Ok(())
+}
+
 pub fn self_test() -> Result<String, String> {
     let tmp = scratch_dir()?;
     let clean = tmp.join("clean");
@@ -2007,25 +2031,7 @@ pub fn self_test() -> Result<String, String> {
     import_canaries(&clean, &tmp)?;
     wiring_exemption_canaries(&clean, &tmp)?;
 
-    // The control group: a real caller must clear the finding, or the gate is
-    // simply always red and teaches nothing.
-    if !accepts_with(
-        &clean,
-        &tmp,
-        "wired",
-        &[
-            ("src/idle.rs", "pub fn genuinely_called() -> u32 { 4 }\n"),
-            (
-                "src/caller.rs",
-                "fn c() -> u32 { crate::idle::genuinely_called() }\n",
-            ),
-        ],
-    )? {
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(String::from(
-            "canary: a genuinely called item was reported idle; the gate is too wide",
-        ));
-    }
+    called_canary(&clean, &tmp)?;
 
     cfg_test_canaries(&clean, &tmp)?;
 

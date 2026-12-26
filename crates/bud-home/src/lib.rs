@@ -12,12 +12,12 @@
 //! * [`bench`]: the network as a circle sees it.
 //! * [`clock`]: the hour, its word and the receipts.
 //! * [`serve`]: the drive, the apps' spaces and files through the air.
-//! * [`home`]: all of it together, and [`deeds`]: what a person asks of it.
+//! * [`home`]: all of it together, and [`acts`]: what a person asks of it.
 
+pub mod acts;
 pub mod bench;
 pub mod clock;
 pub mod coded;
-pub mod deeds;
 pub mod home;
 pub mod kept;
 pub mod machine;

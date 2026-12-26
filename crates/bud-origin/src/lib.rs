@@ -1,4 +1,4 @@
-//! KMR1, the renderer of the Köken Makinesi (Ek F): it takes the frames of
+//! KMR1, the renderer of the origin machine: it takes the frames of
 //! the sources and a timeline, and draws the edit again.
 //!
 //! All arithmetic is on integers, so the same input gives the same bytes on

@@ -98,7 +98,9 @@ pub fn class_rows(k: u32, max_redundancy: f64) -> Result<Vec<ClassRow>, String> 
             let one_more = if r == 0 { 0 } else { f + r };
             let left = u64::from(each) * u64::from(n - f) + u64::from(one_more.saturating_sub(f));
             let total = u64::from(each) * u64::from(n) + u64::from(one_more);
-            let redundancy = total as f64 / f64::from(k);
+            let drawn =
+                u32::try_from(total).map_err(|e| format!("{} at n = {n}: {e}", aim.name))?;
+            let redundancy = f64::from(drawn) / f64::from(k);
             if left < u64::from(k) + 2 || redundancy > max_redundancy + 1e-9 {
                 return Err(format!(
                     "{} at n = {n}: {left} surviving symbols, redundancy {redundancy:.3}",

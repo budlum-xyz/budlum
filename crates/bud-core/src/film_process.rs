@@ -1,8 +1,8 @@
 //! The QR video machine as a process of its own.
 //!
 //! A node links neither the machine nor what it stands on. Whoever plays or
-//! writes a video — a wallet on the command line, a member of a re-encoding
-//! committee — runs the helper `bud-qrv` beside it, with 2 GiB of memory and
+//! writes a video (a wallet on the command line, a member of a re-encoding
+//! committee) runs the helper `bud-qrv` beside it, with 2 GiB of memory and
 //! a time that grows with the content, so a hostile video costs one process
 //! and never the caller.
 

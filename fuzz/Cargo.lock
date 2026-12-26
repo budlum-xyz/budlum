@@ -848,6 +848,7 @@ dependencies = [
  "bud-codec",
  "bud-compiler",
  "bud-isa",
+ "bud-lane",
  "bud-mix",
  "bud-origin",
  "bud-proof",
@@ -859,6 +860,7 @@ dependencies = [
  "budlum-uel-abi",
  "libfuzzer-sys",
  "libp2p",
+ "serde_json",
 ]
 
 [[package]]

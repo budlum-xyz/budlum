@@ -32,7 +32,7 @@ pub struct Handover {
 /// Why a receiver takes no NFT.
 ///
 /// Convenience: the refusal of `without_content`, which
-/// `crates/bud-home/src/deeds.rs` calls.
+/// `crates/bud-home/src/acts.rs` calls.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HandoverError {
     /// The way does not lead from the birth to the receiver.

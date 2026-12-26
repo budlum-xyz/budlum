@@ -1,8 +1,7 @@
 //! Hurts whole objects of real files and tells where the reader falls:
 //! `hurt SECONDS SEED FILE...`; with `WITH=FILE` that one stands in B.U.D.
 //!
-//! Build it with `panic = "unwind"`; falls inside `preflate-rs` are known
-//! (İP-124).
+//! Build it with `panic = "unwind"`; falls inside `preflate-rs` are known.
 
 use bud_qrv::machine::Blind;
 use bud_qrv::video::Object;

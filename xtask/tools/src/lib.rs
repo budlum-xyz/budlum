@@ -81,6 +81,7 @@ pub mod step_reachability;
 pub mod support;
 pub mod testnet_genesis;
 pub mod testnet_rehearsal;
+pub mod web_client;
 
 /// Find the repository root.
 ///

@@ -2003,7 +2003,7 @@ impl Play {
     }
 }
 
-/// Work as a page hands it to another worker, which holds nothing else.
+/// Work as a page hands it to another worker, which has only this.
 pub mod job {
     use super::{
         put_plane, put_varint, read_plane, read_scenes, take, take_varint, Lane, Plan, Play,

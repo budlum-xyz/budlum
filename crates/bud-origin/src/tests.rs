@@ -470,18 +470,18 @@ fn timing() {
     let map = [36_864, 0, 20_000_000, 0, 36_864, 0];
     for (n, l) in [
         (
-            "çift doğrusal",
+            "bilinear",
             Layer {
                 kernel: LINEAR,
                 ..Layer::whole(1_080, 1_920, map)
             },
         ),
-        ("kübik", Layer::whole(1_080, 1_920, map)),
+        ("cubic", Layer::whole(1_080, 1_920, map)),
     ] {
         let t = std::time::Instant::now();
         (0..5).for_each(|_| draw(plain(&s), &l, None, &mut d));
         println!(
-            "{n}: {:.0} ms kare (tek çekirdek)",
+            "{n}: {:.0} ms a frame (one core)",
             t.elapsed().as_secs_f64() * 200.0
         );
     }

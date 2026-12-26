@@ -1,4 +1,4 @@
-//! İP-33: a custody proof travels in the witness of the transaction that
+//! A custody proof travels in the witness of the transaction that
 //! answers with it, bound by the body's digest and dropped after finality.
 
 use crate::bud::custody::{CustodyProof, SUB_BLOCK};

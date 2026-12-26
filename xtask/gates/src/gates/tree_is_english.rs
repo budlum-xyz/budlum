@@ -116,6 +116,12 @@ const ALLOWED_FILES: &[&str] = &[
 const ALLOWED_DIRS: &[&str] = &[
     "crates/budlum-explorer/browser/l10n/tr-TR/",
     "mobile/android/app/src/main/res/values-tr/",
+    // The example page of the QR video machine, delivered in Turkish and kept
+    // byte for byte. The gateway serves pages of its own, in English.
+    "crates/bud-web/page/",
+    // What the reader of texts has read before it meets a content: sentences
+    // in many languages. Its bytes are part of the BQV3 format.
+    "crates/bud-qrv/reading/",
 ];
 
 /// The one Turkish word that may appear anywhere: the label on the link to the
@@ -1040,6 +1046,22 @@ fn collision_canaries(clean: &Path, tmp: &Path) -> Result<usize, String> {
     Ok(ran)
 }
 
+/// Canaries for the reading book of BQV3.
+fn book_canaries(ran: &mut usize, clean: &Path, tmp: &Path) -> Result<(), String> {
+    // The reading book of BQV3 is format; the code beside it is not exempt.
+    for (tag, file, accepted) in [
+        ("book", "crates/bud-qrv/reading/30.txt", true),
+        ("bookspill", "crates/bud-qrv/src/note.txt", false),
+    ] {
+        let text = "Bir varmış bir yokmuş.\n";
+        if counted_accepts_with(ran, clean, tmp, tag, file, text)? != accepted {
+            let _ = fs::remove_dir_all(tmp);
+            return Err(format!("canary: {file} was not judged as it should be"));
+        }
+    }
+    Ok(())
+}
+
 /// Canaries for the three exemptions: the Turkish README, the localisation
 /// directory, the word "Türkçe" - and the proper nouns that carry
 /// non-Turkish diacritics.
@@ -1107,6 +1129,8 @@ fn exemption_canaries(clean: &Path, tmp: &Path) -> Result<usize, String> {
             "canary: the Android localisation exemption leaked into the default locale",
         ));
     }
+
+    book_canaries(&mut ran, clean, tmp)?;
 
     // The exemption must not spill over: the same text one directory up, or in
     // another locale, is still a finding.

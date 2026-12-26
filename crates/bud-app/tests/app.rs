@@ -1,5 +1,5 @@
 //! Apps, the drive and the tunnel over one network in memory.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used)]
 
 use bud_app::drive::Drive;
 use bud_app::http::{self, Request};

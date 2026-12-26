@@ -9,7 +9,7 @@ use bud_circle::recovery::{open_sheet, sheet};
 use bud_core::lane::Receipt;
 use bud_core::shown::Shown;
 use bud_core::wallet_data::{Catalog, DataRoot};
-use bud_home::deeds::{self, print_code, read_code, Fates};
+use bud_home::acts::{self, print_code, read_code, Fates};
 use bud_home::kept::write_private;
 use bud_home::serve::{self, Rig};
 use bud_home::ways::{Http, Node, RelayAt, Route};
@@ -735,10 +735,10 @@ fn run(cli: Cli) -> Did<()> {
             } else if share.is_empty() {
                 handed()?.0
             } else {
-                deeds::from_guardians(&share)?
+                acts::from_guardians(&share)?
             };
             let mut home = Home::make(&dir, (id, route), &root)?;
-            let names = home.online(&node, |work| deeds::restore(work, &root))?;
+            let names = home.online(&node, |work| acts::restore(work, &root))?;
             println!("{} circles are back: {}", names.len(), names.join(", "));
             println!("this device reads them; a device that is in them has to invite it to write");
             if !home.circles.iter().any(bud_circle::Circle::is_personal) {
@@ -803,7 +803,7 @@ fn at_home(home: &mut Home, node: &dyn Node, command: Command) -> Did<()> {
         Command::File { action } => file(home, node, action),
         Command::Sync { folder, within } => {
             let did = home.online(node, |work| {
-                let did = deeds::sync(work, within.circle.as_deref(), folder)?;
+                let did = acts::sync(work, within.circle.as_deref(), folder)?;
                 told(&work.round()?);
                 Ok(did)
             })?;
@@ -820,17 +820,17 @@ fn at_home(home: &mut Home, node: &dyn Node, command: Command) -> Did<()> {
             Ok(())
         }
         Command::Export { out, within } => {
-            let did = home.online(node, |w| deeds::export(w, within.circle.as_deref(), &out))?;
+            let did = home.online(node, |w| acts::export(w, within.circle.as_deref(), &out))?;
             say(&did);
             Ok(())
         }
         Command::Import { files, within } => {
-            let did = home.online(node, |w| deeds::import(w, within.circle.as_deref(), &files))?;
+            let did = home.online(node, |w| acts::import(w, within.circle.as_deref(), &files))?;
             say(&did);
             Ok(())
         }
         Command::Lineage { file, within } => {
-            let did = home.online(node, |w| deeds::lineage(w, within.circle.as_deref(), &file))?;
+            let did = home.online(node, |w| acts::lineage(w, within.circle.as_deref(), &file))?;
             say(&did);
             Ok(())
         }
@@ -840,8 +840,7 @@ fn at_home(home: &mut Home, node: &dyn Node, command: Command) -> Did<()> {
             out,
             qr,
         } => {
-            let shown =
-                home.online(node, |w| deeds::receipt(w, within.circle.as_deref(), &file))?;
+            let shown = home.online(node, |w| acts::receipt(w, within.circle.as_deref(), &file))?;
             write_private(&out, &serde_json::to_vec_pretty(&shown).map_err(wrong)?)?;
             if let Some(qr) = qr {
                 print_code(&shown.scene().map_err(wrong)?, &qr)?;
@@ -858,12 +857,12 @@ fn at_home(home: &mut Home, node: &dyn Node, command: Command) -> Did<()> {
         } => {
             let to = to.iter().map(|a| hash(a)).collect::<Did<Vec<_>>>()?;
             home.online(node, |w| {
-                let report = deeds::report(w, within.circle.as_deref(), (&file, &reason))?;
+                let report = acts::report(w, within.circle.as_deref(), (&file, &reason))?;
                 if let Some(out) = &out {
                     write_private(out, &serde_json::to_vec(&report).map_err(wrong)?)?;
                 }
                 if !to.is_empty() {
-                    for (who, said) in deeds::send_report(w, &report, &to)? {
+                    for (who, said) in acts::send_report(w, &report, &to)? {
                         println!("{}: {said}", hex::encode(who));
                     }
                 }
@@ -926,12 +925,12 @@ fn circle(home: &mut Home, node: &dyn Node, action: CircleAction) -> Did<()> {
         }
         CircleAction::Join { ask, with } => {
             if let Some(path) = with {
-                let called = deeds::enter(home, &read_code(&path)?)?;
+                let called = acts::enter(home, &read_code(&path)?)?;
                 println!("this device is in {called}");
                 return home.save();
             }
             if let Some(path) = ask {
-                hand_over(&deeds::wish(home)?, &path)?;
+                hand_over(&acts::wish(home)?, &path)?;
             }
             Ok(())
         }
@@ -943,14 +942,14 @@ fn circle(home: &mut Home, node: &dyn Node, action: CircleAction) -> Did<()> {
         } => {
             let asked = read_code(&asked)?;
             let invitation = home.online(node, |w| {
-                deeds::invite(w, within.circle.as_deref(), &asked, history)
+                acts::invite(w, within.circle.as_deref(), &asked, history)
             })?;
             hand_over(&invitation, &out)
         }
-        CircleAction::Remove { devices, within } => home.online(node, |w| {
-            deeds::remove(w, within.circle.as_deref(), devices)
-        }),
-        CircleAction::Leave { name } => home.online(node, |w| deeds::leave(w, &name)),
+        CircleAction::Remove { devices, within } => {
+            home.online(node, |w| acts::remove(w, within.circle.as_deref(), devices))
+        }
+        CircleAction::Leave { name } => home.online(node, |w| acts::leave(w, &name)),
         CircleAction::List => {
             for c in &home.circles {
                 say(&json!({
@@ -996,19 +995,19 @@ fn file(home: &mut Home, node: &dyn Node, action: FileAction) -> Did<()> {
             };
             home.online(node, |w| {
                 let within = within.circle.as_deref();
-                deeds::put(w, within, &path, &name)?;
+                acts::put(w, within, &path, &name)?;
                 if now {
-                    deeds::flush(w, within)?;
+                    acts::flush(w, within)?;
                 }
                 Ok(())
             })
         }
         FileAction::Get { name, out, within } => {
-            let content = home.online(node, |w| deeds::get(w, within.circle.as_deref(), &name))?;
+            let content = home.online(node, |w| acts::get(w, within.circle.as_deref(), &name))?;
             write_private(&out, &content)
         }
         FileAction::List { within } => {
-            for f in deeds::list(home, within.circle.as_deref())? {
+            for f in acts::list(home, within.circle.as_deref())? {
                 let waits = if f.waits {
                     "  (waits for a volume)"
                 } else {
@@ -1019,7 +1018,7 @@ fn file(home: &mut Home, node: &dyn Node, action: FileAction) -> Did<()> {
             Ok(())
         }
         FileAction::Flush { within } => {
-            home.online(node, |w| deeds::flush(w, within.circle.as_deref()))
+            home.online(node, |w| acts::flush(w, within.circle.as_deref()))
         }
         FileAction::Bin {
             name,
@@ -1028,17 +1027,17 @@ fn file(home: &mut Home, node: &dyn Node, action: FileAction) -> Did<()> {
         } => {
             let what = if for_good { Fates::Gone } else { Fates::Bin };
             home.online(node, |w| {
-                deeds::fate(w, within.circle.as_deref(), &name, what)
+                acts::fate(w, within.circle.as_deref(), &name, what)
             })
         }
         FileAction::Restore { name, within } => home.online(node, |w| {
-            deeds::fate(w, within.circle.as_deref(), &name, Fates::Back)
+            acts::fate(w, within.circle.as_deref(), &name, Fates::Back)
         }),
         FileAction::Grant { name, to, within } => home.online(node, |w| {
-            deeds::grant(w, within.circle.as_deref(), &name, &to)
+            acts::grant(w, within.circle.as_deref(), &name, &to)
         }),
         FileAction::Taker { out } => {
-            write_private(&out, &deeds::taker(home)?)?;
+            write_private(&out, &acts::taker(home)?)?;
             println!("give {} to who hands the NFT over", out.display());
             Ok(())
         }
@@ -1050,7 +1049,7 @@ fn file(home: &mut Home, node: &dyn Node, action: FileAction) -> Did<()> {
         } => {
             let to = read_code(&to)?;
             let letter = home.online(node, |w| {
-                deeds::hand_over(w, within.circle.as_deref(), (&name, &to))
+                acts::hand_over(w, within.circle.as_deref(), (&name, &to))
             })?;
             let letter = letter.ok_or_else(|| {
                 wrong("the network is not done: say the same again in a few minutes")
@@ -1062,15 +1061,15 @@ fn file(home: &mut Home, node: &dyn Node, action: FileAction) -> Did<()> {
         FileAction::TakeOver { letter, within } => {
             let bytes = std::fs::read(&letter).map_err(disk(&letter))?;
             let name = home.online(node, |w| {
-                let name = deeds::take_over(w, within.circle.as_deref(), &bytes)?;
-                deeds::flush(w, within.circle.as_deref())?;
+                let name = acts::take_over(w, within.circle.as_deref(), &bytes)?;
+                acts::flush(w, within.circle.as_deref())?;
                 Ok(name)
             })?;
             println!("{name} is yours");
             Ok(())
         }
         FileAction::Revoke { name, to, within } => home.online(node, |w| {
-            deeds::revoke(w, within.circle.as_deref(), &name, &to)
+            acts::revoke(w, within.circle.as_deref(), &name, &to)
         }),
     }
 }
@@ -1090,7 +1089,7 @@ fn link(home: &mut Home, node: &dyn Node, action: LinkAction) -> Did<()> {
                 .transpose()?
                 .unwrap_or_default();
             let path = home.online(node, |w| {
-                deeds::link(w, within.circle.as_deref(), (&file, &words, days))
+                acts::link(w, within.circle.as_deref(), (&file, &words, days))
             })?;
             println!("{}{path}", gateway.trim_end_matches('/'));
             Ok(())
@@ -1106,7 +1105,7 @@ fn link(home: &mut Home, node: &dyn Node, action: LinkAction) -> Did<()> {
             Ok(())
         }
         LinkAction::Revoke { file } => {
-            let closed = home.online(node, |w| deeds::unlink(w, &file))?;
+            let closed = home.online(node, |w| acts::unlink(w, &file))?;
             println!("{closed} links closed; who has opened one keeps what they read");
             Ok(())
         }
@@ -1116,7 +1115,7 @@ fn link(home: &mut Home, node: &dyn Node, action: LinkAction) -> Did<()> {
 fn tickets(home: &mut Home, node: &dyn Node, action: TicketAction) -> Did<()> {
     match action {
         TicketAction::List => {
-            say(&deeds::tickets(home));
+            say(&acts::tickets(home));
             Ok(())
         }
         TicketAction::Ask {
@@ -1127,19 +1126,19 @@ fn tickets(home: &mut Home, node: &dyn Node, action: TicketAction) -> Did<()> {
             within,
         } => {
             let order = home.online(node, |w| match (&class, &hand_over) {
-                (Some(class), _) if !renew => deeds::ask_tickets(w, deeds::ticket(class)?, count),
-                (_, Some(name)) => deeds::ask_holder(w, within.circle.as_deref(), name),
-                _ => deeds::ask_renewals(w),
+                (Some(class), _) if !renew => acts::ask_tickets(w, acts::ticket(class)?, count),
+                (_, Some(name)) => acts::ask_holder(w, within.circle.as_deref(), name),
+                _ => acts::ask_renewals(w),
             })?;
             say(&order);
             Ok(())
         }
         TicketAction::Bought { id } => {
-            deeds::bought(home, Some(hash(&id)?));
+            acts::bought(home, Some(hash(&id)?));
             home.save()
         }
         TicketAction::NotBought => {
-            deeds::bought(home, None);
+            acts::bought(home, None);
             home.save()
         }
     }
@@ -1150,7 +1149,7 @@ fn guardians(home: &Home, action: GuardianAction) -> Did<()> {
         GuardianAction::Add { names, out } => (names, Vec::new(), out),
         GuardianAction::Remove { names, out } => (Vec::new(), names, out),
         GuardianAction::Test { name, share } => {
-            deeds::test_guardian(home, &name, &share)?;
+            acts::test_guardian(home, &name, &share)?;
             println!("{name} has the right share");
             return Ok(());
         }
@@ -1162,7 +1161,7 @@ fn guardians(home: &Home, action: GuardianAction) -> Did<()> {
         }
     };
     let (root, _) = handed()?;
-    for path in deeds::guardians(home, &root, (&add, &remove), &out)? {
+    for path in acts::guardians(home, &root, (&add, &remove), &out)? {
         println!("{}", path.display());
     }
     println!("give each guardian their picture and delete it from this device");
@@ -1175,19 +1174,19 @@ fn heirs(home: &mut Home, node: &dyn Node, action: HeirAction) -> Did<()> {
         HeirAction::Set {
             circle,
             silence_days,
-        } => home.online(node, |w| deeds::set_heirs(w, &circle, silence_days)),
+        } => home.online(node, |w| acts::set_heirs(w, &circle, silence_days)),
         HeirAction::Will { nft } => {
             let nft = hash(&nft)?;
-            let grant = home.online(node, |w| deeds::will(w, &nft))?;
+            let grant = home.online(node, |w| acts::will(w, &nft))?;
             say(&grant);
             Ok(())
         }
         HeirAction::Willed => {
-            deeds::willed(home);
+            acts::willed(home);
             home.save()
         }
         HeirAction::Open { circle } => {
-            let names = home.online(node, |w| deeds::inherit(w, &circle))?;
+            let names = home.online(node, |w| acts::inherit(w, &circle))?;
             println!("{} circles open: {}", names.len(), names.join(", "));
             Ok(())
         }

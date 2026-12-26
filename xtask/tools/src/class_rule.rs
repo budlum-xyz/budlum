@@ -51,6 +51,11 @@ pub const AIMS: [Aim; 3] = [
     },
 ];
 
+/// The lower half of `wide`.
+fn low(wide: u128) -> u64 {
+    u64::try_from(wide & u128::from(u64::MAX)).unwrap_or(u64::MAX)
+}
+
 /// A whole number, low limb first, with no zero limb on top.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Big(Vec<u64>);
@@ -64,11 +69,11 @@ impl Big {
         let mut carry = 0u128;
         for limb in &mut self.0 {
             carry += u128::from(*limb) * u128::from(by);
-            *limb = carry as u64;
+            *limb = low(carry);
             carry >>= 64;
         }
         if carry > 0 {
-            self.0.push(carry as u64);
+            self.0.push(low(carry));
         }
     }
 
@@ -77,7 +82,7 @@ impl Big {
         let mut rest = 0u128;
         for limb in self.0.iter_mut().rev() {
             rest = rest << 64 | u128::from(*limb);
-            *limb = (rest / u128::from(by)) as u64;
+            *limb = low(rest / u128::from(by));
             rest %= u128::from(by);
         }
         assert_eq!(rest, 0, "a binomial term divides evenly");

@@ -129,9 +129,9 @@ struct GatewayConfig {
     #[serde(default)]
     bud: Option<BudSourceConfig>,
     /// `bud_web.wasm`, the machine a page plays QR videos with
-    /// (`crates/bud-web/build.sh`). Without it `/o/<object>/qr` draws the
-    /// frame stream of every object. With the files of
-    /// `crates/bud-client/build-web.sh` beside it, `/c/<tag>` opens links.
+    /// (`budlum-tools web-client`). Without it `/o/<object>/qr` draws the
+    /// frame stream of every object. With the client's
+    /// files of the same build beside it, `/c/<tag>` opens links.
     #[serde(default)]
     machine_module: Option<PathBuf>,
     /// How long a cached name resolution is trusted, in seconds.

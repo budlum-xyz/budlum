@@ -1,8 +1,8 @@
 //! What runs for a while: the drive and the apps' spaces on this device, and
 //! a file that goes from one screen to another camera.
 
+use crate::acts::{asked, disk, invite_into, named, print_code, put_bytes, read_code, wished};
 use crate::bench::Bench;
-use crate::deeds::{asked, disk, invite_into, named, print_code, put_bytes, read_code, wished};
 use crate::home::{kit, Work};
 use crate::machine::Films;
 use crate::ways::Node;

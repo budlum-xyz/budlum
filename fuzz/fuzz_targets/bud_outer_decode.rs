@@ -3,8 +3,6 @@
 //! panics, and with enough rows it returns the original bytes.
 
 #![no_main]
-// A fuzz target is not shipped: a failed assertion is its finding.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use budlum_core::bud::outer::{GroupCode, GROUP, MAX_PARITY};
 use libfuzzer_sys::fuzz_target;

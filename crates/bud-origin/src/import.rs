@@ -19,7 +19,7 @@ const MAX_DEPTH: usize = 64;
 /// Why no record was made.
 ///
 /// Convenience: the refusal of `read` and `record`, which
-/// `crates/bud-home/src/deeds.rs` imports edits with.
+/// `crates/bud-home/src/acts.rs` imports edits with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportRefusal {
     /// None of the three kinds.
@@ -181,11 +181,6 @@ fn schema(v: &Value) -> &str {
 
 /// A number of the list as a fraction: rates are written 23.976 and
 /// 29.97002997.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "both ends are checked"
-)]
 fn rate_of(v: f64) -> Result<(u32, u32), ImportRefusal> {
     if !(1.0..=1_000.0).contains(&v) {
         return Err(ImportRefusal::Shape);
@@ -201,11 +196,6 @@ fn rate_of(v: f64) -> Result<(u32, u32), ImportRefusal> {
     Ok(((v * 1_000.0).round() as u32, 1_000))
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "both ends are checked"
-)]
 fn rational(v: Option<&Value>) -> Result<Time, ImportRefusal> {
     let Some(v) = v.filter(|v| !v.is_null()) else {
         return Ok(Time::ZERO);
@@ -331,11 +321,6 @@ fn otio(text: &str) -> Result<List, ImportRefusal> {
     })
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "both ends are checked"
-)]
 fn thousandths(speed: f64) -> Result<u64, ImportRefusal> {
     if (0.001..=1_000.0).contains(&speed) {
         Ok((speed * 1_000.0).round() as u64)
@@ -752,7 +737,6 @@ fn edl(text: &str) -> Result<List, ImportRefusal> {
             let speed = line.split_whitespace().nth(2);
             let speed = speed.and_then(|s| s.parse::<f64>().ok());
             if let (Some(speed), Some(event)) = (speed, events.last_mut()) {
-                #[allow(clippy::cast_precision_loss, reason = "a small number")]
                 let own = base as f64;
                 event.speed = thousandths(speed / own)?;
             }

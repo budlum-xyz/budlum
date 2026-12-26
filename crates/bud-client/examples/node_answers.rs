@@ -2,7 +2,7 @@
 //! every class on a new chain, and the record of pinned content. Run it
 //! with `--features zstd-c,machine`, the node's own encoder and the QR videos of
 //! the command line.
-#![allow(clippy::unwrap_used, reason = "a test tool stops where it fails")]
+#![allow(clippy::unwrap_used)]
 
 #[path = "../tests/support/mod.rs"]
 #[allow(dead_code, reason = "the tests use the rest")]

@@ -196,7 +196,7 @@ impl Net {
     }
 }
 
-// ---- İP-01: a renewal takes the lost range ---------------------------------
+// ---- a renewal takes the lost range ---------------------------------
 
 #[test]
 fn a_renewal_takes_the_range_its_lost_holder_had() {
@@ -318,7 +318,7 @@ fn one_decode_rebuilds_every_lost_share_of_a_segment() {
     }
 }
 
-// ---- İP-16: classes ---------------------------------------------------------
+// ---- classes ---------------------------------------------------------
 
 #[test]
 fn any_f_holders_of_each_class_can_disappear_and_the_object_decodes() {
@@ -442,7 +442,7 @@ fn a_repairer_is_paid_what_the_lost_holder_forfeits() {
     assert!(!paid.contains_key(&gone));
 }
 
-// ---- İP-03, İP-04: the fee and the capacity count placed bytes --------------
+// ---- the fee and the capacity count placed bytes --------------
 
 #[test]
 fn the_fee_counts_exactly_the_symbols_the_placement_hands_out() {
@@ -599,7 +599,7 @@ fn mobile_share_bytes_are_recorded_and_counted_apart() {
         .all(|s| s.share.first_esi >= last_full));
 }
 
-// ---- İP-05: a holder that leaves hands its share over ----------------------
+// ---- a holder that leaves hands its share over ----------------------
 
 fn leaving() -> (Net, ObjectKey, Address, (u32, u32)) {
     let mut net = Net::new(directory(12));
@@ -707,7 +707,7 @@ fn a_leaver_that_vanishes_midway_is_repaired_as_a_loss() {
     assert_ne!(row.repairer, leaver);
 }
 
-// ---- İP-29: sampled audits --------------------------------------------------
+// ---- sampled audits --------------------------------------------------
 
 #[test]
 fn the_audits_of_an_epoch_do_not_grow_with_the_object_count() {
@@ -853,7 +853,7 @@ fn a_requested_audit_opens_for_every_holder_of_the_segment() {
     }
 }
 
-// ---- İP-30: the score, the loss everywhere and the sweep --------------------
+// ---- the score, the loss everywhere and the sweep --------------------
 
 #[test]
 fn a_holder_that_keeps_four_fifths_of_its_symbols_is_lost_within_a_day() {
@@ -1024,7 +1024,7 @@ fn renewal_records_never_outnumber_holders() {
     }
 }
 
-// ---- İP-31: epoch acknowledgments --------------------------------------------
+// ---- epoch acknowledgments --------------------------------------------
 
 /// Objects placed in one epoch and acknowledged by nobody yet.
 fn just_placed(n: u64) -> (Net, Vec<ObjectKey>, u64) {
@@ -1128,7 +1128,7 @@ fn an_object_keeps_no_ack_bitmap_under_rule_two() {
     assert!(custody.audits.is_empty());
 }
 
-// ---- İP-32: the reward stream and the epoch step ------------------------------
+// ---- the reward stream and the epoch step ------------------------------
 
 #[test]
 fn the_epoch_step_does_not_iterate_the_object_table() {

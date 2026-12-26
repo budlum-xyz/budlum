@@ -667,6 +667,9 @@ impl VolumeDesk {
         })
     }
 
+    /// PARTIAL: allowed - a full shelf leaves `open` for `full`, where it
+    /// waits for its job as every ended one does; nothing of it is lost when
+    /// the offer that did not fit is refused.
     fn place(
         &mut self,
         registry: &BudRegistry,

@@ -1,11 +1,6 @@
 //! The client against a chain in memory: what is put is read back, and
 //! nothing the gateway answers is trusted.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    reason = "a test stops where it fails"
-)]
+#![allow(clippy::unwrap_used)]
 
 mod support;
 

@@ -1,5 +1,5 @@
 //! Two devices that see each other's screens and nothing else.
-#![allow(clippy::unwrap_used, reason = "a test that fails may stop")]
+#![allow(clippy::unwrap_used)]
 
 use bud_circle::memory::Lines;
 use bud_circle::shelf::Machine;

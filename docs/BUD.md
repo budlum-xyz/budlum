@@ -246,15 +246,15 @@ set the chain does not run.
  remainder, the first `f + r` holders take `a + 1` symbols and the rest `a`,
  so any `n - f` of them still hold `k + 2` symbols and the segment decodes.
  Up to 128 holders `f` is a fraction of them: a third (Kale), a fifth
- (Denge), an eighth (Yalın). Past that `f` is the least number that keeps
+ (Denge), an eighth (Yalin). Past that `f` is the least number that keeps
  the class's aim: a group that offers a tenth (Kale), a twentieth (Denge) or
- a fortieth (Yalın) of all quota holds more than `f` of a segment's holders
+ a fortieth (Yalin) of all quota holds more than `f` of a segment's holders
  with probability at most 2^-41, 2^-29 or 2^-25. So redundancy falls as
  holders join. The numbers are the constant `CLASS_F`
  (`crates/bud-core/src/class_table.rs`), which `budlum-tools class-table` writes and
  checks in whole-number arithmetic. For `k` = 4096:
 
- | Full holders `n` | Kale `f`, times | Denge `f`, times | Yalın `f`, times |
+ | Full holders `n` | Kale `f`, times | Denge `f`, times | Yalin `f`, times |
  |---:|---:|---:|---:|
  | 4 | 1, 1.334 | 1, 1.334 | 1, 1.334 |
  | 16 | 5, 1.456 | 3, 1.232 | 2, 1.144 |
@@ -363,7 +363,7 @@ A segment lives as long as enough of its own holders stand. `bud storage put
 --outer P` adds a second line behind it (`crates/bud-core/src/outer.rs`). The object's
 segments go in groups of 64, and every group gets `P` parity segments (1, 2 or
 3): any `P` segments of a group come back from the rest. Byte `j` of a parity
-segment is a Reed–Solomon parity over GF(2⁸), with Cauchy coefficients, of the
+segment is a Reed-Solomon parity over GF(2⁸), with Cauchy coefficients, of the
 group's bytes `j`; a short last segment counts as padded with zeros there and
 nowhere else.
 
@@ -869,7 +869,7 @@ With the testnet price (1 BUD a GiB-year, 10^6 atoms a BUD, 576 epochs a day),
 128 Full holders and a network less than 60 percent full, the fees
 `the_documented_fee_examples_hold` checks:
 
-| Content | Lifetime | Kale | Denge | Yalın |
+| Content | Lifetime | Kale | Denge | Yalin |
 | --- | --- | --- | --- | --- |
 | 1 MiB | 30 days | 0.001 BUD (the least fee) | the same | the same |
 | 1 GiB | 40 minutes | 0.001 BUD (the least fee) | the same | the same |
@@ -1710,7 +1710,7 @@ no name and no command line:
 | `GET /o/<commitment>/qr` | A static page that reads the frame stream and draws it on a canvas (`?planes=3&tiles=2x2&px=4&fps=10`); the gateway draws no picture |
 
 With `machine_module = "<path>/bud_web.wasm"` in its configuration (built by
-`crates/bud-web/build.sh`) the gateway's `/qr` page plays a QR video as its
+`budlum-tools web-client --machine <path>`) the gateway's `/qr` page plays a QR video as its
 24-symbol colour pictures (`?line=1|3|6|9|24&fps=10`), reads each picture
 back from its own canvas, and rebuilds the content in the browser from what
 it read and nothing else. The objects the video leans on are fetched and
@@ -2012,7 +2012,7 @@ A sealed content asks no node what it is near to.
 A WebAssembly build links no C library (`bud-codec` without its `zstd-c`
 feature): it compresses with the pure-Rust encoder, which is fast and
 shortens less than libzstd at the CLI's levels, so a file stored without a
-video may give two objects. Both read everywhere. `build-web.sh` writes the module, `js/test.mjs`
+video may give two objects. Both read everywhere. `budlum-tools web-client` writes the module, `js/test.mjs`
 puts 1 GiB through it with the memory of a four-segment file, and the codec's
 and the client's tests run on a 32-bit target in CI.
 

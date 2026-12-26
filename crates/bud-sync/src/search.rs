@@ -34,16 +34,17 @@ fn folded(text: &str) -> Vec<String> {
     let mut word = String::new();
     for c in text.chars().flat_map(char::to_lowercase) {
         let c = match c {
-            'ı' | 'î' | 'í' | 'ì' | 'ï' => 'i',
-            'ç' => 'c',
-            'ş' => 's',
-            'ğ' => 'g',
-            'ö' | 'ó' | 'ò' | 'ô' | 'õ' => 'o',
-            'ü' | 'ú' | 'ù' | 'û' => 'u',
+            // The dotless i.
+            '\u{131}' | 'î' | 'í' | 'ì' | 'ï' => 'i',
+            '\u{e7}' => 'c',
+            '\u{15f}' => 's',
+            '\u{11f}' => 'g',
+            '\u{f6}' | 'ó' | 'ò' | 'ô' | 'õ' => 'o',
+            '\u{fc}' | 'ú' | 'ù' | 'û' => 'u',
             'â' | 'á' | 'à' | 'ä' | 'ã' | 'å' => 'a',
             'é' | 'è' | 'ê' | 'ë' => 'e',
             'ñ' => 'n',
-            // What `İ` leaves beside its i.
+            // What the dotted capital leaves beside its i.
             '\u{307}' => continue,
             c => c,
         };
@@ -427,7 +428,10 @@ mod tests {
     #[test]
     fn a_part_reads_back_and_refuses_other_bytes() {
         let mut part = Part::default();
-        for (n, text) in ["bir iki", "iki üç", "dört"].iter().enumerate() {
+        for (n, text) in ["bir iki", "iki \u{fc}\u{e7}", "d\u{f6}rt"]
+            .iter()
+            .enumerate()
+        {
             let all = folded(text)
                 .iter()
                 .flat_map(|w| grams(w).collect::<Vec<_>>())
@@ -446,10 +450,14 @@ mod tests {
     #[test]
     fn the_letters_people_leave_out_do_not_matter() {
         assert_eq!(
-            folded("ISPARTA'da Çığ İzi"),
+            folded("ISPARTA'da \u{c7}\u{131}\u{11f} \u{130}zi"),
             ["isparta", "da", "cig", "izi"]
         );
-        assert!(confirms("Rapor.pdf", "ÇIĞ düştü", "cig dus"));
-        assert!(!confirms("Rapor.pdf", "çığ", "sel"));
+        assert!(confirms(
+            "Rapor.pdf",
+            "\u{c7}I\u{11e} d\u{fc}\u{15f}t\u{fc}",
+            "cig dus"
+        ));
+        assert!(!confirms("Rapor.pdf", "\u{e7}\u{131}\u{11f}", "sel"));
     }
 }

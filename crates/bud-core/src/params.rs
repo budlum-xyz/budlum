@@ -341,8 +341,8 @@ impl ReencodeParams {
         committee_quorum: 6,
         committee_domains: 3,
         bond_x: 2,
-        challenge_epochs: 576,
-        probation_epochs: 4_032,
+        challenge_epochs: DAY_SECS / TESTNET_EPOCH_SECS,
+        probation_epochs: 7 * DAY_SECS / TESTNET_EPOCH_SECS,
     };
 }
 
