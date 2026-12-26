@@ -285,6 +285,12 @@ list and compares it with the root the domain stands on, so an old state of
 the prover's own making is refused. The program may use the values it named,
 and nothing else, as the old state.
 
+A program may ask who calls it (`msg::sender`) and at which height
+(`block::number`). The hub answers for both: the caller is the account that
+submits the proof, and the height is that of one of the last 128 blocks. A
+proof that ran with another caller or height is refused, so a rule may let one
+account write or close at a block. There is no nonce (`msg::nonce` is 0).
+
 A state holds at most 64 writes. A chain with more keeps the root of a tree of
 its own in a few slots and opens it from the witness with `hash4`.
 

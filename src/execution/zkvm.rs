@@ -99,15 +99,10 @@ impl ZkVmReceipt {
     }
 }
 
-/// The transaction the bytecode runs for, as the VM sees it.
-///
-/// Syscalls 1, 2 and 3 read `sender`, `block_height` and `nonce`, and the
-/// public inputs carry the same three words, so a program that branches on
-/// its caller or its nonce is proved against the values the chain agreed to,
-/// not the zeros a fresh `Vm` starts with. `sender` is the first eight bytes
-/// of the address, little endian: the VM word is 64 bits wide and the public
-/// input carries the same word.
-/// Encodes a 32-byte `Address` as four little-endian 64-bit words.
+/// The caller words a program sees of `addr`: four little-endian 64-bit words,
+/// each as the field element it is to the machine and to its proof. An address
+/// with a word at or above the modulus had words no proof can state, so nothing
+/// it ran could be proven.
 #[must_use]
 pub fn address_to_four_words(addr: &crate::core::address::Address) -> [u64; 4] {
     let raw = addr.as_bytes();
@@ -116,13 +111,21 @@ pub fn address_to_four_words(addr: &crate::core::address::Address) -> [u64; 4] {
         let start = idx * 8;
         if let Some(chunk) = raw.get(start..start + 8) {
             if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
-                *dst = u64::from_le_bytes(arr);
+                *dst = u64::from_le_bytes(arr) % bud_vm::GOLDILOCKS_P;
             }
         }
     }
     out
 }
 
+/// The transaction the bytecode runs for, as the VM sees it.
+///
+/// Syscalls 1, 2 and 3 read `sender`, `block_height` and `nonce`, and the
+/// public inputs carry the same three words, so a program that branches on
+/// its caller or its nonce is proved against the values the chain agreed to,
+/// not the zeros a fresh `Vm` starts with. `sender` is the first eight bytes
+/// of the address, little endian: the VM word is 64 bits wide and the public
+/// input carries the same word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TxContext {
     pub sender: u64,
@@ -405,6 +408,9 @@ where
 /// A proven run together with the writes behind its final root, in the order
 /// the program made them: what the next proof of a zk domain continues.
 ///
+/// `context` is what the program sees of its caller and of the chain; the hub
+/// takes [`crate::prover::statement_context`] only.
+///
 /// Convenience: `bud domain zk-proof` publishes these writes with the proof.
 ///
 /// # Errors
@@ -414,6 +420,7 @@ pub fn prove_transition<F>(
     bytecode: &[u8],
     gas_limit: u64,
     chain_id: u64,
+    context: TxContext,
     setup: F,
 ) -> Result<ProvenTransition, String>
 where
@@ -424,7 +431,7 @@ where
         gas_limit,
         true,
         chain_id,
-        TxContext::default(),
+        context,
         Some(Box::new(setup)),
     )?;
     Ok(ProvenTransition {

@@ -48,6 +48,7 @@ use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::message::CrossDomainMessage;
 use crate::domain::types::{DomainId, Hash32};
+use crate::execution::zkvm::{address_to_four_words, TxContext};
 use bud_proof::{ExecutionPublicInputs, ProofEnvelope};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -67,9 +68,8 @@ pub struct ZkProofSubmission {
     /// tempting and would have been wrong. `public_inputs.block_height` is the
     /// height **the program read via syscall 6**; the AIR binds it to the trace
     /// (`plonky3_air.rs`, the syscall6 constraint) and it stays `0` for a
-    /// program that reads nothing - `prove_bytecode` produces exactly that.
-    /// `source_height`, by contrast, is **which domain height the proof
-    /// advances**, that is, a consensus claim.
+    /// program that reads nothing. `source_height`, by contrast, is **which
+    /// domain height the proof advances**, that is, a consensus claim.
     ///
     /// A program can prove a transition without ever reading the chain height;
     /// in that case `block_height = 0` is the correct value while the claimed
@@ -78,12 +78,9 @@ pub struct ZkProofSubmission {
     ///
     /// The claim side is protected separately: `source_height` sits in the
     /// preimage of the binding hash (see [`Self::payload_binding_hash`]), so a
-    /// proof cannot be moved to another height. The meaningful gate for
-    /// `block_height` is that, *if* the program read the chain height, it is
-    /// consistent with the real height; saying that requires knowing from the
-    /// outside whether the trace used syscall 6, and that information is not
-    /// carried in the public inputs today. The gate is not built until that
-    /// information is carried - a wrong gate is worse than no gate.
+    /// proof cannot be moved to another height. A program that does read the
+    /// chain height has to have read a recent one, which the hub tells from the
+    /// program itself (`check_statement_context`).
     pub message: CrossDomainMessage,
     /// The STARK proof. Its bytes are empty when [`Self::proof_parts`] names
     /// them.
@@ -137,15 +134,14 @@ pub fn is_empty_or_halt_only_program(program: &[u64]) -> bool {
         })
 }
 
-/// The acceptance window for `block_height` in the public inputs of a zk proof.
+/// How many blocks may pass between the height a zk proof ran at and the block
+/// that takes it.
 ///
-/// A STARK proof says "it ran this way with these inputs"; the input claiming a
-/// very old height is a separate problem - a valid old proof looks "fresh"
-/// wherever it is presented. The window binds the height the proof claims to the
-/// real height of the chain. `0` is accepted deliberately: `prove_bytecode` does
-/// not write the height yet; 0 = "no claim". Once the prover starts writing the
-/// height, the window applies in full.
-pub const MAX_ZK_PROOF_HEIGHT_LAG: u64 = 128;
+/// A STARK proof says "it ran this way with these inputs", and a rule that
+/// reads the block height is judged by the height it was shown. The window
+/// binds that height to the real one. A program that reads no height may state
+/// `0`; one that reads it may not (`check_statement_context`).
+const MAX_ZK_PROOF_HEIGHT_LAG: u64 = 128;
 
 /// Upper bound on instruction words carried in one [`ZkProofSubmission`],
 /// preventing unbounded heap allocation and hashing before STARK verification.
@@ -161,6 +157,107 @@ pub const MAX_ZK_PROGRAM_WORDS: usize = 65_536;
 /// may move at most this many heights per accepted claim, so an honest claim
 /// always becomes admissible again once the domain's real height catches up.
 pub const MAX_ZK_CLAIM_ADVANCE: u64 = 8 * MAX_ZK_PROOF_HEIGHT_LAG;
+
+/// What of its context a program reads.
+///
+/// The public inputs of a proof name a caller, a nonce and a block height, and
+/// the circuit hands the program those. It cannot say who they are: that is
+/// for whoever takes the proof. The program is in the submission, and the
+/// number of a `Syscall` is part of the instruction, so the hub sees what it
+/// may ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ContextReads {
+    caller: bool,
+    height: bool,
+}
+
+impl ContextReads {
+    fn of(program: &[u64]) -> Self {
+        use bud_vm::syscall_context::{SYSCALL_BLOCK_HEIGHT, SYSCALL_SENDER};
+        /// The inference request: its answer is a sum with the block height.
+        const SYSCALL_AI_REQUEST: i32 = 6;
+        let mut reads = Self::default();
+        for word in program {
+            let Ok(inst) = bud_isa::Instruction::decode_any(*word) else {
+                continue;
+            };
+            if inst.opcode != bud_isa::Opcode::Syscall {
+                continue;
+            }
+            match inst.imm {
+                SYSCALL_BLOCK_HEIGHT | SYSCALL_AI_REQUEST => reads.height = true,
+                SYSCALL_SENDER => reads.caller = true,
+                imm if bud_isa::is_sender_word_syscall(imm) => reads.caller = true,
+                _ => {}
+            }
+        }
+        reads
+    }
+}
+
+/// The context a proof of `program` has to run in for the hub to take it from
+/// `submitter` at `height`.
+///
+/// Convenience: `bud domain zk-proof` proves in it.
+#[must_use]
+pub fn statement_context(program: &[u64], submitter: &Address, height: u64) -> TxContext {
+    let reads = ContextReads::of(program);
+    let mut context = TxContext::default();
+    if reads.caller {
+        context.sender_words = address_to_four_words(submitter);
+        [context.sender, ..] = context.sender_words;
+    }
+    if reads.height {
+        context.block_height = height;
+    }
+    context
+}
+
+/// Whether the caller, the nonce and the height a proof ran with are what the
+/// hub knows.
+///
+/// Without this they were the prover's word. A domain whose rule let one
+/// account write, or closed at a block, was open to anybody who named that
+/// account or an earlier block in the public inputs: the proof was true, for a
+/// call that never happened.
+///
+/// # Errors
+///
+/// A caller that is not the submitter, a nonce, or a height that is not one of
+/// the last `MAX_ZK_PROOF_HEIGHT_LAG` blocks.
+pub(crate) fn check_statement_context(
+    program: &[u64],
+    pi: &ExecutionPublicInputs,
+    submitter: &Address,
+    chain_height: u64,
+) -> Result<(), String> {
+    let reads = ContextReads::of(program);
+    let names_caller = pi.sender != 0 || pi.sender_words != [0; 4];
+    if reads.caller || names_caller {
+        let words = address_to_four_words(submitter);
+        let [first, ..] = words;
+        if pi.sender_words != words || pi.sender != first {
+            return Err("the proof ran for another caller than the account that submits it".into());
+        }
+    }
+    if pi.nonce != 0 {
+        return Err(format!(
+            "the proof names nonce {}, and a zk transition has none",
+            pi.nonce
+        ));
+    }
+    let claimed = pi.block_height;
+    if claimed == 0 && !reads.height {
+        return Ok(());
+    }
+    if claimed == 0 || claimed > chain_height || chain_height - claimed > MAX_ZK_PROOF_HEIGHT_LAG {
+        return Err(format!(
+            "the proof ran at block height {claimed} but the chain is at {chain_height} (max lag \
+             {MAX_ZK_PROOF_HEIGHT_LAG})"
+        ));
+    }
+    Ok(())
+}
 
 impl ZkProofSubmission {
     /// Canonical hash binding the transport message to the proof payload. The

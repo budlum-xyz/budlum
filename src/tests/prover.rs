@@ -1308,3 +1308,108 @@ fn zk_domain_advances_1000_consecutive_32b_chained_transitions_and_rejects_prove
         1_000
     );
 }
+
+/// A rule that reads its caller and the height, and writes both down.
+fn context_reader() -> Vec<u64> {
+    use bud_isa::{Instruction, Opcode};
+    let inst = |opcode, rd, rs1, imm| {
+        Instruction {
+            opcode,
+            rd,
+            rs1,
+            rs2: 0,
+            imm,
+        }
+        .encode()
+    };
+    let mut program = Vec::new();
+    for (slot, number) in [10, 11, 12, 13, 2, 3].into_iter().enumerate() {
+        program.push(inst(Opcode::Syscall, 1, 0, number));
+        program.push(inst(Opcode::SWrite, 0, 1, slot as i32));
+    }
+    program.push(inst(Opcode::Halt, 0, 0, 0));
+    program
+}
+
+/// The proof system shows that a rule held for the caller and the height it
+/// was shown. Who really asks, and when, the hub has to say: a rule that lets
+/// one account write or closes at a block is worth nothing if the prover names
+/// both.
+#[test]
+fn a_zk_rule_sees_the_account_and_the_height_the_hub_sees() {
+    use crate::execution::zkvm::{address_to_four_words, prove_transition, TxContext};
+    use crate::prover::statement_context;
+    const NOW: u64 = 500;
+
+    let mut bc = fresh_chain();
+    bc.state.current_block_height = NOW;
+    let program = context_reader();
+    let bytecode: Vec<u8> = program.iter().flat_map(|word| word.to_le_bytes()).collect();
+    register_domain_allowing(&mut bc, 1, &program);
+    // Every word past the field, where the machine hands out its remainder.
+    let owner = addr(0xFF);
+    let thief = addr(0x42);
+    let fee = bc.state.registry.params().proof_submission_fee;
+    for who in [owner, thief] {
+        bc.state.add_balance(&who, fee * 4);
+    }
+    let mut offer = |sender, context| {
+        let run = prove_transition(
+            &bytecode,
+            DEFAULT_CONTRACT_GAS_LIMIT,
+            45262,
+            context,
+            |_| Ok(()),
+        )
+        .expect("a true proof");
+        crate::settlement::domains::submit_zk_proof(
+            &mut bc.state,
+            &submission(sender, 1, 10, &run.proof, &run.public_inputs, &run.program),
+            45262,
+            NOW,
+            0,
+        )
+    };
+    let honest = statement_context(&program, &owner, NOW - 3);
+    assert_eq!(honest.sender_words, address_to_four_words(&owner));
+
+    for (what, context) in [
+        ("the owner's name", honest),
+        (
+            "no name",
+            TxContext {
+                sender: 0,
+                sender_words: [0; 4],
+                ..honest
+            },
+        ),
+    ] {
+        let err = offer(thief, context).expect_err(what);
+        assert!(err.contains("another caller"), "{what}: {err}");
+    }
+    for height in [0, NOW + 1, NOW - 129] {
+        let context = TxContext {
+            block_height: height,
+            ..honest
+        };
+        let err = offer(owner, context).expect_err("not a height of now");
+        assert!(err.contains("block height"), "{height}: {err}");
+    }
+    let err = offer(owner, TxContext { nonce: 7, ..honest }).expect_err("a nonce");
+    assert!(err.contains("nonce"), "{err}");
+    let taken = offer(owner, honest).expect("the owner's own proof, now");
+    assert!(matches!(taken, ProofAcceptance::Accepted { .. }));
+
+    // A rule that reads neither is asked for neither.
+    let silent = sample_bytecode();
+    let silent: Vec<u64> = silent
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .collect();
+    assert_eq!(
+        statement_context(&silent, &owner, NOW),
+        TxContext::default()
+    );
+}

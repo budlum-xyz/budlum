@@ -16,11 +16,11 @@ use budlum_core::domain::sovereign::{
 };
 use budlum_core::domain::{default_domain, ConsensusDomain, ConsensusKind};
 use budlum_core::execution::zkvm::{
-    prove_transition, ProvenTransition, DEFAULT_CONTRACT_GAS_LIMIT,
+    prove_transition, ProvenTransition, TxContext, DEFAULT_CONTRACT_GAS_LIMIT,
 };
 use budlum_core::prover::{
-    opened_event_digest, zk_program_hash, zk_state_root, ZkProofSubmission, ZkState,
-    MAX_ZK_CLAIM_ADVANCE,
+    opened_event_digest, statement_context, zk_program_hash, zk_state_root, ZkProofSubmission,
+    ZkState, MAX_ZK_CLAIM_ADVANCE,
 };
 use budlum_core::settlement::domains::{DeliverMessage, SettlementTx};
 use budlum_core::settlement::proof_parts::ProofPart;
@@ -28,7 +28,7 @@ use serde_json::json;
 
 use super::door_signer::DoorSigner;
 use super::{
-    fetch_domain, hex32, node_chain_id, print_rpc_read, read_public_json, rpc_call,
+    fetch_domain, hex32, node_chain_id, print_rpc_read, read_public_json, rpc_call, tip_height,
     write_public_json,
 };
 
@@ -415,7 +415,18 @@ pub(super) fn run_register_zk(rpc_url: &str, args: &RegisterZkArgs) -> Result<()
         let bytecode = read_bytecode(path)?;
         let limit = DEFAULT_CONTRACT_GAS_LIMIT;
         let hub = node_chain_id(rpc_url)?;
-        prove(&bytecode, limit, hub, args.id, 1, door.address(), None)?
+        let context = statement_context(
+            &program_words(&bytecode),
+            &door.address(),
+            tip_height(rpc_url)?,
+        );
+        let claim = Claim {
+            chain_id: hub,
+            domain: args.id,
+            height: 1,
+            submitter: door.address(),
+        };
+        prove(&bytecode, limit, claim, context, None)?
             .public_inputs
             .initial_state_root
     } else {
@@ -534,15 +545,20 @@ pub(super) fn run_zk_proof(rpc_url: &str, args: &ZkProofArgs) -> Result<(), Stri
         (None, Some(own)) => Some(witness_of(&root_limbs(&standing_root(record)), &own)?),
         (None, None) => None,
     };
-    let mut submission = prove(
-        &bytecode,
-        args.gas_limit,
-        node_chain_id(rpc_url)?,
-        args.domain,
+    // A rule that reads its caller or the chain's height sees this account and
+    // the block the node stands on.
+    let context = statement_context(
+        &program_words(&bytecode),
+        &door.address(),
+        tip_height(rpc_url)?,
+    );
+    let claim = Claim {
+        chain_id: node_chain_id(rpc_url)?,
+        domain: args.domain,
         height,
-        door.address(),
-        witness,
-    )?;
+        submitter: door.address(),
+    };
+    let mut submission = prove(&bytecode, args.gas_limit, claim, context, witness)?;
     if let Some(parent) = parent {
         if submission.public_inputs.event_digest != opened_event_digest(&parent) {
             return Err(
@@ -588,15 +604,27 @@ fn proof_height(record: &ConsensusDomain, asked: Option<u64>) -> Result<u64, Str
     Ok(height)
 }
 
-fn prove(
-    bytecode: &[u8],
-    gas_limit: u64,
+/// What a proof is submitted for, and by whom.
+struct Claim {
     chain_id: u64,
     domain: u32,
     height: u64,
     submitter: Address,
+}
+
+fn prove(
+    bytecode: &[u8],
+    gas_limit: u64,
+    claim: Claim,
+    context: TxContext,
     witness: Witness,
 ) -> Result<ZkProofSubmission, String> {
+    let Claim {
+        chain_id,
+        domain,
+        height,
+        submitter,
+    } = claim;
     let stage = |memory: &mut [u8]| {
         let base = usize::try_from(bud_vm::WITNESS_BASE).map_err(|e| e.to_string())?;
         for (index, word) in witness.iter().flatten().enumerate() {
@@ -613,7 +641,7 @@ fn prove(
         public_inputs,
         program,
         state,
-    } = prove_transition(bytecode, gas_limit, chain_id, stage)?;
+    } = prove_transition(bytecode, gas_limit, chain_id, context, stage)?;
     let payload_hash =
         ZkProofSubmission::payload_binding_hash(&proof, &public_inputs, &program, domain, height);
     Ok(ZkProofSubmission {
@@ -736,8 +764,14 @@ mod tests {
         };
         let bytecode = [line(Opcode::Load, 1, 7), line(Opcode::Halt, 0, 0)].concat();
         let me = Address::from([5; 32]);
-        let built =
-            prove(&bytecode, DEFAULT_CONTRACT_GAS_LIMIT, HUB, 7, 3, me, None).expect("proves");
+        let claim = Claim {
+            chain_id: HUB,
+            domain: 7,
+            height: 3,
+            submitter: me,
+        };
+        let limit = DEFAULT_CONTRACT_GAS_LIMIT;
+        let built = prove(&bytecode, limit, claim, TxContext::default(), None).expect("proves");
         assert_eq!(built.public_inputs.chain_id, HUB);
         assert_eq!(built.message.payload_hash, built.expected_payload_hash());
         assert_eq!((built.domain(), built.target_height()), (7, 3));
@@ -790,17 +824,16 @@ mod tests {
         .concat();
         let me = Address::from([5; 32]);
         let run = |witness| {
-            prove(
-                &bytecode,
-                DEFAULT_CONTRACT_GAS_LIMIT,
-                HUB,
-                7,
-                1,
-                me,
-                witness,
-            )
-            .expect("proves")
-            .public_inputs
+            let claim = Claim {
+                chain_id: HUB,
+                domain: 7,
+                height: 1,
+                submitter: me,
+            };
+            let limit = DEFAULT_CONTRACT_GAS_LIMIT;
+            prove(&bytecode, limit, claim, TxContext::default(), witness)
+                .expect("proves")
+                .public_inputs
         };
         let (seven, zero) = (run(Some(words)), run(None));
         assert_ne!(seven.final_state_root, zero.final_state_root);

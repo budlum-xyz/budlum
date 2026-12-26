@@ -16,7 +16,9 @@ use crate::cross_domain::MessageKind;
 use crate::crypto::primitives::KeyPair;
 use crate::domain::default_domain;
 use crate::domain::ConsensusKind;
-use crate::execution::zkvm::{prove_transition, ProvenTransition, DEFAULT_CONTRACT_GAS_LIMIT};
+use crate::execution::zkvm::{
+    prove_transition, ProvenTransition, TxContext, DEFAULT_CONTRACT_GAS_LIMIT,
+};
 use crate::network::protocol::NetworkMessage;
 use crate::prover::{
     linked_event_digest, opened_event_digest, zk_program_hash, zk_state_root, ZkProofSubmission,
@@ -80,11 +82,17 @@ fn hub() -> Blockchain {
 fn proven(parent: &ZkState, own: &[u64]) -> ProvenTransition {
     let words = parent.iter().map(|(_, value)| value).chain(own);
     let bytes: Vec<u8> = words.flat_map(|word| word.to_le_bytes()).collect();
-    prove_transition(PROGRAM, DEFAULT_CONTRACT_GAS_LIMIT, 45262, |memory| {
-        let base = usize::try_from(bud_vm::WITNESS_BASE).map_err(|e| e.to_string())?;
-        memory[base..base + bytes.len()].copy_from_slice(&bytes);
-        Ok(())
-    })
+    prove_transition(
+        PROGRAM,
+        DEFAULT_CONTRACT_GAS_LIMIT,
+        45262,
+        TxContext::default(),
+        |memory| {
+            let base = usize::try_from(bud_vm::WITNESS_BASE).map_err(|e| e.to_string())?;
+            memory[base..base + bytes.len()].copy_from_slice(&bytes);
+            Ok(())
+        },
+    )
     .expect("the block is proven")
 }
 

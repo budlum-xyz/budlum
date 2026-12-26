@@ -2109,17 +2109,12 @@ pub fn submit_zk_proof(
             domain.zk_program_allowlist.len()
         ));
     }
-    // Freshness against the chain height; `0` means the program read no
-    // height (see `prover/mod.rs`).
-    let claimed_height = submission.public_inputs.block_height;
-    if claimed_height != 0
-        && claimed_height.abs_diff(chain_height) > crate::prover::MAX_ZK_PROOF_HEIGHT_LAG
-    {
-        return Err(format!(
-            "proof claims block height {claimed_height} but the chain is at {chain_height} (max lag {})",
-            crate::prover::MAX_ZK_PROOF_HEIGHT_LAG
-        ));
-    }
+    crate::prover::check_statement_context(
+        &submission.program,
+        &submission.public_inputs,
+        &submission.submitter(),
+        chain_height,
+    )?;
     let claim_height = submission.target_height();
     if claim_height == 0 {
         return Err("zk claim target height 0 is reserved for domain genesis".into());

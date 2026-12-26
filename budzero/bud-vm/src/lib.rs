@@ -178,13 +178,16 @@ impl Context {
                 *slot = u64::from_le_bytes(arr);
             }
         }
-        self.sender = words.first().copied().unwrap_or(0);
-        self.sender_words = words;
+        self.set_sender_words(words);
     }
 
     /// Populate all four 64-bit words directly.
+    ///
+    /// `sender` is a field element like the words the syscalls hand out: an
+    /// address whose first word is at or above the modulus gave a run that
+    /// `Syscall 1` answered with a number no proof can state.
     pub fn set_sender_words(&mut self, words: [u64; 4]) {
-        self.sender = words.first().copied().unwrap_or(0);
+        self.sender = words[0] % GOLDILOCKS_P;
         self.sender_words = words;
     }
 
