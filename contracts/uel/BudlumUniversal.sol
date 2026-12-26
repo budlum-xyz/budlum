@@ -127,6 +127,9 @@ interface IBudlumUol {
     ) external returns (bytes32 offerId);
 
     function accept(bytes32 offerId) external returns (bool ok);
+
+    /// @notice Takes down an offer; only the account that made it can.
+    function cancel(bytes32 offerId) external returns (bool ok);
 }
 
 /// @title BudlumUol
@@ -186,6 +189,13 @@ library BudlumUol {
 
     function accept(bytes32 offerId) internal returns (bool) {
         bytes memory payload = abi.encodeCall(IBudlumUol.accept, (offerId));
+        (bool ok, bytes memory raw) = UOL_PRECOMPILE.call(payload);
+        if (!ok || raw.length != WORD_ABI_LEN) revert UolPrecompileFailed();
+        return abi.decode(raw, (bool));
+    }
+
+    function cancel(bytes32 offerId) internal returns (bool) {
+        bytes memory payload = abi.encodeCall(IBudlumUol.cancel, (offerId));
         (bool ok, bytes memory raw) = UOL_PRECOMPILE.call(payload);
         if (!ok || raw.length != WORD_ABI_LEN) revert UolPrecompileFailed();
         return abi.decode(raw, (bool));

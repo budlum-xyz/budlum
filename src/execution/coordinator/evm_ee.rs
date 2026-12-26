@@ -1634,6 +1634,37 @@ fn invoke_uol_precompile(
             host.checkpoint_commit(cp).map_err(|e| e.to_string())?;
             Ok((OutcomeStatus::Success, U256Word::from_u64(1).0.to_vec()))
         }
+        // Without this an offer that names its taker and no expiry stood for as
+        // long as the taker cared to wait: the maker could only move the asset
+        // away, and it sold at the old price the day it came back.
+        DecodedUolPrecompileCall::Cancel { offer_id } => {
+            let refuse = |why: &[u8]| Ok((OutcomeStatus::Revert, why.to_vec()));
+            if is_static {
+                return refuse(b"UOL cancel inside static call");
+            }
+            let key = uol_offer_key(&offer_id);
+            let Some(raw) = host.read(&ns, &key).map_err(|e| e.to_string())? else {
+                return refuse(b"UOL unknown offerId");
+            };
+            if decode_uol_offer_bytes(&raw)?.maker != *caller20 {
+                return refuse(b"UOL caller did not make the offer");
+            }
+            host.write(&ns, &key, None).map_err(|e| e.to_string())?;
+            let mut topic = [0u8; 32];
+            if let Some(dst) = topic.get_mut(..4) {
+                dst.copy_from_slice(&uol_selector("cancel(bytes32)"));
+            }
+            host.emit_log(EeLog {
+                emitter: EeIdentity {
+                    ee: EeId::EVM,
+                    id: EVM_UOL_PRECOMPILE.to_vec(),
+                },
+                topics: vec![topic.to_vec()],
+                data: offer_id.to_vec(),
+            })
+            .map_err(|e| e.to_string())?;
+            Ok((OutcomeStatus::Success, U256Word::from_u64(1).0.to_vec()))
+        }
     }
 }
 
@@ -3755,6 +3786,40 @@ mod tests {
             invoke_uol_precompile(10, &taker, &holder_cd, true, &mut host).unwrap();
         assert_eq!(st_h, OutcomeStatus::Success);
         assert_eq!(&holder_out[64..84], &taker);
+
+        // The taker sends the asset back and the same offer is made again:
+        // only its maker takes it down, and then nobody can accept it.
+        let mut back = Vec::from(uol_selector("transfer(bytes32,bytes32,bytes,uint128)"));
+        back.extend_from_slice(&class_id);
+        back.extend_from_slice(&asset_id);
+        let mut word = [0u8; 32];
+        word[31] = 128;
+        back.extend_from_slice(&word);
+        back.extend_from_slice(&[0u8; 32]);
+        word[31] = 20;
+        back.extend_from_slice(&word);
+        let mut to = [0u8; 32];
+        to[..20].copy_from_slice(&maker);
+        back.extend_from_slice(&to);
+        let mut run = |who: &[u8; 20], input: &[u8], is_static: bool| {
+            invoke_uol_precompile(10, who, input, is_static, &mut host).unwrap()
+        };
+        assert_eq!(run(&taker, &back, false).0, OutcomeStatus::Success);
+        assert_eq!(
+            run(&maker, &offer_calldata, false),
+            (OutcomeStatus::Success, offer_out.clone())
+        );
+        let mut cancel_cd = Vec::from(uol_selector("cancel(bytes32)"));
+        cancel_cd.extend_from_slice(&offer_out);
+        assert_eq!(
+            run(&taker, &cancel_cd, false).1,
+            b"UOL caller did not make the offer"
+        );
+        assert_eq!(run(&maker, &cancel_cd, true).0, OutcomeStatus::Revert);
+        assert_eq!(run(&maker, &cancel_cd, false).0, OutcomeStatus::Success);
+        assert_eq!(run(&taker, &accept_cd, false).1, b"UOL unknown offerId");
+        assert_eq!(run(&maker, &cancel_cd, false).1, b"UOL unknown offerId");
+        assert_eq!(run(&maker, &back, false).0, OutcomeStatus::Success);
 
         // Expired offers revert and unknown asset transfers revert cleanly.
         let (st_exp, _) =

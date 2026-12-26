@@ -50,6 +50,9 @@ pub enum DecodedUolPrecompileCall {
     Accept {
         offer_id: [u8; 32],
     },
+    Cancel {
+        offer_id: [u8; 32],
+    },
 }
 
 /// Derive a canonical 4-byte ABI selector for a UOL precompile signature.
@@ -62,7 +65,7 @@ pub fn uol_selector(sig: &str) -> [u8; 4] {
 }
 
 /// Decodes `0x...B002` Universal Object Layer precompile calldata (`balanceOf`,
-/// `holderOf`, `transfer`, `offer`, `accept`).
+/// `holderOf`, `transfer`, `offer`, `accept`, `cancel`).
 ///
 /// Convenience: exposed for EVM UOL precompile dispatch and inspection callers.
 ///
@@ -146,6 +149,11 @@ pub fn decode_uol_precompile_calldata(calldata: &[u8]) -> Result<DecodedUolPreco
         let mut offer_id = [0u8; 32];
         offer_id.copy_from_slice(read_word(args, 0)?);
         return Ok(DecodedUolPrecompileCall::Accept { offer_id });
+    }
+    if sel == uol_selector("cancel(bytes32)") {
+        let mut offer_id = [0u8; 32];
+        offer_id.copy_from_slice(read_word(args, 0)?);
+        return Ok(DecodedUolPrecompileCall::Cancel { offer_id });
     }
     Err(String::from("unknown 0x...B002 UOL precompile selector"))
 }
