@@ -506,7 +506,7 @@ fn a_random_history_of_the_small_doors_against_a_book() {
     let mut seen: BTreeMap<&'static str, u32> = BTreeMap::new();
     let half = MAX_NOTARY_ROOTS / 2;
     for (seed, crowd) in [(0x51, 0), (0xD0_33, 0), (0xACE5, half), (0xBEE, half - 5)] {
-        let mut story = Story::new(seed, crowd);
+        let mut story = Story::new(super::random_history::salt() ^ seed, crowd);
         for _ in 0..steps {
             story.step();
         }

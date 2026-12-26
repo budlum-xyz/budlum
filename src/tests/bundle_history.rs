@@ -368,7 +368,8 @@ fn a_random_history_of_bundles_decides_each_one_once_and_for_its_reason() {
         .unwrap_or(1_500);
     let mut outcomes = BTreeMap::<&str, usize>::new();
     for seed in 1..=8u64 {
-        let mut story = Story::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut story =
+            Story::new(super::random_history::salt() ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         for _ in 0..steps {
             story.step();
         }

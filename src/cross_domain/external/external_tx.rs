@@ -5238,7 +5238,7 @@ mod tests {
             .unwrap_or(1_000);
         let mut accepted = std::collections::BTreeMap::<String, u32>::new();
         for seed in 1..=8 {
-            let mut history = ExternalHistory::new(seed);
+            let mut history = ExternalHistory::new(crate::tests::random_history::salt() ^ seed);
             let supply = history.state.total_bud_committed();
             let mut height = 1;
             for _ in 0..steps {

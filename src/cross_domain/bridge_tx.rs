@@ -3571,7 +3571,7 @@ mod tests {
     fn a_random_bridge_history_conserves_every_unit() {
         let mut landed = std::collections::BTreeMap::new();
         for seed in 0..12 {
-            let mut history = History::new(seed);
+            let mut history = History::new(crate::tests::random_history::salt() ^ seed);
             for _ in 0..600 {
                 match history.below(20) {
                     0..=4 => history.lock_step(),

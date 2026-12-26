@@ -1728,6 +1728,16 @@ fn ledgers_agree(state: &AccountState, step: u32) {
     }
 }
 
+/// Another set of histories for a hunt by hand: `HISTORY_SALT=N` changes the
+/// seed of every random history. A test that also counts how often each door
+/// opened may then miss a rare one, which is no finding.
+pub(crate) fn salt() -> u64 {
+    std::env::var("HISTORY_SALT")
+        .ok()
+        .and_then(|salt| salt.parse().ok())
+        .unwrap_or(0)
+}
+
 #[test]
 fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
     let steps: u32 = std::env::var("HISTORY_STEPS")
@@ -1738,7 +1748,7 @@ fn a_random_history_keeps_the_supply_the_roots_and_the_ledgers() {
     let schedule = crate::core::chain_config::Network::Testnet
         .reward_pool()
         .expect("the testnet pays its epochs from a pool");
-    let mut seeds = Dice(0x9E37_79B9_7F4A_7C15);
+    let mut seeds = Dice(0x9E37_79B9_7F4A_7C15 ^ salt());
     for _ in 0..8 {
         let mut dice = Dice(seeds.roll(u64::MAX) | 1);
         let mut state = start();

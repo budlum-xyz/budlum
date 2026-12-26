@@ -483,7 +483,8 @@ fn a_random_history_of_swaps_and_messages_pays_each_lock_once() {
         .unwrap_or(6_000);
     let mut counts = BTreeMap::<&'static str, usize>::new();
     for seed in 1..=8u64 {
-        let mut story = Story::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut story =
+            Story::new(super::random_history::salt() ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         for _ in 0..steps {
             story.step();
         }

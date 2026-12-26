@@ -434,7 +434,7 @@ fn a_random_history_of_domains_against_a_book() {
         .unwrap_or(1_500);
     let mut seen: BTreeMap<&'static str, u32> = BTreeMap::new();
     for seed in [0x51, 0xD0_33, 0xACE5] {
-        let mut story = Story::new(seed);
+        let mut story = Story::new(super::random_history::salt() ^ seed);
         for _ in 0..steps {
             story.step();
         }

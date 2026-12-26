@@ -310,7 +310,9 @@ fn a_random_history_of_reports_keeps_every_backing_its_owners() {
         .unwrap_or(400u64);
     let (mut accepted, mut served) = (0, 0);
     for seed in 0x5EED_0001..=0x5EED_0020u64 {
-        let mut story = Story::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut story = Story::new(
+            crate::tests::random_history::salt() ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
         for _ in 0..steps {
             story.step();
         }

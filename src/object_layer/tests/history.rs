@@ -480,7 +480,10 @@ fn a_random_history_of_objects_keeps_the_home_chains_custody() {
         .unwrap_or(400u64);
     let mut accepted: BTreeMap<&'static str, u64> = BTreeMap::new();
     for (n, family) in HomeVmFamily::ALL.into_iter().cycle().take(12).enumerate() {
-        let mut story = Story::new(family, 0x9e37_79b9_7f4a_7c15 ^ (n as u64 + 1));
+        let mut story = Story::new(
+            family,
+            crate::tests::random_history::salt() ^ 0x9e37_79b9_7f4a_7c15 ^ (n as u64 + 1),
+        );
         for step in 0..steps {
             match story.dice.roll(8) {
                 0 | 1 => story.home_step(),

@@ -621,7 +621,7 @@ fn a_random_history_of_seats_and_lane_keys_keeps_the_money_and_the_evidence() {
         .and_then(|steps| steps.parse().ok())
         .unwrap_or(2_000);
     let mut taken = BTreeMap::<String, u32>::new();
-    let mut seeds = Dice(0x5851_F42D_4C95_7F2D);
+    let mut seeds = Dice(0x5851_F42D_4C95_7F2D ^ super::random_history::salt());
     for _ in 0..6 {
         let mut history = History::new(seeds.roll(u64::MAX));
         for step in 0..steps {
