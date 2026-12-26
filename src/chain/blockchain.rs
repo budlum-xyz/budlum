@@ -11470,8 +11470,9 @@ pub struct DutyView {
     pub fee: u64,
     /// What a transaction at a nonce pays that the node's account has one in
     /// the pool at: a block that did not take the first one, because the
-    /// chain refuses it by now, would hold up every duty behind it.
-    pub over: BTreeMap<u64, u64>,
+    /// chain refuses it by now, would hold up every duty behind it. A duty
+    /// that stands there gives way to another one for nothing.
+    pub over: BTreeMap<u64, (u64, bool)>,
     /// The node's duties at this block.
     pub plan: crate::bud::duty::DutyPlan,
     /// Duty transactions the node may have pending at once.
@@ -11507,13 +11508,20 @@ impl DutyView {
             node,
             Address::zero(),
             0,
-            self.over.get(&nonce).copied().unwrap_or(0).max(self.fee),
+            self.fee,
             nonce,
             Vec::new(),
             self.chain_id,
             crate::core::transaction::TransactionType::Bud(Box::new(duty.tx.clone())),
         );
         tx.custody_proofs.clone_from(&duty.proofs);
+        let standing = self.over.get(&nonce).copied();
+        let is_duty = self.duty_signer && crate::mempool::duty_lane::is_duty(&tx);
+        if let Some((over, _)) = standing.filter(|(_, duty)| !(*duty && is_duty)) {
+            tx.fee = tx.fee.max(over);
+            tx.max_fee = tx.max_fee.max(tx.fee);
+            tx.hash = tx.calculate_hash();
+        }
         tx
     }
 }

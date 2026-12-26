@@ -1517,8 +1517,12 @@ fn a_duty_goes_over_what_no_block_takes() {
     };
     let first = send(&mut chain, purchase.clone()).unwrap();
     let ack = BudTx::CustodyAck { object: [9; 32] };
-    let over = send(&mut chain, ack).unwrap();
+    let over = send(&mut chain, ack.clone()).unwrap();
     assert!(over > first);
+    let floor = send(&mut chain, BudTx::CustodyAck { object: [8; 32] }).unwrap();
+    assert!(floor <= first, "a duty over a duty pays no more");
+    assert!(send(&mut chain, purchase.clone()).unwrap() > floor);
+    let over = send(&mut chain, ack).unwrap();
     assert!(send(&mut chain, purchase).unwrap() > over);
     assert_eq!(chain.mempool.len(), 1, "one nonce, one transaction");
 }

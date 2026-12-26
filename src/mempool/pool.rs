@@ -559,10 +559,10 @@ impl Mempool {
             // nonce is exempt from the RBF fee bump. A duty batch replacing a
             // paying non-duty transaction must still honour the RBF fee bump so
             // validators cannot cancel pending fee-paying transactions for free.
-            if duty.is_none() || existing.duty.is_none() {
-                if tx.fee < self.fee_over(existing.tx.fee) {
-                    return Err(MempoolError::RbfFeeTooLow);
-                }
+            if (duty.is_none() || existing.duty.is_none())
+                && tx.fee < self.fee_over(existing.tx.fee)
+            {
+                return Err(MempoolError::RbfFeeTooLow);
             }
         } else if duty.is_none() && sender_count >= self.config.max_per_sender {
             return Err(MempoolError::SenderLimitReached);
@@ -1049,13 +1049,15 @@ impl Mempool {
     }
 
     /// What it costs `sender` to send something else at each nonce it has a
-    /// transaction at here.
+    /// transaction at here, and whether a duty stands there: another duty
+    /// takes its place for nothing more.
     #[must_use]
-    pub fn replacement_fees(&self, sender: &Address) -> BTreeMap<u64, u64> {
+    pub fn replacement_fees(&self, sender: &Address) -> BTreeMap<u64, (u64, bool)> {
         let own = self.by_sender.get(sender).into_iter().flatten();
         own.filter_map(|(nonce, hash)| {
             let pending = self.transactions.get(hash)?;
-            Some((*nonce, self.fee_over(pending.tx.fee)))
+            let duty = pending.duty.is_some();
+            Some((*nonce, (self.fee_over(pending.tx.fee), duty)))
         })
         .collect()
     }
