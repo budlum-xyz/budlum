@@ -2420,6 +2420,12 @@ pub fn apply_domain_unfreezes(
             Ok(()) => {
                 carry_decision_into_sentry(state, domain_id);
                 crate::settlement::app_binding::credit_suspension(state, domain_id);
+                // A frozen domain could commit nothing: its inactivity window
+                // starts again with the thaw.
+                state
+                    .settlement
+                    .domains
+                    .note_activity(domain_id, state.current_block_height);
                 state
                     .settlement
                     .relayer_policy
@@ -2578,7 +2584,14 @@ pub fn apply_domain_tip_resets(
                 continue;
             };
             domain.last_committed_height = req.target_height;
-            domain.last_committed_hash = req.target_hash;
+            // Height 0 has no block. What the vote names there is the state
+            // the domain starts from, and the first block does not have that
+            // root for a parent.
+            domain.last_committed_hash = if req.target_height == 0 {
+                [0u8; 32]
+            } else {
+                req.target_hash
+            };
             CommitmentAttestation::for_domain(domain).state_root
         };
         requeue_deliveries_above(state, domain_id, req.target_height);
@@ -2621,6 +2634,10 @@ pub fn apply_domain_tip_resets(
             state.external_roots.remove(&domain_id);
         }
         carry_decision_into_sentry(state, domain_id);
+        state
+            .settlement
+            .domains
+            .note_activity(domain_id, state.current_block_height);
         tracing::info!(
             "Governance tip reset: domain={} target_height={} pruned_claims={} pruned_commitments={} justification={}",
             domain_id,

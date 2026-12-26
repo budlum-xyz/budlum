@@ -670,3 +670,76 @@ fn a_compliance_decision_without_its_ground_is_refused() {
     state.drain_pending_poa_compliance(2);
     assert!(frozen(&state, 70), "the later freeze was undone");
 }
+
+/// A tip that goes back to height 0 leaves the domain as it registered: with
+/// no block behind it. The state root it starts from stood there as if it were
+/// a block hash, and the domain's own first block, sent again, froze it.
+#[test]
+fn a_tip_reset_to_the_start_takes_the_first_block_again() {
+    let mut state = AccountState::new();
+    let mut domain = default_domain(60, ConsensusKind::PoA, 960, "poa-v1", 0);
+    domain.genesis_state_root = [0x55; 32];
+    state
+        .settlement
+        .domains
+        .register(domain)
+        .expect("the domain registers");
+    let tip = |state: &AccountState| {
+        let domain = state.settlement.domains.get(60).expect("the domain");
+        (
+            domain.last_committed_height,
+            domain.last_committed_hash,
+            domain.status,
+        )
+    };
+    let start = tip(&state);
+    accept_verified_commitment(&mut state, poa_commitment(1, 0x70, 0x71)).expect("block 1");
+
+    let mut state = due(state, vec![tip_reset(60, 0, [0x55; 32])]);
+    apply_due(&mut state);
+    assert_eq!(status(&state, 1), ProposalStatus::Executed);
+    let pending = std::mem::take(&mut state.pending_domain_tip_resets);
+    assert_eq!(apply_domain_tip_resets(&mut state, &pending), vec![60]);
+    assert_eq!(tip(&state), start);
+
+    accept_verified_commitment(&mut state, poa_commitment(1, 0x70, 0x71))
+        .expect("the same first block");
+    assert_eq!(tip(&state), (1, [0x71; 32], DomainStatus::Active));
+}
+
+/// A frozen domain can commit nothing, so the time it was frozen is no
+/// silence of its own. The vote that thawed it left it due for retirement in
+/// the same block: a stolen operator key ended it, or the next registration
+/// took its slot, before its first block could land.
+#[test]
+fn a_thawed_domain_gets_its_whole_window_back() {
+    use crate::domain::registry::DOMAIN_INACTIVITY_RETIREMENT_BLOCKS as WINDOW;
+    let mut state = with_domain(40, DomainStatus::Frozen);
+    state.settlement.domains.open_lease(40, 5);
+    let thawed_at = 5 + 3 * WINDOW;
+    state.current_block_height = thawed_at;
+    let request = PendingDomainUnfreeze {
+        domain_id: 40,
+        expected_validator_set_hash: SET_HASH,
+        justification_hash: REASON,
+    };
+    assert_eq!(apply_domain_unfreezes(&mut state, &[request]), vec![40]);
+
+    let domains = &state.settlement.domains;
+    for (height, due) in [
+        (thawed_at, false),
+        (thawed_at + WINDOW - 1, false),
+        (thawed_at + WINDOW, true),
+    ] {
+        assert_eq!(
+            domains.check_retirement(40, height, WINDOW).is_ok(),
+            due,
+            "retires at {height}"
+        );
+        assert_eq!(
+            domains.reclaimable_domains(height, WINDOW),
+            if due { vec![40] } else { Vec::new() },
+            "gives its slot back at {height}"
+        );
+    }
+}

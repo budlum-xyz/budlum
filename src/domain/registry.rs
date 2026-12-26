@@ -283,7 +283,8 @@ impl ConsensusDomainRegistry {
     }
 
     /// Records that `domain_id` delivered a verified commitment at global
-    /// `block_height`, refreshing its liveness lease. A domain without a lease
+    /// `block_height`, or that a vote thawed it or reset its tip there,
+    /// refreshing its liveness lease. A domain without a lease
     /// gets none here: progress is not a reason to become reclaimable.
     pub fn note_activity(&mut self, domain_id: DomainId, block_height: u64) {
         if let Some(last_seen) = self.last_activity_block.get_mut(&domain_id) {
