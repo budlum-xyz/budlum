@@ -4780,11 +4780,9 @@ impl ChainActor {
                     response,
                 } => {
                     let registry = &self.blockchain.state.nft_registry;
-                    let held = registry.ownership.get(&owner).into_iter().flatten();
-                    let nfts = page_by(held.filter_map(|id| registry.get_nft(*id)), page, |nft| {
-                        std::cmp::Reverse((nft.minted_at_epoch, nft.id))
-                    });
-                    let _ = response.send(nfts);
+                    let (skip, take) = page;
+                    let nfts = registry.owned_by(owner).skip(skip).take(take);
+                    let _ = response.send(nfts.cloned().collect());
                 }
                 ChainCommand::NftGetFeed { limit, response } => {
                     let nfts: Vec<_> = self

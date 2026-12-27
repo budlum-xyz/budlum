@@ -8444,11 +8444,11 @@ mod tests {
         // Nobody asks the receiver, so gifts could fill an account's list.
         // Past half of it the sender pays for the place, and the money goes
         // along with the NFT.
-        let received = crate::socialfi::MAX_NFTS_PER_OWNER as u64 / 2;
-        state
-            .nft_registry
-            .ownership
-            .insert(bob, (1_000..1_000 + received).collect());
+        let object = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
+        for _ in 0..crate::socialfi::MAX_NFTS_PER_OWNER / 2 {
+            let mint = crate::socialfi::NftMint::public(object.digest, object, None);
+            state.nft_registry.mint(bob, mint, 0).unwrap();
+        }
         let floor = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
         let mut poor = state.clone();
         poor.get_or_create(&alice).balance = floor + transfer_tx.fee - 1;

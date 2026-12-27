@@ -6,6 +6,7 @@ pub mod types;
 use crate::bud::ContentId;
 use crate::core::address::Address;
 use crate::core::chunk_map::ChunkMap;
+use crate::core::paged_map::PagedMap;
 pub use crate::socialfi::types::{
     Nft, NftError, NftMeta, NftMint, NftMintData, NftVisibility, PublicMeta,
 };
@@ -41,9 +42,9 @@ pub const MAX_AUTHOR_NAME_BYTES: usize = 64;
 /// grow consensus snapshot state without limit.
 const MAX_TOTAL_NFTS: usize = 10_000_000;
 
-/// The NFTs the chain carries before a mint locks a deposit. A block that
-/// touches the registry copies and hashes all of it, so the rows past these
-/// are held by money and not by the base fee alone.
+/// The NFTs the chain carries before a mint locks a deposit. Every node holds
+/// every row, so the rows past these are held by money and not by the base fee
+/// alone.
 const FREE_NFT_ROWS: usize = 100_000;
 
 const fn is_disallowed_metadata_char(c: char) -> bool {
@@ -101,45 +102,70 @@ impl RebindPlan {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(from = "StoredNfts")]
+/// The NFTs of the chain. Everybody's NFTs stand in one table that only grows
+/// while they are held, so a write costs its own row: the rows are paged with
+/// a digest per page, and what is looked up by holder or by B.U.D. id has its
+/// own index.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(try_from = "StoredNfts")]
 pub struct NftRegistry {
     /// Id -> nft
-    pub nfts: BTreeMap<u64, Nft>,
-    /// Owner -> set of `nft_ids`
-    pub ownership: BTreeMap<Address, Vec<u64>>,
+    pub nfts: PagedMap<Nft>,
     pub next_id: u64,
     /// The links of every live NFT's lineage chain, mint first. A burned
     /// NFT leaves nothing behind: its links go with it.
-    #[serde(default)]
-    pub lineages: BTreeMap<u64, Vec<crate::bud::lineage::Transition>>,
+    pub lineages: PagedMap<Vec<crate::bud::lineage::Transition>>,
+    /// The NFTs of each owner and how many they are. Derived from `nfts`.
+    held: ChunkMap<(Address, u64), ()>,
+    held_count: ChunkMap<Address, usize>,
     /// The NFT behind each derived B.U.D. id. A B.U.D. transaction names an NFT
     /// by that id, and finding it used to hash the id of every NFT its sender
-    /// holds. Derived from `nfts`, never stored.
-    #[serde(skip)]
+    /// holds. Derived from `nfts`.
     by_bud_id: ChunkMap<crate::bud::registry::NftId, u64>,
 }
 
-/// The stored form of the registry.
+/// The stored form of the registry. The lists of ids per owner are written for
+/// whoever reads a snapshot; a node derives them from the records and refuses
+/// a file that says otherwise.
 #[derive(Deserialize)]
 struct StoredNfts {
-    nfts: BTreeMap<u64, Nft>,
+    nfts: PagedMap<Nft>,
     ownership: BTreeMap<Address, Vec<u64>>,
     next_id: u64,
     #[serde(default)]
-    lineages: BTreeMap<u64, Vec<crate::bud::lineage::Transition>>,
+    lineages: PagedMap<Vec<crate::bud::lineage::Transition>>,
 }
 
-impl From<StoredNfts> for NftRegistry {
-    fn from(stored: StoredNfts) -> Self {
-        let ids = stored.nfts.keys();
-        Self {
-            by_bud_id: ids.map(|id| (derive_bud_nft_id(*id), *id)).collect(),
-            nfts: stored.nfts,
-            ownership: stored.ownership,
+impl TryFrom<StoredNfts> for NftRegistry {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredNfts) -> Result<Self, Self::Error> {
+        let mut registry = Self {
             next_id: stored.next_id,
             lineages: stored.lineages,
+            ..Self::default()
+        };
+        for (id, nft) in stored.nfts.iter() {
+            registry.by_bud_id.insert(derive_bud_nft_id(*id), *id);
+            registry.give(nft.owner, *id);
         }
+        registry.nfts = stored.nfts;
+        if registry.ownership() != stored.ownership {
+            return Err("the NFT owner lists are not those of the records");
+        }
+        Ok(registry)
+    }
+}
+
+impl Serialize for NftRegistry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let mut stored = serializer.serialize_struct("NftRegistry", 4)?;
+        stored.serialize_field("nfts", &self.nfts)?;
+        stored.serialize_field("ownership", &self.ownership())?;
+        stored.serialize_field("next_id", &self.next_id)?;
+        stored.serialize_field("lineages", &self.lineages)?;
+        stored.end()
     }
 }
 
@@ -156,10 +182,8 @@ impl NftRegistry {
     /// [`NftError::DuplicateId`] when `next_id` already names a live NFT.
     /// That variant existed and nothing ever produced it: `mint` took
     /// `self.next_id`, called `BTreeMap::insert`, and `insert` overwrites.
-    /// The overwritten record is the previous owner's: their entry vanishes
-    /// from `nfts` while their address keeps the id in `ownership`, so
-    /// `get_nft` answers with the new owner and `burn` refuses the old one
-    /// as `NotOwner`. The asset is transferred by an id collision, with no
+    /// The overwritten record is the previous owner's: `get_nft` answers with
+    /// the new owner and `burn` refuses the old one as `NotOwner`. The asset is transferred by an id collision, with no
     /// transfer transaction and no event.
     ///
     /// A counter that only ever increments cannot collide on its own, which
@@ -213,12 +237,7 @@ impl NftRegistry {
                 (NftVisibility::Public, meta.commitment(), Some(meta))
             }
         };
-        if self.nfts.len() >= MAX_TOTAL_NFTS
-            || self
-                .ownership
-                .get(&owner)
-                .is_some_and(|ids| ids.len() >= MAX_NFTS_PER_OWNER)
-        {
+        if self.nfts.len() >= MAX_TOTAL_NFTS || self.held_by(&owner) >= MAX_NFTS_PER_OWNER {
             return Err(NftError::TooManyNfts);
         }
         let id = self.next_id;
@@ -256,7 +275,7 @@ impl NftRegistry {
         self.nfts.insert(id, nft);
         self.by_bud_id.insert(derive_bud_nft_id(id), id);
         self.lineages.insert(id, vec![mint_link]);
-        self.ownership.entry(owner).or_default().push(id);
+        self.give(owner, id);
         self.next_id = next_id;
         Ok(id)
     }
@@ -317,26 +336,12 @@ impl NftRegistry {
         if &nft_owner != from {
             return Err(NftError::NotOwner);
         }
-        if from != &to
-            && self
-                .ownership
-                .get(&to)
-                .is_some_and(|ids| ids.len() >= MAX_NFTS_PER_OWNER)
-        {
+        if from != &to && self.held_by(&to) >= MAX_NFTS_PER_OWNER {
             return Err(NftError::TooManyNfts);
         }
 
-        // Update ownership map. An owner whose list becomes empty loses the
-        // entry itself: keeping it would grow snapshots and state roots with
-        // owners that hold nothing.
-        if let Some(list) = self.ownership.get_mut(from) {
-            list.retain(|&x| x != id);
-            if list.is_empty() {
-                self.ownership.remove(from);
-            }
-        }
-        self.ownership.entry(to).or_default().push(id);
-
+        self.take(from, id);
+        self.give(to, id);
         if let Some(nft) = self.nfts.get_mut(&id) {
             nft.owner = to;
         }
@@ -356,20 +361,56 @@ impl NftRegistry {
 
         let cid = nft.content_id;
 
-        // Remove from everywhere; an emptied ownership list drops its key
-        // for the same reason `transfer` drops it. The lineage goes too: an
-        // NFT burned without a successor leaves nothing behind.
+        // Remove from everywhere. The lineage goes too: an NFT burned without
+        // a successor leaves nothing behind.
         self.nfts.remove(&id);
         self.by_bud_id.remove(&derive_bud_nft_id(id));
         self.lineages.remove(&id);
-        if let Some(list) = self.ownership.get_mut(owner) {
-            list.retain(|&x| x != id);
-            if list.is_empty() {
-                self.ownership.remove(owner);
-            }
-        }
+        self.take(owner, id);
 
         Ok(cid)
+    }
+
+    /// The ids each owner holds, lowest first.
+    fn ownership(&self) -> BTreeMap<Address, Vec<u64>> {
+        let mut lists: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
+        for ((owner, id), ()) in self.held.iter() {
+            lists.entry(*owner).or_default().push(*id);
+        }
+        lists
+    }
+
+    /// File `id` under `owner`.
+    fn give(&mut self, owner: Address, id: u64) {
+        if self.held.insert((owner, id), ()).is_none() {
+            *self.held_count.get_or_insert_with(&owner, || 0) += 1;
+        }
+    }
+
+    /// Take `id` from under `owner`. An owner whose last NFT goes leaves no row.
+    fn take(&mut self, owner: &Address, id: u64) {
+        if self.held.remove(&(*owner, id)).is_none() {
+            return;
+        }
+        let left = self.held_by(owner).saturating_sub(1);
+        if left == 0 {
+            self.held_count.remove(owner);
+        } else {
+            self.held_count.insert(*owner, left);
+        }
+    }
+
+    /// How many NFTs `owner` holds.
+    fn held_by(&self, owner: &Address) -> usize {
+        self.held_count.get(owner).copied().unwrap_or(0)
+    }
+
+    /// The NFTs `owner` holds, the newest first.
+    pub fn owned_by(&self, owner: Address) -> impl Iterator<Item = &Nft> {
+        self.held
+            .iter_back_from(&(owner, u64::MAX))
+            .take_while(move |((holder, _), ())| *holder == owner)
+            .filter_map(|((_, id), ())| self.nfts.get(id))
     }
 
     #[must_use]
@@ -387,10 +428,7 @@ impl NftRegistry {
     /// to an account could fill its list and shut it. Past half full the
     /// sender pays for the place, and whoever burns the NFT takes it out.
     pub(crate) fn transfer_deposit(&self, to: &Address) -> u64 {
-        crowding_floor(
-            self.ownership.get(to).map_or(0, Vec::len),
-            MAX_NFTS_PER_OWNER,
-        )
+        crowding_floor(self.held_by(to), MAX_NFTS_PER_OWNER)
     }
 
     /// Whether every NFT has the links its head names, and no other id has
@@ -504,19 +542,10 @@ impl NftRegistry {
     /// a client reads back after minting.
     #[must_use]
     pub fn ids_over_object(&self, owner: &Address, object: &[u8; 32]) -> Vec<u64> {
-        self.ownership.get(owner).map_or_else(Vec::new, |ids| {
-            let mut found: Vec<u64> = ids
-                .iter()
-                .copied()
-                .filter(|id| {
-                    self.nfts
-                        .get(id)
-                        .is_some_and(|nft| nft.owner == *owner && nft.object == *object)
-                })
-                .collect();
-            found.sort_unstable();
-            found
-        })
+        let over = self.owned_by(*owner).filter(|nft| nft.object == *object);
+        let mut found: Vec<u64> = over.map(|nft| nft.id).collect();
+        found.reverse();
+        found
     }
 
     /// The `SocialFi` id `signer` owns whose derived B.U.D. id is
@@ -562,71 +591,73 @@ impl NftRegistry {
 impl NftRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.nfts.is_empty() && self.ownership.is_empty() && self.next_id == 0
+        self.nfts.is_empty() && self.next_id == 0
     }
 
+    /// The root over the records and the id counter. Who holds what is in the
+    /// records, and the head in a record binds its lineage links.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        // V6: collections carry their counts, the record commits its own
-        // id next to the map key, and the tag list is counted, so the
-        // stream has one parse.
-        //
+        // A registry nothing was ever minted in keeps the root of the form
+        // before the pages, the one the genesis states carry.
+        if self.is_empty() {
+            hasher.update(b"BDLM_NFT_REGISTRY_V7");
+            hasher.update([0u8; 24]);
+            return hasher.finalize().into();
+        }
         // Migration policy: see `BnsRegistry::root` (BDLM_BNS_REGISTRY_V2)
         // for the shared rule - the V-bumped roots activate with the hub
         // genesis, there is no pre-launch mainnet state to migrate, and a
         // post-launch bump needs its migration recorded in the same commit.
-        hasher.update(b"BDLM_NFT_REGISTRY_V7");
+        hasher.update(b"BDLM_NFT_REGISTRY_V8");
         hasher.update(self.next_id.to_le_bytes());
-        hasher.update((self.nfts.len() as u64).to_le_bytes());
-        for (id, nft) in &self.nfts {
-            hasher.update(id.to_le_bytes());
-            hasher.update(nft.id.to_le_bytes());
-            hasher.update(nft.owner.0);
-            hasher.update(nft.object);
-            hasher.update([nft.content_id.kind as u8]);
-            hasher.update(nft.content_id.digest);
-            hasher.update(nft.content_id.len.to_le_bytes());
-            hasher.update([nft.visibility.tag()]);
-            hasher.update(nft.meta_commitment);
-            hasher.update(nft.minted_at_epoch.to_le_bytes());
-            hasher.update(nft.lineage_head);
-            hasher.update(nft.generation.to_le_bytes());
-            // The None/Some distinction and every variable-length field carry
-            // an explicit marker and a u64 length prefix (not usize: four
-            // bytes on a 32-bit target, eight on a 64-bit one).
-            match nft.public_meta.as_ref() {
-                None => hasher.update(b"sealed"),
-                Some(meta) => {
-                    hasher.update(b"public");
-                    hasher.update(meta.luminance.to_le_bytes());
-                    match meta.author_name.as_ref() {
-                        Some(name) => {
-                            hasher.update(b"name:");
-                            hasher.update((name.len() as u64).to_le_bytes());
-                            hasher.update(name.as_bytes());
-                        }
-                        None => hasher.update(b"noname"),
+        self.nfts
+            .hash_into(&mut hasher, b"BDLM_NFT_PAGE_V1", Self::hash_record);
+        hasher.finalize().into()
+    }
+
+    /// One record as a page digest takes it: its key, its own id and every
+    /// field, with one parse.
+    fn hash_record(hasher: &mut sha2::Sha256, id: u64, nft: &Nft) {
+        use sha2::Digest as _;
+        hasher.update(id.to_le_bytes());
+        hasher.update(nft.id.to_le_bytes());
+        hasher.update(nft.owner.0);
+        hasher.update(nft.object);
+        hasher.update([nft.content_id.kind as u8]);
+        hasher.update(nft.content_id.digest);
+        hasher.update(nft.content_id.len.to_le_bytes());
+        hasher.update([nft.visibility.tag()]);
+        hasher.update(nft.meta_commitment);
+        hasher.update(nft.minted_at_epoch.to_le_bytes());
+        hasher.update(nft.lineage_head);
+        hasher.update(nft.generation.to_le_bytes());
+        // The None/Some distinction and every variable-length field carry
+        // an explicit marker and a u64 length prefix (not usize: four
+        // bytes on a 32-bit target, eight on a 64-bit one).
+        match nft.public_meta.as_ref() {
+            None => hasher.update(b"sealed"),
+            Some(meta) => {
+                hasher.update(b"public");
+                hasher.update(meta.luminance.to_le_bytes());
+                match meta.author_name.as_ref() {
+                    Some(name) => {
+                        hasher.update(b"name:");
+                        hasher.update((name.len() as u64).to_le_bytes());
+                        hasher.update(name.as_bytes());
                     }
-                    hasher.update((meta.tags.len() as u64).to_le_bytes());
-                    for tag in &meta.tags {
-                        hasher.update(b"tag:");
-                        hasher.update((tag.len() as u64).to_le_bytes());
-                        hasher.update(tag.as_bytes());
-                    }
+                    None => hasher.update(b"noname"),
+                }
+                hasher.update((meta.tags.len() as u64).to_le_bytes());
+                for tag in &meta.tags {
+                    hasher.update(b"tag:");
+                    hasher.update((tag.len() as u64).to_le_bytes());
+                    hasher.update(tag.as_bytes());
                 }
             }
         }
-        hasher.update((self.ownership.len() as u64).to_le_bytes());
-        for (owner, ids) in &self.ownership {
-            hasher.update(owner.0);
-            hasher.update((ids.len() as u64).to_le_bytes());
-            for id in ids {
-                hasher.update(id.to_le_bytes());
-            }
-        }
-        hasher.finalize().into()
     }
 }
 
@@ -639,9 +670,10 @@ mod tests {
         let mut reg = NftRegistry::new();
         let owner = Address::from([1u8; 32]);
         let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
-        reg.ownership
-            .insert(owner, (0..MAX_NFTS_PER_OWNER as u64).collect());
-        reg.next_id = MAX_NFTS_PER_OWNER as u64;
+        for _ in 0..MAX_NFTS_PER_OWNER {
+            let mint = crate::socialfi::NftMint::public(cid.digest, cid, None);
+            reg.mint(owner, mint, 0).expect("below the cap");
+        }
         assert!(matches!(
             reg.mint(
                 owner,
@@ -650,7 +682,7 @@ mod tests {
             ),
             Err(NftError::TooManyNfts)
         ));
-        assert!(reg.nfts.is_empty());
+        assert_eq!(reg.nfts.len(), MAX_NFTS_PER_OWNER);
         assert!(reg
             .mint(
                 Address::from([2u8; 32]),
@@ -711,6 +743,75 @@ mod tests {
             .is_ok());
     }
 
+    /// Mints, moves and burns against a plain map of who holds what. Every
+    /// answer read off an index is the one read off the map, a refusal writes
+    /// nothing, and a registry read back from storage has the same root.
+    #[test]
+    fn a_random_history_keeps_the_holders_and_the_root() {
+        let who = |n: u64| Address::from([n as u8 + 1; 32]);
+        let cid = |n: u64| crate::bud::ContentId::from_public_digest([n as u8 + 1; 32], 0);
+        let mut seed = 0x0BAD_CAFE_1234_5678_u64;
+        let mut next = move |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(3);
+            (seed >> 33) % below
+        };
+        let mut reg = NftRegistry::new();
+        let mut plain: BTreeMap<u64, (Address, [u8; 32])> = BTreeMap::new();
+        let mut roots = std::collections::BTreeSet::from([reg.root()]);
+        for step in 0..3_000_u64 {
+            let (one, other, at) = (who(next(5)), who(next(5)), next(reg.next_id + 1));
+            let before = reg.root();
+            let holds = plain.get(&at).is_some_and(|(owner, _)| *owner == one);
+            let changed = match next(5) {
+                0 | 1 => {
+                    let content = cid(next(3));
+                    let mint = crate::socialfi::NftMint::public(content.digest, content, None);
+                    let id = reg.mint(one, mint, step / 9).expect("mint");
+                    plain.insert(id, (one, content.digest)).is_none()
+                }
+                2 | 3 => {
+                    assert_eq!(reg.transfer(at, &one, other).is_ok(), holds);
+                    if let (true, Some(row)) = (holds, plain.get_mut(&at)) {
+                        row.0 = other;
+                    }
+                    holds && one != other
+                }
+                _ => {
+                    assert_eq!(reg.burn(at, &one).is_ok(), holds);
+                    holds && plain.remove(&at).is_some()
+                }
+            };
+            assert_eq!(reg.root() != before, changed);
+            if changed {
+                assert!(roots.insert(reg.root()) || holds, "a mint repeats no root");
+            }
+            for owner in (0..5).map(who) {
+                let theirs = plain.iter().filter(|(_, row)| row.0 == owner);
+                let ids: Vec<u64> = theirs.clone().map(|(id, _)| *id).collect();
+                assert!(reg
+                    .owned_by(owner)
+                    .map(|nft| nft.id)
+                    .eq(ids.iter().rev().copied()));
+                assert_eq!(reg.held_by(&owner), ids.len());
+                let object = cid(next(3)).digest;
+                let over = theirs.filter(|(_, row)| row.1 == object);
+                let over: Vec<u64> = over.map(|(id, _)| *id).collect();
+                assert_eq!(reg.ids_over_object(&owner, &object), over);
+            }
+            if step % 100 == 0 {
+                let bytes = bincode::serialize(&reg).expect("bytes");
+                let back: NftRegistry = bincode::deserialize(&bytes).expect("registry");
+                assert_eq!(back.root(), reg.root());
+                assert_eq!(bincode::serialize(&back).expect("bytes"), bytes);
+                let json = serde_json::to_string(&reg).expect("json");
+                let back: NftRegistry = serde_json::from_str(&json).expect("registry");
+                assert_eq!(back.root(), reg.root());
+                assert!(back.lineages_open());
+            }
+        }
+        assert!(plain.len() > 200, "{}", plain.len());
+    }
+
     /// A B.U.D. transaction names an NFT by its derived id. The id finds the
     /// NFT for its holder of the moment and for nobody else, also in a registry
     /// read back from storage.
@@ -762,12 +863,11 @@ mod tests {
             .expect("mint");
         reg.transfer(id, &alice, bob).expect("transfer");
         assert!(
-            !reg.ownership.contains_key(&alice),
-            "transfer emptied alice"
+            !reg.held_count.contains_key(&alice),
+            "alice has no row left"
         );
         reg.burn(id, &bob).expect("burn");
-        assert!(!reg.ownership.contains_key(&bob), "burn emptied bob");
-        assert!(reg.ownership.is_empty());
+        assert!(reg.held_count.is_empty() && reg.held.is_empty());
     }
 
     /// The mint counter stops on the exhaustion mark: the last real id
@@ -865,9 +965,9 @@ mod tests {
         assert_ne!(root_before, reg.root());
     }
 
-    /// The ownership section commits each owner's id count, so ids cannot
-    /// move between two owners without moving the root; and a record's own
-    /// `id` is committed next to its map key.
+    /// Every record commits its owner, so ids cannot move between two owners
+    /// without moving the root; and a record's own `id` is committed next to
+    /// its map key.
     #[test]
     fn root_distinguishes_ownership_boundaries() {
         let alice = Address::from([1u8; 32]);
@@ -895,11 +995,8 @@ mod tests {
         )
         .unwrap();
         let mut b = a.clone();
-        // Same ids, same owners in the map, but the ownership vectors are
-        // rearranged so the concatenated id bytes stay identical.
-        b.ownership.insert(alice, vec![first]);
-        b.ownership.insert(bob, vec![second, 2]);
-        assert_ne!(a.root(), b.root(), "id counts per owner are committed");
+        b.transfer(second, &alice, bob).unwrap();
+        assert_ne!(a.root(), b.root(), "who holds an id is committed");
 
         let mut c = a.clone();
         c.nfts.get_mut(&first).unwrap().id = 99;
@@ -910,8 +1007,7 @@ mod tests {
     ///
     /// `NftError::DuplicateId` existed and nothing produced it. `mint` read
     /// `self.next_id` and called `BTreeMap::insert`, which overwrites. The
-    /// record replaced is the previous owner's: it disappears from `nfts`
-    /// while their address keeps the id in `ownership`, so `get_nft` answers
+    /// record replaced is the previous owner's, so `get_nft` answers
     /// with the new owner and `burn` refuses the old one as `NotOwner`. An
     /// asset changes hands with no transfer transaction and no event.
     ///
@@ -951,8 +1047,7 @@ mod tests {
         );
 
         // And the first owner still holds it. Without the refusal, `get_nft`
-        // would name `second` here while `ownership` still lists the id under
-        // `first`.
+        // would name `second` here.
         assert_eq!(
             reg.get_nft(id)
                 .expect("the original NFT must survive")
@@ -1026,7 +1121,7 @@ mod tests {
         let burned_cid = reg.burn(id, &owner).expect("owner burn succeeds");
         assert_eq!(burned_cid, cid);
         assert!(reg.get_nft(id).is_none());
-        assert!(!reg.ownership.contains_key(&owner));
+        assert_eq!(reg.held_by(&owner), 0);
     }
 
     #[test]
@@ -1043,9 +1138,10 @@ mod tests {
             )
             .expect("mint succeeds");
 
-        let cap = u64::try_from(MAX_NFTS_PER_OWNER).expect("cap fits u64");
-        reg.ownership
-            .insert(recipient, (100..100 + cap).collect::<Vec<u64>>());
+        let mint = || crate::socialfi::NftMint::public(cid.digest, cid, None);
+        for _ in 0..MAX_NFTS_PER_OWNER {
+            reg.mint(recipient, mint(), 1).expect("below the cap");
+        }
         let before = reg.root();
 
         let err = reg
@@ -1056,15 +1152,12 @@ mod tests {
         assert_eq!(reg.get_nft(id).expect("nft remains live").owner, sender);
 
         // Self-transfer does not increase the holder's count and still succeeds at the cap.
-        let mut at_cap: Vec<u64> = (200..200 + cap - 1).collect();
-        at_cap.push(id);
-        reg.ownership.insert(sender, at_cap);
+        for _ in 1..MAX_NFTS_PER_OWNER {
+            reg.mint(sender, mint(), 1).expect("below the cap");
+        }
         reg.transfer(id, &sender, sender)
             .expect("self-transfer at cap must succeed");
-        assert_eq!(
-            reg.ownership.get(&sender).map(Vec::len),
-            Some(MAX_NFTS_PER_OWNER)
-        );
+        assert_eq!(reg.held_by(&sender), MAX_NFTS_PER_OWNER);
     }
 
     #[test]
