@@ -1,6 +1,7 @@
 # budzero source-tree integrity pins (Keccak-256)
 # Regenerate with: cargo run --release --manifest-path xtask/gates/Cargo.toml -- tree-pin --pin
 # Commit the new pins together with the change they describe.
+.cargo/mutants.toml 153d9c6903aba6adef6bacc6a5feab64d3d1f2ef8c87c731f05fa8953cc8349b
 .gitignore 85862188075fef15ec83fbacafe0c6253df03775bfd667e7b4e415379ddf4b44
 Cargo.lock 4233020964094cee0f9264f3a5dc5cb7828d4d36e1ce292ec71664b8a027a709
 Cargo.toml 3407a1734f2b4bf17275bebbeb2ca573be0399044b797e03d506904575e599ed
@@ -27,6 +28,7 @@ bud-proof/benches/canonical_programs.rs e8fac188eccc7718d985e09c56626fb072ae05ad
 bud-proof/benches/proof_baseline.rs 3ec8b989aa25a0c46937499a53e7d75640cad4afa9ba8afe51313acc5447d37a
 bud-proof/examples/sigagg_measure.rs 3a2fe41a7b27dd2802517ba9d11288f8948cdb9d0079a79794cb5851ddb162f2
 bud-proof/src/adapter.rs ea4fc4f6f9ae3044d3e99074e491d44d8ef2bfc05e16c835b58e7795a89becfd
+bud-proof/src/air_fingerprint_tests.rs 4fd6869ae37dabb43f298a956a15a4ccd4a829fd172ccbe05bbfce85d92271b6
 bud-proof/src/alarm_log.rs 226bfed1b1a957b326dd6fc280bce6b994d46d73ff6038d57a1eab46f2948a9f
 bud-proof/src/bud_stark/config.rs fa2ca2b5f6264f5102a1ee9f35dafef8773fdc2f28d692194f0a075c0834f37d
 bud-proof/src/bud_stark/folder.rs d8a3eeca351a488e1f060899096b3755c84736fd4745aae2e2b58fc37bffd982
@@ -50,7 +52,7 @@ bud-proof/src/chips/mod.rs 15797ccb664c3a53a39339e0d992e37cb0bf92a2d3543cf4cac71
 bud-proof/src/chips/sha256.rs d8326f0cae875cd952aa309dc0c36f4449ea857156d27333db3eb7daa1597365
 bud-proof/src/chips/transcript.rs 172eda458c9f6cfe2476eb005c8ab772c85a38b200430dd872dbde1e76b4830e
 bud-proof/src/hiding.rs c82835303a323de66cfbef298d203801f8bb6c9c0dfb15923e9ba9169f93431c
-bud-proof/src/lib.rs 8cafe6cb36a91d3bcd438dc60715abab0c3e3e358cd6253c1e648571d11185cb
+bud-proof/src/lib.rs 6d3029926c6a84f1c4102fcff663a2c8ee835a135918b2ad7be9889c7fe2d23f
 bud-proof/src/plonky3_air.rs b19da1bf3943a86bc7692ab52fc22a47d0b2f6884d63805e99f1abe6f1476d90
 bud-proof/src/plonky3_prover.rs 1b91f5bdb4895d90c9e1f991c208ebe9aa8cf07ae3e614e6f70aebbc734ff23b
 bud-proof/src/predicates.rs a22e3b120650f9df36d9019415b4dc5de886115ce9a68b97f2f25dff82978d6b

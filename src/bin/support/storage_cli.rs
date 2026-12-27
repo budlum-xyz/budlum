@@ -2076,10 +2076,16 @@ struct Target {
     entry: Option<CatalogEntry>,
 }
 
-/// How long a delivery waits for placements, and whether it said so.
+/// How often a share is offered to a holder that did not take it.
+const PUSH_TRIES: u32 = 4;
+
+/// How long a delivery waits for placements, whether it said so, and the
+/// holders that took nothing in [`PUSH_TRIES`] tries: they are asked once per
+/// share after that, and get what they miss from the other holders.
 struct Wait {
     deadline: Instant,
     told: bool,
+    away: std::collections::BTreeSet<String>,
 }
 
 impl Wait {
@@ -2087,6 +2093,7 @@ impl Wait {
         Self {
             deadline,
             told: false,
+            away: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -2534,29 +2541,51 @@ impl Session {
         };
         let cutter = client::Cutter::new(symbols, path, hint);
         for share in &shares {
+            let holder = hex::encode(share.holder);
             for batch in cutter
                 .cut(share)
                 .map_err(|e| format!("cutting a share: {e}"))?
             {
                 let items = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
-                let answer = self.call(
-                    "bud_storagePutSymbols",
-                    json!({
-                        "holder": hex::encode(share.holder),
-                        "object": object_hex,
-                        "segment": segment,
-                        "items": items,
-                    }),
-                )?;
-                if let Some(err) = answer.get("relay_error").and_then(Value::as_str) {
-                    eprintln!(
-                        "note: holder {} did not take segment {segment} yet: {err}",
-                        hex::encode(share.holder)
-                    );
-                }
+                let request = json!({
+                    "holder": holder,
+                    "object": object_hex,
+                    "segment": segment,
+                    "items": items,
+                });
+                self.push_share(&holder, segment, &request, wait)?;
             }
         }
         Ok(())
+    }
+
+    /// Offer one batch to `holder` until it takes it or is counted away.
+    fn push_share(
+        &self,
+        holder: &str,
+        segment: u64,
+        request: &Value,
+        wait: &mut Wait,
+    ) -> Result<(), String> {
+        let mut tries = if wait.away.contains(holder) {
+            1
+        } else {
+            PUSH_TRIES
+        };
+        loop {
+            let answer = self.call("bud_storagePutSymbols", request.clone())?;
+            let Some(err) = answer.get("relay_error").and_then(Value::as_str) else {
+                wait.away.remove(holder);
+                return Ok(());
+            };
+            eprintln!("note: holder {holder} did not take segment {segment} yet: {err}");
+            tries -= 1;
+            if tries == 0 {
+                wait.away.insert(holder.to_owned());
+                return Ok(());
+            }
+            std::thread::sleep(POLL);
+        }
     }
 
     /// The record of a live object and its segmentation.

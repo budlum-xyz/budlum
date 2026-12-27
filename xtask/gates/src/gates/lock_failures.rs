@@ -26,6 +26,7 @@ const SCAN_ROOTS: &[&str] = &[
     "crates/bud-mix",
     "crates/bud-origin",
     "crates/bud-lane",
+    "crates/budlum-slh",
     "crates/bud-qrv",
     "crates/bud-web",
     "crates/budlum-explorer",

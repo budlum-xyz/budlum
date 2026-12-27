@@ -142,6 +142,15 @@ jobs:
             test_bns_full_resolve_with_storage
             bud_context_codec_vectors
             bud_every_format_round_trips_and_two_paths_are_identical
+            # Opens a sled database, and codes content through `zstd-sys`
+            # (runs 49273429007 and 50717198102: the only test of its shard,
+            # so the shard passed nothing).
+            bud_verified_symbols_persist_across_reopen_and_delete_by_object
+            register_object_scoped_claimant_dedup_waives_duplicate_storage_fee
+            # Each proves a STARK of a contract call. Interpreted, neither
+            # ended in six hours, and the job was cancelled with its verdict.
+            a_non_owner_cannot_write_the_storage_of_a_budzero_contract
+            budzero_stateful_storage_persists_across_blocks
           )
 
           # Filter FFI-bound entries FIRST and shard across the surviving pure-Rust

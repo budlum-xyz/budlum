@@ -1496,6 +1496,7 @@ jobs:
             crates/bud-mix
             crates/bud-origin
             crates/bud-lane
+            crates/budlum-slh
             crates/bud-qrv
             crates/bud-web
             crates/budlum-nipopow
@@ -1557,6 +1558,9 @@ jobs:
       - name: Format (bud-lane)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-lane/Cargo.toml -- --check
+      - name: Format (budlum-slh)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo fmt --manifest-path crates/budlum-slh/Cargo.toml -- --check
       - name: Format (bud-qrv)
         if: always() && steps.rust.outcome == 'success'
         run: cargo fmt --manifest-path crates/bud-qrv/Cargo.toml -- --check
@@ -1647,6 +1651,9 @@ jobs:
       - name: Clippy (bud-lane)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-lane/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy (budlum-slh)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo clippy --manifest-path crates/budlum-slh/Cargo.toml --all-targets -- -D warnings
       - name: Clippy (bud-qrv)
         if: always() && steps.rust.outcome == 'success'
         run: cargo clippy --manifest-path crates/bud-qrv/Cargo.toml --all-targets -- -D warnings -A clippy::needless-range-loop
@@ -1737,6 +1744,9 @@ jobs:
       - name: Tests (bud-lane)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-lane/Cargo.toml
+      - name: Tests (budlum-slh)
+        if: always() && steps.rust.outcome == 'success'
+        run: cargo test --manifest-path crates/budlum-slh/Cargo.toml
       - name: Tests (bud-qrv)
         if: always() && steps.rust.outcome == 'success'
         run: cargo test --manifest-path crates/bud-qrv/Cargo.toml
@@ -1945,6 +1955,7 @@ jobs:
             "bud-codec|crates/bud-codec/Cargo.toml|--config .quality/deny.toml"
             "bud-core|crates/bud-core/Cargo.toml|--config .quality/deny.toml"
             "bud-lane|crates/bud-lane/Cargo.toml|--config .quality/deny.toml"
+            "budlum-slh|crates/budlum-slh/Cargo.toml|--config .quality/deny.toml"
             "bud-mix|crates/bud-mix/Cargo.toml|--config .quality/deny.toml"
             "bud-origin|crates/bud-origin/Cargo.toml|--config .quality/deny.toml"
             "bud-party|crates/bud-party/Cargo.toml|--config .quality/deny.toml"
@@ -2045,6 +2056,7 @@ jobs:
             "bud-codec|crates/bud-codec/Cargo.toml|--config .quality/deny.toml"
             "bud-core|crates/bud-core/Cargo.toml|--config .quality/deny.toml"
             "bud-lane|crates/bud-lane/Cargo.toml|--config .quality/deny.toml"
+            "budlum-slh|crates/budlum-slh/Cargo.toml|--config .quality/deny.toml"
             "bud-mix|crates/bud-mix/Cargo.toml|--config .quality/deny.toml"
             "bud-origin|crates/bud-origin/Cargo.toml|--config .quality/deny.toml"
             "bud-party|crates/bud-party/Cargo.toml|--config .quality/deny.toml"
@@ -2098,6 +2110,7 @@ jobs:
             "bud-codec|crates/bud-codec/Cargo.toml|--config .quality/deny.toml"
             "bud-core|crates/bud-core/Cargo.toml|--config .quality/deny.toml"
             "bud-lane|crates/bud-lane/Cargo.toml|--config .quality/deny.toml"
+            "budlum-slh|crates/budlum-slh/Cargo.toml|--config .quality/deny.toml"
             "bud-mix|crates/bud-mix/Cargo.toml|--config .quality/deny.toml"
             "bud-origin|crates/bud-origin/Cargo.toml|--config .quality/deny.toml"
             "bud-party|crates/bud-party/Cargo.toml|--config .quality/deny.toml"

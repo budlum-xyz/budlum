@@ -32,7 +32,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 const DEFAULT_RPC_URL: &str = "http://127.0.0.1:8545";
-const RPC_TIMEOUT_SECS: u64 = 15;
+const RPC_TIMEOUT_SECS: u64 = 60;
 
 /// Ceiling for one RPC response body. CLI answers are kilobytes; a hostile
 /// or broken endpoint that streams forever must hit a wall, not the heap.
@@ -1712,7 +1712,7 @@ fn http_post_json_with_key(
     let mut limited = stream.take(MAX_RPC_RESPONSE_BYTES + 1);
     limited
         .read_to_end(&mut raw)
-        .map_err(|e| format!("response read error: {e}"))?;
+        .map_err(|e| format!("{RESPONSE_READ_ERROR}: {e}"))?;
     if raw.len() as u64 > MAX_RPC_RESPONSE_BYTES {
         return Err(format!(
             "response over {MAX_RPC_RESPONSE_BYTES} bytes refused"
@@ -1765,7 +1765,35 @@ fn rpc_result(resp: &serde_json::Value) -> Result<serde_json::Value, String> {
         .ok_or_else(|| "the JSON-RPC response has no 'result' field".to_string())
 }
 
-/// Make a single JSON-RPC call.
+/// How often a call that changes nothing is asked when no answer comes.
+const RPC_TRIES: u32 = 3;
+
+/// The start of the error of a call that was sent and got no whole answer.
+const RESPONSE_READ_ERROR: &str = "response read error";
+
+/// Whether asking twice is the same as asking once: the method reads, or
+/// hands over symbols, which a holder knows by their content.
+fn repeats_safely(method: &str) -> bool {
+    [
+        "bud_get",
+        "bud_chainId",
+        "bud_blockNumber",
+        "bud_gasPrice",
+        "bud_estimateGas",
+        "bud_bnsGet",
+        "bud_bnsResolve",
+        "bud_storageGet",
+        "bud_storageFind",
+        "bud_storagePlan",
+        "bud_storageSince",
+        "bud_storagePutSymbols",
+    ]
+    .iter()
+    .any(|start| method.starts_with(start))
+}
+
+/// Make one JSON-RPC call. A read that got no answer is asked again; a
+/// transaction never is, because the first one may have arrived.
 fn rpc_call(
     rpc_url: &str,
     method: &str,
@@ -1780,7 +1808,14 @@ fn rpc_call(
     });
     let body_str =
         serde_json::to_string(&body).map_err(|e| format!("request serialization: {e}"))?;
-    let resp_text = http_post_json(&host, port, &body_str)?;
+    let mut tries = if repeats_safely(method) { RPC_TRIES } else { 1 };
+    let resp_text = loop {
+        tries -= 1;
+        match http_post_json(&host, port, &body_str) {
+            Err(e) if tries > 0 && e.starts_with(RESPONSE_READ_ERROR) => {}
+            answer => break answer?,
+        }
+    };
     let v: serde_json::Value =
         serde_json::from_str(&resp_text).map_err(|e| format!("RPC response parse: {e}"))?;
     rpc_result(&v)
@@ -6898,6 +6933,25 @@ mod rpc_auth_tests {
         let error = http_post_json_with_key("127.0.0.1", port, "{}", None)
             .expect_err("empty body must be attributed to HTTP, not JSON parsing");
         assert!(error.contains("HTTP 200 returned an empty body"), "{error}");
+    }
+
+    /// Asking twice for a balance is harmless; sending a transaction, a
+    /// message or a purchase twice is not.
+    #[test]
+    fn only_a_call_that_changes_nothing_is_asked_again() {
+        for method in ["bud_getNonce", "bud_storageGetPlacement", "bud_gasPrice"] {
+            assert!(repeats_safely(method), "{method}");
+        }
+        for method in [
+            "bud_sendRawTransaction",
+            "bud_sendTxBundle",
+            "bud_partySend",
+            "bud_livePush",
+            "bud_ticketPurchase",
+            "bud_storagePutMember",
+        ] {
+            assert!(!repeats_safely(method), "{method}");
+        }
     }
 
     #[test]

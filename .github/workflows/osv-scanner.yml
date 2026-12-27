@@ -132,6 +132,7 @@ jobs:
             --lockfile=crates/bud-mix/Cargo.lock \
             --lockfile=crates/bud-origin/Cargo.lock \
             --lockfile=crates/bud-lane/Cargo.lock \
+            --lockfile=crates/budlum-slh/Cargo.lock \
             --lockfile=crates/bud-qrv/Cargo.lock \
             --lockfile=crates/bud-web/Cargo.lock \
             --lockfile=crates/budlum-explorer/Cargo.lock \
@@ -183,6 +184,7 @@ jobs:
             --lockfile=crates/bud-mix/Cargo.lock \
             --lockfile=crates/bud-origin/Cargo.lock \
             --lockfile=crates/bud-lane/Cargo.lock \
+            --lockfile=crates/budlum-slh/Cargo.lock \
             --lockfile=crates/bud-qrv/Cargo.lock \
             --lockfile=crates/bud-web/Cargo.lock \
             --lockfile=crates/budlum-explorer/Cargo.lock \

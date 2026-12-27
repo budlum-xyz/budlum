@@ -738,79 +738,48 @@ ml_dsa_set!(
     MLDSA87Signature
 );
 
-/// SLH-DSA for one parameter set.
-macro_rules! slh_dsa_set {
-    ($module:ident, $param:ty, $n:expr, $scheme:expr) => {
-        mod $module {
-            use super::PqError;
-            use slh_dsa::{Signature, SigningKey, VerifyingKey};
+/// SLH-DSA-SHAKE-256s, from the crate that compiles it.
+mod slh_shake_256s {
+    use super::{PqError, SchemeId};
+    use budlum_slh::SlhError;
 
-            /// This constant is exposed for the parent module in this file, which
-            /// answers each scheme's seed length.
-            ///
-            /// `sk_seed || sk_prf || pk_seed`.
-            pub const SEED_LEN: usize = 3 * $n;
+    /// `sk_seed || sk_prf || pk_seed`.
+    pub(super) use budlum_slh::SEED_LEN;
 
-            fn key_from_seed(seed: &[u8]) -> Result<SigningKey<$param>, PqError> {
-                if seed.len() != SEED_LEN {
-                    return Err(PqError::SeedLength {
-                        scheme: $scheme,
-                        expected: SEED_LEN,
-                        got: seed.len(),
-                    });
-                }
-                let (sk_seed, rest) = seed.split_at($n);
-                let (sk_prf, pk_seed) = rest.split_at($n);
-                Ok(SigningKey::<$param>::slh_keygen_internal(
-                    sk_seed, sk_prf, pk_seed,
-                ))
-            }
-
-            pub(super) fn public_key(seed: &[u8]) -> Result<Vec<u8>, PqError> {
-                let sk = key_from_seed(seed)?;
-                let vk: &VerifyingKey<$param> = sk.as_ref();
-                Ok(vk.to_vec())
-            }
-
-            pub(super) fn sign(
-                seed: &[u8],
-                message: &[u8],
-                ctx: &[u8],
-                rnd: Option<&[u8]>,
-            ) -> Result<Vec<u8>, PqError> {
-                if rnd.is_some_and(|r| r.len() != $n) {
-                    return Err(PqError::Signing);
-                }
-                let sk = key_from_seed(seed)?;
-                let sig = sk
-                    .try_sign_with_context(message, ctx, rnd)
-                    .map_err(|_| PqError::Signing)?;
-                Ok(sig.to_vec())
-            }
-
-            pub(super) fn verify(
-                public_key: &[u8],
-                message: &[u8],
-                ctx: &[u8],
-                signature: &[u8],
-            ) -> Result<bool, PqError> {
-                let vk = VerifyingKey::<$param>::try_from(public_key)
-                    .map_err(|_| PqError::MalformedPublicKey)?;
-                let Ok(sig) = Signature::<$param>::try_from(signature) else {
-                    return Ok(false);
-                };
-                Ok(vk.try_verify_with_context(message, ctx, &sig).is_ok())
-            }
+    fn refused(error: SlhError, seed: &[u8]) -> PqError {
+        match error {
+            SlhError::SeedLength => PqError::SeedLength {
+                scheme: SchemeId::SLH_DSA_SHAKE_256S,
+                expected: SEED_LEN,
+                got: seed.len(),
+            },
+            SlhError::MalformedPublicKey => PqError::MalformedPublicKey,
+            SlhError::Signing => PqError::Signing,
         }
-    };
-}
+    }
 
-slh_dsa_set!(
-    slh_shake_256s,
-    slh_dsa::Shake256s,
-    32,
-    super::SchemeId::SLH_DSA_SHAKE_256S
-);
+    pub(super) fn public_key(seed: &[u8]) -> Result<Vec<u8>, PqError> {
+        budlum_slh::public_key(seed).map_err(|e| refused(e, seed))
+    }
+
+    pub(super) fn sign(
+        seed: &[u8],
+        message: &[u8],
+        ctx: &[u8],
+        rnd: Option<&[u8]>,
+    ) -> Result<Vec<u8>, PqError> {
+        budlum_slh::sign(seed, message, ctx, rnd).map_err(|e| refused(e, seed))
+    }
+
+    pub(super) fn verify(
+        public_key: &[u8],
+        message: &[u8],
+        ctx: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, PqError> {
+        budlum_slh::verify(public_key, message, ctx, signature).map_err(|e| refused(e, &[]))
+    }
+}
 
 #[cfg(test)]
 mod tests {

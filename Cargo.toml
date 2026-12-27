@@ -138,7 +138,7 @@ ml-dsa = { version = "=0.1.2", features = ["alloc", "rand_core", "zeroize"] }
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["std", "mldsa87"] }
 # SLH-DSA (FIPS 205): recovery key, Root Seal, cold committee. One library, so
 # the ACVP vectors in `tests/vectors/pq` are mandatory.
-slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
+budlum-slh = { path = "crates/budlum-slh" }
 # Secret seeds are wiped on drop. 1.9 is the floor libcrux-ml-dsa asks for
 # (through tls_codec), so one pin serves the PQ core and the HPKE module.
 zeroize = { version = "=1.9.2", features = ["alloc"] }
@@ -215,6 +215,7 @@ prost-build = "0.14.3"
 # The client a page and a phone run, tested against this node's answers.
 bud-client = { path = "crates/bud-client" }
 bud-core = { path = "crates/bud-core", features = ["testing"] }
+slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 bud-party = { path = "crates/bud-party", features = ["testing"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tempfile = "3.10"
@@ -531,6 +532,8 @@ opt-level = 3
 [profile.dev.package.budlum-budl]
 opt-level = 3
 [profile.dev.package.bud-core]
+opt-level = 3
+[profile.dev.package.budlum-slh]
 opt-level = 3
 # Upstream rust-libp2p 0.54 uses `debug_assert!(false, ...)` on asynchronous
 # connection/substream teardown races (`libp2p-kad` handler.rs:860 / bootstrap.rs:90,

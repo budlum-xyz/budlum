@@ -1,0 +1,28 @@
+[package]
+name = "budlum-slh"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "SLH-DSA-SHAKE-256s for the node, compiled once and optimised in every profile"
+
+[dependencies]
+slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_import_braces = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+
+[profile.test]
+opt-level = 3

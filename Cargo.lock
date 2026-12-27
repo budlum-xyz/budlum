@@ -661,6 +661,7 @@ dependencies = [
  "bud-vm",
  "budlum-budl",
  "budlum-note-packing",
+ "budlum-slh",
  "budlum-types",
  "budlum-uel-abi",
  "chacha20poly1305",
@@ -726,6 +727,13 @@ dependencies = [
 [[package]]
 name = "budlum-note-packing"
 version = "0.1.0"
+
+[[package]]
+name = "budlum-slh"
+version = "0.1.0"
+dependencies = [
+ "slh-dsa",
+]
 
 [[package]]
 name = "budlum-types"

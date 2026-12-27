@@ -145,9 +145,9 @@ jobs:
       - name: Install Rust (nightly, which cargo-fuzz requires)
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-10-09
       - name: Override the rust-toolchain.toml pin (nightly is required)
-        run: rustup override set nightly
+        run: rustup override set nightly-2026-10-09
       # Install protoc from the runner's package index rather than
       # arduino/setup-protoc. That action resolves the release through an
       # unauthenticated GitHub API call and the nightly matrix runs eight jobs
@@ -177,7 +177,9 @@ jobs:
         # cargo-fuzz runs from the repository root (see the fuzz-quick note in ci.yml).
         run: |
           set -euo pipefail
-          cargo fuzz run "${{ matrix.target }}" -- \
+          # One codegen unit, cargo-fuzz's default, needs more memory for the
+          # node's crate than the runner has: the runner was shut down.
+          cargo +nightly-2026-10-09 fuzz run --codegen-units 16 "${{ matrix.target }}" -- \
             -max_total_time=14400 \
             -timeout=25 \
             -print_final_stats=1

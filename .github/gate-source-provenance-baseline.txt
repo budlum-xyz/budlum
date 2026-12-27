@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: 5089444af3ab94794127115e9a45fc1190a3a5b10cb806ea0bc5a70af59bff9a
+digest: 02e45ef1b4cc30f9de8472409a7d8d9f2d9128c9b6370a9600edadbc5fa19c10
 files: 190
 Cargo.lock	2c1e2b56880550632a91e9d793aa7b7d9265311b12a7146159ff68c434ce7bee
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -92,7 +92,7 @@ src/gates/indexing_is_not_new.rs	4af58f3c910e828c653bbc119d334630bd4966daac4f294
 src/gates/kani.rs	be30de801bb0f4809a948490f1af7a70e2ef837033f377a630699091b6cd0da6
 src/gates/launch_matrix_tests_exist.rs	e070ce9497efcfa73a7a6c6080e961b5c7166b106e971e21e359fc1e1d1b6fbf
 src/gates/license_consistency.rs	76923c1a0f580b583039da581c2fd79e2ba03f86fe0b0b77238bea85ff8148db
-src/gates/lock_failures.rs	03189ab0f462106dafb567d66346fe351b32152413bc4f6ac595b8186c9376c6
+src/gates/lock_failures.rs	dcfc747e0a5ca903fc672e0cd8b40f10ce0a115a02906b550ad2df2d9429350c
 src/gates/logup_multipliers.rs	9e0024599d1478a641e6ce45f21965b7350f8978440c4a5e0e9f110714d4df38
 src/gates/md_referenced_paths_exist.rs	f00e2517ba2fa0e4c29ead14a2f54729688924c42347a9614711786985bb6154
 src/gates/mempool_mev_free.rs	167874b593804a0654fa7baae639d95ff97d4ab0509828543fcc3aae4a516cfd

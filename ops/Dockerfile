@@ -55,6 +55,7 @@ COPY crates/bud-party/ ./crates/bud-party/
 # Optional feature-gated research crate (`budl-research`); path dependencies
 # must exist in the build context even when their feature is off.
 COPY crates/budl/ ./crates/budl/
+COPY crates/budlum-slh/ ./crates/budlum-slh/
 # The BIP-39 wordlist is compiled straight into the wallet crate
 # (`mod bip39_wordlist` in `crates/wallet-core/src/lib.rs`), so a context
 # without the crate cannot build the node's wallet feature at all: the
