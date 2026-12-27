@@ -3,7 +3,7 @@
 use crate::consensus::pos::SlashingEvidence;
 use crate::core::account_map::AccountMap;
 use crate::core::address::Address;
-use crate::core::chunk_map::ChunkMap;
+use crate::core::rooted_map::RootedMap;
 use crate::core::shared::Shared;
 
 #[cfg(test)]
@@ -737,14 +737,14 @@ pub struct AccountState {
     /// `external_bond_escrow` on purpose: slashing reads only the bond
     /// escrow, so a pool deposit is unslashable at the type level, and a
     /// bond door bug can never pay out of deposits (or the reverse).
-    pub pool_deposit_escrow: Shared<ChunkMap<Address, u64>>,
+    pub pool_deposit_escrow: Shared<RootedMap<Address, u64>>,
     /// Row-level deposit records for pools whose rows close one at a time
     /// (identity records, issued credentials, content offers): each entry
     /// remembers who locked how much behind which row, so a refund can only
     /// ever return what that exact row locked, exactly once. Pools whose
     /// rows roll over symmetrically (the note pool) use only the aggregate
     /// ledger above.
-    pub pool_deposit_rows: Shared<ChunkMap<String, (Address, u64)>>,
+    pub pool_deposit_rows: Shared<RootedMap<String, (Address, u64)>>,
     /// Account policies: the keys every policy-signed transaction is held
     /// to, and each device's leaf counter. Rooted (`auth_policy_v1`) and
     /// snapshotted (schema 18).
@@ -6028,6 +6028,20 @@ impl AccountState {
             .fold(0u128, |acc, v| acc + u128::from(*v))
     }
 
+    /// What `owner` has deposited behind shared-pool rows.
+    fn deposited(&self, owner: &Address) -> u64 {
+        self.pool_deposit_escrow.get(owner).copied().unwrap_or(0)
+    }
+
+    /// Write what `owner` has deposited. Nothing leaves no row.
+    fn set_deposited(&mut self, owner: &Address, amount: u64) {
+        if amount == 0 {
+            self.pool_deposit_escrow.remove(owner);
+        } else {
+            self.pool_deposit_escrow.insert(*owner, amount);
+        }
+    }
+
     /// Locks a shared-pool occupancy deposit: the amount LEAVES the owner's
     /// balance and enters [`Self::pool_deposit_escrow`]. The amount always
     /// comes from the single table in `tokenomics::pool_deposit` - a caller
@@ -6051,7 +6065,7 @@ impl AccountState {
         let account = self.get_or_create(owner);
         account.balance = balance - amount;
         self.dirty_accounts.insert(*owner);
-        *self.pool_deposit_escrow.get_or_insert_with(owner, || 0) += amount;
+        self.set_deposited(owner, self.deposited(owner) + amount);
         Ok(())
     }
 
@@ -6064,18 +6078,14 @@ impl AccountState {
     ///
     /// The escrow does not hold `amount` for this owner.
     pub fn release_pool_deposit(&mut self, owner: &Address, amount: u64) -> Result<(), String> {
-        let held = self.pool_deposit_escrow.get(owner).copied().unwrap_or(0);
+        let held = self.deposited(owner);
         if held < amount {
             return Err(format!(
                 "release of {amount} exceeds the {held} deposited for this owner"
             ));
         }
         self.try_add_balance(owner, amount)?;
-        if held == amount {
-            self.pool_deposit_escrow.remove(owner);
-        } else if let Some(v) = self.pool_deposit_escrow.get_mut(owner) {
-            *v = held - amount;
-        }
+        self.set_deposited(owner, held - amount);
         Ok(())
     }
 
@@ -6091,16 +6101,12 @@ impl AccountState {
         if from == to || amount == 0 {
             return 0;
         }
-        let held = self.pool_deposit_escrow.get(from).copied().unwrap_or(0);
+        let held = self.deposited(from);
         if held < amount {
             return 0;
         }
-        if held == amount {
-            self.pool_deposit_escrow.remove(from);
-        } else if let Some(v) = self.pool_deposit_escrow.get_mut(from) {
-            *v = held - amount;
-        }
-        *self.pool_deposit_escrow.get_or_insert_with(to, || 0) += amount;
+        self.set_deposited(from, held - amount);
+        self.set_deposited(to, self.deposited(to) + amount);
         amount
     }
 
@@ -6483,7 +6489,7 @@ impl AccountState {
         // The row goes only once its deposit went: removed first, a refused
         // release would leave the escrow holding money no row names.
         self.release_pool_deposit(&owner, amount)?;
-        self.pool_deposit_rows.remove(key);
+        self.pool_deposit_rows.remove(&key.to_string());
         Ok(amount)
     }
 
@@ -7300,12 +7306,12 @@ impl AccountState {
         tree.insert(
             "pool_deposit_escrow_v1",
             self.pool_deposit_escrow
-                .root_of(|rows| encoded(b"pool_deposit_escrow_v1", bin(bincode::serialize(rows)))),
+                .root_of(|rows| rows.root(b"pool_deposit_escrow_v1")),
         );
         tree.insert(
             "pool_deposit_rows_v1",
             self.pool_deposit_rows
-                .root_of(|rows| encoded(b"pool_deposit_rows_v1", bin(bincode::serialize(rows)))),
+                .root_of(|rows| rows.root(b"pool_deposit_rows_v1")),
         );
         tree.insert("settlement_v1", self.settlement.root());
         tree.insert("ldf_v1", self.settlement.ldf.root());

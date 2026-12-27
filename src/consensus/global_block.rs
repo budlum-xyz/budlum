@@ -57,8 +57,8 @@ pub struct GlobalBlockHeader {
     /// the same empty-gate that keeps `ai_root` honest, and for the same
     /// reason: "no identity state" and "identity state hashing to zeros"
     /// must not share a header. `Some(root)`: [`crate::registry::
-    /// IdentityRegistry::root`], the BTreeMap-ordered fold over DID records,
-    /// credential ids and the revocation set - the exact fold the account
+    /// IdentityRegistry::root`], the commitment to the DID records,
+    /// credential ids and the revocation set - the exact root the account
     /// state root commits under `identity_v1`, re-expressed at the
     /// settlement layer so a verification-only domain can check a credential
     /// against the finalized root without re-executing authority blocks.

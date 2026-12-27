@@ -1,7 +1,7 @@
 use crate::chain::finality::FinalityCert;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
-use crate::core::chunk_map::ChunkMap;
+use crate::core::rooted_map::RootedMap;
 use crate::core::shared::Shared;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -805,11 +805,11 @@ pub struct StateSnapshotV2 {
     /// the digest under the `>= 17` gate, so a pre-17 pinned digest stays
     /// byte-exact.
     #[serde(default)]
-    pub pool_deposit_escrow: Option<Shared<ChunkMap<Address, u64>>>,
+    pub pool_deposit_escrow: Option<Shared<RootedMap<Address, u64>>>,
     /// Row-level deposit records (schema-17 group, same gate as the
     /// aggregate escrow above).
     #[serde(default)]
-    pub pool_deposit_rows: Option<Shared<ChunkMap<String, (Address, u64)>>>,
+    pub pool_deposit_rows: Option<Shared<RootedMap<String, (Address, u64)>>>,
     /// Account policies (schema-18 bump). `#[serde(default)]` so pre-policy
     /// snapshots load; the field enters the digest under the `>= 18` gate,
     /// so a pre-18 pinned digest stays byte-exact.
@@ -3323,9 +3323,9 @@ mod tests {
         s17_none.pool_deposit_rows = None;
         s17_none.snapshot_hash = hex::encode(s17_none.calculate_digest());
 
-        let mut escrow = ChunkMap::default();
+        let mut escrow = RootedMap::default();
         escrow.insert(Address::from([6u8; 32]), 100_000);
-        let mut rows = ChunkMap::default();
+        let mut rows = RootedMap::default();
         rows.insert(
             "identity-record:aa".to_string(),
             (Address::from([6u8; 32]), 100_000u64),

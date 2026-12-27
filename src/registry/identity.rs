@@ -56,11 +56,13 @@
 //! digest. Identity supplies the field commitments that make "which one
 //! field" a checkable question rather than a sentence in a consent dialog.
 
+use crate::bns::smt;
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::core::hash::hash_fields_bytes;
 use crate::domain::ConsensusKind;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// A [`ConsensusKind::Custom`] label that must be written exactly this way
 /// before a PoA-only write is refused: the gate matches on the constant, not
@@ -553,9 +555,14 @@ pub fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
 /// The registry. Pure state: it never touches a clock or a block. Every
 /// method takes `now` and a `domain`, and the refusal rules are here rather
 /// than at the doors, so any future caller inherits them by construction.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The rows are not walked to answer anything: a credential is issued against
+/// the ones of its issuer and the ones that ended, and the root follows each
+/// write in a sparse tree.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(from = "StoredIdentities")]
 pub struct IdentityRegistry {
-    records: BTreeMap<Address, IdentityRecord>,
+    records: ChunkMap<Address, IdentityRecord>,
     /// Credential id = H(root | issuer | `issued_at`): two credentials with
     /// the same fields at different times are different credentials, and
     /// neither can shadow the other's revocation.
@@ -564,16 +571,169 @@ pub struct IdentityRegistry {
     /// write time, not at compile time. The id bytes stay the public handle;
     /// the encoding is this type's business. The same reasoning is the
     /// `Address` newtype's manual `Serialize`.
-    credentials: BTreeMap<String, CredentialCommitment>,
+    credentials: ChunkMap<String, CredentialCommitment>,
+    revoked: ChunkMap<String, ()>,
+    retired: ChunkMap<Address, ()>,
+    /// Accounts on other chains bound to hub addresses.
+    bindings: crate::registry::account_binding::AccountBindings,
+    /// What the rows above say, kept as they are written and made again from
+    /// them when the registry is read back.
+    index: IdentityIndex,
+}
+
+/// The rows of [`IdentityRegistry`] by what is asked of them.
+#[derive(Debug, Clone, Default)]
+struct IdentityIndex {
+    /// The credentials in the pool by the epoch they expire at.
+    by_expiry: ChunkMap<(u64, String), ()>,
+    /// The credentials in the pool by their issuer.
+    by_issuer: ChunkMap<(Address, String), ()>,
+    /// The credentials in the pool that are revoked.
+    revoked: ChunkMap<String, ()>,
+    /// One leaf per record, credential, revocation and retired subject.
+    tree: smt::Tree,
+}
+
+/// The stored form of the registry.
+#[derive(Deserialize)]
+struct StoredIdentities {
+    records: ChunkMap<Address, IdentityRecord>,
+    credentials: ChunkMap<String, CredentialCommitment>,
     revoked: BTreeSet<String>,
     #[serde(default)]
     retired: BTreeSet<Address>,
-    /// Accounts on other chains bound to hub addresses.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::registry::account_binding::AccountBindings::is_empty"
-    )]
+    #[serde(default)]
     bindings: crate::registry::account_binding::AccountBindings,
+}
+
+impl From<StoredIdentities> for IdentityRegistry {
+    fn from(stored: StoredIdentities) -> Self {
+        let mut registry = Self {
+            bindings: stored.bindings,
+            ..Self::default()
+        };
+        for (subject, record) in stored.records.iter() {
+            registry.put_record(*subject, record.clone());
+        }
+        for (id, credential) in stored.credentials.iter() {
+            registry.put_credential(id.clone(), credential.clone());
+        }
+        for id in stored.revoked {
+            registry.mark_revoked(id);
+        }
+        for subject in stored.retired {
+            registry.retire(subject);
+        }
+        registry
+    }
+}
+
+impl Serialize for IdentityRegistry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let bound = !self.bindings.is_empty();
+        let fields = 4 + usize::from(bound);
+        let mut stored = serializer.serialize_struct("IdentityRegistry", fields)?;
+        stored.serialize_field("records", &self.records)?;
+        stored.serialize_field("credentials", &self.credentials)?;
+        stored.serialize_field("revoked", &self.revoked.keys().collect::<Vec<_>>())?;
+        stored.serialize_field("retired", &self.retired.keys().collect::<Vec<_>>())?;
+        if bound {
+            stored.serialize_field("bindings", &self.bindings)?;
+        } else {
+            stored.skip_field("bindings")?;
+        }
+        stored.end()
+    }
+}
+
+impl PartialEq for IdentityRegistry {
+    fn eq(&self, other: &Self) -> bool {
+        self.records == other.records
+            && self.credentials == other.credentials
+            && self.revoked == other.revoked
+            && self.retired == other.retired
+            && self.bindings == other.bindings
+    }
+}
+
+impl Eq for IdentityRegistry {}
+
+/// The place of a row in the tree of rows.
+fn row_place(kind: &[u8], key: &[u8]) -> [u8; 32] {
+    hash_fields_bytes(&[b"bud-identity-row", kind, key])
+}
+
+/// What the tree holds for a row that says no more than its key.
+fn bare_row() -> [u8; 32] {
+    hash_fields_bytes(&[b"bud-identity-bare-row"])
+}
+
+/// Every field of a record that decides anything.
+fn record_row(record: &IdentityRecord) -> [u8; 32] {
+    let mut methods = hash_fields_bytes(&[
+        b"bud-identity-methods",
+        &(record.methods.len() as u64).to_le_bytes(),
+    ]);
+    for method in &record.methods {
+        let kind_tag: u8 = match method.kind {
+            MethodKind::AccountPolicy => 1,
+        };
+        let present: u8 = u8::from(method.revoked_at.is_some());
+        let revoked = method.revoked_at.unwrap_or(u64::MAX).to_le_bytes();
+        methods = hash_fields_bytes(&[&methods, &[kind_tag, present], &method.key_id, &revoked]);
+    }
+    let credential_root = match record.credential_root {
+        Some(r) => hash_fields_bytes(&[b"some-root", &r]),
+        None => hash_fields_bytes(&[b"none-root"]),
+    };
+    let mut guardians = hash_fields_bytes(&[
+        b"bud-identity-guardians",
+        (record.recovery_threshold as u64).to_le_bytes().as_slice(),
+        &(record.guardians.len() as u64).to_le_bytes(),
+    ]);
+    for guardian in &record.guardians {
+        guardians = hash_fields_bytes(&[&guardians, guardian.as_bytes()]);
+    }
+    // The live root set decides `is_credential_valid` just as the latest-only
+    // root above does, so it is folded in too: a node that serves a record
+    // with a root silently dropped would otherwise keep a state root that
+    // still verifies (`BTreeSet` order).
+    let mut roots_input = Vec::with_capacity(record.credential_roots.len() * 32);
+    for root in &record.credential_roots {
+        roots_input.extend_from_slice(root);
+    }
+    let credential_roots = hash_fields_bytes(&[
+        b"bud-identity-credential-roots",
+        &(record.credential_roots.len() as u64).to_le_bytes(),
+        roots_input.as_slice(),
+    ]);
+    hash_fields_bytes(&[
+        b"bud-identity-record",
+        record.subject.as_bytes(),
+        &methods,
+        &credential_root,
+        &credential_roots,
+        &guardians,
+        &record.issued_credentials.to_le_bytes(),
+        &record.recovery_nonce.to_le_bytes(),
+    ])
+}
+
+/// Every field of a credential the validity check decides on. The id folds
+/// root, issuer and `issued_at` only, yet validity reads the subject, the
+/// schema and the expiry: the root and the decision must not disagree.
+fn credential_row(credential: &CredentialCommitment) -> [u8; 32] {
+    hash_fields_bytes(&[
+        b"bud-identity-credential",
+        credential.issuer.as_bytes(),
+        credential.subject.as_bytes(),
+        credential.schema.as_bytes(),
+        &credential.root(),
+        &credential.issued_at.to_le_bytes(),
+        &[u8::from(credential.expires_at.is_some())],
+        &credential.expires_at.unwrap_or(u64::MAX).to_le_bytes(),
+    ])
 }
 
 /// Enforces the domain boundary shared by registry operations and the
@@ -593,6 +753,65 @@ impl IdentityRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn put_record(&mut self, subject: Address, record: IdentityRecord) {
+        let place = row_place(b"record", subject.as_bytes());
+        self.index.tree.insert(place, record_row(&record));
+        self.records.insert(subject, record);
+    }
+
+    /// Close a record for good: its subject never registers again.
+    fn retire(&mut self, subject: Address) {
+        self.records.remove(&subject);
+        let tree = &mut self.index.tree;
+        tree.remove(&row_place(b"record", subject.as_bytes()));
+        tree.insert(row_place(b"retired", subject.as_bytes()), bare_row());
+        self.retired.insert(subject, ());
+    }
+
+    fn put_credential(&mut self, id: String, credential: CredentialCommitment) {
+        let index = &mut self.index;
+        let place = row_place(b"credential", id.as_bytes());
+        index.tree.insert(place, credential_row(&credential));
+        if let Some(expiry) = credential.expires_at {
+            index.by_expiry.insert((expiry, id.clone()), ());
+        }
+        index.by_issuer.insert((credential.issuer, id.clone()), ());
+        if self.revoked.contains_key(&id) {
+            index.revoked.insert(id.clone(), ());
+        }
+        self.credentials.insert(id, credential);
+    }
+
+    fn drop_credential(&mut self, id: &str) {
+        let Some(credential) = self.credentials.remove(id) else {
+            return;
+        };
+        let index = &mut self.index;
+        index.tree.remove(&row_place(b"credential", id.as_bytes()));
+        if let Some(expiry) = credential.expires_at {
+            index.by_expiry.remove(&(expiry, id.to_string()));
+        }
+        index.by_issuer.remove(&(credential.issuer, id.to_string()));
+        index.revoked.remove(id);
+    }
+
+    fn mark_revoked(&mut self, id: String) {
+        let place = row_place(b"revoked", id.as_bytes());
+        self.index.tree.insert(place, bare_row());
+        if self.credentials.contains_key(&id) {
+            self.index.revoked.insert(id.clone(), ());
+        }
+        self.revoked.insert(id, ());
+    }
+
+    /// The credentials in the pool past their expiry at `now`.
+    fn expired(&self, now: u64) -> impl Iterator<Item = &String> {
+        let rows = self.index.by_expiry.iter_from(&(0, String::new()));
+        rows.map(|(row, ())| row)
+            .take_while(move |(expiry, _)| *expiry <= now)
+            .map(|(_, id)| id)
     }
 
     #[must_use]
@@ -656,13 +875,8 @@ impl IdentityRegistry {
     /// caller closes their deposit rows.
     #[must_use]
     pub fn prunable_credential_ids(&self, now: u64) -> Vec<String> {
-        self.credentials
-            .iter()
-            .filter(|(cid, cred)| {
-                self.revoked.contains(cid.as_str()) || cred.expires_at.is_some_and(|exp| exp <= now)
-            })
-            .map(|(cid, _)| cid.clone())
-            .collect()
+        let ended: BTreeSet<&String> = self.index.revoked.keys().chain(self.expired(now)).collect();
+        ended.into_iter().cloned().collect()
     }
 
     #[must_use]
@@ -678,7 +892,7 @@ impl IdentityRegistry {
 
     #[must_use]
     pub fn is_revoked(&self, id: &[u8; 32]) -> bool {
-        self.revoked.contains(hex32(id).as_str())
+        self.revoked.contains_key(hex32(id).as_str())
     }
 
     /// The accounts bound to hub addresses.
@@ -734,7 +948,7 @@ impl IdentityRegistry {
             )));
         }
         let subject = record.subject;
-        if self.records.contains_key(&subject) || self.retired.contains(&subject) {
+        if self.records.contains_key(&subject) || self.retired.contains_key(&subject) {
             return Err(IdentityError::AlreadyExists {
                 did: did_of(&subject),
             });
@@ -747,7 +961,9 @@ impl IdentityRegistry {
             let named: BTreeSet<&Address> = self
                 .credentials
                 .iter()
-                .filter(|(cid, cred)| !self.revoked.contains(cid.as_str()) && cred.is_live_at(now))
+                .filter(|(cid, cred)| {
+                    !self.revoked.contains_key(cid.as_str()) && cred.is_live_at(now)
+                })
                 .flat_map(|(_, cred)| [&cred.subject, &cred.issuer])
                 .collect();
             self.records
@@ -768,10 +984,9 @@ impl IdentityRegistry {
             )));
         }
         for dead in reclaimable {
-            self.records.remove(&dead);
-            self.retired.insert(dead);
+            self.retire(dead);
         }
-        self.records.insert(subject, record);
+        self.put_record(subject, record);
         Ok(())
     }
 
@@ -796,6 +1011,7 @@ impl IdentityRegistry {
         let id = credential_id(&credential);
         let id_hex = hex32(&id);
         let root = credential.root();
+        let ended = self.prunable_credential_ids(now);
         {
             if !self.records.contains_key(&subject) {
                 return Err(IdentityError::UnknownSubject {
@@ -813,34 +1029,25 @@ impl IdentityRegistry {
                 });
             }
             if self.credentials.contains_key(id_hex.as_str())
-                || self.revoked.contains(id_hex.as_str())
+                || self.revoked.contains_key(id_hex.as_str())
             {
                 return Err(IdentityError::AlreadyIssued {
                     did: did_of(&subject),
                 });
             }
+            // What ended gives its place back below.
             const MAX_IDENTITY_CREDENTIALS: usize = 262_144;
             const MAX_CREDENTIALS_PER_SUBJECT: usize = 256;
-            let live_credentials = self
-                .credentials
-                .iter()
-                .filter(|(cid, cred)| {
-                    !self.revoked.contains(*cid) && !cred.expires_at.is_some_and(|exp| exp <= now)
-                })
-                .count();
+            let live_credentials = self.credentials.len() - ended.len();
             if live_credentials >= MAX_IDENTITY_CREDENTIALS {
                 return Err(IdentityError::BadApproval(format!(
                     "identity registry reached {MAX_IDENTITY_CREDENTIALS} credentials"
                 )));
             }
-            let issuer_live = self
-                .credentials
-                .iter()
-                .filter(|(cid, cred)| {
-                    cred.issuer == issuer
-                        && !self.revoked.contains(*cid)
-                        && !cred.expires_at.is_some_and(|exp| exp <= now)
-                })
+            let of_issuer = self.index.by_issuer.iter_from(&(issuer, String::new()));
+            let issuer_live = of_issuer
+                .take_while(|((by, _), ())| *by == issuer)
+                .filter(|((_, id), ())| ended.binary_search(id).is_err())
                 .count();
             if issuer_live >= MAX_CREDENTIALS_PER_SUBJECT {
                 return Err(IdentityError::BadApproval(format!(
@@ -865,31 +1072,31 @@ impl IdentityRegistry {
                 }
             }
         }
-        let revoked = &self.revoked;
-        self.credentials.retain(|cid, cred| {
-            !revoked.contains(cid) && !cred.expires_at.is_some_and(|exp| exp <= now)
-        });
-        self.credentials.insert(id_hex, credential);
-        if let Some(record) = self.records.get_mut(&subject) {
+        for id in &ended {
+            self.drop_credential(id);
+        }
+        self.put_credential(id_hex, credential);
+        if let Some(mut record) = self.records.get(&subject).cloned() {
             record.issued_credentials = record.issued_credentials.saturating_add(1);
             record.credential_root = Some(root);
             // The root joins the record's live set
             // instead of replacing it - issuing a second credential no
             // longer silently invalidates the first.
             record.credential_roots.insert(root);
+            self.put_record(subject, record);
         }
         Ok(())
     }
 
     fn revoke(&mut self, credential: CredentialCommitment, _now: u64) -> Result<(), IdentityError> {
         let id = hex32(&credential_id(&credential));
-        if self.revoked.contains(&id) {
+        if self.revoked.contains_key(&id) {
             return Err(IdentityError::AlreadyRevoked);
         }
         if !self.credentials.contains_key(&id) {
             return Err(IdentityError::UnknownCredential);
         }
-        let _ = self.revoked.insert(id);
+        self.mark_revoked(id);
         Ok(())
     }
 
@@ -918,9 +1125,10 @@ impl IdentityRegistry {
             ));
         }
         let did = did_of(&subject);
-        let record = self
+        let mut record = self
             .records
-            .get_mut(&subject)
+            .get(&subject)
+            .cloned()
             .ok_or_else(|| IdentityError::UnknownSubject { did: did.clone() })?;
         if record.guardians.is_empty() {
             return Err(IdentityError::NoGuardians { did });
@@ -963,6 +1171,7 @@ impl IdentityRegistry {
         // The applied quorum is spent: the next recovery digest signs over
         // the incremented nonce, so these approvals can never run again.
         record.recovery_nonce = next_recovery_nonce;
+        self.put_record(subject, record);
         Ok(())
     }
 
@@ -994,119 +1203,40 @@ impl IdentityRegistry {
             .all(|(subject, record)| record.subject == *subject)
     }
 
-    /// The deterministic root of the whole registry: every record (subject,
-    /// methods with their revocation epochs, current credential root), every
-    /// registered credential id, every revocation. `BTreeMap`/`BTreeSet`
-    /// iteration order is part of the format, so two honest nodes with equal
-    /// state compute equal roots without coordinating anything.
+    /// The deterministic root of the whole registry: a sparse tree with a leaf
+    /// for every record (subject, methods with their revocation epochs,
+    /// credential roots), every credential in the pool, every revocation and
+    /// every retired subject, beside their counts. The tree depends on the rows
+    /// alone, so two honest nodes with equal state compute equal roots without
+    /// coordinating anything.
     ///
     /// The revocation set is inside on purpose: it is the `note_registry`
     /// lesson stated at the root level - a peer that drops revocations from
     /// what it serves would otherwise keep a state root that verifies.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
-        let mut acc = hash_fields_bytes(&[
-            b"bud-identity-root-v3",
+        let none = 0u64.to_le_bytes();
+        // A registry without a row keeps the root it had as one long fold,
+        // the one the genesis states carry.
+        if self.is_empty() {
+            let records = hash_fields_bytes(&[b"bud-identity-root-v3", &none]);
+            let credentials = hash_fields_bytes(&[&records, b"cred-count", &none]);
+            return hash_fields_bytes(&[&credentials, b"revoked-count", &none]);
+        }
+        let bindings = if self.bindings.is_empty() {
+            Vec::new()
+        } else {
+            self.bindings.root().to_vec()
+        };
+        hash_fields_bytes(&[
+            b"bud-identity-root-v4",
             &(self.records.len() as u64).to_le_bytes(),
-        ]);
-        for (subject, record) in &self.records {
-            let mut methods = hash_fields_bytes(&[
-                b"bud-identity-methods",
-                &(record.methods.len() as u64).to_le_bytes(),
-            ]);
-            for method in &record.methods {
-                let kind_tag: u8 = match method.kind {
-                    MethodKind::AccountPolicy => 1,
-                };
-                let present: u8 = u8::from(method.revoked_at.is_some());
-                let revoked = method.revoked_at.unwrap_or(u64::MAX).to_le_bytes();
-                methods =
-                    hash_fields_bytes(&[&methods, &[kind_tag, present], &method.key_id, &revoked]);
-            }
-            let credential_root = match record.credential_root {
-                Some(r) => hash_fields_bytes(&[b"some-root", &r]),
-                None => hash_fields_bytes(&[b"none-root"]),
-            };
-            let mut guardians = hash_fields_bytes(&[
-                b"bud-identity-guardians",
-                (record.recovery_threshold as u64).to_le_bytes().as_slice(),
-                &(record.guardians.len() as u64).to_le_bytes(),
-            ]);
-            for guardian in &record.guardians {
-                guardians = hash_fields_bytes(&[&guardians, guardian.as_bytes()]);
-            }
-            // The live root set decides `is_credential_valid` just as the
-            // latest-only root above does, so it is folded in too: a node that
-            // serves a record with a root silently dropped would otherwise
-            // keep a state root that still verifies (`BTreeSet` order).
-            let mut roots_input = Vec::with_capacity(record.credential_roots.len() * 32);
-            for root in &record.credential_roots {
-                roots_input.extend_from_slice(root);
-            }
-            let credential_roots = hash_fields_bytes(&[
-                b"bud-identity-credential-roots",
-                &(record.credential_roots.len() as u64).to_le_bytes(),
-                roots_input.as_slice(),
-            ]);
-            acc = hash_fields_bytes(&[
-                &acc,
-                subject.as_bytes(),
-                &methods,
-                &credential_root,
-                &credential_roots,
-                &guardians,
-                &record.issued_credentials.to_le_bytes(),
-                &record.recovery_nonce.to_le_bytes(),
-            ]);
-        }
-        acc = hash_fields_bytes(&[
-            &acc,
-            b"cred-count",
             &(self.credentials.len() as u64).to_le_bytes(),
-        ]);
-        // The id folds root, issuer and issued_at only,
-        // yet validity reads the subject, the schema and the expiry. The
-        // fold below commits every field the validity check decides on, so
-        // the root and the decision can no longer disagree.
-        for (id, credential) in &self.credentials {
-            acc = hash_fields_bytes(&[&acc, b"cred", id.as_bytes()]);
-            acc = hash_fields_bytes(&[&acc, b"cred-issuer", credential.issuer.as_bytes()]);
-            acc = hash_fields_bytes(&[&acc, b"cred-subject", credential.subject.as_bytes()]);
-            acc = hash_fields_bytes(&[&acc, b"cred-schema", credential.schema.as_bytes()]);
-            acc = hash_fields_bytes(&[&acc, b"cred-root", &credential.root()]);
-            acc =
-                hash_fields_bytes(&[&acc, b"cred-issued-at", &credential.issued_at.to_le_bytes()]);
-            match credential.expires_at {
-                Some(expiry) => {
-                    acc = hash_fields_bytes(&[&acc, b"cred-expiry", &expiry.to_le_bytes()]);
-                }
-                None => {
-                    acc = hash_fields_bytes(&[&acc, b"cred-no-expiry"]);
-                }
-            }
-        }
-        acc = hash_fields_bytes(&[
-            &acc,
-            b"revoked-count",
             &(self.revoked.len() as u64).to_le_bytes(),
-        ]);
-        for id in &self.revoked {
-            acc = hash_fields_bytes(&[&acc, b"revoked", id.as_bytes()]);
-        }
-        if !self.retired.is_empty() {
-            acc = hash_fields_bytes(&[
-                &acc,
-                b"retired-count",
-                &(self.retired.len() as u64).to_le_bytes(),
-            ]);
-            for subject in &self.retired {
-                acc = hash_fields_bytes(&[&acc, b"retired", subject.as_bytes()]);
-            }
-        }
-        if !self.bindings.is_empty() {
-            acc = hash_fields_bytes(&[&acc, b"account-bindings", &self.bindings.root()]);
-        }
-        acc
+            &(self.retired.len() as u64).to_le_bytes(),
+            &self.index.tree.root(),
+            &bindings,
+        ])
     }
 
     /// The honest validity question, spelled out in parts so a caller can
@@ -1962,26 +2092,21 @@ mod tests {
                 100,
             )
             .unwrap();
+        let add_root = |registry: &mut IdentityRegistry, root: [u8; 32]| {
+            let mut record = registry.record(&subject).unwrap().clone();
+            record.credential_roots.insert(root);
+            registry.put_record(subject, record);
+        };
         let before = registry.root();
 
-        registry
-            .records
-            .get_mut(&subject)
-            .unwrap()
-            .credential_roots
-            .insert([0x5au8; 32]);
+        add_root(&mut registry, [0x5au8; 32]);
         let after_one = registry.root();
         assert_ne!(
             before, after_one,
             "a root that decides validity must move the state root"
         );
 
-        registry
-            .records
-            .get_mut(&subject)
-            .unwrap()
-            .credential_roots
-            .insert([0x5bu8; 32]);
+        add_root(&mut registry, [0x5bu8; 32]);
         assert_ne!(
             after_one,
             registry.root(),
@@ -3890,12 +4015,144 @@ mod tests {
         .is_err());
     }
 
+    /// Registrations, issues, revocations and recoveries at a moving epoch,
+    /// held against plain maps that are walked for every answer. What the
+    /// indexes say is what the walk says, a refusal writes nothing, and a
+    /// registry read back from its file has the same root.
+    #[test]
+    fn a_random_history_keeps_the_indexes_and_the_root_of_the_rows() {
+        type Plain = std::collections::BTreeMap<String, CredentialCommitment>;
+        let mut seed = 0x5EED_0BAD_1234_0001_u64;
+        let mut next = move |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(9);
+            (seed >> 33) % below
+        };
+        let mut reg = IdentityRegistry::new();
+        let (mut pool, mut revoked) = (Plain::new(), BTreeSet::<String>::new());
+        let mut seen: Vec<CredentialCommitment> = Vec::new();
+        let (mut issued, mut again, mut pruned) = (0, 0, 0);
+        for step in 0..2_500_u64 {
+            let now = 10 + step / 25;
+            let who = |n: u64| addr(n as u8 + 1);
+            let before = (reg.clone(), reg.root());
+            let gone = |id: &String, c: &CredentialCommitment, revoked: &BTreeSet<String>| {
+                revoked.contains(id) || c.expires_at.is_some_and(|exp| exp <= now)
+            };
+            let done = match next(10) {
+                0 => {
+                    let subject = who(next(6));
+                    let method = VerificationMethod::new([7; 32], MethodKind::AccountPolicy);
+                    let guardians = vec![addr(90), addr(91)];
+                    let record = IdentityRecord::new(subject, vec![method], guardians, 1).unwrap();
+                    let known = reg.record(&subject).is_some();
+                    let op = IdentityOp::Register { record };
+                    let done = reg.apply(&ConsensusKind::PoA, op, now);
+                    assert_eq!(done.is_err(), known);
+                    done
+                }
+                1..=6 => {
+                    let credential = if next(5) == 0 && !seen.is_empty() {
+                        seen[next(seen.len() as u64) as usize].clone()
+                    } else {
+                        CredentialCommitment {
+                            issuer: who(next(7)),
+                            subject: who(next(7)),
+                            schema: "degree".into(),
+                            fields: vec![FieldCommitment {
+                                name: "f".into(),
+                                commitment: [next(4) as u8 + 1; 32],
+                            }],
+                            issued_at: now - next(3),
+                            expires_at: (next(3) > 0).then(|| now + next(12)),
+                        }
+                    };
+                    let id = hex32(&credential_id(&credential));
+                    let known = |who: &Address| reg.record(who).is_some();
+                    let full = reg
+                        .record(&credential.subject)
+                        .is_some_and(|r| r.issued_credentials >= 256);
+                    let due = known(&credential.subject)
+                        && (known(&credential.issuer))
+                        && credential
+                            .expires_at
+                            .is_none_or(|exp| exp > credential.issued_at)
+                        && !pool.contains_key(&id)
+                        && !revoked.contains(&id)
+                        && !full;
+                    let ended: Vec<String> = pool
+                        .iter()
+                        .filter(|(id, c)| gone(id, c, &revoked))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    assert_eq!(reg.prunable_credential_ids(now), ended);
+                    let op = IdentityOp::Issue {
+                        credential: credential.clone(),
+                    };
+                    let done = reg.apply(&ConsensusKind::PoA, op, now);
+                    assert_eq!(done.is_ok(), due, "{done:?}");
+                    if due {
+                        for id in &ended {
+                            pool.remove(id);
+                        }
+                        pruned += ended.len();
+                        issued += 1;
+                        pool.insert(id, credential.clone());
+                        seen.push(credential);
+                    }
+                    done
+                }
+                7 | 8 if !seen.is_empty() => {
+                    let credential = seen[next(seen.len() as u64) as usize].clone();
+                    let id = hex32(&credential_id(&credential));
+                    let due = pool.contains_key(&id) && !revoked.contains(&id);
+                    let op = IdentityOp::Revoke { credential };
+                    let done = reg.apply(&ConsensusKind::PoA, op, now);
+                    assert_eq!(done.is_ok(), due);
+                    if due {
+                        revoked.insert(id);
+                    } else {
+                        again += 1;
+                    }
+                    done
+                }
+                _ => reg.guardian_recovery(who(next(6)), [next(200) as u8; 32], &[addr(90)], now),
+            };
+            if done.is_err() {
+                assert_eq!((&reg, reg.root()), (&before.0, before.1));
+            } else {
+                assert_ne!(reg.root(), before.1);
+            }
+            assert!(reg.credentials.iter().eq(pool.iter()));
+            assert!(reg.revoked.keys().eq(revoked.iter()));
+            if step % 50 == 0 {
+                let json = serde_json::to_string(&reg).unwrap();
+                let back: IdentityRegistry = serde_json::from_str(&json).unwrap();
+                assert_eq!((&back, back.root()), (&reg, reg.root()));
+                let index = |r: &IdentityRegistry| {
+                    let IdentityIndex {
+                        by_expiry,
+                        by_issuer,
+                        revoked,
+                        tree,
+                    } = r.index.clone();
+                    (by_expiry, by_issuer, revoked, tree.len())
+                };
+                assert_eq!(index(&back), index(&reg));
+                assert_eq!(serde_json::to_string(&back).unwrap(), json);
+            }
+        }
+        assert!(
+            issued > 300 && again > 50 && pruned > 100,
+            "{issued} {again} {pruned}"
+        );
+    }
+
     #[test]
     fn a_registry_holding_only_retired_subjects_is_not_empty() {
         let mut reg = IdentityRegistry::new();
         let empty_root = reg.root();
         assert!(reg.is_empty());
-        reg.retired.insert(Address::from([0x77u8; 32]));
+        reg.retire(Address::from([0x77u8; 32]));
         assert_ne!(reg.root(), empty_root);
         assert!(!reg.is_empty(), "emptiness must agree with the root");
     }
