@@ -822,4 +822,282 @@ mod tests {
         assert_eq!(quote(&state, Some(b"abcd")).net_charge_attos, 2);
         assert_eq!(quote(&state, None).net_refund_attos, 86);
     }
+
+    /// All an undo has to bring back, copied whole.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    struct Whole {
+        rows: BTreeMap<u8, Vec<u8>>,
+        held: BTreeMap<u8, u128>,
+        aliases: BTreeSet<u8>,
+        logs: Vec<u8>,
+    }
+
+    /// A scope of the random history: a frame or a checkpoint inside one.
+    struct Scope {
+        /// The checkpoint, or none for a frame.
+        id: Option<u64>,
+        before: Whole,
+        is_static: bool,
+        /// What the frame may still spend.
+        left: u64,
+    }
+
+    const ENVIRONMENTS: [(EeId, &str); 5] = [
+        (EeId::EVM, "ee/evm/storage"),
+        (EeId::WASM, "ee/wasm/store"),
+        (EeId::SVM, "ee/svm/account"),
+        (EeId::MOVE, "ee/move/state"),
+        (EeId::BUDZERO, "ee/budzero/storage"),
+    ];
+
+    /// Long random transactions of frames, checkpoints, writes, payments,
+    /// aliases, logs and gas. The overlay keeps journals; the test keeps whole
+    /// copies. They have to agree after every step, whatever was undone in
+    /// whatever order, and a transaction that is rolled back leaves the state
+    /// root it found.
+    #[test]
+    fn undo_agrees_with_whole_copies_through_random_histories() {
+        let salt = std::env::var("HISTORY_SALT").ok();
+        let salt = salt.and_then(|salt| salt.parse::<u64>().ok()).unwrap_or(1);
+        let mut dice = salt.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = |below: usize| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            usize::try_from(dice % below as u64).unwrap()
+        };
+        let who = |n: u8| Address::from([0x60 + n; 32]);
+        let mut state = AccountState::default();
+        for n in 0..3 {
+            state.add_balance(&who(n), 1);
+        }
+        let cache = BlockReadCache::new();
+        // Keys are shared by the environments' own rows: `n` names both.
+        let ns_of = |n: u8| ENVIRONMENTS[usize::from(n) % ENVIRONMENTS.len()];
+        let mut standing = Whole::default();
+        for n in 0..3 {
+            standing
+                .held
+                .insert(n, u128::from(crate::core::account::ATTOS_PER_ATOM));
+        }
+        let mut undone = [0u32; 4];
+        for _ in 0..400 {
+            let root_before = state.calculate_state_root();
+            let limit = 200 + roll(3_000) as u64;
+            let mut now = standing.clone();
+            now.logs.clear();
+            let mut overlay = TxOverlay::new(&state, EeId::EVM, limit);
+            let mut frames = vec![0usize];
+            let mut scopes = vec![Scope {
+                id: None,
+                before: now.clone(),
+                is_static: false,
+                left: limit,
+            }];
+            let mut spent = 0u64;
+            for step in 0..roll(120) {
+                let is_static = scopes.last().unwrap().is_static;
+                let env = *frames.last().unwrap();
+                let left = scopes
+                    .iter()
+                    .filter(|scope| scope.id.is_none())
+                    .map(|scope| scope.left)
+                    .min()
+                    .unwrap();
+                match roll(14) {
+                    0 | 1 => {
+                        let id = overlay.begin_checkpoint(&state).unwrap();
+                        scopes.push(Scope {
+                            id: Some(id),
+                            before: now.clone(),
+                            is_static,
+                            left: 0,
+                        });
+                    }
+                    2 | 3 => {
+                        let target = roll(ENVIRONMENTS.len());
+                        let budget = left.min(roll(900) as u64);
+                        let wants_static = roll(5) == 0;
+                        let opened = overlay.push_universal_frame_with_budget(
+                            &state,
+                            ENVIRONMENTS[target].0,
+                            wants_static,
+                            Some(budget),
+                        );
+                        assert_eq!(opened.is_ok(), !frames.contains(&target));
+                        if opened.is_ok() {
+                            frames.push(target);
+                            scopes.push(Scope {
+                                id: None,
+                                before: now.clone(),
+                                is_static: is_static || wants_static,
+                                left: budget,
+                            });
+                        }
+                    }
+                    4..=6 if scopes.len() > 1 => {
+                        // A frame closes with the checkpoints it left open.
+                        let keeps = roll(2) == 0;
+                        let id = scopes.last().unwrap().id;
+                        let scope = if let Some(id) = id {
+                            assert!(overlay.commit_checkpoint(id + 1).is_err());
+                            if keeps {
+                                overlay.commit_checkpoint(id).unwrap();
+                            } else {
+                                overlay.rollback_checkpoint(&mut state, id).unwrap();
+                            }
+                            undone[usize::from(keeps)] += 1;
+                            scopes.pop().unwrap()
+                        } else {
+                            if keeps {
+                                overlay.commit_universal_frame(&cache);
+                            } else {
+                                overlay.rollback_universal_frame(&mut state);
+                            }
+                            undone[2 + usize::from(keeps)] += 1;
+                            frames.pop();
+                            scopes.pop().unwrap()
+                        };
+                        if !keeps {
+                            now = scope.before;
+                        }
+                    }
+                    7 if frames.len() > 1 => {
+                        let scope = loop {
+                            let scope = scopes.pop().unwrap();
+                            if scope.id.is_none() {
+                                break scope;
+                            }
+                        };
+                        overlay.rollback_universal_frame(&mut state);
+                        frames.pop();
+                        now = scope.before;
+                    }
+                    8 | 9 => {
+                        let n = roll(20) as u8;
+                        let value = (roll(3) > 0).then(|| vec![step as u8; roll(4)]);
+                        let (_, ns) = ns_of(n);
+                        let wrote = overlay.write(ns, &[n], value.as_deref());
+                        let may = !is_static && usize::from(n) % ENVIRONMENTS.len() == env;
+                        assert_eq!(wrote.is_ok(), may);
+                        if may {
+                            match value {
+                                Some(value) => now.rows.insert(n, value),
+                                None => now.rows.remove(&n),
+                            };
+                        }
+                    }
+                    10 | 11 => {
+                        let (from, to) = (roll(6) as u8, roll(6) as u8);
+                        let have = now.held.get(&from).copied().unwrap_or(0);
+                        let attos = match roll(4) {
+                            0 => have,
+                            1 => have + 1,
+                            _ => have / 3,
+                        };
+                        let paid = overlay.transfer_attos(
+                            &mut state,
+                            &who(from),
+                            &who(to),
+                            attos,
+                            BudEnvUnit::EvmWei,
+                        );
+                        let may = attos <= have && (attos == 0 || !is_static);
+                        assert_eq!(paid.is_ok(), may, "{paid:?}");
+                        if may && attos > 0 && from != to {
+                            *now.held.get_mut(&from).unwrap() -= attos;
+                            *now.held.entry(to).or_default() += attos;
+                        }
+                    }
+                    12 => {
+                        let n = roll(6) as u8;
+                        let key = crate::execution::coordinator::alias::alias_storage_key(
+                            &who(n),
+                            EeId::SVM,
+                        );
+                        if !is_static && !now.aliases.contains(&n) {
+                            state
+                                .execution_state
+                                .ensure_alias_registered(&who(n), EeId::SVM)
+                                .unwrap();
+                            overlay.record_alias(key);
+                            now.aliases.insert(n);
+                        }
+                        let log = EeLog {
+                            emitter: budlum_uel_abi::EeIdentity {
+                                ee: ENVIRONMENTS[env].0,
+                                id: vec![n],
+                            },
+                            topics: Vec::new(),
+                            data: vec![step as u8],
+                        };
+                        assert_eq!(overlay.emit_log(log).is_ok(), !is_static);
+                        if !is_static {
+                            now.logs.push(step as u8);
+                        }
+                    }
+                    _ => {
+                        let owed = roll(20) as u64;
+                        let owes = overlay.owe_read(owed).is_ok();
+                        assert_eq!(owes, owed <= left);
+                        let bgu = roll(150) as u64 + if owes { owed } else { 0 };
+                        let charged = overlay.charge_bgu(bgu - if owes { owed } else { 0 });
+                        assert_eq!(charged.is_ok(), bgu <= left);
+                        let taken = bgu.min(left);
+                        spent += taken;
+                        for scope in scopes.iter_mut().filter(|scope| scope.id.is_none()) {
+                            scope.left -= taken;
+                        }
+                    }
+                }
+                assert_eq!(overlay.gas_used_bgu(), spent);
+                compare(&overlay, &state, &cache, &now);
+            }
+            if roll(3) == 0 {
+                overlay.rollback_root(&mut state);
+                assert_eq!(state.calculate_state_root(), root_before);
+            } else {
+                let logs = overlay
+                    .commit_root(&mut state.execution_state, &cache)
+                    .unwrap();
+                let logs: Vec<u8> = logs.iter().map(|(_, log)| log.data[0]).collect();
+                assert_eq!(logs, now.logs);
+                standing = now;
+            }
+            standing.logs.clear();
+            compare(
+                &TxOverlay::new(&state, EeId::EVM, 0),
+                &state,
+                &cache,
+                &standing,
+            );
+        }
+        assert!(undone.iter().all(|times| *times > 500), "{undone:?}");
+    }
+
+    /// What the overlay shows, read back in full, is what the copy has.
+    fn compare(overlay: &TxOverlay, state: &AccountState, cache: &BlockReadCache, now: &Whole) {
+        let mut shown = Whole::default();
+        for n in 0..20u8 {
+            let ns = ENVIRONMENTS[usize::from(n) % ENVIRONMENTS.len()].1;
+            let row = overlay
+                .read(&state.execution_state, cache, ns, &[n])
+                .unwrap();
+            shown.rows.extend(row.map(|row| (n, row)));
+        }
+        for n in 0..6u8 {
+            let address = Address::from([0x60 + n; 32]);
+            if state.accounts.contains_key(&address) {
+                shown.held.insert(n, state.get_attos_balance(&address));
+            }
+            let alias =
+                crate::execution::coordinator::alias::derive_alias_bytes(&address, EeId::SVM)
+                    .unwrap();
+            if state.execution_state.resolve_alias_owner(EeId::SVM, &alias) == Some(address) {
+                shown.aliases.insert(n);
+            }
+        }
+        shown.logs = overlay.logs.iter().map(|(_, log)| log.data[0]).collect();
+        assert_eq!(&shown, now);
+    }
 }
