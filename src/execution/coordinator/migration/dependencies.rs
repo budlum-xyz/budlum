@@ -1,11 +1,17 @@
 //! EVM migration dependency report.
 //!
 //! Combines static EVM bytecode disassembly (`PUSH20` and 12-zero-prefixed
-//! `PUSH32` address constants across all basic blocks up to the Solidity CBOR
-//! metadata boundary `0xfe`) with traced runtime call targets.
+//! `PUSH32` address constants across all basic blocks up to the CBOR metadata
+//! the Solidity compiler appends) with traced runtime call targets.
 
-/// `INVALID` (`0xfe`): separates runtime EVM code from trailing CBOR metadata.
-const INVALID_METADATA_BOUNDARY: u8 = 0xfe;
+/// The key names Solidity writes in its metadata map, each as a CBOR text.
+const METADATA_KEYS: [&[u8]; 5] = [
+    b"\x64ipfs",
+    b"\x65bzzr0",
+    b"\x65bzzr1",
+    b"\x64solc",
+    b"\x6cexperimental",
+];
 /// `PUSH1`: first push opcode.
 const PUSH1: u8 = 0x60;
 /// `PUSH32`: last push opcode.
@@ -47,13 +53,36 @@ fn normalised(targets: &[[u8; 20]], contract: &[u8; 20]) -> Vec<[u8; 20]> {
     out
 }
 
+/// `code` without the metadata map Solidity appends: the last two bytes are its
+/// length and it opens with one of the keys of [`METADATA_KEYS`].
+///
+/// `0xfe` marks no border. It is the `INVALID` instruction, which every
+/// `assert` before Solidity 0.8 compiles to, and a scan that ended there left
+/// out all the addresses behind the first one.
+fn without_metadata(code: &[u8]) -> &[u8] {
+    let Some((body, length)) = code.split_last_chunk::<2>() else {
+        return code;
+    };
+    let Some(at) = body
+        .len()
+        .checked_sub(usize::from(u16::from_be_bytes(*length)))
+    else {
+        return code;
+    };
+    let (runtime, map) = body.split_at(at);
+    match map {
+        [0xa1..=0xa4, entries @ ..] if METADATA_KEYS.iter().any(|key| entries.starts_with(key)) => {
+            runtime
+        }
+        _ => code,
+    }
+}
+
 fn static_targets(code: &[u8]) -> Vec<[u8; 20]> {
+    let code = without_metadata(code);
     let mut out = Vec::new();
     let mut index = 0usize;
     while let Some(&opcode) = code.get(index) {
-        if opcode == INVALID_METADATA_BOUNDARY {
-            break;
-        }
         if (PUSH1..=PUSH32).contains(&opcode) {
             let width = usize::from(opcode - PUSH1) + 1;
             let start = index + 1;
@@ -102,6 +131,18 @@ mod tests {
 
     const STOP: u8 = 0x00;
     const PUSH20: u8 = 0x73;
+    const INVALID: u8 = 0xfe;
+
+    /// A Solidity metadata tail whose IPFS digest reads as a `PUSH20 address`.
+    fn metadata(address: &[u8; 20]) -> Vec<u8> {
+        let mut map = b"\xa2\x64ipfs\x58\x22".to_vec();
+        map.extend_from_slice(&push20(address));
+        map.resize(8 + 34, 0);
+        map.extend_from_slice(b"\x64solc\x43\x00\x08\x1a");
+        let length = u16::try_from(map.len()).unwrap();
+        map.extend_from_slice(&length.to_be_bytes());
+        map
+    }
 
     fn push20(address: &[u8; 20]) -> Vec<u8> {
         let mut out = vec![PUSH20];
@@ -132,8 +173,8 @@ mod tests {
         code.extend_from_slice(&push32(&second));
         code.extend_from_slice(&push20(&third_after_stop));
         code.extend_from_slice(&push20(&contract));
-        code.push(INVALID_METADATA_BOUNDARY);
-        code.extend_from_slice(&push20(&[0xeeu8; 20])); // ignored CBOR metadata tail
+        code.push(INVALID);
+        code.extend_from_slice(&metadata(&[0xeeu8; 20])); // ignored CBOR metadata tail
 
         let report = dependency_report(contract, &code, &[traced, first, [0u8; 20]]);
         assert_eq!(report.static_targets, vec![first, second, third_after_stop]);
@@ -160,5 +201,26 @@ mod tests {
         truncated.extend_from_slice(&[0x33u8; 10]);
         let report = dependency_report([0x11u8; 20], &truncated, &[]);
         assert!(report.static_targets.is_empty());
+    }
+
+    /// An `assert` of an old contract is an `INVALID` in the middle of its code.
+    #[test]
+    fn a_dependency_behind_an_assert_is_reported() {
+        let (before, behind) = ([0xaau8; 20], [0xbbu8; 20]);
+        let mut code = push20(&before);
+        code.extend_from_slice(&[INVALID, 0x5b]);
+        code.extend_from_slice(&push20(&behind));
+        let found = |code: &[u8]| dependency_report([0x11; 20], code, &[]).static_targets;
+        assert_eq!(found(&code), vec![before, behind]);
+        let bare = code.len();
+        code.push(INVALID);
+        code.extend_from_slice(&metadata(&[0xee; 20]));
+        assert_eq!(found(&code), vec![before, behind]);
+        // A tail that only claims a length is code.
+        let mut claimed = code[..bare].to_vec();
+        claimed.extend_from_slice(&u16::try_from(bare).unwrap().to_be_bytes());
+        assert_eq!(found(&claimed), vec![before, behind]);
+        assert!(found(&[0xff, 0xff]).is_empty());
+        assert!(found(&[0x00]).is_empty());
     }
 }
