@@ -73,6 +73,13 @@ name = "budlum-note-packing"
 version = "0.1.0"
 
 [[package]]
+name = "budlum-slh"
+version = "0.1.0"
+dependencies = [
+ "slh-dsa",
+]
+
+[[package]]
 name = "budlum-types"
 version = "0.1.0"
 dependencies = [
@@ -89,6 +96,7 @@ version = "0.1.0"
 dependencies = [
  "budlum-budl",
  "budlum-note-packing",
+ "budlum-slh",
  "budlum-types",
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -100,7 +108,6 @@ dependencies = [
  "sha2",
  "sha3 0.12.0",
  "shake",
- "slh-dsa",
  "unicode-normalization",
  "wasm-bindgen",
  "zeroize",

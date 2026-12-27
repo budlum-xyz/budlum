@@ -2,7 +2,9 @@ use crate::core::block::{Block, BlockHeader};
 use crate::core::transaction::Transaction;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
+/// The largest frame on the wire. It holds one whole block at every ceiling
+/// at once: its body, its lane words and an LDF certificate.
+pub const MAX_MESSAGE_SIZE: usize = 11 * 1024 * 1024;
 /// Transport block-size ceiling, measured over the **protobuf** encoding.
 ///
 /// Not the same bound as `consensus::MAX_BLOCK_SIZE` (`1_000_000` over JSON),
@@ -19,16 +21,61 @@ pub const MAX_BLOCK_SIZE: usize = 1024 * 1024;
 const MAX_BLOCK_CERTIFICATE_SIZE: usize = crate::consensus::ldf::wire::ldf_certificate_max_bytes(
     crate::consensus::MAX_BLOCK_LDF_ATTESTATIONS,
 );
-/// One block with the largest certificate travels in one frame.
-const _: () = assert!(MAX_BLOCK_SIZE + MAX_BLOCK_CERTIFICATE_SIZE + 1024 <= MAX_MESSAGE_SIZE);
+/// The most bytes the words of a block's lane section take. They have a budget
+/// beside the block's own.
+const MAX_BLOCK_WORD_SIZE: usize = crate::bud::lane::WORD_WIRE_BYTES;
+/// One block with its words and the largest certificate travels in one frame.
+const _: () = assert!(
+    MAX_BLOCK_SIZE + MAX_BLOCK_WORD_SIZE + MAX_BLOCK_CERTIFICATE_SIZE + 1024 <= MAX_MESSAGE_SIZE
+);
 pub const MAX_TX_SIZE: usize = crate::consensus::budget::MAX_TX_BYTES;
 /// Maximum number of full blocks returned in one range-sync response.
 ///
 /// This is derived from the transport frame ceiling instead of being an
 /// Independent large number: a peer can request worst-case `MAX_BLOCK_SIZE`
 /// Blocks, and the response still must fit under `MAX_MESSAGE_SIZE` with
-/// Headroom for protobuf framing.
+/// Headroom for protobuf framing. Blocks full of lane words are larger: the
+/// node that answers stops before the frame is full (`blocks_in_one_frame`).
 pub const MAX_CHAIN_SYNC_BLOCKS: usize = (MAX_MESSAGE_SIZE / MAX_BLOCK_SIZE).saturating_sub(1);
+/// How many of `blocks` one answer holds: at least one.
+#[must_use]
+pub(crate) fn blocks_in_one_frame(blocks: &[Block]) -> usize {
+    use prost::Message;
+    let mut left = MAX_MESSAGE_SIZE - MAX_BLOCK_SIZE;
+    blocks
+        .iter()
+        .take_while(|block| {
+            let size = crate::network::proto_conversions::pb::ProtoBlock::from(*block)
+                .encoded_len()
+                .saturating_add(16);
+            let fits = size <= left;
+            left = left.saturating_sub(size);
+            fits
+        })
+        .count()
+        .max(1)
+}
+
+/// The headers of `blocks` one answer holds: at least one, if there is one.
+#[must_use]
+pub fn headers_in_one_frame(blocks: &[Block]) -> Vec<BlockHeader> {
+    use prost::Message;
+    let mut left = MAX_MESSAGE_SIZE - MAX_BLOCK_SIZE;
+    let mut headers = Vec::new();
+    for block in blocks {
+        let header = BlockHeader::from_block(block);
+        let size = crate::network::proto_conversions::pb::ProtoBlockHeader::from(&header)
+            .encoded_len()
+            .saturating_add(16);
+        if size > left && !headers.is_empty() {
+            break;
+        }
+        left = left.saturating_sub(size);
+        headers.push(header);
+    }
+    headers
+}
+
 pub const MAX_HEADERS_PER_REQUEST: u32 = 2000;
 pub const MAX_HEADER_LOCATOR_HASHES: usize = 64;
 
@@ -38,10 +85,6 @@ pub enum MessageError {
     TooLarge(usize),
     ParseError(String),
 }
-
-/// Snapshot block batches share the same `BlocksByHeight` transport envelope,
-/// So keep them no larger than range-sync block batches.
-pub const MAX_SNAP_BATCH: u64 = MAX_CHAIN_SYNC_BLOCKS as u64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum NetworkMessage {
@@ -201,7 +244,13 @@ pub enum NetworkMessage {
     },
     /// `agg/frame`: a claim frame in its canonical encoding.
     AggFrame(Vec<u8>),
+    /// `lanes`: lane messages a peer has checked, at most
+    /// [`crate::bud::lane::pool::BATCH`] of them.
+    Lanes(Vec<crate::bud::lane::Message>),
 }
+
+/// Topic of the lane messages.
+pub const TOPIC_LANES: &str = "lanes";
 
 /// Topic of the heavy objects on their way to the aggregators.
 pub const TOPIC_AGG_OBJECT: &str = "agg/object";
@@ -407,7 +456,15 @@ impl NetworkMessage {
     pub fn validate_block_size(block: &Block) -> Result<(), MessageError> {
         use prost::Message;
         let proto_block = crate::network::proto_conversions::pb::ProtoBlock::from(block);
-        check_block_wire_size(proto_block.encoded_len(), proto_block.ldf_certificate.len())
+        let words = block
+            .lane_section
+            .as_ref()
+            .map_or(0, crate::bud::lane::LaneSection::word_wire_bytes);
+        check_block_wire_size(
+            proto_block.encoded_len(),
+            proto_block.ldf_certificate.len(),
+            words,
+        )
     }
 
     /// Performs the requested operation.
@@ -877,10 +934,16 @@ fn scan_proto_transaction(
     Ok(())
 }
 
-/// The two bounds of an encoded block: its LDF certificate, and the rest.
-fn check_block_wire_size(encoded: usize, certificate: usize) -> Result<(), MessageError> {
+/// The bounds of an encoded block: its LDF certificate, the words of its lane
+/// section, and the rest.
+fn check_block_wire_size(
+    encoded: usize,
+    certificate: usize,
+    words: usize,
+) -> Result<(), MessageError> {
     if certificate > MAX_BLOCK_CERTIFICATE_SIZE
-        || encoded.saturating_sub(certificate) > MAX_BLOCK_SIZE
+        || words > MAX_BLOCK_WORD_SIZE
+        || encoded.saturating_sub(certificate).saturating_sub(words) > MAX_BLOCK_SIZE
     {
         return Err(MessageError::TooLarge(encoded));
     }
@@ -893,10 +956,15 @@ fn scan_proto_block(
     frame_item_budget: &mut usize,
 ) -> Result<(), MessageError> {
     let encoded = slice.len();
-    if encoded > MAX_BLOCK_SIZE.saturating_add(MAX_BLOCK_CERTIFICATE_SIZE) {
+    if encoded
+        > MAX_BLOCK_SIZE
+            .saturating_add(MAX_BLOCK_WORD_SIZE)
+            .saturating_add(MAX_BLOCK_CERTIFICATE_SIZE)
+    {
         return Err(MessageError::TooLarge(encoded));
     }
     let mut certificate = 0usize;
+    let mut words = 0usize;
     let mut evidence_count = 0usize;
     let mut report_count = 0usize;
     let mut tx_count = 0usize;
@@ -904,7 +972,7 @@ fn scan_proto_block(
     while !slice.is_empty() {
         let (tag, wire_type) = prost::encoding::decode_key(&mut slice)
             .map_err(|e| MessageError::ParseError(format!("Protobuf key error: {e}")))?;
-        if (1..=32).contains(&tag) && !matches!(tag, 5 | 11 | 22) {
+        if (1..=34).contains(&tag) && !matches!(tag, 5 | 11 | 22) {
             mark_unique_tag(&mut seen_singular, tag, "Duplicate singular block field")?;
         }
         match tag {
@@ -944,10 +1012,17 @@ fn scan_proto_block(
                 }
             }
             30 => certificate = take_len_delimited(&mut slice, wire_type)?.len(),
+            // How much of the section is words is known once it is decoded;
+            // [`NetworkMessage::validate_block_size`] counts them then.
+            34 => {
+                words = take_len_delimited(&mut slice, wire_type)?
+                    .len()
+                    .min(MAX_BLOCK_WORD_SIZE);
+            }
             _ => skip_wire_field(&mut slice, wire_type)?,
         }
     }
-    check_block_wire_size(encoded, certificate)
+    check_block_wire_size(encoded, certificate, words)
 }
 
 fn scan_header_batch(
@@ -1208,6 +1283,39 @@ mod tests {
     }
 
     #[test]
+    fn a_block_answer_stops_before_the_frame_is_full() {
+        let mut block = Block::new(1, "00".repeat(32), vec![]);
+        assert_eq!(blocks_in_one_frame(&vec![block.clone(); 10]), 10);
+        block.domain_witness = vec![7; 3 << 20];
+        let blocks = vec![block.clone(); 10];
+        let fits = blocks_in_one_frame(&blocks);
+        assert_eq!(fits, 3);
+        let answer = NetworkMessage::Blocks(blocks[..fits].to_vec()).to_bytes();
+        assert!(answer.len() < MAX_MESSAGE_SIZE);
+        // One that fills the frame alone still goes.
+        block.domain_witness = vec![7; MAX_MESSAGE_SIZE];
+        assert_eq!(blocks_in_one_frame(&[block.clone(), block]), 1);
+    }
+
+    #[test]
+    fn a_header_answer_stops_before_the_frame_is_full() {
+        let mut block = Block::new(1, "00".repeat(32), vec![]);
+        assert!(headers_in_one_frame(&[]).is_empty());
+        assert_eq!(
+            headers_in_one_frame(&vec![block.clone(); 2_000]).len(),
+            2_000
+        );
+        block.domain_witness = vec![7; 1 << 20];
+        let headers = headers_in_one_frame(&vec![block.clone(); 20]);
+        assert_eq!(headers.len(), 9);
+        let answer = NetworkMessage::Headers(headers).to_bytes();
+        assert!(answer.len() < MAX_MESSAGE_SIZE);
+        // One that fills the frame alone still goes.
+        block.domain_witness = vec![7; MAX_MESSAGE_SIZE];
+        assert_eq!(headers_in_one_frame(&[block.clone(), block]).len(), 1);
+    }
+
+    #[test]
     fn finality_votes_require_canonical_voter_ids_before_verification() {
         let canonical = "ab".repeat(32);
         for voter_id in [
@@ -1256,7 +1364,6 @@ mod tests {
             MAX_CHAIN_SYNC_BLOCKS * MAX_BLOCK_SIZE < MAX_MESSAGE_SIZE,
             "range-sync worst-case payload must stay below one transport frame"
         );
-        assert_eq!(MAX_SNAP_BATCH, MAX_CHAIN_SYNC_BLOCKS as u64);
     }
 
     /// What a block carries outside its size limit (a checkpoint certificate)

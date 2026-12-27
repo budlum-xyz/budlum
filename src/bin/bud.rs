@@ -55,7 +55,7 @@ use std::time::Duration;
 use storage_cli::{shown_line, steers_terminal};
 
 const DEFAULT_RPC_URL: &str = "http://127.0.0.1:8545";
-const RPC_TIMEOUT_SECS: u64 = 15;
+const RPC_TIMEOUT_SECS: u64 = 60;
 
 /// How a failed or timed-out read of an RPC answer begins: the node took
 /// the request and may still be working on it.
@@ -178,6 +178,8 @@ enum Command {
         #[command(subcommand)]
         action: party_cli::PartyAction,
     },
+    #[command(flatten)]
+    Home(storage_cli::home::HomeAction),
     /// Request testnet BUD after solving the faucet's work challenge.
     Faucet {
         #[command(subcommand)]
@@ -661,6 +663,36 @@ enum ValidatorAction {
         /// The signed transaction the ledger carries to the chain, as JSON.
         #[arg(long)]
         door: Option<std::path::PathBuf>,
+    },
+    /// The files people reported to this validator (`bud file report`): each
+    /// was proved to lie in its sealed volume, and nothing else of the volume
+    /// is seen. Without `--open` or `--drop`, lists them.
+    Reports {
+        /// Where the node keeps them: beside its mail, ending in `.reports`.
+        #[arg(long, required = true)]
+        dir: std::path::PathBuf,
+        /// Write the reported file of this report to `--out`.
+        #[arg(long, requires = "out")]
+        open: Option<String>,
+        /// The file to write; one that exists is not overwritten.
+        #[arg(long, requires = "open")]
+        out: Option<std::path::PathBuf>,
+        /// Take this report away.
+        #[arg(long, conflicts_with = "open")]
+        drop: Option<String>,
+    },
+    /// Refuse to hold shares of an object (`DeclineContent`): the shares this
+    /// validator has of it are renewed elsewhere, without a penalty.
+    Decline {
+        /// The key set `bud validator init` wrote.
+        #[arg(long, required = true)]
+        key_file: std::path::PathBuf,
+        /// The object: a commitment in hex, as `bud validator reports` shows it.
+        #[arg(long, required = true)]
+        object: String,
+        /// Fee (base units; defaults to the network base fee).
+        #[arg(long, value_parser = parse_positive_fee)]
+        fee: Option<u64>,
     },
     /// Set the commission this validator takes from its delegators'
     /// rewards (`SetValidatorCommission`), in parts per million. The chain
@@ -2095,15 +2127,17 @@ fn http_post_json_with_key_within(
         "POST / HTTP/1.1\r\nHost: {named}:{port}\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
         len = body.len()
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("request write error: {e}"))?;
+    // A node may answer before it read the whole call and close: what it said
+    // is worth more than that the pipe broke.
+    let sent = stream.write_all(request.as_bytes());
 
     let mut raw = Vec::new();
     let mut limited = stream.take(MAX_RPC_RESPONSE_BYTES + 1);
-    limited
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("{RESPONSE_READ_ERROR}: {e}"))?;
+    let read = limited.read_to_end(&mut raw);
+    if raw.is_empty() {
+        sent.map_err(|e| format!("{REQUEST_WRITE_ERROR}: {e}"))?;
+    }
+    read.map_err(|e| format!("{RESPONSE_READ_ERROR}: {e}"))?;
     if raw.len() as u64 > MAX_RPC_RESPONSE_BYTES {
         return Err(format!(
             "response over {MAX_RPC_RESPONSE_BYTES} bytes refused"
@@ -2156,7 +2190,37 @@ fn rpc_result(resp: &serde_json::Value) -> Result<serde_json::Value, String> {
         .ok_or_else(|| "the JSON-RPC response has no 'result' field".to_string())
 }
 
-/// Make a single JSON-RPC call.
+/// How often a call that changes nothing is asked when no answer comes.
+const RPC_TRIES: u32 = 3;
+
+/// The start of the error of a call the node closed on before it was sent
+/// whole, as one does that takes no more calls for now.
+const REQUEST_WRITE_ERROR: &str = "request write error";
+
+/// Whether asking twice is the same as asking once: the method reads, or
+/// hands over symbols, which a holder knows by their content.
+fn repeats_safely(method: &str) -> bool {
+    [
+        "bud_get",
+        "bud_chainId",
+        "bud_blockNumber",
+        "bud_gasPrice",
+        "bud_estimateGas",
+        "bud_bnsGet",
+        "bud_bnsResolve",
+        "bud_storageGet",
+        "bud_storageFind",
+        "bud_storagePlan",
+        "bud_storageSince",
+        "bud_storagePutSymbols",
+    ]
+    .iter()
+    .any(|start| method.starts_with(start))
+}
+
+/// Make one JSON-RPC call. A read that got no answer or came too early is
+/// asked again; a transaction never is, because the first one may have
+/// arrived.
 fn rpc_call(
     rpc_url: &str,
     method: &str,
@@ -2185,7 +2249,22 @@ fn rpc_call_within(
     });
     let body_str =
         serde_json::to_string(&body).map_err(|e| format!("request serialization: {e}"))?;
-    rpc_call_body_within(rpc_url, &body_str, timeout)
+    let safe = repeats_safely(method);
+    let waits: &[u32] = if safe {
+        &budlum_core::bud::client::RATE_WAITS
+    } else {
+        &[]
+    };
+    past_the_rate(waits, std::thread::sleep, || {
+        let mut tries = if safe { RPC_TRIES } else { 1 };
+        loop {
+            tries -= 1;
+            match rpc_call_body_within(rpc_url, &body_str, timeout) {
+                Err(e) if tries > 0 && e.starts_with(RESPONSE_READ_ERROR) => {}
+                answer => return answer,
+            }
+        }
+    })
 }
 
 /// Call `method` with a signed transaction as its one parameter.
@@ -2232,6 +2311,32 @@ fn rpc_call_body_within(
     let v: serde_json::Value =
         serde_json::from_str(&resp_text).map_err(|e| format!("RPC response parse: {e}"))?;
     rpc_result(&v)
+}
+
+/// The result of `ask`, asked again after each of `waits` while the node
+/// refuses it for its rate. The error after the last one is another: nobody
+/// above waits the same minute again.
+fn past_the_rate(
+    waits: &[u32],
+    sleep: impl Fn(Duration),
+    mut ask: impl FnMut() -> Result<serde_json::Value, String>,
+) -> Result<serde_json::Value, String> {
+    use budlum_core::bud::client::is_rate_limited;
+    for seconds in waits {
+        match ask() {
+            Err(e) if is_rate_limited(&e) || e.starts_with(REQUEST_WRITE_ERROR) => {
+                sleep(Duration::from_secs(u64::from(*seconds)));
+            }
+            answer => return answer,
+        }
+    }
+    ask().map_err(|e| {
+        if waits.is_empty() || !is_rate_limited(&e) {
+            e
+        } else {
+            "the node took no more calls from this address for over a minute".to_owned()
+        }
+    })
 }
 
 /// Parse an address leniently (`0x` prefix optional).
@@ -3194,6 +3299,90 @@ fn run_validator_commission(
         },
     )?;
     println!("commission sent: {sent}");
+    Ok(())
+}
+
+/// `bud validator reports`: what the node keeps, for its operator's eyes.
+fn run_validator_reports(
+    dir: &std::path::Path,
+    open: Option<(&str, &std::path::Path)>,
+    drop: Option<&str>,
+) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("{} is no directory", dir.display()));
+    }
+    let kept = budlum_core::network::reports::ReportBox::open(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some(name) = drop {
+        kept.drop_one(name)?;
+        println!("{name} is taken away");
+        return Ok(());
+    }
+    let all = kept.all().map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some((name, out)) = open {
+        let (_, report) = all
+            .iter()
+            .find(|(one, _)| one == name)
+            .ok_or_else(|| format!("no report is called {name:?}"))?;
+        let item = report.item().map_err(|e| e.to_string())?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &item.body))
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        println!("wrote {} bytes to {}", item.body.len(), out.display());
+        return Ok(());
+    }
+    for (name, report) in &all {
+        let item = report.item().map_err(|e| e.to_string())?;
+        println!("{name}");
+        println!("  object   {}", hex::encode(report.object));
+        println!(
+            "  content  {} ({} bytes, part {} of {})",
+            hex::encode(item.digest),
+            item.content_len,
+            item.part.saturating_add(1),
+            item.parts
+        );
+        // A stranger wrote it: escaped, so it cannot steer the terminal.
+        println!("  reason   {:?}", report.reason);
+    }
+    println!("{} reports", all.len());
+    Ok(())
+}
+
+/// `bud validator decline`.
+fn run_validator_decline(
+    rpc_url: &str,
+    key_file: &std::path::Path,
+    object: &str,
+    fee: Option<u64>,
+) -> Result<(), String> {
+    check_key_file_mode(key_file)?;
+    let keys = budlum_core::crypto::primitives::ValidatorKeys::load(key_file)
+        .map_err(|e| format!("cannot load {}: {e}", key_file.display()))?;
+    let asked = object.strip_prefix("0x").unwrap_or(object);
+    let answer = rpc_call(
+        rpc_url,
+        "bud_storageGetObject",
+        serde_json::json!([{ "object": asked }]),
+    )?;
+    let record = answer
+        .get("record")
+        .ok_or_else(|| format!("the chain keeps no object {asked}"))?;
+    let record: budlum_core::bud::pipeline::ObjectRecord =
+        serde_json::from_value(record.clone()).map_err(|e| format!("the object's record: {e}"))?;
+    let sent = send_signed(
+        rpc_url,
+        &keys,
+        0,
+        fee,
+        TransactionType::Bud(Box::new(budlum_core::bud::tx::BudTx::DeclineContent {
+            content: record.content_id,
+        })),
+    )?;
+    println!("declined {asked}: {sent}");
     Ok(())
 }
 
@@ -6451,6 +6640,17 @@ fn main() {
                 rate_ppm,
                 fee,
             }) => run_validator_commission(&cli.rpc_url, key_file, *rate_ppm, *fee),
+            Some(ValidatorAction::Reports {
+                dir,
+                open,
+                out,
+                drop,
+            }) => run_validator_reports(dir, open.as_deref().zip(out.as_deref()), drop.as_deref()),
+            Some(ValidatorAction::Decline {
+                key_file,
+                object,
+                fee,
+            }) => run_validator_decline(&cli.rpc_url, key_file, object, *fee),
             Some(ValidatorAction::Hcle {
                 key_file,
                 seed_file,
@@ -6529,6 +6729,7 @@ fn main() {
         },
         Command::Faucet { action } => run_faucet(action),
         Command::Storage { action } => storage_cli::run(&cli.rpc_url, action),
+        Command::Home(action) => storage_cli::home::run(&cli.rpc_url, action),
         Command::Party { action } => party_cli::run(&cli.rpc_url, action),
         Command::Alias { address } => run_cli_alias(address),
         Command::Conformance { samples } => run_cli_conformance(*samples),
@@ -8089,6 +8290,34 @@ mod rpc_auth_tests {
     }
 
     #[test]
+    fn a_read_past_the_rate_waits_for_the_nodes_minute_and_a_write_does_not() {
+        use budlum_core::bud::client::{is_rate_limited, RATE_WAITS};
+        assert!(RATE_WAITS.iter().sum::<u32>() > 60);
+        // As `rpc/server.rs` refuses: before the call is read, and inside it.
+        let outside = || Err("RPC HTTP 429: \"Too many requests\"".to_owned());
+        let inside =
+            serde_json::json!({ "error": { "code": -32005, "message": "Too many requests" } });
+        let slept = std::cell::RefCell::new(Vec::new());
+        let sleep = |d: Duration| slept.borrow_mut().push(d.as_secs());
+        let mut answers = vec![Ok(serde_json::json!(7)), rpc_result(&inside), outside()];
+        let got = past_the_rate(&RATE_WAITS, sleep, || answers.pop().unwrap());
+        assert_eq!(got, Ok(serde_json::json!(7)));
+        assert_eq!(slept.take(), [1, 2]);
+
+        // It gives up in the end, and nobody waits again for that.
+        let given_up = past_the_rate(&RATE_WAITS, sleep, outside).unwrap_err();
+        assert!(!is_rate_limited(&given_up));
+        assert_eq!(slept.take(), RATE_WAITS.map(u64::from));
+        // Any other error is final, and so is a refusal with no waits: a
+        // transaction.
+        let other = || Err("JSON-RPC error: no".to_owned());
+        assert!(past_the_rate(&RATE_WAITS, sleep, other).is_err());
+        assert_eq!(past_the_rate(&[], sleep, outside), outside());
+        assert!(slept.take().is_empty());
+        assert!(!repeats_safely("bud_sendTransaction"));
+    }
+
+    #[test]
     fn a_429_names_the_rate_limit_instead_of_a_json_parse_error() {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let port = serve_once(
@@ -8106,6 +8335,40 @@ mod rpc_auth_tests {
         );
     }
 
+    /// A node over its rate that closed while a long call was still being
+    /// sent: the call is sent again after a wait, not given up.
+    #[test]
+    fn a_call_cut_while_it_was_sent_is_sent_again() {
+        let mut asked = 0;
+        let waited = std::cell::Cell::new(0u64);
+        let answer = past_the_rate(
+            &budlum_core::bud::client::RATE_WAITS,
+            |d| waited.set(waited.get() + d.as_secs()),
+            || {
+                asked += 1;
+                if asked < 4 {
+                    Err(format!("{REQUEST_WRITE_ERROR}: Broken pipe"))
+                } else {
+                    Ok(serde_json::json!(true))
+                }
+            },
+        );
+        assert_eq!(answer, Ok(serde_json::json!(true)));
+        assert_eq!((asked, waited.get()), (4, 7));
+        // Nothing that may have changed the chain is sent twice.
+        let mut asked = 0;
+        assert!(past_the_rate(
+            &[],
+            |_| (),
+            || {
+                asked += 1;
+                Err(format!("{REQUEST_WRITE_ERROR}: Broken pipe"))
+            }
+        )
+        .is_err());
+        assert_eq!(asked, 1);
+    }
+
     #[test]
     fn an_empty_success_reply_is_not_a_json_result() {
         let port = serve_once(
@@ -8115,6 +8378,25 @@ mod rpc_auth_tests {
         let error = http_post_json_with_key("127.0.0.1", port, "{}", None)
             .expect_err("empty body must be attributed to HTTP, not JSON parsing");
         assert!(error.contains("HTTP 200 returned an empty body"), "{error}");
+    }
+
+    /// Asking twice for a balance is harmless; sending a transaction, a
+    /// message or a purchase twice is not.
+    #[test]
+    fn only_a_call_that_changes_nothing_is_asked_again() {
+        for method in ["bud_getNonce", "bud_storageGetPlacement", "bud_gasPrice"] {
+            assert!(repeats_safely(method), "{method}");
+        }
+        for method in [
+            "bud_sendRawTransaction",
+            "bud_sendTxBundle",
+            "bud_partySend",
+            "bud_livePush",
+            "bud_ticketPurchase",
+            "bud_storagePutMember",
+        ] {
+            assert!(!repeats_safely(method), "{method}");
+        }
     }
 
     #[test]
@@ -8466,6 +8748,8 @@ mod rpc_auth_tests {
                 record: upload.record.clone(),
                 lifetime_epochs: 100,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             };
             let mut tx = Transaction::new_with_chain_id(
                 alice,

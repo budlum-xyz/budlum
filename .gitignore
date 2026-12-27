@@ -20,6 +20,7 @@ __pycache__/
 protoc-*.zip
 sbom.cdx.json
 target/
+browser-extension/bud-client/
 
 # Chromium writes its compiled rules next to an unpacked extension.
 browser-extension/_metadata/

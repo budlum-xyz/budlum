@@ -56,13 +56,15 @@ const CALLS: &[(&str, Class)] = &[
     // How far this node reduced old blocks to headers: `&self`, a getter the
     // status answer reports.
     ("bodies_pruned_through", Read),
-    ("position_of", Read),
     ("bridge_guard_view", Read),
     // The custody duty worker's plan for this node: `&self`. Its duty
     // transactions reach the state only inside a block, as any transaction.
     ("bud_duty_view", Read),
     ("bud_symbol_source", Read),
     ("check_vote_lock", Read),
+    // Empties the pool's own waiting list; the state is read for the owners'
+    // keys and never written.
+    ("check_lane_pool", NodeLocal),
     ("consensus", Read),
     ("domain_commitment_view", Read),
     ("drain_local_slashing_evidence", NodeLocal),
@@ -99,11 +101,13 @@ const CALLS: &[(&str, Class)] = &[
     ("get_aggregator_state", Read),
     ("global_header", Read),
     ("global_header_proof", Read),
+    ("get_block_by_hash", Read),
     ("get_ldf_certificate", Read),
     ("get_locator", Read),
     ("get_state_root", Read),
     ("get_state_snapshot", Read),
     ("get_transaction_by_hash", Read),
+    ("stored_finality_cert", Read),
     ("app_binding_payment_proof", Read),
     ("pq_sealed_heights", Read),
     ("pq_stage_observation", NodeLocal),
@@ -131,6 +135,8 @@ const CALLS: &[(&str, Class)] = &[
     ("sign_precommit", NodeLocal),
     ("sign_prevote", NodeLocal),
     ("start_pending_finality_round", NodeLocal),
+    // Puts messages in the lane pool; a block's section takes them from there.
+    ("submit_lane_messages", NodeLocal),
     // Verifies symbols against `self.state.bud` through a shared borrow and
     // writes only the node's symbol cache or, with `persist`, its own `sled`
     // tree.
@@ -206,6 +212,8 @@ const READ_NAMES: &[&str] = &[
     "data_asset_rows",
     "access_grant_rows",
     "sale_authorization_rows",
+    // The directory's list of relays, a `&self` filter over its records.
+    "relays",
 ];
 
 /// Read-only queries reached through an explicit sub-registry. The method

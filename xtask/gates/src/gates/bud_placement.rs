@@ -1,7 +1,7 @@
 //! B.U.D. rule placement gate (`bud-placement`).
 //!
 //! Enforces statically that:
-//! 1. `src/bud/placement.rs` is a pure placement rule: holders ranked by an
+//! 1. `crates/bud-core/src/placement.rs` is a pure placement rule: holders ranked by an
 //!    integer-only, quota-weighted hash (`log2_q32`, `pub fn rank`), the BFT
 //!    base (`fault_base`), the refusal below four Full holders
 //!    (`NotEnoughHolders`), class read from the directory (`get_custodian`),
@@ -60,8 +60,10 @@ fn strip_line_comments(src: &str) -> String {
 /// Returns an error if any  placement, mobile-floor, shrink, or float-free
 /// consensus invariant is violated.
 pub fn run(root: &Path) -> Result<String, String> {
-    let placement_src =
-        strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/placement.rs")?));
+    let placement_src = strip_line_comments(strip_cfg_test(&read_rel(
+        root,
+        "crates/bud-core/src/placement.rs",
+    )?));
     for required in [
         "log2_q32",
         "pub fn rank",
@@ -74,7 +76,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !placement_src.contains(required) {
             return Err(format!(
-                "bud-placement: src/bud/placement.rs missing `{required}`"
+                "bud-placement: crates/bud-core/src/placement.rs missing `{required}`"
             ));
         }
     }
@@ -151,7 +153,7 @@ pub fn repair_space() {}
 pub struct Inputs { pub lambda_full: f64 }
 pub fn compute_canonical_table() { fault_base(); }
 ";
-        put("src/bud/placement.rs", clean_placement)?;
+        put("crates/bud-core/src/placement.rs", clean_placement)?;
         put(
             "src/bud/registry.rs",
             "fn r(p: P) { let _ = p.seed_lag_epochs; }\n",
@@ -164,13 +166,13 @@ pub fn compute_canonical_table() { fault_base(); }
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
         put(
-            "src/bud/placement.rs",
+            "crates/bud-core/src/placement.rs",
             &format!("{clean_placement}\npub fn bad(x: f64) -> f64 {{ x }}\n"),
         )?;
         if run(&dir).is_ok() {
             return Err(String::from("canary: f64 in placement.rs passed"));
         }
-        put("src/bud/placement.rs", clean_placement)?;
+        put("crates/bud-core/src/placement.rs", clean_placement)?;
         put(
             "src/bud/tx.rs",
             "pub enum BudTx { RegisterObject { record: R, shares: Vec<S> } }\n",

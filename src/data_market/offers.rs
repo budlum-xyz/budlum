@@ -251,6 +251,9 @@ pub(crate) const MAX_NAME_OFFER_TTL_EPOCHS: u64 = crate::registry::params::MAX_D
 pub(crate) const MAX_DATA_ASSETS: usize = 100_000;
 /// Most access grants the registry holds.
 pub(crate) const MAX_ACCESS_GRANTS: usize = 100_000;
+
+/// How long an ended grant, authorization or receipt stays readable.
+const ENDED_KEPT_BLOCKS: u64 = 259_200;
 /// Most sale authorizations the registry holds.
 pub(crate) const MAX_SALE_AUTHORIZATIONS: usize = 100_000;
 /// Most purchase receipts the registry holds.
@@ -638,6 +641,20 @@ impl MarketplaceRegistry {
         self.access_grants.insert(id, grant);
         self.reindex_grant(id);
         Ok(id)
+    }
+
+    /// Drops the grants, sale authorizations and purchase receipts whose
+    /// time ended [`ENDED_KEPT_BLOCKS`] ago. Nothing can be done with one of
+    /// them any more; kept for ever, they would fill their tables and stop
+    /// the market for everybody. An authorization that is used up stays until
+    /// its time ends, so it cannot be registered and used again.
+    pub(crate) fn prune_ended(&mut self, height: u64) {
+        let kept = |ends: u64| ends.saturating_add(ENDED_KEPT_BLOCKS) >= height;
+        self.access_grants.retain(|_, g| kept(g.expires_at_block));
+        self.sale_authorizations
+            .retain(|_, a| kept(a.expires_at_block));
+        self.purchase_receipts
+            .retain(|_, r| kept(r.grant_expires_at_block));
     }
 
     /// Single capacity gate shared by every path that inserts into `access_grants`.
@@ -1864,6 +1881,16 @@ mod tests {
             Some(grant_id)
         );
         assert_ne!(root_before, registry.root());
+
+        // The grant ends at 15 and the authorization at 20. Each stays its
+        // time after that and then leaves its table.
+        registry.prune_ended(15 + ENDED_KEPT_BLOCKS);
+        assert_eq!(registry.access_grants.len(), 1);
+        registry.prune_ended(16 + ENDED_KEPT_BLOCKS);
+        assert!(registry.access_grants.is_empty() && registry.purchase_receipts.is_empty());
+        assert_eq!(registry.sale_authorizations.len(), 1);
+        registry.prune_ended(21 + ENDED_KEPT_BLOCKS);
+        assert!(registry.sale_authorizations.is_empty());
     }
 
     /// The DAO ceiling is applied identically on EVERY path that writes to

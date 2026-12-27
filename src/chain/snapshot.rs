@@ -614,6 +614,9 @@ pub const MIN_SUPPORTED_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 /// same version digests every field of every validator; the older digest left
 /// out the vote counters, the restaked weight, the HCLE registration and the
 /// roles. At 18 and below none of this can affect the digest.
+///
+/// Schema 19 also carries the lanes, the volume owners, the meters and the
+/// hours of the network ([`crate::bud::lane::LaneBook`]).
 pub const CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -763,6 +766,11 @@ pub struct StateSnapshotV2 {
     /// that predates the B.U.D. door had.
     #[serde(default)]
     pub bud: Option<Shared<crate::bud::registry::BudRegistry>>,
+    /// The lanes, volume owners, meters and hours. `None` reads as empty,
+    /// what a chain before the lanes had. The header of the snapshot's block
+    /// names their roots.
+    #[serde(default)]
+    pub lanes: Option<crate::bud::lane::LaneBook>,
     /// Proof tasks and unpaid receipts.
     ///
     /// `#[serde(default)]` like its neighbours: a snapshot taken before this
@@ -970,6 +978,7 @@ impl StateSnapshotV2 {
             reward_pool_enabled: Some(account_state.reward_pool_enabled),
             validator_directory: Some(account_state.validator_directory.clone()),
             bud: Some(account_state.bud.clone()),
+            lanes: Some(account_state.lanes.clone()),
             proof_market: Some(account_state.proof_market.clone()),
             identity: Some(account_state.identity.clone()),
             vault: Some(account_state.vault.clone()),
@@ -1255,6 +1264,10 @@ impl StateSnapshotV2 {
         if self.schema_version >= 14 {
             hash_opt_serializable(&mut hasher, &self.bud);
         }
+        // Schema 19: the lanes, owners, meters and hours.
+        if self.schema_version >= 19 {
+            hash_opt_serializable(&mut hasher, &self.lanes);
+        }
 
         hasher.finalize().into()
     }
@@ -1327,7 +1340,15 @@ impl StateSnapshotV2 {
                 return false;
             }
         }
-        true
+        // The lanes are outside an older digest, so an older snapshot must
+        // not carry any; a new one says so even when it has none.
+        if self.schema_version < 19 {
+            self.lanes
+                .as_ref()
+                .is_none_or(|lanes| *lanes == crate::bud::lane::LaneBook::default())
+        } else {
+            self.lanes.is_some()
+        }
     }
 
     /// Whether the snapshot is whole: its fields fit its schema, its scheme
@@ -1460,6 +1481,7 @@ impl StateSnapshotV2 {
             snapshot
                 .account_auth_programs
                 .get_or_insert_with(Default::default);
+            snapshot.lanes.get_or_insert_with(Default::default);
             snapshot.schema_version = CURRENT_STATE_SNAPSHOT_SCHEMA_VERSION;
             snapshot.snapshot_hash = snapshot.calculate_hash();
         }
@@ -2722,12 +2744,13 @@ mod tests {
     const SCHEMA17_KEYS: &[&str] = &["pool_deposit_escrow", "pool_deposit_rows"];
     /// Account policies: the schema-18 change.
     const SCHEMA18_KEYS: &[&str] = &["auth_policies"];
-    /// The execution layer and the rest of the account leaf: the schema-19
-    /// change.
+    /// The execution layer, the rest of the account leaf and the lanes: the
+    /// schema-19 change.
     const SCHEMA19_KEYS: &[&str] = &[
         "execution_state",
         "account_frac_attos",
         "account_auth_programs",
+        "lanes",
     ];
 
     /// Fields rooted in schema-2: known to the old release too, and not a single byte
@@ -2899,6 +2922,8 @@ mod tests {
             "execution_state",
             "account_frac_attos",
             "account_auth_programs",
+            // the lanes, owners, meters and hours (schema-19 bump: digested)
+            "lanes",
             // identity registry (schema-5 bump: default-filled AND digested)
             "identity",
             // vault folder registry (schema-6 bump: same discipline)

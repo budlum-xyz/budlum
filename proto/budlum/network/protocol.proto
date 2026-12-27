@@ -255,6 +255,9 @@ message ProtoTransaction {
     // The proofs of a proof-carrying transaction (binding proofs and fact
     // ids), bincode-encoded; empty when it carries none.
     bytes proofs = 18;
+    // The custody proofs of the witness (`Transaction::custody_proofs`),
+    // bincode-encoded; empty when the transaction carries none.
+    bytes custody_proofs = 19;
 }
 
 // A t-of-n owner set and the signatures authorizing one transaction.
@@ -571,6 +574,9 @@ message ProtoBlockHeader {
     bytes hcle_reveal = 25;
     // Root of the block's annex. Empty when the block carries none.
     bytes annex_root = 26;
+    // The four roots of the block's lanes, 128 bytes. Empty before the lanes
+    // open.
+    bytes lanes = 27;
 }
 
 // The block lock fields of a header: lane A's proposal commitment, the
@@ -652,6 +658,13 @@ message ProtoBlock {
     bytes hcle_reveal = 31;
     // Root of the block's annex. Empty when the block carries none.
     bytes annex_root = 32;
+    // The four roots of the block's lanes, 128 bytes. Empty before the lanes
+    // open.
+    bytes lanes = 33;
+    // The lane messages of the block: the body's, then the words, each list
+    // behind its count and each message behind its length. Empty before the
+    // lanes open.
+    bytes lane_section = 34;
 }
 
 
@@ -815,7 +828,13 @@ message ProtoNetworkMessage {
         ProtoAggObject agg_object = 28;
         ProtoAggFrame agg_frame = 29;
         ProtoBlockLock block_lock = 30;
+        ProtoLanes lanes = 31;
     }
+}
+
+// lanes: a list of lane messages, behind its count, each behind its length.
+message ProtoLanes {
+    bytes messages = 1;
 }
 
 // A lane B lock over one block, bincode-encoded.

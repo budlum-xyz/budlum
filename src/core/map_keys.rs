@@ -62,6 +62,7 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
 use crate::ai::types::AiRequestId;
+use crate::bud::{ContentId, ContentIdKind};
 use crate::core::Address;
 use crate::domain::types::DomainId;
 
@@ -162,6 +163,26 @@ impl MapKey for ([u8; 32], u64) {
     }
 }
 
+impl MapKey for ContentId {
+    fn to_key_string(&self) -> String {
+        self.to_string()
+    }
+
+    fn from_key_string(s: &str) -> Result<Self, String> {
+        let [tag, digest, len] = parts::<3>(s)?;
+        let kind = match tag {
+            "public" => ContentIdKind::Public,
+            "sealed" => ContentIdKind::Sealed,
+            other => return Err(format!("invalid bud ContentId kind `{other}`")),
+        };
+        Ok(Self {
+            kind,
+            digest: parse_hex32(digest)?,
+            len: parse_uint(len, "len")?,
+        })
+    }
+}
+
 impl MapKey for (DomainId, [u8; 32]) {
     fn to_key_string(&self) -> String {
         format!("{}:{}", self.0, hex::encode(self.1))
@@ -209,6 +230,19 @@ impl MapKey for (DomainId, u64, u64) {
             parse_uint(domain, "domain")?,
             parse_uint(height, "height")?,
             parse_uint(index, "index")?,
+        ))
+    }
+}
+
+impl MapKey for (DomainId, DomainId) {
+    fn to_key_string(&self) -> String {
+        format!("{}:{}", self.0, self.1)
+    }
+    fn from_key_string(s: &str) -> Result<Self, String> {
+        let [source, target] = parts::<2>(s)?;
+        Ok((
+            parse_uint(source, "source domain")?,
+            parse_uint(target, "target domain")?,
         ))
     }
 }

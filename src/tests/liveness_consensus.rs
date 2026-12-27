@@ -426,3 +426,57 @@ fn a_liveness_suspension_is_releasable_and_never_slashes() {
     );
     assert!(!bc.state.liveness.is_suspended(&offender));
 }
+
+/// A validator with a small stake may go many epochs without a slot. Its
+/// signature in a checkpoint certificate says it is there; once it stops
+/// signing it is absent like anyone else.
+#[test]
+fn a_validator_that_signs_checkpoints_is_present_without_a_block() {
+    use crate::consensus::ldf::lanes::{LaneMember, LaneSet};
+    use crate::consensus::ldf::sig::{Lane, LaneKey};
+    let (producer, signer, silent) = (addr(1), addr(2), addr(3));
+    let mut bc = chain_with_validators(producer, signer);
+    bc.state.add_validator(silent, 10_000);
+    bc.state.registry.set_params(RegistryParams {
+        liveness_max_missed_epochs: 2,
+        ..RegistryParams::default()
+    });
+    let mut set = LaneSet::new(Lane::A);
+    set.members.insert(
+        signer.0,
+        LaneMember {
+            id: signer.0,
+            weight: 10_000,
+            key: LaneKey::Budl {
+                row: crate::consensus::ldf::sig::BudlRow::TestFast,
+                param: [0; 16],
+                root: [2; 32],
+                window: 1,
+                era_start: 0,
+            },
+            export_key: vec![],
+            next: None,
+            standby: None,
+        },
+    );
+    bc.state.settlement.ldf.lane_a = set;
+    let window = crate::consensus::ldf::params::LdfParams::lane_a_window(45262);
+    let epoch = |bc: &mut Blockchain, signs: bool| {
+        if signs {
+            let height = bc.state.current_block_height;
+            let leaves = &mut bc.state.settlement.ldf.lane_a_leaves;
+            leaves.insert(signer.0, height / window);
+        }
+        produce_n(bc, producer, EPOCH_LENGTH);
+    };
+    for _ in 0..4 {
+        epoch(&mut bc, true);
+    }
+    assert_eq!(bc.state.liveness.missed_count(&signer), 0);
+    assert!(bc.state.get_validator(&signer).unwrap().active);
+    assert!(!bc.state.get_validator(&silent).unwrap().active);
+    for _ in 0..4 {
+        epoch(&mut bc, false);
+    }
+    assert!(!bc.state.get_validator(&signer).unwrap().active);
+}

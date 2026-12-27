@@ -153,7 +153,11 @@ jobs:
           cargo test --locked --manifest-path contracts/object-layer/cosmwasm/Cargo.toml
       # The verifier links the node's reference (budlum-types); it must
       # build for the target a chain stores.
+      # The chain gives the contract its host functions as imports. Rust 1.97
+      # stopped passing the linker flag that leaves them open, so ask for it.
       - name: Build the contract for wasm32
+        env:
+          RUSTFLAGS: "-C link-arg=--import-undefined"
         run: |
           set -euo pipefail
           rustup target add wasm32-unknown-unknown

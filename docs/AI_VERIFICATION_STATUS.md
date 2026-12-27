@@ -320,7 +320,7 @@ Every AI inference layer surface was checked against live code with call-site ev
 | Equivocation slash | working | executor → `slash_equivocator` (call site: executor.rs) |
 | Callback queue bound | working | `MAX_CALLBACK_EVENTS_PER_ADDRESS`, oldest-first eviction |
 | State growth | working | `run_ai_maintenance` wired at both block paths (prune_expired + expire_dispute_window, retention = DISPUTE_WINDOW_BLOCKS) |
-| Request cancel | working | `AiRequestCancel` executor branch; double-cancel prevented |
+| Request cancel | working | `AiRequestCancel` executor branch; double-cancel prevented; refused once a result is public (the fee is then reclaimable after the deadline) |
 | Agent payments | working | `AiAgentPayment`/`Release`/`Reclaim` executor branches |
 | Canonical input commitment | working | `admit_inference_request` (V3) |
 | Execution dims sanity | working | `AiModelSpec::validate` (2-32 layers, non-zero) |

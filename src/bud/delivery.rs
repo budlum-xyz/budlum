@@ -1,7 +1,7 @@
 //! The gateway's delivery queue: an object coded by an upload session
 //! (`bud_storageUploadFinish`) waits here until its owner's registration is
 //! on chain and its placement is drawn; its shares are then cut and handed
-//! out as pushes the node sends to each holder on `/budlum/bud/custody/1`
+//! out as pushes the node sends to each holder on `/budlum/bud/custody/2`
 //! (`crate::network::gateway_delivery`). `bud_storageUploadStatus` reports
 //! how many shares reached their holders.
 //!
@@ -14,16 +14,24 @@
 //! whatever key it stands. An account that registered the same record first
 //! owns the commitment's key and may delete what stands there, so its
 //! registration is only served when the uploader's own does not appear.
+//!
+//! A gateway with a spool directory keeps no symbols: an object waits on
+//! disk ([`StoredObject`]), its shares are coded again segment by segment
+//! as they are sent, and the queue comes back after a restart.
 
-use super::client::{cut_share, shares_from_answer, Share};
+use super::client::{shares_from_answer, Cutter, Share};
 use super::custody::prove_segment_root;
 use super::fountain::Symbol;
-use super::pipeline::ObjectRecord;
+use super::gateway_spool::{Manifest, SegmentJob, StoredObject};
+use super::pipeline::{segment_hints, ObjectRecord, PreparedUpload};
 use super::registry::{Address, BudQuery, BudRegistry, ObjectKey};
-use super::symbol_protocol::VerifiedSymbolItem;
+use super::segment::SegmentHint;
+use super::symbol_protocol::{VerifiedSymbolItem, MAX_SYMBOLS_PER_REQUEST};
 use super::upload::FinishedUploadSession;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 use zeroize::Zeroize;
 
 /// The most objects the queue holds at once.
@@ -35,18 +43,26 @@ const MAX_QUEUED_BYTES: u64 = 512 << 20;
 /// How long an object waits for its registration before it is dropped.
 const REGISTRATION_WAIT_SECS: u64 = 3_600;
 
-/// How long a registered object's shares are offered to their holders. A
-/// holder that has not taken its share by then is a holder the registry's own
-/// repair replaces, and the symbols it is owed must not hold the queue.
+/// How long a delivered object's status is kept.
+const STATUS_KEEP_SECS: u64 = 3_600;
+
+/// Segments of one stored object coded for delivery in one round.
+const SEGMENTS_PER_ROUND: usize = 4;
+
+/// How long the shares of a registered object are offered after enough
+/// holders have theirs. A holder that comes later is repaired by the others.
+const OFFER_SECS: u64 = 6 * 3_600;
+
+/// How long a registered object that is not whole at its holders yet waits
+/// for the next share to arrive. A holder that has not taken its share by
+/// then is a holder the registry's own repair replaces, and the symbols it is
+/// owed must not hold the queue.
 const DELIVERY_WAIT_SECS: u64 = 86_400;
 
 /// How long another account's registration of the same record stands alone
 /// before it is taken for the one the uploader meant. The uploader's own, sent
 /// about the same time, is in a block by then.
 const FOREIGN_WAIT_SECS: u64 = 120;
-
-/// How long a delivered object's status is kept.
-const STATUS_KEEP_SECS: u64 = 3_600;
 
 /// Why the queue refused an object.
 ///
@@ -55,6 +71,8 @@ const STATUS_KEEP_SECS: u64 = 3_600;
 pub enum DeliveryError {
     /// The queue is full: try again later or upload through another gateway.
     Full,
+    /// The object could not be written to the spool.
+    Disk(String),
 }
 
 /// One holder's share of one segment, sent as one or more pushes.
@@ -70,13 +88,13 @@ enum ShareState {
 
 /// A queued upload: the object's commitment and the account that uploaded it.
 /// Two accounts may upload the same content, and each registers its own.
-pub(crate) type UploadKey = (ObjectKey, Address);
+pub type UploadKey = (ObjectKey, Address);
 
 /// One push to one holder: a batch of proven symbols of one segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Push {
     /// The queued upload the push belongs to.
-    pub(crate) upload: UploadKey,
+    pub upload: UploadKey,
     /// The holder the batch goes to.
     pub holder: Address,
     /// The key the object is registered under.
@@ -87,17 +105,38 @@ pub struct Push {
     pub items: Vec<VerifiedSymbolItem>,
 }
 
+/// Where an object's symbols come from.
+enum Body {
+    /// Held in memory.
+    Symbols {
+        segments: Vec<Vec<Symbol>>,
+        roots: Vec<[u8; 32]>,
+        hints: Vec<SegmentHint>,
+    },
+    /// Coded again from the spool, segment by segment.
+    Stored(Arc<StoredObject>),
+}
+
 struct Queued {
     record: ObjectRecord,
-    segments: Vec<Vec<Symbol>>,
-    roots: Vec<[u8; 32]>,
+    body: Body,
     bytes: u64,
     queued_at: u64,
+    /// When a holder last took a whole share, or the object was queued.
+    moved_at: u64,
     /// The registration the shares are cut for.
     target: Option<ObjectKey>,
     /// When another account's registration was first seen without the
     /// uploader's own.
     foreign_since: Option<u64>,
+    ticket: Option<[u8; 32]>,
+    failed: Option<String>,
+    /// Segments with a share still to deliver.
+    todo: BTreeSet<u64>,
+    /// The segment the next round of a stored object starts from.
+    cursor: u64,
+    /// Shares of delivered segments, no longer listed below.
+    settled: usize,
     /// `(segment, holder)` -> its state and the batches still out.
     shares: BTreeMap<(u64, Address), (ShareState, usize)>,
     delivered_symbols: u64,
@@ -106,24 +145,33 @@ struct Queued {
 
 impl Queued {
     fn wipe(&mut self) {
-        for segment in &mut self.segments {
-            for symbol in segment.iter_mut() {
+        if let Body::Symbols { segments, .. } = &mut self.body {
+            for symbol in segments.iter_mut().flatten() {
                 symbol.data.zeroize();
             }
+            *segments = Vec::new();
         }
-        self.segments = Vec::new();
         self.bytes = 0;
     }
 
-    /// Mark the object delivered and wipe its symbols once every share its
-    /// placement names is.
-    fn settle(&mut self, now_sec: u64) {
-        if self.delivered_at.is_none()
-            && !self.shares.is_empty()
-            && self.shares.values().all(|s| s.0 == ShareState::Delivered)
-        {
-            self.delivered_at = Some(now_sec);
-            self.wipe();
+    fn new(record: ObjectRecord, body: Body, bytes: u64, queued_at: u64) -> Self {
+        let todo = every_segment(&body);
+        Self {
+            record,
+            body,
+            bytes,
+            queued_at,
+            moved_at: queued_at,
+            target: None,
+            foreign_since: None,
+            ticket: None,
+            failed: None,
+            todo,
+            cursor: 0,
+            settled: 0,
+            shares: BTreeMap::new(),
+            delivered_symbols: 0,
+            delivered_at: None,
         }
     }
 
@@ -165,9 +213,105 @@ impl Queued {
         if target != self.target {
             self.target = target;
             self.shares.clear();
-            self.delivered_symbols = 0;
+            self.todo = every_segment(&self.body);
+            (self.cursor, self.settled, self.delivered_symbols) = (0, 0, 0);
         }
     }
+
+    /// The key the shares may go out under now: the object is not settled and
+    /// its very record is on chain.
+    fn due_under(
+        &mut self,
+        key: &UploadKey,
+        registry: &BudRegistry,
+        now_sec: u64,
+    ) -> Option<ObjectKey> {
+        if self.delivered_at.is_some() || self.failed.is_some() {
+            return None;
+        }
+        self.aim(key, registry, now_sec);
+        self.target
+    }
+
+    /// The segments a round looks at: all of an object in memory, the next
+    /// few of a stored one.
+    fn round(&self) -> Vec<u64> {
+        match &self.body {
+            Body::Symbols { .. } => self.todo.iter().copied().collect(),
+            Body::Stored(_) => self
+                .todo
+                .range(self.cursor..)
+                .chain(self.todo.range(..self.cursor))
+                .take(SEGMENTS_PER_ROUND)
+                .copied()
+                .collect(),
+        }
+    }
+
+    /// The shares of `segment` nobody was sent yet, marked as sending.
+    /// `None` when its placement is not drawn.
+    fn take_waiting(
+        &mut self,
+        key: &ObjectKey,
+        segment: u64,
+        registry: &BudRegistry,
+        now_sec: u64,
+    ) -> Option<Vec<Share>> {
+        let shares = shares_from_answer(
+            segment,
+            &registry.query_json(&BudQuery::Segment(*key, segment)),
+        );
+        if shares.is_empty() {
+            return None;
+        }
+        // A holder the registry replaced is owed nothing any more.
+        let named: BTreeSet<Address> = shares.iter().map(|s| s.holder).collect();
+        self.shares
+            .retain(|(of, holder), _| *of != segment || named.contains(holder));
+        let mut out = Vec::new();
+        for share in shares {
+            let slot = self
+                .shares
+                .entry((segment, share.holder))
+                .or_insert((ShareState::Waiting, 0));
+            if slot.0 == ShareState::Waiting {
+                let batches = share.symbols.div_ceil(MAX_SYMBOLS_PER_REQUEST);
+                *slot = (ShareState::Sending, batches as usize);
+                out.push(share);
+            }
+        }
+        self.settle(segment, now_sec);
+        Some(out)
+    }
+
+    /// Settle `segment` once every share of it reached its holder.
+    fn settle(&mut self, segment: u64, now_sec: u64) {
+        let of_segment = (segment, [0u8; 32])..=(segment, [0xFF; 32]);
+        let mut states = self.shares.range(of_segment.clone()).peekable();
+        if states.peek().is_none() || !states.all(|(_, s)| s.0 == ShareState::Delivered) {
+            return;
+        }
+        let holders: Vec<(u64, Address)> =
+            self.shares.range(of_segment).map(|(at, _)| *at).collect();
+        self.settled = self.settled.saturating_add(holders.len());
+        for at in holders {
+            self.shares.remove(&at);
+        }
+        self.todo.remove(&segment);
+        if self.todo.is_empty() {
+            self.delivered_at = Some(now_sec);
+            self.wipe();
+        }
+    }
+}
+
+/// Every segment of `body`: what is left to deliver of a fresh object.
+fn every_segment(body: &Body) -> BTreeSet<u64> {
+    let segments = match body {
+        Body::Symbols { segments, .. } => segments.len(),
+        Body::Stored(object) => object.segments(),
+    };
+    (0..segments as u64).collect()
 }
 
 impl Drop for Queued {
@@ -180,13 +324,59 @@ impl Drop for Queued {
 #[derive(Default)]
 pub struct DeliveryQueue {
     entries: BTreeMap<UploadKey, Queued>,
+    spool: Option<PathBuf>,
 }
 
 impl DeliveryQueue {
-    /// Symbol bytes held now.
+    /// Keep objects in `dir` from now on, and take up those a former run
+    /// left there.
+    pub fn set_spool(&mut self, dir: PathBuf) {
+        for manifest in Manifest::load_all(&dir) {
+            let object = Arc::new(manifest.object);
+            let key = (object.record.commitment, manifest.account);
+            let mut entry = Queued::new(
+                object.record.clone(),
+                Body::Stored(Arc::clone(&object)),
+                object.stored_bytes(),
+                manifest.queued_at,
+            );
+            entry.ticket = manifest.ticket;
+            self.entries.entry(key).or_insert(entry);
+        }
+        self.spool = Some(dir);
+    }
+
+    /// Bytes held now: symbols in memory, objects on disk.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.entries.values().map(|e| e.bytes).sum()
+    }
+
+    /// The spooled files the queue still reads.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.entries.values().filter_map(|e| match &e.body {
+            Body::Stored(o) if e.delivered_at.is_none() => Some(o.file.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The objects still to deliver from the spool.
+    pub fn stored(&self) -> impl Iterator<Item = UploadKey> + '_ {
+        self.entries
+            .iter()
+            .filter(|(_, e)| matches!(e.body, Body::Stored(_)) && e.delivered_at.is_none())
+            .map(|(key, _)| *key)
+    }
+
+    /// The tickets of objects whose registration is not on chain yet.
+    pub fn waiting_tickets<'a>(
+        &'a self,
+        registry: &'a BudRegistry,
+    ) -> impl Iterator<Item = [u8; 32]> + 'a {
+        self.entries
+            .iter()
+            .filter(|(key, e)| e.own_registration(key, registry).is_none())
+            .filter_map(|(_, e)| e.ticket)
     }
 
     /// Objects still to deliver.
@@ -202,7 +392,52 @@ impl DeliveryQueue {
     /// more object.
     #[must_use]
     pub fn has_room(&self) -> bool {
-        self.pending() < MAX_QUEUED_OBJECTS && self.bytes() < MAX_QUEUED_BYTES
+        self.spool.is_some()
+            || (self.pending() < MAX_QUEUED_OBJECTS && self.bytes() < MAX_QUEUED_BYTES)
+    }
+
+    /// Queue an object a spool job coded for `account`. One the same account
+    /// already queued is kept as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`DeliveryError::Disk`] when its manifest is not written.
+    pub fn enqueue_stored(
+        &mut self,
+        object: StoredObject,
+        account: Address,
+        ticket: Option<[u8; 32]>,
+        now_sec: u64,
+    ) -> Result<(), DeliveryError> {
+        let key = (object.record.commitment, account);
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|e| e.delivered_at.is_none() && e.failed.is_none())
+        {
+            return Ok(());
+        }
+        let manifest = Manifest {
+            object,
+            account,
+            queued_at: now_sec,
+            ticket,
+        };
+        if let Some(dir) = &self.spool {
+            manifest
+                .save(dir)
+                .map_err(|e| DeliveryError::Disk(e.to_string()))?;
+        }
+        let object = Arc::new(manifest.object);
+        let mut entry = Queued::new(
+            object.record.clone(),
+            Body::Stored(Arc::clone(&object)),
+            object.stored_bytes(),
+            now_sec,
+        );
+        entry.ticket = ticket;
+        self.entries.insert(key, entry);
+        Ok(())
     }
 
     /// Queue a finished session's object. One the same account already
@@ -211,6 +446,7 @@ impl DeliveryQueue {
     /// # Errors
     ///
     /// [`DeliveryError::Full`] when it does not fit; its symbols are wiped.
+    /// [`DeliveryError::Disk`] when the spool does not take it.
     pub fn enqueue(
         &mut self,
         mut done: FinishedUploadSession,
@@ -218,18 +454,23 @@ impl DeliveryQueue {
     ) -> Result<(), DeliveryError> {
         let key = (done.record.commitment, done.account);
         let segments = std::mem::take(&mut done.segments);
-        let mut entry = Queued {
-            bytes: segments.iter().flatten().map(|s| s.data.len() as u64).sum(),
-            record: done.record.clone(),
+        if let Some(dir) = &self.spool {
+            let upload = PreparedUpload {
+                record: done.record.clone(),
+                segments,
+                segment_roots: std::mem::take(&mut done.segment_roots),
+            };
+            let kept =
+                StoredObject::keep(dir, &upload).map_err(|e| DeliveryError::Disk(e.to_string()))?;
+            return self.enqueue_stored(kept, done.account, None, now_sec);
+        }
+        let bytes = segments.iter().flatten().map(|s| s.data.len() as u64).sum();
+        let body = Body::Symbols {
+            hints: segment_hints(&done.record, &segments),
             segments,
             roots: std::mem::take(&mut done.segment_roots),
-            queued_at: now_sec,
-            target: None,
-            foreign_since: None,
-            shares: BTreeMap::new(),
-            delivered_symbols: 0,
-            delivered_at: None,
         };
+        let mut entry = Queued::new(done.record.clone(), body, bytes, now_sec);
         if self.entries.contains_key(&key) {
             return Ok(());
         }
@@ -250,79 +491,99 @@ impl DeliveryQueue {
         self.entries.retain(|key, e| match e.delivered_at {
             Some(at) => now_sec.saturating_sub(at) <= STATUS_KEEP_SECS,
             None => {
-                let registered = e.own_registration(key, registry).is_some()
-                    || e.foreign_registration(key, registry);
-                let wait = if registered {
-                    DELIVERY_WAIT_SECS
-                } else {
-                    REGISTRATION_WAIT_SECS
-                };
-                now_sec.saturating_sub(e.queued_at) <= wait
+                let waited = now_sec.saturating_sub(e.queued_at);
+                let own = e.own_registration(key, registry);
+                let at = own.or_else(|| e.foreign_registration(key, registry).then_some(key.0));
+                match at.and_then(|at| registry.object(&at)) {
+                    None => waited <= REGISTRATION_WAIT_SECS,
+                    Some(o) if o.custody_confirmed => waited <= OFFER_SECS,
+                    Some(_) => now_sec.saturating_sub(e.moved_at) <= DELIVERY_WAIT_SECS,
+                }
             }
         });
     }
 
     /// The pushes due now: every share not yet handed out of every object
-    /// whose registration is on chain (the same record) and whose placement
-    /// is drawn for every segment. Nothing is due before registration.
+    /// in memory whose registration is on chain (the same record) and whose
+    /// placement is drawn. Nothing is due before registration.
     pub fn due(&mut self, registry: &BudRegistry, now_sec: u64) -> Vec<Push> {
         self.purge_expired(registry, now_sec);
         let mut out = Vec::new();
         for (upload, e) in &mut self.entries {
-            if e.delivered_at.is_some() {
+            if matches!(e.body, Body::Stored(_)) {
                 continue;
             }
-            e.aim(upload, registry, now_sec);
-            let Some(key) = e.target else { continue };
-            let mut placement: Vec<Share> = Vec::new();
-            let mut drawn = true;
-            for segment in 0..e.segments.len() as u64 {
-                let shares = shares_from_answer(
-                    segment,
-                    &registry.query_json(&BudQuery::Segment(key, segment)),
-                );
-                if shares.is_empty() {
-                    drawn = false;
+            let Some(key) = e.due_under(upload, registry, now_sec) else {
+                continue;
+            };
+            for segment in e.round() {
+                let Some(shares) = e.take_waiting(&key, segment, registry, now_sec) else {
                     break;
-                }
-                placement.extend(shares);
-            }
-            if !drawn {
-                continue;
-            }
-            // A holder the registry replaced is owed nothing any more.
-            let named: BTreeSet<(u64, Address)> =
-                placement.iter().map(|s| (s.segment, s.holder)).collect();
-            e.shares.retain(|slot, _| named.contains(slot));
-            for share in placement {
-                let slot = e
-                    .shares
-                    .entry((share.segment, share.holder))
-                    .or_insert((ShareState::Waiting, 0));
-                if slot.0 != ShareState::Waiting {
-                    continue;
-                }
-                let index = usize::try_from(share.segment).unwrap_or(usize::MAX);
+                };
+                let index = usize::try_from(segment).unwrap_or(usize::MAX);
+                let Body::Symbols {
+                    segments,
+                    roots,
+                    hints,
+                } = &e.body
+                else {
+                    break;
+                };
                 let (Some(symbols), Some(path)) =
-                    (e.segments.get(index), prove_segment_root(&e.roots, index))
+                    (segments.get(index), prove_segment_root(roots, index))
                 else {
                     continue;
                 };
-                let Ok(batches) = cut_share(&key, symbols, &path, &share) else {
-                    continue;
-                };
-                *slot = (ShareState::Sending, batches.len());
-                for items in batches {
-                    out.push(Push {
+                let cutter = Cutter::new(symbols, &path, hints.get(index));
+                for share in shares {
+                    let Ok(batches) = cutter.cut(&share) else {
+                        continue;
+                    };
+                    out.extend(batches.into_iter().map(|items| Push {
                         upload: *upload,
                         holder: share.holder,
                         object: key,
-                        segment: share.segment,
+                        segment,
                         items,
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    /// The segments of stored objects to code and send now: a few of each
+    /// object, so no object waits for a longer one.
+    pub fn due_segments(&mut self, registry: &BudRegistry, now_sec: u64) -> Vec<SegmentJob> {
+        self.purge_expired(registry, now_sec);
+        let Some(dir) = self.spool.clone() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (upload, e) in &mut self.entries {
+            let Body::Stored(object) = &e.body else {
+                continue;
+            };
+            let object = Arc::clone(object);
+            let Some(key) = e.due_under(upload, registry, now_sec) else {
+                continue;
+            };
+            for segment in e.round() {
+                let Some(shares) = e.take_waiting(&key, segment, registry, now_sec) else {
+                    break;
+                };
+                e.cursor = segment.saturating_add(1);
+                if !shares.is_empty() {
+                    out.push(SegmentJob {
+                        dir: dir.clone(),
+                        upload: *upload,
+                        key,
+                        object: Arc::clone(&object),
+                        segment,
+                        shares,
                     });
                 }
             }
-            e.settle(now_sec);
         }
         out
     }
@@ -346,12 +607,25 @@ impl DeliveryQueue {
                 slot.1 = slot.1.saturating_sub(1);
                 if slot.1 == 0 {
                     slot.0 = ShareState::Delivered;
+                    e.moved_at = now_sec;
                 }
             }
             Ok(_) => {}
             Err(_) => *slot = (ShareState::Waiting, 0),
         }
-        e.settle(now_sec);
+        e.settle(push.segment, now_sec);
+    }
+
+    /// A stored object that does not code any more: nothing of it is sent
+    /// again, and its status says why.
+    pub fn fail(&mut self, upload: &UploadKey, reason: String, now_sec: u64) {
+        if let Some(e) = self.entries.get_mut(upload) {
+            // Its status names it to who asks for it; a log names no object,
+            // for this one may be sealed.
+            tracing::error!("an upload is not delivered: {reason}");
+            e.failed = Some(reason);
+            e.delivered_at = Some(now_sec);
+        }
     }
 
     /// `bud_storageUploadStatus`: where an object's delivery stands, for the
@@ -367,7 +641,7 @@ impl DeliveryQueue {
             .entries
             .range((*object, [0u8; 32])..=(*object, [0xff; 32]))
             .filter(|((_, by), _)| account.is_none_or(|a| a == by))
-            .max_by_key(|(_, e)| (e.delivered_at.is_some(), e.shares.len()));
+            .max_by_key(|(_, e)| (e.delivered_at.is_some(), e.settled, e.shares.len()));
         let Some((upload, e)) = found else {
             return json!({ "object": hex::encode(object), "delivery": "unknown" });
         };
@@ -375,25 +649,29 @@ impl DeliveryQueue {
             .shares
             .values()
             .filter(|s| s.0 == ShareState::Delivered)
-            .count();
-        let stage = if e.delivered_at.is_some() {
+            .count()
+            .saturating_add(e.settled);
+        let stage = if e.failed.is_some() {
+            "failed"
+        } else if e.delivered_at.is_some() {
             "delivered"
         } else if e.own_registration(upload, registry).is_none() && e.target.is_none() {
             "awaiting_registration"
-        } else if e.shares.is_empty() {
+        } else if e.shares.is_empty() && e.settled == 0 {
             "awaiting_placement"
         } else {
             "pending"
         };
         json!({
             "object": hex::encode(object),
+            "delivery": stage,
             // The key the shares go to: another account that registered the
             // same record first holds the commitment itself.
             "registered_as": e.target.map(hex::encode),
-            "delivery": stage,
-            "shares_total": e.shares.len(),
+            "shares_total": e.shares.len().saturating_add(e.settled),
             "shares_delivered": delivered,
             "symbols_delivered": e.delivered_symbols,
+            "reason": e.failed,
         })
     }
 }

@@ -110,3 +110,9 @@ method_no_longer_has_receiver | PR #270: `LdfParams::lane_a_window(chain_id)` is
 partial_ord_enum_struct_variant_fields_reordered | PR #270: `LaneKey::Budl` carries the BUDL-2 signer parameter `P` before its root; every hash call binds it, and no ordering of keys is consensus-relevant | PR #270 owner approval
 partial_ord_struct_fields_reordered | PR #270: `DeviceRecord` and `DeviceKey` carry the BUDL-2 signer parameter `P` before their root, for the same reason | PR #270 owner approval
 struct_with_pub_fields_changed_type | PR #270: `settlement::swap::CounterPayment` is an enum (`Slot` or `Event`), so a swap names the one place its counter payment is read from; as a struct it let any proven event of the right amount close the swap (1 item) | PR #270 owner approval
+
+# PR #276 (every content is a QR video): the storage layer was rebuilt before
+# the testnet. The lints of the wave are named above; this one is new. Measured
+# in Semver Check run 51947797961. Approved by the repository owner for PR #276
+# on 2026-12-25.
+enum_discriminants_undefined_variant_fields | PR #276: `bud::delivery::DeliveryError` says what it refused in the variant itself, so it is no longer a bare number; nothing casts it (1 item) | PR #276 owner approval 2026-12-25

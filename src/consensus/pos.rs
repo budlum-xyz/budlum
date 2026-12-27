@@ -1175,12 +1175,17 @@ impl PoSEngine {
                                 .saturating_sub(BLOCK_HEADER_JSON_ALLOWANCE)
                                 .saturating_sub(
                                     serde_json::to_vec(&(
-                                        &block.transactions,
                                         &block.slashing_reports,
                                         &block.claim_frame,
                                     ))
                                     .map_or(usize::MAX, |bytes| bytes.len()),
-                                );
+                                )
+                                .saturating_sub(
+                                    block.transactions.iter().fold(2usize, |sum, tx| {
+                                        sum.saturating_add(tx.block_bytes())
+                                    }),
+                                )
+                                .saturating_sub(block.lane_body_bytes());
                             let mut taken = Vec::new();
                             let mut used = 0usize;
                             let slashable = |evidence: &&SlashingEvidence| {

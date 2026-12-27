@@ -34,6 +34,7 @@ const MODULE_PREFIXES: &[(&str, &str)] = &[
     ("budlum:ai_inference", "src/ai_inference/"),
     ("budlum:bns", "src/bns/"),
     ("budlum:bud", "src/bud/"),
+    ("budlum:bud", "crates/bud-core/src/"),
     ("budlum:budlumxyz", "src/budlumxyz/"),
     ("budlum:chain", "src/chain/"),
     ("budlum:cli", "src/cli/"),

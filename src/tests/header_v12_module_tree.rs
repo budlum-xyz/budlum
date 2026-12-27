@@ -26,6 +26,9 @@ fn record(seed: u8) -> ObjectRecord {
         symbols_per_segment: 6,
         segments_root: [seed; 32],
         reference: Default::default(),
+        class: Default::default(),
+        placement_rule: 1,
+        tail_symbols: 0,
     }
 }
 

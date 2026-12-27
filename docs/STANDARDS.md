@@ -40,8 +40,9 @@ Value crosses chains without a vault (`src/settlement/swap.rs`,
 
 * chains that run the hub verifier: proof-carrying objects and remote
   accounts (`BudlumRemoteAccountFactory`);
-* chains that cannot (Bitcoin): hash-locked or fact-closed swaps; the hub side
-  closes by itself once the other chain's payment is a live fact;
+* chains that cannot (Bitcoin): hash-locked or fact-closed swaps; the opener
+  names who emits the payment's event and what it says, and the hub side
+  closes by itself once such an event from after the opening is a live fact;
 * lock-and-mint opens per source domain only once its ceiling is installed by
   a two-lane governance action.
 

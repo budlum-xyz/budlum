@@ -894,7 +894,7 @@ flowchart TD
     Topics[Topic: blocks txs finality snapshots]
     MsgIn[Incoming message] --> Dedup[MessageId dedup SipHash]
     Dedup --> Validate[Message validation]
-    Validate --> SizeCheck[MAX_MESSAGE_SIZE 10MB]
+    Validate --> SizeCheck[MAX_MESSAGE_SIZE 11 MiB]
     SizeCheck -->|oversized| Score1[report_oversized_message penalty]
     SizeCheck -->|ok| Dispatch[Dispatch to handler]
     Dispatch --> BlockHandler[block received -> validate_and_add_block]

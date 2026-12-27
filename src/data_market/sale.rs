@@ -1161,6 +1161,42 @@ mod tests {
     }
 
     #[test]
+    fn a_purchase_never_pays_a_price_its_buyer_did_not_see() {
+        let seller_key = HpkeKeyPair::from_seed(&[0x61; 32]).unwrap();
+        let (mut book, seen) = online_book(&seller_key, PRICE);
+        let shown = book.listing(&seen).unwrap().clone();
+        let terms = |price: u64, receive_key: Vec<u8>| ListingTerms {
+            object: OBJECT,
+            price_atoms: price,
+            key_digest: shown.key_digest,
+            mode: SaleMode::Online { receive_key },
+            bond_atoms: price,
+            preview: None,
+        };
+        let own = seller_key.public_key().to_vec();
+        let other = HpkeKeyPair::from_seed(&[0x62; 32]).unwrap();
+        for changed in [
+            terms(100 * PRICE, own.clone()),
+            terms(PRICE, other.public_key().to_vec()),
+        ] {
+            // The purchase is signed; the seller lists again before it runs.
+            let (enc, _) = encapsulate(&seller_key, [0x71; 32]);
+            book.delist(&SELLER, &seen).unwrap();
+            let (now, _) = book.list(SELLER, changed).unwrap();
+            assert_ne!(now, seen);
+            assert_eq!(
+                book.buy(BUYER, &seen, enc, 10),
+                Err(SaleError::UnknownListing)
+            );
+            book.delist(&SELLER, &now).unwrap();
+            assert_eq!(
+                book.list(SELLER, terms(PRICE, own.clone())).unwrap().0,
+                seen
+            );
+        }
+    }
+
+    #[test]
     fn listings_refuse_bad_terms() {
         let seller_key = HpkeKeyPair::from_seed(&[0x61; 32]).unwrap();
         let mut book = SaleBook::default();

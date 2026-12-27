@@ -467,7 +467,7 @@ fn every_record_reader_has_a_seed_it_reads_and_one_encoding() {
         capsule: [3; 32],
         expires_at_epoch: 4,
         policy: GrantPolicy(1),
-        reserved: 0,
+        opens_at_epoch: 0,
     };
     let capsule = Capsule::Direct {
         key_package: [

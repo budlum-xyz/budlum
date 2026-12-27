@@ -65,6 +65,7 @@ fn item(segment: u64, esi: u32) -> VerifiedSymbolItem {
             segment_root: [9u8; 32],
             segment_path: vec![step; SEGMENT_PATH],
         },
+        hint: None,
     }
 }
 

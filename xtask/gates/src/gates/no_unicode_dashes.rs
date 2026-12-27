@@ -38,7 +38,14 @@ const DASHES: [(char, &str); 13] = [
 ];
 
 /// Directories that carry no prose worth scanning.
-const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".cargo"];
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".cargo",
+    // The reading book of BQV3: its bytes are the format, not prose.
+    "reading",
+];
 
 /// Machine-written files that carry no prose.
 const SKIP_FILES: &[&str] = &["Cargo.lock", "flake.lock", "imports.lock", "LICENSE.md"];

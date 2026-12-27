@@ -498,6 +498,13 @@ Rewards and released stake arrive in the account of the key set.
 `bud validator send --key-file validator.key --to <wallet> --amount <base units>`
 moves them to a wallet.
 
+### Refusing one object
+
+`bud validator reports` shows what people reported to this node and
+`bud validator decline` refuses to hold a reported volume
+(`docs/OPERATIONS.md`, "What a validator keeps for people"). A decline costs
+no stake; the chain limits how many one validator holds at a time.
+
 ## 9. Faults
 
 | Fault | Evidence | Result |

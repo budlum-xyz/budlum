@@ -2,7 +2,10 @@
 #
 # One line per rule in .github/tsan-suppressions.txt:
 #
-#   <rule> <ceiling>
+#   <rule> <ceiling> [rare]
+#
+# `rare` marks a rule whose report depends on the schedule, so that a run
+# without one does not call it dead.
 #
 # The ceiling is the number of reports that rule is reviewed to swallow. It
 # is a MEASURED number with deliberate headroom, not an assertion of
@@ -43,3 +46,6 @@
 # Headroom policy: ceiling = 2 x measured count.
 race:sled::pagecache 1350
 race:sled::arc 700
+# Measured 2026-12-12, run 48925745548: 5 and 20 reports.
+race:tokio::runtime::io::scheduled_io::ScheduledIo>::set_readiness 50 rare
+race:tokio::runtime::io::scheduled_io::ScheduledIo>::wake 50 rare

@@ -1477,7 +1477,9 @@ impl GenesisConfig {
             ),
             claim_frame: None,
             ldf_certificate_digest: None,
+            lanes: None,
             ldf_certificate: None,
+            lane_section: None,
         };
 
         block.tx_root = block.calculate_tx_root();
@@ -1918,9 +1920,20 @@ fn address(byte: u8) -> Address {
 /// public testnet numbers on the network's own epoch length. The file, not
 /// the binary, is what a node reads; the template only seeds it.
 fn network_bud_params(network: Network) -> crate::bud::params::BudParams {
-    crate::bud::params::BudParams::TESTNET.with_epoch_secs(
-        crate::core::chain_config::epoch_seconds_for_chain_id(network.chain_id().value()),
-    )
+    let chain_id = network.chain_id().value();
+    let mut params = crate::bud::params::BudParams::NEW_CHAIN.with_epoch_secs(
+        crate::core::chain_config::epoch_seconds_for_chain_id(chain_id),
+    );
+    // Every lane says one word an hour, so a chain sells as many lanes as
+    // its blocks of an hour carry words. The numbers above are of a 3 second
+    // slot; a slower chain has fewer blocks.
+    let words = crate::bud::lane::WORD_BUDGET_BYTES as u64 / crate::bud::lane::WORD_BYTES as u64;
+    let slot_ms = crate::core::chain_config::slot_ms_for_chain_id(chain_id).max(1);
+    params.tickets.lane_places = params
+        .tickets
+        .lane_places
+        .min(words * (3_600_000 / slot_ms));
+    params
 }
 
 /// Mainnet genesis configuration.
@@ -2740,12 +2753,13 @@ mod tests {
     /// root): with the three old tags the previous pin comes out unchanged.
     /// It moved once more when the account policies got one leaf each
     /// (`BDLM_AUTH_POLICY_ROOT_V6`), and when the settlement root took in what
-    /// a waiting relay carries whole (`BDLM_RELAYER_STATE_V2`).
+    /// a waiting relay carries whole (`BDLM_RELAYER_STATE_V2`). Last, it
+    /// moved when the storage registry gained tickets, circles and rooted maps.
     #[test]
     fn devnet_genesis_hash_matches_the_docker_smoke_pin() {
         let block = devnet_genesis().build_genesis_block();
         assert_eq!(
-            block.hash, "bd06106590d612fad9704bf3e4cf25692f6fe4c6770ac9cd6c8850762113554d",
+            block.hash, "9fa9a0860f2a2dfb13444fb4265987987ddb51d4b14930aca94baca139d475f0",
             "the pin in xtask/tools/src/docker_smoke.rs must move with devnet_genesis()"
         );
     }

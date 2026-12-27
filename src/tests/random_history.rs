@@ -706,6 +706,8 @@ fn draw_bud(dice: &mut Dice, state: &AccountState, stranger: Address) -> Drawn {
                 record: record.clone(),
                 lifetime_epochs: 1 + dice.roll(2_000),
                 gateway,
+                max_fee: None,
+                ticket: None,
             };
             (stranger, step)
         }
@@ -714,6 +716,7 @@ fn draw_bud(dice: &mut Dice, state: &AccountState, stranger: Address) -> Drawn {
             let step = BudTx::RenewObject {
                 object,
                 extra_epochs,
+                max_fee: None,
             };
             (stranger, step)
         }
@@ -867,13 +870,15 @@ fn draw_references(dice: &mut Dice, state: &AccountState, stranger: Address) -> 
             let mut record = map.clone();
             record.codec = bud_codec::REFERENCE_MAP;
             record.content_id.len = 300 * (1 + dice.roll(4));
-            record.reference.map = crate::bud::registry::BudRegistry::map_ref(&bases);
+            record.reference.map = crate::bud::reference::MapRef::of(&bases);
             let step = BudTx::RegisterMap {
                 record,
                 bases,
                 parts,
                 lifetime_epochs,
                 gateway,
+                max_fee: None,
+                ticket: None,
             };
             (stranger, step)
         }
@@ -885,6 +890,8 @@ fn draw_references(dice: &mut Dice, state: &AccountState, stranger: Address) -> 
                 record,
                 lifetime_epochs,
                 gateway,
+                max_fee: None,
+                ticket: None,
             };
             (stranger, step)
         }
@@ -897,6 +904,7 @@ fn draw_references(dice: &mut Dice, state: &AccountState, stranger: Address) -> 
                 _ => BudTx::RenewObject {
                     object,
                     extra_epochs: dice.roll(300),
+                    max_fee: None,
                 },
             };
             (owner, step)
@@ -1082,6 +1090,7 @@ fn draw_rights(dice: &mut Dice, state: &AccountState, stranger: Address) -> Draw
                 capsule: &capsule,
                 policy: grants::GrantPolicy::DIRECT,
                 expires_at_epoch: state.epoch_index + 1 + dice.roll(40),
+                opens_at_epoch: 0,
             };
             let (row, capsule) = grants::build_grant(&nft, &grant_nonce, &terms, 0)
                 .expect("the terms of a direct grant");
@@ -2222,10 +2231,19 @@ fn every_value_of_a_snapshot_file_is_bound() {
     let mut file = serde_json::to_value(StateSnapshotV2::from_state(&state, params))
         .expect("a snapshot is JSON");
     let root = state.calculate_state_root();
+    // The lanes stand beside the state root: a restore compares them with the
+    // roots the header names (`Blockchain::check_snapshot_lanes`).
+    let lanes = (
+        state.lanes.root(DEFAULT_CHAIN_ID),
+        state.lanes.hours.root(DEFAULT_CHAIN_ID),
+    );
     let believed = |file: &serde_json::Value| {
         serde_json::from_value::<StateSnapshotV2>(file.clone()).is_ok_and(|snapshot| {
             let mut restored = AccountState::from_snapshot_v2(&snapshot);
-            restored.calculate_state_root() == root && restored.check_read_back().is_ok()
+            restored.calculate_state_root() == root
+                && restored.lanes.root(DEFAULT_CHAIN_ID) == lanes.0
+                && restored.lanes.hours.root(DEFAULT_CHAIN_ID) == lanes.1
+                && restored.check_read_back().is_ok()
         })
     };
     assert!(believed(&file), "the true file is believed");

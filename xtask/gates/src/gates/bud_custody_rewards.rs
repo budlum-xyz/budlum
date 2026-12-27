@@ -60,7 +60,9 @@ fn scan_bud_dir(dir: &Path, out: &mut Vec<(String, String)>) -> Result<(), Strin
     let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() && path.extension().is_some_and(|e| e == "rs") {
+        if path.is_dir() {
+            scan_bud_dir(&path, out)?;
+        } else if path.is_file() && path.extension().is_some_and(|e| e == "rs") {
             let name = entry.file_name().to_string_lossy().to_string();
             let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
             out.push((name, text));
@@ -121,17 +123,18 @@ pub fn run(root: &Path) -> Result<String, String> {
 
     let mut files = Vec::new();
     scan_bud_dir(&root.join("src/bud"), &mut files)?;
+    scan_bud_dir(&root.join("crates/bud-core/src"), &mut files)?;
     for (name, raw) in &files {
         let prod = strip_line_comments(strip_cfg_test(raw));
         if prod.contains("try_mint_balance") {
             problems.push(format!(
-                "`src/bud/{name}` calls `try_mint_balance`; custody rewards must never mint supply."
+                "`{name}` calls `try_mint_balance`; custody rewards must never mint supply."
             ));
         }
         for slash_tok in ["SlashingProof", "slash_validator", "slash_stake"] {
             if prod.contains(slash_tok) {
                 problems.push(format!(
-                    "`src/bud/{name}` references `{slash_tok}`; missed custody audits withhold reward and trigger suspension/repair, never stake slashing."
+                    "`{name}` references `{slash_tok}`; missed custody audits withhold reward and trigger suspension/repair, never stake slashing."
                 ));
             }
         }
@@ -186,6 +189,7 @@ pub const REPAIR_RELAY_REWARD_SHARE_BPS: u64 = 1_000;
 ";
         put("src/bud/fees.rs", clean_fees)?;
         put("src/bud/registry.rs", clean_reg)?;
+        put("crates/bud-core/src/lib.rs", "")?;
         put("src/tokenomics/mod.rs", clean_tok)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
@@ -197,6 +201,16 @@ pub const REPAIR_RELAY_REWARD_SHARE_BPS: u64 = 1_000;
         if run(&dir).is_ok() {
             return Err(String::from("canary: try_mint_balance in bud passed"));
         }
+
+        put("src/bud/registry.rs", clean_reg)?;
+        put(
+            "src/bud/lane/book.rs",
+            "pub fn bad() { try_mint_balance(); }\n",
+        )?;
+        if run(&dir).is_ok() {
+            return Err(String::from("canary: try_mint_balance below bud passed"));
+        }
+        put("src/bud/lane/book.rs", "")?;
 
         // Canary 2: stake slashing on custody audit must fail.
         put(

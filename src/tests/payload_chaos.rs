@@ -96,7 +96,9 @@ fn a_payload_that_changed_anywhere_is_another_transaction() {
 }
 
 /// The same for the envelope around the payload. The signature and the keys
-/// that verify it are the only parts a signing hash cannot cover.
+/// that verify it are the only parts a signing hash cannot cover. Custody
+/// proofs are witness too: the signed body holds their digest, and
+/// `custody_proofs_are_bound` refuses any others.
 #[test]
 fn an_envelope_that_changed_anywhere_is_another_transaction() {
     let unsigned_parts = |tx: &Transaction| {
@@ -105,6 +107,7 @@ fn an_envelope_that_changed_anywhere_is_another_transaction() {
         tx.signature = None;
         tx.signer_public_key.clear();
         tx.auth_claim = None;
+        tx.custody_proofs.clear();
         if let Some(authorization) = &mut tx.authorization {
             authorization.signatures.clear();
         }

@@ -1868,6 +1868,42 @@ mod tests {
     }
 
     #[test]
+    fn bridge_is_open_on_testnet() {
+        let genesis: crate::chain::genesis::GenesisConfig =
+            serde_json::from_str(include_str!("../../config/testnet-genesis.json")).unwrap();
+        let mut state = AccountState::new();
+        for domain in genesis.bootstrap_consensus_domains().unwrap() {
+            crate::settlement::domains::register_domain(&mut state, domain).unwrap();
+        }
+        let asset = AssetId::for_domain(2, b"testnet");
+        register_asset(&mut state, asset, 2).unwrap();
+        let owner = Address::from([0x33; 32]);
+        state.add_balance(&owner, 1_000 + FEE);
+        let on_testnet = BridgeTxContext {
+            chain_id: genesis.chain_id,
+            ..ctx(owner)
+        };
+        let to = |target_domain| {
+            BridgeTx::Lock(LockRequest {
+                source_domain: 2,
+                target_domain,
+                asset_id: asset,
+                ..lock_request(1_000)
+            })
+        };
+        // The PoW echo domain and the permissioned one carry no value.
+        for closed in [1, 4] {
+            assert!(execute_bridge_tx(&mut state, &on_testnet, &to(closed)).is_err());
+        }
+        let open = to(3);
+        execute_bridge_tx(&mut state, &on_testnet, &open).unwrap();
+        assert_eq!(state.get_balance(&owner), FEE);
+        // An abandoned lock comes back to its owner.
+        let back = state.bridge_state.sweep_expired_locks(500);
+        assert_eq!(back, vec![(owner, crate::core::money::Bud::new(1_000))]);
+    }
+
+    #[test]
     fn an_unfunded_lock_changes_nothing() {
         let (mut state, _) = bridged();
         let owner = Address::from([0x33; 32]);

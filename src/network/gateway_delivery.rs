@@ -1,6 +1,6 @@
 //! The gateway's delivery loop: once a slot, the node takes the pushes its
 //! delivery queue has due ([`crate::bud::delivery::DeliveryQueue::due`]) and
-//! hands each holder its share on `/budlum/bud/custody/1`. A share this node
+//! hands each holder its share on `/budlum/bud/custody/2`. A share this node
 //! holds itself is checked and kept as the holder keeps it. Each outcome
 //! goes back to the queue; a failed push is sent again on a later round.
 //!
@@ -9,6 +9,7 @@
 //! else's.
 
 use crate::bud::delivery::Push;
+use crate::bud::gateway_spool::SegmentJob;
 use crate::bud::registry::Address;
 use crate::chain::chain_actor::ChainHandle;
 use crate::network::bud_protocol::{ed25519_key_to_peer_id, BudCustodyRequest};
@@ -89,36 +90,100 @@ where
     outcomes
 }
 
+/// Send each share of one holder's lane in turn and hand the outcomes to the
+/// queue.
+async fn serve_lane(chain: ChainHandle, client: NodeClient, lane: Vec<Vec<Push>>) {
+    let send = |push: Push| {
+        let (chain, client) = (chain.clone(), client.clone());
+        async move { send(&chain, &client, &push).await }
+    };
+    for share in lane {
+        for (push, outcome) in send_share(share, &send).await {
+            if let Err(e) = &outcome {
+                // A log names no object, for this one may be sealed.
+                tracing::debug!(
+                    "gateway delivery of a segment {} to {} failed: {e}",
+                    push.segment,
+                    hex::encode(push.holder)
+                );
+            }
+            chain.bud_report_delivery(push, outcome).await;
+        }
+    }
+}
+
+/// Code and send stored segments one after the other, so a round holds the
+/// symbols of one segment at most.
+async fn serve_segments(chain: ChainHandle, client: NodeClient, jobs: Vec<SegmentJob>) {
+    for job in jobs {
+        let upload = job.upload;
+        let pushes = match tokio::task::spawn_blocking(move || job.run()).await {
+            Ok(Ok(pushes)) => pushes,
+            Ok(Err(reason)) => {
+                chain.bud_fail_delivery(upload, reason).await;
+                continue;
+            }
+            Err(e) => {
+                chain.bud_fail_delivery(upload, e.to_string()).await;
+                continue;
+            }
+        };
+        let mut sending = tokio::task::JoinSet::new();
+        for lane in lanes(pushes).into_values() {
+            sending.spawn(serve_lane(chain.clone(), client.clone(), lane));
+        }
+        while sending.join_next().await.is_some() {}
+    }
+}
+
 /// Run the delivery loop for ever, one round every `slot_ms`. A round does
-/// not wait for the one before it: a share is handed out once, so what is
-/// still being sent is not in the next round.
+/// not wait for the pushes of the one before it: a share is handed out once,
+/// so what is still being sent is not in the next round. Stored segments are
+/// coded by one task at a time; while it works, none are taken.
 pub async fn run(chain: ChainHandle, client: NodeClient, slot_ms: u64) {
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(slot_ms.max(250)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut coding: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         tick.tick().await;
-        for lane in lanes(chain.bud_take_deliveries().await).into_values() {
-            let (chain, client) = (chain.clone(), client.clone());
-            tokio::spawn(async move {
-                let send = |push: Push| {
-                    let (chain, client) = (chain.clone(), client.clone());
-                    async move { send(&chain, &client, &push).await }
-                };
-                for share in lane {
-                    for (push, outcome) in send_share(share, &send).await {
-                        if let Err(e) = &outcome {
-                            tracing::debug!(
-                                "gateway delivery of {} segment {} to {} failed: {e}",
-                                hex::encode(push.object),
-                                push.segment,
-                                hex::encode(push.holder)
-                            );
-                        }
-                        chain.bud_report_delivery(push, outcome).await;
-                    }
-                }
-            });
+        let free = coding
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished);
+        let (pushes, segments) = chain.bud_take_deliveries(free).await;
+        for lane in lanes(pushes).into_values() {
+            tokio::spawn(serve_lane(chain.clone(), client.clone(), lane));
         }
+        if !segments.is_empty() {
+            coding = Some(tokio::spawn(serve_segments(
+                chain.clone(),
+                client.clone(),
+                segments,
+            )));
+        }
+    }
+}
+
+/// Run the spool worker for ever: complete upload sessions are coded one
+/// after the other on a blocking thread, so no content of any length holds
+/// the chain actor.
+pub async fn run_spool(chain: ChainHandle, slot_ms: u64) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(slot_ms.max(250)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut done = None;
+    loop {
+        tick.tick().await;
+        let Some(job) = chain.bud_spool_work(done.take(), true).await else {
+            continue;
+        };
+        let session = job.session;
+        done = Some(Box::new(
+            tokio::task::spawn_blocking(move || job.run())
+                .await
+                .unwrap_or_else(|e| crate::bud::gateway_spool::SpoolDone {
+                    session,
+                    result: Err(e.to_string()),
+                }),
+        ));
     }
 }
 

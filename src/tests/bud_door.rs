@@ -110,6 +110,8 @@ fn a_sealed_object_is_minted_only_by_its_owner() {
         record: up.record,
         lifetime_epochs: 100,
         gateway: None,
+        max_fee: None,
+        ticket: None,
     };
     apply(&mut state, &storage_tx(owner, 0, 1, 0, register)).unwrap();
     place(&mut state);
@@ -164,6 +166,8 @@ fn register_bind_and_view_through_the_executor() {
             record: up.record.clone(),
             lifetime_epochs: 100,
             gateway: None,
+            max_fee: None,
+            ticket: None,
         },
     );
 
@@ -278,6 +282,8 @@ fn the_epoch_boundary_expires_and_audits() {
             record: up.record,
             lifetime_epochs: 5,
             gateway: None,
+            max_fee: None,
+            ticket: None,
         },
     );
     apply(&mut state, &t).unwrap();
@@ -339,6 +345,8 @@ fn closed_codecs_refuse_on_testnet() {
                 record,
                 lifetime_epochs: 100,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             })),
         );
         let err = Executor::apply_transaction(&mut state, &tx)
@@ -389,6 +397,8 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
                 record: up.record,
                 lifetime_epochs: 10,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -447,6 +457,7 @@ fn endowment_settles_custody_rewards_and_renewal_across_epochs() {
             BudTx::RenewObject {
                 object: key,
                 extra_epochs: 10,
+                max_fee: None,
             },
         ),
     )
@@ -477,6 +488,8 @@ fn a_storage_fee_is_all_paid_out_by_the_end_of_the_objects_life() {
             record: up.record,
             lifetime_epochs: 10,
             gateway: named,
+            max_fee: None,
+            ticket: None,
         };
         apply(&mut state, &storage_tx(uploader, 0, 1, 0, register)).unwrap();
         let fee = 10_000 - 1 - state.get_balance(&uploader);
@@ -556,6 +569,8 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
                 record: up.record.clone(),
                 lifetime_epochs: 20,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -597,6 +612,7 @@ fn bud_sealed_grant_issue_revoke_and_not_served() {
             capsule: &capsule,
             policy: GrantPolicy::DIRECT,
             expires_at_epoch: 15,
+            opens_at_epoch: 0,
         },
         0,
     )
@@ -738,6 +754,8 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
                 record: up.record,
                 lifetime_epochs: 20,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -795,6 +813,7 @@ fn bud_social_delete_crypto_shredding_and_tombstone() {
             capsule: &capsule,
             policy: GrantPolicy::DIRECT,
             expires_at_epoch: 20,
+            opens_at_epoch: 0,
         },
         0,
     )
@@ -872,6 +891,8 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
                 record: pub_up.record.clone(),
                 lifetime_epochs: 10,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -902,6 +923,8 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
                 record: pub_up.record,
                 lifetime_epochs: 15,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -1001,6 +1024,8 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
                 record: alice_sealed.record,
                 lifetime_epochs: 10,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -1030,6 +1055,8 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
                 record: bob_sealed.record,
                 lifetime_epochs: 10,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -1063,6 +1090,8 @@ fn bud_public_dedup_sealed_isolation_and_dependency_rules() {
                 record: alice_delta.record,
                 lifetime_epochs: 10,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -1202,6 +1231,8 @@ fn a_retirement_that_deletes_a_listed_nft_frees_its_folders() {
                 record: base.record,
                 lifetime_epochs: 10,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -1241,6 +1272,8 @@ fn a_retirement_that_deletes_a_listed_nft_frees_its_folders() {
                 record: delta.record,
                 lifetime_epochs: 10,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -1363,6 +1396,8 @@ fn bud_decline_content_renews_elsewhere_and_release_shares_lowers_quota_without_
                 record: up.record.clone(),
                 lifetime_epochs: 20,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -1540,6 +1575,8 @@ fn bud_missed_audit_does_not_slash_and_custody_proof_verifies() {
                 record: up.record.clone(),
                 lifetime_epochs: 60,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -1791,6 +1828,8 @@ fn bud_e2e_replace_object_preserves_nft_binding_and_slashes_mismatch() {
                 record: old_up.record.clone(),
                 lifetime_epochs: 20,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -1913,6 +1952,8 @@ fn registration_needs_four_full_custodians_and_only_holders_acknowledge() {
             record: up.record,
             lifetime_epochs: 10,
             gateway: None,
+            max_fee: None,
+            ticket: None,
         },
     );
     // Three Full holders are below the floor of four: refused, nothing written.
@@ -1972,6 +2013,8 @@ fn bind_nft_through_executor_requires_minted_nft_ownership() {
                 record: up.record,
                 lifetime_epochs: 20,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -2070,6 +2113,8 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
                 record: up.record.clone(),
                 lifetime_epochs: 20,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -2087,6 +2132,8 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
                 record: up.record.clone(),
                 lifetime_epochs: 20,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -2108,6 +2155,8 @@ fn register_object_scoped_claimant_dedup_waives_duplicate_storage_fee() {
                 record: up.record,
                 lifetime_epochs: 20,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -2160,6 +2209,8 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
                 record: old_up.record,
                 lifetime_epochs: 20,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -2243,6 +2294,7 @@ fn renew_and_pay_fallback_view_follow_finalized_replacement_fees_accurately() {
             BudTx::RenewObject {
                 object: old_key,
                 extra_epochs: 5,
+                max_fee: None,
             },
         ),
     )
@@ -2308,6 +2360,8 @@ fn testnet_register(
             record,
             lifetime_epochs,
             gateway: None,
+            max_fee: None,
+            ticket: None,
         })),
     )
 }
@@ -2368,6 +2422,8 @@ fn a_record_with_a_foreign_profile_is_refused_on_testnet() {
                 record: small.record,
                 lifetime_epochs: 100,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -2504,6 +2560,8 @@ fn the_executor_charges_the_reference_share_and_the_handover_fee() {
         record: up.record,
         lifetime_epochs: 400,
         gateway: None,
+        max_fee: None,
+        ticket: None,
     };
     apply(&mut state, &storage_tx(alice, 0, 1, 0, register)).unwrap();
     place(&mut state);
@@ -2574,6 +2632,8 @@ fn a_lasting_storage_row_locks_a_deposit_once_the_table_is_large() {
         record,
         lifetime_epochs: 20,
         gateway: None,
+        max_fee: None,
+        ticket: None,
     };
     send(&mut state, register).unwrap();
     place(&mut state);
@@ -2596,6 +2656,7 @@ fn a_lasting_storage_row_locks_a_deposit_once_the_table_is_large() {
             capsule: &capsule,
             policy: GrantPolicy::DIRECT,
             expires_at_epoch: 18,
+            opens_at_epoch: 0,
         };
         let (row, capsule) = build_grant(&nft, &nonce, &terms, 0).unwrap();
         let issue = BudTx::IssueViewGrant {

@@ -26,6 +26,12 @@ jobs:
     name: B.U.D. real size (4 GiB, 16 GiB, RaptorQ acceptance)
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      # Linking the node's tests with the release profile's whole-program
+      # optimisation took 35 minutes a build and the job has three; what is
+      # measured here is memory and bytes.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,18 +46,42 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: bud-real-size
+          workspaces: |
+            .
+            crates/bud-core
       - name: Real-size tests (release)
         # The grep refuses a run that matched none of the three tests: a
         # renamed test must not turn the nightly into an empty green.
         run: |
           set -euo pipefail
-          cargo test --release --lib -- --ignored bud::segment::tests::bud_old_ceilings_are_gone bud::segment::tests::bud_sixteen_gib_object bud::fountain::tests::bud_fountain_acceptance_suite 2>&1 | tee /tmp/bud-nightly.log
+          # The storage core has a crate of its own; the node re-exports it.
+          cargo test --release --locked --manifest-path crates/bud-core/Cargo.toml --lib -- --ignored \
+            segment::tests::bud_old_ceilings_are_gone segment::tests::bud_sixteen_gib_object \
+            fountain::tests::bud_fountain_acceptance_suite 2>&1 | tee /tmp/bud-nightly.log
           for name in bud_old_ceilings_are_gone bud_sixteen_gib_object bud_fountain_acceptance_suite; do
             grep -Eq "${name} \.\.\. ok" /tmp/bud-nightly.log || {
               echo "::error::real-size test $name did not pass"
               exit 1
             }
           done
+      - name: Gateway upload of 4 GiB within 256 MB of memory (release)
+        run: |
+          set -euo pipefail
+          BUD_STREAM_TEST_BYTES=4294967296 cargo test --release --test bud_gateway_memory 2>&1 | tee /tmp/bud-gateway.log
+          grep -Eq 'a_four_gib_gateway_upload_holds_one_segment_in_memory \.\.\. ok' /tmp/bud-gateway.log || {
+            echo "::error::the 4 GiB gateway upload did not pass"
+            exit 1
+          }
+      - name: A lost segment of a 1 GiB object through its outer group (release)
+        run: |
+          set -euo pipefail
+          BUD_OUTER_TEST_BYTES=1073741824 cargo test --release --lib -- --exact --nocapture \
+            tests::bud_outer::a_one_gib_object_survives_the_loss_of_a_whole_segment 2>&1 | tee /tmp/bud-outer.log
+          grep -Eq '^test result: ok\. 1 passed' /tmp/bud-outer.log || {
+            echo "::error::the lost segment did not come back"
+            exit 1
+          }
+          grep -E 'outer repair: ' /tmp/bud-outer.log >> "$GITHUB_STEP_SUMMARY"
       - name: Party call at 250 KB/s for ten minutes (release)
         # Two nodes on one machine, 250 ms windows: from push to the opened
         # bytes at the other party the 95th percentile stays under the
@@ -122,7 +152,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: testnet-large-rehearsal-report
-          path: target/testnet-large-rehearsal.md
+          # The nodes' own logs too: a report says what the client saw.
+          path: |
+            target/testnet-large-rehearsal.md
+            target/testnet-rehearsal-logs
           if-no-files-found: warn
       # A failed scenario copies the node logs into target/; a rehearsal
       # stopped at its time limit copies nothing, so its node logs and

@@ -1,5 +1,6 @@
 mod block_selection;
 pub mod blockchain;
+pub mod by_hash;
 pub mod chain_actor;
 pub mod client_proofs;
 pub mod finality;

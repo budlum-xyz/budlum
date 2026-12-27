@@ -11,6 +11,9 @@ Gateway-free cryptographic resolver for `.bud` and `*.budlum.xyz` names.
 - **Fail-closed boundary**: Unverified RPC answers are never rendered. Without a trust, when no endpoint leads from the trust to a certified checkpoint, or when no proof matches the registry root of that checkpoint, resolution refuses cleanly.
 - **Sealed content sovereignty**: Decryption keys for Sealed B.U.D. objects stay strictly inside browser memory and are never sent to any gateway or RPC server.
 
+- **Object viewer (`viewer.html?object=<commitment>#<key>`)**: reads a B.U.D. object with `crates/bud-client` in a worker of the extension. The endpoint carries symbols; the checks, the decoding and the opening of a sealed object happen here, and the key stands in the fragment, which no request carries. The page saves the bytes and renders none of them.
+
+
 ## The first trust
 
 Every later step is checked against the lane sets the extension starts from, so
@@ -31,6 +34,14 @@ wasm-pack build crates/wallet-core \
   --target web \
   --out-dir ../../browser-extension/wasm \
   -- --features wasm
+```
+
+The viewer needs the storage client as well:
+
+```bash
+cargo run --release --locked --manifest-path xtask/tools/Cargo.toml -- web-client
+mkdir -p browser-extension/bud-client
+cp -r crates/bud-client/js crates/bud-client/pkg browser-extension/bud-client/
 ```
 
 Then load `browser-extension/` as an unpacked Manifest V3 extension in Chromium or Firefox.

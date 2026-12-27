@@ -1077,6 +1077,29 @@ impl SigningKey {
             Self::Policy(key) => key.sign(tx),
         }
     }
+
+    /// Sign the digest of an upload ticket's total
+    /// (`crate::bud::registry::TicketClaim::digest`): the opening keys and
+    /// the signature, as `CloseUploadTicket` carries them. `opens` is for an
+    /// account whose policy no transaction has opened yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sign_statement`].
+    pub fn sign_ticket(
+        &self,
+        chain_id: u64,
+        digest: &[u8; 32],
+        opens: bool,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        self.sign_statement(
+            crate::crypto::ctx::UPLOAD_TICKET_V1,
+            chain_id,
+            digest,
+            opens,
+        )
+        .map(|said| (said.public_key, said.signature))
+    }
 }
 
 /// A password-sealed wallet on disk.

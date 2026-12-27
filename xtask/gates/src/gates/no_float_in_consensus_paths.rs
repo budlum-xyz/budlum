@@ -24,6 +24,7 @@ const SCAN_DIRS: &[&str] = &[
     "src/settlement",
     "src/validators",
     "src/bud",
+    "crates/bud-core/src",
     "budzero",
 ];
 

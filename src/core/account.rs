@@ -864,6 +864,11 @@ pub struct AccountState {
     /// The B.U.D. registry: objects, references, shares and audits.
     /// Rooted and snapshotted.
     pub bud: Shared<crate::bud::registry::BudRegistry>,
+    /// Every lane, volume owner and meter, and the hours of the network. Its
+    /// root is in the header beside the state root, not under it: the words
+    /// of a pruned block are gone, and the state root still follows from the
+    /// block's body.
+    pub lanes: crate::bud::lane::LaneBook,
     /// Universal Execution Layer state: per-environment namespaces, alias table,
     /// asset registry, deploy freeze flags and UEL base fee.
     pub execution_state: Shared<crate::execution::coordinator::state::ExecutionState>,
@@ -1028,6 +1033,7 @@ impl AccountState {
             poa_compliance: crate::registry::PoaComplianceRegistry::new(),
             validator_directory: crate::validators::ValidatorDirectory::new(),
             bud: crate::bud::registry::BudRegistry::default().into(),
+            lanes: crate::bud::lane::LaneBook::default(),
             execution_state: crate::execution::coordinator::state::ExecutionState::new().into(),
             burned_total: 0,
             pending_poa_freezes: Vec::new(),
@@ -1267,6 +1273,7 @@ impl AccountState {
             poa_compliance: snapshot.poa_compliance.clone().unwrap_or_default(),
             validator_directory: snapshot.validator_directory.clone().unwrap_or_default(),
             bud: snapshot.bud.clone().unwrap_or_default(),
+            lanes: snapshot.lanes.clone().unwrap_or_default(),
             execution_state: snapshot.execution_state.clone().unwrap_or_default(),
             burned_total: snapshot.burned_total,
             pending_poa_freezes: Vec::new(),
@@ -2236,6 +2243,29 @@ impl AccountState {
         self.duty_lane_signers_for_chain(crate::core::transaction::DEFAULT_CHAIN_ID)
     }
 
+    /// Whether `address` holds a seat as a Full validator: a staked member
+    /// of the validator set whose directory record, if it has one, is of a
+    /// class that holds a seat.
+    #[must_use]
+    pub fn is_full_validator(&self, address: &Address) -> bool {
+        self.validators.get(address).is_some_and(|v| v.stake > 0)
+            && self
+                .validator_directory
+                .get(address)
+                .is_none_or(|r| r.class.holds_seat())
+    }
+
+    /// Every Full validator, for the duty lane's batch rule. Whether one may
+    /// use the lane at all is [`Self::duty_lane_signers_for_chain`].
+    #[must_use]
+    pub fn full_duty_signers(&self) -> std::collections::BTreeSet<Address> {
+        self.validators
+            .keys()
+            .filter(|address| self.is_full_validator(address))
+            .copied()
+            .collect()
+    }
+
     /// Accounts eligible for the mempool's zero-fee validator duty lane on `chain_id`.
     ///
     /// A duty batch pays zero fee only while a live, unslashed, unjailed bond
@@ -2570,7 +2600,7 @@ impl AccountState {
         // carries its own authority.
         match authority {
             TxAuthority::ClaimChecked => {
-                if !tx.claimed_shape_is_canonical() {
+                if !tx.claimed_shape_is_canonical() || !tx.custody_proofs_are_bound() {
                     return Err("claimed transaction carries a witness or a wrong id".into());
                 }
             }
@@ -4264,6 +4294,14 @@ impl AccountState {
         registry.expire(epoch);
         registry.begin_epoch(epoch, selection_seed, challenge_seed, directory);
         self.pay_custody_endowment();
+        // A ticket whose time ran out gives back what is left.
+        for refund in self.bud.take_ticket_refunds() {
+            let escrow = Address::from(crate::bud::registry::ticket_account(&refund.ticket));
+            self.pay_from_keyless(&escrow, &Address::from(refund.owner), refund.atoms);
+        }
+        // Bonds of re-encodings that ended: back to who locked them, or
+        // burned.
+        self.pay_bonds();
         // A handover drawn at this boundary burned the former owner's NFT:
         // it leaves the NFT registry in the same step.
         for (nft, holder) in self.bud.take_nft_burns() {
@@ -4292,7 +4330,7 @@ impl AccountState {
     /// What cannot be paid stays owed: the boundary cannot refuse.
     fn pay_custody_endowment(&mut self) {
         let endowment = crate::bud::fees::custody_endowment_account();
-        let (rewards, forfeited) = self.bud.take_custody_payouts();
+        let (rewards, forfeited) = self.bud.take_payouts();
         for (holder, atoms) in rewards {
             if !self.pay_from_keyless(&endowment, &Address::from(holder), atoms) {
                 self.bud.owe_custody_reward(holder, atoms);
@@ -4335,6 +4373,24 @@ impl AccountState {
         }
     }
 
+    /// Pay out of the bonds' account what the registry let go. A bond of a
+    /// proven fault leaves the supply.
+    pub(crate) fn pay_bonds(&mut self) {
+        let escrow = Address::from(crate::bud::registry::reencode_account());
+        for bond in self.bud.take_bonds() {
+            if let Some(to) = bond.to {
+                self.pay_from_keyless(&escrow, &Address::from(to), bond.atoms);
+                continue;
+            }
+            let burned = bond.atoms.min(self.get_balance(&escrow));
+            if burned > 0 {
+                let account = self.get_or_create(&escrow);
+                account.balance = account.balance.saturating_sub(burned);
+                self.dirty_accounts.insert(escrow);
+                self.record_destroyed(u128::from(burned));
+            }
+        }
+    }
     /// Install the custody directory built from the validator set, as
     /// genesis does.
     #[cfg(test)]
@@ -4571,6 +4627,7 @@ impl AccountState {
         // deletion is as deterministic as the index it walks; doing it lazily
         // when the registry happened to be full would make the state root
         // depend on which unrelated registration arrived first.
+        self.marketplace.prune_ended(self.current_block_height);
         let pruned = self.bns_registry.prune_expired(self.epoch_index);
         if pruned > 0 {
             tracing::info!(
@@ -5443,6 +5500,15 @@ impl AccountState {
     fn apply_registry_parameter_update(&mut self, key: &str, value: &str) -> Result<(), String> {
         if crate::bud::params::BUD_GOVERNANCE_KEYS.contains(&key) {
             let next = self.bud.params().with_update(key, value)?;
+            let most = next.placement.max_full_holders;
+            if most > self.bud.params().placement.max_full_holders
+                && !self.bud_custody_directory().opens_step(most)
+            {
+                return Err(format!(
+                    "{key}: a step of 256, 512 or 1024 holders needs more than 300, 600 or 1200 \
+                     Full validators"
+                ));
+            }
             self.bud.set_params(next);
             return Ok(());
         }
@@ -7109,8 +7175,17 @@ impl AccountState {
     /// Produce the canonical opening that connects the current consensus
     /// `accounts_root` to [`Self::calculate_state_root`].
     pub fn get_state_root_accounts_opening(&mut self) -> StateRootAccountsOpening {
-        let accounts_root_bytes = self.consensus_accounts_root();
         let module_tree_root = self.module_tree_root();
+        self.get_state_root_accounts_opening_over(module_tree_root)
+    }
+
+    /// [`Self::get_state_root_accounts_opening`] with the module tree's root,
+    /// which reads every module, already known.
+    pub fn get_state_root_accounts_opening_over(
+        &mut self,
+        module_tree_root: [u8; 32],
+    ) -> StateRootAccountsOpening {
+        let accounts_root_bytes = self.consensus_accounts_root();
         let state_root_body = Self::body_from_roots(&accounts_root_bytes, &module_tree_root);
         let global_header_summary = self.global_header_summary;
         let state_root = Self::root_from_opening(&state_root_body, &global_header_summary);
@@ -8611,6 +8686,48 @@ mod tests {
             .apply_registry_parameter_update("liveness_slashing_enabled", "on")
             .is_err());
         assert!(state.registry.params().liveness_slashing_enabled);
+    }
+
+    /// The most holders of a segment go up a step only with the validators to
+    /// fill it, and come down at any time.
+    #[test]
+    fn holders_of_a_segment_go_up_by_steps_the_directory_can_fill() {
+        const KEY: &str = "bud.placement.max_full_holders";
+        use crate::bud::placement::{Class, Directory, Holder};
+        let directory = |full: u32| {
+            let holder = |i: u32, class| {
+                let mut address = [0; 32];
+                address[..4].copy_from_slice(&i.to_be_bytes());
+                Holder {
+                    address,
+                    class,
+                    quota_bytes: 1 << 40,
+                    domain: i % 8,
+                }
+            };
+            let phones = (10_000..12_000).map(|i| holder(i, Class::Mobile));
+            Directory::new(
+                (0..full)
+                    .map(|i| holder(i, Class::Full))
+                    .chain(phones)
+                    .collect(),
+            )
+        };
+        for (step, needed) in [(256, 300), (512, 600), (1_024, 1_200)] {
+            assert!(!directory(needed).opens_step(step));
+            assert!(directory(needed + 1).opens_step(step));
+        }
+        assert!(!directory(2_000).opens_step(300), "between two steps");
+        assert!(directory(0).opens_step(128));
+
+        let mut state = AccountState::new();
+        let refused = state.apply_registry_parameter_update(KEY, "256");
+        assert!(refused.unwrap_err().contains("300"));
+        assert_eq!(state.bud.params().placement.max_full_holders, 128);
+        for value in ["64", "128"] {
+            state.apply_registry_parameter_update(KEY, value).unwrap();
+        }
+        assert_eq!(state.bud.params().placement.max_full_holders, 128);
     }
 
     #[test]
@@ -10629,6 +10746,7 @@ mod supply_and_governance_tests {
             bud: _,
             execution_state: _,
             proof_market: _,
+            lanes: _,
             // Derived on restore from what the snapshot carries.
             poa_admitted: _,
             bridge_root: _,

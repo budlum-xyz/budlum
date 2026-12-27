@@ -451,6 +451,12 @@ fn a_block_whose_frame_proof_does_not_verify_is_refused() {
     let domain = claim_domain(CHAIN).expect("domain");
     forged.frame_hash = Some(frame.hash(domain).expect("hash"));
     reseal(&mut forged);
+    // A block the engine refuses never costs the check of its proof.
+    let mut stray = forged.clone();
+    stray.previous_hash = "11".repeat(32);
+    reseal(&mut stray);
+    let refused = right.validate_and_add_block(stray).unwrap_err();
+    assert!(refused.contains("Previous hash mismatch"), "{refused}");
     assert!(right
         .validate_and_add_block(forged)
         .unwrap_err()
@@ -831,6 +837,7 @@ fn a_failed_transaction_is_not_executed_and_pays_nothing() {
         Some(&producer()),
         &failed,
         |_, _| Err("a failed transaction is not even checked".into()),
+        false,
     )
     .expect("the block applies");
     assert_eq!(state.calculate_state_root(), before);
@@ -855,6 +862,7 @@ fn a_claim_fee_above_the_fee_of_its_payer_stops_the_block() {
         Some(&producer()),
         &overcharged,
         |_, _| Ok(()),
+        false,
     )
     .is_err());
 }

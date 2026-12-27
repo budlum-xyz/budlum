@@ -53,6 +53,8 @@ pub mod ai_test_verifier;
 pub mod audit_deps;
 pub mod audit_guard;
 pub mod backup_drill;
+pub mod class_rule;
+pub mod class_table;
 pub mod clippy_extra_report;
 pub mod contracts;
 pub mod dep_snapshot;
@@ -66,6 +68,7 @@ pub mod placement_table;
 pub mod pq_measure;
 pub mod prepush;
 pub mod propagation;
+pub mod qrv_corpus;
 pub mod report;
 pub mod resource_sample;
 pub mod rpc;
@@ -78,6 +81,7 @@ pub mod step_reachability;
 pub mod support;
 pub mod testnet_genesis;
 pub mod testnet_rehearsal;
+pub mod web_client;
 
 /// Find the repository root.
 ///

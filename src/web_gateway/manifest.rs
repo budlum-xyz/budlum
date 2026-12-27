@@ -33,6 +33,11 @@ const ALLOWED_MIME_TYPES: &[&str] = &[
     "image/webp",
     "image/svg+xml",
     "font/woff2",
+    "video/mp4",
+    "video/webm",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/ogg",
 ];
 
 /// Maximum number of routes a single site manifest may declare.

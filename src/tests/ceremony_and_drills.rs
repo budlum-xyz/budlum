@@ -45,7 +45,16 @@ fn rehearsal_destinations() -> TokenomicsAddresses {
 
 #[test]
 fn rehearsal_ceremony_assembles_eight_full_validators_deterministically() {
-    let records: Vec<OperatorRecord> = (0..8).map(make_operator_record).collect();
+    // Real keys at the size the network uses: each operator makes its own, so
+    // they are made side by side here too.
+    let records: Vec<OperatorRecord> = std::thread::scope(|s| {
+        let made: Vec<_> = (0..8)
+            .map(|i| s.spawn(move || make_operator_record(i)))
+            .collect();
+        made.into_iter()
+            .map(|m| m.join().expect("an operator's record"))
+            .collect()
+    });
     let mut reversed = records.clone();
     reversed.reverse();
 

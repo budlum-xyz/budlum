@@ -51,34 +51,6 @@ fn rpc_methods() -> Vec<String> {
         .collect()
 }
 
-/// One-to-many open broadcast is not wired: the broadcast driver and its
-/// gateway door live in their module and nothing else names them, no RPC
-/// method or network protocol carries a live stream, and the command line
-/// has no broadcast. A party call uses the sealed live chain instead
-/// (`bud_live`).
-#[test]
-fn live_stream_is_closed_on_testnet() {
-    let roots = ["src", "crates"];
-    for needle in ["BroadcastDriver", "LiveGateway"] {
-        assert_eq!(
-            files_naming(&roots, needle),
-            vec!["src/bud/live_broadcast.rs"],
-            "{needle} is served somewhere"
-        );
-    }
-    // `live` as a word of the method name (`bud_liveX`, `bud_storageLive`),
-    // not inside one (`Deliveries`).
-    for method in rpc_methods() {
-        let names_live =
-            method.contains("Live") || method.split('_').any(|w| w.starts_with("live"));
-        assert!(
-            !names_live && !method.to_ascii_lowercase().contains("broadcast"),
-            "{method} serves a live stream"
-        );
-    }
-    assert!(files_naming(&roots, "\"/budlum/bud/live").is_empty());
-}
-
 /// A storage mirror's attestation is checked by its own type and accepted
 /// by no door: no transaction, RPC method or command takes one.
 #[test]
@@ -95,70 +67,48 @@ fn storage_mirror_is_closed_on_testnet() {
     }
 }
 
-/// Small objects are placed as objects of their own: the aggregation
-/// volume and its upload and view helpers exist, and no transaction, upload
-/// path or command builds a volume.
+/// Parties behind NAT meet at a relay a Full validator offers: the node
+/// carries the relay, the punched hole and the probe, and the offer reaches
+/// it from the validator's own registration.
 #[test]
-fn small_object_volumes_is_closed_on_testnet() {
-    let roots = ["src", "crates"];
-    for needle in [
-        "prepare_volume_upload",
-        "verify_volume_symbols",
-        "AggregationVolume",
-    ] {
-        let users: Vec<String> = files_naming(&roots, needle)
-            .into_iter()
-            .filter(|f| {
-                !matches!(
-                    f.as_str(),
-                    "src/bud/pipeline.rs" | "src/bud/volume.rs" | "src/bud/mod.rs"
-                )
-            })
-            .collect();
-        assert!(users.is_empty(), "{needle} is used by {users:?}");
-    }
-    let tx = include_str!("../bud/tx.rs");
-    assert!(!tx.contains("Volume"), "a transaction registers a volume");
+fn party_relay_is_open_on_testnet() {
+    use crate::network::node::{Node, RelayUse};
+    let config: crate::cli::commands::P2pSection = toml::from_str(
+        "relay = \"always\"\nrelay_offer_kbps = 8000\n\
+         relay_offer_addrs = [\"/ip4/203.0.113.7/tcp/5001\"]",
+    )
+    .unwrap();
+    assert_eq!(config.relay, Some(RelayUse::Always));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let chain = crate::network::party::tests::chain_with(&[1]);
+        let key = libp2p::identity::Keypair::generate_ed25519();
+        let mut node = Node::with_key(chain, key, false, false).unwrap();
+        let addrs = config.relay_offer_addrs.unwrap();
+        node.offer_relay(&addrs, config.relay_offer_kbps.unwrap())
+            .unwrap();
+        assert!(node.offer_relay(&["nowhere".into()], 8_000).is_err());
+    });
 }
 
-/// Parties behind NAT cannot meet: the network layer carries no relay,
-/// hole punching or reachability probe, so a session needs both nodes
-/// directly reachable.
+/// A phone is a party: it has its own connection and store, and the
+/// bindings open, send, call and close.
 #[test]
-fn party_relay_is_closed_on_testnet() {
-    let manifest = include_str!("../../Cargo.toml");
-    let libp2p = manifest
-        .split("libp2p = {")
-        .nth(1)
-        .and_then(|rest| rest.split(']').next())
-        .unwrap_or_default();
-    for feature in ["\"relay\"", "\"dcutr\"", "\"autonat\""] {
-        assert!(!libp2p.contains(feature), "libp2p carries {feature}");
-    }
-    let node = include_str!("../network/node.rs");
-    assert!(!node.contains("relay::Behaviour") && !node.contains("dcutr::Behaviour"));
-}
-
-/// A phone holds no party session: the mobile core has no peer-to-peer
-/// layer and the mobile bindings expose no party entry.
-#[test]
-fn party_mobile_is_closed_on_testnet() {
-    for needle in ["party", "Party"] {
-        let named = files_naming(&["mobile/core/src", "mobile/ffi/src"], needle);
-        assert!(
-            named.is_empty(),
-            "the mobile tree names {needle}: {named:?}"
-        );
-    }
-    for manifest in [
-        include_str!("../../mobile/core/Cargo.toml"),
-        include_str!("../../mobile/ffi/Cargo.toml"),
+fn party_mobile_is_open_on_testnet() {
+    let bound = include_str!("../../mobile/ffi/src/party.rs");
+    for entry in [
+        "pub fn open(",
+        "pub fn send(",
+        "pub fn next(",
+        "pub fn call_push(",
+        "pub fn call_next(",
+        "pub fn close(",
     ] {
-        assert!(
-            !manifest
-                .lines()
-                .any(|l| l.trim_start().starts_with("libp2p")),
-            "the mobile tree carries a network layer"
-        );
+        assert!(bound.contains(entry), "the bindings lack `{entry}`");
     }
+    // The phone runs the node's own service, not a copy of it.
+    assert_eq!(
+        files_naming(&["src", "crates", "mobile"], "pub struct PartyService"),
+        vec!["crates/bud-party/src/service.rs"]
+    );
 }

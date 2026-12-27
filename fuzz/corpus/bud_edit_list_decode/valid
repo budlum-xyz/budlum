@@ -1,0 +1,8 @@
+TITLE: SEED
+FCM: NON-DROP FRAME
+
+001  AX       V     C        00:00:01:00 00:00:03:00 01:00:00:00 01:00:02:00
+* FROM CLIP NAME: one.mov
+
+002  AX       V     C        00:00:05:00 00:00:06:00 01:00:02:00 01:00:03:00
+* FROM CLIP NAME: two.mov

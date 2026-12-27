@@ -2,7 +2,9 @@
 //!
 //! WIRING: [`crate::duty::MobileCore`] is the only caller.
 
-use crate::custody::{prove, symbol_leaf, symbol_root, Audit, CustodyProof, ProofContext};
+use crate::custody::{
+    prove, symbol_leaf, symbol_root, Audit, CustodyProof, PathStep, ProofContext, MAX_PATH,
+};
 use crate::error::CoreError;
 use crate::quota::fits;
 use std::collections::BTreeMap;
@@ -28,6 +30,8 @@ pub struct ShareRecord {
     pub symbol: Vec<u8>,
     /// `(esi, symbol_leaf)` pairs of the segment, in ESI order.
     pub placed: Vec<(u32, [u8; 32])>,
+    /// Path from the segment's symbol root to the record's segments root.
+    pub segment_path: Vec<PathStep>,
 }
 
 /// Bytes retained per `(u32, [u8; 32])` placement entry (`4 + 32`).
@@ -84,6 +88,8 @@ pub struct AssignedShare {
     pub symbol: Vec<u8>,
     /// `(esi, symbol_leaf)` pairs of the segment, in ESI order.
     pub placed: Vec<(u32, [u8; 32])>,
+    /// Path from the segment's symbol root to the record's segments root.
+    pub segment_path: Vec<PathStep>,
 }
 
 /// The shares this core holds.
@@ -152,6 +158,12 @@ impl ShareStore {
             return Err(CoreError::new(
                 "mobile_placement_too_large",
                 "share placement exceeds maximum retained entry bound",
+            ));
+        }
+        if assigned.segment_path.len() > MAX_PATH {
+            return Err(CoreError::new(
+                "mobile_segment_path_too_long",
+                "a segment path is at most 32 steps",
             ));
         }
         let incoming = share_retained_bytes(assigned.symbol.len(), assigned.placed.len());
@@ -234,6 +246,7 @@ impl ShareStore {
             position: assigned.position,
             symbol: assigned.symbol,
             placed: assigned.placed,
+            segment_path: assigned.segment_path,
         };
         self.shares.insert(id, record.clone());
         self.next_id = next_id;
@@ -255,6 +268,12 @@ impl ShareStore {
     #[must_use]
     pub fn largest_id(&self) -> Option<ShareId> {
         self.shares.values().max_by_key(|s| s.size()).map(|s| s.id)
+    }
+
+    /// Whether any share of `object` is stored.
+    #[must_use]
+    pub fn holds(&self, object: &[u8; 32]) -> bool {
+        self.shares.values().any(|s| &s.object == object)
     }
 
     /// The share that matches `audit`, if any.
@@ -283,12 +302,15 @@ impl ShareStore {
         let sub = usize::try_from(audit.sub_block).map_err(|_| {
             CoreError::new("mobile_audit_sub_block", "the sub-block index does not fit")
         })?;
-        prove(share.segment, &share.placed, position, &share.symbol, sub).ok_or_else(|| {
-            CoreError::new(
-                "mobile_audit_proof_failed",
-                "the stored symbol cannot prove this sub-block",
-            )
-        })
+        let mut proof = prove(share.segment, &share.placed, position, &share.symbol, sub)
+            .ok_or_else(|| {
+                CoreError::new(
+                    "mobile_audit_proof_failed",
+                    "the stored symbol cannot prove this sub-block",
+                )
+            })?;
+        proof.segment_path.clone_from(&share.segment_path);
+        Ok(proof)
     }
 }
 
@@ -301,6 +323,7 @@ mod tests {
         let symbol = vec![1; 64];
         let mut store = ShareStore::new();
         let mut assigned = AssignedShare {
+            segment_path: Vec::new(),
             object: [1; 32],
             segment: 0,
             esi: 0,
@@ -329,6 +352,7 @@ mod tests {
         placed[0] = (0, symbol_leaf(&symbol));
         // 1-byte symbol + 100 placement entries = 1 + 3600 = 3601 bytes.
         let assigned = AssignedShare {
+            segment_path: Vec::new(),
             object: [9; 32],
             segment: 0,
             esi: 0,
@@ -363,6 +387,7 @@ mod tests {
         // An empty symbol must be refused so it cannot masquerade as a 64-byte
         // zero-padded symbol while accounting zero symbol bytes.
         let empty = AssignedShare {
+            segment_path: Vec::new(),
             object: [5; 32],
             segment: 0,
             esi: 0,
@@ -379,6 +404,7 @@ mod tests {
         // when the quota itself is larger.
         let oversized_bytes = vec![0xAB; MAX_SYMBOL_BYTES + 1];
         let oversized = AssignedShare {
+            segment_path: Vec::new(),
             object: [6; 32],
             segment: 0,
             esi: 0,
@@ -393,6 +419,7 @@ mod tests {
 
         // All-zero object key must be rejected.
         let zero_obj = AssignedShare {
+            segment_path: Vec::new(),
             object: [0; 32],
             segment: 0,
             esi: 0,
@@ -413,6 +440,7 @@ mod tests {
         store
             .accept(
                 AssignedShare {
+                    segment_path: Vec::new(),
                     object: [9; 32],
                     segment: 0,
                     esi: 0,
@@ -428,6 +456,7 @@ mod tests {
             store
                 .accept(
                     AssignedShare {
+                        segment_path: Vec::new(),
                         object: [9; 32],
                         segment: 0,
                         esi: 1,
@@ -446,6 +475,7 @@ mod tests {
         store
             .accept(
                 AssignedShare {
+                    segment_path: Vec::new(),
                     object: [9; 32],
                     segment: 0,
                     esi: 11,

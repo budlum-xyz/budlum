@@ -429,3 +429,52 @@ fn a_missing_step_aborts_every_step_after_the_deadline() {
         decision_value(&id, Outcome::Aborted)
     );
 }
+
+#[test]
+fn a_lock_nobody_holds_prepares_no_step() {
+    let opener = Address::from([3u8; 32]);
+    let mut state = hub(&[7, 8]);
+    state.add_balance(&opener, 10_000);
+    state.current_block_height = 10;
+    let nameless = BundleSpec {
+        steps: vec![BundleStep {
+            domain: 7,
+            emitter: Address::zero(),
+            action_digest: [7; 32],
+        }],
+        deadline: 40,
+    };
+    assert!(apply(
+        &mut state,
+        &settle(opener, 0, BundleTx::Open { spec: nameless })
+    )
+    .is_err());
+
+    let spec = spec(&[7, 8], 40);
+    let id = spec.id(&opener);
+    apply(
+        &mut state,
+        &settle(opener, 0, BundleTx::Open { spec: spec.clone() }),
+    )
+    .unwrap();
+    // A party of the bundle says the step is locked from an address of its
+    // own: the event is real, and no lock stands behind it.
+    let step = spec.steps[0];
+    let mut event = lock_event(step.domain, step_lock_digest(&id, 0, &step));
+    event.emitter = opener;
+    let fact = commit_and_prove(&mut state, &event, opener);
+    let said = BundleTx::Prepare {
+        bundle: id,
+        step: 0,
+        fact,
+        event: Box::new(event),
+    };
+    assert!(apply(&mut state, &settle(opener, 1, said)).is_err());
+    assert!(state
+        .settlement
+        .bundles
+        .get(&id)
+        .unwrap()
+        .prepared
+        .is_empty());
+}

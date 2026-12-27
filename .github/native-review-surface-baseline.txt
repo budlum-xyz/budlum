@@ -2,8 +2,8 @@
 # The surface is enumerated from the tree; growth and silent removal
 # both fail the gate. Re-measure in the same change that moves it:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- native-security-review --print-surface
-digest: 377010a02c4725226bff1caf095e2124d584dd8f9b0287f4761f5f5e9567a8ba
-entries: 121
+digest: 612f17526650b078ed8c1f01c1c58d16a53b320fef6ff534e446613cf1b7ec23
+entries: 146
 bin	src/bin/bud-migrate.rs
 bin	src/bin/bud.rs
 bin	src/bin/budlum-domain-producer.rs
@@ -26,11 +26,20 @@ bin	src/bin/support/outbox_dir.rs
 bin	src/bin/support/party_cli.rs
 bin	src/bin/support/poa_cli.rs
 bin	src/bin/support/settlement_cli.rs
+bin	src/bin/support/storage_camera.rs
 bin	src/bin/support/storage_cli.rs
+bin	src/bin/support/storage_collection.rs
 bin	src/bin/support/storage_composite.rs
+bin	src/bin/support/storage_film.rs
+bin	src/bin/support/storage_home.rs
+bin	src/bin/support/storage_import.rs
+bin	src/bin/support/storage_live.rs
+bin	src/bin/support/storage_members.rs
 bin	src/bin/support/storage_qr.rs
 bin	src/bin/support/storage_refs.rs
 bin	src/bin/support/storage_site.rs
+bin	src/bin/support/storage_sources.rs
+bin	src/bin/support/storage_table.rs
 bin	src/bin/support/storage_text.rs
 bin	src/bin/support/validator_cli.rs
 bin	src/bin/support/work_cli.rs
@@ -55,10 +64,25 @@ manifest	crates/ai-inference/crates/ai-knowledge/Cargo.toml
 manifest	crates/ai-inference/crates/ai-ops/Cargo.toml
 manifest	crates/ai-inference/crates/ai-serve/Cargo.toml
 manifest	crates/ai-inference/crates/ai-tune/Cargo.toml
+manifest	crates/bud-app/Cargo.toml
+manifest	crates/bud-call/Cargo.toml
+manifest	crates/bud-camera/Cargo.toml
+manifest	crates/bud-circle/Cargo.toml
+manifest	crates/bud-client/Cargo.toml
 manifest	crates/bud-codec/Cargo.toml
+manifest	crates/bud-core/Cargo.toml
+manifest	crates/bud-home/Cargo.toml
+manifest	crates/bud-lane/Cargo.toml
+manifest	crates/bud-mix/Cargo.toml
+manifest	crates/bud-origin/Cargo.toml
+manifest	crates/bud-party/Cargo.toml
+manifest	crates/bud-qrv/Cargo.toml
+manifest	crates/bud-sync/Cargo.toml
+manifest	crates/bud-web/Cargo.toml
 manifest	crates/budl/Cargo.toml
 manifest	crates/budlum-explorer/Cargo.toml
 manifest	crates/budlum-nipopow/Cargo.toml
+manifest	crates/budlum-slh/Cargo.toml
 manifest	crates/budlum-types/Cargo.toml
 manifest	crates/note-packing/Cargo.toml
 manifest	crates/uel-abi/Cargo.toml
@@ -82,6 +106,7 @@ manifest	kani/Cargo.toml
 manifest	mobile/core/Cargo.toml
 manifest	mobile/ffi/Cargo.toml
 manifest	mobile/tools/log-analyzer/Cargo.toml
+manifest	tests/end_to_end/Cargo.toml
 manifest	xtask/gates/Cargo.toml
 manifest	xtask/release/Cargo.toml
 manifest	xtask/tools/Cargo.toml

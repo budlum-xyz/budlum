@@ -78,7 +78,6 @@ crates/ai-inference/crates/ai-knowledge/src/context.rs	fn	estimate_tokens
 crates/ai-inference/crates/ai-knowledge/src/context.rs	fn	format_evidence
 crates/ai-inference/crates/ai-knowledge/src/embed.rs	const	DEFAULT_DIMENSIONS
 crates/ai-inference/crates/ai-knowledge/src/embed.rs	fn	cosine_similarity
-crates/ai-inference/crates/ai-knowledge/src/embed.rs	fn	fit
 crates/ai-inference/crates/ai-knowledge/src/embed.rs	fn	is_fitted
 crates/ai-inference/crates/ai-knowledge/src/embed.rs	fn	top_k_similar
 crates/ai-inference/crates/ai-knowledge/src/embed.rs	fn	vocabulary_size

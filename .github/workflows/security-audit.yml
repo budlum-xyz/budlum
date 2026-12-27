@@ -171,7 +171,8 @@ jobs:
   codeql:
     name: CodeQL (Rust SAST)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The queries alone run longer than 45 minutes over this tree.
+    timeout-minutes: 180
     permissions:
       contents: read
       security-events: write

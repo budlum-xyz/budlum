@@ -17,6 +17,7 @@ import {
 } from "./payment_uri.js";
 import { targetRules } from "./host_rules.js";
 import { followChain, trustRefusal } from "./light_client.js";
+import { parseObjectView } from "./object_view.js";
 
 test("rejects punycode and RFC 5891 R-LDH homograph labels", () => {
   assert.equal(isValidLabel("xn--pypal-4ve", 3), false);
@@ -279,4 +280,14 @@ test("only the resolver page is open to sites, and to all of them", () => {
   assert.deepEqual(manifest.web_accessible_resources, [
     { resources: ["resolver.html"], matches: ["http://*/*", "https://*/*"] }
   ]);
+});
+
+test("a viewer address names an object and keeps its key in the fragment", () => {
+  const object = "ab".repeat(32);
+  const key = "07".repeat(32);
+  assert.deepEqual(parseObjectView(`?object=0x${object}`, ""), { ok: true, object, key: undefined });
+  assert.deepEqual(parseObjectView(`?object=${object}`, `#${key}`), { ok: true, object, key });
+  assert.equal(parseObjectView(`?object=${object}&key=${key}`, "").ok, false);
+  assert.equal(parseObjectView("?object=abcd", "").ok, false);
+  assert.equal(parseObjectView(`?object=${object}`, "#abcd").ok, false);
 });

@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 /// Benches, fuzz targets, kani harnesses and examples are drivers: they call
 /// into the tree and are not called by it, so measuring them for inbound
 /// calls would flag every one.
-const SCAN_ROOTS: &[&str] = &["src", "budzero", "crates/wallet-core"];
+const SCAN_ROOTS: &[&str] = &["src", "budzero", "crates/bud-core", "crates/wallet-core"];
 
 /// Below this a module is a helper, not a capability surface, and name
 /// matching is too noisy to act on.

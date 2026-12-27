@@ -129,8 +129,8 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/execution/executor.rs",
-        16,
-        "sixteen transfer/escrow settlements inside transaction \
+        19,
+        "nineteen transfer/escrow settlements inside transaction \
          execution: P2P transfer receiver credit (debited from sender), BNS \
          resale seller credit (debited from buyer), NFT boost creator and \
          burn-reserve shares (carved out of booster debit), data marketplace \
@@ -142,9 +142,12 @@ const DIRECT_BALANCE_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          payouts (the deposit is part of the sender's `final_debit`, each \
          payout is a `checked_sub` from the sale escrow first), and a board \
          grant escrow deposit and release payout (the same shape over the \
-         grant's own escrow account), and the bounty of a credited canary \
+         grant's own escrow account), the bounty of a credited canary \
          claim (the same amount leaves the canary escrow first, at most what \
-         it holds). None creates new supply.",
+         it holds), the deposit of a viewing ticket and the \
+         bond of a re-encoding (each part of the sender's `final_debit`), and \
+         the credit in `move_atoms`, which takes the same atoms out of the \
+         paying account first. None creates new supply.",
     ),
     (
         "src/settlement/domains.rs",
@@ -235,7 +238,10 @@ const TRANSFER_JUSTIFICATIONS: &[(&str, usize, &str)] = &[
          supply. The seventh is `pay_from_keyless`: the epoch step pays \
          out a sale, a listing bond or a custody reward, and the same call \
          takes the same amount out of the sale escrow or the custody \
-         endowment account, which has to hold it.",
+         endowment account, which has to hold it. \
+         The rest of a ticket whose time ran out, the bond of a \
+         re-encoding that ended and the custody rewards leave by the same \
+         call, each capped at what the paying account holds.",
     ),
     (
         "src/cross_domain/bridge_tx.rs",

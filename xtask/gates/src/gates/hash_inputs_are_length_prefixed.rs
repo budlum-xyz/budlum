@@ -57,7 +57,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Roots holding shipped library code.
-const SCAN_ROOTS: &[&str] = &["src", "budzero", "crates/wallet-core"];
+const SCAN_ROOTS: &[&str] = &["src", "budzero", "crates/bud-core", "crates/wallet-core"];
 
 /// Types whose byte length is not fixed, so concatenation is ambiguous.
 const VARIABLE_TYPES: &[&str] = &[

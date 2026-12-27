@@ -273,7 +273,7 @@ fn a_node_offers_no_block_whose_witnesses_it_pruned() {
     drop(chain);
 
     let store = open_store(dir.path());
-    assert!(store.prune_block_witnesses(paid).expect("pruned"));
+    assert!(store.prune_block_witnesses(paid, None).expect("pruned"));
     drop(store);
 
     let mut chain = open(dir.path(), owner, None);

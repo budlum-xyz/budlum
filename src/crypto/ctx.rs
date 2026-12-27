@@ -124,6 +124,9 @@ pub const IDENTITY_ADDR_LINK_V1: &[u8] = b"BDLM/IDENTITY_ADDR_LINK/V1";
 /// A payer's policy signature over a pre-authorized offline spend voucher
 /// (`unification::payment_router::SignedOfflineVoucher`).
 pub const OFFLINE_VOUCHER_V1: &[u8] = b"BDLM/OFFLINE_VOUCHER/V1";
+/// An uploader's policy signature over the running total of an upload ticket
+/// (`bud::registry::TicketClaim`).
+pub const UPLOAD_TICKET_V1: &[u8] = b"BDLM/UPLOAD_TICKET/V1";
 /// A transaction signed under the sender's account policy (`TxV10`):
 /// Ed25519, ML-DSA-87 and a device BUDL-2 key, every leg that is not
 /// disabled. `BDLM/TX/V9` is removed in the new genesis.
@@ -150,7 +153,7 @@ const REMOVED: &[&[u8]] = &[b"BDLM/TX/V9", b"BDLM/AUTH_POLICY/V1", SEAL_V1, BLOC
 /// own: it is one part of an AND signature, either of an account policy
 /// ([`ACCOUNT_POLICY`]) or of a proof-of-authority domain's authority pair
 /// with Ed25519 ([`POA_V2`]).
-pub const ML_DSA_87_AND_ROLES: [&[u8]; 9] = [
+pub const ML_DSA_87_AND_ROLES: [&[u8]; 10] = [
     TX_V10,
     AUTH_POLICY_V2,
     KEY_BINDING_V1,
@@ -159,6 +162,7 @@ pub const ML_DSA_87_AND_ROLES: [&[u8]; 9] = [
     IDENTITY_ADDR_LINK_V1,
     IDENTITY_V2,
     OFFLINE_VOUCHER_V1,
+    UPLOAD_TICKET_V1,
     POA_V2,
 ];
 
@@ -167,9 +171,10 @@ pub const ML_DSA_87_AND_ROLES: [&[u8]; 9] = [
 /// itself to its owner), and the statements an account owner makes off the
 /// transaction path (adopting a foreign account, linking an address to an
 /// identity, a subject's consent to a credential or a guardian's approval of
-/// a DID recovery, an offline spend voucher). The context is bound into every domain's signature, so a signature under one
+/// a DID recovery, an offline spend voucher, the total owed on an upload
+/// ticket). The context is bound into every domain's signature, so a signature under one
 /// is never a signature under another.
-pub const ACCOUNT_POLICY: [&[u8]; 8] = [
+pub const ACCOUNT_POLICY: [&[u8]; 9] = [
     TX_V10,
     AUTH_POLICY_V2,
     KEY_BINDING_V1,
@@ -178,6 +183,7 @@ pub const ACCOUNT_POLICY: [&[u8]; 8] = [
     IDENTITY_ADDR_LINK_V1,
     IDENTITY_V2,
     OFFLINE_VOUCHER_V1,
+    UPLOAD_TICKET_V1,
 ];
 
 /// This constant is exposed for the tests in `src/crypto/primitives.rs` and for library users through the re-export in `src/crypto/domain_tags.rs`.
@@ -225,6 +231,7 @@ pub const EXTRAS: &[&[u8]] = &[
     AGG_SEGMENT_V1,
     IDENTITY_ADDR_LINK_V1,
     OFFLINE_VOUCHER_V1,
+    UPLOAD_TICKET_V1,
     TX_V10,
     AUTH_POLICY_V2,
     LDF_SEAL_V2,

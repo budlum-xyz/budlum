@@ -121,6 +121,11 @@ pub struct BlockHeader {
     /// checkpoints. Folded into the block hash when present.
     #[serde(default)]
     pub ldf_certificate_digest: Option<[u8; 32]>,
+    /// What the block's lanes come to: the root of its lane
+    /// messages, the hours of the network and the owners' keys. `None`
+    /// before the lanes open. Folded into the block hash when present.
+    #[serde(default)]
+    pub lanes: Option<crate::bud::lane::LaneRoots>,
 }
 
 /// Stand-in bytes hashed when slashing evidence cannot be serialized.
@@ -157,6 +162,7 @@ struct BlockPreimage<'a> {
     seat_participation: Option<&'a crate::validators::committee::SeatParticipation>,
     frame_hash: Option<&'a [u8; 32]>,
     ldf_certificate_digest: Option<&'a [u8; 32]>,
+    lanes: Option<&'a crate::bud::lane::LaneRoots>,
 }
 
 /// The lock fields of the header, as they enter the hash.
@@ -251,6 +257,7 @@ fn block_preimage_fields(p: &BlockPreimage<'_>) -> Vec<Vec<u8>> {
         .map(|r| bincode::serialize(r).unwrap_or_else(|_| EVIDENCE_SERIALIZE_FAILED.to_vec()));
 
     let lock_bytes = p.lock.encode();
+    let lane_bytes = p.lanes.map(crate::bud::lane::LaneRoots::bytes);
     // The seat participation record is consensus data: the next seat table is
     // derived from it, so the block hash seals it. Encoded here beside the
     // other buffers so the borrow outlives `fields`.
@@ -318,6 +325,11 @@ fn block_preimage_fields(p: &BlockPreimage<'_>) -> Vec<Vec<u8>> {
         fields.push(b"BDLM_BLOCK_LDF_CERT_V1");
         fields.push(digest.as_slice());
     }
+    // Tagged and folded only when present: no block before the lanes.
+    if let Some(bytes) = &lane_bytes {
+        fields.push(b"BDLM_BLOCK_LANES_V1");
+        fields.push(bytes.as_slice());
+    }
     fields.iter().map(|f| f.to_vec()).collect()
 }
 
@@ -377,6 +389,7 @@ impl BlockHeader {
             seat_participation: block.seat_participation.clone(),
             frame_hash: block.frame_hash,
             ldf_certificate_digest: block.ldf_certificate_digest,
+            lanes: block.lanes,
         }
     }
 
@@ -420,6 +433,7 @@ impl BlockHeader {
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
             ldf_certificate_digest: self.ldf_certificate_digest.as_ref(),
+            lanes: self.lanes.as_ref(),
         })
     }
 
@@ -559,6 +573,15 @@ pub struct Block {
     /// `ldf_certificate_digest`.
     #[serde(default)]
     pub ldf_certificate: Option<Box<crate::consensus::ldf::certificate::LdfCertificate>>,
+    /// What the block's lanes come to: the root of its lane
+    /// messages, the hours of the network and the owners' keys. `None`
+    /// before the lanes open. Folded into the block hash when present.
+    #[serde(default)]
+    pub lanes: Option<crate::bud::lane::LaneRoots>,
+    /// The lane messages of the block. The header commits to them through
+    /// `lanes`; the words among them are pruned with the witnesses.
+    #[serde(default)]
+    pub lane_section: Option<crate::bud::lane::LaneSection>,
 }
 
 impl Block {
@@ -617,6 +640,8 @@ impl Block {
             parent_lock: None,
             ldf_certificate_digest: None,
             ldf_certificate: None,
+            lanes: None,
+            lane_section: None,
         };
         block.tx_root = block.calculate_tx_root();
         block.hash = block.calculate_hash();
@@ -666,6 +691,12 @@ impl Block {
         if let Some(annex_root) = &self.annex_root {
             fields.push(b"BDLM_ANNEX_ROOT_V1");
             fields.push(annex_root.as_slice());
+        }
+        // The lane roots join only once the lanes are open.
+        let lanes = self.lanes.as_ref().map(crate::bud::lane::LaneRoots::bytes);
+        if let Some(lanes) = &lanes {
+            fields.push(b"BDLM_LANE_ROOTS_V1");
+            fields.push(lanes.as_slice());
         }
         // The lock leader's one signature over a fallback block is its lock,
         // so the commitment the lock signs binds the whole header: nobody can
@@ -717,7 +748,24 @@ impl Block {
             .peekable();
         let transactions = signed.peek().is_some()
             && signed.all(|tx| tx.witness() == crate::core::transaction::TxWitness::default());
-        transactions || self.carries_pruned_lock()
+        transactions || self.carries_pruned_lock() || self.lane_section_is_cut()
+    }
+
+    /// Whether the words of the block's lanes were pruned.
+    #[must_use]
+    pub fn lane_section_is_cut(&self) -> bool {
+        self.lane_section
+            .as_ref()
+            .is_some_and(crate::bud::lane::LaneSection::is_cut)
+    }
+
+    /// The bytes the block's lane messages take of its body budget; the
+    /// words have a budget of their own.
+    #[must_use]
+    pub fn lane_body_bytes(&self) -> usize {
+        self.lane_section
+            .as_ref()
+            .map_or(0, crate::bud::lane::LaneSection::body_bytes)
     }
 
     /// Whether the lock this block carries was pruned to its kept leaf and
@@ -760,6 +808,7 @@ impl Block {
             .parent_lock
             .as_ref()
             .map(crate::consensus::ldf::lock::BlockLock::without_signature);
+        block.lane_section = block.lane_section.as_ref().map(|s| s.pruned(None));
         block
     }
 
@@ -946,6 +995,7 @@ impl Block {
             seat_participation: self.seat_participation.as_ref(),
             frame_hash: self.frame_hash.as_ref(),
             ldf_certificate_digest: self.ldf_certificate_digest.as_ref(),
+            lanes: self.lanes.as_ref(),
         }
     }
 
