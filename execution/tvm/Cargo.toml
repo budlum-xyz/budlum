@@ -32,4 +32,5 @@ expect_used = "deny"
 # Required by `budlum_uel_abi::serve_connection`: `std::panic::catch_unwind`
 # converts worker panics into `Fault::WorkerPanic` receipts.
 [profile.release]
+overflow-checks = true
 panic = "unwind"

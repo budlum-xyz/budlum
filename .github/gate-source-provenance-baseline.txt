@@ -2,7 +2,7 @@
 # The binary embeds this file; the scanned tree must carry the same
 # bytes and hash to the same digest. Re-measure in the same change:
 #   cargo run --release --manifest-path xtask/gates/Cargo.toml -- gate-source-provenance --print-baseline
-digest: 0113569e73e0d02cd5c676f95af01b1043806fafe5d10d7c585a9a8dbe29da48
+digest: c75d2de0d83c985fd03c4fda326d39590fb1bf712aae2cacbafb10cd90cd953c
 files: 193
 Cargo.lock	2c1e2b56880550632a91e9d793aa7b7d9265311b12a7146159ff68c434ce7bee
 Cargo.toml	57fec6fa2ed265f1ff40dcabd14a53866a6f199525861d51dcf68a11f0c5a407
@@ -148,7 +148,7 @@ src/gates/refusals_no_mutate.rs	5161021fd9e77612263af6544ee59317b38a705b5cc30689
 src/gates/rehearsal_and_field_matrix.rs	b203db0943130bc0fdb5aef094437dc33fc0b8978a1a47a5b75a348d3922b113
 src/gates/rejection_tests.rs	1f24fa749025522d5b7d9e2ca5cd4d1f39dcf2e059545b2ea4f9c85df69bcd32
 src/gates/relay.rs	cdaf3c0b65b0c76fd6ffc8e7bc8299a6a9f027722519045b94b06dd136447dd5
-src/gates/release_profile_pins.rs	c9efffdde7ef420abe1bdc09f5526011db25540fa8cfa4c07c51d87f0aa74679
+src/gates/release_profile_pins.rs	c5444d19a406d9732064c706271dc93d0dda066f06ad783b9d9180115dce5938
 src/gates/required_contexts_are_produced.rs	9fe72a43668adf645dcef075be8c35d37e2a2f11ccb6411919780ef65bdd228e
 src/gates/required_tests.rs	11fb08f51f4271466ff91b05ef407d9ab5fb400fd7828c402ce655a1abd085fb
 src/gates/rust_literals.rs	969f0ee84d8eae77262e9d7c289de6866bab9bd41c473f04fea00327a724afce
