@@ -240,7 +240,8 @@ where
     S: Service<HttpRequest<B>, Response = HttpResponse> + Clone + Send + 'static,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
-    B: Send + 'static,
+    B: hyper::body::Body + Send + Unpin + 'static,
+    B::Data: Send,
 {
     type Response = HttpResponse;
     type Error = S::Error;
@@ -298,6 +299,7 @@ where
                 m.rpc_rate_limited_total.inc();
             }
             return Box::pin(async move {
+                read_past(req.into_body()).await;
                 let mut response =
                     text_response(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
                 if let CorsOutcome::Allow(ref origin) = cors {
@@ -339,6 +341,31 @@ where
             result
         })
     }
+}
+
+/// The most of a refused call's body a node reads before it answers.
+const READ_PAST_BYTES: usize = 2 * 1024 * 1024;
+
+/// The longest it reads for.
+const READ_PAST_TIME: Duration = Duration::from_secs(5);
+
+/// Read the rest of a call that is refused for its rate. Closing on a caller
+/// that is still sending resets its connection: it sees a broken pipe and
+/// never the answer that tells it to wait.
+async fn read_past<B: hyper::body::Body + Unpin>(mut body: B) {
+    use http_body_util::BodyExt as _;
+    use hyper::body::Buf as _;
+    let reading = async {
+        let mut left = READ_PAST_BYTES;
+        while let Some(Ok(frame)) = body.frame().await {
+            let read = frame.data_ref().map_or(0, |d| d.remaining());
+            match left.checked_sub(read) {
+                Some(rest) => left = rest,
+                None => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(READ_PAST_TIME, reading).await;
 }
 
 /// Maximum simultaneous live TCP connections any single non-loopback client IP
@@ -11224,9 +11251,11 @@ mod tests {
             None,
             mode,
         );
-        let inner = tower::service_fn(|_req: HttpRequest<()>| async {
-            Ok::<_, std::convert::Infallible>(text_response(StatusCode::OK, "ok"))
-        });
+        let inner = tower::service_fn(
+            |_req: HttpRequest<http_body_util::Empty<hyper::body::Bytes>>| async {
+                Ok::<_, std::convert::Infallible>(text_response(StatusCode::OK, "ok"))
+            },
+        );
         let mut svc = layer.layer(inner);
         let mut builder = HttpRequest::builder().uri("/");
         if let Some(host) = host {
@@ -11235,7 +11264,7 @@ mod tests {
         if let Some(origin) = origin {
             builder = builder.header("origin", origin);
         }
-        let mut req = builder.body(()).unwrap();
+        let mut req = builder.body(http_body_util::Empty::new()).unwrap();
         req.extensions_mut()
             .insert(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000));
         svc.call(req).await.unwrap().status()
@@ -11254,16 +11283,18 @@ mod tests {
             None,
             RpcMode::Public,
         );
-        let inner = tower::service_fn(|_req: HttpRequest<()>| async {
-            Ok::<_, std::convert::Infallible>(text_response(StatusCode::OK, "ok"))
-        });
+        let inner = tower::service_fn(
+            |_req: HttpRequest<http_body_util::Empty<hyper::body::Bytes>>| async {
+                Ok::<_, std::convert::Infallible>(text_response(StatusCode::OK, "ok"))
+            },
+        );
         let mut svc = layer.layer(inner);
         let mut statuses = Vec::new();
         for _ in 0..3 {
             let mut req = HttpRequest::builder()
                 .uri("/")
                 .header("x-api-key", "wrong-key")
-                .body(())
+                .body(http_body_util::Empty::new())
                 .unwrap();
             req.extensions_mut()
                 .insert(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000));
@@ -11287,9 +11318,11 @@ mod tests {
             None,
             RpcMode::Public,
         );
-        let inner = tower::service_fn(|_req: HttpRequest<()>| async {
-            Ok::<_, std::convert::Infallible>(text_response(StatusCode::OK, "ok"))
-        });
+        let inner = tower::service_fn(
+            |_req: HttpRequest<http_body_util::Empty<hyper::body::Bytes>>| async {
+                Ok::<_, std::convert::Infallible>(text_response(StatusCode::OK, "ok"))
+            },
+        );
         let mut svc = layer.layer(inner);
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001);
 
@@ -11302,7 +11335,7 @@ mod tests {
             let mut bad = HttpRequest::builder()
                 .uri("/")
                 .header("x-api-key", "wrong-key")
-                .body(())
+                .body(http_body_util::Empty::new())
                 .unwrap();
             bad.extensions_mut().insert(addr);
             assert_eq!(svc.call(bad).await.unwrap().status(), expected);
@@ -11317,7 +11350,7 @@ mod tests {
             let mut good = HttpRequest::builder()
                 .uri("/")
                 .header("x-api-key", "right-key")
-                .body(())
+                .body(http_body_util::Empty::new())
                 .unwrap();
             good.extensions_mut().insert(addr);
             assert_eq!(svc.call(good).await.unwrap().status(), expected);
@@ -12115,6 +12148,28 @@ mod client_identity_tests {
             parsed["error"]["code"], -32005,
             "third WebSocket call must be rate-limited with -32005, got: {throttled}"
         );
+
+        // A long call refused for its rate is read before it is answered, so
+        // its caller sees the refusal and not a broken pipe.
+        let long = "x".repeat(600_000);
+        for expected in ["HTTP/1.1 200", "HTTP/1.1 200", "HTTP/1.1 429"] {
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let body = format!(r#"{{"jsonrpc":"2.0","id":7,"method":"ping","params":["{long}"]}}"#);
+            let head = format!(
+                "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+                 X-Forwarded-For: 203.0.113.77\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            for part in body.as_bytes().chunks(60_000) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                tcp.write_all(part).await.expect("the node reads on");
+            }
+            let mut resp = Vec::new();
+            tcp.read_to_end(&mut resp).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp).starts_with(expected));
+        }
 
         // 2. Ordinary HTTP POST from a distinct proxied client IP succeeds for
         // its full 2-request budget and receives HTTP 429 on the 3rd request.

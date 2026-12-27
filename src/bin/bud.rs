@@ -1704,15 +1704,17 @@ fn http_post_json_with_key(
         "POST / HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
         len = body.len()
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("request write error: {e}"))?;
+    // A node may answer before it read the whole call and close: what it said
+    // is worth more than that the pipe broke.
+    let sent = stream.write_all(request.as_bytes());
 
     let mut raw = Vec::new();
     let mut limited = stream.take(MAX_RPC_RESPONSE_BYTES + 1);
-    limited
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("{RESPONSE_READ_ERROR}: {e}"))?;
+    let read = limited.read_to_end(&mut raw);
+    if raw.is_empty() {
+        sent.map_err(|e| format!("{REQUEST_WRITE_ERROR}: {e}"))?;
+    }
+    read.map_err(|e| format!("{RESPONSE_READ_ERROR}: {e}"))?;
     if raw.len() as u64 > MAX_RPC_RESPONSE_BYTES {
         return Err(format!(
             "response over {MAX_RPC_RESPONSE_BYTES} bytes refused"
@@ -1770,6 +1772,10 @@ const RPC_TRIES: u32 = 3;
 
 /// The start of the error of a call that was sent and got no whole answer.
 const RESPONSE_READ_ERROR: &str = "response read error";
+
+/// The start of the error of a call the node closed on before it was sent
+/// whole, as one does that takes no more calls for now.
+const REQUEST_WRITE_ERROR: &str = "request write error";
 
 /// Whether asking twice is the same as asking once: the method reads, or
 /// hands over symbols, which a holder knows by their content.
@@ -1840,7 +1846,9 @@ fn past_the_rate(
     use budlum_core::bud::client::is_rate_limited;
     for seconds in waits {
         match ask() {
-            Err(e) if is_rate_limited(&e) => sleep(Duration::from_secs(u64::from(*seconds))),
+            Err(e) if is_rate_limited(&e) || e.starts_with(REQUEST_WRITE_ERROR) => {
+                sleep(Duration::from_secs(u64::from(*seconds)));
+            }
             answer => return answer,
         }
     }
@@ -6982,6 +6990,40 @@ mod rpc_auth_tests {
             request_text(&captured).matches("POST / HTTP/1.1").count(),
             1
         );
+    }
+
+    /// A node over its rate that closed while a long call was still being
+    /// sent: the call is sent again after a wait, not given up.
+    #[test]
+    fn a_call_cut_while_it_was_sent_is_sent_again() {
+        let mut asked = 0;
+        let waited = std::cell::Cell::new(0u64);
+        let answer = past_the_rate(
+            &budlum_core::bud::client::RATE_WAITS,
+            |d| waited.set(waited.get() + d.as_secs()),
+            || {
+                asked += 1;
+                if asked < 4 {
+                    Err(format!("{REQUEST_WRITE_ERROR}: Broken pipe"))
+                } else {
+                    Ok(serde_json::json!(true))
+                }
+            },
+        );
+        assert_eq!(answer, Ok(serde_json::json!(true)));
+        assert_eq!((asked, waited.get()), (4, 7));
+        // Nothing that may have changed the chain is sent twice.
+        let mut asked = 0;
+        assert!(past_the_rate(
+            &[],
+            |_| (),
+            || {
+                asked += 1;
+                Err(format!("{REQUEST_WRITE_ERROR}: Broken pipe"))
+            }
+        )
+        .is_err());
+        assert_eq!(asked, 1);
     }
 
     #[test]
