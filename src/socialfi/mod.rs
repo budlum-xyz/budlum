@@ -5,6 +5,7 @@ pub mod types;
 
 use crate::bud::ContentId;
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 pub use crate::socialfi::types::{
     Nft, NftError, NftMeta, NftMint, NftMintData, NftVisibility, PublicMeta,
 };
@@ -101,6 +102,7 @@ impl RebindPlan {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(from = "StoredNfts")]
 pub struct NftRegistry {
     /// Id -> nft
     pub nfts: BTreeMap<u64, Nft>,
@@ -111,6 +113,34 @@ pub struct NftRegistry {
     /// NFT leaves nothing behind: its links go with it.
     #[serde(default)]
     pub lineages: BTreeMap<u64, Vec<crate::bud::lineage::Transition>>,
+    /// The NFT behind each derived B.U.D. id. A B.U.D. transaction names an NFT
+    /// by that id, and finding it used to hash the id of every NFT its sender
+    /// holds. Derived from `nfts`, never stored.
+    #[serde(skip)]
+    by_bud_id: ChunkMap<crate::bud::registry::NftId, u64>,
+}
+
+/// The stored form of the registry.
+#[derive(Deserialize)]
+struct StoredNfts {
+    nfts: BTreeMap<u64, Nft>,
+    ownership: BTreeMap<Address, Vec<u64>>,
+    next_id: u64,
+    #[serde(default)]
+    lineages: BTreeMap<u64, Vec<crate::bud::lineage::Transition>>,
+}
+
+impl From<StoredNfts> for NftRegistry {
+    fn from(stored: StoredNfts) -> Self {
+        let ids = stored.nfts.keys();
+        Self {
+            by_bud_id: ids.map(|id| (derive_bud_nft_id(*id), *id)).collect(),
+            nfts: stored.nfts,
+            ownership: stored.ownership,
+            next_id: stored.next_id,
+            lineages: stored.lineages,
+        }
+    }
 }
 
 impl NftRegistry {
@@ -224,6 +254,7 @@ impl NftRegistry {
             public_meta,
         };
         self.nfts.insert(id, nft);
+        self.by_bud_id.insert(derive_bud_nft_id(id), id);
         self.lineages.insert(id, vec![mint_link]);
         self.ownership.entry(owner).or_default().push(id);
         self.next_id = next_id;
@@ -329,6 +360,7 @@ impl NftRegistry {
         // for the same reason `transfer` drops it. The lineage goes too: an
         // NFT burned without a successor leaves nothing behind.
         self.nfts.remove(&id);
+        self.by_bud_id.remove(&derive_bud_nft_id(id));
         self.lineages.remove(&id);
         if let Some(list) = self.ownership.get_mut(owner) {
             list.retain(|&x| x != id);
@@ -488,38 +520,29 @@ impl NftRegistry {
     }
 
     /// The `SocialFi` id `signer` owns whose derived B.U.D. id is
-    /// `bud_nft_id`, bounded like `Self::signer_owns_bud_nft_id`.
+    /// `bud_nft_id`.
     #[must_use]
     pub fn owned_id_for_bud_nft(
         &self,
         signer: &Address,
         bud_nft_id: &crate::bud::registry::NftId,
     ) -> Option<u64> {
-        self.ownership.get(signer)?.iter().copied().find(|id| {
-            self.nfts.get(id).is_some_and(|nft| {
-                nft.owner == *signer && crate::socialfi::derive_bud_nft_id(*id) == *bud_nft_id
-            })
-        })
+        let id = *self.by_bud_id.get(bud_nft_id)?;
+        self.nfts
+            .get(&id)
+            .is_some_and(|nft| nft.owner == *signer)
+            .then_some(id)
     }
 
     /// Return whether `signer` currently owns a live `SocialFi` NFT whose
     /// derived 32-byte B.U.D. id matches `bud_nft_id`.
-    ///
-    /// Bounded by `MAX_NFTS_PER_OWNER` because lookup scans only `signer`'s
-    /// ownership list and confirms live ownership in `self.nfts`.
     #[must_use]
     pub(crate) fn signer_owns_bud_nft_id(
         &self,
         signer: &Address,
         bud_nft_id: &crate::bud::registry::NftId,
     ) -> bool {
-        self.ownership.get(signer).is_some_and(|ids| {
-            ids.iter().any(|id| {
-                self.nfts.get(id).is_some_and(|nft| {
-                    nft.owner == *signer && crate::socialfi::derive_bud_nft_id(*id) == *bud_nft_id
-                })
-            })
-        })
+        self.owned_id_for_bud_nft(signer, bud_nft_id).is_some()
     }
 
     /// Whether `signer` owns the NFT behind `bud_nft_id` and that NFT names
@@ -530,15 +553,9 @@ impl NftRegistry {
         bud_nft_id: &crate::bud::registry::NftId,
         object: &[u8; 32],
     ) -> bool {
-        self.ownership.get(signer).is_some_and(|ids| {
-            ids.iter().any(|id| {
-                self.nfts.get(id).is_some_and(|nft| {
-                    nft.owner == *signer
-                        && nft.object == *object
-                        && crate::socialfi::derive_bud_nft_id(*id) == *bud_nft_id
-                })
-            })
-        })
+        self.owned_id_for_bud_nft(signer, bud_nft_id)
+            .and_then(|id| self.nfts.get(&id))
+            .is_some_and(|nft| nft.object == *object)
     }
 }
 
@@ -692,6 +709,40 @@ mod tests {
                 0
             )
             .is_ok());
+    }
+
+    /// A B.U.D. transaction names an NFT by its derived id. The id finds the
+    /// NFT for its holder of the moment and for nobody else, also in a registry
+    /// read back from storage.
+    #[test]
+    fn a_derived_id_finds_the_nft_of_its_holder() {
+        let mut reg = NftRegistry::new();
+        let (alice, bob) = (Address::from([1u8; 32]), Address::from([2u8; 32]));
+        let cid = crate::bud::ContentId::from_public_digest([0xCD; 32], 0);
+        for _ in 0..5 {
+            let mint = crate::socialfi::NftMint::public(cid.digest, cid, None);
+            reg.mint(alice, mint, 0).expect("mint");
+        }
+        reg.transfer(2, &alice, bob).expect("transfer");
+        reg.burn(3, &alice).expect("burn");
+        let bytes = bincode::serialize(&reg).expect("bytes");
+        let back: NftRegistry = bincode::deserialize(&bytes).expect("registry");
+        assert_eq!(back.root(), reg.root());
+        for reg in [reg, back] {
+            for id in 0..7 {
+                let derived = derive_bud_nft_id(id);
+                let holder = reg.get_nft(id).map(|nft| nft.owner);
+                for who in [alice, bob] {
+                    let owns = (holder == Some(who)).then_some(id);
+                    assert_eq!(reg.owned_id_for_bud_nft(&who, &derived), owns);
+                    assert_eq!(
+                        reg.signer_owns_bud_nft_id_over(&who, &derived, &cid.digest),
+                        owns.is_some()
+                    );
+                    assert!(!reg.signer_owns_bud_nft_id_over(&who, &derived, &[1; 32]));
+                }
+            }
+        }
     }
 
     /// An owner whose last NFT leaves them drops out of the ownership map

@@ -36,6 +36,7 @@
 //! root counts members in the same order [`VaultRegistry::root`] hashes.
 
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -87,6 +88,9 @@ pub enum VaultError {
     /// The folder already holds the most members one folder may hold.
     #[error("folder {0} is full")]
     FolderFull(u64),
+    /// The folder stands under more listings than the cycle check walks.
+    #[error("folder {0} is listed under too many folders to nest another one in it")]
+    TooDeep(u64),
     /// The registry already holds the most folders it may hold.
     #[error("the vault registry is full")]
     TooManyFolders,
@@ -95,9 +99,37 @@ pub enum VaultError {
 /// The folder-to-membership map. Pure state, no clock, no ownership: those
 /// belong to the registries and doors this sits beside.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredFolders")]
 pub struct VaultRegistry {
     folders: BTreeSet<u64>,
     members: BTreeMap<u64, Vec<u64>>,
+    /// Which folders list a token, as `(token, folder)`. Every transfer of
+    /// every NFT asks it, and it used to be answered by reading all lists of
+    /// everybody. Derived from `members`, never stored.
+    #[serde(skip)]
+    listed_in: ChunkMap<(u64, u64), ()>,
+}
+
+/// The stored form of the registry.
+#[derive(Deserialize)]
+struct StoredFolders {
+    folders: BTreeSet<u64>,
+    members: BTreeMap<u64, Vec<u64>>,
+}
+
+impl From<StoredFolders> for VaultRegistry {
+    fn from(StoredFolders { folders, members }: StoredFolders) -> Self {
+        let listings = |(folder, list): (&u64, &Vec<u64>)| {
+            let folder = *folder;
+            let row = |member: &u64| ((*member, folder), ());
+            list.iter().map(row).collect::<Vec<_>>()
+        };
+        Self {
+            listed_in: members.iter().flat_map(listings).collect(),
+            folders,
+            members,
+        }
+    }
 }
 
 impl VaultTx {
@@ -116,9 +148,12 @@ impl VaultRegistry {
     /// Most members one folder can hold. It bounds the membership scans.
     pub(crate) const MAX_MEMBERS_PER_FOLDER: usize = 1_000;
 
-    /// Most folders the registry can hold. With the member cap it bounds the
-    /// scan in `referenced_by`. The table is one for every owner, so each row
-    /// locks a deposit (`SharedPool::NftFolder`) until the folder closes.
+    /// Most listings the cycle check follows on its way up from a folder.
+    /// A folder lists only what its owner holds, so nobody else can bury one.
+    const MAX_ANCESTRY: usize = 1_000;
+
+    /// Most folders the registry can hold. The table is one for every owner,
+    /// so each row locks a deposit (`SharedPool::NftFolder`) until the folder closes.
     pub(crate) const MAX_FOLDERS: usize = 100_000;
 
     #[must_use]
@@ -198,9 +233,7 @@ impl VaultRegistry {
         // `member` may itself be a folder; if that folder's subtree already
         // reaches `folder`, this add would make `folder` contain itself at
         // some depth, and `open` would never terminate on that walk.
-        if self.folders.contains(&member) && self.reaches(member, folder) {
-            return Err(VaultError::Cycle(folder, member));
-        }
+        self.check_no_cycle(folder, member)?;
         // `no-panic-path` denies expect() outside tests, and the reason is real:
         // a registered id with no slot means the two maps disagree, which is a
         // refusal to mutate - not a reason to take the node down.
@@ -214,6 +247,7 @@ impl VaultRegistry {
             return Err(VaultError::FolderFull(folder));
         }
         list.push(member);
+        self.listed_in.insert((member, folder), ());
         Ok(())
     }
 
@@ -233,6 +267,7 @@ impl VaultRegistry {
             .position(|m| *m == member)
             .ok_or(VaultError::NotMember(member, folder))?;
         list.remove(at);
+        self.listed_in.remove(&(member, folder));
         Ok(())
     }
 
@@ -257,9 +292,7 @@ impl VaultRegistry {
         if to == member {
             return Err(VaultError::SelfMembership);
         }
-        if self.folders.contains(&member) && self.reaches(member, to) {
-            return Err(VaultError::Cycle(to, member));
-        }
+        self.check_no_cycle(to, member)?;
         let held = self
             .members
             .get(&from)
@@ -287,10 +320,15 @@ impl VaultRegistry {
     /// `close_folder` must ask, and `move_member`'s callers can too.
     #[must_use]
     pub fn referenced_by(&self, candidate: u64) -> Option<u64> {
-        self.members
-            .iter()
-            .find(|(_, list)| list.contains(&candidate))
-            .map(|(folder, _)| *folder)
+        self.folders_listing(candidate).next()
+    }
+
+    /// The folders that list `token`, the lowest id first.
+    fn folders_listing(&self, token: u64) -> impl Iterator<Item = u64> + use<'_> {
+        self.listed_in
+            .iter_from(&(token, 0))
+            .take_while(move |((member, _), ())| *member == token)
+            .map(|((_, folder), ())| *folder)
     }
 
     /// Drop every listing that names `token`, a token that left the NFT
@@ -303,34 +341,50 @@ impl VaultRegistry {
     /// locked, for good. The token leaves every folder that lists it, and a
     /// folder it was dissolves: its members are listed nowhere through it.
     pub fn forget_token(&mut self, token: u64) {
-        for list in self.members.values_mut() {
-            list.retain(|member| *member != token);
+        let listing: Vec<u64> = self.folders_listing(token).collect();
+        for folder in listing {
+            if let Some(list) = self.members.get_mut(&folder) {
+                list.retain(|member| *member != token);
+            }
+            self.listed_in.remove(&(token, folder));
         }
         self.folders.remove(&token);
-        self.members.remove(&token);
+        for member in self.members.remove(&token).unwrap_or_default() {
+            self.listed_in.remove(&(member, token));
+        }
     }
 
-    /// Whether `from`'s subtree reaches `target` - depth-first over folder
-    /// members only; leaves cannot contain anything, so the walk terminates
-    /// at the forest's bottom and the cycle test stays honest at its top.
-    fn reaches(&self, from: u64, target: u64) -> bool {
+    /// Refuse to put `member` into `folder` when `member` is a folder that
+    /// `folder` stands in, at any depth.
+    ///
+    /// The walk goes up from `folder`, through the folders that list it: a
+    /// folder has few of those and up to a thousand members, and the walk down
+    /// from `member` read everything a sender had ever nested, again for each
+    /// of their transactions.
+    fn check_no_cycle(&self, folder: u64, member: u64) -> Result<(), VaultError> {
+        if !self.folders.contains(&member) {
+            return Ok(());
+        }
         // Explicit stack: nesting depth is user-controlled, so native
         // recursion here could overflow the stack of every applying node.
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![from];
+        let mut seen = BTreeSet::from([folder]);
+        let mut stack = vec![folder];
+        let mut followed = 0usize;
         while let Some(node) = stack.pop() {
-            if node == target {
-                return true;
+            for parent in self.folders_listing(node) {
+                if parent == member {
+                    return Err(VaultError::Cycle(folder, member));
+                }
+                followed += 1;
+                if followed > Self::MAX_ANCESTRY {
+                    return Err(VaultError::TooDeep(folder));
+                }
+                if seen.insert(parent) {
+                    stack.push(parent);
+                }
             }
-            if !seen.insert(node) {
-                continue;
-            }
-            let Some(members) = self.members.get(&node) else {
-                continue;
-            };
-            stack.extend(members.iter().copied().filter(|m| self.folders.contains(m)));
         }
-        false
+        Ok(())
     }
 
     #[must_use]
@@ -485,41 +539,112 @@ pub fn execute_vault_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use {VaultError as Refused, VaultRegistry as Registry};
+
+    /// Folders `1..=depth`, each listing the next, read back from storage.
+    fn chain(depth: u64) -> Registry {
+        StoredFolders {
+            folders: (1..=depth).collect(),
+            members: (1..=depth)
+                .map(|id| (id, (id < depth).then_some(id + 1).into_iter().collect()))
+                .collect(),
+        }
+        .into()
+    }
 
     #[test]
     fn cycle_check_survives_a_very_deep_folder_chain() {
-        // The walk must not use native recursion.
-        let depth: u64 = 200_000;
-        let mut vault = VaultRegistry::new();
-        for id in 1..=depth {
-            vault.folders.insert(id);
-            vault.members.insert(id, Vec::new());
+        let limit = Registry::MAX_ANCESTRY as u64;
+        for depth in [2, 500, limit + 1] {
+            let mut held = chain(depth);
+            assert_eq!(held.add_member(depth, 1), Err(Refused::Cycle(depth, 1)));
         }
-        for id in 1..depth {
-            if let Some(list) = vault.members.get_mut(&id) {
-                list.push(id + 1);
+        // The walk must not use native recursion, and it ends.
+        let mut held = chain(200_000);
+        assert_eq!(held.add_member(200_000, 1), Err(Refused::TooDeep(200_000)));
+        // What is no folder can be listed at any depth.
+        held.add_member(200_000, 7_000_000).unwrap();
+    }
+
+    /// The listings are kept beside the lists. Every edit is held against
+    /// answers read off the lists alone.
+    #[test]
+    fn a_random_history_of_folders_keeps_the_listings_of_the_lists() {
+        fn under(held: &Registry, from: u64, target: u64) -> bool {
+            from == target
+                || held
+                    .open(from)
+                    .is_some_and(|list| list.iter().any(|m| under(held, *m, target)))
+        }
+        let mut seed = 0xA5A5_0F0F_1234_5678_u64;
+        let mut next = move |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(7);
+            (seed >> 33) % below
+        };
+        let mut held = Registry::new();
+        let (mut cycles, mut most) = (0, 0);
+        for _ in 0..6_000 {
+            let (folder, member) = (next(12), next(16));
+            match next(12) {
+                0 | 1 => {
+                    let _ = held.register_folder(folder);
+                }
+                2 => {
+                    let _ = held.close_folder(folder);
+                }
+                3 => {
+                    if next(6) == 0 {
+                        held.forget_token(member);
+                    }
+                }
+                4 => {
+                    let _ = held.extract_member(folder, member);
+                }
+                5 | 6 => {
+                    let to = next(12);
+                    let closes = held.is_folder(member) && under(&held, member, to);
+                    let moved = held.move_member(folder, to, member);
+                    assert!(moved.is_err() || !closes);
+                }
+                _ => {
+                    let closes = held.is_folder(member) && under(&held, member, folder);
+                    let added = held.add_member(folder, member);
+                    if closes && folder != member && held.is_folder(folder) {
+                        assert_eq!(added, Err(Refused::Cycle(folder, member)));
+                        cycles += 1;
+                    }
+                    assert!(added.is_err() || !closes);
+                }
             }
+            for token in 0..16 {
+                let listed = (0..12).find(|f| held.open(*f).is_some_and(|l| l.contains(&token)));
+                assert_eq!(held.referenced_by(token), listed);
+            }
+            most = most.max(held.membership_count());
+            assert_eq!(held.listed_in.len(), held.membership_count());
         }
-        assert_eq!(vault.add_member(depth, 1), Err(VaultError::Cycle(depth, 1)));
+        assert!(cycles > 50 && most > 20, "{cycles} {most}");
+        let bytes = bincode::serialize(&held).unwrap();
+        assert_eq!(bincode::deserialize::<Registry>(&bytes).unwrap(), held);
     }
 
     #[test]
     fn a_folder_refuses_members_past_the_cap() {
-        let mut v = VaultRegistry::new();
+        let mut v = Registry::new();
         v.register_folder(1).unwrap();
-        for id in 0..VaultRegistry::MAX_MEMBERS_PER_FOLDER as u64 {
+        for id in 0..Registry::MAX_MEMBERS_PER_FOLDER as u64 {
             v.add_member(1, 10_000 + id).unwrap();
         }
-        assert_eq!(v.add_member(1, 99_999), Err(VaultError::FolderFull(1)));
+        assert_eq!(v.add_member(1, 99_999), Err(Refused::FolderFull(1)));
     }
 
     #[test]
     fn the_registry_refuses_folders_past_the_total_cap() {
-        let mut v = VaultRegistry::new();
-        for id in 0..VaultRegistry::MAX_FOLDERS as u64 {
+        let mut v = Registry::new();
+        for id in 0..Registry::MAX_FOLDERS as u64 {
             v.register_folder(id).unwrap();
         }
-        assert_eq!(v.register_folder(u64::MAX), Err(VaultError::TooManyFolders));
+        assert_eq!(v.register_folder(u64::MAX), Err(Refused::TooManyFolders));
     }
 
     fn two_folders() -> (VaultRegistry, u64, u64) {
