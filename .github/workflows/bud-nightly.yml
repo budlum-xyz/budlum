@@ -26,6 +26,12 @@ jobs:
     name: B.U.D. real size (4 GiB, 16 GiB, RaptorQ acceptance)
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      # Linking the node's tests with the release profile's whole-program
+      # optimisation took 35 minutes a build and the job has three; what is
+      # measured here is memory and bytes.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,12 +46,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: bud-real-size
+          workspaces: |
+            .
+            crates/bud-core
       - name: Real-size tests (release)
         # The grep refuses a run that matched none of the three tests: a
         # renamed test must not turn the nightly into an empty green.
         run: |
           set -euo pipefail
-          cargo test --release --lib -- --ignored bud::segment::tests::bud_old_ceilings_are_gone bud::segment::tests::bud_sixteen_gib_object bud::fountain::tests::bud_fountain_acceptance_suite 2>&1 | tee /tmp/bud-nightly.log
+          # The storage core has a crate of its own; the node re-exports it.
+          cargo test --release --locked --manifest-path crates/bud-core/Cargo.toml --lib -- --ignored \
+            segment::tests::bud_old_ceilings_are_gone segment::tests::bud_sixteen_gib_object \
+            fountain::tests::bud_fountain_acceptance_suite 2>&1 | tee /tmp/bud-nightly.log
           for name in bud_old_ceilings_are_gone bud_sixteen_gib_object bud_fountain_acceptance_suite; do
             grep -Eq "${name} \.\.\. ok" /tmp/bud-nightly.log || {
               echo "::error::real-size test $name did not pass"

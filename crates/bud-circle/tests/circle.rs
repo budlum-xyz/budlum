@@ -885,6 +885,67 @@ fn a_stolen_device_reads_nothing_written_after_its_removal() {
     assert!(at.volumes().all(|v| !phone.has_key(v)));
 }
 
+#[test]
+fn what_was_there_before_is_sealed_again_when_it_is_asked_for() {
+    let mut net = network();
+    let mut a = founded(&net, false);
+    let mut b = joined(&mut net, &mut a, true);
+    let mut out = joined(&mut net, &mut a, true);
+    // Small files of one volume, one over several volumes, one deleted, one
+    // of another member.
+    let small: Vec<_> = (0..3u64)
+        .map(|n| stage(&mut net, &mut a, &format!("s{n}"), &noise(n, 9_000)))
+        .collect();
+    net.with(&M, |kit| a.flush(kit)).unwrap();
+    let long = noise(77, 12_000_000);
+    let big = put(&mut net, &mut a, "big", &long);
+    assert!(a.pieces(&big).unwrap() > 1);
+    let gone = put(&mut net, &mut a, "gone", b"gone");
+    a.delete(&[gone], net.now).unwrap();
+    net.with(&M, |kit| a.flush(kit)).unwrap();
+    sync(&mut net, &mut b);
+    let theirs = put(&mut net, &mut b, "theirs", b"theirs");
+    for circle in [&mut a, &mut b, &mut out] {
+        sync(&mut net, circle);
+    }
+    let number = out.device();
+    net.with(&M, |kit| a.remove(kit, vec![number])).unwrap();
+    let epoch = a.epoch();
+    let before: Vec<_> = net.standing().map(|v| v.standing.object).collect();
+
+    assert!(net.with(&M, |kit| a.seal_again(kit)).unwrap() > 1);
+    assert_eq!(net.with(&M, |kit| a.seal_again(kit)), Ok(0), "once");
+    let _ = net.with(&M, |kit| out.sync(kit));
+    sync(&mut net, &mut b);
+    let files = a.files();
+    for (id, content) in small
+        .iter()
+        .enumerate()
+        .map(|(n, id)| (id, noise(n as u64, 9_000)))
+        .chain([(&big, long)])
+    {
+        let at: Vec<_> = files.row(id).unwrap().version.at.volumes().collect();
+        assert!(!at.is_empty() && at.iter().all(|v| v.epoch == epoch));
+        assert!(at.iter().all(|v| !out.has_key(*v)));
+        assert_eq!(read(&mut net, &mut a, id).unwrap(), content);
+        assert_eq!(read(&mut net, &mut b, id).unwrap(), content);
+    }
+    // A deleted file is not brought back, and everybody looks after their own.
+    assert_eq!(read(&mut net, &mut b, &gone), Err(CircleError::Deleted));
+    let at = |c: &Circle| c.files().row(&theirs).unwrap().version.at.volumes().next();
+    assert!(at(&a).unwrap().epoch < epoch);
+    assert_eq!(net.with(&M, |kit| b.seal_again(kit)), Ok(1));
+    sync(&mut net, &mut a);
+    assert_eq!(at(&a).unwrap().epoch, epoch);
+    assert_eq!(read(&mut net, &mut a, &theirs).unwrap(), b"theirs");
+    // Of the old volumes only the small records of the members are renewed.
+    let near = net.now + TERM - DAY;
+    let renewed = [a.to_renew(near), b.to_renew(near)].concat();
+    let large = |o: &bud_circle::Hash| net.volumes[o].standing.class != Class::S;
+    assert!(before.iter().any(large) && renewed.iter().any(large));
+    assert!(!renewed.iter().any(|o| before.contains(o) && large(o)));
+}
+
 // ------------------------------------------------------------- deleting
 
 #[test]

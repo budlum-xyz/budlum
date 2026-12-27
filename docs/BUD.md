@@ -2226,7 +2226,7 @@ reaches it on standard input for the commands that need it and is not kept.
 | command | what it does |
 |---|---|
 | `bud home start --key-file <wallet>`, then `--relay <url>=<address>` or `--own <node>` | Makes this device a home. `restore` brings everything back; `way` changes how it reaches the network. |
-| `bud circle new\|join\|invite\|remove\|leave\|list` | Circles and their devices. An invitation opens for the device that asked and no other. |
+| `bud circle new\|join\|invite\|remove\|seal-again\|leave\|list` | Circles and their devices. An invitation opens for the device that asked and no other. A device taken out opens nothing written later; `seal-again` writes what this device added before into new volumes as well. |
 | `bud file put\|get\|list\|flush\|bin\|restore` | Files of a circle; `bin` keeps one 30 days, `bin --for-good` does not. |
 | `bud file grant\|revoke <file> --to <circle>` | Gives a file to another circle. A small file is written into its volume; a large one is shared by its key. |
 | `bud file taker`, `bud tickets buy --hand-over <file>`, `bud file hand-over`, `bud file take-over` | Hands a sealed NFT on. The one who takes writes a name, the owner buys a ticket for that file and writes a sealed letter, the taker's device checks every owner since the birth before it takes the file. |

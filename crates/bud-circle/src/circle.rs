@@ -607,6 +607,60 @@ impl Circle {
         self.change(kit, &change, false).map(|_| ())
     }
 
+    /// Writes what this device looks after and stands in earlier epochs into
+    /// volumes of this one, under keys a device that was taken out never had.
+    /// The old volumes are not renewed. Two things stay as they are: what the
+    /// device took out has read before, and, among people, who joined later
+    /// reads what is written again here. Returns how many volumes were let go.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError`].
+    pub fn seal_again(&mut self, kit: &mut Kit<'_>) -> Result<usize, CircleError> {
+        self.sync(kit)?;
+        let mut count = 0_usize;
+        while let Some(group) = self.oldest_group() {
+            count = count.saturating_add(group.len());
+            self.rewrite(kit, self.epoch(), &group, 2 * Class::L.inner_len())?;
+        }
+        Ok(count)
+    }
+
+    /// The oldest volume of an earlier epoch this device looks after, and
+    /// every other one that holds a part of what lies in it. The oldest goes
+    /// first, so that what leaned on it leans on its new place.
+    fn oldest_group(&self) -> Option<Vec<VolumeAt>> {
+        let files = self.files();
+        let mut group: BTreeSet<VolumeAt> = self
+            .kept
+            .volumes
+            .iter()
+            .filter(|v| {
+                v.at.epoch < self.epoch()
+                    && !files.forgetting.contains_key(&v.at)
+                    && self
+                        .writer(&files, v)
+                        .is_some_and(|device| self.looks_after(device))
+            })
+            .map(|v| v.at)
+            .min()
+            .into_iter()
+            .collect();
+        loop {
+            let whole: BTreeSet<VolumeAt> = group
+                .iter()
+                .flat_map(|at| files.held(*at))
+                .flat_map(|row| row.version.at.volumes())
+                .chain(group.iter().copied())
+                .collect();
+            if whole.len() == group.len() {
+                break;
+            }
+            group = whole;
+        }
+        (!group.is_empty()).then(|| group.into_iter().collect())
+    }
+
     /// Asks to leave: another device takes this one out.
     pub fn leave(&mut self, now: u64) {
         self.say(CircleOp::Leaving { when: now });

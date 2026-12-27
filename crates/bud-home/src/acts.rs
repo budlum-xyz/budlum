@@ -898,6 +898,18 @@ pub fn remove(work: &mut Work<'_, '_>, circle: Option<&str>, devices: Vec<u32>) 
     Ok(kit(&bench, |kit| circle.remove(kit, devices))?)
 }
 
+/// Seals again what this device wrote before the last change of the members,
+/// so that a device taken out has no key to it. Returns the volumes let go.
+///
+/// # Errors
+///
+/// The network.
+pub fn seal_again(work: &mut Work<'_, '_>, circle: Option<&str>) -> Did<usize> {
+    let bench = work.bench;
+    let circle = work.circle(circle)?;
+    Ok(kit(&bench, |kit| circle.seal_again(kit))?)
+}
+
 /// Leaves a circle: the others take this device out.
 ///
 /// # Errors

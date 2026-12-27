@@ -288,6 +288,13 @@ enum CircleAction {
         #[command(flatten)]
         within: In,
     },
+    /// Seal again what this device wrote before the last change of the
+    /// members, with new volumes. What a removed device has read already
+    /// stays read, and whoever joined since can read it too.
+    SealAgain {
+        #[command(flatten)]
+        within: In,
+    },
     /// Leave a circle.
     Leave {
         /// Which.
@@ -948,6 +955,11 @@ fn circle(home: &mut Home, node: &dyn Node, action: CircleAction) -> Did<()> {
         }
         CircleAction::Remove { devices, within } => {
             home.online(node, |w| acts::remove(w, within.circle.as_deref(), devices))
+        }
+        CircleAction::SealAgain { within } => {
+            let volumes = home.online(node, |w| acts::seal_again(w, within.circle.as_deref()))?;
+            say(&json!({ "volumes_let_go": volumes }));
+            Ok(())
         }
         CircleAction::Leave { name } => home.online(node, |w| acts::leave(w, &name)),
         CircleAction::List => {
