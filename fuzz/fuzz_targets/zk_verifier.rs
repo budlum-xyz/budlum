@@ -62,6 +62,9 @@ fn take_u32(data: &[u8], i: &mut usize) -> u32 {
 
 const GOLDILOCKS_P: u64 = 0xFFFF_FFFF_0000_0001;
 const MAX_MEMORY_WORDS: u64 = (1 << 32) / 8;
+/// The out-of-gas rule reads the gas left through a 32-bit witness, so the
+/// limit stays that far below the modulus.
+const MAX_GAS_LIMIT: u64 = GOLDILOCKS_P - 1 - (1 << 32);
 
 /// Bring every field of a statement into the range the verifier accepts, so
 /// that a refusal after this comes from a later stage. The ranges are written
@@ -78,6 +81,7 @@ fn into_statement_range(inputs: &mut ExecutionPublicInputs) {
     ] {
         *scalar %= GOLDILOCKS_P;
     }
+    inputs.gas_limit = inputs.gas_limit.min(MAX_GAS_LIMIT);
     inputs.gas_used = inputs.gas_used.min(inputs.gas_limit);
     inputs.memory_words %= MAX_MEMORY_WORDS + 1;
     inputs.exit_code %= 2;
