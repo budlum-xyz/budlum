@@ -210,9 +210,18 @@ impl LlmCache {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        let mut tmp_file = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("the cache temp file could not be created: {e}"))?;
+        // A save cut short leaves its file behind, and `create_new` would
+        // refuse every later save. Only a regular file is such a leftover; a
+        // link under this name was planted and is still refused.
+        let mut opened = opts.open(&tmp_path);
+        let leftover = || std::fs::symlink_metadata(&tmp_path).is_ok_and(|m| m.is_file());
+        if opened.is_err() && leftover() {
+            std::fs::remove_file(&tmp_path)
+                .map_err(|e| format!("the stale cache temp file could not be removed: {e}"))?;
+            opened = opts.open(&tmp_path);
+        }
+        let mut tmp_file =
+            opened.map_err(|e| format!("the cache temp file could not be created: {e}"))?;
         if let Err(e) = tmp_file
             .write_all(text.as_bytes())
             .and_then(|()| tmp_file.flush())
@@ -275,6 +284,21 @@ mod tests {
         drop(c);
         let c2 = LlmCache::open(&p, true).unwrap();
         assert_eq!(c2.get(&k), Some(&serde_json::json!({"ok": true})));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_save_cut_short_does_not_stop_the_next_one() {
+        let p = tmp_path("cut.jsonl");
+        let mut left = p.as_os_str().to_owned();
+        left.push(".tmp");
+        std::fs::write(&left, "{\"key\":").unwrap();
+        let mut c = LlmCache::open(&p, true).unwrap();
+        let k = LlmCache::key("m", "v", "t", &[4u8; 32]);
+        c.set(k.clone(), serde_json::json!(1));
+        c.save().unwrap();
+        assert!(!std::path::Path::new(&left).exists());
+        assert!(LlmCache::open(&p, true).unwrap().get(&k).is_some());
         let _ = std::fs::remove_file(&p);
     }
 
