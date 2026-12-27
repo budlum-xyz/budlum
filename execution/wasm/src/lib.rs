@@ -65,8 +65,9 @@ const CHAIN_QUERY_BASE_BGU: u64 = 1_000;
 /// Price in BGU of each region of guest memory a host function reads or fills,
 /// to which every byte of it adds `1`.
 const REGION_BASE_BGU: u64 = 100;
-/// Price in BGU per byte of key and value a contract stores, as in the node's
-/// own CosmWasm environment.
+/// Price in BGU per byte of the entry a contract stores or removes, as in the
+/// node's own CosmWasm environment: its full key, which starts with the
+/// contract's address, and its value.
 const STORE_BYTE_BGU: u64 = 200;
 /// Price in BGU per byte of the record a new contract adds to the state, the
 /// price the node takes for a byte of state growth.
@@ -139,6 +140,8 @@ struct KvIterator {
 struct GuestStoreState {
     limits: StoreLimits,
     read_only: bool,
+    /// Bytes of the address each of the contract's store keys starts with.
+    key_prefix_bytes: u64,
     kv: BTreeMap<Vec<u8>, Vec<u8>>,
     dirty_keys: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     iterators: BTreeMap<i32, KvIterator>,
@@ -148,7 +151,7 @@ struct GuestStoreState {
 }
 
 impl GuestStoreState {
-    fn new(initial_kv: BTreeMap<Vec<u8>, Vec<u8>>, read_only: bool) -> Self {
+    fn new(contract: &str, initial_kv: BTreeMap<Vec<u8>, Vec<u8>>, read_only: bool) -> Self {
         let limits = StoreLimitsBuilder::new()
             .memory_size(MAX_WASM_MEMORY_BYTES)
             .memories(1)
@@ -159,6 +162,7 @@ impl GuestStoreState {
         Self {
             limits,
             read_only,
+            key_prefix_bytes: contract_store_key(contract, &[]).len() as u64,
             kv: initial_kv,
             dirty_keys: BTreeMap::new(),
             iterators: BTreeMap::new(),
@@ -289,29 +293,45 @@ fn contract_store_key(contract: &str, user_key: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A contract's storage and its size in bytes, index and full keys included, or
+/// `None` once that passes `limit`.
+///
+/// The reading stops there. It used to end before anybody asked what it cost,
+/// so a call with next to no gas had a whole store read for it, however large.
+#[allow(clippy::type_complexity)]
 fn load_contract_kv(
     host: &dyn HostRead,
     contract: &str,
-) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, String> {
+    limit: u64,
+) -> Result<Option<(BTreeMap<Vec<u8>, Vec<u8>>, u64)>, String> {
     let ns_contract = ns(NS_WASM_CONTRACT)?;
     let ns_store = ns(NS_WASM_STORE)?;
     let idx_raw = host
         .read(&ns_contract, &contract_keys_index_key(contract))
         .map_err(|e| e.to_string())?;
     let Some(idx_bytes) = idx_raw else {
-        return Ok(BTreeMap::new());
+        return Ok(Some((BTreeMap::new(), 0)));
     };
+    let mut size = idx_bytes.len() as u64;
+    if size > limit {
+        return Ok(None);
+    }
     let key_hexes: Vec<String> =
         serde_json::from_slice(&idx_bytes).map_err(|e| format!("corrupt key index: {e}"))?;
     let mut map = BTreeMap::new();
     for kh in key_hexes {
         let user_key = hex::decode(&kh).map_err(|e| format!("corrupt key hex: {e}"))?;
         let full_key = contract_store_key(contract, &user_key);
+        size = size.saturating_add(full_key.len() as u64);
         if let Some(val) = host.read(&ns_store, &full_key).map_err(|e| e.to_string())? {
+            size = size.saturating_add(val.len() as u64);
             map.insert(user_key, val);
         }
+        if size > limit {
+            return Ok(None);
+        }
     }
-    Ok(map)
+    Ok(Some((map, size)))
 }
 
 /// Writes the entries a contract changed and its key index, and returns the
@@ -368,6 +388,15 @@ fn burn_region_fuel(
     bytes: usize,
 ) -> Result<(), WasmiError> {
     burn_fuel(caller, REGION_BASE_BGU.saturating_add(bytes as u64))
+}
+
+/// Takes the price of one store write whose key and value have `bytes` bytes.
+fn burn_store_fuel(
+    caller: &mut Caller<'_, GuestStoreState>,
+    bytes: usize,
+) -> Result<(), WasmiError> {
+    let entry = caller.data().key_prefix_bytes.saturating_add(bytes as u64);
+    burn_fuel(caller, entry.saturating_mul(STORE_BYTE_BGU))
 }
 
 fn read_region_from_caller(
@@ -539,8 +568,7 @@ fn host_db_write(
     }
     let key = read_region_from_caller(&mut caller, key_ptr)?;
     let val = read_region_from_caller(&mut caller, val_ptr)?;
-    let bytes = (key.len() as u64).saturating_add(val.len() as u64);
-    burn_fuel(&mut caller, bytes.saturating_mul(STORE_BYTE_BGU))?;
+    burn_store_fuel(&mut caller, key.len().saturating_add(val.len()))?;
     let st = caller.data_mut();
     st.kv.insert(key.clone(), val.clone());
     st.dirty_keys.insert(key, Some(val));
@@ -553,6 +581,7 @@ fn host_db_remove(mut caller: Caller<'_, GuestStoreState>, key_ptr: i32) -> Resu
         return Err(WasmiError::host(GuestAbort(msg)));
     }
     let key = read_region_from_caller(&mut caller, key_ptr)?;
+    burn_store_fuel(&mut caller, key.len())?;
     let st = caller.data_mut();
     st.kv.remove(&key);
     st.dirty_keys.insert(key, None);
@@ -1186,19 +1215,20 @@ fn load_contract_module(
             message: format!("missing code blob for code_id {}", info.code_id),
         });
     };
-    let kv = load_contract_kv(host, contract_addr).map_err(|m| EeRefusal {
-        code: RefusalCode::Denied,
-        message: m,
-    })?;
-    let mut cost = wasm_bytes.len() as u64;
-    for (key, value) in &kv {
-        cost = cost.saturating_add((key.len() as u64).saturating_add(value.len() as u64));
-    }
-    if cost > fuel_budget {
+    let code_cost = wasm_bytes.len() as u64;
+    let Some(store_budget) = fuel_budget.checked_sub(code_cost) else {
         return Ok(None);
-    }
+    };
+    let Some((kv, store_cost)) =
+        load_contract_kv(host, contract_addr, store_budget).map_err(|m| EeRefusal {
+            code: RefusalCode::Denied,
+            message: m,
+        })?
+    else {
+        return Ok(None);
+    };
     let module = compile_and_validate_module(engine, &wasm_bytes)?;
-    Ok(Some((module, kv, cost)))
+    Ok(Some((module, kv, code_cost.saturating_add(store_cost))))
 }
 
 fn run_smart_query_on_read(
@@ -1229,7 +1259,7 @@ fn run_smart_query_on_read(
         code: RefusalCode::InvalidCode,
         message: m,
     })?;
-    let mut store = Store::new(&engine, GuestStoreState::new(kv, true));
+    let mut store = Store::new(&engine, GuestStoreState::new(contract_addr, kv, true));
     store.limiter(|s| &mut s.limits);
     store.set_fuel(*fuel).map_err(|e| EeRefusal {
         code: RefusalCode::Denied,
@@ -1411,7 +1441,10 @@ fn invoke_contract_entry(
         ));
     };
     let linker = build_linker(&engine).map_err(|m| (OutcomeStatus::InvalidCode, m, load_cost))?;
-    let mut store = Store::new(&engine, GuestStoreState::new(initial_kv, false));
+    let mut store = Store::new(
+        &engine,
+        GuestStoreState::new(contract_addr, initial_kv, false),
+    );
     store.limiter(|s| &mut s.limits);
     store
         .set_fuel(fuel_budget.saturating_sub(load_cost))
@@ -2396,6 +2429,7 @@ impl WasmWorker {
                                 &to_id,
                                 u128::from(funds_ubud).saturating_mul(ATTOS_PER_UBUD),
                             ) {
+                                let _ = host.checkpoint_rollback(top_cp);
                                 return EeOutcome {
                                     status: OutcomeStatus::Revert,
                                     output: e.to_string().into_bytes(),
@@ -2442,14 +2476,8 @@ impl WasmWorker {
                     to_address,
                     amount_ubud,
                 } => {
-                    if let Err(m) = bud_addr_canonicalize(&to_address) {
-                        return EeOutcome {
-                            status: OutcomeStatus::Revert,
-                            output: m.into_bytes(),
-                            gas_used: 0,
-                        };
-                    }
                     if amount_ubud == 0 {
+                        let _ = host.checkpoint_rollback(top_cp);
                         return EeOutcome {
                             status: OutcomeStatus::Revert,
                             output: b"BankSend amount_ubud must be non-zero".to_vec(),
@@ -2503,6 +2531,7 @@ impl WasmWorker {
             // Direct `UniversalCall` path: `call.target` is `bud1...` contract
             // address and `call.input` is the raw JSON execute message.
             let Ok(contract) = std::str::from_utf8(&call.target.id) else {
+                let _ = host.checkpoint_rollback(top_cp);
                 return EeOutcome {
                     status: OutcomeStatus::Revert,
                     output: b"WASM target must be UTF-8 bud1 contract address".to_vec(),
@@ -2707,8 +2736,9 @@ mod tests {
     use crate::abi::WasmTxAction;
     use crate::budlum_msg::{b64_encode, bud_addr_canonicalize, bud_addr_humanize};
     use crate::{
-        build_linker, build_wasm_engine, compile_and_validate_module, GuestStoreState, WasmWorker,
-        ATTOS_PER_UBUD, CHAIN_QUERY_BASE_BGU, MAX_QUERY_DEPTH, STORE_BYTE_BGU,
+        build_linker, build_wasm_engine, compile_and_validate_module, flush_contract_kv,
+        load_contract_kv, GuestStoreState, WasmWorker, ATTOS_PER_UBUD, CHAIN_QUERY_BASE_BGU,
+        MAX_QUERY_DEPTH, STORE_BYTE_BGU,
     };
     use std::collections::BTreeMap;
     use wasmi::Store;
@@ -3445,7 +3475,7 @@ mod tests {
         let module = compile_and_validate_module(&engine, &scan_wasm).expect("valid scan wasm");
         let mut init_kv = BTreeMap::new();
         init_kv.insert(b"k1".to_vec(), vec![0xabu8; 64]);
-        let mut store = Store::new(&engine, GuestStoreState::new(init_kv, false));
+        let mut store = Store::new(&engine, GuestStoreState::new("bud1scanner", init_kv, false));
         store.limiter(|s| &mut s.limits);
         store.set_fuel(5_000_000).expect("fuel");
         let instance = linker
@@ -3836,9 +3866,60 @@ mod tests {
         assert_eq!(large.status, OutcomeStatus::Success);
         assert!(stored);
         assert!(large.gas_used >= small.gas_used + 10_000 * STORE_BYTE_BGU);
+        // The address in front of the key is stored with it, and paid for.
+        assert!(small.gas_used >= (contract.len() as u64 + 10) * STORE_BYTE_BGU);
 
         let (out, stored) = store(10_010, 1_000_000);
         assert_eq!((out.status, stored), (OutcomeStatus::OutOfGas, false));
+    }
+
+    /// A store is read no further than the call can pay for. All of it was read
+    /// first, and a call with no gas to speak of cost as much as the largest
+    /// contract had stored.
+    #[test]
+    fn a_store_is_read_only_as_far_as_it_is_paid_for() {
+        struct Counting<'a>(&'a MemoryHost, std::cell::Cell<usize>);
+        impl budlum_uel_abi::HostRead for Counting<'_> {
+            fn read(
+                &self,
+                ns: &budlum_uel_abi::Namespace,
+                key: &[u8],
+            ) -> Result<Option<Vec<u8>>, budlum_uel_abi::HostError> {
+                self.1.set(self.1.get() + 1);
+                self.0.read(ns, key)
+            }
+            fn bud_balance(
+                &self,
+                who: &EeIdentity,
+            ) -> Result<BudAmount, budlum_uel_abi::HostError> {
+                self.0.bud_balance(who)
+            }
+        }
+        let contract = "bud1hoarder";
+        let mut host = MemoryHost::new(1_000_000_000);
+        let kv: BTreeMap<Vec<u8>, Vec<u8>> = (0..1_000u32)
+            .map(|i| (i.to_be_bytes().to_vec(), vec![7; 100]))
+            .collect();
+        let dirty = kv
+            .iter()
+            .map(|(key, value)| (key.clone(), Some(value.clone())))
+            .collect();
+        let index = flush_contract_kv(&mut host, contract, &kv, &dirty).expect("flushed");
+        let load = |limit: u64| {
+            let counting = Counting(&host, std::cell::Cell::new(0));
+            let loaded = load_contract_kv(&counting, contract, limit).expect("readable");
+            (loaded, counting.1.get())
+        };
+
+        let (all, reads) = load(u64::MAX);
+        let (loaded, size) = all.expect("within the limit");
+        assert_eq!((loaded, reads), (kv, 1_001));
+        assert!(size > index + 1_000 * 104);
+        assert!(load(size).0.is_some());
+        assert!(load(size - 1).0.is_none());
+        assert_eq!(load(index - 1), (None, 1));
+        let (none, reads) = load(index + 1_000);
+        assert!(none.is_none() && reads < 12, "{reads}");
     }
 
     /// A contract that relays a user's message to a fixed contract is the

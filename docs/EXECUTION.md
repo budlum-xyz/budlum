@@ -151,9 +151,11 @@ STARK proving on every call.
  floating-point instructions forbidden (`floats(false)`), 64 MiB linear-memory limit,
  IBC entry points and `StakingMsg` / `DistributionMsg` / `GovMsg` / `IbcMsg` refused.
 - What the worker charges beside `1 fuel = 1 BGU`: `1 BGU` per byte of module and
- storage a call loads, `200 BGU` per byte of key and value stored, `100 BGU` plus
+ storage a call loads, `200 BGU` per byte of an entry stored or removed, with the
+ contract's address in front of its key, `100 BGU` plus
  `1 BGU` per byte for each memory region a host function copies, and `8 BGU` per
- logged byte. A query a contract makes runs on that contract's own fuel, at most
+ logged byte. A store is read no further than the call can pay for
+ (`a_store_is_read_only_as_far_as_it_is_paid_for`). A query a contract makes runs on that contract's own fuel, at most
  `8` contracts deep.
 - The coordinator charges a callee's gas while the callee runs. A worker counts it
  against its own limit and does not charge it again.
