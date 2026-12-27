@@ -1356,6 +1356,13 @@ jobs:
           set -euo pipefail
           cargo run --release --locked --features zstd-c,machine --example node_answers > "$RUNNER_TEMP/answers.json"
           node js/test.mjs pkg "$RUNNER_TEMP/answers.json"
+      - name: The gateway's pages and a call in the runner's Chrome
+        if: always() && steps.web.outcome == 'success'
+        working-directory: crates/bud-client
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/answers.json"
+          node js/browser.mjs pkg "$RUNNER_TEMP/answers.json" google-chrome
 
   # ============================ Budlum Explorer (web3 tarayici cekirdegi) ============================
   budlum-explorer:
