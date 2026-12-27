@@ -3443,17 +3443,18 @@ impl Blockchain {
     /// sequence), the settlement height it was accepted at, and its inclusion
     /// proof against the registry root the global header commits.
     #[must_use]
-    pub fn domain_commitment_view(
+    pub(crate) fn domain_commitment_view(
         &self,
+        tree: &crate::consensus::merkle_tree::MerkleTree,
         domain_id: u32,
         domain_height: u64,
     ) -> Option<DomainCommitmentView> {
         let registry = &self.state.settlement.commitments;
         let commitment = registry.find_by_height(domain_id, domain_height)?;
-        let proof = registry.prove(domain_id, domain_height, commitment.sequence)?;
+        let proof = registry.prove(tree, domain_id, domain_height, commitment.sequence)?;
         Some(DomainCommitmentView {
             accepted_at: registry.accepted_height(domain_id, domain_height, commitment.sequence),
-            root: registry.root(),
+            root: tree.root()?,
             commitment,
             proof,
             latest_header: self.global_headers.last().map(|header| {

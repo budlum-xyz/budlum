@@ -3701,8 +3701,10 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn get_domain_commitments(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let commitments = self.chain.get_domain_commitments().await;
-        let commitments = cap_list_response(commitments);
+        let commitments = self
+            .chain
+            .get_domain_commitments(MAX_LIST_RESPONSE_ITEMS)
+            .await;
         Ok(serde_json::Value::Array(
             commitments
                 .into_iter()
@@ -9481,7 +9483,10 @@ impl BudlumApiServer for RpcServer {
 
     /// Get all verifiers ranked by reliability score.
     async fn ai_verifier_ranking(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let ranking = cap_list_response(self.chain.get_ai_verifiers_by_reliability().await);
+        let (verifier_count, ranking) = self
+            .chain
+            .get_ai_verifiers_by_reliability(MAX_LIST_RESPONSE_ITEMS)
+            .await;
         let ranking_json: Vec<serde_json::Value> = ranking
             .iter()
             .enumerate()
@@ -9500,7 +9505,7 @@ impl BudlumApiServer for RpcServer {
             .collect();
 
         Ok(serde_json::json!({
-            "total_verifiers": ranking_json.len(),
+            "total_verifiers": verifier_count,
             "ranking": ranking_json,
         }))
     }
@@ -9642,7 +9647,10 @@ impl BudlumApiServer for RpcServer {
         // fixed-point permyriad integer (10_000 = full trust), never as an
         // f64 - Z8. The unit is stated in the response so a client never has
         // to guess whether 9000 is 9000.0 or 0.9.
-        let ranking = cap_list_response(self.chain.get_ai_agent_ranking().await);
+        let (agent_count, ranking) = self
+            .chain
+            .get_ai_agent_ranking(MAX_LIST_RESPONSE_ITEMS)
+            .await;
         let entries: Vec<serde_json::Value> = ranking
             .iter()
             .map(|(addr, score)| {
@@ -9654,7 +9662,7 @@ impl BudlumApiServer for RpcServer {
             })
             .collect();
         Ok(serde_json::json!({
-            "agent_count": entries.len(),
+            "agent_count": agent_count,
             "ranking": entries,
         }))
     }

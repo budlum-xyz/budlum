@@ -1,3 +1,4 @@
+use crate::consensus::merkle_tree::MerkleTree;
 use crate::domain::types::{DomainCommitment, DomainId, Hash32};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
@@ -100,9 +101,33 @@ impl DomainCommitmentRegistry {
             .min()
     }
 
+    /// The first `take` commitments, in domain, height and sequence order.
+    ///
+    /// Commitments are kept for good, so nothing reads all of them at once:
+    /// a caller that wants one domain's asks for that domain.
     #[must_use]
-    pub fn commitments_for_global_block(&self) -> Vec<DomainCommitment> {
-        self.commitments.values().cloned().collect()
+    pub fn get_first(&self, take: usize) -> Vec<DomainCommitment> {
+        self.commitments.values().take(take).cloned().collect()
+    }
+
+    /// The commitments of one domain below `height`, the highest first.
+    pub(crate) fn below(
+        &self,
+        domain_id: DomainId,
+        height: u64,
+    ) -> impl Iterator<Item = &DomainCommitment> {
+        self.commitments
+            .range((domain_id, 0, 0)..(domain_id, height, 0))
+            .rev()
+            .map(|(_, commitment)| commitment)
+    }
+
+    /// Every commitment of one domain, the highest first.
+    pub(crate) fn newest_of(&self, domain_id: DomainId) -> impl Iterator<Item = &DomainCommitment> {
+        self.commitments
+            .range((domain_id, 0, 0)..=(domain_id, u64::MAX, u64::MAX))
+            .rev()
+            .map(|(_, commitment)| commitment)
     }
 
     /// The commitment of block `hash` at `height` of `domain_id`, if it was
@@ -345,28 +370,33 @@ impl DomainCommitmentRegistry {
 
     /// An inclusion proof that the commitment of `domain_id` at
     /// `domain_height` with `sequence` is a leaf of [`Self::root`], the root
-    /// every global header commits as `domain_commitment_root`.
+    /// every global header commits as `domain_commitment_root`. `tree` is
+    /// [`Self::tree`] of this registry: whoever opens several rows builds it
+    /// once.
     #[must_use]
-    pub fn prove(
+    pub(crate) fn prove(
         &self,
+        tree: &MerkleTree,
         domain_id: DomainId,
         domain_height: u64,
         sequence: u64,
     ) -> Option<CommitmentInclusionProof> {
         let key = (domain_id, domain_height, sequence);
         let index = self.commitments.keys().position(|k| *k == key)?;
-        let leaves = self.leaves();
-        let siblings = crate::consensus::merkle_tree::merkle_proof(
-            &leaves,
-            index,
+        Some(CommitmentInclusionProof {
+            leaf: tree.leaf(index)?,
+            index: u64::try_from(index).ok()?,
+            siblings: tree.proof(index)?,
+        })
+    }
+
+    /// The whole tree under [`Self::root`].
+    pub(crate) fn tree(&self) -> MerkleTree {
+        MerkleTree::of(
+            &self.leaves(),
             crate::settlement::commitment_tree::merkle_node_hash,
             crate::settlement::commitment_tree::merkle_odd_promote_hash,
-        )?;
-        Some(CommitmentInclusionProof {
-            leaf: *leaves.get(index)?,
-            index: u64::try_from(index).ok()?,
-            siblings,
-        })
+        )
     }
 
     /// The leaves of [`Self::root`]: every commitment's leaf hash in key
@@ -453,6 +483,54 @@ mod tests {
         }
     }
 
+    /// Commitments are kept for good. A header and an object call walked all
+    /// of them for each domain they looked at; the ranges read one domain and
+    /// have to find what the walk found.
+    #[test]
+    fn the_ranges_of_a_domain_find_what_a_walk_over_all_finds() {
+        let mut registry = DomainCommitmentRegistry::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        for n in 0..400u64 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(n);
+            let mut c = commitment((seed >> 40) % 3, Sha3_256::digest(n.to_le_bytes()).into());
+            c.domain_id = u32::try_from((seed >> 50) % 5).unwrap();
+            c.domain_height = (seed >> 20) % 40;
+            // A place already taken is refused, and the walk sees that too.
+            let _ = registry.insert_at_height(c, n);
+        }
+        let mut extreme = commitment(u64::MAX, [0xEE; 32]);
+        extreme.domain_height = u64::MAX;
+        registry.insert(extreme).unwrap();
+        let all: Vec<&DomainCommitment> = registry.commitments.values().collect();
+        assert!(all.len() > 200, "{}", all.len());
+        for id in 0..6 {
+            let of_domain: Vec<_> = all.iter().filter(|c| c.domain_id == id).collect();
+            assert_eq!(registry.newest_of(id).count(), of_domain.len());
+            assert_eq!(
+                registry
+                    .newest_of(id)
+                    .next()
+                    .map(DomainCommitment::leaf_hash),
+                of_domain
+                    .iter()
+                    .max_by_key(|c| (c.domain_height, c.sequence))
+                    .map(|c| c.leaf_hash())
+            );
+            for height in (0..42).chain([u64::MAX]) {
+                let lower: Vec<u64> = of_domain
+                    .iter()
+                    .map(|c| c.domain_height)
+                    .filter(|h| *h < height)
+                    .collect();
+                assert_eq!(registry.below(id, height).count(), lower.len());
+                assert_eq!(
+                    registry.below(id, height).next().map(|c| c.domain_height),
+                    lower.iter().max().copied()
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_commitment_proves_into_the_registry_root() {
         let mut registry = DomainCommitmentRegistry::new();
@@ -462,9 +540,11 @@ mod tests {
             registry.insert_at_height(c, seq).expect("insert");
         }
         let root = registry.root();
+        let tree = registry.tree();
+        assert_eq!(tree.root(), Some(root));
         for seq in 0..5u64 {
             let c = registry.get(1, 10 + seq, seq).expect("stored").clone();
-            let proof = registry.prove(1, 10 + seq, seq).expect("proof");
+            let proof = registry.prove(&tree, 1, 10 + seq, seq).expect("proof");
             assert!(proof.verify(&c, &root));
             // Another commitment does not verify under this path.
             let mut other = c.clone();
@@ -473,7 +553,7 @@ mod tests {
             // Nor does the path against another root.
             assert!(!proof.verify(&c, &[0u8; 32]));
         }
-        assert!(registry.prove(1, 99, 0).is_none());
+        assert!(registry.prove(&tree, 1, 99, 0).is_none());
     }
 
     #[test]
@@ -490,7 +570,8 @@ mod tests {
             .evidence_by((block.0, block.1, [2; 32]), 9)
             .is_none());
         // The registry still holds the row; only the view is filtered.
-        assert_eq!(registry.commitments_for_global_block().len(), 1);
+        assert_eq!(registry.get_first(10).len(), 1);
+        assert!(registry.get_first(0).is_empty());
     }
 
     #[test]

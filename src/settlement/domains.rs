@@ -3170,17 +3170,14 @@ fn execute_object_layer_tx(
         // authority set, never falling back to `genesis_state_root` or
         // `last_committed_hash` (a block hash, not a state root).
         commitment_registry
-            .commitments_for_global_block()
-            .into_iter()
-            .filter(|c| {
-                c.domain_id == id
-                    && c.state_root != [0u8; 32]
+            .newest_of(id)
+            .find(|c| {
+                c.state_root != [0u8; 32]
                     && c.consensus_kind == domain.kind
                     && CommitmentAttestation::for_domain(domain).state_root
                     && (domain.validator_set_hash == [0u8; 32]
                         || c.validator_set_hash == domain.validator_set_hash)
             })
-            .max_by_key(|c| (c.domain_height, c.sequence))
             .map(|c| c.state_root)
     };
     let mut prechecked_stipend_ok = false;

@@ -1662,8 +1662,8 @@ impl AiRegistry {
     /// builds and `partial_cmp` hides a `NaN` as `Equal`. Ties break on the
     /// address, so the order is total and identical on every node.
     #[must_use]
-    pub fn verifiers_by_reliability(&self) -> Vec<AiVerifierQos> {
-        let mut qos_list: Vec<_> = self.verifier_qos.values().cloned().collect();
+    pub fn verifiers_by_reliability(&self) -> Vec<&AiVerifierQos> {
+        let mut qos_list: Vec<_> = self.verifier_qos.values().collect();
         qos_list.sort_by(|a, b| {
             b.reliability_score_permyriad()
                 .cmp(&a.reliability_score_permyriad())
@@ -2273,7 +2273,7 @@ mod tests {
         };
         let actual: Vec<u64> = by_reliability
             .iter()
-            .map(AiVerifierQos::reliability_score_permyriad)
+            .map(|qos| qos.reliability_score_permyriad())
             .collect();
         assert_eq!(actual, expected, "QoS order must follow the integer score");
         assert_eq!(actual, vec![7_000, 6_750]);

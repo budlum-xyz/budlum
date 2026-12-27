@@ -698,7 +698,6 @@ impl SettlementRegistries {
         if self.commitments.is_empty() || self.domains.is_empty() {
             return Vec::new();
         }
-        let all_commitments = self.commitments.commitments_for_global_block();
         let mut snapshots = Vec::new();
         for domain in self.domains.active_domains() {
             if domain.id == 0
@@ -710,24 +709,22 @@ impl SettlementRegistries {
             let Some(kind) = ulp_domain_kind_for(domain) else {
                 continue;
             };
-            let Some(commitment) = all_commitments.iter().find(|c| {
-                c.domain_id == domain.id
-                    && c.domain_height == domain.last_committed_height
-                    && c.domain_block_hash == domain.last_committed_hash
-            }) else {
+            let tip = domain.last_committed_height;
+            let Some(commitment) = self
+                .commitments
+                .at_height(domain.id, tip)
+                .find(|c| c.domain_block_hash == domain.last_committed_hash)
+            else {
                 continue;
             };
             if commitment.state_root == [0u8; 32] {
                 continue;
             }
-            let prev_height = all_commitments
-                .iter()
-                .filter(|c| {
-                    c.domain_id == domain.id && c.domain_height < domain.last_committed_height
-                })
-                .map(|c| c.domain_height)
-                .max()
-                .unwrap_or(0);
+            let prev_height = self
+                .commitments
+                .below(domain.id, tip)
+                .next()
+                .map_or(0, |c| c.domain_height);
             let anchor_hash = if domain.validator_set_hash != [0u8; 32] {
                 domain.validator_set_hash
             } else {

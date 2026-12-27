@@ -374,7 +374,8 @@ pub enum ChainCommand {
     /// Snapshot the state-rooted `ConsensusSentry` health and circuit breaker state.
     GetConsensusSentry(oneshot::Sender<crate::cross_domain::external::sentry::ConsensusSentry>),
     GetUniversalDomains(oneshot::Sender<crate::unification::UniversalDomainCatalog>),
-    GetDomainCommitments(oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
+    /// The first so many commitments.
+    GetDomainCommitments(usize, oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
     GetConsensusDomains(oneshot::Sender<Vec<crate::domain::ConsensusDomain>>),
     /// One domain's record and how often it changed its signer set.
     GetConsensusDomain(crate::domain::DomainId, oneshot::Sender<Option<DomainView>>),
@@ -520,7 +521,11 @@ pub enum ChainCommand {
         response: oneshot::Sender<Option<crate::ai::types::AiVerifierQos>>,
     },
     /// Get all verifiers ordered by reliability score (descending).
-    GetAiVerifiersByReliability(oneshot::Sender<Vec<crate::ai::types::AiVerifierQos>>),
+    /// The number of verifiers with a record, and the first so many by it.
+    GetAiVerifiersByReliability(
+        usize,
+        oneshot::Sender<(usize, Vec<crate::ai::types::AiVerifierQos>)>,
+    ),
     /// Get agent payment by ID.
     GetAiAgentPayment {
         payment_id: [u8; 32],
@@ -542,7 +547,11 @@ pub enum ChainCommand {
     },
     // Fixed-point permyriad score, not an `f64` - the
     // actor boundary does not carry floats (Z8).
-    GetAiAgentRanking(oneshot::Sender<Vec<(crate::core::address::Address, u64)>>),
+    /// The number of agents with a record, and the first so many by it.
+    GetAiAgentRanking(
+        usize,
+        oneshot::Sender<(usize, Vec<(crate::core::address::Address, u64)>)>,
+    ),
     GetPruneStatus(oneshot::Sender<serde_json::Value>),
     RequestPrune(Option<u64>, oneshot::Sender<Result<u64, String>>),
     #[cfg(test)]
@@ -2034,9 +2043,16 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn get_domain_commitments(&self) -> Vec<crate::domain::DomainCommitment> {
+    /// The first `take` commitments, in domain, height and sequence order.
+    pub async fn get_domain_commitments(
+        &self,
+        take: usize,
+    ) -> Vec<crate::domain::DomainCommitment> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.tx.send(ChainCommand::GetDomainCommitments(tx)).await;
+        let _ = self
+            .tx
+            .send(ChainCommand::GetDomainCommitments(take, tx))
+            .await;
         rx.await.unwrap_or_default()
     }
 
@@ -2554,15 +2570,18 @@ impl ChainHandle {
     }
 
     /// Get all verifiers ordered by reliability score.
-    pub async fn get_ai_verifiers_by_reliability(&self) -> Vec<crate::ai::types::AiVerifierQos> {
+    pub async fn get_ai_verifiers_by_reliability(
+        &self,
+        take: usize,
+    ) -> (usize, Vec<crate::ai::types::AiVerifierQos>) {
         let (tx, rx) = oneshot::channel();
         if self
             .tx
-            .send(ChainCommand::GetAiVerifiersByReliability(tx))
+            .send(ChainCommand::GetAiVerifiersByReliability(take, tx))
             .await
             .is_err()
         {
-            return Vec::new();
+            return (0, Vec::new());
         }
         rx.await.unwrap_or_default()
     }
@@ -2644,15 +2663,18 @@ impl ChainHandle {
         rx.await.ok()?
     }
 
-    pub async fn get_ai_agent_ranking(&self) -> Vec<(crate::core::address::Address, u64)> {
+    pub async fn get_ai_agent_ranking(
+        &self,
+        take: usize,
+    ) -> (usize, Vec<(crate::core::address::Address, u64)>) {
         let (tx, rx) = oneshot::channel();
         if self
             .tx
-            .send(ChainCommand::GetAiAgentRanking(tx))
+            .send(ChainCommand::GetAiAgentRanking(take, tx))
             .await
             .is_err()
         {
-            return Vec::new();
+            return (0, Vec::new());
         }
         rx.await.unwrap_or_default()
     }
@@ -3214,25 +3236,112 @@ fn page_by<'a, T: Clone + 'a, K: Ord>(
     rows.into_iter().skip(skip).take(take).cloned().collect()
 }
 
-/// The proof-bearing trie, built at most once per chain height.
+/// What a reader is told about the state after one block, computed once for
+/// that block.
 ///
-/// Building it costs O(depth * accounts): measured at 5000 accounts, 222 ms.
-/// Rebuilding per request turned `bud_getAccountProof` into a work
-/// multiplier - ten proofs cost 2.23 s, all of it spent rebuilding the same
-/// tree. That is a remote caller choosing how much node CPU to spend.
-///
-/// Built lazily rather than at the end of every block, because a node nobody
-/// asks for proofs should not pay for them at all: the cost belongs to the
-/// feature being used, not to running a node. The first request after a new
-/// block pays; every later request at that height is a tree walk.
-///
-/// `leaves` is what makes the cache honest. Balances change outside blocks
+/// The settlement summary and the relayer reads name the roots of whole
+/// registries. Anyone may ask for them, and each answer hashed every row again
+/// on the task that applies blocks. These registries change with a block alone,
+/// so the first reader after a block pays and the rest are told.
+struct AtTip<T> {
+    /// The tip the value was computed on.
+    held: Option<(String, T)>,
+}
+
+impl<T> Default for AtTip<T> {
+    fn default() -> Self {
+        Self { held: None }
+    }
+}
+
+impl<T: Clone> AtTip<T> {
+    fn get(&mut self, blockchain: &Blockchain, make: impl FnOnce(&Blockchain) -> T) -> T {
+        let tip = blockchain.chain.last().map_or("", |block| &block.hash);
+        match &self.held {
+            Some((at, value)) if at == tip => value.clone(),
+            _ => {
+                let value = make(blockchain);
+                self.held = Some((tip.to_string(), value.clone()));
+                value
+            }
+        }
+    }
+}
+
+/// The settlement summary at the tip of `blockchain`.
+fn settlement_info(blockchain: &Blockchain) -> serde_json::Value {
+    let header = blockchain.build_global_header(None);
+    let latest = blockchain
+        .state
+        .settlement
+        .global_headers
+        .latest()
+        .cloned()
+        .or_else(|| blockchain.global_headers.last().cloned());
+    let global_height = latest
+        .as_ref()
+        .map_or(0, |h| h.global_height.saturating_add(1));
+    serde_json::json!({
+        "globalHeight": global_height,
+        "latestGlobalHash": latest
+            .as_ref()
+            .map(crate::consensus::global_block::GlobalBlockHeader::calculate_hash)
+            .map(|hash| format!("0x{hash}")),
+        "pendingGlobalHash": format!("0x{}", header.calculate_hash()),
+        "domainRegistryRoot": format!("0x{}", hex::encode(header.domain_registry_root)),
+        "domainCommitmentRoot": format!("0x{}", hex::encode(header.domain_commitment_root)),
+        "bridgeStateRoot": format!("0x{}", hex::encode(header.bridge_state_root)),
+        "replayNonceRoot": format!("0x{}", hex::encode(header.replay_nonce_root)),
+        "domainCommitmentCount": blockchain.state.settlement.commitments.len(),
+        "proofMarketRoot": format!(
+            "0x{}",
+            hex::encode(blockchain.state.proof_market.root())
+        ),
+        "proofMarketActiveTasks": blockchain.state.proof_market.active_tasks.len(),
+        "proofMarketPendingReceipts": blockchain.state.proof_market.pending_receipts.len(),
+        "proofMarketEscrowedCreators": blockchain.state.proof_market.escrowed.len(),
+        "appBindingRoot": format!(
+            "0x{}",
+            hex::encode(blockchain.state.settlement.app_binding.root())
+        ),
+        "appBindingApplications": blockchain.state.settlement.app_binding.apps.len(),
+        "appBindingPayments": blockchain.state.settlement.app_binding.payments.len(),
+        "appBindingIntents": blockchain.state.settlement.app_binding.intents.len(),
+        "appBindingClaims": blockchain.state.settlement.app_binding.used_messages.len(),
+    })
+}
+
+/// The relayer roots and the solver report the relayer reads carry.
+#[derive(Clone)]
+struct RelayerSummary {
+    ledger_root: [u8; 32],
+    policy_root: [u8; 32],
+    concentration: crate::relayer::policy::SolverConcentrationReport,
+}
+
+impl RelayerSummary {
+    fn of(blockchain: &Blockchain) -> Self {
+        let settlement = &blockchain.state.settlement;
+        Self {
+            ledger_root: settlement.relayer.ledger_root(),
+            policy_root: settlement.relayer_policy.root(),
+            concentration: settlement.relayer_policy.get_solver_concentration_report(
+                crate::relayer::policy::DEFAULT_SOLVER_CONCENTRATION_WARN_BPS,
+            ),
+        }
+    }
+}
+
 pub struct ChainActor {
     blockchain: Blockchain,
     rx: mpsc::Receiver<ChainCommand>,
     /// The node's B.U.D. RPC service: the one answer to every
     /// `bud_storage*` method the server declares.
     bud_rpc: crate::bud::rpc::BudRpcService,
+    settlement_info: AtTip<serde_json::Value>,
+    relayer_summary: AtTip<RelayerSummary>,
+    commitment_tree: AtTip<std::sync::Arc<crate::consensus::merkle_tree::MerkleTree>>,
+    intake_digest: AtTip<Result<[u8; 32], String>>,
     /// Where a test holds custody symbol writes; nothing outside tests.
     symbol_write_gate: SymbolWriteGate,
 }
@@ -3289,6 +3398,10 @@ impl ChainActor {
                 blockchain,
                 rx,
                 bud_rpc: crate::bud::rpc::BudRpcService::default(),
+                settlement_info: AtTip::default(),
+                relayer_summary: AtTip::default(),
+                commitment_tree: AtTip::default(),
+                intake_digest: AtTip::default(),
                 symbol_write_gate: Default::default(),
             },
             ChainHandle { tx },
@@ -3965,46 +4078,7 @@ impl ChainActor {
                     ));
                 }
                 ChainCommand::GetSettlementInfo(tx) => {
-                    let header = self.blockchain.build_global_header(None);
-                    let latest = self
-                        .blockchain
-                        .state
-                        .settlement
-                        .global_headers
-                        .latest()
-                        .cloned()
-                        .or_else(|| self.blockchain.global_headers.last().cloned());
-                    let global_height = latest
-                        .as_ref()
-                        .map_or(0, |h| h.global_height.saturating_add(1));
-                    let info = serde_json::json!({
-                        "globalHeight": global_height,
-                        "latestGlobalHash": latest
-                            .as_ref()
-                            .map(crate::consensus::global_block::GlobalBlockHeader::calculate_hash)
-                            .map(|hash| format!("0x{hash}")),
-                        "pendingGlobalHash": format!("0x{}", header.calculate_hash()),
-                        "domainRegistryRoot": format!("0x{}", hex::encode(header.domain_registry_root)),
-                        "domainCommitmentRoot": format!("0x{}", hex::encode(header.domain_commitment_root)),
-                        "bridgeStateRoot": format!("0x{}", hex::encode(header.bridge_state_root)),
-                        "replayNonceRoot": format!("0x{}", hex::encode(header.replay_nonce_root)),
-                        "domainCommitmentCount": self.blockchain.state.settlement.commitments.len(),
-                        "proofMarketRoot": format!(
-                            "0x{}",
-                            hex::encode(self.blockchain.state.proof_market.root())
-                        ),
-                        "proofMarketActiveTasks": self.blockchain.state.proof_market.active_tasks.len(),
-                        "proofMarketPendingReceipts": self.blockchain.state.proof_market.pending_receipts.len(),
-                        "proofMarketEscrowedCreators": self.blockchain.state.proof_market.escrowed.len(),
-                        "appBindingRoot": format!(
-                            "0x{}",
-                            hex::encode(self.blockchain.state.settlement.app_binding.root())
-                        ),
-                        "appBindingApplications": self.blockchain.state.settlement.app_binding.apps.len(),
-                        "appBindingPayments": self.blockchain.state.settlement.app_binding.payments.len(),
-                        "appBindingIntents": self.blockchain.state.settlement.app_binding.intents.len(),
-                        "appBindingClaims": self.blockchain.state.settlement.app_binding.used_messages.len(),
-                    });
+                    let info = self.settlement_info.get(&self.blockchain, settlement_info);
                     let _ = tx.send(info);
                 }
                 ChainCommand::GetGlobalHeader(height, tx) => {
@@ -4038,17 +4112,11 @@ impl ChainActor {
                     };
                     let _ = tx.send(cert);
                 }
-                ChainCommand::GetDomainCommitments(tx) => {
+                ChainCommand::GetDomainCommitments(take, tx) => {
                     // Public RPC (`bud_getDomainCommitments`) reads canonical
                     // in-block settlement commitments only; node-local Gardens
                     // stay private to the node operator.
-                    let _ = tx.send(
-                        self.blockchain
-                            .state
-                            .settlement
-                            .commitments
-                            .commitments_for_global_block(),
-                    );
+                    let _ = tx.send(self.blockchain.state.settlement.commitments.get_first(take));
                 }
                 ChainCommand::GetConsensusDomains(tx) => {
                     // Public RPC (`bud_getConsensusDomains`) reads canonical
@@ -4116,28 +4184,26 @@ impl ChainActor {
                     );
                 }
                 ChainCommand::GetRelayerStatus(message_id, tx) => {
+                    let summary = self
+                        .relayer_summary
+                        .get(&self.blockchain, RelayerSummary::of);
                     let relayer = &self.blockchain.state.settlement.relayer;
-                    let concentration = self
-                        .blockchain
-                        .state
-                        .settlement
-                        .relayer_policy
-                        .get_solver_concentration_report(
-                            crate::relayer::policy::DEFAULT_SOLVER_CONCENTRATION_WARN_BPS,
-                        );
                     let pending = message_id.and_then(|id| relayer.pending_relay(&id));
                     let record = message_id.and_then(|id| relayer.ledger.get_record(&id));
                     let _ = tx.send(serde_json::json!({
                         "messageId": message_id.map(|id| format!("0x{}", hex::encode(id))),
                         "pendingCount": relayer.pending_count(),
                         "relayedCount": relayer.relayed_count(),
-                        "ledgerRoot": format!("0x{}", hex::encode(relayer.ledger_root())),
+                        "ledgerRoot": format!("0x{}", hex::encode(summary.ledger_root)),
                         "pending": pending,
                         "record": record,
-                        "solverConcentration": concentration,
+                        "solverConcentration": summary.concentration,
                     }));
                 }
                 ChainCommand::GetRelayerIntent(intent_id, tx) => {
+                    let summary = self
+                        .relayer_summary
+                        .get(&self.blockchain, RelayerSummary::of);
                     let policy = &self.blockchain.state.settlement.relayer_policy;
                     let intent = policy.intents.get(&intent_id);
                     let bids = policy.bids.get(&intent_id);
@@ -4151,7 +4217,7 @@ impl ChainActor {
                         "escrowed": escrowed,
                         "settlement": settlement,
                         "settled": policy.settled_intents.contains(&intent_id),
-                        "policyRoot": format!("0x{}", hex::encode(policy.root())),
+                        "policyRoot": format!("0x{}", hex::encode(summary.policy_root)),
                     }));
                 }
                 ChainCommand::GetSovereignTemplate(domain_id, tx) => {
@@ -4180,13 +4246,22 @@ impl ChainActor {
                     let _ = res_tx.send(self.blockchain.external_domain_profiles());
                 }
                 ChainCommand::GetDomainCommitment(domain, height, res_tx) => {
-                    let _ = res_tx.send(self.blockchain.domain_commitment_view(domain, height));
+                    let tree = self.commitment_tree.get(&self.blockchain, |blockchain| {
+                        std::sync::Arc::new(blockchain.state.settlement.commitments.tree())
+                    });
+                    let view = self
+                        .blockchain
+                        .domain_commitment_view(&tree, domain, height);
+                    let _ = res_tx.send(view);
                 }
                 ChainCommand::GetBridgeGuard(domain, res_tx) => {
                     let _ = res_tx.send(self.blockchain.bridge_guard_view(domain));
                 }
                 ChainCommand::GetExternalIntakeDigest(res_tx) => {
-                    let _ = res_tx.send(self.blockchain.state.settlement.external_intake_digest());
+                    let digest = self.intake_digest.get(&self.blockchain, |blockchain| {
+                        blockchain.state.settlement.external_intake_digest()
+                    });
+                    let _ = res_tx.send(digest);
                 }
                 ChainCommand::GetExternalQuorumRound(key, height, res_tx) => {
                     let _ = res_tx.send(self.blockchain.external_quorum_round(&key, height));
@@ -4289,9 +4364,10 @@ impl ChainActor {
                         .cloned();
                     let _ = res_tx.send(qos);
                 }
-                ChainCommand::GetAiVerifiersByReliability(res_tx) => {
+                ChainCommand::GetAiVerifiersByReliability(take, res_tx) => {
                     let ranking = self.blockchain.state.ai_registry.verifiers_by_reliability();
-                    let _ = res_tx.send(ranking);
+                    let first = ranking.iter().take(take).copied().cloned().collect();
+                    let _ = res_tx.send((ranking.len(), first));
                 }
                 ChainCommand::GetAiAgentPayment {
                     payment_id,
@@ -4344,13 +4420,15 @@ impl ChainActor {
                         .cloned();
                     let _ = response.send(rep);
                 }
-                ChainCommand::GetAiAgentRanking(res_tx) => {
-                    let ranking = self
+                ChainCommand::GetAiAgentRanking(take, res_tx) => {
+                    let mut ranking = self
                         .blockchain
                         .state
                         .ai_registry
                         .agents_by_trust_score_permyriad();
-                    let _ = res_tx.send(ranking);
+                    let count = ranking.len();
+                    ranking.truncate(take);
+                    let _ = res_tx.send((count, ranking));
                 }
                 ChainCommand::GetPruneStatus(res_tx) => {
                     let height = self.blockchain.chain.len() as u64;
@@ -5121,5 +5199,26 @@ mod proof_cache_tests {
         assert_eq!(COPIES.with(std::cell::Cell::get), 3);
         assert_eq!(page_by(rows.iter(), (9_999, 5), newest), [Row(0)]);
         assert!(page_by(rows.iter(), (usize::MAX, usize::MAX), newest).is_empty());
+    }
+
+    /// The settlement summary and the relayer reads hash whole registries: the
+    /// first reader of a block pays, the next one is told, and the block after
+    /// it is computed anew.
+    #[test]
+    fn a_root_for_readers_is_computed_once_a_block() {
+        let mut chain = crate::Blockchain::new(
+            Arc::new(crate::consensus::pow::PoWEngine::new(0)),
+            None,
+            45_262,
+            None,
+        );
+        let mut held = AtTip::default();
+        assert_eq!(held.get(&chain, |_| 1), 1);
+        assert_eq!(held.get(&chain, |_| unreachable!("known")), 1);
+        let first = settlement_info(&chain);
+        assert!(chain.produce_block(Address::from([7; 32])).is_some());
+        assert_eq!(held.get(&chain, |_| 2), 2);
+        assert_eq!(held.get(&chain, |_| unreachable!("known")), 2);
+        assert_ne!(settlement_info(&chain), first);
     }
 }
