@@ -3532,6 +3532,24 @@ mod tests {
     /// re-evaluation that follows the attach could emit an outcome for a
     /// request whose fee had already been refunded.
     #[test]
+    fn an_answer_that_was_read_is_not_cancelled() {
+        let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
+        let req_id = submit_ai_request(&mut registry, model_id, owner, 10, 110, 100);
+        let v1 = Address::from([0x11; 32]);
+        // Below the threshold, but the answer is public now.
+        submit_ai_result(&mut registry, req_id, v1, b"response", 1, 15).unwrap();
+        assert!(registry.cancel_request(&req_id, &owner, 20).is_err());
+        assert!(!registry.is_cancelled(&req_id));
+        // The second verifier can still finish the work, and without it the
+        // fee comes back at the deadline.
+        let mut unfinished = registry.clone();
+        let v2 = Address::from([0x22; 32]);
+        submit_ai_result(&mut registry, req_id, v2, b"response", 1, 21).unwrap();
+        assert!(registry.outcomes.contains_key(&req_id));
+        assert_eq!(unfinished.reclaim_fee(&req_id, 1_000), Ok((owner, 100)));
+    }
+
+    #[test]
     fn test_cancel_blocks_proofs_and_late_finalization() {
         let (mut registry, model_id, owner) = setup_ai_registry(2, 2);
         let req_id = submit_ai_request(&mut registry, model_id, owner, 10, 110, 100);
@@ -3541,9 +3559,19 @@ mod tests {
         let v2 =
             Address::from_hex("0000000000000000000000000000000000000000000000000000000000000022")
                 .unwrap();
-        // One agreeing result: below the threshold, so nothing finalizes.
-        submit_ai_result(&mut registry, req_id, v1, b"response", 1, 15).unwrap();
         registry.cancel_request(&req_id, &owner, 20).unwrap();
+        // No path takes a result in after that; the table is filled by hand
+        // to show that the marker alone holds.
+        let first = AiInferenceResult {
+            request_id: req_id,
+            verifier: v1,
+            output_commitment: crate::ai::types::canonical_output_commitment(b"response"),
+            output_ref: BoundedBytes::try_new(b"response".to_vec()).unwrap(),
+            result_nonce: 1,
+            signature: vec![1],
+            submitted_at_block: 15,
+        };
+        registry.results.entry(req_id).or_default().push(first);
 
         let proof = AiExecutionProof {
             model_id,

@@ -1052,14 +1052,17 @@ impl AiRegistry {
     }
 
     /// Cancel a pending inference request.
-    /// Only the original requester can cancel, at any point before the
-    /// request is finalised. A cancelled request cannot receive further
+    /// Only the original requester can cancel, and only until the first
+    /// result arrives: results are public, so a requester could otherwise
+    /// read an answer and take the fee back. A request that has results and
+    /// never reaches its threshold is refunded after its deadline
+    /// ([`Self::reclaim_fee`]). A cancelled request cannot receive further
     /// results and its `max_fee` is refunded exactly once, here; `reclaim_fee`
     /// refuses a cancelled request afterwards. Cancellation is irreversible.
     ///
     /// Returns `(requester, max_fee)` on success for the executor to process refund.
     /// Errors if: request not found, not the requester, already finalized,
-    /// already reclaimed, or already cancelled.
+    /// already reclaimed, already cancelled, or already answered.
     ///
     /// # Errors
     ///
@@ -1104,10 +1107,16 @@ impl AiRegistry {
             return Err(format!("Request {} already cancelled", request_id.to_hex()));
         }
 
+        if self.results.get(request_id).is_some_and(|r| !r.is_empty()) {
+            return Err(format!(
+                "Request {} has a result - its fee is reclaimable only after the deadline",
+                request_id.to_hex()
+            ));
+        }
+
         // No deadline check: cancellation is for a requester who no longer
-        // wants to wait while verifiers may still be working, so it is allowed
-        // at any point before finalisation. Results submitted after this point
-        // are rejected by `submit_result`.
+        // wants to wait. Results submitted after this point are rejected by
+        // `submit_result`.
         let requester = request.requester;
         let max_fee = request.max_fee;
 
