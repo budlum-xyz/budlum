@@ -851,7 +851,7 @@ impl BudRegistry {
     ///
     /// # Errors
     ///
-    /// What [`Self::check_spend`] refuses, a rule that is not open, and a
+    /// What `Self::check_spend` refuses, a rule that is not open, and a
     /// name that stands.
     pub fn check_open(
         &self,
@@ -1167,7 +1167,7 @@ impl BudRegistry {
     /// # Errors
     ///
     /// [`RegistryError::UnknownObject`] for an owner without a live volume,
-    /// and what [`Self::check_spend`] refuses.
+    /// and what `Self::check_spend` refuses.
     pub fn check_volume_renewal(
         &self,
         name: &[u8; 32],

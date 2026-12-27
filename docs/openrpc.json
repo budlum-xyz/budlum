@@ -5829,7 +5829,7 @@
       "x-listener": "public"
     },
     {
-      "description": "[`BudlumApi::storage_get_member`] by `{\"content_id\"}`, from this\ngateway's own index; null when it does not know the member.",
+      "description": "`BudlumApi::storage_get_member` by `{\"content_id\"}`, from this\ngateway's own index; null when it does not know the member.",
       "name": "bud_storageFindMember",
       "paramStructure": "by-position",
       "params": [
@@ -5843,7 +5843,7 @@
         "name": "result",
         "schema": {}
       },
-      "summary": "[`BudlumApi::storage_get_member`] by `{\"content_id\"}`, from this gateway's own index; null when it does not know the member.",
+      "summary": "`BudlumApi::storage_get_member` by `{\"content_id\"}`, from this gateway's own index; null when it does not know the member.",
       "x-effect": "read",
       "x-listener": "public"
     },

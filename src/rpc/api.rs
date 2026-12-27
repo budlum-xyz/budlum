@@ -1956,7 +1956,7 @@ pub(crate) trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// [`BudlumApi::storage_get_member`] by `{"content_id"}`, from this
+    /// `BudlumApi::storage_get_member` by `{"content_id"}`, from this
     /// gateway's own index; null when it does not know the member.
     #[method(name = "bud_storageFindMember")]
     async fn storage_find_member(

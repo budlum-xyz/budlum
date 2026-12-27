@@ -15,7 +15,7 @@
 //!   `BOARD_THRESHOLD - 1` seats. Every lane alone stays below the
 //!   threshold, so the mask comes out only when both lanes take part.
 //! * **The shared secret** is a 32-byte mask, not the content key: the mask
-//!   is split with Shamir ([`shamir`]), each share sealed to one member, and
+//!   is split with Shamir (`shamir`), each share sealed to one member, and
 //!   the key package wrapped under `KDF(mask, grant_tag)`. A one-time view
 //!   puts the secret of its link in as well: the tag and the capsule stand in
 //!   the chain, so a stranger may ask before the reader does, and then holds

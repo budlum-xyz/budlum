@@ -8,7 +8,7 @@
 //!
 //! A picture is a stranger's bytes. Its size is read before anything is
 //! decoded and one over [`MAX_PIXELS`] is refused; the decoders are plain
-//! Rust, hold no more than [`MAX_DECODE_BYTES`] and stop at a deadline.
+//! Rust, hold no more than `MAX_DECODE_BYTES` and stop at a deadline.
 
 use crate::bud::registry::ObjectKey;
 use crate::core::hash::hash_fields_bytes;
@@ -72,7 +72,7 @@ impl std::fmt::Display for DerivedError {
 impl std::error::Error for DerivedError {}
 
 /// The width a request names: `w=<width>` and nothing else, one of
-/// [`WIDTHS`].
+/// `WIDTHS`.
 #[must_use]
 pub fn width_of(query: Option<&str>) -> Option<u32> {
     let digits = query?.strip_prefix("w=")?;

@@ -2291,7 +2291,7 @@ struct Target {
 }
 
 /// How long a delivery waits for placements, whether it said so, and the
-/// holders that took nothing in [`PUSH_TRIES`] tries: they are asked once per
+/// holders that took nothing in `PUSH_TRIES` tries: they are asked once per
 /// share after that, and get what they miss from the other holders.
 struct Wait {
     deadline: Instant,

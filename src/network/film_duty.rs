@@ -1,5 +1,5 @@
 //! The machine beside the node: opening a public content from the network,
-//! to vote on a shorter one of it ([`Judge`]) or to look for one
+//! to vote on a shorter one of it (`Judge`) or to look for one
 //! ([`deepen`]).
 //!
 //! The node never plays a video itself. The helper runs as a process of its

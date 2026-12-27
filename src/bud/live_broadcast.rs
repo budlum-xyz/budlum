@@ -13,7 +13,7 @@
 //! node that has it (`bud_liveFollow`), so a stream spreads from gateway to
 //! gateway, each with its own bounded viewers. Every slice must follow the
 //! one before it ([`super::live`]), and none enters below the activation
-//! height ([`LiveGateway`]).
+//! height (`LiveGateway`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

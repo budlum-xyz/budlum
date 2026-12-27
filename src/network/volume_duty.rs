@@ -5,7 +5,7 @@
 //! segment never holds the chain actor.
 //!
 //! The account sends one transaction at a time: the next one waits until the
-//! chain took the last, or for [`WAIT_BLOCKS`] blocks when it never lands.
+//! chain took the last, or for `WAIT_BLOCKS` blocks when it never lands.
 
 use crate::chain::chain_actor::ChainHandle;
 use crate::core::address::Address;

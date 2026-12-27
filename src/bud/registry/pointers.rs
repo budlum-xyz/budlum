@@ -43,7 +43,7 @@ impl BudRegistry {
     ///
     /// [`RegistryError::BadRecord`] before `pointer_1` opens, for a zero tag,
     /// a `prev` that is not the pointer's value, a whole value that leans on
-    /// others, and past [`MAX_POINTERS_PER_OWNER`]; [`RegistryError::UnknownObject`]
+    /// others, and past `MAX_POINTERS_PER_OWNER`; [`RegistryError::UnknownObject`]
     /// and [`RegistryError::NotAuthorized`] for the object.
     pub fn set_pointer(
         &mut self,
