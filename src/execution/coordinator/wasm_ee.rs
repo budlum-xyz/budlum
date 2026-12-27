@@ -15,9 +15,9 @@
 use crate::core::address::Address;
 use crate::execution::coordinator::alias::derive_foreign_cosmos_bech32;
 use crate::execution::coordinator::assets::{
-    is_pointer_bytecode_prefixed, resolve_pointer_party_for_home,
-    verify_canonical_pointer_bytecode, AssetStandard, MovePointerFlavor, MovePointerOp,
-    PointerDescriptor, SplPointerOp,
+    evm_token_answer, evm_word_amount, is_pointer_bytecode_prefixed,
+    resolve_pointer_party_for_home, verify_canonical_pointer_bytecode, AssetStandard,
+    MovePointerFlavor, MovePointerOp, PointerDescriptor, SplPointerOp,
 };
 use crate::execution::coordinator::evm_ee::solidity_selector;
 use crate::execution::coordinator::state::{NS_WASM_CODE, NS_WASM_CONTRACT, NS_WASM_STORE};
@@ -642,16 +642,6 @@ fn decode_word_addr(raw: &[u8]) -> Result<[u8; 20], String> {
         .ok_or_else(|| String::from("home contract returned no address"))
 }
 
-fn decode_word_u128(raw: &[u8]) -> u128 {
-    let Some(lo) = raw.get(16..32) else {
-        return 0;
-    };
-    let Ok(arr) = <[u8; 16]>::try_from(lo) else {
-        return 0;
-    };
-    u128::from_be_bytes(arr)
-}
-
 /// Reads a required non-empty text field of a message.
 ///
 /// A missing field used to read as `""`: the tokens then went to the empty
@@ -705,6 +695,13 @@ fn execute_wasm_pointer_to_evm(
             gas_limit: gas_budget / 2 + 10_000,
             is_static: read_only,
         })
+        .map(|answer| {
+            if read_only {
+                answer
+            } else {
+                evm_token_answer(ptr.standard, answer)
+            }
+        })
         .map_err(|e| e.to_string())
     };
 
@@ -717,7 +714,7 @@ fn execute_wasm_pointer_to_evm(
             if !ures.success {
                 return Ok((OutcomeStatus::Revert, ures.output));
             }
-            let bal = decode_word_u128(&ures.output);
+            let bal = evm_word_amount(&ures.output);
             let out = serde_json::to_vec(&serde_json::json!({ "balance": bal.to_string() }))
                 .map_err(|e| e.to_string())?;
             return Ok((OutcomeStatus::Success, out));
@@ -732,7 +729,7 @@ fn execute_wasm_pointer_to_evm(
             if !ures.success {
                 return Ok((OutcomeStatus::Revert, ures.output));
             }
-            let alw = decode_word_u128(&ures.output);
+            let alw = evm_word_amount(&ures.output);
             let out = serde_json::to_vec(&serde_json::json!({ "allowance": alw.to_string() }))
                 .map_err(|e| e.to_string())?;
             return Ok((OutcomeStatus::Success, out));
@@ -797,7 +794,7 @@ fn execute_wasm_pointer_to_evm(
                 if !current.success {
                     return Ok((OutcomeStatus::Revert, current.output));
                 }
-                amt = decode_word_u128(&current.output).saturating_add(amt);
+                amt = evm_word_amount(&current.output).saturating_add(amt);
             }
             let mut cd = solidity_selector("approve(address,uint256)").to_vec();
             cd.extend_from_slice(&abi_word_addr(&wasm_principal_to_evm20(spender)));

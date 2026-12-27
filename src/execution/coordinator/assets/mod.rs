@@ -23,7 +23,9 @@ use crate::execution::coordinator::state::{
     NS_PLUTUS_STATE, NS_POLKAVM_STATE, NS_RV32_STATE, NS_SUI_OBJECT, NS_SVM_ACCOUNT, NS_TVM_STATE,
     NS_UEL_ASSETS, NS_UTXO_STATE, NS_WASM_CODE, NS_WASM_CONTRACT,
 };
-use budlum_uel_abi::{pointer_target_enabled_by_default, EeId, HostRead, Namespace};
+use budlum_uel_abi::{
+    pointer_target_enabled_by_default, EeId, HostRead, Namespace, UniversalResult,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use sha3::{Digest, Keccak256, Sha3_256};
@@ -154,6 +156,39 @@ pub fn resolve_pointer_party_for_home(
         EeId::WASM => derive_wasm_alias(&Address::from(*raw32)).into_bytes(),
         _ => raw32.to_vec(),
     }
+}
+
+/// What an EVM token answered a pointer that asked it to move or approve.
+///
+/// ERC-20 lets a token refuse by returning `false` instead of reverting. Taken
+/// for success, that credited a transfer that never happened. No return data is
+/// still a yes: many tokens declare no return value, and an ERC-721 has none.
+#[must_use]
+pub(crate) fn evm_token_answer(
+    standard: AssetStandard,
+    mut answer: UniversalResult,
+) -> UniversalResult {
+    if standard == AssetStandard::Fungible && answer.success && !answer.output.is_empty() {
+        let mut yes = [0u8; 32];
+        yes[31] = 1;
+        answer.success = answer.output.get(..32) == Some(yes.as_slice());
+    }
+    answer
+}
+
+/// The first ABI word of an EVM token's answer, as an amount.
+///
+/// An amount above `u128::MAX` reads as `u128::MAX`. Cut to its low half it
+/// could read as anything, zero included.
+#[must_use]
+pub(crate) fn evm_word_amount(raw: &[u8]) -> u128 {
+    let Some((high, low)) = raw.get(..32).and_then(|word| word.split_at_checked(16)) else {
+        return 0;
+    };
+    if high.iter().any(|byte| *byte != 0) {
+        return u128::MAX;
+    }
+    <[u8; 16]>::try_from(low).map_or(0, u128::from_be_bytes)
 }
 
 /// Token standard classification in `uel/assets`.

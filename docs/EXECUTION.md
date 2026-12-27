@@ -172,6 +172,9 @@ STARK proving on every call.
 - Universal Asset Registry (`src/execution/coordinator/assets/`): `uel/assets`
  namespace, `RegisterAsset`, `CreatePointer`, and stateless CW20/ERC-20 & CW721/ERC-721
  pointers whose balances and allowances live exclusively in the home environment.
+ A pointer to an EVM token reverts when the token answers `false`, as ERC-20 allows it
+ to, and not only when it reverts
+ (`a_token_that_answers_false_does_not_pay_through_a_pointer`).
 
 ## 10. SVM Execution Environment
 

@@ -13,9 +13,9 @@
 
 use crate::execution::coordinator::alias::is_ed25519_on_curve;
 use crate::execution::coordinator::assets::{
-    is_pointer_bytecode_prefixed, resolve_pointer_party_for_home,
-    verify_canonical_pointer_bytecode, MovePointerFlavor, MovePointerOp, PointerDescriptor,
-    SplPointerOp,
+    evm_token_answer, evm_word_amount, is_pointer_bytecode_prefixed,
+    resolve_pointer_party_for_home, verify_canonical_pointer_bytecode, MovePointerFlavor,
+    MovePointerOp, PointerDescriptor, SplPointerOp,
 };
 use crate::execution::coordinator::evm_ee::solidity_selector;
 use crate::execution::coordinator::state::NS_SVM_ACCOUNT;
@@ -270,13 +270,6 @@ fn abi_word_u128_be(v: u128) -> [u8; 32] {
     w
 }
 
-fn decode_u256_be_to_u128(raw: &[u8]) -> u128 {
-    let Some(lo) = raw.get(16..32) else {
-        return 0;
-    };
-    <[u8; 16]>::try_from(lo).map_or(0, u128::from_be_bytes)
-}
-
 fn execute_svm_pointer(
     ptr: &PointerDescriptor,
     caller_pk: &[u8; 32],
@@ -494,8 +487,13 @@ fn execute_svm_pointer(
     });
     match ures {
         Ok(r) => {
+            let r = if home_ee == EeId::EVM && !read_only_op {
+                evm_token_answer(ptr.standard, r)
+            } else {
+                r
+            };
             let output = if r.success && read_only_op && home_ee == EeId::EVM {
-                decode_u256_be_to_u128(&r.output).to_le_bytes().to_vec()
+                evm_word_amount(&r.output).to_le_bytes().to_vec()
             } else if r.success && read_only_op && home_ee == EeId::WASM {
                 let parsed = serde_json::from_slice::<serde_json::Value>(&r.output).ok();
                 let num = parsed

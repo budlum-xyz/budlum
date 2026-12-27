@@ -2278,3 +2278,138 @@ fn a_cw_pointer_adds_allowances_and_moves_approved_tokens() {
         derive_foreign_cosmos_bech32(&derive_evm_alias(&spender)).into_bytes()
     );
 }
+
+/// An ERC-20 may refuse by returning `false` without reverting. Every pointer
+/// took that for success, so a contract in another environment credited a
+/// deposit that never came.
+#[test]
+fn a_token_that_answers_false_does_not_pay_through_a_pointer() {
+    let (seed, owner) = super::test_uel_signer(0x94);
+    let proposer = Address::from([0x95; 32]);
+    let mut state = funded(&[owner, proposer]);
+    let mut coord = ExecutionCoordinator::new();
+    let mut nonce = 0;
+    let mut run = |state: &mut AccountState, ee: EeId, action: UelAction| {
+        let tx = plain_tx((&seed, owner), nonce, ee, action, 0);
+        nonce += 1;
+        state
+            .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+            .expect("block")
+            .remove(0)
+    };
+    // Whatever it is asked, the contract returns `size` bytes that end in `last`.
+    let answering = |last: u8, size: u8| {
+        vec![
+            0x60, last, 0x60, 0x00, 0x52, 0x60, size, 0x60, 0x00, 0xf3, // MSTORE, RETURN
+        ]
+    };
+    for (tag, code, paid) in [
+        (1u8, answering(0, 32), false),
+        (2, answering(1, 32), true),
+        (3, answering(0, 0), true),
+        (4, answering(2, 32), false),
+        (5, answering(1, 31), false),
+    ] {
+        let deployed = run(
+            &mut state,
+            EeId::EVM,
+            UelAction::Deploy {
+                code,
+                salt: [tag; 32],
+            },
+        );
+        assert_eq!(deployed.status, UelReceiptStatus::Success);
+        let asset = register_asset_entry(
+            &mut state,
+            EeId::EVM,
+            &deployed.output,
+            AssetStandard::Fungible,
+            0,
+            String::from("NO"),
+            String::from("Says no"),
+        )
+        .expect("asset");
+        for ee in [EeId::WASM, EeId::SVM, EeId::MOVE] {
+            let pointer = deploy_asset_pointer(
+                &mut state,
+                budlum_uel_abi::BUDLUM_DEVNET_CHAIN_ID,
+                &asset.asset_id,
+                ee,
+            )
+            .expect("pointer");
+            let (to, amount) = ([7u8; 32], 40u128);
+            let flavor = MovePointerFlavor::FungibleAsset;
+            let bodies = match ee {
+                EeId::WASM => {
+                    let name = derive_wasm_alias(&Address::from(to));
+                    [
+                        serde_json::json!({ "execute": { "transfer": {
+                            "recipient": name, "amount": "40" } } }),
+                        serde_json::json!({ "execute": { "transfer_from": {
+                            "owner": name, "recipient": name, "amount": "40" } } }),
+                        serde_json::json!({ "execute": { "approve": {
+                            "spender": name, "amount": "40" } } }),
+                    ]
+                    .map(|body| serde_json::to_vec(&body).expect("json"))
+                }
+                EeId::SVM => [
+                    SplPointerOp::Transfer { to, amount },
+                    SplPointerOp::TransferFrom {
+                        owner: to,
+                        to,
+                        amount,
+                    },
+                    SplPointerOp::Approve {
+                        delegate: to,
+                        amount,
+                    },
+                ]
+                .map(|op| serde_json::to_vec(&op).expect("json")),
+                _ => [
+                    MovePointerOp::Transfer { flavor, to, amount },
+                    MovePointerOp::TransferFrom {
+                        flavor,
+                        owner: to,
+                        to,
+                        amount,
+                    },
+                    MovePointerOp::Approve {
+                        flavor,
+                        spender: to,
+                        amount,
+                    },
+                ]
+                .map(|op| serde_json::to_vec(&op).expect("json")),
+            };
+            for input in bodies {
+                let receipt = run(
+                    &mut state,
+                    ee,
+                    UelAction::Call {
+                        target: pointer.clone(),
+                        input,
+                    },
+                );
+                assert_eq!(
+                    receipt.status == UelReceiptStatus::Success,
+                    paid,
+                    "token {tag} through {ee:?}: {}",
+                    String::from_utf8_lossy(&receipt.output)
+                );
+            }
+        }
+    }
+}
+
+/// A balance too large for the pointer's number read as its low half: a holder
+/// of 2^128 units had none.
+#[test]
+fn a_home_amount_beyond_the_pointer_range_reads_as_the_largest() {
+    use crate::execution::coordinator::assets::evm_word_amount;
+    let mut word = [0u8; 32];
+    word[31] = 9;
+    assert_eq!(evm_word_amount(&word), 9);
+    word[15] = 1;
+    assert_eq!(evm_word_amount(&word), u128::MAX);
+    assert_eq!(evm_word_amount(&word[..31]), 0);
+}
