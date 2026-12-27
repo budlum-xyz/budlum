@@ -13,7 +13,7 @@ use crate::bud::content_gateway::{BudContentGateway, ContentGatewayError};
 use crate::bud::content_id::{ContentIdKind, ContentKey};
 use crate::bud::content_ref::{ContentRef, ContentRefError};
 use crate::bud::registry::BudRegistry;
-use crate::bud::view::{NetworkSymbolSource, PaidViewReceipt, ViewBudError};
+use crate::bud::view::{NetworkSymbolSource, PaidViewReceipt, ViewBudError, MAX_FREE_READ_BYTES};
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 
@@ -236,6 +236,13 @@ impl BudBnsResolver {
             .map_err(BnsBudError::Gateway);
         }
 
+        // Nobody paid for this read, so only what is short is put together.
+        if let Some((_, entry)) = bud.resolve_live_object(&content_ref.object_commitment) {
+            let len = entry.record.object_len;
+            if len > MAX_FREE_READ_BYTES {
+                return Err(BnsBudError::Gateway(ViewBudError::TooLongForOneAnswer(len)));
+            }
+        }
         let bundle = BudContentGateway::fetch_symbol_bundle(bud, &content_ref, network)
             .map_err(BnsBudError::Gateway)?;
         BudContentGateway::decode_symbol_bundle(&bundle, access.content_key.as_ref())

@@ -4875,11 +4875,34 @@ mod rpc_tests {
         }
 
         let server = RpcServer::with_security_and_mode(
-            local_chain,
+            local_chain.clone(),
             local_client,
             RpcSecurityConfig::operator_default(),
             RpcMode::Operator,
         );
+        // A symbol read asks the named holder for the named range and for
+        // nothing more: naming a stranger pulls nothing at all.
+        let held = |chain: ChainHandle| async move {
+            chain
+                .bud_get_symbols(holder_a, obj_key, 0, first_a, count_a)
+                .await
+                .unwrap()
+                .map_or(0, |page| page.items.len())
+        };
+        let ask = |holder: [u8; 32]| {
+            serde_json::json!({
+                "holder": hex::encode(holder), "object": hex::encode(obj_key),
+                "segment": 0, "first_esi": first_a, "count": 2,
+            })
+        };
+        let none = server.storage_get_symbols(ask([0xEE; 32])).await.unwrap();
+        assert_eq!(none["symbols"].as_array().map(Vec::len), Some(0));
+        assert_eq!(held(local_chain.clone()).await, 0);
+        let two = server.storage_get_symbols(ask(holder_a)).await.unwrap();
+        let asked = count_a.min(2) as usize;
+        assert_eq!(two["symbols"].as_array().map(Vec::len), Some(asked));
+        assert_eq!(held(local_chain.clone()).await, asked);
+
         let res = server
             .bns_resolve_content("hydra.bud".to_string())
             .await

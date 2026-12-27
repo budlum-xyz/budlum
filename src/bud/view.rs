@@ -227,9 +227,21 @@ pub enum ViewBudError {
     UnpaidFallbackView,
     /// Network holders did not return `k + 2` valid symbols to rebuild segment `u64`.
     InsufficientNetworkSymbols(u64),
+    /// The object's bytes, more than the node puts together in one answer:
+    /// it is read by its symbols.
+    TooLongForOneAnswer(u64),
     /// Pipeline commitment or content-id verification failed.
     Pipeline(PipelineError),
 }
+
+/// The longest object a node puts together itself. A volume, whose members
+/// it answers for, is the longest; anything else is read by its symbols,
+/// segment by segment, by whoever wants it.
+pub const MAX_WHOLE_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The longest object a node puts together for nothing, for whoever asks
+/// what a name serves: a site's manifest, not its films.
+pub const MAX_FREE_READ_BYTES: u64 = super::upload::MAX_BUFFERED_UPLOAD_BYTES;
 
 impl From<PipelineError> for ViewBudError {
     fn from(e: PipelineError) -> Self {
@@ -533,7 +545,8 @@ fn collect_verified_for_live_key<N: NetworkSymbolSource>(
 ///
 /// # Errors
 ///
-/// [`ViewBudError::UnknownObject`] if `object` is not registered, or
+/// [`ViewBudError::UnknownObject`] if `object` is not registered,
+/// [`ViewBudError::TooLongForOneAnswer`] over [`MAX_WHOLE_READ_BYTES`], or
 /// [`ViewBudError::InsufficientNetworkSymbols`] naming the first segment no
 /// holder's reply rebuilt (after the confirmed predecessor, if any).
 pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
@@ -541,9 +554,12 @@ pub fn collect_symbols_full_then_mobile<N: NetworkSymbolSource>(
     object: &ObjectKey,
     network: &N,
 ) -> Result<(ObjectRecord, Vec<VerifiedSymbol>), ViewBudError> {
-    let (resolved_key, _) = registry
+    let (resolved_key, entry) = registry
         .resolve_live_object(object)
         .ok_or(ViewBudError::UnknownObject)?;
+    if entry.record.object_len > MAX_WHOLE_READ_BYTES {
+        return Err(ViewBudError::TooLongForOneAnswer(entry.record.object_len));
+    }
     // A successor whose placement is not drawn yet has no holders to ask:
     // like one whose holders do not serve it yet, it reads through its
     // confirmed predecessor.
@@ -821,6 +837,21 @@ mod tests {
         .public_content()
         .unwrap();
         assert_eq!(extracted, payload);
+    }
+
+    #[test]
+    fn a_long_object_is_read_by_its_symbols_and_not_put_together_here() {
+        let mut reg = BudRegistry::with_full_custodians(4);
+        let up = public(b"the first bytes of a film");
+        let mut film = up.record;
+        film.object_len = MAX_WHOLE_READ_BYTES + 1;
+        let key = film.commitment;
+        reg.register_placed([1; 32], film, 0, 20).unwrap();
+        let net = MemorySymbolNetwork::default();
+        assert!(matches!(
+            collect_symbols_full_then_mobile(&reg, &key, &net),
+            Err(ViewBudError::TooLongForOneAnswer(len)) if len == MAX_WHOLE_READ_BYTES + 1
+        ));
     }
 
     #[test]

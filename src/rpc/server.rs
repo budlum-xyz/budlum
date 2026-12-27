@@ -759,6 +759,8 @@ pub struct RpcServer {
     solana_listener: Option<String>,
     /// Optional full-node proxy target. `None` preserves local named refusals.
     aptos_upstream: Option<String>,
+    /// Objects this node pulls from their holders at one time.
+    pulls: Arc<tokio::sync::Semaphore>,
 }
 
 /// One dedicated, loopback-only Aptos HTTP listener. It reuses the RPC
@@ -1172,6 +1174,7 @@ impl RpcServer {
             aptos_listener: None,
             solana_listener: None,
             aptos_upstream: None,
+            pulls: Arc::new(tokio::sync::Semaphore::new(MAX_PULLS_AT_ONCE)),
         }
     }
 
@@ -1192,6 +1195,7 @@ impl RpcServer {
             aptos_listener: None,
             solana_listener: None,
             aptos_upstream: None,
+            pulls: Arc::new(tokio::sync::Semaphore::new(MAX_PULLS_AT_ONCE)),
         }
     }
 
@@ -1213,6 +1217,7 @@ impl RpcServer {
             aptos_listener: None,
             solana_listener: None,
             aptos_upstream: None,
+            pulls: Arc::new(tokio::sync::Semaphore::new(MAX_PULLS_AT_ONCE)),
         }
     }
 
@@ -2663,8 +2668,27 @@ fn parse_pollen_asset_id(hex_str: &str) -> Result<crate::data_market::AssetId, E
     )?))
 }
 
+/// Whole objects a node pulls from their holders at one time, for readers it
+/// has no symbols for.
+const MAX_PULLS_AT_ONCE: usize = 4;
+
+/// How long a reader waits for its turn to have an object pulled.
+const PULL_TURN: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl RpcServer {
     async fn hydrate_bud_target_from_peers(&self, target_key: [u8; 32]) {
+        // A longer object is not put together here, so none of it is pulled.
+        let short = self
+            .chain
+            .bud_object_record(target_key)
+            .await
+            .is_some_and(|r| r.object_len <= crate::bud::view::MAX_WHOLE_READ_BYTES);
+        if !short {
+            return;
+        }
+        let Ok(Ok(_turn)) = tokio::time::timeout(PULL_TURN, self.pulls.acquire()).await else {
+            return;
+        };
         let Ok(placement) = self
             .chain
             .bud(crate::bud::registry::BudQuery::Placement(target_key))
@@ -2751,9 +2775,11 @@ impl RpcServer {
                     .await
                 {
                     if !items.is_empty() {
+                        // Another holder's symbols stay in the bounded
+                        // cache: this node's disk is for its own shares.
                         let _ = self
                             .chain
-                            .bud_store_verified_symbols(holder, target_key, seg, items, true)
+                            .bud_store_verified_symbols(holder, target_key, seg, items, false)
                             .await;
                     }
                 }
@@ -2766,7 +2792,57 @@ impl RpcServer {
         }
     }
 
+    /// Ask `holder` once for the symbols of its share the reader named.
+    async fn hydrate_bud_range_from_peer(
+        &self,
+        (object, seg): ([u8; 32], u64),
+        holder: [u8; 32],
+        (first_esi, count): (u32, u32),
+    ) {
+        let count = count.min(crate::bud::symbol_protocol::MAX_SYMBOLS_PER_REQUEST);
+        let end = first_esi.saturating_add(count);
+        for target in self.live_bud_targets(object).await {
+            let Ok(page) = self
+                .chain
+                .bud(crate::bud::registry::BudQuery::Segment(target, seg))
+                .await
+            else {
+                continue;
+            };
+            let Some(symbol_size) = page["symbol_size"]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+            else {
+                continue;
+            };
+            let Some(roots) = crate::bud::registry::roots_from_json(&page["roots"]) else {
+                continue;
+            };
+            for (_, first, symbols, of) in parse_segment_shares(&page) {
+                let from = first.max(first_esi);
+                let to = first.saturating_add(symbols).min(end);
+                if of == holder && from < to {
+                    self.hydrate_share_from_peer(
+                        (target, seg),
+                        (holder, from, to - from),
+                        symbol_size,
+                        &roots,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     async fn hydrate_bud_object_from_peers(&self, object: [u8; 32]) {
+        for target in self.live_bud_targets(object).await {
+            self.hydrate_bud_target_from_peers(target).await;
+        }
+    }
+
+    /// The objects a read of `object` may be answered from: the one that
+    /// stands for it now, and its neighbours while a replacement is pending.
+    async fn live_bud_targets(&self, object: [u8; 32]) -> Vec<[u8; 32]> {
         let mut cur = object;
         let mut seen = std::collections::BTreeSet::from([cur]);
         let mut live_info = serde_json::Value::Null;
@@ -2776,7 +2852,7 @@ impl RpcServer {
                 .bud(crate::bud::registry::BudQuery::Object(cur))
                 .await
             else {
-                return;
+                return Vec::new();
             };
             if info["status"].as_str() == Some("replaced") {
                 let Some(next_key) = info["replaced_by"].as_str().and_then(parse_opt_hex32) else {
@@ -2807,9 +2883,7 @@ impl RpcServer {
                 }
             }
         }
-        for target_key in targets {
-            self.hydrate_bud_target_from_peers(target_key).await;
-        }
+        targets
     }
 }
 
@@ -9441,18 +9515,28 @@ impl BudlumApiServer for RpcServer {
         if !empty {
             return Ok(first);
         }
-        // Nothing held here: pull the object from its holders over the
-        // custody protocol, then answer from what arrived.
-        let object = request
-            .get("object")
-            .and_then(serde_json::Value::as_str)
-            .map(|hex| parse_hex32_field(hex, "object"))
-            .transpose()?;
-        if let Some(object) = object {
-            self.hydrate_bud_object_from_peers(object).await;
-            return self.forward_bud("bud_storageGetSymbols", request).await;
-        }
-        Ok(first)
+        // Nothing held here: ask the holder the reader named for the range
+        // the reader named, and for nothing more.
+        let id = |name: &str| {
+            request
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_opt_hex32)
+        };
+        let number = |name: &str| first.get(name).and_then(serde_json::Value::as_u64);
+        let esi = |name: &str| number(name).and_then(|n| u32::try_from(n).ok());
+        let (Some(object), Some(holder), Some(segment), Some(first_esi), Some(count)) = (
+            id("object"),
+            id("holder"),
+            number("segment"),
+            esi("first_esi"),
+            esi("count"),
+        ) else {
+            return Ok(first);
+        };
+        self.hydrate_bud_range_from_peer((object, segment), holder, (first_esi, count))
+            .await;
+        self.forward_bud("bud_storageGetSymbols", request).await
     }
 
     async fn storage_get_placement(
