@@ -71,8 +71,18 @@ block header commits the list's root through its hub echo
 A message still queued `DELIVERY_DEADLINE_CHECKPOINTS` (8) checkpoints after
 it arrived is due: a block of the target domain that leaves it out is invalid
 under the domain's own rules (`check_domain_block_delivery`) and its
-commitment is refused at the hub. Non-delivery is therefore impossible for an
-in-tree domain. The domain producer reads the queue through its hub light
+commitment is refused at the hub.
+
+What a block owes is read at the hub checkpoint its header echoes, not at
+the height its commitment arrives: a certified block cannot be built again,
+so a late carrier must not stop the domain for good. A block owes at most
+one full list (256 messages, the oldest first). A block without an echo
+names no hub height and owes nothing, and a chain whose headers carry no hub
+echo (Bitcoin, a ZK or DAG domain) has no queue at all: relayers carry its
+messages. The rule binds a domain whose majority is honest. A majority that
+refuses its messages can keep echoing an old checkpoint; the messages stay
+visible as due, the stale echo earns no grade, and the senders act on expiry.
+The domain producer reads the queue through its hub light
 client or `bud_getPendingDeliveries`, which also returns the root its next
 echo commits. The queue is part of the settlement root.
 

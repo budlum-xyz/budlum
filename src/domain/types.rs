@@ -387,7 +387,7 @@ impl EchoOpening {
     /// `Some(None)` when it hashes and carries none, `None` when it is not
     /// the certified header.
     #[must_use]
-    pub fn header_echo(
+    fn header_echo(
         &self,
         domain: &ConsensusDomain,
         height: u64,

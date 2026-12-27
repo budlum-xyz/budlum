@@ -782,13 +782,14 @@ impl BridgeState {
             .map(|_| ())
     }
 
-    /// Performs the requested operation.
+    /// The event a burn of `message_id` emits, with every check of the burn
+    /// and nothing written.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
-    pub fn burn_with_event(
-        &mut self,
+    /// Why the burn is refused.
+    fn burn_event(
+        &self,
         message_id: MessageId,
         domain: DomainId,
         domain_height: u64,
@@ -828,7 +829,7 @@ impl BridgeState {
         let owner = transfer.owner;
         let recipient = transfer.recipient;
 
-        let nonce = self.replay.next_nonce(domain, source_domain, recipient);
+        let nonce = self.replay.peek_nonce(domain, source_domain, recipient);
         // The burn payload commits the Ethereum
         // destination the burner declares here.
         let payload_hash = bridge_burn_payload_hash(asset_id, amount, &recipient_eth);
@@ -847,7 +848,7 @@ impl BridgeState {
             },
             message_id,
         );
-        let event = DomainEvent {
+        Ok(DomainEvent {
             domain_id: domain,
             domain_height,
             event_index,
@@ -855,12 +856,38 @@ impl BridgeState {
             emitter: recipient,
             message: Some(message),
             payload_hash,
-        };
+        })
+    }
 
+    /// Burn a minted transfer: its row turns to burned, and the event that
+    /// sends it home is returned.
+    ///
+    /// # Errors
+    ///
+    /// Why the burn is refused; a refused burn changes nothing.
+    pub fn burn_with_event(
+        &mut self,
+        message_id: MessageId,
+        domain: DomainId,
+        domain_height: u64,
+        event_index: u32,
+        expiry_height: u64,
+        recipient_eth: [u8; 20],
+    ) -> Result<DomainEvent, BridgeError> {
+        let event = self.burn_event(
+            message_id,
+            domain,
+            domain_height,
+            event_index,
+            expiry_height,
+            recipient_eth,
+        )?;
         let transfer = self
             .transfers
             .get_mut(&message_id)
             .ok_or_else(|| BridgeError("Unknown bridge transfer".into()))?;
+        self.replay
+            .next_nonce(domain, transfer.source_domain, transfer.recipient);
         transfer.status = BridgeStatus::Burned { domain };
         transfer.recipient_eth = Some(recipient_eth);
         transfer.burned_amount = transfer.amount.get();
@@ -1944,11 +1971,10 @@ pub fn apply_burn_to_state(
     }
     // The message is registered BEFORE the row flips, so a refused
     // registration leaves the transfer and the balance exactly as they were.
-    // `burn_with_event` is built once on a copy to learn the message without
-    // writing anything.
-    let mut trial = state.bridge_state.clone();
-    let trial_event = trial
-        .burn_with_event(
+    // `burn_event` names the message without writing anything.
+    let trial_event = state
+        .bridge_state
+        .burn_event(
             burn.message_id,
             burn.domain,
             burn.domain_height,

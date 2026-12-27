@@ -601,6 +601,98 @@ mod tests {
         assert!(mined_delivering(&domain, echo(), list).is_err());
     }
 
+    /// A commitment enters the hub through its transaction.
+    fn submit(
+        state: &mut AccountState,
+        built: &VerifiedDomainCommitment,
+    ) -> Result<(), crate::settlement::domains::SettlementTxError> {
+        crate::settlement::domains::execute_settlement_tx(
+            state,
+            &crate::settlement::domains::SettlementTxContext {
+                sender: crate::core::address::Address::from([0xCB; 32]),
+                fee: 1,
+                chain_id: DEV,
+                bls: crate::cross_domain::external::IntakeState::production_bls,
+            },
+            &crate::settlement::domains::SettlementTx::SubmitCommitment(Box::new(built.clone())),
+        )
+    }
+
+    fn overdue(state: &mut AccountState, built: &VerifiedDomainCommitment) -> bool {
+        submit(state, built).is_err_and(|e| e.to_string().contains("overdue"))
+    }
+
+    #[test]
+    fn a_block_owes_what_was_due_at_the_checkpoint_it_echoes() {
+        let (mut state, domain) = hub();
+        let interval = LdfParams::for_chain(DEV).checkpoint_blocks;
+        // Queued long before checkpoint 1000, so due there.
+        state.settlement.delivery.enqueue(DOMAIN, [5; 32], 1);
+        state.current_block_height = 1_000 + interval;
+        let mut late = echo();
+        late.checkpoint_height = 1_000;
+        let leaves_out = mined(&domain, Some(late), 7);
+        assert!(overdue(&mut state, &leaves_out));
+        let mut naming = late;
+        let list = vec![[5u8; 32]];
+        naming.delivered_root = crate::settlement::delivery::delivered_root(&list);
+        let takes_in = mined_delivering(&domain, naming, list).unwrap();
+        submit(&mut state, &takes_in).unwrap();
+        assert!(state.settlement.delivery.is_empty());
+    }
+
+    #[test]
+    fn a_late_carrier_does_not_stop_the_domain() {
+        let (mut state, domain) = hub();
+        // The block was built at checkpoint 10; the message came after it,
+        // and the commitment arrives long after the message fell due.
+        let built = mined(&domain, Some(echo()), 7);
+        state.settlement.delivery.enqueue(DOMAIN, [5; 32], 11);
+        state.current_block_height = 1_000_000;
+        submit(&mut state, &built).unwrap();
+        assert_eq!(
+            state
+                .settlement
+                .domains
+                .get(DOMAIN)
+                .unwrap()
+                .last_committed_height,
+            1
+        );
+        // The message still waits for the next block.
+        assert!(!state.settlement.delivery.is_empty());
+    }
+
+    #[test]
+    fn a_block_without_an_echo_owes_nothing_and_a_false_echo_is_none() {
+        let (mut state, domain) = hub();
+        state.settlement.delivery.enqueue(DOMAIN, [5; 32], 1);
+        state.current_block_height = 1_000_000;
+        // A carrier writes a newer echo beside a block that carries another:
+        // it cannot make the block owe a message.
+        let mut lied = mined(&domain, Some(echo()), 7);
+        lied.commitment.hub_echo.as_mut().unwrap().checkpoint_height = 999_990;
+        assert!(!overdue(&mut state, &lied));
+        let plain = mined(&domain, None, 7);
+        submit(&mut state, &plain).unwrap();
+    }
+
+    #[test]
+    fn a_chain_whose_headers_carry_no_echo_queues_nothing() {
+        let (_, mut domain) = hub();
+        assert!(crate::settlement::delivery::takes_messages_in(&domain));
+        let bitcoin = default_domain(
+            DOMAIN,
+            ConsensusKind::PoW,
+            DEV,
+            crate::domain::types::BITCOIN_SPV_ADAPTER,
+            6,
+        );
+        assert!(!crate::settlement::delivery::takes_messages_in(&bitcoin));
+        domain.status = DomainStatus::Retired;
+        assert!(!crate::settlement::delivery::takes_messages_in(&domain));
+    }
+
     #[test]
     fn a_deep_work_echo_is_recorded_and_raises_the_grade() {
         let (mut state, domain) = hub();

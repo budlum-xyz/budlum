@@ -151,17 +151,30 @@ impl ReplayNonceStore {
         target_domain: DomainId,
         sender: Address,
     ) -> u64 {
-        let key = (source_domain, target_domain, sender);
-        let nonce = self.outbound_nonces.get(&key).map_or_else(
-            || {
-                let floor = self.floors.get(&(source_domain, target_domain));
-                floor.copied().unwrap_or(0)
-            },
-            |(next, _)| *next,
+        let nonce = self.peek_nonce(source_domain, target_domain, sender);
+        self.outbound_nonces.insert(
+            (source_domain, target_domain, sender),
+            (nonce.saturating_add(1), 0),
         );
-        self.outbound_nonces
-            .insert(key, (nonce.saturating_add(1), 0));
         nonce
+    }
+
+    /// The nonce [`Self::next_nonce`] would take, without taking it.
+    pub(crate) fn peek_nonce(
+        &self,
+        source_domain: DomainId,
+        target_domain: DomainId,
+        sender: Address,
+    ) -> u64 {
+        self.outbound_nonces
+            .get(&(source_domain, target_domain, sender))
+            .map_or_else(
+                || {
+                    let floor = self.floors.get(&(source_domain, target_domain));
+                    floor.copied().unwrap_or(0)
+                },
+                |(next, _)| *next,
+            )
     }
 
     /// Has this direction already processed `nonce` for `sender`?

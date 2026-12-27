@@ -1648,11 +1648,12 @@ impl Blockchain {
             })
             .transpose()?;
         // A block of the hub's type carries no delivery list: it takes in
-        // nothing, and is invalid once a hub message for it is due.
+        // nothing, and is invalid if a hub message was due at its echo.
         crate::settlement::delivery::check_domain_block_delivery(
             &self.state,
             self.chain_id,
             domain_id,
+            echo.as_ref(),
             &[],
         )
         .map_err(|e| e.to_string())?;

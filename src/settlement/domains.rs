@@ -289,8 +289,14 @@ fn deliver_message(
     let id = message.message_id;
     crate::cross_domain::bridge_tx::register_bridge_message(state, message, height)
         .map_err(SettlementTxError::Refused)?;
-    // An in-tree target takes the message in by its own block rule.
-    if state.settlement.domains.get(target).is_some() {
+    // An in-tree target takes the message in by its own block rule. A chain
+    // whose headers carry no hub echo could never name it.
+    if state
+        .settlement
+        .domains
+        .get(target)
+        .is_some_and(crate::settlement::delivery::takes_messages_in)
+    {
         state.settlement.delivery.enqueue(target, id, height);
     }
     state.note_useful_carriage();
@@ -2215,12 +2221,11 @@ pub fn execute_settlement_tx(
         SettlementTx::SubmitCommitment(payload) => {
             refuse_classical_only_quorum_on_mainnet(ctx.chain_id, &payload.proof)?;
             // Mandatory inclusion: a block of an in-tree domain that leaves
-            // out a due hub message is invalid.
-            crate::settlement::delivery::check_domain_block_delivery(
+            // out a message due when it was built is invalid.
+            crate::settlement::delivery::check_commitment_delivery(
                 state,
                 ctx.chain_id,
-                payload.commitment.domain_id,
-                &payload.commitment.delivered,
+                &payload.commitment,
             )
             .map_err(|e| SettlementTxError::Refused(e.to_string()))?;
             crate::settlement::delivery::check_delivery_binding(
@@ -4139,48 +4144,6 @@ mod tests {
         assert!(
             execute_settlement_tx(&mut state, &ctx(relayer), &delivery(event)).is_err(),
             "a message is delivered once"
-        );
-    }
-
-    /// Mandatory inclusion is checked where the domain block enters the hub:
-    /// a commitment whose block leaves out a message past its deadline is
-    /// refused before its proof is even read, and naming it lets the
-    /// commitment through to the proof check.
-    #[test]
-    fn a_domain_block_that_omits_a_due_message_is_refused() {
-        let mut state = AccountState::new();
-        let domain = pow(103);
-        state.add_balance(&operator(&domain), MIN_DOMAIN_OPERATOR_BOND + FEE);
-        execute_settlement_tx(
-            &mut state,
-            &ctx(operator(&domain)),
-            &SettlementTx::RegisterDomain(Box::new(domain.clone())),
-        )
-        .unwrap();
-        let due_id = [0x7D; 32];
-        state.settlement.delivery.enqueue(103, due_id, 1);
-        state.current_block_height = 1_000_000;
-
-        let mut committed = commitment(&domain, &block(1, &"00".repeat(32), 0x71), 0);
-        let submit = |committed: &DomainCommitment| {
-            SettlementTx::SubmitCommitment(Box::new(VerifiedDomainCommitment {
-                commitment: committed.clone(),
-                proof: FinalityProof::Raw(vec![0u8; 4]),
-            }))
-        };
-        let carrier = Address::from([0xCB; 32]);
-        let err = execute_settlement_tx(&mut state, &ctx(carrier), &submit(&committed))
-            .expect_err("a block that omits a due message is refused");
-        assert!(err.to_string().contains("overdue"), "got: {err}");
-
-        // Naming the message moves the refusal past the inclusion check:
-        // the raw proof is what refuses it now.
-        committed.delivered = vec![due_id];
-        let err = execute_settlement_tx(&mut state, &ctx(carrier), &submit(&committed))
-            .expect_err("a raw proof still refuses");
-        assert!(
-            !err.to_string().to_lowercase().contains("overdue"),
-            "got: {err}"
         );
     }
 

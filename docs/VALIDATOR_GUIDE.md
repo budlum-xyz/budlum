@@ -89,7 +89,8 @@ PoA). Each block carries the echo of the newest final hub checkpoint
 (`HubEcho`) and every hub message older than the delivery deadline (8
 checkpoints): a block that takes in hub messages without an echo, or whose
 echo commits another delivery list, is refused, and a domain block that
-leaves out an overdue hub message is invalid. Write an echo only for a
+leaves out a hub message that was overdue at the checkpoint it echoes is
+invalid. Write an echo only for a
 checkpoint whose LDF certificate you verified yourself. The hub checks every
 echo against its own LDF window: an echo that names another certificate or
 another block for a checkpoint the hub recorded freezes the domain.
