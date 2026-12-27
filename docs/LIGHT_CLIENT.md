@@ -235,6 +235,13 @@ The wallet exposes the same checks as JSON functions
 
 Limits, stated rather than hidden:
 
+- A trust carries no time, and the client asks for none. Members that left take
+  their bonds out after `unbonding_epochs` and then lose nothing by signing a
+  second history. A client that comes back after longer than that, or starts
+  from genesis, is as safe as the nodes it asks: it should take a fresh trust
+  out of band. The contract verifiers on other chains cannot ask anyone, so
+  they refuse a set past its window
+  (`docs/standards/04-evm-dual-seal-finality.md`, section 4).
 - A checkpoint certified by sets the trust does not hold is refused with
   `SetsNotTrusted` until the client followed the hand-overs or a deep lock up
   to it.
