@@ -1792,8 +1792,9 @@ fn repeats_safely(method: &str) -> bool {
     .any(|start| method.starts_with(start))
 }
 
-/// Make one JSON-RPC call. A read that got no answer is asked again; a
-/// transaction never is, because the first one may have arrived.
+/// Make one JSON-RPC call. A read that got no answer or came too early is
+/// asked again; a transaction never is, because the first one may have
+/// arrived.
 fn rpc_call(
     rpc_url: &str,
     method: &str,
@@ -1808,17 +1809,48 @@ fn rpc_call(
     });
     let body_str =
         serde_json::to_string(&body).map_err(|e| format!("request serialization: {e}"))?;
-    let mut tries = if repeats_safely(method) { RPC_TRIES } else { 1 };
-    let resp_text = loop {
-        tries -= 1;
-        match http_post_json(&host, port, &body_str) {
-            Err(e) if tries > 0 && e.starts_with(RESPONSE_READ_ERROR) => {}
-            answer => break answer?,
-        }
+    let safe = repeats_safely(method);
+    let waits: &[u32] = if safe {
+        &budlum_core::bud::client::RATE_WAITS
+    } else {
+        &[]
     };
-    let v: serde_json::Value =
-        serde_json::from_str(&resp_text).map_err(|e| format!("RPC response parse: {e}"))?;
-    rpc_result(&v)
+    past_the_rate(waits, std::thread::sleep, || {
+        let mut tries = if safe { RPC_TRIES } else { 1 };
+        let resp_text = loop {
+            tries -= 1;
+            match http_post_json(&host, port, &body_str) {
+                Err(e) if tries > 0 && e.starts_with(RESPONSE_READ_ERROR) => {}
+                answer => break answer?,
+            }
+        };
+        let v = serde_json::from_str(&resp_text).map_err(|e| format!("RPC response parse: {e}"))?;
+        rpc_result(&v)
+    })
+}
+
+/// The result of `ask`, asked again after each of `waits` while the node
+/// refuses it for its rate. The error after the last one is another: nobody
+/// above waits the same minute again.
+fn past_the_rate(
+    waits: &[u32],
+    sleep: impl Fn(Duration),
+    mut ask: impl FnMut() -> Result<serde_json::Value, String>,
+) -> Result<serde_json::Value, String> {
+    use budlum_core::bud::client::is_rate_limited;
+    for seconds in waits {
+        match ask() {
+            Err(e) if is_rate_limited(&e) => sleep(Duration::from_secs(u64::from(*seconds))),
+            answer => return answer,
+        }
+    }
+    ask().map_err(|e| {
+        if waits.is_empty() || !is_rate_limited(&e) {
+            e
+        } else {
+            "the node took no more calls from this address for over a minute".to_owned()
+        }
+    })
 }
 
 /// Parse an address leniently (`0x` prefix optional).
@@ -6904,6 +6936,34 @@ mod rpc_auth_tests {
             !request.to_ascii_lowercase().contains("x-api-key"),
             "an unset key must not be sent as an empty header: {request}"
         );
+    }
+
+    #[test]
+    fn a_read_past_the_rate_waits_for_the_nodes_minute_and_a_write_does_not() {
+        use budlum_core::bud::client::{is_rate_limited, RATE_WAITS};
+        assert!(RATE_WAITS.iter().sum::<u32>() > 60);
+        // As `rpc/server.rs` refuses: before the call is read, and inside it.
+        let outside = || Err("RPC HTTP 429: \"Too many requests\"".to_owned());
+        let inside =
+            serde_json::json!({ "error": { "code": -32005, "message": "Too many requests" } });
+        let slept = std::cell::RefCell::new(Vec::new());
+        let sleep = |d: Duration| slept.borrow_mut().push(d.as_secs());
+        let mut answers = vec![Ok(serde_json::json!(7)), rpc_result(&inside), outside()];
+        let got = past_the_rate(&RATE_WAITS, sleep, || answers.pop().unwrap());
+        assert_eq!(got, Ok(serde_json::json!(7)));
+        assert_eq!(slept.take(), [1, 2]);
+
+        // It gives up in the end, and nobody waits again for that.
+        let given_up = past_the_rate(&RATE_WAITS, sleep, outside).unwrap_err();
+        assert!(!is_rate_limited(&given_up));
+        assert_eq!(slept.take(), RATE_WAITS.map(u64::from));
+        // Any other error is final, and so is a refusal with no waits: a
+        // transaction.
+        let other = || Err("JSON-RPC error: no".to_owned());
+        assert!(past_the_rate(&RATE_WAITS, sleep, other).is_err());
+        assert_eq!(past_the_rate(&[], sleep, outside), outside());
+        assert!(slept.take().is_empty());
+        assert!(!repeats_safely("bud_sendTransaction"));
     }
 
     #[test]

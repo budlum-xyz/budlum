@@ -233,10 +233,20 @@ pub fn share_requests<'a>(
         })
 }
 
-/// Whether a node refused a call for its rate, so it may be sent again.
+/// The waits, in seconds, before a call refused for its rate is sent again. A
+/// node admits so many calls a minute from one address and frees a place as
+/// each one ages out, so together they outlast its minute: a large file takes
+/// longer then, instead of failing on the way.
+pub const RATE_WAITS: [u32; 7] = [1, 2, 4, 8, 15, 20, 30];
+
+/// Whether a node refused a call for its rate, so it may be sent again. It
+/// says so with HTTP 429 or inside its answer; a page names it itself.
 #[must_use]
 pub fn is_rate_limited(error: &str) -> bool {
-    error.contains("rate limit")
+    let error = error.to_ascii_lowercase();
+    ["rate limit", "too many requests"]
+        .iter()
+        .any(|said| error.contains(said))
 }
 
 /// Add what a `bud_storageGetSymbols` answer carries to `fetch`: how many

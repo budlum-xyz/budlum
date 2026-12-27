@@ -99,8 +99,9 @@ jobs:
     runs-on: ubuntu-24.04
     # The native rehearsal with its storage steps (about two hours on debug
     # binaries, less on release), then 4 GiB written, coded, delivered to
-    # every holder and read back.
-    timeout-minutes: 300
+    # every holder and read back. A testnet node takes 600 calls a minute
+    # from one address, 186 KB each, so that part alone is two hours.
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

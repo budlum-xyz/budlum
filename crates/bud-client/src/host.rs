@@ -150,16 +150,12 @@ pub trait Host {
     }
 }
 
-/// Times one call is sent again after the node refused it for its rate.
-const RATE_LIMIT_RETRIES: u32 = 20;
-/// The wait before it.
-const RATE_LIMIT_WAIT_MS: u32 = 250;
-
-/// [`Host::call_all`] with calls the node refused for their rate sent again.
+/// [`Host::call_all`] with calls the node refused for their rate sent again,
+/// until its minute is over.
 pub(crate) async fn call_all<H: Host>(host: &H, calls: Vec<Call>) -> Vec<Result<Value, String>> {
     let mut answers = host.call_all(calls.clone()).await;
     answers.resize_with(calls.len(), || Err("the host did not answer".to_owned()));
-    for _ in 0..RATE_LIMIT_RETRIES {
+    for seconds in bud_core::client::RATE_WAITS {
         let late: Vec<usize> = answers
             .iter()
             .enumerate()
@@ -169,7 +165,7 @@ pub(crate) async fn call_all<H: Host>(host: &H, calls: Vec<Call>) -> Vec<Result<
         if late.is_empty() {
             break;
         }
-        host.wait(RATE_LIMIT_WAIT_MS).await;
+        host.wait(seconds * 1_000).await;
         let again = late.iter().filter_map(|i| calls.get(*i).cloned()).collect();
         for (i, answer) in late.into_iter().zip(host.call_all(again).await) {
             if let Some(slot) = answers.get_mut(i) {

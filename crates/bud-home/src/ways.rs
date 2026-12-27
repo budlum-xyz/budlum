@@ -57,12 +57,17 @@ impl Default for Http {
 impl Node for Http {
     fn ask(&self, url: &str, method: &str, params: &Value) -> Result<Value, String> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let bytes = self
+        let reply = self
             .0
             .post(url)
             .content_type("application/json")
             .send(body.to_string())
-            .map_err(|e| format!("{url}: {e}"))?
+            .map_err(|e| format!("{url}: {e}"))?;
+        // Said in plain text, before the call is read.
+        if reply.status().as_u16() == 429 {
+            return Err(format!("{url}: too many requests"));
+        }
+        let bytes = reply
             .into_body()
             .into_with_config()
             .limit(LONGEST_REPLY)
