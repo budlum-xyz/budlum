@@ -239,6 +239,11 @@ impl OpticalLayout {
 /// Draw `symbols` (frame wires, slot order) into one picture of `layout`;
 /// slots past the last symbol stay light.
 ///
+/// At one pixel a module only a reader that knows the layout reads the
+/// picture, slot by slot, so its symbols come straight from their family. A
+/// larger one may be photographed without its chunk: there each symbol keeps
+/// the first mask the detector reads.
+///
 /// # Errors
 ///
 /// A layout out of range, more symbols than slots, a symbol the layout's
@@ -257,10 +262,23 @@ pub fn render_png(
     // Bit `p` of a pixel is set when the pixel is dark in plane `p`.
     let mut dark = vec![0u8; w * h];
     let mp = u32::from(layout.module_px);
+    let mut family: Option<QrFamily> = None;
     for (i, wire) in symbols.iter().enumerate() {
         let (plane, tx, ty) = layout.slot(i).ok_or(LayoutError::TooManySymbols(i))?;
-        let matrix = QrMatrix::encode_version(wire, layout.qr_version)
-            .map_err(|e| LayoutError::Symbol(e.to_string()))?;
+        let matrix = if layout.module_px > 1 {
+            QrMatrix::encode_version(wire, layout.qr_version)
+                .map_err(|e| LayoutError::Symbol(e.to_string()))?
+        } else {
+            let own = match family.take().filter(|f| f.payload_len == wire.len()) {
+                Some(own) => own,
+                None => QrFamily::new(layout.qr_version, wire.len())
+                    .map_err(|e| LayoutError::Symbol(e.to_string()))?,
+            };
+            family
+                .insert(own)
+                .scene(wire)
+                .map_err(|e| LayoutError::Symbol(e.to_string()))?
+        };
         let bit = 1u8 << plane;
         for my in 0..matrix.width {
             for mx in 0..matrix.width {

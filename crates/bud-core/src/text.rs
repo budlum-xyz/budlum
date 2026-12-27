@@ -10,10 +10,13 @@
 //! parses it.
 
 use super::bof1::{Bof1Error, Flags, Header, Object};
+use super::cores::{both, pieces};
 use super::limits::Profile;
 use super::meter::Meter;
 use super::segment::{object_commitment, segment_digest, ObjectCommitment, Segmentation};
+use std::array::from_fn;
 use std::io::{BufRead, Read, Write};
+use std::sync::LazyLock;
 
 impl Object {
     /// Render the canonical text form, version 2: `BUD-OBJECT 1`, the
@@ -329,6 +332,8 @@ pub fn write_text_stream(
     put(out, b"\n")?;
     put(out, header_text(&header).as_bytes())?;
     let mut digests = Vec::new();
+    let line = b64url_len(sym_size) + 1;
+    let mut lines = Vec::new();
     for index in 0..seg.count() {
         let len = usize::try_from(seg.len(index).ok_or(Bof1Error::TextFormat("segment"))?)
             .map_err(|_| Bof1Error::TextFormat("segment"))?;
@@ -340,17 +345,28 @@ pub fn write_text_stream(
         object
             .read_exact(buf.get_mut(have..).unwrap_or_default())
             .map_err(read_err)?;
-        let root = segment_digest(index, &buf);
+        // Every line but the last is a full symbol's.
+        let short = len % sym_size;
+        let tail = if short == 0 { 0 } else { b64url_len(short) + 1 };
+        lines.resize(len / sym_size * line + tail, 0);
+        let write = |symbol: &[u8], line: &mut [u8]| {
+            if let Some((end, text)) = line.split_last_mut() {
+                *end = b'\n';
+                base64url_into(symbol, text);
+            }
+            true
+        };
+        let (root, _) = both(
+            || segment_digest(index, &buf),
+            || pieces(&buf, sym_size, &mut lines, line, write),
+        );
         digests.push(root);
         let k = len.div_ceil(sym_size).max(1);
         put(
             out,
             format!("segment {index} k={k} root={}\n", hex::encode(root)).as_bytes(),
         )?;
-        for symbol in buf.chunks(sym_size) {
-            put(out, base64url_encode(symbol).as_bytes())?;
-            put(out, b"\n")?;
-        }
+        put(out, &lines)?;
         buf.clear();
     }
     let commitment = object_commitment(&digests);
@@ -412,23 +428,102 @@ pub struct TextObject {
 /// last line with no line end, or a line longer than `max`, is refused.
 fn next_line<R: BufRead>(input: &mut R, max: usize) -> Result<Option<Vec<u8>>, Bof1Error> {
     let mut line = Vec::new();
+    Ok(more_line(input, max, &mut line)?.then_some(line))
+}
+
+/// [`next_line`] put at the end of `line`; `false` at the end of input.
+fn more_line<R: BufRead>(input: &mut R, max: usize, line: &mut Vec<u8>) -> Result<bool, Bof1Error> {
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
-    input
+    let read = input
         .by_ref()
         .take(limit)
-        .read_until(b'\n', &mut line)
+        .read_until(b'\n', line)
         .map_err(|_| Bof1Error::TextFormat("text read"))?;
-    if line.is_empty() {
-        return Ok(None);
+    if read == 0 {
+        return Ok(false);
     }
     if line.pop() != Some(b'\n') {
         return Err(Bof1Error::TextFormat("missing trailing newline"));
     }
-    Ok(Some(line))
+    Ok(true)
 }
 
 fn line_str(line: &[u8]) -> Result<&str, Bof1Error> {
     std::str::from_utf8(line).map_err(|_| Bof1Error::TextFormat("not text"))
+}
+
+/// A text on its way in: the open segment's symbol lines, laid end to end,
+/// and what its closed segments said.
+struct Reading {
+    /// The header lines the text began with.
+    head: String,
+    profile: Profile,
+    /// The length of a full symbol's line.
+    full_line: usize,
+    /// The open segment's index, symbol count and root.
+    open: Option<(u64, u64, [u8; 32])>,
+    /// Symbol lines of it read so far.
+    taken: u64,
+    lines: Vec<u8>,
+    bytes: Vec<u8>,
+    roots: Vec<[u8; 32]>,
+    header: Option<(Header, usize)>,
+    total: u64,
+    last_len: Option<u64>,
+}
+
+impl Reading {
+    /// Open the segment `line` names.
+    fn open(&mut self, line: &str) -> Result<(), Bof1Error> {
+        let bad = || Bof1Error::TextFormat("bad segment line");
+        let mut parts = line.split(' ').skip(1);
+        let index = parse_strict_u64(parts.next().unwrap_or_default())?;
+        let k = parts.next().and_then(|p| p.strip_prefix("k="));
+        let k = parse_strict_u64(k.ok_or_else(bad)?)?;
+        let root = parts.next().and_then(|p| p.strip_prefix("root="));
+        let root = decode_strict_lower_hex32(root.ok_or_else(bad)?)?;
+        if parts.next().is_some() || index != self.roots.len() as u64 || k == 0 {
+            return Err(bad());
+        }
+        self.open = Some((index, k, root));
+        self.taken = 0;
+        Ok(())
+    }
+
+    /// Close the open segment: its bytes go to `out` once its root holds.
+    fn close(&mut self, out: &mut dyn Write) -> Result<(), Bof1Error> {
+        let Some((index, k, root)) = self.open.take() else {
+            return Ok(());
+        };
+        let full = self.full_line.max(1);
+        let size = b64url_bytes(full);
+        let last = self.lines.len() % full;
+        let len = self.lines.len() / full * size + b64url_bytes(last);
+        self.bytes.resize(len, 0);
+        if !pieces(&self.lines, full, &mut self.bytes, size, base64url_from) {
+            return Err(Bof1Error::TextFormat("bad base64url"));
+        }
+        if self.taken != k || segment_digest(index, &self.bytes) != root {
+            return Err(Bof1Error::TextFormat("segment does not match its root"));
+        }
+        let len = len as u64;
+        if len > self.profile.segment_bytes() {
+            return Err(Bof1Error::TextFormat("non-canonical text"));
+        }
+        if index == 0 {
+            let (h, used) = Header::decode_prefix(&self.bytes)?;
+            if header_text(&h) != self.head || h.profile != self.profile.id {
+                return Err(Bof1Error::TextFormat("non-canonical text"));
+            }
+            self.header = Some((h, used));
+        }
+        put(out, &self.bytes)?;
+        self.total = self.total.saturating_add(len);
+        self.last_len = Some(len);
+        self.roots.push(root);
+        self.lines.clear();
+        Ok(())
+    }
 }
 
 /// Read a canonical text line by line and write the object's bytes to
@@ -522,128 +617,70 @@ pub fn read_text_stream<R: BufRead>(
 
     let segment_bytes = profile.segment_bytes();
     let line_max = full_line.max(MAX_HEADER_LINE);
-    let mut roots: Vec<[u8; 32]> = Vec::new();
-    let mut open: Option<(u64, u64, [u8; 32])> = None;
-    let mut taken = 0u64;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut total = 0u64;
-    let mut last_len: Option<u64> = None;
-    let mut header: Option<(Header, usize)> = None;
-    let close = |open: &mut Option<(u64, u64, [u8; 32])>,
-                 taken: u64,
-                 buf: &mut Vec<u8>,
-                 roots: &mut Vec<[u8; 32]>,
-                 header: &mut Option<(Header, usize)>,
-                 total: &mut u64,
-                 last_len: &mut Option<u64>,
-                 out: &mut dyn Write|
-     -> Result<(), Bof1Error> {
-        let Some((index, k, root)) = open.take() else {
-            return Ok(());
-        };
-        if taken != k || segment_digest(index, buf) != root {
-            return Err(Bof1Error::TextFormat("segment does not match its root"));
-        }
-        let len = buf.len() as u64;
-        if len > segment_bytes {
-            return Err(Bof1Error::TextFormat("non-canonical text"));
-        }
-        if index == 0 {
-            let (h, used) = Header::decode_prefix(buf)?;
-            if header_text(&h) != head || h.profile != profile_id {
-                return Err(Bof1Error::TextFormat("non-canonical text"));
-            }
-            *header = Some((h, used));
-        }
-        put(out, buf)?;
-        *total = total.saturating_add(len);
-        *last_len = Some(len);
-        roots.push(root);
-        buf.clear();
-        Ok(())
+    let mut read = Reading {
+        head,
+        profile,
+        full_line,
+        open: None,
+        taken: 0,
+        lines: Vec::new(),
+        bytes: Vec::new(),
+        roots: Vec::new(),
+        header: None,
+        total: 0,
+        last_len: None,
     };
     let commitment = loop {
-        let line = next_line(&mut input, line_max)?
-            .ok_or(Bof1Error::TextFormat("missing end commitment"))?;
-        let line = line_str(&line)?;
-        if let Some(commit_hex) = line.strip_prefix("end commitment=") {
-            close(
-                &mut open,
-                taken,
-                &mut buf,
-                &mut roots,
-                &mut header,
-                &mut total,
-                &mut last_len,
-                out,
-            )?;
-            break decode_strict_lower_hex32(commit_hex)?;
+        let start = read.lines.len();
+        if !more_line(&mut input, line_max, &mut read.lines)? {
+            return Err(Bof1Error::TextFormat("missing end commitment"));
         }
-        if let Some(rest) = line.strip_prefix("segment ") {
-            close(
-                &mut open,
-                taken,
-                &mut buf,
-                &mut roots,
-                &mut header,
-                &mut total,
-                &mut last_len,
-                out,
-            )?;
+        let line = read.lines.get(start..).unwrap_or_default();
+        // A space or an equals sign is in no symbol line.
+        if line.starts_with(b"end commitment=") || line.starts_with(b"segment ") {
+            let line = read.lines.split_off(start);
+            let line = line_str(&line)?;
+            read.close(out)?;
+            if let Some(commit_hex) = line.strip_prefix("end commitment=") {
+                break decode_strict_lower_hex32(commit_hex)?;
+            }
             // Every segment but the last is full.
-            if last_len.is_some_and(|l| l != segment_bytes) {
+            if read.last_len.is_some_and(|l| l != segment_bytes) {
                 return Err(Bof1Error::TextFormat("non-canonical text"));
             }
-            let mut parts = rest.split(' ');
-            let index = parse_strict_u64(parts.next().unwrap_or_default())?;
-            let k = parse_strict_u64(
-                parts
-                    .next()
-                    .and_then(|p| p.strip_prefix("k="))
-                    .ok_or(Bof1Error::TextFormat("bad segment line"))?,
-            )?;
-            let root = decode_strict_lower_hex32(
-                parts
-                    .next()
-                    .and_then(|p| p.strip_prefix("root="))
-                    .ok_or(Bof1Error::TextFormat("bad segment line"))?,
-            )?;
-            if parts.next().is_some() || index != roots.len() as u64 || k == 0 {
-                return Err(Bof1Error::TextFormat("bad segment line"));
-            }
-            open = Some((index, k, root));
-            taken = 0;
+            read.open(line)?;
             continue;
         }
-        let Some((_, k, _)) = open else {
+        let Some((_, k, _)) = read.open else {
             return Err(Bof1Error::TextFormat("symbol outside a segment"));
         };
-        if taken >= k || line.is_empty() || line.len() > full_line {
+        let len = line.len();
+        if read.taken >= k || len == 0 || len > full_line {
             return Err(Bof1Error::TextFormat("bad symbol line"));
         }
         // Every symbol line is full but a segment's last.
-        if taken + 1 < k && line.len() != full_line {
+        if read.taken + 1 < k && len != full_line {
             return Err(Bof1Error::TextFormat("non-canonical text"));
         }
-        let symbol = base64url_decode(line)?;
-        meter.charge_bytes(symbol.len() as u64)?;
-        buf.extend_from_slice(&symbol);
-        taken = taken.saturating_add(1);
+        meter.charge_bytes(b64url_bytes(len) as u64)?;
+        read.taken += 1;
     };
     if next_line(&mut input, line_max)?.is_some() {
         return Err(Bof1Error::TextFormat("lines after end"));
     }
-    if object_commitment(&roots) != commitment {
+    if object_commitment(&read.roots) != commitment {
         return Err(Bof1Error::CommitmentMismatch);
     }
-    let (header, used) = header.ok_or(Bof1Error::TextFormat("missing segment"))?;
-    if (used as u64).checked_add(header.payload_len) != Some(total) {
+    let (header, used) = read
+        .header
+        .ok_or(Bof1Error::TextFormat("missing segment"))?;
+    if (used as u64).checked_add(header.payload_len) != Some(read.total) {
         return Err(Bof1Error::TextFormat("non-canonical text"));
     }
     meter.charge_bytes(header.payload_len)?;
     Ok(TextObject {
         header,
-        object_len: total,
+        object_len: read.total,
         commitment,
     })
 }
@@ -679,69 +716,116 @@ pub const TEXT_MAGIC: &str = "BUD-OBJECT 1";
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn b64url_char(six_bits: u8) -> char {
-    B64URL_ALPHABET
-        .get(usize::from(six_bits & 0x3f))
-        .copied()
-        .map_or('A', char::from)
+/// What a character adds to the 24 bits of its four, by its place among
+/// them. Anything else sets the top bit.
+static B64URL_VALUES: LazyLock<[[u32; 256]; 4]> = LazyLock::new(|| {
+    let value = |c: usize| {
+        let at = B64URL_ALPHABET.iter().position(|a| usize::from(*a) == c)?;
+        u32::try_from(at).ok()
+    };
+    from_fn(|place| from_fn(|c| value(c).map_or(NOT_B64URL, |v| v << (18 - 6 * place))))
+});
+
+/// The bit no 24 bits of text set.
+const NOT_B64URL: u32 = 1 << 31;
+
+fn b64url_char(bits: u8) -> u8 {
+    let at = usize::from(bits & 0x3f);
+    B64URL_ALPHABET.get(at).copied().unwrap_or(b'A')
 }
 
-const fn b64url_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'-' => Some(62),
-        b'_' => Some(63),
-        _ => None,
+/// The 24 bits of a group of up to four characters, first character first.
+fn b64url_group(values: &[[u32; 256]; 4], group: &[u8]) -> u32 {
+    group.iter().zip(values).fold(0, |bits, (c, values)| {
+        bits | values.get(usize::from(*c)).copied().unwrap_or(NOT_B64URL)
+    })
+}
+
+/// The length of `len` bytes as unpadded base64.
+const fn b64url_len(len: usize) -> usize {
+    len / 3 * 4 + (len % 3 * 4).div_ceil(3)
+}
+
+/// The length of the bytes `len` characters of unpadded base64 stand for.
+const fn b64url_bytes(len: usize) -> usize {
+    len / 4 * 3 + len % 4 * 3 / 4
+}
+
+/// Write `data` as unpadded base64 to `out`, [`b64url_len`] bytes long.
+fn base64url_into(data: &[u8], out: &mut [u8]) {
+    let (from, to) = (data.chunks_exact(3), out.chunks_exact_mut(4));
+    let last = from.remainder();
+    let mut at = 0;
+    for (three, four) in from.zip(to) {
+        if let ([a, b, c], [w, x, y, z]) = (three, four) {
+            *w = b64url_char(a >> 2);
+            *x = b64url_char((a << 4) | (b >> 4));
+            *y = b64url_char((b << 2) | (c >> 6));
+            *z = b64url_char(*c);
+        }
+        at += 4;
+    }
+    match (last, out.get_mut(at..)) {
+        ([a], Some([w, x])) => {
+            *w = b64url_char(a >> 2);
+            *x = b64url_char(a << 4);
+        }
+        ([a, b], Some([w, x, y])) => {
+            *w = b64url_char(a >> 2);
+            *x = b64url_char((a << 4) | (b >> 4));
+            *y = b64url_char(b << 2);
+        }
+        _ => {}
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn base64url_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().saturating_mul(4).div_ceil(3));
-    for chunk in data.chunks(3) {
-        let b0 = chunk.first().copied().unwrap_or(0);
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        out.push(b64url_char(b0 >> 2));
-        out.push(b64url_char(((b0 & 0x03) << 4) | (b1 >> 4)));
-        if chunk.len() > 1 {
-            out.push(b64url_char(((b1 & 0x0f) << 2) | (b2 >> 6)));
-        }
-        if chunk.len() > 2 {
-            out.push(b64url_char(b2 & 0x3f));
-        }
-    }
-    out
+    let mut out = vec![0; b64url_len(data.len())];
+    base64url_into(data, &mut out);
+    out.into_iter().map(char::from).collect()
 }
 
-fn base64url_decode(s: &str) -> Result<Vec<u8>, Bof1Error> {
-    let rem = s.len() % 4;
-    if rem == 1 {
-        return Err(Bof1Error::TextFormat("invalid base64url length"));
+/// Read unpadded base64 into `out`, [`b64url_bytes`] bytes long. `false` for
+/// a character outside the alphabet, a length no bytes have, or unused bits
+/// that are not zero.
+fn base64url_from(text: &[u8], out: &mut [u8]) -> bool {
+    let (from, to) = (text.chunks_exact(4), out.chunks_exact_mut(3));
+    let last = from.remainder();
+    let values = &*B64URL_VALUES;
+    // The top bit stays here when any character was not of the alphabet.
+    let mut seen = 0;
+    let mut at = 0;
+    for (four, three) in from.zip(to) {
+        let bits = b64url_group(values, four);
+        seen |= bits;
+        let [_, bytes @ ..] = bits.to_be_bytes();
+        three.copy_from_slice(&bytes);
+        at += 3;
     }
-    let mut out = Vec::with_capacity(s.len().saturating_mul(3) / 4);
-    for quad in s.as_bytes().chunks(4) {
-        let v0 = b64url_val(*quad.first().ok_or(Bof1Error::TextFormat("b64"))?)
-            .ok_or(Bof1Error::TextFormat("bad base64url char"))?;
-        let v1 = b64url_val(*quad.get(1).ok_or(Bof1Error::TextFormat("b64"))?)
-            .ok_or(Bof1Error::TextFormat("bad base64url char"))?;
-        out.push((v0 << 2) | (v1 >> 4));
-        if let Some(&c2) = quad.get(2) {
-            let v2 = b64url_val(c2).ok_or(Bof1Error::TextFormat("bad base64url char"))?;
-            if quad.len() == 2 && (v1 & 0x0f) != 0 {
-                return Err(Bof1Error::TextFormat("non-zero base64url tail bits"));
-            }
-            out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
-            if let Some(&c3) = quad.get(3) {
-                let v3 = b64url_val(c3).ok_or(Bof1Error::TextFormat("bad base64url char"))?;
-                out.push(((v2 & 0x03) << 6) | v3);
-            } else if (v2 & 0x03) != 0 {
-                return Err(Bof1Error::TextFormat("non-zero base64url tail bits"));
-            }
-        } else if (v1 & 0x0f) != 0 {
-            return Err(Bof1Error::TextFormat("non-zero base64url tail bits"));
+    let bits = b64url_group(values, last);
+    let [_, a, b, c] = bits.to_be_bytes();
+    // What the last characters say past the last byte is zero.
+    let spare = match (last.len(), out.get_mut(at..)) {
+        (0, Some([])) => 0,
+        (2, Some([x])) => {
+            *x = a;
+            b | c
         }
+        (3, Some([x, y])) => {
+            (*x, *y) = (a, b);
+            c
+        }
+        _ => return false,
+    };
+    (seen | bits) & NOT_B64URL == 0 && spare == 0
+}
+
+#[cfg(test)]
+fn base64url_decode(s: &str) -> Result<Vec<u8>, Bof1Error> {
+    let mut out = vec![0; b64url_bytes(s.len())];
+    if !base64url_from(s.as_bytes(), &mut out) {
+        return Err(Bof1Error::TextFormat("bad base64url"));
     }
     Ok(out)
 }
@@ -819,6 +903,36 @@ mod tests {
         // Nor does a text with a line folded differently parse.
         let folded = text.replacen("\n", "\n\n", 3);
         assert!(Object::decode_text(&folded, &mut meter()).is_err());
+    }
+
+    #[test]
+    fn base64url_is_the_standard_one_and_has_one_form() {
+        for (bytes, text) in [
+            (&b""[..], ""),
+            (b"n", "bg"),
+            (b"no", "bm8"),
+            (b"nod", "bm9k"),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xfb, 0xff, 0xfe], "-__-"),
+        ] {
+            assert_eq!(base64url_encode(bytes), text);
+            assert_eq!(base64url_decode(text).unwrap(), bytes);
+        }
+        // Not of the alphabet, a length no bytes have, unused bits set.
+        for bad in [
+            "Zm9+", "Zm9/", "Zg==", "Zm9vA", "A", "Zh", "Zm9", "Z\u{e9}g",
+        ] {
+            assert!(base64url_decode(bad).is_err(), "{bad}");
+        }
+        for len in 0..200usize {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 89 % 256) as u8).collect();
+            let text = base64url_encode(&bytes);
+            assert_eq!(
+                (text.len(), b64url_bytes(text.len())),
+                (b64url_len(len), len)
+            );
+            assert_eq!(base64url_decode(&text).unwrap(), bytes);
+        }
     }
 
     #[test]

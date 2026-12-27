@@ -32,6 +32,7 @@ pub mod composite;
 pub mod compression_context;
 pub mod content_id;
 pub mod content_ref;
+mod cores;
 pub mod custody;
 pub mod embed;
 pub mod fees;

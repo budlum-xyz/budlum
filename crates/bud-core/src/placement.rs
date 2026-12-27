@@ -55,6 +55,11 @@ const FRACTION_HOLDERS: u32 = 128;
 /// Full holders one segment may have at most: the length of the class table.
 pub const MOST_FULL_HOLDERS: u32 = 1_024;
 
+/// The steps above [`FRACTION_HOLDERS`], and the Full validators the directory
+/// has to have more of before a vote takes one. A step nobody can fill would
+/// only make every registration wait for holders that are not there.
+const HOLDER_STEPS: [(u32, usize); 3] = [(256, 300), (512, 600), (MOST_FULL_HOLDERS, 1_200)];
+
 /// The weight a Full custodian is drawn with when it declared less: a Full
 /// validator runs a server, so its declared quota is never read below 1 TiB.
 pub const FULL_QUOTA_FLOOR_BYTES: u64 = 1 << 40;
@@ -276,6 +281,21 @@ pub struct Directory {
 }
 
 impl Directory {
+    /// Whether a vote may set the most Full holders of a segment to `most`
+    /// with the validators that are here.
+    #[must_use]
+    pub fn opens_step(&self, most: u32) -> bool {
+        let full = self
+            .holders
+            .iter()
+            .filter(|h| h.class == Class::Full)
+            .count();
+        most <= FRACTION_HOLDERS
+            || HOLDER_STEPS
+                .iter()
+                .any(|(step, needed)| *step == most && full > *needed)
+    }
+
     /// A snapshot of `holders`: ordered by address, one entry per address,
     /// holders without quota dropped.
     #[must_use]

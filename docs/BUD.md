@@ -250,7 +250,8 @@ set the chain does not run.
  the class's aim: a group that offers a tenth (Kale), a twentieth (Denge) or
  a fortieth (Yalin) of all quota holds more than `f` of a segment's holders
  with probability at most 2^-41, 2^-29 or 2^-25. So redundancy falls as
- holders join. The numbers are the constant `CLASS_F`
+ holders join. A vote takes `max_full_holders` to 256, 512 or 1 024 only while
+ the directory has more than 300, 600 or 1 200 Full validators. The numbers are the constant `CLASS_F`
  (`crates/bud-core/src/class_table.rs`), which `budlum-tools class-table` writes and
  checks in whole-number arithmetic. For `k` = 4096:
 
@@ -1119,6 +1120,37 @@ included.
 |---|---:|
 | Content digest | 97 |
 | Codec selection, symbols of the whole space, roots | 3 851 |
+
+#### Speed targets
+
+The rows of `cargo bench --bench bud_measure -- --speed`, the best of three
+runs each, on four cores, built with `CARGO_PROFILE_BENCH_LTO=off`,
+`CARGO_PROFILE_BENCH_CODEGEN_UNITS=16` and
+`--config 'profile.bench.package.bud-core.codegen-units=1'`. An upload codes
+the space of its class and a view is given the source symbols with their
+proofs.
+
+| Row | Measured | Target | Met |
+|---|---:|---:|---|
+| View of 100 bytes | 21 us | 1 000 us | yes |
+| Codec step of a file up to 16 KiB | 3.98 ms | 10 ms, a third of the 30 ms before | yes |
+| Dense QR pictures, 3 planes of 4 by 4 at one pixel a module | 74.2 a second | 10 a second | yes |
+| Upload of 64 MiB, Kale | 72 MiB/s | 52 MiB/s | yes |
+| Upload of 64 MiB, Denge | 80 MiB/s | 65 MiB/s | yes |
+| Upload of 64 MiB, Yalin | 79 MiB/s | 65 MiB/s | yes |
+| View of 64 MiB from its source symbols | 207 MiB/s | 78 MiB/s, three times the 26 before | yes |
+| Object to text, 64 MiB | 1.5 digests of the content | 2 | yes |
+| Text to object, 64 MiB | 1.9 digests | 2 | yes |
+| Object to frame stream, 64 MiB | 1.7 digests | 2 | yes |
+| Frame stream to object, 64 MiB | 1.6 digests | 2 | yes |
+
+The first run of these rows met six of the eleven: a dense picture took
+the detector's word for the mask of each of its 48 symbols (1.1 pictures a
+second), a view checked every symbol's path twice on one core (56 MiB/s), and
+text went through one character at a time (4.5 and 15.4 digests), and frames
+were cut by the coder (3.5 digests). At two or
+four pixels a module a picture may be photographed, so each symbol keeps the
+first mask the detector reads and a picture takes longer.
 
 #### Screen to camera under P1
 

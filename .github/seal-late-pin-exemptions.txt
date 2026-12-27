@@ -21,3 +21,4 @@ e0f622ba0899c4f0afe577feba86c8f35c5a8cc4aa74fba2213b141bedd3519e xtask/gates/pin
 621ec12a84ac9ab5f28812c216bff9849e28444dceb6b013f62a708c388ad64c xtask/gates/pins/budzero-tree.pins budzero/ budzero pins regenerated one commit after the verifier-registry hardening moved those sources
 ae3b01200bae4ee27fce42b90a4a4db41024e63d9237bd5885a991743df66d9a xtask/gates/pins/budzero-tree.pins budzero/ budzero pins regenerated one commit after the bud-cli borrow cleanup in a pushed history
 6130933c90e798bb57399c84eebb86748a1d9ac312c75cd251cd062baf92dab6 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured two commits after the budzero re-pin of the AIR fingerprint test moved the pins file
+4518fb3f6db15d98c9f3059adcbc5e4ba65299c812d3a05c65fc6c6b63837197 .github/gate-source-provenance-baseline.txt xtask/gates/ provenance re-measured one commit after the gate lock changed on the main branch in a shared history

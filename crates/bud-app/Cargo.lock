@@ -229,7 +229,6 @@ version = "0.1.0"
 dependencies = [
  "bud-core",
  "rand",
- "serde",
  "thiserror",
  "zeroize",
 ]

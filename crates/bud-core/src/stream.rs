@@ -28,6 +28,7 @@
 
 use super::bof1::{Bof1Error, CodecId, Flags, Header, CODEC_RAW};
 use super::content_id::{ContentId, ContentIdKind, ContentKey, PublicHasher, SealedHasher};
+use super::cores::each;
 use super::custody::{verify_segment_root, PathStep};
 use super::film::{Cover, FilmError, FilmHead, FilmName, VideoHasher};
 use super::fountain::verify::{verify_proven_segment, verify_segment, VerifiedSymbol};
@@ -1697,8 +1698,12 @@ where
         .cloned();
     let mut proven_symbols = Vec::with_capacity(fetched.items.len());
     let mut unproven = Vec::new();
-    for item in std::mem::take(&mut fetched.items) {
-        match verify_item_symbol(&roots, record.profile.symbol_size, index, &item) {
+    let items = std::mem::take(&mut fetched.items);
+    let checked = each(&items, |item| {
+        verify_item_symbol(&roots, record.profile.symbol_size, index, item)
+    });
+    for (item, symbol) in items.into_iter().zip(checked) {
+        match symbol {
             Ok(symbol) => proven_symbols.push(symbol),
             // A space opened later is on the chain, not in the record: its
             // symbols are candidates here. One of the committed space that

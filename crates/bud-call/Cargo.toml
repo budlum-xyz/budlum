@@ -10,7 +10,6 @@ description = "B.U.D.: calls as live QR film, sealed device to device, and voice
 bud-core = { path = "../bud-core", default-features = false }
 opusic-c = { version = "=1.6.1", optional = true }
 rand = "0.10.1"
-serde = { version = "1.0", features = ["derive"] }
 thiserror = "2"
 zeroize = "=1.9.2"
 

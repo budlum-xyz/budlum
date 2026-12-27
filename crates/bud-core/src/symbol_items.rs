@@ -137,45 +137,28 @@ pub fn verify_symbol_range_response(
     symbol_size: u16,
     resp: &SymbolRangeResponse,
 ) -> Result<(), SymbolProtocolError> {
+    verify_items(segment, symbol_root, symbol_count, symbol_size, &resp.items)
+}
+
+fn verify_items(
+    segment: u64,
+    symbol_root: [u8; 32],
+    symbol_count: u64,
+    symbol_size: u16,
+    items: &[VerifiedSymbolItem],
+) -> Result<(), SymbolProtocolError> {
     if symbol_size == 0 {
         return Err(SymbolProtocolError::BadMerkleProof);
     }
-    if usize::try_from(MAX_SYMBOLS_PER_REQUEST).is_ok_and(|max| resp.items.len() > max) {
+    if usize::try_from(MAX_SYMBOLS_PER_REQUEST).is_ok_and(|max| items.len() > max) {
         return Err(SymbolProtocolError::InvalidSymbolCount);
     }
-    let expected_len = usize::from(symbol_size);
-    let ctx = ProofContext {
-        symbol_root,
-        symbol_count,
-        sub_blocks: sub_block_count(expected_len),
-    };
     let mut seen_esis = BTreeSet::new();
-    for item in &resp.items {
-        if item.symbol.segment != segment
-            || item.symbol.esi != item.proof.esi
-            || item.symbol.data.len() != expected_len
-            || !seen_esis.insert(item.symbol.esi)
-        {
+    for item in items {
+        if !seen_esis.insert(item.symbol.esi) {
             return Err(SymbolProtocolError::BadMerkleProof);
         }
-        let audit = super::custody::Audit {
-            segment,
-            position: item.proof.position,
-            sub_block: 0,
-        };
-        item.proof
-            .verify(&audit, &ctx)
-            .map_err(|_| SymbolProtocolError::BadMerkleProof)?;
-        let prefix_len = expected_len.min(super::custody::SUB_BLOCK);
-        let Some(sym_prefix) = item.symbol.data.get(..prefix_len) else {
-            return Err(SymbolProtocolError::BadMerkleProof);
-        };
-        let Some(proof_prefix) = item.proof.bytes.get(..prefix_len) else {
-            return Err(SymbolProtocolError::BadMerkleProof);
-        };
-        if sym_prefix != proof_prefix {
-            return Err(SymbolProtocolError::BadMerkleProof);
-        }
+        check_proof(segment, symbol_root, symbol_count, symbol_size, item)?;
         if !verify_symbol_root_path(
             symbol_root,
             symbol_count,
@@ -190,6 +173,43 @@ pub fn verify_symbol_range_response(
     Ok(())
 }
 
+/// Everything about one item but the path of its whole symbol: its place,
+/// its length, and its first sub-block, proven and equal to the symbol's.
+fn check_proof(
+    segment: u64,
+    symbol_root: [u8; 32],
+    symbol_count: u64,
+    symbol_size: u16,
+    item: &VerifiedSymbolItem,
+) -> Result<(), SymbolProtocolError> {
+    let expected_len = usize::from(symbol_size);
+    if expected_len == 0
+        || item.symbol.segment != segment
+        || item.symbol.esi != item.proof.esi
+        || item.symbol.data.len() != expected_len
+    {
+        return Err(SymbolProtocolError::BadMerkleProof);
+    }
+    let ctx = ProofContext {
+        symbol_root,
+        symbol_count,
+        sub_blocks: sub_block_count(expected_len),
+    };
+    let audit = super::custody::Audit {
+        segment,
+        position: item.proof.position,
+        sub_block: 0,
+    };
+    item.proof
+        .verify(&audit, &ctx)
+        .map_err(|_| SymbolProtocolError::BadMerkleProof)?;
+    let prefix = ..expected_len.min(super::custody::SUB_BLOCK);
+    match (item.symbol.data.get(prefix), item.proof.bytes.get(prefix)) {
+        (Some(own), Some(proven)) if own == proven => Ok(()),
+        _ => Err(SymbolProtocolError::BadMerkleProof),
+    }
+}
+
 /// Verify one [`VerifiedSymbolItem`] of `segment` against an object's
 /// consensus roots: the root covering its ESI resolves (the committed
 /// segment root through its path to the segments root, or a later space),
@@ -202,6 +222,24 @@ pub fn verify_symbol_range_response(
 pub fn verify_item(
     roots: &ObjectRoots,
     symbol_size: u16,
+    segment: u64,
+    item: &VerifiedSymbolItem,
+) -> Result<SymbolRoot, SymbolProtocolError> {
+    let sym_root = root_over(roots, segment, item)?;
+    verify_items(
+        segment,
+        sym_root.root,
+        u64::from(sym_root.count),
+        symbol_size,
+        std::slice::from_ref(item),
+    )?;
+    Ok(sym_root)
+}
+
+/// The root that covers an item's ESI, and the item standing where that root
+/// has it.
+fn root_over(
+    roots: &ObjectRoots,
     segment: u64,
     item: &VerifiedSymbolItem,
 ) -> Result<SymbolRoot, SymbolProtocolError> {
@@ -220,20 +258,10 @@ pub fn verify_item(
     if item.proof.position != expected_pos {
         return Err(SymbolProtocolError::BadMerkleProof);
     }
-    let single = SymbolRangeResponse {
-        items: vec![item.clone()],
-    };
-    verify_symbol_range_response(
-        segment,
-        sym_root.root,
-        u64::from(sym_root.count),
-        symbol_size,
-        &single,
-    )?;
     Ok(sym_root)
 }
 
-/// [`verify_item`], and the item's symbol as a [`VerifiedSymbol`] a decoder
+/// What [`verify_item`] checks, and the item's symbol as a [`VerifiedSymbol`] a decoder
 /// takes: the symbol's leaf folds through the item's root path to the root
 /// the object's roots resolve.
 ///
@@ -246,11 +274,13 @@ pub fn verify_item_symbol(
     segment: u64,
     item: &VerifiedSymbolItem,
 ) -> Result<VerifiedSymbol, SymbolProtocolError> {
-    let sym_root = verify_item(roots, symbol_size, segment, item)?;
+    let sym_root = root_over(roots, segment, item)?;
+    let count = u64::from(sym_root.count);
+    check_proof(segment, sym_root.root, count, symbol_size, item)?;
     verify::verify_proven(
         item.symbol.clone(),
         &sym_root.root,
-        u64::from(sym_root.count),
+        count,
         item.proof.position,
         &item.proof.root_path,
     )

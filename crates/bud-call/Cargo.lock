@@ -88,7 +88,6 @@ dependencies = [
  "bud-core",
  "opusic-c",
  "rand",
- "serde",
  "serde_json",
  "thiserror",
  "zeroize",

@@ -7,6 +7,7 @@
 //! `26 + 2911 = 2937 <= 2953`, fitting inside one ISO QR Version 40 ECC-L
 //! byte-mode symbol.
 
+use super::cores::both;
 use super::fountain::{FountainError, SegmentEncoder, Symbol, SymbolKind, MAX_ESI};
 use super::limits::{Profile, RFC6330_MAX_SOURCE_SYMBOLS};
 use super::meter::{Meter, MeterError};
@@ -281,12 +282,31 @@ where
         reader
             .read_exact(&mut buf)
             .map_err(|e| FrameWireError::Fountain(FountainError::Io(e.to_string())))?;
-        digests.push(segment_digest(seg_idx, &buf));
-        let enc = SegmentEncoder::new(seg_idx, &buf, profile)?;
-        let k = enc.k();
-        for sym in enc.source_symbols() {
-            sink(BudFrame::from_symbol(sym, seg_len, k)?)?;
+        // The source symbols are the segment itself, cut: only repair codes.
+        let size = usize::from(profile.symbol_size);
+        let k =
+            u32::try_from(len.div_ceil(size).max(1)).map_err(|_| FrameWireError::BadGeometry)?;
+        let cut = || {
+            (0..k)
+                .zip(buf.chunks(size))
+                .map(|(esi, piece)| {
+                    let mut data = Vec::with_capacity(size);
+                    data.extend_from_slice(piece);
+                    data.resize(size, 0);
+                    let segment = seg_idx;
+                    BudFrame::from_symbol(Symbol { segment, esi, data }, seg_len, k)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let (digest, frames) = both(|| segment_digest(seg_idx, &buf), cut);
+        digests.push(digest);
+        for frame in frames? {
+            sink(frame)?;
         }
+        if repair_per_segment == 0 {
+            continue;
+        }
+        let enc = SegmentEncoder::new(seg_idx, &buf, profile)?;
         for sym in enc.repair_symbols(0, repair_per_segment)? {
             sink(BudFrame::from_symbol(sym, seg_len, k)?)?;
         }

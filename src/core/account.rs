@@ -5067,6 +5067,15 @@ impl AccountState {
     fn apply_registry_parameter_update(&mut self, key: &str, value: &str) -> Result<(), String> {
         if crate::bud::params::BUD_GOVERNANCE_KEYS.contains(&key) {
             let next = self.bud.params().with_update(key, value)?;
+            let most = next.placement.max_full_holders;
+            if most > self.bud.params().placement.max_full_holders
+                && !self.bud_custody_directory().opens_step(most)
+            {
+                return Err(format!(
+                    "{key}: a step of 256, 512 or 1024 holders needs more than 300, 600 or 1200 \
+                     Full validators"
+                ));
+            }
             self.bud.set_params(next);
             return Ok(());
         }
@@ -7736,6 +7745,48 @@ mod tests {
             .apply_registry_parameter_update("liveness_slashing_enabled", "on")
             .is_err());
         assert!(state.registry.params().liveness_slashing_enabled);
+    }
+
+    /// The most holders of a segment go up a step only with the validators to
+    /// fill it, and come down at any time.
+    #[test]
+    fn holders_of_a_segment_go_up_by_steps_the_directory_can_fill() {
+        const KEY: &str = "bud.placement.max_full_holders";
+        use crate::bud::placement::{Class, Directory, Holder};
+        let directory = |full: u32| {
+            let holder = |i: u32, class| {
+                let mut address = [0; 32];
+                address[..4].copy_from_slice(&i.to_be_bytes());
+                Holder {
+                    address,
+                    class,
+                    quota_bytes: 1 << 40,
+                    domain: i % 8,
+                }
+            };
+            let phones = (10_000..12_000).map(|i| holder(i, Class::Mobile));
+            Directory::new(
+                (0..full)
+                    .map(|i| holder(i, Class::Full))
+                    .chain(phones)
+                    .collect(),
+            )
+        };
+        for (step, needed) in [(256, 300), (512, 600), (1_024, 1_200)] {
+            assert!(!directory(needed).opens_step(step));
+            assert!(directory(needed + 1).opens_step(step));
+        }
+        assert!(!directory(2_000).opens_step(300), "between two steps");
+        assert!(directory(0).opens_step(128));
+
+        let mut state = AccountState::new();
+        let refused = state.apply_registry_parameter_update(KEY, "256");
+        assert!(refused.unwrap_err().contains("300"));
+        assert_eq!(state.bud.params().placement.max_full_holders, 128);
+        for value in ["64", "128"] {
+            state.apply_registry_parameter_update(KEY, value).unwrap();
+        }
+        assert_eq!(state.bud.params().placement.max_full_holders, 128);
     }
 
     #[test]
