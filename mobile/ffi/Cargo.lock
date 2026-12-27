@@ -552,13 +552,13 @@ name = "budlum-mobile-core"
 version = "0.1.0"
 dependencies = [
  "budlum-budl",
+ "budlum-slh",
  "budlum-types",
  "ed25519-dalek",
  "libcrux-ml-dsa",
  "ml-dsa",
  "sha2 0.11.1",
  "sha3 0.10.9",
- "slh-dsa",
  "zeroize",
 ]
 
@@ -576,6 +576,13 @@ dependencies = [
  "sha3 0.10.9",
  "tempfile",
  "uniffi",
+]
+
+[[package]]
+name = "budlum-slh"
+version = "0.1.0"
+dependencies = [
+ "slh-dsa",
 ]
 
 [[package]]

@@ -248,9 +248,16 @@ try {
   const blocked = said.filter((text) => !/404|favicon/.test(text));
   assert.deepEqual(blocked, [], "the policy of the pages lets them work");
 } finally {
-  const over = new Promise((r) => { chrome.on("exit", r); });
-  chrome.kill();
-  await over;
+  // Asked to close, Chrome ends its helpers first: killed, it leaves them
+  // writing into the profile while the profile is taken away.
+  if (chrome.exitCode === null && chrome.signalCode === null) {
+    const over = new Promise((r) => { chrome.on("exit", r); });
+    const late = setTimeout(() => chrome.kill("SIGKILL"), 10_000);
+    toChrome.on("error", () => {});
+    command("Browser.close").catch(() => {});
+    await over;
+    clearTimeout(late);
+  }
   server.close();
-  fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  fs.rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 }

@@ -9,7 +9,6 @@ use crate::bud::report::Report;
 use crate::core::hash::hash_fields_bytes;
 use serde_json::Value;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const NAME_TAG: &[u8] = b"BDLM_NODE_REPORT_V1";
@@ -67,7 +66,12 @@ impl ReportBox {
         let bytes = serde_json::to_vec(report).map_err(|e| e.to_string())?;
         let part = path.with_extension("part");
         let mut open = std::fs::OpenOptions::new();
-        open.write(true).create(true).truncate(true).mode(0o600);
+        open.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open.mode(0o600);
+        }
         open.open(&part)
             .and_then(|mut file| io::Write::write_all(&mut file, &bytes))
             .and_then(|()| std::fs::rename(&part, &path))

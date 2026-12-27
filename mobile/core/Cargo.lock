@@ -81,6 +81,7 @@ name = "budlum-mobile-core"
 version = "0.1.0"
 dependencies = [
  "budlum-budl",
+ "budlum-slh",
  "budlum-types",
  "ed25519-dalek",
  "hex",
@@ -89,8 +90,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "sha3 0.10.9",
- "slh-dsa",
  "zeroize",
+]
+
+[[package]]
+name = "budlum-slh"
+version = "0.1.0"
+dependencies = [
+ "slh-dsa",
 ]
 
 [[package]]
