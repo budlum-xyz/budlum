@@ -801,9 +801,7 @@ mod integration_tests {
         conflicting_block.producer = Some(pubkey);
         conflicting_block.sign(&sig_key);
 
-        let result = blockchain
-            .validate_and_add_block(conflicting_block)
-            .map(|()| ());
+        let result = blockchain.validate_and_add_block(conflicting_block);
         assert!(result.is_err());
         // The finality conflict is checked before tip continuity.
         let err = result.unwrap_err();

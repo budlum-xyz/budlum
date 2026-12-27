@@ -43,7 +43,7 @@ fn test_blockchain_invalid_previous_hash() {
     let mut block = Block::new(1, "WRONG_HASH".to_string(), vec![]);
     block.chain_id = 45262;
     // Should fail at blockchain level before consensus
-    assert!(bc.validate_and_add_block(block).map(|()| ()).is_err());
+    assert!(bc.validate_and_add_block(block).is_err());
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn test_blockchain_future_timestamp_buffer() {
         reason.0
     );
     // And the chain refuses the block.
-    let res = bc.validate_and_add_block(block).map(|()| ());
+    let res = bc.validate_and_add_block(block);
     assert!(
         res.is_err(),
         "future-timestamp block must be rejected (timestamp drift protection)"

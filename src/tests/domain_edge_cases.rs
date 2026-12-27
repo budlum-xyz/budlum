@@ -177,7 +177,6 @@ mod tests {
         block.hash = block.calculate_hash();
         let error = bc1
             .validate_and_add_block(block)
-            .map(|()| ())
             .expect_err("a block of another chain must be refused");
         assert!(
             error.to_lowercase().contains("chain"),
