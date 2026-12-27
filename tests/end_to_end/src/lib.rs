@@ -148,8 +148,10 @@ fn due(reason: impl std::fmt::Display) -> Words {
 /// process and locks no block.
 fn work_member() -> WorkMember {
     WorkMember {
+        standby: None,
         bond: u128::from(STAKE),
         key: LaneKey::Lms {
+            era_start: 0,
             public_key: vec![0; 56],
         },
         hcle_commitment: [0; 32],

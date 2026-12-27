@@ -770,7 +770,7 @@ fn a_device_writes_the_recovery_box_and_cannot_open_it() {
 }
 
 #[test]
-fn a_quorum_of_guardians_restore_every_circle() {
+fn three_of_five_guardians_restore_every_circle() {
     let mut net = network();
     let mut home = founded(&net, true);
     let mut family = founded(&net, false);
