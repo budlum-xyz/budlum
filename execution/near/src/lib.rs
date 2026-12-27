@@ -35,9 +35,6 @@ pub const NS_NEAR_STATE: &str = "ee/near/state";
 /// Magic prefix for deterministic Budlum-NEAR contract bundles (`"NEAR"`).
 pub const NEAR_BLOB_MAGIC: &[u8; 4] = b"NEAR";
 
-/// Standard WASM binary magic + version 1 (`\0asm\x01\0\0\0`).
-pub const WASM_MAGIC_V1: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-
 /// Maximum NEAR contract payload size (`1 MiB`).
 pub const MAX_NEAR_CONTRACT_BYTES: usize = 1_048_576;
 
@@ -128,12 +125,15 @@ pub fn encode_near_blob(prog: &NearContractProgram) -> Result<Vec<u8>, EeRefusal
     Ok(out)
 }
 
-/// Decodes and validates a NEAR WASM contract blob (`"NEAR"` JSON bundle or raw `\0asm` binary).
+/// Decodes and validates a `"NEAR"` contract bundle.
+///
+/// A raw `\0asm` binary is refused: this worker runs no WASM. It used to be
+/// stored, and then every call to it succeeded without having done anything.
 ///
 /// # Errors
 ///
-/// Returns [`EeRefusal`] if the header, float prohibition, or size bounds fail.
-pub fn decode_near_blob(code: &[u8]) -> Result<Option<NearContractProgram>, EeRefusal> {
+/// Returns [`EeRefusal`] if the header or a size bound fails.
+pub fn decode_near_blob(code: &[u8]) -> Result<NearContractProgram, EeRefusal> {
     if code.len() > MAX_NEAR_CONTRACT_BYTES {
         return Err(EeRefusal {
             code: RefusalCode::TooLarge,
@@ -164,14 +164,11 @@ pub fn decode_near_blob(code: &[u8]) -> Result<Option<NearContractProgram>, EeRe
                 });
             }
         }
-        return Ok(Some(prog));
-    }
-    if code.get(..8) == Some(&WASM_MAGIC_V1) {
-        return Ok(None);
+        return Ok(prog);
     }
     Err(EeRefusal {
         code: RefusalCode::InvalidCode,
-        message: String::from("NEAR deploy code must carry NEAR or WASM v1 header"),
+        message: String::from("NEAR deploy code must carry the NEAR header"),
     })
 }
 
@@ -543,7 +540,7 @@ impl ExecutionEnvironment for NearWasmWorker {
         }
 
         if call.kind == EeCallKind::Deploy {
-            let Ok(parsed) = decode_near_blob(&call.input) else {
+            let Ok(prog) = decode_near_blob(&call.input) else {
                 return Ok(ee_reverted(
                     b"invalid NEAR contract code".to_vec(),
                     gas_used,
@@ -600,25 +597,23 @@ impl ExecutionEnvironment for NearWasmWorker {
                     gas_used,
                 ));
             }
-            if let Some(prog) = parsed {
-                let empty_args = BTreeMap::new();
-                let scope = NearExecScope {
-                    ns: &ns,
-                    contract_id: &contract_id,
-                    caller_id: &call.caller.id,
-                    gas_limit: call.gas_limit,
-                    is_view: false,
-                };
-                match run_near_ops(&scope, &prog.init_ops, &empty_args, &mut gas_used, host) {
-                    Ok(_) => {}
-                    Err(e) if e == b"OUT_OF_GAS" => {
-                        let _ = host.checkpoint_rollback(cp);
-                        return Ok(ee_out_of_gas(call.gas_limit));
-                    }
-                    Err(e) => {
-                        let _ = host.checkpoint_rollback(cp);
-                        return Ok(ee_reverted(e, gas_used));
-                    }
+            let empty_args = BTreeMap::new();
+            let scope = NearExecScope {
+                ns: &ns,
+                contract_id: &contract_id,
+                caller_id: &call.caller.id,
+                gas_limit: call.gas_limit,
+                is_view: false,
+            };
+            match run_near_ops(&scope, &prog.init_ops, &empty_args, &mut gas_used, host) {
+                Ok(_) => {}
+                Err(e) if e == b"OUT_OF_GAS" => {
+                    let _ = host.checkpoint_rollback(cp);
+                    return Ok(ee_out_of_gas(call.gas_limit));
+                }
+                Err(e) => {
+                    let _ = host.checkpoint_rollback(cp);
+                    return Ok(ee_reverted(e, gas_used));
                 }
             }
             if host.checkpoint_commit(cp).is_err() {
@@ -655,7 +650,7 @@ impl ExecutionEnvironment for NearWasmWorker {
         ) {
             return Ok(ee_out_of_gas(call.gas_limit));
         }
-        let Ok(parsed) = decode_near_blob(&blob) else {
+        let Ok(prog) = decode_near_blob(&blob) else {
             return Ok(ee_reverted(b"corrupt NEAR contract".to_vec(), gas_used));
         };
         let Ok(fc) = serde_json::from_slice::<NearFunctionCall>(&call.input) else {
@@ -663,9 +658,6 @@ impl ExecutionEnvironment for NearWasmWorker {
                 b"malformed NEAR function call".to_vec(),
                 gas_used,
             ));
-        };
-        let Some(prog) = parsed else {
-            return Ok(ee_success(Vec::new(), gas_used));
         };
         let Some(method) = prog.methods.iter().find(|m| m.name == fc.method_name) else {
             return Ok(ee_reverted(b"NEAR method not found".to_vec(), gas_used));
@@ -1139,6 +1131,12 @@ mod tests {
             panic!("alice");
         };
         let mut faulty = FaultyCodeReadHost { inner: host };
+        let blob = encode_near_blob(&NearContractProgram {
+            abi_version: String::from("near-sdk-5.0"),
+            init_ops: Vec::new(),
+            methods: Vec::new(),
+        })
+        .expect("blob");
         let Ok(res) = worker.execute(
             &ctx(),
             &EeCall {
@@ -1146,7 +1144,7 @@ mod tests {
                 caller: alice.clone(),
                 target: alice,
                 value: BudAmount(0),
-                input: b"\x00asm\x01\x00\x00\x00".to_vec(),
+                input: blob,
                 gas_limit: 500_000,
                 depth: 0,
                 tx_hash: [0xF1; 32],
@@ -1160,6 +1158,35 @@ mod tests {
             OutcomeStatus::Revert,
             "NEAR Deploy must fail closed on code: host.read error"
         );
+        assert_eq!(res.output, b"NEAR code read failed");
+    }
+
+    /// Nothing here runs WASM: a binary that was taken in answered every call
+    /// with success and did none of it.
+    #[test]
+    fn a_wasm_binary_is_refused_and_not_stored_to_do_nothing() {
+        let raw = b"\x00asm\x01\x00\x00\x00".to_vec();
+        let mut worker = NearWasmWorker::with_activation_height(Some(0));
+        assert!(worker.validate_deploy(&raw).is_err());
+        let alice = EeIdentity::new(EeId::NEAR_WASM, b"alice.budlum.near".to_vec()).expect("alice");
+        let res = worker
+            .execute(
+                &ctx(),
+                &EeCall {
+                    kind: EeCallKind::Deploy,
+                    caller: alice.clone(),
+                    target: alice,
+                    value: BudAmount(0),
+                    input: raw,
+                    gas_limit: 500_000,
+                    depth: 0,
+                    tx_hash: [0xF2; 32],
+                },
+                &mut MemoryHost::new(5_000_000),
+            )
+            .expect("no fault");
+        assert_eq!(res.status, OutcomeStatus::Revert);
+        assert_eq!(res.output, b"invalid NEAR contract code");
     }
 
     #[test]
