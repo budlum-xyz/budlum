@@ -429,13 +429,12 @@ impl Files {
     }
 
     /// The files under their names. A version that would hide another takes
-    /// a name of its own, the same one on every device.
+    /// a name of its own, the same one on every device. A name stays with
+    /// the line of versions that had it first, whichever was edited last.
     #[must_use]
     pub fn named(&self) -> BTreeMap<String, &Row> {
-        let mut rows: Vec<&Row> = self.standing().collect();
-        rows.sort_by_key(|r| (r.version.said, r.version.version));
         let mut out = BTreeMap::new();
-        for row in rows {
+        for row in self.by_first_name() {
             let mut name = row.version.name.clone();
             let mut turn = 1u32;
             while out.contains_key(&name) {
@@ -444,6 +443,41 @@ impl Files {
             }
             out.insert(name, row);
         }
+        out
+    }
+
+    /// The standing versions, those first whose line had its name first: each
+    /// version follows the one it was written over under the same name, and
+    /// two lines out of one version go by their first own versions.
+    fn by_first_name(&self) -> Vec<&Row> {
+        let age = |r: &Row| (r.version.said, r.version.version);
+        let mut after: BTreeMap<Option<Id>, Vec<&Row>> = BTreeMap::new();
+        for row in self.rows.values() {
+            let before = row
+                .version
+                .over
+                .iter()
+                .filter_map(|v| self.rows.get(v))
+                .filter(|b| b.version.name == row.version.name)
+                .min_by_key(|b| age(b))
+                .map(|b| b.version.version);
+            after.entry(before).or_default().push(row);
+        }
+        let mut next = after.remove(&None).unwrap_or_default();
+        next.sort_by_key(|r| std::cmp::Reverse(age(r)));
+        let mut out = Vec::new();
+        while let Some(row) = next.pop() {
+            out.push(row);
+            let mut own = after.remove(&Some(row.version.version)).unwrap_or_default();
+            own.sort_by_key(|r| std::cmp::Reverse(age(r)));
+            next.extend(own);
+        }
+        // Versions written over each other in a ring, which honest writing
+        // never makes, begin nowhere; what follows them is listed last.
+        let mut rest: Vec<&Row> = after.into_values().flatten().collect();
+        rest.sort_by_key(|r| age(r));
+        out.extend(rest);
+        out.retain(|r| r.fate == Fate::Kept && !self.over.contains(&r.version.version));
         out
     }
 
@@ -546,6 +580,43 @@ mod tests {
         c.append(1, CatalogOp::Circle(file(1, 4, &[2, 3], "a.txt", 9)))
             .unwrap();
         assert_eq!(Files::of(&c, Hands::Any).heads(&[1; 16]).count(), 1);
+    }
+
+    #[test]
+    fn an_edit_takes_no_name_from_the_other_file() {
+        let at = |files: &Files, name: &str| files.named()[name].version.version;
+        let mut c = catalog(&[
+            (
+                1,
+                vec![file(1, 1, &[], "a.txt", 1), file(1, 2, &[1], "a.txt", 5)],
+            ),
+            (2, vec![file(1, 3, &[1], "a.txt", 6)]),
+        ]);
+        assert_eq!(at(&Files::of(&c, Hands::Any), "a.txt"), [2; 16]);
+        // The first one is edited last, and keeps its name.
+        c.append(1, CatalogOp::Circle(file(1, 4, &[2], "a.txt", 9)))
+            .unwrap();
+        let files = Files::of(&c, Hands::Any);
+        assert_eq!(at(&files, "a.txt"), [4; 16]);
+        assert_eq!(at(&files, "a (device 00000002).txt"), [3; 16]);
+        // A file moved onto the name came later, however old it is.
+        c.append(1, CatalogOp::Circle(file(2, 5, &[], "b.txt", 2)))
+            .unwrap();
+        c.append(1, CatalogOp::Circle(file(2, 6, &[5], "a.txt", 10)))
+            .unwrap();
+        let files = Files::of(&c, Hands::Any);
+        assert_eq!(at(&files, "a.txt"), [4; 16]);
+        assert_eq!(at(&files, "a (device 00000001).txt"), [6; 16]);
+        // Two versions over each other hide nothing that follows them.
+        let ring = catalog(&[(
+            1,
+            vec![
+                file(3, 7, &[8], "c", 1),
+                file(3, 8, &[7], "c", 1),
+                file(3, 9, &[8], "c", 2),
+            ],
+        )]);
+        assert_eq!(at(&Files::of(&ring, Hands::Any), "c"), [9; 16]);
     }
 
     #[test]
