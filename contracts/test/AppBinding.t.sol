@@ -117,7 +117,7 @@ contract AppBindingTest is Harness {
         bytes memory beneficiary,
         uint64 value
     ) internal {
-        executor.authorizeIntent(intent, solver, budlumSolver, target, keccak256(data), value, keccak256(beneficiary));
+        executor.authorizeIntent(intent, solver, budlumSolver, target, keccak256(data), value, 200_000, keccak256(beneficiary));
     }
 
     function _authorizeSelf(bytes32 intent, address target, bytes memory data) internal {
@@ -194,7 +194,7 @@ contract AppBindingTest is Harness {
         vm.expectPartialRevert(AppBindingExecutor.NotAuthority.selector);
         vm.prank(address(0xBEEF));
         executor.authorizeIntent(
-            intent, address(this), SOLVER, address(counter), keccak256(data), 0, keccak256(hex"01")
+            intent, address(this), SOLVER, address(counter), keccak256(data), 0, 200_000, keccak256(hex"01")
         );
         assertTrue(!executor.fulfilled(intent), "an unauthorized permit changed nothing");
     }
@@ -523,7 +523,7 @@ contract AppBindingTest is Harness {
         BudlumRemoteAccountFactory factory = new BudlumRemoteAccountFactory(finality);
         BudlumRemoteAccount account = BudlumRemoteAccount(payable(factory.deploy(appId, owner)));
         bytes memory callData = abi.encodeCall(Counter.bump, ());
-        bytes32 auth = account.callAuthorization(address(counter), 0, callData, 0);
+        bytes32 auth = account.callAuthorization(address(counter), 0, 100_000, callData, 0);
 
         PaymentProof memory remoteProof;
         remoteProof.payment = AppBindingPayment(
@@ -554,13 +554,28 @@ contract AppBindingTest is Harness {
 
         finality.setWithMode(25, remoteRoot, FinalityMode.ClassicalOnly);
         vm.expectPartialRevert(BudlumRemoteAccount.HybridFinalityRequired.selector);
-        account.execute(remoteProof, address(counter), 0, callData);
+        account.execute(remoteProof, address(counter), 0, 100_000, callData);
         assertEq(counter.count(), 0, "ClassicalOnly must not execute remote call");
         assertEq(account.nonce(), 0, "ClassicalOnly must not advance remote nonce");
 
         // Upgrading the fixture height to Hybrid allows execution.
         finality.setWithMode(25, remoteRoot, FinalityMode.Hybrid);
-        account.execute(remoteProof, address(counter), 0, callData);
+
+        // Whoever relays the proof chooses neither the gas limit the owner
+        // signed nor less gas than it takes to give it.
+        vm.expectPartialRevert(BudlumRemoteAccount.WrongAuthorization.selector);
+        account.execute(remoteProof, address(counter), 0, 30_000, callData);
+        for (uint256 gasGiven = 150_000; gasGiven <= 240_000; gasGiven += 10_000) {
+            (bool ok,) = address(account).call{gas: gasGiven}(
+                abi.encodeCall(
+                    BudlumRemoteAccount.execute, (remoteProof, address(counter), 0, uint64(100_000), callData)
+                )
+            );
+            assertTrue(!ok, "a starved relay must fail as a whole");
+        }
+        assertEq(account.nonce(), 0, "a starved relay must not advance the nonce");
+        assertTrue(!account.consumed(remoteProof.payment.paymentId), "a starved relay must not spend the payment");
+        account.execute(remoteProof, address(counter), 0, 100_000, callData);
         assertEq(counter.count(), 1, "Hybrid finality executes remote call");
         assertEq(account.nonce(), 1, "Hybrid finality advances remote nonce");
     }
@@ -605,7 +620,7 @@ contract AppBindingTest is Harness {
 
         address codeless = address(0xCAFE);
         bytes memory callData = abi.encodeCall(Counter.bump, ());
-        bytes32 authCodeless = account.callAuthorization(codeless, 0, callData, 0);
+        bytes32 authCodeless = account.callAuthorization(codeless, 0, 100_000, callData, 0);
 
         PaymentProof memory p;
         p.payment = AppBindingPayment(
@@ -636,12 +651,12 @@ contract AppBindingTest is Harness {
 
         // 1. Codeless target with calldata must revert with InvalidCallTarget and not burn nonce/payment.
         vm.expectPartialRevert(BudlumRemoteAccount.InvalidCallTarget.selector);
-        account.execute(p, codeless, 0, callData);
+        account.execute(p, codeless, 0, 100_000, callData);
         assertEq(account.nonce(), 0, "codeless call must not advance nonce");
         assertTrue(!account.consumed(p.payment.paymentId), "codeless call must not consume payment");
 
         // Plain native value transfer (`value > 0 && data.length == 0`) to EOA remains valid.
-        bytes32 authEth = account.callAuthorization(codeless, 123, "", 0);
+        bytes32 authEth = account.callAuthorization(codeless, 123, 0, "", 0);
         p.payment.paymentId = keccak256("pay-eth");
         p.payment.memoHash = authEth;
         p.paymentsRoot = account.paymentLeaf(p.payment);
@@ -649,7 +664,7 @@ contract AppBindingTest is Harness {
         finality.setWithMode(
             30, account.stateRootFromOpening(p.stateRootBody, account.headerHash(p.header)), FinalityMode.Hybrid
         );
-        account.execute(p, codeless, 123, "");
+        account.execute(p, codeless, 123, 0, "");
         assertEq(codeless.balance, 123, "native transfer to EOA succeeds");
         assertEq(account.nonce(), 1, "native transfer advances nonce");
 
