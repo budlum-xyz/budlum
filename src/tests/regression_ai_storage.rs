@@ -313,9 +313,9 @@ fn admission_requires_matching_perception() {
 }
 
 /// Source lock. The cache and the task memory redact every stored
-/// value and `redact_key_value` handles several pairs per line. The code lives
-/// in a standalone workspace the main crate cannot link, so this reads the
-/// source; behavioural tests are inside `crates/ai-inference`.
+/// value, and the mask reads every pair of a line. The code lives in a
+/// standalone workspace the main crate cannot link, so this reads the source
+/// and holds the behavioural tests that live there by their names.
 #[test]
 fn redaction_source_lock() {
     let cache = include_str!("../../crates/ai-inference/crates/ai-knowledge/src/cache.rs");
@@ -323,7 +323,8 @@ fn redaction_source_lock() {
     let redact = include_str!("../../crates/ai-inference/crates/ai-knowledge/src/redact.rs");
     assert!(cache.contains("redact_model_strings(&parsed)"));
     assert!(memory.contains("redact_model_strings(&value)"));
-    assert!(redact.contains("A line may hold several pairs"));
+    assert!(redact.contains("fn compact_json_second_pair_is_masked()"));
+    assert!(redact.contains("fn multi_field_unquoted_and_escaped_json_keys_are_masked()"));
     assert!(redact.contains("pub fn redact_model_strings"));
 }
 
