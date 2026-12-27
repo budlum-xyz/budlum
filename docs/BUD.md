@@ -1123,35 +1123,66 @@ stored against the file's bytes. A file of one symbol cannot drop in symbols
 however small it becomes.
 
 <!-- qrv-corpus:begin -->
-The 12 files that are in this repository, on one core of a build machine
-(2026-12-27). They are small test files; the other 100 are not in the
-repository, and no number of theirs is given here.
+34 of the 112 files, on one core of a build machine (2026-12-27): the 12 that
+are in this repository, two of its earlier files out of its history, and 20
+out of published packages whose bytes have the SHA-256 the list gives
+(`vega-datasets` 2.8.0 on npm; the source packages of `scikit-image` 0.17.2
+and `opencv-python` 5.1.0.95 on PyPI). No number is given of the other 78.
 
 | Content | Files | File, bytes | Stored, bytes | Symbols of the file | Symbols stored | Drop against its QR video, % | Drop against the file, % | Write, s | Read, s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| package | 3 | 9385 | 4817 | 5 | 3 | 40.00 | 48.67 | 0.51 | 0.20 |
-| document | 1 | 2647 | 1229 | 1 | 1 | 0.00 | 53.57 | 0.07 | 0.05 |
-| picture-png | 1 | 7175 | 4619 | 3 | 2 | 33.33 | 35.62 | 0.06 | 0.03 |
-| photo-web | 3 | 132004 | 94634 | 47 | 34 | 27.66 | 28.31 | 0.53 | 0.22 |
-| film-h264 | 2 | 5703 | 3557 | 3 | 2 | 33.33 | 37.63 | 0.14 | 0.07 |
-| film-hevc | 2 | 12660 | 10672 | 5 | 5 | 0.00 | 15.70 | 0.12 | 0.06 |
+| package | 3 | 9385 | 4817 | 5 | 3 | 40.00 | 48.67 | 0.43 | 0.17 |
+| document | 1 | 2647 | 1229 | 1 | 1 | 0.00 | 53.57 | 0.06 | 0.04 |
+| picture-png | 9 | 2898671 | 1512950 | 1000 | 654 | 34.60 | 47.81 | 5.20 | 5.22 |
+| photo-web | 13 | 1577060 | 1186172 | 549 | 413 | 24.77 | 24.79 | 2.80 | 2.12 |
+| film-h264 | 2 | 5703 | 3557 | 3 | 2 | 33.33 | 37.63 | 0.11 | 0.06 |
+| film-hevc | 2 | 12660 | 10672 | 5 | 5 | 0.00 | 15.70 | 0.10 | 0.05 |
+| text | 1 | 97079 | 23997 | 34 | 9 | 73.53 | 75.28 | 0.25 | 0.25 |
+| table-csv | 1 | 1223329 | 37557 | 421 | 13 | 96.91 | 96.93 | 2.72 | 2.65 |
+| json | 1 | 1399981 | 71877 | 481 | 25 | 94.80 | 94.87 | 2.80 | 2.83 |
+| code | 1 | 427837 | 45670 | 147 | 17 | 88.44 | 89.33 | 0.91 | 0.93 |
 
-The same films as they turn up later:
+The largest of them, the film table of `vega-datasets`, as it turns up later:
 
 | Content | Files | File, bytes | Stored, bytes | Symbols of the file | Symbols stored | Drop against its QR video, % | Drop against the file, % | Write, s | Read, s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| an encrypted file | 1 | 103579 | 103595 | 36 | 36 | 0.00 | -0.02 | 0.00 | 0.00 |
-| a broken file | 1 | 103579 | 75323 | 36 | 26 | 27.78 | 27.28 | 0.19 | 0.17 |
-| a file cut short | 1 | 51789 | 51801 | 18 | 18 | 0.00 | -0.02 | 0.02 | 0.00 |
-| the same file again | 1 | 103579 | 31 | 36 | 1 | 97.22 | 99.97 | 0.00 | 0.00 |
-| its second half | 1 | 51790 | 29 | 18 | 1 | 94.44 | 99.94 | 0.00 | 0.00 |
-| its next version | 1 | 103615 | 50 | 36 | 1 | 97.22 | 99.95 | 0.03 | 0.03 |
-| it in a package of a package | 1 | 103803 | 118 | 36 | 1 | 97.22 | 99.89 | 0.03 | 0.03 |
+| an encrypted file | 1 | 1048576 | 1048592 | 361 | 361 | 0.00 | -0.00 | 0.04 | 0.02 |
+| a broken file | 1 | 1399981 | 71886 | 481 | 25 | 94.80 | 94.87 | 2.77 | 2.83 |
+| a file cut short | 1 | 699990 | 36582 | 241 | 13 | 94.61 | 94.77 | 1.43 | 1.44 |
+| the same file again | 1 | 1399981 | 31 | 481 | 1 | 99.79 | 100.00 | 0.01 | 0.02 |
+| its second half | 1 | 699991 | 34 | 241 | 1 | 99.59 | 100.00 | 0.00 | 0.02 |
+| its next version | 1 | 1400017 | 49 | 481 | 1 | 99.79 | 100.00 | 0.03 | 0.04 |
+| it in a package of a package | 1 | 1400205 | 127 | 482 | 1 | 99.79 | 99.99 | 0.03 | 0.04 |
 
 The last 1,000 changes of a file in this repository's history, each new
 version beside the one before it: 62,976,477 bytes became 219,327 (99.65%
 less), the middle change 83 bytes, written in 44.0 s and read in 41.6 s.
 <!-- qrv-corpus:end -->
+
+The targets the design set, and what stands behind each. "Not measured" is
+no claim either way.
+
+| What | Target | Measured or held by | Met |
+|---|---:|---|---|
+| A file that comes back | 0 bits off | every file above | yes |
+| `docs/BUD.md` and `src/bud/registry.rs` of the list | 24 100 and 45 900 bytes | 23 997 and 45 670 | yes |
+| The bird strike and film tables of `vega-datasets` | 37 700 and 72 100 bytes | 37 557 and 71 877 | yes |
+| PNG pictures, stored to file | 0.54 | 0.52, 9 files; Kodak's picture 3 is not here | yes, on these |
+| JPEG from the web, stored to file | 0.76 | 0.755, the 10 files of the list's web folder | yes |
+| A second copy of a file | 40 bytes | 31 | yes |
+| 1,000 changes of a file | 300 000 bytes | 219 327 | yes |
+| Deep eye, one core | 0.3 MB/s | 0.38 (`registry.rs`) and 0.49 (the film table) written | yes |
+| Flowing eye, one core | 1 MB/s | 2.4 written and 2.2 read: 20 MB of this repository's text and code | yes |
+| Coded to content, Kale, Denge, Yalin at 128 Full holders | 1.493, 1.245, 1.145 | the same (`CLASS_F`) | yes |
+| Upload | 52 MiB/s | 72, 80 and 79 ("Speed targets") | yes |
+| Renewals one segment takes | no limit | 1,000 in `a_segment_survives_a_thousand_renewals_without_a_new_space` | yes |
+| Audits opened in an epoch | 600 | 4 segments of at most 128 Full holders each, 512; `the_audits_of_an_epoch_do_not_grow_with_the_object_count` | yes |
+| The hourly words of a million lanes | 0.5 s | 141 ns a word, 0.14 s, in an unoptimised build (`benches/lane.rs`) | yes |
+| 100 bytes of text in a full volume, all holders | 185 bytes | 140 bytes of the volume times the class: 161 Yalin, 175 Denge, 210 Kale at 128 holders | Kale not |
+| What the chain keeps of a private file | 337 bytes | no test adds the two messages up | not measured |
+| An epoch step at ten times the objects | 20 % longer | no time measured; `the_epoch_step_does_not_iterate_the_object_table` | not measured |
+| The logs, the PDF, ZIP and GIF sets, JPEG from cameras, the H.264, HEVC and HEIC sets, the 1 681-byte token, 114 photograph copies | per set | the files are not here | not measured |
+| A 28 MB film on a phone; a call of 640 by 360 in 150 kb/s | 5 s; 150 kb/s | needs phones and cameras; `Camera::shot` holds a call to the rate | not measured |
 
 Not measured: a phone's time and memory, films and photographs taken with an
 iPhone or a Samsung of the project, a tiled HEVC film, and the 21 files whose
