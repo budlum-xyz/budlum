@@ -350,7 +350,7 @@ pub const MERKLE_HALF_ROUND: usize = 4 + 32 * 4;
 ///
 /// This is the same inverse-witness pattern already used for `Eq`/`Neq`
 /// ([`COL_EQ_DIFF_INV`]) and for the Merkle root comparison
-/// ([`COL_MERKLE_DIFF_INV`]). A separate column is needed rather than reusing
+/// ([`COL_MERKLE_DINV`]). A separate column is needed rather than reusing
 /// one of those: the register table is laid out on the same rows as the CPU
 /// trace, so a `Eq` instruction and a register event share a row and would
 /// otherwise fight over the same witness.

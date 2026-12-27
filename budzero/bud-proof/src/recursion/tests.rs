@@ -88,33 +88,35 @@ fn the_multiplication_formula_is_the_field() {
     }
 }
 
-/// A small circuit through every row kind, proven and verified. `break_it`
+/// A small circuit through every row kind.
+fn small_circuit(values: [u64; 9]) -> (Circuit, [F; DIGEST]) {
+    let mut b = Builder::new();
+    let wires: Vec<_> = values
+        .iter()
+        .map(|v| b.base_witness(F::from_u64(*v)))
+        .collect();
+    let alpha = b.constant(EF::from_basis_coefficients_fn(|i| F::from_usize(i + 3)));
+    let lanes: Vec<Lane> = wires.iter().map(|w| Lane::Wire(*w)).collect();
+    let (_, sum) = b.leaf(&lanes, Some(alpha));
+    let bits = b.bits(wires[0]);
+    let top = b.path(&bits[..2], &[[F::ONE; 4], [F::TWO; 4]]);
+    let digest: Digest4 = core::array::from_fn(|i| b.out(top, i));
+    let expected = wires
+        .iter()
+        .rev()
+        .fold(b.zero, |acc, w| b.mul_add(acc, alpha, *w));
+    b.assert_eq(sum.expect("a folded leaf"), expected);
+    let digest = b.hash_wires(&digest);
+    let public = digest.map(|w| b.base_value(w));
+    assert!(b.satisfied());
+    (b.finish(digest).expect("laid out"), public)
+}
+
+/// The small circuit, proven and verified. `break_it`
 /// may corrupt the main trace after the circuit is laid out.
 fn small(break_it: impl FnOnce(&mut Vec<F>)) -> bool {
-    let build = |values: [u64; 9]| {
-        let mut b = Builder::new();
-        let wires: Vec<_> = values
-            .iter()
-            .map(|v| b.base_witness(F::from_u64(*v)))
-            .collect();
-        let alpha = b.constant(EF::from_basis_coefficients_fn(|i| F::from_usize(i + 3)));
-        let lanes: Vec<Lane> = wires.iter().map(|w| Lane::Wire(*w)).collect();
-        let (_, sum) = b.leaf(&lanes, Some(alpha));
-        let bits = b.bits(wires[0]);
-        let top = b.path(&bits[..2], &[[F::ONE; 4], [F::TWO; 4]]);
-        let digest: Digest4 = core::array::from_fn(|i| b.out(top, i));
-        let expected = wires
-            .iter()
-            .rev()
-            .fold(b.zero, |acc, w| b.mul_add(acc, alpha, *w));
-        b.assert_eq(sum.expect("a folded leaf"), expected);
-        let digest = b.hash_wires(&digest);
-        let public = digest.map(|w| b.base_value(w));
-        assert!(b.satisfied());
-        (b.finish(digest).expect("laid out"), public)
-    };
-    let (mut circuit, public) = build([5, 1, 2, 3, 4, 5, 6, 7, 8]);
-    let (template, _) = build([0; 9]);
+    let (mut circuit, public) = small_circuit([5, 1, 2, 3, 4, 5, 6, 7, 8]);
+    let (template, _) = small_circuit([0; 9]);
     assert_eq!(circuit.preprocessed, template.preprocessed);
     let level = Level::new(template).expect("setup");
     break_it(&mut circuit.main.values);
@@ -147,6 +149,36 @@ fn a_corrupted_trace_is_refused() {
             !small(move |main| main[3 * width + column] += F::ONE),
             "column {column}"
         );
+    }
+}
+
+/// The bus names every value a second operation reads; the constraints name
+/// the rest. What stays with the prover is a slot port nobody else reads and
+/// the fold and path cells of a row that does neither.
+#[test]
+fn no_cell_a_circuit_reads_is_the_provers_to_choose() {
+    use super::air::{
+        ACC, ALU, BIT, FOLD_A, MAIN_WIDTH, PORT_ACC, PORT_ALU, P_F_FOLD, P_F_PATH, P_PORTS,
+    };
+    let (circuit, public) = small_circuit([5, 1, 2, 3, 4, 5, 6, 7, 8]);
+    let height = circuit.main.values.len() / MAIN_WIDTH;
+    let fixed = Arc::new(circuit.preprocessed);
+    let air = RecursionAir::with_circuit(Arc::clone(&fixed));
+    let buses = |main: &RowMajorMatrix<F>, random: &[EF]| aux_trace(main, &fixed, random).values;
+    let free =
+        crate::free_cells::free_cells_of(&air, &circuit.main, &public, 0..height, Some(&buses));
+    let set = |row: usize, column: usize| fixed.values[row * PRE_WIDTH + column] != F::ZERO;
+    let read = |row: usize, port: usize| set(row, P_PORTS + 2 * port + 1);
+    let asked = |row: usize, flag: usize| row > 0 && set(row - 1, flag);
+    for (row, column) in free {
+        let may_be_free = match column {
+            BIT => !asked(row, P_F_PATH),
+            c if (FOLD_A..ACC).contains(&c) => !asked(row, P_F_FOLD),
+            c if (ACC..ALU).contains(&c) => !asked(row, P_F_FOLD) && !read(row, PORT_ACC),
+            c if c >= ALU => !read(row, PORT_ALU + (c - ALU) / 3),
+            _ => false,
+        };
+        assert!(may_be_free, "row {row} column {column}");
     }
 }
 

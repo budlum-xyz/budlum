@@ -102,12 +102,7 @@ impl Honest {
                 .map(|step| step.instruction.opcode)
                 .collect(),
             fault: vm.trace.last().and_then(|step| step.fault),
-            random: [
-                0x9e37_79b9_7f4a_7c15,
-                0x5851_f42d_4c95_7f2d,
-                0x1405_7b7e_f767_814f,
-            ]
-            .map(|seed| small(seed).exp_u64(12_345)),
+            random: challenges(),
             alpha: small(0x2545_f491_4f6c_dd1d).exp_u64(54_321),
             air,
             main,
@@ -486,4 +481,106 @@ fn no_cell_of_a_merkle_walk_is_the_provers_to_choose() {
     // The call, the first and last word of the leaf, one level and the root.
     let last = honest.cpu_rows - 1;
     assert_no_hole(honest.audit("merkle", [0, 1, 4, 5, 8, last - 4, last - 1, last]));
+}
+
+/// The auxiliary trace of a main trace, one value per base-field column, under
+/// the challenges of [`challenges`].
+pub(crate) type Buses<'a> =
+    &'a dyn Fn(&RowMajorMatrix<Goldilocks>, &[Challenge]) -> Vec<Goldilocks>;
+
+/// Bus challenges no trace of a test depends on.
+fn challenges() -> [Challenge; 3] {
+    [
+        0x9e37_79b9_7f4a_7c15,
+        0x5851_f42d_4c95_7f2d,
+        0x1405_7b7e_f767_814f,
+    ]
+    .map(|seed| Challenge::from_u64(seed).exp_u64(12_345))
+}
+
+/// The cells of `rows` that `air` lets change alone, as `(row, column)`, with
+/// the buses rebuilt over the change. Every row of the honest trace must pass
+/// first.
+pub(crate) fn free_cells_of<A>(
+    air: &A,
+    main: &RowMajorMatrix<Goldilocks>,
+    public: &[Goldilocks],
+    rows: impl IntoIterator<Item = usize>,
+    buses: Option<Buses<'_>>,
+) -> Vec<(usize, usize)>
+where
+    A: BaseAir<Goldilocks> + for<'a> Air<VerifierConstraintFolder<'a, ChipStarkConfig>>,
+{
+    let mut main = main.clone();
+    let (height, width) = (main.height(), main.width());
+    let fixed = air
+        .preprocessed_trace()
+        .unwrap_or_else(|| RowMajorMatrix::new(Vec::new(), 0));
+    let (fixed_width, fixed) = (fixed.width(), lift(&fixed.values));
+    let random = challenges();
+    let alpha = Challenge::from_u64(0x2545_f491_4f6c_dd1d).exp_u64(54_321);
+    let flag = |on: bool| if on { Challenge::ONE } else { Challenge::ZERO };
+    let aux_of = |main: &RowMajorMatrix<Goldilocks>| {
+        buses.map_or_else(Vec::new, |build| lift(&build(main, &random)))
+    };
+    let holds = |main: &RowMajorMatrix<Goldilocks>, aux: &[Challenge], row: usize| {
+        let next = (row + 1) % height;
+        let main_a = lift(&main.values[row * width..(row + 1) * width]);
+        let main_b = lift(&main.values[next * width..(next + 1) * width]);
+        let aux_width = aux.len() / height;
+        let view = |cells| RowMajorMatrixView::new_row(cells);
+        let pair = |values, width: usize| {
+            let values: &[Challenge] = values;
+            (
+                &values[row * width..(row + 1) * width],
+                &values[next * width..(next + 1) * width],
+            )
+        };
+        let (aux_a, aux_b) = pair(aux, aux_width);
+        let (fixed_a, fixed_b) = pair(&fixed, fixed_width);
+        let mut folder = VerifierConstraintFolder::<ChipStarkConfig> {
+            main: ViewPair::new(view(&main_a), view(&main_b)),
+            aux: ViewPair::new(view(aux_a), view(aux_b)),
+            preprocessed: ViewPair::new(view(fixed_a), view(fixed_b)),
+            preprocessed_window: RowWindow::from_two_rows(fixed_a, fixed_b),
+            random: &random,
+            public_values: public,
+            is_first_row: flag(row == 0),
+            is_last_row: flag(row + 1 == height),
+            is_transition: flag(row + 1 != height),
+            alpha,
+            accumulator: Challenge::ZERO,
+        };
+        air.eval(&mut folder);
+        folder.accumulator == Challenge::ZERO
+    };
+    let aux = aux_of(&main);
+    for row in 0..height {
+        assert!(holds(&main, &aux, row), "honest row {row}");
+    }
+    let mut free = Vec::new();
+    for row in rows {
+        for column in 0..width {
+            let cell = row * width + column;
+            let honest = main.values[cell];
+            let others = [
+                honest + Goldilocks::ONE,
+                Goldilocks::ONE - honest,
+                Goldilocks::new(0x0123_4567_89ab_cdef),
+            ];
+            for other in others.into_iter().filter(|other| *other != honest) {
+                main.values[cell] = other;
+                let aux = aux_of(&main);
+                if [row, (row + height - 1) % height, height - 1]
+                    .into_iter()
+                    .all(|row| holds(&main, &aux, row))
+                {
+                    free.push((row, column));
+                    break;
+                }
+            }
+            main.values[cell] = honest;
+        }
+    }
+    free
 }

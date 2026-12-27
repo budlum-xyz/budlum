@@ -952,4 +952,27 @@ mod tests {
             assert!(verify_chip_with_preprocessed(&bad_grind_air, &forged_b, 1, &pv_b).is_err());
         }
     }
+
+    /// The inverse of a low half is read only where a word must be refused,
+    /// that of the high half's distance only where the distance is not zero.
+    #[test]
+    fn no_cell_of_a_sampled_word_is_the_provers_to_choose() {
+        let row = |word, require_noncanonical: bool, grind_bits| SampleCheckRow {
+            word,
+            require_canonical: !require_noncanonical,
+            require_noncanonical,
+            grind_bits,
+        };
+        let air = TranscriptSampleAir::new(vec![
+            row(0x0123_4567_89AB_CDEF, false, 0),
+            row(0xFFFF_FFFF_0000_0000, false, 0),
+            row(0xFFFF_FFFF_0000_0001, true, 0),
+            row(0x0123_4567_89AB_0000, false, 16),
+        ])
+        .expect("air");
+        let trace = air.build_main_trace();
+        let free = crate::free_cells::free_cells_of(&air, &trace, &air.public_values(), 0..4, None);
+        let (high, low) = (COL_HI_DIFF_INV, COL_LO_NONZERO_INV);
+        assert_eq!(free, [(0, low), (1, high), (1, low), (2, high), (3, low)]);
+    }
 }

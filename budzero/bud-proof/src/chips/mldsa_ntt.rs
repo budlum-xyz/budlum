@@ -642,4 +642,17 @@ mod tests {
             Err(NttChipError::NonCanonicalCoefficient)
         );
     }
+
+    #[test]
+    fn no_cell_of_a_butterfly_is_the_provers_to_choose() {
+        let input = sample(5);
+        let (layers, output) = ntt_with_layers(&input).expect("layers");
+        let air = NttButterflyAir::from_schedule(&[input], &[layers], &[output]).expect("air");
+        let trace = air.build_trace();
+        let rows = (0..1024).step_by(31).chain([1023]);
+        assert_eq!(
+            crate::free_cells::free_cells_of(&air, &trace, &[], rows, None),
+            []
+        );
+    }
 }

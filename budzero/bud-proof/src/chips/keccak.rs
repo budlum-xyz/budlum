@@ -449,4 +449,17 @@ mod tests {
             Err(KeccakChipError::ShapeMismatch)
         );
     }
+
+    /// `export` is read by nobody before the last round of a permutation.
+    #[test]
+    fn no_cell_of_a_bound_permutation_is_the_provers_to_choose() {
+        let inputs = [sample(1), sample(2)];
+        let trace = keccak_f_trace(&inputs).expect("trace");
+        let outputs = (0..2).map(|i| output_state(&trace, i)).collect();
+        let air = BoundKeccakAir::new(inputs.to_vec(), outputs).expect("air");
+        let rows = [0, 1, 22, 23, 24, 46, 47, 48, 63];
+        let free = crate::free_cells::free_cells_of(&air, &trace, &[], rows, None);
+        let export = NUM_ROUNDS;
+        assert_eq!(free, [(23, export), (47, export)]);
+    }
 }
