@@ -520,13 +520,14 @@ fn run_pipeline(config: ExecutionConfig) -> Result<ExecutionOutput, Box<dyn std:
 
 /// The boot attestation: both canonical check programs are re-derived from
 /// the pinned operand values and compared against the pin table. Prints what
-/// was attested; any drift refuses the run before a proof is touched.
+/// was attested to stderr, so the output of a command stays its own; any
+/// drift refuses the run before a proof is touched.
 fn attest_canonical_programs(
 ) -> Result<Vec<bud_proof::canonical_boot::CanonicalCheckProgram>, Box<dyn std::error::Error>> {
     let programs = bud_proof::canonical_boot::check_canonical_programs()
         .map_err(|e| format!("canonical boot attestation refused: {e}"))?;
     for p in &programs {
-        println!(
+        eprintln!(
             "canonical program {}: v{} {} ops, hash {}",
             p.name, p.schema_version, p.ops, p.hash_hex
         );
@@ -917,7 +918,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 activation: cli.activation.state(),
             })?;
 
-            // ATOMIC STATE SAVE
+            if let Some(path) = proof_out {
+                let data = serde_json::to_string_pretty(&out.envelope)
+                    .map_err(|e| format!("Failed to serialize envelope: {e}"))?;
+                fs::write(path, data).map_err(|e| format!("Failed to write proof file: {e}"))?;
+                eprintln!("Proof envelope written to {}", path);
+            }
+
+            if let Some(path) = public_inputs_out {
+                let data = serde_json::to_string_pretty(&out.pi)
+                    .map_err(|e| format!("Failed to serialize public inputs: {e}"))?;
+                fs::write(path, data)
+                    .map_err(|e| format!("Failed to write public inputs file: {e}"))?;
+                eprintln!("Public inputs written to {}", path);
+            }
+
+            // The state moves last: a proof that could not be written is not
+            // lost behind a nonce that already advanced.
             let save_file = state_out
                 .clone()
                 .unwrap_or_else(|| state_in.clone().unwrap_or_else(|| "state.json".to_string()));
@@ -939,21 +956,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Post-state Root: {:?}", hex::encode(out.post_root));
                 println!("Execution Trace Steps: {}", out.vm.trace.len());
                 println!("Proof generated and verified successfully!");
-            }
-
-            if let Some(path) = proof_out {
-                let data = serde_json::to_string_pretty(&out.envelope)
-                    .map_err(|e| format!("Failed to serialize envelope: {e}"))?;
-                fs::write(path, data).map_err(|e| format!("Failed to write proof file: {e}"))?;
-                println!("Proof envelope written to {}", path);
-            }
-
-            if let Some(path) = public_inputs_out {
-                let data = serde_json::to_string_pretty(&out.pi)
-                    .map_err(|e| format!("Failed to serialize public inputs: {e}"))?;
-                fs::write(path, data)
-                    .map_err(|e| format!("Failed to write public inputs file: {e}"))?;
-                println!("Public inputs written to {}", path);
             }
         }
         Commands::Prove {

@@ -368,6 +368,8 @@ fn the_cli_binary_runs_a_program_and_refuses_a_broken_one() {
         .arg(&state)
         .arg("--state-out")
         .arg(dir.join("state_out.json"))
+        .arg("--proof-out")
+        .arg(dir.join("proof.json"))
         .output()
         .expect("run bud-cli");
     let stdout = String::from_utf8_lossy(&good.stdout);
@@ -376,15 +378,29 @@ fn the_cli_binary_runs_a_program_and_refuses_a_broken_one() {
         "run must succeed: {stdout} {}",
         String::from_utf8_lossy(&good.stderr)
     );
-    let start = stdout.find('{').expect("json object in the output");
     let json: serde_json::Value =
-        serde_json::from_str(&stdout[start..]).expect("the output carries valid json");
+        serde_json::from_str(&stdout).expect("the output is one json object and no more");
     assert_eq!(json["success"], serde_json::Value::Bool(true));
     assert_eq!(
         json["events"],
         serde_json::json!([137, 63, 3700, 0, 1]),
         "example.bud emits sum, diff, product, is_eq, is_gt"
     );
+
+    // A proof that cannot be written leaves the state where it was.
+    let unmoved = dir.join("state_unmoved.json");
+    let lost = std::process::Command::new(bin)
+        .current_dir(&root)
+        .args(["run", "--program", "example.bud", "--state-in"])
+        .arg(&state)
+        .arg("--state-out")
+        .arg(&unmoved)
+        .arg("--proof-out")
+        .arg(dir.join("missing").join("proof.json"))
+        .output()
+        .expect("run bud-cli with an unwritable proof path");
+    assert!(!lost.status.success(), "a lost proof is an error");
+    assert!(!unmoved.exists(), "the state moved without its proof");
 
     let broken = dir.join("broken.bud");
     std::fs::write(&broken, "contract Broken { pub fn main( {").expect("write broken program");

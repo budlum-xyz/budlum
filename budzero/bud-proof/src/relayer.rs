@@ -702,6 +702,51 @@ mod tests {
         ]
     }
 
+    /// A transfer violation bans the program every transfer runs, so nobody
+    /// may raise one with an honest proof. Whoever proves the transfer picks
+    /// the registers and the memory the run starts from; none of them reaches
+    /// a value the re-execution compares.
+    #[test]
+    fn no_starting_state_makes_an_honest_transfer_a_violation() {
+        let program = bud_vm::private_transfer::build_private_transfer_check_program()
+            .expect("canonical transfer build");
+        let compared = |vm: &Vm, receipt: &bud_vm::ExecutionReceipt| {
+            (
+                receipt.success,
+                receipt.exit_code,
+                receipt.event_digest,
+                crate::initial_state_root_of(
+                    &crate::initial_memory_reads(&vm.trace),
+                    &crate::initial_register_reads(&vm.trace),
+                ),
+                vm.trace.len(),
+                vm.gas_used,
+            )
+        };
+        let mut plain = Vm::new(64);
+        let receipt = plain.run_receipt(&program);
+        let expected = compared(&plain, &receipt);
+        assert!(expected.0, "the transfer halts");
+        for register in 1..32 {
+            for value in [1, u64::MAX] {
+                let mut vm = Vm::new(64);
+                vm.registers[register] = value;
+                let receipt = vm.run_receipt(&program);
+                assert_eq!(compared(&vm, &receipt), expected, "r{register} = {value}");
+            }
+        }
+        for memory in [0, 64, 4096] {
+            let mut vm = Vm::new(memory);
+            vm.memory.fill(0xFF);
+            let receipt = vm.run_receipt(&program);
+            assert_eq!(
+                compared(&vm, &receipt),
+                expected,
+                "{memory} bytes of memory"
+            );
+        }
+    }
+
     fn dummy_pi(vm: &Vm, program: &[u64]) -> ExecutionPublicInputs {
         use tiny_keccak::Hasher as _;
         let mut hasher = Keccak::v256();
