@@ -129,20 +129,33 @@ impl<K: Ord + Clone + Default, V: Clone> ChunkMap<K, V> {
     }
 
     /// The rows from `key` on, in key order.
-    pub(crate) fn iter_from<'a, 'k>(
+    pub(crate) fn iter_from<'a>(
         &'a self,
-        key: &'k K,
-    ) -> impl Iterator<Item = (&'a K, &'a V)> + use<'a, 'k, K, V> {
+        key: &K,
+    ) -> impl Iterator<Item = (&'a K, &'a V)> + use<'a, K, V> {
         let (_, chunk) = self.chunks.range(..=key).next_back().unzip();
         let rest = (Bound::Excluded(key), Bound::Unbounded);
+        let from = key.clone();
         chunk
             .into_iter()
-            .flat_map(move |chunk| chunk.range(key..))
+            .flat_map(move |chunk| chunk.range(&from..))
             .chain(
                 self.chunks
                     .range::<K, _>(rest)
                     .flat_map(|(_, chunk)| chunk.iter()),
             )
+    }
+
+    /// The rows up to `key` and with it, the last one first.
+    pub(crate) fn iter_back_from<'a>(
+        &'a self,
+        key: &K,
+    ) -> impl Iterator<Item = (&'a K, &'a V)> + use<'a, K, V> {
+        let up_to = key.clone();
+        self.chunks
+            .range(..=key)
+            .rev()
+            .flat_map(move |(_, chunk)| chunk.range(..=&up_to).rev())
     }
 
     /// The chunk a row of this key belongs in. The first one is opened at the
@@ -274,6 +287,8 @@ mod tests {
         assert!(map.chunks.len() > 2);
         for from in [0, 1, 255, 256, 257, 511, 512, 3_001, 5_998, 5_999, 9_000] {
             assert!(map.iter_from(&from).eq(plain.range(from..)), "from {from}");
+            let back = plain.range(..=from).rev();
+            assert!(map.iter_back_from(&from).eq(back), "back from {from}");
         }
         assert!(ChunkMap::<u64, u64>::default().iter_from(&3).eq([]));
     }

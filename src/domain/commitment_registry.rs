@@ -1,8 +1,10 @@
-use crate::consensus::merkle_tree::MerkleTree;
+use crate::core::chunk_map::ChunkMap;
+use crate::core::hash::hash_fields_bytes;
+use crate::core::tail_tree::{Run, TailTree};
 use crate::domain::types::{DomainCommitment, DomainId, Hash32};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Maximum number of queued out-of-order commitments held above a domain's
 /// committed tip so a stalled domain cannot accumulate unbounded state.
@@ -12,23 +14,178 @@ pub const MAX_PENDING_COMMITMENTS_PER_DOMAIN: usize = 256;
 /// unadvanced pending commitment is flagged as overdue.
 pub const DEFAULT_MAX_INCLUSION_LAG_BLOCKS: u64 = 32;
 
+/// A commitment's place: its domain, its height there and its sequence.
+type Place = (DomainId, u64, u64);
+
+/// The commitments of every external domain, kept for good.
+///
+/// They only grow, so nothing a block does may cost what the registry holds:
+/// copies of it share their rows, a domain is read as a range, and the root is
+/// kept as a tree that a new commitment changes near its end.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(from = "StoredRows")]
 pub struct DomainCommitmentRegistry {
-    #[serde(with = "crate::core::map_keys")]
-    commitments: BTreeMap<(DomainId, u64, u64), DomainCommitment>,
+    #[serde(with = "crate::core::map_keys::chunked")]
+    commitments: ChunkMap<Place, DomainCommitment>,
+    #[serde(serialize_with = "write_markers")]
+    seen_blocks: ChunkMap<(DomainId, u64, Hash32), ()>,
+    #[serde(with = "crate::core::map_keys::chunked")]
+    accepted_at_height: ChunkMap<Place, u64>,
+    /// Derived from the rows, never stored.
+    #[serde(skip)]
+    log: AcceptanceLog,
+}
+
+/// The stored form of the registry.
+#[derive(Deserialize)]
+struct StoredRows {
+    #[serde(with = "crate::core::map_keys::chunked")]
+    commitments: ChunkMap<Place, DomainCommitment>,
     seen_blocks: BTreeSet<(DomainId, u64, Hash32)>,
-    #[serde(default, with = "crate::core::map_keys")]
-    accepted_at_height: BTreeMap<(DomainId, u64, u64), u64>,
+    #[serde(default, with = "crate::core::map_keys::chunked")]
+    accepted_at_height: ChunkMap<Place, u64>,
+}
+
+impl From<StoredRows> for DomainCommitmentRegistry {
+    fn from(rows: StoredRows) -> Self {
+        Self {
+            log: AcceptanceLog::of(&rows.commitments, &rows.accepted_at_height),
+            commitments: rows.commitments,
+            seen_blocks: rows.seen_blocks.into_iter().map(|key| (key, ())).collect(),
+            accepted_at_height: rows.accepted_at_height,
+        }
+    }
+}
+
+/// The block markers as the set they are.
+fn write_markers<S: serde::Serializer>(
+    markers: &ChunkMap<(DomainId, u64, Hash32), ()>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq as _;
+    let mut out = serializer.serialize_seq(Some(markers.len()))?;
+    for marker in markers.keys() {
+        out.serialize_element(marker)?;
+    }
+    out.end()
+}
+
+/// The commitments in the order the hub accepted them, and the two trees over
+/// that order: the commitments themselves, whose root headers carry, and the
+/// hub height each was accepted at.
+///
+/// A new commitment is accepted at the newest height, so it lands among the
+/// last leaves whatever its domain is. Rows with no recorded height come first.
+/// Within one height the place decides, so the order follows from the rows.
+#[derive(Debug, Clone)]
+struct AcceptanceLog {
+    order: Run<(u64, Place)>,
+    commitments: TailTree,
+    heights: TailTree,
+}
+
+impl Default for AcceptanceLog {
+    fn default() -> Self {
+        let tree = || {
+            TailTree::new(
+                crate::settlement::commitment_tree::merkle_node_hash,
+                crate::settlement::commitment_tree::merkle_odd_promote_hash,
+            )
+        };
+        Self {
+            order: Run::default(),
+            commitments: tree(),
+            heights: tree(),
+        }
+    }
+}
+
+impl AcceptanceLog {
+    fn of(rows: &ChunkMap<Place, DomainCommitment>, accepted: &ChunkMap<Place, u64>) -> Self {
+        let mut entries = rows.par_map(|place, commitment| {
+            let height = accepted.get(place).copied();
+            let leaf = commitment.leaf_hash();
+            (
+                (height.unwrap_or(0), *place),
+                leaf,
+                acceptance_leaf(*place, height),
+            )
+        });
+        entries.sort_unstable_by_key(|(at, _, _)| *at);
+        let mut log = Self::default();
+        log.replace_tail(0, &entries);
+        log
+    }
+
+    fn replace_tail(&mut self, from: usize, entries: &[((u64, Place), Hash32, Hash32)]) {
+        self.order.truncate(from);
+        for (at, _, _) in entries {
+            self.order.push(*at);
+        }
+        let leaves: Vec<Hash32> = entries.iter().map(|(_, leaf, _)| *leaf).collect();
+        self.commitments.replace_tail(from, &leaves);
+        let leaves: Vec<Hash32> = entries.iter().map(|(_, _, leaf)| *leaf).collect();
+        self.heights.replace_tail(from, &leaves);
+    }
+
+    fn tail(&self, from: usize) -> Vec<((u64, Place), Hash32, Hash32)> {
+        let leaves = self.commitments.leaves_from(from);
+        let heights = self.heights.leaves_from(from);
+        let order = self.order.tail(from).into_iter();
+        order
+            .zip(leaves.into_iter().zip(heights))
+            .map(|(at, (leaf, height))| (at, leaf, height))
+            .collect()
+    }
+
+    fn position(&self, at: (u64, Place)) -> usize {
+        self.order.partition_point(|entry| *entry < at)
+    }
+
+    fn insert(&mut self, place: Place, leaf: Hash32, height: u64) {
+        let at = (height, place);
+        let from = self.position(at);
+        let mut tail = vec![(at, leaf, acceptance_leaf(place, Some(height)))];
+        tail.extend(self.tail(from));
+        self.replace_tail(from, &tail);
+    }
+
+    /// Take out every entry at `from` or later that `gone` names.
+    fn remove(&mut self, from: usize, gone: impl Fn(&Place) -> bool) {
+        let mut tail = self.tail(from);
+        tail.retain(|((_, place), _, _)| !gone(place));
+        self.replace_tail(from, &tail);
+    }
+}
+
+/// The leaf that binds a commitment's place to the hub height it was accepted
+/// at, or to none: unknown is not height zero.
+fn acceptance_leaf((domain, height, sequence): Place, accepted: Option<u64>) -> Hash32 {
+    hash_fields_bytes(&[
+        b"BDLM_DOMAIN_COMMITMENT_ACCEPTED_V1",
+        &domain.to_le_bytes(),
+        &height.to_le_bytes(),
+        &sequence.to_le_bytes(),
+        &[u8::from(accepted.is_some())],
+        &accepted.unwrap_or(0).to_le_bytes(),
+    ])
 }
 
 impl DomainCommitmentRegistry {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            commitments: BTreeMap::new(),
-            seen_blocks: BTreeSet::new(),
-            accepted_at_height: BTreeMap::new(),
-        }
+        Self::default()
+    }
+
+    /// The rows of one domain from `height` on, in height and sequence order.
+    fn rows_from(
+        &self,
+        domain_id: DomainId,
+        height: u64,
+    ) -> impl Iterator<Item = (&Place, &DomainCommitment)> {
+        self.commitments
+            .iter_from(&(domain_id, height, 0))
+            .take_while(move |(place, _)| place.0 == domain_id)
     }
 
     /// Performs the requested operation.
@@ -68,14 +225,15 @@ impl DomainCommitmentRegistry {
             ));
         }
 
-        if self.seen_blocks.contains(&block_key) {
+        if self.seen_blocks.contains_key(&block_key) {
             return Err(format!(
                 "Domain block already committed: domain={}, height={}",
                 commitment.domain_id, commitment.domain_height
             ));
         }
 
-        self.seen_blocks.insert(block_key);
+        self.log.insert(key, commitment.leaf_hash(), budlum_height);
+        self.seen_blocks.insert(block_key, ());
         self.commitments.insert(key, commitment);
         self.accepted_at_height.insert(key, budlum_height);
         Ok(())
@@ -95,8 +253,10 @@ impl DomainCommitmentRegistry {
 
     #[must_use]
     pub fn earliest_accepted_height(&self, domain_id: DomainId, domain_height: u64) -> Option<u64> {
+        let place = (domain_id, domain_height);
         self.accepted_at_height
-            .range((domain_id, domain_height, 0)..=(domain_id, domain_height, u64::MAX))
+            .iter_from(&(domain_id, domain_height, 0))
+            .take_while(|(key, _)| (key.0, key.1) == place)
             .map(|(_, &h)| h)
             .min()
     }
@@ -117,16 +277,17 @@ impl DomainCommitmentRegistry {
         height: u64,
     ) -> impl Iterator<Item = &DomainCommitment> {
         self.commitments
-            .range((domain_id, 0, 0)..(domain_id, height, 0))
-            .rev()
+            .iter_back_from(&(domain_id, height, 0))
+            .take_while(move |(place, _)| place.0 == domain_id)
+            .filter(move |(place, _)| place.1 < height)
             .map(|(_, commitment)| commitment)
     }
 
     /// Every commitment of one domain, the highest first.
     pub(crate) fn newest_of(&self, domain_id: DomainId) -> impl Iterator<Item = &DomainCommitment> {
         self.commitments
-            .range((domain_id, 0, 0)..=(domain_id, u64::MAX, u64::MAX))
-            .rev()
+            .iter_back_from(&(domain_id, u64::MAX, u64::MAX))
+            .take_while(move |(place, _)| place.0 == domain_id)
             .map(|(_, commitment)| commitment)
     }
 
@@ -174,8 +335,8 @@ impl DomainCommitmentRegistry {
         domain_id: DomainId,
         height: u64,
     ) -> impl Iterator<Item = &DomainCommitment> {
-        self.commitments
-            .range((domain_id, height, 0)..=(domain_id, height, u64::MAX))
+        self.rows_from(domain_id, height)
+            .take_while(move |(place, _)| place.1 == height)
             .map(|(_, commitment)| commitment)
     }
 
@@ -190,14 +351,35 @@ impl DomainCommitmentRegistry {
         domain_height: u64,
         sequence: u64,
     ) -> Option<DomainCommitment> {
-        let commitment = self
+        let removed = self
             .commitments
-            .remove(&(domain_id, domain_height, sequence))?;
-        self.accepted_at_height
-            .remove(&(domain_id, domain_height, sequence));
-        self.seen_blocks
-            .remove(&(domain_id, domain_height, commitment.domain_block_hash));
-        Some(commitment)
+            .get(&(domain_id, domain_height, sequence))?;
+        let removed = removed.clone();
+        self.remove_places(&BTreeSet::from([(domain_id, domain_height, sequence)]));
+        Some(removed)
+    }
+
+    /// Drop the rows at `places`, with their block markers and acceptance
+    /// heights. The trees are cut once for all of them.
+    fn remove_places(&mut self, places: &BTreeSet<Place>) {
+        let first = places
+            .iter()
+            .map(|place| {
+                let height = self.accepted_at_height.get(place).copied();
+                self.log.position((height.unwrap_or(0), *place))
+            })
+            .min();
+        let Some(first) = first else {
+            return;
+        };
+        self.log.remove(first, |place| places.contains(place));
+        for place in places {
+            self.accepted_at_height.remove(place);
+            if let Some(row) = self.commitments.remove(place) {
+                let marker = (place.0, place.1, row.domain_block_hash);
+                self.seen_blocks.remove(&marker);
+            }
+        }
     }
 
     /// Count queued commitments for `domain_id` strictly above `committed_height`.
@@ -207,9 +389,7 @@ impl DomainCommitmentRegistry {
     #[must_use]
     pub fn pending_count_above(&self, domain_id: DomainId, committed_height: u64) -> usize {
         let start = committed_height.saturating_add(1);
-        self.commitments
-            .range((domain_id, start, 0)..=(domain_id, u64::MAX, u64::MAX))
-            .count()
+        self.rows_from(domain_id, start).count()
     }
 
     /// Return queued commitments above `committed_height` whose Budlum
@@ -226,8 +406,7 @@ impl DomainCommitmentRegistry {
         max_inclusion_lag: u64,
     ) -> Vec<DomainCommitment> {
         let start = committed_height.saturating_add(1);
-        self.commitments
-            .range((domain_id, start, 0)..=(domain_id, u64::MAX, u64::MAX))
+        self.rows_from(domain_id, start)
             .filter_map(|(key, commitment)| {
                 let accepted_h = self.accepted_at_height.get(key).copied()?;
                 let age = current_budlum_height.saturating_sub(accepted_h);
@@ -250,18 +429,12 @@ impl DomainCommitmentRegistry {
             return 0;
         }
         let min_drop_height = target_height.saturating_add(1);
-        let keys_to_drop: Vec<(DomainId, u64, u64)> = self
-            .commitments
-            .range((domain_id, min_drop_height, 0)..=(domain_id, u64::MAX, u64::MAX))
-            .map(|(key, _)| *key)
+        let places: BTreeSet<Place> = self
+            .rows_from(domain_id, min_drop_height)
+            .map(|(place, _)| *place)
             .collect();
-        let mut dropped = 0usize;
-        for (dom, height, seq) in keys_to_drop {
-            if self.remove(dom, height, seq).is_some() {
-                dropped = dropped.saturating_add(1);
-            }
-        }
-        dropped
+        self.remove_places(&places);
+        places.len()
     }
 
     /// The hub messages that the commitments of `domain_id` strictly above
@@ -271,9 +444,8 @@ impl DomainCommitmentRegistry {
         domain_id: DomainId,
         target_height: u64,
     ) -> Vec<crate::cross_domain::message::MessageId> {
-        self.commitments
-            .range((domain_id, target_height, u64::MAX)..=(domain_id, u64::MAX, u64::MAX))
-            .filter(|((_, height, _), _)| *height > target_height)
+        self.rows_from(domain_id, target_height)
+            .filter(move |((_, height, _), _)| *height > target_height)
             .flat_map(|(_, commitment)| commitment.delivered.iter().copied())
             .collect()
     }
@@ -282,9 +454,11 @@ impl DomainCommitmentRegistry {
     /// acceptance heights. For a domain that left the registry; its id is
     /// never given out again.
     pub fn forget_domain(&mut self, domain_id: DomainId) {
-        self.commitments.retain(|key, _| key.0 != domain_id);
-        self.accepted_at_height.retain(|key, _| key.0 != domain_id);
-        self.seen_blocks.retain(|key| key.0 != domain_id);
+        let places: BTreeSet<Place> = self
+            .rows_from(domain_id, 0)
+            .map(|(place, _)| *place)
+            .collect();
+        self.remove_places(&places);
     }
 
     /// Compute the canonical content-addressed SHA3-256 locator digest for a
@@ -330,82 +504,61 @@ impl DomainCommitmentRegistry {
     #[must_use]
     pub(crate) fn state_root(&self) -> Hash32 {
         let root = self.root();
-        if self.accepted_at_height.is_empty() {
+        let Some(heights) = self.log.heights.root() else {
             return root;
-        }
-        let mut heights = Vec::with_capacity(self.accepted_at_height.len().saturating_mul(28));
-        for ((domain, height, sequence), accepted) in &self.accepted_at_height {
-            heights.extend_from_slice(&domain.to_le_bytes());
-            heights.extend_from_slice(&height.to_le_bytes());
-            heights.extend_from_slice(&sequence.to_le_bytes());
-            heights.extend_from_slice(&accepted.to_le_bytes());
-        }
-        crate::core::hash::hash_fields_bytes(&[
-            b"BDLM_DOMAIN_COMMITMENTS_ACCEPTED_V1",
-            &root,
-            &heights,
-        ])
+        };
+        hash_fields_bytes(&[b"BDLM_DOMAIN_COMMITMENTS_ACCEPTED_V2", &root, &heights])
     }
 
-    /// Whether every commitment is filed under its own place and the block
-    /// markers are those of the commitments. A marker with no commitment
-    /// behind it would close its block for good.
+    /// Whether every commitment is filed under its own place, and the block
+    /// markers and acceptance heights are those of the commitments. A marker
+    /// with no commitment behind it would close its block for good, and a
+    /// height with none is a row the root does not commit to.
     pub(crate) fn rows_agree(&self) -> bool {
         self.commitments
             .iter()
             .all(|(key, row)| (row.domain_id, row.domain_height, row.sequence) == *key)
             && self.commitments.len() == self.seen_blocks.len()
             && self.commitments.values().all(|row| {
-                self.seen_blocks.contains(&(
+                self.seen_blocks.contains_key(&(
                     row.domain_id,
                     row.domain_height,
                     row.domain_block_hash,
                 ))
             })
+            && self
+                .accepted_at_height
+                .keys()
+                .all(|place| self.commitments.contains_key(place))
     }
 
+    /// The Merkle root over the commitments in the order the hub accepted
+    /// them, which every global header commits as `domain_commitment_root`.
     pub fn root(&self) -> Hash32 {
-        crate::settlement::commitment_tree::merkle_root(&self.leaves())
+        self.log
+            .commitments
+            .root()
+            .unwrap_or_else(|| crate::settlement::commitment_tree::merkle_root(&[]))
     }
 
     /// An inclusion proof that the commitment of `domain_id` at
-    /// `domain_height` with `sequence` is a leaf of [`Self::root`], the root
-    /// every global header commits as `domain_commitment_root`. `tree` is
-    /// [`Self::tree`] of this registry: whoever opens several rows builds it
-    /// once.
+    /// `domain_height` with `sequence` is a leaf of [`Self::root`].
     #[must_use]
-    pub(crate) fn prove(
+    pub fn prove(
         &self,
-        tree: &MerkleTree,
         domain_id: DomainId,
         domain_height: u64,
         sequence: u64,
     ) -> Option<CommitmentInclusionProof> {
-        let key = (domain_id, domain_height, sequence);
-        let index = self.commitments.keys().position(|k| *k == key)?;
+        let place = (domain_id, domain_height, sequence);
+        self.commitments.get(&place)?;
+        let accepted = self.accepted_at_height.get(&place).copied();
+        let index = self.log.position((accepted.unwrap_or(0), place));
         Some(CommitmentInclusionProof {
-            leaf: tree.leaf(index)?,
+            leaf: self.log.commitments.leaf(index)?,
             index: u64::try_from(index).ok()?,
-            siblings: tree.proof(index)?,
+            siblings: self.log.commitments.proof(index)?,
         })
-    }
-
-    /// The whole tree under [`Self::root`].
-    pub(crate) fn tree(&self) -> MerkleTree {
-        MerkleTree::of(
-            &self.leaves(),
-            crate::settlement::commitment_tree::merkle_node_hash,
-            crate::settlement::commitment_tree::merkle_odd_promote_hash,
-        )
-    }
-
-    /// The leaves of [`Self::root`]: every commitment's leaf hash in key
-    /// order.
-    fn leaves(&self) -> Vec<Hash32> {
-        self.commitments
-            .values()
-            .map(DomainCommitment::leaf_hash)
-            .collect()
     }
 }
 
@@ -414,7 +567,7 @@ impl DomainCommitmentRegistry {
 pub struct CommitmentInclusionProof {
     /// The commitment's leaf hash ([`DomainCommitment::leaf_hash`]).
     pub leaf: Hash32,
-    /// The leaf's position.
+    /// The leaf's position: how many commitments the hub accepted before it.
     pub index: u64,
     /// Sibling digests in layer order, a promoted step marked by the
     /// odd-promotion sentinel.
@@ -460,6 +613,7 @@ impl DomainCommitmentRegistry {
 mod tests {
     use super::*;
     use crate::domain::types::ConsensusKind;
+    use std::collections::BTreeMap;
 
     fn commitment(sequence: u64, block_hash: Hash32) -> DomainCommitment {
         DomainCommitment {
@@ -540,11 +694,9 @@ mod tests {
             registry.insert_at_height(c, seq).expect("insert");
         }
         let root = registry.root();
-        let tree = registry.tree();
-        assert_eq!(tree.root(), Some(root));
         for seq in 0..5u64 {
             let c = registry.get(1, 10 + seq, seq).expect("stored").clone();
-            let proof = registry.prove(&tree, 1, 10 + seq, seq).expect("proof");
+            let proof = registry.prove(1, 10 + seq, seq).expect("proof");
             assert!(proof.verify(&c, &root));
             // Another commitment does not verify under this path.
             let mut other = c.clone();
@@ -553,7 +705,124 @@ mod tests {
             // Nor does the path against another root.
             assert!(!proof.verify(&c, &[0u8; 32]));
         }
-        assert!(registry.prove(&tree, 1, 99, 0).is_none());
+        assert!(registry.prove(1, 99, 0).is_none());
+    }
+
+    /// What the registry is, written out plainly: rows in a map, the root
+    /// folded from every leaf in the order the hub accepted them.
+    fn agrees_with(registry: &DomainCommitmentRegistry, rows: &BTreeMap<Place, (u64, Hash32)>) {
+        let mut order: Vec<(u64, Place)> = rows.iter().map(|(p, (h, _))| (*h, *p)).collect();
+        order.sort_unstable();
+        let leaves: Vec<Hash32> = order
+            .iter()
+            .map(|(_, p)| registry.get(p.0, p.1, p.2).expect("held").leaf_hash())
+            .collect();
+        assert_eq!(registry.len(), rows.len());
+        assert_eq!(
+            registry.root(),
+            crate::settlement::commitment_tree::merkle_root(&leaves)
+        );
+        for (at, (accepted, place)) in order.iter().enumerate().step_by(7) {
+            let proof = registry.prove(place.0, place.1, place.2).expect("proof");
+            assert_eq!(proof.index, at as u64);
+            let row = registry.get(place.0, place.1, place.2).expect("held");
+            assert!(proof.verify(row, &registry.root()));
+            assert_eq!(
+                registry.accepted_height(place.0, place.1, place.2),
+                Some(*accepted)
+            );
+        }
+        assert!(registry.rows_agree());
+        // Read back from its bytes it is the same registry with the same roots.
+        let bytes = bincode::serialize(registry).expect("bytes");
+        let back: DomainCommitmentRegistry = bincode::deserialize(&bytes).expect("registry");
+        assert_eq!(back.root(), registry.root());
+        assert_eq!(back.state_root(), registry.state_root());
+        assert_eq!(bincode::serialize(&back).expect("bytes"), bytes);
+    }
+
+    /// The trees are changed near their end and never folded anew, so every
+    /// way a row comes or goes is held against a registry written out plainly.
+    #[test]
+    fn a_random_history_keeps_the_root_of_the_rows() {
+        let salt = std::env::var("HISTORY_SALT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0u64);
+        let mut seed = 0x51_7C_C1_B7_27_22_0A_95_u64 ^ salt;
+        let mut next = move |below: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(99);
+            (seed >> 33) % below
+        };
+        let mut registry = DomainCommitmentRegistry::new();
+        let mut rows: BTreeMap<Place, (u64, Hash32)> = BTreeMap::new();
+        let (mut hub, mut gone) = (1u64, 0usize);
+        for step in 0..1_200u64 {
+            hub += next(3) / 2;
+            let domain = u32::try_from(next(6)).unwrap();
+            let before = (registry.clone(), registry.root(), registry.state_root());
+            match next(40) {
+                0 => {
+                    let above = next(60);
+                    let dropped = registry.rollback_domain_above(domain, above);
+                    let kept = rows.len();
+                    rows.retain(|p, _| p.0 != domain || p.1 <= above);
+                    assert_eq!(dropped, kept - rows.len());
+                    gone += dropped;
+                }
+                1 if next(4) == 0 => {
+                    registry.forget_domain(domain);
+                    rows.retain(|p, _| p.0 != domain);
+                }
+                2..5 if !rows.is_empty() => {
+                    let at = usize::try_from(next(rows.len() as u64)).unwrap();
+                    let place = *rows.keys().nth(at).unwrap();
+                    assert!(registry.remove(place.0, place.1, place.2).is_some());
+                    rows.remove(&place);
+                    assert!(registry.remove(place.0, place.1, place.2).is_none());
+                }
+                _ => {
+                    let mut c = commitment(next(2), Sha3_256::digest(step.to_le_bytes()).into());
+                    (c.domain_id, c.domain_height) = (domain, next(80));
+                    let place = (c.domain_id, c.domain_height, c.sequence);
+                    let marker = c.domain_block_hash;
+                    let free = !rows.contains_key(&place);
+                    assert_eq!(registry.insert_at_height(c, hub).is_ok(), free);
+                    rows.entry(place).or_insert((hub, marker));
+                }
+            }
+            // The copy taken before the step did not move.
+            assert_eq!(
+                (before.0.root(), before.0.state_root()),
+                (before.1, before.2)
+            );
+            if step % 11 == 0 {
+                agrees_with(&registry, &rows);
+            }
+        }
+        agrees_with(&registry, &rows);
+        assert!(gone > 10 && rows.len() > 60, "{gone} {}", rows.len());
+    }
+
+    /// A height with no commitment behind it is in no root: a snapshot that
+    /// carries one is refused.
+    #[test]
+    fn a_height_without_its_commitment_does_not_agree() {
+        let mut registry = DomainCommitmentRegistry::new();
+        registry
+            .insert_at_height(commitment(0, [1; 32]), 5)
+            .unwrap();
+        assert!(registry.rows_agree());
+        let root = registry.state_root();
+        registry.accepted_at_height.insert((1, 10, 1), 5);
+        assert!(!registry.rows_agree());
+        // The height a commitment was accepted at moves the state root alone.
+        let mut later = DomainCommitmentRegistry::new();
+        later.insert_at_height(commitment(0, [1; 32]), 6).unwrap();
+        assert_eq!(later.root(), registry.root());
+        assert_ne!(later.state_root(), root);
     }
 
     #[test]

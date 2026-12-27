@@ -178,44 +178,10 @@ pub fn merkle_proof(
     combine: fn(&[u8; 32], &[u8; 32]) -> [u8; 32],
     promote: fn(&[u8; 32]) -> [u8; 32],
 ) -> Option<Vec<[u8; 32]>> {
-    MerkleTree::of(leaves, combine, promote).proof(leaf_index)
-}
-
-/// Every layer of one tree, for a caller that opens many leaves of it: a proof
-/// taken from the leaves alone hashes the whole tree again.
-pub(crate) struct MerkleTree {
-    layers: Vec<Vec<[u8; 32]>>,
-}
-
-impl MerkleTree {
-    pub(crate) fn of(
-        leaves: &[[u8; 32]],
-        combine: fn(&[u8; 32], &[u8; 32]) -> [u8; 32],
-        promote: fn(&[u8; 32]) -> [u8; 32],
-    ) -> Self {
-        Self {
-            layers: merkle_layers(leaves, combine, promote),
-        }
+    if leaves.is_empty() || leaf_index >= leaves.len() {
+        return None;
     }
-
-    pub(crate) fn leaf(&self, index: usize) -> Option<[u8; 32]> {
-        self.layers.first()?.get(index).copied()
-    }
-
-    /// The root, or `None` for a tree without leaves.
-    pub(crate) fn root(&self) -> Option<[u8; 32]> {
-        self.layers.last()?.first().copied()
-    }
-
-    /// See [`merkle_proof`].
-    pub(crate) fn proof(&self, leaf_index: usize) -> Option<Vec<[u8; 32]>> {
-        self.leaf(leaf_index)?;
-        Some(path_in(&self.layers, leaf_index))
-    }
-}
-
-/// The siblings of `leaf_index` in `layers`, which hold that leaf.
-fn path_in(layers: &[Vec<[u8; 32]>], leaf_index: usize) -> Vec<[u8; 32]> {
+    let layers = merkle_layers(leaves, combine, promote);
     let mut proof = Vec::new();
     let mut idx = leaf_index;
     for layer in layers.iter().take(layers.len().saturating_sub(1)) {
@@ -227,7 +193,7 @@ fn path_in(layers: &[Vec<[u8; 32]>], leaf_index: usize) -> Vec<[u8; 32]> {
         }
         idx /= 2;
     }
-    proof
+    Some(proof)
 }
 
 /// The digest a verifier rebuilds for `leaf_index` by walking the layers

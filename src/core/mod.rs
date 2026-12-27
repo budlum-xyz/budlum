@@ -15,4 +15,5 @@ pub mod metrics;
 pub mod module_tree;
 pub mod money;
 pub mod shared;
+pub(crate) mod tail_tree;
 pub mod transaction;

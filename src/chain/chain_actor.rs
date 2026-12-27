@@ -3340,7 +3340,6 @@ pub struct ChainActor {
     bud_rpc: crate::bud::rpc::BudRpcService,
     settlement_info: AtTip<serde_json::Value>,
     relayer_summary: AtTip<RelayerSummary>,
-    commitment_tree: AtTip<std::sync::Arc<crate::consensus::merkle_tree::MerkleTree>>,
     intake_digest: AtTip<Result<[u8; 32], String>>,
     /// Where a test holds custody symbol writes; nothing outside tests.
     symbol_write_gate: SymbolWriteGate,
@@ -3400,7 +3399,6 @@ impl ChainActor {
                 bud_rpc: crate::bud::rpc::BudRpcService::default(),
                 settlement_info: AtTip::default(),
                 relayer_summary: AtTip::default(),
-                commitment_tree: AtTip::default(),
                 intake_digest: AtTip::default(),
                 symbol_write_gate: Default::default(),
             },
@@ -4246,12 +4244,7 @@ impl ChainActor {
                     let _ = res_tx.send(self.blockchain.external_domain_profiles());
                 }
                 ChainCommand::GetDomainCommitment(domain, height, res_tx) => {
-                    let tree = self.commitment_tree.get(&self.blockchain, |blockchain| {
-                        std::sync::Arc::new(blockchain.state.settlement.commitments.tree())
-                    });
-                    let view = self
-                        .blockchain
-                        .domain_commitment_view(&tree, domain, height);
+                    let view = self.blockchain.domain_commitment_view(domain, height);
                     let _ = res_tx.send(view);
                 }
                 ChainCommand::GetBridgeGuard(domain, res_tx) => {

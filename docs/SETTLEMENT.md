@@ -138,6 +138,9 @@ A carrier reads what it carries from the hub without trusting the node:
 `bud_getDomainCommitment(domain_id, domain_height)` returns the accepted
 commitment with its inclusion path into the commitment registry root, which
 the settlement block header commits (`domain_commitment_root`).
+The leaves stand in the order the hub accepted them, so a new commitment
+changes the end of the tree: commitments are kept for good, and a block pays
+for the ones it carries and not for the ones before it.
 The read is content-addressed: the row is named by its key
 `(domain_id, domain_height)` and the answer proves itself, so any node,
 mirror or cache may serve it and a reader trusts none of them. A full node
