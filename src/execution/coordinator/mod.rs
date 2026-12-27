@@ -1931,6 +1931,8 @@ mod coordinator_tests;
 #[cfg(test)]
 mod evm_wasm_universal_call_tests;
 #[cfg(test)]
+mod random_engine_tests;
+#[cfg(test)]
 mod review_2_attack_tests;
 #[cfg(test)]
 mod svm_move_tests;
