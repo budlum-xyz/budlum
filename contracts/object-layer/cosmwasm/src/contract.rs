@@ -111,7 +111,7 @@ pub fn instantiate(
     LAST_ACCEPTED_HEIGHT.save(deps.storage, &0)?;
     LAST_ACCEPTED_AT.save(deps.storage, &env.block.time.seconds())?;
     if let Some(trust) = msg.trust.as_ref() {
-        verifier::initialize_trust(deps.storage, trust)?;
+        verifier::initialize_trust(deps.storage, env.block.time.seconds(), trust)?;
     }
     Ok(Response::new())
 }
@@ -237,7 +237,12 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             ))
         }
         ExecuteMsg::SubmitCheckpoint { proof } => {
-            let height = verifier::submit(deps.storage, deps.api, proof.as_slice())?;
+            let height = verifier::submit(
+                deps.storage,
+                deps.api,
+                env.block.time.seconds(),
+                proof.as_slice(),
+            )?;
             Ok(Response::new()
                 .add_attribute("action", "submit_checkpoint")
                 .add_attribute("profile", verifier::PROFILE)

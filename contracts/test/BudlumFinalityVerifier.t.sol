@@ -56,7 +56,7 @@ contract BooleanOnlyFinality is IBudlumObjectLayerFinality {
 
 /// Only the test fixture may install a finalized root without BLS/ML-DSA.
 contract SeededFinalityVerifier is BudlumFinalityVerifier {
-    constructor() BudlumFinalityVerifier(45_261, 1, bytes32(uint256(1)), bytes32(uint256(2))) {}
+    constructor() BudlumFinalityVerifier(45_261, 1, bytes32(uint256(1)), bytes32(uint256(2)), uint64(block.timestamp), 1 days) {}
 
     function seedFinalized(uint64 height, bytes32 stateRoot) external {
         heightFinal[height] = true;
@@ -89,7 +89,7 @@ contract BudlumFinalityVerifierTest is Harness {
     BudlumFinalityVerifier internal verifier;
 
     function setUp() public {
-        verifier = new BudlumFinalityVerifier(CHAIN, 1, bytes32(uint256(1)), bytes32(uint256(2)));
+        verifier = new BudlumFinalityVerifier(CHAIN, 1, bytes32(uint256(1)), bytes32(uint256(2)), uint64(block.timestamp), 1 days);
     }
 
     function test_object_layer_header_requires_finalized_state_root_opening() public {

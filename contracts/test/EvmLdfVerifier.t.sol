@@ -19,7 +19,20 @@ import {BudlumLms} from "../lib/BudlumLms.sol";
 /// roots and the rotation commitment are compared with the values the node
 /// computed for the same sets and the same block.
 contract LdfVerifierProbe is BudlumFinalityVerifier {
-    constructor() BudlumFinalityVerifier(LdfFixture.CHAIN_ID, LdfFixture.POLICY_ID, bytes32(uint256(1)), bytes32(uint256(2))) {}
+    constructor()
+        BudlumFinalityVerifier(
+            LdfFixture.CHAIN_ID,
+            LdfFixture.POLICY_ID,
+            bytes32(uint256(1)),
+            bytes32(uint256(2)),
+            uint64(block.timestamp),
+            1 days
+        )
+    {}
+
+    function blockTimeOf(bytes[] calldata fields) external view returns (uint64) {
+        return _blockTime(fields);
+    }
 
     function laneARootOf(LaneAMember[] calldata m) external pure returns (bytes32) {
         return _laneARoot(m);
@@ -65,20 +78,71 @@ contract LdfVerifierProbe is BudlumFinalityVerifier {
 /// not, and a rotation moves the trusted sets.
 contract EvmLdfVerifierTest is Harness {
     uint256 internal constant EIP170_LIMIT = 24_576;
+    /// The second the blocks of the fixture carry.
+    uint64 internal constant BLOCK_TIME = 1_700_000_000;
+    uint64 internal constant WINDOW = 9 days;
 
     BudlumFinalityVerifier internal verifier;
     LdfVerifierProbe internal probe;
 
     function setUp() public {
-        verifier = new BudlumFinalityVerifier(
-            LdfFixture.CHAIN_ID, LdfFixture.POLICY_ID, LdfFixture.LANE_A_ROOT, LdfFixture.LANE_B_ROOT
-        );
+        vm.warp(BLOCK_TIME);
+        verifier = _trusting(BLOCK_TIME - 1 days, WINDOW);
         probe = new LdfVerifierProbe();
+    }
+
+    function _trusting(uint64 since, uint64 window) internal returns (BudlumFinalityVerifier) {
+        return new BudlumFinalityVerifier(
+            LdfFixture.CHAIN_ID,
+            LdfFixture.POLICY_ID,
+            LdfFixture.LANE_A_ROOT,
+            LdfFixture.LANE_B_ROOT,
+            since,
+            window
+        );
     }
 
     // -----------------------------------------------------------------
     // cancun: constructor, pins and refusals before the pairing
     // -----------------------------------------------------------------
+
+    function test_ldf_a_trust_without_a_window_from_the_future_or_already_over_is_refused() public {
+        vm.expectPartialRevert(BudlumFinalityVerifier.BadTrustWindow.selector);
+        _trusting(BLOCK_TIME, 0);
+        vm.expectPartialRevert(BudlumFinalityVerifier.BadTrustWindow.selector);
+        _trusting(BLOCK_TIME + 1, WINDOW);
+        vm.expectPartialRevert(BudlumFinalityVerifier.TrustExpired.selector);
+        _trusting(BLOCK_TIME - WINDOW - 1, WINDOW);
+    }
+
+    /// Members that took their bonds out lose nothing by signing a second
+    /// history. Without an end to the trust, the sets of a verifier nobody
+    /// rotated could finalize one for as long as the contract stands.
+    function test_ldf_sets_trusted_too_long_ago_certify_nothing() public {
+        LdfProof memory p = LdfFixture.checkpoint();
+        vm.warp(BLOCK_TIME - 1 days + WINDOW);
+        verifier.attestLaneB(p.subject, p.laneB, p.laneBSignatures);
+        vm.warp(BLOCK_TIME - 1 days + WINDOW + 1);
+        vm.expectPartialRevert(BudlumFinalityVerifier.TrustExpired.selector);
+        verifier.attestLaneB(p.subject, p.laneB, p.laneBSignatures);
+        vm.expectPartialRevert(BudlumFinalityVerifier.TrustExpired.selector);
+        verifier.submit(p);
+        LdfProof memory last = LdfFixture.rotationCheckpoint();
+        Rotation memory r = LdfFixture.rotation();
+        vm.expectPartialRevert(BudlumFinalityVerifier.TrustExpired.selector);
+        verifier.rotate(last, r);
+    }
+
+    function test_ldf_the_time_of_a_rotation_is_the_blocks_and_never_ahead_of_the_clock() public {
+        Rotation memory r = LdfFixture.rotation();
+        vm.warp(BLOCK_TIME + 5 days);
+        assertEq(probe.blockTimeOf(r.headerFields), BLOCK_TIME, "the block's own second");
+        vm.warp(BLOCK_TIME - 5 days);
+        assertEq(probe.blockTimeOf(r.headerFields), BLOCK_TIME - 5 days, "a time ahead counts as now");
+        r.headerFields[2] = hex"00";
+        vm.expectPartialRevert(BudlumFinalityVerifier.NotARotation.selector);
+        probe.blockTimeOf(r.headerFields);
+    }
 
     function test_ldf_the_verifier_fits_the_eip170_limit() public view {
         assertTrue(address(verifier).code.length <= EIP170_LIMIT, "the verifier deploys on mainnet");
@@ -86,9 +150,9 @@ contract EvmLdfVerifierTest is Harness {
 
     function test_ldf_a_zero_lane_root_is_refused_at_construction() public {
         vm.expectPartialRevert(BudlumFinalityVerifier.ZeroRoot.selector);
-        new BudlumFinalityVerifier(LdfFixture.CHAIN_ID, LdfFixture.POLICY_ID, bytes32(0), LdfFixture.LANE_B_ROOT);
+        new BudlumFinalityVerifier(LdfFixture.CHAIN_ID, LdfFixture.POLICY_ID, bytes32(0), LdfFixture.LANE_B_ROOT, BLOCK_TIME, WINDOW);
         vm.expectPartialRevert(BudlumFinalityVerifier.ZeroRoot.selector);
-        new BudlumFinalityVerifier(LdfFixture.CHAIN_ID, LdfFixture.POLICY_ID, LdfFixture.LANE_A_ROOT, bytes32(0));
+        new BudlumFinalityVerifier(LdfFixture.CHAIN_ID, LdfFixture.POLICY_ID, LdfFixture.LANE_A_ROOT, bytes32(0), BLOCK_TIME, WINDOW);
     }
 
     function test_ldf_the_profile_is_named_and_starts_from_the_trusted_sets() public view {
@@ -159,7 +223,7 @@ contract EvmLdfVerifierTest is Harness {
 
     function test_ldf_a_checkpoint_of_another_chain_is_refused() public {
         BudlumFinalityVerifier other = new BudlumFinalityVerifier(
-            LdfFixture.CHAIN_ID + 1, LdfFixture.POLICY_ID, LdfFixture.LANE_A_ROOT, LdfFixture.LANE_B_ROOT
+            LdfFixture.CHAIN_ID + 1, LdfFixture.POLICY_ID, LdfFixture.LANE_A_ROOT, LdfFixture.LANE_B_ROOT, BLOCK_TIME, WINDOW
         );
         LdfProof memory p = LdfFixture.checkpoint();
         vm.expectPartialRevert(BudlumFinalityVerifier.WrongChain.selector);
@@ -168,7 +232,7 @@ contract EvmLdfVerifierTest is Harness {
 
     function test_ldf_a_checkpoint_of_another_policy_is_refused() public {
         BudlumFinalityVerifier other = new BudlumFinalityVerifier(
-            LdfFixture.CHAIN_ID, LdfFixture.POLICY_ID + 1, LdfFixture.LANE_A_ROOT, LdfFixture.LANE_B_ROOT
+            LdfFixture.CHAIN_ID, LdfFixture.POLICY_ID + 1, LdfFixture.LANE_A_ROOT, LdfFixture.LANE_B_ROOT, BLOCK_TIME, WINDOW
         );
         LdfProof memory p = LdfFixture.checkpoint();
         vm.expectPartialRevert(BudlumFinalityVerifier.WrongChain.selector);
@@ -385,6 +449,7 @@ contract EvmLdfVerifierTest is Harness {
         assertEq(verifier.laneBRoot(), LdfFixture.NEXT_LANE_B_ROOT, "the committee moved");
         assertTrue(verifier.heightFinal(p.subject.height), "the rotation checkpoint is final");
         assertEq(verifier.setsCommittedAt(), p.subject.height, "where the sets moved");
+        assertEq(verifier.setsCommittedTime(), BLOCK_TIME, "when the block committed them");
 
         LdfProof memory next = LdfFixture.afterRotation();
         verifier.submit(next);
@@ -393,6 +458,18 @@ contract EvmLdfVerifierTest is Harness {
         LdfProof memory old = LdfFixture.checkpoint();
         vm.expectPartialRevert(BudlumFinalityVerifier.SetsNotTrusted.selector);
         verifier.submit(old);
+    }
+
+    /// An old hand-over does not start a new window: the sets it leads to are
+    /// as old as the block that committed them.
+    function test_prague_a_late_rotation_brings_no_new_window() public {
+        BudlumFinalityVerifier late = _trusting(BLOCK_TIME, WINDOW);
+        vm.warp(BLOCK_TIME + WINDOW);
+        late.rotate(LdfFixture.rotationCheckpoint(), LdfFixture.rotation());
+        vm.warp(BLOCK_TIME + WINDOW + 1);
+        LdfProof memory next = LdfFixture.afterRotation();
+        vm.expectPartialRevert(BudlumFinalityVerifier.TrustExpired.selector);
+        late.submit(next);
     }
 
     function test_prague_a_missed_checkpoint_does_not_end_the_verifier() public {

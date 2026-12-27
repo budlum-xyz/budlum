@@ -21,6 +21,12 @@
 //! checkpoint: the verifier is closed there, never one-lane. There is no
 //! admin key, no upgrade path, no pause switch, no fixed attesting key, no
 //! optimistic window and no Ed25519 or ML-DSA path.
+//!
+//! A set is trusted for a fixed time after the block that committed it.
+//! Members that left take their bonds out after Budlum's unbonding period
+//! and then lose nothing by signing a second history, so that time has to be
+//! shorter than the period. A verifier nobody rotated in time accepts nothing
+//! more; what it recorded stays.
 
 use budlum_types::export::{
     verify_export_proof, BlsBackend, ExportError, ExportProfile, ExportTrust, LdfExportProof,
@@ -73,6 +79,11 @@ pub struct LdfTrustMsg {
     pub lane_a_root: HexBinary,
     /// The work-lane committee's set root (32 bytes).
     pub lane_b_root: HexBinary,
+    /// The Unix time, in seconds, of the block that committed these sets.
+    pub trusted_since: u64,
+    /// Seconds a set is trusted for; shorter than the unbonding period of the
+    /// Budlum chain.
+    pub trust_window: u64,
 }
 
 /// Authenticated finalized checkpoint stored on-chain.
@@ -83,8 +94,8 @@ pub struct CheckpointRecord {
     pub mode: FinalityMode,
 }
 
-/// The trusted sets as stored: chain, policy, both roots and the height
-/// they were committed at (0 for the instantiation trust).
+/// The trusted sets as stored: chain, policy, both roots, the height they
+/// were committed at (0 for the instantiation trust) and that block's time.
 #[cw_serde]
 struct StoredTrust {
     chain_id: u64,
@@ -92,6 +103,18 @@ struct StoredTrust {
     lane_a_root: [u8; 32],
     lane_b_root: [u8; 32],
     committed_at: u64,
+    trusted_since: u64,
+    trust_window: u64,
+}
+
+/// Whether sets trusted since `since` still certify checkpoints at `now`.
+fn in_window(now: u64, since: u64, window: u64) -> StdResult<()> {
+    if now > since.saturating_add(window) {
+        return Err(StdError::generic_err(
+            "the trusted sets are too old to certify a checkpoint",
+        ));
+    }
+    Ok(())
 }
 
 const TRUST: Item<StoredTrust> = Item::new("budlum_ldf_trust");
@@ -115,15 +138,22 @@ fn root32(bytes: &HexBinary, what: &str) -> StdResult<[u8; 32]> {
     Ok(root)
 }
 
-/// Bind the trusted sets once, at instantiation.
+/// Bind the trusted sets once, at instantiation, `now` in Unix seconds.
 ///
 /// # Errors
 ///
-/// A root that is not 32 nonzero bytes, or a trust already bound.
-pub fn initialize_trust(storage: &mut dyn Storage, trust: &LdfTrustMsg) -> StdResult<()> {
+/// A root that is not 32 nonzero bytes, a trust already bound, or one with no
+/// window, from the future or already over.
+pub fn initialize_trust(storage: &mut dyn Storage, now: u64, trust: &LdfTrustMsg) -> StdResult<()> {
     if TRUST.may_load(storage)?.is_some() {
         return Err(StdError::generic_err("the trust is bound once"));
     }
+    if trust.trust_window == 0 || trust.trusted_since > now {
+        return Err(StdError::generic_err(
+            "a trust needs a window and a start that is not ahead of now",
+        ));
+    }
+    in_window(now, trust.trusted_since, trust.trust_window)?;
     TRUST.save(
         storage,
         &StoredTrust {
@@ -132,6 +162,8 @@ pub fn initialize_trust(storage: &mut dyn Storage, trust: &LdfTrustMsg) -> StdRe
             lane_a_root: root32(&trust.lane_a_root, "lane_a_root")?,
             lane_b_root: root32(&trust.lane_b_root, "lane_b_root")?,
             committed_at: 0,
+            trusted_since: trust.trusted_since,
+            trust_window: trust.trust_window,
         },
     )?;
     LATEST_FINAL_HEIGHT.save(storage, &0)
@@ -187,17 +219,24 @@ impl BlsBackend for HostBls<'_> {
 }
 
 /// Verify a `wasm-ldf` export proof (the node's JSON) and record its
-/// checkpoint; a rotation it carries moves the trusted sets. Returns the
-/// recorded height.
+/// checkpoint at `now` in Unix seconds; a rotation it carries moves the
+/// trusted sets. Returns the recorded height.
 ///
 /// # Errors
 ///
-/// No trust bound, a proof for another profile, any refusal of the
+/// No trust bound or one past its window, a proof for another profile, any
+/// refusal of the
 /// reference verifier, a stale rotation, or a conflicting state root.
-pub fn submit(storage: &mut dyn Storage, api: &dyn Api, proof_json: &[u8]) -> StdResult<u64> {
+pub fn submit(
+    storage: &mut dyn Storage,
+    api: &dyn Api,
+    now: u64,
+    proof_json: &[u8],
+) -> StdResult<u64> {
     let stored = TRUST
         .may_load(storage)?
         .ok_or_else(|| StdError::generic_err("closed: no trust bound at instantiation"))?;
+    in_window(now, stored.trusted_since, stored.trust_window)?;
     let proof: LdfExportProof = cosmwasm_std::from_json(proof_json)?;
     if proof.profile != ExportProfile::WasmLdf {
         return Err(StdError::generic_err("not a wasm-ldf proof"));
@@ -213,7 +252,7 @@ pub fn submit(storage: &mut dyn Storage, api: &dyn Api, proof_json: &[u8]) -> St
     if verified.state_root == [0; 32] {
         return Err(StdError::generic_err("zero state root"));
     }
-    if proof.rotation.is_some() {
+    if let Some(ms) = verified.sets_committed_ms {
         if verified.height <= stored.committed_at {
             return Err(StdError::generic_err("stale rotation"));
         }
@@ -223,6 +262,9 @@ pub fn submit(storage: &mut dyn Storage, api: &dyn Api, proof_json: &[u8]) -> St
                 lane_a_root: verified.trust.lane_a_root,
                 lane_b_root: verified.trust.lane_b_root,
                 committed_at: verified.height,
+                // The block's own time, not this call's: handed the hand-overs
+                // of long ago, the verifier would trust each old set anew.
+                trusted_since: u64::try_from(ms / 1_000).unwrap_or(u64::MAX).min(now),
                 ..stored
             },
         )?;
@@ -302,19 +344,25 @@ mod tests {
     use super::*;
     use cosmwasm_std::testing::{mock_dependencies, MockApi};
 
+    /// The second the blocks of the fixture carry.
+    const NOW: u64 = 1_700_000_000;
+    const WINDOW: u64 = 9 * 86_400;
+
     fn trust() -> LdfTrustMsg {
         LdfTrustMsg {
             chain_id: 45262,
             policy_id: 1,
             lane_a_root: HexBinary::from([1u8; 32]),
             lane_b_root: HexBinary::from([2u8; 32]),
+            trusted_since: NOW,
+            trust_window: WINDOW,
         }
     }
 
     #[test]
     fn without_a_trust_every_proof_is_refused() {
         let mut deps = mock_dependencies();
-        let err = submit(deps.as_mut().storage, &MockApi::default(), b"{}").unwrap_err();
+        let err = submit(deps.as_mut().storage, &MockApi::default(), NOW, b"{}").unwrap_err();
         assert!(err.to_string().contains("closed"), "{err}");
         assert!(!height_final(&deps.storage, 1));
         assert_eq!(latest_final_height(&deps.storage), 0);
@@ -325,17 +373,17 @@ mod tests {
         let mut deps = mock_dependencies();
         let mut zero = trust();
         zero.lane_b_root = HexBinary::from([0u8; 32]);
-        assert!(initialize_trust(deps.as_mut().storage, &zero).is_err());
-        initialize_trust(deps.as_mut().storage, &trust()).unwrap();
-        assert!(initialize_trust(deps.as_mut().storage, &trust()).is_err());
+        assert!(initialize_trust(deps.as_mut().storage, NOW, &zero).is_err());
+        initialize_trust(deps.as_mut().storage, NOW, &trust()).unwrap();
+        assert!(initialize_trust(deps.as_mut().storage, NOW, &trust()).is_err());
         assert_eq!(trusted_sets(&deps.storage), Some(([1; 32], [2; 32], 0)));
     }
 
     #[test]
     fn a_proof_that_does_not_parse_or_names_another_profile_is_refused() {
         let mut deps = mock_dependencies();
-        initialize_trust(deps.as_mut().storage, &trust()).unwrap();
-        assert!(submit(deps.as_mut().storage, &MockApi::default(), b"not json").is_err());
+        initialize_trust(deps.as_mut().storage, NOW, &trust()).unwrap();
+        assert!(submit(deps.as_mut().storage, &MockApi::default(), NOW, b"not json").is_err());
         assert!(!height_final(&deps.storage, 25));
     }
 
@@ -381,11 +429,14 @@ mod tests {
         let mut deps = mock_dependencies();
         initialize_trust(
             deps.as_mut().storage,
+            NOW,
             &LdfTrustMsg {
                 chain_id: t.chain_id,
                 policy_id: t.policy_id,
                 lane_a_root: HexBinary::from(t.lane_a_root.to_vec()),
                 lane_b_root: HexBinary::from(t.lane_b_root.to_vec()),
+                trusted_since: NOW,
+                trust_window: WINDOW,
             },
         )
         .expect("the trust binds");
@@ -396,7 +447,7 @@ mod tests {
     fn the_nodes_checkpoint_with_both_lanes_is_final() {
         let f = fixture();
         let mut deps = bound(&f);
-        let height = submit(&mut deps.storage, &deps.api, &proof(&f, "checkpoint"))
+        let height = submit(&mut deps.storage, &deps.api, NOW, &proof(&f, "checkpoint"))
             .expect("both lanes certify the checkpoint");
         assert!(height_final(&deps.storage, height));
         assert_eq!(latest_final_height(&deps.storage), height);
@@ -413,7 +464,7 @@ mod tests {
         );
         // A repeat changes nothing.
         assert_eq!(
-            submit(&mut deps.storage, &deps.api, &proof(&f, "checkpoint")).unwrap(),
+            submit(&mut deps.storage, &deps.api, NOW, &proof(&f, "checkpoint")).unwrap(),
             height
         );
     }
@@ -423,7 +474,7 @@ mod tests {
         let f = fixture();
         let mut deps = bound(&f);
         for name in ["weakLaneA", "weakLaneB"] {
-            let err = submit(&mut deps.storage, &deps.api, &proof(&f, name)).unwrap_err();
+            let err = submit(&mut deps.storage, &deps.api, NOW, &proof(&f, name)).unwrap_err();
             assert!(err.to_string().contains("two thirds"), "{name}: {err}");
         }
         assert_eq!(latest_final_height(&deps.storage), 0);
@@ -433,7 +484,13 @@ mod tests {
     fn a_proof_for_the_evm_profile_is_refused() {
         let f = fixture();
         let mut deps = bound(&f);
-        let err = submit(&mut deps.storage, &deps.api, &proof(&f, "evmCheckpoint")).unwrap_err();
+        let err = submit(
+            &mut deps.storage,
+            &deps.api,
+            NOW,
+            &proof(&f, "evmCheckpoint"),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("not a wasm-ldf proof"), "{err}");
     }
 
@@ -446,6 +503,7 @@ mod tests {
         let err = submit(
             &mut deps.storage,
             &deps.api,
+            NOW,
             &serde_json::to_vec(&forged).unwrap(),
         )
         .unwrap_err();
@@ -474,6 +532,7 @@ mod tests {
         assert!(submit(
             &mut deps.storage,
             &deps.api,
+            NOW,
             &serde_json::to_vec(&forged).unwrap()
         )
         .is_err());
@@ -493,15 +552,21 @@ mod tests {
             .expect("the header links")
             .pop();
         let short = serde_json::to_vec(&short).expect("a proof");
-        assert!(submit(&mut deps.storage, &deps.api, &short).is_err());
+        assert!(submit(&mut deps.storage, &deps.api, NOW, &short).is_err());
         submit(
             &mut deps.storage,
             &deps.api,
+            NOW,
             &proof(&f, "lateRotationCheckpoint"),
         )
         .expect("the later checkpoint rotates");
-        submit(&mut deps.storage, &deps.api, &proof(&f, "afterRotation"))
-            .expect("the next sets certify");
+        submit(
+            &mut deps.storage,
+            &deps.api,
+            NOW,
+            &proof(&f, "afterRotation"),
+        )
+        .expect("the next sets certify");
     }
 
     #[test]
@@ -511,6 +576,7 @@ mod tests {
         let at = submit(
             &mut deps.storage,
             &deps.api,
+            NOW,
             &proof(&f, "rotationCheckpoint"),
         )
         .expect("the rotation checkpoint verifies");
@@ -520,9 +586,50 @@ mod tests {
             trusted_sets(&deps.storage),
             Some((next.lane_a_root, next.lane_b_root, at))
         );
-        submit(&mut deps.storage, &deps.api, &proof(&f, "afterRotation"))
-            .expect("the next sets certify");
-        let err = submit(&mut deps.storage, &deps.api, &proof(&f, "checkpoint")).unwrap_err();
+        submit(
+            &mut deps.storage,
+            &deps.api,
+            NOW,
+            &proof(&f, "afterRotation"),
+        )
+        .expect("the next sets certify");
+        let err = submit(&mut deps.storage, &deps.api, NOW, &proof(&f, "checkpoint")).unwrap_err();
         assert!(err.to_string().contains("does not trust"), "{err}");
+    }
+
+    #[test]
+    fn a_trust_without_a_window_from_the_future_or_already_over_is_refused() {
+        let mut deps = mock_dependencies();
+        for (since, window) in [(NOW, 0), (NOW + 1, WINDOW), (NOW - WINDOW - 1, WINDOW)] {
+            let bad = LdfTrustMsg {
+                trusted_since: since,
+                trust_window: window,
+                ..trust()
+            };
+            assert!(initialize_trust(deps.as_mut().storage, NOW, &bad).is_err());
+        }
+        assert_eq!(trusted_sets(&deps.storage), None);
+    }
+
+    /// Members that took their bonds out lose nothing by signing a second
+    /// history, so a set certifies for its window only, and an old hand-over
+    /// brings no new one.
+    #[test]
+    fn sets_trusted_too_long_ago_certify_nothing() {
+        let f = fixture();
+        let mut deps = bound(&f);
+        let refused = |deps: &mut cosmwasm_std::OwnedDeps<_, MockApi, _>, now, name| {
+            let err = submit(&mut deps.storage, &deps.api, now, &proof(&f, name)).unwrap_err();
+            assert!(err.to_string().contains("too old"), "{name}: {err}");
+        };
+        let last = NOW + WINDOW;
+        for name in ["checkpoint", "rotationCheckpoint"] {
+            refused(&mut deps, last + 1, name);
+        }
+        let rotation = proof(&f, "rotationCheckpoint");
+        submit(&mut deps.storage, &deps.api, last, &rotation).expect("the last second");
+        refused(&mut deps, last + 1, "afterRotation");
+        let next = proof(&f, "afterRotation");
+        submit(&mut deps.storage, &deps.api, last, &next).expect("the next sets certify");
     }
 }

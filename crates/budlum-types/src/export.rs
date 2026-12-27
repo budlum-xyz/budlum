@@ -55,6 +55,9 @@ pub const BLS_SCHEME: &str = "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_";
 const BLOCK_TAG: &[u8] = b"BDLM_BLOCK_V5";
 /// The field that opens a block's lock fields.
 const LOCK_TAG: &[u8] = b"BDLM_BLOCK_LOCK_FIELDS_V1";
+/// The index of the block's time, as Unix milliseconds in 16 little-endian
+/// bytes, in a block hash preimage.
+const PREIMAGE_TIMESTAMP: usize = 2;
 /// The index of the previous block's hash, as hex text, in a block hash
 /// preimage.
 const PREIMAGE_PREVIOUS_HASH: usize = 3;
@@ -253,6 +256,11 @@ pub struct VerifiedExport {
     pub state_root: [u8; 32],
     /// The trust for the next proof (moved by a rotation).
     pub trust: ExportTrust,
+    /// The time of the block that committed the sets of a rotation, in Unix
+    /// milliseconds. A target trusts a set for a time shorter than the
+    /// unbonding period, counted from here: members that took their bonds out
+    /// lose nothing by signing a second history.
+    pub sets_committed_ms: Option<u128>,
 }
 
 /// This type is exposed for the CosmWasm verifier (`contracts/object-layer/cosmwasm`), which links this crate.
@@ -552,6 +560,7 @@ pub fn verify_export_proof(
         other => ExportError::LaneB(other),
     })?;
     let mut next = *trust;
+    let mut sets_committed_ms = None;
     if let Some(r) = &proof.rotation {
         let root = linked_rotation_root(&r.links, &r.header_fields, &s.block_hash)?;
         let a = lane_a_root(&r.next_lane_a)?;
@@ -563,12 +572,19 @@ pub fn verify_export_proof(
         }
         next.lane_a_root = a;
         next.lane_b_root = b;
+        // The walk above checked that these fields hash to the block.
+        let time = r.header_fields.get(PREIMAGE_TIMESTAMP);
+        let time: [u8; 16] = time
+            .and_then(|field| field.0.as_slice().try_into().ok())
+            .ok_or(ExportError::Rotation("the preimage names no time"))?;
+        sets_committed_ms = Some(u128::from_le_bytes(time));
     }
     Ok(VerifiedExport {
         height: s.height,
         block_hash: s.block_hash,
         state_root: s.state_root,
         trust: next,
+        sets_committed_ms,
     })
 }
 

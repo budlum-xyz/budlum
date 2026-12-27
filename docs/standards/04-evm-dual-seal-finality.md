@@ -90,7 +90,8 @@ on Budlum and on the EVM chain; it binds the epoch, which seal B does not.
 A proof is `(subject, lane_a members, lane_b members, bls quorum, lane B signatures)`.
 A verifier must, in this order:
 
-1. require `subject.chain_id` and `subject.policy_id` to be its own;
+1. require `subject.chain_id` and `subject.policy_id` to be its own, and its trusted sets to
+   be within their window (below);
 2. recompute both lane roots from the members and require them equal to
    `subject.lane_a_root` / `subject.lane_b_root`, and those equal to the trusted roots;
 3. seal A: the signer bitmap carries one bit per lane A member, low bit first, with no
@@ -118,6 +119,23 @@ must hash to the block it stands for: the first to `subject.block_hash`, every l
 the committing block to the hash the one before it names in field 3 (64 lowercase hex
 digits). A link that commits next lane sets itself is refused: the certified block leads to
 the newest commitment, never past it to the sets of an earlier epoch.
+
+The trusted sets certify for a window after they were committed. Members that left take their
+bonds out after the chain's unbonding period, and from then on they lose nothing by signing a
+second history. A verifier therefore keeps `(trusted_since, window)`:
+
+- `window` is fixed when the verifier is made, never zero, and shorter than the unbonding
+  period of the Budlum chain (`unbonding_epochs`). `trusted_since` starts as the time of the
+  block that committed the first trusted sets.
+- A checkpoint, a rotation and an attestation ahead of one are refused when
+  `now > trusted_since + window`.
+- A rotation sets `trusted_since` to the time of the block that commits the next sets: field 2
+  of its preimage, Unix milliseconds as 16 little-endian bytes, or `now` when that is earlier.
+  It is never the time of the call: a verifier handed the hand-overs of long ago would trust
+  each old set anew.
+
+A verifier nobody rotated in time accepts nothing more. What it recorded stays, and a new one
+starts from sets confirmed out of band. Anyone may rotate, once an epoch is enough.
 
 ## 5. Read surface
 

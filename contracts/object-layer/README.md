@@ -21,6 +21,10 @@ reference verifier (`budlum_types::export`) and pairs with the host's
 BLS12-381 functions (`cosmwasm_2_1`); a host without them cannot store the
 contract. SVM and Move offer no BLS12-381 pairing a profile can use, so
 their verifiers refuse every proof and their endpoints stay undeployable.
+A set is trusted for a window fixed at deployment, counted from the time of
+the block that committed it and shorter than Budlum's unbonding period:
+members that took their bonds out lose nothing by signing a second history.
+A verifier nobody rotated within the window accepts nothing more.
 No verifier has a fixed committee key, an Ed25519 or ML-DSA path, a
 BLS-only mode or an optimistic window.
 

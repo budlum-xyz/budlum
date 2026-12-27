@@ -108,6 +108,12 @@ struct Rotation {
 ///         key, no ML-DSA and no Ed25519 path, and no admin key, upgrade path
 ///         or pause switch: once deployed, only proofs move it.
 ///
+///         A set is trusted for `trustWindow` seconds after the block that
+///         committed it. Members that left take their bonds out after Budlum's
+///         unbonding period and then lose nothing by signing a second history,
+///         so the window has to be shorter than that period. A verifier nobody
+///         rotated in time accepts nothing more; what it recorded stays.
+///
 ///         One LMS verification costs about a million gas, so a large committee
 ///         does not fit one transaction: `attestLaneB` records verified
 ///         committee signatures ahead of the `submit` or `rotate` that counts
@@ -123,6 +129,9 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     bytes internal constant LOCK_TAG = "BDLM_BLOCK_LOCK_FIELDS_V1";
     bytes internal constant HEX_DIGITS = "0123456789abcdef";
 
+    uint256 internal constant PREIMAGE_TIMESTAMP = 2;
+    uint256 internal constant TIMESTAMP_LEN = 16;
+    uint256 internal constant MS_PER_SECOND = 1000;
     uint256 internal constant PREIMAGE_PREVIOUS_HASH = 3;
     uint256 internal constant PREIMAGE_LOCK_FIELD = 17;
     uint256 internal constant LOCK_NEXT_LANE_SET_ROOT_AT = 171;
@@ -140,6 +149,9 @@ contract BudlumFinalityVerifier is IBudlumFinality {
 
     uint64 public immutable budlumChainId;
     uint32 public immutable policyId;
+    /// Seconds the trusted sets certify checkpoints for, from
+    /// `setsCommittedTime` on.
+    uint64 public immutable trustWindow;
 
     /// Lane A's trusted set root.
     bytes32 public laneARoot;
@@ -147,6 +159,8 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     bytes32 public laneBRoot;
     /// The checkpoint whose block committed the trusted sets (0: genesis).
     uint64 public setsCommittedAt;
+    /// The Unix time of that block, in seconds.
+    uint64 public setsCommittedTime;
 
     /// The committee members whose signature over a subject `attestLaneB`
     /// verified, by the subject digest: bit `i` is the member at index `i` of
@@ -165,6 +179,8 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     error ZeroRoot();
     error WrongChain(uint64 chainId, uint32 policyId);
     error SetsNotTrusted();
+    error BadTrustWindow();
+    error TrustExpired(uint256 until);
     error SetRootMismatch(uint8 lane);
     error NotInIdOrder(uint8 lane);
     error BadBitmap();
@@ -182,7 +198,18 @@ contract BudlumFinalityVerifier is IBudlumFinality {
     /// @param policy The finality policy id.
     /// @param genesisLaneARoot Lane A's set root at genesis.
     /// @param genesisLaneBRoot The work-lane committee's set root at genesis.
-    constructor(uint64 chainId, uint32 policy, bytes32 genesisLaneARoot, bytes32 genesisLaneBRoot) {
+    /// @param trustedSince The Unix time, in seconds, of the block that
+    ///        committed these sets.
+    /// @param trustWindow_ Seconds a set is trusted for; shorter than the
+    ///        unbonding period of the Budlum chain.
+    constructor(
+        uint64 chainId,
+        uint32 policy,
+        bytes32 genesisLaneARoot,
+        bytes32 genesisLaneBRoot,
+        uint64 trustedSince,
+        uint64 trustWindow_
+    ) {
         if (genesisLaneARoot == bytes32(0) || genesisLaneBRoot == bytes32(0)) {
             revert ZeroRoot();
         }
@@ -190,6 +217,12 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         policyId = policy;
         laneARoot = genesisLaneARoot;
         laneBRoot = genesisLaneBRoot;
+        if (trustWindow_ == 0 || trustedSince > block.timestamp) revert BadTrustWindow();
+        trustWindow = trustWindow_;
+        setsCommittedTime = trustedSince;
+        if (block.timestamp > uint256(trustedSince) + trustWindow_) {
+            revert TrustExpired(uint256(trustedSince) + trustWindow_);
+        }
     }
 
     /// @notice The export profile this verifier implements.
@@ -243,6 +276,7 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         laneARoot = a;
         laneBRoot = b;
         setsCommittedAt = h;
+        setsCommittedTime = _blockTime(r.headerFields);
         emit LaneSetsRotated(h, a, b);
     }
 
@@ -300,6 +334,8 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         if (s.laneARoot != laneARoot || s.laneBRoot != laneBRoot) {
             revert SetsNotTrusted();
         }
+        uint256 until = uint256(setsCommittedTime) + trustWindow;
+        if (block.timestamp > until) revert TrustExpired(until);
     }
 
     function _verify(LdfProof calldata p) internal view {
@@ -439,6 +475,21 @@ contract BudlumFinalityVerifier is IBudlumFinality {
         if (BudlumHash.hashFields(copy) != blockHash) {
             revert NotARotation("the preimage does not hash to the block");
         }
+    }
+
+    /// The Unix time in seconds of the block whose checked hash preimage is
+    /// `fields`. A block's own time and not the time of this call: handed the
+    /// hand-overs of long ago, the verifier would trust each old set anew. A
+    /// time ahead of this chain's clock counts as now.
+    function _blockTime(bytes[] calldata fields) internal view returns (uint64) {
+        bytes calldata le = fields[PREIMAGE_TIMESTAMP];
+        if (le.length != TIMESTAMP_LEN) revert NotARotation("the preimage names no time");
+        uint256 ms = 0;
+        for (uint256 i = TIMESTAMP_LEN; i > 0; i--) {
+            ms = (ms << BITS) | uint8(le[i - 1]);
+        }
+        uint256 time = ms / MS_PER_SECOND;
+        return uint64(time < block.timestamp ? time : block.timestamp);
     }
 
     /// The lock bytes of a checked preimage, long enough to hold the
