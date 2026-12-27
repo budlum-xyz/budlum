@@ -1086,6 +1086,34 @@ stored against the file's bytes. A file of one symbol cannot drop in symbols
 however small it becomes.
 
 <!-- qrv-corpus:begin -->
+The 12 files that are in this repository, on one core of a build machine
+(2026-12-27). They are small test files; the other 100 are not in the
+repository, and no number of theirs is given here.
+
+| Content | Files | File, bytes | Stored, bytes | Symbols of the file | Symbols stored | Drop against its QR video, % | Drop against the file, % | Write, s | Read, s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| package | 3 | 9385 | 4817 | 5 | 3 | 40.00 | 48.67 | 0.51 | 0.20 |
+| document | 1 | 2647 | 1229 | 1 | 1 | 0.00 | 53.57 | 0.07 | 0.05 |
+| picture-png | 1 | 7175 | 4619 | 3 | 2 | 33.33 | 35.62 | 0.06 | 0.03 |
+| photo-web | 3 | 132004 | 94634 | 47 | 34 | 27.66 | 28.31 | 0.53 | 0.22 |
+| film-h264 | 2 | 5703 | 3557 | 3 | 2 | 33.33 | 37.63 | 0.14 | 0.07 |
+| film-hevc | 2 | 12660 | 10672 | 5 | 5 | 0.00 | 15.70 | 0.12 | 0.06 |
+
+The same films as they turn up later:
+
+| Content | Files | File, bytes | Stored, bytes | Symbols of the file | Symbols stored | Drop against its QR video, % | Drop against the file, % | Write, s | Read, s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| an encrypted file | 1 | 103579 | 103595 | 36 | 36 | 0.00 | -0.02 | 0.00 | 0.00 |
+| a broken file | 1 | 103579 | 75323 | 36 | 26 | 27.78 | 27.28 | 0.19 | 0.17 |
+| a file cut short | 1 | 51789 | 51801 | 18 | 18 | 0.00 | -0.02 | 0.02 | 0.00 |
+| the same file again | 1 | 103579 | 31 | 36 | 1 | 97.22 | 99.97 | 0.00 | 0.00 |
+| its second half | 1 | 51790 | 29 | 18 | 1 | 94.44 | 99.94 | 0.00 | 0.00 |
+| its next version | 1 | 103615 | 50 | 36 | 1 | 97.22 | 99.95 | 0.03 | 0.03 |
+| it in a package of a package | 1 | 103803 | 118 | 36 | 1 | 97.22 | 99.89 | 0.03 | 0.03 |
+
+The last 1,000 changes of a file in this repository's history, each new
+version beside the one before it: 62,976,477 bytes became 219,327 (99.65%
+less), the middle change 83 bytes, written in 44.0 s and read in 41.6 s.
 <!-- qrv-corpus:end -->
 
 Not measured: a phone's time and memory, films and photographs taken with an
@@ -1724,6 +1752,35 @@ read and the net bytes a second. `bud storage qr-measure` sets all of them
 side by side over a modelled screen and camera (`good`, `middle`, `poor`):
 
 <!-- camera-model:begin -->
+| Channel (model) | Way | Frames read | Net bytes a second |
+| --- | --- | --- | --- |
+| good | P2-A | 12 of 12 | 261990 |
+| good | P2-B | 20 of 20 | 436650 |
+| good | P2-C | 24 of 24 | 523980 |
+| good | P2-D | 48 of 48 | 1047960 |
+| good | P2-E27 | 44 of 44 | 960630 |
+| good | P2-E64 | 52 of 52 | 1135290 |
+| good | P2-F | 0 of 220 | 0 |
+| good | reference, 4 px | 28 of 28 | 483010 |
+| good | reference, 3 px | 48 of 48 | 828017 |
+| middle | P2-A | 12 of 12 | 261990 |
+| middle | P2-B | 20 of 20 | 436650 |
+| middle | P2-C | 24 of 24 | 523980 |
+| middle | P2-D | 48 of 48 | 1047960 |
+| middle | P2-E27 | 0 of 44 | 0 |
+| middle | P2-E64 | 0 of 52 | 0 |
+| middle | P2-F | 0 of 220 | 0 |
+| middle | reference, 4 px | 28 of 28 | 483010 |
+| middle | reference, 3 px | 48 of 48 | 828017 |
+| poor | P2-A | 0 of 12 | 0 |
+| poor | P2-B | 0 of 20 | 0 |
+| poor | P2-C | 0 of 24 | 0 |
+| poor | P2-D | 0 of 48 | 0 |
+| poor | P2-E27 | 0 of 44 | 0 |
+| poor | P2-E64 | 0 of 52 | 0 |
+| poor | P2-F | 0 of 220 | 0 |
+| poor | reference, 4 px | 28 of 28 | 483010 |
+| poor | reference, 3 px | 0 of 48 | 0 |
 <!-- camera-model:end -->
 
 These are numbers of a model. Three phones and two screens have not been
