@@ -174,7 +174,6 @@ pub enum ChainCommand {
     ),
     GetRegistryActiveMembers(
         crate::registry::RoleId,
-        usize,
         oneshot::Sender<(usize, Vec<crate::registry::Registration>)>,
     ),
     GetDelegations(
@@ -197,11 +196,8 @@ pub enum ChainCommand {
         crate::core::address::Address,
         oneshot::Sender<Option<serde_json::Value>>,
     ),
-    /// The number of slashing records and one page of them, the newest first.
-    GetSlashingHistory(
-        Page,
-        oneshot::Sender<(usize, Vec<crate::registry::permissionless::SlashingRecord>)>,
-    ),
+    /// The slashing records the registry keeps, the oldest first.
+    GetSlashingHistory(oneshot::Sender<Vec<crate::registry::permissionless::SlashingRecord>>),
     DrainSlashingEvidence(oneshot::Sender<Vec<crate::consensus::pos::SlashingEvidence>>),
     CleanupMempool(oneshot::Sender<usize>),
     TryReorg(Vec<Block>, oneshot::Sender<Result<bool, String>>),
@@ -374,8 +370,8 @@ pub enum ChainCommand {
     /// Snapshot the state-rooted `ConsensusSentry` health and circuit breaker state.
     GetConsensusSentry(oneshot::Sender<crate::cross_domain::external::sentry::ConsensusSentry>),
     GetUniversalDomains(oneshot::Sender<crate::unification::UniversalDomainCatalog>),
-    /// The first so many commitments.
-    GetDomainCommitments(usize, oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
+    /// The first [`LIST_ROWS`] commitments.
+    GetDomainCommitments(oneshot::Sender<Vec<crate::domain::DomainCommitment>>),
     GetConsensusDomains(oneshot::Sender<Vec<crate::domain::ConsensusDomain>>),
     /// One domain's record and how often it changed its signer set.
     GetConsensusDomain(crate::domain::DomainId, oneshot::Sender<Option<DomainView>>),
@@ -521,11 +517,8 @@ pub enum ChainCommand {
         response: oneshot::Sender<Option<crate::ai::types::AiVerifierQos>>,
     },
     /// Get all verifiers ordered by reliability score (descending).
-    /// The number of verifiers with a record, and the first so many by it.
-    GetAiVerifiersByReliability(
-        usize,
-        oneshot::Sender<(usize, Vec<crate::ai::types::AiVerifierQos>)>,
-    ),
+    /// The number of verifiers with a record, and the first [`LIST_ROWS`].
+    GetAiVerifiersByReliability(oneshot::Sender<(usize, Vec<crate::ai::types::AiVerifierQos>)>),
     /// Get agent payment by ID.
     GetAiAgentPayment {
         payment_id: [u8; 32],
@@ -547,11 +540,8 @@ pub enum ChainCommand {
     },
     // Fixed-point permyriad score, not an `f64` - the
     // actor boundary does not carry floats (Z8).
-    /// The number of agents with a record, and the first so many by it.
-    GetAiAgentRanking(
-        usize,
-        oneshot::Sender<(usize, Vec<(crate::core::address::Address, u64)>)>,
-    ),
+    /// The number of agents with a record, and the first [`LIST_ROWS`] by it.
+    GetAiAgentRanking(oneshot::Sender<(usize, Vec<(crate::core::address::Address, u64)>)>),
     GetPruneStatus(oneshot::Sender<serde_json::Value>),
     RequestPrune(Option<u64>, oneshot::Sender<Result<u64, String>>),
     #[cfg(test)]
@@ -1316,16 +1306,15 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    /// The number of active members of `role`, and the first `take` of them.
+    /// The number of active members of `role`, and the first [`LIST_ROWS`].
     pub async fn get_registry_active_members(
         &self,
         role: crate::registry::RoleId,
-        take: usize,
     ) -> (usize, Vec<crate::registry::Registration>) {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::GetRegistryActiveMembers(role, take, tx))
+            .send(ChainCommand::GetRegistryActiveMembers(role, tx))
             .await;
         rx.await.unwrap_or_default()
     }
@@ -1388,16 +1377,13 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    /// The number of slashing records, and one page of them, the newest first.
+    /// The slashing records the registry keeps, the oldest first. It keeps a
+    /// few thousand, so the list is sent whole.
     pub async fn get_slashing_history(
         &self,
-        page: Page,
-    ) -> (usize, Vec<crate::registry::permissionless::SlashingRecord>) {
+    ) -> Vec<crate::registry::permissionless::SlashingRecord> {
         let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetSlashingHistory(page, tx))
-            .await;
+        let _ = self.tx.send(ChainCommand::GetSlashingHistory(tx)).await;
         rx.await.unwrap_or_default()
     }
 
@@ -2043,16 +2029,11 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    /// The first `take` commitments, in domain, height and sequence order.
-    pub async fn get_domain_commitments(
-        &self,
-        take: usize,
-    ) -> Vec<crate::domain::DomainCommitment> {
+    /// The first [`LIST_ROWS`] commitments, in domain, height and sequence
+    /// order.
+    pub async fn get_domain_commitments(&self) -> Vec<crate::domain::DomainCommitment> {
         let (tx, rx) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(ChainCommand::GetDomainCommitments(take, tx))
-            .await;
+        let _ = self.tx.send(ChainCommand::GetDomainCommitments(tx)).await;
         rx.await.unwrap_or_default()
     }
 
@@ -2569,15 +2550,14 @@ impl ChainHandle {
         rx.await.ok().flatten()
     }
 
-    /// Get all verifiers ordered by reliability score.
+    /// The number of verifiers, and the first [`LIST_ROWS`] by reliability.
     pub async fn get_ai_verifiers_by_reliability(
         &self,
-        take: usize,
     ) -> (usize, Vec<crate::ai::types::AiVerifierQos>) {
         let (tx, rx) = oneshot::channel();
         if self
             .tx
-            .send(ChainCommand::GetAiVerifiersByReliability(take, tx))
+            .send(ChainCommand::GetAiVerifiersByReliability(tx))
             .await
             .is_err()
         {
@@ -2663,14 +2643,12 @@ impl ChainHandle {
         rx.await.ok()?
     }
 
-    pub async fn get_ai_agent_ranking(
-        &self,
-        take: usize,
-    ) -> (usize, Vec<(crate::core::address::Address, u64)>) {
+    /// The number of agents, and the first [`LIST_ROWS`] by trust score.
+    pub async fn get_ai_agent_ranking(&self) -> (usize, Vec<(crate::core::address::Address, u64)>) {
         let (tx, rx) = oneshot::channel();
         if self
             .tx
-            .send(ChainCommand::GetAiAgentRanking(take, tx))
+            .send(ChainCommand::GetAiAgentRanking(tx))
             .await
             .is_err()
         {
@@ -3219,6 +3197,10 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 }
+/// The most rows of a list one read copies out of the state, and one answer
+/// carries.
+pub const LIST_ROWS: usize = 1000;
+
 /// Which rows of a list to copy: how many to skip, how many to take.
 pub type Page = (usize, usize);
 
@@ -3688,9 +3670,9 @@ impl ChainActor {
                     let _ =
                         res_tx.send(self.blockchain.state.registry.get(&account, role).cloned());
                 }
-                ChainCommand::GetRegistryActiveMembers(role, take, res_tx) => {
+                ChainCommand::GetRegistryActiveMembers(role, res_tx) => {
                     let members = self.blockchain.state.registry.active_members(role);
-                    let first = members.iter().take(take).copied().cloned().collect();
+                    let first = members.iter().take(LIST_ROWS).copied().cloned().collect();
                     let _ = res_tx.send((members.len(), first));
                 }
                 ChainCommand::GetDelegations(validator, res_tx) => {
@@ -3723,10 +3705,9 @@ impl ChainActor {
                             .delegation_unbonding_for(&validator),
                     );
                 }
-                ChainCommand::GetSlashingHistory((skip, take), res_tx) => {
+                ChainCommand::GetSlashingHistory(res_tx) => {
                     let history = self.blockchain.state.registry.slashing_history();
-                    let page = history.iter().rev().skip(skip).take(take).cloned();
-                    let _ = res_tx.send((history.len(), page.collect()));
+                    let _ = res_tx.send(history.to_vec());
                 }
                 ChainCommand::DrainSlashingEvidence(tx) => {
                     let _ = tx.send(self.blockchain.drain_local_slashing_evidence());
@@ -4110,11 +4091,17 @@ impl ChainActor {
                     };
                     let _ = tx.send(cert);
                 }
-                ChainCommand::GetDomainCommitments(take, tx) => {
+                ChainCommand::GetDomainCommitments(tx) => {
                     // Public RPC (`bud_getDomainCommitments`) reads canonical
                     // in-block settlement commitments only; node-local Gardens
                     // stay private to the node operator.
-                    let _ = tx.send(self.blockchain.state.settlement.commitments.get_first(take));
+                    let _ = tx.send(
+                        self.blockchain
+                            .state
+                            .settlement
+                            .commitments
+                            .get_first(LIST_ROWS),
+                    );
                 }
                 ChainCommand::GetConsensusDomains(tx) => {
                     // Public RPC (`bud_getConsensusDomains`) reads canonical
@@ -4357,9 +4344,9 @@ impl ChainActor {
                         .cloned();
                     let _ = res_tx.send(qos);
                 }
-                ChainCommand::GetAiVerifiersByReliability(take, res_tx) => {
+                ChainCommand::GetAiVerifiersByReliability(res_tx) => {
                     let ranking = self.blockchain.state.ai_registry.verifiers_by_reliability();
-                    let first = ranking.iter().take(take).copied().cloned().collect();
+                    let first = ranking.iter().take(LIST_ROWS).copied().cloned().collect();
                     let _ = res_tx.send((ranking.len(), first));
                 }
                 ChainCommand::GetAiAgentPayment {
@@ -4413,14 +4400,14 @@ impl ChainActor {
                         .cloned();
                     let _ = response.send(rep);
                 }
-                ChainCommand::GetAiAgentRanking(take, res_tx) => {
+                ChainCommand::GetAiAgentRanking(res_tx) => {
                     let mut ranking = self
                         .blockchain
                         .state
                         .ai_registry
                         .agents_by_trust_score_permyriad();
                     let count = ranking.len();
-                    ranking.truncate(take);
+                    ranking.truncate(LIST_ROWS);
                     let _ = res_tx.send((count, ranking));
                 }
                 ChainCommand::GetPruneStatus(res_tx) => {

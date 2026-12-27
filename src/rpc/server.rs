@@ -2381,7 +2381,7 @@ fn clamp_feed_limit(limit: usize) -> usize {
 /// Upper bound for the length of one unpaginated list response (offers,
 /// data assets, grants, rankings, slashing history), so response size and
 /// serialization cost do not grow with chain state.
-const MAX_LIST_RESPONSE_ITEMS: usize = 1000;
+const MAX_LIST_RESPONSE_ITEMS: usize = crate::chain::chain_actor::LIST_ROWS;
 
 /// Finish a `*_prepare_*` transaction template: the nonce is
 /// the sender's next nonce and the fee is the admission floor the chain
@@ -3701,10 +3701,7 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn get_domain_commitments(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let commitments = self
-            .chain
-            .get_domain_commitments(MAX_LIST_RESPONSE_ITEMS)
-            .await;
+        let commitments = self.chain.get_domain_commitments().await;
         Ok(serde_json::Value::Array(
             commitments
                 .into_iter()
@@ -5356,10 +5353,7 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let role = crate::registry::RoleId::new(role_id);
         // Anyone who bonds is a member: the count is all, the list one page.
-        let (count, members) = self
-            .chain
-            .get_registry_active_members(role, MAX_LIST_RESPONSE_ITEMS)
-            .await;
+        let (count, members) = self.chain.get_registry_active_members(role).await;
         let list: Vec<serde_json::Value> = members
             .iter()
             .map(|reg| {
@@ -9084,10 +9078,7 @@ impl BudlumApiServer for RpcServer {
 
     async fn ai_get_active_verifiers(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let role = crate::registry::role::roles::AI_VERIFIER;
-        let (_, members) = self
-            .chain
-            .get_registry_active_members(role, MAX_LIST_RESPONSE_ITEMS)
-            .await;
+        let (_, members) = self.chain.get_registry_active_members(role).await;
         let list: Vec<serde_json::Value> = members
             .iter()
             .map(|reg| {
@@ -9483,10 +9474,7 @@ impl BudlumApiServer for RpcServer {
 
     /// Get all verifiers ranked by reliability score.
     async fn ai_verifier_ranking(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let (verifier_count, ranking) = self
-            .chain
-            .get_ai_verifiers_by_reliability(MAX_LIST_RESPONSE_ITEMS)
-            .await;
+        let (verifier_count, ranking) = self.chain.get_ai_verifiers_by_reliability().await;
         let ranking_json: Vec<serde_json::Value> = ranking
             .iter()
             .enumerate()
@@ -9647,10 +9635,7 @@ impl BudlumApiServer for RpcServer {
         // fixed-point permyriad integer (10_000 = full trust), never as an
         // f64 - Z8. The unit is stated in the response so a client never has
         // to guess whether 9000 is 9000.0 or 0.9.
-        let (agent_count, ranking) = self
-            .chain
-            .get_ai_agent_ranking(MAX_LIST_RESPONSE_ITEMS)
-            .await;
+        let (agent_count, ranking) = self.chain.get_ai_agent_ranking().await;
         let entries: Vec<serde_json::Value> = ranking
             .iter()
             .map(|(addr, score)| {
@@ -10172,10 +10157,15 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let page = page_bounds(offset, limit)?;
-        let (total, history) = self.chain.get_slashing_history(page).await;
+        let (skip, take) = page_bounds(offset, limit)?;
+        let history = self.chain.get_slashing_history().await;
+        let total = history.len();
+        // The newest first.
         let entries: Vec<serde_json::Value> = history
             .into_iter()
+            .rev()
+            .skip(skip)
+            .take(take)
             .map(|entry| {
                 serde_json::json!({
                     "offender": Self::to_0x_hash(entry.report.offender.to_hex()),
@@ -10198,7 +10188,7 @@ impl BudlumApiServer for RpcServer {
     async fn ai_stats(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let (active_operators, _) = self
             .chain
-            .get_registry_active_members(crate::registry::role::roles::AI_OPERATOR, 0)
+            .get_registry_active_members(crate::registry::role::roles::AI_OPERATOR)
             .await;
         let chain_id = self.chain.get_chain_id().await;
         Ok(Self::ai_readiness_json(chain_id, active_operators))
