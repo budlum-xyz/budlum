@@ -410,6 +410,117 @@ fn a_false_key_costs_the_sender_its_connection() {
     assert!(pool.check(&state, &here).relay.is_empty());
 }
 
+/// The same between two nodes on the wire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_drops_the_peer_that_sent_a_false_key() {
+    use crate::chain::blockchain::Blockchain;
+    use crate::chain::chain_actor::ChainActor;
+    use crate::consensus::pow::PoWEngine;
+    use crate::network::node::Node;
+    use crate::network::protocol::{NetworkMessage, TOPIC_LANES};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (state, chains) = {
+        let (mut state, _) = network();
+        let chains = lanes(&mut state, 2, 9);
+        (state, chains)
+    };
+    let start = |bootstrap: Vec<String>| {
+        let mut blockchain =
+            Blockchain::new_with_genesis(Arc::new(PoWEngine::new(0)), None, CHAIN, None, None);
+        blockchain.state = state.clone();
+        let (actor, chain) = ChainActor::new(blockchain);
+        let mut node = Node::new(chain.clone()).unwrap();
+        node.bootstrap_peers = bootstrap;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        node.listen(port).unwrap();
+        let (client, peers) = (node.get_client(), node.peer_manager.clone());
+        let at = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", node.peer_id);
+        let tasks = [
+            tokio::spawn(async move { actor.run().await }),
+            tokio::spawn(async move { node.run().await }),
+        ];
+        (client, peers, chain, at, tasks)
+    };
+    let (receiver, peers, chain, at, one) = start(vec![]);
+    let (sender, _, _, _, two) = start(vec![at]);
+    for client in [&receiver, &sender] {
+        client.subscribe(TOPIC_LANES.to_string()).await;
+    }
+    let beat = Duration::from_millis(100);
+    let connected = || {
+        peers
+            .lock()
+            .unwrap()
+            .connected_peers()
+            .contains(&sender.peer_id)
+    };
+
+    // A true word arrives and its sender stays.
+    let good = word(0, &chains[0], 1, b"said");
+    let ask = serde_json::json!({ "messages": [hex::encode(good.encode())] });
+    let mut together = 0;
+    for _ in 0..300 {
+        let said = NetworkMessage::Lanes(vec![good]);
+        sender.broadcast(TOPIC_LANES.to_string(), said).await;
+        tokio::time::sleep(beat).await;
+        together += u32::from(connected());
+        if together == 30 {
+            break;
+        }
+    }
+    // Asked once: only the wire can have put it there.
+    let became = chain.lane_rpc("bud_laneSubmit", ask).await.unwrap();
+    assert!(became.to_string().contains("known"), "{became}");
+    assert!(connected());
+
+    // Blocks nobody asked for cost their sender standing, not the connection.
+    let before = peers.lock().unwrap().get_score(&sender.peer_id);
+    let tip = chain.get_block(0).await.unwrap();
+    let said = NetworkMessage::Blocks(vec![tip]);
+    sender.broadcast(TOPIC_LANES.to_string(), said).await;
+    let mut after = before;
+    for _ in 0..100 {
+        tokio::time::sleep(beat).await;
+        after = peers.lock().unwrap().get_score(&sender.peer_id);
+        if after < before {
+            break;
+        }
+    }
+    assert!(after < before && connected());
+
+    let Message::Word { owner, digest, .. } = word(1, &chains[1], 1, b"said") else {
+        unreachable!()
+    };
+    let false_word = Message::Word {
+        owner,
+        at: 1,
+        key: [9; 32],
+        digest,
+    };
+    let mut dropped = false;
+    for n in 0..3_000 {
+        if n % 100 == 0 {
+            let said = NetworkMessage::Lanes(vec![false_word]);
+            sender.broadcast(TOPIC_LANES.to_string(), said).await;
+        }
+        tokio::time::sleep(beat / 10).await;
+        dropped = !connected();
+        if dropped {
+            break;
+        }
+    }
+    assert!(dropped, "a false key costs its sender the connection");
+    assert!(peers.lock().unwrap().get_score(&sender.peer_id) < 0);
+    for task in one.into_iter().chain(two) {
+        task.abort();
+    }
+}
+
 #[test]
 fn a_receipt_outlives_the_pruned_block() {
     let (mut state, _) = network();

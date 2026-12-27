@@ -5,7 +5,7 @@ use crate::chain::finality::{FinalityCert, Precommit, Prevote};
 use crate::consensus::ldf::aggregate::LdfAttestation;
 use crate::consensus::ldf::certificate::LdfCertificate;
 use crate::core::address::Address;
-use crate::core::block::Block;
+use crate::core::block::{Block, BlockHeader};
 use crate::core::transaction::Transaction;
 use tokio::sync::{mpsc, oneshot};
 
@@ -122,6 +122,9 @@ pub enum ChainCommand {
     /// place; with a single read the only real bounds are the suffix length
     /// and the fork depth, both already checked by the caller.
     GetBlocksRange(u64, usize, oneshot::Sender<Vec<Block>>),
+    /// The headers of such a run, as many as one sync answer holds. A peer asks
+    /// for up to 2 000 with a hundred bytes: no block is copied for it.
+    GetHeadersRange(u64, usize, oneshot::Sender<Vec<BlockHeader>>),
     GetBlockByHash(String, oneshot::Sender<Option<Block>>),
     GetBalance(Address, oneshot::Sender<u64>),
     GetNonce(Address, oneshot::Sender<u64>),
@@ -783,6 +786,27 @@ impl ChainHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(ChainCommand::GetBlock(height, tx)).await;
         rx.await.unwrap_or(None)
+    }
+
+    /// Up to `count` headers from height `from`, as many as one sync answer
+    /// holds.
+    pub async fn get_headers_range(&self, from: u64, count: usize) -> Vec<BlockHeader> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetHeadersRange(from, count, tx))
+            .await;
+        rx.await.unwrap_or_default()
+    }
+
+    /// `count` blocks from height `from`, or as many as there are.
+    pub async fn get_blocks_range(&self, from: u64, count: usize) -> Vec<Block> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetBlocksRange(from, count, tx))
+            .await;
+        rx.await.unwrap_or_default()
     }
 
     pub async fn get_block_by_hash(&self, hash: String) -> Option<Block> {
@@ -3190,8 +3214,18 @@ impl ChainHandle {
 /// block pays; every later request at that height is a tree walk.
 ///
 /// `leaves` is what makes the cache honest. Balances change outside blocks
+/// Answers that read the whole state, kept while the tip they were read at
+/// stands: anybody may ask, and the state moves with the chain.
+#[derive(Default)]
+struct AtTip {
+    tip: String,
+    module_tree_root: Option<[u8; 32]>,
+    settlement: Option<serde_json::Value>,
+}
+
 pub struct ChainActor {
     blockchain: Blockchain,
+    at_tip: AtTip,
     rx: mpsc::Receiver<ChainCommand>,
     /// The node's B.U.D. RPC service: the one answer to every
     /// `bud_storage*` method the server declares.
@@ -3220,6 +3254,7 @@ impl ChainActor {
         (
             Self {
                 blockchain,
+                at_tip: AtTip::default(),
                 rx,
                 bud_rpc: crate::bud::rpc::BudRpcService::default(),
             },
@@ -3231,14 +3266,83 @@ impl ChainActor {
     /// state root is folded from, with the height it was drawn at.
     ///
     /// The proof verifies against the accounts root a block header commits
-    /// to, so a light client can anchor the claim to a finalized block. There
-    /// is no separate proof cache: the tree is maintained incrementally by
-    /// the state itself, so a stale proof cannot be served.
+    /// to, so a light client can anchor the claim to a finalized block. The
+    /// accounts tree is maintained incrementally by the state itself; the
+    /// roots of the modules beside it are read once per block.
     fn account_proof(&mut self, addr: &Address) -> AccountProofReply {
+        let known = self.at_tip().module_tree_root;
         let proof = self.blockchain.state.get_account_proof(addr);
-        let opening = self.blockchain.state.get_state_root_accounts_opening();
+        let opening = match known {
+            Some(modules) => self
+                .blockchain
+                .state
+                .get_state_root_accounts_opening_over(modules),
+            None => self.blockchain.state.get_state_root_accounts_opening(),
+        };
+        self.at_tip.module_tree_root = Some(opening.module_tree_root);
         let height = self.blockchain.state.current_block_height;
         (proof, opening, height)
+    }
+
+    /// What is known at the present tip.
+    fn at_tip(&mut self) -> &AtTip {
+        let tip = self.blockchain.chain.last().map_or("", |b| b.hash.as_str());
+        if self.at_tip.tip != tip {
+            self.at_tip = AtTip {
+                tip: tip.to_owned(),
+                ..AtTip::default()
+            };
+        }
+        &self.at_tip
+    }
+
+    /// The settlement state in roots and counts.
+    fn settlement_info(&mut self) -> serde_json::Value {
+        if let Some(known) = &self.at_tip().settlement {
+            return known.clone();
+        }
+        let header = self.blockchain.build_global_header(None);
+        let latest = self
+            .blockchain
+            .state
+            .settlement
+            .global_headers
+            .latest()
+            .cloned()
+            .or_else(|| self.blockchain.global_headers.last().cloned());
+        let global_height = latest
+            .as_ref()
+            .map_or(0, |h| h.global_height.saturating_add(1));
+        let info = serde_json::json!({
+            "globalHeight": global_height,
+            "latestGlobalHash": latest
+                .as_ref()
+                .map(crate::consensus::global_block::GlobalBlockHeader::calculate_hash)
+                .map(|hash| format!("0x{hash}")),
+            "pendingGlobalHash": format!("0x{}", header.calculate_hash()),
+            "domainRegistryRoot": format!("0x{}", hex::encode(header.domain_registry_root)),
+            "domainCommitmentRoot": format!("0x{}", hex::encode(header.domain_commitment_root)),
+            "bridgeStateRoot": format!("0x{}", hex::encode(header.bridge_state_root)),
+            "replayNonceRoot": format!("0x{}", hex::encode(header.replay_nonce_root)),
+            "domainCommitmentCount": self.blockchain.state.settlement.commitments.len(),
+            "proofMarketRoot": format!(
+                "0x{}",
+                hex::encode(self.blockchain.state.proof_market.root())
+            ),
+            "proofMarketActiveTasks": self.blockchain.state.proof_market.active_tasks.len(),
+            "proofMarketPendingReceipts": self.blockchain.state.proof_market.pending_receipts.len(),
+            "proofMarketEscrowedCreators": self.blockchain.state.proof_market.escrowed.len(),
+            "appBindingRoot": format!(
+                "0x{}",
+                hex::encode(self.blockchain.state.settlement.app_binding.root())
+            ),
+            "appBindingApplications": self.blockchain.state.settlement.app_binding.apps.len(),
+            "appBindingPayments": self.blockchain.state.settlement.app_binding.payments.len(),
+            "appBindingIntents": self.blockchain.state.settlement.app_binding.intents.len(),
+            "appBindingClaims": self.blockchain.state.settlement.app_binding.used_messages.len(),
+        });
+        self.at_tip.settlement = Some(info.clone());
+        info
     }
 
     /// Height the AI read queries judge deadlines at. It is the height the
@@ -3274,14 +3378,15 @@ impl ChainActor {
                         .collect();
                     let _ = tx.send(blocks);
                 }
+                ChainCommand::GetHeadersRange(from, count, tx) => {
+                    let chain = &self.blockchain.chain;
+                    let start = usize::try_from(from).unwrap_or(usize::MAX).min(chain.len());
+                    let end = start.saturating_add(count).min(chain.len());
+                    let run = chain.get(start..end).unwrap_or_default();
+                    let _ = tx.send(crate::network::protocol::headers_in_one_frame(run));
+                }
                 ChainCommand::GetBlockByHash(hash, tx) => {
-                    let block = self
-                        .blockchain
-                        .chain
-                        .iter()
-                        .find(|b| b.hash == hash)
-                        .cloned();
-                    let _ = tx.send(block);
+                    let _ = tx.send(self.blockchain.get_block_by_hash(&hash).cloned());
                 }
                 ChainCommand::GetBalance(addr, tx) => {
                     let balance = self.blockchain.state.get_balance(&addr);
@@ -3570,12 +3675,7 @@ impl ChainActor {
                     let _ = tx.send(self.blockchain.get_ldf_certificate(height));
                 }
                 ChainCommand::GetFinalityCert(height, tx) => {
-                    let res = self
-                        .blockchain
-                        .storage
-                        .as_ref()
-                        .and_then(|s| s.get_finality_cert(height).unwrap_or(None));
-                    let _ = tx.send(res);
+                    let _ = tx.send(self.blockchain.stored_finality_cert(height));
                 }
                 ChainCommand::GetPqStageObservation(stage, height, tx) => {
                     let res = self.blockchain.pq_stage_observation(stage, height);
@@ -3884,47 +3984,7 @@ impl ChainActor {
                     ));
                 }
                 ChainCommand::GetSettlementInfo(tx) => {
-                    let header = self.blockchain.build_global_header(None);
-                    let latest = self
-                        .blockchain
-                        .state
-                        .settlement
-                        .global_headers
-                        .latest()
-                        .cloned()
-                        .or_else(|| self.blockchain.global_headers.last().cloned());
-                    let global_height = latest
-                        .as_ref()
-                        .map_or(0, |h| h.global_height.saturating_add(1));
-                    let info = serde_json::json!({
-                        "globalHeight": global_height,
-                        "latestGlobalHash": latest
-                            .as_ref()
-                            .map(crate::consensus::global_block::GlobalBlockHeader::calculate_hash)
-                            .map(|hash| format!("0x{hash}")),
-                        "pendingGlobalHash": format!("0x{}", header.calculate_hash()),
-                        "domainRegistryRoot": format!("0x{}", hex::encode(header.domain_registry_root)),
-                        "domainCommitmentRoot": format!("0x{}", hex::encode(header.domain_commitment_root)),
-                        "bridgeStateRoot": format!("0x{}", hex::encode(header.bridge_state_root)),
-                        "replayNonceRoot": format!("0x{}", hex::encode(header.replay_nonce_root)),
-                        "domainCommitmentCount": self.blockchain.state.settlement.commitments.len(),
-                        "proofMarketRoot": format!(
-                            "0x{}",
-                            hex::encode(self.blockchain.state.proof_market.root())
-                        ),
-                        "proofMarketActiveTasks": self.blockchain.state.proof_market.active_tasks.len(),
-                        "proofMarketPendingReceipts": self.blockchain.state.proof_market.pending_receipts.len(),
-                        "proofMarketEscrowedCreators": self.blockchain.state.proof_market.escrowed.len(),
-                        "appBindingRoot": format!(
-                            "0x{}",
-                            hex::encode(self.blockchain.state.settlement.app_binding.root())
-                        ),
-                        "appBindingApplications": self.blockchain.state.settlement.app_binding.apps.len(),
-                        "appBindingPayments": self.blockchain.state.settlement.app_binding.payments.len(),
-                        "appBindingIntents": self.blockchain.state.settlement.app_binding.intents.len(),
-                        "appBindingClaims": self.blockchain.state.settlement.app_binding.used_messages.len(),
-                    });
-                    let _ = tx.send(info);
+                    let _ = tx.send(self.settlement_info());
                 }
                 ChainCommand::GetGlobalHeader(height, tx) => {
                     let header = self.blockchain.global_header(height);
@@ -4767,6 +4827,28 @@ mod proof_cache_tests {
         assert!(after.verify_against_state_root(&after_opening, &after_opening.state_root));
         assert_ne!(before.root, after.root);
         assert_ne!(before_opening.state_root, after_opening.state_root);
+    }
+
+    #[test]
+    fn answers_over_the_whole_state_are_read_once_per_block() {
+        let bc = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
+        let (mut actor, _handle) = ChainActor::new(bc);
+        let who = Address([7u8; 32]);
+        let (_, first, _) = actor.account_proof(&who);
+        let info = actor.settlement_info();
+        assert_eq!(actor.at_tip.module_tree_root, Some(first.module_tree_root));
+        assert_eq!(actor.at_tip.settlement, Some(info));
+        // The next block changes the state, and the answers with it.
+        actor.blockchain.produce_block(who).expect("a block");
+        let (proof, next, _) = actor.account_proof(&who);
+        assert_eq!(
+            next.module_tree_root,
+            actor.blockchain.state.module_tree_root()
+        );
+        assert!(proof.verify_against_state_root(&next, &next.state_root));
+        assert!(actor.at_tip.settlement.is_none());
+        let tip = &actor.blockchain.chain[1];
+        assert_eq!(hex::encode(next.state_root), tip.state_root);
     }
 
     #[test]

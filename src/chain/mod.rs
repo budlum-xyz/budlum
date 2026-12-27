@@ -1,4 +1,5 @@
 pub mod blockchain;
+pub mod by_hash;
 pub mod chain_actor;
 pub mod domain_plugin_door;
 pub mod fee_market;

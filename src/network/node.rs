@@ -6404,32 +6404,18 @@ impl Node {
                                         continue;
                                     }
 
-                                    NetworkMessage::Headers(headers) => {
-                                        let chain_id = self.chain.get_chain_id().await;
-                                        if let Err(error) =
-                                            NetworkMessage::validate_header_batch(&headers, chain_id)
-                                        {
-                                            warn!("Rejected invalid header batch from {}: {:?}", peer_id, error);
-                                            {
-                                                let mut pm = self.peer_manager_lock();
-                                                pm.report_invalid_block(&peer_id);
-                                            }
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                            continue;
+                                    // This node asks for these over `/sync` and answers there.
+                                    // Nobody honest puts them on a topic, where one message
+                                    // made every node check up to ten megabytes for free.
+                                    NetworkMessage::Headers(_)
+                                    | NetworkMessage::Blocks(_)
+                                    | NetworkMessage::BlocksByHeight(_) => {
+                                        warn!("Ignoring unasked sync data on a topic from {peer_id}: sync is point-to-point (request_response)");
+                                        if gossip_authored {
+                                            self.peer_manager_lock().report_bad_behavior(&peer_id);
                                         }
-                                        if let Some(last_header) = headers.last() {
-                                            let our_height = self.chain.get_height().await;
-                                            if last_header.index > our_height
-                                                && self.sync_state.load(Ordering::SeqCst) == 0
-                                            {
-                                                let locator = self.chain.get_locator().await;
-                                                let _ = self.request_headers_from_peer(Some(peer_id), locator, 500);
-                                            }
-                                        }
-                                        {
-                                            let mut pm = self.peer_manager_lock();
-                                            pm.report_good_behavior(&peer_id);
-                                        }
+                                        self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
+                                        continue;
                                     }
 
                                     NetworkMessage::GetBlocksRange { from, to } => {
@@ -6447,87 +6433,6 @@ impl Node {
                                         continue;
                                     }
 
-                                    NetworkMessage::Blocks(blocks) => {
-                                        if blocks.len() > crate::network::protocol::MAX_CHAIN_SYNC_BLOCKS {
-                                            {
-                                                let mut pm = self.peer_manager_lock();
-                                                pm.report_invalid_block(&peer_id);
-                                            }
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                            continue;
-                                        }
-                                        let batch_chain_id = self.chain.get_chain_id().await;
-                                        if !blocks.iter().all(|b| {
-                                            Self::block_passes_cheap_checks(b, batch_chain_id)
-                                        }) {
-                                            warn!("Rejected gossip block batch from {peer_id}: cheap checks failed");
-                                            self.peer_manager_lock().report_invalid_block(&peer_id);
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                            continue;
-                                        }
-                                        let height_before = self.chain.get_height().await;
-                                        if !blocks.is_empty() {
-                                            let start_idx = blocks[0].index;
-                                            let our_block_at_start = self.chain.get_block(start_idx).await;
-                                            if let Some(our_b) = our_block_at_start {
-                                                if our_b.hash == blocks[0].hash {
-                                                    for block in blocks {
-                                                        let h = self.chain.get_height().await;
-                                                        if block.index == h + 1 {
-                                                            match self.chain.validate_and_add_block(block.clone()).await {
-                                                                Ok(()) => {
-                                                                }
-                                                                Err(e) => warn!(
-                                                                    peer = %peer_id,
-                                                                    index = block.index,
-                                                                    error = %e,
-                                                                    "gossip block refused"
-                                                                ),
-                                                            }
-                                                        }
-                                                    }
-                                                } else {
-                                                    // An unsolicited batch on a fork does NOT
-                                                    // start a reconstruction. Adopting a fork
-                                                    // means rebuilding the whole chain from
-                                                    // genesis inside the chain actor, and
-                                                    // anybody who completes the handshake can
-                                                    // publish a batch - so the work has to be
-                                                    // self-initiated to be worth paying for.
-                                                    // A node that is genuinely behind asks for
-                                                    // the blocks it lacks (`/sync`, `GetBlocksRange`)
-                                                    // and the answer to that request is the only
-                                                    // peer-driven path into a reconstruction.
-                                                    warn!("Ignoring gossip block batch from {peer_id}: fork at {} (reorgs follow our own /sync)", blocks[0].index);
-                                                    self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                                    continue;
-                                                }
-                                            } else {
-                                                for block in blocks {
-                                                    let h = self.chain.get_height().await;
-                                                    if block.index == h + 1 {
-                                                        match self.chain.validate_and_add_block(block.clone()).await {
-                                                            Ok(()) => {
-                                                            }
-                                                            Err(e) => warn!(
-                                                                peer = %peer_id,
-                                                                index = block.index,
-                                                                error = %e,
-                                                                "gossip block refused"
-                                                            ),
-                                                        }
-                                                        }
-                                                }
-                                            }
-                                        }
-                                        if self.chain.get_height().await > height_before {
-                                            let mut pm = self.peer_manager_lock();
-                                            pm.report_good_behavior(&peer_id);
-                                        } else {
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
-                                    }
 
                                     NetworkMessage::NewTip { height, hash: _ } => {
                                         let our_height = self.chain.get_height().await;
@@ -6581,43 +6486,6 @@ impl Node {
                                         warn!("Ignoring gossip GetBlocksByHeight [{from_height}, {to_height}] from {peer_id}: sync is point-to-point (request_response)");
                                         self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
                                         continue;
-                                    }
-
-                                    NetworkMessage::BlocksByHeight(blocks) => {
-                                        if blocks.len() > crate::network::protocol::MAX_SNAP_BATCH as usize {
-                                            warn!("Too many snap-sync blocks from {peer_id}");
-                                            self.peer_manager_lock().report_invalid_block(&peer_id);
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                            continue;
-                                        }
-                                        let snap_chain_id = self.chain.get_chain_id().await;
-                                        if !blocks.iter().all(|b| {
-                                            Self::block_passes_cheap_checks(b, snap_chain_id)
-                                        }) {
-                                            warn!("Rejected snap-sync batch from {peer_id}: cheap checks failed");
-                                            self.peer_manager_lock().report_invalid_block(&peer_id);
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Reject);
-                                            continue;
-                                        }
-                                        info!("Snap-sync: {} blocks from {}", blocks.len(), peer_id);
-                                        let snap_height_before = self.chain.get_height().await;
-                                        for block in blocks {
-                                            let h = self.chain.get_height().await;
-                                            if block.index > h {
-                                                match self.chain.validate_and_add_block(block.clone()).await {
-                                                    Ok(()) => {
-                                                        info!("Snap-sync applied block #{}", block.index);
-                                                    }
-                                                    Err(e) => warn!("Snap-sync block #{} failed: {}", block.index, e),
-                                                }
-                                            }
-                                        }
-                                        if self.chain.get_height().await > snap_height_before {
-                                            self.peer_manager_lock().report_good_behavior(&peer_id);
-                                        } else {
-                                            self.report_gossip(&id, &peer_id, gossipsub::MessageAcceptance::Ignore);
-                                            continue;
-                                        }
                                     }
 
                                     NetworkMessage::Handshake { version_major, version_minor, chain_id, best_height, validator_set_hash, supported_schemes } => {
@@ -7524,18 +7392,9 @@ impl Node {
                                                             continue;
                                                         }
                                                         let start_idx_opt = self.chain.find_common_height(locator).await;
-                                                        let start_idx = start_idx_opt.map_or(0, |i| i + 1) as usize;
-                                                        let height = self.chain.get_height().await + 1;
-                                                        let end_idx = start_idx
-                                                            .saturating_add(limit as usize)
-                                                            .min(height as usize);
-
-                                                        let mut headers = Vec::new();
-                                                        for h in start_idx..end_idx {
-                                                            if let Some(block) = self.chain.get_block(h as u64).await {
-                                                                headers.push(crate::core::block::BlockHeader::from_block(&block));
-                                                            }
-                                                        }
+                                                        let headers = self.chain
+                                                            .get_headers_range(start_idx_opt.map_or(0, |i| i + 1), limit as usize)
+                                                            .await;
                                                         let response = NetworkMessage::Headers(headers);
                                                         let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_bytes());
                                                     }
@@ -7556,14 +7415,9 @@ impl Node {
                                                         let max_blocks = crate::network::protocol::MAX_CHAIN_SYNC_BLOCKS;
                                                         let to_idx = to_idx.min(from_idx.saturating_add(max_blocks));
 
-                                                        let mut blocks = Vec::new();
-                                                        if (from_idx as u64) < our_height {
-                                                            for h in from_idx..to_idx {
-                                                                if let Some(block) = self.chain.get_block(h as u64).await {
-                                                                    blocks.push(block);
-                                                                }
-                                                            }
-                                                        }
+                                                        let mut blocks = self.chain
+                                                            .get_blocks_range(from, to_idx.saturating_sub(from_idx))
+                                                            .await;
                                                         blocks.truncate(crate::network::protocol::fits_one_frame(&blocks));
                                                         let response = NetworkMessage::Blocks(blocks);
                                                         let _ = self.swarm.behaviour_mut().sync.send_response(channel, response.to_bytes());
@@ -9611,16 +9465,16 @@ mod sync_handler_order_tests {
         );
     }
 
-    /// Gossip batches get the cheap checks and earn credit only
-    /// when the chain moved.
+    /// Neither a batch of blocks on a topic nor a header nobody checked
+    /// earns credit.
     #[test]
-    fn gossip_block_batches_are_prechecked_and_not_credited_blindly() {
+    fn unchecked_gossip_earns_no_credit() {
         let code = production();
-        for marker in ["batch_chain_id", "snap_chain_id"] {
-            assert!(code.contains(&format!("block_passes_cheap_checks(b, {marker})")));
-        }
-        assert!(code.contains("> height_before"));
-        assert!(code.contains("> snap_height_before"));
+        let arm = code
+            .split_once("| NetworkMessage::BlocksByHeight(_) => {")
+            .and_then(|(_, rest)| rest.split_once("continue;"))
+            .map_or("report_good_behavior", |(arm, _)| arm);
+        assert!(!arm.contains("report_good_behavior") && !arm.contains("self.chain"));
         // An unvalidated GlobalHeader earns no credit.
         let arm = code
             .split_once("NetworkMessage::GlobalHeader(header) => {")

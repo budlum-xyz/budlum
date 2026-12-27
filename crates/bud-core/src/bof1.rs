@@ -148,6 +148,9 @@ pub enum Bof1Error {
     /// A reference map (codec 28) is rebuilt from its bases:
     /// `Object::map_content`.
     NeedsBases,
+    /// A QR video (codec 29) is played by the machine, which is a program of
+    /// its own: `crate::film_process::Machine`.
+    NeedsMachine,
 }
 
 impl From<MeterError> for Bof1Error {
@@ -650,7 +653,9 @@ impl Object {
     ///
     /// [`Bof1Error::ContentMismatch`] when the object is sealed, the payload
     /// does not decode under the codec, or the decoded content does not match
-    /// the content length and digest.
+    /// the content length and digest. [`Bof1Error::NeedsBases`] and
+    /// [`Bof1Error::NeedsMachine`] for what is not rebuilt from the object
+    /// alone.
     pub fn public_content(&self) -> Result<Vec<u8>, Bof1Error> {
         let h = &self.header;
         if h.is_sealed() {
@@ -661,6 +666,9 @@ impl Object {
         }
         if h.codec == bud_codec::REFERENCE_MAP {
             return Err(Bof1Error::NeedsBases);
+        }
+        if h.codec == bud_codec::QRV {
+            return Err(Bof1Error::NeedsMachine);
         }
         let content = bud_codec::decode(h.codec, &self.payload, h.content_len)
             .map_err(|_| Bof1Error::ContentMismatch)?;
@@ -794,6 +802,9 @@ mod tests {
         assert!(obj.validate_testnet().is_ok());
         assert!(!obj.header.flags.has(Flags::HAS_BASE));
         assert_eq!(obj.public_content(), Err(Bof1Error::NeedsBases));
+        let mut video = obj.clone();
+        video.header.codec = bud_codec::QRV;
+        assert_eq!(video.public_content(), Err(Bof1Error::NeedsMachine));
         let encoded = obj.encode().unwrap();
         let back = Object::decode(&encoded, &mut meter()).unwrap();
         struct One<'a>(&'a [u8]);

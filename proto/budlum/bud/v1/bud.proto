@@ -113,8 +113,12 @@ message Reference {
   bytes sketch = 2;
   // The uploader keeps the content from serving as a base.
   bool no_base = 3;
-  // The bases of a reference map (codec 28); absent for any other object.
+  // The bases of a reference map (codec 28), or the sources a QR video
+  // (codec 29) was laid down on; absent for any other object.
   MapRef map = 4;
+  // What the covers of the videos that lean on the content call it: 8 bytes,
+  // public content only; empty for none.
+  bytes name = 5;
 }
 
 // The bases of a reference map, as its record binds them.

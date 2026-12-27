@@ -6470,8 +6470,17 @@ impl AccountState {
     /// Produce the canonical opening that connects the current consensus
     /// `accounts_root` to [`Self::calculate_state_root`].
     pub fn get_state_root_accounts_opening(&mut self) -> StateRootAccountsOpening {
-        let accounts_root_bytes = self.consensus_accounts_root();
         let module_tree_root = self.module_tree_root();
+        self.get_state_root_accounts_opening_over(module_tree_root)
+    }
+
+    /// [`Self::get_state_root_accounts_opening`] with the module tree's root,
+    /// which reads every module, already known.
+    pub fn get_state_root_accounts_opening_over(
+        &mut self,
+        module_tree_root: [u8; 32],
+    ) -> StateRootAccountsOpening {
+        let accounts_root_bytes = self.consensus_accounts_root();
         let state_root_body = Self::body_from_roots(&accounts_root_bytes, &module_tree_root);
         let global_header_summary = self.global_header_summary;
         let state_root = Self::root_from_opening(&state_root_body, &global_header_summary);

@@ -40,6 +40,26 @@ pub fn fits_one_frame(blocks: &[Block]) -> usize {
         .max(1)
 }
 
+/// The headers of `blocks` one answer holds: at least one, if there is one.
+#[must_use]
+pub fn headers_in_one_frame(blocks: &[Block]) -> Vec<BlockHeader> {
+    use prost::Message;
+    let mut left = MAX_MESSAGE_SIZE - MAX_BLOCK_SIZE;
+    let mut headers = Vec::new();
+    for block in blocks {
+        let header = BlockHeader::from_block(block);
+        let size = crate::network::proto_conversions::pb::ProtoBlockHeader::from(&header)
+            .encoded_len()
+            .saturating_add(16);
+        if size > left && !headers.is_empty() {
+            break;
+        }
+        left = left.saturating_sub(size);
+        headers.push(header);
+    }
+    headers
+}
+
 pub const MAX_HEADERS_PER_REQUEST: u32 = 2000;
 pub const MAX_HEADER_LOCATOR_HASHES: usize = 64;
 
@@ -48,10 +68,6 @@ pub enum MessageError {
     TooLarge(usize),
     ParseError(String),
 }
-
-/// Snapshot block batches share the same `BlocksByHeight` transport envelope,
-/// So keep them no larger than range-sync block batches.
-pub const MAX_SNAP_BATCH: u64 = MAX_CHAIN_SYNC_BLOCKS as u64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum NetworkMessage {
@@ -1125,6 +1141,24 @@ mod tests {
     }
 
     #[test]
+    fn a_header_answer_stops_before_the_frame_is_full() {
+        let mut block = Block::new(1, "00".repeat(32), vec![]);
+        assert!(headers_in_one_frame(&[]).is_empty());
+        assert_eq!(
+            headers_in_one_frame(&vec![block.clone(); 2_000]).len(),
+            2_000
+        );
+        block.domain_witness = vec![7; 1 << 20];
+        let headers = headers_in_one_frame(&vec![block.clone(); 20]);
+        assert_eq!(headers.len(), 8);
+        let answer = NetworkMessage::Headers(headers).to_bytes();
+        assert!(answer.len() < MAX_MESSAGE_SIZE);
+        // One that fills the frame alone still goes.
+        block.domain_witness = vec![7; MAX_MESSAGE_SIZE];
+        assert_eq!(headers_in_one_frame(&[block.clone(), block]).len(), 1);
+    }
+
+    #[test]
     fn finality_votes_require_canonical_voter_ids_before_verification() {
         let canonical = "ab".repeat(32);
         for voter_id in [
@@ -1173,7 +1207,6 @@ mod tests {
             MAX_CHAIN_SYNC_BLOCKS * MAX_BLOCK_SIZE < MAX_MESSAGE_SIZE,
             "range-sync worst-case payload must stay below one transport frame"
         );
-        assert_eq!(MAX_SNAP_BATCH, MAX_CHAIN_SYNC_BLOCKS as u64);
     }
 
     /// The transport bound must stay looser than the consensus bound.

@@ -151,6 +151,7 @@ const MAX_PENDING_CARRIAGE: usize = 64;
 
 pub struct Blockchain {
     pub chain: Vec<Block>,
+    by_hash: crate::chain::by_hash::ByHash,
     pub consensus: Arc<dyn ConsensusEngine>,
     pub mempool: Mempool,
     pub storage: Option<Storage>,
@@ -1332,6 +1333,7 @@ impl Blockchain {
 
         let mut bc = Self {
             chain: chain_vec,
+            by_hash: crate::chain::by_hash::ByHash::default(),
             consensus,
             mempool,
             storage,
@@ -2538,12 +2540,19 @@ impl Blockchain {
         )
     }
 
-    fn rehydrate_finality(&mut self, height: u64) {
-        let Some(cert) = self
-            .storage
+    /// The finality certificate this node keeps for `height`.
+    pub fn stored_finality_cert(&self, height: u64) -> Option<FinalityCert> {
+        let _storage_timer = self
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.storage_read_seconds.start_timer());
+        self.storage
             .as_ref()
             .and_then(|s| s.get_finality_cert(height).unwrap_or(None))
-        else {
+    }
+
+    fn rehydrate_finality(&mut self, height: u64) {
+        let Some(cert) = self.stored_finality_cert(height) else {
             return;
         };
         let Some(ldf) = self.get_ldf_certificate(height) else {
@@ -2937,41 +2946,20 @@ impl Blockchain {
         )
     }
     pub fn get_transaction_by_hash(&self, hash: &str) -> Option<Transaction> {
-        let _storage_timer = self
-            .metrics
-            .as_ref()
-            .map(|metrics| metrics.storage_read_seconds.start_timer());
-        if let Some(ref store) = self.storage {
-            if let Ok(Some(height)) = store.get_tx_block_height(hash) {
-                if let Some(block) = self.chain.get(height as usize) {
-                    if let Some(tx) = block.transactions.iter().find(|t| t.hash == hash) {
-                        return Some(tx.clone());
-                    }
-                }
-            }
-        }
-        for block in &self.chain {
-            if let Some(tx) = block.transactions.iter().find(|t| t.hash == hash) {
-                return Some(tx.clone());
-            }
+        if let Some((height, at)) = self.by_hash.transaction(&self.chain, hash) {
+            return self.chain.get(height)?.transactions.get(at).cloned();
         }
         self.mempool.get(hash).cloned()
     }
+
+    /// The block with this hash.
+    pub fn get_block_by_hash(&self, hash: &str) -> Option<&Block> {
+        self.chain.get(self.by_hash.block(&self.chain, hash)?)
+    }
+
     pub fn get_transaction_receipt(&self, hash: &str) -> Option<serde_json::Value> {
-        let _storage_timer = self
-            .metrics
-            .as_ref()
-            .map(|metrics| metrics.storage_read_seconds.start_timer());
-        let stored = self
-            .storage
-            .as_ref()
-            .and_then(|store| store.get_tx_block_height(hash).ok().flatten());
-        let height = stored.or_else(|| {
-            self.chain
-                .iter()
-                .find(|block| block.transactions.iter().any(|tx| tx.hash == hash))
-                .map(|block| block.index)
-        })?;
+        let (height, _) = self.by_hash.transaction(&self.chain, hash)?;
+        let height = height as u64;
         let mut receipt = serde_json::json!({
             "transactionHash": hash,
             "blockNumber": format!("0x{:x}", height),
@@ -7979,10 +7967,22 @@ impl Blockchain {
             return Err("proposal_commit does not commit the block's content".into());
         }
 
+        if block.index > 0 && block.state_root.is_empty() {
+            return Err("Block missing state_root".into());
+        }
+
+        if let Err(e) = self
+            .consensus
+            .full_validate(&block, &self.chain, &self.state)
+        {
+            return Err(format!("Consensus validation failed: {e}"));
+        }
         // The claims of the block (aggregation layer): the ten block rules
         // while the layer is on, and no use of the layer at all while it is
         // not. A claimed transaction below is accepted only because this
-        // check passed: the frame proves its signature was verified.
+        // check passed: the frame proves its signature was verified. It comes
+        // after the producer's signature: a frame costs a proof to check, and
+        // a block nobody signed must not cost every node that work.
         let aggregation = self.aggregation_params();
         crate::aggregation::chain::check_block_with_accounts(
             &aggregation,
@@ -7995,17 +7995,6 @@ impl Blockchain {
             Some(&self.state),
             &block,
         )?;
-
-        if block.index > 0 && block.state_root.is_empty() {
-            return Err("Block missing state_root".into());
-        }
-
-        if let Err(e) = self
-            .consensus
-            .full_validate(&block, &self.chain, &self.state)
-        {
-            return Err(format!("Consensus validation failed: {e}"));
-        }
         Self::check_block_slashing_evidence(&block)?;
 
         // Validate transactions against current state before applying
@@ -8493,12 +8482,8 @@ impl Blockchain {
     /// The locator arrives newest-first, so the first entry that this chain
     /// holds is the best common ancestor it names.
     pub fn find_common_height(&self, locator: &[String]) -> Option<u64> {
-        locator.iter().find_map(|hash| {
-            self.chain
-                .iter()
-                .position(|block| &block.hash == hash)
-                .map(|position| position as u64)
-        })
+        let height = self.by_hash.first_of(&self.chain, locator)?;
+        Some(height as u64)
     }
 
     pub fn find_fork_point(&self, other_chain: &[Block]) -> Option<usize> {
@@ -11744,6 +11729,7 @@ impl Clone for Blockchain {
     fn clone(&self) -> Self {
         Self {
             chain: self.chain.clone(),
+            by_hash: crate::chain::by_hash::ByHash::default(),
             consensus: Arc::clone(&self.consensus),
             mempool: self.mempool.clone(),
             storage: self.storage.clone(),
