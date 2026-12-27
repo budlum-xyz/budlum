@@ -602,3 +602,63 @@ fn no_random_contract_history_makes_money_or_leaves_a_row_unpaid() {
         );
     }
 }
+
+/// The priority fee of a call is the block producer's. The door named the
+/// sender as the one to be paid, so a call could promise any priority and got
+/// all of it back.
+#[test]
+fn the_priority_fee_of_a_call_goes_to_the_producer() {
+    let (seed, sender) = test_uel_signer(0xA7);
+    let start = {
+        let mut state = AccountState::new();
+        state.add_balance(&sender, 1_000_000);
+        state.current_block_height = 1;
+        state
+    };
+    // PUSH1 0 PUSH1 0 RETURN: deploys empty runtime code.
+    let call = |tip: u128| {
+        let uel = UelTx {
+            tx_hash: [0xC9; 32],
+            sender,
+            nonce: 0,
+            ee: EeId::EVM,
+            action: UelAction::Deploy {
+                code: vec![0x60, 0x00, 0x60, 0x00, 0xf3],
+                salt: [0xCA; 32],
+            },
+            value_attos: 0,
+            gas_limit_bgu: 250_000,
+            max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS + 1_000,
+            max_priority_fee_per_bgu_attos: tip,
+            auth: UelTxAuth::default(),
+        }
+        .signed(DEFAULT_CHAIN_ID, &seed);
+        let mut tx = Transaction::new_with_chain_id(
+            sender,
+            Address::zero(),
+            0,
+            5,
+            0,
+            wire(&uel),
+            DEFAULT_CHAIN_ID,
+            TransactionType::ContractCall,
+        );
+        tx.hash = tx.calculate_hash();
+        tx
+    };
+    let (free, paying) = (call(0), call(700));
+    let pool = crate::tokenomics::reward_pool::reward_pool_account();
+    for (by, paid) in [(Some(producer()), producer()), (None, pool)] {
+        let after = |tx: &Transaction| {
+            let mut state = start.clone();
+            Executor::apply_block_checked(&mut state, std::slice::from_ref(tx), by.as_ref())
+                .expect("the call runs");
+            assert_eq!(money(&state), money(&start), "no money is made or lost");
+            [sender, paid].map(|who| state.get_attos_balance(&who))
+        };
+        let ([kept, before], [left, got]) = (after(&free), after(&paying));
+        let tip = got - before;
+        assert!(tip > 0 && tip % 700 == 0, "{by:?} was paid {tip}");
+        assert_eq!(kept - left, tip, "the sender paid the priority fee");
+    }
+}

@@ -85,7 +85,8 @@ All environments share the single Budlum BUD supply:
  `Move = 24M BGU`, `BudZero = MAX_BLOCK_CONTRACT_GAS`.
 - Fee distribution (`settle_uel_fee_attos` in `src/execution/coordinator/gas.rs`): `10%` of base fee burned, `90%` of
  base fee routed to `reward_pool`, `100%` of priority tip routed to the block
- proposer.
+ producer (`the_priority_fee_of_a_call_goes_to_the_producer`). A block without a
+ producer leaves the tip to `reward_pool` too.
 
 - A block counts every contract call against the `60,000,000 BGU` limit before it
  executes: an envelope at the gas limit it names, a BudZero call at 1,000,000.

@@ -807,6 +807,12 @@ pub struct AccountState {
     /// like `current_block_entropy`: not hashed, not persisted, set before
     /// every application.
     pub current_block_lock_leader: Option<Address>,
+    /// The producer of the block being applied, who is paid the priority fee
+    /// of its contract calls while they run. `None` for a block nobody signs
+    /// for and outside a block. Block context like
+    /// `current_block_lock_leader`: not hashed, not persisted, set before
+    /// every application.
+    pub current_block_producer: Option<Address>,
     /// Set by a settlement door when the transaction it applies carried
     /// something useful: a commitment that advanced its domain or a message
     /// it delivered. The executor takes it after the door and pays that
@@ -978,6 +984,7 @@ impl AccountState {
             current_block_unix_secs: 0,
             current_block_entropy: [0u8; 32],
             current_block_lock_leader: None,
+            current_block_producer: None,
             useful_carriage: false,
             carriage_credits: std::collections::BTreeSet::new(),
             tx_facts: std::collections::BTreeSet::new(),
@@ -1197,6 +1204,7 @@ impl AccountState {
             current_block_unix_secs: 0,
             current_block_entropy: [0u8; 32],
             current_block_lock_leader: None,
+            current_block_producer: None,
             useful_carriage: false,
             carriage_credits: std::collections::BTreeSet::new(),
             tx_facts: std::collections::BTreeSet::new(),
@@ -10629,6 +10637,7 @@ mod supply_and_governance_tests {
             current_block_unix_secs: _,
             current_block_entropy: _,
             current_block_lock_leader: _,
+            current_block_producer: _,
             useful_carriage: _,
             carriage_credits: _,
             tx_facts: _,

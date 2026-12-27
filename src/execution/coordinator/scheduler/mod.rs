@@ -516,6 +516,7 @@ fn isolated_transfer_state(base: &AccountState, tx: &Transaction) -> AccountStat
     local.base_fee = base.base_fee;
     local.current_block_height = base.current_block_height;
     local.current_block_unix_secs = base.current_block_unix_secs;
+    local.current_block_producer = base.current_block_producer;
     if let Some(sender) = base.accounts.get(&tx.from) {
         local.accounts.insert(tx.from, sender.clone());
     }
@@ -556,6 +557,7 @@ pub fn execute_block_checked(
 ) -> BudlumResult<ScheduleReport> {
     Executor::check_block_contract_gas(transactions)?;
     let mut candidate = state.clone();
+    candidate.current_block_producer = block_producer.copied();
     let sets: Vec<AccessSet> = transactions.iter().map(access_set).collect();
     let schedule = plan(&sets);
     let mut report = ScheduleReport {

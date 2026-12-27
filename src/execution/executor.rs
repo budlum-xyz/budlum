@@ -472,10 +472,18 @@ impl Executor {
     ) -> BudlumResult<()> {
         let accounts = state.accounts.len();
         let price = state.opening_fee(1);
+        // A priority fee can open the producer's own account. That is the
+        // producer's, not a thing the sender asked for.
+        let unopened_producer = state
+            .current_block_producer
+            .filter(|producer| !state.accounts.contains_key(producer) && *producer != tx.to);
         Self::run_transaction(state, tx)?;
         // Whatever door opened them: on a large chain each new account is
         // paid for by the fee that covers no more than the base fee without.
-        let opened = state.accounts.len().saturating_sub(accounts) as u64;
+        let for_producer =
+            unopened_producer.is_some_and(|producer| state.accounts.contains_key(&producer));
+        let opened = (state.accounts.len().saturating_sub(accounts) as u64)
+            .saturating_sub(u64::from(for_producer));
         if price > 0 && opened > 0 && !tx.relays_the_heir() {
             let due = price.saturating_mul(opened).saturating_add(state.base_fee);
             if tx.fee < due {
@@ -1308,8 +1316,15 @@ impl Executor {
                     height: state.current_block_height,
                     timestamp_ms: state.current_block_unix_secs.saturating_mul(1_000),
                 };
+                // The priority fee is the producer's. Naming the sender here
+                // handed it straight back, so a call could promise any
+                // priority for nothing. A block without a producer leaves it
+                // to the reward pool, where the base fee goes.
+                let proposer = state
+                    .current_block_producer
+                    .unwrap_or_else(crate::tokenomics::reward_pool::reward_pool_account);
                 state
-                    .execute_uel_block(&mut coordinator, ctx, tx.from, &[uel_tx])
+                    .execute_uel_block(&mut coordinator, ctx, proposer, &[uel_tx])
                     .map_err(|e| {
                         BudlumError::validation("uel_block_execution_failed", format!("{e:?}"))
                     })?;
@@ -5737,6 +5752,7 @@ impl Executor {
         check: impl Fn(&AccountState, &Transaction) -> Result<(), String>,
     ) -> BudlumResult<()> {
         Self::check_block_contract_gas(transactions)?;
+        state.current_block_producer = block_producer.copied();
         for (at, tx) in transactions.iter().enumerate() {
             if claims.failed.get(at).copied().unwrap_or(false) {
                 continue;

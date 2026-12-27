@@ -8215,12 +8215,13 @@ impl Blockchain {
     }
 
     /// `base_state` in the context of `block`: its height, its time, its
-    /// entropy, and the scheme cutoffs of its height. Every reader of the
+    /// producer, its entropy, and the scheme cutoffs of its height. Every reader of the
     /// block sees the status a scheme has from this height on.
     fn block_context(base_state: &AccountState, block: &Block) -> AccountState {
         let mut state = base_state.clone();
         state.current_block_height = block.index;
         state.current_block_unix_secs = Self::block_timestamp_secs(block.timestamp);
+        state.current_block_producer = block.producer;
         state.current_block_entropy =
             Self::block_context_entropy(&block.previous_hash, &block.hcle_reveal);
         crate::consensus::ldf::heir::apply_protocol_cutoffs(
