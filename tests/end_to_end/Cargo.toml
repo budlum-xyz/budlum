@@ -47,11 +47,6 @@ debug = false
 [profile.release]
 overflow-checks = true
 
-# The month looks for names in every stored byte; unoptimised that takes
-# many minutes.
-[profile.test]
-opt-level = 1
-
 # Coding, hashing and pairings of a month do not end without it.
 [profile.dev.package."*"]
 opt-level = 3
