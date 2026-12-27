@@ -1831,3 +1831,86 @@ fn pcs_opening_refuses_inflated_quotient_chunk_declaration_and_inconsistent_carr
         "from_chip_proof must refuse a shape above the chunk ceiling"
     );
 }
+
+/// Everything in a PCS object is the sender's: the shape, the opened values
+/// and the bytes of the opening proof. The verifier a peer reaches with it
+/// ends the node if it panics, so whatever the bytes say, it answers, and no
+/// altered object proves a claim.
+#[test]
+fn an_altered_pcs_opening_is_refused_and_never_ends_the_verifier() {
+    const ROUNDS: usize = 4_000;
+    let (proof, pvs, shape) = prove_fibonacci(4, 1, 1).expect("prove fib");
+    let honest = PcsOpeningObject::from_chip_proof(&proof, shape, &pvs, None).expect("pcs obj");
+    let claim = verify_pcs_opening(&honest).expect("the honest object proves its claim");
+
+    let mut state: u64 = 0x0BDB_5EED_0000_0001;
+    let mut draw = |bound: usize| -> usize {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 1).unwrap_or(0) % bound.max(1)
+    };
+    let mut refused = 0usize;
+    for round in 0..ROUNDS {
+        let mut object = honest.clone();
+        // A few edits of the proof's own encoding: most of them still decode.
+        for _ in 0..=draw(3) {
+            let bytes = &mut object.opening_proof_bytes;
+            let at = draw(bytes.len());
+            match draw(8) {
+                0..=2 => bytes[at] ^= 1 << draw(8),
+                3 => bytes[at] = [0, 1, 2, 0x7f, 0x80, 0xff][draw(6)],
+                4 => drop(bytes.remove(at)),
+                5 => bytes.insert(at, u8::try_from(draw(256)).unwrap_or(0)),
+                6 => {
+                    let end = (at + 1 + draw(64)).min(bytes.len());
+                    drop(bytes.drain(at..end));
+                }
+                _ => {
+                    // The front holds the round commitments and their counts.
+                    let front = draw(bytes.len().min(160));
+                    bytes[front] = bytes[front].wrapping_add(1);
+                }
+            }
+        }
+        // Now and then a shape that agrees with itself and not with the proof.
+        let opened = &mut object.opened_values;
+        match draw(12) {
+            0 => object.degree_bits = u8::try_from(draw(31)).unwrap_or(0),
+            1 => {
+                object.air_width += 1;
+                opened.trace_local.push([0; 3]);
+                if let Some(next) = opened.trace_next.as_mut() {
+                    next.push([0; 3]);
+                }
+            }
+            2 => {
+                object.log_num_quotient_chunks += 1;
+                opened
+                    .quotient_chunks
+                    .extend(opened.quotient_chunks.clone());
+            }
+            3 => {
+                object.main_next = false;
+                opened.trace_next = None;
+            }
+            4 => {
+                object.preprocessed_width = 1;
+                object.preprocessed_commit = Some([7; 32]);
+                opened.preprocessed_local = Some(vec![[1; 3]]);
+            }
+            _ => {}
+        }
+        if object == honest {
+            continue;
+        }
+        match verify_pcs_opening(&object) {
+            Err(error) => {
+                assert_eq!(error, ObjectError::Invalid, "round {round}");
+                refused += 1;
+            }
+            Ok(proven) => panic!("round {round}: an altered object proved {proven:?} ({claim:?})"),
+        }
+    }
+    assert!(refused > ROUNDS * 9 / 10, "only {refused} were altered");
+}

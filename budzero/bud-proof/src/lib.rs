@@ -20,6 +20,9 @@ pub mod sigagg;
 pub mod transfer_verdict;
 
 #[cfg(test)]
+mod free_cells;
+
+#[cfg(test)]
 // Test-only module: it holds three `#[test]` functions and a helper they
 // share, and nothing outside it references the module. It was compiled into
 // the production build, which both grew the binary and exempted it from
