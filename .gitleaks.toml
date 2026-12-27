@@ -119,3 +119,12 @@ condition = "AND"
 regexTarget = "line"
 paths = ['''^\.github/workflows/conformance-nightly\.yml$''']
 regexes = ['''^\s+shared-key: [A-Za-z0-9_.:${}-]+$''']
+
+# The sample handshake key of RFC 6455, section 1.3, in a test of the RPC
+# listener ("the sample nonce" in base64). Every WebSocket document carries it.
+[[allowlists]]
+description = "WebSocket sample key of RFC 6455"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^src/rpc/tests\.rs$''']
+regexes = ['''Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==''']

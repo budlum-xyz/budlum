@@ -2288,3 +2288,43 @@ cameras, and the hours of an edit's clips. The archives of
 `tests/archives.rs` are read from `BUD_ARCHIVES` and `BUD_MESSENGER`; without
 them the tests make contents of their own and print `SIMULATION`.
 `benches/lane.rs` times the checks of words, acts, tickets and claims.
+
+### Decisions
+
+Where the plan of this section left a choice, or the code showed it wrong,
+this is what was built and why.
+
+- **A lane message is not a transaction.** Tickets, volumes, hour roots and
+  claims reach a block as lane messages with a state of their own, so no
+  account signs them and none pays for them in sight. The header carries
+  their roots.
+- **Re-encoding is a transaction.** `ReencodeObject` and `ReencodeSealed` change
+  a record that already stands, and the first is voted on, so both stay with
+  an account.
+- **The gate of a kind of volume opens with the chain.** A new chain starts
+  under the new rules (`BudParams::NEW_CHAIN`). A chain that already runs
+  takes each rule at an epoch governance names, and keeps the old one until
+  then.
+- **An account can still register an object of its own.** The account path
+  serves public objects, sealed objects that hang on an NFT, and a sealed
+  volume of somebody who does not mind being named. The lane is the only path
+  that names nobody.
+- **The black glyph of P2-B has white stripes.** Black stripes on black are no
+  stripes: its four shapes were one, and the picture was never read.
+- **The machine's copy search never looks further back than its own
+  distance.** As written in the plan it could move behind its own marks on
+  content of a short period.
+- **Messages are deflated before they are sealed.** The envelope still has one
+  of the fixed lengths, so the saving tells an observer nothing.
+- **Meters follow one another.** A device opens the next one before the last
+  is used up, so a relay sees no gap that marks a large transfer.
+- **A one-time view is sealed with the secret of its link as well.** The board
+  releases to whoever claims first. A stranger can use the view up and reads
+  nothing.
+- **Presence is a signed checkpoint or a produced block.** With many small
+  validators an honest one can go weeks without a block.
+- **Tables that a stranger can fill forget.** Replay guards, deliveries, ended
+  grants and receipts stay for their time and leave; none refuses for ever.
+- **The gallery and the phone apps are not in this repository.** What they
+  need from the node, the client library and the camera is here, with its
+  tests.

@@ -14,6 +14,11 @@ on:
   schedule:
     - cron: "17 0 * * 0"
   workflow_dispatch:
+    inputs:
+      seconds:
+        description: "How long each target runs (the schedule: 14400)"
+        required: false
+        default: "14400"
 
 concurrency:
   group: fuzz-nightly-${{ github.ref }}
@@ -175,12 +180,14 @@ jobs:
             fuzz-corpus-${{ matrix.target }}-
       - name: Fuzz 4 hours - ${{ matrix.target }}
         # cargo-fuzz runs from the repository root (see the fuzz-quick note in ci.yml).
+        env:
+          SECONDS_EACH: ${{ inputs.seconds || '14400' }}
         run: |
           set -euo pipefail
           # One codegen unit, cargo-fuzz's default, needs more memory for the
           # node's crate than the runner has: the runner was shut down.
           cargo +nightly-2026-10-09 fuzz run --codegen-units 16 "${{ matrix.target }}" -- \
-            -max_total_time=14400 \
+            -max_total_time="${SECONDS_EACH}" \
             -timeout=25 \
             -print_final_stats=1
       # A four-hour fuzz run that finds a crash and then loses the input has

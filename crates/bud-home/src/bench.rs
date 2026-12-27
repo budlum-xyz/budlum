@@ -32,9 +32,10 @@ use std::time::Duration;
 
 /// Looks at a word before a run stops waiting for it: ten minutes.
 const LOOKS: u32 = 100;
-/// Steps of a meter after which the next one opens: its name is final before
-/// it is needed.
-const NEXT_METER: u16 = METER_STEPS / 2;
+/// Steps of a meter after which the next one opens. A name takes minutes to be
+/// final and one run can carry half a meter, so the next one opens early: a
+/// file is read right after a large upload.
+const NEXT_METER: u16 = METER_STEPS / 8;
 /// The wait between two looks.
 const REST: Duration = Duration::from_secs(6);
 /// The longest public content that is read into memory.

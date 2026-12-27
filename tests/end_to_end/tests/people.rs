@@ -46,8 +46,12 @@ fn paid(town: &Town, home: &mut Home, key: &KeyPair, order: &Value) {
 fn settled(town: &Town, home: &mut Home) {
     for _ in 0..20 {
         let upkeep = home.online(town, |w| w.round()).unwrap();
-        assert!(upkeep.later.is_empty(), "{:?}", upkeep.later);
-        if upkeep.on_the_way == 0 {
+        // A meter can end in the middle of a round, for how much a round
+        // carries is drawn. The next round opens another and goes on where
+        // this one stopped; nothing else may wait.
+        let other = |why: &&String| !why.ends_with("the next one opens by itself");
+        assert_eq!(upkeep.later.iter().find(other), None, "{:?}", upkeep.later);
+        if upkeep.on_the_way == 0 && upkeep.later.is_empty() {
             return;
         }
         town.blocks(20).unwrap();
