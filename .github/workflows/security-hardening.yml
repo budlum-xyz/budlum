@@ -145,7 +145,13 @@ jobs:
     # 1800 s and this ceiling 240 minutes. Neither softens a verdict - a
     # TIMEOUT is never "caught" - they only let a slower suite finish saying
     # what it was already trying to say.
-    timeout-minutes: 240
+    #
+    # Fourth measurement, run 52068540103 (727e68e9): 6,200 tests, the baseline
+    # cut at 1800 s after a 1,190 s build, and 5,065 mutants in the week's
+    # diff. At a build and a suite each, a shard has room for a handful, so a
+    # shard takes six, the week's place in the year says which, and nextest
+    # stops a mutant's suite at the first test that notices it.
+    timeout-minutes: 350
     strategy:
       # The point of the run is the LIST of survivors; cancelling seven shards
       # because one found something hides the rest of that list.
@@ -174,8 +180,14 @@ jobs:
           shared-key: budlum-core
       - name: Install protoc
         run: python3 .github/scripts/install_protoc.py
-      - name: cargo install cargo-mutants
-        run: cargo install cargo-mutants --locked
+      - name: Install cargo-mutants and nextest (pinned)
+        run: |
+          set -euo pipefail
+          cargo install cargo-mutants --locked --version 27.1.0
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/nextest.tar.gz \
+            https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.140/cargo-nextest-0.9.140-x86_64-unknown-linux-gnu.tar.gz
+          echo "4ee9aaa0d0171a985a5d0eb735b87355894c1c455972e9674fb9fdbd1387c9a3  /tmp/nextest.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/nextest.tar.gz -C ~/.cargo/bin/
       # Canary: a crate is written with a test that deliberately asserts nothing
       # and cargo-mutants is expected to report a surviving mutant. If it does
       # not, a clean report does not say "the tests are solid", at most "the tool
@@ -274,8 +286,7 @@ jobs:
           # for 59 minutes and was KILLED by `timeout-minutes: 60` with no
           # verdict at all - the most expensive possible way to learn nothing.
           # Shards need no coordination: each independently discovers the same
-          # mutant set and tests the subset `k/8`, so every mutant is still
-          # tested exactly once and the wall clock is roughly an eighth.
+          # mutant set and tests its own slice of it.
           # `--baseline=skip` is NOT used: each shard proves its own tree is
           # green before trusting a "caught" verdict.
           # `--timeout` applies to the baseline as well as to each mutant,
@@ -298,15 +309,28 @@ jobs:
           #
           # 900 stopped being enough once the suite grew (see the third
           # measurement on the job): run 39490423359 killed nine baselines at
-          # 900 s with one test outstanding, so the budget is 1800 s now.
+          # 900 s with one test outstanding, and run 52068540103 did the same
+          # at 1800 s with 6,200 tests, so the budget is 3600 s now.
           #
           # `--bins` joins `--lib`: the diff can touch `src/bin/bud.rs`, and
           # under `--lib` alone no test that could catch a mutant there ever
           # ran - run 39490423359 reported seven such survivors that were not
           # evidence about the tests at all, only about the flag. Binary unit
           # tests belong to the same claim library tests make.
-          cargo mutants --in-place --timeout 1800 --in-diff /tmp/pr.diff \
-            --shard "${SHARD}/24" -- --lib --bins
+          #
+          # A diff of up to 24 x 6 mutants is measured whole. A longer one is
+          # cut into slices of six and each week takes the next 24 of them;
+          # the summary says how much of the diff this run is evidence about.
+          per_shard=6
+          total="$(cargo mutants --list --in-diff /tmp/pr.diff | wc -l)"
+          slices=$(( (total + per_shard - 1) / per_shard ))
+          if [ "$slices" -lt 24 ]; then slices=24; fi
+          week=$(( $(date -u +%s) / 604800 ))
+          slice=$(( (week * 24 + SHARD) % slices ))
+          echo "shard ${SHARD}: slice ${slice} of ${slices}, ${total} mutants in the diff" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo mutants --in-place --timeout 3600 --test-tool nextest --in-diff /tmp/pr.diff \
+            --shard "${slice}/${slices}" -- --lib --bins
 
   supply-chain:
     name: cargo-supply-chain (publisher visibility)
