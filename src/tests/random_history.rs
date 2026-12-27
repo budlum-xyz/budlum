@@ -2159,12 +2159,9 @@ fn others(value: &serde_json::Value) -> Vec<serde_json::Value> {
     }
 }
 
-/// A node that starts from a snapshot file believes it because its state root
-/// is the one a block committed. So no value of the file may differ while the
-/// root and the check beside it stay content: a table the root forgets, or
-/// binds by its key alone, lets whoever writes the file choose the row.
-#[test]
-fn every_value_of_a_snapshot_file_is_bound() {
+/// A state with rows in nearly every table: a history of signed doors, then
+/// the tables between domains.
+pub(crate) fn lived_state() -> AccountState {
     let mut dice = Dice(0x1234_5678_9ABC_DEF1);
     let mut state = start();
     let schedule = crate::core::chain_config::Network::Testnet
@@ -2203,6 +2200,16 @@ fn every_value_of_a_snapshot_file_is_bound() {
     state.execution_state.base_fee_per_bgu_attos =
         8 * crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
     fill_between_domains(&mut state);
+    state
+}
+
+/// A node that starts from a snapshot file believes it because its state root
+/// is the one a block committed. So no value of the file may differ while the
+/// root and the check beside it stay content: a table the root forgets, or
+/// binds by its key alone, lets whoever writes the file choose the row.
+#[test]
+fn every_value_of_a_snapshot_file_is_bound() {
+    let mut state = lived_state();
     let params = StateSnapshotV2Params {
         height: state.current_block_height,
         block_hash: "aa".repeat(32),

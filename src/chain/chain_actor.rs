@@ -58,6 +58,10 @@ pub struct DomainView {
     /// What stands behind the root of a zk domain
     /// ([`crate::prover::ProofClaimRegistry::standing_state`]).
     pub zk_state: Option<crate::prover::ZkState>,
+    /// The class derived from the facts the chain observed for the domain.
+    pub quantum_class: &'static str,
+    /// Those facts, as one line.
+    pub observed_schemes: String,
 }
 
 /// This type is exposed for the callers of `ChainHandle::new`.
@@ -4001,6 +4005,8 @@ impl ChainActor {
                         signer_set_changes: domains.signer_set_changes(domain_id),
                         admitted: state.poa_admission(domain_id),
                         zk_state: state.settlement.proof_claims.standing_state(domain),
+                        quantum_class: domains.quantum_class(domain).as_str(),
+                        observed_schemes: domains.observed(domain_id).summary(),
                     }));
                 }
                 ChainCommand::GetAppBindingPaymentProof(payment_id, tx) => {

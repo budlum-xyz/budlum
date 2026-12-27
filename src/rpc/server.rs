@@ -10091,21 +10091,6 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn get_domain_info(&self, domain_id: u32) -> Result<serde_json::Value, ErrorObjectOwned> {
-        // the facts the chain observed for the domain and the class
-        // derived from them, next to the registry record.
-        let facts = self
-            .chain
-            .quantum_view()
-            .await
-            .get("domains")
-            .and_then(|domains| domains.as_array())
-            .and_then(|domains| {
-                domains
-                    .iter()
-                    .find(|entry| entry["domainId"] == domain_id)
-                    .cloned()
-            })
-            .unwrap_or(serde_json::Value::Null);
         // What a producer signs with: a half whose scheme is disabled must be
         // zero in every signature the hub takes.
         let disabled_schemes = self
@@ -10119,6 +10104,8 @@ impl BudlumApiServer for RpcServer {
                 signer_set_changes,
                 admitted,
                 zk_state,
+                quantum_class,
+                observed_schemes,
             }) => {
                 let hub = crate::consensus::universal_finality::FinalityGuarantee::settlement_hub();
                 let guarantee =
@@ -10164,8 +10151,8 @@ impl BudlumApiServer for RpcServer {
                     // change plan carry it (`bud domain record`): a 128-bit
                     // work floor has no JSON value form.
                     "record": serde_json::to_string(&domain).ok(),
-                    "quantumClass": facts["quantumClass"].clone(),
-                    "observedSchemes": facts["observedSchemes"].clone(),
+                    "quantumClass": quantum_class,
+                    "observedSchemes": observed_schemes,
                     "disabledSchemes": disabled_schemes,
                     "universalFinality": serde_json::to_value(guarantee)
                         .unwrap_or(serde_json::Value::Null),

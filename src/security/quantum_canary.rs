@@ -655,15 +655,22 @@ fn bls_check(point: &[u8], proof: &[u8]) -> bool {
 }
 
 /// The set digest pinned at genesis: every puzzle, in order, length prefixed.
+///
+/// Computed once: the puzzles are curve searches and long key derivations,
+/// some milliseconds together, and a public read asks for the digest on the
+/// thread that applies blocks.
 #[must_use]
 pub fn genesis_digest() -> [u8; 32] {
-    let mut hasher = Sha3_256::new();
-    absorb(&mut hasher, SET_TAG);
-    for id in CanaryId::ALL {
-        absorb(&mut hasher, id.name().as_bytes());
-        absorb(&mut hasher, &id.puzzle());
-    }
-    hasher.finalize().into()
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let mut hasher = Sha3_256::new();
+        absorb(&mut hasher, SET_TAG);
+        for id in CanaryId::ALL {
+            absorb(&mut hasher, id.name().as_bytes());
+            absorb(&mut hasher, &id.puzzle());
+        }
+        hasher.finalize().into()
+    })
 }
 
 fn absorb(hasher: &mut Sha3_256, field: &[u8]) {
@@ -1448,7 +1455,6 @@ mod tests {
             11,
             "the eleven keyed puzzles are pairwise distinct"
         );
-        assert_eq!(genesis_digest(), genesis_digest());
     }
 
     #[test]
