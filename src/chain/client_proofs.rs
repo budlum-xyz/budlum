@@ -295,7 +295,7 @@ pub(crate) mod tests {
     };
     use crate::core::block::Block;
     use budlum_types::ldf::{
-        follow_checkpoint, follow_deep_lock, verify_ldf_checkpoint, LdfCheckpointProof,
+        advance, follow_checkpoint, follow_deep_lock, verify_ldf_checkpoint, LdfCheckpointProof,
         LdfVerifyError,
     };
 
@@ -574,6 +574,19 @@ pub(crate) mod tests {
             &lanes.b,
             Some(&first),
         );
+        // One proof alone leads a client without a walk just as far: the lock
+        // names one before it that this client never saw, so no bridge does.
+        assert_eq!(
+            follow_deep_lock(&trust, &first_proof),
+            Err(LdfVerifyError::BrokenChain)
+        );
+        let (alone, verified) = advance(&trust, &first_proof).unwrap();
+        assert_eq!(verified.height, 4);
+        assert_eq!(advance(&alone, &first_proof).unwrap().0, alone);
+        let mut forged = first_proof.clone();
+        forged.certificate.lane_a[0].signature[40] ^= 1;
+        assert!(advance(&trust, &forged).is_err());
+
         let mut follower = LdfFollower::new(trust, 4);
         follower.answer(Some(&first_proof)).unwrap();
         assert_eq!(follower.taken(), LdfTaken::Checkpoint);
@@ -589,6 +602,7 @@ pub(crate) mod tests {
         assert_eq!(follower.taken(), LdfTaken::Anchor);
         assert_eq!(follower.request(), None);
         let anchored = follower.trust().clone();
+        assert_eq!(anchored, alone);
         assert_eq!(anchored.height, 4);
         assert_eq!(anchored.deep_lock, Some(first.digest()));
 
@@ -636,5 +650,13 @@ pub(crate) mod tests {
         assert!(anchor.bridge.is_empty());
         assert_eq!(follower.verified().unwrap().height, 8);
         assert_eq!(follower.trust().deep_lock, Some(second.digest()));
+        assert_eq!(advance(&alone, &second_proof).unwrap().0, *follower.trust());
+        // Neither a bridge nor sets the client admits: the missing link is why.
+        let mut unbridged = second_proof;
+        unbridged.deep_lock.as_mut().unwrap().bridge.clear();
+        assert_eq!(
+            advance(&alone, &unbridged).map(|_| ()),
+            Err(LdfVerifyError::BrokenChain)
+        );
     }
 }

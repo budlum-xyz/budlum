@@ -16,8 +16,8 @@ pub use budlum_types::checkpoint::{
     ValidatorEntry, ValidatorSetSnapshot, VerifiedCheckpoint,
 };
 pub use budlum_types::ldf::{
-    follow_checkpoint, follow_deep_lock, verify_ldf_checkpoint, LdfCheckpointProof, LdfTrust,
-    LdfVerifyError, VerifiedLdfCheckpoint,
+    advance, follow_checkpoint, follow_deep_lock, verify_ldf_checkpoint, LdfCheckpointProof,
+    LdfTrust, LdfVerifyError, VerifiedLdfCheckpoint,
 };
 
 /// Mobile light client anchored at a [`TrustedCheckpoint`] and the lane sets
@@ -83,23 +83,18 @@ impl MobileLightClient {
 
     /// Verify `proof` and move the anchor strictly forward to its checkpoint,
     /// with the lane sets the checkpoint hands over to. A proof that carries a
-    /// deep lock the trust can follow moves its anchor too.
+    /// deep lock moves its anchor too ([`advance`]).
     ///
     /// # Errors
     ///
-    /// Every refusal of [`follow_checkpoint`] and [`follow_deep_lock`], and
+    /// Every refusal of [`advance`], and
     /// [`LdfVerifyError::NotForward`] when the checkpoint does not pass the
     /// anchor. On error nothing moves.
     pub fn advance(
         &mut self,
         proof: &LdfCheckpointProof,
     ) -> Result<VerifiedLdfCheckpoint, LdfVerifyError> {
-        let (next, verified) = if proof.deep_lock.is_some() {
-            let next = follow_deep_lock(&self.ldf, proof)?;
-            follow_checkpoint(&next, proof)?
-        } else {
-            follow_checkpoint(&self.ldf, proof)?
-        };
+        let (next, verified) = advance(&self.ldf, proof)?;
         if verified.height <= self.trusted.height {
             return Err(LdfVerifyError::NotForward);
         }

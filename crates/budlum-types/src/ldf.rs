@@ -1219,12 +1219,7 @@ pub fn follow_deep_lock(
         .as_ref()
         .ok_or(LdfVerifyError::NotDeepLock)?;
     let h = subject.height;
-    if trust.deep_lock_interval == 0 || h == 0 || !h.is_multiple_of(trust.deep_lock_interval) {
-        return Err(LdfVerifyError::NotDeepLock);
-    }
-    if h <= trust.height {
-        return Err(LdfVerifyError::NotForward);
-    }
+    anchors_at(trust, h)?;
     let certificate_digest = verify_certificate(
         &proof.certificate,
         &proof.lane_a_set,
@@ -1281,6 +1276,40 @@ pub fn follow_deep_lock(
     })
 }
 
+/// Take one proof as far as it leads, for a client that keeps no walk of its
+/// own ([`crate::follow::LdfFollower`]): the deep lock it carries becomes the
+/// anchor over its bridge, or because the sets the client already admits
+/// certified it, and the checkpoint moves the sets in force.
+///
+/// A deep lock the client has no bridge to, such as the second one of a chain
+/// it follows from genesis through the epochs, is still a checkpoint. Its
+/// certificate decides, not the missing link.
+///
+/// # Errors
+///
+/// With a deep lock, the refusal of [`follow_deep_lock`] when neither way
+/// leads on; without one, every refusal of [`follow_checkpoint`].
+pub fn advance(
+    trust: &LdfTrust,
+    proof: &LdfCheckpointProof,
+) -> Result<(LdfTrust, VerifiedLdfCheckpoint), LdfVerifyError> {
+    let Some(deep) = &proof.deep_lock else {
+        return follow_checkpoint(trust, proof);
+    };
+    match follow_deep_lock(trust, proof) {
+        Ok(anchored) => follow_checkpoint(&anchored, proof),
+        Err(unlinked) => {
+            let (next, verified) = follow_checkpoint(trust, proof).map_err(|_| unlinked)?;
+            let next = if anchors_at(trust, verified.height).is_ok() {
+                anchored_at(&next, proof, &verified.certificate_digest, deep.previous)
+            } else {
+                next
+            };
+            Ok((next, verified))
+        }
+    }
+}
+
 /// Take a deep lock as the anchor on the strength of its certificate alone:
 /// the sets that signed it are ones the client reached itself, so it needs no
 /// bridge. A client that follows every epoch keeps its anchor fresh this way
@@ -1304,12 +1333,7 @@ pub fn adopt_deep_lock(
         .deep_lock
         .as_ref()
         .ok_or(LdfVerifyError::NotDeepLock)?;
-    if trust.deep_lock_interval == 0 || !h.is_multiple_of(trust.deep_lock_interval) {
-        return Err(LdfVerifyError::NotDeepLock);
-    }
-    if h <= trust.height {
-        return Err(LdfVerifyError::NotForward);
-    }
+    anchors_at(trust, h)?;
     let (next, verified) = follow_checkpoint(trust, proof)?;
     Ok(anchored_at(
         &next,
@@ -1317,6 +1341,17 @@ pub fn adopt_deep_lock(
         &verified.certificate_digest,
         deep.previous,
     ))
+}
+
+/// Whether a deep lock can stand at `height` and moves the anchor forward.
+fn anchors_at(trust: &LdfTrust, height: u64) -> Result<(), LdfVerifyError> {
+    if height == 0 || height.checked_rem(trust.deep_lock_interval) != Some(0) {
+        return Err(LdfVerifyError::NotDeepLock);
+    }
+    if height <= trust.height {
+        return Err(LdfVerifyError::NotForward);
+    }
+    Ok(())
 }
 
 /// `trust` with the deep lock of `proof` as its anchor.

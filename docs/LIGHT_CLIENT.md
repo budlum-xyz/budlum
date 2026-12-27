@@ -212,7 +212,10 @@ module root or none.
 - `adopt_deep_lock(trust, proof)` takes a deep lock the client reached through
   the epochs as its anchor: the sets the client already admits certified it,
   so it needs no bridge.
-- `MobileLightClient::advance(proof)` runs these. Nothing moves on an error,
+- `advance(trust, proof)` takes one proof as far as it leads: over the bridge
+  of the deep lock it carries, else as a checkpoint the admitted sets
+  certified, which then becomes the anchor.
+- `MobileLightClient::advance(proof)` runs it. Nothing moves on an error,
   and there is no way to hand the client a checkpoint someone else verified.
 
 `LdfFollower` (`budlum_types::follow`) puts them together. It names the proof
