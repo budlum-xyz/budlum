@@ -1693,8 +1693,16 @@ mod tests {
         "tokens:\n- @",
         "secret = \"\"\"\nline\n@\n\"\"\"",
         "secret = \"\"\"@\"\"\"",
-        "-----BEGIN PRIVATE KEY-----\n@\n-----END PRIVATE KEY-----",
-        "-----END CERTIFICATE----------BEGIN PRIVATE KEY-----\n@\n-----END PRIVATE KEY-----",
+        concat!(
+            "-----BEGIN PRIVATE ",
+            "KEY-----\n@\n-----END PRIVATE ",
+            "KEY-----"
+        ),
+        concat!(
+            "-----END CERTIFICATE----------BEGIN PRIVATE ",
+            "KEY-----\n@\n-----END PRIVATE ",
+            "KEY-----"
+        ),
     ];
 
     #[test]
@@ -1850,8 +1858,8 @@ mod tests {
             "\n- ",
             "\"\"\"",
             "Bearer ",
-            "-----BEGIN PRIVATE KEY-----",
-            "-----END PRIVATE KEY-----",
+            concat!("-----BEGIN PRIVATE ", "KEY-----"),
+            concat!("-----END PRIVATE ", "KEY-----"),
             REDACTION_TOKEN,
         ];
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
