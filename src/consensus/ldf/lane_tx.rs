@@ -916,12 +916,13 @@ fn evidence_until(state: &AccountState, epoch: u64) -> u64 {
 const TOO_MANY_KEYS: &str = "too many key changes within one evidence window";
 
 /// Whether `member` may have signed on `lane` with `key`, which its account
-/// has on record: a set of the lane holds it.
+/// has on record: a set of the lane holds it, or its era has begun at `height`.
 ///
-/// A member no set seats any more keeps the keys of its last seat on record
-/// until it replaces them, and nothing tells how long ago that seat ended. So
-/// every key whose era has begun at `height` counts, unless it is of a validator
-/// row that never had a seat to lose.
+/// A member keeps the keys of its last seat on record until it replaces them,
+/// and nothing tells when that seat was. A set that seats it again under other
+/// keys says nothing of it either: a work member that sat out an epoch between
+/// two draws once lost the key of the first. So every key that could sign by
+/// now counts, unless it is of a validator row that never had a seat to lose.
 fn evidence_may_name(
     state: &AccountState,
     lane: Lane,
@@ -929,17 +930,15 @@ fn evidence_may_name(
     key: &LaneKey,
     height: u64,
 ) -> bool {
-    let mut seats = seated_sets(state, lane)
-        .filter_map(|set| set.get(member))
-        .peekable();
-    if seats.peek().is_none() {
-        let had_a_seat = lane == Lane::B || reached_the_floor(&state.registry, &Address(*member));
-        return had_a_seat
-            && key
-                .chain_epoch(height)
-                .is_some_and(|slot| slot >= key.era_start());
+    let mut seats = seated_sets(state, lane).filter_map(|set| set.get(member));
+    if seats.any(|m| m.keys().any(|held| held == key)) {
+        return true;
     }
-    seats.any(|m| m.keys().any(|held| held == key))
+    let had_a_seat = lane == Lane::B || reached_the_floor(&state.registry, &Address(*member));
+    had_a_seat
+        && key
+            .chain_epoch(height)
+            .is_some_and(|slot| slot >= key.era_start())
 }
 
 /// Keep the key the sender replaces with `by` when it may have signed on `lane`
@@ -2833,6 +2832,56 @@ mod tests {
         let window_ends = evidence_until(&state, 0);
         promote_lane_handovers(&mut state, first.era_end() * window, window_ends);
         assert_eq!(lane_keys(&state, Lane::A, &who.0), vec![second]);
+    }
+
+    /// The committee is drawn, so a member sits out an epoch between two
+    /// seats. The standby key of the first seat was once forgotten when it was
+    /// replaced after the second draw, which seats the member under other keys;
+    /// so was one that only the committed seat still held, once its era was
+    /// handed over again.
+    #[test]
+    fn a_standby_key_stays_on_record_after_the_seat_that_signed_with_it() {
+        let who = Address([4; 32]);
+        let mut state = AccountState::new();
+        register(&mut state, who, 4);
+        let kept = |state: &AccountState, key: &LaneKey| {
+            let past = state.settlement.ldf.past_keys.get(&who.0);
+            past.is_some_and(|kept| kept.iter().any(|past| past.key == *key))
+        };
+        let rotate = |state: &mut AccountState, lane_b| {
+            let ldf = &mut state.settlement.ldf;
+            ldf.rotate_lanes(LaneSet::new(Lane::A), lane_b, Vec::new());
+            ldf.retired_sets = None;
+        };
+        let standby = |seed| LaneTx::SetStandby {
+            key: work_standby(who, seed, 8),
+        };
+        apply(&mut state, &ctx(who, 0), &standby(0x51)).unwrap();
+        let first = state.settlement.work_lane.lane_set();
+        rotate(&mut state, first);
+        rotate(&mut state, LaneSet::new(Lane::B));
+
+        // The second draw seats it with the next era, whose standby is another.
+        let era = |seed: u8| LaneTx::HandoverLaneB {
+            next_key: work_key(who, seed, 16).key(),
+            next_standby: Some(work_standby(who, seed, 16)),
+        };
+        apply(&mut state, &ctx(who, 0), &era(0x61)).unwrap();
+        let second = state.settlement.work_lane.seatable_set_at(9, 16);
+        assert_eq!(
+            second.get(&who.0).unwrap().standby,
+            Some(work_standby(who, 0x61, 16))
+        );
+        rotate(&mut state, second);
+        apply(&mut state, &ctx(who, 0), &standby(0x52)).unwrap();
+        assert!(kept(&state, &work_standby(who, 0x51, 8)));
+
+        // The era is handed over again before it begins.
+        apply(&mut state, &ctx(who, 0), &era(0x62)).unwrap();
+        promote_lane_handovers(&mut state, 16, 0);
+        rotate(&mut state, LaneSet::new(Lane::B));
+        assert!(kept(&state, &work_key(who, 0x61, 16).key()));
+        assert!(kept(&state, &work_standby(who, 0x61, 16)));
     }
 
     /// A validator that once worked in lane B takes its work bond back, or
