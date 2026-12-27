@@ -15447,7 +15447,7 @@ mod tests {
         block.state_root = String::new();
         block.hash = block.calculate_hash();
 
-        let result = bc.validate_and_add_block(block).map(|_| ());
+        let result = bc.validate_and_add_block(block).map(|()| ());
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("state_root"));
     }
@@ -15466,7 +15466,7 @@ mod tests {
         bad_block.previous_hash = "wrong".to_string();
         bad_block.hash = bad_block.calculate_hash();
 
-        let result = bc.validate_and_add_block(bad_block).map(|_| ());
+        let result = bc.validate_and_add_block(bad_block).map(|()| ());
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(
@@ -15486,7 +15486,7 @@ mod tests {
         block.tx_root = "b".repeat(64);
         block.hash = block.calculate_hash();
 
-        let result = bc.validate_and_add_block(block).map(|_| ());
+        let result = bc.validate_and_add_block(block).map(|()| ());
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("tx_root"));
     }
@@ -15501,7 +15501,7 @@ mod tests {
         block.state_root = "a".repeat(64);
         block.hash = "c".repeat(64);
 
-        let result = bc.validate_and_add_block(block).map(|_| ());
+        let result = bc.validate_and_add_block(block).map(|()| ());
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("hash"));
     }

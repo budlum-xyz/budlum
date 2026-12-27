@@ -2445,7 +2445,7 @@ async fn async_main() {
     }
 
     tokio::select! {
-           _ = node.run() => {},
+           () = node.run() => {},
            _ = tokio::signal::ctrl_c() => {
                tracing::info!("Shutdown signal received");
                match chain.flush_storage().await {
@@ -2453,7 +2453,7 @@ async fn async_main() {
                    Err(e) => tracing::error!("Storage flush failed during shutdown: {e}"),
                }
            },
-           _ = async {
+           () = async {
                let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
                let mut line = String::new();
                client.subscribe("blocks".to_string()).await;

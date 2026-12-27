@@ -1682,7 +1682,7 @@ impl GenesisConfig {
                         0,
                         &lane_a,
                     );
-                    if let (Ok(_), Ok(Some(standby))) = (seated, member.decode_standby()) {
+                    if let (Ok(()), Ok(Some(standby))) = (seated, member.decode_standby()) {
                         if let Some(m) = state
                             .settlement
                             .work_lane

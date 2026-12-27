@@ -6560,7 +6560,7 @@ impl Node {
                                         info!("Broadcasted tx: {} from: {} to: {} amount: {}",
                                             hash_prefix, tx.from, tx.to, tx.amount);
                                         match self.chain.add_transaction(tx.clone()).await {
-                                            Ok(_) => {
+                                            Ok(()) => {
                                                 {
                                                     let mut pm = self.peer_manager_lock();
                                                     pm.report_good_behavior(&peer_id);
@@ -6937,7 +6937,7 @@ impl Node {
                                             auth_sig,
                                         };
                                         match self.chain.handle_prevote(prevote.clone()).await {
-                                            Ok(_) => {
+                                            Ok(()) => {
                                                 {
                                                     let mut pm = self.peer_manager_lock();
                                                     pm.report_good_behavior(&peer_id);
@@ -7321,7 +7321,7 @@ impl Node {
 
                                         let ldf_checkpoint_hash = cert.checkpoint_hash.clone();
                                         match self.chain.handle_finality_cert(cert).await {
-                                            Ok(_) => {
+                                            Ok(()) => {
                                                 {
                                                     let mut pm = self.peer_manager_lock();
                                                     pm.report_good_behavior(&peer_id);
@@ -11903,7 +11903,7 @@ mod identity_file_tests {
             shielded: &PeerId,
             public: &PeerId,
         ) -> (bool, bool, bool) {
-            let guard = pm.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = pm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 guard.is_handshaked(shielded),
                 guard.is_connected(public),
@@ -11968,7 +11968,7 @@ mod identity_file_tests {
         assert_eq!(
             val_pm
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .connected_peers(),
             vec![sentry_peer_id],
             "shielded validator must speak ONLY with its configured sentry node"
@@ -12266,7 +12266,7 @@ mod identity_file_tests {
 
         let handshaked = |pm: &Arc<Mutex<PeerManager>>, peer: &PeerId| {
             pm.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_handshaked(peer)
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -12422,7 +12422,7 @@ mod identity_file_tests {
 
         let handshaked = |pm: &Arc<Mutex<PeerManager>>, peer: &PeerId| {
             pm.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_handshaked(peer)
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -12461,7 +12461,7 @@ mod identity_file_tests {
         let score = || {
             pusher_pm
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_score(&holder_id)
         };
 
@@ -12503,7 +12503,7 @@ mod identity_file_tests {
         assert!(
             !pusher_pm
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_banned(&holder_id),
             "the holder must not be banned"
         );

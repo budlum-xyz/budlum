@@ -157,7 +157,7 @@ async fn main() {
     let mut first_refusal = String::new();
     while let Some(res) = futures.next().await {
         match res {
-            Ok(_) => ingested += 1,
+            Ok(()) => ingested += 1,
             Err(e) => {
                 ingest_failed += 1;
                 if first_refusal.is_empty() {

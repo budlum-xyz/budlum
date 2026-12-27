@@ -1092,7 +1092,7 @@ impl SolanaListener {
                             continue;
                         }
                     },
-                    _ = stop_handle.clone().shutdown() => break,
+                    () = stop_handle.clone().shutdown() => break,
                 };
                 let Some(permit) = connections.try_acquire(remote_addr.ip()) else {
                     tracing::debug!(
@@ -1586,7 +1586,7 @@ impl RpcServer {
                             }
                         }
                     }
-                    _ = stop_handle.clone().shutdown() => break,
+                    () = stop_handle.clone().shutdown() => break,
                 };
 
                 let Some(permit) = connection_permits.try_acquire(remote_addr.ip()) else {

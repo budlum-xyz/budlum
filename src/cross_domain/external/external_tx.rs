@@ -3640,7 +3640,7 @@ mod tests {
                 domain: key,
                 proof: ObjectiveFaultProof::DataAvailabilityFault(Box::new(proof)),
             };
-            execute_external_domain_tx(state, &ctx(challenger), &tx).map(|_| tx)
+            execute_external_domain_tx(state, &ctx(challenger), &tx).map(|()| tx)
         };
 
         // What convicts nobody leaves the domain serving.
@@ -3697,7 +3697,7 @@ mod tests {
                 domain: key,
                 proof: ObjectiveFaultProof::JolteonEquivocation(Box::new(proof)),
             };
-            execute_external_domain_tx(state, &ctx(challenger), &tx).map(|_| tx)
+            execute_external_domain_tx(state, &ctx(challenger), &tx).map(|()| tx)
         };
 
         submit(&mut state, two_votes(4, 1, 1)).expect_err("one vote convicts nobody");
