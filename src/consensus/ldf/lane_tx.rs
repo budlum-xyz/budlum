@@ -466,10 +466,15 @@ pub fn apply(
                 return Err(LaneTxError::EvidenceReplay);
             }
             let offenders = evidence.verify(state)?;
-            if let LaneEvidence::ConflictingCertificates(c) = evidence.as_ref() {
-                if c.first.subject.chain_id != ctx.chain_id {
-                    return Err(LaneTxError::Evidence("another chain"));
-                }
+            // Both halves name one chain; it has to be this one. Two messages
+            // over one leaf convict wherever they were signed.
+            let chain = match evidence.as_ref() {
+                LaneEvidence::ConflictingCertificates(c) => Some(c.first.subject.chain_id),
+                LaneEvidence::LockEquivocation(e) => Some(e.first.chain_id),
+                LaneEvidence::LeafReuse(_) => None,
+            };
+            if chain.is_some_and(|id| id != ctx.chain_id) {
+                return Err(LaneTxError::Evidence("another chain"));
             }
             let held = |state: &AccountState, o: &Offender| match o.lane {
                 Lane::B => {
@@ -902,7 +907,17 @@ mod tests {
             })));
         let reporter = Address([9; 32]);
         let burned_before = state.burned_total;
-        apply(&mut state, &ctx(reporter, 3), &evidence).unwrap();
+        let here = LaneTxContext {
+            chain_id: 45_262,
+            ..ctx(reporter, 3)
+        };
+        // Locks of another chain say nothing about this one.
+        assert_eq!(
+            apply(&mut state, &ctx(reporter, 3), &evidence),
+            Err(LaneTxError::Evidence("another chain"))
+        );
+        assert!(state.settlement.work_lane.members.contains_key(&who.0));
+        apply(&mut state, &here, &evidence).unwrap();
         assert!(!state.settlement.work_lane.members.contains_key(&who.0));
         assert_eq!(state.settlement.work_lane.slashes.len(), 1);
         // The same offence, halves swapped, is a replay.
@@ -912,7 +927,7 @@ mod tests {
                 second: one,
             })));
         assert_eq!(
-            apply(&mut state, &ctx(reporter, 3), &swapped),
+            apply(&mut state, &here, &swapped),
             Err(LaneTxError::EvidenceReplay)
         );
         // Not before the delay and the evidence height is final.

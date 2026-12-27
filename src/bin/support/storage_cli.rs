@@ -3534,7 +3534,7 @@ struct SaleTicket {
 }
 
 fn sell(s: &mut Session, target: &str, price: u64, bond: u64) -> Result<(), String> {
-    use budlum_core::data_market::sale::{listing_id, sale_key_digest};
+    use budlum_core::data_market::sale::{listing_id, sale_key_digest, ListingTerms, SaleMode};
     let (mut cat, head) = s.load_catalog()?;
     let t = resolve(&cat.view(), target)?;
     let mut entry = t
@@ -3580,11 +3580,57 @@ fn sell(s: &mut Session, target: &str, price: u64, bond: u64) -> Result<(), Stri
     s.wait_included(&pending)?;
     let mut seller = [0u8; 32];
     seller.copy_from_slice(&s.key.address().0);
-    println!(
-        "listed {}",
-        hex::encode(listing_id(&seller, &t.object, &key_digest))
-    );
+    let terms = ListingTerms {
+        object: t.object,
+        price_atoms: price,
+        key_digest,
+        mode: SaleMode::Online {
+            receive_key: receive.public_key().to_vec(),
+        },
+        bond_atoms: bond,
+        preview: None,
+    };
+    println!("listed {}", hex::encode(listing_id(&seller, &terms)));
     s.finish_catalog(&cat_prepared, head)
+}
+
+/// Checks that a listing a node answered is the one asked for: its id is
+/// made of the seller, the object, the price and the receive key, so a node
+/// that changes one of them shows it. Returns the price.
+fn check_listing(id: &[u8; 32], answer: &Value) -> Result<u64, String> {
+    use budlum_core::data_market::sale::{listing_id, ListingTerms, SaleMode};
+    if answer.get("mode").and_then(Value::as_str) != Some("online") {
+        return Err("no online listing with this id".into());
+    }
+    let key = |name: &str| {
+        answer
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("the listing names no {name}"))
+            .and_then(parse_key)
+    };
+    let price_atoms = answer
+        .get("price_atoms")
+        .and_then(Value::as_u64)
+        .ok_or("the listing names no price")?;
+    let terms = ListingTerms {
+        object: key("object")?,
+        price_atoms,
+        key_digest: key("key_digest")?,
+        mode: SaleMode::Online {
+            receive_key: answer
+                .get("receive_key")
+                .and_then(Value::as_str)
+                .and_then(|k| hex::decode(k).ok())
+                .ok_or("the listing names no receive key")?,
+        },
+        bond_atoms: 0,
+        preview: None,
+    };
+    if listing_id(&key("seller")?, &terms) != *id {
+        return Err("the node answered another listing than the one asked for".into());
+    }
+    Ok(price_atoms)
 }
 
 fn buy(s: &mut Session, listing: &str, ticket: &Path) -> Result<(), String> {
@@ -3592,9 +3638,7 @@ fn buy(s: &mut Session, listing: &str, ticket: &Path) -> Result<(), String> {
     use budlum_core::data_market::sale::sale_id;
     let id = parse_key(listing)?;
     let answer = s.call("bud_storageGetSale", json!({ "listing": hex::encode(id) }))?;
-    if answer.get("mode").and_then(Value::as_str) != Some("online") {
-        return Err("no online listing with this id".into());
-    }
+    let price = check_listing(&id, &answer)?;
     let receive_key = answer
         .get("receive_key")
         .and_then(Value::as_str)
@@ -3630,7 +3674,11 @@ fn buy(s: &mut Session, listing: &str, ticket: &Path) -> Result<(), String> {
         encapsulated,
     })?;
     s.wait_included(&[hash])?;
-    println!("bought: sale {}, ticket {}", record.sale, ticket.display());
+    println!(
+        "bought for {price} atoms: sale {}, ticket {}",
+        record.sale,
+        ticket.display()
+    );
     Ok(())
 }
 
@@ -4541,6 +4589,41 @@ mod tests {
             visibility: EntryVisibility::Sealed,
             len: 3,
             nft: None,
+        }
+    }
+
+    #[test]
+    fn a_listing_a_node_changed_is_not_bought() {
+        use budlum_core::data_market::sale::{listing_id, ListingTerms, SaleMode};
+        let terms = ListingTerms {
+            object: [2; 32],
+            price_atoms: 700,
+            key_digest: [3; 32],
+            mode: SaleMode::Online {
+                receive_key: vec![4; 1_216],
+            },
+            bond_atoms: 900,
+            preview: None,
+        };
+        let id = listing_id(&[1; 32], &terms);
+        let said = json!({
+            "mode": "online",
+            "seller": hex::encode([1; 32]),
+            "object": hex::encode([2; 32]),
+            "price_atoms": 700,
+            "key_digest": hex::encode([3; 32]),
+            "receive_key": hex::encode(vec![4; 1_216]),
+        });
+        assert_eq!(check_listing(&id, &said), Ok(700));
+        for (field, value) in [
+            ("price_atoms", json!(7)),
+            ("object", json!(hex::encode([9; 32]))),
+            ("receive_key", json!(hex::encode(vec![9; 1_216]))),
+            ("mode", json!("board")),
+        ] {
+            let mut changed = said.clone();
+            changed[field] = value;
+            assert!(check_listing(&id, &changed).is_err(), "{field}");
         }
     }
 

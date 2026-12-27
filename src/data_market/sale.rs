@@ -60,7 +60,7 @@ pub const SALE_MASK_TAG: &[u8] = b"bud/sale-mask/v1";
 pub const SALE_ID_TAG: &[u8] = b"bud/sale-id/v1";
 
 /// Domain tag of a listing id.
-pub const LISTING_ID_TAG: &[u8] = b"bud/sale-listing/v1";
+pub const LISTING_ID_TAG: &[u8] = b"bud/sale-listing/v2";
 
 /// Domain tag of the sale escrow account.
 const SALE_ESCROW_TAG: &[u8] = b"bud/sale-escrow/v1";
@@ -103,10 +103,22 @@ pub fn apply_mask(key: &[u8; 32], mask: &[u8; 32]) -> [u8; 32] {
     out
 }
 
-/// The id of `seller`'s listing of `object` under `key_digest`.
+/// The id of `seller`'s listing under `terms`. It names the price and how
+/// the key arrives, so a buyer who signs for a listing signs for those: a
+/// seller who takes it down and lists again under other terms has another
+/// listing, and a purchase on its way does not find it.
 #[must_use]
-pub fn listing_id(seller: &Address, object: &ObjectKey, key_digest: &[u8; 32]) -> [u8; 32] {
-    hash_fields_bytes(&[LISTING_ID_TAG, seller, object, key_digest])
+pub fn listing_id(seller: &Address, terms: &ListingTerms) -> [u8; 32] {
+    let (mode_tag, mode_bytes) = terms.mode.fields();
+    hash_fields_bytes(&[
+        LISTING_ID_TAG,
+        seller,
+        &terms.object,
+        &terms.key_digest,
+        &terms.price_atoms.to_le_bytes(),
+        mode_tag,
+        mode_bytes,
+    ])
 }
 
 /// The id of `buyer`'s sale under `listing` with this encapsulated key. An
@@ -144,6 +156,16 @@ pub enum SaleMode {
         /// The escrowed grant.
         grant_tag: [u8; 32],
     },
+}
+
+impl SaleMode {
+    /// The mode's name and what it carries, as the digests read them.
+    fn fields(&self) -> (&'static [u8], &[u8]) {
+        match self {
+            Self::Online { receive_key } => (b"online", receive_key),
+            Self::Board { grant_tag } => (b"board", grant_tag),
+        }
+    }
 }
 
 /// One listing.
@@ -436,7 +458,7 @@ impl SaleBook {
         if self.listings.len() >= MAX_LISTINGS {
             return Err(SaleError::Full);
         }
-        let id = listing_id(&seller, &terms.object, &terms.key_digest);
+        let id = listing_id(&seller, &terms);
         let bond = terms.bond_atoms;
         self.listings.insert(
             id,
@@ -730,10 +752,7 @@ impl SaleBook {
             acc = hash_fields_bytes(&all);
         };
         for (id, l) in &self.listings {
-            let (mode_tag, mode_bytes): (&[u8], &[u8]) = match &l.mode {
-                SaleMode::Online { receive_key } => (b"online", receive_key),
-                SaleMode::Board { grant_tag } => (b"board", grant_tag),
-            };
+            let (mode_tag, mode_bytes) = l.mode.fields();
             let preview = l.preview.map_or_else(Vec::new, |p| p.to_vec());
             fold(&[
                 b"listing",
@@ -976,6 +995,42 @@ mod tests {
             book.close(&id, 9, Some(ended)).unwrap(),
             SaleFlow::pay_two((BUYER, PRICE), (SELLER, 0))
         );
+    }
+
+    #[test]
+    fn a_purchase_never_pays_a_price_its_buyer_did_not_see() {
+        let seller_key = HpkeKeyPair::from_seed(&[0x61; 32]).unwrap();
+        let (mut book, seen) = online_book(&seller_key, PRICE);
+        let shown = book.listing(&seen).unwrap().clone();
+        let terms = |price: u64, receive_key: Vec<u8>| ListingTerms {
+            object: OBJECT,
+            price_atoms: price,
+            key_digest: shown.key_digest,
+            mode: SaleMode::Online { receive_key },
+            bond_atoms: price,
+            preview: None,
+        };
+        let own = seller_key.public_key().to_vec();
+        let other = HpkeKeyPair::from_seed(&[0x62; 32]).unwrap();
+        for changed in [
+            terms(100 * PRICE, own.clone()),
+            terms(PRICE, other.public_key().to_vec()),
+        ] {
+            // The purchase is signed; the seller lists again before it runs.
+            let (enc, _) = encapsulate(&seller_key, [0x71; 32]);
+            book.delist(&SELLER, &seen).unwrap();
+            let (now, _) = book.list(SELLER, changed).unwrap();
+            assert_ne!(now, seen);
+            assert_eq!(
+                book.buy(BUYER, &seen, enc, 10),
+                Err(SaleError::UnknownListing)
+            );
+            book.delist(&SELLER, &now).unwrap();
+            assert_eq!(
+                book.list(SELLER, terms(PRICE, own.clone())).unwrap().0,
+                seen
+            );
+        }
     }
 
     #[test]

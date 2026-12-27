@@ -8823,7 +8823,19 @@ mod tests {
                 ..SaleFlow::default()
             })
         );
-        listing_id(&addr(1), &key, &digest)
+        listing_id(
+            &addr(1),
+            &ListingTerms {
+                object: key,
+                price_atoms: price,
+                key_digest: digest,
+                mode: SaleMode::Online {
+                    receive_key: seller.public_key().to_vec(),
+                },
+                bond_atoms: bond,
+                preview: None,
+            },
+        )
     }
 
     #[test]
@@ -9049,7 +9061,17 @@ mod tests {
             preview: None,
         };
         apply(&mut r, addr(1), list, 2).unwrap();
-        let listing = listing_id(&addr(1), &key, &digest);
+        let listing = listing_id(
+            &addr(1),
+            &ListingTerms {
+                object: key,
+                price_atoms: 700,
+                key_digest: digest,
+                mode: SaleMode::Board { grant_tag: tag },
+                bond_atoms: 0,
+                preview: None,
+            },
+        );
         apply(
             &mut r,
             addr(2),
