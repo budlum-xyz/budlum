@@ -17,6 +17,7 @@ use crate::consensus::ldf::sig::LaneKey;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::registry::role::roles;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn hex0x(address: &Address) -> String {
     format!("0x{}", address.to_hex())
@@ -83,46 +84,76 @@ pub fn work_member_profile(state: &AccountState, address: &Address) -> Option<se
     }))
 }
 
+/// The queues and the history a profile reads, by validator.
+///
+/// They are not kept by validator, so each is a scan. One scan gathers them for
+/// every profile of an answer: a list that scanned them for each of its rows
+/// cost the validators times the queue, on the task that applies blocks.
+#[derive(Default)]
+struct Gathered {
+    pending_exit: BTreeMap<Address, u64>,
+    slashes: BTreeMap<Address, Vec<serde_json::Value>>,
+    own_exits: BTreeMap<Address, Vec<serde_json::Value>>,
+}
+
+impl Gathered {
+    fn read(state: &AccountState, wanted: &BTreeSet<Address>) -> Self {
+        let mut gathered = Self::default();
+        for entry in state.registry.delegation_exits() {
+            if wanted.contains(&entry.validator) {
+                let total = gathered.pending_exit.entry(entry.validator).or_default();
+                *total = total.saturating_add(entry.amount);
+            }
+        }
+        for record in state.registry.slashing_history() {
+            if wanted.contains(&record.report.offender) {
+                let slashes = gathered.slashes.entry(record.report.offender).or_default();
+                slashes.push(serde_json::json!({
+                    "condition": format!("{:?}", record.report.condition()),
+                    "penalty": record.penalty,
+                    "remainingStake": record.remaining_stake,
+                }));
+            }
+        }
+        // The validator's own stake on its way out: still slashable, so it is
+        // part of the record until each entry is released.
+        for entry in &state.unbonding_queue {
+            if wanted.contains(&entry.address) {
+                let exits = gathered.own_exits.entry(entry.address).or_default();
+                exits.push(serde_json::json!({
+                    "amount": entry.amount,
+                    "releaseEpoch": entry.release_epoch,
+                }));
+            }
+        }
+        gathered
+    }
+}
+
 /// The profile of `address`, or `None` when it is not a validator.
 #[must_use]
 pub fn validator_profile(state: &AccountState, address: &Address) -> Option<serde_json::Value> {
+    let mut gathered = Gathered::read(state, &BTreeSet::from([*address]));
+    profile_of(state, address, &mut gathered)
+}
+
+fn profile_of(
+    state: &AccountState,
+    address: &Address,
+    gathered: &mut Gathered,
+) -> Option<serde_json::Value> {
     let validator = state.validators.get(address)?;
     let registry = &state.registry;
     let delegated = registry.delegated_stake(address);
     let delegators = registry.delegations_for(address).len();
-    let pending_exit = registry
-        .delegation_unbonding_for(address)
-        .iter()
-        .fold(0u64, |total, entry| total.saturating_add(entry.amount));
+    let pending_exit = gathered.pending_exit.remove(address).unwrap_or(0);
     // The live rate, read through the registry accessor: one place states
     // what a validator charges today, and the profile is the caller that
     // shows it to a delegator.
     let commission_ppm = registry.validator_commission_ppm(address);
     let commission = registry.validator_commission(address);
-    let slashes: Vec<serde_json::Value> = registry
-        .slashing_history_for(address)
-        .into_iter()
-        .map(|record| {
-            serde_json::json!({
-                "condition": format!("{:?}", record.report.condition()),
-                "penalty": record.penalty,
-                "remainingStake": record.remaining_stake,
-            })
-        })
-        .collect();
-    // The validator's own stake on its way out: still slashable, so it is
-    // part of the record until each entry is released.
-    let own_exits: Vec<serde_json::Value> = state
-        .unbonding_queue
-        .iter()
-        .filter(|entry| entry.address == *address)
-        .map(|entry| {
-            serde_json::json!({
-                "amount": entry.amount,
-                "releaseEpoch": entry.release_epoch,
-            })
-        })
-        .collect();
+    let slashes = gathered.slashes.remove(address).unwrap_or_default();
+    let own_exits = gathered.own_exits.remove(address).unwrap_or_default();
     let ldf = &state.settlement.ldf;
     let epoch = state.epoch_index;
     let hcle = validator.hcle.as_ref();
@@ -176,13 +207,14 @@ pub fn validator_profile(state: &AccountState, address: &Address) -> Option<serd
     }))
 }
 
-/// Every validator's profile, in address order.
+/// The profiles of the first `take` validators, in address order.
 #[must_use]
-pub fn validator_profiles(state: &AccountState) -> Vec<serde_json::Value> {
-    state
-        .validators
-        .keys()
-        .filter_map(|address| validator_profile(state, address))
+pub fn validator_profiles(state: &AccountState, take: usize) -> Vec<serde_json::Value> {
+    let listed: BTreeSet<Address> = state.validators.keys().take(take).copied().collect();
+    let mut gathered = Gathered::read(state, &listed);
+    listed
+        .iter()
+        .filter_map(|address| profile_of(state, address, &mut gathered))
         .collect()
 }
 
@@ -265,7 +297,57 @@ mod tests {
         assert!(profile.get("score").is_none() && profile.get("apy").is_none());
 
         assert!(validator_profile(&state, &delegator).is_none());
-        assert_eq!(validator_profiles(&state).len(), 1);
+        assert_eq!(validator_profiles(&state, 10).len(), 1);
+    }
+
+    /// The list gathers the queues and the slashes once for all its rows; each
+    /// row still has to be the profile its validator is asked for alone.
+    #[test]
+    fn a_listed_profile_is_the_profile_asked_for_alone() {
+        let validators: Vec<Address> = (0..6u8).map(|n| Address::from([0x70 + n; 32])).collect();
+        let delegator = Address::from([0x62; 32]);
+        let mut state = AccountState::new();
+        state.add_balance(&delegator, 10_000);
+        for (n, validator) in (1u64..).zip(&validators) {
+            state.add_validator(*validator, 10_000);
+            state
+                .delegate_to_validator(&delegator, validator, 100 * n)
+                .unwrap();
+            for part in 1..n {
+                state
+                    .registry
+                    .begin_delegation_unbonding(delegator, *validator, 10 * part, 1)
+                    .unwrap();
+                state
+                    .unbonding_queue
+                    .push(crate::core::account::UnbondingEntry {
+                        address: *validator,
+                        amount: part,
+                        release_epoch: 9 + part,
+                    });
+            }
+            if n % 2 == 0 {
+                let vote = |hash: u8| {
+                    let mut block = crate::core::block::Block::new(7, "parent".into(), vec![]);
+                    block.producer = Some(*validator);
+                    block.timestamp = u128::from(hash);
+                    block.hash = block.calculate_hash();
+                    crate::core::block::BlockHeader::from_block(&block)
+                };
+                let evidence =
+                    crate::consensus::pos::SlashingEvidence::new(vote(1), vote(2), vec![], vec![]);
+                state.apply_slashing(&[evidence], 500_000);
+            }
+        }
+        let alone: Vec<_> = validators
+            .iter()
+            .map(|validator| validator_profile(&state, validator).unwrap())
+            .collect();
+        assert_eq!(alone[3]["slashCount"], 1);
+        assert_ne!(alone[4]["pendingDelegationExit"], 0);
+        assert_eq!(alone[5]["pendingSelfExit"].as_array().unwrap().len(), 5);
+        assert_eq!(validator_profiles(&state, 100), alone);
+        assert_eq!(validator_profiles(&state, 4), alone[..4]);
     }
 
     /// A suspended validator was a validator with `active: false` and no

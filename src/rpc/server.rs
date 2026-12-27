@@ -2572,15 +2572,6 @@ fn cap_list_response<T>(mut items: Vec<T>) -> Vec<T> {
     items
 }
 
-fn page_list_response<T>(
-    mut items: Vec<T>,
-    offset: Option<usize>,
-    limit: Option<usize>,
-) -> Result<Vec<T>, ErrorObjectOwned> {
-    let (skip, take) = page_bounds(offset, limit)?;
-    Ok(items.drain(skip.min(items.len())..).take(take).collect())
-}
-
 /// One page of a marketplace table, as the chain actor reads it.
 fn market_page(
     offset: Option<usize>,
@@ -5362,7 +5353,11 @@ impl BudlumApiServer for RpcServer {
         role_id: u32,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         let role = crate::registry::RoleId::new(role_id);
-        let members = self.chain.get_registry_active_members(role).await;
+        // Anyone who bonds is a member: the count is all, the list one page.
+        let (count, members) = self
+            .chain
+            .get_registry_active_members(role, MAX_LIST_RESPONSE_ITEMS)
+            .await;
         let list: Vec<serde_json::Value> = members
             .iter()
             .map(|reg| {
@@ -5374,7 +5369,7 @@ impl BudlumApiServer for RpcServer {
             .collect();
         Ok(serde_json::json!({
             "roleId": role_id,
-            "count": list.len(),
+            "count": count,
             "members": list,
         }))
     }
@@ -5385,10 +5380,8 @@ impl BudlumApiServer for RpcServer {
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
         Ok(self
             .chain
-            .get_validator_profiles(Some(validator))
+            .get_validator_profile(validator)
             .await
-            .into_iter()
-            .next()
             .unwrap_or_else(|| {
                 serde_json::json!({
                     "address": Self::to_0x_hash(validator.to_hex()),
@@ -5414,9 +5407,10 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn validator_list(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let profiles = self.chain.get_validator_profiles(None).await;
-        let total = profiles.len();
-        let profiles = cap_list_response(profiles);
+        let (total, profiles) = self
+            .chain
+            .get_validator_profiles(MAX_LIST_RESPONSE_ITEMS)
+            .await;
         Ok(serde_json::json!({
             "total": total,
             "validators": profiles,
@@ -6891,8 +6885,8 @@ impl BudlumApiServer for RpcServer {
                 ));
             }
         };
-        let offers =
-            page_list_response(self.chain.bns_list_offers(parsed_kind).await, offset, limit)?;
+        let page = page_bounds(offset, limit)?;
+        let offers = self.chain.bns_list_offers(parsed_kind, page).await;
         serde_json::to_value(offers).map_err(|e| {
             ErrorObjectOwned::owned(-32603, format!("Serialization error: {e}"), None::<()>)
         })
@@ -7675,14 +7669,8 @@ impl BudlumApiServer for RpcServer {
         let addr = Address::from_hex(clean_addr).map_err(|e| {
             ErrorObjectOwned::owned(-32602, format!("Invalid address: {e}"), None::<()>)
         })?;
-        let mut nfts = self.chain.nft_get_by_owner(addr).await;
-        nfts.sort_by_key(|nft| {
-            (
-                std::cmp::Reverse(nft.minted_at_epoch),
-                std::cmp::Reverse(nft.id),
-            )
-        });
-        let page = page_list_response(nfts, offset, limit)?;
+        let page = page_bounds(offset, limit)?;
+        let page = self.chain.nft_get_by_owner(addr, page).await;
         let author_bud_name = self.chain.bns_reverse_resolve(addr).await;
         let bud_nft_ids: Vec<[u8; 32]> = page
             .iter()
@@ -8296,7 +8284,8 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let apps = page_list_response(self.chain.budlumxyz_get_apps().await, offset, limit)?;
+        let page = page_bounds(offset, limit)?;
+        let apps = self.chain.budlumxyz_get_apps(page).await;
         Ok(serde_json::json!(apps))
     }
 
@@ -8305,11 +8294,8 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let apps = page_list_response(
-            self.chain.budlumxyz_get_app_binding_apps().await,
-            offset,
-            limit,
-        )?;
+        let page = page_bounds(offset, limit)?;
+        let apps = self.chain.budlumxyz_get_app_binding_apps(page).await;
         Ok(serde_json::json!(apps))
     }
 
@@ -9096,7 +9082,10 @@ impl BudlumApiServer for RpcServer {
 
     async fn ai_get_active_verifiers(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
         let role = crate::registry::role::roles::AI_VERIFIER;
-        let members = self.chain.get_registry_active_members(role).await;
+        let (_, members) = self
+            .chain
+            .get_registry_active_members(role, MAX_LIST_RESPONSE_ITEMS)
+            .await;
         let list: Vec<serde_json::Value> = members
             .iter()
             .map(|reg| {
@@ -9578,10 +9567,12 @@ impl BudlumApiServer for RpcServer {
             }
         };
 
-        let payments = self.chain.get_ai_agent_payments(addr, dir).await;
         // Anyone may pay an agent, so the list is one page; the count is all.
-        let payment_count = payments.len();
-        let payments_json: Vec<serde_json::Value> = cap_list_response(payments)
+        let (payment_count, payments) = self
+            .chain
+            .get_ai_agent_payments(addr, dir, MAX_LIST_RESPONSE_ITEMS)
+            .await;
+        let payments_json: Vec<serde_json::Value> = payments
             .iter()
             .map(|p| {
                 serde_json::json!({
@@ -10173,10 +10164,8 @@ impl BudlumApiServer for RpcServer {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let mut all = self.chain.get_slashing_history().await;
-        let total = all.len();
-        all.reverse();
-        let history = page_list_response(all, offset, limit)?;
+        let page = page_bounds(offset, limit)?;
+        let (total, history) = self.chain.get_slashing_history(page).await;
         let entries: Vec<serde_json::Value> = history
             .into_iter()
             .map(|entry| {
@@ -10199,12 +10188,12 @@ impl BudlumApiServer for RpcServer {
     }
 
     async fn ai_stats(&self) -> Result<serde_json::Value, ErrorObjectOwned> {
-        let active_operators = self
+        let (active_operators, _) = self
             .chain
-            .get_registry_active_members(crate::registry::role::roles::AI_OPERATOR)
+            .get_registry_active_members(crate::registry::role::roles::AI_OPERATOR, 0)
             .await;
         let chain_id = self.chain.get_chain_id().await;
-        Ok(Self::ai_readiness_json(chain_id, active_operators.len()))
+        Ok(Self::ai_readiness_json(chain_id, active_operators))
     }
 
     // ---- Ethereum JSON-RPC compatibility gateway ----
@@ -11542,11 +11531,14 @@ mod tests {
     }
 
     #[test]
-    fn page_list_response_paginates_and_rejects_invalid_limits() {
-        let page = page_list_response(vec![10u32, 20, 30, 40], Some(1), Some(2)).unwrap();
-        assert_eq!(page, vec![20, 30]);
-        assert!(page_list_response(vec![1u8], None, Some(0)).is_err());
-        assert!(page_list_response(vec![1u8], None, Some(MAX_LIST_RESPONSE_ITEMS + 1)).is_err());
+    fn a_page_has_bounds_and_an_impossible_limit_is_refused() {
+        assert_eq!(page_bounds(Some(1), Some(2)).unwrap(), (1, 2));
+        assert_eq!(
+            page_bounds(None, None).unwrap(),
+            (0, MAX_LIST_RESPONSE_ITEMS)
+        );
+        assert!(page_bounds(None, Some(0)).is_err());
+        assert!(page_bounds(None, Some(MAX_LIST_RESPONSE_ITEMS + 1)).is_err());
     }
 
     #[test]

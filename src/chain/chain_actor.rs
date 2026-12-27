@@ -174,7 +174,8 @@ pub enum ChainCommand {
     ),
     GetRegistryActiveMembers(
         crate::registry::RoleId,
-        oneshot::Sender<Vec<crate::registry::Registration>>,
+        usize,
+        oneshot::Sender<(usize, Vec<crate::registry::Registration>)>,
     ),
     GetDelegations(
         crate::core::address::Address,
@@ -184,17 +185,23 @@ pub enum ChainCommand {
         crate::core::address::Address,
         oneshot::Sender<Vec<crate::registry::permissionless::DelegationUnbonding>>,
     ),
-    /// One validator's profile (`Some(address)`) or every validator's.
-    GetValidatorProfiles(
-        Option<crate::core::address::Address>,
-        oneshot::Sender<Vec<serde_json::Value>>,
+    /// One validator's profile.
+    GetValidatorProfile(
+        crate::core::address::Address,
+        oneshot::Sender<Option<serde_json::Value>>,
     ),
+    /// The number of validators and the profiles of the first so many.
+    GetValidatorProfiles(usize, oneshot::Sender<(usize, Vec<serde_json::Value>)>),
     /// One work-lane member's profile.
     GetWorkMemberProfile(
         crate::core::address::Address,
         oneshot::Sender<Option<serde_json::Value>>,
     ),
-    GetSlashingHistory(oneshot::Sender<Vec<crate::registry::permissionless::SlashingRecord>>),
+    /// The number of slashing records and one page of them, the newest first.
+    GetSlashingHistory(
+        Page,
+        oneshot::Sender<(usize, Vec<crate::registry::permissionless::SlashingRecord>)>,
+    ),
     DrainSlashingEvidence(oneshot::Sender<Vec<crate::consensus::pos::SlashingEvidence>>),
     CleanupMempool(oneshot::Sender<usize>),
     TryReorg(Vec<Block>, oneshot::Sender<Result<bool, String>>),
@@ -523,7 +530,9 @@ pub enum ChainCommand {
     GetAiAgentPayments {
         agent: crate::core::address::Address,
         direction: AiPaymentDirection,
-        response: oneshot::Sender<Vec<crate::ai::types::AiAgentPayment>>,
+        /// How many of them to copy; all of them are counted.
+        take: usize,
+        response: oneshot::Sender<(usize, Vec<crate::ai::types::AiAgentPayment>)>,
     },
     /// Get verifier whitelist.
     GetAiVerifierWhitelist(oneshot::Sender<Vec<crate::core::address::Address>>),
@@ -676,6 +685,7 @@ pub enum ChainCommand {
     },
     BnsListOffers {
         kind: Option<crate::bns::OfferKind>,
+        page: Page,
         response: oneshot::Sender<Vec<crate::bns::NameOffer>>,
     },
     NftGet {
@@ -684,6 +694,7 @@ pub enum ChainCommand {
     },
     NftGetByOwner {
         owner: Address,
+        page: Page,
         response: oneshot::Sender<Vec<crate::socialfi::types::Nft>>,
     },
     NftGetFeed {
@@ -726,10 +737,12 @@ pub enum ChainCommand {
         response: oneshot::Sender<Vec<crate::data_market::EncryptionPolicy>>,
     },
     HubGetApps {
+        page: Page,
         response: oneshot::Sender<Vec<crate::budlumxyz::types::AppRecord>>,
     },
     /// The `AppBinding` applications, listed beside the native apps.
     HubGetAppBindingApps {
+        page: Page,
         response: oneshot::Sender<Vec<crate::settlement::app_binding::AppBindingApp>>,
     },
 }
@@ -1294,14 +1307,16 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
+    /// The number of active members of `role`, and the first `take` of them.
     pub async fn get_registry_active_members(
         &self,
         role: crate::registry::RoleId,
-    ) -> Vec<crate::registry::Registration> {
+        take: usize,
+    ) -> (usize, Vec<crate::registry::Registration>) {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::GetRegistryActiveMembers(role, tx))
+            .send(ChainCommand::GetRegistryActiveMembers(role, take, tx))
             .await;
         rx.await.unwrap_or_default()
     }
@@ -1318,14 +1333,24 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
-    pub async fn get_validator_profiles(
+    pub async fn get_validator_profile(
         &self,
-        validator: Option<crate::core::address::Address>,
-    ) -> Vec<serde_json::Value> {
+        validator: crate::core::address::Address,
+    ) -> Option<serde_json::Value> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::GetValidatorProfiles(validator, tx))
+            .send(ChainCommand::GetValidatorProfile(validator, tx))
+            .await;
+        rx.await.ok().flatten()
+    }
+
+    /// The number of validators, and the profiles of the first `take`.
+    pub async fn get_validator_profiles(&self, take: usize) -> (usize, Vec<serde_json::Value>) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(ChainCommand::GetValidatorProfiles(take, tx))
             .await;
         rx.await.unwrap_or_default()
     }
@@ -1354,11 +1379,16 @@ impl ChainHandle {
         rx.await.unwrap_or_default()
     }
 
+    /// The number of slashing records, and one page of them, the newest first.
     pub async fn get_slashing_history(
         &self,
-    ) -> Vec<crate::registry::permissionless::SlashingRecord> {
+        page: Page,
+    ) -> (usize, Vec<crate::registry::permissionless::SlashingRecord>) {
         let (tx, rx) = oneshot::channel();
-        let _ = self.tx.send(ChainCommand::GetSlashingHistory(tx)).await;
+        let _ = self
+            .tx
+            .send(ChainCommand::GetSlashingHistory(page, tx))
+            .await;
         rx.await.unwrap_or_default()
     }
 
@@ -2557,24 +2587,26 @@ impl ChainHandle {
         rx.await.ok().flatten()
     }
 
-    /// Get payments for an agent.
+    /// The number of an agent's payments, and the first `take` of them.
     pub async fn get_ai_agent_payments(
         &self,
         agent: crate::core::address::Address,
         direction: AiPaymentDirection,
-    ) -> Vec<crate::ai::types::AiAgentPayment> {
+        take: usize,
+    ) -> (usize, Vec<crate::ai::types::AiAgentPayment>) {
         let (tx, rx) = oneshot::channel();
         if self
             .tx
             .send(ChainCommand::GetAiAgentPayments {
                 agent,
                 direction,
+                take,
                 response: tx,
             })
             .await
             .is_err()
         {
-            return Vec::new();
+            return (0, Vec::new());
         }
         rx.await.unwrap_or_default()
     }
@@ -2993,11 +3025,16 @@ impl ChainHandle {
     pub async fn bns_list_offers(
         &self,
         kind: Option<crate::bns::OfferKind>,
+        page: Page,
     ) -> Vec<crate::bns::NameOffer> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::BnsListOffers { kind, response: tx })
+            .send(ChainCommand::BnsListOffers {
+                kind,
+                page,
+                response: tx,
+            })
             .await;
         rx.await.unwrap_or_default()
     }
@@ -3011,12 +3048,18 @@ impl ChainHandle {
         rx.await.unwrap_or(None)
     }
 
-    pub async fn nft_get_by_owner(&self, owner: Address) -> Vec<crate::socialfi::types::Nft> {
+    /// One page of what `owner` holds, the newest first.
+    pub async fn nft_get_by_owner(
+        &self,
+        owner: Address,
+        page: Page,
+    ) -> Vec<crate::socialfi::types::Nft> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
             .send(ChainCommand::NftGetByOwner {
                 owner,
+                page,
                 response: tx,
             })
             .await;
@@ -3135,24 +3178,42 @@ impl ChainHandle {
 
     pub async fn budlumxyz_get_app_binding_apps(
         &self,
+        page: Page,
     ) -> Vec<crate::settlement::app_binding::AppBindingApp> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::HubGetAppBindingApps { response: tx })
+            .send(ChainCommand::HubGetAppBindingApps { page, response: tx })
             .await;
         rx.await.unwrap_or_default()
     }
 
-    pub async fn budlumxyz_get_apps(&self) -> Vec<crate::budlumxyz::types::AppRecord> {
+    pub async fn budlumxyz_get_apps(&self, page: Page) -> Vec<crate::budlumxyz::types::AppRecord> {
         let (tx, rx) = oneshot::channel();
         let _ = self
             .tx
-            .send(ChainCommand::HubGetApps { response: tx })
+            .send(ChainCommand::HubGetApps { page, response: tx })
             .await;
         rx.await.unwrap_or_default()
     }
 }
+/// Which rows of a list to copy: how many to skip, how many to take.
+pub type Page = (usize, usize);
+
+/// One page of `rows` in the order of `key`.
+///
+/// A list is read on the task that applies blocks, so it copies the rows it
+/// answers with and no others: whole tables were cloned for a page of five.
+fn page_by<'a, T: Clone + 'a, K: Ord>(
+    rows: impl Iterator<Item = &'a T>,
+    (skip, take): Page,
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut rows: Vec<&T> = rows.collect();
+    rows.sort_by_key(|row| key(row));
+    rows.into_iter().skip(skip).take(take).cloned().collect()
+}
+
 /// The proof-bearing trie, built at most once per chain height.
 ///
 /// Building it costs O(depth * accounts): measured at 5000 accounts, 222 ms.
@@ -3516,31 +3577,26 @@ impl ChainActor {
                     let _ =
                         res_tx.send(self.blockchain.state.registry.get(&account, role).cloned());
                 }
-                ChainCommand::GetRegistryActiveMembers(role, res_tx) => {
-                    let _ = res_tx.send(
-                        self.blockchain
-                            .state
-                            .registry
-                            .active_members(role)
-                            .into_iter()
-                            .cloned()
-                            .collect(),
-                    );
+                ChainCommand::GetRegistryActiveMembers(role, take, res_tx) => {
+                    let members = self.blockchain.state.registry.active_members(role);
+                    let first = members.iter().take(take).copied().cloned().collect();
+                    let _ = res_tx.send((members.len(), first));
                 }
                 ChainCommand::GetDelegations(validator, res_tx) => {
                     let _ = res_tx.send(self.blockchain.state.registry.delegations_for(&validator));
                 }
-                ChainCommand::GetValidatorProfiles(validator, res_tx) => {
+                ChainCommand::GetValidatorProfile(address, res_tx) => {
                     let state = &self.blockchain.state;
-                    let profiles = match validator {
-                        Some(address) => {
-                            crate::registry::validator_profile::validator_profile(state, &address)
-                                .into_iter()
-                                .collect()
-                        }
-                        None => crate::registry::validator_profile::validator_profiles(state),
-                    };
-                    let _ = res_tx.send(profiles);
+                    let _ = res_tx.send(crate::registry::validator_profile::validator_profile(
+                        state, &address,
+                    ));
+                }
+                ChainCommand::GetValidatorProfiles(take, res_tx) => {
+                    let state = &self.blockchain.state;
+                    let _ = res_tx.send((
+                        state.validators.len(),
+                        crate::registry::validator_profile::validator_profiles(state, take),
+                    ));
                 }
                 ChainCommand::GetWorkMemberProfile(member, res_tx) => {
                     let _ = res_tx.send(crate::registry::validator_profile::work_member_profile(
@@ -3556,8 +3612,10 @@ impl ChainActor {
                             .delegation_unbonding_for(&validator),
                     );
                 }
-                ChainCommand::GetSlashingHistory(res_tx) => {
-                    let _ = res_tx.send(self.blockchain.state.registry.slashing_history().to_vec());
+                ChainCommand::GetSlashingHistory((skip, take), res_tx) => {
+                    let history = self.blockchain.state.registry.slashing_history();
+                    let page = history.iter().rev().skip(skip).take(take).cloned();
+                    let _ = res_tx.send((history.len(), page.collect()));
                 }
                 ChainCommand::DrainSlashingEvidence(tx) => {
                     let _ = tx.send(self.blockchain.drain_local_slashing_evidence());
@@ -4250,6 +4308,7 @@ impl ChainActor {
                 ChainCommand::GetAiAgentPayments {
                     agent,
                     direction,
+                    take,
                     response: res_tx,
                 } => {
                     let payments = match direction {
@@ -4261,11 +4320,9 @@ impl ChainActor {
                         AiPaymentDirection::To => {
                             self.blockchain.state.ai_registry.payments_to_agent(&agent)
                         }
-                    }
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                    let _ = res_tx.send(payments);
+                    };
+                    let page = payments.iter().take(take).copied().cloned().collect();
+                    let _ = res_tx.send((payments.len(), page));
                 }
                 ChainCommand::GetAiVerifierWhitelist(res_tx) => {
                     let whitelist: Vec<_> = self
@@ -4629,7 +4686,11 @@ impl ChainActor {
                         .cloned();
                     let _ = response.send((offer, self.blockchain.state.epoch_index));
                 }
-                ChainCommand::BnsListOffers { kind, response } => {
+                ChainCommand::BnsListOffers {
+                    kind,
+                    page: (skip, take),
+                    response,
+                } => {
                     let epoch = self.blockchain.state.epoch_index;
                     let bns = &self.blockchain.state.bns_registry;
                     let offers = self
@@ -4646,26 +4707,25 @@ impl ChainActor {
                                 bns.is_live_owned_by(&o.name, &o.seller, epoch)
                             }
                         })
+                        .skip(skip)
+                        .take(take)
+                        .cloned()
                         .collect();
                     let _ = response.send(offers);
                 }
                 ChainCommand::NftGet { id, response } => {
                     let _ = response.send(self.blockchain.state.nft_registry.get_nft(id).cloned());
                 }
-                ChainCommand::NftGetByOwner { owner, response } => {
-                    let nft_ids = self
-                        .blockchain
-                        .state
-                        .nft_registry
-                        .ownership
-                        .get(&owner)
-                        .cloned()
-                        .unwrap_or_default();
-                    let nfts: Vec<_> = nft_ids
-                        .iter()
-                        .filter_map(|id| self.blockchain.state.nft_registry.get_nft(*id))
-                        .cloned()
-                        .collect();
+                ChainCommand::NftGetByOwner {
+                    owner,
+                    page,
+                    response,
+                } => {
+                    let registry = &self.blockchain.state.nft_registry;
+                    let held = registry.ownership.get(&owner).into_iter().flatten();
+                    let nfts = page_by(held.filter_map(|id| registry.get_nft(*id)), page, |nft| {
+                        std::cmp::Reverse((nft.minted_at_epoch, nft.id))
+                    });
                     let _ = response.send(nfts);
                 }
                 ChainCommand::NftGetFeed { limit, response } => {
@@ -4738,35 +4798,20 @@ impl ChainActor {
                         |r, who| r.seller == *who || r.buyer == *who || r.grantee == *who,
                     ));
                 }
-                ChainCommand::HubGetAppBindingApps { response } => {
-                    let mut apps: Vec<_> = self
-                        .blockchain
-                        .state
-                        .settlement
-                        .app_binding
-                        .apps
-                        .values()
-                        .cloned()
-                        .collect();
-                    apps.sort_by_key(|app| {
+                ChainCommand::HubGetAppBindingApps { page, response } => {
+                    let apps = self.blockchain.state.settlement.app_binding.apps.values();
+                    let _ = response.send(page_by(apps, page, |app| {
                         (
                             std::cmp::Reverse(app.registered_at_block),
                             app.app_binding_id,
                         )
-                    });
-                    let _ = response.send(apps);
+                    }));
                 }
-                ChainCommand::HubGetApps { response } => {
-                    let mut apps: Vec<_> = self
-                        .blockchain
-                        .state
-                        .budlumxyz
-                        .apps
-                        .values()
-                        .cloned()
-                        .collect();
-                    apps.sort_by_key(|app| (std::cmp::Reverse(app.registered_at_epoch), app.id));
-                    let _ = response.send(apps);
+                ChainCommand::HubGetApps { page, response } => {
+                    let apps = self.blockchain.state.budlumxyz.apps.values();
+                    let _ = response.send(page_by(apps, page, |app| {
+                        (std::cmp::Reverse(app.registered_at_epoch), app.id)
+                    }));
                 }
             }
         }
@@ -5054,5 +5099,27 @@ mod proof_cache_tests {
             storage.list_bud_symbol_objects().expect("list"),
             vec![object]
         );
+    }
+
+    /// A page of three out of ten thousand copied all ten thousand rows on the
+    /// task that applies blocks, and anyone may ask for it.
+    #[test]
+    fn a_page_copies_its_own_rows_and_keeps_the_order() {
+        thread_local!(static COPIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        #[derive(Debug, PartialEq)]
+        struct Row(u32);
+        impl Clone for Row {
+            fn clone(&self) -> Self {
+                COPIES.with(|copies| copies.set(copies.get() + 1));
+                Self(self.0)
+            }
+        }
+        let rows: Vec<Row> = (0..10_000).map(|n| Row(n * 7_919 % 10_000)).collect();
+        let newest = |row: &Row| std::cmp::Reverse(row.0);
+        let page = page_by(rows.iter(), (2, 3), newest);
+        assert_eq!(page, [Row(9_997), Row(9_996), Row(9_995)]);
+        assert_eq!(COPIES.with(std::cell::Cell::get), 3);
+        assert_eq!(page_by(rows.iter(), (9_999, 5), newest), [Row(0)]);
+        assert!(page_by(rows.iter(), (usize::MAX, usize::MAX), newest).is_empty());
     }
 }

@@ -1423,7 +1423,7 @@ impl MarketplaceRegistry {
         &self,
         current_epoch: u64,
         kind: Option<OfferKind>,
-    ) -> Vec<NameOffer> {
+    ) -> Vec<&NameOffer> {
         self.name_offers
             .values()
             .filter(|o| {
@@ -1431,7 +1431,6 @@ impl MarketplaceRegistry {
                     && current_epoch < o.expires_at_epoch
                     && kind.is_none_or(|wanted| o.kind == wanted)
             })
-            .cloned()
             .collect()
     }
 }

@@ -1913,6 +1913,11 @@ impl PermissionlessRegistry {
         self.delegation_unbonding.len()
     }
 
+    /// Every delegation on its way out, whoever it left.
+    pub(crate) fn delegation_exits(&self) -> &[DelegationUnbonding] {
+        &self.delegation_unbonding
+    }
+
     pub fn delegation_unbonding_for(&self, validator: &Address) -> Vec<DelegationUnbonding> {
         self.delegation_unbonding
             .iter()
