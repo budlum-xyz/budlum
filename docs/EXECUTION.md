@@ -171,6 +171,11 @@ STARK proving on every call.
  EVM precompile `0x000000000000000000000000000000000000B001` (`contracts/uel/BudlumUniversal.sol`)
  emitting `UniversalCallExecuted(uint8,bytes,bool)`, WASM `BudlumMsg::UniversalCall`,
  and BudZero syscall `0x40` (`UNIVERSAL_CALL`).
+- A contract of the EVM worker can pay into another environment what it held when the
+ transaction began and what the transaction itself brought it. BUD another contract paid it
+ within the same transaction can leave from the next one on: until then `0x...B001` reverts
+ and the money stays where it is
+ (`money_in_random_call_trees_is_where_the_book_has_it`).
 - Universal Asset Registry (`src/execution/coordinator/assets/`): `uel/assets`
  namespace, `RegisterAsset`, `CreatePointer`, and stateless CW20/ERC-20 & CW721/ERC-721
  pointers whose balances and allowances live exclusively in the home environment.
