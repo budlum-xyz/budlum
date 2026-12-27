@@ -166,7 +166,7 @@ pub(crate) fn compute_ics23_leaf_hash(leaf_prefix: &[u8], key: &[u8], value: &[u
     Sha256::digest(&preimage).into()
 }
 
-/// Maximum ICS-23 inner or leaf prefix/suffix length in bytes.
+/// Maximum ICS-23 inner prefix or suffix length in bytes.
 pub(crate) const MAX_ICS23_PREFIX_BYTES: usize = 128;
 /// Maximum ICS-23 proven key length in bytes.
 pub(crate) const MAX_ICS23_KEY_BYTES: usize = 512;
@@ -238,11 +238,37 @@ pub(crate) fn move_entries_hash(entries: &[MoveStateProofEntry]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// Whether `prefix` is what a Cosmos tree hashes before the key length of a
+/// leaf: `0x00` in a `Tendermint` tree; in an IAVL tree the varints of height
+/// 0, size 1 and the version, and nothing after them.
+///
+/// The bytes of a leaf name no field borders. With free bytes here, whoever may
+/// write one key of the chain ends it with the length and name of a key that is
+/// not theirs, hands the front of it over as the prefix, and has the value they
+/// wrote proven under the other name.
+fn is_ics23_leaf_prefix(prefix: &[u8]) -> bool {
+    /// The bytes of the longest 64-bit varint.
+    const MAX_VARINT_BYTES: usize = 10;
+    match prefix {
+        [0x00] => true,
+        [0x00, 0x02, version @ ..] => {
+            version.len() <= MAX_VARINT_BYTES
+                && version.split_last().is_some_and(|(last, rest)| {
+                    *last < 0x80
+                        && (*last != 0 || rest.is_empty())
+                        && rest.iter().all(|byte| *byte >= 0x80)
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Verifies an [`Ics23ExistenceProof`] against `expected_root` and returns the node count.
 ///
-/// Enforces IAVL/ICS-23 leaf vs. inner domain separation (`leaf_prefix[0] == 0x00`,
-/// non-empty `inner.prefix` with `inner.prefix[0] != 0x00`) and strict length
-/// bounds on every proof field to prevent inner-node-as-leaf forgery and
+/// Enforces IAVL/ICS-23 leaf vs. inner domain separation (a leaf opens with
+/// `0x00` and exactly as its tree writes it, a non-empty `inner.prefix` with
+/// anything else) and strict length bounds on every proof field to prevent
+/// inner-node-as-leaf forgery, a proof of a key hidden in another key, and
 /// memory-exhaustion attacks.
 ///
 /// # Errors
@@ -257,12 +283,9 @@ pub fn verify_ics23_existence(
             "ICS-23 proof depth exceeds bound",
         )));
     }
-    if proof.leaf_prefix.is_empty()
-        || proof.leaf_prefix[0] != 0x00
-        || proof.leaf_prefix.len() > MAX_ICS23_PREFIX_BYTES
-    {
+    if !is_ics23_leaf_prefix(&proof.leaf_prefix) {
         return Err(ImportError::StateError(String::from(
-            "ICS-23 leaf_prefix must start with 0x00 and fit within bound",
+            "ICS-23 leaf_prefix is not the opening of a leaf",
         )));
     }
     if proof.key.len() > MAX_ICS23_KEY_BYTES || proof.value.len() > MAX_ICS23_VALUE_BYTES {

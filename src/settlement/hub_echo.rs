@@ -996,6 +996,61 @@ mod tests {
         assert!(open_echo(opening, &bitcoin, &built.commitment, 10, &attests).is_err());
     }
 
+    /// Anyone may write some key of a Cosmos chain. A key that ends with the
+    /// length and the name of the echo key is still another key.
+    #[test]
+    fn a_key_that_ends_with_the_echo_key_is_not_the_echo() {
+        use crate::execution::coordinator::migration::non_evm::{
+            compute_ics23_leaf_hash, verify_ics23_existence, Ics23ExistenceProof,
+        };
+        let (version, digest) = ([0x00u8, 0x02, 0xf4, 0x03], [0x66u8; 32]);
+        let echo_key = ics23_echo_key(10);
+        let mut written = b"\x03someones-contract:".to_vec();
+        written.push(u8::try_from(echo_key.len()).unwrap());
+        written.extend_from_slice(&echo_key);
+        // The whole tree is the one leaf its writer made.
+        let root = compute_ics23_leaf_hash(&version, &written, &digest);
+        let honest = Ics23ExistenceProof {
+            key: written.clone(),
+            value: digest.to_vec(),
+            leaf_prefix: version.to_vec(),
+            path: Vec::new(),
+        };
+        assert_eq!(verify_ics23_existence(&honest, &root).unwrap(), 1);
+
+        let front = written.len() - echo_key.len() - 1;
+        let mut hidden = version.to_vec();
+        hidden.push(u8::try_from(written.len()).unwrap());
+        hidden.extend_from_slice(&written[..front]);
+        let forged = Ics23ExistenceProof {
+            key: echo_key,
+            leaf_prefix: hidden,
+            ..honest
+        };
+        // The very bytes of the honest leaf, cut at another place.
+        assert_eq!(
+            compute_ics23_leaf_hash(&forged.leaf_prefix, &forged.key, &forged.value),
+            root
+        );
+        assert!(verify_ics23_existence(&forged, &root).is_err());
+
+        let (_, domain) = hub();
+        let mut commitment = external_echoes(&domain, echo()).remove(2).commitment;
+        commitment.state_root = root;
+        let attests = CommitmentAttestation {
+            state_root: true,
+            ..CommitmentAttestation::for_domain(&domain)
+        };
+        assert!(open_echo(
+            &EchoOpening::Ics23(forged),
+            &domain,
+            &commitment,
+            10,
+            &attests
+        )
+        .is_err());
+    }
+
     #[test]
     fn only_op_return_pushes_are_read_from_a_stripped_transaction() {
         let (opening, _) = bitcoin_fixture([4; 32]);
