@@ -1,11 +1,13 @@
 //! Atomic bundles: steps on several domains that all happen or none does.
 //!
-//! A bundle names its steps (a domain and the digest of the action it takes
-//! there) and a hub deadline. It runs in three phases, and no actor carries
+//! A bundle names its steps (a domain, who locks there and the digest of the
+//! action it takes there) and a hub deadline. It runs in three phases, and no actor carries
 //! anything between them:
 //!
-//! 1. **Prepare.** Each step locks on its own domain and emits an event whose
-//!    payload is the step's lock digest ([`step_lock_digest`]). Once the
+//! 1. **Prepare.** Each step locks on its own domain, and the locker the
+//!    bundle names there emits an event whose payload is the step's lock
+//!    digest ([`step_lock_digest`]). The same event from anyone else locks
+//!    nothing and prepares nothing. Once the
 //!    event is a live `Event` fact on the hub (carried by the domain's block
 //!    producer, by the user, or pulled), `BundleTx::Prepare` records it
 //!    against the step, before the deadline.
@@ -49,11 +51,14 @@ const MAX_OPEN_PER_OPENER: usize = 64;
 /// A bundle's 32-byte id.
 pub type BundleId = [u8; 32];
 
-/// One step: the domain it runs on and the digest of its action.
+/// One step: the domain it runs on, who locks it there and the digest of its
+/// action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleStep {
     /// The domain.
     pub domain: DomainId,
+    /// Who emits the lock event there: the contract that holds the lock.
+    pub locker: Address,
     /// The digest of the action the step takes there.
     pub action_digest: [u8; 32],
 }
@@ -71,13 +76,14 @@ impl BundleSpec {
     /// The bundle's id under `opener`.
     #[must_use]
     pub fn id(&self, opener: &Address) -> BundleId {
-        let mut steps: Vec<u8> = Vec::with_capacity(self.steps.len() * 36);
+        let mut steps: Vec<u8> = Vec::with_capacity(self.steps.len() * 68);
         for step in &self.steps {
             steps.extend_from_slice(&step.domain.to_le_bytes());
+            steps.extend_from_slice(step.locker.as_bytes());
             steps.extend_from_slice(&step.action_digest);
         }
         hash_fields_bytes(&[
-            b"BDLM_BUNDLE_ID_V1",
+            b"BDLM_BUNDLE_ID_V2",
             opener.as_bytes(),
             &self.deadline.to_le_bytes(),
             &steps,
@@ -89,10 +95,11 @@ impl BundleSpec {
 #[must_use]
 pub fn step_lock_digest(bundle: &BundleId, index: u32, step: &BundleStep) -> [u8; 32] {
     hash_fields_bytes(&[
-        b"BDLM_BUNDLE_STEP_LOCK_V1",
+        b"BDLM_BUNDLE_STEP_LOCK_V2",
         bundle,
         &index.to_le_bytes(),
         &step.domain.to_le_bytes(),
+        step.locker.as_bytes(),
         &step.action_digest,
     ])
 }
@@ -270,6 +277,9 @@ pub fn execute_bundle_tx(
                 if state.settlement.domains.get(step.domain).is_none() {
                     return Err(refused(format!("unknown domain {}", step.domain)));
                 }
+                if step.locker == Address::zero() {
+                    return Err(refused("a step names who locks it"));
+                }
             }
             let open = state
                 .settlement
@@ -335,6 +345,7 @@ pub fn execute_bundle_tx(
                 || record.domain != spec_step.domain
                 || event.domain_id != spec_step.domain
                 || event.leaf_hash() != record.value_hash
+                || event.emitter != spec_step.locker
                 || event.payload_hash != step_lock_digest(bundle, *step, &spec_step)
             {
                 return Err(refused(
@@ -416,6 +427,7 @@ pub fn bundle_json(state: &AccountState, id: &BundleId) -> serde_json::Value {
             let prepared = b.prepared.get(&index);
             serde_json::json!({
                 "domain": step.domain,
+                "locker": hex32(&step.locker.0),
                 "actionDigest": hex32(&step.action_digest),
                 "lockDigest": hex32(&step_lock_digest(id, index, step)),
                 "preparedFact": prepared.map(|(fact, _)| hex32(fact)),
@@ -452,10 +464,12 @@ mod tests {
             steps: vec![
                 BundleStep {
                     domain: 1,
+                    locker: Address::from([0xE0; 32]),
                     action_digest: [1; 32],
                 },
                 BundleStep {
                     domain: 2,
+                    locker: Address::from([0xE0; 32]),
                     action_digest: [2; 32],
                 },
             ],

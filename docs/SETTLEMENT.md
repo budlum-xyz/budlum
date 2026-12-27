@@ -146,9 +146,9 @@ flag and the archive.
   that rests on one is refused). The facts are held, not used up: when the
   dual-lane vote thaws the domain they are usable again until their time
   runs out.
-- **Waiting for finality.** Once both lanes run, a single-use fact (an
-  inbox slot that settles a message, a payment that closes a swap) is
-  consumed only after the hub checkpoint that recorded it is LDF-final; a
+- **Waiting for finality.** Once both lanes run, a fact that moves value
+  (an inbox slot that settles a message, a payment that closes a swap) is
+  used only after the hub checkpoint that recorded it is LDF-final; a
   `Deletion` fact reports `sharesReleasable` once its checkpoint is final;
   `bud_appBindingPaymentProof` answers only from an LDF-final checkpoint,
   and for 100 000 BUD or more from one with a `DualFamily` grade; a
@@ -201,12 +201,14 @@ mirror notice reports the same.
 ## Atomic bundles
 
 A bundle (`settlement::bundle`) is a set of steps on several domains that
-all happen or none does. It names its steps (a domain and the digest of
-the action there) and a hub deadline, and runs in three phases:
+all happen or none does. It names its steps (a domain, the contract that
+locks there and the digest of the action) and a hub deadline, and runs in
+three phases:
 
-1. **Prepare.** Each step locks on its own domain and emits an event whose
-   payload is the step's lock digest. Once that event is a live `Event`
-   fact, `BundleTx::Prepare` records it against the step, before the
+1. **Prepare.** Each step locks on its own domain, and the contract the
+   bundle names there emits an event whose payload is the step's lock
+   digest. The same event from any other address prepares nothing. Once that
+   event is a live `Event` fact, `BundleTx::Prepare` records it against the step, before the
    deadline.
 2. **Decide.** Anyone may ask. With every step prepared and an LDF
    certificate on the checkpoint that holds the last preparation, the hub

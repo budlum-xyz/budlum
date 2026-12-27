@@ -12,11 +12,16 @@
 //!   the counterparty; the secret then stands in the hub transaction for
 //!   the opener to use on the other chain.
 //! * **fact close.** The opener names the payment it wants on the other
-//!   chain: its domain and the value hash of the fact that records it (an
-//!   event or a storage slot of that domain, proven once into the Fact
-//!   Ledger by anyone). Once that fact is live the swap pays the
-//!   counterparty; nobody signs for it and nobody can stop it. The fact is
-//!   used up, so one payment closes one swap.
+//!   chain: its domain, who there emits the event that records it, and what
+//!   that event says. Anyone proves the event once into the Fact Ledger;
+//!   once that fact is live the swap pays the counterparty, nobody signs for
+//!   it and nobody can stop it. An event of another emitter is no payment,
+//!   and neither is one the hub knew before the swap opened. An opener
+//!   holds one open swap for one payment, so one payment closes one of its
+//!   swaps; the fact itself is not used up, or a stranger's swap naming the
+//!   same payment would take it from this one. A storage slot is not a
+//!   payment: it keeps its value, so one payment could be shown again at
+//!   every later height.
 //!
 //! A swap can carry both conditions; the first one met closes it. A swap
 //! still open at its timeout returns to the opener on request. Nothing in
@@ -31,6 +36,7 @@ use sha2::{Digest, Sha256};
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
+use crate::cross_domain::DomainEvent;
 use crate::domain::types::DomainId;
 use crate::settlement::domains::{SettlementTxContext, SettlementTxError};
 use crate::settlement::registries::{FactId, FactKind};
@@ -60,14 +66,17 @@ pub fn swap_id(opener: &Address, salt: &[u8; 32]) -> SwapId {
 
 /// This type is exposed for readers of the `payment` field(s) that carry it.
 ///
-/// The payment the opener wants on the other chain: a fact of `domain`
-/// whose value hash is `value_hash`.
+/// The payment the opener wants on the other chain: an event of `domain`.
+/// Its height and place in the block are not known before it happens, so the
+/// swap names what is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CounterPayment {
     /// The domain the payment happens in.
     pub domain: DomainId,
-    /// The value hash its fact carries.
-    pub value_hash: [u8; 32],
+    /// Who emits the event: the contract that takes the payment.
+    pub emitter: Address,
+    /// What the event says.
+    pub payload_hash: [u8; 32],
 }
 
 /// One open swap.
@@ -81,8 +90,11 @@ pub struct Swap {
     pub amount: u64,
     /// `SHA-256(secret)`, if the swap closes by its secret.
     pub hash_lock: Option<[u8; 32]>,
-    /// The payment fact, if the swap closes by the other chain's payment.
+    /// The payment, if the swap closes by the other chain's payment.
     pub payment: Option<CounterPayment>,
+    /// The other chain's height the hub had when the swap opened: a payment
+    /// happens above it. Zero without a payment.
+    pub paid_above: u64,
     /// The hub height from which the opener may take the BUD back.
     pub timeout_height: u64,
     /// The hub height it was opened at.
@@ -98,22 +110,28 @@ impl Swap {
             }
             tagged
         });
-        let payment = self.payment.map_or([0u8; 37], |p| {
-            let mut tagged = [1u8; 37];
-            let bytes = p.domain.to_le_bytes().into_iter().chain(p.value_hash);
+        let payment = self.payment.map_or([0u8; 69], |p| {
+            let mut tagged = [1u8; 69];
+            let bytes = p
+                .domain
+                .to_le_bytes()
+                .into_iter()
+                .chain(*p.emitter.as_bytes())
+                .chain(p.payload_hash);
             for (slot, byte) in tagged.iter_mut().skip(1).zip(bytes) {
                 *slot = byte;
             }
             tagged
         });
         hash_fields_bytes(&[
-            b"BDLM_SWAP_ROW_V1",
+            b"BDLM_SWAP_ROW_V2",
             id,
             self.opener.as_bytes(),
             self.counterparty.as_bytes(),
             &self.amount.to_le_bytes(),
             &lock,
             &payment,
+            &self.paid_above.to_le_bytes(),
             &self.timeout_height.to_le_bytes(),
             &self.opened_at.to_le_bytes(),
         ])
@@ -160,6 +178,13 @@ impl SwapBook {
         hash_fields_bytes(&fields)
     }
 
+    /// Whether `opener` holds an open swap for `payment`.
+    fn waits_for(&self, opener: &Address, payment: &CounterPayment) -> bool {
+        self.open
+            .values()
+            .any(|s| s.opener == *opener && s.payment == Some(*payment))
+    }
+
     fn open_count(&self, opener: &Address) -> usize {
         self.open.values().filter(|s| s.opener == *opener).count()
     }
@@ -192,12 +217,14 @@ pub enum SwapTx {
         secret: Vec<u8>,
     },
     /// Close a swap with the live fact of the other chain's payment. Anyone
-    /// may send it; the counterparty is paid and the fact is used up.
+    /// may send it; the counterparty is paid.
     ClaimByFact {
         /// The swap.
         id: SwapId,
         /// The payment's fact.
         fact: FactId,
+        /// The payment event (its leaf hash is the fact's value).
+        event: Box<DomainEvent>,
     },
     /// Return a swap still open at its timeout to its opener. Anyone may
     /// send it.
@@ -245,9 +272,10 @@ pub fn execute_swap_tx(
             if hash_lock.is_some_and(|h| h == [0u8; 32]) {
                 return Err(refused("a zero hash lock locks nothing"));
             }
+            let mut paid_above = 0;
             if let Some(p) = payment {
-                if p.value_hash == [0u8; 32] {
-                    return Err(refused("a payment fact names a nonzero value hash"));
+                if p.payload_hash == [0u8; 32] || p.emitter == Address::zero() {
+                    return Err(refused("a payment names its emitter and what it says"));
                 }
                 let domain = state
                     .settlement
@@ -260,6 +288,10 @@ pub fn execute_swap_tx(
                         p.domain
                     )));
                 }
+                if state.settlement.swaps.waits_for(&ctx.sender, p) {
+                    return Err(refused("another open swap waits for this payment"));
+                }
+                paid_above = domain.last_committed_height;
             }
             let earliest = height.saturating_add(MIN_SWAP_WINDOW_BLOCKS);
             let latest = height.saturating_add(MAX_SWAP_WINDOW_BLOCKS);
@@ -298,6 +330,7 @@ pub fn execute_swap_tx(
                     amount: *amount,
                     hash_lock: *hash_lock,
                     payment: *payment,
+                    paid_above,
                     timeout_height: *timeout_height,
                     opened_at: height,
                 },
@@ -324,7 +357,7 @@ pub fn execute_swap_tx(
             }
             pay_out(state, id, swap.counterparty, swap.amount)
         }
-        SwapTx::ClaimByFact { id, fact } => {
+        SwapTx::ClaimByFact { id, fact, event } => {
             let swap = open_swap(state, id)?;
             let payment = swap
                 .payment
@@ -336,26 +369,22 @@ pub fn execute_swap_tx(
                 .settlement
                 .usable_fact(fact, height)
                 .map_err(|e| refused(e.to_string()))?;
-            if record.fact.domain != payment.domain || record.fact.value_hash != payment.value_hash
+            if record.fact.kind != FactKind::Event
+                || record.fact.domain != payment.domain
+                || event.leaf_hash() != record.fact.value_hash
+                || event.emitter != payment.emitter
+                || event.payload_hash != payment.payload_hash
             {
                 return Err(refused("the fact records another payment"));
             }
-            if !matches!(
-                record.fact.kind,
-                FactKind::Transaction | FactKind::Event | FactKind::StorageSlot
-            ) {
+            if record.fact.height <= swap.paid_above {
                 return Err(refused(format!(
-                    "a {:?} fact does not record a payment",
-                    record.fact.kind
+                    "the payment happened at height {} of its chain; the swap opened above {}",
+                    record.fact.height, swap.paid_above
                 )));
             }
             crate::settlement::hub_gate::admit_fact_consumption(state, record)
                 .map_err(|e| refused(format!("the payment fact waits for hub finality: {e}")))?;
-            // One payment closes one swap.
-            state
-                .settlement
-                .consume_fact(fact, height)
-                .map_err(|e| refused(e.to_string()))?;
             pay_out(state, id, swap.counterparty, swap.amount)
         }
         SwapTx::Refund { id } => {
@@ -408,7 +437,9 @@ pub fn swap_json(state: &AccountState, id: &SwapId) -> serde_json::Value {
             "payment": swap.payment.map(|p| serde_json::json!({
                 "domain": p.domain,
                 "caip2": state.settlement.domains.caip2_for_domain(p.domain),
-                "valueHash": hex32(&p.value_hash),
+                "emitter": hex32(&p.emitter.0),
+                "payloadHash": hex32(&p.payload_hash),
+                "above": swap.paid_above,
             })),
             "timeoutHeight": swap.timeout_height,
             "openedAt": swap.opened_at,
@@ -420,6 +451,7 @@ pub fn swap_json(state: &AccountState, id: &SwapId) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cross_domain::DomainEventKind;
     use crate::settlement::registries::Fact;
 
     const DEV: u64 = 45_262;
@@ -499,80 +531,169 @@ mod tests {
         assert_eq!(state.total_bud_committed(), before);
     }
 
-    #[test]
-    fn the_other_chains_payment_closes_the_swap_by_itself_once() {
-        let alice = Address::from([1u8; 32]);
-        let bob = Address::from([2u8; 32]);
-        let mut state = funded(alice, 100);
+    const BITCOIN: DomainId = 3;
+    /// The other chain's height when the swaps of these tests open.
+    const OTHER_TIP: u64 = 812_000;
+
+    fn with_bitcoin(state: &mut AccountState) {
         let domain = crate::domain::plugin::default_domain(
-            3,
+            BITCOIN,
             crate::domain::types::ConsensusKind::PoW,
             DEV,
             crate::domain::types::BITCOIN_SPV_ADAPTER,
             6,
         );
-        crate::settlement::domains::register_domain(&mut state, domain).unwrap();
+        crate::settlement::domains::register_domain(state, domain).unwrap();
+        state
+            .settlement
+            .domains
+            .get_mut(BITCOIN)
+            .unwrap()
+            .last_committed_height = OTHER_TIP;
+    }
+
+    /// An event of the other chain, recorded in the ledger as it stands.
+    fn paid(state: &mut AccountState, height: u64, emitter: u8, says: u8) -> (FactId, DomainEvent) {
+        let event = DomainEvent {
+            domain_id: BITCOIN,
+            domain_height: height,
+            event_index: 0,
+            kind: DomainEventKind::Custom(b"paid".to_vec()),
+            emitter: Address::from([emitter; 32]),
+            message: None,
+            payload_hash: [says; 32],
+        };
         let fact = Fact {
-            domain: 3,
-            height: 812_000,
+            domain: BITCOIN,
+            height,
             kind: FactKind::Event,
-            subject: [4u8; 32],
-            value_hash: [5u8; 32],
+            subject: crate::settlement::binding_proof::event_subject(0),
+            value_hash: event.leaf_hash(),
             finality_ref: [6u8; 32],
             guarantee: crate::consensus::universal_finality::FinalityGuarantee::settlement_hub(),
         };
-        let fact_id = fact.id();
+        let id = fact.id();
         state
             .settlement
             .facts
             .record(fact, Address::from([3u8; 32]), 100, None)
             .unwrap();
+        (id, event)
+    }
+
+    fn claim(
+        state: &mut AccountState,
+        id: SwapId,
+        (fact, event): (FactId, DomainEvent),
+    ) -> Result<(), SettlementTxError> {
+        let stranger = Address::from([8u8; 32]);
+        execute_swap_tx(
+            state,
+            &ctx(stranger),
+            &SwapTx::ClaimByFact {
+                id,
+                fact,
+                event: Box::new(event),
+            },
+        )
+    }
+
+    #[test]
+    fn the_other_chains_payment_closes_the_swap_by_itself_once() {
+        let alice = Address::from([1u8; 32]);
+        let bob = Address::from([2u8; 32]);
+        let mut state = funded(alice, 100);
+        with_bitcoin(&mut state);
         let payment = CounterPayment {
-            domain: 3,
-            value_hash: [5u8; 32],
+            domain: BITCOIN,
+            emitter: Address::from([4u8; 32]),
+            payload_hash: [5u8; 32],
         };
         let id = open(&mut state, alice, bob, None, Some(payment)).unwrap();
-        // A fact of another value does not close it.
-        let other = CounterPayment {
-            domain: 3,
-            value_hash: [6u8; 32],
-        };
-        let other_id = {
-            let salt = [10u8; 32];
+        // Somebody else saying the same, the right one saying another thing
+        // and a payment from before the swap close nothing.
+        for (height, emitter, says) in [
+            (OTHER_TIP + 1, 9, 5),
+            (OTHER_TIP + 2, 4, 6),
+            (OTHER_TIP, 4, 5),
+        ] {
+            let shown = paid(&mut state, height, emitter, says);
+            assert!(claim(&mut state, id, shown).is_err());
+        }
+        // The event has to be the one the fact records.
+        let (fact, event) = paid(&mut state, OTHER_TIP + 3, 4, 5);
+        let mut moved = event.clone();
+        moved.event_index = 1;
+        assert!(claim(&mut state, id, (fact, moved)).is_err());
+        assert_eq!(state.get_balance(&bob), 0);
+
+        // One opener waits for one payment once.
+        let twice = |state: &mut AccountState| {
             execute_swap_tx(
-                &mut state,
+                state,
                 &ctx(alice),
                 &SwapTx::Open {
-                    salt,
+                    salt: [10u8; 32],
                     counterparty: bob,
                     amount: 10,
                     hash_lock: None,
-                    payment: Some(other),
+                    payment: Some(payment),
                     timeout_height: 200,
                 },
             )
-            .unwrap();
-            swap_id(&alice, &salt)
         };
-        assert!(execute_swap_tx(
-            &mut state,
-            &ctx(bob),
-            &SwapTx::ClaimByFact {
-                id: other_id,
-                fact: fact_id,
-            },
-        )
-        .is_err());
-        // A stranger closes the right one; the counterparty is paid.
-        let stranger = Address::from([8u8; 32]);
-        execute_swap_tx(
-            &mut state,
-            &ctx(stranger),
-            &SwapTx::ClaimByFact { id, fact: fact_id },
-        )
-        .unwrap();
-        assert_eq!(state.get_balance(&bob), 40);
-        assert!(state.settlement.facts.get(&fact_id).unwrap().consumed);
+        assert!(twice(&mut state).is_err());
+
+        // A third person's swap for the same payment takes nothing from
+        // this one, whichever closes first.
+        let mallory = Address::from([7u8; 32]);
+        state.try_add_balance(&mallory, 40).unwrap();
+        let hers = open(&mut state, mallory, bob, None, Some(payment)).unwrap();
+        claim(&mut state, hers, (fact, event.clone())).unwrap();
+        claim(&mut state, id, (fact, event.clone())).unwrap();
+        assert_eq!(state.get_balance(&bob), 80);
+
+        // The payment is old for every swap opened once the hub knew it,
+        // and stays so when its fact expires and is proven again.
+        state
+            .settlement
+            .domains
+            .get_mut(BITCOIN)
+            .unwrap()
+            .last_committed_height = OTHER_TIP + 3;
+        twice(&mut state).unwrap();
+        let again = swap_id(&alice, &[10u8; 32]);
+        assert!(claim(&mut state, again, (fact, event)).is_err());
+        assert_eq!(state.get_balance(&bob), 80);
+    }
+
+    #[test]
+    fn a_slot_that_holds_the_payments_bytes_is_no_payment() {
+        let alice = Address::from([1u8; 32]);
+        let bob = Address::from([2u8; 32]);
+        let mut state = funded(alice, 100);
+        with_bitcoin(&mut state);
+        let payment = CounterPayment {
+            domain: BITCOIN,
+            emitter: Address::from([4u8; 32]),
+            payload_hash: [5u8; 32],
+        };
+        let id = open(&mut state, alice, bob, None, Some(payment)).unwrap();
+        let (_, event) = paid(&mut state, OTHER_TIP + 1, 4, 5);
+        // The counterparty writes the same value into a slot of its own.
+        let slot = Fact {
+            domain: BITCOIN,
+            height: OTHER_TIP + 1,
+            kind: FactKind::StorageSlot,
+            subject: [7u8; 32],
+            value_hash: event.leaf_hash(),
+            finality_ref: [6u8; 32],
+            guarantee: crate::consensus::universal_finality::FinalityGuarantee::settlement_hub(),
+        };
+        let slot_id = slot.id();
+        state.settlement.facts.record(slot, bob, 100, None).unwrap();
+        assert!(claim(&mut state, id, (slot_id, event)).is_err());
+        assert_eq!(state.get_balance(&bob), 0);
     }
 
     #[test]
@@ -629,8 +750,9 @@ mod tests {
             bob,
             None,
             Some(CounterPayment {
-                domain: 3,
-                value_hash: [1u8; 32],
+                domain: BITCOIN,
+                emitter: Address::from([1u8; 32]),
+                payload_hash: [1u8; 32],
             }),
         );
         assert!(unknown_domain.is_err());
