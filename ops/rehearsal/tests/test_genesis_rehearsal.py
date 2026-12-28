@@ -385,7 +385,8 @@ class GenesisRehearsalTests(unittest.TestCase):
         )
         self.assertEqual(len(genesis["work_lane"]), 8)
         self.assertNotIn("moniker", genesis_text)
-        self.assertNotIn("class", genesis_text)
+        # The quoted key: `class_fault_ppm` is a storage parameter, not a record's label.
+        self.assertNotIn('"class"', genesis_text)
         self.assertEqual(genesis["ceremony_status"], "rehearsal")
         digest = (self.output / "rehearsal-genesis.sha256").read_text(encoding="utf-8").split()
         self.assertEqual(digest[0], hashlib.sha256(genesis_path.read_bytes()).hexdigest())

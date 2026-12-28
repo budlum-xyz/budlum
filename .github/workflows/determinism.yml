@@ -136,6 +136,15 @@ jobs:
     timeout-minutes: 330
     env:
       CARGO_INCREMENTAL: "0"
+      # Measured on 2026-12-27: the macOS runner sat on the library's fat LTO,
+      # single-codegen-unit test build for 325 minutes and hit the limit, while
+      # Linux finished the whole job in 35. Only the macOS build is split into
+      # units and linked without LTO; optimisation level, overflow checks and
+      # the abort strategy stay those of the release profile. Consensus output
+      # must not depend on either setting, so the byte comparison below still
+      # holds the macOS digest to the shipped profile on Linux and Windows.
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.os == 'macos-latest' && 'off' || 'fat' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.os == 'macos-latest' && '16' || '1' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

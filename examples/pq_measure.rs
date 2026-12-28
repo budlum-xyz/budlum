@@ -254,12 +254,12 @@ fn timings_table(out: &mut String) -> Result<(), String> {
     let slh_seed = vec![9u8; pq::slh_dsa_seed_len(slh).map_err(|e| e.to_string())?];
     let slh_pk = pq::slh_dsa_public_key(slh, &slh_seed).map_err(|e| e.to_string())?;
     let slh_sig =
-        pq::slh_dsa_sign(slh, &slh_seed, message, ctx::SEAL_V1, None).map_err(|e| e.to_string())?;
+        pq::slh_dsa_sign(slh, &slh_seed, message, ctx::POA_V2, None).map_err(|e| e.to_string())?;
     timing_row(out, "slh-dsa-shake-256s sign", 3, || {
-        let _ = pq::slh_dsa_sign(slh, &slh_seed, message, ctx::SEAL_V1, None);
+        let _ = pq::slh_dsa_sign(slh, &slh_seed, message, ctx::POA_V2, None);
     });
     timing_row(out, "slh-dsa-shake-256s verify", 100, || {
-        let _ = pq::verify_mathematics(slh, &slh_pk, message, ctx::SEAL_V1, &slh_sig);
+        let _ = pq::verify_mathematics(slh, &slh_pk, message, ctx::POA_V2, &slh_sig);
     });
     let ed = SigningKey::from_bytes(&[5u8; 32]);
     let ed_sig = ed.sign(message);
