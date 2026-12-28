@@ -154,10 +154,7 @@ fn multisig_charges_per_pubkey_ecdsa_gas() {
     let pubkeys: Vec<Vec<u8>> = (1u8..=10)
         .map(|seed| {
             let sk = SigningKey::from_slice(&[seed; 32]).unwrap();
-            sk.verifying_key()
-                .to_encoded_point(true)
-                .as_bytes()
-                .to_vec()
+            sk.verifying_key().to_sec1_point(true).as_bytes().to_vec()
         })
         .collect();
     let utxo_id = deploy_script(
