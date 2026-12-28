@@ -8,6 +8,11 @@ name: Testnet Rehearsal
 #   a site published twice and read through the name gateway).
 # - `rehearsal` (`budlum-tools testnet-rehearsal --compose`) boots the full
 #   Docker Compose + Prometheus + Grafana stack from ops/testnet-local.yml.
+#
+# Twenty-two keys of the ceremony are trees of 2^20 one-time keys, about two
+# hours of a runner together. The native job makes them once per change of the key
+# code and keeps them in the cache; every job starts from a copy of them. They
+# are throwaway keys whose password is in this repository.
 
 on:
   push:
@@ -45,14 +50,12 @@ jobs:
   testnet-native-e2e:
     name: Testnet Native E2E (chain 45261)
     runs-on: ubuntu-24.04
-    # Build about 10 min, ceremony about 7, the eight debug validators
-    # deriving their lane A and LMS trees about 7.5 before the chain can
-    # start, then the scenarios (the chaos seat derives its keys again).
-    # The storage steps wait on epochs of 150 s: a placement is drawn three
-    # epochs after its registration, a stopped holder is lost after ten
-    # minutes and a handover is drawn three epochs after the deletion, and
-    # the repaired seat derives its keys again; about 60 min more.
-    timeout-minutes: 150
+    # A run without cached keys makes them first: two hours on one runner, four
+    # on another, so the limit is the longest a hosted job may have. The storage
+    # steps wait on epochs of 150 s: a placement is drawn three epochs after
+    # its registration, a stopped holder is lost after ten minutes and a
+    # handover is drawn three epochs after the deletion.
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,23 +72,46 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-testnet-native-${{ hashFiles('**/Cargo.lock') }}
+            target/release
+          key: ${{ runner.os }}-cargo-testnet-native-release-${{ hashFiles('**/Cargo.lock') }}
       - name: Build testnet binaries and tools
+        # Optimised: the lane keys are hashing, and an unoptimised build
+        # spends several times as long on it. The link-time optimisation of
+        # the release profile is left to the jobs that ship its binaries.
         env:
           CARGO_INCREMENTAL: "0"
-          CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          cargo build --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway
+          cargo build --release --locked --bin budlum-core --bin bud --bin budlum-faucet --bin budlum-indexer --bin budlum-gateway --bin budlum-light
           cargo build --release --locked --manifest-path xtask/tools/Cargo.toml
       - name: Rehearsal tool canary
         run: ./xtask/tools/target/release/budlum-tools --self-test
+      - name: Prepared ceremony keys
+        id: keys
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ceremony-keys-${{ hashFiles('crates/budl/src/**', 'src/consensus/ldf/params.rs', 'src/consensus/ldf/sig.rs', 'src/consensus/ldf/leaf_rows.rs', 'src/consensus/ldf/work_key.rs', 'src/crypto/key_file.rs', 'src/crypto/primitives.rs', 'src/chain/genesis_ceremony.rs', 'src/domain/quorum_keys.rs', 'xtask/tools/src/testnet_rehearsal_keys.rs') }}
+      - name: Make the ceremony keys that are missing
+        run: |
+          set -euo pipefail
+          ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
+            --prepare /tmp/budlum-ceremony-keys --bin-dir target/release
+      # Saved before the scenarios: a red scenario must not cost the next run
+      # the keys.
+      - name: Keep the ceremony keys for the next run
+        if: steps.keys.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ${{ steps.keys.outputs.cache-primary-key }}
       - name: Native Ubuntu chain 45261 E2E rehearsal
         run: |
           set -euo pipefail
           ./xtask/tools/target/release/budlum-tools testnet-rehearsal \
-            --local --bin-dir target/debug --report target/testnet-native-rehearsal.md
+            --local --bin-dir target/release --ceremony /tmp/budlum-ceremony-keys --report target/testnet-native-rehearsal.md
       - name: Keep native rehearsal report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -103,7 +129,11 @@ jobs:
 
   rehearsal:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # After the native job, whatever its verdict: that job leaves the ceremony
+    # keys in the cache. Without them the ceremony container makes them.
+    needs: testnet-native-e2e
+    if: ${{ !cancelled() }}
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,7 +142,20 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
         with:
           toolchain: "1.97.1"
+      - name: Prepared ceremony keys
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/budlum-ceremony-keys
+          key: ceremony-keys-${{ hashFiles('crates/budl/src/**', 'src/consensus/ldf/params.rs', 'src/consensus/ldf/sig.rs', 'src/consensus/ldf/leaf_rows.rs', 'src/consensus/ldf/work_key.rs', 'src/crypto/key_file.rs', 'src/crypto/primitives.rs', 'src/chain/genesis_ceremony.rs', 'src/domain/quorum_keys.rs', 'xtask/tools/src/testnet_rehearsal_keys.rs') }}
+      - name: Let the ceremony container read the prepared keys
+        # The containers run as user 1000, the runner does not.
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/budlum-ceremony-keys
+          chmod -R a+rX /tmp/budlum-ceremony-keys
       - name: Rehearsal (build, start, scenarios, report)
+        env:
+          BUDLUM_REHEARSAL_KEYS: /tmp/budlum-ceremony-keys
         run: |
           if ! cargo run --release --manifest-path xtask/tools/Cargo.toml -- testnet-rehearsal --compose --keep --report target/testnet-rehearsal.md; then
             echo "::error::testnet rehearsal failed; container state and logs follow."
