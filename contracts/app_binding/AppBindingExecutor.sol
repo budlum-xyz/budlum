@@ -12,7 +12,11 @@ contract AppBindingExecutor is BudlumOutboundEmitter {
     bytes internal constant FULFILLED_KIND = "budlum/app_binding/fulfilled/v1";
     uint64 private constant EVM_ADDRESS_BYTE_LEN = 20;
     uint256 private constant FULFILLED_PAYLOAD_FIELDS = 9;
-    uint256 private constant POST_CALL_GAS_RESERVE = 48_000;
+    /// What a call costs before its own gas is counted (cold account, value,
+    /// new account) and what is still to be done here after it.
+    uint256 private constant CALL_GAS_OVERHEAD = 80_000;
+    /// A call is given at most 63 of every 64 parts of the gas left (EIP-150).
+    uint256 private constant FORWARDED_GAS_PARTS = 63;
     uint256 private constant MAX_RETURN_DATA_BYTES = 1_024;
     uint256 private constant WORD_LEN = 32;
     uint256 private constant _NOT_ENTERED = 1;
@@ -24,6 +28,7 @@ contract AppBindingExecutor is BudlumOutboundEmitter {
         address target;
         bytes32 calldataHash;
         uint64 value;
+        uint64 gasLimit;
         bytes32 beneficiaryHash;
     }
 
@@ -51,6 +56,7 @@ contract AppBindingExecutor is BudlumOutboundEmitter {
         address target,
         bytes32 calldataHash,
         uint64 value,
+        uint64 gasLimit,
         bytes32 beneficiaryHash
     );
 
@@ -83,6 +89,9 @@ contract AppBindingExecutor is BudlumOutboundEmitter {
     /// Mirror one finalized Budlum award into a one-use, exact call permit.
     /// The permit binds the EVM account that must send `execute`, its awarded
     /// Budlum solver address, and every call field checked by settlement.
+    /// It also binds the gas the call is given: a target that carries on after
+    /// a call of its own ran out of gas would let the solver be paid for a
+    /// call it starved.
     function authorizeIntent(
         bytes32 intentId,
         address solver,
@@ -90,6 +99,7 @@ contract AppBindingExecutor is BudlumOutboundEmitter {
         address target,
         bytes32 calldataHash,
         uint64 value,
+        uint64 gasLimit,
         bytes32 beneficiaryHash
     ) external {
         if (msg.sender != authority) {
@@ -97,7 +107,7 @@ contract AppBindingExecutor is BudlumOutboundEmitter {
         }
         if (
             intentId == bytes32(0) || solver == address(0) || budlumSolver == bytes32(0) || target == address(0)
-                || target == address(this) || calldataHash == bytes32(0) || beneficiaryHash == bytes32(0)
+                || target == address(this) || calldataHash == bytes32(0) || gasLimit == 0 || beneficiaryHash == bytes32(0)
         ) {
             revert InvalidAuthorization();
         }
@@ -110,9 +120,10 @@ contract AppBindingExecutor is BudlumOutboundEmitter {
             target: target,
             calldataHash: calldataHash,
             value: value,
+            gasLimit: gasLimit,
             beneficiaryHash: beneficiaryHash
         });
-        emit IntentAuthorized(intentId, solver, budlumSolver, target, calldataHash, value, beneficiaryHash);
+        emit IntentAuthorized(intentId, solver, budlumSolver, target, calldataHash, value, gasLimit, beneficiaryHash);
     }
 
     function execute(bytes32 intentId, address target, bytes calldata data, bytes calldata beneficiary)
@@ -145,32 +156,29 @@ contract AppBindingExecutor is BudlumOutboundEmitter {
             revert CallFailed(intentId, "target has no code");
         }
         fulfilled[intentId] = true;
-        uint256 availableGas = gasleft();
-        if (availableGas <= POST_CALL_GAS_RESERVE) {
-            revert CallFailed(intentId, "insufficient gas");
-        }
-        uint256 callGas = availableGas - POST_CALL_GAS_RESERVE;
         bool ok;
-        (ok, result) = _boundedCall(target, msg.value, callGas, data);
+        (ok, result) = _boundedCall(intentId, target, msg.value, authorization.gasLimit, data);
         if (!ok) {
             revert CallFailed(intentId, result);
         }
         _emitFulfilled(intentId, authorization.budlumSolver, target, callHash, beneficiary);
     }
 
-    function _boundedCall(address target, uint256 callValue, uint256 callGas, bytes calldata data)
+    function _boundedCall(bytes32 intentId, address target, uint256 callValue, uint256 callGas, bytes memory callBuf)
         private
         returns (bool ok, bytes memory result)
     {
-        bytes memory callBuf = data;
+        // The input is in memory already: nothing between this check and the
+        // call costs gas that the overhead does not cover.
+        if (gasleft() < callGas + callGas / FORWARDED_GAS_PARTS + CALL_GAS_OVERHEAD) {
+            revert CallFailed(intentId, "insufficient gas");
+        }
         uint256 maxCopy = MAX_RETURN_DATA_BYTES;
         uint256 wordLen = WORD_LEN;
         assembly {
             ok := call(callGas, target, callValue, add(callBuf, wordLen), mload(callBuf), 0, 0)
             let copyLen := returndatasize()
-            if gt(copyLen, maxCopy) {
-                copyLen := maxCopy
-            }
+            if gt(copyLen, maxCopy) { copyLen := maxCopy }
             result := mload(0x40)
             mstore(result, copyLen)
             let dataPtr := add(result, wordLen)
