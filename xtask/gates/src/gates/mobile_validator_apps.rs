@@ -25,6 +25,17 @@ fn strip_cfg_test(src: &str) -> &str {
     }
 }
 
+/// The duty core both applications link through the FFI crate.
+const DUTY_CORE: &str = "mobile/core/src/duty.rs";
+
+/// What the duty core never lets a shell do: clear the thermal pause, hold
+/// more than its class may, or fill the last free bytes of the phone.
+const DUTY_REFUSALS: &[&str] = &[
+    "\"mobile_thermal_pause_locked\"",
+    "\"mobile_quota_above_class_cap\"",
+    "\"mobile_free_space_floor\"",
+];
+
 fn check(root: &Path) -> Result<String, String> {
     let manifest = read_rel(root, "mobile/android/app/src/main/AndroidManifest.xml")?;
     if manifest.contains("REQUEST_IGNORE_BATTERY_OPTIMIZATIONS") {
@@ -101,18 +112,10 @@ fn check(root: &Path) -> Result<String, String> {
         }
     }
 
-    let runtime_prod =
-        strip_cfg_test(&read_rel(root, "src/registry/mobile_runtime.rs")?).to_string();
-    for needle in [
-        "MobileValidatorController",
-        "run_ios_bg_processing_task",
-        "verify_reproducible_apk_builds",
-    ] {
-        if !runtime_prod.contains(needle) {
-            return Err(format!(
-                "`src/registry/mobile_runtime.rs` missing `{needle}`"
-            ));
-        }
+    let duty = read_rel(root, DUTY_CORE)?;
+    let duty = strip_cfg_test(&duty);
+    if let Some(missing) = DUTY_REFUSALS.iter().find(|code| !duty.contains(**code)) {
+        return Err(format!("`{DUTY_CORE}` missing refusal `{missing}`"));
     }
 
     for doc in [
@@ -125,7 +128,7 @@ fn check(root: &Path) -> Result<String, String> {
     }
 
     Ok(String::from(
-        "mobile-validator-apps OK: Android targetSdk 36 specialUse FGS, F-Droid NDK recipe, iOS MobileOpportunistic 8 GiB cap, and mobile runtime verified.",
+        "mobile-validator-apps OK: Android targetSdk 36 specialUse FGS, F-Droid NDK recipe, iOS MobileOpportunistic 8 GiB cap, and the refusals of the duty core verified.",
     ))
 }
 
@@ -160,7 +163,7 @@ pub fn self_test() -> Result<String, String> {
         let clean_fdroid = "ndk: 27.2.12479018\n";
         let clean_plist = "<plist><key>BGTaskSchedulerPermittedIdentifiers</key><string>xyz.budlum.validator.audit</string><string>16.0</string></plist>";
         let clean_ios = "case mobileOpportunistic = \"MobileOpportunistic\"\npublic static let maxQuotaBytes: UInt64 = 8 * gib\nrequiresExternalPower: Bool = true\nisExcludedFromBackup = true\n";
-        let clean_rt = "pub struct MobileValidatorController;\npub fn run_ios_bg_processing_task() {}\npub fn verify_reproducible_apk_builds() {}\n";
+        let clean_duty = format!("fn refusals() {{ {} }}\n", DUTY_REFUSALS.join(" "));
 
         put(
             "mobile/android/app/src/main/AndroidManifest.xml",
@@ -176,7 +179,7 @@ pub fn self_test() -> Result<String, String> {
             "mobile/ios/Sources/BudlumValidator/OpportunisticValidatorEngine.swift",
             clean_ios,
         )?;
-        put("src/registry/mobile_runtime.rs", clean_rt)?;
+        put(DUTY_CORE, &clean_duty)?;
         put("mobile/android/PLAY_DECLARATION.md", "# Declaration\n")?;
         put("mobile/ios/APP_STORE_REVIEW_NOTES.md", "# Review Notes\n")?;
 
@@ -208,8 +211,21 @@ pub fn self_test() -> Result<String, String> {
             ));
         }
 
+        put("mobile/android/app/build.gradle.kts", clean_gradle)?;
+
+        // Negative canary 3: a refusal only a test names is no refusal.
+        put(
+            DUTY_CORE,
+            &format!("#[cfg(test)]\nmod tests {{ {clean_duty} }}\n"),
+        )?;
+        if check(&dir).is_ok() {
+            return Err(String::from(
+                "negative canary 3 passed without the refusals of the duty core",
+            ));
+        }
+
         Ok(String::from(
-            "mobile-validator-apps canary OK: positive tree passed; 2 negative fixtures rejected.",
+            "mobile-validator-apps canary OK: positive tree passed; 3 negative fixtures rejected.",
         ))
     })();
     let _ = std::fs::remove_dir_all(&dir);

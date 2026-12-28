@@ -17,12 +17,13 @@
 //!    keeps a domain's commitment chain contiguous did not compile in the
 //!    configuration assertions run in.
 
+use crate::domain::finality_adapter::poa_authority_set_hash;
 use crate::domain::finality_adapter::PoAAuthoritySignature;
 use crate::domain::{
-    poa_authority_set_hash, AiInferenceFinalityAdapter, BftFinalityAdapter, ConsensusDomain,
-    ConsensusKind, DomainCommitment, DomainFinalityAdapter, DomainStatus, FinalityProof,
-    FinalityStatus, PoAFinalityAdapter, PoSFinalityAdapter, PoWHeaderChainFinalityAdapter,
-    RootScheme, ZkFinalityAdapter, AI_INFERENCE_ADAPTER, POW_HEADER_CHAIN_ADAPTER,
+    AiInferenceFinalityAdapter, BftFinalityAdapter, ConsensusDomain, ConsensusKind,
+    DomainCommitment, DomainFinalityAdapter, DomainStatus, FinalityProof, FinalityStatus,
+    PoAFinalityAdapter, PoSFinalityAdapter, PoWHeaderChainFinalityAdapter, RootScheme,
+    ZkFinalityAdapter, AI_INFERENCE_ADAPTER, POW_HEADER_CHAIN_ADAPTER,
 };
 
 /// Every `ConsensusKind`, the adapter name registration demands, and the name

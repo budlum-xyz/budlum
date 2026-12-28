@@ -2,7 +2,7 @@
 //!
 //! Legacy `ContractCall` executed raw `BudZKVM` bytecode statelessly and generated
 //! a full STARK proof inside every validator. When a
-//! `ContractCall` payload begins with [`STATEFUL_CONTRACT_MAGIC`]
+//! `ContractCall` payload begins with `STATEFUL_CONTRACT_MAGIC`
 //! (`BDLM_UEL_STATEFUL_V1`), the coordinator decodes a [`StatefulContractEnvelope`]:
 //!
 //! * `Deploy`: checks [`DeployPolicy`], validates bytecode, derives the canonical
@@ -32,7 +32,7 @@ use crate::execution::coordinator::state::{NS_BUDZERO_PROGRAM, NS_BUDZERO_STORAG
 use crate::execution::zkvm::DEFAULT_CONTRACT_GAS_LIMIT;
 
 /// Domain-separated prefix identifying a stateful UEL `ContractCall` payload.
-pub const STATEFUL_CONTRACT_MAGIC: &[u8; 20] = b"BDLM_UEL_STATEFUL_V1";
+pub(crate) const STATEFUL_CONTRACT_MAGIC: &[u8; 20] = b"BDLM_UEL_STATEFUL_V1";
 
 const STATEFUL_VM_MEMORY_BYTES: usize = 8192;
 const MAX_DECLARED_SLOTS: usize = 256;
@@ -60,7 +60,7 @@ pub enum StatefulContractEnvelope {
 }
 
 impl StatefulContractEnvelope {
-    /// Encode this envelope with [`STATEFUL_CONTRACT_MAGIC`] for `Transaction::data`.
+    /// Encode this envelope with `STATEFUL_CONTRACT_MAGIC` for `Transaction::data`.
     ///
     /// Convenience: used by SDK builders and stateful contract tests.
     #[must_use]
@@ -202,9 +202,7 @@ fn decode_checked_budzero(code: &[u8]) -> Result<Vec<u64>, String> {
 }
 
 /// Deterministic contract address derived from `(deployer, nonce, code)`.
-///
-/// Convenience: used by SDK callers and tests to predict deployed contract addresses.
-pub fn derive_budzero_contract_address(
+fn derive_budzero_contract_address(
     deployer: &Address,
     nonce: u64,
     code: &[u8],
@@ -227,6 +225,26 @@ fn storage_slot_key(contract: &Address, slot: u64) -> [u8; 40] {
 #[must_use]
 pub fn is_stateful_contract_payload(data: &[u8]) -> bool {
     data.starts_with(STATEFUL_CONTRACT_MAGIC)
+}
+
+/// Commit the writes of `overlay` and settle the storage deposit they owe, as
+/// a UEL transaction does. The sender must keep the flat fee, which the
+/// executor takes afterwards.
+fn commit_paying_deposit(
+    overlay: TxOverlay,
+    state: &mut AccountState,
+    cache: &BlockReadCache,
+    tx: &Transaction,
+) -> Result<(), String> {
+    let deposit = overlay.storage_deposit_quote(&state.execution_state);
+    let owed = deposit.net_charge_attos.saturating_add(
+        u128::from(tx.fee).saturating_mul(u128::from(crate::core::account::ATTOS_PER_ATOM)),
+    );
+    if deposit.net_charge_attos > 0 && state.spendable_attos(&tx.from) < owed {
+        return Err("the balance does not cover the storage deposit and the fee".into());
+    }
+    overlay.commit_root(&mut state.execution_state, cache)?;
+    deposit.settle(state, &tx.from)
 }
 
 /// Execute a stateful `ContractCall` through the UEL coordinator overlay.
@@ -277,7 +295,7 @@ pub fn execute_stateful_contract_tx(
                     .write(NS_BUDZERO_STORAGE, &key, Some(&val.to_le_bytes()))
                     .map_err(|e| e.to_string())?;
             }
-            overlay.commit_root(&mut state.execution_state, &cache)?;
+            commit_paying_deposit(overlay, state, &cache, tx)?;
             state
                 .execution_state
                 .ensure_alias_registered(&tx.from, EeId::BUDZERO)?;
@@ -404,7 +422,7 @@ pub fn execute_stateful_contract_tx(
                     .write(NS_BUDZERO_STORAGE, &key, Some(&val.to_le_bytes()))
                     .map_err(|e| e.to_string())?;
             }
-            overlay.commit_root(&mut state.execution_state, &cache)?;
+            commit_paying_deposit(overlay, state, &cache, tx)?;
             state
                 .execution_state
                 .ensure_alias_registered(&tx.from, EeId::BUDZERO)?;
@@ -700,5 +718,60 @@ mod tests {
                 .contains("duplicate"),
             "duplicate call_inputs must fail closed"
         );
+    }
+
+    /// A deploy pays the storage deposit for the rows it writes, or fails
+    /// whole; and the transaction that carries it is one the chain admits,
+    /// whatever its length.
+    #[test]
+    fn a_stateful_deploy_is_admitted_and_pays_its_deposit() {
+        let sender = Address([0x61; 32]);
+        let policy = DeployPolicy::allow_all();
+        let code = counter_increment_bytecode();
+        let envelope = StatefulContractEnvelope::Deploy {
+            code: code.clone(),
+            init_slots: vec![(0, 1)],
+        };
+        let call = StatefulContractEnvelope::Call {
+            contract: sender,
+            declared_slots: vec![0],
+            call_inputs: vec![],
+            gas_limit: 1,
+        };
+        for data in [envelope.encode(), call.encode()] {
+            assert!(super::super::is_contract_call_data(&data));
+            assert!(!super::super::is_contract_call_data(
+                &data[..data.len() - 1]
+            ));
+        }
+        assert!(!super::super::is_contract_call_data(&[]));
+        assert!(!super::super::is_contract_call_data(&[0; 9]));
+
+        let tx = Transaction::new_contract_call(sender, 1, 0, envelope.encode());
+        // The program under its 32-byte key, one slot of 8 under its 40.
+        let rows = (32 + code.len() + 40 + 8) as u128;
+        let run = |rate: u128| {
+            let mut state = AccountState::new();
+            state.add_balance(&sender, 10);
+            state.execution_state.set_storage_deposit_rate(rate);
+            let before = state.spendable_attos(&sender);
+            let outcome = execute_stateful_contract_tx(&tx, &mut state, &policy);
+            let paid = before - state.spendable_attos(&sender);
+            (outcome.is_ok(), paid, state)
+        };
+        assert_eq!(run(0).1, 0);
+        let (taken, paid, _) = run(3);
+        assert!(taken);
+        assert_eq!(paid, 3 * rows);
+        // Ten atoms cover a deposit of nine and the fee of one, not more.
+        let atom = u128::from(crate::core::account::ATTOS_PER_ATOM);
+        assert!(run(9 * atom / rows).0);
+        let (taken, paid, state) = run(9 * atom / rows + 1);
+        assert!(!taken && paid == 0);
+        assert!(!state
+            .execution_state
+            .namespaces
+            .get(NS_BUDZERO_PROGRAM)
+            .is_some());
     }
 }
