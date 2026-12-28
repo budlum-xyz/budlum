@@ -1,10 +1,11 @@
 //! Side-table accumulators must be bound on the last row of their own table.
 //!
-//! Ported from `scripts/check-cross-table-checks-use-last-row.sh`. A
-//! `COL_*_ACC` column folded across a side table (memory, register) is only
-//! guaranteed finished on that table's last row, so its public-input binding
-//! must use `when_last_row`, never `is_halt`/`cpu_active` (which name the
-//! last CPU row).
+//! Ported from `scripts/check-cross-table-checks-use-last-row.sh`. A column
+//! folded across rows the CPU does not use (the initial-image chain in
+//! `COL_INIT_ROOT_0`, any `COL_*_ACC` side-table fold) is only guaranteed
+//! finished on the last row of the trace, so its public-input binding must
+//! use `when_last_row`, never `is_halt`/`cpu_active` (which name the last
+//! CPU row).
 //!
 //! The CWE-184 hardening is kept: the block scan runs on a literal- and
 //! comment-scrubbed view, so a commented-out or quoted binding block cannot
@@ -17,8 +18,7 @@ use std::path::Path;
 use super::rust_literals;
 
 const ACCUMULATORS: &[(&str, &str)] = &[
-    ("COL_MEM_INIT_ACC", "the memory table"),
-    ("COL_REG_INIT_ACC", "the register table"),
+    ("COL_INIT_ROOT_0", "the image rows"),
     ("COL_MERKLE_ACC", "the root rows"),
 ];
 
@@ -169,7 +169,7 @@ pub fn self_test() -> Result<String, String> {
     let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-ct")?;
     let _ = std::fs::create_dir_all(dir.join("budzero/bud-proof/src"));
 
-    let good = "pub const COL_MEM_INIT_ACC: usize = 731;\npub const COL_REG_INIT_ACC: usize = 736;\npub const COL_MERKLE_ACC: usize = 913;\n        {\n            let acc_last: AB::Expr = cur[COL_MEM_INIT_ACC].into();\n            let expected = public_inputs[10].into();\n            builder.when_last_row().assert_eq(acc_last, expected);\n        }\n        {\n            let acc_last: AB::Expr = cur[COL_REG_INIT_ACC].into();\n            let expected = public_inputs[12].into();\n            builder.when_last_row().assert_eq(acc_last, expected);\n        }\n";
+    let good = "pub const COL_INIT_ROOT_0: usize = 862;\npub const COL_MERKLE_ACC: usize = 913;\n        {\n            let acc_last: AB::Expr = cur[COL_INIT_ROOT_0].into();\n            let expected = public_inputs[10].into();\n            builder.when_last_row().assert_eq(acc_last, expected);\n        }\n";
     std::fs::write(dir.join("budzero/bud-proof/src/plonky3_air.rs"), good)
         .map_err(|e| e.to_string())?;
     if run(&dir).is_err() {
@@ -200,9 +200,9 @@ mod tests {
     #[test]
     fn unregistered_accumulator_columns_are_found() {
         let cols =
-            accumulator_columns("cur[COL_MEM_INIT_ACC] + cur[COL_NEW_THING_ACC] + COL_GAS_USED");
+            accumulator_columns("cur[COL_MERKLE_ACC] + cur[COL_NEW_THING_ACC] + COL_GAS_USED");
         assert!(cols.contains("COL_NEW_THING_ACC"));
-        assert!(cols.contains("COL_MEM_INIT_ACC"));
+        assert!(cols.contains("COL_MERKLE_ACC"));
         assert!(!cols.contains("COL_GAS_USED"));
     }
 }

@@ -88,9 +88,24 @@
 #   * any warning that survives the list is counted, and a non-zero count
 #     fails the step.
 #
+# ---------------------------------------------------------------------------
+# TOKIO'S SOCKET REGISTRATION
+# ---------------------------------------------------------------------------
+#
+# Run 48925745548 reported 25 races in one test that opens five nodes. All are
+# one pair: tokio allocates the record of a socket (`RegistrationSet::allocate`)
+# and hands its address to the kernel with `epoll_ctl`; another worker gets the
+# address back from `epoll_wait` and reads the record. The kernel orders the
+# two, and TSan does not see it. The rules name the two functions of tokio's
+# driver that read the record. No code of ours runs inside them: `wake` only
+# puts tasks on tokio's queue. The report depends on which worker polls first,
+# so a run without one is not a dead rule (`rare` in the baseline).
+#
 # This file is not the fix. The fix is moving off an unmaintained embedded
 # key-value store, which is tracked in issue #80. The list is valid until
 # then, and every time it changes the measurement above is taken again.
 
 race:sled::pagecache
 race:sled::arc
+race:tokio::runtime::io::scheduled_io::ScheduledIo>::set_readiness
+race:tokio::runtime::io::scheduled_io::ScheduledIo>::wake

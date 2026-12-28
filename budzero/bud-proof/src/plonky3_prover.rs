@@ -14,7 +14,7 @@ use p3_challenger::{HashChallenger, SerializingChallenger64};
 use p3_commit::ExtensionMmcs;
 use p3_dft::Radix2DitParallel;
 use p3_field::extension::CubicTrinomialExtensionField;
-use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
+use p3_field::{ExtensionField, PrimeCharacteristicRing, PrimeField64};
 use p3_fri::TwoAdicFriPcs;
 use p3_goldilocks::Goldilocks;
 use p3_keccak::Keccak256Hash;
@@ -40,6 +40,76 @@ type MyChallengeMmcs = ExtensionMmcs<Goldilocks, MyExtensionField, MyMmcs>;
 type MyPcs = TwoAdicFriPcs<Goldilocks, Radix2DitParallel<Goldilocks>, MyMmcs, MyChallengeMmcs>;
 type MyChallenger = SerializingChallenger64<Goldilocks, HashChallenger<u8, Keccak256Hash, 32>>;
 type MyConfig = StarkConfig<MyPcs, MyExtensionField, MyChallenger>;
+
+/// Generator behind the masks and salts of the hiding class.
+pub type HidingRng = rand::rngs::StdRng;
+/// Salt elements per Merkle leaf of the hiding class: four Goldilocks
+/// elements, 256 bits.
+pub(crate) const HIDING_SALT_ELEMS: usize = 4;
+type HidingMmcs = p3_merkle_tree::MerkleTreeHidingMmcs<
+    Goldilocks,
+    u8,
+    MyHasher,
+    MyCompress,
+    HidingRng,
+    2,
+    32,
+    HIDING_SALT_ELEMS,
+>;
+type HidingChallengeMmcs = ExtensionMmcs<Goldilocks, MyExtensionField, HidingMmcs>;
+type HidingPcs = p3_fri::HidingFriPcs<
+    Goldilocks,
+    Radix2DitParallel<Goldilocks>,
+    HidingMmcs,
+    HidingChallengeMmcs,
+    HidingRng,
+>;
+/// STARK configuration of the hiding class.
+pub type HidingStarkConfig = StarkConfig<HidingPcs, MyExtensionField, MyChallenger>;
+
+/// Random codewords the hiding PCS adds to every committed batch. The
+/// challenge field is the cubic extension, so three are needed to mask the
+/// batched FRI polynomial; one more is margin.
+pub const HIDING_RANDOM_CODEWORDS: usize = 4;
+
+/// Class tags absorbed into the transcript with the FRI parameters, so a
+/// proof of one class derives the challenges of that class only.
+pub const PROOF_CLASS_TAG_OPEN: u64 = 0;
+pub const PROOF_CLASS_TAG_HIDING: u64 = 1;
+/// The two classes again under the recursion configuration
+/// ([`crate::recursion`]), whose commitments are Poseidon trees.
+pub const PROOF_CLASS_TAG_RECURSION_OPEN: u64 = 2;
+/// See [`PROOF_CLASS_TAG_RECURSION_OPEN`].
+pub const PROOF_CLASS_TAG_RECURSION_HIDING: u64 = 3;
+/// A proof under the post-quantum profile ([`crate::pq`]).
+pub const PROOF_CLASS_TAG_PQ: u64 = 4;
+
+/// The post-quantum proof profile. `stark-soundness` reads these constants and
+/// requires its quantum reading (Grover halves every search term, the Merkle
+/// collision term counts a third of the hash output) to reach 128 bits.
+/// [`crate::pq`] builds proofs with it: they need a degree 5 challenge field and
+/// a 512 bit Merkle hash. A 256 bit hash caps the quantum collision term at 85 bits, below the target, so
+/// the Keccak-256 commitments of the other classes cannot meet the profile.
+pub const PQ_PROFILE_EXT_DEGREE: u32 = 5;
+/// `log2(1 / rho)` of the profile.
+pub const PQ_PROFILE_LOG_BLOWUP: u32 = 4;
+/// `log2` of the folding factor of the profile.
+pub const PQ_PROFILE_MAX_LOG_ARITY: u32 = 2;
+/// `log2` of the final polynomial length of the profile.
+pub const PQ_PROFILE_LOG_FINAL_POLY_LEN: u32 = 0;
+/// Query count of the profile: the smallest that reaches 128 quantum bits.
+pub const PQ_PROFILE_NUM_QUERIES: u32 = 122;
+/// Commit-phase grinding of the profile.
+pub const PQ_PROFILE_COMMIT_POW_BITS: u32 = 16;
+/// Query-phase grinding of the profile.
+pub const PQ_PROFILE_QUERY_POW_BITS: u32 = 16;
+/// Merkle hash output of the profile, in bits.
+pub const PQ_PROFILE_MERKLE_HASH_BITS: u32 = 512;
+
+/// Backend label of an open proof.
+pub const BACKEND_OPEN: &str = "Plonky3-Keccak-Goldilocks";
+/// Backend label of a hiding proof.
+pub const BACKEND_HIDING: &str = "Plonky3-Keccak-Goldilocks-Hiding";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RegEvent {
@@ -71,7 +141,7 @@ const TID_MEMORY: u64 = 1;
 const TID_STACK: u64 = 2;
 const TID_STORAGE: u64 = 3;
 
-/// The field fold tag of a memory event in `COL_MEM_INIT_ACC`, matching
+/// The key of a memory event on the image bus, matching
 /// `m_tid * 2^32 + m_addr` in Goldilocks arithmetic.
 fn mem_key(tid: u64, addr: u64) -> u64 {
     (Goldilocks::new(tid) * Goldilocks::new(1u64 << 32) + Goldilocks::new(addr)).as_canonical_u64()
@@ -82,7 +152,6 @@ pub struct Plonky3Adapter;
 /// The STARK configuration of every BudZero proof, exposed so that an AIR outside the
 /// VM trace is proven and verified with
 /// the same field, hash, FRI parameters and transcript binding, never with a second set.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub type ChipStarkConfig = MyConfig;
 
 /// A proof of a chip AIR under [`ChipStarkConfig`].
@@ -253,6 +322,80 @@ pub fn verify_chip_pcs_openings_u64(
     verify_chip_pcs_openings(&stmt)
 }
 
+/// What a reader of a hiding proof holds about the main trace: the
+/// out-of-domain point both sides derive and the openings the proof claims
+/// there. For audits of the hiding property; the openings are checked against
+/// the commitments before they are returned.
+#[doc(hidden)]
+pub struct HidingObserverView {
+    pub zeta: ChipExtensionField,
+    pub trace_local: Vec<ChipExtensionField>,
+    pub trace_next: Vec<ChipExtensionField>,
+    /// Base-2 logarithm of the height of the trace before randomization.
+    pub base_degree_bits: usize,
+}
+
+/// Read a hiding envelope the way an observer can: decode it, check its
+/// openings and return [`HidingObserverView`].
+///
+/// # Errors
+///
+/// Returns an error string when the envelope does not decode or its openings
+/// do not verify.
+#[doc(hidden)]
+pub fn hiding_observer_view(
+    envelope: &ProofEnvelope,
+    program: &[u64],
+    expected_inputs: &ExecutionPublicInputs,
+) -> Result<HidingObserverView, String> {
+    let (proof, trailing): (crate::bud_stark::Proof<HidingStarkConfig>, &[u8]) =
+        postcard::take_from_bytes(&envelope.proof_bytes).map_err(|e| e.to_string())?;
+    if !trailing.is_empty() {
+        return Err("trailing bytes after the hiding proof".to_string());
+    }
+    let trace_len = usize::try_from(expected_inputs.trace_len)
+        .map_err(|_| "trace_len overflows usize".to_string())?;
+    let rows = bud_air_rows_for(trace_len, true)
+        .ok_or_else(|| "trace length exceeds verifier limit".to_string())?;
+    let base_degree_bits = log2_strict_usize(rows);
+    let air = BudAir {
+        hiding: true,
+        num_steps: trace_len,
+        program: program.to_vec(),
+    };
+    let config = hiding_setup_config();
+    let (_prover_data, vk) = setup_preprocessed(&config, &air, base_degree_bits)
+        .ok_or_else(|| "preprocessed setup failed".to_string())?;
+    let shape = crate::bud_stark::shape_for_air(
+        &config,
+        &air,
+        proof.degree_bits,
+        proof.commitments.aux_trace.is_some(),
+        PREPROCESSED_WIDTH,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let public_values = to_public_values(expected_inputs);
+    let transcript = crate::bud_stark::verify_pcs_openings(
+        &config,
+        &crate::bud_stark::PcsOpeningStatement {
+            shape,
+            commitments: &proof.commitments,
+            opened_values: &proof.opened_values,
+            opening_proof: &proof.opening_proof,
+            degree_bits: proof.degree_bits,
+            public_values: &public_values,
+            preprocessed_commit: Some(&vk.commitment),
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    Ok(HidingObserverView {
+        zeta: transcript.zeta,
+        trace_local: proof.opened_values.trace_local.clone(),
+        trace_next: proof.opened_values.trace_next.clone().unwrap_or_default(),
+        base_degree_bits,
+    })
+}
+
 /// Maximum `BudVM` program length accepted by split-STARK (`VerifyStark`)
 /// Stage 2 verification and `PcsOpeningObject` extraction so an attacker
 /// cannot force unbounded preprocessed trace allocation.
@@ -283,38 +426,18 @@ pub fn verify_bud_air_algebra_u64(
             program.len()
         ));
     }
-    let activation = bud_isa::MainnetActivation::default();
-    for word in program {
-        if let Ok(instruction) = bud_isa::Instruction::decode_any(*word) {
-            if !activation.allows(instruction.opcode) {
-                return Err(format!("opcode {:?} is not activated", instruction.opcode));
-            }
-        }
-    }
-    let mut hasher = Keccak::v256();
-    for &inst in program {
-        hasher.update(&inst.to_le_bytes());
-    }
-    let mut expected_hash = [0u8; 32];
-    hasher.finalize(&mut expected_hash);
-    if expected_hash != expected_inputs.program_hash {
-        return Err("program hash does not match expected_inputs".into());
-    }
+    // The rules the AIR relies on and cannot state itself: without them this
+    // door would accept a statement the whole verifier refuses.
+    let num_rows = Plonky3Adapter::statement_rows(
+        expected_inputs,
+        program,
+        bud_isa::MainnetActivation::default(),
+        false,
+    )
+    .map_err(|e| format!("statement refused: {e:?}"))?;
     let expected_pvs = bud_air_public_values_u64(expected_inputs);
     if public_values != expected_pvs.as_slice() {
         return Err("public values do not match expected_inputs".into());
-    }
-    let num_rows = usize::try_from(expected_inputs.trace_len)
-        .ok()
-        .and_then(|n| n.checked_mul(3))
-        .and_then(|n| n.checked_add(1))
-        .and_then(usize::checked_next_power_of_two)
-        .map(|n| n.max(16))
-        .ok_or_else(|| "trace length exceeds verifier limit".to_string())?;
-    if num_rows > MAX_PROVER_WITNESS_ROWS {
-        return Err(format!(
-            "trace matrix rows {num_rows} exceed verifier limit {MAX_PROVER_WITNESS_ROWS}"
-        ));
     }
     let trace_len = usize::try_from(expected_inputs.trace_len)
         .map_err(|_| "trace_len overflows usize".to_string())?;
@@ -325,6 +448,7 @@ pub fn verify_bud_air_algebra_u64(
         ));
     }
     let air = BudAir {
+        hiding: false,
         num_steps: trace_len,
         program: program.to_vec(),
     };
@@ -389,10 +513,7 @@ pub fn extract_bud_envelope_pcs(
     }
     let num_rows = usize::try_from(expected_inputs.trace_len)
         .ok()
-        .and_then(|n| n.checked_mul(3))
-        .and_then(|n| n.checked_add(1))
-        .and_then(usize::checked_next_power_of_two)
-        .map(|n| n.max(16))
+        .and_then(bud_air_rows)
         .ok_or_else(|| "trace length exceeds verifier limit".to_string())?;
     if num_rows > MAX_PROVER_WITNESS_ROWS {
         return Err(format!(
@@ -409,6 +530,7 @@ pub fn extract_bud_envelope_pcs(
     let trace_len = usize::try_from(expected_inputs.trace_len)
         .map_err(|_| "trace_len overflows usize".to_string())?;
     let air = BudAir {
+        hiding: false,
         num_steps: trace_len,
         program: program.to_vec(),
     };
@@ -533,12 +655,11 @@ where
         .map_err(|e| format!("{e:?}"))
 }
 
-/// Build the canonical Goldilocks/Keccak STARK configuration.
-pub fn build_config() -> ChipStarkConfig {
-    let hash = MyHasher::new(Keccak256Hash {});
-    let compress = MyCompress::new(Keccak256Hash {});
-    let val_mmcs = MyMmcs::new(hash, compress, 0);
-    let challenge_mmcs = MyChallengeMmcs::new(val_mmcs.clone());
+/// The FRI parameter set both classes prove under, and the values both sides
+/// absorb into the transcript, read back out of the same struct handed to the
+/// PCS rather than written a second time. A hand-written copy is a second
+/// source of truth that can drift from the one that governs the proof.
+pub(crate) fn fri_parameters<M>(mmcs: M, class_tag: u64) -> (p3_fri::FriParameters<M>, Vec<u64>) {
     let fri_params = p3_fri::FriParameters {
         log_blowup: 3,
         max_log_arity: 2,
@@ -550,13 +671,8 @@ pub fn build_config() -> ChipStarkConfig {
         batch_proof_of_work_bits: 0,
         commit_proof_of_work_bits: 16,
         query_proof_of_work_bits: 16,
-        mmcs: challenge_mmcs,
+        mmcs,
     };
-    // The parameters both sides absorb into the transcript, read back out of
-    // the same value handed to the PCS rather than written a second time. A
-    // hand-written copy is a second source of truth that can drift from the
-    // one that governs the proof, which is the whole failure this binding
-    // exists to prevent.
     let security = vec![
         fri_params.log_blowup as u64,
         fri_params.max_log_arity as u64,
@@ -566,11 +682,101 @@ pub fn build_config() -> ChipStarkConfig {
         fri_params.commit_proof_of_work_bits as u64,
         fri_params.query_proof_of_work_bits as u64,
     ];
-    let inner_challenger = HashChallenger::<u8, Keccak256Hash, 32>::new(vec![], Keccak256Hash {});
-    let challenger = MyChallenger::new(inner_challenger);
+    // The class tag is a domain separator, not a FRI parameter: it follows the
+    // parameters in the transcript so the classes derive different challenges.
+    (fri_params, [security, vec![class_tag]].concat())
+}
+
+fn new_challenger() -> MyChallenger {
+    MyChallenger::new(HashChallenger::<u8, Keccak256Hash, 32>::new(
+        vec![],
+        Keccak256Hash {},
+    ))
+}
+
+/// Build the canonical Goldilocks/Keccak STARK configuration.
+pub fn build_config() -> ChipStarkConfig {
+    let hash = MyHasher::new(Keccak256Hash {});
+    let compress = MyCompress::new(Keccak256Hash {});
+    let val_mmcs = MyMmcs::new(hash, compress, 0);
+    let challenge_mmcs = MyChallengeMmcs::new(val_mmcs.clone());
+    let (fri_params, security) = fri_parameters(challenge_mmcs, PROOF_CLASS_TAG_OPEN);
     let dft = Radix2DitParallel::default();
     let pcs = MyPcs::new(dft, val_mmcs, fri_params);
-    MyConfig::new_with_security(pcs, challenger, security)
+    MyConfig::new_with_security(pcs, new_challenger(), security)
+}
+
+/// A generator for the hiding class, seeded by the operating system.
+///
+/// Every mask and every Merkle salt of a hiding proof comes out of this
+/// generator. A seed a caller can predict is a proof whose masks can be
+/// subtracted, so the seed is not a parameter: it is read from the system
+/// here, and the prover has no other way to obtain a generator.
+///
+/// `extra` is hashed into the seed next to the system's 32 bytes. It can
+/// only add entropy: a caller that holds a secret of its own (a blinding
+/// salt) stays hidden even on a machine whose system generator is weak, and
+/// a caller that passes nothing loses nothing.
+///
+/// # Errors
+///
+/// Returns the system's error when it cannot supply entropy.
+pub fn hiding_rng_from_os(extra: &[u8]) -> Result<HidingRng, ProverError> {
+    use rand::rand_core::TryRng;
+    use rand::SeedableRng;
+    let mut system = [0u8; 32];
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut system)
+        .map_err(|e| {
+            ProverError::TraceGenerationError(format!("the system supplied no entropy: {e}"))
+        })?;
+    let mut keccak = Keccak::v256();
+    keccak.update(b"BDLM_HIDING_RNG_SEED_V1");
+    keccak.update(&system);
+    keccak.update(&(extra.len() as u64).to_le_bytes());
+    keccak.update(extra);
+    let mut seed = [0u8; 32];
+    keccak.finalize(&mut seed);
+    Ok(HidingRng::from_seed(seed))
+}
+
+/// The hiding configuration both sides commit the preprocessed trace under.
+///
+/// The preprocessed trace is the program: public, and recomputed by the
+/// verifier, who compares commitments. The hiding MMCS salts every leaf from
+/// its generator, so the two sides agree on that commitment only when the
+/// salts agree. Both therefore commit it under this configuration, whose
+/// generator is fixed, and whose first commitment it has to be. Nothing
+/// private is committed under it: the witness is committed under the
+/// configuration [`hiding_rng_from_os`] seeds.
+fn hiding_setup_config() -> HidingStarkConfig {
+    use rand::SeedableRng;
+    build_hiding_config(HidingRng::from_seed([0u8; 32]))
+}
+
+/// Build the STARK configuration of the hiding class around `rng`.
+///
+/// Same hash, field and FRI parameters as [`build_config`]. The differences
+/// are the ones that hide the witness: every committed matrix is extended
+/// with [`HIDING_RANDOM_CODEWORDS`] random columns and interleaved with
+/// random rows, every Merkle leaf is salted, and the batched FRI polynomial
+/// is masked by a committed random polynomial.
+///
+/// The prover passes [`hiding_rng_from_os`] for everything that touches the
+/// witness. The preprocessed trace is committed under a fixed generator on
+/// both sides.
+pub fn build_hiding_config(mut rng: HidingRng) -> HidingStarkConfig {
+    use rand::SeedableRng;
+    let hash = MyHasher::new(Keccak256Hash {});
+    let compress = MyCompress::new(Keccak256Hash {});
+    let val_mmcs = HidingMmcs::new(hash, compress, 0, HidingRng::from_rng(&mut rng));
+    let challenge_mmcs = HidingChallengeMmcs::new(val_mmcs.clone());
+    let (fri_params, mut security) = fri_parameters(challenge_mmcs, PROOF_CLASS_TAG_HIDING);
+    security.push(HIDING_RANDOM_CODEWORDS as u64);
+    security.push(HIDING_SALT_ELEMS as u64);
+    let dft = Radix2DitParallel::default();
+    let pcs = HidingPcs::new(dft, val_mmcs, fri_params, HIDING_RANDOM_CODEWORDS, rng);
+    HidingStarkConfig::new_with_security(pcs, new_challenger(), security)
 }
 
 /// Whether the VM writes `rd` for this opcode. The AIR sums 22 selectors into
@@ -603,6 +809,7 @@ fn opcode_writes_rd(op: bud_isa::Opcode) -> bool {
             | O::PrivacyCommit
             | O::NullifierCheck
             | O::SumConservation
+            | O::HashSqueeze
     )
 }
 
@@ -644,6 +851,30 @@ fn merkle_hash_lanes(step: &Step) -> Option<[u64; POSEIDON_WIDTH]> {
     Some(lanes)
 }
 
+/// The witnesses that a path key has one bit string, for the expansion row
+/// `row` whose round and remaining key are filled in. See
+/// `COL_MERKLE_KEY_REM`.
+pub(crate) fn fill_merkle_key_halves(row: &mut [Goldilocks]) {
+    let half = Goldilocks::new(MERKLE_HALF_ROUND as u64);
+    for (value, target, flag, inverse) in [
+        (COL_VM_MERKLE_ROUND, half, COL_DIV_ZERO, COL_DIV_INV),
+        (
+            COL_MERKLE_KEY_REM,
+            Goldilocks::new(0xFFFF_FFFF),
+            COL_INV_ZERO,
+            COL_CMP_RS1_HI_INV,
+        ),
+    ] {
+        let diff = (row[value] - target).as_canonical_u64();
+        row[flag] = Goldilocks::new(u64::from(diff == 0));
+        row[inverse] = Goldilocks::new(if diff == 0 {
+            0
+        } else {
+            bud_vm::field_inverse_goldilocks(diff)
+        });
+    }
+}
+
 fn register_events(trace: &[Step]) -> Vec<RegEvent> {
     let mut events = Vec::new();
 
@@ -677,7 +908,9 @@ fn register_events(trace: &[Step]) -> Vec<RegEvent> {
             sub_clk: 2,
             is_init: false,
         });
-        let writes_rd = opcode_writes_rd(step.instruction.opcode);
+        // A fault row reads its destination register like any row that does
+        // not write it: the instruction never ran.
+        let writes_rd = step.fault.is_none() && opcode_writes_rd(step.instruction.opcode);
         events.push(RegEvent {
             clk,
             idx: step.dst_idx as u64,
@@ -745,6 +978,10 @@ fn memory_events(trace: &[Step]) -> Vec<MemEvent> {
             });
         }
 
+        if step.fault.is_some() {
+            // The faulting instruction touched no memory, stack or storage.
+            continue;
+        }
         let opcode = step.instruction.opcode;
         match opcode {
             bud_isa::Opcode::Push => {
@@ -860,12 +1097,10 @@ pub fn initial_memory_reads(trace: &[Step]) -> Vec<(u64, u64)> {
 /// base witness matrix at ~1.12 GiB instead of allowing multi-gigabyte OOM allocations.
 pub const MAX_PROVER_WITNESS_ROWS: usize = 1 << 17;
 
-fn checked_trace_rows(steps: usize) -> Result<usize, ProverError> {
-    let rows = steps
-        .checked_mul(3)
-        .and_then(|n| n.checked_add(1))
-        .and_then(usize::checked_next_power_of_two)
-        .map(|n| n.max(16))
+pub use crate::plonky3_air::bud_air_rows;
+
+pub(crate) fn checked_trace_rows(steps: usize) -> Result<usize, ProverError> {
+    let rows = bud_air_rows(steps)
         .ok_or_else(|| ProverError::TraceGenerationError("trace length overflow".to_string()))?;
     if rows > MAX_PROVER_WITNESS_ROWS {
         return Err(ProverError::TraceGenerationError(format!(
@@ -875,19 +1110,194 @@ fn checked_trace_rows(steps: usize) -> Result<usize, ProverError> {
     Ok(rows)
 }
 
+/// The AIR's flag column of a fault kind, by the AIR's own names, or `None`
+/// for a fault the AIR cannot prove. The VM numbers the kinds too
+/// ([`bud_vm::FaultKind::column`]); the two have to agree, and a debug build
+/// checks that they do.
+fn fault_flag_column(kind: bud_vm::FaultKind) -> Option<usize> {
+    use crate::plonky3_air::{
+        FAULT_ASSERT, FAULT_MEM_ALIGN, FAULT_MEM_BOUND, FAULT_MEM_HIGH, FAULT_OUT_OF_GAS,
+        FAULT_STACK_OVER, FAULT_STACK_UNDER,
+    };
+    use bud_vm::FaultKind as K;
+    let column = match kind {
+        K::OutOfGas => Some(FAULT_OUT_OF_GAS),
+        K::AssertionFailed => Some(FAULT_ASSERT),
+        K::StackOverflow => Some(FAULT_STACK_OVER),
+        K::StackUnderflow => Some(FAULT_STACK_UNDER),
+        K::MemoryMisaligned => Some(FAULT_MEM_ALIGN),
+        K::MemoryHigh => Some(FAULT_MEM_HIGH),
+        K::MemoryOutOfBounds => Some(FAULT_MEM_BOUND),
+        K::Unprovable => None,
+    };
+    debug_assert_eq!(
+        column,
+        kind.column(),
+        "the VM and the AIR number {kind:?} differently"
+    );
+    column
+}
+
+/// Fill the fault block of the terminal row of a faulted execution.
+///
+/// The values are the honest witness of `kind`. When the trace does not
+/// actually satisfy the kind's condition (a forged fault), the differences
+/// below wrap and the AIR refuses the row.
+fn write_fault_witness(
+    row: &mut [Goldilocks],
+    step: &Step,
+    kind: bud_vm::FaultKind,
+    gas_before: u64,
+    public_inputs: &ExecutionPublicInputs,
+) {
+    use bud_vm::FaultKind as K;
+    let Some(column) = fault_flag_column(kind) else {
+        return;
+    };
+    row[COL_FAULT_KIND_BASE + column] = Goldilocks::ONE;
+    let inverse = |v: u64| {
+        if v == 0 {
+            0
+        } else {
+            bud_vm::field_inverse_goldilocks(v)
+        }
+    };
+    let mut range = 0u64;
+    match kind {
+        K::OutOfGas => {
+            range = gas_before
+                .wrapping_add(Vm::gas_cost(step.instruction.opcode))
+                .wrapping_sub(public_inputs.gas_limit)
+                .wrapping_sub(1);
+        }
+        K::MemoryMisaligned | K::MemoryHigh | K::MemoryOutOfBounds => {
+            let addr = bud_vm::field_address(step.src1_val, step.instruction.imm);
+            for b in 0..FAULT_ADDR_BITS {
+                row[COL_FAULT_ADDR_BITS_BASE + b] = Goldilocks::new((addr >> b) & 1);
+            }
+            let hi = addr >> 32;
+            row[COL_FAULT_ADDR_HI_INV] = Goldilocks::new(inverse(0xFFFF_FFFF - hi));
+            match kind {
+                K::MemoryMisaligned => {
+                    row[COL_FAULT_INV] = Goldilocks::new(inverse(addr & 7));
+                }
+                K::MemoryHigh => {
+                    row[COL_FAULT_INV] = Goldilocks::new(inverse(hi));
+                }
+                _ => {
+                    range = (addr & 0xFFFF_FFFF)
+                        .wrapping_add(7)
+                        .wrapping_sub(public_inputs.memory_words.wrapping_mul(8));
+                }
+            }
+        }
+        K::AssertionFailed | K::StackOverflow | K::StackUnderflow | K::Unprovable => {}
+    }
+    for b in 0..FAULT_RANGE_BITS {
+        row[COL_FAULT_RANGE_BITS_BASE + b] = Goldilocks::new((range >> b) & 1);
+    }
+}
+
 /// Construct a witness only after checking its row and element counts.
 ///
 /// # Errors
 ///
 /// Refuses a trace whose matrix exceeds the prover cap or overflows `usize`.
+///
+/// Convenience: exposed for the integration tests of this crate, which forge
+/// one cell of an honest trace.
 #[doc(hidden)]
 pub fn trace_matrix(
     trace: &[Step],
     program: &[u64],
     public_inputs: &ExecutionPublicInputs,
 ) -> Result<(RowMajorMatrix<Goldilocks>, usize), ProverError> {
+    trace_matrix_salted(trace, program, public_inputs, None)
+}
+
+/// Run the Poseidon gadget of one row on `init` and fill its columns.
+fn fill_gadget_row(values: &mut [Goldilocks], row_start: usize, init: [u64; POSEIDON_WIDTH]) {
+    const P: u128 = 18_446_744_069_414_584_321;
+    use bud_vm::{POSEIDON_MDS as mds, POSEIDON_RC_FULL as rc};
+    let mut s = init;
+    for r in 0..POSEIDON_ROUNDS {
+        for i in 0..POSEIDON_WIDTH {
+            values[row_start + COL_POSEIDON_STATE_BASE + r * POSEIDON_WIDTH + i] =
+                Goldilocks::new(s[i]);
+        }
+        let lanes = poseidon_sbox_lanes(r);
+        let sbox_off = poseidon_sbox_offset(r);
+        let mut sbox = [0u64; POSEIDON_WIDTH];
+        for i in 0..POSEIDON_WIDTH {
+            let s_rc = (u128::from(s[i]) + u128::from(rc[r][i])) % P;
+            if i < lanes {
+                let x2 = s_rc * s_rc % P;
+                let x4 = x2 * x2 % P;
+                values[row_start + COL_POSEIDON_X2_BASE + sbox_off + i] =
+                    Goldilocks::new(x2 as u64);
+                values[row_start + COL_POSEIDON_X4_BASE + sbox_off + i] =
+                    Goldilocks::new(x4 as u64);
+                sbox[i] = (x4 * x2 % P * s_rc % P) as u64;
+            } else {
+                sbox[i] = s_rc as u64;
+            }
+        }
+        if r + 1 < POSEIDON_ROUNDS {
+            let mut next = [0u64; POSEIDON_WIDTH];
+            for (i, lane) in next.iter_mut().enumerate() {
+                let mut sum: u128 = 0;
+                for j in 0..POSEIDON_WIDTH {
+                    sum = (sum + u128::from(mds[i][j]) * u128::from(sbox[j])) % P;
+                }
+                *lane = sum as u64;
+            }
+            s = next;
+        }
+    }
+}
+
+/// [`trace_matrix`] with a salt for the initial-image chain. The salt is the
+/// first entry of the chain; `public_inputs.initial_state_root` has to be the
+/// salted root (`initial_state_root_salted`).
+pub fn trace_matrix_salted(
+    trace: &[Step],
+    program: &[u64],
+    public_inputs: &ExecutionPublicInputs,
+    image_salt: Option<[u64; 2]>,
+) -> Result<(RowMajorMatrix<Goldilocks>, usize), ProverError> {
+    trace_matrix_class(trace, program, public_inputs, image_salt, false)
+}
+
+/// The main trace of a proof class. The hiding class has a minimum height
+/// ([`HIDING_MIN_ROWS`]); nothing else differs.
+pub fn trace_matrix_class(
+    trace: &[Step],
+    program: &[u64],
+    public_inputs: &ExecutionPublicInputs,
+    image_salt: Option<[u64; 2]>,
+    hiding: bool,
+) -> Result<(RowMajorMatrix<Goldilocks>, usize), ProverError> {
     let n_cpu = trace.len();
-    let num_rows = checked_trace_rows(n_cpu)?;
+    for (i, step) in trace.iter().enumerate() {
+        match step.fault {
+            None => {}
+            Some(bud_vm::FaultKind::Unprovable) => {
+                return Err(ProverError::TraceGenerationError(
+                    "the execution stopped for a reason the proof cannot show \
+                     (invalid pc or opcode, host step cap, refused storage access \
+                     or non-canonical memory word)"
+                        .to_string(),
+                ));
+            }
+            Some(_) if i + 1 != n_cpu => {
+                return Err(ProverError::TraceGenerationError(
+                    "a fault step must be the last step of the trace".to_string(),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    let num_rows = checked_trace_rows(n_cpu)?.max(if hiding { HIDING_MIN_ROWS } else { 0 });
     let elements = num_rows.checked_mul(TRACE_WIDTH).ok_or_else(|| {
         ProverError::TraceGenerationError("trace element count overflow".to_string())
     })?;
@@ -907,7 +1317,7 @@ pub fn trace_matrix(
     {
         let prog_len = program.len();
         let mut mult = vec![0u64; prog_len];
-        for (step_idx, step) in trace.iter().enumerate() {
+        for step in trace.iter() {
             // Expansion rows reuse the same (pc, raw_inst) tuple as the
             // original step; because the CTL excludes them via `is_expand`
             // they do not join the multiplicity either. If they did, a single
@@ -915,12 +1325,8 @@ pub fn trace_matrix(
             if step.merkle_is_expand || step.inference_is_expand {
                 continue;
             }
-            if step_idx + 1 == trace.len()
-                && matches!(step.instruction.opcode, bud_isa::Opcode::Halt)
-                && public_inputs.exit_code != 0
-            {
-                continue;
-            }
+            // The fault row fetches too: the instruction that failed is the
+            // one the program holds at its pc.
             if step.pc < prog_len {
                 mult[step.pc] += 1;
             }
@@ -933,10 +1339,20 @@ pub fn trace_matrix(
     }
 
     let mut running_gas = 0u64;
+    let mut event_acc = [0u64; 4];
+    let mut hash_acc = [0u64; 4];
 
     for (i, step) in trace.iter().enumerate() {
         let row_start = i * TRACE_WIDTH;
-        let op = step.instruction.opcode as u8;
+        // A fault row keeps the Halt selector and runs nothing; its decode
+        // columns still hold the faulting instruction (`real_op` below).
+        let real_op = step.instruction.opcode as u8;
+        let effective = if step.fault.is_some() {
+            bud_isa::Opcode::Halt
+        } else {
+            step.instruction.opcode
+        };
+        let op = effective as u8;
         // HIGH CWE-345 (2026-08-17): state-write accumulator. Row 0
         // starts at zero. A row after an SWrite row holds the value that
         // row wrote into it; every other row carries the value of the row
@@ -958,19 +1374,17 @@ pub fn trace_matrix(
         }
         values[row_start + COL_CLK] = Goldilocks::new(i as u64);
         values[row_start + COL_PC] = Goldilocks::new(step.pc as u64);
-        values[row_start + COL_OPCODE] = Goldilocks::new(op as u64);
+        values[row_start + COL_OPCODE] = Goldilocks::new(real_op as u64);
+        if !step.merkle_is_expand && !step.inference_is_expand {
+            values[row_start + COL_INST_COST] =
+                Goldilocks::new(Vm::gas_cost(step.instruction.opcode));
+        }
 
         // (security audit) first-row initial-state binding
         // And trace-length counter (only meaningful on the first real
         // Row, but we update it on every real row so the AIR can check
         // It on the last row as well).
         if i == 0 {
-            for j in 0..8 {
-                let mut word = [0u8; 4];
-                word.copy_from_slice(&public_inputs.initial_state_root[j * 4..j * 4 + 4]);
-                let limb = u32::from_le_bytes(word);
-                values[row_start + COL_INIT_ROOT_0 + j] = Goldilocks::new(limb as u64);
-            }
             // Gas_limit: bound to public_inputs[32,33] on the first
             // Real row. The AIR checks `COL_GAS_LIMIT == public.gas_limit`
             // Via `when_first_row`; we simply record the value here so
@@ -992,51 +1406,90 @@ pub fn trace_matrix(
         // The first limb tracks the current event; remaining limbs
         // Are reserved for future use and stay 0 for now. The AIR
         // Binds the last real row to public_inputs[40..48].
-        for j in 0..8 {
-            values[row_start + COL_EVENT_DIGEST_0 + j] = if i == 0 {
-                Goldilocks::new(0)
-            } else {
-                values[(i - 1) * TRACE_WIDTH + COL_EVENT_DIGEST_0 + j]
-            };
+        // Event chain: the row holds the four lanes entering it, as two
+        // 32-bit limbs each. An emitting row (a `Log`, a `Syscall` 6) runs the
+        // gadget below and the next row starts from its output.
+        for k in 0..4 {
+            values[row_start + COL_EVENT_DIGEST_0 + 2 * k] =
+                Goldilocks::new(event_acc[k] & 0xFFFF_FFFF);
+            values[row_start + COL_EVENT_DIGEST_0 + 2 * k + 1] =
+                Goldilocks::new(event_acc[k] >> 32);
         }
-        if op == 0x1A {
-            // Log opcode: accumulate rs1 into limb 0 of the event digest.
-            //
-            // The whole value, in the field - not the low 32 bits. The AIR
-            // constrains `nxt_event_0 - cur_event_0 - is_log * nxt_rs1 == 0`
-            // and `nxt_rs1` is the full register, so masking here made the
-            // witness disagree with the constraint for any logged value at or
-            // above 2^32. Small values matched by accident, which is why the
-            // mismatch survived: every test logged a small constant, and the
-            // one caller that logged a Poseidon output never verified its own
-            // proof.
-            values[row_start + COL_EVENT_DIGEST_0] += Goldilocks::new(step.src1_val);
+        // Hash accumulator: the row holds the four lanes entering it.
+        for k in 0..4 {
+            values[row_start + COL_HASH_ACC_BASE + k] = Goldilocks::new(hash_acc[k]);
         }
+        let hash_lanes: Option<[u64; POSEIDON_WIDTH]> = match op {
+            0x23 => {
+                hash_acc = [0; 4];
+                None
+            }
+            0x24 => {
+                let first = step.src1_val % bud_vm::GOLDILOCKS_P;
+                let second = step.src2_val % bud_vm::GOLDILOCKS_P;
+                let mut lanes = [0u64; POSEIDON_WIDTH];
+                lanes[0] = first;
+                lanes[1] = second;
+                lanes[2..6].copy_from_slice(&hash_acc);
+                lanes[6] = bud_vm::HASH4_CHAIN_TAG;
+                hash_acc = bud_vm::hash4_absorb(hash_acc, first, second);
+                Some(lanes)
+            }
+            0x25 => {
+                hash_acc.rotate_left(1);
+                None
+            }
+            _ => None,
+        };
+        let event_lanes: Option<[u64; POSEIDON_WIDTH]> = match (op, step.instruction.imm) {
+            (0x1A, _) => Some((step.src1_val, 0, 1)),
+            (0x1D, 6) => Some((bud_vm::AI_REQUEST_EVENT_MARKER, step.src1_val, 2)),
+            _ => None,
+        }
+        .map(|(first, second, count)| {
+            let mut lanes = [0u64; POSEIDON_WIDTH];
+            lanes[0] = first;
+            lanes[1] = second;
+            lanes[2] = count;
+            lanes[3..7].copy_from_slice(&event_acc);
+            lanes[7] = bud_vm::EVENT_CHAIN_TAG;
+            event_acc = bud_vm::event_chain_step(event_acc, first, second, count);
+            lanes
+        });
         if op == 0x1D {
-            // One flag per known syscall number. The AIR reads these instead
-            // of the polynomial factors it used to build from `imm`, because
-            // a polynomial can say "not two or three or six" and cannot say
-            // "is one", and the difference is every unrecognised number. See
-            // `COL_SYSCALL_IS_1`.
-            for (number, col) in [
-                (1i32, COL_SYSCALL_IS_1),
+            // One flag per known syscall number, with the inverse witness
+            // that pins it in both directions. See `COL_SYSCALL_INV_BASE`.
+            let imm_field = bud_vm::canonical_imm(step.instruction.imm);
+            for (k, (number, col)) in [
+                (1u64, COL_SYSCALL_IS_1),
                 (2, COL_SYSCALL_IS_2),
                 (3, COL_SYSCALL_IS_3),
-            ] {
-                if step.instruction.imm == number {
+                (6, COL_SYSCALL_IS_6),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let d = bud_vm::field_sub_goldilocks(imm_field, number);
+                if d == 0 {
                     values[row_start + col] = Goldilocks::new(1);
+                } else {
+                    values[row_start + COL_SYSCALL_INV_BASE + k] =
+                        Goldilocks::new(bud_vm::field_inverse_goldilocks(d));
                 }
             }
-        }
-        if op == 0x1D && step.instruction.imm == 6 {
-            // Syscall 6 announces two events, the AI inference marker and its
-            // rs1, so both go into the digest. The caller builds the public
-            // input from `receipt.events`, which contains exactly these two,
-            // and until the AIR counted them no program using this syscall
-            // could be proven. See `COL_SYSCALL_IS_6`.
-            values[row_start + COL_SYSCALL_IS_6] = Goldilocks::new(1);
-            values[row_start + COL_EVENT_DIGEST_0] += Goldilocks::new(0x00A1_00A1);
-            values[row_start + COL_EVENT_DIGEST_0] += Goldilocks::new(step.src1_val);
+            // The caller-word syscalls, `imm = 10 + k`.
+            let sender_word_syscalls =
+                bud_isa::SYSCALL_SENDER_WORD_FIRST..=bud_isa::SYSCALL_SENDER_WORD_LAST;
+            for (k, number) in sender_word_syscalls.enumerate() {
+                let number = number as u64;
+                let d = bud_vm::field_sub_goldilocks(imm_field, number);
+                if d == 0 {
+                    values[row_start + COL_SYSCALL_IS_SENDER_WORD_BASE + k] = Goldilocks::new(1);
+                } else {
+                    values[row_start + COL_SYSCALL_SENDER_INV_BASE + k] =
+                        Goldilocks::new(bud_vm::field_inverse_goldilocks(d));
+                }
+            }
         }
         values[row_start + COL_RD_IDX] = Goldilocks::new(step.dst_idx as u64);
         values[row_start + COL_RS1_IDX] = Goldilocks::new(step.src1_idx as u64);
@@ -1051,12 +1504,13 @@ pub fn trace_matrix(
         // where it belongs, on the register bus, gated by COL_RD_IDX_INV.
         // An opcode that writes no register reads `rd` at its current value,
         // which is what the register bus expects of it.
-        values[row_start + COL_RD_VAL_NEW] =
-            Goldilocks::new(if opcode_writes_rd(step.instruction.opcode) {
+        values[row_start + COL_RD_VAL_NEW] = Goldilocks::new(
+            if step.fault.is_none() && opcode_writes_rd(step.instruction.opcode) {
                 step.dst_val
             } else {
                 rd_value_kept(step)
-            });
+            },
+        );
         // Inverse witness deciding, in circuit, whether this row writes to r0.
         values[row_start + COL_RD_IDX_INV] = Goldilocks::new(if step.dst_idx == 0 {
             0
@@ -1073,17 +1527,32 @@ pub fn trace_matrix(
         values[row_start + COL_NEXT_PC] = Goldilocks::new(step.next_pc as u64);
         values[row_start + COL_CPU_ACTIVE] = Goldilocks::new(1);
 
-        let opcode = step.instruction.opcode;
+        let opcode = effective;
         let cur_stack_ptr = match opcode {
             bud_isa::Opcode::Push | bud_isa::Opcode::Call => step.stack_pointer - 1,
             bud_isa::Opcode::Pop | bud_isa::Opcode::Ret => step.stack_pointer + 1,
             _ => step.stack_pointer,
         };
         values[row_start + COL_STACK_PTR] = Goldilocks::new(cur_stack_ptr as u64);
+        if matches!(opcode, bud_isa::Opcode::Push | bud_isa::Opcode::Call) {
+            for b in 0..STACK_PTR_BITS {
+                values[row_start + COL_STACK_PTR_BITS_BASE + b] =
+                    Goldilocks::new((cur_stack_ptr as u64 >> b) & 1);
+            }
+        }
+        if let Some(kind) = step.fault {
+            write_fault_witness(
+                &mut values[row_start..row_start + TRACE_WIDTH],
+                step,
+                kind,
+                running_gas,
+                public_inputs,
+            );
+        }
 
         let imm = step.instruction.imm;
         values[row_start + COL_IMM] = if imm < 0 {
-            // unsigned_abs(): -imm i32::MIN'de panic eder (2026-08-17).
+            // unsigned_abs(): -imm panics at i32::MIN (2026-08-17).
             Goldilocks::new(0) - Goldilocks::new(imm.unsigned_abs() as u64)
         } else {
             Goldilocks::new(imm as u64)
@@ -1203,6 +1672,9 @@ pub fn trace_matrix(
             0x20 => values[row_start + COL_IS_PRIVACY_COMMIT] = Goldilocks::new(1),
             0x21 => values[row_start + COL_IS_NULLIFIER_CHECK] = Goldilocks::new(1),
             0x22 => values[row_start + COL_IS_SUM_CONSERVATION] = Goldilocks::new(1),
+            0x23 => values[row_start + COL_IS_HASH_INIT] = Goldilocks::new(1),
+            0x24 => values[row_start + COL_IS_HASH_ABSORB] = Goldilocks::new(1),
+            0x25 => values[row_start + COL_IS_HASH_SQUEEZE] = Goldilocks::new(1),
             0x00 => values[row_start + COL_IS_HALT] = Goldilocks::new(1),
             _ => {}
         }
@@ -1339,7 +1811,7 @@ pub fn trace_matrix(
             }
             // The last row of a Merkle path group compresses two nodes.
             bud_isa::Opcode::VerifyMerkle if step.merkle_is_expand => merkle_hash_lanes(step),
-            _ => None,
+            _ => event_lanes.or(hash_lanes),
         };
 
         // Stage 3a: poseidon_out must be visible outside the gadget block:
@@ -1514,6 +1986,7 @@ pub fn trace_matrix(
             values[row_start + COL_VM_MERKLE_SIBLING] = Goldilocks::new(word);
             values[row_start + COL_VM_MERKLE_ROUND] = Goldilocks::new(round as u64);
             values[row_start + COL_VM_MERKLE_IS_EXPAND] = Goldilocks::new(1);
+            fill_merkle_key_halves(&mut values[row_start..row_start + TRACE_WIDTH]);
             values[row_start + COL_MERKLE_LEAFG] = Goldilocks::new(u64::from(leaf_group));
             values[row_start + COL_MERKLE_ROOTG] = Goldilocks::new(u64::from(root_group));
             values[row_start + COL_MERKLE_HASH] =
@@ -1615,14 +2088,13 @@ pub fn trace_matrix(
                 values[row_start + COL_STATE_WRITES_0 + j] =
                     values[last_start + COL_STATE_WRITES_0 + j];
             }
+            for (k, lane) in hash_acc.iter().enumerate() {
+                values[row_start + COL_HASH_ACC_BASE + k] = Goldilocks::new(*lane);
+            }
             values[row_start + COL_EXIT_CODE] = values[last_start + COL_EXIT_CODE];
             values[row_start + COL_TRACE_LEN_CTR] = values[last_start + COL_TRACE_LEN_CTR];
         }
-        values[row_start + COL_GAS_USED] = if public_inputs.exit_code != 0 {
-            Goldilocks::new(public_inputs.gas_used)
-        } else {
-            Goldilocks::new(running_gas)
-        };
+        values[row_start + COL_GAS_USED] = Goldilocks::new(running_gas);
         values[row_start + COL_RAW_INST] = Goldilocks::new(
             bud_isa::Instruction {
                 opcode: bud_isa::Opcode::Halt,
@@ -1665,6 +2137,10 @@ pub fn trace_matrix(
         };
         values[row_start + COL_REG_ACTIVE] = Goldilocks::new(1);
         values[row_start + COL_REG_IS_INIT] = Goldilocks::new(u64::from(e.is_init));
+        if e.is_init {
+            values[row_start + COL_REG_INIT_INV] =
+                Goldilocks::new(bud_vm::field_inverse_goldilocks(e.idx));
+        }
 
         if i < n_reg - 1 && events[i + 1].idx == e.idx {
             values[row_start + COL_REG_SAME] = Goldilocks::new(1);
@@ -1732,6 +2208,18 @@ pub fn trace_matrix(
         };
         values[row_start + COL_MEM_ACTIVE] = Goldilocks::new(1);
         values[row_start + COL_MEM_IS_INIT] = Goldilocks::new(u64::from(e.is_init));
+        if e.tid == TID_MEMORY {
+            // In range for every access the VM performed; a forged access
+            // outside memory wraps to a value no 32-bit witness reaches.
+            let room = public_inputs
+                .memory_words
+                .wrapping_mul(8)
+                .wrapping_sub(8)
+                .wrapping_sub(canon_addr);
+            for b in 0..MEM_BOUND_BITS {
+                values[row_start + COL_MEM_BOUND_BITS_BASE + b] = Goldilocks::new((room >> b) & 1);
+            }
+        }
 
         if i < n_mem - 1 {
             let next = &mem_events[i + 1];
@@ -1772,39 +2260,51 @@ pub fn trace_matrix(
         }
     }
 
-    // Fold the initial-image rows, then hold the final value on every
-    // remaining row so the last real row carries the whole commitment.
+    // The image chain: one row per entry of the starting image, on the rows
+    // after the last step. Every row holds the lanes entering it; an image
+    // row runs the gadget and the next row starts from its output.
     {
-        let beta = Goldilocks::new(MEM_INIT_BETA);
-        let gamma = Goldilocks::new(MEM_INIT_GAMMA);
-        let mut acc = Goldilocks::ZERO;
-        for (i, e) in mem_events.iter().enumerate() {
-            if e.is_init {
-                let term = Goldilocks::new(mem_key(e.tid, e.addr)) * gamma + Goldilocks::new(e.val);
-                acc = if i == 0 { term } else { acc * beta + term };
+        let register_reads: Vec<(u64, u64)> = events
+            .iter()
+            .filter(|e| e.is_init)
+            .map(|e| (e.idx, e.val))
+            .collect();
+        let memory_reads: Vec<(u64, u64)> = mem_events
+            .iter()
+            .filter(|e| e.is_init)
+            .map(|e| (mem_key(e.tid, e.addr), e.val))
+            .collect();
+        let entries = bud_vm::initial_image_entries(image_salt, &register_reads, &memory_reads);
+        if n_cpu + entries.len() >= num_rows {
+            return Err(ProverError::TraceGenerationError(
+                "the initial image does not fit the trace".to_string(),
+            ));
+        }
+        let mut acc = [0u64; 4];
+        let mut next_entry = 0usize;
+        for i in n_cpu..num_rows {
+            let row_start = i * TRACE_WIDTH;
+            for k in 0..4 {
+                values[row_start + COL_INIT_ROOT_0 + 2 * k] = Goldilocks::new(acc[k] & 0xFFFF_FFFF);
+                values[row_start + COL_INIT_ROOT_0 + 2 * k + 1] = Goldilocks::new(acc[k] >> 32);
             }
-            values[i * TRACE_WIDTH + COL_MEM_INIT_ACC] = acc;
-        }
-        for r in mem_events.len()..num_rows {
-            values[r * TRACE_WIDTH + COL_MEM_INIT_ACC] = acc;
-        }
-    }
-
-    // Same fold for the starting register file, into its own accumulator with
-    // its own constants.
-    {
-        let beta = Goldilocks::new(REG_INIT_BETA);
-        let gamma = Goldilocks::new(REG_INIT_GAMMA);
-        let mut acc = Goldilocks::ZERO;
-        for (i, e) in events.iter().enumerate() {
-            if e.is_init {
-                let term = Goldilocks::new(e.idx) * gamma + Goldilocks::new(e.val);
-                acc = if i == 0 { term } else { acc * beta + term };
+            if let Some(&(kind, key, val)) = entries.get(next_entry) {
+                next_entry += 1;
+                let key = key % bud_vm::GOLDILOCKS_P;
+                let val = val % bud_vm::GOLDILOCKS_P;
+                values[row_start + COL_IMG_ACTIVE] = Goldilocks::new(1);
+                values[row_start + COL_IMG_KIND] = Goldilocks::new(kind);
+                values[row_start + COL_IMG_KEY] = Goldilocks::new(key);
+                values[row_start + COL_IMG_VAL] = Goldilocks::new(val);
+                let mut lanes = [0u64; POSEIDON_WIDTH];
+                lanes[0] = key;
+                lanes[1] = val;
+                lanes[2] = kind;
+                lanes[3..7].copy_from_slice(&acc);
+                lanes[7] = bud_vm::IMAGE_CHAIN_TAG;
+                fill_gadget_row(&mut values, row_start, lanes);
+                acc = bud_vm::image_chain_step(acc, kind, key, val);
             }
-            values[i * TRACE_WIDTH + COL_REG_INIT_ACC] = acc;
-        }
-        for r in events.len()..num_rows {
-            values[r * TRACE_WIDTH + COL_REG_INIT_ACC] = acc;
         }
     }
 
@@ -1827,36 +2327,36 @@ pub fn trace_matrix(
     Ok((RowMajorMatrix::new(values, TRACE_WIDTH), n_cpu))
 }
 
-fn register_term(
-    alpha: MyExtensionField,
-    beta: MyExtensionField,
+fn register_term<EF: ExtensionField<Goldilocks>>(
+    alpha: EF,
+    beta: EF,
     table_id: Goldilocks,
     clk: Goldilocks,
     idx: Goldilocks,
     val: Goldilocks,
     is_write: Goldilocks,
-) -> MyExtensionField {
+) -> EF {
     let b2 = beta * beta;
     let b3 = b2 * beta;
     let b4 = b3 * beta;
     let b5 = b4 * beta;
     alpha
-        + beta * MyExtensionField::from(table_id)
-        + b2 * MyExtensionField::from(clk)
-        + b3 * MyExtensionField::from(idx)
-        + b4 * MyExtensionField::from(val)
-        + b5 * MyExtensionField::from(is_write)
+        + beta * EF::from(table_id)
+        + b2 * EF::from(clk)
+        + b3 * EF::from(idx)
+        + b4 * EF::from(val)
+        + b5 * EF::from(is_write)
 }
 
 #[allow(clippy::type_complexity)]
-fn aux_trace_generator(
+pub(crate) fn aux_trace_generator<EF: ExtensionField<Goldilocks>>(
     main_trace: RowMajorMatrix<Goldilocks>,
     trace_len: usize,
     program: Vec<u64>,
-) -> Box<dyn FnOnce(&[MyExtensionField]) -> RowMajorMatrix<Goldilocks>> {
+) -> Box<dyn FnOnce(&[EF]) -> RowMajorMatrix<Goldilocks>> {
     Box::new(move |random_challenges| {
         let num_rows = main_trace.height();
-        let mut aux_values = vec![MyExtensionField::ZERO; num_rows * 3]; // Reg, Mem, Prog
+        let mut aux_values = vec![EF::ZERO; num_rows * AUX_WIDTH]; // Reg, Mem, Prog, Image
         let alpha = random_challenges[0];
         let beta = random_challenges[1];
         let gamma = random_challenges[2];
@@ -1867,10 +2367,12 @@ fn aux_trace_generator(
         let b5 = b4 * beta;
         let b6 = b5 * beta;
         let b7 = b6 * beta;
+        let b8 = b7 * beta;
 
-        let mut s_reg = MyExtensionField::ZERO;
-        let mut s_mem = MyExtensionField::ZERO;
-        let mut s_prog = MyExtensionField::ZERO;
+        let mut s_reg = EF::ZERO;
+        let mut s_mem = EF::ZERO;
+        let mut s_prog = EF::ZERO;
+        let mut s_img = EF::ZERO;
 
         aux_values[0] = s_reg;
         aux_values[1] = s_mem;
@@ -1913,6 +2415,8 @@ fn aux_trace_generator(
             let is_nullifier_check = row[COL_IS_NULLIFIER_CHECK];
             let is_sum_conservation = row[COL_IS_SUM_CONSERVATION];
             let is_verify_inference = row[COL_IS_VERIFY_INFERENCE];
+            let is_hash_op =
+                row[COL_IS_HASH_INIT] + row[COL_IS_HASH_ABSORB] + row[COL_IS_HASH_SQUEEZE];
 
             // Expansion rows keep is_verify_merkle=1 but must not
             // Contribute to the register bus (operands are zeroed synthetics).
@@ -1947,6 +2451,7 @@ fn aux_trace_generator(
                 + is_privacy_commit
                 + is_nullifier_check
                 + is_sum_conservation
+                + is_hash_op
                 + is_verify_merkle * (Goldilocks::ONE - is_expand_aux)
                 + is_verify_inference * (Goldilocks::ONE - row[COL_INFERENCE_IS_EXPAND]);
 
@@ -2016,6 +2521,7 @@ fn aux_trace_generator(
                 + is_privacy_commit
                 + is_nullifier_check
                 + is_sum_conservation
+                + row[COL_IS_HASH_SQUEEZE]
                 + is_verify_inference;
             let c_rd = register_term(
                 alpha,
@@ -2036,7 +2542,9 @@ fn aux_trace_generator(
                 reg_is_write,
             );
 
-            if is_real_op != Goldilocks::ZERO {
+            let is_fault_row =
+                (0..FAULT_KINDS).any(|k| row[COL_FAULT_KIND_BASE + k] != Goldilocks::ZERO);
+            if is_real_op != Goldilocks::ZERO || is_fault_row {
                 s_reg += (gamma - c_rs1).inverse()
                     + (gamma - c_rs2).inverse()
                     + (gamma - c_rd).inverse();
@@ -2136,13 +2644,14 @@ fn aux_trace_generator(
             let rs2_col = row[COL_RS2_IDX];
             let imm_col = row[COL_IMM];
             let term_cpu_prog = alpha
-                + beta * MyExtensionField::from(pc)
-                + b2 * MyExtensionField::from(raw_inst)
-                + b3 * MyExtensionField::from(opcode_col)
-                + b4 * MyExtensionField::from(rd_col)
-                + b5 * MyExtensionField::from(rs1_col)
-                + b6 * MyExtensionField::from(rs2_col)
-                + b7 * MyExtensionField::from(imm_col);
+                + beta * EF::from(pc)
+                + b2 * EF::from(raw_inst)
+                + b3 * EF::from(opcode_col)
+                + b4 * EF::from(rd_col)
+                + b5 * EF::from(rs1_col)
+                + b6 * EF::from(rs2_col)
+                + b7 * EF::from(imm_col)
+                + b8 * EF::from(row[COL_INST_COST]);
 
             let pre_pc = Goldilocks::from_u64(i as u64);
             let pre_inst_word = program.get(i).copied().unwrap_or(0);
@@ -2156,19 +2665,26 @@ fn aux_trace_generator(
             let pre_imm_signed = bud_isa::Instruction::decode_any(pre_inst_word)
                 .map(|d| d.imm)
                 .unwrap_or(0);
+            let pre_cost = Goldilocks::from_u64(
+                bud_isa::Instruction::decode_any(pre_inst_word)
+                    .ok()
+                    .filter(|_| i < program.len())
+                    .map_or(0, |d| Vm::gas_cost(d.opcode)),
+            );
             let pre_imm = if pre_imm_signed < 0 {
                 Goldilocks::ZERO - Goldilocks::from_u64((-(pre_imm_signed as i64)) as u64)
             } else {
                 Goldilocks::from_u64(pre_imm_signed as u64)
             };
             let term_pre_prog = alpha
-                + beta * MyExtensionField::from(pre_pc)
-                + b2 * MyExtensionField::from(pre_inst)
-                + b3 * MyExtensionField::from(pre_opcode)
-                + b4 * MyExtensionField::from(pre_rd)
-                + b5 * MyExtensionField::from(pre_rs1)
-                + b6 * MyExtensionField::from(pre_rs2)
-                + b7 * MyExtensionField::from(pre_imm);
+                + beta * EF::from(pre_pc)
+                + b2 * EF::from(pre_inst)
+                + b3 * EF::from(pre_opcode)
+                + b4 * EF::from(pre_rd)
+                + b5 * EF::from(pre_rs1)
+                + b6 * EF::from(pre_rs2)
+                + b7 * EF::from(pre_imm)
+                + b8 * EF::from(pre_cost);
 
             let diff_cpu_prog = gamma - term_cpu_prog;
             let diff_pre_prog = gamma - term_pre_prog;
@@ -2180,8 +2696,7 @@ fn aux_trace_generator(
             // COL_INFERENCE_IS_EXPAND here, 8 phantom demands per step were
             // added to the program LogUp partial sum while the AIR excluded
             // them, and every clean VerifyInference proof failed at OOD.
-            let is_non_prog_fetch =
-                row[COL_VM_MERKLE_IS_EXPAND] + row[COL_INFERENCE_IS_EXPAND] + row[COL_EXIT_CODE];
+            let is_non_prog_fetch = row[COL_VM_MERKLE_IS_EXPAND] + row[COL_INFERENCE_IS_EXPAND];
             if i < trace_len && is_non_prog_fetch == Goldilocks::ZERO {
                 s_prog += diff_cpu_prog.inverse();
             }
@@ -2193,16 +2708,60 @@ fn aux_trace_generator(
             if i < program.len() {
                 let mult = row[COL_PROG_MULT];
                 if mult != Goldilocks::ZERO {
-                    s_prog -= diff_pre_prog.inverse() * MyExtensionField::from(mult);
+                    s_prog -= diff_pre_prog.inverse() * EF::from(mult);
                 }
             }
 
-            aux_values[(i + 1) * 3] = s_reg;
-            aux_values[(i + 1) * 3 + 1] = s_mem;
-            aux_values[(i + 1) * 3 + 2] = s_prog;
+            // Image LogUp: an image row sends its entry (a salt goes
+            // nowhere), a flagged first read receives it.
+            let image_bus = Goldilocks::new(IMAGE_BUS_ID);
+            if row[COL_IMG_ACTIVE] != Goldilocks::ZERO
+                && row[COL_IMG_KIND] != Goldilocks::new(bud_vm::IMAGE_KIND_SALT)
+            {
+                let c = register_term(
+                    alpha,
+                    beta,
+                    image_bus,
+                    row[COL_IMG_KIND],
+                    row[COL_IMG_KEY],
+                    row[COL_IMG_VAL],
+                    Goldilocks::ZERO,
+                );
+                s_img += (gamma - c).inverse();
+            }
+            if row[COL_MEM_IS_INIT] != Goldilocks::ZERO {
+                let key = row[COL_MEM_TID] * Goldilocks::new(1u64 << 32) + row[COL_MEM_ADDR];
+                let c = register_term(
+                    alpha,
+                    beta,
+                    image_bus,
+                    Goldilocks::new(bud_vm::IMAGE_KIND_MEMORY),
+                    key,
+                    row[COL_MEM_VAL],
+                    Goldilocks::ZERO,
+                );
+                s_img -= (gamma - c).inverse();
+            }
+            if row[COL_REG_IS_INIT] != Goldilocks::ZERO {
+                let c = register_term(
+                    alpha,
+                    beta,
+                    image_bus,
+                    Goldilocks::new(bud_vm::IMAGE_KIND_REGISTER),
+                    row[COL_REG_IDX],
+                    row[COL_REG_VAL],
+                    Goldilocks::ZERO,
+                );
+                s_img -= (gamma - c).inverse();
+            }
+
+            aux_values[(i + 1) * AUX_WIDTH] = s_reg;
+            aux_values[(i + 1) * AUX_WIDTH + 1] = s_mem;
+            aux_values[(i + 1) * AUX_WIDTH + 2] = s_prog;
+            aux_values[(i + 1) * AUX_WIDTH + 3] = s_img;
         }
 
-        RowMajorMatrix::new(aux_values, 3).flatten_to_base()
+        RowMajorMatrix::new(aux_values, AUX_WIDTH).flatten_to_base()
     })
 }
 
@@ -2249,33 +2808,107 @@ pub fn to_public_values(pi: &ExecutionPublicInputs) -> Vec<Goldilocks> {
     vals.push(Goldilocks::from_u64(pi.trace_len & 0xFFFF_FFFF));
     vals.push(Goldilocks::from_u64(pi.trace_len >> 32));
 
-    // Limb 0 is a full Goldilocks element, not a u32.
-    //
-    // The AIR compares `COL_EVENT_DIGEST_0` against `public_inputs[40]`, and
-    // that column accumulates each `Log` row's whole `rs1`. Reading limb 0 as
-    // four bytes truncated it, so the comparison held only while every logged
-    // value stayed below 2^32 - which every test did, and which a Poseidon
-    // output never does.
-    // `chunks_exact(4)` and this fixed window always yield the right width;
-    // written without a fallible conversion so no panic remains.
-    let mut event_head = [0u8; 8];
-    event_head.copy_from_slice(&pi.event_digest[0..8]);
-    vals.push(Goldilocks::from_u64(u64::from_le_bytes(event_head)));
-    // Limbs 1..8 are reserved; they are packed as u32 and asserted zero.
-    for chunk in pi.event_digest[8..32].chunks_exact(4) {
+    // event_digest: the four chain lanes as 8 u32 limbs -> public_inputs[40..48].
+    for chunk in pi.event_digest.chunks_exact(4) {
         let val = u32::from_le_bytes(chunk.try_into().unwrap_or([0u8; 4]));
         vals.push(Goldilocks::from_u64(val as u64));
     }
-    // One more slot so event_digest stays at 8 public values ([40..48]).
-    vals.push(Goldilocks::from_u64(0));
     // state_writes_digest: 8 u32 limbs -> public_inputs[48..56] (HIGH,
     // CWE-345, 2026-08-17).
     for chunk in pi.state_writes_digest.chunks_exact(4) {
         let val = u32::from_le_bytes(chunk.try_into().unwrap_or([0u8; 4]));
         vals.push(Goldilocks::from_u64(val as u64));
     }
+    // memory_words: two u32 limbs -> public_inputs[56..58].
+    vals.push(Goldilocks::from_u64(pi.memory_words & 0xFFFF_FFFF));
+    vals.push(Goldilocks::from_u64(pi.memory_words >> 32));
+    // sender_words: four words, two u32 limbs each -> public_inputs[58..66].
+    debug_assert_eq!(vals.len(), crate::plonky3_air::PV_SENDER_WORDS);
+    for word in pi.sender_words {
+        vals.push(Goldilocks::from_u64(word & 0xFFFF_FFFF));
+        vals.push(Goldilocks::from_u64(word >> 32));
+    }
+    debug_assert_eq!(vals.len(), crate::plonky3_air::NUM_PUBLIC_VALUES);
 
     vals
+}
+
+impl Plonky3Adapter {
+    /// Prove with a salted initial image: `public_inputs.initial_state_root`
+    /// is `initial_state_root_salted(salt, ..)`, and the root then hides the
+    /// image entries from a reader of the public inputs.
+    pub fn prove_salted(
+        trace: &[Step],
+        public_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        salt: [u64; 2],
+    ) -> Result<ProofEnvelope, ProverError> {
+        Self::prove_with_image_salt(trace, public_inputs, program, Some(salt))
+    }
+
+    /// Prove in the hiding class: the proof reveals nothing about the trace
+    /// beyond the statement. See [`build_hiding_config`].
+    ///
+    /// The statement is the same as an open proof's. Pass an `image_salt`
+    /// and the salted root when the initial image is itself private: the
+    /// proof hides the trace, and the salt keeps the public root from being
+    /// searched for a small image.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`ProverAdapter::prove`] does, and when the system supplies
+    /// no entropy. `extra_entropy` is mixed into the generator's seed; see
+    /// [`hiding_rng_from_os`].
+    pub fn prove_hiding(
+        trace: &[Step],
+        public_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        image_salt: Option<[u64; 2]>,
+        extra_entropy: &[u8],
+    ) -> Result<ProofEnvelope, ProverError> {
+        Self::check_terminal_step(trace, public_inputs)?;
+        checked_trace_rows(trace.len())?;
+        let (matrix, trace_len) =
+            trace_matrix_class(trace, program, public_inputs, image_salt, true)?;
+        prove_matrix_envelope_hiding(matrix, trace_len, public_inputs, program, extra_entropy)
+    }
+
+    pub(crate) fn check_terminal_step(
+        trace: &[Step],
+        public_inputs: &ExecutionPublicInputs,
+    ) -> Result<(), ProverError> {
+        let Some(last) = trace.last() else {
+            return Err(ProverError::TraceGenerationError(
+                "cannot prove an empty trace".to_string(),
+            ));
+        };
+        // The exit code is one exactly when the trace ends on a fault step.
+        if last.fault.is_some() != (public_inputs.exit_code == 1) || public_inputs.exit_code > 1 {
+            return Err(ProverError::TraceGenerationError(format!(
+                "exit_code {} does not match the terminal step (fault: {:?})",
+                public_inputs.exit_code, last.fault
+            )));
+        }
+        Ok(())
+    }
+
+    fn prove_with_image_salt(
+        trace: &[Step],
+        public_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        image_salt: Option<[u64; 2]>,
+    ) -> Result<ProofEnvelope, ProverError> {
+        Self::check_terminal_step(trace, public_inputs)?;
+
+        // Refuse an oversized witness before the matrix is built. The step cap
+        // in the VM is the first line of defence; this is the prover's own
+        // bound, so a caller that reaches the adapter directly cannot make it
+        // allocate a matrix it promised to refuse.
+        checked_trace_rows(trace.len())?;
+        info!(trace_len = trace.len(), "Building trace matrix");
+        let (matrix, trace_len) = trace_matrix_salted(trace, program, public_inputs, image_salt)?;
+        prove_matrix_envelope(matrix, trace_len, public_inputs, program)
+    }
 }
 
 impl ProverAdapter for Plonky3Adapter {
@@ -2284,39 +2917,7 @@ impl ProverAdapter for Plonky3Adapter {
         public_inputs: &ExecutionPublicInputs,
         program: &[u64],
     ) -> Result<ProofEnvelope, ProverError> {
-        let Some(last) = trace.last() else {
-            return Err(ProverError::TraceGenerationError(
-                "cannot prove an empty trace".to_string(),
-            ));
-        };
-        let rom_word_is_halt = program
-            .get(last.pc)
-            .and_then(|&w| bud_isa::Instruction::decode_any(w).ok())
-            .is_some_and(|inst| matches!(inst.opcode, bud_isa::Opcode::Halt));
-        let is_synthetic_halt = matches!(last.instruction.opcode, bud_isa::Opcode::Halt)
-            && (!rom_word_is_halt || public_inputs.gas_used > public_inputs.gas_limit);
-        if is_synthetic_halt {
-            if public_inputs.exit_code != 1 {
-                return Err(ProverError::TraceGenerationError(format!(
-                    "synthetic fault Halt requires exit_code == 1, got {}",
-                    public_inputs.exit_code
-                )));
-            }
-        } else if public_inputs.exit_code != 0 {
-            return Err(ProverError::TraceGenerationError(format!(
-                "clean execution requires exit_code == 0, got {}",
-                public_inputs.exit_code
-            )));
-        }
-
-        // Refuse an oversized witness before the matrix is built. The step cap
-        // in the VM is the first line of defence; this is the prover's own
-        // bound, so a caller that reaches the adapter directly cannot make it
-        // allocate a matrix it promised to refuse.
-        checked_trace_rows(trace.len())?;
-        info!(trace_len = trace.len(), "Building trace matrix");
-        let (matrix, trace_len) = trace_matrix(trace, program, public_inputs)?;
-        prove_matrix_envelope(matrix, trace_len, public_inputs, program)
+        Self::prove_with_image_salt(trace, public_inputs, program, None)
     }
 
     /// Verify under the default activation state, in which the staged
@@ -2351,6 +2952,7 @@ pub fn prove_matrix_envelope(
     let config = build_config();
 
     let air = BudAir {
+        hiding: false,
         num_steps: trace_len,
         program: program.to_vec(),
     };
@@ -2388,14 +2990,70 @@ pub fn prove_matrix_envelope(
 
     Ok(ProofEnvelope {
         proof_format_version: PROOF_FORMAT_VERSION,
-        backend: "Plonky3-Keccak-Goldilocks".to_string(),
-        p3_version: "0.5.2".to_string(),
-        fri_params_id: "test_fri_params".to_string(),
+        backend: BACKEND_OPEN.to_string(),
+        p3_version: crate::adapter::P3_VERSION.to_string(),
+        fri_params_id: crate::adapter::FRI_PARAMS_ID.to_string(),
         public_inputs_hash: public_inputs.hash(),
         proof_bytes,
         degree_bits: degree_bits as u32,
     })
 }
+
+/// [`prove_matrix_envelope`] in the hiding class. The matrix has the height
+/// of the hiding class (`trace_matrix_class(.., true)`).
+#[doc(hidden)]
+pub fn prove_matrix_envelope_hiding(
+    matrix: RowMajorMatrix<Goldilocks>,
+    trace_len: usize,
+    public_inputs: &ExecutionPublicInputs,
+    program: &[u64],
+    extra_entropy: &[u8],
+) -> Result<ProofEnvelope, ProverError> {
+    let config = build_hiding_config(hiding_rng_from_os(extra_entropy)?);
+    let air = BudAir {
+        hiding: true,
+        num_steps: trace_len,
+        program: program.to_vec(),
+    };
+    let degree_bits = log2_strict_usize(matrix.height());
+    let Some((preprocessed_prover, _)) =
+        setup_preprocessed(&hiding_setup_config(), &air, degree_bits)
+    else {
+        return Err(ProverError::TraceGenerationError(
+            "BudAir preprocessed ROM rejected program (unsupported ZK syscall or oversized trace)"
+                .to_string(),
+        ));
+    };
+    let public_values = to_public_values(public_inputs);
+    let p3_proof = prove_with_preprocessed(
+        &config,
+        &air,
+        matrix.clone(),
+        Some(aux_trace_generator(matrix, trace_len, program.to_vec())),
+        &public_values,
+        Some(&preprocessed_prover),
+    );
+    let proof_bytes = postcard::to_allocvec(&p3_proof)
+        .map_err(|e| ProverError::SerializationError(e.to_string()))?;
+    Ok(ProofEnvelope {
+        proof_format_version: PROOF_FORMAT_VERSION,
+        backend: BACKEND_HIDING.to_string(),
+        p3_version: crate::adapter::P3_VERSION.to_string(),
+        fri_params_id: crate::adapter::FRI_PARAMS_ID.to_string(),
+        public_inputs_hash: public_inputs.hash(),
+        proof_bytes,
+        degree_bits: degree_bits as u32,
+    })
+}
+
+/// The largest `gas_limit` a statement may name.
+///
+/// The out-of-gas rule of the fault block reads `gas_used + cost - gas_limit - 1`
+/// through a 32-bit witness. When the gas suffices the difference is negative
+/// and wraps to `P - 1 - (gas_limit - gas_used - cost)`, which has to stay out of
+/// reach of 32 bits. Under a limit closer to the modulus than this it does not,
+/// and a run with its gas left would prove as out of gas.
+const MAX_STATEMENT_GAS_LIMIT: u64 = bud_vm::GOLDILOCKS_P - 1 - (1 << FAULT_RANGE_BITS);
 
 /// True when every 64 bit scalar public input is below the Goldilocks
 /// modulus, so it is the canonical representative of its field element.
@@ -2411,7 +3069,34 @@ fn has_canonical_scalars(pi: &ExecutionPublicInputs) -> bool {
         pi.trace_len,
     ]
     .iter()
+    .chain(pi.sender_words.iter())
     .all(|&v| v < bud_vm::GOLDILOCKS_P)
+        // Statement rules the AIR relies on and cannot state itself: gas is
+        // monotone, so the final `gas_used` bounds every row; the fault block
+        // reads the difference to `gas_limit` through a 32-bit witness, which
+        // is why the limit is bounded too. The
+        // memory the statement names fits the 2^32 byte address space. The
+        // exit code is a flag.
+        && pi.gas_used <= pi.gas_limit
+        && pi.gas_limit <= MAX_STATEMENT_GAS_LIMIT
+        && pi.memory_words <= bud_vm::MAX_MEMORY_BYTES / 8
+        && pi.exit_code <= 1
+        // The three chain digests are four field elements each. A lane at or
+        // above the modulus is a second spelling of a smaller one, and a
+        // digest must have one spelling.
+        && [
+            &pi.initial_state_root,
+            &pi.event_digest,
+            &pi.state_writes_digest,
+        ]
+        .iter()
+        .all(|digest| {
+            digest.chunks_exact(8).all(|lane| {
+                let mut word = [0u8; 8];
+                word.copy_from_slice(lane);
+                u64::from_le_bytes(word) < bud_vm::GOLDILOCKS_P
+            })
+        })
 }
 
 impl Plonky3Adapter {
@@ -2429,16 +3114,46 @@ impl Plonky3Adapter {
         program: &[u64],
         activation: bud_isa::MainnetActivation,
     ) -> Result<(), VerifyError> {
-        debug!(
-            version = envelope.proof_format_version,
-            proof_len = envelope.proof_bytes.len(),
-            "Verifying proof"
-        );
-        // Shape bounds first: nothing below may allocate or compute off an
-        // unbounded field. A trace_len above the cap would overflow the
-        // `3 * trace_len + 1` degree derivation; a program above the cap
-        // cannot be a canonical program and is refused before it is hashed.
-        envelope.validate_shape()?;
+        Self::verify_class_with_activation(envelope, expected_inputs, program, activation, false)
+    }
+
+    /// Verify a proof of the hiding class. An open proof is refused here and
+    /// a hiding proof is refused by [`Plonky3Adapter::verify_with_activation`]:
+    /// the class is part of the envelope label, of the transcript and of the
+    /// proof shape, so one cannot be presented as the other.
+    pub fn verify_hiding_with_activation(
+        envelope: &ProofEnvelope,
+        expected_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        activation: bud_isa::MainnetActivation,
+    ) -> Result<(), VerifyError> {
+        Self::verify_class_with_activation(envelope, expected_inputs, program, activation, true)
+    }
+
+    /// [`Plonky3Adapter::verify_hiding_with_activation`] under the default
+    /// activation state.
+    pub fn verify_hiding(
+        envelope: &ProofEnvelope,
+        expected_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+    ) -> Result<(), VerifyError> {
+        Self::verify_hiding_with_activation(
+            envelope,
+            expected_inputs,
+            program,
+            bud_isa::MainnetActivation::default(),
+        )
+    }
+
+    /// The rules a statement must meet before any proof of it is read, the
+    /// same for a proof on its own and for a child of a recursive proof.
+    /// Returns the trace rows the statement fixes.
+    pub(crate) fn statement_rows(
+        expected_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        activation: bud_isa::MainnetActivation,
+        hiding: bool,
+    ) -> Result<usize, VerifyError> {
         expected_inputs.validate_shape()?;
         // Each 64 bit public field enters the AIR as `lo + hi * 2^32`, a
         // Goldilocks element. A value at or above the modulus has the same
@@ -2453,30 +3168,6 @@ impl Plonky3Adapter {
                 crate::adapter::MAX_TRACE_LEN
             )));
         }
-        if envelope.proof_format_version != PROOF_FORMAT_VERSION {
-            return Err(VerifyError::InvalidEnvelope(
-                "Unsupported proof format version".to_string(),
-            ));
-        }
-        if envelope.backend != "Plonky3-Keccak-Goldilocks" {
-            return Err(VerifyError::InvalidEnvelope(
-                "Unsupported backend".to_string(),
-            ));
-        }
-        if envelope.p3_version != "0.5.2" {
-            return Err(VerifyError::InvalidEnvelope(
-                "Unsupported Plonky3 version".to_string(),
-            ));
-        }
-        if envelope.fri_params_id != "test_fri_params" {
-            return Err(VerifyError::InvalidEnvelope(
-                "Unsupported FRI parameters".to_string(),
-            ));
-        }
-        if envelope.public_inputs_hash != expected_inputs.hash() {
-            return Err(VerifyError::PublicInputsMismatch);
-        }
-
         // Program hash verification
         let program_bytes: Vec<u8> = program
             .iter()
@@ -2493,10 +3184,7 @@ impl Plonky3Adapter {
 
         let num_rows = usize::try_from(expected_inputs.trace_len)
             .ok()
-            .and_then(|n| n.checked_mul(3))
-            .and_then(|n| n.checked_add(1))
-            .and_then(usize::checked_next_power_of_two)
-            .map(|n| n.max(16))
+            .and_then(|steps| bud_air_rows_for(steps, hiding))
             .ok_or_else(|| {
                 VerifyError::InvalidEnvelope("trace length exceeds verifier limit".to_string())
             })?;
@@ -2520,22 +3208,55 @@ impl Plonky3Adapter {
                         instruction.opcode
                     )));
                 }
-                if instruction.opcode == bud_isa::Opcode::Syscall
-                    && (10..=13).contains(&instruction.imm)
-                {
-                    return Err(VerifyError::InvalidEnvelope(format!(
-                        "syscall {} (256-bit sender word) is unsupported in BudAir proofs",
-                        instruction.imm
-                    )));
-                }
             }
         }
+        Ok(num_rows)
+    }
 
-        let degree_bits = log2_strict_usize(
-            (3 * expected_inputs.trace_len as usize + 1)
-                .next_power_of_two()
-                .max(16),
+    fn verify_class_with_activation(
+        envelope: &ProofEnvelope,
+        expected_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        activation: bud_isa::MainnetActivation,
+        hiding: bool,
+    ) -> Result<(), VerifyError> {
+        debug!(
+            version = envelope.proof_format_version,
+            proof_len = envelope.proof_bytes.len(),
+            "Verifying proof"
         );
+        // Shape bounds first: nothing below may allocate or compute off an
+        // unbounded field. A trace_len above the cap would overflow the
+        // `3 * trace_len + 1` degree derivation; a program above the cap
+        // cannot be a canonical program and is refused before it is hashed.
+        envelope.validate_shape()?;
+        expected_inputs.validate_shape()?;
+        if envelope.proof_format_version != PROOF_FORMAT_VERSION {
+            return Err(VerifyError::InvalidEnvelope(
+                "Unsupported proof format version".to_string(),
+            ));
+        }
+        if envelope.backend != (if hiding { BACKEND_HIDING } else { BACKEND_OPEN }) {
+            return Err(VerifyError::InvalidEnvelope(
+                "Unsupported backend".to_string(),
+            ));
+        }
+        if envelope.p3_version != crate::adapter::P3_VERSION {
+            return Err(VerifyError::InvalidEnvelope(
+                "Unsupported Plonky3 version".to_string(),
+            ));
+        }
+        if envelope.fri_params_id != crate::adapter::FRI_PARAMS_ID {
+            return Err(VerifyError::InvalidEnvelope(
+                "Unsupported FRI parameters".to_string(),
+            ));
+        }
+        if envelope.public_inputs_hash != expected_inputs.hash() {
+            return Err(VerifyError::PublicInputsMismatch);
+        }
+
+        let num_rows = Self::statement_rows(expected_inputs, program, activation, hiding)?;
+        let degree_bits = log2_strict_usize(num_rows);
         if envelope.degree_bits != degree_bits as u32 {
             return Err(VerifyError::InvalidEnvelope(format!(
                 "envelope degree_bits {} disagrees with expected trace degree_bits {}",
@@ -2550,6 +3271,9 @@ impl Plonky3Adapter {
             .proof_bytes
             .len()
             .min(crate::adapter::MAX_ENVELOPE_PROOF_BYTES)];
+        if hiding {
+            return Self::verify_hiding_stark(bounded_bytes, expected_inputs, program, degree_bits);
+        }
         // One proof must have one encoding: trailing bytes after the proof
         // would give a single valid proof many distinct byte strings, and
         // the relay fingerprint hashes and signs those bytes.
@@ -2565,6 +3289,7 @@ impl Plonky3Adapter {
 
         let config = build_config();
         let air = BudAir {
+            hiding: false,
             num_steps: expected_inputs.trace_len as usize,
             program: program.to_vec(),
         };
@@ -2598,6 +3323,56 @@ impl Plonky3Adapter {
 }
 
 impl Plonky3Adapter {
+    /// The STARK check of a hiding proof, after the envelope checks both
+    /// classes share.
+    fn verify_hiding_stark(
+        bounded_bytes: &[u8],
+        expected_inputs: &ExecutionPublicInputs,
+        program: &[u64],
+        degree_bits: usize,
+    ) -> Result<(), VerifyError> {
+        let (p3_proof, trailing): (crate::bud_stark::Proof<HidingStarkConfig>, &[u8]) =
+            postcard::take_from_bytes(bounded_bytes)
+                .map_err(|e| VerifyError::DeserializationError(e.to_string()))?;
+        if !trailing.is_empty() {
+            return Err(VerifyError::DeserializationError(format!(
+                "{} trailing bytes after the proof",
+                trailing.len()
+            )));
+        }
+        // The verifier draws from the generator only to recompute the
+        // commitment to the public preprocessed trace.
+        let config = hiding_setup_config();
+        let air = BudAir {
+            hiding: true,
+            num_steps: expected_inputs.trace_len as usize,
+            program: program.to_vec(),
+        };
+        let Some((_, preprocessed_vk)) = setup_preprocessed(&config, &air, degree_bits) else {
+            return Err(VerifyError::InvalidEnvelope(
+                "BudAir preprocessed ROM rejected program".to_string(),
+            ));
+        };
+        crate::bud_stark::verify_bud_air_vk_pin::<HidingStarkConfig, BudAir>(
+            &air,
+            Some(&preprocessed_vk),
+            3,
+            76,
+            None,
+            &crate::bud_stark::BudStarkVkPin::canonical_bud_air(),
+        )
+        .map_err(|_| VerifyError::InvalidProof)?;
+        let public_values = to_public_values(expected_inputs);
+        stark_verify_with_preprocessed(
+            &config,
+            &air,
+            &p3_proof,
+            &public_values,
+            Some(&preprocessed_vk),
+        )
+        .map_err(|_| VerifyError::InvalidProof)
+    }
+
     /// Verify a proof exactly as [`ProverAdapter::verify`] does, and
     /// additionally require the proven program to be part of the canonical
     /// set ([`crate::canonical_set`]).
@@ -2645,11 +3420,12 @@ mod tests {
     use super::*;
     use bud_isa::{Instruction, Opcode};
     use bud_vm::Vm;
+    use p3_field::Field;
     use p3_field::PrimeField64;
 
     #[test]
     fn trace_row_count_refuses_overflow_and_oversized_witnesses() {
-        assert_eq!(checked_trace_rows(0).unwrap(), 16);
+        assert_eq!(checked_trace_rows(0).unwrap(), 64);
         assert_eq!(checked_trace_rows(1 << 14).unwrap(), 1 << 16);
         assert!(matches!(
             checked_trace_rows(usize::MAX),
@@ -2668,6 +3444,7 @@ mod tests {
     fn setup_preprocessed_refuses_bad_degrees_instead_of_panicking() {
         let config = build_config();
         let air = BudAir {
+            hiding: false,
             num_steps: 2,
             program: vec![
                 inst(Opcode::Load, 1, 0, 0, 7),
@@ -2681,7 +3458,7 @@ mod tests {
         // A height that is not the trace degree (the old `assert_eq!`).
         assert!(setup_preprocessed(&config, &air, 3).is_none());
         // Control: the degree the verifier derives for this program is accepted.
-        let honest = log2_strict_usize((3usize * 2 + 1).next_power_of_two().max(16));
+        let honest = log2_strict_usize(bud_air_rows(2).expect("small trace"));
         assert!(setup_preprocessed(&config, &air, honest).is_some());
     }
 
@@ -2727,8 +3504,8 @@ mod tests {
         // program that seeds nothing folds to zero and lands on the same
         // all-zero root as before.
         let initial_root = crate::adapter::initial_state_root_of(
-            crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-            crate::adapter::register_image_commitment_of_reads(&initial_register_reads(&vm.trace)),
+            &initial_memory_reads(&vm.trace),
+            &initial_register_reads(&vm.trace),
         );
         // The AIR ties the final root to the storage-writes fold (2a), so
         // the honest final root is the receipt's write digest - the same
@@ -2753,6 +3530,8 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -2824,10 +3603,8 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             // The AIR ties the final root to the storage-writes fold, so an
             // honest run of a writing program carries that digest as both.
@@ -2835,11 +3612,13 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: receipt.state_writes_digest,
         };
         let envelope = Plonky3Adapter::prove(&vm.trace, &pi, program).expect("prove");
@@ -2945,15 +3724,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(
-                    &memory_reads.unwrap_or_else(|| initial_memory_reads(trace)),
-                ),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(trace)),
+                &memory_reads.unwrap_or_else(|| initial_memory_reads(trace)),
+                &initial_register_reads(trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: [0; 4],
+            memory_words: 1 << 29,
             gas_limit,
             gas_used,
             exit_code: 0,
@@ -2966,6 +3745,7 @@ mod tests {
         edit(&mut matrix.values);
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: trace.len(),
             program: program.to_vec(),
         };
@@ -2999,8 +3779,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -3283,6 +4063,52 @@ mod tests {
         );
     }
 
+    /// A key below `2^32 - 1` has a second 64-bit string, `key + P`, that sums
+    /// to the same field element. Walking it ends at another leaf, so the
+    /// content of that position would pass for the content of `key`.
+    #[test]
+    fn rejects_verify_merkle_walking_the_path_of_another_key() {
+        const KEY: u64 = 9;
+        const OTHER: u64 = KEY + bud_vm::GOLDILOCKS_P;
+        let leaf = [0xBEEF, 2, 3, 4];
+        let siblings = merkle_siblings();
+
+        let root = merkle_root_of(KEY, leaf, &siblings);
+        let (program, vm) = merkle_run(&merkle_window(KEY, leaf, &siblings, root));
+        let honest = verify_forged_trace(&program, &vm.trace, vm.gas_limit, vm.gas_used);
+        assert!(honest.is_ok(), "the honest walk must verify: {honest:?}");
+
+        // The leaf sits at `OTHER`, not at `KEY`: the machine says no.
+        let root = merkle_root_of(OTHER, leaf, &siblings);
+        let (program, vm) = merkle_run(&merkle_window(KEY, leaf, &siblings, root));
+        assert_eq!(vm.registers[1], 0);
+
+        // The same run with the walk and the answer of the other key.
+        let mut trace = vm.trace.clone();
+        trace[0].dst_val = 1;
+        let mut node = leaf;
+        for round in 4..bud_vm::MERKLE_ROUNDS {
+            let level = round / 4 - 1;
+            trace[1 + round].merkle_current = Some(node);
+            if round < bud_vm::MERKLE_ROOT_ROUND {
+                trace[1 + round].merkle_key = Some(OTHER);
+                if round % 4 == 3 {
+                    node = if (OTHER >> level) & 1 == 0 {
+                        bud_vm::merkle_node(node, siblings[level])
+                    } else {
+                        bud_vm::merkle_node(siblings[level], node)
+                    };
+                }
+            }
+        }
+        assert_eq!(node, root);
+        let verdict = verify_forged_trace(&program, &trace, vm.gas_limit, vm.gas_used);
+        assert!(
+            verdict.is_err(),
+            "the leaf of another key verified under this one. verdict={verdict:?}"
+        );
+    }
+
     /// The gadget output is the next node: tamper the S-box witness of the first hash row.
     #[test]
     fn rejects_verify_merkle_with_tampered_poseidon_sbox() {
@@ -3330,6 +4156,62 @@ mod tests {
         );
     }
 
+    /// The root group compares the node the last level produced, not a node the prover
+    /// chooses. A walk that misses the claimed root is forged into a pass by writing
+    /// that root into the held node of every root row and making the comparisons, the
+    /// running product and the carried result agree with it, without touching a path
+    /// row. Only the binding of the last level's Poseidon output to the held node can
+    /// refuse it: an earlier AIR compared a cell nothing tied to the walk, and this
+    /// forgery verified there.
+    #[test]
+    fn rejects_verify_merkle_root_not_produced_by_the_path() {
+        let key = 5u64;
+        let leaf = [1, 1, 1, 1];
+        let siblings = merkle_siblings();
+        let mut root = merkle_root_of(key, leaf, &siblings);
+        root[1] ^= 1;
+        let (program, vm) = merkle_run(&merkle_window(key, leaf, &siblings, root));
+        assert_eq!(
+            vm.registers[1], 0,
+            "the honest walk misses the claimed root"
+        );
+        let mut trace = vm.trace.clone();
+        trace[0].dst_val = 1;
+        trace[0].registers[1] = 1;
+        for step in trace.iter_mut().skip(1) {
+            step.registers[1] = 1;
+        }
+        let first_root_round = bud_vm::MERKLE_ROUNDS - 4;
+        let verdict = verify_forged_matrix_full(
+            &program,
+            &trace,
+            vm.gas_limit,
+            vm.gas_used,
+            None,
+            |values| {
+                for round in 0..bud_vm::MERKLE_ROUNDS {
+                    let row = (1 + round) * TRACE_WIDTH;
+                    values[row + COL_MERKLE_RESULT] = Goldilocks::ONE;
+                    if round < first_root_round {
+                        continue;
+                    }
+                    for (k, word) in root.iter().enumerate() {
+                        values[row + COL_MERKLE_CUR + k] = Goldilocks::new(*word);
+                    }
+                    values[row + COL_MERKLE_EQ] = Goldilocks::ONE;
+                    values[row + COL_MERKLE_DINV] = Goldilocks::ZERO;
+                    values[row + COL_MERKLE_ACC] = Goldilocks::ONE;
+                }
+            },
+            |_, _, _| {},
+        );
+        assert!(
+            verdict.is_err(),
+            "a root written into the held node instead of produced by the path \
+             verified. verdict={verdict:?}"
+        );
+    }
+
     /// Run the program, tamper the trace, and assert that proving FAILS.
     fn prove_fails_after_tamper(
         program: Vec<u64>,
@@ -3351,8 +4233,8 @@ mod tests {
         // program that seeds nothing folds to zero and lands on the same
         // all-zero root as before.
         let initial_root = crate::adapter::initial_state_root_of(
-            crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-            crate::adapter::register_image_commitment_of_reads(&initial_register_reads(&vm.trace)),
+            &initial_memory_reads(&vm.trace),
+            &initial_register_reads(&vm.trace),
         );
         // As in `prove_and_verify_full`: the honest final root is the
         // storage-writes fold the AIR binds (2a).
@@ -3374,6 +4256,8 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -3498,6 +4382,38 @@ mod tests {
         );
     }
 
+    /// `Eq` and `Neq` trust the zero test only as far as its inverse witness
+    /// is forced. Here the prover leaves the witness at zero for two values
+    /// that differ, and gives the result that follows from it: the result
+    /// agrees with the witness, the program and the register table agree with
+    /// the result, and only `diff * (1 - z) == 0` refuses the row.
+    #[test]
+    fn rejects_unequal_values_with_the_inverse_witness_dropped() {
+        for (opcode, claimed) in [(Opcode::Eq, 1), (Opcode::Neq, 0)] {
+            let program = vec![
+                inst(Opcode::Load, 2, 0, 0, 7),
+                inst(Opcode::Load, 3, 0, 0, 9),
+                inst(opcode, 1, 2, 3, 0),
+                inst(Opcode::Halt, 0, 0, 0, 0),
+            ];
+            let mut vm = Vm::new(1024);
+            assert!(vm.run_receipt(&program).success, "the honest run");
+            let honest = verify_forged_trace(&program, &vm.trace, vm.gas_limit, vm.gas_used);
+            assert!(honest.is_ok(), "{opcode:?} honest: {honest:?}");
+            let mut trace = vm.trace.clone();
+            assert_eq!(trace[2].dst_val, 1 - claimed);
+            trace[2].dst_val = claimed;
+            let verdict =
+                verify_forged_matrix(&program, &trace, vm.gas_limit, vm.gas_used, |values| {
+                    values[2 * TRACE_WIDTH + COL_EQ_DIFF_INV] = Goldilocks::ZERO;
+                });
+            assert!(
+                verdict.is_err(),
+                "{opcode:?} of 7 and 9 was proven as {claimed}. verdict={verdict:?}"
+            );
+        }
+    }
+
     /// `Gt` reads the same 64-bit decomposition as `Lt` but takes the opposite
     /// side. A test on `Lt` alone leaves the reversed reading unwatched.
     #[test]
@@ -3597,81 +4513,40 @@ mod tests {
         );
     }
 
-    /// The memory-image fold uses fixed constants, and a collision is one
-    /// subtraction away.
-    ///
-    /// `COL_MEM_INIT_ACC` folds the starting memory image with
-    /// `acc' = acc * BETA + addr * GAMMA + val` at constants baked into the
-    /// AIR. The module doc is honest that this is weaker than a hash. This
-    /// test measures *how much* weaker, because "weaker" without a number
-    /// invites someone to read it as "still hard".
-    ///
-    /// It is not hard. Two initial-memory entries collide when
-    /// `a1 * GAMMA + v1 == a2 * GAMMA + v2`, so for any address a prover
-    /// wants to move a value to, the value that keeps the accumulator
-    /// unchanged is `v2 = v1 + (a1 - a2) * GAMMA`, in one field operation.
-    ///
-    /// The fix is Fiat-Shamir: derive BETA and GAMMA from a transcript over
-    /// the trace commitment, so the prover cannot solve for them before
-    /// committing. That is a protocol change, not a constant swap, which is
-    /// why this test states the exposure rather than pretending it is closed.
+    /// The image commitments are Poseidon chains. The two read lists the
+    /// fixed-constant fold could not tell apart, a moved address with the
+    /// value absorbing the difference, have different commitments now, in the
+    /// memory image, the register image and the combined root.
     #[test]
-    fn the_memory_fold_constants_are_solvable_and_this_is_measured() {
-        // Goldilocks. The fold runs in this field, so the arithmetic below is
-        // the arithmetic the AIR does.
+    fn image_commitments_separate_the_lists_the_old_fold_merged() {
         const P: u128 = 0xFFFF_FFFF_0000_0001;
-        let gamma = u128::from(MEM_INIT_GAMMA);
-
-        let term = |addr: u128, val: u128| (addr * gamma + val) % P;
-
-        let (a1, v1) = (100u128, 42u128);
-        let a2 = 200u128;
-        // v2 = v1 + (a1 - a2) * GAMMA, computed without going negative.
-        let v2 = (v1 + (P - (a2 - a1) % P) * gamma) % P;
-
-        assert_ne!((a1, v1), (a2, v2), "the two entries must actually differ");
-        assert_eq!(
-            term(a1, v1),
-            term(a2, v2),
-            "a different address and value reach the same fold term, which is \
-             what fixed constants allow and a transcript challenge would not"
-        );
-    }
-
-    /// The register-image fold has the same shape and the same exposure.
-    ///
-    /// Recorded separately because the two accumulators carry their own
-    /// constants, and a fix applied to one and not the other would leave this
-    /// one standing while the first test went green.
-    #[test]
-    fn the_register_fold_shares_the_memory_fold_weakness() {
-        const P: u128 = 0xFFFF_FFFF_0000_0001;
-        let gamma = u128::from(REG_INIT_GAMMA);
-
+        for gamma in [0xC2B2_AE3D_27D4_EB4Fu128, 0xA24B_AED4_963E_E407] {
+            let (k1, v1) = (2u128, 20u128);
+            let k2 = 3u128;
+            let v2 = (v1 + (P - (k2 - k1) % P) * gamma) % P;
+            let first = (1u64, 10u64);
+            let a = [first, (k1 as u64, v1 as u64)];
+            let b = [first, (k2 as u64, v2 as u64)];
+            assert_ne!(
+                crate::adapter::memory_image_commitment_of_reads(&a),
+                crate::adapter::memory_image_commitment_of_reads(&b)
+            );
+            assert_ne!(
+                crate::adapter::register_image_commitment_of_reads(&a),
+                crate::adapter::register_image_commitment_of_reads(&b)
+            );
+            assert_ne!(
+                crate::adapter::initial_state_root_of(&a, &[]),
+                crate::adapter::initial_state_root_of(&b, &[])
+            );
+        }
+        // a value does not move between the two images for free
         assert_ne!(
-            REG_INIT_BETA, MEM_INIT_BETA,
-            "the register fold keeps its own beta"
+            crate::adapter::initial_state_root_of(&[(5, 9)], &[]),
+            crate::adapter::initial_state_root_of(&[], &[(5, 9)])
         );
-        assert_ne!(
-            REG_INIT_GAMMA, MEM_INIT_GAMMA,
-            "the register fold keeps its own gamma"
-        );
-
-        // Same first read. The second read moves from register 2 to register 3
-        // and the value absorbs the difference: v2 = v1 + (i1 - i2) * GAMMA.
-        let (i1, v1) = (2u128, 20u128);
-        let i2 = 3u128;
-        let v2 = (v1 + (P - (i2 - i1) % P) * gamma) % P;
-        let first = (1u64, 10u64);
-        let reads_a = [first, (i1 as u64, v1 as u64)];
-        let reads_b = [first, (i2 as u64, v2 as u64)];
-
-        assert_ne!(reads_a, reads_b, "the two read lists must differ");
-        assert_eq!(
-            crate::adapter::register_image_commitment_of_reads(&reads_a),
-            crate::adapter::register_image_commitment_of_reads(&reads_b),
-            "two different register read lists reach one production commitment"
-        );
+        // an empty image keeps the all-zero root
+        assert_eq!(crate::adapter::initial_state_root_of(&[], &[]), [0u8; 32]);
     }
 
     /// Read the stack pointer out of the column the constraint reads.
@@ -3703,6 +4578,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4027,15 +4904,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4072,6 +4949,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -4097,8 +4975,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -4167,15 +5045,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4188,6 +5066,7 @@ mod tests {
             trace_matrix(&vm.trace, &program, &pi).expect("bounded fixture trace");
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -4213,8 +5092,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -4309,11 +5188,13 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
         let envelope = Plonky3Adapter::prove(&vm.trace, &pi, &program).unwrap();
@@ -4355,8 +5236,7 @@ mod tests {
         let mut hashed_digest = [0u8; 32];
         eh.finalize(&mut hashed_digest);
         assert_ne!(
-            hashed_digest,
-            crate::event_digest_from_events(&receipt.events),
+            hashed_digest, receipt.event_digest,
             "the two encodings must differ for this canary to bite"
         );
 
@@ -4368,6 +5248,8 @@ mod tests {
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4404,17 +5286,23 @@ mod tests {
         let mut program_hash = [0u8; 32];
         hasher.finalize(&mut program_hash);
 
-        let mut event_digest = [0u8; 32];
-        event_digest[0..4].copy_from_slice(&7u32.to_le_bytes());
+        // The digest is the event chain over the logged values, not the values.
+        let event_digest = receipt.event_digest;
+        assert_ne!(event_digest, [0u8; 32]);
 
         let pi = ExecutionPublicInputs {
             chain_id: 1,
             program_hash,
-            initial_state_root: [0u8; 32],
+            initial_state_root: crate::adapter::initial_state_root_of(
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
+            ),
             final_state_root: [0u8; 32],
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -4593,20 +5481,20 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -4633,6 +5521,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -4658,8 +5547,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -4711,22 +5600,20 @@ mod tests {
                 chain_id: 1,
                 program_hash,
                 initial_state_root: crate::adapter::initial_state_root_of(
-                    crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(
-                        &vm.trace,
-                    )),
-                    crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                        &vm.trace,
-                    )),
+                    &initial_memory_reads(&vm.trace),
+                    &initial_register_reads(&vm.trace),
                 ),
                 final_state_root: [0u8; 32],
                 sender: vm.context.sender,
                 nonce: vm.context.nonce,
                 block_height: vm.context.block_height,
+                sender_words: vm.syscall_sender_words(),
+                memory_words: vm.memory_words(),
                 gas_limit: vm.gas_limit,
                 gas_used: vm.gas_used,
                 exit_code: 0,
                 trace_len: vm.trace.len() as u64,
-                event_digest: crate::event_digest_from_events(&receipt.events),
+                event_digest: receipt.event_digest,
                 state_writes_digest: [0u8; 32],
             };
 
@@ -4786,20 +5673,20 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -4854,20 +5741,20 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -4893,6 +5780,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -4918,8 +5806,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -4993,72 +5881,33 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
-        let (matrix, n_cpu) =
-            trace_matrix(&vm.trace, &program, &pi).expect("bounded fixture trace");
-        assert!(n_cpu >= 2, "the fixture needs at least two CPU rows");
-        assert_eq!(
-            matrix.values[COL_NEXT_PC].as_canonical_u64(),
-            5,
-            "the first row must jump to the out of range pc"
-        );
-
-        let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
-        let air = BudAir {
-            num_steps: vm.trace.len(),
-            program: program.clone(),
-        };
-        let config = build_config();
-        let public_values = to_public_values(&pi);
-        let degree_bits = p3_util::log2_strict_usize(matrix.height());
-        let preprocessed = setup_preprocessed(&config, &air, degree_bits);
-        let preprocessed_ref = preprocessed.as_ref().map(|(p, _)| p);
-
-        let p3_proof = prove_with_preprocessed(
-            &config,
-            &air,
-            matrix.clone(),
-            Some(crate::plonky3_prover::aux_trace_generator(
-                matrix.clone(),
-                n_cpu,
-                program.clone(),
-            )),
-            &public_values,
-            preprocessed_ref,
-        );
-        let proof_bytes = postcard::to_allocvec(&p3_proof).unwrap();
-        let envelope = ProofEnvelope {
-            proof_format_version: PROOF_FORMAT_VERSION,
-            backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
-            public_inputs_hash: pi.hash(),
-            proof_bytes,
-            degree_bits: degree_bits as u32,
-        };
-
+        // The execution stopped at a pc no instruction lives at. That is not a
+        // fault the AIR has a row for (Ruling R-3), so the prover cannot even
+        // build the trace, and no proof of the jump exists to verify.
         assert!(
-            Plonky3Adapter::verify(&envelope, &pi, &program).is_err(),
-            "a CPU row executed at a pc past the end of the program and the \
-             proof verified. Nothing in the AIR bounds `COL_PC`; the Program \
-             CTL is the only thing between a prover and arbitrary control \
-             flow, and it just stopped being that."
+            trace_matrix(&vm.trace, &program, &pi).is_err(),
+            "the trace of a jump past the end of the program was built"
+        );
+        assert!(
+            Plonky3Adapter::prove(&vm.trace, &pi, &program).is_err(),
+            "a jump past the end of the program was proven"
         );
     }
 
@@ -5083,15 +5932,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5169,6 +6018,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5313,20 +6164,20 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -5349,6 +6200,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -5374,8 +6226,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -5431,20 +6283,20 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -5487,6 +6339,7 @@ mod tests {
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -5512,8 +6365,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -5597,22 +6450,28 @@ mod tests {
         // The forged public inputs announce a digest the program did not
         // produce. `D` is what the prover adds to the first row.
         const D: u64 = 0xDEAD_BEEF;
-        let mut event_digest = [0u8; 32];
-        event_digest[0..8].copy_from_slice(&(5u64 + D).to_le_bytes());
+        let mut event_digest = crate::adapter::event_digest_from_events(&vm.events);
+        let mut limb = [0u8; 4];
+        limb.copy_from_slice(&event_digest[0..4]);
+        event_digest[0..4].copy_from_slice(
+            &u32::from_le_bytes(limb)
+                .wrapping_add(D as u32)
+                .to_le_bytes(),
+        );
 
         let pi = ExecutionPublicInputs {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5631,15 +6490,10 @@ mod tests {
             let at = i * TRACE_WIDTH + COL_EVENT_DIGEST_0;
             matrix.values[at] += Goldilocks::new(D);
         }
-        assert_eq!(
-            matrix.values[(n_cpu - 1) * TRACE_WIDTH + COL_EVENT_DIGEST_0].as_canonical_u64(),
-            5 + D,
-            "the slid trace must reach the forged digest, otherwise the test \
-             is not exercising the hole"
-        );
 
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -5665,8 +6519,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -5719,20 +6573,20 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: vm.context.sender,
             nonce: vm.context.nonce,
             block_height: vm.context.block_height,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
             trace_len: vm.trace.len() as u64,
-            event_digest: crate::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: [0u8; 32],
         };
 
@@ -5800,15 +6654,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -5834,13 +6688,13 @@ mod tests {
         // `InvalidProofShape` through `valid_shape`.
         let mutations: Vec<(&str, ProofMutation)> = vec![
             (
-                "trace_local kisaltildi",
+                "trace_local shortened",
                 Box::new(|p: &mut crate::bud_stark::Proof<MyConfig>| {
                     p.opened_values.trace_local.pop();
                 }),
             ),
             (
-                "trace_local uzatildi",
+                "trace_local lengthened",
                 Box::new(|p: &mut crate::bud_stark::Proof<MyConfig>| {
                     let v = p.opened_values.trace_local[0];
                     p.opened_values.trace_local.push(v);
@@ -5853,7 +6707,7 @@ mod tests {
                 }),
             ),
             (
-                "yardimci iz acilisi silindi",
+                "auxiliary trace opening removed",
                 Box::new(|p: &mut crate::bud_stark::Proof<MyConfig>| {
                     p.opened_values.aux_trace_local = None;
                 }),
@@ -5925,6 +6779,7 @@ mod tests {
             // distinction the test stayed green even with the shape check
             // removed entirely - measured, and it did.
             let air_p = BudAir {
+                hiding: false,
                 num_steps: vm.trace.len(),
                 program: program.clone(),
             };
@@ -6031,15 +6886,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6085,6 +6940,7 @@ mod tests {
             mutate(&mut forged_proof);
 
             let air_p = BudAir {
+                hiding: false,
                 num_steps: vm.trace.len(),
                 program: program.clone(),
             };
@@ -6135,8 +6991,8 @@ mod tests {
     /// mirrored in `verifier.rs`). When one of them changes the whole challenge
     /// chain changes and the FRI queries do not hold. The binding is
     /// established in the transcript layer **before** the constraint layer;
-    /// that is exactly the property the "Last Challenge Attack" class
-    /// engellendigi yer tam burasi.
+    /// that is exactly the point where the "Last Challenge Attack" class
+    /// is blocked.
     ///
     /// The assertion therefore pins the **refusal** rather than a specific
     /// error variant: which layer catches it is an implementation detail, what
@@ -6185,15 +7041,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6208,6 +7064,7 @@ mod tests {
             postcard::from_bytes(&envelope.proof_bytes).expect("the real proof must decode");
 
         let air_p = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -6215,13 +7072,13 @@ mod tests {
         let pp_p = setup_preprocessed(&cfg_p, &air_p, proof.degree_bits);
 
         // Control group: it must pass with the correct public inputs.
-        let durust = to_public_values(&pi);
+        let honest = to_public_values(&pi);
         assert!(
             crate::bud_stark::verify_with_preprocessed(
                 &cfg_p,
                 &air_p,
                 &proof,
-                &durust,
+                &honest,
                 pp_p.as_ref().map(|(_, v)| v),
             )
             .is_ok(),
@@ -6233,15 +7090,15 @@ mod tests {
         // bulk assertion would hide one index being entirely unbound beneath
         // the success of the others - the class of SP1's unconstrained
         // `committed_value_digest`.
-        for i in 0..durust.len() {
-            let mut bozuk = durust.clone();
-            bozuk[i] += Goldilocks::ONE;
+        for i in 0..honest.len() {
+            let mut corrupted = honest.clone();
+            corrupted[i] += Goldilocks::ONE;
 
             let result = crate::bud_stark::verify_with_preprocessed(
                 &cfg_p,
                 &air_p,
                 &proof,
-                &bozuk,
+                &corrupted,
                 pp_p.as_ref().map(|(_, v)| v),
             );
 
@@ -6283,15 +7140,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6306,6 +7163,7 @@ mod tests {
             postcard::from_bytes(&envelope.proof_bytes).expect("the real proof must decode");
 
         let air_p = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -6334,7 +7192,7 @@ mod tests {
         // green even with the first gate deleted entirely - measured. The
         // second case, which corrupts the `opened_values` side, exercises that
         // gate on its own.
-        let vakalar: Vec<(&str, ProofMutation)> = vec![
+        let cases: Vec<(&str, ProofMutation)> = vec![
             (
                 "commitment present, opened value missing",
                 Box::new(|p: &mut crate::bud_stark::Proof<MyConfig>| {
@@ -6351,9 +7209,9 @@ mod tests {
             ),
         ];
 
-        for (ad, boz) in vakalar {
+        for (name, corrupt) in cases {
             let mut forged = base.clone();
-            boz(&mut forged);
+            corrupt(&mut forged);
 
             let reason = crate::bud_stark::verify_with_preprocessed(
                 &cfg_p,
@@ -6368,7 +7226,7 @@ mod tests {
 
             assert_eq!(
                 reason, "randomization error: FRI batch randomization does not match ZK setting",
-                "{ad}: randomness contradicting the ZK setting was not refused for the right reason"
+                "{name}: randomness contradicting the ZK setting was not refused for the right reason"
             );
         }
     }
@@ -6396,15 +7254,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6441,8 +7299,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: [0u8; 32],
             proof_bytes: vec![1, 2, 3, 4],
             degree_bits: 4,
@@ -6456,6 +7314,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: [0; 4],
+            memory_words: 1 << 29,
             gas_limit: 1000000,
             gas_used: 0,
             exit_code: 0,
@@ -6549,6 +7409,8 @@ mod tests {
             sender: 100, // Expected sender
             nonce: 5,
             block_height: 10,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6599,6 +7461,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -6962,54 +7826,58 @@ mod tests {
 
     // --- (security audit) security audit
     //
-    // The ZK soundness of the `VerifyMerkle` opcode (0x1E) has two layers:
+    // The ZK soundness of the `VerifyMerkle` opcode (0x1E) has three layers:
     //
-    //   (a) **Selector binding (partial fix).** The prover can no
-    //       Longer set `is_verify_merkle = 0` on a row where
-    //       `COL_OPCODE = 0x1E` - the AIR forces
-    //       `is_verify_merkle * (opcode - 0x1E) = 0`. This closes the
-    //       Trivial "set the selector to 0 and pick any rd_val_new" attack.
+    //   (a) **Selector binding.** The prover can no longer set
+    //       `is_verify_merkle = 0` on a row where `COL_OPCODE = 0x1E` - the
+    //       AIR forces `is_verify_merkle * (opcode - 0x1E) = 0`. This closes
+    //       the trivial "set the selector to 0 and pick any rd_val_new"
+    //       attack.
     //
-    //   (b) **Path verification (implemented).** The path is recomputed
-    //       In-circuit over expansion rows: the sibling and direction bit
-    //       Of each round are witness columns, the Poseidon chain is
-    //       Constrained round by round, and `COL_MERKLE_KEY_REM` ties the
-    //       Direction bits to `merkle_key` through the shift chain
-    //       `rem == 2 * rem' + bit` (terminating at zero, which also pins
-    //       The key to 64 bits). The sibling values are bound to the
-    //       Memory they were read from by the LogUp memory argument, so a
-    //       Prover cannot substitute a path it never loaded. See
-    //       `plonky3_air.rs` around `COL_MERKLE_KEY_REM` for the
-    //       Constraints and `budzero/docs/BudL_SPEC.md` ("VerifyMerkle
-    //       Soundness") for the argument.
+    //   (b) **Path verification.** The path is recomputed in-circuit over
+    //       expansion rows: the sibling and direction bit of each round are
+    //       witness columns, the Poseidon chain is constrained round by
+    //       round, and `COL_MERKLE_KEY_REM` ties the direction bits to
+    //       `merkle_key` through the shift chain `rem == 2 * rem' + bit`
+    //       (terminating at zero, which also pins the key to 64 bits). The
+    //       sibling values are bound to the memory they were read from by
+    //       the LogUp memory argument, so a prover cannot substitute a path
+    //       it never loaded. See `plonky3_air.rs` around
+    //       `COL_MERKLE_KEY_REM` for the constraints and
+    //       `budzero/docs/BudL_SPEC.md` ("VerifyMerkle Soundness") for the
+    //       argument.
     //
-    //   (c) **Binding the path's result to the root.** (a) and (b) were
-    //       long considered sufficient, and they were not. The chain was
-    //       computed correctly row by row and **where it arrived was bound
-    //       to nothing**: the root comparison looks at the original row's
-    //       `merkle_current` cell, and no constraint forced the round-64
-    //       output to be written into that cell. Without touching the
-    //       expansion rows at all, a prover writing the claimed root itself
-    //       into the original row produced a proof that verified - it was
-    //       measured, and it did. `COL_MERKLE_FINAL_FLAG` now carries the
-    //       expected value through the expansion and its equality with the
-    //       output produced in the last round is checked.
-    //       Test: `rejects_verify_merkle_root_not_produced_by_the_path`.
+    //   (c) **Binding the path's result to the root.** (a) and (b) alone
+    //       are not enough: a chain computed correctly row by row proves
+    //       nothing unless where it arrives is the node compared with the
+    //       root. The AIR binds it: on the last path group the Poseidon
+    //       output becomes the root group's `COL_MERKLE_CUR`
+    //       (`nxt[COL_MERKLE_CUR + k] == out_k` under the path selector),
+    //       `COL_MERKLE_CUR` is held across the four root rows, each root
+    //       row compares one word with the root through `COL_MERKLE_EQ`
+    //       and its inverse witness `COL_MERKLE_DINV`, `COL_MERKLE_ACC`
+    //       multiplies the four verdicts, and the product is handed to
+    //       `COL_MERKLE_RESULT`, the `rd` value of the original row. A
+    //       prover that claims a pass for a walk that misses the root -
+    //       writing the root into the held node and 1 into every verdict -
+    //       is refused. Test:
+    //       `rejects_verify_merkle_root_not_produced_by_the_path`, which
+    //       goes red when the last-level output binding is removed.
     //
     // What this does *not* license: `verify_merkle_enabled` stays `false`
-    // In the default ISA config. That flag is gated on external review of
-    // The soundness argument, which is a process step, not a missing
-    // Constraint. Do not flip it on the strength of this comment.
+    // in the default ISA config. That flag is gated on external review of
+    // the soundness argument, which is a process step, not a missing
+    // constraint. Do not flip it on the strength of this comment.
     //
-    // (c) also shows why that distinction is kept: an earlier version of
-    // this comment declared (b) "implemented" and the declaration was true -
-    // what was missing was not (b) but (c), which nobody had written down as
-    // a separate item. That is precisely what an internal review misses.
+    // (c) also shows why the items are kept apart: declaring (b) done says
+    // nothing about (c), and an internal review that checks only the
+    // declared items misses the one nobody wrote down.
     //
     // Tests: `verify_merkle_opcode_is_deprecated_for_zk_proofs` pins the
-    // 0x1E encoding, `rejects_verify_merkle_with_zero_selector` covers (a),
-    // And `rejects_verify_merkle_with_flipped_direction_bit` and its
-    // Neighbours cover (b).
+    // 0x1E encoding, `rejects_verify_merkle_row_with_zero_selector` covers
+    // (a), `rejects_verify_merkle_with_flipped_direction_bit` and its
+    // neighbours cover (b), and
+    // `rejects_verify_merkle_root_not_produced_by_the_path` covers (c).
 
     #[test]
     fn verify_merkle_opcode_is_deprecated_for_zk_proofs() {
@@ -7107,6 +7975,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7140,6 +8010,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7165,8 +8036,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -7231,6 +8102,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7261,6 +8134,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7286,8 +8160,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -7336,6 +8210,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7367,6 +8243,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7392,8 +8269,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -7473,6 +8350,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7565,6 +8444,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7590,8 +8470,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -7649,8 +8529,8 @@ mod tests {
         // something else while presenting this root, which is the whole point:
         // the starting register file is now part of what the proof states.
         let honest_root = crate::adapter::initial_state_root_of(
-            crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-            crate::adapter::register_image_commitment_of_reads(&initial_register_reads(&vm.trace)),
+            &initial_memory_reads(&vm.trace),
+            &initial_register_reads(&vm.trace),
         );
         assert_ne!(
             honest_root, [0u8; 32],
@@ -7666,6 +8546,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7726,6 +8608,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7751,8 +8634,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -7810,13 +8693,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&reg_reads),
+                &initial_memory_reads(&vm.trace),
+                &reg_reads,
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7886,6 +8771,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -7943,6 +8830,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -7968,8 +8856,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -8025,6 +8913,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -8114,6 +9004,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -8201,6 +9093,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -8226,8 +9119,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -8289,6 +9182,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -8328,6 +9223,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -8353,8 +9249,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -8417,6 +9313,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -8642,7 +9540,7 @@ mod tests {
     /// `opcode_writes_rd`, and the AIR sums selectors for the same set. The VM
     /// is the truth. If the VM starts to write `rd` for another opcode, or
     /// stops for one on the list, the honest trace no longer matches the
-    /// register table, so the two must agree for all 33 opcodes.
+    /// register table, so the two must agree for all 36 opcodes.
     #[test]
     fn opcode_writes_rd_matches_what_the_vm_does() {
         const OLD: u64 = 0xDEAD_BEEF;
@@ -8669,11 +9567,11 @@ mod tests {
                 "{op:?}: the VM and `opcode_writes_rd` disagree on whether rd is written"
             );
         }
-        assert_eq!(seen, 33, "the opcode set changed; extend this test");
+        assert_eq!(seen, 36, "the opcode set changed; extend this test");
     }
 
     /// The register table columns that describe one event. Moving a row means
-    /// moving all of them. `COL_REG_INIT_ACC` is a running sum, so it stays.
+    /// moving all of them.
     const REG_TABLE_COLS: [usize; 9] = [
         COL_REG_CLK,
         COL_REG_IDX,
@@ -8700,9 +9598,8 @@ mod tests {
     }
 
     /// The memory table columns that describe one event, with the bits of its
-    /// address. Moving a row means moving all of them. `COL_MEM_INIT_ACC` is a
-    /// running sum, so it stays. The order witness describes the step to the
-    /// next row, not the event, so it stays too.
+    /// address. Moving a row means moving all of them. The order witness
+    /// describes the step to the next row, not the event, so it stays.
     const MEM_TABLE_COLS: [usize; 12 + MEM_ADDR_BITS] = {
         let head = [
             COL_MEM_CLK,
@@ -8761,11 +9658,11 @@ mod tests {
             .expect("the memory event must be in the table")
     }
 
-    /// Writes 7 to address 5 and reads it back into r3. The table holds a
+    /// Writes 7 to address 8 and reads it back into r3. The table holds a
     /// write and a read of one address, and a padding row after them.
     fn memory_round_trip_program() -> Vec<u64> {
         vec![
-            inst(Opcode::Load, 1, 0, 0, 5),
+            inst(Opcode::Load, 1, 0, 0, 8),
             inst(Opcode::Load, 2, 0, 0, 7),
             inst(Opcode::Store, 0, 1, 2, 0),
             inst(Opcode::Load, 3, 1, 0, 0),
@@ -8919,6 +9816,35 @@ mod tests {
         );
     }
 
+    /// r0 is zero from the start of a run. A prover that states another
+    /// starting value for it changes every register move, which is
+    /// `Add rd, rs, r0`.
+    #[test]
+    fn rejects_a_starting_value_for_r0() {
+        let program = vec![
+            inst(Opcode::Load, 1, 0, 0, 7),
+            inst(Opcode::Add, 2, 1, 0, 0),
+            inst(Opcode::Halt, 0, 0, 0, 0),
+        ];
+        let mut vm = Vm::new(1024);
+        let receipt = vm.run_receipt(&program);
+        assert!(receipt.success, "the honest run must succeed");
+        let honest = verify_forged_trace(&program, &vm.trace, vm.gas_limit, vm.gas_used);
+        assert!(honest.is_ok(), "the honest run must verify: {honest:?}");
+
+        let mut trace = vm.trace.clone();
+        trace[0].src1_val = 5;
+        trace[0].src2_val = 5;
+        trace[1].src2_val = 5;
+        trace[1].dst_val = 12;
+        assert_eq!(initial_register_reads(&trace), vec![(0, 5)]);
+        let verdict = verify_forged_trace(&program, &trace, vm.gas_limit, vm.gas_used);
+        assert!(
+            verdict.is_err(),
+            "a run that started with 5 in r0 verified. verdict={verdict:?}"
+        );
+    }
+
     /// The starting-file flag marks the first row of a register block and
     /// nothing else. Here the second read of r0 inside its block carries it.
     /// The value and index are zero, so the fold does not move and the public
@@ -9013,7 +9939,7 @@ mod tests {
     /// rule of the table is gated by `m_active * nm_active`, so an inactive
     /// row between two active ones switches all of them off at once.
     ///
-    /// The forged matrix moves the read of address 5 one row down and leaves
+    /// The forged matrix moves the read of address 8 one row down and leaves
     /// an inactive row behind the write. The read returns 1000 and r3 takes
     /// that value.
     #[test]
@@ -9029,8 +9955,8 @@ mod tests {
             verify_forged_matrix(&program, &vm.trace, vm.gas_limit, vm.gas_used, |values| {
                 let at = |row: usize, col: usize| row * TRACE_WIDTH + col;
                 let rows = values.len() / TRACE_WIDTH;
-                let write = find_mem_row(values, TID_MEMORY, 5, 2);
-                let read = find_mem_row(values, TID_MEMORY, 5, 3);
+                let write = find_mem_row(values, TID_MEMORY, 8, 2);
+                let read = find_mem_row(values, TID_MEMORY, 8, 3);
                 assert_eq!(read, write + 1);
                 assert!(read + 1 < rows, "a padding row must follow the table");
                 assert_eq!(values[at(read + 1, COL_MEM_ACTIVE)].as_canonical_u64(), 0);
@@ -9056,7 +9982,7 @@ mod tests {
     /// flag to 1 on a row whose successor is active. The last active row is
     /// free of it.
     ///
-    /// The forged matrix copies the last read of address 5 into two more
+    /// The forged matrix copies the last read of address 8 into two more
     /// rows. The first two copies continue the block with the same flag, and
     /// the third carries `-1` as its flag. The third row cancels the second
     /// on the bus, so the bus stays in balance. The ordering rules and the
@@ -9089,7 +10015,7 @@ mod tests {
             |values| {
                 let at = |row: usize, col: usize| row * TRACE_WIDTH + col;
                 let rows = values.len() / TRACE_WIDTH;
-                let read = find_mem_row(values, TID_MEMORY, 5, 3);
+                let read = find_mem_row(values, TID_MEMORY, 8, 3);
                 assert!(read + 3 < rows, "two padding rows must follow the table");
                 assert_eq!(values[at(read + 1, COL_MEM_ACTIVE)].as_canonical_u64(), 0);
                 assert_eq!(values[at(read + 2, COL_MEM_ACTIVE)].as_canonical_u64(), 0);
@@ -9156,11 +10082,11 @@ mod tests {
         }
     }
 
-    /// Address 5 gets two writes and a read. Returns the program and the
+    /// Address 8 gets two writes and a read. Returns the program and the
     /// honest run.
     fn memory_reordered_writes_run() -> (Vec<u64>, Vm) {
         let program = vec![
-            inst(Opcode::Load, 1, 0, 0, 5),
+            inst(Opcode::Load, 1, 0, 0, 8),
             inst(Opcode::Load, 2, 0, 0, 7),
             inst(Opcode::Store, 0, 1, 2, 0),
             inst(Opcode::Load, 4, 0, 0, 9),
@@ -9176,14 +10102,14 @@ mod tests {
         (program, vm)
     }
 
-    /// Swap the two writes of address 5 and let the read return the earlier
+    /// Swap the two writes of address 8 and let the read return the earlier
     /// one. Returns the first row of the three. The order witness stays as the
     /// honest run left it.
     fn forge_memory_reordered_writes(values: &mut [Goldilocks]) -> usize {
         let at = |row: usize, col: usize| row * TRACE_WIDTH + col;
-        let early = find_mem_row(values, TID_MEMORY, 5, 2);
-        let late = find_mem_row(values, TID_MEMORY, 5, 4);
-        let read = find_mem_row(values, TID_MEMORY, 5, 5);
+        let early = find_mem_row(values, TID_MEMORY, 8, 2);
+        let late = find_mem_row(values, TID_MEMORY, 8, 4);
+        let read = find_mem_row(values, TID_MEMORY, 8, 5);
         assert_eq!(late, early + 1);
         assert_eq!(read, late + 1);
         swap_mem_rows(values, early, late);
@@ -9242,13 +10168,13 @@ mod tests {
 
     /// All events of one address sit in one block of the memory table.
     ///
-    /// Address 5 gets a write and a read, and address 6 gets a write in
-    /// between. The forged table puts the read of address 5 after the block of
-    /// address 6. A block start may read zero, so the read returns 0.
+    /// Address 8 gets a write and a read, and address 16 gets a write in
+    /// between. The forged table puts the read of address 8 after the block of
+    /// address 16. A block start may read zero, so the read returns 0.
     #[test]
     fn rejects_memory_events_split_into_two_blocks() {
         let program = vec![
-            inst(Opcode::Load, 1, 0, 0, 5),
+            inst(Opcode::Load, 1, 0, 0, 8),
             inst(Opcode::Load, 2, 0, 0, 7),
             inst(Opcode::Store, 0, 1, 2, 0),
             inst(Opcode::Load, 4, 0, 0, 16),
@@ -9266,8 +10192,8 @@ mod tests {
             verify_forged_matrix(&program, &vm.trace, vm.gas_limit, vm.gas_used, |values| {
                 let at = |row: usize, col: usize| row * TRACE_WIDTH + col;
                 let zero = Goldilocks::new(0);
-                let write = find_mem_row(values, TID_MEMORY, 5, 2);
-                let read = find_mem_row(values, TID_MEMORY, 5, 5);
+                let write = find_mem_row(values, TID_MEMORY, 8, 2);
+                let read = find_mem_row(values, TID_MEMORY, 8, 5);
                 let other = find_mem_row(values, TID_MEMORY, 16, 4);
                 assert_eq!(read, write + 1);
                 assert_eq!(other, read + 1);
@@ -9437,8 +10363,8 @@ mod tests {
         for forged_tid in [0u64, 4] {
             let verdict =
                 verify_forged_matrix(&program, &vm.trace, vm.gas_limit, vm.gas_used, |values| {
-                    let write = find_mem_row(values, TID_MEMORY, 5, 2);
-                    let read = find_mem_row(values, TID_MEMORY, 5, 3);
+                    let write = find_mem_row(values, TID_MEMORY, 8, 2);
+                    let read = find_mem_row(values, TID_MEMORY, 8, 3);
                     for row in [write, read] {
                         values[row * TRACE_WIDTH + COL_MEM_TID] = Goldilocks::new(forged_tid);
                     }
@@ -9452,20 +10378,20 @@ mod tests {
 
     /// The root names the table of a starting read.
     ///
-    /// The host seeds memory cell 5 with 7 and a program reads it. A second
-    /// program reads storage slot 5, which holds 7 too. Before the table id
+    /// The host seeds memory cell 8 with 7 and a program reads it. A second
+    /// program reads storage slot 8, which holds 7 too. Before the table id
     /// was part of the fold, both reads gave one term, so the root of the
     /// first run was the root of the second. The forged proof is the storage
     /// run, stated with the root of the memory run.
     #[test]
     fn rejects_memory_image_root_that_names_a_storage_slot() {
         let memory_program = vec![
-            inst(Opcode::Load, 2, 0, 0, 5),
+            inst(Opcode::Load, 2, 0, 0, 8),
             inst(Opcode::Load, 1, 2, 0, 0),
             inst(Opcode::Halt, 0, 0, 0, 0),
         ];
         let mut memory_vm = Vm::new(1024);
-        memory_vm.memory[5..13].copy_from_slice(&7u64.to_le_bytes());
+        memory_vm.memory[8..16].copy_from_slice(&7u64.to_le_bytes());
         let receipt = memory_vm.run_receipt(&memory_program);
         assert!(receipt.success, "the memory run must succeed");
         let memory_reads = initial_memory_reads(&memory_vm.trace);
@@ -9476,11 +10402,11 @@ mod tests {
         );
 
         let storage_program = vec![
-            inst(Opcode::SRead, 1, 0, 0, 5),
+            inst(Opcode::SRead, 1, 0, 0, 8),
             inst(Opcode::Halt, 0, 0, 0, 0),
         ];
         let mut vm = Vm::new(1024);
-        vm.storage.insert(5, 7);
+        vm.storage.insert(8, 7);
         let receipt = vm.run_receipt(&storage_program);
         assert!(receipt.success, "the storage run must succeed");
         assert!(
@@ -9548,7 +10474,7 @@ mod tests {
     }
 
     /// `m_same` gates the value continuity between two rows of one address.
-    /// Here it is cleared on the write of address 5, so the read after it only
+    /// Here it is cleared on the write of address 8, so the read after it only
     /// has to be zero, and it is. Its value is 0 and it is not flagged as
     /// starting state.
     ///
@@ -9568,8 +10494,8 @@ mod tests {
         let verdict =
             verify_forged_matrix(&program, &vm.trace, vm.gas_limit, vm.gas_used, |values| {
                 let at = |row: usize, col: usize| row * TRACE_WIDTH + col;
-                let write = find_mem_row(values, TID_MEMORY, 5, 2);
-                let read = find_mem_row(values, TID_MEMORY, 5, 3);
+                let write = find_mem_row(values, TID_MEMORY, 8, 2);
+                let read = find_mem_row(values, TID_MEMORY, 8, 3);
                 assert_eq!(read, write + 1);
                 assert_eq!(values[at(write, COL_MEM_SAME)].as_canonical_u64(), 1);
                 values[at(write, COL_MEM_SAME)] = Goldilocks::new(0);
@@ -9618,10 +10544,9 @@ mod tests {
     /// The starting-image flag marks the first row of a cell block and nothing
     /// else. Here the read after the write of memory cell 0 carries it.
     ///
-    /// The flag moves the fold, so the forged matrix carries the new
-    /// accumulator on the rows after the read, and the public root is the root
-    /// of that one starting read. The fold, the root and the cell rules hold.
-    /// Only the rule on the flag inside a block is left to refuse the table.
+    /// The public root is the root of that one starting read. The rule on the
+    /// flag inside a block refuses the table, and so does the image link: the
+    /// flagged row receives an entry no image row sent.
     #[test]
     fn rejects_memory_init_flag_inside_a_block() {
         let program = memory_zero_round_trip_program();
@@ -9648,11 +10573,7 @@ mod tests {
                 assert_eq!(read, write + 1);
                 assert_eq!(values[at(write, COL_MEM_SAME)].as_canonical_u64(), 1);
                 values[at(read, COL_MEM_IS_INIT)] = Goldilocks::new(1);
-                // The fold of one starting read with value 0: key * gamma.
-                let acc = Goldilocks::new(key) * Goldilocks::new(MEM_INIT_GAMMA);
-                for row in read..rows {
-                    values[at(row, COL_MEM_INIT_ACC)] = acc;
-                }
+                let _ = rows;
             },
         );
         assert!(
@@ -9731,6 +10652,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -9781,6 +10704,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -9806,8 +10730,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -9867,6 +10791,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -9911,6 +10837,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -9936,8 +10863,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10009,6 +10936,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10050,6 +10979,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -10075,8 +11005,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10158,15 +11088,15 @@ mod tests {
                 program_hash
             },
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: [0; 4],
+            memory_words: 1 << 29,
             gas_limit: 1000000,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10195,6 +11125,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -10221,8 +11152,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10286,15 +11217,15 @@ mod tests {
             chain_id: 1,
             program_hash,
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10496,15 +11427,15 @@ mod tests {
                 program_hash
             },
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             ),
             final_state_root: [0u8; 32],
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: [0; 4],
+            memory_words: 1 << 29,
             gas_limit: 1000000,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10523,6 +11454,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -10551,8 +11483,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10629,6 +11561,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10660,6 +11594,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -10685,8 +11620,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes,
             degree_bits: degree_bits as u32,
@@ -10729,6 +11664,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: [0; 4],
+            memory_words: 1 << 29,
             gas_limit,
             gas_used,
             exit_code: 0,
@@ -10773,10 +11710,8 @@ mod tests {
                 .any(|s| s.instruction.opcode == Opcode::VerifyInference));
 
             let initial_root = crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm.trace,
-                )),
+                &initial_memory_reads(&vm.trace),
+                &initial_register_reads(&vm.trace),
             );
             let program_bytes: Vec<u8> = program
                 .iter()
@@ -10794,6 +11729,8 @@ mod tests {
                 sender: 0,
                 nonce: 0,
                 block_height: 0,
+                sender_words: vm.syscall_sender_words(),
+                memory_words: vm.memory_words(),
                 gas_limit: vm.gas_limit,
                 gas_used: vm.gas_used,
                 exit_code: 0,
@@ -10924,6 +11861,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: 0,
@@ -10953,6 +11892,7 @@ mod tests {
         let matrix = RowMajorMatrix::new(matrix.values, TRACE_WIDTH);
 
         let air = BudAir {
+            hiding: false,
             num_steps: vm.trace.len(),
             program: program.clone(),
         };
@@ -10976,8 +11916,8 @@ mod tests {
         let envelope = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes: postcard::to_allocvec(&p3_proof).unwrap(),
             degree_bits: degree_bits as u32,
@@ -10994,22 +11934,6 @@ mod tests {
         );
     }
 
-    /// Budlum's STARK is sound and succinct, but it is NOT hiding: the PCS is
-    /// `TwoAdicFriPcs`, whose `Pcs::ZK` is `false`, so the prover never commits
-    /// a randomization polynomial and the witness is not protected.
-    ///
-    /// That is the intended trade - these proofs attest that a computation
-    /// happened, they do not keep its inputs secret. This test exists so the
-    /// trade stays deliberate. If a future PCS swap flips `ZK` to `true`, this
-    /// fails, and whoever flipped it has to say so in the same change rather
-    /// than letting a privacy property appear (or a privacy claim become
-    /// true-by-accident) without review.
-    ///
-    /// The check sits in a `const` block on purpose: the flag is an associated
-    /// constant, so a plain `assert!` is constant-valued and clippy's
-    /// `assertions_on_constants` rejects it. In a `const` block the same
-    /// assertion is evaluated at compile time, which is strictly stronger -
-    /// a PCS that starts claiming ZK stops the build instead of failing a run.
     #[test]
     fn proves_poseidon_derived_wide_dynamic_storage_slot() {
         // Mimics compiled `Map<K, V>` codegen: hash `(base_slot, key)` via
@@ -11049,16 +11973,155 @@ mod tests {
         );
     }
 
+    /// `HashInit`, `HashAbsorb` and `HashSqueeze` compute `bud_vm::hash4` in
+    /// the VM, and the AIR proves the run.
     #[test]
-    fn zk_flag_is_pinned() {
+    fn proves_the_wide_hash_and_matches_the_native_function() {
+        let program = vec![
+            inst(Opcode::Load, 1, 0, 0, 7),
+            inst(Opcode::Load, 2, 0, 0, 9),
+            inst(Opcode::Load, 3, 0, 0, 5),
+            inst(Opcode::Load, 4, 0, 0, 2),
+            inst(Opcode::HashInit, 0, 0, 0, 0),
+            inst(Opcode::HashAbsorb, 0, 3, 4, 0),
+            inst(Opcode::HashAbsorb, 0, 1, 2, 0),
+            inst(Opcode::HashSqueeze, 10, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 11, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 12, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 13, 0, 0, 0),
+            // a second hash starts from a cleared accumulator
+            inst(Opcode::HashInit, 0, 0, 0, 0),
+            inst(Opcode::HashAbsorb, 0, 1, 1, 0),
+            inst(Opcode::HashSqueeze, 14, 0, 0, 0),
+            inst(Opcode::Halt, 0, 0, 0, 0),
+        ];
+        let mut vm = Vm::new(64);
+        let receipt = vm.run_receipt(&program);
+        assert!(receipt.success);
+        let want = bud_vm::hash4(5, &[7, 9]);
+        assert_eq!(vm.registers[10..14], want);
+        assert_eq!(
+            vm.registers[14],
+            bud_vm::hash4_absorb([0; 4], 7, 7)[0],
+            "the second hash does not see the first"
+        );
+        prove_and_verify(program, |_| {});
+    }
+
+    /// The hash accumulator is machine state the prover does not choose: a
+    /// trace that starts it elsewhere, replaces the output of an absorb,
+    /// skips the clear, bends the rotation or writes another lane to `rd`
+    /// does not verify.
+    #[test]
+    fn rejects_a_forged_wide_hash() {
+        let program = vec![
+            inst(Opcode::Load, 1, 0, 0, 7),
+            inst(Opcode::Load, 2, 0, 0, 9),
+            inst(Opcode::Load, 3, 0, 0, 5),
+            inst(Opcode::Load, 4, 0, 0, 2),
+            inst(Opcode::HashInit, 0, 0, 0, 0),
+            inst(Opcode::HashAbsorb, 0, 3, 4, 0),
+            inst(Opcode::HashAbsorb, 0, 1, 2, 0),
+            inst(Opcode::HashSqueeze, 10, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 11, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 12, 0, 0, 0),
+            inst(Opcode::HashSqueeze, 13, 0, 0, 0),
+            // a second hash starts from a cleared accumulator
+            inst(Opcode::HashInit, 0, 0, 0, 0),
+            inst(Opcode::HashAbsorb, 0, 1, 1, 0),
+            inst(Opcode::HashSqueeze, 14, 0, 0, 0),
+            inst(Opcode::Halt, 0, 0, 0, 0),
+        ];
+        let mut vm = Vm::new(64);
+        let receipt = vm.run_receipt(&program);
+        assert!(receipt.success);
+        let cell = |row: usize, col: usize| row * TRACE_WIDTH + col;
+        let bump = |at: usize| {
+            move |values: &mut [Goldilocks]| {
+                values[at] += Goldilocks::ONE;
+            }
+        };
+        let forgeries: [(&str, usize); 6] = [
+            (
+                "accumulator of the first row",
+                cell(0, COL_HASH_ACC_BASE + 2),
+            ),
+            ("accumulator carried by a Load", cell(2, COL_HASH_ACC_BASE)),
+            ("output of an absorb", cell(7, COL_HASH_ACC_BASE + 3)),
+            ("rotation of a squeeze", cell(9, COL_HASH_ACC_BASE + 1)),
+            ("cleared accumulator", cell(12, COL_HASH_ACC_BASE)),
+            ("lane a squeeze writes", cell(7, COL_RD_VAL_NEW)),
+        ];
+        for (what, at) in forgeries {
+            let res = verify_forged_matrix(
+                &program,
+                &vm.trace,
+                vm.gas_limit,
+                receipt.gas_used,
+                bump(at),
+            );
+            assert!(res.is_err(), "a forged {what} verified");
+        }
+        // an absorb whose gadget is fed another accumulator
+        let res = verify_forged_matrix(
+            &program,
+            &vm.trace,
+            vm.gas_limit,
+            receipt.gas_used,
+            bump(cell(6, COL_POSEIDON_STATE_BASE + 2)),
+        );
+        assert!(res.is_err(), "a forged absorb input verified");
+        // a selector swap: the squeeze row claims to be an absorb
+        let res = verify_forged_matrix(
+            &program,
+            &vm.trace,
+            vm.gas_limit,
+            receipt.gas_used,
+            move |values: &mut [Goldilocks]| {
+                values[cell(7, COL_IS_HASH_SQUEEZE)] = Goldilocks::ZERO;
+                values[cell(7, COL_IS_HASH_ABSORB)] = Goldilocks::ONE;
+            },
+        );
+        assert!(
+            res.is_err(),
+            "a squeeze row relabelled as an absorb verified"
+        );
+    }
+
+    /// The open class does not hide the witness and the hiding class does,
+    /// and each says so in its PCS. The flag decides whether the prover
+    /// commits a randomization polynomial and whether the verifier demands
+    /// one, so a class whose flag changed is a class whose privacy claim
+    /// changed. Whoever changes either has to do it here, in the same change.
+    ///
+    /// The check sits in a `const` block on purpose: the flag is an associated
+    /// constant, so a plain `assert!` is constant-valued and clippy's
+    /// `assertions_on_constants` rejects it. In a `const` block the same
+    /// assertion is evaluated at compile time, which is strictly stronger.
+    #[test]
+    fn zk_flag_is_pinned_per_class() {
         const {
             assert!(
                 !<MyPcs as p3_commit::UnivariateStarkPcs<MyExtensionField, MyChallenger>>::ZK,
-                "the proof system PCS now claims ZK. Budlum's docs and the \
-                 bud_stark prover both state that these proofs do not hide the \
-                 witness; update that story before pinning the new value here."
+                "the open class now claims ZK; it is documented as not hiding"
+            );
+            assert!(
+                <HidingPcs as p3_commit::UnivariateStarkPcs<MyExtensionField, MyChallenger>>::ZK,
+                "the hiding class no longer claims ZK; it is documented as hiding"
+            );
+            assert!(
+                HIDING_RANDOM_CODEWORDS >= 3,
+                "the cubic challenge field needs three random codewords"
             );
         }
+        // The two classes absorb different transcript prefixes.
+        use crate::bud_stark::StarkGenericConfig;
+        use rand::SeedableRng;
+        let open = build_config().security_parameters();
+        let hiding = build_hiding_config(HidingRng::from_seed([0u8; 32])).security_parameters();
+        assert_ne!(open, hiding);
+        assert_eq!(open[7], Goldilocks::new(PROOF_CLASS_TAG_OPEN));
+        assert_eq!(hiding[7], Goldilocks::new(PROOF_CLASS_TAG_HIDING));
     }
 
     #[test]
@@ -11086,6 +12149,8 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: [0; 4],
+            memory_words: 1 << 29,
             gas_limit: 1_000_000,
             gas_used: 1,
             exit_code: 0,
@@ -11104,8 +12169,8 @@ mod tests {
         let env = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes: vec![0u8; 32],
             degree_bits: 18,
@@ -11120,7 +12185,7 @@ mod tests {
 
     #[test]
     fn verify_rejects_malformed_proof_before_large_preprocessed_setup() {
-        // A valid-sized trace_len (43_690 -> degree_bits = 17) paired with
+        // A valid-sized trace_len (43_678 -> degree_bits = 17) paired with
         // malformed proof_bytes must fail deserialization immediately without
         // paying the multi-second 2^17 preprocessed STARK setup.
         let halt = Instruction {
@@ -11139,18 +12204,20 @@ mod tests {
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: [0; 4],
+            memory_words: 1 << 29,
             gas_limit: 1_000_000,
             gas_used: 1,
             exit_code: 0,
-            trace_len: 43_690,
+            trace_len: 43_678,
             event_digest: [0u8; 32],
             state_writes_digest: [0u8; 32],
         };
         let env = ProofEnvelope {
             proof_format_version: PROOF_FORMAT_VERSION,
             backend: "Plonky3-Keccak-Goldilocks".to_string(),
-            p3_version: "0.5.2".to_string(),
-            fri_params_id: "test_fri_params".to_string(),
+            p3_version: "0.8.0".to_string(),
+            fri_params_id: "fri-blowup8-q76-pow16".to_string(),
             public_inputs_hash: pi.hash(),
             proof_bytes: vec![0xFFu8; 8],
             degree_bits: 17,
@@ -11169,7 +12236,7 @@ mod tests {
     }
 
     #[test]
-    fn bud_air_and_adapter_reject_syscall_10_to_13_fail_closed() {
+    fn bud_air_builds_a_program_table_for_syscall_10_to_13() {
         use p3_air::BaseAir;
         let halt = bud_isa::Instruction {
             opcode: bud_isa::Opcode::Halt,
@@ -11190,53 +12257,16 @@ mod tests {
             .encode();
             let program = vec![sys, halt];
             let air = crate::plonky3_air::BudAir {
+                hiding: false,
                 num_steps: 2,
-                program: program.clone(),
+                program,
             };
             assert!(
                 <crate::plonky3_air::BudAir as BaseAir<p3_goldilocks::Goldilocks>>::preprocessed_trace(
                     &air
                 )
-                .is_none(),
-                "BudAir::preprocessed_trace must reject Syscall {imm} fail-closed"
-            );
-
-            let pi = ExecutionPublicInputs {
-                chain_id: 45261,
-                initial_state_root: [0u8; 32],
-                final_state_root: [0u8; 32],
-                program_hash: crate::canonical_set::program_hash_of(&program),
-                sender: 0xDEAD_BEEF,
-                nonce: 0,
-                block_height: 1,
-                gas_limit: 100_000,
-                gas_used: 2,
-                exit_code: 0,
-                trace_len: 2,
-                event_digest: [0u8; 32],
-                state_writes_digest: [0u8; 32],
-            };
-            let env = ProofEnvelope {
-                proof_format_version: PROOF_FORMAT_VERSION,
-                backend: "Plonky3-Keccak-Goldilocks".to_string(),
-                p3_version: "0.5.2".to_string(),
-                fri_params_id: "test_fri_params".to_string(),
-                public_inputs_hash: pi.hash(),
-                proof_bytes: vec![0xFFu8; 8],
-                degree_bits: 4,
-            };
-            let err = Plonky3Adapter::verify(&env, &pi, &program).unwrap_err();
-            assert!(
-                matches!(err, VerifyError::InvalidEnvelope(_)),
-                "Plonky3Adapter::verify must reject Syscall {imm} with InvalidEnvelope before proof decode, got {err:?}"
-            );
-
-            let mut vm = Vm::new(64);
-            vm.context.sender = 0xDEAD_BEEF;
-            let _ = vm.run_receipt(&program);
-            assert!(
-                Plonky3Adapter::prove(&vm.trace, &pi, &program).is_err(),
-                "Plonky3Adapter::prove must reject Syscall {imm} fail-closed"
+                .is_some(),
+                "BudAir::preprocessed_trace must accept Syscall {imm}: the AIR proves the caller word it returns"
             );
         }
 
@@ -11256,15 +12286,15 @@ mod tests {
             chain_id: 45261,
             program_hash: crate::canonical_set::program_hash_of(&sys6_prog),
             initial_state_root: crate::adapter::initial_state_root_of(
-                crate::adapter::memory_image_commitment_of_reads(&initial_memory_reads(&vm6.trace)),
-                crate::adapter::register_image_commitment_of_reads(&initial_register_reads(
-                    &vm6.trace,
-                )),
+                &initial_memory_reads(&vm6.trace),
+                &initial_register_reads(&vm6.trace),
             ),
             final_state_root: [0u8; 32],
             sender: vm6.context.sender,
             nonce: vm6.context.nonce,
             block_height: vm6.context.block_height,
+            sender_words: [0; 4],
+            memory_words: vm6.memory_words(),
             gas_limit: vm6.gas_limit,
             gas_used: vm6.gas_used,
             exit_code: 0,

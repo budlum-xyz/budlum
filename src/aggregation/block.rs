@@ -6,7 +6,7 @@
 //! same.
 //!
 //! Block validation reaches [`check_block_claims`] through
-//! [`super::chain::check_block`], and the [`BlockClaims`] it returns go to
+//! `super::chain::check_block`, and the [`BlockClaims`] it returns go to
 //! the fee settlement.
 
 use std::collections::{BTreeMap, BTreeSet};

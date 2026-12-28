@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# See the feature of the same name in `bud-proof`.
+parallel = ["bud-proof/parallel"]
+
 [dependencies]
 bud-proof = { path = "../bud-proof" }
 p3-matrix = "=0.8.0"

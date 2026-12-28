@@ -56,6 +56,11 @@ def check(path):
             good += 1
         except InvalidSignature:
             ok = False
+    # A validator, and its power, counts once however often it signs or is named.
+    signers = [s["validator_address"] for s in fx["signatures"]]
+    if len(set(signers)) != len(signers) or len(by_addr) != len(vals):
+        ok = False
+        print("  a validator is named twice")
     total = sum(v["voting_power"] for v in vals)
     signed = sum(by_addr[s["validator_address"]]["voting_power"] for s in fx["signatures"])
     required = total * 2 // 3 + 1

@@ -116,6 +116,8 @@ fn register_placed(r: &mut BudRegistry, owner: u8, record: &ObjectRecord) {
                 record: record.clone(),
                 lifetime_epochs: 100,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
             0,
         ),
@@ -525,6 +527,8 @@ fn bud_object_replacement_refuses_a_target_that_is_already_live() {
             record: live.clone(),
             lifetime_epochs: 100,
             gateway: None,
+            max_fee: None,
+            ticket: None,
         },
         0,
     )
@@ -631,6 +635,8 @@ fn bud_object_replacement_is_the_signed_door_path() {
                 record: record.clone(),
                 lifetime_epochs: 100,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )
@@ -738,6 +744,8 @@ fn replace_object_rejects_slashed_or_jailed_validator_even_when_present_in_direc
                 record: record.clone(),
                 lifetime_epochs: 100,
                 gateway: None,
+                max_fee: None,
+                ticket: None,
             },
         ),
     )

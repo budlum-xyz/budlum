@@ -6,26 +6,15 @@
 //! else. B.U.D. governs *bytes*: an object commitment names segments, operators
 //! hold them, and a reader assembles the object from verified symbols.
 //!
-//! Those two were complete on their own and had no connection, which is the
-//! hole this module closes. Measured: nothing in `src/storage/` mentioned
-//! Polen, and nothing in `src/polen/` mentions a manifest. So the same
-//! bytes could be sold through Polen and simultaneously be fetched from
-//! B.U.D. by anyone who knew the `manifest_id`, and the second path asked no
-//! questions. Paying was optional in the only sense that matters.
-//!
-//! # What this adds
-//!
-//! One registry, `ProtectedContent`, mapping `manifest_id -> asset_id`. Once
-//! a manifest is bound to an asset:
-//!
-//! * reading it requires a live grant, checked through Polen's own
-//!   `validate_ai_read_ref` rules rather than a second copy of them;
-//! * it can never be declared public, so the deduplication path cannot see
-//!   it. That matters more than it looks: deduplication keys on content, so
-//!   an attacker who can guess an asset's contents could confirm its
-//!   existence, or brute-force a missing field, without ever buying it.
-//!   Those are the confirmation-of-a-file and learn-the-remaining-information
-//!   attacks, and paid content is exactly the target they are written for.
+//! This module ties the two together with one registry, `ProtectedContent`,
+//! mapping `manifest_id -> asset_id`. Once a manifest is bound to an asset it
+//! can never be declared public, so the same bytes are not sold through Polen
+//! and served free from B.U.D. at the same time, and the deduplication path
+//! cannot see them. That matters more than it looks: deduplication keys on
+//! content, so an attacker who can guess an asset's contents could confirm its
+//! existence, or brute-force a missing field, without ever buying it. Those are
+//! the confirmation-of-a-file and learn-the-remaining-information attacks, and
+//! paid content is exactly the target they are written for.
 //!
 //! # Why the binding is one-way
 //!
@@ -38,12 +27,11 @@
 //!
 //! # What this deliberately does not do
 //!
-//! It does not encrypt anything and does not hold keys. An operator holding
-//! a shard still holds those bytes; what changes is whether the chain will
-//! *authorise* a read and let an AI request consume it. Byte-level secrecy
-//! is the client-side encryption layer's job, and the two compose: encrypted
-//! content plus a grant means the operator holds ciphertext and the chain
-//! decides who may ask for it.
+//! It does not decide who may read. No node asks it before it serves a
+//! symbol: an operator serves what it holds to whoever asks. What keeps sold
+//! content closed is that it is sealed on the client, and the grant row is what
+//! hands a buyer the key. The chain refuses an AI request without a live grant
+//! (`validate_ai_read_ref`); that is a rule for requests, not for bytes.
 
 use crate::bud::ContentId;
 use crate::core::address::Address;
@@ -51,25 +39,11 @@ use crate::core::hash::hash_fields_bytes;
 use crate::data_market::AssetId;
 use std::collections::BTreeMap;
 
-/// Why a read of protected content was refused.
+/// This type is exposed for the callers of `ProtectedContent::bind`.
+///
+/// Why a binding, or a public declaration, was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentGateError {
-    /// The manifest is bound to an asset and the caller presented no grant.
-    ///
-    /// Separate from an invalid grant so a caller can tell "you need to buy
-    /// this" from "what you bought does not apply".
-    GrantRequired {
-        manifest_id: ContentId,
-        asset_id: AssetId,
-    },
-    /// A grant was presented but it is for a different asset.
-    ///
-    /// The attack this closes: buy the cheapest asset in the marketplace,
-    /// then present its grant when reading an expensive one.
-    GrantForDifferentAsset {
-        presented: AssetId,
-        required: AssetId,
-    },
     /// The manifest is already bound to a different asset.
     ///
     /// Rebinding would let a second owner claim bytes a first owner is
@@ -97,23 +71,6 @@ pub enum ContentGateError {
 impl std::fmt::Display for ContentGateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::GrantRequired {
-                manifest_id,
-                asset_id,
-            } => write!(
-                f,
-                "content {manifest_id} is sold as Pollen asset {} and needs a live access grant",
-                hex::encode(asset_id.0)
-            ),
-            Self::GrantForDifferentAsset {
-                presented,
-                required,
-            } => write!(
-                f,
-                "grant covers asset {} but the content belongs to {}",
-                hex::encode(presented.0),
-                hex::encode(required.0)
-            ),
             Self::AlreadyBound {
                 manifest_id,
                 bound_to,
@@ -189,11 +146,11 @@ impl ProtectedContent {
                 provided: caller,
             });
         }
-        match self.bindings.get(&manifest_id) {
-            Some(existing) if *existing == asset_id => Ok(()),
+        match self.asset_for(&manifest_id) {
+            Some(existing) if existing == asset_id => Ok(()),
             Some(existing) => Err(ContentGateError::AlreadyBound {
                 manifest_id,
-                bound_to: *existing,
+                bound_to: existing,
             }),
             None => {
                 self.bindings.insert(manifest_id, asset_id);
@@ -203,15 +160,25 @@ impl ProtectedContent {
     }
 
     /// Which asset sells this content, if any.
+    ///
+    /// Content is its digest. An id that repeats the digest of sold content
+    /// under another length or kind names the same bytes, so it finds the
+    /// same asset: matched field by field, a wrong length was enough to list
+    /// or publish what another account sells.
     #[must_use]
     pub fn asset_for(&self, manifest_id: &ContentId) -> Option<AssetId> {
-        self.bindings.get(manifest_id).copied()
-    }
-
-    /// Whether this content is sold through Polen.
-    #[must_use]
-    pub fn is_protected(&self, manifest_id: &ContentId) -> bool {
-        self.bindings.contains_key(manifest_id)
+        use crate::bud::content_id::ContentIdKind;
+        [ContentIdKind::Public, ContentIdKind::Sealed]
+            .into_iter()
+            .find_map(|kind| {
+                let id = |len| ContentId {
+                    kind,
+                    digest: manifest_id.digest,
+                    len,
+                };
+                self.bindings.range(id(0)..=id(u64::MAX)).next()
+            })
+            .map(|(_, asset)| *asset)
     }
 
     /// How many objects are behind a paywall. Used by the state root and by
@@ -224,44 +191,6 @@ impl ProtectedContent {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
-    }
-
-    /// Decide whether a read may proceed.
-    ///
-    /// `grant_asset` is the asset covered by whatever grant the caller
-    /// presented, already validated by Polen. Passing `None` means no grant
-    /// was presented at all.
-    ///
-    /// Unprotected content returns `Ok(())` with no grant, because content
-    /// nobody listed for sale is content nobody restricted. That is the
-    /// common case and it stays free.
-    ///
-    /// # Errors
-    ///
-    /// [`ContentGateError::GrantRequired`] when protected content is read
-    /// with no grant, and [`ContentGateError::GrantForDifferentAsset`] when
-    /// the grant covers something else.
-    pub fn authorize_read(
-        &self,
-        manifest_id: &ContentId,
-        grant_asset: Option<AssetId>,
-    ) -> Result<(), ContentGateError> {
-        let Some(required) = self.asset_for(manifest_id) else {
-            return Ok(());
-        };
-        match grant_asset {
-            None => Err(ContentGateError::GrantRequired {
-                manifest_id: *manifest_id,
-                asset_id: required,
-            }),
-            Some(presented) if presented != required => {
-                Err(ContentGateError::GrantForDifferentAsset {
-                    presented,
-                    required,
-                })
-            }
-            Some(_) => Ok(()),
-        }
     }
 
     /// Refuse to let protected content enter the public, deduplicated class.
@@ -294,10 +223,19 @@ impl ProtectedContent {
         let mut buf = Vec::with_capacity(8 + self.bindings.len() * 64);
         buf.extend_from_slice(&(self.bindings.len() as u64).to_le_bytes());
         for (manifest, asset) in &self.bindings {
-            buf.extend_from_slice(&manifest.digest);
+            buf.extend_from_slice(&manifest.canonical_bytes());
             buf.extend_from_slice(&asset.0);
         }
-        hash_fields_bytes(&[b"BDLM_POLLEN_PROTECTED_CONTENT_V1", &buf])
+        hash_fields_bytes(&[b"BDLM_POLLEN_PROTECTED_CONTENT_V2", &buf])
+    }
+}
+
+#[cfg(test)]
+impl ProtectedContent {
+    /// Whether this content is sold through Polen.
+    #[must_use]
+    pub(crate) fn is_protected(&self, manifest_id: &ContentId) -> bool {
+        self.bindings.contains_key(manifest_id)
     }
 }
 
@@ -313,58 +251,6 @@ mod tests {
     }
     fn addr(b: u8) -> Address {
         Address([b; 32])
-    }
-
-    #[test]
-    fn unlisted_content_reads_without_a_grant() {
-        // The canary for the whole module. Most content is not for sale, and
-        // a gate that demanded a grant for everything would be a gate that
-        // passes its own tests by refusing the network.
-        let gate = ProtectedContent::new();
-        assert!(gate.authorize_read(&mid(1), None).is_ok());
-        assert!(!gate.is_protected(&mid(1)));
-    }
-
-    #[test]
-    fn listed_content_refuses_a_read_with_no_grant() {
-        // Security invariant: knowing the manifest id is not
-        // sufficient to fetch bytes someone is selling without a grant.
-        let mut gate = ProtectedContent::new();
-        gate.bind(mid(1), aid(9), addr(5), addr(5)).unwrap();
-
-        let err = gate
-            .authorize_read(&mid(1), None)
-            .expect_err("sold content needs a grant");
-        match err {
-            ContentGateError::GrantRequired { asset_id, .. } => assert_eq!(asset_id, aid(9)),
-            other => panic!("wrong error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_grant_for_the_right_asset_opens_the_read() {
-        // The second canary: paying has to actually work, or the gate is
-        // just an outage.
-        let mut gate = ProtectedContent::new();
-        gate.bind(mid(1), aid(9), addr(5), addr(5)).unwrap();
-        assert!(gate.authorize_read(&mid(1), Some(aid(9))).is_ok());
-    }
-
-    #[test]
-    fn a_grant_for_a_different_asset_is_refused() {
-        // Buy the cheapest listing, read the most expensive one. Closed by
-        // comparing the asset the grant covers against the asset the content
-        // belongs to.
-        let mut gate = ProtectedContent::new();
-        gate.bind(mid(1), aid(9), addr(5), addr(5)).unwrap();
-
-        let err = gate
-            .authorize_read(&mid(1), Some(aid(3)))
-            .expect_err("a grant for another asset must not open this one");
-        assert!(
-            matches!(err, ContentGateError::GrantForDifferentAsset { .. }),
-            "got {err:?}"
-        );
     }
 
     #[test]
@@ -406,6 +292,45 @@ mod tests {
             ContentGateError::AlreadyBound { bound_to, .. } => assert_eq!(bound_to, aid(9)),
             other => panic!("wrong error: {other:?}"),
         }
+    }
+
+    /// The digest is the content. Another length or kind next to it names
+    /// the same bytes and neither sells them again nor frees them.
+    #[test]
+    fn a_wrong_length_does_not_make_other_content() {
+        use crate::bud::content_id::ContentIdKind;
+        let mut gate = ProtectedContent::new();
+        gate.bind(mid(1), aid(9), addr(5), addr(5)).unwrap();
+        for (kind, len) in [
+            (ContentIdKind::Public, 1),
+            (ContentIdKind::Public, u64::MAX),
+            (ContentIdKind::Sealed, 0),
+            (ContentIdKind::Sealed, 77),
+        ] {
+            let twin = ContentId {
+                kind,
+                digest: [1; 32],
+                len,
+            };
+            assert_eq!(gate.asset_for(&twin), Some(aid(9)));
+            assert!(gate.check_may_be_public(&twin).is_err());
+            assert!(gate.bind(twin, aid(8), addr(6), addr(6)).is_err());
+        }
+        assert_eq!(gate.asset_for(&mid(2)), None);
+        assert_eq!(gate.asset_for(&mid(0)), None);
+    }
+
+    /// The root covers the whole id, so two nodes that hold different
+    /// lengths for one digest do not agree on a root.
+    #[test]
+    fn the_root_covers_the_whole_content_id() {
+        let root = |len| {
+            let mut gate = ProtectedContent::new();
+            let id = ContentId::from_public_digest([1; 32], len);
+            gate.bind(id, aid(9), addr(5), addr(5)).unwrap();
+            gate.root()
+        };
+        assert_ne!(root(1), root(2));
     }
 
     #[test]

@@ -708,3 +708,23 @@ pub fn verify_merkle_path(
     verify_chip_with_preprocessed(&air, proof, expected_degree_bits, &pvs)
         .map_err(MerklePathChipError::Rejected)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `export` is read by nobody before the last round of a permutation.
+    #[test]
+    fn no_cell_of_a_path_is_the_provers_to_choose() {
+        let witness = MerklePathWitness {
+            leaf: [7; 32],
+            index: 2,
+            siblings: vec![[9; 32], [11; 32]],
+        };
+        let (trace, public, _) = build_merkle_path_trace(&witness).expect("trace");
+        let air = MerklePathAir::new(2).expect("air");
+        let rows = [0, 1, 22, 23, 24, 25, 46, 47, 48, 63];
+        let free = crate::free_cells::free_cells_of(&air, &trace, &public, rows, None);
+        assert_eq!(free, [(23, 24), (47, 24)]);
+    }
+}

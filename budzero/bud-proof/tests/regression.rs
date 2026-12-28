@@ -45,17 +45,15 @@ fn honest_inputs(vm: &Vm, program: &[u64], events: &[u64]) -> ExecutionPublicInp
         chain_id: 1,
         program_hash: program_hash(program),
         initial_state_root: bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&vm.trace),
+            &bud_proof::initial_register_reads(&vm.trace),
         ),
         final_state_root: [0u8; 32],
         sender: vm.context.sender,
         nonce: vm.context.nonce,
         block_height: vm.context.block_height,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: vm.gas_used,
         exit_code: 0,
@@ -271,8 +269,9 @@ fn unsupported_public_inputs_are_refused() {
 
 #[test]
 fn sorted_table_soundness_refuses_tampered_trace() {
+    // Address 104: memory words are aligned to 8 bytes.
     let program = vec![
-        inst(Opcode::Load, 1, 0, 0, 100),
+        inst(Opcode::Load, 1, 0, 0, 104),
         inst(Opcode::Load, 2, 0, 0, 42),
         inst(Opcode::Store, 0, 1, 2, 0),
         inst(Opcode::Load, 3, 1, 0, 0),
@@ -396,6 +395,7 @@ fn oversized_degree_bits_and_preprocessed_setup_refused() {
     oversized_claims_are_refused_not_fatal();
     let cfg = bud_proof::plonky3_prover::build_config();
     let air = BudAir {
+        hiding: false,
         num_steps: 4,
         program: vec![0; 4],
     };
@@ -434,6 +434,7 @@ fn preprocessed_setup_and_stark_config_bounds_enforced() {
     use bud_proof::plonky3_air::BudAir;
     let cfg = bud_proof::plonky3_prover::build_config();
     let air = BudAir {
+        hiding: false,
         num_steps: 4,
         program: vec![0; 4],
     };
@@ -472,5 +473,53 @@ fn faulting_vm_trace_with_synthetic_halt_is_provable() {
     must_ok(
         prove_and_verify(&vm, &pi, &program),
         "faulting trace with exit_code != 0 must prove",
+    );
+}
+
+/// The 32-byte sender is proven (directive T4): `Syscall 10 + k` returns
+/// caller word `k`, the proof binds the four words, and a statement that
+/// names another caller does not verify.
+#[test]
+fn sender_word_syscalls_are_proven_against_the_statement() {
+    let program = vec![
+        inst(Opcode::Syscall, 1, 0, 0, 10),
+        inst(Opcode::Syscall, 2, 0, 0, 11),
+        inst(Opcode::Syscall, 3, 0, 0, 12),
+        inst(Opcode::Syscall, 4, 0, 0, 13),
+        inst(Opcode::Log, 0, 1, 0, 0),
+        inst(Opcode::Log, 0, 2, 0, 0),
+        inst(Opcode::Log, 0, 3, 0, 0),
+        inst(Opcode::Log, 0, 4, 0, 0),
+        inst(Opcode::Halt, 0, 0, 0, 0),
+    ];
+    let mut address = [0u8; 32];
+    for (i, b) in address.iter_mut().enumerate() {
+        *b = 0x11u8.wrapping_mul(i as u8 + 1);
+    }
+    let words = bud_proof::adapter::encode_sender_words(&address);
+    let mut vm = Vm::new(1024);
+    vm.context.set_sender_words(words);
+    let receipt = vm.run_receipt(&program);
+    assert!(receipt.success, "the honest program must run");
+    let events = receipt.events.clone();
+    let pi = honest_inputs(&vm, &program, &events);
+    assert_eq!(pi.sender_words, vm.context.canonical_sender_words());
+    must_ok(
+        prove_and_verify(&vm, &pi, &program),
+        "the honest 32-byte sender proof must verify",
+    );
+
+    // Another caller whose first eight bytes are the same: the 64-bit sender
+    // could not tell them apart, the four words can.
+    let mut other = pi.clone();
+    other.sender_words[3] ^= 1;
+    let envelope = must_ok(Prover::prove(&vm.trace, &pi, &program), "prove");
+    assert!(
+        Prover::verify(&envelope, &other, &program).is_err(),
+        "a proof must not verify for another caller"
+    );
+    assert!(
+        prove_and_verify(&vm, &other, &program).is_err(),
+        "a trace must not prove a caller it did not see"
     );
 }

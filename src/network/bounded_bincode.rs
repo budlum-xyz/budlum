@@ -3,7 +3,8 @@
 //! Bincode's byte budget also bounds strings and byte buffers, but sequence and
 //! map counts are only exposed to Serde as size hints. Guard those hints before
 //! a visitor can reserve capacity, and share one aggregate item budget through
-//! nested structs, options, enums, sequences, and maps.
+//! nested structs, options, enums, sequences, and maps. How deep they nest is
+//! bounded too: a stack that overflows cannot be caught.
 
 use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
@@ -14,9 +15,26 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
+/// How deep one value may nest inside another. Bincode has no limit of its
+/// own, and a type that holds itself in a box or a list takes a few dozen
+/// bytes a level: a transaction of the largest size overflowed the stack, which
+/// ends the process. No honest payload comes near this depth, the one JSON
+/// readers stop at.
+const MAX_DEPTH: usize = 128;
+
+fn one_deeper<E: de::Error>(depth: usize) -> Result<usize, E> {
+    if depth >= MAX_DEPTH {
+        return Err(E::custom(format!(
+            "bincode value is nested more than {MAX_DEPTH} levels deep"
+        )));
+    }
+    Ok(depth + 1)
+}
+
 struct BoundedSeed<S> {
     seed: S,
     item_budget: Rc<Cell<usize>>,
+    depth: usize,
 }
 
 impl<'de, S> DeserializeSeed<'de> for BoundedSeed<S>
@@ -32,6 +50,7 @@ where
         self.seed.deserialize(BoundedDeserializer {
             inner: deserializer,
             item_budget: self.item_budget,
+            depth: one_deeper(self.depth)?,
         })
     }
 }
@@ -39,27 +58,31 @@ where
 struct BoundedDeserializer<D> {
     inner: D,
     item_budget: Rc<Cell<usize>>,
+    depth: usize,
 }
 
 struct GuardVisitor<V> {
     inner: V,
     item_budget: Rc<Cell<usize>>,
+    depth: usize,
     limit_current_container: bool,
 }
 
 impl<V> GuardVisitor<V> {
-    fn fixed(inner: V, item_budget: Rc<Cell<usize>>) -> Self {
+    fn fixed(inner: V, item_budget: Rc<Cell<usize>>, depth: usize) -> Self {
         Self {
             inner,
             item_budget,
+            depth,
             limit_current_container: false,
         }
     }
 
-    fn counted(inner: V, item_budget: Rc<Cell<usize>>) -> Self {
+    fn counted(inner: V, item_budget: Rc<Cell<usize>>, depth: usize) -> Self {
         Self {
             inner,
             item_budget,
+            depth,
             limit_current_container: true,
         }
     }
@@ -96,6 +119,7 @@ where
         self.inner.visit_seq(BoundedSeqAccess {
             inner: access,
             item_budget: self.item_budget,
+            depth: self.depth,
         })
     }
 
@@ -118,6 +142,7 @@ where
         self.inner.visit_map(BoundedMapAccess {
             inner: access,
             item_budget: self.item_budget,
+            depth: self.depth,
         })
     }
 
@@ -136,6 +161,7 @@ where
         self.inner.visit_some(BoundedDeserializer {
             inner: deserializer,
             item_budget: self.item_budget,
+            depth: one_deeper(self.depth)?,
         })
     }
 
@@ -146,6 +172,7 @@ where
         self.inner.visit_newtype_struct(BoundedDeserializer {
             inner: deserializer,
             item_budget: self.item_budget,
+            depth: one_deeper(self.depth)?,
         })
     }
 
@@ -156,6 +183,7 @@ where
         self.inner.visit_enum(BoundedEnumAccess {
             inner: access,
             item_budget: self.item_budget,
+            depth: self.depth,
         })
     }
 }
@@ -163,6 +191,7 @@ where
 struct BoundedSeqAccess<A> {
     inner: A,
     item_budget: Rc<Cell<usize>>,
+    depth: usize,
 }
 
 impl<'de, A> SeqAccess<'de> for BoundedSeqAccess<A>
@@ -178,6 +207,7 @@ where
         self.inner.next_element_seed(BoundedSeed {
             seed,
             item_budget: Rc::clone(&self.item_budget),
+            depth: self.depth,
         })
     }
 
@@ -189,6 +219,7 @@ where
 struct BoundedMapAccess<A> {
     inner: A,
     item_budget: Rc<Cell<usize>>,
+    depth: usize,
 }
 
 impl<'de, A> MapAccess<'de> for BoundedMapAccess<A>
@@ -204,6 +235,7 @@ where
         self.inner.next_key_seed(BoundedSeed {
             seed,
             item_budget: Rc::clone(&self.item_budget),
+            depth: self.depth,
         })
     }
 
@@ -214,6 +246,7 @@ where
         self.inner.next_value_seed(BoundedSeed {
             seed,
             item_budget: Rc::clone(&self.item_budget),
+            depth: self.depth,
         })
     }
 
@@ -225,6 +258,7 @@ where
 struct BoundedEnumAccess<A> {
     inner: A,
     item_budget: Rc<Cell<usize>>,
+    depth: usize,
 }
 
 impl<'de, A> EnumAccess<'de> for BoundedEnumAccess<A>
@@ -241,12 +275,14 @@ where
         let (variant, access) = self.inner.variant_seed(BoundedSeed {
             seed,
             item_budget: Rc::clone(&self.item_budget),
+            depth: self.depth,
         })?;
         Ok((
             variant,
             BoundedVariantAccess {
                 inner: access,
                 item_budget: self.item_budget,
+                depth: self.depth,
             },
         ))
     }
@@ -255,6 +291,7 @@ where
 struct BoundedVariantAccess<A> {
     inner: A,
     item_budget: Rc<Cell<usize>>,
+    depth: usize,
 }
 
 impl<'de, A> VariantAccess<'de> for BoundedVariantAccess<A>
@@ -274,6 +311,7 @@ where
         self.inner.newtype_variant_seed(BoundedSeed {
             seed,
             item_budget: self.item_budget,
+            depth: self.depth,
         })
     }
 
@@ -281,8 +319,10 @@ where
     where
         V: Visitor<'de>,
     {
-        self.inner
-            .tuple_variant(len, GuardVisitor::fixed(visitor, self.item_budget))
+        self.inner.tuple_variant(
+            len,
+            GuardVisitor::fixed(visitor, self.item_budget, self.depth),
+        )
     }
 
     fn struct_variant<V>(
@@ -293,8 +333,10 @@ where
     where
         V: Visitor<'de>,
     {
-        self.inner
-            .struct_variant(fields, GuardVisitor::fixed(visitor, self.item_budget))
+        self.inner.struct_variant(
+            fields,
+            GuardVisitor::fixed(visitor, self.item_budget, self.depth),
+        )
     }
 }
 
@@ -361,8 +403,10 @@ where
     where
         V: Visitor<'de>,
     {
-        self.inner
-            .deserialize_newtype_struct(name, GuardVisitor::fixed(visitor, self.item_budget))
+        self.inner.deserialize_newtype_struct(
+            name,
+            GuardVisitor::fixed(visitor, self.item_budget, self.depth),
+        )
     }
 
     fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, D::Error>
@@ -370,7 +414,7 @@ where
         V: Visitor<'de>,
     {
         self.inner
-            .deserialize_option(GuardVisitor::fixed(visitor, self.item_budget))
+            .deserialize_option(GuardVisitor::fixed(visitor, self.item_budget, self.depth))
     }
 
     fn deserialize_seq<V>(self, visitor: V) -> Result<V::Value, D::Error>
@@ -378,15 +422,17 @@ where
         V: Visitor<'de>,
     {
         self.inner
-            .deserialize_seq(GuardVisitor::counted(visitor, self.item_budget))
+            .deserialize_seq(GuardVisitor::counted(visitor, self.item_budget, self.depth))
     }
 
     fn deserialize_tuple<V>(self, len: usize, visitor: V) -> Result<V::Value, D::Error>
     where
         V: Visitor<'de>,
     {
-        self.inner
-            .deserialize_tuple(len, GuardVisitor::fixed(visitor, self.item_budget))
+        self.inner.deserialize_tuple(
+            len,
+            GuardVisitor::fixed(visitor, self.item_budget, self.depth),
+        )
     }
 
     fn deserialize_tuple_struct<V>(
@@ -401,7 +447,7 @@ where
         self.inner.deserialize_tuple_struct(
             name,
             len,
-            GuardVisitor::fixed(visitor, self.item_budget),
+            GuardVisitor::fixed(visitor, self.item_budget, self.depth),
         )
     }
 
@@ -410,7 +456,7 @@ where
         V: Visitor<'de>,
     {
         self.inner
-            .deserialize_map(GuardVisitor::counted(visitor, self.item_budget))
+            .deserialize_map(GuardVisitor::counted(visitor, self.item_budget, self.depth))
     }
 
     fn deserialize_struct<V>(
@@ -422,8 +468,11 @@ where
     where
         V: Visitor<'de>,
     {
-        self.inner
-            .deserialize_struct(name, fields, GuardVisitor::fixed(visitor, self.item_budget))
+        self.inner.deserialize_struct(
+            name,
+            fields,
+            GuardVisitor::fixed(visitor, self.item_budget, self.depth),
+        )
     }
 
     fn deserialize_enum<V>(
@@ -438,7 +487,7 @@ where
         self.inner.deserialize_enum(
             name,
             variants,
-            GuardVisitor::fixed(visitor, self.item_budget),
+            GuardVisitor::fixed(visitor, self.item_budget, self.depth),
         )
     }
 
@@ -477,6 +526,7 @@ pub(crate) fn decode_bounded_bincode<T: DeserializeOwned>(
             BoundedSeed {
                 seed: PhantomData::<T>,
                 item_budget: Rc::new(Cell::new(bytes.len())),
+                depth: 0,
             },
             bytes,
         )
@@ -616,5 +666,52 @@ mod tests {
         let error = decode_bounded_bincode::<Vec<u8>>(&payload, payload.len() - 1)
             .expect_err("a payload above its byte budget must be refused");
         assert!(error.contains("payload length"), "{error}");
+    }
+
+    /// A transaction type that holds itself in a box took a few dozen bytes
+    /// a level, so one transaction a peer sent nested thousands deep and
+    /// overflowed the stack of whoever decoded it: no error, no unwinding, the
+    /// node was gone. The thread has the stack of a tokio worker.
+    #[test]
+    fn a_nested_transaction_is_refused_before_it_ends_the_stack() {
+        use crate::object_layer::ObjectLayerTx;
+        use crate::settlement::domains::SettlementTx;
+
+        let leaf = || ObjectLayerTx::SetTentativeConsent { consent: true };
+        let auth = crate::object_layer::HomeKeyStipendAuth {
+            scheme: crate::object_layer::HomeKeyScheme::EthereumSecp256k1,
+            home_address: Vec::new(),
+            signer_pubkey: Vec::new(),
+            signature: Vec::new(),
+            nonce: 0,
+            requested_stipend_attos: 0,
+        };
+        let one = SettlementTx::ObjectLayer(Box::new(ObjectLayerTx::HomeStipendCall {
+            domain: 1,
+            auth,
+            action: Box::new(leaf()),
+        }));
+        let honest = bincode::serialize(&one).unwrap();
+        let back: SettlementTx = decode_bounded_bincode(&honest, honest.len()).unwrap();
+        assert_eq!(bincode::serialize(&back).unwrap(), honest);
+
+        let leaf = bincode::serialize(&leaf()).unwrap();
+        // `[settlement tag][level][leaf]`, where a level is all a call holds
+        // in front of its action.
+        let tag = 4;
+        let level = &honest[tag..honest.len() - leaf.len()];
+        let room = crate::network::protocol::MAX_TX_SIZE;
+        let mut bomb = honest[..tag].to_vec();
+        while bomb.len() + level.len() + leaf.len() <= room {
+            bomb.extend_from_slice(level);
+        }
+        bomb.extend_from_slice(&leaf);
+        let error = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || decode_bounded_bincode::<SettlementTx>(&bomb, room).unwrap_err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(error.contains("nested"), "{error}");
     }
 }

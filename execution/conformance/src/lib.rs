@@ -6,7 +6,9 @@
 use bud_isa::{Instruction, Opcode};
 use budlum_ee_budzero::BudZeroWorker;
 use budlum_ee_evm::EvmWorker;
-use budlum_ee_move::framework::{encode_move_module, CompiledMoveModule, MoveFunctionDef, MoveOp};
+use budlum_ee_move::framework::{
+    encode_move_module, move_type_tag, CompiledMoveModule, MoveFunctionDef, MoveOp,
+};
 use budlum_ee_move::{MovePayload, MoveWorker, APTOS_GAS_TO_BGU};
 use budlum_ee_svm::programs::{
     SvmAccountMeta, SvmInstructionEnvelope, ATTOS_PER_LAMPORT, SYSTEM_PROGRAM_ID,
@@ -433,7 +435,7 @@ pub fn run_canonical_multi_ee_block_with_wasm(
             is_entry: true,
             is_view: false,
             code: vec![MoveOp::WriteResource {
-                resource_tag: "0x77::vault::State".to_string(),
+                resource_tag: move_type_tag(&[0x77; 32], "vault", "State"),
                 value: b"uel-ready".to_vec(),
             }],
         }],
@@ -546,6 +548,50 @@ mod tests {
     }
 
     /// Conformance suite gate for EVM (`0x01`).
+    /// These environments have nothing that spends BUD: value sent to one would
+    /// stay with its target for good. They refuse it, and the host takes it back.
+    #[test]
+    fn environments_that_cannot_spend_value_refuse_it() {
+        let mut workers: Vec<Box<dyn ExecutionEnvironment>> = vec![
+            Box::new(MoveSuiWorker::new()),
+            Box::new(CairoWorker::new()),
+            Box::new(NearWasmWorker::new()),
+            Box::new(PolkaVmWorker::new()),
+            Box::new(TvmWorker::new()),
+            Box::new(UtxoScriptWorker::new()),
+            Box::new(PlutusWorker::new()),
+        ];
+        let ctx = BlockContext {
+            chain_id: budlum_uel_abi::BUDLUM_DEVNET_CHAIN_ID,
+            height: 1,
+            timestamp_ms: 1,
+        };
+        for worker in &mut workers {
+            for kind in [EeCallKind::Deploy, EeCallKind::Call] {
+                let id = |byte: u8| EeIdentity {
+                    ee: worker.id(),
+                    id: vec![byte; 32],
+                };
+                let call = EeCall {
+                    kind,
+                    caller: id(1),
+                    target: id(2),
+                    value: BudAmount(1),
+                    input: Vec::new(),
+                    gas_limit: 100_000,
+                    depth: 0,
+                    tx_hash: [3; 32],
+                };
+                let mut host = MemoryHost::new(100_000);
+                let Ok(out) = worker.execute(&ctx, &call, &mut host) else {
+                    panic!("{:?} faulted", call.target.ee);
+                };
+                assert_eq!(out.status, OutcomeStatus::Revert);
+                assert_eq!(out.output, b"VALUE_NOT_ACCEPTED", "{:?}", call.target.ee);
+            }
+        }
+    }
+
     #[test]
     fn uel_conformance_evm() {
         let mut worker = EvmWorker;
@@ -735,7 +781,7 @@ mod tests {
         assert!(full_host.state.keys().any(|(ns, _)| ns == NS_MOVE_STATE));
         let Ok(view_in) = serde_json::to_vec(&MoveQuery::Resource {
             account: [0x77u8; 32],
-            resource_tag: "0x77::vault::State".to_string(),
+            resource_tag: move_type_tag(&[0x77; 32], "vault", "State"),
         }) else {
             panic!("view json");
         };
@@ -1014,7 +1060,7 @@ mod tests {
             panic!("blob");
         };
         let mut host = MemoryHost::new(5_000_000);
-        let Ok(caller) = EeIdentity::new(EeId::POLKAVM, vec![0x81; 32]) else {
+        let Ok(caller) = EeIdentity::new(EeId::POLKAVM, vec![0x81; 20]) else {
             panic!("caller");
         };
         let ctx = BlockContext {

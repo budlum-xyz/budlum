@@ -174,7 +174,7 @@ mod poa_isolation_tests {
             .unwrap();
         poa_reg.approve(POA_DOMAIN, admin, poa_addr).unwrap();
 
-        // Permissionless'a validator ekle
+        // Add a validator to the permissionless side
         perm_state.add_balance(&perm_addr, 10_000);
         perm_state.add_validator(perm_addr, 5_000);
 
@@ -184,7 +184,7 @@ mod poa_isolation_tests {
             "PoA member must NOT be in permissionless registry"
         );
 
-        // Permissionless validator PoA'da yok
+        // The permissionless validator is not in PoA
         assert!(
             !poa_reg.is_authorized(POA_DOMAIN, &perm_addr),
             "Permissionless validator must NOT be in PoA registry"
@@ -218,7 +218,7 @@ mod poa_isolation_tests {
 
         poa_reg.add_admin(POA_DOMAIN, admin);
 
-        // Admin PoA'da yetkili
+        // The admin is authorized in PoA
         assert!(poa_reg.is_admin(POA_DOMAIN, &admin));
 
         // But it is an ordinary account in the permissionless registry
@@ -298,7 +298,7 @@ mod poa_compliance_gate {
     use crate::chain::blockchain::Blockchain;
     use crate::consensus::PoWEngine;
     use crate::core::address::Address;
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::{ConsensusDomain, ConsensusKind};
     use crate::registry::ComplianceDomainKind;
     use std::sync::Arc;
@@ -325,6 +325,16 @@ mod poa_compliance_gate {
         d
     }
 
+    /// Register `poa_domain(id)` and seat its operator as the first admin.
+    fn permissioned(bc: &mut Blockchain, id: u32) -> Address {
+        let domain = poa_domain(id);
+        let operator = domain.operator.expect("an operator");
+        bc.register_consensus_domain(domain)
+            .expect("the domain registers");
+        bc.state.poa_onboarding.add_admin(id, operator);
+        operator
+    }
+
     /// Freezing in a permissionless domain is REFUSED.
     ///
     /// On a network that claims sovereignty, a central administrator must not be
@@ -340,7 +350,8 @@ mod poa_compliance_gate {
             .expect("the domain registers");
 
         let err = bc
-            .freeze_poa_account(7, addr(7), addr(0x42), [9u8; 32])
+            .state
+            .apply_poa_compliance_request(7, addr(7), addr(0x42), [9u8; 32], false, 1)
             .expect_err("freezing in a permissionless domain must be refused");
         assert!(
             err.contains("Poa") || err.contains("PoA") || err.contains("Permissionless"),
@@ -359,7 +370,8 @@ mod poa_compliance_gate {
         bc.register_consensus_domain(poa_domain(8))
             .expect("the domain registers");
 
-        bc.freeze_poa_account(8, addr(0x43), addr(0x43), [9u8; 32])
+        bc.state
+            .apply_poa_compliance_request(8, addr(0x43), addr(0x43), [9u8; 32], false, 1)
             .expect_err("an unauthorized freeze must be refused");
         assert!(!bc
             .state
@@ -374,7 +386,8 @@ mod poa_compliance_gate {
         bc.register_consensus_domain(poa_domain(9))
             .expect("the domain registers");
 
-        bc.freeze_poa_account(9, addr(9), addr(0x44), [0u8; 32])
+        bc.state
+            .apply_poa_compliance_request(9, addr(9), addr(0x44), [0u8; 32], false, 1)
             .expect_err("a zero reason digest must be refused");
         assert!(!bc
             .state
@@ -387,7 +400,8 @@ mod poa_compliance_gate {
     fn an_unknown_domain_cannot_be_frozen() {
         let mut bc = chain();
         let err = bc
-            .freeze_poa_account(4242, addr(1), addr(0x45), [9u8; 32])
+            .state
+            .apply_poa_compliance_request(4242, addr(1), addr(0x45), [9u8; 32], false, 1)
             .expect_err("an unknown domain must be refused");
         assert!(err.contains("unknown domain"), "{err}");
     }
@@ -403,18 +417,7 @@ mod poa_compliance_gate {
         };
 
         let mut bc = chain();
-        bc.register_consensus_domain(poa_domain(11))
-            .expect("the domain registers");
-        // The operator is read from the domain RECORD. Had the test invented its own address,
-        // it would bypass the gate that verifies the record is consistent with the template; the record
-        // already says the template operator must equal the domain operator.
-        let operator = bc
-            .state
-            .settlement
-            .domains
-            .get(11)
-            .and_then(|d| d.operator)
-            .expect("the operator of the registered domain");
+        let operator = permissioned(&mut bc, 11);
 
         let compliance = ComplianceEvidence {
             policy_hash: [3u8; 32],
@@ -436,12 +439,14 @@ mod poa_compliance_gate {
         bc.register_sovereign_template(template)
             .expect("the template registers");
 
+        finalize_blocks(&mut bc, 11, 3);
+        let roots = bc.sovereign_audit_roots(11, 1, 3).expect("three blocks");
         let bundle = AuditExportBundle {
             template_id,
-            from_height: 0,
-            to_height: 10,
-            global_header_root: [6u8; 32],
-            commitment_root: [7u8; 32],
+            from_height: 1,
+            to_height: 3,
+            global_header_root: roots.global_header_root,
+            commitment_root: roots.commitment_root,
             compliance_root,
         };
 
@@ -449,9 +454,10 @@ mod poa_compliance_gate {
         bc.validate_sovereign_audit_export(&bundle)
             .expect("with no freeze the packet must pass");
 
-        // Operator dondurulur.
-        bc.freeze_poa_account(11, operator, operator, [8u8; 32])
-            .expect("yetkili dondurma");
+        // The operator is frozen.
+        bc.state
+            .apply_poa_compliance_request(11, operator, operator, [8u8; 32], false, 1)
+            .expect("an authorized freeze");
 
         let err = bc
             .validate_sovereign_audit_export(&bundle)
@@ -462,6 +468,230 @@ mod poa_compliance_gate {
         );
     }
 
+    /// The hub accepted `blocks` blocks of the domain, one a block, and a
+    /// global header commits them.
+    fn finalize_blocks(bc: &mut Blockchain, domain_id: u32, blocks: u64) {
+        for height in 1..=blocks {
+            let settlement = &mut bc.state.settlement;
+            let domain = settlement.domains.get_mut(domain_id).expect("registered");
+            let mut hash = [0xB0; 32];
+            hash[0] = u8::try_from(height).expect("few blocks");
+            let commitment = crate::domain::DomainCommitment {
+                domain_id,
+                domain_height: height,
+                domain_block_hash: hash,
+                parent_domain_block_hash: domain.last_committed_hash,
+                state_root: [3; 32],
+                tx_root: [4; 32],
+                event_root: [5; 32],
+                finality_proof_hash: [6; 32],
+                consensus_kind: ConsensusKind::PoA,
+                validator_set_hash: domain.validator_set_hash,
+                timestamp_ms: 1_800_000_000_000,
+                sequence: height,
+                producer: None,
+                state_updates: std::collections::BTreeMap::new(),
+                hub_echo: None,
+                echo_opening: None,
+                delivered: Vec::new(),
+            };
+            domain.last_committed_height = height;
+            domain.last_committed_hash = hash;
+            settlement
+                .commitments
+                .insert_at_height(commitment, height)
+                .expect("a new block");
+        }
+        // The harness appends headers without a gap check: the first ones
+        // stand for checkpoints before the last block came in.
+        for checkpoint in [0, 2, 40] {
+            let mut header = bc.build_global_header(None);
+            header.checkpoint_height = checkpoint;
+            bc.global_headers.push(header);
+        }
+    }
+
+    /// A bank's template on the chain, and an export of its first four blocks
+    /// with invented roots.
+    fn invented_export(
+        bc: &mut Blockchain,
+        domain_id: u32,
+    ) -> crate::domain::sovereign::AuditExportBundle {
+        use crate::domain::sovereign::{
+            AuditExportBundle, ComplianceEvidence, DomainLifecycleState, SovereignDomainClass,
+            SovereignDomainTemplate,
+        };
+        let operator = permissioned(bc, domain_id);
+        let template = SovereignDomainTemplate::new(
+            domain_id,
+            SovereignDomainClass::EnterprisePoa,
+            ConsensusKind::PoA,
+            operator,
+            true,
+            ComplianceEvidence {
+                policy_hash: [3; 32],
+                authority_set_hash: [4; 32],
+                jurisdiction_hash: [5; 32],
+                audit_commitment: [6; 32],
+            },
+            DomainLifecycleState::Active,
+        );
+        let export = AuditExportBundle {
+            template_id: template.template_id,
+            from_height: 1,
+            to_height: 4,
+            global_header_root: [6; 32],
+            commitment_root: [7; 32],
+            compliance_root: template.compliance.root(),
+        };
+        bc.register_sovereign_template(template).expect("registers");
+        export
+    }
+
+    /// A template is the operator's word. The chain takes "known by KYC" only
+    /// for a domain that admits its authorities, and a reader gets what the
+    /// chain knows beside the claim.
+    #[test]
+    fn a_template_claims_no_kyc_the_chain_does_not_run() {
+        use crate::domain::sovereign::DomainLifecycleState;
+        use crate::settlement::domains::{freeze_domain, sovereign_template_view};
+
+        let mut bc = chain();
+        invented_export(&mut bc, 31);
+        let template = bc.state.settlement.sovereign.templates[&31].clone();
+        let view = |bc: &Blockchain| sovereign_template_view(&bc.state, 31).expect("a template");
+        assert_eq!(view(&bc).domain_status, DomainLifecycleState::Active);
+        assert!(view(&bc).admission_enforced);
+        assert!(!view(&bc).authority_set_current, "it names another set");
+
+        let _ = freeze_domain(&mut bc.state, 31, "contradiction".into());
+        let after = view(&bc);
+        assert_eq!(after.template.lifecycle, DomainLifecycleState::Active);
+        assert_eq!(after.domain_status, DomainLifecycleState::Frozen);
+
+        let mut open = chain();
+        open.register_consensus_domain(poa_domain(31))
+            .expect("the domain registers");
+        let root = open.sovereign_template_root();
+        let error = open.register_sovereign_template(template).unwrap_err();
+        assert!(error.contains("admits nobody by KYC"), "{error}");
+        assert_eq!(open.sovereign_template_root(), root);
+    }
+
+    /// The two roots of an audit export used to be free: any non-zero values
+    /// passed as a match with the chain. An auditor was shown a document whose
+    /// block range and roots nobody had compared with a block.
+    #[test]
+    fn an_audit_export_names_the_blocks_the_chain_holds() {
+        use crate::domain::sovereign::{AuditExportBundle, MAX_AUDIT_EXPORT_SPAN_BLOCKS};
+        let mut bc = chain();
+        let blank = invented_export(&mut bc, 31);
+        let refusal = |bc: &Blockchain, bundle: &AuditExportBundle| {
+            bc.validate_sovereign_audit_export(bundle)
+                .expect_err("not what the chain holds")
+        };
+        // Before the domain finalized a block there is nothing to export.
+        assert!(refusal(&bc, &blank).contains("is at block 0"));
+
+        finalize_blocks(&mut bc, 31, 4);
+        assert!(refusal(&bc, &blank).contains("the commitment root is not"));
+        let roots = bc.sovereign_audit_roots(31, 1, 4).expect("four blocks");
+        let honest = AuditExportBundle {
+            global_header_root: roots.global_header_root,
+            commitment_root: roots.commitment_root,
+            ..blank
+        };
+        bc.validate_sovereign_audit_export(&honest)
+            .expect("the chain's own roots");
+        // The header is the first one after the last covered block, and its
+        // hash opens to the registry root that holds every commitment.
+        assert_eq!(roots.global_height, 2);
+        assert_eq!(
+            bc.sovereign_audit_roots(31, 1, 2)
+                .expect("two")
+                .global_height,
+            1
+        );
+        let header = bc.global_header(2).expect("a header");
+        assert_eq!(header.calculate_hash_bytes(), roots.global_header_root);
+        assert_eq!(
+            header.domain_commitment_root,
+            bc.state.settlement.commitments.root()
+        );
+
+        // The same roots over other blocks, or another header, are refused.
+        let shorter = AuditExportBundle {
+            to_height: 3,
+            ..honest.clone()
+        };
+        assert!(refusal(&bc, &shorter).contains("the commitment root is not"));
+        let later = AuditExportBundle {
+            global_header_root: [9; 32],
+            ..honest.clone()
+        };
+        assert!(refusal(&bc, &later).contains("hash of global header 2"));
+        let ahead = AuditExportBundle {
+            to_height: 5,
+            ..honest
+        };
+        assert!(refusal(&bc, &ahead).contains("before block 5"));
+        for (from, to, why) in [
+            (0, 4, "counted from 1"),
+            (3, 2, "counted from 1"),
+            (1, MAX_AUDIT_EXPORT_SPAN_BLOCKS + 1, "at most"),
+        ] {
+            let error = bc.sovereign_audit_roots(31, from, to).expect_err(why);
+            assert!(error.contains(why), "{error}");
+        }
+        assert!(bc.sovereign_audit_roots(99, 1, 1).is_err());
+    }
+
+    /// The same over the node's RPC: the roots it states make the export it
+    /// accepts, and the invented ones are refused.
+    #[tokio::test]
+    async fn the_rpc_states_the_roots_of_an_audit_export_and_checks_them() {
+        use crate::domain::sovereign::AuditExportBundle;
+        use crate::rpc::api::BudlumApiServer;
+        let mut bc = chain();
+        let invented = invented_export(&mut bc, 31);
+        finalize_blocks(&mut bc, 31, 4);
+        let expected = bc.sovereign_audit_roots(31, 1, 4).expect("four blocks");
+        let (actor, chain) = crate::chain::chain_actor::ChainActor::new(bc);
+        tokio::spawn(Box::pin(async move { actor.run().await }));
+        let client = crate::network::node::Node::new(chain.clone())
+            .expect("a node")
+            .get_client();
+        let server = crate::rpc::server::RpcServer::new(chain, client);
+
+        let roots = server
+            .get_sovereign_audit_roots(31, 1, 4)
+            .await
+            .expect("the roots of four blocks");
+        assert_eq!(roots["globalHeight"], 2);
+        assert_eq!(
+            roots["commitmentRoot"],
+            format!("0x{}", hex::encode(expected.commitment_root))
+        );
+        assert_eq!(
+            roots["globalHeaderRoot"],
+            format!("0x{}", hex::encode(expected.global_header_root))
+        );
+        let ahead = server.get_sovereign_audit_roots(31, 1, 5).await;
+        assert_eq!(ahead.expect_err("no fifth block").code(), -32602);
+        let backwards = server.get_sovereign_audit_roots(31, 3, 2).await.is_err();
+        assert!(backwards);
+
+        let honest = AuditExportBundle {
+            global_header_root: expected.global_header_root,
+            commitment_root: expected.commitment_root,
+            ..invented.clone()
+        };
+        let answer = server.validate_sovereign_audit_export(honest).await;
+        assert_eq!(answer.expect("the node's own roots")["valid"], true);
+        let refused = server.validate_sovereign_audit_export(invented).await;
+        assert_eq!(refused.expect_err("invented roots").code(), -32602);
+    }
+
     /// The freeze works and enters the audit trail.
     #[test]
     fn a_poa_freeze_is_recorded_with_its_evidence() {
@@ -470,15 +700,17 @@ mod poa_compliance_gate {
             .expect("the domain registers");
         let target = addr(0x46);
 
-        bc.freeze_poa_account(10, addr(10), target, [7u8; 32])
+        bc.state
+            .apply_poa_compliance_request(10, addr(10), target, [7u8; 32], false, 1)
             .expect("an authorised freeze must pass");
 
         assert!(bc
             .state
             .poa_compliance
             .is_frozen(ComplianceDomainKind::PoA, 10, &target));
-        assert!(
-            !bc.state.poa_compliance.audit_events().is_empty(),
+        assert_eq!(
+            bc.state.poa_compliance.domain_events(10).len(),
+            1,
             "the freeze must enter the audit trail"
         );
     }
@@ -493,9 +725,11 @@ mod poa_compliance_gate {
             .expect("the domain registers");
         let target = addr(0x47);
 
-        bc.freeze_poa_account(12, addr(12), target, [5u8; 32])
+        bc.state
+            .apply_poa_compliance_request(12, addr(12), target, [5u8; 32], false, 1)
             .expect("the freeze passes");
-        bc.unfreeze_poa_account(12, addr(12), target, [6u8; 32])
+        bc.state
+            .apply_poa_compliance_request(12, addr(12), target, [6u8; 32], true, 1)
             .expect("the unfreeze passes");
         assert!(!bc
             .state
@@ -509,7 +743,7 @@ mod poa_compliance_gate {
             target,
             reason_hash: [7u8; 32],
         });
-        assert_eq!(bc.apply_pending_poa_compliance(), 1);
+        assert_eq!(bc.state.drain_pending_poa_compliance(2), 1);
         assert!(bc
             .state
             .poa_compliance
@@ -597,7 +831,7 @@ mod poa_compliance_gate {
             reason_hash: [0x22; 32],
         });
         // Meanwhile the registered operator of a genuine PoA domain must succeed
-        // through drain_pending_poa_compliance just as through freeze_poa_account.
+        // through drain_pending_poa_compliance.
         bc.state.pending_poa_freezes.push(PendingPoaCompliance {
             domain_id: poa_id,
             admin: addr(poa_id as u8),
@@ -629,27 +863,8 @@ mod poa_compliance_gate {
         };
 
         let mut bc = chain();
-        bc.register_consensus_domain(poa_domain(21))
-            .expect("domain 21");
-        bc.register_consensus_domain(poa_domain(22))
-            .expect("domain 22");
-
-        let op21 = bc
-            .state
-            .settlement
-            .domains
-            .get(21)
-            .unwrap()
-            .operator
-            .unwrap();
-        let op22 = bc
-            .state
-            .settlement
-            .domains
-            .get(22)
-            .unwrap()
-            .operator
-            .unwrap();
+        let op21 = permissioned(&mut bc, 21);
+        let op22 = permissioned(&mut bc, 22);
 
         let compliance = ComplianceEvidence {
             policy_hash: [3u8; 32],
@@ -666,18 +881,22 @@ mod poa_compliance_gate {
             compliance,
             DomainLifecycleState::Active,
         );
+        finalize_blocks(&mut bc, 22, 5);
+        let roots = bc.sovereign_audit_roots(22, 2, 5).expect("four blocks");
         let bundle22 = AuditExportBundle {
             template_id: t22.template_id,
-            from_height: 0,
+            from_height: 2,
             to_height: 5,
-            global_header_root: [6u8; 32],
-            commitment_root: [7u8; 32],
+            global_header_root: roots.global_header_root,
+            commitment_root: roots.commitment_root,
             compliance_root: t22.compliance.root(),
         };
         bc.register_sovereign_template(t22).unwrap();
 
         // Domain 21's admin freezes domain 22's operator address in domain 21.
-        bc.freeze_poa_account(21, op21, op22, [8u8; 32]).unwrap();
+        bc.state
+            .apply_poa_compliance_request(21, op21, op22, [8u8; 32], false, 1)
+            .unwrap();
         assert!(bc
             .state
             .poa_compliance
@@ -690,7 +909,9 @@ mod poa_compliance_gate {
         bc.validate_sovereign_audit_export(&bundle22).unwrap();
 
         // An unfreeze in domain 22 does not erase domain 21's freeze.
-        bc.unfreeze_poa_account(22, op22, op22, [9u8; 32]).unwrap();
+        bc.state
+            .apply_poa_compliance_request(22, op22, op22, [9u8; 32], true, 1)
+            .unwrap();
         assert!(bc
             .state
             .poa_compliance

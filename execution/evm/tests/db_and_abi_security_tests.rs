@@ -132,7 +132,7 @@ fn commit_evm_state_refuses_host_settled_debits_exceeding_original_balance() {
     settled.insert(addr, U256::from(500u64)); // > original balance 100!
 
     assert!(
-        commit_evm_state(&mut host, &state, &[], &settled).is_err(),
+        commit_evm_state(&mut host, &state, &[], &settled, None).is_err(),
         "host_settled_debits > original balance must fail closed instead of saturating to 0"
     );
 }

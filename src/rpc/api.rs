@@ -4,9 +4,11 @@ use crate::core::transaction::Transaction;
 use jsonrpsee::proc_macros::rpc;
 use jsonrpsee::types::error::ErrorObjectOwned;
 
+/// The RPC methods. The trait is exposed for the `rpc` macro, which derives
+/// `BudlumApiServer`, the name the server implements, from it.
 #[rpc(server)]
 #[allow(clippy::too_many_arguments)]
-pub trait BudlumApi {
+pub(crate) trait BudlumApi {
     #[method(name = "bud_chainId")]
     async fn chain_id(&self) -> Result<String, ErrorObjectOwned>;
 
@@ -80,6 +82,11 @@ pub trait BudlumApi {
     #[method(name = "bud_estimateGas")]
     async fn estimate_gas(&self, tx: Transaction) -> Result<String, ErrorObjectOwned>;
 
+    /// Whether the pool would take a signed transaction, with every reason it
+    /// would not. One the pool would take is also executed on a copy of the
+    /// state (`executed`, for a bounded number between two blocks): a reason
+    /// that starts with `refused: ` is the executor's, and the only place it
+    /// is told, because no block ever holds such a transaction.
     #[method(name = "bud_txPrecheck")]
     async fn tx_precheck(&self, tx: Transaction) -> Result<serde_json::Value, ErrorObjectOwned>;
 
@@ -224,11 +231,50 @@ pub trait BudlumApi {
         height: Option<u64>,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The next checkpoint a client that verified the chain up to `after`
+    /// must follow to keep knowing the lane sets: the first certified one at
+    /// or above the next block that commits a set change, with the change
+    /// opened from its hash. `null` when no later change is certified yet. A
+    /// client asks again with the height it followed until the answer is
+    /// `null`, and then verifies any newer checkpoint.
+    #[method(name = "bud_getLdfRotationProof")]
+    async fn get_ldf_rotation_proof(
+        &self,
+        after: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The root of one state module (`bns_v1`, the `.bud` name registry, for
+    /// example) at a checkpoint, with its path to the state root the
+    /// checkpoint's certificate signs. `height` is a recent checkpoint; when
+    /// omitted, the newest certified one this node holds.
+    #[method(name = "bud_getModuleProof")]
+    async fn get_module_proof(
+        &self,
+        tag: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The LDF trust a client starts from: the lane sets of the latest deep
     /// lock and its digest, or the genesis sets before the first one. A
-    /// client confirms it out of band before relying on it.
+    /// client confirms it out of band before relying on it. The answer also
+    /// carries `lane_family_shared`: whether both lanes sign with one hash
+    /// family now, as after a scheme alarm moved one lane to its standbys.
     #[method(name = "bud_getLdfTrust")]
     async fn get_ldf_trust(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The lane status (`BUDLUM.md`, "Finality"): the grade of the
+    /// newest final height (`succession` below `dual`), each lane's state
+    /// (`healthy`, `silent`, `leaking`, `dead`, `returning`), one-lane mode,
+    /// `lane_family_shared` and the heir ledger position replayed.
+    #[method(name = "bud_getLaneStatus")]
+    async fn get_lane_status(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The anchor a silent lane's section needs next: the newest half
+    /// certificate of the live lane this node gathered, as `write(bytes)`
+    /// calls to the heir's ledger, in order. `null` while no lane has two
+    /// thirds alone.
+    #[method(name = "bud_getHeirAnchor")]
+    async fn get_heir_anchor(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// The export proof of the LDF checkpoint at `height` for a target chain
     /// (`profile`: `evm-ldf` or `wasm-ldf`): the certified subject, lane A
@@ -243,13 +289,27 @@ pub trait BudlumApi {
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// The hub messages waiting for an in-tree domain (mandatory inclusion):
-    /// each id with the hub height it becomes due at, and the list the
-    /// domain's next block takes in. The domain producer reads it, as its
+    /// each id with the hub height it becomes due at, whether the next block
+    /// has to take it in and whether it has expired, and the list the
+    /// domain's next block takes in. `mandatory` is false for a domain whose
+    /// proof cannot show such a list. The domain producer reads it, as its
     /// hub light client would, before it seals a block.
     #[method(name = "bud_getPendingDeliveries")]
     async fn get_pending_deliveries(
         &self,
         domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The bridge events (locks and burns) the hub recorded for one block of
+    /// a domain, in the order the block's event root commits them, each with
+    /// the hub height that recorded it. The domain producer puts them into
+    /// that block; a relayer proves one of them once the block's commitment
+    /// is on the hub.
+    #[method(name = "bud_getDomainEvents")]
+    async fn get_domain_events(
+        &self,
+        domain_id: u32,
+        domain_height: u64,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     #[method(name = "bud_getConsensusDomains")]
@@ -273,8 +333,9 @@ pub trait BudlumApi {
     /// payment window holds it. An application checks the
     /// result with `settlement::app_binding::verify_app_binding_payment` and a finalized
     /// checkpoint it trusts. `null` when no recent header covers the payment, or
-    /// none whose checkpoint is LDF-final (with a `DualFamily` grade for a
-    /// payment of 100 000 BUD or more).
+    /// none whose checkpoint is LDF-final (with a `DualFamily` grade from
+    /// 100 000 BUD on, counted with the application's other payments that no
+    /// such checkpoint covers yet).
     #[method(name = "bud_appBindingPaymentProof")]
     async fn app_binding_payment_proof(
         &self,
@@ -459,13 +520,30 @@ pub trait BudlumApi {
         template: crate::domain::SovereignDomainTemplate,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Read the state-rooted sovereign template for a consensus domain.
+    /// The sovereign template of a consensus domain, which is its operator's
+    /// word, and beside it what the chain knows: `domain_status`,
+    /// `admission_enforced` (only admitted authorities count) and
+    /// `authority_set_current` (the template names the set the domain runs
+    /// with).
     #[method(name = "bud_getSovereignTemplate")]
     async fn get_sovereign_template(
         &self,
         domain_id: crate::domain::types::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// The roots of an audit export over the blocks `from_height` to
+    /// `to_height` of a domain: the Merkle root over their commitments and the
+    /// hash of the first global header that commits all of them.
+    #[method(name = "bud_getSovereignAuditRoots")]
+    async fn get_sovereign_audit_roots(
+        &self,
+        domain_id: crate::domain::types::DomainId,
+        from_height: u64,
+        to_height: u64,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Check an audit export against the registered template and against the
+    /// roots this chain states for the blocks it covers.
     #[method(name = "bud_validateSovereignAuditExport")]
     async fn validate_sovereign_audit_export(
         &self,
@@ -539,7 +617,7 @@ pub trait BudlumApi {
     // the RPC because it created locks without authentication. A lock is a
     // signed `Bridge` transaction from the owner it debits.
 
-    /// Refused: a bonded RELAYER mints with a signed `Bridge`
+    /// Refused: any account mints with a signed `Bridge`
     /// transaction (`BridgeTx::Mint`) carrying the verified lock event.
     #[method(name = "bud_mintBridgeTransfer")]
     async fn mint_bridge_transfer(
@@ -584,7 +662,7 @@ pub trait BudlumApi {
         source_domain: crate::domain::DomainId,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Refused: a bonded RELAYER unlocks with a signed `Bridge`
+    /// Refused: any account unlocks with a signed `Bridge`
     /// transaction (`BridgeTx::Unlock`) carrying the verified burn event.
     #[method(name = "bud_unlockBridgeTransferVerified")]
     async fn unlock_bridge_transfer_verified(
@@ -597,8 +675,8 @@ pub trait BudlumApi {
         proof: crate::cross_domain::MerkleProof,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Refused: a bonded RELAYER relays with a signed `Bridge`
-    /// transaction (`BridgeTx::RelayProof`).
+    /// Refused: a relay is a signed `Bridge` transaction
+    /// (`BridgeTx::RelayProof`), and any account may send it.
     #[method(name = "bud_submitRelayProof")]
     async fn submit_relay_proof(
         &self,
@@ -695,7 +773,8 @@ pub trait BudlumApi {
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// The facts the chain holds about one validator: bond, delegation,
-    /// commission, jail and slash record, missed checkpoints. No score.
+    /// commission, jail and slash record, missed epochs and suspension, lane
+    /// keys, and the HCLE chain in force and the one that waits. No score.
     #[method(name = "bud_validatorProfile")]
     async fn validator_profile(
         &self,
@@ -705,6 +784,14 @@ pub trait BudlumApi {
     /// Every validator's profile, in address order (bounded list).
     #[method(name = "bud_validatorList")]
     async fn validator_list(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The facts the chain holds about one work-lane member: bond, the eras of
+    /// its lane keys, its committee seat and HCLE head, or its pending exit.
+    #[method(name = "bud_workMemberProfile")]
+    async fn work_member_profile(
+        &self,
+        member: crate::core::address::Address,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// List active delegation positions for a validator. Delegation state is
     /// rooted and read-only; exits remain visible through their signed
@@ -849,6 +936,47 @@ pub trait BudlumApi {
         max: Option<u32>,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    // --- B.U.D. live streams ---
+
+    /// Operator-only: hand out the next slice of a stream this operator
+    /// publishes: the bytes of its object (`slice_hex`) at place `index`.
+    #[method(name = "bud_livePush")]
+    async fn live_push(
+        &self,
+        stream: String,
+        index: u64,
+        slice_hex: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: the stream ended and became the object `content`.
+    #[method(name = "bud_liveEnd")]
+    async fn live_end(
+        &self,
+        stream: String,
+        content: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Operator-only: take a stream from the node `peer` (its libp2p id) and
+    /// hand it out here until it ends.
+    #[method(name = "bud_liveFollow")]
+    async fn live_follow(
+        &self,
+        stream: String,
+        peer: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The slices of a stream after the one at place `after`, oldest first;
+    /// without `after`, the newest. `viewer` is a 16-byte token (hex) the
+    /// viewer picked and keeps while it watches: this node takes a bounded
+    /// number of viewers a stream.
+    #[method(name = "bud_liveNext")]
+    async fn live_next(
+        &self,
+        stream: String,
+        viewer: String,
+        after: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     // --- B.U.D. Name Service (BNS) ---
 
     /// Resolve a human-readable name to an address.
@@ -901,24 +1029,38 @@ pub trait BudlumApi {
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Generate a compact $O(\log N)$ per-name Merkle inclusion or non-existence proof
-    /// against `BnsRegistry::root()` (`BDLM_BNS_REGISTRY_V3`).
+    /// against `BnsRegistry::root()` (`BDLM_BNS_REGISTRY_V3`). `height` is a
+    /// recent checkpoint, whose registry root `bud_getModuleProof` proves
+    /// under tag `bns_v1`; when omitted, the proof is taken at the tip, which
+    /// no certificate covers yet.
     #[method(name = "bud_bnsGetProof")]
-    async fn bns_get_proof(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+    async fn bns_get_proof(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// The same proof as `bud_bnsGetProof`, under the short name: the
     /// record, the proof path, the state root and the block height, or a
     /// proof that the name is absent.
     #[method(name = "bud_bnsProof")]
-    async fn bns_proof(&self, name: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+    async fn bns_proof(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// A site's verifiable bundle: the name's state proof at the tip, the
-    /// content its leaf binds (the site manifest object), that object's
-    /// record, the isolation policy the name's `app.policy` record binds and
-    /// the bundle digest. A client checks it against the BNS root of the
-    /// header at `height` it trusts.
+    /// A site's verifiable bundle: the name's state proof at the checkpoint
+    /// `height` (at the tip when omitted), the content its leaf binds (the
+    /// site manifest object), that object's record, the isolation policy the
+    /// name's `app.policy` record binds and the bundle digest. A client
+    /// checks it against the BNS root of the header at `height` it trusts.
     #[method(name = "bud_bnsGetAppBundle")]
-    async fn bns_get_app_bundle(&self, name: String)
-        -> Result<serde_json::Value, ErrorObjectOwned>;
+    async fn bns_get_app_bundle(
+        &self,
+        name: String,
+        height: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Prepare a signed `BnsSetAddress` forwarding/target update transaction.
     #[method(name = "bud_bnsPrepareSetAddress")]
@@ -1302,7 +1444,8 @@ pub trait BudlumApi {
     #[method(name = "bud_pruneStatus")]
     async fn prune_status(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Read and verify a persisted state snapshot by block height.
+    /// The state after block `height`, rebuilt as the snapshot this node would
+    /// save there, with `verified` telling whether its digest holds.
     /// `null` selects the current chain height. Operator listener only: the
     /// response is the whole state.
     #[method(name = "bud_getStateSnapshot")]
@@ -1622,6 +1765,23 @@ pub trait BudlumApi {
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
+    /// Where the pointer `{"owner", "tag"}` stands: its latest object, how
+    /// many values came before, and the epoch it moved; null for none.
+    #[method(name = "bud_storageGetPointer")]
+    async fn storage_get_pointer(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The values of the pointer `{"owner", "tag"}` after `have`, oldest
+    /// first. Without `have`, or when the row no longer holds it, the answer
+    /// starts at the last whole value.
+    #[method(name = "bud_storageSince")]
+    async fn storage_since(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
     /// The Key Release Board for one grant: `{"grant_tag"}` answers the
     /// members a board capsule must name under the current epoch seed, their
     /// receive keys, and the consumption once the grant was claimed.
@@ -1633,9 +1793,29 @@ pub trait BudlumApi {
 
     /// Bases for a near copy: `{"sketch"}` (48 hex digits) answers the
     /// public, standalone, live objects sharing a super-feature with it,
-    /// from this node's own similarity index.
+    /// from this node's own similarity index. `{"traces"?, "looks"?}` (at
+    /// most 4 096 of 16 and 4 of 528 hex digits) answers up to sixteen
+    /// public objects a QR video may lean on, the nearest first.
     #[method(name = "bud_storageFindBase")]
     async fn storage_find_base(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The sources a QR video names: `{"name"}` (16 hex digits) answers the
+    /// live public objects whose content's video root starts with it. More
+    /// than one may; the video's own check tells them apart.
+    #[method(name = "bud_storageFindRoot")]
+    async fn storage_find_root(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// What a public content leaves to be found by: `{"object", "traces",
+    /// "looks"}`, computed where the content is open. Kept in this node's
+    /// own index as a hint; the first offer of an object stands.
+    #[method(name = "bud_storageOfferTraces")]
+    async fn storage_offer_traces(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
@@ -1703,16 +1883,24 @@ pub trait BudlumApi {
 
     /// Open a gateway upload session: `{"account", "declared_len"}` with
     /// `lifetime_epochs` or `lifetime_days`, `flags` and `pre_sealed` for an
-    /// object sealed on the client. Answers the session id and the gateway's
-    /// limit: at most `max_upload_bytes`, never a composite (longer content
-    /// is coded on the client). Refused while the delivery queue is full.
-    #[method(name = "bud_storageUploadOpen")]
+    /// object sealed on the client. Content above the gateway's free
+    /// allowance names its upload ticket (`ticket`) and may be of any
+    /// length: the gateway cuts it into objects and maps. Answers the
+    /// session id, or `status: "wait"` with `retry_after_secs` while the
+    /// gateway's disk is full.
+    /// `with_extensions` gives the handler the caller's address for the
+    /// per-client session cap.
+    #[method(name = "bud_storageUploadOpen", with_extensions)]
     async fn storage_upload_open(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Append `{"session_id", "chunk_hex"}` to an open upload session.
+    /// Append `{"session_id", "chunk_hex"}` to an open upload session, at
+    /// `offset` when given: bytes the gateway has already are skipped, so a
+    /// chunk whose answer was lost is sent again. A session on a ticket adds
+    /// `signed_total`, `keys_hex` and `signature_hex`, the uploader's
+    /// signature over every byte sent on the ticket so far.
     #[method(name = "bud_storageUploadAppend")]
     async fn storage_upload_append(
         &self,
@@ -1722,17 +1910,173 @@ pub trait BudlumApi {
     /// Finish `{"session_id"}`: the object is coded and its record answered
     /// for the owner to sign in a `RegisterObject` naming this gateway. Its
     /// shares are queued (`delivery: pending`) and pushed to their holders
-    /// once the registration is on chain and the placement drawn.
+    /// once the registration is on chain and the placement drawn. A session
+    /// on a ticket is coded in the background (`status: "coding"`); the
+    /// upload status then lists its objects.
     #[method(name = "bud_storageUploadFinish")]
     async fn storage_upload_finish(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
-    /// Where a gateway upload's delivery stands: `{"object"}` answers its
-    /// stage and the shares and symbols delivered.
+    /// Where a gateway upload stands: `{"session_id"}` answers the bytes
+    /// received and, once coded, every object to register, parts first;
+    /// `{"object", "account"?}` answers a delivery's stage, the key it is
+    /// registered as and the shares and symbols delivered.
     #[method(name = "bud_storageUploadStatus")]
     async fn storage_upload_status(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// An open upload ticket: `{"ticket"}`, and with `len` and
+    /// `lifetime_epochs` the price of the next volume member and the total
+    /// its uploader has to sign for it.
+    #[method(name = "bud_storageGetTicket")]
+    async fn storage_get_ticket(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Hand this gateway one small open object for its next volume:
+    /// `{"ticket", "content_hex", "lifetime_epochs", "signed_total",
+    /// "keys_hex", "signature_hex"}` and optionally `owner`. It is on chain
+    /// within an epoch and found by its content digest.
+    #[method(name = "bud_storagePutMember")]
+    async fn storage_put_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The member at `{"volume", "index"}`: its row, its path to the root
+    /// the chain keeps and the source symbols that cover it.
+    #[method(name = "bud_storageGetMember")]
+    async fn storage_get_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// `BudlumApi::storage_get_member` by `{"content_id"}`, from this
+    /// gateway's own index; null when it does not know the member.
+    #[method(name = "bud_storageFindMember")]
+    async fn storage_find_member(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Hand in lane messages: `{"messages": [hex]}`, at most 1024. Answers
+    /// what became of each; a ticket is checked with others within a second.
+    #[method(name = "bud_laneSubmit")]
+    async fn lane_submit(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// One lane, volume owner or meter, by `{"owner"}`, its number, or by
+    /// `{"id"}`, the name its ticket was written to; null when none stands.
+    #[method(name = "bud_laneOwner")]
+    async fn lane_owner(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The network half of a receipt, once its hour has closed: `{"height",
+    /// "leaf"}`. A node that pruned the words of the block has it no more.
+    #[method(name = "bud_laneReceipt")]
+    async fn lane_receipt(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The way from `{"hour"}` to the newest root of the network's hours: an
+    /// old receipt is carried to it.
+    #[method(name = "bud_laneHour")]
+    async fn lane_hour(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The board, keys and prices of the running ticket season, or of
+    /// `{"season"}`.
+    #[method(name = "bud_ticketSeason")]
+    async fn ticket_season(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// A ticket purchase, `{"purchase"}`, with the board's answers so far.
+    #[method(name = "bud_ticketPurchase")]
+    async fn ticket_purchase(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The state the owner of a sealed NFT, `{"owner"}`, gave it on to; null
+    /// while it did not.
+    #[method(name = "bud_sealedMove")]
+    async fn sealed_move(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The public contents whose digest begins with `{"prefix"}` (hex of the
+    /// first 20 bits, the last digit alone in its byte): a wallet finds out
+    /// that a file is public already without saying which file it has.
+    #[method(name = "bud_publicDigestPrefix")]
+    async fn public_digest_prefix(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The validators that answer sealed questions and keep envelopes, each
+    /// with the key a question is sealed to.
+    #[method(name = "bud_relayedServers")]
+    async fn relayed_servers(&self) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Passes a sealed question on, `{"server", "sealed", "meter"?}`, and
+    /// gives the sealed answer back. One scene with a short answer is free;
+    /// more is counted on the meter.
+    #[method(name = "bud_relayed")]
+    async fn relayed(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Leaves an envelope, `{"tag", "envelope", "meter"}`, with the five
+    /// validators nearest to its tag.
+    #[method(name = "bud_mailboxPut")]
+    async fn mailbox_put(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Tells a relay of a meter, `{"owner"}`; whether it is bound to it for
+    /// good, and what it has carried and been paid.
+    #[method(name = "bud_meterOpen")]
+    async fn meter_open(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Pays a relay the steps of a meter up to `{"owner", "at", "key"}`.
+    #[method(name = "bud_meterPay")]
+    async fn meter_pay(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Gives a relay the blinded root of a device's last hour,
+    /// `{"hour", "root"}`.
+    #[method(name = "bud_sharedLaneGive")]
+    async fn shared_lane_give(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The way from a root that was given, `{"hour", "root"}`, to the word
+    /// of the relay's lane, with the word and its mark; null before it.
+    #[method(name = "bud_sharedLanePlace")]
+    async fn shared_lane_place(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ErrorObjectOwned>;
@@ -1770,13 +2114,23 @@ pub trait BudlumApi {
 
     /// The DID document of a `did:bud:<hex>` subject, as the master registry
     /// holds it: methods with their revocation state AT THIS READ'S EPOCH,
-    /// the credential root, guardians, and the recovery threshold.
+    /// the credential root, guardians, the recovery threshold, and the epoch
+    /// and recovery number a guardian's approval is signed over.
     ///
     /// A malformed DID is a refused call, an absent document is `null`: the
     /// two answers must stay tellable apart or a consent screen cannot render
     /// "not registered yet" differently from "typo".
     #[method(name = "bud_identityResolve")]
     async fn identity_resolve(&self, did: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The accounts on other chains bound to a hub address, the hub account
+    /// itself in CAIP-10 form, and the one-time number the next binding
+    /// statement carries: what a remote key signs to bind its account.
+    #[method(name = "bud_identityAccounts")]
+    async fn identity_accounts(
+        &self,
+        address: String,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// One credential commitment by id, with the registry's own validity
     /// verdict at the current epoch. The commitment is what the chain holds;
@@ -1813,6 +2167,28 @@ pub trait BudlumApi {
     /// Read a Universal Object Layer unique/record asset placement by 32-byte hex id.
     #[method(name = "bud_getAsset")]
     async fn get_asset(&self, asset_id: String) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// Governance proposals with their votes, newest first: at most 100, each
+    /// with an id below `before_id` when one is given.
+    #[method(name = "bud_getProposals")]
+    async fn get_proposals(
+        &self,
+        before_id: Option<u64>,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// One governance proposal with its votes by id, or `null`.
+    #[method(name = "bud_getProposal")]
+    async fn get_proposal(&self, id: u64) -> Result<serde_json::Value, ErrorObjectOwned>;
+
+    /// The `PoA` record of a settlement domain: its admins, every membership
+    /// record with its KYC commitment and horizon, the accounts frozen there,
+    /// and the retained audit trails of both. The chain holds commitments,
+    /// not dossiers.
+    #[method(name = "bud_getPoaOnboarding")]
+    async fn get_poa_onboarding(
+        &self,
+        domain_id: u32,
+    ) -> Result<serde_json::Value, ErrorObjectOwned>;
 
     /// Return the canonical universal blockchain domain catalog and its Merkle root.
     #[method(name = "bud_getUniversalDomains")]
@@ -2352,7 +2728,7 @@ pub trait BudlumApi {
         config: Option<serde_json::Value>,
     ) -> jsonrpsee::core::SubscriptionResult;
 
-    /// The OpenRPC document of this node's JSON-RPC surface (OpenRPC service
+    /// The `OpenRPC` document of this node's JSON-RPC surface (`OpenRPC` service
     /// discovery): every method with its parameters, result, listener and
     /// effect class, read from this trait (`src/rpc/openrpc.rs`).
     #[method(name = "rpc.discover")]

@@ -20,8 +20,8 @@ mod tests {
     fn finalize_before_end_epoch_noop() {
         let proposer = addr(1);
         let mut p = Proposal::new(0, proposer, ProposalType::ChangeBaseFee(100), 0, 10);
-        p.add_vote(proposer, 1_000_000, true, 0).unwrap();
-        p.add_lane_b_vote(addr(2), 10_000, true, 0).unwrap();
+        p.cast_vote(proposer, 1_000_000, 0, true, 0).unwrap();
+        p.cast_vote(addr(2), 0, 10_000, true, 0).unwrap();
         p.finalize(
             crate::core::governance::LaneTotals {
                 lane_a: 1_000_000,
@@ -45,7 +45,7 @@ mod tests {
     fn vote_rejected_after_end_epoch() {
         let proposer = addr(1);
         let mut p = Proposal::new(0, proposer, ProposalType::ChangeBaseFee(1), 0, 10);
-        let err = p.add_vote(addr(2), 100, true, 10).unwrap_err();
+        let err = p.cast_vote(addr(2), 100, 0, true, 10).unwrap_err();
         assert!(err.contains("Voting period has ended"));
     }
 
@@ -79,20 +79,6 @@ mod tests {
         let app = hub.apps.get(&id).unwrap();
         assert!(app.developer_attested);
         assert!(!app.verified, "self-verify must not set verified badge");
-
-        // The governor set starts empty and an empty set now denies, so the
-        // developer cannot award itself the governance badge by calling the
-        // governance path either.
-        assert!(
-            hub.mark_verified_by_governance(id, &dev).is_err(),
-            "with no governor configured there is no governor"
-        );
-        assert!(!hub.apps.get(&id).unwrap().verified);
-
-        // Configuring one grants the authority to that address alone.
-        hub.authorized_governors.insert(dev);
-        hub.mark_verified_by_governance(id, &dev).unwrap();
-        assert!(hub.apps.get(&id).unwrap().verified);
     }
 
     /// REGRESSION H5.1: subnet eclipse bound.

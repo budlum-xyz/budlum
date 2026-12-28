@@ -76,3 +76,38 @@ fn the_node_function_is_the_first_four_lanes_of_the_permutation() {
         [expected[0], expected[1], expected[2], expected[3]]
     );
 }
+
+/// The 256-bit sponge, rebuilt here on Plonky3's permutation: capacity
+/// `[tag, len, 0, 0]`, blocks of eight added into the rate.
+fn plonky3_sponge(tag: u64, inputs: &[u64]) -> [u64; 4] {
+    const P: u128 = 0xFFFF_FFFF_0000_0001;
+    let mut state = [0u64; 12];
+    state[8] = tag;
+    state[9] = inputs.len() as u64;
+    let mut offset = 0;
+    loop {
+        let end = (offset + 8).min(inputs.len());
+        for (lane, value) in state.iter_mut().zip(inputs[offset..end].iter()) {
+            *lane = ((u128::from(*lane) + u128::from(*value)) % P) as u64;
+        }
+        state = plonky3(state);
+        offset = end;
+        if offset >= inputs.len() {
+            break;
+        }
+    }
+    [state[0], state[1], state[2], state[3]]
+}
+
+#[test]
+fn the_shared_sponge_matches_a_sponge_over_plonky3() {
+    let pool: Vec<u64> = states(4).into_iter().flatten().collect();
+    for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 40] {
+        let input = &pool[..len];
+        assert_eq!(
+            poseidon::hash_many(0x1234, input),
+            plonky3_sponge(0x1234, input),
+            "sponge over {len} elements differs from Plonky3"
+        );
+    }
+}

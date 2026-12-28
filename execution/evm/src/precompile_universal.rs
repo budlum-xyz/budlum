@@ -683,6 +683,49 @@ fn handle_uol_precompile_call(
                 mem_offset,
             ))
         }
+        // Without this an offer that names its taker and no expiry stood for as
+        // long as the taker cared to wait: the maker could only move the asset
+        // away, and it sold at the old price the day it came back.
+        DecodedUolCall::Cancel { offer_id } => {
+            if inputs.is_static {
+                return uol_revert(b"UOL cancel inside static call", gas, mem_offset);
+            }
+            let key = uol_offer_key(&offer_id);
+            let host = &mut *context.journaled_state.db_mut().host;
+            let Ok(Some(raw)) = host.read(&ns, &key) else {
+                return uol_revert(b"UOL unknown offerId", gas, mem_offset);
+            };
+            let Some(offer) = decode_uol_offer_bytes(&raw) else {
+                return uol_revert(b"corrupt UOL offer record", gas, mem_offset);
+            };
+            if offer.maker != caller20 {
+                return uol_revert(b"UOL caller did not make the offer", gas, mem_offset);
+            }
+            if host.write(&ns, &key, None).is_err() {
+                return uol_revert(b"UOL offer delete failed", gas, mem_offset);
+            }
+            let mut topic = [0u8; 32];
+            if let Some(dst) = topic.get_mut(..4) {
+                dst.copy_from_slice(&uol_selector("cancel(bytes32)"));
+            }
+            context.journaled_state.log(Log {
+                address: UOL_PRECOMPILE,
+                data: LogData::new_unchecked(
+                    vec![B256::from(topic)],
+                    Bytes::copy_from_slice(&offer_id),
+                ),
+            });
+            let mut ok_word = [0u8; 32];
+            ok_word[31] = 1;
+            Some(CallOutcome::new(
+                InterpreterResult::new(
+                    InstructionResult::Return,
+                    Bytes::copy_from_slice(&ok_word),
+                    gas,
+                ),
+                mem_offset,
+            ))
+        }
     }
 }
 
@@ -1241,6 +1284,31 @@ mod tests {
             "UOL offer must charge per-byte state growth gas, got {}",
             ok_out.gas_used
         );
+
+        // Only the maker takes an offer down, and then it is gone.
+        let mut act = |who: [u8; 20], signature: &str| {
+            let mut input = Vec::from(uol_selector(signature));
+            input.extend_from_slice(&ok_out.output);
+            let call = EeCall {
+                kind: EeCallKind::Call,
+                caller: EeIdentity::new(EeId::EVM, who.to_vec()).expect("caller"),
+                target: EeIdentity::new(EeId::EVM, UOL_PRECOMPILE.as_slice().to_vec())
+                    .expect("uol"),
+                value: BudAmount(0),
+                input,
+                gas_limit: 500_000,
+                depth: 0,
+                tx_hash: [0xE3; 32],
+            };
+            let out = worker.execute(&ctx, &call, &mut host).expect("act");
+            (out.status, out.output)
+        };
+        assert_eq!(
+            act([0x22; 20], "cancel(bytes32)").1,
+            b"UOL caller did not make the offer"
+        );
+        assert_eq!(act(maker, "cancel(bytes32)").0, OutcomeStatus::Success);
+        assert_eq!(act([0x22; 20], "accept(bytes32)").1, b"UOL unknown offerId");
     }
 
     #[test]

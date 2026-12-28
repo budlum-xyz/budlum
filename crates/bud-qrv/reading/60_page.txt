@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Example - Home</title>
+  <meta name="description" content="A short description of the page.">
+  <meta name="keywords" content="example, art, web">
+  <meta name="author" content="Example">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#000000">
+  <meta property="og:title" content="Example">
+  <meta property="og:description" content="A short description of the page.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://example.com/">
+  <meta property="og:image" content="https://example.com/images/cover.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="canonical" href="https://example.com/">
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js" integrity="sha384-" crossorigin="anonymous" defer></script>
+</head>
+<body>
+  <header class="header">
+    <nav class="navbar">
+      <a class="navbar-brand" href="/">Example</a>
+      <button class="navbar-toggler" type="button" aria-label="Toggle navigation" aria-expanded="false"><span class="navbar-toggler-icon"></span></button>
+      <ul class="nav">
+        <li class="nav-item active"><a class="nav-link" href="#home">Home</a></li>
+        <li class="nav-item"><a class="nav-link" href="#about">About</a></li>
+        <li class="nav-item"><a class="nav-link" href="#contact">Contact</a></li>
+      </ul>
+    </nav>
+  </header>
+  <main id="main" role="main">
+    <section class="hero">
+      <div class="container">
+        <h1 class="title">Welcome to our website</h1>
+        <p class="subtitle">Lorem ipsum dolor sit amet, consectetur adipiscing elit. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p>
+        <a href="https://example.com/start" class="btn btn-primary" target="_blank" rel="noopener noreferrer">Get started</a>
+        <img src="images/hero.png" alt="Hero image" width="600" height="400" loading="lazy">
+      </div>
+    </section>
+    <section id="contact">
+      <h2>Contact us</h2>
+      <form action="/submit" method="post">
+        <label for="name">Name</label>
+        <input type="text" id="name" name="name" placeholder="Your name" required>
+        <label for="email">Email</label>
+        <input type="email" id="email" name="email" placeholder="you@example.com" required>
+        <select name="topic"><option value="1" selected>General</option><option value="2">Support</option></select>
+        <textarea name="message" rows="5" cols="40"></textarea>
+        <input type="checkbox" id="agree" checked><button type="submit" disabled>Send</button>
+      </form>
+      <table class="table">
+        <thead><tr><th scope="col">Name</th><th>Value</th></tr></thead>
+        <tbody><tr><td>One</td><td>1</td></tr><tr><td colspan="2">&nbsp;</td></tr></tbody>
+      </table>
+    </section>
+  </main>
+  <footer class="footer">
+    <p>&copy; 2024 Example. All rights reserved.</p>
+  </footer>
+  <!-- Scripts -->
+  <script src="js/main.js"></script>
+</body>
+</html>
+<div class="card" style="display: flex; justify-content: center;" data-id="1"><h3 class="card-title">Title</h3><p class="card-text"><strong>Bold</strong> and <em>italic</em><br/><span class="badge">New</span></p><blockquote><code>&lt;div&gt;</code> &amp; &quot;text&quot;</blockquote></div>
+<!doctype html><html lang="tr"><head><meta charset="utf-8"><title>Ana Sayfa</title></head><body><h1>Hoş geldiniz</h1><p>Bu sayfa hazırlanıyor.</p><a href="iletisim.html">İletişim</a><button class="dugme">Gönder</button></body></html>
+/* Reset */
+* , *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+:root {
+  --color-primary: #0070f3;
+  --color-text: #333333;
+  --bg: #ffffff;
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.24);
+  --radius: 8px;
+}
+html { font-size: 16px; scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 1rem;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--color-text);
+  background-color: #fff;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+a { color: inherit; text-decoration: none; }
+a:hover, a:focus { color: #0056b3; text-decoration: underline; }
+img { max-width: 100%; height: auto; vertical-align: middle; border: 0; }
+ul, ol { list-style: none; }
+code, pre { font-family: Menlo, Monaco, Consolas, "Courier New", monospace; font-size: 0.875em; }
+.container {
+  width: 100%;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 0 20px;
+}
+.header {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid #e5e5e5;
+  box-shadow: var(--shadow);
+}
+.btn {
+  display: inline-block;
+  padding: 0.75rem 1.5rem;
+  border: none;
+  border-radius: 4px;
+  color: #fff;
+  text-align: center;
+  cursor: pointer;
+  transition: all 0.3s ease-in-out;
+}
+.btn:hover { opacity: 0.8; transform: translateY(-2px); }
+.btn:disabled { cursor: not-allowed; opacity: 0.5; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px; }
+.overlay { position: absolute; width: 100%; height: 100%; background: linear-gradient(to bottom, rgba(0,0,0,0.5), transparent); pointer-events: none; }
+.card::after { content: ""; position: relative; clear: both; float: left; min-height: 100vh; margin-top: 10px; margin-bottom: 10px; padding-left: 15px; padding-right: 15px; }
+@media (max-width: 768px) {
+  .grid { grid-template-columns: 1fr; }
+  .nav { flex-direction: column; display: none !important; }
+}
+@media (prefers-color-scheme: dark) { :root { --bg: #111; --color-text: #eee; } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+@keyframes fadeIn {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+@font-face { font-family: "Example"; src: url("fonts/example.woff2") format("woff2"), url("fonts/example.woff") format("woff"); font-weight: normal; font-style: normal; font-display: swap; }
+.fade-in { animation: fadeIn 0.5s ease forwards; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+.btn{display:inline-block;margin:0;padding:.375rem .75rem;font-weight:400;line-height:1.5;color:#212529;text-align:center;vertical-align:middle;cursor:pointer;background-color:transparent;border:1px solid transparent;border-radius:.25rem}.text-muted{color:#6c757d!important}
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<!-- Generator: Adobe Illustrator 27.0.0, SVG Export Plug-In . SVG Version: 6.00 Build 0)  -->
+<svg version="1.1" id="Layer_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" x="0px" y="0px" viewBox="0 0 512 512" style="enable-background:new 0 0 512 512;" xml:space="preserve">
+<style type="text/css">
+	.st0{fill:#FFFFFF;}
+	.st1{fill:none;stroke:#231F20;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:10;}
+</style>
+<g>
+	<path class="st0" d="M256,0C114.6,0,0,114.6,0,256s114.6,256,256,256s256-114.6,256-256S397.4,0,256,0z"/>
+	<rect x="96.5" y="120" class="st1" width="319" height="272"/>
+</g>
+</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/><line x1="12" y1="8" x2="12" y2="16"/><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"><path fill-rule="evenodd" clip-rule="evenodd" d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48z"></path></svg>
+<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMinYMin meet" viewBox="0 0 350 350"><style>.base { fill: white; font-family: serif; font-size: 14px; }</style><defs><linearGradient id="a" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#ff0000"/><stop offset="100%" stop-color="#0000ff" stop-opacity="0.5"/></linearGradient><filter id="f"><feGaussianBlur in="SourceGraphic" stdDeviation="5"/></filter><clipPath id="c"><rect width="100%" height="100%" rx="20" ry="20"/></clipPath></defs><rect width="100%" height="100%" fill="url(#a)"/><g transform="translate(175,175) rotate(45) scale(0.5)" opacity="0.8"><ellipse cx="0" cy="0" rx="50" ry="30"/><polygon points="0,0 10,20 30,40" style="fill:#fff;stroke:black;stroke-width:1"/></g><text x="50%" y="50%" class="base" dominant-baseline="middle" text-anchor="middle">Token #1</text><animate attributeName="r" from="8" to="20" dur="1.5s" begin="0s" repeatCount="indefinite"/><animateTransform attributeName="transform" type="rotate" values="0 50 50;360 50 50" dur="10s" repeatCount="indefinite"/></svg>
+<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath fill='%23fff' d='M0 0h100v100H0z'/%3E%3C/svg%3E" alt="">
+.icon { background-image: url("data:image/svg+xml;charset=utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2224%22%20height%3D%2224%22%3E%3C%2Fsvg%3E"); }
+data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"></svg>
+data:application/json;base64, data:image/svg+xml;base64, data:image/png;base64, data:image/jpeg;base64, data:text/html;base64, data:text/plain;charset=utf-8,

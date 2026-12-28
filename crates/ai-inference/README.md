@@ -8,10 +8,10 @@ of Budlum L1.
 > pattern as budzero.
 
 - **The on-chain side** is in the budlum main repository, under `src/ai_inference/`:
-  the model registry, the operator compute bond, Pollen grants, the B.U.D.
+  the model registry, the operator compute bond, data market grants, the B.U.D.
   AI dataset tags and the SocialFi bridge. This workspace does not touch it; it
   is its off-chain complement.
-- **The closed-loop principle:** AI inference layer reads only data that carries a Pollen
+- **The closed-loop principle:** AI inference layer reads only data that carries a data market
   grant, a B.U.D. `StorageDeal` tag or a SocialFi origin. In this skeleton
   there is not a single path that reads outside data; even open data sets are
   registered with B.U.D. first.

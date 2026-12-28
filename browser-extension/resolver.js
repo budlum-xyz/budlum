@@ -2,9 +2,12 @@
 // Licensed under PolyForm Shield License 1.0.0.
 //
 // Gateway-free BNS cryptographic resolver for Manifest V3.
-// Fetches `bud_bnsGetProof` from configured RPC endpoints and verifies the
-// Merkle inclusion or absence proof locally using `budlum-wallet-core` WASM
-// (`BrowserHeaderBook`, `resolve_bns`, `verify_bns_proof`). For a site it
+// Follows the chain's finality from the trust in extension storage to the
+// checkpoint a node proves names at (`light_client.js`), fetches
+// `bud_bnsGetProof` at that checkpoint from the configured RPC endpoints and
+// verifies the Merkle inclusion or absence proof locally using
+// `budlum-wallet-core` WASM (`BrowserHeaderFollower`, `BrowserHeaderBook`,
+// `resolve_bns`, `verify_bns_proof`). For a site it
 // then verifies the name's app bundle (`bud_bnsGetAppBundle`,
 // `verify_app_bundle`) and compares its digest with the `x-bud-app-bundle`
 // header the gateway answered with.
@@ -13,6 +16,7 @@
 // decryption keys for Sealed B.U.D. objects NEVER leave the browser.
 
 import { confusableRefusal, parseBnsHost } from "./bns_host.js";
+import { followChain, rpcCall } from "./light_client.js";
 import { formatPaymentPrompt, parsePaymentRequestUri } from "./payment_uri.js";
 
 const statusEl = document.getElementById("status");
@@ -29,56 +33,32 @@ function showVerified(name, record) {
   statusEl.textContent = "Cryptographically verified: " + name;
   statusEl.className = "status ok";
   detailEl.textContent = record.held
-    ? "Inclusion proof verified locally against trusted header root."
+    ? "Inclusion proof verified locally against the registry root of a certified checkpoint."
     : "Absence proof verified locally: name is not registered at this height.";
   summaryEl.hidden = false;
   summaryEl.textContent = JSON.stringify(record, null, 2);
 }
 
-async function rpcCall(endpoint, method, params) {
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
-  });
-  if (!response.ok) {
-    throw new Error("RPC HTTP " + response.status + " from " + endpoint);
-  }
-  const body = await response.json();
-  if (body.error) {
-    throw new Error("RPC error from " + endpoint + ": " + (body.error.message || "unknown"));
-  }
-  if (!body.result) {
-    throw new Error("RPC returned an empty " + method + " result from " + endpoint);
-  }
-  return body.result;
+async function fetchBnsProof(endpoint, name, height) {
+  return JSON.stringify(await rpcCall(endpoint, "bud_bnsGetProof", [name, height]));
 }
 
-async function fetchBnsProof(endpoint, name) {
-  return JSON.stringify(await rpcCall(endpoint, "bud_bnsGetProof", [name]));
-}
-
-// The app bundle of `name` and the name's proof at the bundle's own height:
-// both from one endpoint, asked again once if the tip moved in between.
-async function fetchBundleAndProof(endpoint, name) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const bundle = await rpcCall(endpoint, "bud_bnsGetAppBundle", [name]);
-    const proof = await rpcCall(endpoint, "bud_bnsGetProof", [name]);
-    if (bundle.height === proof.height) {
-      return { bundleJson: JSON.stringify(bundle), proofJson: JSON.stringify(proof) };
-    }
-  }
-  throw new Error("the tip moved between the bundle and the proof at " + endpoint);
+// The app bundle of `name` and the name's proof, both at the checkpoint this
+// page verified.
+async function fetchBundleAndProof(endpoint, name, height) {
+  const bundle = await rpcCall(endpoint, "bud_bnsGetAppBundle", [name, height]);
+  const proof = await rpcCall(endpoint, "bud_bnsGetProof", [name, height]);
+  return { bundleJson: JSON.stringify(bundle), proofJson: JSON.stringify(proof) };
 }
 
 // Verify the site's app bundle against the trusted headers and compare its
 // digest with what the gateway says it served. Returns a line for the page.
-async function verifySiteBundle(wasm, book, endpoints, name, siteUrl) {
+async function verifySiteBundle(wasm, book, endpoints, name, height, siteUrl) {
   let verified = null;
   const refusals = [];
   for (const ep of endpoints) {
     try {
-      const { bundleJson, proofJson } = await fetchBundleAndProof(ep, name);
+      const { bundleJson, proofJson } = await fetchBundleAndProof(ep, name, height);
       verified = JSON.parse(wasm.verify_app_bundle(name, bundleJson, proofJson, book));
       break;
     } catch (err) {
@@ -101,7 +81,7 @@ async function verifySiteBundle(wasm, book, endpoints, name, siteUrl) {
       line: "The gateway names app bundle " + (served || "(none)") + ", the chain binds " + verified.digest
     };
   }
-  return { ok: true, line: "App bundle " + verified.digest + " verified and served by the gateway", bundle: verified };
+  return { ok: true, line: "App bundle " + verified.digest + " verified; the gateway says it serves the same one", bundle: verified };
 }
 
 async function loadWalletCoreWasm() {
@@ -111,15 +91,34 @@ async function loadWalletCoreWasm() {
   }
   if (
     typeof mod.BrowserHeaderBook !== "function" ||
+    typeof mod.BrowserHeaderFollower !== "function" ||
     typeof mod.resolve_bns !== "function" ||
     typeof mod.verify_app_bundle !== "function"
   ) {
-    throw new Error("budlum_wallet_core WASM bundle is missing BrowserHeaderBook, resolve_bns or verify_app_bundle");
+    throw new Error("budlum_wallet_core WASM bundle is missing BrowserHeaderBook, BrowserHeaderFollower, resolve_bns or verify_app_bundle");
   }
   return mod;
 }
 
+// The resolver is web accessible (the redirect rules land on it), so any
+// .bud page can load it in a frame and dress its own content around an
+// extension-origin "verified" line. It answers only as the top document.
+function isFramed() {
+  try {
+    return window.top !== window.self;
+  } catch {
+    return true;
+  }
+}
+
 async function run() {
+  if (isFramed()) {
+    showError(
+      "Refused: the resolver does not answer inside a frame",
+      "Open the .bud address in its own tab; a page that frames this verifier could present its own content as verified."
+    );
+    return;
+  }
   const params = new URLSearchParams(window.location.search);
   const rawTarget = params.get("target") || "";
   if (!rawTarget) {
@@ -134,10 +133,14 @@ async function run() {
       return;
     }
     const prompt = formatPaymentPrompt(parsedPay.value, "UNITS");
-    statusEl.textContent = "Verified payment request: " + prompt.headline;
-    statusEl.className = "status ok";
+    // Only the URI's syntax is checked here: nothing proves who wrote the
+    // request or that the recipient is the one the payer means. It is shown
+    // neutral, never in the green of a verified proof.
+    statusEl.textContent = "Well-formed payment request (its sender is not verified): " + prompt.headline;
+    statusEl.className = "status";
     detailEl.textContent =
-      "Canonical budlum:pay/v1 URI validated locally. Confirm recipient and deadline in your wallet before signing.";
+      "The budlum:pay/v1 URI is canonical, which says nothing about who sent it. Compare the full recipient below with one you obtained yourself before your wallet signs.";
+    prompt.recipient = parsedPay.value.recipient;
     summaryEl.hidden = false;
     summaryEl.textContent = JSON.stringify(prompt, null, 2);
     return;
@@ -162,9 +165,9 @@ async function run() {
     return;
   }
 
-  const { rpcEndpoints = [], trustedHeaders = [], trustedNames = [] } = await chrome.storage.local.get([
+  const { rpcEndpoints = [], ldfTrust = "", trustedNames = [] } = await chrome.storage.local.get([
     "rpcEndpoints",
-    "trustedHeaders",
+    "ldfTrust",
     "trustedNames"
   ]);
 
@@ -182,10 +185,10 @@ async function run() {
     return;
   }
 
-  if (!Array.isArray(trustedHeaders) || trustedHeaders.length === 0) {
+  if (typeof ldfTrust !== "string" || ldfTrust === "") {
     showError(
-      "Fail-closed: no trusted header roots",
-      "No light-client header roots are pinned in extension storage. Add at least one trusted (height, bns_root, epoch) checkpoint in the popup before resolving " + hostResult.name + "."
+      "Fail-closed: no light-client trust",
+      "The extension does not know which lane sets certify this chain. Paste the trust of the published genesis in the popup before resolving " + hostResult.name + "."
     );
     return;
   }
@@ -201,13 +204,38 @@ async function run() {
     return;
   }
 
+  // The first endpoint that leads to a certified checkpoint names the height;
+  // the names are then proven there by all of them.
   const book = new wasm.BrowserHeaderBook();
-  for (const h of trustedHeaders) {
-    book.trust(BigInt(h.height), String(h.bns_root), BigInt(h.epoch));
+  let trust = ldfTrust;
+  let height = null;
+  const unreached = [];
+  for (const ep of rpcEndpoints) {
+    try {
+      const walked = await followChain(wasm, book, ep, trust);
+      trust = walked.trust;
+      height = walked.height;
+      if (height !== null) {
+        break;
+      }
+      unreached.push(ep + ": " + walked.error);
+    } catch (err) {
+      unreached.push(ep + ": " + err.message);
+    }
+  }
+  if (trust !== ldfTrust) {
+    await chrome.storage.local.set({ ldfTrust: trust });
+  }
+  if (height === null) {
+    showError(
+      "Fail-closed: no certified checkpoint reached",
+      "No endpoint led from the stored trust to a certified checkpoint: " + unreached.join("; ")
+    );
+    return;
   }
 
   const settled = await Promise.allSettled(
-    rpcEndpoints.map((ep) => fetchBnsProof(ep, hostResult.name))
+    rpcEndpoints.map((ep) => fetchBnsProof(ep, hostResult.name, height))
   );
   const answers = settled
     .filter((r) => r.status === "fulfilled")
@@ -225,7 +253,7 @@ async function run() {
     if (!verified.held || hostResult.subdomain) {
       return;
     }
-    const site = await verifySiteBundle(wasm, book, rpcEndpoints, hostResult.name, parsedUrl.origin + "/");
+    const site = await verifySiteBundle(wasm, book, rpcEndpoints, hostResult.name, height, parsedUrl.origin + "/");
     detailEl.textContent += "\n" + site.line;
     if (!site.ok) {
       statusEl.className = "status err";
@@ -233,9 +261,11 @@ async function run() {
   } catch (err) {
     showError(
       "Fail-closed: BNS proof verification rejected",
-      "None of the RPC proofs verified against your trusted header roots: " + err.message
+      "None of the RPC proofs verified against the certified checkpoint " + height + ": " + err.message
     );
   }
 }
 
-run();
+run().catch((err) => {
+  showError("Fail-closed: the resolver stopped", String((err && err.message) || err));
+});

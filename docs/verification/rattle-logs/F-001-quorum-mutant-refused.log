@@ -1,0 +1,43 @@
+INFO: Analyzed target //quorum:quorum (0 packages loaded, 0 targets configured).
+[7 / 9] [Prepa] Checking the theorem of //quorum:quorum
+ERROR: budlum/verify/rattle/quorum/BUILD.bazel:5:15: Checking the theorem of //quorum:quorum failed: (Exit 1): rattle failed: error executing RattleTheorem command (from _library rule target //quorum:quorum) bazel-out/k8-fastbuild/bin/external/rattle+/rattle theorem --crate-name quorum --output bazel-out/k8-fastbuild/bin/quorum/quorum.theorem --threads 12 --logic-hashes ... (remaining 109 arguments skipped)
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+error: `strict_two_thirds_threshold` has goals that its tactic doesn't prove
+  --> quorum/src/lib.rt:12:1
+   |
+12 | pub fn strict_two_thirds_threshold(total: u128) -> u128
+   | ^
+      this-call : ThisCall
+      args : { total : ℕ; }
+      ranges : { total : args.total < (2 ^ 128); }
+      q : { result : ℕ; is : q.result ≡ args.total / 3; range : q.result < (2 ^ 128); }
+      r : { result : ℕ; is : r.result ≡ args.total % 3; range : r.result < (2 ^ 128); }
+      if-r-eq2 : { is : r.result ≡ 2; }
+      -- no longer known: if-r-eq2
+      if-r-eq2 : { is : ¬ (r.result ≡ 2); }
+      -- no longer known: if-r-eq2
+      if-r-eq2 : { branch :
+      | inl way
+        if-r-eq2 : { is : r.result ≡ 2; }
+      | inr way
+        if-r-eq2 : { is : ¬ (r.result ≡ 2); }
+      }
+    goal returns-clause-above, line 18 : ⟦2 * total < 3 * result⟧ where total = args.total, result = (2 * q.result) + 1
+      -- change the statement, or bring in a hypothesis that rules out the values shown: `grind_qf`: the goal does not follow.
+      -- The hypotheses hold, and the goal fails, where it asks for `Rattle.quorum.contracts.strict_two_thirds_threshold-ensures-above {𝓁} record {} known.this-call known.args.total (Prim.Native.Nat.◌+◌ (Prim.Native.Nat.◌*◌ 2 known.q.result) 1)`
+      -- at `known.args.total` = `2`, `known.q.result` = `0`, `Prim.Native.Nat.◌%◌ known.args.total 3` = `2`, `known.r.result` = `2`, `Prim.Native.Nat.◌/◌ known.args.total 3` = `0`
+    if a goal is false, fix the code, its contract or an invariant
+    otherwise answer each goal in proofs/, like this:
+      from RattleGenerated.Prelude use ThisTarget
+      mod proofs ⦃this_target : ThisTarget⦄ where
+      from Rattle.quorum.crate.needs use strict_two_thirds_threshold-returns-clause-above-goal
+      pub strict_two_thirds_threshold-returns-clause-above {𝓁} : strict_two_thirds_threshold-returns-clause-above-goal {𝓁}
+      -- A tactic sees inside an `unfoldable` spec only with the line `unfolding NAME` here.
+      strict_two_thirds_threshold-returns-clause-above known = grind_qf
+found 1 error
+INFO: Found 1 target...
+Target //quorum:quorum failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 3.334s, Critical Path: 3.01s
+INFO: 8 processes: 2 internal, 6 linux-sandbox.
+ERROR: Build did NOT complete successfully

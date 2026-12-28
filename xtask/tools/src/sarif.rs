@@ -125,7 +125,20 @@ fn render_sarif(tool_name: &str, info_uri: &str, findings: &[Finding]) -> String
     out
 }
 
-fn convert_clippy(text: &str) -> String {
+/// Whether a line of a line-per-record report carries `key` with `value`. A
+/// scanner writes such a line when it is through; without it the report stops
+/// somewhere in the middle, and an empty document would close every open alert.
+fn has_record(text: &str, key: &str, value: &str) -> bool {
+    text.lines().any(|line| {
+        json::parse(line.trim())
+            .is_ok_and(|record| record.get(key).and_then(Value::as_str) == Some(value))
+    })
+}
+
+fn convert_clippy(text: &str) -> Result<String, String> {
+    if !has_record(text, "reason", "build-finished") {
+        return Err("the clippy report has no build-finished record: it is not complete".into());
+    }
     let mut findings = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -182,47 +195,44 @@ fn convert_clippy(text: &str) -> String {
             column: parse_usize_num(span.get("column_start"), 1),
         });
     }
-    render_sarif(
+    Ok(render_sarif(
         "Clippy",
         "https://rust-lang.github.io/rust-clippy/",
         &findings,
-    )
+    ))
 }
 
 fn convert_actionlint(text: &str) -> Result<String, String> {
-    let trimmed = text.trim();
     let mut findings = Vec::new();
-    if !trimmed.is_empty() {
-        let parsed =
-            json::parse(trimmed).map_err(|e| format!("invalid actionlint JSON input: {e}"))?;
-        let items = parsed
-            .as_array()
-            .ok_or_else(|| "actionlint JSON root must be an array".to_string())?;
-        for item in items {
-            let kind = item
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("workflow-lint")
-                .to_string();
-            let message = item
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("actionlint finding")
-                .to_string();
-            let filepath = item
-                .get("filepath")
-                .and_then(Value::as_str)
-                .unwrap_or(".github/workflows/ci.yml");
-            findings.push(Finding {
-                rule_desc: format!("GitHub Actions workflow check ({kind})"),
-                rule_id: format!("actionlint/{kind}"),
-                level: "error",
-                message,
-                uri: normalize_uri(filepath, ".github/workflows/ci.yml"),
-                line: parse_usize_num(item.get("line"), 1),
-                column: parse_usize_num(item.get("column"), 1),
-            });
-        }
+    let parsed =
+        json::parse(text.trim()).map_err(|e| format!("invalid actionlint JSON input: {e}"))?;
+    let items = parsed
+        .as_array()
+        .ok_or_else(|| "actionlint JSON root must be an array".to_string())?;
+    for item in items {
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("workflow-lint")
+            .to_string();
+        let message = item
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("actionlint finding")
+            .to_string();
+        let filepath = item
+            .get("filepath")
+            .and_then(Value::as_str)
+            .unwrap_or(".github/workflows/ci.yml");
+        findings.push(Finding {
+            rule_desc: format!("GitHub Actions workflow check ({kind})"),
+            rule_id: format!("actionlint/{kind}"),
+            level: "error",
+            message,
+            uri: normalize_uri(filepath, ".github/workflows/ci.yml"),
+            line: parse_usize_num(item.get("line"), 1),
+            column: parse_usize_num(item.get("column"), 1),
+        });
     }
     Ok(render_sarif(
         "actionlint",
@@ -232,46 +242,42 @@ fn convert_actionlint(text: &str) -> Result<String, String> {
 }
 
 fn convert_cargo_audit(text: &str, default_uri: &str) -> Result<String, String> {
-    let trimmed = text.trim();
     let mut findings = Vec::new();
-    if !trimmed.is_empty() {
-        let root = json::parse(trimmed).map_err(|e| format!("invalid cargo-audit JSON: {e}"))?;
-        if let Some(list) = root
-            .get("vulnerabilities")
-            .and_then(|v| v.get("list"))
-            .and_then(Value::as_array)
-        {
-            for entry in list {
-                let advisory = entry.get("advisory");
-                let pkg = entry.get("package");
-                let id = advisory
-                    .and_then(|a| a.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("RUSTSEC-UNKNOWN")
-                    .to_string();
-                let title = advisory
-                    .and_then(|a| a.get("title"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("RustSec vulnerability");
-                let crate_name = pkg
-                    .and_then(|p| p.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let crate_ver = pkg
-                    .and_then(|p| p.get("version"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("0.0.0");
-                findings.push(Finding {
-                    rule_desc: title.to_string(),
-                    rule_id: id,
-                    level: "error",
-                    message: format!("{crate_name} {crate_ver}: {title}"),
-                    uri: normalize_uri(default_uri, "Cargo.lock"),
-                    line: 1,
-                    column: 1,
-                });
-            }
-        }
+    let root = json::parse(text.trim()).map_err(|e| format!("invalid cargo-audit JSON: {e}"))?;
+    let list = root
+        .get("vulnerabilities")
+        .and_then(|v| v.get("list"))
+        .and_then(Value::as_array)
+        .ok_or("the cargo-audit report has no vulnerabilities list: it is not complete")?;
+    for entry in list {
+        let advisory = entry.get("advisory");
+        let pkg = entry.get("package");
+        let id = advisory
+            .and_then(|a| a.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("RUSTSEC-UNKNOWN")
+            .to_string();
+        let title = advisory
+            .and_then(|a| a.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("RustSec vulnerability");
+        let crate_name = pkg
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let crate_ver = pkg
+            .and_then(|p| p.get("version"))
+            .and_then(Value::as_str)
+            .unwrap_or("0.0.0");
+        findings.push(Finding {
+            rule_desc: title.to_string(),
+            rule_id: id,
+            level: "error",
+            message: format!("{crate_name} {crate_ver}: {title}"),
+            uri: normalize_uri(default_uri, "Cargo.lock"),
+            line: 1,
+            column: 1,
+        });
     }
     Ok(render_sarif(
         "cargo-audit",
@@ -280,7 +286,10 @@ fn convert_cargo_audit(text: &str, default_uri: &str) -> Result<String, String> 
     ))
 }
 
-fn convert_cargo_deny(text: &str) -> String {
+fn convert_cargo_deny(text: &str) -> Result<String, String> {
+    if !has_record(text, "type", "summary") {
+        return Err("the cargo-deny report has no summary record: it is not complete".into());
+    }
     let mut findings = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -333,11 +342,11 @@ fn convert_cargo_deny(text: &str) -> String {
             column: 1,
         });
     }
-    render_sarif(
+    Ok(render_sarif(
         "cargo-deny",
         "https://embarkstudios.github.io/cargo-deny/",
         &findings,
-    )
+    ))
 }
 
 fn convert_cargo_geiger(text: &str) -> String {
@@ -408,10 +417,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
         .map_err(|e| format!("cannot read {}: {e}", in_path.display()))?;
     let default_uri = rest.first().copied().unwrap_or("Cargo.lock");
     let sarif_doc = match *kind {
-        "clippy" => convert_clippy(&raw),
+        "clippy" => convert_clippy(&raw)?,
         "actionlint" => convert_actionlint(&raw)?,
         "cargo-audit" => convert_cargo_audit(&raw, default_uri)?,
-        "cargo-deny" => convert_cargo_deny(&raw),
+        "cargo-deny" => convert_cargo_deny(&raw)?,
         "cargo-geiger" => convert_cargo_geiger(&raw),
         other => return Err(format!("unknown sarif source `{other}`")),
     };
@@ -433,8 +442,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
 ///
 /// If any converter produces invalid JSON or misses a synthetic finding.
 pub fn self_test() -> Result<String, String> {
-    let clippy_sample = r#"{"reason":"compiler-message","message":{"code":{"code":"clippy::unwrap_used"},"level":"warning","message":"used unwrap","spans":[{"file_name":"src/lib.rs","is_primary":true,"line_start":12,"column_start":5}]}}"#;
-    let clippy_sarif = convert_clippy(clippy_sample);
+    let clippy_sample = r#"{"reason":"compiler-message","message":{"code":{"code":"clippy::unwrap_used"},"level":"warning","message":"used unwrap","spans":[{"file_name":"src/lib.rs","is_primary":true,"line_start":12,"column_start":5}]}}
+{"reason":"build-finished","success":true}"#;
+    let clippy_sarif = convert_clippy(clippy_sample)?;
     let parsed = json::parse(&clippy_sarif).map_err(|e| format!("clippy sarif invalid: {e}"))?;
     if parsed.get("version").and_then(Value::as_str) != Some("2.1.0")
         || !clippy_sarif.contains("clippy::unwrap_used")
@@ -456,8 +466,9 @@ pub fn self_test() -> Result<String, String> {
         return Err("cargo-audit sarif canary missed synthetic finding".to_string());
     }
 
-    let deny_sample = r#"{"type":"diagnostic","fields":{"severity":"error","code":"A001","message":"denied","labels":[{"span":{"file":"Cargo.lock","line":4}}]}}"#;
-    let deny_sarif = convert_cargo_deny(deny_sample);
+    let deny_sample = r#"{"type":"diagnostic","fields":{"severity":"error","code":"A001","message":"denied","labels":[{"span":{"file":"Cargo.lock","line":4}}]}}
+{"type":"summary","fields":{"bans":{"errors":1}}}"#;
+    let deny_sarif = convert_cargo_deny(deny_sample)?;
     json::parse(&deny_sarif).map_err(|e| format!("cargo-deny sarif invalid: {e}"))?;
     if !deny_sarif.contains("cargo-deny/A001") {
         return Err("cargo-deny sarif canary missed synthetic finding".to_string());
@@ -478,17 +489,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sarif_canary_passes_and_empty_inputs_are_valid_json() {
+    fn sarif_canary_passes_and_a_clean_report_is_valid_json() {
         self_test().unwrap();
         for doc in [
-            convert_clippy(""),
+            convert_clippy(r#"{"reason":"build-finished","success":true}"#).unwrap(),
             convert_actionlint("[]").unwrap(),
-            convert_cargo_audit("{}", "Cargo.lock").unwrap(),
-            convert_cargo_deny(""),
+            convert_cargo_audit(r#"{"vulnerabilities":{"list":[]}}"#, "Cargo.lock").unwrap(),
+            convert_cargo_deny(r#"{"type":"summary","fields":{}}"#).unwrap(),
             convert_cargo_geiger("budlum-core 0/0"),
         ] {
             let v = json::parse(&doc).unwrap();
             assert_eq!(v.get("version").and_then(Value::as_str), Some("2.1.0"));
         }
+    }
+
+    /// A scanner that died left no findings. Reading that as a clean tree
+    /// would close the alerts of the last good run.
+    #[test]
+    fn a_report_that_stops_early_is_refused() {
+        for text in ["", "error: could not fetch the advisory database"] {
+            assert!(convert_clippy(text).is_err(), "{text}");
+            assert!(convert_actionlint(text).is_err(), "{text}");
+            assert!(convert_cargo_audit(text, "Cargo.lock").is_err(), "{text}");
+            assert!(convert_cargo_deny(text).is_err(), "{text}");
+        }
+        assert!(convert_cargo_audit("{}", "Cargo.lock").is_err());
+        assert!(convert_actionlint("null").is_err());
     }
 }

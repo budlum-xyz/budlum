@@ -181,3 +181,70 @@ fn sui_transfer_objects_refuses_zero_recipient_and_duplicate_ids_and_move_call_r
         "duplicate shared_inputs in MoveCall must revert"
     );
 }
+
+/// Handing over an object writes all of it, and a call decodes the whole
+/// package, so both cost more for more bytes.
+#[test]
+fn sui_objects_and_packages_are_paid_by_their_size() {
+    let run = |host: &mut MemoryHost, seed: u8, command: SuiPtbCommand| {
+        let input = serde_json::to_vec(&SuiPtb {
+            commands: vec![command],
+        })
+        .unwrap();
+        let before = host.gas_charged;
+        let out = MoveSuiWorker::with_activation_height(Some(0))
+            .execute(
+                &ctx(),
+                &EeCall {
+                    kind: EeCallKind::Call,
+                    caller: EeIdentity {
+                        ee: EeId::MOVE_SUI,
+                        id: vec![0x11; 32],
+                    },
+                    target: EeIdentity {
+                        ee: EeId::MOVE_SUI,
+                        id: vec![0x22; 32],
+                    },
+                    value: BudAmount(0),
+                    input,
+                    gas_limit: 50_000_000,
+                    depth: 0,
+                    tx_hash: [seed; 32],
+                },
+                host,
+            )
+            .unwrap();
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!(host.gas_charged - before, out.gas_used);
+        let created: Vec<[u8; 32]> = serde_json::from_slice(&out.output).unwrap();
+        (out.gas_used, created.first().copied())
+    };
+    let costs = |package_bytes: usize, object_bytes: usize| {
+        let mut host = MemoryHost::new(1_000_000_000);
+        let publish = SuiPtbCommand::PublishPackage {
+            modules: vec![SuiCompiledModule {
+                name: "vault".into(),
+                exported_functions: vec!["make".into()],
+                bytecode: vec![1; package_bytes],
+            }],
+            initial_coin_mist: 0,
+        };
+        let package = run(&mut host, 1, publish).1.unwrap();
+        let make = SuiPtbCommand::MoveCall {
+            package_id: package,
+            module: "vault".into(),
+            function: "make".into(),
+            shared_inputs: vec![],
+            arg_bytes: vec![7; object_bytes],
+        };
+        let (call_cost, object) = run(&mut host, 2, make);
+        let give = SuiPtbCommand::TransferObjects {
+            object_ids: vec![object.unwrap()],
+            recipient: [0x33; 32],
+        };
+        (call_cost, run(&mut host, 3, give).0)
+    };
+    let (small_call, small_gift) = costs(10, 10);
+    assert!(costs(10_010, 10).0 >= small_call + 10_000);
+    assert!(costs(10, 10_010).1 >= small_gift + 10_000 * 25);
+}

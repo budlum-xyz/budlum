@@ -35,9 +35,6 @@ pub const NS_NEAR_STATE: &str = "ee/near/state";
 /// Magic prefix for deterministic Budlum-NEAR contract bundles (`"NEAR"`).
 pub const NEAR_BLOB_MAGIC: &[u8; 4] = b"NEAR";
 
-/// Standard WASM binary magic + version 1 (`\0asm\x01\0\0\0`).
-pub const WASM_MAGIC_V1: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-
 /// Maximum NEAR contract payload size (`1 MiB`).
 pub const MAX_NEAR_CONTRACT_BYTES: usize = 1_048_576;
 
@@ -45,6 +42,10 @@ pub const MAX_NEAR_CONTRACT_BYTES: usize = 1_048_576;
 /// published or written to storage, at the rate the sibling expansion
 /// environments charge for stored code.
 pub const NEAR_CODE_LOAD_PER_BYTE_BGU: u64 = 25;
+
+/// Gas charged per byte of a stored value a method reads: the rate the host
+/// charges the environments whose reads it prices itself.
+pub const NEAR_READ_PER_BYTE_BGU: u64 = 1;
 
 /// Declarative NEAR contract method opcodes executed deterministically over `HostApi`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,12 +125,15 @@ pub fn encode_near_blob(prog: &NearContractProgram) -> Result<Vec<u8>, EeRefusal
     Ok(out)
 }
 
-/// Decodes and validates a NEAR WASM contract blob (`"NEAR"` JSON bundle or raw `\0asm` binary).
+/// Decodes and validates a `"NEAR"` contract bundle.
+///
+/// A raw `\0asm` binary is refused: this worker runs no WASM. It used to be
+/// stored, and then every call to it succeeded without having done anything.
 ///
 /// # Errors
 ///
-/// Returns [`EeRefusal`] if the header, float prohibition, or size bounds fail.
-pub fn decode_near_blob(code: &[u8]) -> Result<Option<NearContractProgram>, EeRefusal> {
+/// Returns [`EeRefusal`] if the header or a size bound fails.
+pub fn decode_near_blob(code: &[u8]) -> Result<NearContractProgram, EeRefusal> {
     if code.len() > MAX_NEAR_CONTRACT_BYTES {
         return Err(EeRefusal {
             code: RefusalCode::TooLarge,
@@ -160,14 +164,11 @@ pub fn decode_near_blob(code: &[u8]) -> Result<Option<NearContractProgram>, EeRe
                 });
             }
         }
-        return Ok(Some(prog));
-    }
-    if code.get(..8) == Some(&WASM_MAGIC_V1) {
-        return Ok(None);
+        return Ok(prog);
     }
     Err(EeRefusal {
         code: RefusalCode::InvalidCode,
-        message: String::from("NEAR deploy code must carry NEAR or WASM v1 header"),
+        message: String::from("NEAR deploy code must carry the NEAR header"),
     })
 }
 
@@ -373,6 +374,13 @@ fn run_near_ops(
                     Err(budlum_uel_abi::HostError::OutOfGas) => return Err(b"OUT_OF_GAS".to_vec()),
                     Err(_) => return Err(b"storage read refused".to_vec()),
                 };
+                // One stored value can be read by every step of a method.
+                let read_cost = u64::try_from(ret.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(NEAR_READ_PER_BYTE_BGU);
+                if !charge_step(gas_used, scope.gas_limit, read_cost, host) {
+                    return Err(b"OUT_OF_GAS".to_vec());
+                }
             }
             NearOp::EmitEvent { event, data } => {
                 if event.len().saturating_add(data.len()) > 16_384 {
@@ -429,9 +437,12 @@ fn run_near_ops(
                 };
                 match host.universal_call(call) {
                     Ok(res) => {
-                        if !charge_step(gas_used, scope.gas_limit, res.gas_used, host) {
+                        // The host has charged the callee's gas.
+                        let after = gas_used.saturating_add(res.gas_used);
+                        if after > scope.gas_limit {
                             return Err(b"OUT_OF_GAS".to_vec());
                         }
+                        *gas_used = after;
                         if res.success {
                             ret = res.output;
                         } else {
@@ -518,13 +529,18 @@ impl ExecutionEnvironment for NearWasmWorker {
         if !self.is_active(ctx) {
             return Ok(ee_reverted(b"NEAR_WASM_CLOSED_ON_TESTNET".to_vec(), 0));
         }
+        // Nothing here can spend BUD: what the host moved to the target would
+        // stay there. A revert gives it back.
+        if call.value.0 > 0 {
+            return Ok(ee_reverted(b"VALUE_NOT_ACCEPTED".to_vec(), 0));
+        }
         let mut gas_used: u64 = 1_500;
         if gas_used > call.gas_limit || host.charge(gas_used).is_err() {
             return Ok(ee_out_of_gas(call.gas_limit));
         }
 
         if call.kind == EeCallKind::Deploy {
-            let Ok(parsed) = decode_near_blob(&call.input) else {
+            let Ok(prog) = decode_near_blob(&call.input) else {
                 return Ok(ee_reverted(
                     b"invalid NEAR contract code".to_vec(),
                     gas_used,
@@ -581,25 +597,23 @@ impl ExecutionEnvironment for NearWasmWorker {
                     gas_used,
                 ));
             }
-            if let Some(prog) = parsed {
-                let empty_args = BTreeMap::new();
-                let scope = NearExecScope {
-                    ns: &ns,
-                    contract_id: &contract_id,
-                    caller_id: &call.caller.id,
-                    gas_limit: call.gas_limit,
-                    is_view: false,
-                };
-                match run_near_ops(&scope, &prog.init_ops, &empty_args, &mut gas_used, host) {
-                    Ok(_) => {}
-                    Err(e) if e == b"OUT_OF_GAS" => {
-                        let _ = host.checkpoint_rollback(cp);
-                        return Ok(ee_out_of_gas(call.gas_limit));
-                    }
-                    Err(e) => {
-                        let _ = host.checkpoint_rollback(cp);
-                        return Ok(ee_reverted(e, gas_used));
-                    }
+            let empty_args = BTreeMap::new();
+            let scope = NearExecScope {
+                ns: &ns,
+                contract_id: &contract_id,
+                caller_id: &call.caller.id,
+                gas_limit: call.gas_limit,
+                is_view: false,
+            };
+            match run_near_ops(&scope, &prog.init_ops, &empty_args, &mut gas_used, host) {
+                Ok(_) => {}
+                Err(e) if e == b"OUT_OF_GAS" => {
+                    let _ = host.checkpoint_rollback(cp);
+                    return Ok(ee_out_of_gas(call.gas_limit));
+                }
+                Err(e) => {
+                    let _ = host.checkpoint_rollback(cp);
+                    return Ok(ee_reverted(e, gas_used));
                 }
             }
             if host.checkpoint_commit(cp).is_err() {
@@ -636,7 +650,7 @@ impl ExecutionEnvironment for NearWasmWorker {
         ) {
             return Ok(ee_out_of_gas(call.gas_limit));
         }
-        let Ok(parsed) = decode_near_blob(&blob) else {
+        let Ok(prog) = decode_near_blob(&blob) else {
             return Ok(ee_reverted(b"corrupt NEAR contract".to_vec(), gas_used));
         };
         let Ok(fc) = serde_json::from_slice::<NearFunctionCall>(&call.input) else {
@@ -644,9 +658,6 @@ impl ExecutionEnvironment for NearWasmWorker {
                 b"malformed NEAR function call".to_vec(),
                 gas_used,
             ));
-        };
-        let Some(prog) = parsed else {
-            return Ok(ee_success(Vec::new(), gas_used));
         };
         let Some(method) = prog.methods.iter().find(|m| m.name == fc.method_name) else {
             return Ok(ee_reverted(b"NEAR method not found".to_vec(), gas_used));
@@ -1120,6 +1131,12 @@ mod tests {
             panic!("alice");
         };
         let mut faulty = FaultyCodeReadHost { inner: host };
+        let blob = encode_near_blob(&NearContractProgram {
+            abi_version: String::from("near-sdk-5.0"),
+            init_ops: Vec::new(),
+            methods: Vec::new(),
+        })
+        .expect("blob");
         let Ok(res) = worker.execute(
             &ctx(),
             &EeCall {
@@ -1127,7 +1144,7 @@ mod tests {
                 caller: alice.clone(),
                 target: alice,
                 value: BudAmount(0),
-                input: b"\x00asm\x01\x00\x00\x00".to_vec(),
+                input: blob,
                 gas_limit: 500_000,
                 depth: 0,
                 tx_hash: [0xF1; 32],
@@ -1141,6 +1158,35 @@ mod tests {
             OutcomeStatus::Revert,
             "NEAR Deploy must fail closed on code: host.read error"
         );
+        assert_eq!(res.output, b"NEAR code read failed");
+    }
+
+    /// Nothing here runs WASM: a binary that was taken in answered every call
+    /// with success and did none of it.
+    #[test]
+    fn a_wasm_binary_is_refused_and_not_stored_to_do_nothing() {
+        let raw = b"\x00asm\x01\x00\x00\x00".to_vec();
+        let mut worker = NearWasmWorker::with_activation_height(Some(0));
+        assert!(worker.validate_deploy(&raw).is_err());
+        let alice = EeIdentity::new(EeId::NEAR_WASM, b"alice.budlum.near".to_vec()).expect("alice");
+        let res = worker
+            .execute(
+                &ctx(),
+                &EeCall {
+                    kind: EeCallKind::Deploy,
+                    caller: alice.clone(),
+                    target: alice,
+                    value: BudAmount(0),
+                    input: raw,
+                    gas_limit: 500_000,
+                    depth: 0,
+                    tx_hash: [0xF2; 32],
+                },
+                &mut MemoryHost::new(5_000_000),
+            )
+            .expect("no fault");
+        assert_eq!(res.status, OutcomeStatus::Revert);
+        assert_eq!(res.output, b"invalid NEAR contract code");
     }
 
     #[test]
@@ -1449,5 +1495,39 @@ mod tests {
             decode_near_blob(&dup).is_err(),
             "duplicate NEAR method names must be refused"
         );
+    }
+
+    /// A large value used to be read again at every step for the price of the
+    /// step alone.
+    #[test]
+    fn a_read_pays_for_the_bytes_it_returns() {
+        let Ok(ns) = Namespace::new(NS_NEAR_STATE) else {
+            panic!("ns");
+        };
+        let mut host = MemoryHost::new(1_000_000);
+        let value = vec![0xAB; 10_000];
+        assert!(host
+            .write(&ns, &state_key("c", "big"), Some(&value))
+            .is_ok());
+        let ops = vec![
+            NearOp::StorageReturn {
+                key: String::from("big"),
+            };
+            3
+        ];
+        let mut run = |gas_limit| {
+            let scope = NearExecScope {
+                ns: &ns,
+                contract_id: "c",
+                caller_id: b"alice",
+                gas_limit,
+                is_view: true,
+            };
+            let mut gas = 0;
+            let out = run_near_ops(&scope, &ops, &BTreeMap::new(), &mut gas, &mut host);
+            (out, gas)
+        };
+        assert_eq!(run(31_200), (Ok(value), 31_200));
+        assert_eq!(run(31_199).0, Err(b"OUT_OF_GAS".to_vec()));
     }
 }

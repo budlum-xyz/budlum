@@ -17,11 +17,14 @@
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
 use crate::core::address::Address;
+use crate::core::chunk_map::ChunkMap;
 use crate::core::hash::hash_fields_bytes;
 use crate::execution::coordinator::alias::{
     alias_storage_key, derive_alias_bytes, ALIAS_NAMESPACE,
 };
 use crate::execution::coordinator::foreign::ForeignLaneState;
+use crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
+use crate::execution::coordinator::namespaces::{Namespaces, Rows};
 use budlum_uel_abi::EeId;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
@@ -189,6 +192,52 @@ pub fn derive_uel_asset_id(home_ee: EeId, home_ref: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// `uel/alias` read backwards: which account an alias belongs to.
+///
+/// `BALANCE` and every BUD transfer ask this question at a flat gas price, so
+/// the answer must not cost a walk over every alias on the chain. The index is
+/// derived from the rows and never stored: a state that was just decoded has
+/// none, is read by walking, and is indexed by the next alias it registers.
+#[derive(Debug, Clone, Default)]
+struct AliasOwners {
+    entries: ChunkMap<(u8, Vec<u8>, [u8; 32]), ()>,
+    /// How many `uel/alias` rows `entries` was built from.
+    rows: usize,
+}
+
+impl PartialEq for AliasOwners {
+    /// Two states with the same rows are the same state, indexed or not.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for AliasOwners {}
+
+impl AliasOwners {
+    fn entry(hex_key: &str, alias: &[u8]) -> Option<(u8, Vec<u8>, [u8; 32])> {
+        let raw = <[u8; 33]>::try_from(hex::decode(hex_key).ok()?).ok()?;
+        let (ee, owner) = raw.split_last()?;
+        Some((*ee, alias.to_vec(), <[u8; 32]>::try_from(owner).ok()?))
+    }
+
+    fn build(bucket: Option<&Rows>) -> Self {
+        bucket.map_or_else(Self::default, |bucket| Self {
+            entries: bucket
+                .iter()
+                .filter_map(|(key, alias)| Some((Self::entry(key, alias)?, ())))
+                .collect(),
+            rows: bucket.len(),
+        })
+    }
+
+    fn owner(&self, ee: EeId, alias: &[u8]) -> Option<Address> {
+        let least = (ee.0, alias.to_vec(), [0u8; 32]);
+        let (found_ee, found, owner) = self.entries.iter_from(&least).next()?.0;
+        (*found_ee == ee.0 && found.as_slice() == alias).then(|| Address::from(*owner))
+    }
+}
+
 /// Committed UEL state held on `AccountState` and persisted in snapshots.
 ///
 /// Map keys use `String` (namespace name -> hex-encoded raw key) so JSON
@@ -196,7 +245,7 @@ pub fn derive_uel_asset_id(home_ee: EeId, home_ref: &[u8]) -> [u8; 32] {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionState {
     /// `namespace -> (hex_key -> value_bytes)`.
-    pub namespaces: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    pub namespaces: Namespaces,
     /// Environments frozen against new contract deployments.
     /// Existing contracts and state remain readable and callable.
     #[serde(default)]
@@ -217,6 +266,14 @@ pub struct ExecutionState {
     /// Chain parameter: genesis sets it via [`Self::set_storage_deposit_rate`].
     #[serde(default)]
     pub storage_deposit_attos_per_byte: u128,
+    /// BGU used by the calls of the block being applied. [`Self::close_block`]
+    /// turns it into the next base fee, so between blocks it is zero, and it is
+    /// neither stored nor part of the root.
+    #[serde(skip)]
+    pub(crate) block_bgu_used: u64,
+    /// Derived from the `uel/alias` rows; see [`AliasOwners`].
+    #[serde(skip)]
+    alias_owners: AliasOwners,
 }
 
 impl ExecutionState {
@@ -230,12 +287,28 @@ impl ExecutionState {
     /// fee has been written yet, preserving pre-UEL state roots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.namespaces.values().all(BTreeMap::is_empty)
+        self.namespaces.is_empty()
             && self.deploy_frozen_ees.is_empty()
             && self.base_fee_per_bgu_attos == 0
             && self.foreign_lane == ForeignLaneState::default()
             && self.pending_evm_migrations.is_empty()
             && self.storage_deposit_attos_per_byte == 0
+    }
+
+    /// Ends a block: moves the base fee by what its calls used together.
+    ///
+    /// Every envelope of a block is run by itself. The fee used to move after
+    /// each one, and hardly any uses more than the target of a whole block by
+    /// itself: the fee fell with every call, and full blocks paid the floor.
+    pub(crate) fn close_block(&mut self) {
+        let used = std::mem::take(&mut self.block_bgu_used);
+        if used > 0 || self.base_fee_per_bgu_attos > 0 {
+            self.base_fee_per_bgu_attos =
+                crate::execution::coordinator::gas::next_uel_base_fee_attos(
+                    self.base_fee_per_bgu_attos,
+                    used,
+                );
+        }
     }
 
     /// Sets the per-byte storage deposit rate (a chain parameter).
@@ -254,7 +327,8 @@ impl ExecutionState {
         Ok(self
             .namespaces
             .get(ns)
-            .and_then(|bucket| bucket.get(&hex_key).cloned()))
+            .and_then(|bucket| bucket.get(&hex_key))
+            .map(|value| value.to_vec()))
     }
 
     /// Returns `true` when `ns` holds at least one key starting with `prefix`.
@@ -270,10 +344,11 @@ impl ExecutionState {
             return Ok(false);
         };
         let hex_prefix = hex::encode(prefix);
-        Ok(bucket
-            .range(hex_prefix.clone()..)
+        let found = bucket
+            .iter_from(&hex_prefix)
             .next()
-            .is_some_and(|(k, _)| k.starts_with(&hex_prefix)))
+            .is_some_and(|(k, _)| k.starts_with(&hex_prefix));
+        Ok(found)
     }
 
     /// Drops staged EVM migrations whose TTL has elapsed at `current_epoch`,
@@ -291,23 +366,31 @@ impl ExecutionState {
             return Err(format!("unknown UEL namespace `{ns}`"));
         }
         let hex_key = hex::encode(key);
-        match value {
-            Some(bytes) => {
-                self.namespaces
-                    .entry(ns.to_string())
-                    .or_default()
-                    .insert(hex_key, bytes.to_vec());
-            }
-            None => {
-                if let Some(bucket) = self.namespaces.get_mut(ns) {
-                    bucket.remove(&hex_key);
-                    if bucket.is_empty() {
-                        self.namespaces.remove(ns);
-                    }
-                }
-            }
+        if ns == ALIAS_NAMESPACE {
+            self.index_alias_write(&hex_key, value);
         }
+        self.namespaces.set(ns, hex_key, value);
         Ok(())
+    }
+
+    /// Carries one `uel/alias` write into the index, before the row changes.
+    fn index_alias_write(&mut self, hex_key: &str, value: Option<&[u8]>) {
+        let bucket = self.namespaces.get(ALIAS_NAMESPACE);
+        if self.alias_owners.rows != bucket.map_or(0, |rows| rows.len()) {
+            self.alias_owners = AliasOwners::build(bucket);
+        }
+        if let Some(old) = bucket.and_then(|rows| rows.get(hex_key)) {
+            if let Some(entry) = AliasOwners::entry(hex_key, old) {
+                self.alias_owners.entries.remove(&entry);
+            }
+            self.alias_owners.rows = self.alias_owners.rows.saturating_sub(1);
+        }
+        if let Some(new) = value {
+            if let Some(entry) = AliasOwners::entry(hex_key, new) {
+                self.alias_owners.entries.insert(entry, ());
+            }
+            self.alias_owners.rows = self.alias_owners.rows.saturating_add(1);
+        }
     }
 
     /// Sets whether `ee` accepts new contract deployments without halting the chain.
@@ -357,22 +440,16 @@ impl ExecutionState {
     #[must_use]
     pub fn resolve_alias_owner(&self, ee: EeId, candidate: &[u8]) -> Option<Address> {
         let bucket = self.namespaces.get(ALIAS_NAMESPACE)?;
-        for (hex_key, val) in bucket {
-            if val.as_slice() != candidate {
-                continue;
-            }
-            let Ok(raw_key) = hex::decode(hex_key) else {
-                continue;
-            };
-            if let Some(prefix) = raw_key.get(..32) {
-                if raw_key.len() == 33 && raw_key.get(32).copied() == Some(ee.0) {
-                    let mut addr = [0u8; 32];
-                    addr.copy_from_slice(prefix);
-                    return Some(Address::from(addr));
-                }
-            }
+        if self.alias_owners.rows == bucket.len() {
+            return self.alias_owners.owner(ee, candidate);
         }
-        None
+        // Decoded from a snapshot and not written since.
+        bucket
+            .iter()
+            .filter(|(_, alias)| alias.as_slice() == candidate)
+            .filter_map(|(key, alias)| AliasOwners::entry(key, alias))
+            .find(|(row_ee, _, _)| *row_ee == ee.0)
+            .map(|(_, _, owner)| Address::from(owner))
     }
 
     /// Returns `true` when `candidate` matches a registered native alias in `uel/alias` for `ee`.
@@ -380,18 +457,7 @@ impl ExecutionState {
     /// Closes  across EVM, WASM, SVM, and Move foreign envelope admission.
     #[must_use]
     pub fn has_registered_alias_collision(&self, ee: EeId, candidate: &[u8]) -> bool {
-        let Some(bucket) = self.namespaces.get(ALIAS_NAMESPACE) else {
-            return false;
-        };
-        for (hex_key, val) in bucket {
-            let Ok(raw_key) = hex::decode(hex_key) else {
-                continue;
-            };
-            if raw_key.get(32).copied() == Some(ee.0) && val.as_slice() == candidate {
-                return true;
-            }
-        }
-        false
+        self.resolve_alias_owner(ee, candidate).is_some()
     }
 
     /// Total stored payload bytes in `ns` (for `budlum_state_bytes{ns}` metering).
@@ -409,24 +475,8 @@ impl ExecutionState {
 
     /// Computes the sparse 256-bit binary Merkle root of one `RootGroup`.
     #[must_use]
-    pub fn group_root(&self, group: RootGroup) -> [u8; 32] {
-        let mut leaves: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
-        for (ns, bucket) in &self.namespaces {
-            if RootGroup::for_namespace(ns) != Some(group) {
-                continue;
-            }
-            for (hex_key, value) in bucket {
-                let Ok(raw_key) = hex::decode(hex_key) else {
-                    continue;
-                };
-                let path_key = hash_fields_bytes(&[b"BDLM_UEL_NS_KEY_V1", ns.as_bytes(), &raw_key]);
-                let leaf_hash =
-                    hash_fields_bytes(&[b"BDLM_UEL_NS_LEAF_V1", ns.as_bytes(), &raw_key, value]);
-                leaves.insert(path_key, leaf_hash);
-            }
-        }
-        let entries: Vec<([u8; 32], [u8; 32])> = leaves.into_iter().collect();
-        sparse_merkle_subtree(&entries, 0)
+    fn group_root(&self, group: RootGroup) -> [u8; 32] {
+        self.namespaces.root(group)
     }
 
     /// Computes `execution_root` across all core and expansion root groups.
@@ -464,31 +514,79 @@ impl ExecutionState {
         ];
         let base =
             fold_execution_root_v1_or_v2_or_v3(v1, expansion, self.group_root(RootGroup::Rv32));
-        let with_migrations = if self.pending_evm_migrations.is_empty() {
-            base
-        } else {
-            let mut h = Sha3_256::new();
-            h.update(b"BDLM_UEL_MIGRATIONS_V1");
-            h.update(base);
-            h.update((self.pending_evm_migrations.len() as u64).to_le_bytes());
-            for (contract_hex, plan) in &self.pending_evm_migrations {
-                h.update((contract_hex.len() as u64).to_le_bytes());
-                h.update(contract_hex.as_bytes());
-                h.update(plan.commitment());
-            }
-            h.finalize().into()
-        };
-        if self.storage_deposit_attos_per_byte == 0 {
-            with_migrations
-        } else {
-            // The deposit rate is consensus-visible state: folding it into the
-            // root means two chains with different pricing never share a root.
-            hash_fields_bytes(&[
-                b"BDLM_UEL_DEPOSIT_RATE_V1",
-                &with_migrations,
-                &self.storage_deposit_attos_per_byte.to_le_bytes(),
-            ])
+        let migrations = self.pending_migration_commitments();
+        fold_outside_the_groups(
+            base,
+            &migrations,
+            self.storage_deposit_attos_per_byte,
+            self.context_digest(),
+        )
+    }
+
+    /// The staged EVM imports as the root commits to them.
+    fn pending_migration_commitments(&self) -> Vec<(String, [u8; 32])> {
+        self.pending_evm_migrations
+            .iter()
+            .map(|(contract_hex, plan)| (contract_hex.clone(), plan.commitment()))
+            .collect()
+    }
+
+    /// Digest of what decides how the next call runs without being a
+    /// namespace row: the frozen environments, the base fee and the foreign
+    /// lane. `None` while all three are at their defaults. An unset base fee
+    /// is charged as the floor, so the two read the same here.
+    fn context_digest(&self) -> Option<[u8; 32]> {
+        let base_fee = self.base_fee_per_bgu_attos.max(MIN_UEL_BASE_FEE_ATTOS);
+        if self.deploy_frozen_ees.is_empty()
+            && base_fee == MIN_UEL_BASE_FEE_ATTOS
+            && self.foreign_lane == ForeignLaneState::default()
+        {
+            return None;
         }
+        let frozen: Vec<u8> = self.deploy_frozen_ees.iter().copied().collect();
+        Some(hash_fields_bytes(&[
+            b"BDLM_UEL_CONTEXT_V1",
+            &frozen,
+            &base_fee.to_le_bytes(),
+            &self.foreign_lane.root_bytes(),
+        ]))
+    }
+}
+
+/// Folds what stands beside the namespace groups into `execution_root`. The
+/// state and the proof verifier share it, so a proof opens every root the
+/// state can produce.
+fn fold_outside_the_groups(
+    base: [u8; 32],
+    migrations: &[(String, [u8; 32])],
+    storage_deposit_attos_per_byte: u128,
+    context: Option<[u8; 32]>,
+) -> [u8; 32] {
+    let mut root = base;
+    if !migrations.is_empty() {
+        let mut h = Sha3_256::new();
+        h.update(b"BDLM_UEL_MIGRATIONS_V1");
+        h.update(root);
+        h.update((migrations.len() as u64).to_le_bytes());
+        for (contract_hex, commitment) in migrations {
+            h.update((contract_hex.len() as u64).to_le_bytes());
+            h.update(contract_hex.as_bytes());
+            h.update(commitment);
+        }
+        root = h.finalize().into();
+    }
+    if storage_deposit_attos_per_byte != 0 {
+        // The deposit rate is consensus-visible state: folding it into the
+        // root means two chains with different pricing never share a root.
+        root = hash_fields_bytes(&[
+            b"BDLM_UEL_DEPOSIT_RATE_V1",
+            &root,
+            &storage_deposit_attos_per_byte.to_le_bytes(),
+        ]);
+    }
+    match context {
+        Some(context) => hash_fields_bytes(&[b"BDLM_UEL_CONTEXT_ROOT_V1", &root, &context]),
+        None => root,
     }
 }
 
@@ -526,25 +624,6 @@ fn bit_at_msb(key: &[u8; 32], depth: usize) -> bool {
         .is_some_and(|b| ((b >> bit_in_byte) & 1) == 1)
 }
 
-/// Exact depth-256 sparse binary Merkle root over sorted `(path_key, leaf_hash)` pairs.
-fn sparse_merkle_subtree(entries: &[([u8; 32], [u8; 32])], depth: usize) -> [u8; 32] {
-    if entries.is_empty() {
-        return [0u8; 32];
-    }
-    if depth >= 256 {
-        return entries.first().map_or([0u8; 32], |(_, h)| *h);
-    }
-    let split = entries.partition_point(|(k, _)| !bit_at_msb(k, depth));
-    let (left_slice, right_slice) = entries.split_at(split);
-    let left = sparse_merkle_subtree(left_slice, depth + 1);
-    let right = sparse_merkle_subtree(right_slice, depth + 1);
-    if left == [0u8; 32] && right == [0u8; 32] {
-        [0u8; 32]
-    } else {
-        hash_fields_bytes(&[b"BDLM_UEL_NS_NODE_V1", &left, &right])
-    }
-}
-
 /// Depth-256 sparse binary Merkle proof for `bud_getExecutionProof`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UelExecutionProof {
@@ -561,6 +640,16 @@ pub struct UelExecutionProof {
     /// RV32 expansion group root (`EeId::RV32 = 0x0C`).
     #[serde(default)]
     pub rv32_root: [u8; 32],
+    /// The staged EVM imports: contract key and commitment, in key order.
+    #[serde(default)]
+    pub pending_migrations: Vec<(String, [u8; 32])>,
+    /// The per-byte storage deposit rate the root names.
+    #[serde(default)]
+    pub storage_deposit_attos_per_byte: u128,
+    /// Digest of the frozen environments, the base fee and the foreign lane,
+    /// when one of them is not at its default.
+    #[serde(default)]
+    pub context_digest: Option<[u8; 32]>,
 }
 
 impl ExecutionState {
@@ -570,26 +659,7 @@ impl ExecutionState {
             return Err(format!("unknown UEL namespace `{ns}`"));
         };
         let value = self.read(ns, key)?;
-        let target_path = hash_fields_bytes(&[b"BDLM_UEL_NS_KEY_V1", ns.as_bytes(), key]);
-
-        let mut leaves: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
-        for (cur_ns, bucket) in &self.namespaces {
-            if RootGroup::for_namespace(cur_ns) != Some(group) {
-                continue;
-            }
-            for (hex_k, val) in bucket {
-                let Ok(raw_k) = hex::decode(hex_k) else {
-                    continue;
-                };
-                let pk = hash_fields_bytes(&[b"BDLM_UEL_NS_KEY_V1", cur_ns.as_bytes(), &raw_k]);
-                let lh =
-                    hash_fields_bytes(&[b"BDLM_UEL_NS_LEAF_V1", cur_ns.as_bytes(), &raw_k, val]);
-                leaves.insert(pk, lh);
-            }
-        }
-        let entries: Vec<([u8; 32], [u8; 32])> = leaves.into_iter().collect();
-        let mut siblings = Vec::new();
-        collect_sparse_siblings(&entries, &target_path, 0, &mut siblings);
+        let siblings = self.namespaces.siblings(group, ns, key);
 
         let group_roots = [
             self.group_root(RootGroup::Evm),
@@ -618,33 +688,10 @@ impl ExecutionState {
             group_roots,
             expansion_roots,
             rv32_root,
+            pending_migrations: self.pending_migration_commitments(),
+            storage_deposit_attos_per_byte: self.storage_deposit_attos_per_byte,
+            context_digest: self.context_digest(),
         })
-    }
-}
-
-fn collect_sparse_siblings(
-    entries: &[([u8; 32], [u8; 32])],
-    target_path: &[u8; 32],
-    depth: usize,
-    out: &mut Vec<(u8, [u8; 32])>,
-) {
-    if entries.is_empty() || depth >= 256 {
-        return;
-    }
-    let split = entries.partition_point(|(k, _)| !bit_at_msb(k, depth));
-    let (left_slice, right_slice) = entries.split_at(split);
-    if bit_at_msb(target_path, depth) {
-        let sib = sparse_merkle_subtree(left_slice, depth + 1);
-        if sib != [0u8; 32] {
-            out.push((depth as u8, sib));
-        }
-        collect_sparse_siblings(right_slice, target_path, depth + 1, out);
-    } else {
-        let sib = sparse_merkle_subtree(right_slice, depth + 1);
-        if sib != [0u8; 32] {
-            out.push((depth as u8, sib));
-        }
-        collect_sparse_siblings(left_slice, target_path, depth + 1, out);
     }
 }
 
@@ -710,6 +757,155 @@ pub fn uel_proof_matches_root(
     }
     let [g0, g1, g2, g3, g4, g5, g6] = proof.group_roots;
     let v1 = hash_fields_bytes(&[b"BDLM_UEL_ROOT_V1", &g0, &g1, &g2, &g3, &g4, &g5, &g6]);
-    fold_execution_root_v1_or_v2_or_v3(v1, proof.expansion_roots, proof.rv32_root)
-        == *expected_execution_root
+    let base = fold_execution_root_v1_or_v2_or_v3(v1, proof.expansion_roots, proof.rv32_root);
+    fold_outside_the_groups(
+        base,
+        &proof.pending_migrations,
+        proof.storage_deposit_attos_per_byte,
+        proof.context_digest,
+    ) == *expected_execution_root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The index answers what a walk over the rows answers, also after a
+    /// snapshot dropped it and after rows went away.
+    #[test]
+    fn the_alias_index_agrees_with_the_rows() {
+        let owner = |tag: u8| Address::from([tag; 32]);
+        let mut state = ExecutionState::new();
+        for tag in 1..=20u8 {
+            for ee in [EeId::EVM, EeId::SVM] {
+                state.ensure_alias_registered(&owner(tag), ee).unwrap();
+            }
+        }
+        let check = |state: &ExecutionState, gone: &[u8]| {
+            for tag in 1..=20u8 {
+                for ee in [EeId::EVM, EeId::SVM] {
+                    let alias = derive_alias_bytes(&owner(tag), ee).unwrap();
+                    let expected = (!gone.contains(&tag)).then(|| owner(tag));
+                    assert_eq!(state.resolve_alias_owner(ee, &alias), expected);
+                    assert_eq!(state.resolve_alias_owner(EeId::MOVE, &alias), None);
+                }
+            }
+        };
+        check(&state, &[]);
+        assert_eq!(state.alias_owners.entries.len(), 40);
+
+        let mut restored: ExecutionState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(restored, state);
+        assert!(restored.alias_owners.entries.is_empty());
+        check(&restored, &[]);
+
+        for ee in [EeId::EVM, EeId::SVM] {
+            let key = alias_storage_key(&owner(7), ee);
+            restored.write(ALIAS_NAMESPACE, &key, None).unwrap();
+        }
+        check(&restored, &[7]);
+        assert_eq!(restored.alias_owners.entries.len(), 38);
+        assert_eq!(restored.alias_owners.rows, 38);
+    }
+
+    /// Each step changes one field of the lane, and each moves the bytes the
+    /// root commits to.
+    #[test]
+    fn every_field_of_the_foreign_lane_is_in_its_root_bytes() {
+        use crate::execution::coordinator::alias::{AccountQuantumClass, ForeignScheme};
+        use crate::execution::coordinator::foreign::{
+            ForeignAccountRecord, ForeignLaneState, QuantumAlertLevel,
+        };
+        fn record(lane: &mut ForeignLaneState) -> &mut ForeignAccountRecord {
+            lane.accounts
+                .entry(Address::from([1; 32]))
+                .or_insert_with(|| ForeignAccountRecord {
+                    budlum_address: Address::from([1; 32]),
+                    scheme: ForeignScheme::EthereumSecp256k1,
+                    local_id: vec![1, 2],
+                    quantum_class: AccountQuantumClass::Classical,
+                    account_number: 0,
+                    next_nonce: 0,
+                    adopted_into: None,
+                })
+        }
+        let steps: [fn(&mut ForeignLaneState); 15] = [
+            |l| l.quantum_alert_level = QuantumAlertLevel::Level1Advisory,
+            |l| l.next_cosmos_account_number = 9,
+            |l| {
+                record(l);
+            },
+            |l| record(l).budlum_address = Address::from([2; 32]),
+            |l| record(l).scheme = ForeignScheme::Aptos,
+            |l| record(l).local_id.push(3),
+            |l| record(l).quantum_class = AccountQuantumClass::Contract,
+            |l| record(l).account_number = 4,
+            |l| record(l).next_nonce = 5,
+            |l| record(l).adopted_into = Some(Address::from([6; 32])),
+            |l| l.recent_blockhashes.push_back([7; 32]),
+            |l| {
+                l.seen_solana_signatures.insert([8; 64]);
+            },
+            |l| {
+                l.solana_sigs_by_blockhash.insert([7; 32], Vec::new());
+            },
+            |l| {
+                l.solana_sigs_by_blockhash.insert([7; 32], vec![[8; 64]]);
+            },
+            |l| {
+                l.native_pq_accounts.insert(Address::from([9; 32]));
+            },
+        ];
+        let mut lane = ForeignLaneState::new();
+        let mut seen = std::collections::BTreeSet::from([lane.root_bytes()]);
+        for (step, change) in steps.iter().enumerate() {
+            change(&mut lane);
+            assert!(
+                seen.insert(lane.root_bytes()),
+                "step {step} left the bytes as they were"
+            );
+        }
+    }
+
+    /// Whatever decides a later call moves the root, and a proof still opens
+    /// the root it moved to.
+    #[test]
+    fn the_root_binds_the_execution_context_and_every_proof_opens_it() {
+        type Change = (&'static str, fn(&mut ExecutionState));
+        let changes: [Change; 4] = [
+            ("deposit rate", |s| s.set_storage_deposit_rate(7)),
+            ("frozen environment", |s| {
+                s.set_deploy_enabled(EeId::SVM, false);
+            }),
+            ("base fee", |s| {
+                s.base_fee_per_bgu_attos = MIN_UEL_BASE_FEE_ATTOS + 1;
+            }),
+            ("foreign lane", |s| {
+                s.foreign_lane
+                    .register_native_pq_account(Address::from([5; 32]));
+            }),
+        ];
+        let mut state = ExecutionState::new();
+        state
+            .write(NS_EVM_STORAGE, b"slot", Some(b"value"))
+            .unwrap();
+        let mut root = state.execution_root();
+        state.base_fee_per_bgu_attos = MIN_UEL_BASE_FEE_ATTOS;
+        assert_eq!(state.execution_root(), root, "the floor is the default");
+        for (name, change) in changes {
+            change(&mut state);
+            let moved = state.execution_root();
+            assert_ne!(moved, root, "the root does not bind the {name}");
+            for key in [&b"slot"[..], b"absent"] {
+                let proof = state.build_execution_proof(NS_EVM_STORAGE, key).unwrap();
+                assert!(
+                    uel_proof_matches_root(&proof, &moved),
+                    "no proof with {name}"
+                );
+                assert!(!uel_proof_matches_root(&proof, &root));
+            }
+            root = moved;
+        }
+    }
 }

@@ -32,6 +32,11 @@ use super::view::{
 /// objects are viewed through the client-decoded path.
 pub const MAX_GATEWAY_CONTENT_BYTES: usize = 10 * 1024 * 1024;
 
+/// The most content a node decodes for a caller that paid nothing: what a
+/// `.bud` name serves in one answer, such as a site manifest. The decode
+/// runs in the chain actor, and a name may point at an object of any size.
+pub const MAX_FREE_VIEW_BYTES: usize = 1024 * 1024;
+
 /// Alias for [`ViewBudError`] returned by [`BudContentGateway`] operations.
 pub type ContentGatewayError = ViewBudError;
 
@@ -60,11 +65,13 @@ impl BudContentGateway {
     ///
     /// # Errors
     ///
-    /// [`ViewBudError`] if the object is unknown/tombstoned or `content_id` mismatches.
+    /// [`ViewBudError`] if the object is unknown/tombstoned, its content is
+    /// longer than `max_content`, or `content_id` mismatches.
     pub fn fetch_symbol_bundle<N: NetworkSymbolSource>(
         registry: &BudRegistry,
         content_ref: &ContentRef,
         network: &N,
+        max_content: u64,
     ) -> Result<GatewaySymbolBundle, ViewBudError> {
         let _ = registry
             .resolve_live_object(&content_ref.object_commitment)
@@ -79,8 +86,12 @@ impl BudContentGateway {
                 return Err(ViewBudError::AccessDenied);
             }
         }
-        let (record, symbols) =
-            collect_symbols_full_then_mobile(registry, &content_ref.object_commitment, network)?;
+        let (record, symbols) = collect_symbols_full_then_mobile(
+            registry,
+            &content_ref.object_commitment,
+            network,
+            max_content,
+        )?;
         if record.content_id != content_ref.content_id {
             return Err(ViewBudError::AccessDenied);
         }
@@ -141,7 +152,7 @@ impl BudContentGateway {
     }
 
     /// Enforce peer symbol-request rate limits, Mobile Wi-Fi/cellular link policy,
-    /// and Merkle range verification on `/budlum/bud/symbols/1`.
+    /// and Merkle range verification on `/budlum/bud/symbols/2`.
     ///
     /// # Errors
     ///
@@ -221,7 +232,7 @@ mod tests {
         let mut net = MemorySymbolNetwork::default();
         net.push_object(&reg, &key, &up.segments, &up.segment_roots);
 
-        let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref, &net).unwrap();
+        let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref, &net, u64::MAX).unwrap();
         assert_eq!(
             view_public(&bundle.record, bundle.symbols).unwrap(),
             b"gateway delivered bud content"
@@ -295,7 +306,8 @@ mod tests {
             inner: &net,
             calls: AtomicUsize::new(0),
         };
-        let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref, &counting).unwrap();
+        let bundle =
+            BudContentGateway::fetch_symbol_bundle(&reg, &cref, &counting, u64::MAX).unwrap();
         assert_eq!(
             view_public(&bundle.record, bundle.symbols).unwrap(),
             payload
@@ -341,6 +353,9 @@ mod tests {
             symbols_per_segment: space(),
             segments_root: segments_root(&[root_new]),
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         };
 
         let mut reg = BudRegistry::with_full_custodians(4);
@@ -383,7 +398,8 @@ mod tests {
         let mut net_pending = MemorySymbolNetwork::default();
         net_pending.push_object(&reg, &old_key, &up_old.segments, &up_old.segment_roots);
         let pending_bundle =
-            BudContentGateway::fetch_symbol_bundle(&reg, &cref_old, &net_pending).unwrap();
+            BudContentGateway::fetch_symbol_bundle(&reg, &cref_old, &net_pending, u64::MAX)
+                .unwrap();
         assert_eq!(
             BudContentGateway::decode_symbol_bundle(&pending_bundle, None).unwrap(),
             payload
@@ -391,7 +407,7 @@ mod tests {
         let wrong_ref =
             ContentRef::new(up_old.record.content_id, old_key, Some([0x77; 32])).unwrap();
         assert!(matches!(
-            BudContentGateway::fetch_symbol_bundle(&reg, &wrong_ref, &net_pending),
+            BudContentGateway::fetch_symbol_bundle(&reg, &wrong_ref, &net_pending, u64::MAX),
             Err(ViewBudError::AccessDenied)
         ));
 
@@ -400,7 +416,8 @@ mod tests {
         let mut net = MemorySymbolNetwork::default();
         net.push_object(&reg, &new_key, &[syms_new], &[root_new]);
 
-        let bundle = BudContentGateway::fetch_symbol_bundle(&reg, &cref_old, &net).unwrap();
+        let bundle =
+            BudContentGateway::fetch_symbol_bundle(&reg, &cref_old, &net, u64::MAX).unwrap();
         assert_eq!(
             BudContentGateway::decode_symbol_bundle(&bundle, None).unwrap(),
             payload

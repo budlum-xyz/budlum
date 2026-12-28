@@ -1,7 +1,7 @@
-//! Disabled HoneyBadgerBFT signature profile.
+//! Disabled `HoneyBadgerBFT` signature profile.
 //!
 //! This adapter depended on a retired signature scheme. It no longer parses,
-//! constructs, or verifies HoneyBadgerBFT signature evidence. Registration and
+//! constructs, or verifies `HoneyBadgerBFT` signature evidence. Registration and
 //! verification fail closed until a separately approved profile exists.
 
 use serde::{Deserialize, Serialize};

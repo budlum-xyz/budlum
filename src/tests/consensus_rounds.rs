@@ -49,7 +49,7 @@ mod consensus_round_tests {
             validator.hcle = crate::consensus::hash_chain_election::HcleRegistration::genesis(
                 address.0,
                 hcle.commitment(),
-                hcle.remaining(),
+                hcle.length(),
             )
             .ok();
             validator.active = true;
@@ -392,8 +392,7 @@ mod consensus_round_tests {
         block.hcle_reveal = keys
             .hcle_chain(block.chain_id)
             .expect("the fixture has a lane seed")
-            .next_reveal()
-            .expect("the fixture chain has links left");
+            .first_reveal();
         // Evidence over two different heights is structurally invalid.
         use crate::consensus::pos::SlashingEvidence;
         use crate::core::block::BlockHeader;
@@ -498,7 +497,7 @@ mod consensus_round_tests {
             block
         };
 
-        let honest = build(chain.next_reveal().unwrap());
+        let honest = build(chain.first_reveal());
         if let Err(error) = engine.validate_block(&honest, &parents, &state) {
             assert!(
                 !error.0.contains("HCLE") && !error.0.contains("VRF proof"),
@@ -797,7 +796,7 @@ mod round_determinism_tests {
             validator.hcle = crate::consensus::hash_chain_election::HcleRegistration::genesis(
                 address.0,
                 hcle.commitment(),
-                hcle.remaining(),
+                hcle.length(),
             )
             .ok();
             validator.active = true;

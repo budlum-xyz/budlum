@@ -436,6 +436,15 @@ impl ExecutionEnvironment for TvmWorker {
                 gas_used: 0,
             });
         }
+        // Nothing here can spend BUD: what the host moved to the target would
+        // stay there. A revert gives it back.
+        if call.value.0 > 0 {
+            return Ok(EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"VALUE_NOT_ACCEPTED".to_vec(),
+                gas_used: 0,
+            });
+        }
         let mut gas_used = 1_000u64;
         if gas_used > call.gas_limit || host.charge(gas_used).is_err() {
             return Ok(EeOutcome {

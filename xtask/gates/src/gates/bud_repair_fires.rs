@@ -1,7 +1,7 @@
 //! B.U.D. repair, handover, and reassignment gate (`bud-repair-fires`).
 //!
 //! Enforces statically that:
-//! 1. `src/bud/repair.rs` implements 20-block Instant Task Handover
+//! 1. `crates/bud-core/src/repair.rs` implements 20-block Instant Task Handover
 //!    (`REPAIR_HANDOVER_BLOCKS`), fresh-ESI repair generation
 //!    (`build_segment_repair`), checks of renewed and repaired symbols against
 //!    the chain's roots (`verify_renewal_symbol`, `verify_repaired_symbol`),
@@ -9,7 +9,7 @@
 //! 2. `src/bud/maintenance.rs` orders repairs by smallest remaining fault
 //!    margin (`prioritize_shrink_repairs`) and exports the four `budlum_bud_*`
 //!    Prometheus series.
-//! 3. `src/bud/placement.rs` draws the new holder of a renewal by rule
+//! 3. `crates/bud-core/src/placement.rs` draws the new holder of a renewal by rule
 //!    (`renewal_holder`).
 //! 4. `src/bud/registry.rs` turns a final loss into a renewal at once
 //!    (`mark_losses`, `renew_object`, `repairs_due`), lets a holder reclaim a
@@ -57,7 +57,10 @@ fn strip_line_comments(src: &str) -> String {
 /// Returns an error if any  lazy-repair, 20-block handover, 1% bad-repair
 /// slash, or reassignment invariant is missing.
 pub fn run(root: &Path) -> Result<String, String> {
-    let repair_src = strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/repair.rs")?));
+    let repair_src = strip_line_comments(strip_cfg_test(&read_rel(
+        root,
+        "crates/bud-core/src/repair.rs",
+    )?));
     for required in [
         "REPAIR_HANDOVER_BLOCKS: u64 = 20",
         "BAD_REPAIR_SLASH_BPS: u64 = 100",
@@ -69,7 +72,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !repair_src.contains(required) {
             return Err(format!(
-                "bud-repair-fires: src/bud/repair.rs missing `{required}`"
+                "bud-repair-fires: crates/bud-core/src/repair.rs missing `{required}`"
             ));
         }
     }
@@ -89,10 +92,13 @@ pub fn run(root: &Path) -> Result<String, String> {
         }
     }
 
-    let place_src = strip_line_comments(strip_cfg_test(&read_rel(root, "src/bud/placement.rs")?));
+    let place_src = strip_line_comments(strip_cfg_test(&read_rel(
+        root,
+        "crates/bud-core/src/placement.rs",
+    )?));
     if !place_src.contains("pub fn renewal_holder") {
         return Err(String::from(
-            "bud-repair-fires: src/bud/placement.rs missing `pub fn renewal_holder`",
+            "bud-repair-fires: crates/bud-core/src/placement.rs missing `pub fn renewal_holder`",
         ));
     }
 
@@ -117,7 +123,11 @@ pub fn run(root: &Path) -> Result<String, String> {
         ["Proven", "Symbols"].concat(),
         ["Validator", "Attestations"].concat(),
     ];
-    for rel in ["src/bud/repair.rs", "src/bud/registry.rs", "src/bud/tx.rs"] {
+    for rel in [
+        "crates/bud-core/src/repair.rs",
+        "src/bud/registry.rs",
+        "src/bud/tx.rs",
+    ] {
         let Ok(text) = read_rel(root, rel) else {
             continue;
         };
@@ -172,9 +182,12 @@ pub fn recommit_segment() {}
 pub fn decline() {}
 pub fn release_shares() {}
 ";
-        put("src/bud/repair.rs", clean_repair)?;
+        put("crates/bud-core/src/repair.rs", clean_repair)?;
         put("src/bud/maintenance.rs", clean_maint)?;
-        put("src/bud/placement.rs", "pub fn renewal_holder() {}\n")?;
+        put(
+            "crates/bud-core/src/placement.rs",
+            "pub fn renewal_holder() {}\n",
+        )?;
         put("src/bud/registry.rs", clean_reg)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 

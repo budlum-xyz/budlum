@@ -12,7 +12,7 @@ use bud_isa::{Instruction, Opcode};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
-pub const MLP_GUEST_VERSION: u32 = 2;
+pub(crate) const MLP_GUEST_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixedPointMlpSpec {
@@ -174,7 +174,7 @@ pub fn eval_fixed_point_mlp(spec: &FixedPointMlpSpec, input: &[i32]) -> Result<V
 }
 
 /// Domain-separated commitment over i32 limbs (LE).
-pub fn commit_i32_limbs(tag: &[u8], limbs: &[i32]) -> [u8; 32] {
+pub(crate) fn commit_i32_limbs(tag: &[u8], limbs: &[i32]) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(tag);
     h.update((limbs.len() as u64).to_le_bytes());
@@ -191,11 +191,8 @@ pub fn input_commitment(limbs: &[i32]) -> [u8; 32] {
 /// Encodes `i32` output limbs in canonical little-endian order so
 /// `AiInferenceResult::output_ref` and `canonical_output_commitment` match
 /// the proven STARK inference output commitment end-to-end.
-///
-/// exposed for: a requester building `output_ref` bytes outside this module;
-/// today only the blind-compute and B.U.D. door tests do.
 #[must_use]
-pub fn encode_output_limbs(limbs: &[i32]) -> Vec<u8> {
+pub(crate) fn encode_output_limbs(limbs: &[i32]) -> Vec<u8> {
     limbs.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
@@ -203,11 +200,8 @@ pub fn encode_output_limbs(limbs: &[i32]) -> Vec<u8> {
 /// The request and its execution proof must use the *same* admission hash:
 /// `AI_INPUT_COMMIT_V1` over these bytes, not the separate SHA3 limb commitment
 /// used by the private-execution guest.
-///
-/// exposed for: a requester building `input_ref` bytes outside this module;
-/// today only the blind-compute and B.U.D. door tests do.
 #[must_use]
-pub fn encode_input_limbs(limbs: &[i32]) -> Vec<u8> {
+pub(crate) fn encode_input_limbs(limbs: &[i32]) -> Vec<u8> {
     encode_output_limbs(limbs)
 }
 
@@ -245,98 +239,14 @@ pub fn weights_digest(spec: &FixedPointMlpSpec) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Commitment-only guest: binds `weights_digest` and `input_commitment` into
-/// the execution trace via Poseidon, then halts. It does **not** compute the
-/// forward pass - [`build_matmul_guest_program`] does that.
-///
-/// A digest limb is 64 bits and `imm` is 32, so each limb is loaded in two
-/// halves and recombined (`hi * 2^32 + lo`). The previous version masked each
-/// limb down to its low 31 bits, which left ~31 bits of the commitment bound
-/// instead of 64 and put a birthday collision within reach of roughly 2^15.5
-/// attempts.
-///
-/// # Errors
-///
-/// Returns an error if the operation fails.
-pub fn build_fixed_point_mlp_guest(
-    spec: &FixedPointMlpSpec,
-    input_commit: &[u8; 32],
-) -> Result<Vec<u64>, String> {
-    spec.validate()?;
-    let wdig = weights_digest(spec);
-    // Pack first 8 bytes of each digest as u64 LE field elements for Poseidon.
-    // Both digests are 32-byte arrays, so the first eight bytes always exist;
-    // read them as fixed-size arrays so there is no fallible conversion.
-    let mut w_head = [0u8; 8];
-    w_head.copy_from_slice(&wdig[0..8]);
-    let mut i_head = [0u8; 8];
-    i_head.copy_from_slice(&input_commit[0..8]);
-    let w_limb = u64::from_le_bytes(w_head);
-    let i_limb = u64::from_le_bytes(i_head);
-
-    let mut prog = Vec::with_capacity(16);
-    // r10 = 2^32, the shift used to rebuild a 64-bit limb from two halves.
-    prog.push(inst(Opcode::Load, 10, 0, 0, i32::MAX));
-    prog.push(inst(Opcode::Load, 11, 0, 0, 1));
-    prog.push(inst(Opcode::Add, 10, 10, 11, 0)); // 2^31
-    prog.push(inst(Opcode::Add, 10, 10, 10, 0)); // 2^32
-    emit_load_u64_limb(&mut prog, 1, w_limb);
-    emit_load_u64_limb(&mut prog, 2, i_limb);
-    prog.push(inst(Opcode::Poseidon, 3, 1, 2, 0));
-    prog.push(inst(Opcode::Log, 0, 3, 0, 0));
-    prog.push(inst(Opcode::Halt, 0, 0, 0, 0));
-    Ok(prog)
-}
-
-/// Emit `dst = value` for a full 64-bit `value`, using r10 = 2^32 and r11 as
-/// scratch. Both halves are loaded as non-negative 32-bit chunks so the
-/// two's-complement / field-encoding mismatch cannot appear.
-fn emit_load_u64_limb(prog: &mut Vec<u64>, dst: u8, value: u64) {
-    let hi = (value >> 32) as u32;
-    let lo = (value & 0xffff_ffff) as u32;
-    let split = |half: u32, prog: &mut Vec<u64>, reg: u8| {
-        // A u32 does not fit in i32 when its top bit is set, so load it as
-        // (half - 2^31) + 2^31 when needed.
-        if half <= i32::MAX as u32 {
-            prog.push(inst(Opcode::Load, reg, 0, 0, half as i32));
-        } else {
-            prog.push(inst(Opcode::Load, reg, 0, 0, (half - (1 << 31)) as i32));
-            prog.push(inst(Opcode::Load, 12, 0, 0, i32::MAX));
-            prog.push(inst(Opcode::Add, 12, 12, 11, 0));
-            prog.push(inst(Opcode::Add, reg, reg, 12, 0));
-        }
-    };
-    split(hi, prog, dst);
-    prog.push(inst(Opcode::Mul, dst, dst, 10, 0));
-    split(lo, prog, 13);
-    prog.push(inst(Opcode::Add, dst, dst, 13, 0));
-}
-
-pub fn program_hash_from_words(words: &[u64]) -> [u8; 32] {
-    let mut h = Sha3_256::new();
-    h.update(b"BDLM_AI_GUEST_PROGRAM_V1");
-    h.update(MLP_GUEST_VERSION.to_le_bytes());
-    h.update((words.len() as u64).to_le_bytes());
-    for w in words {
-        h.update(w.to_le_bytes());
-    }
-    h.finalize().into()
-}
-
 /// The program hash the STARK actually binds.
 ///
-/// [`program_hash_from_words`] is a *registry* identifier: SHA3-256 over a
-/// domain tag, the guest version and the words, so a model's registration can
-/// name its guest program without colliding with anything else in the tree.
-/// The proof system uses a different one - `ExecutionPublicInputs::program_hash`
-/// is an unlabelled Keccak-256 over the same words
-/// (`crate::execution::zkvm`), and that is the value the AIR is checked
-/// against.
-///
-/// Both are legitimate, and they are not interchangeable. `prove_mlp_inference`
-/// used to put the registry hash in `AiExecutionProof::program_hash` while the
-/// envelope carried the proof-system one, so `verify_execution_proof_stark`
-/// compared the two and failed every time:
+/// `ExecutionPublicInputs::program_hash` is an unlabelled Keccak-256 over the
+/// words (`crate::execution::zkvm`), and that is the value the AIR is checked
+/// against. The registration and the proof both use it: `prove_mlp_inference`
+/// used to put a tagged SHA3-256 of the same words in
+/// `AiExecutionProof::program_hash` while the envelope carried this one, so
+/// `verify_execution_proof_stark` compared the two and failed every time:
 ///
 /// ```text
 /// RESULT: Err("execution proof program_hash != public_inputs.program_hash")
@@ -356,7 +266,7 @@ pub fn stark_program_hash_from_words(words: &[u64]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-pub fn words_to_bytecode(words: &[u64]) -> Vec<u8> {
+pub(crate) fn words_to_bytecode(words: &[u64]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
@@ -428,8 +338,81 @@ pub fn prove_mlp_inference_with_context(
         gas_used: pi.gas_used,
         weights_digest: Some(weights_digest(spec)),
         public_inputs: Some(crate::ai::types::AiExecutionPublicInputs::from_execution_inputs(&pi)),
+        model_weights: Some(crate::ai::types::AiExecutionWeights {
+            weights: spec.weights.clone(),
+            biases: spec.biases.clone(),
+        }),
     };
     Ok((proof, host_output))
+}
+
+/// Commitment-only guest: binds `weights_digest` and `input_commitment` into
+/// the execution trace via Poseidon, then halts. It does **not** compute the
+/// forward pass - [`build_matmul_guest_program`] does that.
+///
+/// A digest limb is 64 bits and `imm` is 32, so each limb is loaded in two
+/// halves and recombined (`hi * 2^32 + lo`). The previous version masked each
+/// limb down to its low 31 bits, which left ~31 bits of the commitment bound
+/// instead of 64 and put a birthday collision within reach of roughly 2^15.5
+/// attempts.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+#[cfg(test)]
+pub(crate) fn build_fixed_point_mlp_guest(
+    spec: &FixedPointMlpSpec,
+    input_commit: &[u8; 32],
+) -> Result<Vec<u64>, String> {
+    spec.validate()?;
+    let wdig = weights_digest(spec);
+    // Pack first 8 bytes of each digest as u64 LE field elements for Poseidon.
+    // Both digests are 32-byte arrays, so the first eight bytes always exist;
+    // read them as fixed-size arrays so there is no fallible conversion.
+    let mut w_head = [0u8; 8];
+    w_head.copy_from_slice(&wdig[0..8]);
+    let mut i_head = [0u8; 8];
+    i_head.copy_from_slice(&input_commit[0..8]);
+    let w_limb = u64::from_le_bytes(w_head);
+    let i_limb = u64::from_le_bytes(i_head);
+
+    let mut prog = Vec::with_capacity(16);
+    // r10 = 2^32, the shift used to rebuild a 64-bit limb from two halves.
+    prog.push(inst(Opcode::Load, 10, 0, 0, i32::MAX));
+    prog.push(inst(Opcode::Load, 11, 0, 0, 1));
+    prog.push(inst(Opcode::Add, 10, 10, 11, 0)); // 2^31
+    prog.push(inst(Opcode::Add, 10, 10, 10, 0)); // 2^32
+    emit_load_u64_limb(&mut prog, 1, w_limb);
+    emit_load_u64_limb(&mut prog, 2, i_limb);
+    prog.push(inst(Opcode::Poseidon, 3, 1, 2, 0));
+    prog.push(inst(Opcode::Log, 0, 3, 0, 0));
+    prog.push(inst(Opcode::Halt, 0, 0, 0, 0));
+    Ok(prog)
+}
+
+/// Emit `dst = value` for a full 64-bit `value`, using r10 = 2^32 and r11 as
+/// scratch. Both halves are loaded as non-negative 32-bit chunks so the
+/// two's-complement / field-encoding mismatch cannot appear.
+#[cfg(test)]
+fn emit_load_u64_limb(prog: &mut Vec<u64>, dst: u8, value: u64) {
+    let hi = (value >> 32) as u32;
+    let lo = (value & 0xffff_ffff) as u32;
+    let split = |half: u32, prog: &mut Vec<u64>, reg: u8| {
+        // A u32 does not fit in i32 when its top bit is set, so load it as
+        // (half - 2^31) + 2^31 when needed.
+        if half <= i32::MAX as u32 {
+            prog.push(inst(Opcode::Load, reg, 0, 0, half as i32));
+        } else {
+            prog.push(inst(Opcode::Load, reg, 0, 0, (half - (1 << 31)) as i32));
+            prog.push(inst(Opcode::Load, 12, 0, 0, i32::MAX));
+            prog.push(inst(Opcode::Add, 12, 12, 11, 0));
+            prog.push(inst(Opcode::Add, reg, reg, 12, 0));
+        }
+    };
+    split(hi, prog, dst);
+    prog.push(inst(Opcode::Mul, dst, dst, 10, 0));
+    split(lo, prog, 13);
+    prog.push(inst(Opcode::Add, dst, dst, 13, 0));
 }
 
 /// End-to-end: eval MLP, build guest, STARK-prove, package `AiExecutionProof`.
@@ -437,7 +420,8 @@ pub fn prove_mlp_inference_with_context(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub fn prove_mlp_inference(
+#[cfg(test)]
+pub(crate) fn prove_mlp_inference(
     spec: &FixedPointMlpSpec,
     model_id: crate::ai::types::AiModelId,
     input: &[i32],
@@ -492,6 +476,10 @@ pub fn prove_mlp_inference(
         // *commitment*, not the input) cannot rebuild `initial_state_root` or
         // the gas counters, and so cannot check the proof at all.
         public_inputs: Some(crate::ai::types::AiExecutionPublicInputs::from_execution_inputs(&pi)),
+        model_weights: Some(crate::ai::types::AiExecutionWeights {
+            weights: spec.weights.clone(),
+            biases: spec.biases.clone(),
+        }),
     };
     Ok((proof, host_output))
 }
@@ -535,16 +523,6 @@ mod tests {
     }
 
     #[test]
-    fn guest_hash_stable() {
-        let spec = tiny_mlp();
-        let ic = input_commitment(&[1, 2]);
-        let w = build_fixed_point_mlp_guest(&spec, &ic).unwrap();
-        let h1 = program_hash_from_words(&w);
-        assert_eq!(h1, program_hash_from_words(&w));
-        assert_ne!(h1, [0u8; 32]);
-    }
-
-    #[test]
     fn rejects_oversized() {
         let bad = FixedPointMlpSpec {
             dims: vec![200, 1],
@@ -566,19 +544,19 @@ mod tests {
         let cases: &[(&[u16], &str)] = &[
             (
                 &[2, 3, 2],
-                "4c4e86b4d34230df02acb991eb3111e459fb8bf06dd2b65b78c143b7f8b7e8c7",
+                "f007608b0b149cb2706caeecd263558684495e359dbc70028f5b20a815bd8dd8",
             ),
             (
                 &[3, 4, 2],
-                "0d3fac206034bd666834220cb4a6b29e9aeda4c9124a02914cce74ad8d29f541",
+                "58795991c6fe2ffc9abdec868327429c745cae5e7584f2e3b5995d94f485f9c3",
             ),
             (
                 &[1, 1],
-                "2216a1ff61cda10e45cf6a98b124895913dd04d37eb67eeb5e475774e8e04799",
+                "b75ee1e126d30c6a93a82bc887124031ced3eff42187cbf0cf34008155434ae1",
             ),
             (
                 &[4, 4, 4, 4, 2],
-                "de98ca525e706cb13eaa267cc815d608d5366de43b462085e4615c74d6a555ad",
+                "40ffb82dac603f6358af1bcb882615478a5aaf1f30d8cba01effcf5fe380e218",
             ),
         ];
         for (dims, pin) in cases {
@@ -612,25 +590,25 @@ mod tests {
 // Model complexity and proof size.
 
 /// Base gas cost for structural verification (commitment checks, model binding).
-pub const GAS_BASE_STRUCTURAL: u64 = 500;
+pub(crate) const GAS_BASE_STRUCTURAL: u64 = 500;
 
 /// Per-parameter gas cost (weights + biases) for MLP execution verification.
-pub const GAS_PER_PARAM: u64 = 2;
+pub(crate) const GAS_PER_PARAM: u64 = 2;
 
 /// Per-layer gas cost for MLP forward pass commitment chain.
-pub const GAS_PER_LAYER: u64 = 50;
+pub(crate) const GAS_PER_LAYER: u64 = 50;
 
 /// Base gas cost for STARK proof verification (deserialize + FRI check).
-pub const GAS_BASE_STARK: u64 = 10_000;
+pub(crate) const GAS_BASE_STARK: u64 = 10_000;
 
 /// Per-KiB gas cost for `proof_bytes` (STARK proof size).
-pub const GAS_PER_KIB_PROOF: u64 = 100;
+pub(crate) const GAS_PER_KIB_PROOF: u64 = 100;
 
 /// Maximum allowed `proof_bytes` size (256 KiB).
 pub const MAX_PROOF_BYTES: usize = 256 * 1024;
 
 /// Estimated gas for structural verification of an AI execution proof.
-pub fn estimate_structural_gas(spec: &FixedPointMlpSpec) -> u64 {
+pub(crate) fn estimate_structural_gas(spec: &FixedPointMlpSpec) -> u64 {
     let total_params = spec.weights.len().saturating_add(spec.biases.len()) as u64;
     let n_layers = spec.dims.len().saturating_sub(1) as u64;
     GAS_BASE_STRUCTURAL
@@ -640,7 +618,7 @@ pub fn estimate_structural_gas(spec: &FixedPointMlpSpec) -> u64 {
 
 /// Estimated gas for full verification (structural + STARK).
 /// `proof_bytes_len` is the size of the serialized `ProofEnvelope`.
-pub fn estimate_full_gas(spec: &FixedPointMlpSpec, proof_bytes_len: usize) -> u64 {
+pub(crate) fn estimate_full_gas(spec: &FixedPointMlpSpec, proof_bytes_len: usize) -> u64 {
     let structural = estimate_structural_gas(spec);
     let proof_kib = (proof_bytes_len as u64).saturating_add(1023) / 1024;
     let stark = GAS_BASE_STARK.saturating_add(GAS_PER_KIB_PROOF.saturating_mul(proof_kib));
@@ -843,7 +821,7 @@ mod gas_tests {
 
 /// Maximum supported total operations for in-guest matmul.
 /// Beyond this, the guest program would exceed practical trace size limits.
-pub const MAX_GUEST_OPS: usize = 50_000;
+pub(crate) const MAX_GUEST_OPS: usize = 50_000;
 
 /// Bytes per VM memory word. `Load`/`Store` address memory in bytes and read
 /// or write eight bytes at a time, so word `i` lives at byte `i * WORD_BYTES`.
@@ -862,7 +840,7 @@ const _: () = assert!(
 pub const GOLDILOCKS_P: u64 = 18_446_744_069_414_584_321;
 
 /// Values above this encode negative integers in the signed field embedding.
-pub const FIELD_HALF: u64 = (GOLDILOCKS_P - 1) / 2;
+pub(crate) const FIELD_HALF: u64 = (GOLDILOCKS_P - 1) / 2;
 
 /// Encode an i32 as a Goldilocks field element (`v >= 0 ? v : P + v`).
 ///
@@ -898,7 +876,8 @@ pub fn field_to_i32(f: u64) -> Result<i32, String> {
     }
 }
 
-/// Word offsets of every region the guest touches.
+/// Word offsets of every region the guest touches. This type is exposed for the
+/// callers of `setup_guest_memory`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuestMemoryLayout {
     pub input_base: usize,
@@ -918,7 +897,7 @@ impl GuestMemoryLayout {
     /// # Errors
     ///
     /// Returns an error if `spec` validation fails.
-    pub fn for_spec(spec: &FixedPointMlpSpec) -> Result<Self, String> {
+    pub(crate) fn for_spec(spec: &FixedPointMlpSpec) -> Result<Self, String> {
         spec.validate()?;
         let input_base = 0usize;
         let weight_base = input_base + spec.input_dim();
@@ -1014,7 +993,7 @@ pub fn setup_guest_memory(
 /// # Errors
 ///
 /// Returns an error if `memory` is too short or any output word is not a valid `i32`.
-pub fn read_guest_output(
+pub(crate) fn read_guest_output(
     memory: &[u8],
     layout: &GuestMemoryLayout,
     output_dim: usize,
@@ -1042,7 +1021,6 @@ const R_W: u8 = 5; // weight
 const R_X: u8 = 6; // activation
 const R_T: u8 = 7; // product / temporary
 const R_SEL: u8 = 8; // ReLU selector bit
-const R_HASH: u8 = 9; // rolling Poseidon commitment over outputs
 
 /// Emit the instruction sequence that materialises `FIELD_HALF` in `R_HALF`.
 ///
@@ -1068,11 +1046,10 @@ fn emit_load_half(prog: &mut Vec<u64>) {
 /// # Errors
 ///
 /// Returns an error if `spec` validation fails.
-pub fn estimate_guest_instruction_count(spec: &FixedPointMlpSpec) -> Result<usize, String> {
+pub(crate) fn estimate_guest_instruction_count(spec: &FixedPointMlpSpec) -> Result<usize, String> {
     spec.validate()?;
-    // Prologue: Load 0, Sub->zero, Load 1, 7 rows for FIELD_HALF, 1 row to
-    // zero the rolling commitment.
-    let mut ops = 3usize + 7 + 1;
+    // Prologue: Load 0, Sub->zero, Load 1, 7 rows for FIELD_HALF.
+    let mut ops = 3usize + 7;
     let n_layers = spec.dims.len() - 1;
     for (layer_idx, w) in spec.dims.windows(2).enumerate() {
         let in_d = w[0] as usize;
@@ -1090,8 +1067,8 @@ pub fn estimate_guest_instruction_count(spec: &FixedPointMlpSpec) -> Result<usiz
             // Store into the next layer's scratch.
             ops = ops.checked_add(1).ok_or("ops overflow")?;
             if !is_hidden {
-                // Final layer also stores into the output region and folds the
-                // value into the rolling commitment.
+                // Final layer also stores into the output region and logs the
+                // value.
                 ops = ops.checked_add(2).ok_or("ops overflow")?;
             }
         }
@@ -1102,8 +1079,8 @@ pub fn estimate_guest_instruction_count(spec: &FixedPointMlpSpec) -> Result<usiz
                 .ok_or("ops overflow")?;
         }
     }
-    // Log + Halt.
-    ops = ops.checked_add(2).ok_or("ops overflow")?;
+    // Halt.
+    ops = ops.checked_add(1).ok_or("ops overflow")?;
     if ops > MAX_GUEST_OPS {
         return Err(format!(
             "guest program too large: {ops} ops > MAX_GUEST_OPS {MAX_GUEST_OPS}"
@@ -1133,8 +1110,6 @@ pub fn build_matmul_guest_program(spec: &FixedPointMlpSpec) -> Result<Vec<u64>, 
     prog.push(inst(Opcode::Sub, R_ZERO, R_ZERO, R_ZERO, 0));
     prog.push(inst(Opcode::Load, R_ONE, 0, 0, 1));
     emit_load_half(&mut prog);
-    // The rolling commitment starts at zero.
-    prog.push(inst(Opcode::Add, R_HASH, R_ZERO, R_ZERO, 0));
 
     let mut w_off = 0usize;
     let mut b_off = 0usize;
@@ -1173,9 +1148,10 @@ pub fn build_matmul_guest_program(spec: &FixedPointMlpSpec) -> Result<Vec<u64>, 
             if !is_hidden {
                 let out_addr = layout.byte_addr(layout.output_base + o)?;
                 prog.push(inst(Opcode::Store, 0, R_ZERO, R_ACC, out_addr));
-                // Fold the output into the rolling Poseidon commitment so the
-                // logged value depends on every output, not on a pointer.
-                prog.push(inst(Opcode::Poseidon, R_HASH, R_HASH, R_ACC, 0));
+                // Log the output. The event digest of the proof is the
+                // 256-bit event chain over every output in order, so it
+                // depends on each of them at the width of the chain.
+                prog.push(inst(Opcode::Log, 0, R_ACC, 0, 0));
             }
         }
 
@@ -1193,7 +1169,6 @@ pub fn build_matmul_guest_program(spec: &FixedPointMlpSpec) -> Result<Vec<u64>, 
         b_off += out_d;
     }
 
-    prog.push(inst(Opcode::Log, 0, R_HASH, 0, 0));
     prog.push(inst(Opcode::Halt, 0, 0, 0, 0));
 
     let emitted = prog.len();

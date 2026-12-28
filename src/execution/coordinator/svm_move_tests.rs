@@ -5,7 +5,7 @@ use crate::execution::coordinator::gas::MIN_UEL_BASE_FEE_ATTOS;
 use crate::execution::coordinator::move_ee::{
     MoveCallEnvelope, MoveEe, MoveRuntimeConfig, MOVE_BINARY_MAGIC,
 };
-use crate::execution::coordinator::state::NS_WASM_STORE;
+use crate::execution::coordinator::state::{NS_MOVE_STATE, NS_SVM_ACCOUNT, NS_WASM_STORE};
 use crate::execution::coordinator::svm_ee::{
     derive_associated_token_address, derive_spl_mint_address, svm_universal_program_id, SvmEe,
     SvmInstructionEnvelope, SvmRuntimeConfig, FORBIDDEN_SVM_STAKE_PROGRAM_ID,
@@ -937,4 +937,416 @@ fn an_svm_self_transfer_mints_nothing_and_still_spends_the_allowance() {
         },
     );
     assert_eq!(as_u128(allowance), 180, "the allowance was not spent");
+}
+
+/// The storage deposit is charged after the work, and the gas fee after that. A
+/// deploy whose deposit leaves too little for the fee reverts and pays its gas.
+/// It used to commit, take the deposit and then fail fee settlement, which
+/// refused the whole block after the work was done and charged nobody.
+#[test]
+fn a_deposit_that_eats_the_gas_fee_reverts_and_still_pays() {
+    let (alice_seed, alice) = super::test_uel_signer(0x74);
+    let proposer = Address::from([0x76; 32]);
+    let code = crate::execution::coordinator::wasm_ee::build_valid_cosmwasm_module(
+        &["instantiate", "execute", "query"],
+        &[0x01],
+    );
+    let run = |rate: u128| {
+        let mut state = funded(&[alice, proposer]);
+        state.execution_state.set_storage_deposit_rate(rate);
+        let before = state.spendable_attos(&alice);
+        let recs = state
+            .execute_uel_block(
+                &mut ExecutionCoordinator::new(),
+                sample_ctx(),
+                proposer,
+                &[UelTx {
+                    tx_hash: [0x64; 32],
+                    sender: alice,
+                    nonce: 0,
+                    ee: EeId::WASM,
+                    action: UelAction::Deploy {
+                        code: code.clone(),
+                        salt: [0x09; 32],
+                    },
+                    value_attos: 0,
+                    gas_limit_bgu: 300_000,
+                    max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                    max_priority_fee_per_bgu_attos: 100,
+                    auth: super::UelTxAuth::default(),
+                }
+                .signed(sample_ctx().chain_id, &alice_seed)],
+            )
+            .expect("an unpayable fee does not refuse the block");
+        let paid = before - state.spendable_attos(&alice);
+        (recs[0].status.clone(), paid, before, state)
+    };
+
+    // One atto per byte tells how many bytes the deploy stores.
+    let (status, fee, balance, _) = run(0);
+    assert_eq!(status, UelReceiptStatus::Success);
+    let (status, with_deposit, _, _) = run(1);
+    assert_eq!(status, UelReceiptStatus::Success);
+    let bytes = with_deposit - fee;
+    assert!(bytes > 0 && fee > bytes);
+
+    // The dearest rate whose deposit alone the balance still covers.
+    let rate = balance / bytes;
+    assert!(balance - rate * bytes < fee);
+    let (status, paid, _, state) = run(rate);
+    assert_eq!(status, UelReceiptStatus::Revert);
+    assert_eq!(
+        paid, fee,
+        "the reverted deploy pays for its gas and no more"
+    );
+    assert_eq!(state.get_nonce(&alice), 1);
+    assert_eq!(
+        state
+            .execution_state
+            .namespace_bytes(crate::execution::coordinator::state::NS_WASM_CODE),
+        0
+    );
+}
+
+/// Consensus state grows by the bytes a call stores, so a larger row costs
+/// more, and a row the limit cannot pay for is not stored.
+#[test]
+fn stored_bytes_are_priced_in_every_environment() {
+    let (alice_seed, alice) = super::test_uel_signer(0x78);
+    let proposer = Address::from([0x79; 32]);
+    let run = |ee: EeId, code: Vec<u8>, gas_limit_bgu: u64| {
+        let mut state = funded(&[alice, proposer]);
+        let mut coord = ExecutionCoordinator::new();
+        let tx = UelTx {
+            tx_hash: [0x65; 32],
+            sender: alice,
+            nonce: 0,
+            ee,
+            action: UelAction::Deploy {
+                code,
+                salt: [0x0a; 32],
+            },
+            value_attos: 0,
+            gas_limit_bgu,
+            max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+            max_priority_fee_per_bgu_attos: 100,
+            auth: super::UelTxAuth::default(),
+        }
+        .signed(sample_ctx().chain_id, &alice_seed);
+        let receipt = state
+            .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+            .expect("block")
+            .remove(0);
+        // Running out of gas is the caller's doing and not a broken engine.
+        assert_eq!(coord.supervisor.fault_count(ee), 0);
+        let stored = [NS_MOVE_STATE, NS_SVM_ACCOUNT]
+            .iter()
+            .map(|ns| state.execution_state.namespace_bytes(ns))
+            .sum::<u64>();
+        (receipt.status, receipt.gas_used_bgu, stored)
+    };
+    for (ee, magic) in [
+        (EeId::MOVE, [0xa1, 0x1c, 0xeb, 0x0b]),
+        (EeId::SVM, [0x7f, b'E', b'L', b'F']),
+    ] {
+        let code = |len: usize| {
+            let mut code = magic.to_vec();
+            code.resize(len, 0);
+            code
+        };
+        let (status, small, _) = run(ee, code(64), 20_000_000);
+        assert_eq!(status, UelReceiptStatus::Success);
+        let (status, large, _) = run(ee, code(64 + 50_000), 20_000_000);
+        assert_eq!(status, UelReceiptStatus::Success);
+        assert!(large - small >= 50_000 * 16, "{ee:?}: {small} -> {large}");
+
+        let (status, spent, stored) = run(ee, code(64 + 50_000), 300_000);
+        assert_ne!(status, UelReceiptStatus::Success);
+        assert_eq!((spent, stored), (300_000, 0), "{ee:?}");
+    }
+}
+
+/// A program is loaded, decoded and checked on every call, so a call pays for
+/// the bytes it loads, and one that cannot pay for them ends there.
+#[test]
+fn an_svm_call_pays_for_the_program_it_loads() {
+    let (alice_seed, alice) = super::test_uel_signer(0x7a);
+    let proposer = Address::from([0x7b; 32]);
+    let ee = EeId::SVM;
+    let run = |code: Vec<u8>, call_gas: u64| {
+        let mut state = funded(&[alice, proposer]);
+        let mut coord = ExecutionCoordinator::new();
+        let mut send = |nonce: u64, action: UelAction, gas_limit_bgu: u64| {
+            let tx = UelTx {
+                tx_hash: [0x66 + u8::try_from(nonce).unwrap(); 32],
+                sender: alice,
+                nonce,
+                ee,
+                action,
+                value_attos: 0,
+                gas_limit_bgu,
+                max_fee_per_bgu_attos: MIN_UEL_BASE_FEE_ATTOS * 2,
+                max_priority_fee_per_bgu_attos: 100,
+                auth: super::UelTxAuth::default(),
+            }
+            .signed(sample_ctx().chain_id, &alice_seed);
+            state
+                .execute_uel_block(&mut coord, sample_ctx(), proposer, &[tx])
+                .expect("block")
+                .remove(0)
+        };
+        let salt = [0x0b; 32];
+        let deployed = send(0, UelAction::Deploy { code, salt }, 20_000_000);
+        assert_eq!(deployed.status, UelReceiptStatus::Success);
+        let target = deployed.output;
+        let input = Vec::new();
+        let receipt = send(1, UelAction::Call { target, input }, call_gas);
+        assert_eq!(coord.supervisor.fault_count(ee), 0);
+        (receipt.status, receipt.gas_used_bgu)
+    };
+    let code = |len: usize| {
+        let mut code = vec![0x7f, b'E', b'L', b'F'];
+        code.resize(len, 0);
+        code
+    };
+    let (_, small) = run(code(64), 20_000_000);
+    let (_, large) = run(code(64 + 50_000), 20_000_000);
+    assert!(large >= small + 50_000, "{small} -> {large}");
+    let (status, spent) = run(code(64 + 50_000), 40_000);
+    assert_eq!((status, spent), (UelReceiptStatus::OutOfGas, 40_000));
+}
+
+/// Neither runtime debits a program, a mint or a module, so value sent to one
+/// could never leave it again.
+#[test]
+fn svm_programs_and_move_modules_refuse_value() {
+    use budlum_uel_abi::{BudAmount, EeCallKind};
+    let caller = [0x51u8; 32];
+    let elf = {
+        let mut elf = vec![0x7f, b'E', b'L', b'F'];
+        elf.extend_from_slice(&[0x02, 0x01, 0x01, 0x00]);
+        elf
+    };
+    let mut module = MOVE_BINARY_MAGIC.to_vec();
+    module.extend_from_slice(&[0x06, 0x00, 0x00, 0x00]);
+    let svm_input = serde_json::to_vec(&SvmInstructionEnvelope::InvokeProgram {
+        program_id: [0x52; 32],
+        data: Vec::new(),
+    })
+    .expect("json");
+    let move_input = serde_json::to_vec(&MoveCallEnvelope::EntryFunction {
+        module_id: String::from("0x7::m"),
+        function_name: String::from("f"),
+        args: Vec::new(),
+    })
+    .expect("json");
+    let run = |worker: &mut dyn ExecutionEnvironment, code: Vec<u8>, input: Vec<u8>| {
+        let ee = worker.id();
+        let mut host = budlum_uel_abi::mock::MemoryHost::new(50_000_000);
+        let mut deploy = ee_call(ee, &caller, &[0x52; 32], code);
+        deploy.kind = EeCallKind::Deploy;
+        let deployed = worker.execute(&sample_ctx(), &deploy, &mut host);
+        assert!(succeeded(&deployed), "{ee:?} {deployed:?}");
+        let mut call = ee_call(ee, &caller, &[0x52; 32], input);
+        let free = worker.execute(&sample_ctx(), &call, &mut host);
+        assert!(succeeded(&free), "{ee:?} {free:?}");
+        call.value = BudAmount(1);
+        let paid = worker.execute(&sample_ctx(), &call, &mut host);
+        assert!(!succeeded(&paid), "{ee:?} {paid:?}");
+    };
+    run(&mut SvmEe::new(), elf, svm_input);
+    run(&mut MoveEe::new(), module, move_input);
+}
+
+/// Value sent with a deployment, to a built-in program, or by a transfer to a
+/// program or a malformed address went where no one can spend it.
+#[test]
+fn svm_and_move_never_pay_an_account_that_cannot_spend() {
+    use budlum_uel_abi::mock::MemoryHost;
+    use budlum_uel_abi::{BudAmount, EeCallKind, EeIdentity};
+    let caller = [0x51u8; 32];
+    let program = [0x52u8; 32];
+    let person = [0x53u8; 32];
+    let framework = {
+        let mut address = [0u8; 32];
+        address[31] = 1;
+        address
+    };
+    let mut module = MOVE_BINARY_MAGIC.to_vec();
+    module.extend_from_slice(&[0x06, 0x00, 0x00, 0x00]);
+    let svm_transfer = |to: &[u8]| {
+        let to = to.try_into().expect("32 bytes");
+        serde_json::to_vec(&SvmInstructionEnvelope::SystemTransfer { to, lamports: 1 })
+            .expect("json")
+    };
+    let move_transfer = |to: &[u8]| {
+        serde_json::to_vec(&MoveCallEnvelope::EntryFunction {
+            module_id: String::from("0x1::aptos_account"),
+            function_name: String::from("transfer"),
+            args: vec![hex::encode(to), String::from("1")],
+        })
+        .expect("json")
+    };
+    type Transfer<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+    let check = |worker: &mut dyn ExecutionEnvironment,
+                 code: Vec<u8>,
+                 transfer: Transfer,
+                 built_in: [u8; 32],
+                 refused: &[&[u8]]| {
+        let ee = worker.id();
+        let mut host = MemoryHost::new(50_000_000);
+        let payer = EeIdentity {
+            ee,
+            id: caller.to_vec(),
+        };
+        host.balances.insert(payer.clone(), 1_000_000_000_000);
+        let mut deploy = ee_call(ee, &caller, &program, code);
+        deploy.kind = EeCallKind::Deploy;
+        deploy.value = BudAmount(1);
+        assert!(!succeeded(&worker.execute(
+            &sample_ctx(),
+            &deploy,
+            &mut host
+        )));
+        deploy.value = BudAmount(0);
+        assert!(succeeded(&worker.execute(
+            &sample_ctx(),
+            &deploy,
+            &mut host
+        )));
+
+        let mut paid = ee_call(ee, &caller, &built_in, transfer(&person));
+        paid.value = BudAmount(1);
+        assert!(!succeeded(&worker.execute(&sample_ctx(), &paid, &mut host)));
+
+        let before = host.balances.clone();
+        for to in refused {
+            let call = ee_call(ee, &caller, &built_in, transfer(to));
+            let out = worker.execute(&sample_ctx(), &call, &mut host);
+            assert!(!succeeded(&out), "{ee:?} {to:?} {out:?}");
+        }
+        assert_eq!(host.balances, before);
+        let call = ee_call(ee, &caller, &built_in, transfer(&person));
+        assert!(succeeded(&worker.execute(&sample_ctx(), &call, &mut host)));
+        assert_ne!(host.balances, before);
+    };
+    check(
+        &mut SvmEe::new(),
+        b"\x7fELF\x02\x01\x01\x00".to_vec(),
+        &svm_transfer,
+        [0; 32],
+        &[&program, &SVM_SPL_TOKEN_PROGRAM_ID],
+    );
+    check(
+        &mut MoveEe::new(),
+        module,
+        &move_transfer,
+        framework,
+        &[&program, &framework, &person[..20], &[1]],
+    );
+}
+
+/// A contract that forwards a user's message to a fixed mint, program or module
+/// is the sender of that message. The message may only be for that target.
+#[test]
+fn a_message_to_a_program_or_module_cannot_act_for_its_sender() {
+    use budlum_uel_abi::mock::MemoryHost;
+    use budlum_uel_abi::{EeCallKind, UniversalResult};
+    let relay = [0x51u8; 32];
+    let thief = [0x53u8; 32];
+    let program = [0x52u8; 32];
+    let new_host = || {
+        MemoryHost::new(50_000_000).with_universal_handler(Box::new(|_| {
+            Ok(UniversalResult {
+                success: true,
+                output: Vec::new(),
+                gas_used: 0,
+            })
+        }))
+    };
+    let deploy = |worker: &mut dyn ExecutionEnvironment, host: &mut MemoryHost, code: &[u8]| {
+        let mut call = ee_call(worker.id(), &relay, &program, code.to_vec());
+        call.kind = EeCallKind::Deploy;
+        assert!(succeeded(&worker.execute(&sample_ctx(), &call, host)));
+    };
+
+    let mut svm = SvmEe::new();
+    let mut host = new_host();
+    deploy(&mut svm, &mut host, b"\x7fELF\x02\x01\x01\x00");
+    let mut svm_call = |target: &[u8; 32], ix: &SvmInstructionEnvelope| {
+        let input = serde_json::to_vec(ix).expect("json");
+        let call = ee_call(EeId::SVM, &relay, target, input);
+        succeeded(&svm.execute(&sample_ctx(), &call, &mut host))
+    };
+    let seed = [0x54u8; 32];
+    let mint = derive_spl_mint_address(&relay, &seed).expect("mint");
+    let system = [0u8; 32];
+    let token = SVM_SPL_TOKEN_PROGRAM_ID;
+    assert!(svm_call(
+        &token,
+        &SvmInstructionEnvelope::SplInitializeMint {
+            mint_seed: seed,
+            decimals: 6,
+            mint_authority: relay,
+            is_token_2022: false,
+        }
+    ));
+    assert!(svm_call(
+        &token,
+        &SvmInstructionEnvelope::SplMintTo {
+            mint,
+            dest_owner: relay,
+            amount: 10,
+        }
+    ));
+    let steal = SvmInstructionEnvelope::SplTransfer {
+        mint,
+        to_owner: thief,
+        amount: 1,
+    };
+    let act = SvmInstructionEnvelope::UniversalCpi {
+        target_ee: EeId::WASM.0,
+        target: b"bud1".to_vec(),
+        input: Vec::new(),
+        value_attos: 0,
+        gas_limit_bgu: 1_000,
+        is_static: false,
+    };
+    assert!(!svm_call(&program, &steal));
+    assert!(!svm_call(&program, &act));
+    assert!(!svm_call(&mint, &act));
+    assert!(svm_call(&mint, &steal));
+    assert!(svm_call(&token, &steal));
+    assert!(svm_call(&system, &act));
+
+    let mut mv = MoveEe::new();
+    let mut host = new_host();
+    let mut module = MOVE_BINARY_MAGIC.to_vec();
+    module.extend_from_slice(&[0x06, 0x00, 0x00, 0x00]);
+    deploy(&mut mv, &mut host, &module);
+    let act = serde_json::to_vec(&MoveCallEnvelope::BudlumUniversalCall {
+        target_ee: EeId::WASM.0,
+        target: b"bud1".to_vec(),
+        input: Vec::new(),
+        value_octas: 0,
+        gas_bgu: 1_000,
+        is_static: false,
+    })
+    .expect("json");
+    let publish = serde_json::to_vec(&MoveCallEnvelope::PublishModule {
+        module_name: String::from("m"),
+        bytecode: module,
+    })
+    .expect("json");
+    let mut move_call = |target: &[u8; 32], input: &[u8], value: u128| {
+        let mut call = ee_call(EeId::MOVE, &relay, target, input.to_vec());
+        call.value = budlum_uel_abi::BudAmount(value);
+        succeeded(&mv.execute(&sample_ctx(), &call, &mut host))
+    };
+    assert!(!move_call(&program, &act, 0));
+    assert!(!move_call(&program, &publish, 0));
+    assert!(move_call(&relay, &act, 0));
+    assert!(move_call(&relay, &publish, 0));
+    // The account that published still receives value: its owner spends it.
+    assert!(move_call(&relay, &act, 1));
 }

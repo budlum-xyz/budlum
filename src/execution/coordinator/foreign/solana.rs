@@ -413,6 +413,12 @@ pub fn decode_solana_base58<const N: usize>(text: &str) -> Result<[u8; N], &'sta
         }
     }
 
+    // A short value is a value with characters missing, not a small number:
+    // filled up with zeroes it would name a key nobody meant.
+    if zeros.saturating_add(digits.len()) != N {
+        return Err("base58 value is shorter than the requested byte width");
+    }
+
     let mut out = [0u8; N];
     let start = N - digits.len();
     for (offset, digit) in digits.iter().rev().enumerate() {
@@ -582,6 +588,12 @@ mod encoding_tests {
 
         assert!(decode_solana_base58::<32>(&"1".repeat(33)).is_err());
         assert!(decode_solana_base58::<32>("0").is_err());
+
+        let whole = encode_solana_base58(&[0xab; 32]);
+        for kept in 1..whole.len() - 1 {
+            assert!(decode_solana_base58::<32>(&whole[..kept]).is_err());
+        }
+        assert!(decode_solana_base58::<32>("1").is_err());
     }
 
     #[test]

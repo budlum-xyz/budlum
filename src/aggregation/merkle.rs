@@ -22,7 +22,7 @@ const LEAF: [u8; 1] = [LEAF_PREFIX];
 const NODE: [u8; 1] = [NODE_PREFIX];
 
 /// Upper bound on sibling digests in a [`ClaimMerkleProof`] (`2^32` leaves).
-pub const MAX_CLAIM_PROOF_DEPTH: usize = 32;
+const MAX_CLAIM_PROOF_DEPTH: usize = 32;
 
 /// Why a root could not be computed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -162,13 +162,13 @@ fn is_sha_pinned(reference: &str) -> bool {
             .is_some_and(|sha| sha.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// A write permission on the line. `security-events` is not one of them: the
+/// scanners need it to file what they found, and it changes nothing else.
 fn is_write_permission(line: &str) -> bool {
     let line = line.trim_start();
-    if line
-        .strip_prefix("permissions:")
-        .is_some_and(|rest| rest.trim() == "write-all")
-    {
-        return true;
+    // `write-all`, or a map on one line: `{ contents: read, packages: write }`.
+    if let Some(rest) = line.strip_prefix("permissions:") {
+        return names_word(rest, "write") || names_word(rest, "write-all");
     }
     for key in [
         "contents",
@@ -181,9 +181,13 @@ fn is_write_permission(line: &str) -> bool {
         "statuses",
         "deployments",
         "pages",
+        "attestations",
+        "discussions",
+        "models",
+        "repository-projects",
     ] {
         if let Some(rest) = line.strip_prefix(key).and_then(|r| r.strip_prefix(':')) {
-            let value = rest.trim();
+            let value = rest.trim().trim_matches(['"', '\'']);
             return value == "write" || value == "write-all";
         }
     }
@@ -310,7 +314,9 @@ pub fn workflow_text_audit(rel: &str, text: &str, errors: &mut Vec<String>) {
 
     let has_pull_request = uncommented.iter().any(|line| {
         let t = line.trim();
-        t == "pull_request:"
+        t.starts_with("pull_request:")
+            || t.strip_prefix('-')
+                .is_some_and(|event| event.trim() == "pull_request")
             || t.strip_prefix("on:").is_some_and(|rest| {
                 let rest = rest.trim();
                 rest == "pull_request"
@@ -653,14 +659,11 @@ fn require_rejected(
     }
 }
 
-/// Mutate each protected rule and require the detector to go red.
-///
-/// # Errors
-///
-/// If any mutant passes the audit.
-pub fn red_team() -> Result<usize, String> {
+/// The clean workflow with one rule broken at a time: a name, the text and
+/// what the audit has to say about it.
+fn workflow_mutants() -> [(&'static str, String, &'static str); 13] {
     let sha = "actions/checkout@0123456789abcdef0123456789abcdef01234567";
-    let mutants: [(&str, String, &str); 10] = [
+    [
         (
             "unpinned-action",
             CLEAN.replace(sha, "actions/checkout@main"),
@@ -707,11 +710,46 @@ pub fn red_team() -> Result<usize, String> {
             "write permission on a pull_request",
         ),
         (
+            "pull-write-inline-map",
+            CLEAN.replace(
+                "permissions:\n      contents: read\n    steps:",
+                "permissions: { contents: read, packages: write }\n    steps:",
+            ),
+            "write permission on a pull_request",
+        ),
+        (
+            "pull-write-quoted",
+            CLEAN.replace(
+                "contents: read\n    steps:",
+                "packages: \"write\"\n    steps:",
+            ),
+            "write permission on a pull_request",
+        ),
+        (
+            "pull-write-block-list",
+            CLEAN
+                .replace(
+                    "pull_request:\n    branches: [main]\n",
+                    "- push\n  - pull_request\n",
+                )
+                .replace("contents: read\n    steps:", "contents: write\n    steps:"),
+            "write permission on a pull_request",
+        ),
+        (
             "workflow-push",
             format!("{CLEAN}\n# mutation\nrun: git push\n"),
             "workflow must not push",
         ),
-    ];
+    ]
+}
+
+/// Mutate each protected rule and require the detector to go red.
+///
+/// # Errors
+///
+/// If any mutant passes the audit.
+pub fn red_team() -> Result<usize, String> {
+    let mutants = workflow_mutants();
     let mut count = 0;
     for (name, mutant, expected) in &mutants {
         require_rejected(
@@ -893,8 +931,8 @@ mod tests {
     }
 
     #[test]
-    fn the_red_team_rejects_all_fourteen_mutants() {
-        assert_eq!(red_team(), Ok(14));
+    fn the_red_team_rejects_every_mutant() {
+        assert_eq!(red_team(), Ok(17));
     }
 
     #[test]

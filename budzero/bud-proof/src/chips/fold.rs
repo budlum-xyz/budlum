@@ -432,14 +432,8 @@ fn validate_statement(steps: &[AggFoldStep], pub_stmt: &AggFoldPublic) -> Result
     Ok(())
 }
 
-/// Generates a 128-bit Plonky3 STARK proof over `AggFoldAir` for `steps`
-/// and `pub_stmt`.
-pub fn prove_agg_fold(
-    steps: &[AggFoldStep],
-    pub_stmt: &AggFoldPublic,
-) -> Result<AggFoldProof, FoldAirError> {
-    validate_statement(steps, pub_stmt)?;
-
+/// The main trace of `steps`, padded to a power of two.
+fn build_fold_trace(steps: &[AggFoldStep], pub_stmt: &AggFoldPublic) -> RowMajorMatrix<Goldilocks> {
     // Minimum trace height of 16 keeps degree-3 quotient + FRI blowup well-defined.
     let height = steps.len().next_power_of_two().max(16);
     let (alpha_lo_u, alpha_hi_u, init_lo_u, init_hi_u) = derive_challenges(pub_stmt);
@@ -495,9 +489,19 @@ pub fn prove_agg_fold(
         values.push(acc_lo);
         values.push(acc_hi);
     }
+    RowMajorMatrix::new(values, FOLD_WIDTH)
+}
 
+/// Generates a 128-bit Plonky3 STARK proof over `AggFoldAir` for `steps`
+/// and `pub_stmt`.
+pub fn prove_agg_fold(
+    steps: &[AggFoldStep],
+    pub_stmt: &AggFoldPublic,
+) -> Result<AggFoldProof, FoldAirError> {
+    validate_statement(steps, pub_stmt)?;
+
+    let trace = build_fold_trace(steps, pub_stmt);
     let public_values = build_fold_public_values(steps, pub_stmt);
-    let trace = RowMajorMatrix::new(values, FOLD_WIDTH);
     let proof = prove_chip(&AggFoldAir, trace, &public_values);
     Ok(AggFoldProof {
         num_steps: steps.len(),
@@ -709,5 +713,19 @@ mod tests {
         };
         let proof = prove_agg_fold(&steps, &pub_stmt).expect("prove 16-row");
         verify_agg_fold(&steps, &pub_stmt, &proof).expect("verify 16-row");
+    }
+
+    /// The flags of a padding row are read by nobody.
+    #[test]
+    fn no_cell_of_a_fold_step_is_the_provers_to_choose() {
+        let (steps, pub_stmt) = sample_tree();
+        let trace = build_fold_trace(&steps, &pub_stmt);
+        let public = build_fold_public_values(&steps, &pub_stmt);
+        let height = trace.values.len() / FOLD_WIDTH;
+        let free = crate::free_cells::free_cells_of(&AggFoldAir, &trace, &public, 0..height, None);
+        for (row, column) in free {
+            let flag = (COL_IS_MERGE..=COL_RIGHT_IS_MERGE).contains(&column);
+            assert!(flag && row >= steps.len(), "row {row} column {column}");
+        }
     }
 }

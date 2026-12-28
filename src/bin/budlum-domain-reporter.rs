@@ -180,6 +180,11 @@ async fn run(cli: Cli) -> Result<(), String> {
         cli.signing_chain_id,
     )?;
     let sender = key.address();
+    // A key file restored from its words counts from an earlier leaf.
+    let account = serde_json::json!([format!("0x{}", sender.to_hex())]);
+    key.catch_up(&budlum_core::wallet::handover::ListedDevices::from_json(
+        &rpc_call(&client, &cli.rpc_url, "bud_getAuthPolicy", account).await?,
+    )?)?;
     let nonce = quantity(
         &rpc_call(
             &client,

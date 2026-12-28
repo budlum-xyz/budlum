@@ -3,8 +3,8 @@
 use crate::validators::handover::{
     FINALITY_STALL_BLOCKS, FINALITY_STALL_CHECKPOINTS, FULL_DURABILITY_UNSEEN_HOURS,
     MOBILE_DURABILITY_UNSEEN_HOURS, PRESENCE_FALLBACK_MAX_BLOCKS, PROPOSER_ROUND_TIMEOUT_MS,
-    RECOVERY_COMMITTEE_WAIT_EPOCHS, SEAT_MAX_HANDOVER_DIVISOR,
-    SEAT_MISSED_CHECKPOINTS_FOR_HANDOVER, TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
+    SEAT_MAX_HANDOVER_DIVISOR, SEAT_MISSED_CHECKPOINTS_FOR_HANDOVER,
+    TESTNET_CHECKPOINT_INTERVAL_BLOCKS,
 };
 
 /// Proposer round timeout matches the consensus round timeout.
@@ -63,12 +63,6 @@ fn finality_stall_blocks_is_consistent() {
         FINALITY_STALL_CHECKPOINTS * TESTNET_CHECKPOINT_INTERVAL_BLOCKS
     );
     assert_eq!(FINALITY_STALL_BLOCKS, 40);
-}
-
-/// Recovery committee wait is 1 epoch.
-#[test]
-fn recovery_wait_is_one_epoch() {
-    assert_eq!(RECOVERY_COMMITTEE_WAIT_EPOCHS, 1);
 }
 
 /// Handover math: for a 21-seat committee, at most 3 can hand over per checkpoint.

@@ -13,7 +13,6 @@
 //! | [`charter`] | Domain charter and its admission |
 //! | [`rule`] | Class rules, templates, interfaces, conditions |
 //! | [`registry`] | The state: classes, placements, departures, home calls |
-//! | [`metrics`] | Derived duration rings and counters, never consensus-hashed |
 //! | [`tx`] | `ObjectLayerTx` and the activation gate |
 //! | [`family`] | Everything family-specific, behind `FamilyProfile` |
 //!
@@ -34,13 +33,12 @@
 //!
 //! WIRING: wired - the block executor reaches this module through the
 //! `SettlementTx::ObjectLayer(Box<ObjectLayerTx>)` door (open from genesis on
-//! testnet `45261` and devnet `45262`), and RPC reads it through `bud_getCharter`,
+//! devnet `45262`, closed on the public networks), and RPC reads it through `bud_getCharter`,
 //! `bud_getAssetClass`, and `bud_getAsset`.
 
 pub mod charter;
 pub mod family;
 pub mod ids;
-pub mod metrics;
 pub mod pairs;
 pub mod registry;
 pub mod rule;
@@ -51,11 +49,9 @@ pub use charter::{
 };
 pub use family::{profile_for, AssetKind, FamilyProfile, HomeVmFamily};
 pub use ids::{validate_caip19, AssetClassId, AssetId, DepartureId, DependencyId, HomeIdentity};
-pub use metrics::{DomainMetrics, ObjectLayerMetrics, Ring, Series};
 pub use registry::{
     ChallengeRecord, HomeSliceProof, Location, ObjectLayerParams, ObjectLayerRegistry, Refusal,
-    TentativeDependency, DEFAULT_MIN_CLASS_BOND, MAX_HOME_STIPEND_ATTOS,
-    MAX_HOME_STIPEND_TOTAL_ATTOS,
+    TentativeDependency, MAX_HOME_STIPEND_ATTOS,
 };
 pub use rule::{ClassRule, Holder, TemplateId};
 pub use tx::{
@@ -69,11 +65,18 @@ pub const MAX_COMPOSITE_CALLS: u8 = 16;
 /// TESTNET-DEFAULT: reference samples a class registration carries.
 pub const DEFAULT_MIN_REFERENCE_SAMPLES: u32 = 3;
 
+/// The most reference samples one class registration carries. Every node runs
+/// each of them, and a program rule runs its program for each.
+pub const MAX_REFERENCE_SAMPLES: usize = 64;
+
 /// Blocks a class registrant has to rebut a rule-fidelity challenge.
 pub const DEFAULT_CHALLENGE_WINDOW_BLOCKS: u64 = 200;
 
 /// Maximum byte length of a registered home escape/adoption address binding.
 pub const MAX_ESCAPE_ADDRESS_BYTES: usize = 128;
+
+/// The longest an offer may stand, in blocks.
+pub(crate) const MAX_OFFER_LIFETIME_BLOCKS: u64 = 259_200;
 
 #[cfg(test)]
 mod tests;

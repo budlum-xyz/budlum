@@ -80,6 +80,17 @@ fn request(
     req
 }
 
+/// The request with the content of the asset it names declared.
+fn of_asset(mut req: AiInferenceRequest, state: &AccountState) -> AiInferenceRequest {
+    if let Some(perception) = req.perception.as_mut() {
+        if let Some(asset) = state.marketplace.data_assets.get(&perception.asset_id) {
+            perception.content_id = asset.manifest_id;
+        }
+    }
+    req.request_id = req.calculate_id();
+    req
+}
+
 fn ai_request_tx(from: Address, req: AiInferenceRequest, nonce: u64) -> Transaction {
     Transaction::new_with_chain_id(
         from,
@@ -118,6 +129,7 @@ fn live_bud_row(state: &mut AccountState, owner: Address, content: &ContentId) -
         capsule: &capsule,
         policy: GrantPolicy::DIRECT,
         expires_at_epoch: 1_000,
+        opens_at_epoch: 0,
     };
     let (row, bytes) = build_grant(&nft, &nonce, &terms, 0).expect("grant row");
     state
@@ -174,7 +186,7 @@ fn pollen_ai_data_ref_without_access_grant_is_rejected() {
         grant_id: GrantId::from([0x44; 32]),
     }
     .encode();
-    let req = request(requester, model_id, input, 1);
+    let req = of_asset(request(requester, model_id, input, 1), &state);
     let tx = ai_request_tx(requester, req, 0);
 
     let err = Executor::apply_transaction_checked(&mut state, &tx).unwrap_err();
@@ -211,7 +223,13 @@ fn pollen_ai_data_ref_with_access_grant_is_consumed_once() {
         .unwrap();
     let input = AiDataInputRef { asset_id, grant_id }.encode();
 
-    let first_req = request(requester, model_id, input.clone(), 1);
+    // The grant opens the asset's own content, not whatever is named next
+    // to it.
+    let wrong = request(requester, model_id, input.clone(), 1);
+    let err = Executor::apply_transaction_checked(&mut state, &ai_request_tx(requester, wrong, 0))
+        .unwrap_err();
+    assert_eq!(err.code(), "ai_data_access_denied");
+    let first_req = of_asset(request(requester, model_id, input.clone(), 1), &state);
     let first_tx = ai_request_tx(requester, first_req, 0);
     Executor::apply_transaction_checked(&mut state, &first_tx).unwrap();
     assert_eq!(
@@ -224,7 +242,7 @@ fn pollen_ai_data_ref_with_access_grant_is_consumed_once() {
         1
     );
 
-    let second_req = request(requester, model_id, input, 2);
+    let second_req = of_asset(request(requester, model_id, input, 2), &state);
     let second_tx = ai_request_tx(requester, second_req, 1);
     let err = Executor::apply_transaction_checked(&mut state, &second_tx).unwrap_err();
     assert_eq!(err.code(), "ai_data_access_denied");
@@ -287,6 +305,9 @@ fn registered_plaintext_content(state: &mut AccountState, owner: Address, seed: 
         symbols_per_segment: 6,
         segments_root: [seed; 32],
         reference: Default::default(),
+        class: Default::default(),
+        placement_rule: 1,
+        tail_symbols: 0,
     };
     state
         .bud
@@ -294,7 +315,7 @@ fn registered_plaintext_content(state: &mut AccountState, owner: Address, seed: 
     content_id
 }
 
-fn pollen_tx(from: Address, tx_type: TransactionType, nonce: u64) -> Transaction {
+fn market_tx(from: Address, tx_type: TransactionType, nonce: u64) -> Transaction {
     Transaction::new_with_chain_id(
         from,
         Address::zero(),
@@ -324,7 +345,7 @@ fn tx_backed_pollen_asset_and_grant_unlock_ai_read() {
     let asset_id = asset.asset_id;
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(
+        &market_tx(
             owner,
             TransactionType::PollenRegisterDataAsset(asset.clone()),
             0,
@@ -336,7 +357,7 @@ fn tx_backed_pollen_asset_and_grant_unlock_ai_read() {
     let unbound = signed_grant(&asset, requester, 1);
     let err = Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenGrantAccess(unbound), 1),
+        &market_tx(owner, TransactionType::PollenGrantAccess(unbound), 1),
     )
     .unwrap_err();
     assert_eq!(err.code(), "pollen_grant_without_bud_grant");
@@ -346,12 +367,12 @@ fn tx_backed_pollen_asset_and_grant_unlock_ai_read() {
     let grant_id = grant.grant_id;
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenGrantAccess(grant), 1),
+        &market_tx(owner, TransactionType::PollenGrantAccess(grant), 1),
     )
     .unwrap();
 
     let input = AiDataInputRef { asset_id, grant_id }.encode();
-    let req = request(requester, model_id, input, 1);
+    let req = of_asset(request(requester, model_id, input, 1), &state);
     Executor::apply_transaction_checked(&mut state, &ai_request_tx(requester, req, 0)).unwrap();
     assert_eq!(
         state
@@ -381,7 +402,7 @@ fn tx_backed_pollen_rejects_non_owner_grant_submission() {
 
     let err = Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(requester, TransactionType::PollenGrantAccess(grant), 0),
+        &market_tx(requester, TransactionType::PollenGrantAccess(grant), 0),
     )
     .unwrap_err();
     assert_eq!(err.code(), "pollen_grant_owner_mismatch");
@@ -405,7 +426,7 @@ fn tx_backed_pollen_revoke_asset_blocks_ai_reads() {
 
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenRevokeDataAsset(asset_id), 0),
+        &market_tx(owner, TransactionType::PollenRevokeDataAsset(asset_id), 0),
     )
     .unwrap();
     let reference = AiDataInputRef { asset_id, grant_id }.encode();
@@ -420,7 +441,7 @@ fn tx_backed_pollen_sale_authorization_registers_and_roundtrips_proto() {
     let owner = addr(1);
     let asset = DataAsset::new(owner, ContentId::public(b"private data"), [0x77; 32], true);
     let authorization = signed_sale_authorization(&asset);
-    let tx = pollen_tx(
+    let tx = market_tx(
         owner,
         TransactionType::PollenAuthorizeSale(authorization.clone()),
         0,
@@ -463,7 +484,7 @@ fn ai_request_by_a_requester_who_is_not_the_grantee_is_refused() {
         .unwrap();
 
     let input = AiDataInputRef { asset_id, grant_id }.encode();
-    let req = request(stranger, model_id, input, 1);
+    let req = of_asset(request(stranger, model_id, input, 1), &state);
     let outcome = Executor::apply_transaction_checked(&mut state, &ai_request_tx(stranger, req, 0));
     assert!(outcome.is_err(), "a grant belongs to its grantee only");
     assert_eq!(
@@ -500,12 +521,12 @@ fn ai_request_after_the_asset_is_revoked_is_refused_by_the_executor() {
         .unwrap();
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenRevokeDataAsset(asset_id), 0),
+        &market_tx(owner, TransactionType::PollenRevokeDataAsset(asset_id), 0),
     )
     .unwrap();
 
     let input = AiDataInputRef { asset_id, grant_id }.encode();
-    let req = request(requester, model_id, input, 1);
+    let req = of_asset(request(requester, model_id, input, 1), &state);
     let outcome =
         Executor::apply_transaction_checked(&mut state, &ai_request_tx(requester, req, 0));
     assert!(outcome.is_err(), "a revoked asset cannot be read");
@@ -521,7 +542,7 @@ fn tx_backed_pollen_rejects_a_backdated_or_expired_grant() {
     let asset = DataAsset::new(owner, content_id, [0x66; 32], true);
     Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(
+        &market_tx(
             owner,
             TransactionType::PollenRegisterDataAsset(asset.clone()),
             0,
@@ -533,7 +554,7 @@ fn tx_backed_pollen_rejects_a_backdated_or_expired_grant() {
     let grant = signed_grant(&asset, requester, 1);
     let err = Executor::apply_transaction_checked(
         &mut state,
-        &pollen_tx(owner, TransactionType::PollenGrantAccess(grant), 1),
+        &market_tx(owner, TransactionType::PollenGrantAccess(grant), 1),
     )
     .unwrap_err();
     assert_eq!(err.code(), "pollen_grant_window");
@@ -569,8 +590,81 @@ fn revoking_the_bud_grant_row_closes_the_ai_read() {
         .revoke_view_grant(&row, &[0x70; 32])
         .expect("revoke the row");
     let input = AiDataInputRef { asset_id, grant_id }.encode();
-    let req = request(requester, model_id, input, 1);
+    let req = of_asset(request(requester, model_id, input, 1), &state);
     let err = Executor::apply_transaction_checked(&mut state, &ai_request_tx(requester, req, 0))
         .unwrap_err();
     assert_eq!(err.code(), "ai_data_access_denied");
+}
+
+/// Rows of other accounts that live as long as their writer likes close no
+/// table for the price of a base fee each: past half full a row locks a
+/// deposit, and it comes back once the row can sell or read nothing.
+#[test]
+fn a_crowded_market_table_asks_for_a_deposit() {
+    use crate::data_market::offers::{MAX_ACCESS_GRANTS, MAX_DATA_ASSETS, MAX_SALE_AUTHORIZATIONS};
+    let deposit = crate::tokenomics::pool_deposit::crowding_floor(1, 2);
+    let start = 10 * crate::tokenomics::BUD_UNIT;
+    let owner = addr(1);
+    let mut state = AccountState::new();
+    state.add_balance(&owner, start);
+    let id = |n: usize| {
+        let mut id = [0xD5; 32];
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        crate::data_market::AssetId(id)
+    };
+    let mut nonce = 0;
+    let mut send = |state: &mut AccountState, tx_type: TransactionType| {
+        let before = state.get_balance(&owner);
+        let done = Executor::apply_transaction_checked(state, &market_tx(owner, tx_type, nonce));
+        done.expect("the owner pays");
+        nonce += 1;
+        // What it cost beside the fee.
+        before - 1 - state.get_balance(&owner)
+    };
+
+    let content = registered_plaintext_content(&mut state, owner, 0x44);
+    let asset = DataAsset::new(owner, content, [0x44; 32], true);
+    let other = DataAsset::new(addr(8), ContentId::public(b"other"), [1; 32], true);
+    for n in 0..MAX_DATA_ASSETS / 2 {
+        state.marketplace.data_assets.insert(id(n), other.clone());
+    }
+    let register = TransactionType::PollenRegisterDataAsset(asset.clone());
+    assert_eq!(send(&mut state, register), deposit);
+
+    let authorization = signed_sale_authorization(&asset);
+    let authorize = TransactionType::PollenAuthorizeSale(authorization.clone());
+    let mut quiet = state.clone();
+    let rows = &mut state.marketplace.sale_authorizations;
+    rows.extend((0..MAX_SALE_AUTHORIZATIONS / 2).map(|n| (id(n), authorization.clone())));
+    rows.values_mut().for_each(|row| row.seller = addr(8));
+    state.marketplace.forget_index();
+    assert_eq!(send(&mut state, authorize.clone()), deposit);
+    // In a quiet table the same row locks nothing.
+    let held = quiet.total_pool_deposit_supply();
+    Executor::apply_transaction_checked(&mut quiet, &market_tx(owner, authorize, 1)).unwrap();
+    assert_eq!(quiet.total_pool_deposit_supply(), held);
+
+    let tag = live_bud_row(&mut state, owner, &content);
+    let grant = signed_grant_on(&asset, addr(2), 1, tag);
+    let rows = &mut state.marketplace.access_grants;
+    rows.extend((0..MAX_ACCESS_GRANTS / 2).map(|n| (id(n), grant.clone())));
+    rows.values_mut().for_each(|row| row.owner = addr(8));
+    state.marketplace.forget_index();
+    let access = TransactionType::PollenGrantAccess(grant.clone());
+    assert_eq!(send(&mut state, access), deposit);
+
+    // All three stand: the epoch step returns nothing.
+    assert_eq!(state.total_pool_deposit_supply(), u128::from(3 * deposit));
+    state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    assert_eq!(state.total_pool_deposit_supply(), u128::from(3 * deposit));
+    // The grant is revoked, then the authorization runs out. The asset keeps
+    // its deposit: its content stays bound to it for good.
+    let revoke = TransactionType::PollenRevokeGrant(grant.grant_id);
+    assert_eq!(send(&mut state, revoke), 0);
+    state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    assert_eq!(state.total_pool_deposit_supply(), u128::from(2 * deposit));
+    state.current_block_height = authorization.expires_at_block + 1;
+    state.advance_epoch(0, DEFAULT_CHAIN_ID);
+    assert_eq!(state.total_pool_deposit_supply(), u128::from(deposit));
+    assert_eq!(state.get_balance(&owner), start - 4 - deposit);
 }

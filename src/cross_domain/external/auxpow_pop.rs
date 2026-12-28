@@ -15,7 +15,9 @@
 //!    satisfy `sha256d(header) <= target` in big-endian 256-bit order, reach at
 //!    least `required_depth` parent confirmations on top of the anchor block,
 //!    and accumulate `sum(floor((2^256 - 1) / (target + 1))) >=
-//!    pinned.min_cumulative_work`.
+//!    pinned.min_cumulative_work`. Headers above the anchor block bury it; they
+//!    do not vouch for the auxiliary block, so without a `PoP` committee the
+//!    attestation reports the anchor block's work as its backing.
 //! 2. **Coinbase inclusion with CVE-2012-2459 refusal**: the parent coinbase
 //!    must sit at Merkle index `0` (`coinbase_index == 0`), carry bounded
 //!    depth (`<= 32`), reject self-paired duplicate siblings (`sib == acc`),
@@ -44,7 +46,7 @@
 
 use crate::core::hash::hash_fields_bytes;
 use crate::cross_domain::external::bitcoin_spv::sha256d;
-use crate::crypto::facts::{CryptoObserver, ObservedScheme};
+use crate::crypto::facts::{AssumptionClass, CryptoObserver, ObservedScheme};
 use crate::crypto::pq;
 use crate::crypto::primitives::verify_signature;
 use crate::crypto::scheme::SchemeId;
@@ -65,7 +67,7 @@ const ADAPTER_VERSION: u32 = 1;
 const EVIDENCE_VERSION: u32 = 1;
 const PAYLOAD_MAGIC: &[u8; 8] = b"BDLMAUX1";
 /// Canonical merged-mining coinbase marker (`0xFA, 0xBE, b'm', b'm'`).
-pub const AUXPOW_COINBASE_MAGIC: [u8; 4] = [0xFA, 0xBE, 0x6D, 0x6D];
+pub(crate) const AUXPOW_COINBASE_MAGIC: [u8; 4] = [0xFA, 0xBE, 0x6D, 0x6D];
 const DEFAULT_REQUIRED_CONFIRMATIONS: u64 = 6;
 const MAX_AUXPOW_PAYLOAD_BYTES: usize = 512 * 1024;
 const PARENT_HEADER_LEN: usize = 80;
@@ -263,7 +265,7 @@ pub struct VerifiedPopSlash {
 
 /// Deterministic merged-mining LCG slot derivation for `(chain_id, nonce, depth)`.
 #[must_use]
-pub const fn expected_auxpow_slot(chain_id: u32, nonce: u32, tree_depth: u32) -> u32 {
+pub(crate) const fn expected_auxpow_slot(chain_id: u32, nonce: u32, tree_depth: u32) -> u32 {
     if tree_depth == 0 || tree_depth >= 31 {
         return 0;
     }
@@ -280,7 +282,7 @@ pub const fn expected_auxpow_slot(chain_id: u32, nonce: u32, tree_depth: u32) ->
 /// # Errors
 ///
 /// Returns [`AdapterError::ConsensusRule`] on zero, negative, or overflowing `bits`.
-pub fn expand_compact_bits(bits: u32) -> Result<U256Bytes, AdapterError> {
+pub(crate) fn expand_compact_bits(bits: u32) -> Result<U256Bytes, AdapterError> {
     let exponent = (bits >> 24) as usize;
     let mantissa = bits & 0x00ff_ffff;
     if mantissa == 0 {
@@ -502,10 +504,8 @@ const fn u64_from_be_slice(s: &[u8]) -> u64 {
 
 /// Compute exact 256-bit block work `floor(2^256 / (target + 1))` via the
 /// overflow-free identity `floor(~target / (target + 1)) + 1`.
-///
-/// WIRING: invoked by `AuxPowPopAdapter` header-chain verification.
 #[must_use]
-pub const fn work_from_target(target: &U256Bytes) -> U256Bytes {
+pub(crate) const fn work_from_target(target: &U256Bytes) -> U256Bytes {
     let t = U256Limbs::from_be(target);
     let Some(denom) = t.checked_add(U256Limbs::ONE) else {
         return U256Limbs::ONE.to_be();
@@ -518,7 +518,7 @@ pub const fn work_from_target(target: &U256Bytes) -> U256Bytes {
 
 /// Canonical signing root for bonded `PoP` anchor co-signatures.
 #[must_use]
-pub fn pop_anchor_sign_bytes(
+pub(crate) fn pop_anchor_sign_bytes(
     network: &str,
     aux_chain_id: u32,
     aux_height: u64,
@@ -537,13 +537,13 @@ pub fn pop_anchor_sign_bytes(
 
 /// Encode an [`AuxPowPopEvidence`] bundle prefixed with its 8-byte magic tag.
 ///
-/// WIRING: used by `AuxPoW` relayers and [`crate::cross_domain::economic_guard`]
-/// verification tests.
-///
 /// # Errors
 ///
 /// Returns [`AdapterError::Malformed`] when serialization fails or overflows
 /// the payload ceiling.
+///
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 pub fn encode_auxpow_evidence(bundle: &AuxPowPopEvidence) -> Result<Vec<u8>, AdapterError> {
     let body = bincode::serialize(bundle).map_err(|e| AdapterError::Malformed {
         offset: 0,
@@ -803,7 +803,7 @@ fn verify_pop_sig(
 }
 
 const fn min_pop_supermajority(total: u128) -> u128 {
-    (total.saturating_mul(2) / 3).saturating_add(1)
+    crate::consensus::quorum_math::strict_two_thirds_threshold(total)
 }
 
 /// Verify a [`PopEquivocationProof`] against a governance-pinned `AuxPoW`/`PoP`
@@ -1135,6 +1135,7 @@ impl AuxPowPopAdapter {
         let mut expected_prev = pinned.trusted_parent_hash;
         let mut carrier_parent_hash = [0u8; 32];
         let mut carrier_merkle_root = [0u8; 32];
+        let mut carrier_work = U256Limbs::ZERO;
         let mut cumulative_work = U256Limbs::ZERO;
 
         for (idx, hdr) in decoded.parent_headers.iter().enumerate() {
@@ -1186,6 +1187,7 @@ impl AuxPowPopAdapter {
             let block_work = U256Limbs::from_be(&work_from_target(&target_bytes));
             cumulative_work = cumulative_work.saturating_add(block_work);
             if idx == 0 {
+                carrier_work = block_work;
                 carrier_parent_hash = raw_hash;
                 carrier_merkle_root.copy_from_slice(mr_slice);
             }
@@ -1273,8 +1275,12 @@ impl AuxPowPopAdapter {
                     return Err(AdapterError::UnslashableBacking);
                 }
                 (
+                    // A parent miner may commit to any auxiliary block it likes,
+                    // and honest miners then build on top without reading it.
+                    // Forging this attestation costs the carrier block alone,
+                    // so the headers above it are not counted as its backing.
                     SecurityBacking::Work {
-                        difficulty_bits: cumulative_work.bit_len(),
+                        difficulty_bits: carrier_work.bit_len(),
                     },
                     None,
                 )
@@ -1398,6 +1404,7 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
         observer: &mut dyn CryptoObserver,
     ) -> Result<FinalityAttestation, AdapterError> {
         let (att, observed) = self.verify_inner(evidence, policy)?;
+        observer.observe(ObservedScheme::Proof(AssumptionClass::Hash));
         if let Some(scheme) = observed {
             observer.observe(scheme);
         }
@@ -1511,7 +1518,7 @@ impl ExternalFinalityAdapter for AuxPowPopAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::bitcoin_spv::sha256d;
     use crate::cross_domain::external::selftest::admit_observed;
@@ -1796,7 +1803,7 @@ mod tests {
         assert!(adapter.verify(&r, &policy).is_err());
 
         // 3. CVE-2012-2459 duplicate self-sibling in coinbase branch fails closed.
-        let mut dup_sib = bundle.clone();
+        let mut dup_sib = bundle;
         let cb_hash = sha256d(&dup_sib.coinbase_tx);
         dup_sib.coinbase_branch = vec![cb_hash];
         let dup_root = dsha_pair(&cb_hash, &cb_hash);
@@ -1868,11 +1875,11 @@ mod tests {
         assert!(verify_pop_equivocation(NET, &pinned, &same).is_err());
     }
 
-    /// STRX consistency gate: on the **non-PoP Work** path (no pinned PoP
+    /// STRX consistency gate: on the **non-PoP Work** path (no pinned `PoP`
     /// committee, no bonded signature set) a caller that demands slashable
     /// backing is refused with the same `UnslashableBacking` red meaning as
     /// every other work-weighted adapter. AuxPoW+PoP without a local Budlum
-    /// confiscation arm is accumulated PoW work, so `require_slashable = true`
+    /// confiscation arm is accumulated `PoW` work, so `require_slashable = true`
     /// must fail closed here, locking the STRX-194-01 red meaning across the
     /// Work adapter family so a direct caller cannot read `Work` as if it were
     /// a bonded signature set.
@@ -1916,9 +1923,18 @@ mod tests {
         let att = adapter
             .verify(&raw, &work_policy)
             .expect("work-only AuxPoW verifies when slashability is not required");
-        assert!(
-            matches!(att.security, SecurityBacking::Work { .. }),
-            "the non-PoP path must report Work backing, not a bonded signature set"
+        // Six easy headers, but only the first one vouches for the auxiliary
+        // block: the backing is the work of that header, not of all six.
+        let one_header = U256Limbs::from_be(&work_from_target(
+            &expand_compact_bits(EASY_BITS).expect("fixture bits"),
+        ))
+        .bit_len();
+        assert_eq!(
+            att.security,
+            SecurityBacking::Work {
+                difficulty_bits: one_header
+            },
+            "the non-PoP path must report the carrier's own work"
         );
     }
     fn build_no_committee_fixture(
@@ -1973,9 +1989,10 @@ mod tests {
             report.admitted,
             "committee-less AuxPoW adapter must pass selftest admission: {report:?}"
         );
-        assert!(
-            facts.is_empty(),
-            "pure SHA-256d AuxPoW observes no signature scheme"
+        assert_eq!(
+            facts.quantum_class(),
+            Some(QuantumClass::Hash),
+            "pure SHA-256d AuxPoW rests on a hash and on no signature"
         );
 
         // Single-leaf aux tree (depth 0) must also be admitted.
@@ -2051,5 +2068,25 @@ mod tests {
             empty_pin.canonical_pin_digest(),
             "empty and populated PoP committees must commit to distinct pin digests"
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (_, pinned, _, golden) = build_fixture();
+        let policy = VerificationPolicy {
+            min_depth: 6,
+            require_declared_match: true,
+            max_age: 1_000,
+            now: 88_100,
+            require_slashable: true,
+        };
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::AuxPowPop {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }

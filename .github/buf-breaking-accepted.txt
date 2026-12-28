@@ -58,3 +58,12 @@ proto/budlum/network/protocol.proto:Field "20" with name "ldf_attestation" on me
 proto/budlum/network/protocol.proto:Field "20" on message "ProtoNetworkMessage" changed name to "ldf_attestation".
 proto/budlum/network/protocol.proto:Field "7" with name "lane_sig" on message "ProtoPrecommit" changed option "json_name" from "pqSig" to "laneSig".
 proto/budlum/network/protocol.proto:Field "7" on message "ProtoPrecommit" changed name to "lane_sig".
+#
+# PR #277, approved by the repository owner on 2026-12-28. Field 20 of the
+# block and its header carries the producer's seal over the block hash instead
+# of a bare key. The testnet starts from a new genesis, so no deployed node
+# decodes the old shape.
+proto/budlum/network/protocol.proto:Field "20" with name "seal" on message "ProtoBlockHeader" changed option "json_name" from "producerPublicKey" to "seal".
+proto/budlum/network/protocol.proto:Field "20" on message "ProtoBlockHeader" changed name to "seal".
+proto/budlum/network/protocol.proto:Field "20" with name "seal" on message "ProtoBlock" changed option "json_name" from "producerPublicKey" to "seal".
+proto/budlum/network/protocol.proto:Field "20" on message "ProtoBlock" changed name to "seal".

@@ -42,11 +42,19 @@ pub enum Type {
 impl Type {
     /// Types that occupy 32 bytes and support no arithmetic.
     #[must_use]
-    pub fn is_opaque_bytes32(&self) -> bool {
+    pub(crate) fn is_opaque_bytes32(&self) -> bool {
         matches!(self, Type::Address | Type::Hash32)
     }
 
     /// The name to print in a diagnostic.
+    /// Whether a value of this type is one VM word. An `Address` or a
+    /// `Hash32` is four: read from one witness or storage word it would be
+    /// compared on 64 of its 256 bits.
+    #[must_use]
+    pub(crate) fn is_one_word(&self) -> bool {
+        matches!(self, Type::U64 | Type::Bool | Type::Field | Type::Unknown)
+    }
+
     #[must_use]
     pub fn name(&self) -> String {
         match self {
@@ -199,6 +207,16 @@ impl SemanticAnalyzer {
     pub fn analyze(&mut self, contract: &Contract) -> Result<(), CompileError> {
         let mut errors = Vec::new();
 
+        // 0. The built-in `Digest4` that `hash4(...)` returns. A contract
+        // struct of the same name is reported as declared twice below.
+        self.structs.insert(
+            crate::DIGEST4_STRUCT.to_string(),
+            crate::DIGEST4_FIELDS
+                .iter()
+                .map(|f| ((*f).to_string(), Type::U64))
+                .collect(),
+        );
+
         // 1. Register structs. A name declared twice is an error: the last
         // definition used to win silently.
         for s in &contract.structs {
@@ -250,6 +268,23 @@ impl SemanticAnalyzer {
                     &format!("storage field '{}'", field.name),
                     &mut errors,
                 );
+                // A storage slot is one word. A struct value is a heap address
+                // of this one run, and an identity is four words: kept in one
+                // slot either would come back as something it is not.
+                let parts = match &ty {
+                    Type::Map(key, value) => vec![("key", &**key), ("value", &**value)],
+                    other => vec![("type", other)],
+                };
+                for (part, ty) in parts {
+                    if !ty.is_one_word() {
+                        errors.push(CompileError::SemanticError(format!(
+                            "storage field '{}': its {part} {} does not fit one storage \
+                             word; store u64 words",
+                            field.name,
+                            ty.name()
+                        )));
+                    }
+                }
             }
         }
 
@@ -263,12 +298,10 @@ impl SemanticAnalyzer {
         for w in &contract.witnesses {
             match Type::from_str(&w.ty) {
                 Ok(ty) => {
-                    if !matches!(
-                        ty,
-                        Type::U64 | Type::Bool | Type::Field | Type::Address | Type::Hash32
-                    ) {
+                    if !ty.is_one_word() {
                         errors.push(CompileError::SemanticError(format!(
-                            "witness field '{}' must be a scalar (u64/bool/field/Address/Hash32), got {}",
+                            "witness field '{}' must be one word (u64/bool/field), got {}; \
+                             declare a 32-byte identity as four u64 words",
                             w.name,
                             ty.name()
                         )));
@@ -314,7 +347,10 @@ impl SemanticAnalyzer {
         for f in &contract.functions {
             let mut params = Vec::new();
             let mut seen_params = std::collections::HashSet::new();
-            if matches!(f.name.as_str(), "poseidon" | "verify_merkle_proof") {
+            if matches!(
+                f.name.as_str(),
+                "poseidon" | "verify_merkle_proof" | "hash4"
+            ) {
                 errors.push(CompileError::SemanticError(format!(
                     "function '{}' would be shadowed by the built-in of the same name",
                     f.name
@@ -570,6 +606,11 @@ impl SemanticAnalyzer {
         match stmt {
             Stmt::Let(name, expr) => {
                 let ty = self.analyze_expr(expr, env, errors);
+                if ty == Type::Void {
+                    errors.push(CompileError::SemanticError(format!(
+                        "'{name}' is bound to a call that returns no value"
+                    )));
+                }
                 env.insert(name.clone(), ty);
             }
             Stmt::Constrain(expr) => {
@@ -665,8 +706,17 @@ impl SemanticAnalyzer {
                 end,
                 body,
             } => {
-                self.analyze_expr(start, env, errors);
-                self.analyze_expr(end, env, errors);
+                // The counter is a u64; a bound of another type would be
+                // compared with it as a raw word (a struct as its address).
+                for (which, bound) in [("start", start), ("end", end)] {
+                    let ty = self.analyze_expr(bound, env, errors);
+                    if ty != Type::U64 && ty != Type::Unknown {
+                        errors.push(CompileError::SemanticError(format!(
+                            "the {which} of a for range must be u64, got {}",
+                            ty.name()
+                        )));
+                    }
+                }
                 let mut inner_env = env.clone();
                 inner_env.insert(var.clone(), Type::U64);
                 for s in body {
@@ -689,9 +739,17 @@ impl SemanticAnalyzer {
                     )));
                 }
             }
-            Stmt::Emit(_, args) => {
+            Stmt::Emit(event, args) => {
                 for arg in args {
-                    self.analyze_expr(arg, env, errors);
+                    let ty = self.analyze_expr(arg, env, errors);
+                    // One argument is one logged word. A struct would log its
+                    // heap address in place of its contents.
+                    if !ty.is_one_word() {
+                        errors.push(CompileError::SemanticError(format!(
+                            "event '{event}' logs one word per argument, got {}",
+                            ty.name()
+                        )));
+                    }
                 }
             }
             // Pattern matching. The scrutinee must be an integer
@@ -872,6 +930,26 @@ impl SemanticAnalyzer {
                 for arg in args {
                     arg_types.push(self.analyze_expr(arg, env, errors));
                 }
+                if name == "hash4" {
+                    // `hash4(tag, w1, .., wn)`: a tag and up to
+                    // `HASH4_MAX_WORDS` words, each a scalar.
+                    if args.is_empty() || args.len() > crate::HASH4_MAX_WORDS + 1 {
+                        errors.push(CompileError::SemanticError(format!(
+                            "hash4 takes a tag and 0 to {} words, got {} argument(s)",
+                            crate::HASH4_MAX_WORDS,
+                            args.len()
+                        )));
+                    }
+                    for (i, ty) in arg_types.iter().enumerate() {
+                        if !matches!(ty, Type::U64 | Type::Field | Type::Bool | Type::Unknown) {
+                            errors.push(CompileError::SemanticError(format!(
+                                "hash4 argument {i} is a {}, not a scalar",
+                                ty.name()
+                            )));
+                        }
+                    }
+                    return Type::Struct(crate::DIGEST4_STRUCT.to_string());
+                }
                 if let Some((params, ret_ty)) = self.functions.get(name) {
                     if params.len() != args.len() {
                         errors.push(CompileError::SemanticError(format!(
@@ -907,13 +985,26 @@ impl SemanticAnalyzer {
                         "Type mismatch in binary expression".to_string(),
                     ));
                 }
+                // `==` on two structs would compare their heap addresses:
+                // `hash4(x) != hash4(x)` was true, so a check that two
+                // digests differ always passed.
+                if matches!(op, BinOp::Eq | BinOp::Neq) {
+                    if let Some(ty) = [&l_ty, &r_ty]
+                        .into_iter()
+                        .find(|ty| matches!(ty, Type::Struct(_) | Type::Void))
+                    {
+                        errors.push(CompileError::SemanticError(format!(
+                            "{} values cannot be compared with == or !=; compare their fields",
+                            ty.name()
+                        )));
+                    }
+                }
                 // Reject operators that are meaningless on the operand
                 // Types. A struct value is a heap pointer and `void` is
                 // Not a value, so arithmetic (+ - * /) and ordering
                 // (< > <= >=) over them would make the VM compute over
                 // Raw pointer words - silent nonsense that previously
-                // Type-checked. Equality (== !=) on structs stays
-                // Allowed (pointer equality is meaningful). Booleans are
+                // Type-checked. Booleans are
                 // Permitted in arithmetic because BudL exposes no
                 // Logical/bitwise operators, so 0/1 arithmetic is the
                 // Sanctioned way to combine flags.

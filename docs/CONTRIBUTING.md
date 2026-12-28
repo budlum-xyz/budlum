@@ -194,7 +194,7 @@ Changes in these areas need extra care:
 - `src/chain/`
 - `src/core/transaction.rs`
 - `src/core/block.rs`
-- `src/storage/`
+- `src/persistence/`
 - `src/network/protocol.rs`
 - `proto/budlum/network/protocol.proto`
 

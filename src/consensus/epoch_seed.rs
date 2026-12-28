@@ -93,7 +93,7 @@ impl EpochSeeds {
 
 /// The seed of `epoch` from the reveal digest of its source epoch.
 #[must_use]
-pub fn seed_from(chain_id: u64, epoch: u64, source: &RevealDigest) -> [u8; 32] {
+fn seed_from(chain_id: u64, epoch: u64, source: &RevealDigest) -> [u8; 32] {
     hash_fields_bytes(&[
         b"BDLM_HCLE_EPOCH_SEED_V1",
         &chain_id.to_le_bytes(),

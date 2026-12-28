@@ -9,12 +9,12 @@
 use std::path::Path;
 
 pub(crate) const TESTS: &[&str] = &[
-    "pow_picks_highest_cumulative_work",
-    "pos_picks_highest_vote_weight",
-    "bft_conflicting_qc_is_rejected",
-    "poa_requires_authority_quorum",
-    "lifecycle_transitions_are_explicit",
-    "mixed_domain_candidates_rejected",
+    "an_unmined_longer_chain_never_outranks_a_mined_one",
+    "a_longer_chain_still_wins_at_the_difficulty_that_used_to_saturate",
+    "a_fork_that_drops_the_checkpoint_cannot_win_on_length",
+    "with_no_checkpoint_established_length_decides",
+    "conflicting_certificates_slash_the_double_signers_of_both_lanes",
+    "test_chaos_mixed_consensus_rejects_unknown_duplicate_and_wrong_kind_commitments",
     "domain_lifecycle_requires_freeze_before_retire",
     "retired_domain_is_terminal",
     // Tie-break locks: equal-weight forks must resolve to one

@@ -45,7 +45,7 @@ impl VerificationLevel {
 
 /// TESTNET-DEFAULT: the lowest level at which an AI result may move value
 /// (value-bearing AI use needs VL-2).
-pub const MIN_LEVEL_FOR_VALUE: VerificationLevel = VerificationLevel::ChallengeWindowClosed;
+const MIN_LEVEL_FOR_VALUE: VerificationLevel = VerificationLevel::ChallengeWindowClosed;
 
 /// Why a level change was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +120,7 @@ impl LevelRecord {
         self.refuted = true;
     }
 
-    /// Whether the result may move value: at least [`MIN_LEVEL_FOR_VALUE`]
+    /// Whether the result may move value: at least `MIN_LEVEL_FOR_VALUE`
     /// and not refuted.
     #[must_use]
     pub fn may_carry_value(&self) -> bool {

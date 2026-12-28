@@ -32,7 +32,7 @@ use budlum_uel_abi::{
 
 use crate::framework::{
     bcs_encode_bool_and_bytes, derive_move_randomness, is_disabled_framework_module,
-    verify_move_module_bytes, CompiledMoveModule, MoveOp, FRAMEWORK_ADDRESS,
+    verify_move_module_bytes, verify_move_script, CompiledMoveModule, MoveOp, FRAMEWORK_ADDRESS,
 };
 
 /// Canonical UEL namespace for Move modules and account resources.
@@ -115,6 +115,9 @@ impl MoveWorker {
         Self
     }
 }
+
+/// Price in BGU per byte of an event a module emits.
+const MOVE_LOG_BYTE_BGU: u64 = 8;
 
 #[derive(Default)]
 struct MoveJournal {
@@ -257,11 +260,28 @@ fn charge_bgu(
     Ok(())
 }
 
+/// Counts a callee's gas against the caller's limit. The host has charged it.
+fn count_child_gas(gas_used: &mut u64, child: u64, cap: u64) -> Result<(), StepErr> {
+    let next = gas_used.saturating_add(child);
+    if next > cap {
+        return Err(StepErr::OutOfGas);
+    }
+    *gas_used = next;
+    Ok(())
+}
+
 fn map_host_err(err: HostError) -> StepErr {
     match err {
         HostError::OutOfGas => StepErr::OutOfGas,
         other => StepErr::Revert(other.to_string()),
     }
+}
+
+/// Whether `addr` is one of the framework's own, `0x0` to `0xf`: nobody signs
+/// for them, so BUD sent there is lost.
+fn is_framework_address(addr: &[u8; 32]) -> bool {
+    let [zeros @ .., last] = addr;
+    zeros.iter().all(|b| *b == 0) && *last < 0x10
 }
 
 impl MoveWorker {
@@ -299,6 +319,11 @@ impl MoveWorker {
                     .ok_or_else(|| StepErr::Revert("missing octas amount argument".to_string()))
                     .and_then(|b| decode_u64_le(b, "octas").map_err(StepErr::Revert))?;
                 if octas > 0 {
+                    if is_framework_address(&recipient) {
+                        return Err(StepErr::Revert(
+                            "Move transfer recipient cannot be a framework address".into(),
+                        ));
+                    }
                     let attos = u128::from(octas).saturating_mul(ATTO_PER_OCTA);
                     host.bud_transfer(&move_identity(signer), &move_identity(recipient), attos)
                         .map_err(map_host_err)?;
@@ -360,7 +385,7 @@ impl MoveWorker {
                     .ok_or_else(|| {
                         StepErr::Revert("budlum_universal::call missing target".to_string())
                     })
-                    .and_then(|b| decode_bcs_bytes(b, "target").or_else(|_| Ok(b.clone())))?;
+                    .and_then(|b| decode_bcs_bytes(b, "target").map_err(StepErr::Revert))?;
                 let target = EeIdentity::new(to_ee, target_bytes)
                     .map_err(|e| StepErr::Revert(e.to_string()))?;
                 let input = args
@@ -368,7 +393,7 @@ impl MoveWorker {
                     .ok_or_else(|| {
                         StepErr::Revert("budlum_universal::call missing input".to_string())
                     })
-                    .and_then(|b| decode_bcs_bytes(b, "input").or_else(|_| Ok(b.clone())))?;
+                    .and_then(|b| decode_bcs_bytes(b, "input").map_err(StepErr::Revert))?;
                 let value_octas = args
                     .get(3)
                     .ok_or_else(|| {
@@ -401,7 +426,7 @@ impl MoveWorker {
                         is_static: false,
                     })
                     .map_err(map_host_err)?;
-                charge_bgu(host, gas_used, resp.gas_used, cap)?;
+                count_child_gas(gas_used, resp.gas_used, cap)?;
                 Ok(Some(bcs_encode_bool_and_bytes(resp.success, &resp.output)))
             }
             _ => Ok(None),
@@ -506,9 +531,9 @@ impl MoveWorker {
                         .unwrap_or_default();
                 }
                 MoveOp::TransferOctas { recipient, octas } => {
-                    if *recipient == [0u8; 32] {
+                    if is_framework_address(recipient) {
                         return Err(StepErr::Revert(
-                            "Move transfer recipient cannot be zero".into(),
+                            "Move transfer recipient cannot be a framework address".into(),
                         ));
                     }
                     if *octas > 0 {
@@ -546,13 +571,17 @@ impl MoveWorker {
                             is_static: false,
                         })
                         .map_err(map_host_err)?;
-                    charge_bgu(host, gas_used, resp.gas_used, cap)?;
+                    count_child_gas(gas_used, resp.gas_used, cap)?;
                     last_ret = bcs_encode_bool_and_bytes(resp.success, &resp.output);
                 }
                 MoveOp::EmitEvent {
                     event_type,
                     payload,
                 } => {
+                    let byte_cost = u64::try_from(payload.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(MOVE_LOG_BYTE_BGU);
+                    charge_bgu(host, gas_used, byte_cost, cap)?;
                     logs.push(EeLog {
                         emitter: move_identity(signer),
                         topics: vec![event_type.as_bytes().to_vec()],
@@ -601,6 +630,20 @@ impl MoveWorker {
             }
         };
 
+        // A module is published under its signer, so the target of a deployment
+        // is nobody's account, and neither is an address of the framework: the
+        // value the host moved there could never leave. A revert gives it back.
+        if call.value.0 > 0
+            && (call.kind == EeCallKind::Deploy
+                || caller_address32(&call.target).is_ok_and(|addr| is_framework_address(&addr)))
+        {
+            return EeOutcome {
+                status: OutcomeStatus::Revert,
+                output: b"VALUE_NOT_ACCEPTED".to_vec(),
+                gas_used: 0,
+            };
+        }
+
         let mut journal = MoveJournal::default();
         let mut logs = Vec::new();
         let mut gas_used = 0u64;
@@ -618,7 +661,14 @@ impl MoveWorker {
             ) {
                 Ok(verified) => {
                     for log in logs {
-                        let _ = host.emit_log(log);
+                        if host.emit_log(log).is_err() {
+                            journal.rollback(host, &ns);
+                            return EeOutcome {
+                                status: OutcomeStatus::Revert,
+                                output: b"emit_log refused".to_vec(),
+                                gas_used,
+                            };
+                        }
                     }
                     EeOutcome {
                         status: OutcomeStatus::Success,
@@ -655,24 +705,6 @@ impl MoveWorker {
                 };
             }
         };
-
-        // Transfer any attached call value in octas/attoBUD before running entry logic.
-        if call.value.0 > 0 {
-            if let Err(err) = host.bud_transfer(&call.caller, &call.target, call.value.0) {
-                return match map_host_err(err) {
-                    StepErr::OutOfGas => EeOutcome {
-                        status: OutcomeStatus::OutOfGas,
-                        output: Vec::new(),
-                        gas_used: cap,
-                    },
-                    StepErr::Revert(msg) => EeOutcome {
-                        status: OutcomeStatus::Revert,
-                        output: msg.into_bytes(),
-                        gas_used: 0,
-                    },
-                };
-            }
-        }
 
         let res = match &payload {
             MovePayload::PublishPackage { modules, .. } => {
@@ -766,17 +798,21 @@ impl MoveWorker {
                     }
                 }
             }
-            MovePayload::Script { ops, args } => self.execute_ops(
-                signer,
-                ops,
-                args,
-                &ns,
-                &mut journal,
-                &mut logs,
-                &mut gas_used,
-                cap,
-                host,
-            ),
+            MovePayload::Script { ops, args } => verify_move_script(ops)
+                .map_err(StepErr::Revert)
+                .and_then(|()| {
+                    self.execute_ops(
+                        signer,
+                        ops,
+                        args,
+                        &ns,
+                        &mut journal,
+                        &mut logs,
+                        &mut gas_used,
+                        cap,
+                        host,
+                    )
+                }),
         };
 
         match res {
@@ -1019,9 +1055,9 @@ impl ExecutionEnvironment for MoveWorker {
 mod tests {
     use super::*;
     use crate::framework::{
-        derive_move_alias, encode_move_module, is_scheme_byte_unused_in_pinned_aptos,
-        MoveFunctionDef, APTOS_PINNED_COMMIT, APTOS_USED_SCHEME_BYTES,
-        BUDLUM_MOVE_ALIAS_SCHEME_BYTE,
+        bcs_push_uleb128, derive_move_alias, encode_move_module,
+        is_scheme_byte_unused_in_pinned_aptos, move_type_tag, MoveFunctionDef, APTOS_PINNED_COMMIT,
+        APTOS_USED_SCHEME_BYTES, BUDLUM_MOVE_ALIAS_SCHEME_BYTE,
     };
     use budlum_uel_abi::mock::MemoryHost;
     use budlum_uel_abi::transport::{serve_connection, EeClient};
@@ -1048,6 +1084,50 @@ mod tests {
             depth: 0,
             tx_hash: [0xAB; 32],
         }
+    }
+
+    fn bcs_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        bcs_push_uleb128(&mut out, raw.len() as u64);
+        out.extend_from_slice(raw);
+        out
+    }
+
+    /// The host moves the value of a call before the worker runs; the worker
+    /// moved it a second time. Here only the entry function's own 9 octas move.
+    #[test]
+    fn the_worker_does_not_move_the_value_of_a_call_again() {
+        let (sender, recipient) = ([0x55u8; 32], [0x66u8; 32]);
+        let mut host = MemoryHost::new(2_000_000);
+        host.balances
+            .insert(move_identity(sender), 50 * ATTO_PER_OCTA);
+        let input = serde_json::to_vec(&MovePayload::EntryFunction {
+            module_address: FRAMEWORK_ADDRESS,
+            module_name: "aptos_account".to_string(),
+            function_name: "transfer".to_string(),
+            ty_args: Vec::new(),
+            args: vec![recipient.to_vec(), 9u64.to_le_bytes().to_vec()],
+        })
+        .unwrap();
+        let mut call = make_call(sender, FRAMEWORK_ADDRESS, input);
+        call.value = BudAmount(20 * ATTO_PER_OCTA);
+        // Value to the framework itself, or with a deployment, would be lost.
+        for kind in [EeCallKind::Call, EeCallKind::Deploy] {
+            call.kind = kind;
+            let out = MoveWorker::new()
+                .execute(&sample_ctx(), &call, &mut host)
+                .unwrap();
+            assert_eq!(out.output, b"VALUE_NOT_ACCEPTED");
+        }
+        call.kind = EeCallKind::Call;
+        call.target = move_identity([0x77; 32]);
+        let out = MoveWorker::new()
+            .execute(&sample_ctx(), &call, &mut host)
+            .unwrap();
+        assert_eq!(out.status, OutcomeStatus::Success);
+        let held = |who| host.bud_balance(&move_identity(who)).unwrap().0 / ATTO_PER_OCTA;
+        assert_eq!((held(sender), held(recipient)), (41, 9));
+        assert_eq!(held(FRAMEWORK_ADDRESS), 0);
     }
 
     /// Address-scheme gate: `move_alias_scheme_byte_is_unused`.
@@ -1147,7 +1227,7 @@ mod tests {
                     is_entry: true,
                     is_view: false,
                     code: vec![MoveOp::WriteResourceFromArg {
-                        resource_tag: "0x33::counter::Message".to_string(),
+                        resource_tag: move_type_tag(&publisher, "counter", "Message"),
                         arg_index: 0,
                     }],
                 },
@@ -1157,7 +1237,7 @@ mod tests {
                     is_view: true,
                     code: vec![MoveOp::ReadResource {
                         owner: Some(publisher),
-                        resource_tag: "0x33::counter::Message".to_string(),
+                        resource_tag: move_type_tag(&publisher, "counter", "Message"),
                     }],
                 },
             ],
@@ -1220,11 +1300,16 @@ mod tests {
 
     #[test]
     fn budlum_universal_call_transfers_octas_and_encodes_bcs_result() {
+        // Read as a length, the first byte of this address leaves the other 19.
+        let mut target = [0xAA; 20];
+        target[0] = 19;
         let mut worker = MoveWorker::new();
-        let mut host = MemoryHost::new(5_000_000).with_universal_handler(Box::new(|call| {
+        let mut host = MemoryHost::new(5_000_000).with_universal_handler(Box::new(move |call| {
             assert_eq!(call.to_ee, EeId::EVM);
             assert_eq!(call.value.0, 5 * ATTO_PER_OCTA);
             assert_eq!(call.gas_limit, 75_000);
+            assert_eq!(call.target.id, target);
+            assert_eq!(call.input, [0x01, 0x02]);
             Ok(UniversalResult {
                 success: true,
                 output: vec![0xCA, 0xFE],
@@ -1239,8 +1324,8 @@ mod tests {
             ty_args: Vec::new(),
             args: vec![
                 vec![EeId::EVM.0],
-                vec![0xAA; 20],
-                vec![0x01, 0x02],
+                bcs_bytes(&target),
+                bcs_bytes(&[0x01, 0x02]),
                 5u64.to_le_bytes().to_vec(),
                 75_000u64.to_le_bytes().to_vec(),
             ],
@@ -1328,24 +1413,36 @@ mod tests {
 
         // Multi-byte `ee` arg (`vec![1, 2]`), trailing 6th arg, and `gas_bgu == 0` must revert.
         for bad_args in [
+            // An address that is not BCS. It is nobody's 19-byte one either.
+            vec![
+                vec![EeId::EVM.0],
+                {
+                    let mut raw = vec![0xAA; 21];
+                    raw[0] = 19;
+                    raw
+                },
+                bcs_bytes(&[0x01]),
+                0u64.to_le_bytes().to_vec(),
+                50_000u64.to_le_bytes().to_vec(),
+            ],
             vec![
                 vec![EeId::EVM.0, 0x99],
-                vec![0xAA; 20],
-                vec![0x01],
+                bcs_bytes(&[0xAA; 20]),
+                bcs_bytes(&[0x01]),
                 0u64.to_le_bytes().to_vec(),
                 50_000u64.to_le_bytes().to_vec(),
             ],
             vec![
                 vec![EeId::EVM.0],
-                vec![0xAA; 20],
-                vec![0x01],
+                bcs_bytes(&[0xAA; 20]),
+                bcs_bytes(&[0x01]),
                 0u64.to_le_bytes().to_vec(),
                 0u64.to_le_bytes().to_vec(),
             ],
             vec![
                 vec![EeId::EVM.0],
-                vec![0xAA; 20],
-                vec![0x01],
+                bcs_bytes(&[0xAA; 20]),
+                bcs_bytes(&[0x01]),
                 0u64.to_le_bytes().to_vec(),
                 50_000u64.to_le_bytes().to_vec(),
                 vec![0xFF],

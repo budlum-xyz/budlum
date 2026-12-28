@@ -36,54 +36,70 @@ impl SchemeId {
     pub const BURNED_0102: Self = Self(0x0102);
     /// ML-DSA-87, FIPS 204.
     pub const ML_DSA_87: Self = Self(0x0103);
+    /// FN-DSA-1024 (FIPS 206). Reserved: a second row for the lattice leg,
+    /// opened only by a protocol decision once FIPS 206 is final, two
+    /// independent verifiers agree on the NIST vectors and the wallet signer
+    /// is constant time.
+    pub(crate) const FN_DSA_1024: Self = Self(0x0104);
     /// SLH-DSA-SHAKE-256s, FIPS 205.
     pub const SLH_DSA_SHAKE_256S: Self = Self(0x0203);
     /// SLH-DSA-SHAKE-256f, FIPS 205. Held in reserve; no SHA-2 variant of
     /// SLH-DSA is defined.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const SLH_DSA_SHAKE_256F: Self = Self(0x0204);
-    /// LMS over SHA-256 (RFC 8554, `LMOTS_SHA256_N32_W4`): the lane B
-    /// signature of LDF, and the only SHA-2 family hash signature.
+    pub(crate) const SLH_DSA_SHAKE_256F: Self = Self(0x0204);
+    /// SLH-DSA limited-use parameter set (SP 800-230). Reserved: the root
+    /// signature may move here once SP 800-230 is final.
+    pub const SLH_DSA_LIMITED: Self = Self(0x0205);
+    /// LMS over SHA-256 (RFC 8554, `LMOTS_SHA256_N32_W4`). Reserved: the W4
+    /// row lane B signed with before the W8 row; a protocol decision may
+    /// reopen it.
     pub const LMS_SHA256: Self = Self(0x0210);
-    /// BUDL-2 level 5 over SHAKE-256 on the 2^16-leaf tree: the lane A
-    /// signature of LDF. Leaf `i` signs chain epoch `era_start + i`, the
-    /// epoch seeds are links of a forward-secure chain, and a spent tree
-    /// hands over to the next era's key.
+    /// LMS over SHA-256 (RFC 8554, `LMOTS_SHA256_N32_W8` with
+    /// `LMS_SHA256_M32_H20`): lane B primary, lane A spare. 1 772 B.
+    pub const LMS_SHA256_W8: Self = Self(0x0211);
+    /// LMS W8 on the 2^10 device tree: the SHA-256 spare for device keys.
+    /// Reserved; the BUDL-2 canary alarm opens it (the one activation a
+    /// canary alarm takes).
+    pub const LMS_SHA256_W8_DEVICE: Self = Self(0x0212);
+    /// BUDL-2 level 5, W=16, on the 2^16-leaf tree. Reserved: the W8 row
+    /// [`Self::BUDL2_L5_W8`] replaces it; a protocol decision may reopen it.
     pub const BUDL2_L5: Self = Self(0x0411);
-    /// BUDL-2 level 5 on the 1024-leaf device tree: the per-device hash key
-    /// of the account policy.
+    /// BUDL-2 level 5, W=16, on the 1024-leaf device tree. Reserved.
     pub const BUDL2_L5_DEVICE: Self = Self(0x0412);
-    /// BUDL-2 level 3 (`N = 24`) on the 2^16-leaf tree: the carried budget,
-    /// defined and not in use.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
+    /// BUDL-2 level 3 (`N = 24`), W=16, on the 2^16-leaf tree. Reserved.
     pub const BUDL2_L3: Self = Self(0x0413);
     /// BUDL-2 on the 16-leaf test tree. No network genesis carries a key of
     /// it; devnet and the test battery do.
     pub const BUDL2_TEST: Self = Self(0x0414);
+    /// Hardened BUDL-2 level 5, W=256, on the 2^20-leaf tree: lane A
+    /// primary, lane B spare. Leaf `2 * (slot - era_start) + role`.
+    pub const BUDL2_L5_W8: Self = Self(0x0415);
+    /// Hardened BUDL-2 level 5, W=256, on the 2^10-leaf device tree (D5).
+    pub const BUDL2_L5_DEVICE_W8: Self = Self(0x0416);
+    /// Hardened BUDL-2 level 3 (`N = 24`), W=256, on the 2^10-leaf device
+    /// tree (D3): the default device row.
+    pub const BUDL2_L3_DEVICE_W8: Self = Self(0x0417);
     /// The LDF pair seal: the finality domain of the chain, one A-lane
     /// signer and one B-lane locker per block. It has no key of its own; it
     /// names the rule. It can never be disabled.
     pub const LDF_PAIR_SEAL: Self = Self(0x0601);
+    /// The LDF succession seal: single-lane mode and the heir certificate
+    /// (`SuccessionCertificate`). Like the pair seal it names a rule, has no
+    /// key of its own and can never be disabled.
+    pub const LDF_SUCCESSION_SEAL: Self = Self(0x0602);
     /// X25519MLKEM768, RFC 10024.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const X25519_MLKEM768: Self = Self(0x1001);
+    const X25519_MLKEM768: Self = Self(0x1001);
     /// HPKE KEM MLKEM768-X25519 (code point 0x647a).
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const HPKE_MLKEM768_X25519: Self = Self(0x1002);
+    const HPKE_MLKEM768_X25519: Self = Self(0x1002);
     /// ML-KEM-1024, FIPS 203.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const ML_KEM_1024: Self = Self(0x1003);
+    const ML_KEM_1024: Self = Self(0x1003);
     /// `BudZero` STARK, version 2.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const BUDZERO_STARK_V2: Self = Self(0x2001);
+    pub(crate) const BUDZERO_STARK_V2: Self = Self(0x2001);
 
     /// First identifier of the range held for the NIST additional-signature
     /// round-3 candidates.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const NIST_ADDITIONAL_FIRST: u16 = 0x0500;
+    const NIST_ADDITIONAL_FIRST: u16 = 0x0500;
     /// Last identifier of that range.
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const NIST_ADDITIONAL_LAST: u16 = 0x05FF;
+    const NIST_ADDITIONAL_LAST: u16 = 0x05FF;
 
     /// Big-endian wire form. Signed preimages use this, never a length.
     #[must_use]
@@ -91,10 +107,38 @@ impl SchemeId {
         self.0.to_be_bytes()
     }
 
+    /// Whether the identifier names a finality domain: a rule no source may
+    /// ever disable (INV-S2).
+    #[must_use]
+    const fn is_finality_domain(self) -> bool {
+        self.0 == Self::LDF_PAIR_SEAL.0 || self.0 == Self::LDF_SUCCESSION_SEAL.0
+    }
+
+    /// Whether the identifier is a stateful hash row (BUDL-2 or LMS). Only
+    /// the canary alarm may disable one.
+    #[must_use]
+    const fn is_hash_row(self) -> bool {
+        matches!(
+            self.0,
+            0x0210..=0x0212 | 0x0411..=0x0417
+        )
+    }
+
+    /// The account family this identifier is a leg of, `None` for a scheme
+    /// that is not an account leg.
+    #[must_use]
+    pub const fn account_family(self) -> Option<AccountFamily> {
+        match self.0 {
+            0x0001 => Some(AccountFamily::Classical),
+            0x0103 | 0x0104 => Some(AccountFamily::Lattice),
+            0x0212 | 0x0412 | 0x0414 | 0x0416 | 0x0417 => Some(AccountFamily::HashDevice),
+            _ => None,
+        }
+    }
+
     /// Whether the identifier is inside the reserved NIST candidate range.
     #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-    pub const fn is_nist_additional(self) -> bool {
+    const fn is_nist_additional(self) -> bool {
         self.0 >= Self::NIST_ADDITIONAL_FIRST && self.0 <= Self::NIST_ADDITIONAL_LAST
     }
 
@@ -140,6 +184,18 @@ pub enum SchemeFamily {
     PairConsensus,
 }
 
+/// The three families an account is guarded by. A single protocol decision
+/// never disables more than one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AccountFamily {
+    /// Ed25519.
+    Classical,
+    /// ML-DSA-87 (and FN-DSA-1024 once opened).
+    Lattice,
+    /// The device hash key (BUDL-2 device rows, the LMS device spare).
+    HashDevice,
+}
+
 /// The lifecycle state of a scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SchemeStatus {
@@ -147,7 +203,9 @@ pub enum SchemeStatus {
     Reserved,
     /// Usable for signing and verification.
     Active,
-    /// Verification only. New objects are not created.
+    /// Verification only for new registrations: no new key is registered
+    /// under it. An account leg that is already registered under a
+    /// deprecated scheme still signs and is still required.
     Deprecated,
     /// Nothing is accepted.
     Disabled,
@@ -171,7 +229,6 @@ impl SchemeStatus {
 
     /// The byte a status travels as in a snapshot and in the registry commitment.
     #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const fn to_byte(self) -> u8 {
         match self {
             Self::Reserved => 0,
@@ -184,7 +241,6 @@ impl SchemeStatus {
 
     /// The status of a byte, `None` for a byte no status uses.
     #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::Reserved),
@@ -204,7 +260,6 @@ impl SchemeStatus {
 
     /// Whether new objects of this scheme may be created.
     #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub const fn signs(self) -> bool {
         matches!(self, Self::Active)
     }
@@ -212,7 +267,6 @@ impl SchemeStatus {
 
 /// One row of the scheme table.
 #[derive(Debug, Clone, Copy)]
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub struct SchemeInfo {
     /// Wire identifier.
     pub id: SchemeId,
@@ -233,8 +287,6 @@ pub struct SchemeInfo {
 }
 
 /// The scheme table. Sorted by identifier.
-///
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
 pub const SCHEMES: &[SchemeInfo] = &[
     SchemeInfo {
         id: SchemeId::ED25519,
@@ -267,6 +319,16 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(4627),
     },
     SchemeInfo {
+        id: SchemeId::FN_DSA_1024,
+        canonical: "fn-dsa-1024-fips206-v1",
+        short: "fn-dsa-1024",
+        family: SchemeFamily::Lattice,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Reserved,
+        public_key_len: Some(1793),
+        signature_len: None,
+    },
+    SchemeInfo {
         id: SchemeId::SLH_DSA_SHAKE_256S,
         canonical: "slh-dsa-shake-256s-fips205-v1",
         short: "slh-dsa-shake-256s",
@@ -287,14 +349,44 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(49856),
     },
     SchemeInfo {
+        id: SchemeId::SLH_DSA_LIMITED,
+        canonical: "slh-dsa-limited-sp800-230",
+        short: "slh-dsa-limited",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Reserved,
+        public_key_len: Some(64),
+        signature_len: None,
+    },
+    SchemeInfo {
         id: SchemeId::LMS_SHA256,
         canonical: "lms-sha256-n32-w4",
         short: "lms-sha256",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
+        genesis_status: SchemeStatus::Reserved,
+        public_key_len: Some(56),
+        signature_len: Some(2828),
+    },
+    SchemeInfo {
+        id: SchemeId::LMS_SHA256_W8,
+        canonical: "lms-sha256-m32-h20-lmots-n32-w8",
+        short: "lms-sha256-w8",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
         genesis_status: SchemeStatus::Active,
         public_key_len: Some(56),
-        signature_len: None,
+        signature_len: Some(1772),
+    },
+    SchemeInfo {
+        id: SchemeId::LMS_SHA256_W8_DEVICE,
+        canonical: "lms-sha256-m32-h10-lmots-n32-w8",
+        short: "lms-sha256-w8-device",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Reserved,
+        public_key_len: Some(56),
+        signature_len: Some(1452),
     },
     SchemeInfo {
         id: SchemeId::BUDL2_L5,
@@ -302,7 +394,7 @@ pub const SCHEMES: &[SchemeInfo] = &[
         short: "budl2-l5",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
-        genesis_status: SchemeStatus::Active,
+        genesis_status: SchemeStatus::Reserved,
         public_key_len: None,
         signature_len: Some(2676),
     },
@@ -312,7 +404,7 @@ pub const SCHEMES: &[SchemeInfo] = &[
         short: "budl2-l5-device",
         family: SchemeFamily::Hash,
         nist_category: Some(5),
-        genesis_status: SchemeStatus::Active,
+        genesis_status: SchemeStatus::Reserved,
         public_key_len: None,
         signature_len: Some(2484),
     },
@@ -337,9 +429,49 @@ pub const SCHEMES: &[SchemeInfo] = &[
         signature_len: Some(2292),
     },
     SchemeInfo {
+        id: SchemeId::BUDL2_L5_W8,
+        canonical: "budlum-budl2-l5-w8-shake256-v1",
+        short: "budl2-l5-w8",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Active,
+        public_key_len: Some(48),
+        signature_len: Some(1748),
+    },
+    SchemeInfo {
+        id: SchemeId::BUDL2_L5_DEVICE_W8,
+        canonical: "budlum-budl2-l5-device-w8-shake256-v1",
+        short: "budl2-l5-device-w8",
+        family: SchemeFamily::Hash,
+        nist_category: Some(5),
+        genesis_status: SchemeStatus::Active,
+        public_key_len: Some(48),
+        signature_len: Some(1428),
+    },
+    SchemeInfo {
+        id: SchemeId::BUDL2_L3_DEVICE_W8,
+        canonical: "budlum-budl2-l3-device-w8-shake256-v1",
+        short: "budl2-l3-device-w8",
+        family: SchemeFamily::Hash,
+        nist_category: Some(3),
+        genesis_status: SchemeStatus::Active,
+        public_key_len: Some(40),
+        signature_len: Some(884),
+    },
+    SchemeInfo {
         id: SchemeId::LDF_PAIR_SEAL,
         canonical: "ldf-v2-pair-seal",
         short: "ldf-v2",
+        family: SchemeFamily::PairConsensus,
+        nist_category: None,
+        genesis_status: SchemeStatus::Active,
+        public_key_len: None,
+        signature_len: None,
+    },
+    SchemeInfo {
+        id: SchemeId::LDF_SUCCESSION_SEAL,
+        canonical: "ldf-v2-succession-seal",
+        short: "ldf-v2-succession",
         family: SchemeFamily::PairConsensus,
         nist_category: None,
         genesis_status: SchemeStatus::Active,
@@ -423,6 +555,12 @@ pub enum SchemeError {
     /// The finality domain cannot leave the ladder's working rungs: no
     /// source may disable it.
     FinalityDomainStaysEnabled,
+    /// A hash row (BUDL-2 or LMS) is disabled only by the canary alarm.
+    HashRowDisabledOnlyByCanary(SchemeId),
+    /// One protocol decision would disable more than one account family.
+    DecisionDisablesTwoAccountFamilies,
+    /// A decision listed no step, or listed one scheme twice.
+    MalformedDecision,
     /// A forward-dated retirement asked for before its cutoff epoch.
     BeforeCutoff {
         /// The epoch the decision takes effect at.
@@ -442,9 +580,20 @@ impl std::fmt::Display for SchemeError {
             Self::SourceNotAllowed { source, to } => {
                 write!(f, "{source:?} may not move a scheme to {to:?}")
             }
-            Self::FinalityDomainStaysEnabled => {
-                write!(f, "the finality domain 0x0601 can never be disabled")
-            }
+            Self::FinalityDomainStaysEnabled => write!(
+                f,
+                "the finality domains 0x0601 and 0x0602 can never be disabled"
+            ),
+            Self::HashRowDisabledOnlyByCanary(id) => write!(
+                f,
+                "hash row 0x{:04x} is disabled only by the canary alarm",
+                id.0
+            ),
+            Self::DecisionDisablesTwoAccountFamilies => write!(
+                f,
+                "one protocol decision may not disable two account families"
+            ),
+            Self::MalformedDecision => write!(f, "malformed protocol decision"),
             Self::BeforeCutoff {
                 cutoff_epoch,
                 epoch,
@@ -459,8 +608,7 @@ impl std::fmt::Display for SchemeError {
 impl std::error::Error for SchemeError {}
 
 /// The domain tag of the registry commitment.
-/// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
-pub const REGISTRY_COMMITMENT_TAG: &[u8] = b"BDLM_SCHEME_REGISTRY_V1";
+const REGISTRY_COMMITMENT_TAG: &[u8] = b"BDLM_SCHEME_REGISTRY_V1";
 
 /// The scheme statuses of a chain.
 ///
@@ -483,6 +631,36 @@ impl SchemeStatusRegistry {
             schemes.insert(*id, SchemeStatus::Burned);
         }
         Self { schemes }
+    }
+
+    /// The registry of a chain that disabled the schemes `disabled` and
+    /// changed nothing else: what a tool without the chain's state knows from
+    /// a node's `disabledSchemes`.
+    ///
+    /// # Errors
+    ///
+    /// An identifier the scheme table does not list.
+    pub fn with_disabled(disabled: &[u16]) -> Result<Self, String> {
+        let mut registry = Self::genesis();
+        for id in disabled {
+            let status = registry
+                .schemes
+                .get_mut(id)
+                .filter(|status| **status != SchemeStatus::Burned)
+                .ok_or_else(|| format!("scheme 0x{id:04x} is not in the scheme table"))?;
+            *status = SchemeStatus::Disabled;
+        }
+        Ok(registry)
+    }
+
+    /// The identifiers of the schemes this chain disabled, ascending.
+    #[must_use]
+    pub fn disabled(&self) -> Vec<u16> {
+        self.schemes
+            .iter()
+            .filter(|(_, status)| **status == SchemeStatus::Disabled)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// A registry that lists no scheme, so nothing verifies under it. The
@@ -582,7 +760,6 @@ impl SchemeStatusRegistry {
 
     /// Whether new objects of this scheme may be created.
     #[must_use]
-    /// exposed for: the crypto/key registry's public labels and shapes - production readers land with the anchor-ceremony and key-config doors (wiring pending).
     pub fn scheme_signs(&self, id: SchemeId) -> bool {
         self.scheme_status(id).is_some_and(SchemeStatus::signs)
     }
@@ -603,7 +780,104 @@ impl SchemeStatusRegistry {
             .scheme_status(id)
             .ok_or(SchemeError::UnknownScheme(id))?;
         check_step(id, from, to, source)?;
+        if source == TransitionSource::CanaryAlarm && to == SchemeStatus::Active {
+            // The one activation an alarm takes: the SHA-256 device spare,
+            // and only once a BUDL-2 device row has left Active.
+            let budl_device_hit = [SchemeId::BUDL2_L3_DEVICE_W8, SchemeId::BUDL2_L5_DEVICE_W8]
+                .iter()
+                .any(|row| {
+                    self.scheme_status(*row)
+                        .is_some_and(|status| status > SchemeStatus::Active)
+                });
+            if !budl_device_hit {
+                return Err(SchemeError::SourceNotAllowed { source, to });
+            }
+        }
         self.schemes.insert(id.0, to);
+        Ok(())
+    }
+
+    /// Apply one protocol decision: a list of one-rung steps adopted by both
+    /// lanes as a unit. Either every step applies or none does.
+    ///
+    /// A decision may disable a leg of at most one account family, so the
+    /// guarantee "an account stops only when two families fall" is never
+    /// spent by a single vote. Hash rows and finality domains it may not
+    /// disable at all (`check_step`).
+    ///
+    /// # Errors
+    ///
+    /// [`SchemeError`] for the first refused step, or for the decision as a
+    /// whole.
+    pub fn apply_protocol_decision(
+        &mut self,
+        steps: &[(SchemeId, SchemeStatus)],
+    ) -> Result<(), SchemeError> {
+        self.apply_governed_steps(steps, TransitionSource::ProtocolDecision)
+    }
+
+    /// The account families none of whose schemes verifies any more.
+    #[must_use]
+    fn account_families_down(&self) -> std::collections::BTreeSet<AccountFamily> {
+        [
+            AccountFamily::Classical,
+            AccountFamily::Lattice,
+            AccountFamily::HashDevice,
+        ]
+        .into_iter()
+        .filter(|family| {
+            !SCHEMES
+                .iter()
+                .any(|row| row.id.account_family() == Some(*family) && self.scheme_verifies(row.id))
+        })
+        .collect()
+    }
+
+    /// Apply the steps of a governed decision (an immediate protocol decision
+    /// or a forward-dated cutoff) as a unit. Besides the per-step rules
+    /// (`check_step`), a decision may disable a leg of at most one account
+    /// family, and may never be the one that brings a second family down:
+    /// two votes in a row, or two proposals in one block, cannot spend the
+    /// guarantee a single vote cannot. Only the canaries take a second
+    /// family down.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemeError`] for the first refused step, or for the decision as a
+    /// whole; the registry is unchanged then.
+    pub fn apply_governed_steps(
+        &mut self,
+        steps: &[(SchemeId, SchemeStatus)],
+        source: TransitionSource,
+    ) -> Result<(), SchemeError> {
+        if steps.is_empty() {
+            return Err(SchemeError::MalformedDecision);
+        }
+        let mut families = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, to) in steps {
+            if !seen.insert(id.0) {
+                return Err(SchemeError::MalformedDecision);
+            }
+            if *to == SchemeStatus::Disabled {
+                if let Some(family) = id.account_family() {
+                    families.insert(family);
+                }
+            }
+        }
+        if families.len() > 1 {
+            return Err(SchemeError::DecisionDisablesTwoAccountFamilies);
+        }
+        let mut next = self.clone();
+        for (id, to) in steps {
+            next.transition_scheme(*id, *to, source)?;
+        }
+        let before = self.account_families_down().len();
+        let after = next.account_families_down().len();
+        if after > before && after >= 2 {
+            return Err(SchemeError::DecisionDisablesTwoAccountFamilies);
+        }
+        *self = next;
         Ok(())
     }
 }
@@ -617,13 +891,17 @@ fn check_step(
     if from.next() != Some(to) {
         return Err(SchemeError::IllegalTransition { from, to });
     }
-    if id == SchemeId::LDF_PAIR_SEAL && to == SchemeStatus::Disabled {
+    if id.is_finality_domain() && to == SchemeStatus::Disabled {
         return Err(SchemeError::FinalityDomainStaysEnabled);
     }
+    if id.is_hash_row() && to == SchemeStatus::Disabled && source != TransitionSource::CanaryAlarm {
+        return Err(SchemeError::HashRowDisabledOnlyByCanary(id));
+    }
     let allowed = match source {
-        TransitionSource::CanaryAlarm | TransitionSource::ProtocolCutoff => {
-            to != SchemeStatus::Active
+        TransitionSource::CanaryAlarm => {
+            to != SchemeStatus::Active || id == SchemeId::LMS_SHA256_W8_DEVICE
         }
+        TransitionSource::ProtocolCutoff => to != SchemeStatus::Active,
         TransitionSource::ProtocolDecision => true,
     };
     if !allowed {
@@ -683,6 +961,20 @@ mod tests {
             Some(SchemeStatus::Reserved)
         );
         assert_eq!(reg.scheme_status(SchemeId(0x7777)), None);
+    }
+
+    #[test]
+    fn a_tool_rebuilds_the_statuses_from_the_disabled_schemes() {
+        let told = [SchemeId::ED25519.0, SchemeId::BUDL2_L5_W8.0];
+        let registry = SchemeStatusRegistry::with_disabled(&told).unwrap();
+        assert_eq!(registry.disabled(), told);
+        assert!(!registry.scheme_verifies(SchemeId::ED25519));
+        assert!(registry.scheme_verifies(SchemeId::ML_DSA_87));
+        let genesis = SchemeStatusRegistry::with_disabled(&[]).unwrap();
+        assert!(genesis.is_genesis() && genesis.disabled().is_empty());
+        for unknown in [0xfffe, BURNED_SCHEME_IDS[0]] {
+            assert!(SchemeStatusRegistry::with_disabled(&[unknown]).is_err());
+        }
     }
 
     #[test]
@@ -777,6 +1069,11 @@ mod tests {
         assert_eq!(SchemeId::LMS_SHA256.0, 0x0210);
         assert_eq!(
             reg.scheme_status(SchemeId::LMS_SHA256),
+            Some(SchemeStatus::Reserved)
+        );
+        assert_eq!(SchemeId::LMS_SHA256_W8.0, 0x0211);
+        assert_eq!(
+            reg.scheme_status(SchemeId::LMS_SHA256_W8),
             Some(SchemeStatus::Active)
         );
         assert_eq!(SchemeId::SLH_DSA_SHAKE_256F.0, 0x0204);
@@ -858,16 +1155,20 @@ mod tests {
             Some(SchemeStatus::Burned)
         );
         for id in [
-            SchemeId::BUDL2_L5,
-            SchemeId::BUDL2_L5_DEVICE,
+            SchemeId::BUDL2_L5_W8,
+            SchemeId::BUDL2_L5_DEVICE_W8,
+            SchemeId::BUDL2_L3_DEVICE_W8,
             SchemeId::BUDL2_TEST,
         ] {
             assert!(reg.scheme_signs(id), "{id:?} signs from genesis");
         }
-        assert_eq!(
-            reg.scheme_status(SchemeId::BUDL2_L3),
-            Some(SchemeStatus::Reserved)
-        );
+        for id in [
+            SchemeId::BUDL2_L5,
+            SchemeId::BUDL2_L5_DEVICE,
+            SchemeId::BUDL2_L3,
+        ] {
+            assert_eq!(reg.scheme_status(id), Some(SchemeStatus::Reserved));
+        }
     }
 
     #[test]
@@ -926,10 +1227,247 @@ mod tests {
         let mut extra = schemes.clone();
         extra.push((0x7777, 1));
         assert!(SchemeStatusRegistry::from_entries(&extra).is_err());
-        let mut bad_byte = schemes.clone();
+        let mut bad_byte = schemes;
         if let Some(first) = bad_byte.first_mut() {
             first.1 = 9;
         }
         assert!(SchemeStatusRegistry::from_entries(&bad_byte).is_err());
+    }
+
+    #[test]
+    fn scheme_registry_matches_directive_table() {
+        use SchemeStatus::{Active, Reserved};
+        // (identifier, genesis status, public key, signature) per section 5.
+        let table: &[(u16, SchemeStatus, Option<usize>, Option<usize>)] = &[
+            (0x0001, Active, Some(32), Some(64)),
+            (0x0103, Active, Some(2592), Some(4627)),
+            (0x0203, Active, Some(64), Some(29792)),
+            (0x0415, Active, Some(48), Some(1748)),
+            (0x0416, Active, Some(48), Some(1428)),
+            (0x0417, Active, Some(40), Some(884)),
+            (0x0211, Active, Some(56), Some(1772)),
+            (0x0602, Active, None, None),
+            (0x0601, Active, None, None),
+            (0x0411, Reserved, None, Some(2676)),
+            (0x0412, Reserved, None, Some(2484)),
+            (0x0413, Reserved, None, Some(1628)),
+            (0x0210, Reserved, Some(56), Some(2828)),
+            (0x0212, Reserved, Some(56), Some(1452)),
+            (0x0104, Reserved, Some(1793), None),
+            (0x0205, Reserved, Some(64), None),
+        ];
+        let reg = SchemeStatusRegistry::genesis();
+        for (id, status, pk, sig) in table {
+            let info = SchemeId(*id)
+                .info()
+                .unwrap_or_else(|| panic!("0x{id:04x} row"));
+            assert_eq!(info.genesis_status, *status, "0x{id:04x}");
+            assert_eq!(
+                reg.scheme_status(SchemeId(*id)),
+                Some(*status),
+                "0x{id:04x}"
+            );
+            assert_eq!(info.public_key_len, *pk, "0x{id:04x}");
+            assert_eq!(info.signature_len, *sig, "0x{id:04x}");
+        }
+        // The NIST additional range stays closed.
+        for id in [0x0500u16, 0x0555, 0x05FF] {
+            assert_eq!(reg.scheme_status(SchemeId(id)), Some(Reserved));
+            assert!(!reg.scheme_verifies(SchemeId(id)));
+        }
+        // Account families: one classical, one lattice, the hash device rows.
+        assert_eq!(
+            SchemeId::ED25519.account_family(),
+            Some(AccountFamily::Classical)
+        );
+        assert_eq!(
+            SchemeId::ML_DSA_87.account_family(),
+            Some(AccountFamily::Lattice)
+        );
+        assert_eq!(
+            SchemeId::BUDL2_L3_DEVICE_W8.account_family(),
+            Some(AccountFamily::HashDevice)
+        );
+        assert_eq!(SchemeId::BUDL2_L5_W8.account_family(), None);
+    }
+
+    #[test]
+    fn reserved_rows_refuse_until_activated() {
+        let mut reg = SchemeStatusRegistry::genesis();
+        for id in [
+            SchemeId::BUDL2_L5,
+            SchemeId::BUDL2_L5_DEVICE,
+            SchemeId::BUDL2_L3,
+            SchemeId::LMS_SHA256,
+            SchemeId::LMS_SHA256_W8_DEVICE,
+            SchemeId::FN_DSA_1024,
+            SchemeId::SLH_DSA_LIMITED,
+        ] {
+            assert!(!reg.scheme_verifies(id), "{id:?} verifies while reserved");
+            assert!(!reg.scheme_signs(id), "{id:?} signs while reserved");
+        }
+        reg.apply_protocol_decision(&[(SchemeId::BUDL2_L5, SchemeStatus::Active)])
+            .unwrap();
+        assert!(reg.scheme_verifies(SchemeId::BUDL2_L5));
+        assert!(reg.scheme_signs(SchemeId::BUDL2_L5));
+        // The canary does not open a reserved row other than the device spare,
+        // and opens that one only after a BUDL-2 device row was hit.
+        assert!(reg
+            .transition_scheme(
+                SchemeId::LMS_SHA256,
+                SchemeStatus::Active,
+                TransitionSource::CanaryAlarm
+            )
+            .is_err());
+        assert!(reg
+            .transition_scheme(
+                SchemeId::LMS_SHA256_W8_DEVICE,
+                SchemeStatus::Active,
+                TransitionSource::CanaryAlarm
+            )
+            .is_err());
+        reg.transition_scheme(
+            SchemeId::BUDL2_L3_DEVICE_W8,
+            SchemeStatus::Deprecated,
+            TransitionSource::CanaryAlarm,
+        )
+        .unwrap();
+        reg.transition_scheme(
+            SchemeId::LMS_SHA256_W8_DEVICE,
+            SchemeStatus::Active,
+            TransitionSource::CanaryAlarm,
+        )
+        .unwrap();
+        assert!(reg.scheme_signs(SchemeId::LMS_SHA256_W8_DEVICE));
+    }
+
+    /// INV-S1 across decisions: two votes in a row cannot take two account
+    /// families down, where one vote cannot; a canary still can.
+    #[test]
+    fn sequential_decisions_cannot_take_two_account_families_down() {
+        let mut reg = SchemeStatusRegistry::genesis();
+        for id in [SchemeId::ED25519, SchemeId::ML_DSA_87] {
+            reg.apply_protocol_decision(&[(id, SchemeStatus::Deprecated)])
+                .unwrap();
+        }
+        reg.apply_protocol_decision(&[(SchemeId::ED25519, SchemeStatus::Disabled)])
+            .unwrap();
+        assert_eq!(reg.account_families_down().len(), 1);
+        let before = reg.clone();
+        assert_eq!(
+            reg.apply_protocol_decision(&[(SchemeId::ML_DSA_87, SchemeStatus::Disabled)]),
+            Err(SchemeError::DecisionDisablesTwoAccountFamilies)
+        );
+        assert_eq!(
+            reg.apply_governed_steps(
+                &[(SchemeId::ML_DSA_87, SchemeStatus::Disabled)],
+                TransitionSource::ProtocolCutoff
+            ),
+            Err(SchemeError::DecisionDisablesTwoAccountFamilies)
+        );
+        assert_eq!(reg, before, "a refused decision changes nothing");
+        // The canary is not a vote.
+        reg.transition_scheme(
+            SchemeId::ML_DSA_87,
+            SchemeStatus::Disabled,
+            TransitionSource::CanaryAlarm,
+        )
+        .unwrap();
+        assert_eq!(reg.account_families_down().len(), 2);
+    }
+
+    #[test]
+    fn protocol_decision_cannot_disable_two_account_families() {
+        let mut reg = SchemeStatusRegistry::genesis();
+        reg.apply_protocol_decision(&[
+            (SchemeId::ED25519, SchemeStatus::Deprecated),
+            (SchemeId::ML_DSA_87, SchemeStatus::Deprecated),
+        ])
+        .unwrap();
+        let before = reg.clone();
+        assert_eq!(
+            reg.apply_protocol_decision(&[
+                (SchemeId::ED25519, SchemeStatus::Disabled),
+                (SchemeId::ML_DSA_87, SchemeStatus::Disabled),
+            ]),
+            Err(SchemeError::DecisionDisablesTwoAccountFamilies)
+        );
+        assert_eq!(reg, before, "a refused decision changes nothing");
+        // One family per decision is allowed.
+        reg.apply_protocol_decision(&[(SchemeId::ED25519, SchemeStatus::Disabled)])
+            .unwrap();
+        assert!(!reg.scheme_verifies(SchemeId::ED25519));
+        // A failing step rolls the whole decision back.
+        let before = reg.clone();
+        assert!(reg
+            .apply_protocol_decision(&[
+                (SchemeId::SLH_DSA_SHAKE_256F, SchemeStatus::Active),
+                (SchemeId::LDF_PAIR_SEAL, SchemeStatus::Disabled),
+            ])
+            .is_err());
+        assert_eq!(reg, before);
+        assert_eq!(
+            reg.apply_protocol_decision(&[]),
+            Err(SchemeError::MalformedDecision)
+        );
+        assert_eq!(
+            reg.apply_protocol_decision(&[
+                (SchemeId::SLH_DSA_SHAKE_256F, SchemeStatus::Active),
+                (SchemeId::SLH_DSA_SHAKE_256F, SchemeStatus::Active),
+            ]),
+            Err(SchemeError::MalformedDecision)
+        );
+    }
+
+    #[test]
+    fn hash_rows_only_disabled_by_canary() {
+        for id in [
+            SchemeId::BUDL2_L5_W8,
+            SchemeId::BUDL2_L5_DEVICE_W8,
+            SchemeId::BUDL2_L3_DEVICE_W8,
+            SchemeId::LMS_SHA256_W8,
+        ] {
+            assert!(id.is_hash_row());
+            let mut reg = SchemeStatusRegistry::genesis();
+            reg.apply_protocol_decision(&[(id, SchemeStatus::Deprecated)])
+                .unwrap();
+            assert_eq!(
+                reg.apply_protocol_decision(&[(id, SchemeStatus::Disabled)]),
+                Err(SchemeError::HashRowDisabledOnlyByCanary(id))
+            );
+            assert_eq!(
+                reg.transition_scheme(id, SchemeStatus::Disabled, TransitionSource::ProtocolCutoff),
+                Err(SchemeError::HashRowDisabledOnlyByCanary(id))
+            );
+            reg.transition_scheme(id, SchemeStatus::Disabled, TransitionSource::CanaryAlarm)
+                .unwrap();
+            assert!(!reg.scheme_verifies(id));
+        }
+        assert!(!SchemeId::SLH_DSA_SHAKE_256S.is_hash_row());
+    }
+
+    #[test]
+    fn no_source_can_disable_the_succession_seal() {
+        let mut reg = SchemeStatusRegistry::genesis();
+        reg.transition_scheme(
+            SchemeId::LDF_SUCCESSION_SEAL,
+            SchemeStatus::Deprecated,
+            TransitionSource::CanaryAlarm,
+        )
+        .unwrap();
+        for source in [
+            TransitionSource::CanaryAlarm,
+            TransitionSource::ProtocolCutoff,
+            TransitionSource::ProtocolDecision,
+        ] {
+            assert_eq!(
+                reg.transition_scheme(
+                    SchemeId::LDF_SUCCESSION_SEAL,
+                    SchemeStatus::Disabled,
+                    source
+                ),
+                Err(SchemeError::FinalityDomainStaysEnabled)
+            );
+        }
     }
 }

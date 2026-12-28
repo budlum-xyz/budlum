@@ -74,7 +74,7 @@ use crate::cross_domain::external::spec::{
     VerificationPolicy,
 };
 use crate::crypto::facts::ObservedScheme;
-use crate::crypto::primitives::{verify_signature, KeyPair};
+use crate::crypto::primitives::verify_signature;
 use crate::crypto::scheme::SchemeId;
 use serde::{Deserialize, Serialize};
 
@@ -84,22 +84,13 @@ pub const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 /// A ceiling on the certificate's signers. Cardano mainnet has run past three
 /// thousand registered pools; a certificate with more entries than this is a
 /// payload shape this adapter does not read.
-pub const MAX_SIGNERS: usize = 4_096;
+pub(crate) const MAX_SIGNERS: usize = 4_096;
 
 /// An Ed25519 public key is 32 bytes.
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 
 /// An Ed25519 signature is 64 bytes.
 pub const ED25519_SIGNATURE_LEN: usize = 64;
-
-/// An Ed25519 secret key's seed is 32 bytes.
-pub const ED25519_SECRET_KEY_LEN: usize = 32;
-
-/// A Mithril certificate's aggregated signature is a BLS12-381 G2 point in
-/// compressed form, 96 bytes. Carried so the certificate's own signature
-/// envelope has a length to check; the `SignedEntity` proof it binds is what
-/// the multi-signature actually attests.
-pub const MITHRIL_AGGREGATE_SIGNATURE_LEN: usize = 96;
 
 /// Note on the wire shape: `serde` derives for `[u8; 32]` and not for the
 /// 64-byte signature arrays, so signatures travel as `Vec<u8>` and
@@ -129,20 +120,20 @@ pub const ADAPTER_VERSION: u32 = 1;
 
 /// The prefix of every message this adapter verifies. Split from the body so
 /// the two never share a preimage by accident.
-pub const PRAOS_VOTE_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_VOTE_V1";
+pub(crate) const PRAOS_VOTE_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_VOTE_V2";
 
 /// The prefix of the Mithril certificate message.
-pub const MITHRIL_CERT_TAG: &[u8] = b"BDLM_MITHRIL_CERT_V1";
+const MITHRIL_CERT_TAG: &[u8] = b"BDLM_MITHRIL_CERT_V2";
 
 /// The prefix of a Praos equivocation digest.
-pub const EQUIVOCATION_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_EQUIVOCATION_V1";
+pub(crate) const EQUIVOCATION_TAG: &[u8] = b"BDLM_OUROBOROS_PRAOS_EQUIVOCATION_V1";
 
 /// How much of the stake a Mithril certificate must carry, as a fraction of
 /// the registered total: two thirds, rounded up. Expressing it as a ratio
 /// keeps the number honest when the total is not divisible by three.
-pub const THRESHOLD_NUMERATOR: u128 = 2;
+const THRESHOLD_NUMERATOR: u128 = 2;
 /// See [`THRESHOLD_NUMERATOR`].
-pub const THRESHOLD_DENOMINATOR: u128 = 3;
+const THRESHOLD_DENOMINATOR: u128 = 3;
 
 /// `ceil(2 * total / 3)`, in checked arithmetic.
 ///
@@ -150,7 +141,7 @@ pub const THRESHOLD_DENOMINATOR: u128 = 3;
 ///
 /// [`AdapterError::ConsensusRule`] when `2 * total` overflows, which a stake
 /// distribution that large would have to be malformed to cause.
-pub fn mithril_threshold(total: u128) -> Result<u128, AdapterError> {
+pub(crate) fn mithril_threshold(total: u128) -> Result<u128, AdapterError> {
     let doubled = total
         .checked_mul(THRESHOLD_NUMERATOR)
         .ok_or_else(|| rule("the registered stake total overflows when doubled"))?;
@@ -163,7 +154,7 @@ pub fn mithril_threshold(total: u128) -> Result<u128, AdapterError> {
 
 /// The adapter id, derived from its name.
 #[must_use]
-pub fn praos_adapter_id() -> AdapterId {
+pub(crate) fn praos_adapter_id() -> AdapterId {
     AdapterId::from_name("cardano-praos-mithril-finality")
 }
 
@@ -185,7 +176,7 @@ pub struct EpochSigner {
 pub struct EpochStake {
     /// The epoch this distribution is for.
     pub epoch: u64,
-    /// The registered signers, at most [`MAX_SIGNERS`].
+    /// The registered signers, at most `MAX_SIGNERS`.
     pub signers: Vec<EpochSigner>,
 }
 
@@ -275,7 +266,7 @@ pub struct PraosSlotProof {
     /// ECVRF output read as a big-endian integer. This is the number the
     /// ledger's threshold is compared against.
     pub vrf_output: u64,
-    /// The producer's signature over [`praos_vote_message`], 64 bytes as
+    /// The producer's signature over `praos_vote_message`, 64 bytes as
     /// carried on the wire and checked by [`PraosSlotProof::exact_signature`].
     pub signature: Vec<u8>,
 }
@@ -302,17 +293,17 @@ impl PraosSlotProof {
 /// Praos tests `vrf_output / 2^64 < 1 - (1 - f)^(stake / total)`, i.e. the
 /// threshold is `2^64 * (1 - (1 - f)^(stake/total))`. Budlum does not carry
 /// `f` on chain: the epoch's active-slot coefficient is network policy, and
-/// this adapter is handed the threshold the ledger computed rather than
-/// re-deriving it from a coefficient it would have to guess. What the adapter
-/// *does* derive is the relation that matters for security: the threshold must
-/// not exceed `stake / total * 2^64 * f_max`, and `f_max` is the largest
-/// active-slot coefficient Cardano has ever run, 0.22 - so a validator with
-/// one percent of the stake cannot be handed a threshold worth ten percent of
-/// the lottery.
-pub const MAX_ACTIVE_SLOT_COEFFICIENT_PPM: u128 = 220_000;
+/// this adapter would have to guess it. What it derives is the relation that
+/// matters for security: a VRF number must fall under
+/// `stake / total * 2^64 * f_max`, and `f_max` is the largest active-slot
+/// coefficient Cardano has ever run, 0.22 - so a validator with one percent of
+/// the stake cannot claim ten percent of the slots. A number between the
+/// ledger's own threshold and this bound is not told apart here; the
+/// certificate over the block is what a wrong slot has to get past.
+pub(crate) const MAX_ACTIVE_SLOT_COEFFICIENT_PPM: u128 = 220_000;
 
 /// The lottery space, `2^64`.
-pub const LOTTERY_SPACE: u128 = 1u128 << 64;
+pub(crate) const LOTTERY_SPACE: u128 = 1u128 << 64;
 
 /// The largest threshold a validator holding `stake` out of `total` may be
 /// given, as `floor(stake * 2^64 * f_max / total)`.
@@ -321,7 +312,7 @@ pub const LOTTERY_SPACE: u128 = 1u128 << 64;
 ///
 /// [`AdapterError::ConsensusRule`] for a zero total or an arithmetic
 /// overflow.
-pub fn max_threshold_for(stake: u128, total: u128) -> Result<u128, AdapterError> {
+pub(crate) fn max_threshold_for(stake: u128, total: u128) -> Result<u128, AdapterError> {
     if total == 0 {
         return Err(rule("the registered stake total is zero"));
     }
@@ -340,18 +331,29 @@ pub fn max_threshold_for(stake: u128, total: u128) -> Result<u128, AdapterError>
         .map(|scaled| scaled / 1_000_000)
 }
 
-/// The message the Praos slot proof signs: the producer commits to the slot,
-/// the block height, the state root and the VRF number it claims.
+/// Append the chain a message is signed for. An operator that reuses its key
+/// on a test network must not have certified the main one by doing so.
+fn push_scope(message: &mut Vec<u8>, network: &str, chain_id: u64) {
+    message.extend_from_slice(&(network.len() as u64).to_le_bytes());
+    message.extend_from_slice(network.as_bytes());
+    message.extend_from_slice(&chain_id.to_le_bytes());
+}
+
+/// The message the Praos slot proof signs: the producer commits to the chain,
+/// the slot, the block height, the state root and the VRF number it claims.
 #[must_use]
-pub fn praos_vote_message(
+pub(crate) fn praos_vote_message(
+    network: &str,
+    chain_id: u64,
     producer: &[u8; ED25519_PUBLIC_KEY_LEN],
     slot: u64,
     height: u64,
     state_root: &[u8; 32],
     vrf_output: u64,
 ) -> Vec<u8> {
-    let mut message = Vec::with_capacity(PRAOS_VOTE_TAG.len() + 32 + 8 * 3 + 32);
+    let mut message = Vec::with_capacity(PRAOS_VOTE_TAG.len() + network.len() + 8 * 5 + 64);
     message.extend_from_slice(PRAOS_VOTE_TAG);
+    push_scope(&mut message, network, chain_id);
     message.extend_from_slice(producer);
     message.extend_from_slice(&slot.to_le_bytes());
     message.extend_from_slice(&height.to_le_bytes());
@@ -360,12 +362,19 @@ pub fn praos_vote_message(
     message
 }
 
-/// The message a Mithril certificate signs: the certified height, the state
-/// root, and the epoch whose stake distribution certified it.
+/// The message a Mithril certificate signs: the chain, the certified height,
+/// the state root, and the epoch whose stake distribution certified it.
 #[must_use]
-pub fn mithril_certificate_message(epoch: u64, height: u64, state_root: &[u8; 32]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(MITHRIL_CERT_TAG.len() + 8 * 2 + 32);
+pub(crate) fn mithril_certificate_message(
+    network: &str,
+    chain_id: u64,
+    epoch: u64,
+    height: u64,
+    state_root: &[u8; 32],
+) -> Vec<u8> {
+    let mut message = Vec::with_capacity(MITHRIL_CERT_TAG.len() + network.len() + 8 * 4 + 32);
     message.extend_from_slice(MITHRIL_CERT_TAG);
+    push_scope(&mut message, network, chain_id);
     message.extend_from_slice(&epoch.to_le_bytes());
     message.extend_from_slice(&height.to_le_bytes());
     message.extend_from_slice(state_root);
@@ -410,9 +419,6 @@ pub struct MithrilEvidence {
     pub state_root: [u8; 32],
     /// The Praos slot proof of the block at that height.
     pub slot_proof: PraosSlotProof,
-    /// The threshold the ledger computed for the producer this epoch, in
-    /// lottery units.
-    pub producer_threshold: u64,
     /// The certificate's signatures.
     pub signatures: Vec<MithrilSignature>,
 }
@@ -498,11 +504,6 @@ impl MithrilEvidence {
                 ))
             })?;
         }
-        if self.producer_threshold == 0 {
-            return Err(rule(
-                "the evidence claims a zero Praos threshold, which no stake entitles",
-            ));
-        }
         if self.slot_proof.producer.iter().all(|b| *b == 0) {
             return Err(rule("the slot proof names an all-zero producer"));
         }
@@ -515,8 +516,14 @@ impl MithrilEvidence {
 
     /// The certificate message every signer signed.
     #[must_use]
-    pub fn certificate_message(&self) -> Vec<u8> {
-        mithril_certificate_message(self.epoch, self.height, &self.state_root)
+    pub(crate) fn certificate_message(&self, network: &str) -> Vec<u8> {
+        mithril_certificate_message(
+            network,
+            self.chain_id,
+            self.epoch,
+            self.height,
+            &self.state_root,
+        )
     }
 }
 
@@ -540,7 +547,7 @@ pub struct PraosEquivocationProof {
 impl PraosEquivocationProof {
     /// Recompute the digest from the proof's own fields.
     #[must_use]
-    pub fn recomputed_digest(&self) -> [u8; 32] {
+    pub(crate) fn recomputed_digest(&self) -> [u8; 32] {
         let mut acc = Vec::with_capacity(512);
         acc.extend_from_slice(EQUIVOCATION_TAG);
         acc.extend_from_slice(&self.producer);
@@ -657,7 +664,7 @@ impl OuroborosMithrilAdapter {
 
     /// The pinned stake distribution for `epoch`.
     #[must_use]
-    pub fn epoch_stake(&self, epoch: u64) -> Option<&EpochStake> {
+    pub(crate) fn epoch_stake(&self, epoch: u64) -> Option<&EpochStake> {
         self.epochs.iter().find(|entry| entry.epoch == epoch)
     }
 
@@ -666,7 +673,7 @@ impl OuroborosMithrilAdapter {
     /// # Errors
     ///
     /// Any [`AdapterError`].
-    pub fn verify_evidence(
+    pub(crate) fn verify_evidence(
         &self,
         evidence: &RawConsensusEvidence,
         policy: &VerificationPolicy,
@@ -812,24 +819,19 @@ impl OuroborosMithrilAdapter {
             return Err(rule("the block's producer holds zero stake this epoch"));
         }
         // The lottery: a slot is the producer's only when the VRF number falls
-        // under the threshold its stake entitles it to.
-        if u128::from(proof.vrf_output) >= u128::from(decoded.producer_threshold) {
-            return Err(rule(format!(
-                "the VRF number {} is not under the producer's threshold {}",
-                proof.vrf_output, decoded.producer_threshold
-            )));
-        }
-        // And the threshold itself must be one its stake could justify. This is
-        // the line that stops a producer from presenting a threshold of
-        // `2^64` and claiming every slot.
+        // under the largest threshold its pinned stake could justify. The
+        // threshold is computed here: one the evidence brought along would be
+        // a number nobody signed.
         let bound = max_threshold_for(producer_stake, total)?;
-        if u128::from(decoded.producer_threshold) > bound {
+        if u128::from(proof.vrf_output) >= bound {
             return Err(rule(format!(
-                "the producer's threshold {} exceeds the {bound} its {producer_stake} of {total} lovelace could justify",
-                decoded.producer_threshold
+                "the VRF number {} is not under the {bound} its producer's {producer_stake} of {total} lovelace could justify",
+                proof.vrf_output
             )));
         }
         let message = praos_vote_message(
+            &self.network,
+            decoded.chain_id,
             &proof.producer,
             proof.slot,
             decoded.height,
@@ -858,7 +860,7 @@ impl OuroborosMithrilAdapter {
         decoded: &MithrilEvidence,
         stake: &EpochStake,
     ) -> Result<u128, AdapterError> {
-        let message = decoded.certificate_message();
+        let message = decoded.certificate_message(&self.network);
         let mut signed_stake: u128 = 0;
         let mut seen: Vec<[u8; ED25519_PUBLIC_KEY_LEN]> =
             Vec::with_capacity(decoded.signatures.len());
@@ -1018,22 +1020,6 @@ fn signature_corruption(golden: &RawConsensusEvidence) -> Option<(usize, u8)> {
     Some((offset, signature.first().copied()? ^ 0x01))
 }
 
-/// The digest a Praos slot proof is identified by.
-///
-/// WIRING: the registry keys its recent-slot table by this digest, which is how
-/// a second block in one slot finds the first.
-#[must_use]
-pub fn slot_proof_digest(decoded: &MithrilEvidence) -> [u8; 32] {
-    crate::core::hash::hash_fields_bytes(&[
-        PRAOS_VOTE_TAG,
-        &decoded.slot_proof.producer,
-        &decoded.slot_proof.slot.to_le_bytes(),
-        &decoded.height.to_le_bytes(),
-        &decoded.state_root,
-        &decoded.slot_proof.vrf_output.to_le_bytes(),
-    ])
-}
-
 /// The address a producer's Ed25519 key maps to.
 #[must_use]
 pub fn producer_address(public_key: &[u8; ED25519_PUBLIC_KEY_LEN]) -> Address {
@@ -1052,14 +1038,20 @@ pub fn producer_address(public_key: &[u8; ED25519_PUBLIC_KEY_LEN]) -> Address {
 /// slot it already holds; the pair is what a slasher checks.
 #[must_use]
 pub fn proof_of_equivocation(
+    network: &str,
     first: &MithrilEvidence,
     second: &MithrilEvidence,
 ) -> Option<PraosEquivocationProof> {
     let producer = first.slot_proof.producer;
-    if second.slot_proof.producer != producer || second.slot_proof.slot != first.slot_proof.slot {
+    if second.chain_id != first.chain_id
+        || second.slot_proof.producer != producer
+        || second.slot_proof.slot != first.slot_proof.slot
+    {
         return None;
     }
     let first_message = praos_vote_message(
+        network,
+        first.chain_id,
         &producer,
         first.slot_proof.slot,
         first.height,
@@ -1067,6 +1059,8 @@ pub fn proof_of_equivocation(
         first.slot_proof.vrf_output,
     );
     let second_message = praos_vote_message(
+        network,
+        second.chain_id,
         &producer,
         second.slot_proof.slot,
         second.height,
@@ -1091,21 +1085,6 @@ pub fn proof_of_equivocation(
     Some(proof)
 }
 
-/// A key pair helper for a registration ceremony that already holds seed
-/// material.
-///
-/// WIRING: the registration ceremony builds a signer key pair from the seed it
-/// was handed; no production line in this tree holds a Cardano seed yet.
-///
-/// # Errors
-///
-/// A seed the curve rejects.
-pub fn producer_keypair(seed: &[u8; ED25519_SECRET_KEY_LEN]) -> Result<KeyPair, AdapterError> {
-    KeyPair::from_seed(seed).map_err(|e| AdapterError::Unavailable {
-        reason: format!("the Ed25519 seed is not usable: {e}"),
-    })
-}
-
 fn rule(reason: impl Into<String>) -> AdapterError {
     AdapterError::ConsensusRule {
         rule: reason.into(),
@@ -1116,6 +1095,7 @@ fn rule(reason: impl Into<String>) -> AdapterError {
 pub(crate) mod tests {
     use super::*;
     use crate::cross_domain::external::selftest::{admit, ProbeOutcome};
+    use crate::crypto::primitives::KeyPair;
 
     pub(crate) const CHAIN_ID: u64 = 7_645_382;
     pub(crate) const NETWORK: &str = "cardano-mainnet";
@@ -1155,15 +1135,22 @@ pub(crate) mod tests {
     /// A certificate signed by four of six equal signers: two thirds of the
     /// stake, 4e18 of 6e18.
     pub(crate) fn golden_evidence() -> RawConsensusEvidence {
-        let message = mithril_certificate_message(EPOCH, HEIGHT, &STATE_ROOT);
+        let message = mithril_certificate_message(NETWORK, CHAIN_ID, EPOCH, HEIGHT, &STATE_ROOT);
         let signatures = (1u8..=4)
             .map(|seed| sign_certificate(seed, &message))
             .collect();
         let producer_seed: u8 = 1;
         let producer = public_of(producer_seed);
         let vrf_output = 1_000_000u64;
-        let slot_message =
-            praos_vote_message(&producer, 92_113_004, HEIGHT, &STATE_ROOT, vrf_output);
+        let slot_message = praos_vote_message(
+            NETWORK,
+            CHAIN_ID,
+            &producer,
+            92_113_004,
+            HEIGHT,
+            &STATE_ROOT,
+            vrf_output,
+        );
         let payload = MithrilEvidence {
             chain_id: CHAIN_ID,
             epoch: EPOCH,
@@ -1177,13 +1164,6 @@ pub(crate) mod tests {
                     keypair(producer_seed).sign(&slot_message),
                 ),
             },
-            // One sixth of the lottery space: exactly the bound a 1/6 stake
-            // holder can justify at the maximum active-slot coefficient.
-            producer_threshold: u64::try_from(
-                max_threshold_for(1_000_000_000_000_000_000, 6_000_000_000_000_000_000)
-                    .expect("bound"),
-            )
-            .expect("fits"),
             signatures,
         };
         let bytes = payload.encode().expect("encodes");
@@ -1395,7 +1375,7 @@ pub(crate) mod tests {
     #[test]
     fn a_repeated_signer_is_refused_rather_than_counted_twice() {
         let base = decoded(&golden_evidence());
-        let message = base.certificate_message();
+        let message = base.certificate_message(NETWORK);
         let repeated = sign_certificate(1, &message);
         let evidence = with_payload(&base, |copy| {
             copy.signatures = vec![repeated; 6];
@@ -1414,7 +1394,7 @@ pub(crate) mod tests {
     #[test]
     fn a_signature_by_an_unregistered_key_is_refused() {
         let base = decoded(&golden_evidence());
-        let message = base.certificate_message();
+        let message = base.certificate_message(NETWORK);
         let evidence = with_payload(&base, |copy| {
             copy.signatures.push(sign_certificate(42, &message));
         });
@@ -1456,19 +1436,25 @@ pub(crate) mod tests {
         );
     }
 
-    /// The Praos lottery: a VRF number at or above the producer's threshold
-    /// means the slot was not theirs.
+    /// The Praos lottery: a VRF number at or above what a sixth of the stake
+    /// could justify means the slot was not the producer's, and the evidence
+    /// has no way to bring another threshold.
     #[test]
     fn a_vrf_number_above_the_producers_threshold_is_refused() {
         let base = decoded(&golden_evidence());
-        let threshold = base.producer_threshold;
+        let threshold = u64::try_from(
+            max_threshold_for(1_000_000_000_000_000_000, 6_000_000_000_000_000_000).expect("bound"),
+        )
+        .expect("fits");
         // At the threshold the lottery fails (the test is strict), and above
         // it by one or by everything still fails.
-        for output in [threshold, threshold + 1, u64::MAX] {
+        for output in [threshold - 1, threshold, threshold + 1, u64::MAX] {
             let evidence = with_payload(&base, |copy| {
                 copy.slot_proof.vrf_output = output;
                 // Re-sign so only the lottery comparison can refuse.
                 let message = praos_vote_message(
+                    NETWORK,
+                    CHAIN_ID,
                     &copy.slot_proof.producer,
                     copy.slot_proof.slot,
                     copy.height,
@@ -1478,35 +1464,17 @@ pub(crate) mod tests {
                 copy.slot_proof.signature =
                     PraosSlotProof::signature_field(keypair(1).sign(&message));
             });
-            let refused = adapter()
-                .verify(&evidence, &policy())
-                .expect_err("the slot was not the producer's");
+            let answer = adapter().verify(&evidence, &policy());
+            if output < threshold {
+                answer.expect("one under the bound is the producer's slot");
+                continue;
+            }
+            let refused = answer.expect_err("the slot was not the producer's");
             assert!(
                 matches!(refused, AdapterError::ConsensusRule { .. }),
                 "{output}: {refused:?}"
             );
         }
-    }
-
-    /// The bound on the threshold itself: a producer cannot present a
-    /// threshold larger than its stake could justify and claim every slot.
-    #[test]
-    fn a_threshold_above_what_the_producers_stake_justifies_is_refused() {
-        let base = decoded(&golden_evidence());
-        let honest_bound =
-            max_threshold_for(1_000_000_000_000_000_000, 6_000_000_000_000_000_000).expect("bound");
-        // One unit above the bound is already a claim the stake cannot back.
-        let too_generous = u64::try_from(honest_bound + 1).expect("fits");
-        let evidence = with_payload(&base, |copy| {
-            copy.producer_threshold = too_generous;
-        });
-        let refused = adapter()
-            .verify(&evidence, &policy())
-            .expect_err("a threshold its stake cannot justify is a claim on every slot");
-        assert!(
-            matches!(refused, AdapterError::ConsensusRule { .. }),
-            "{refused:?}"
-        );
     }
 
     /// A block produced by a key that holds no stake this epoch is not a block
@@ -1519,6 +1487,8 @@ pub(crate) mod tests {
         let evidence = with_payload(&base, |copy| {
             copy.slot_proof.producer = stranger_key;
             let message = praos_vote_message(
+                NETWORK,
+                CHAIN_ID,
                 &stranger_key,
                 copy.slot_proof.slot,
                 copy.height,
@@ -1541,7 +1511,8 @@ pub(crate) mod tests {
     #[test]
     fn a_certificate_for_an_unpinned_epoch_is_refused() {
         let base = decoded(&golden_evidence());
-        let message = mithril_certificate_message(EPOCH + 1, HEIGHT, &STATE_ROOT);
+        let message =
+            mithril_certificate_message(NETWORK, CHAIN_ID, EPOCH + 1, HEIGHT, &STATE_ROOT);
         let evidence = with_payload(&base, |copy| {
             copy.epoch = EPOCH + 1;
             copy.signatures = (1u8..=4)
@@ -1579,6 +1550,8 @@ pub(crate) mod tests {
         second.height = HEIGHT + 1;
         second.state_root = [0x52; 32];
         let message = praos_vote_message(
+            NETWORK,
+            CHAIN_ID,
             &second.slot_proof.producer,
             second.slot_proof.slot,
             second.height,
@@ -1587,21 +1560,21 @@ pub(crate) mod tests {
         );
         second.slot_proof.signature = PraosSlotProof::signature_field(keypair(1).sign(&message));
 
-        let proof =
-            proof_of_equivocation(&first, &second).expect("one producer, one slot, two blocks");
+        let proof = proof_of_equivocation(NETWORK, &first, &second)
+            .expect("one producer, one slot, two blocks");
         assert_eq!(proof.first_height, HEIGHT);
         assert_eq!(proof.second_height, HEIGHT + 1);
         proof.check().expect("the proof holds");
         // A proof that names one block twice is not a proof.
-        assert!(proof_of_equivocation(&first, &first).is_none());
+        assert!(proof_of_equivocation(NETWORK, &first, &first).is_none());
         // Nor is a pair by two different producers.
         let mut other_producer = second.clone();
         other_producer.slot_proof.producer = public_of(2);
-        assert!(proof_of_equivocation(&first, &other_producer).is_none());
+        assert!(proof_of_equivocation(NETWORK, &first, &other_producer).is_none());
         // Nor a pair in two different slots.
         let mut later_slot = second;
         later_slot.slot_proof.slot += 1;
-        assert!(proof_of_equivocation(&first, &later_slot).is_none());
+        assert!(proof_of_equivocation(NETWORK, &first, &later_slot).is_none());
         // And a tampered proof no longer holds together.
         let mut tampered = proof;
         tampered.second_message[PRAOS_VOTE_TAG.len()] ^= 0xFF;
@@ -1680,11 +1653,33 @@ pub(crate) mod tests {
     #[test]
     fn a_payload_with_trailing_bytes_is_malformed() {
         let evidence = golden_evidence();
-        let mut extended = evidence.payload.clone();
+        let mut extended = evidence.payload;
         extended.push(0x00);
         assert!(matches!(
             MithrilEvidence::decode(&extended),
             Err(AdapterError::Malformed { .. })
+        ));
+    }
+
+    /// A certificate signed for one network or chain does not certify another
+    /// one that happens to list the same keys.
+    #[test]
+    fn a_certificate_does_not_travel_between_chains() {
+        let golden = golden_evidence();
+        let mut preprod = golden.clone();
+        preprod.network = "cardano-preprod".to_string();
+        let elsewhere = OuroborosMithrilAdapter::new("cardano-preprod", CHAIN_ID)
+            .with_epoch_stake(stake_distribution(EPOCH));
+        assert!(matches!(
+            elsewhere.verify(&preprod, &policy()),
+            Err(AdapterError::Crypto { .. })
+        ));
+        let relabelled = with_payload(&decoded(&golden), |copy| copy.chain_id = CHAIN_ID + 1);
+        let other_chain = OuroborosMithrilAdapter::new(NETWORK, CHAIN_ID + 1)
+            .with_epoch_stake(stake_distribution(EPOCH));
+        assert!(matches!(
+            other_chain.verify(&relabelled, &policy()),
+            Err(AdapterError::Crypto { .. })
         ));
     }
 
@@ -1710,5 +1705,23 @@ pub(crate) mod tests {
             producer_address(&public_of(1)),
             producer_address(&public_of(2))
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let golden = golden_evidence();
+        let pinned = PinnedPraosEpochs {
+            chain_id: CHAIN_ID,
+            epochs: vec![stake_distribution(EPOCH)],
+        };
+        let policy = policy();
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::OuroborosMithril {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }
