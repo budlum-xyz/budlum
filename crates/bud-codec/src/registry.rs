@@ -5,8 +5,9 @@
 //! what content it applies to, which speed class the reference client must
 //! reach on one core, and whether the codec is open.
 //!
-//! [`CodecState::Open`] means the decoder lives in this crate: every payload a
-//! past encoder wrote decodes the same way forever. [`CodecState::Closed`]
+//! [`CodecState::Open`] means the decoder lives in this crate, or, for codec 29
+//! alone, in `bud-qrv`, which a node never links: every payload a past encoder
+//! wrote decodes the same way forever. [`CodecState::Closed`]
 //! means the definition is frozen without an active decoder: it is refused and
 //! never selected. [`CodecState::Reserved`] marks an id that is not valid: the
 //! never-assigned id 9, and every id whose name promised an algorithm the
@@ -24,7 +25,8 @@ pub mod shared_context;
 /// entries through `entry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecState {
-    /// The decoder is in this crate and tested.
+    /// The decoder is written and tested: in this crate, or for codec 29 in
+    /// `bud-qrv`.
     Open,
     /// The definition is frozen, the decoder is not available. Refused.
     Closed,
@@ -67,7 +69,7 @@ pub struct CodecEntry {
 /// reserved until it has a specification, vectors from an independent
 /// implementation and a round-trip fuzz target; a name always describes the
 /// bit stream the id decodes.
-const ROWS: [CodecEntry; 29] = [
+const ROWS: [CodecEntry; 30] = [
     CodecEntry {
         id: 0,
         name: "raw",
@@ -271,17 +273,24 @@ const ROWS: [CodecEntry; 29] = [
         speed: Some(Speed::High),
         state: CodecState::Open,
     },
+    CodecEntry {
+        id: crate::QRV,
+        name: "B.U.D. QR video (BQV3): scenes as their differences from what both sides hold",
+        applies_to: "any content of up to 1 GiB",
+        speed: Some(Speed::Slow),
+        state: CodecState::Open,
+    },
 ];
 
 /// This static is exposed for the crate's tests in `lib.rs`; it is also the table the `bud_codec_and_replace` gate reads.
 ///
 /// The register, in id order.
-pub static REGISTER: [CodecEntry; 29] = ROWS;
+pub static REGISTER: [CodecEntry; 30] = ROWS;
 
 /// This constant is exposed for the `bud_codec_decode` fuzz target, which draws ids up to it.
 ///
 /// The largest registered id.
-pub const MAX_ID: CodecId = 28;
+pub const MAX_ID: CodecId = 29;
 
 /// The id that was never a codec. Never valid.
 #[cfg(test)]
@@ -306,7 +315,7 @@ pub const fn is_registered(id: CodecId) -> bool {
     matches!(row_state(id), Some(CodecState::Open | CodecState::Closed))
 }
 
-/// Whether `id` has a decoder in this crate.
+/// Whether `id` is open.
 #[must_use]
 pub const fn is_open_row(id: CodecId) -> bool {
     matches!(row_state(id), Some(CodecState::Open))
@@ -331,7 +340,7 @@ mod tests {
 
     #[test]
     fn every_id_is_registered_exactly_once() {
-        assert_eq!(REGISTER.len(), 29);
+        assert_eq!(REGISTER.len(), 30);
         for (index, row) in REGISTER.iter().enumerate() {
             assert_eq!(row.id, index as u16, "row {index} carries another id");
             assert!(!row.name.is_empty());
@@ -376,7 +385,7 @@ mod tests {
                 "expansion codec {id} must be closed at testnet launch"
             );
         }
-        for id in [0, 1, 3, 4, 5, 10, 11, 12, 27, 28] {
+        for id in [0, 1, 3, 4, 5, 10, 11, 12, 27, 28, 29] {
             assert!(crate::is_open_on_testnet(id), "launch codec {id}");
         }
     }

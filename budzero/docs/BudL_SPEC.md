@@ -94,6 +94,17 @@ member_access := expr '.' ident
 > rejects a program that uses those names, and says why.
 
 > [!NOTE]
+> A witness field, a storage field, a mapping key, a mapping value and an
+> `emit` argument are **one word** each: `u64`, `bool` or `field`. The compiler
+> refuses a struct there (its value is a heap address of one run) and an
+> `Address` or a `Hash32` (four words; declare four `u64` fields). A `bool`
+> witness is held to 0 or 1 before `main` runs, because the prover writes it.
+
+> [!NOTE]
+> Structs, the `Digest4` of `hash4` included, cannot be compared with `==` or
+> `!=`. Compare their fields.
+
+> [!NOTE]
 > `Address` and `Hash32` are **opaque**: they can do nothing beyond `==`,
 > assignment and being a hash input. A VM register is 8 bytes and these values
 > are 32 bytes; allowing arithmetic would operate on one of four limbs and
@@ -349,10 +360,12 @@ Locking tests: `bud-proof/tests/compiled_branching.rs` proves the compiler's
 
 ## 10. The public input contract: `event_digest`
 
-`ExecutionPublicInputs::event_digest` is **not a hash.** The AIR binds an
-additive accumulator carrying eight little-endian `u32` limbs
-(`COL_EVENT_DIGEST_0..8`): every `Log` row adds the low 32 bits of its `rs1`
-operand to limb 0, and limbs 1..8 stay zero.
+`ExecutionPublicInputs::event_digest` is a Poseidon chain over the events in
+the order they were emitted, four field elements wide (`COL_EVENT_DIGEST_0`
+holds them as eight 32-bit limbs). One permutation takes the events of one
+instruction: a `Log`, which is one `emit` argument, gives one value, and a
+request `Syscall` gives its marker and its operand together. So the digest
+binds every event, its full 64 bits and its place.
 
 Produce this field with `bud_proof::event_digest_from_events()`. Writing
 `keccak256(events)` produces a proof whose verification always fails with

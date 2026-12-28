@@ -281,6 +281,59 @@ impl Asm {
         self.op(Opcode::Poseidon, rd, a, b);
     }
 
+    /// Start the machine's 256-bit hash of `len` words under `tag`: clear the
+    /// accumulator and absorb `(tag, len)`. `a` and `b` are clobbered. Follow
+    /// with one [`Asm::hash_absorb`] per pair of words (an odd tail padded
+    /// with zero) and four `Asm::hash_squeeze`; the result is
+    /// `bud_vm::hash4(tag, words)`.
+    pub fn hash_begin(&mut self, tag: u64, len: u64, a: Reg, b: Reg) {
+        self.li(a, tag);
+        self.li(b, len);
+        self.emit(Opcode::HashInit, ZERO, ZERO, ZERO, 0);
+        self.emit(Opcode::HashAbsorb, ZERO, a, b, 0);
+    }
+
+    /// Absorb the words in `a` and `b` into the hash accumulator.
+    pub fn hash_absorb(&mut self, a: Reg, b: Reg) {
+        self.emit(Opcode::HashAbsorb, ZERO, a, b, 0);
+    }
+
+    /// `rd` = the next lane of the hash accumulator.
+    fn hash_squeeze(&mut self, rd: Reg) {
+        self.op(Opcode::HashSqueeze, rd, ZERO, ZERO);
+    }
+
+    /// Squeeze the four lanes of a finished hash as eight 32-bit limbs, low
+    /// limb first, handing each to `out(asm, index, register)`. The limbs are
+    /// the little-endian bytes of the lanes, so a native caller gets the same
+    /// digest from `bud_vm::chain_lanes_to_bytes(bud_vm::hash4(..))`.
+    ///
+    /// `lane`, `limb`, `mask` and `shift` are clobbered. `out` may use any
+    /// other register.
+    pub fn hash_squeeze_limbs(
+        &mut self,
+        lane: Reg,
+        limb: Reg,
+        mask: Reg,
+        shift: Reg,
+        mut out: impl FnMut(&mut Self, u32, Reg),
+    ) {
+        // 2^32 * (2^32 - 1) = p - 1, so the inverse of 2^32 is p - 2^32 + 1.
+        const INV_2_POW_32: u64 = 0xFFFF_FFFE_0000_0002;
+        self.li(mask, 0xFFFF_FFFF);
+        self.li(shift, INV_2_POW_32);
+        for k in 0..4u32 {
+            self.hash_squeeze(lane);
+            self.and(limb, lane, mask);
+            out(self, 2 * k, limb);
+            // The lane is below p and its low limb is gone, so what is left
+            // is the high limb times 2^32, exactly.
+            self.sub(lane, lane, limb);
+            self.mul(lane, lane, shift);
+            out(self, 2 * k + 1, lane);
+        }
+    }
+
     /// Stop the run with an error unless `a` is not zero.
     pub fn assert(&mut self, a: Reg) {
         self.emit(Opcode::Assert, ZERO, a, ZERO, 0);
