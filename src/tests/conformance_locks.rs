@@ -61,8 +61,8 @@ fn every_native_soft_budget_fits_inside_the_block() {
 
 #[test]
 fn the_sixty_first_full_budzero_call_is_refused_before_execution() {
-    assert!(Executor::check_contract_call_count(60).is_ok());
-    let error = Executor::check_contract_call_count(61)
+    assert!(Executor::check_contract_gas(60 * DEFAULT_CONTRACT_GAS_LIMIT).is_ok());
+    let error = Executor::check_contract_gas(61 * DEFAULT_CONTRACT_GAS_LIMIT)
         .expect_err("61 full calls price 61,000,000 BGU and must not fit a 60,000,000 BGU block");
     assert!(
         error.message().contains("block budget"),
