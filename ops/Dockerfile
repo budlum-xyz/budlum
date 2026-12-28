@@ -46,9 +46,16 @@ COPY crates/note-packing/ ./crates/note-packing/
 COPY crates/uel-abi/ ./crates/uel-abi/
 COPY crates/budlum-types/ ./crates/budlum-types/
 COPY crates/bud-codec/ ./crates/bud-codec/
+COPY crates/bud-core/ ./crates/bud-core/
+COPY crates/bud-call/ ./crates/bud-call/
+COPY crates/bud-camera/ ./crates/bud-camera/
+COPY crates/bud-client/ ./crates/bud-client/
+COPY crates/bud-lane/ ./crates/bud-lane/
+COPY crates/bud-party/ ./crates/bud-party/
 # Optional feature-gated research crate (`budl-research`); path dependencies
 # must exist in the build context even when their feature is off.
 COPY crates/budl/ ./crates/budl/
+COPY crates/budlum-slh/ ./crates/budlum-slh/
 # The BIP-39 wordlist is compiled straight into the wallet crate
 # (`mod bip39_wordlist` in `crates/wallet-core/src/lib.rs`), so a context
 # without the crate cannot build the node's wallet feature at all: the
@@ -82,10 +89,11 @@ RUN PROTOC=/usr/bin/protoc cargo build --release --locked && \
     cp target/release/budlum-core /usr/local/bin/budlum-core && \
     cp target/release/bud /usr/local/bin/bud && \
     cp target/release/budlum-faucet /usr/local/bin/budlum-faucet && \
-    cp target/release/budlum-indexer /usr/local/bin/budlum-indexer
+    cp target/release/budlum-indexer /usr/local/bin/budlum-indexer && \
+    cp target/release/budlum-domain-producer /usr/local/bin/budlum-domain-producer
 
 # ── Stage 2: Runtime ────────────────────────────────────────
-FROM cgr.dev/chainguard/wolfi-base@sha256:cfff18f50a493b2187d38f35387a4ba2c906ecbc9fc80c3434fdb526837ed063
+FROM cgr.dev/chainguard/wolfi-base@sha256:08fde33c72c0d405d41a7176291e445d12572ce9adc8fe494aa0be6e92f826a5
 
 # Runtime stage migrated from debian:bookworm-slim (which carried 305 unfixed
 # Debian no-dsa Trivy OS advisories) to digest-pinned Chainguard Wolfi glibc
@@ -114,11 +122,13 @@ COPY --from=builder /usr/local/bin/budlum-core /usr/local/bin/budlum-core
 # The CLI runs the validator key generation and the genesis ceremony
 # (`bud validator init`, `bud genesis assemble`) in the compose rehearsal.
 COPY --from=builder /usr/local/bin/bud /usr/local/bin/bud
-# One image, four roles: validator and RPC
-# node (budlum-core), faucet (budlum-faucet) and explorer API
-# (budlum-indexer). ops/testnet-local.yml picks the role by entrypoint.
+# One image, five roles: validator and RPC
+# node (budlum-core), faucet (budlum-faucet), explorer API (budlum-indexer)
+# and echo domain producer (budlum-domain-producer).
+# ops/testnet-local.yml picks the role by entrypoint.
 COPY --from=builder /usr/local/bin/budlum-faucet /usr/local/bin/budlum-faucet
 COPY --from=builder /usr/local/bin/budlum-indexer /usr/local/bin/budlum-indexer
+COPY --from=builder /usr/local/bin/budlum-domain-producer /usr/local/bin/budlum-domain-producer
 
 # Hadolint DL3066: non-numeric user-id. The user is created with the deterministic
 # UID 1000 and `USER 1000` uses the numeric form, so it resolves on the host side

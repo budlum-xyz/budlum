@@ -1,0 +1,6 @@
+{
+  "name": "@budlum/bud-client",
+  "private": true,
+  "type": "module",
+  "exports": "./index.js"
+}

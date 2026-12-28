@@ -423,7 +423,7 @@ impl SentryShieldConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PendingSourcePrefix {
     V4([u8; 3]),
-    V6([u8; 8]),
+    V6([u8; 6]),
     Other,
 }
 
@@ -445,8 +445,8 @@ fn pending_source_prefix(addr: &Multiaddr) -> Option<PendingSourcePrefix> {
                     let [a, b, c, _] = v4.octets();
                     return Some(PendingSourcePrefix::V4([a, b, c]));
                 }
-                let [p0, p1, p2, p3, p4, p5, p6, p7, ..] = ip.octets();
-                return Some(PendingSourcePrefix::V6([p0, p1, p2, p3, p4, p5, p6, p7]));
+                let [p0, p1, p2, p3, p4, p5, ..] = ip.octets();
+                return Some(PendingSourcePrefix::V6([p0, p1, p2, p3, p4, p5]));
             }
             Protocol::Memory(_) => return None,
             _ => {}
@@ -710,6 +710,32 @@ mod tests {
             .parse()
             .expect("full addr");
         (swarm, full_addr)
+    }
+
+    /// One IPv6 site holds a `/48`: counted by the `/64` it could keep every
+    /// pending handshake of a shielded validator busy, and no sentry got in.
+    #[test]
+    fn one_ipv6_site_cannot_take_every_pending_handshake() {
+        let sentry = format!("/ip4/10.0.0.2/tcp/26656/p2p/{}", PeerId::random());
+        let shield =
+            SentryShieldConfig::from_role_and_peers("validator", &[sentry], &[], None).unwrap();
+        let mut gate = SentryGateBehaviour::new(4, 4);
+        gate.set_shield(shield);
+        let local: Multiaddr = "/ip4/10.0.0.1/tcp/26656".parse().unwrap();
+        let mut knock = |n: usize, from: String| {
+            gate.handle_pending_inbound_connection(
+                ConnectionId::new_unchecked(n),
+                &local,
+                &from.parse().unwrap(),
+            )
+            .is_ok()
+        };
+        let let_in = (0..MAX_SHIELD_PENDING_TOTAL)
+            .filter(|n| knock(*n, format!("/ip6/2001:db8:7:{n:x}::1/tcp/4001")))
+            .count();
+        assert_eq!(let_in, MAX_SHIELD_PENDING_PER_SOURCE);
+        assert!(knock(1_000, "/ip6/2001:db8:8::1/tcp/4001".into()));
+        assert!(knock(1_001, "/ip4/10.0.0.2/tcp/4001".into()));
     }
 
     #[test]
