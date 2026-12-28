@@ -106,7 +106,13 @@ jobs:
       - name: Run RPC smoke (devnet)
         run: |
           SMOKE_NETWORK=devnet SMOKE_RPC_PORT=18546 cargo run --release --manifest-path xtask/tools/Cargo.toml -- smoke-rpc
+      # The image built and scanned above, not a second one: this step built
+      # ops/Dockerfile again in another builder's empty cache, which took as
+      # long as the first build (24 to 29 minutes) and put the job at its
+      # 60 minute limit.
       - name: Run Docker smoke (mainnet refuses, devnet boots)
+        env:
+          SMOKE_IMAGE: budlum-core:devnet
         run: |
           cargo run --release --manifest-path xtask/tools/Cargo.toml -- docker-smoke-mainnet
 

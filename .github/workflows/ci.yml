@@ -2431,7 +2431,9 @@ jobs:
     # statistical timing regression benchmark (cargo bench).
     name: Timing-Safe Regression
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Measured on 2026-12-28: a green run took 39 minutes and 45 seconds, 34
+    # of them the build under fat LTO, against a limit of 40.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2449,6 +2451,20 @@ jobs:
         run: |
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- timing-safe
           cargo run --release --manifest-path xtask/gates/Cargo.toml -- timing-safe --self-test
+      # The library alone peaks at about 11 GiB in one compiler process under the
+      # shipped profile (fat LTO, one codegen unit), and a benchmark builds
+      # every binary of the package beside it. The runner was stopped
+      # ("received a shutdown signal") in that build. The profile stays: the
+      # timings have to be those of the code that ships.
+      - name: Swap for the fat LTO build
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 12G /swapfile-timing
+          sudo chmod 600 /swapfile-timing
+          sudo mkswap /swapfile-timing
+          sudo swapon /swapfile-timing
+          free -m
+          df -h /
       - name: Dudect-style statistical timing test
         run: cargo bench --bench timing_safe
       # Ratio packing throughput with a determinism refusal: the step fails if the
