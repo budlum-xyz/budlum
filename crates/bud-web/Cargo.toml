@@ -1,0 +1,20 @@
+[package]
+name = "bud-web"
+version = "0.3.0"
+edition = "2021"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "B.U.D. QR video in the browser"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bud-qrv = { path = "../bud-qrv" }
+sha2 = { version = "0.10", default-features = false }
+
+[profile.release]
+overflow-checks = true
+opt-level = 3
+panic = "abort"
+codegen-units = 1
+lto = true

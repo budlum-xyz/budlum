@@ -49,23 +49,6 @@ pub struct CompactContext {
     pub notes: Vec<String>,
 }
 
-fn is_secret_label(label: &str) -> bool {
-    let lower = label.trim().to_ascii_lowercase().replace('-', "_");
-    matches!(
-        lower.as_str(),
-        "password"
-            | "passwd"
-            | "secret"
-            | "api_key"
-            | "apikey"
-            | "token"
-            | "access_token"
-            | "private_key"
-            | "mnemonic"
-            | "seed"
-    )
-}
-
 fn escape_cell(value: &str, max_chars: usize) -> String {
     let mask = crate::redact::redact_text(value);
     let redacted = if mask.report().total() > 0 {
@@ -142,7 +125,9 @@ pub fn render(ctx: &CompactContext, max_chars: Option<usize>) -> String {
         let rows: Vec<Vec<String>> = facts
             .iter()
             .map(|f| {
-                let obj = if is_secret_label(&f.subject) || is_secret_label(&f.predicate) {
+                let obj = if crate::redact::is_secret_label(&f.subject)
+                    || crate::redact::is_secret_label(&f.predicate)
+                {
                     String::from("<SECRET:MASKED>")
                 } else {
                     f.object.clone()
@@ -292,5 +277,43 @@ mod tests {
         assert!(!out.contains(&leaked));
         assert!(!out.contains("raw-credential-value"));
         assert!(out.contains(crate::redact::REDACTION_TOKEN));
+    }
+
+    /// The object of a fact stands in a cell of its own, so only its label
+    /// can say that it is a secret, whatever prefix the name carries.
+    #[test]
+    fn the_object_of_a_fact_about_a_secret_is_masked() {
+        let render_with = |subject: &str, predicate: &str| {
+            let fact = FactRow {
+                subject: subject.into(),
+                predicate: predicate.into(),
+                object: "zq7Vault".into(),
+                confidence: "high".into(),
+                evidence: None,
+            };
+            let ctx = CompactContext {
+                project_name: "p".into(),
+                facts: vec![fact],
+                relations: Vec::new(),
+                notes: Vec::new(),
+            };
+            render(&ctx, None)
+        };
+        for label in [
+            "password",
+            "DB_PASSWORD",
+            "jwtSecret",
+            "api-token",
+            "private key",
+        ] {
+            assert!(!render_with(label, "is").contains("zq7Vault"), "{label}");
+            assert!(
+                !render_with("server", label).contains("zq7Vault"),
+                "{label}"
+            );
+        }
+        for label in ["TokenFactory", "token_count", "author"] {
+            assert!(render_with(label, "is").contains("zq7Vault"), "{label}");
+        }
     }
 }
