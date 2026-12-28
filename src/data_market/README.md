@@ -8,7 +8,6 @@ listings, the sale flows, the data rights and the read gate.
 
 | File | What it holds |
 |---|---|
-| `mod.rs` | `DataMarketRegistry`: listings of B.U.D. objects and the signed purchase that settles payment and issues a `bud::grants` row |
 | `sale.rs` | The two sale flows: the optimistic sale with an online seller and the board-released sale with an offline one |
 | `assets.rs` | Base types: `AssetId`, `Signature64`, `GrantId` |
 | `data_rights.rs` | `DataAsset`, `AccessGrant`, `SaleAuthorization`, `AiDataInputRef` |
