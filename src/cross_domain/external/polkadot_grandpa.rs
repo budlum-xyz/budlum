@@ -10,18 +10,20 @@
 //! weight precommits to `target_header` or verified descendants in
 //! `votes_ancestries`.
 //!
-//! This adapter enforces six deterministic soundness invariants:
+//! This adapter enforces seven deterministic soundness invariants:
 //!
 //! 1. **Self-derived header commitment**: every [`GrandpaHeader`] (`target_header`
 //!    and every entry in `votes_ancestries`) recomputes
-//!    [`compute_grandpa_header_hash`] over `(network, number, parent_hash,
+//!    `compute_grandpa_header_hash` over `(network, number, parent_hash,
 //!    state_root, extrinsics_root, timestamp_ms, scheduled_change)` and compares
 //!    `block_hash` in constant time, refusing zero `state_root` or `block_hash`.
 //! 2. **Bounded prefix ancestry DAG verification**: `votes_ancestries` is bounded
 //!    (`<= 512` headers), duplicate-free, strictly above `target_header.number`,
 //!    and every precommit target must walk parent-by-parent with unit-decrementing
 //!    block numbers and non-regressing timestamps back to `target_header.block_hash`.
-//!    Votes on sibling forks or disconnected ancestors never contribute weight.
+//!    Votes on sibling forks or disconnected ancestors never contribute weight,
+//!    a header no vote passes through is refused, and depth is counted up to the
+//!    height more than a third of the weight voted at.
 //! 3. **Overflow-free strict `> 2/3` supermajority**: authority weights sum in
 //!    checked `u128`, duplicate or unknown authority keys fail closed, and quorum
 //!    requires `signed_weight * 3 > total_weight * 2` via division-based `u128`
@@ -158,7 +160,7 @@ pub struct GrandpaHeader {
     pub timestamp_ms: u64,
     /// Optional scheduled authority-set rotation digest committed in this header.
     pub scheduled_change: Option<GrandpaScheduledChange>,
-    /// Canonical header hash matching [`compute_grandpa_header_hash`].
+    /// Canonical header hash matching `compute_grandpa_header_hash`.
     pub block_hash: Hash32,
 }
 
@@ -173,7 +175,7 @@ pub struct GrandpaSignedPrecommit {
     pub target_number: u64,
     /// Signing authority's 32-byte Ed25519 public key.
     pub authority_pubkey: [u8; 32],
-    /// 64-byte Ed25519 signature over [`grandpa_precommit_sign_bytes`].
+    /// 64-byte Ed25519 signature over `grandpa_precommit_sign_bytes`.
     pub ed25519_sig: Vec<u8>,
 }
 
@@ -220,7 +222,7 @@ struct GrandpaJustificationWire {
 ///
 /// Public: exposed for relayers, justification builders, and header verification.
 #[must_use]
-pub fn compute_grandpa_header_hash(
+pub(crate) fn compute_grandpa_header_hash(
     network: &str,
     number: u64,
     parent_hash: &Hash32,
@@ -259,7 +261,7 @@ pub fn compute_grandpa_header_hash(
 ///
 /// Public: exposed for GRANDPA precommit signing and equivocation verification.
 #[must_use]
-pub fn grandpa_precommit_sign_bytes(
+pub(crate) fn grandpa_precommit_sign_bytes(
     network: &str,
     set_id: u64,
     round: u64,
@@ -328,7 +330,7 @@ fn parse_authority_table(
 ///
 /// Returns [`AdapterError::ConsensusRule`] if `authorities` violates set bounds,
 /// uniqueness, or non-zero weight rules.
-pub fn compute_grandpa_authority_set_hash(
+pub(crate) fn compute_grandpa_authority_set_hash(
     set_id: u64,
     authorities: &[GrandpaAuthority],
 ) -> Result<Hash32, AdapterError> {
@@ -500,22 +502,6 @@ pub fn justification_round(payload: &[u8]) -> Option<u64> {
     read_le_u64(payload, 16).ok()
 }
 
-/// Overflow-free minimum weight strictly exceeding `2/3` of `total_weight`:
-/// `floor((2 * total_weight) / 3) + 1`.
-fn min_strict_two_thirds_weight(total_weight: u128) -> Option<u128> {
-    if total_weight == 0 {
-        return None;
-    }
-    let q = total_weight / 3;
-    let r = total_weight % 3;
-    let floor_two_thirds = if r == 2 {
-        q.checked_mul(2)?.checked_add(1)?
-    } else {
-        q.checked_mul(2)?
-    };
-    floor_two_thirds.checked_add(1)
-}
-
 fn authenticate_header(network: &str, hdr: &GrandpaHeader, role: &str) -> Result<(), AdapterError> {
     if bool::from(hdr.state_root.ct_eq(&[0u8; 32])) {
         return Err(AdapterError::ConsensusRule {
@@ -544,11 +530,13 @@ fn authenticate_header(network: &str, hdr: &GrandpaHeader, role: &str) -> Result
     Ok(())
 }
 
+/// Walks a vote back to `target`, noting every header it passes in `visited`.
 fn verify_vote_descends_from_target(
     target: &GrandpaHeader,
     ancestry_map: &BTreeMap<Hash32, &GrandpaHeader>,
     vote_hash: &Hash32,
     vote_number: u64,
+    visited: &mut BTreeSet<Hash32>,
 ) -> Result<(), AdapterError> {
     if vote_number == target.number {
         if bool::from(vote_hash.as_slice().ct_eq(target.block_hash.as_slice())) {
@@ -578,6 +566,7 @@ fn verify_vote_descends_from_target(
                 rule: "GRANDPA ancestry header number continuity broken".into(),
             });
         }
+        visited.insert(cur_hash);
         let Some(parent_number) = expected_number.checked_sub(1) else {
             return Err(AdapterError::ConsensusRule {
                 rule: "GRANDPA ancestry header number underflows zero".into(),
@@ -657,6 +646,9 @@ struct VerifiedGrandpaJustification {
     signers_scaled: u64,
     required_scaled: u64,
     total_weight: u128,
+    /// One for the target, plus the span above it that more than a third of
+    /// the weight precommitted to.
+    observed_depth: u64,
 }
 
 fn evaluate_grandpa_justification(
@@ -718,6 +710,8 @@ fn evaluate_grandpa_justification(
 
     let mut seen_signers = BTreeSet::new();
     let mut signed_weight = 0u128;
+    let mut visited: BTreeSet<Hash32> = BTreeSet::new();
+    let mut votes: Vec<(u64, u128)> = Vec::with_capacity(wire.precommits.len());
 
     for precommit in &wire.precommits {
         if !seen_signers.insert(precommit.authority_pubkey) {
@@ -736,7 +730,9 @@ fn evaluate_grandpa_justification(
             &ancestry_map,
             &precommit.target_hash,
             precommit.target_number,
+            &mut visited,
         )?;
+        votes.push((precommit.target_number, u128::from(auth.weight)));
         signed_weight = signed_weight
             .checked_add(u128::from(auth.weight))
             .ok_or_else(|| AdapterError::ConsensusRule {
@@ -744,17 +740,33 @@ fn evaluate_grandpa_justification(
             })?;
     }
 
-    let required_weight =
-        min_strict_two_thirds_weight(total_weight).ok_or_else(|| AdapterError::ConsensusRule {
-            rule: "GRANDPA total authority weight cannot compute strict 2/3 threshold".into(),
-        })?;
-    if signed_weight < required_weight {
+    let required_weight = crate::consensus::quorum_math::strict_two_thirds_threshold(total_weight);
+    if total_weight == 0 || signed_weight < required_weight {
         return Err(AdapterError::ConsensusRule {
             rule: format!(
                 "GRANDPA signed weight {signed_weight}/{total_weight} below required {required_weight}"
             ),
         });
     }
+
+    // A header no vote passes through is the submitter's own: nobody signed
+    // it, and it would only pad the evidence.
+    if visited.len() != ancestry_map.len() {
+        return Err(AdapterError::ConsensusRule {
+            rule: "GRANDPA votes_ancestries carries a header no precommit descends from".into(),
+        });
+    }
+    // The height that more than a third of the weight voted at or above. A
+    // smaller share may be faulty as a whole, so its votes prove no depth.
+    votes.sort_unstable_by_key(|&(number, _)| std::cmp::Reverse(number));
+    let mut weight_above = 0u128;
+    let backed_number = votes
+        .iter()
+        .find(|&&(_, weight)| {
+            weight_above = weight_above.saturating_add(weight);
+            crate::consensus::quorum_math::exceeds_one_third(weight_above, total_weight)
+        })
+        .map_or(wire.target_header.number, |&(number, _)| number);
 
     let shift = 128u32
         .saturating_sub(total_weight.leading_zeros())
@@ -770,6 +782,9 @@ fn evaluate_grandpa_justification(
         signers_scaled,
         required_scaled,
         total_weight,
+        observed_depth: backed_number
+            .saturating_sub(wire.target_header.number)
+            .saturating_add(1),
     })
 }
 
@@ -987,16 +1002,7 @@ impl PolkadotGrandpaAdapter {
         let wire = decode_grandpa_justification_evidence(&evidence.payload)?;
         let verified = evaluate_grandpa_justification(&self.network, pinned, &wire)?;
 
-        // Observed depth is 1 + descendant chain span in votes_ancestries.
-        let max_descendant = wire
-            .votes_ancestries
-            .iter()
-            .map(|h| h.number)
-            .max()
-            .unwrap_or(verified.target_header.number);
-        let observed_depth = max_descendant
-            .saturating_sub(verified.target_header.number)
-            .saturating_add(1);
+        let observed_depth = verified.observed_depth;
         if observed_depth < policy.min_depth {
             return Err(AdapterError::InsufficientDepth {
                 observed: observed_depth,
