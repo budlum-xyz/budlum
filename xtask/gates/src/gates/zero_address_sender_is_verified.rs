@@ -1,7 +1,7 @@
 //! Zero-address genesis bypass gate.
 //!
 //! A HIGH finding was fixed (CWE-306):
-//! `validate_transaction_with_context` used to return `Ok(())` for every
+//! `validate_transaction_behind` used to return `Ok(())` for every
 //! `tx.from == Address::zero()`, so a zero-address wallet skipped all
 //! validation. The fix admits only the canonical genesis transaction, which
 //! `tx.verify()` accepts, and rejects everything else.
@@ -189,6 +189,26 @@ fn fail_closes_after_verify(text: &str) -> bool {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     compact.starts_with("returnErr(") || compact.starts_with("Err(")
 }
+
+/// Whether the public entry point does anything but call the function that
+/// holds the rules. A second body there would be a way around all of them.
+fn public_entry_answers_alone(clean: &str) -> bool {
+    let Some(start) = clean.find("pub fn validate_transaction_with_context(") else {
+        return false;
+    };
+    let entry = &clean[start..];
+    let body = entry
+        .find('{')
+        .and_then(|open| Some(&entry[open + 1..open + entry[open..].find('}')?]));
+    body.is_none_or(|body| {
+        let body: String = body.split_whitespace().collect();
+        // One call, closed by the last character: nothing before or after it.
+        body.strip_prefix("self.validate_transaction_behind(")
+            .and_then(|args| args.strip_suffix(')'))
+            .is_none_or(|args| args.contains(['(', ')', ';', '{']))
+    })
+}
+
 fn judge(src: &str) -> Vec<String> {
     let mut problems = Vec::new();
 
@@ -199,7 +219,7 @@ fn judge(src: &str) -> Vec<String> {
     }
 
     let clean = strip_rust_noise(src);
-    let function_start = clean.find("pub fn validate_transaction_with_context(");
+    let function_start = clean.find("pub(crate) fn validate_transaction_behind(");
     let zero_guard = function_start.and_then(|fstart| {
         let frest = &clean[fstart..];
         let body_start = frest.find('{')?;
@@ -294,7 +314,13 @@ fn judge(src: &str) -> Vec<String> {
         }
     } else {
         problems.push(String::from(
-            "account.rs has no zero-address branch inside validate_transaction_with_context; the CWE-306 guard is missing.",
+            "account.rs has no zero-address branch inside validate_transaction_behind; the CWE-306 guard is missing.",
+        ));
+    }
+
+    if public_entry_answers_alone(&clean) {
+        problems.push(String::from(
+            "account.rs: validate_transaction_with_context must only hand over to validate_transaction_behind, where the CWE-306 guard and every other rule live.",
         ));
     }
 
@@ -325,14 +351,40 @@ pub fn run(root: &Path) -> Result<String, String> {
 pub fn self_test() -> Result<String, String> {
     let mut problems = Vec::new();
 
-    let good = "pub fn validate_transaction_with_context(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            return Ok(());\n        }\n        return Err(\"zero-address sender is only valid for the canonical genesis transaction\".into());\n    }\n}\n#[test]\nfn zero_address_non_genesis_rejected() {}\n";
+    let good = "pub(crate) fn validate_transaction_behind(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            return Ok(());\n        }\n        return Err(\"zero-address sender is only valid for the canonical genesis transaction\".into());\n    }\n}\n#[test]\nfn zero_address_non_genesis_rejected() {}\n";
     if !judge(good).is_empty() {
         problems.push(String::from(
             "BROKEN: the protected form was reported as missing.",
         ));
     }
 
-    let bad = "pub fn validate_transaction_with_context(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        return Ok(());\n    }\n}\n";
+    // The public entry point hands over, and does nothing else.
+    let entry = |body: &str| {
+        format!("{good}pub fn validate_transaction_with_context(&self) -> Result<(), String> {{ {body} }}\n")
+    };
+    if !judge(&entry(
+        "self.validate_transaction_behind(tx, authority, None)",
+    ))
+    .is_empty()
+    {
+        problems.push(String::from("BROKEN: the handing-over entry was refused."));
+    }
+    for body in [
+        "Ok(())",
+        "if tx.nonce == 0 { return Ok(()); } self.validate_transaction_behind(tx, authority, None)",
+        "let _ = self.validate_transaction_behind(tx, authority, None); Ok(())",
+        "self.validate_transaction_behind(tx, authority, None); Ok(())",
+        "self.validate_transaction_behind(tx, authority, None).or(Ok(()))",
+    ] {
+        if !judge(&entry(body))
+            .iter()
+            .any(|p| p.contains("must only hand over"))
+        {
+            problems.push(format!("VACUOUS: a second way in was accepted: {body}"));
+        }
+    }
+
+    let bad = "pub(crate) fn validate_transaction_behind(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        return Ok(());\n    }\n}\n";
     let finds = judge(bad);
     if !finds
         .iter()
@@ -343,7 +395,7 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
-    let dead = "pub fn validate_transaction_with_context(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        let _unused = tx.verify();\n        return Ok(());\n    }\n}\n";
+    let dead = "pub(crate) fn validate_transaction_behind(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        let _unused = tx.verify();\n        return Ok(());\n    }\n}\n";
     if !judge(dead)
         .iter()
         .any(|p| p.contains("effectively unguarded") || p.contains("unguarded zero-address"))
@@ -353,7 +405,7 @@ pub fn self_test() -> Result<String, String> {
         ));
     }
 
-    let misnested = "pub fn validate_transaction_with_context(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() { }\n        return Ok(());\n    }\n}\n";
+    let misnested = "pub(crate) fn validate_transaction_behind(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() { }\n        return Ok(());\n    }\n}\n";
     if !judge(misnested).iter().any(|p| p.contains("nested inside")) {
         problems.push(String::from(
             "VACUOUS: a misnested tx.verify() branch was accepted.",
@@ -362,7 +414,7 @@ pub fn self_test() -> Result<String, String> {
 
     // A decoy `Ok(())` inside the verified branch with a tail success after
     // it must fail (CWE-697).
-    let decoy_tail = "pub fn validate_transaction_with_context(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            Ok::<_, _>(())\n        }\n        true\n    }\n}\n";
+    let decoy_tail = "pub(crate) fn validate_transaction_behind(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            Ok::<_, _>(())\n        }\n        true\n    }\n}\n";
     if !judge(decoy_tail)
         .iter()
         .any(|p| p.contains("unguarded zero-address"))
@@ -374,7 +426,7 @@ pub fn self_test() -> Result<String, String> {
 
     // A helper-call success after the verified branch must fail too
     // (CWE-697).
-    let decoy_helper = "pub fn validate_transaction_with_context(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            return Ok(());\n        }\n        self.accept_zero_address()\n    }\n}\n";
+    let decoy_helper = "pub(crate) fn validate_transaction_behind(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        if tx.verify() {\n            return Ok(());\n        }\n        self.accept_zero_address()\n    }\n}\n";
     if !judge(decoy_helper)
         .iter()
         .any(|p| p.contains("unguarded zero-address"))
@@ -386,7 +438,7 @@ pub fn self_test() -> Result<String, String> {
 
     // A collection item `Ok(())` placed beside a real unguarded success must
     // not hide it.
-    let decoy_vec = "pub fn validate_transaction_with_context(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        let _d = vec![Ok(())];\n        return Ok(());\n    }\n}\n";
+    let decoy_vec = "pub(crate) fn validate_transaction_behind(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    if tx.from == Address::zero() {\n        let _d = vec![Ok(())];\n        return Ok(());\n    }\n}\n";
     if !judge(decoy_vec)
         .iter()
         .any(|p| p.contains("unguarded zero-address"))
@@ -397,7 +449,7 @@ pub fn self_test() -> Result<String, String> {
     }
 
     // A char literal `'"'` before the branch must not swallow the branch.
-    let quote_char = "pub fn validate_transaction_with_context(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    let c = '\"';\n    if tx.from == Address::zero() {\n        return Ok(());\n    }\n    let s = \"x\";\n}\n";
+    let quote_char = "pub(crate) fn validate_transaction_behind(\n        &self,\n        tx: &Transaction,\n    ) -> Result<(), String> {\n    let c = '\"';\n    if tx.from == Address::zero() {\n        return Ok(());\n    }\n    let s = \"x\";\n}\n";
     if !judge(quote_char)
         .iter()
         .any(|p| p.contains("unguarded zero-address"))

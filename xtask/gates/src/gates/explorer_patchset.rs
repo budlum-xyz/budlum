@@ -54,7 +54,87 @@ fn forbidden_brand_tokens() -> Vec<String> {
 
 /// Is the file below a permitted tree, with no `..` segment that leaves it?
 fn path_is_allowed(file: &str, roots: &[&str]) -> bool {
-    roots.iter().any(|r| file.starts_with(r)) && !file.split('/').any(|seg| seg == "..")
+    roots.iter().any(|r| file.starts_with(r))
+        && !file.contains(['\\', '"'])
+        && !file.chars().any(char::is_control)
+        && !file
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+/// The headers `touched_files` does not read: `--- a/...`, `diff --git`,
+/// rename and copy lines, file modes and binary sections.
+///
+/// A deletion, a mode change, an empty new file and a rename have no
+/// `+++ b/...` line, so a patch could carry one outside the permitted trees
+/// next to an ordinary hunk and pass. A symlink or a submodule inside a
+/// permitted tree points out of it.
+fn header_problems(rel: &str, diff: &str, roots: &[&str]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for line in diff.lines() {
+        let mut paths: Vec<&str> = Vec::new();
+        if let Some(rest) = line.strip_prefix("--- ") {
+            let path = rest.split('\t').next().unwrap_or(rest).trim();
+            if path != "/dev/null" {
+                paths.push(path.strip_prefix("a/").unwrap_or(path));
+            }
+        } else if let Some(rest) = line.strip_prefix("diff --git ") {
+            match git_header_paths(rest) {
+                Some((old, new)) => paths.extend([old, new]),
+                None => problems.push(format!("{rel}: unreadable header {line:?}")),
+            }
+        } else if let Some(mode) = header_mode(line) {
+            if !matches!(mode, "100644" | "100755") {
+                problems.push(format!(
+                    "{rel}: file mode {mode} is not a regular file; a symlink or a \
+                     submodule points out of the permitted trees"
+                ));
+            }
+        } else if line == "GIT binary patch" || line.starts_with("Binary files ") {
+            problems.push(format!("{rel}: a binary patch cannot be read in review"));
+        } else {
+            for prefix in ["rename from ", "rename to ", "copy from ", "copy to "] {
+                paths.extend(line.strip_prefix(prefix).map(str::trim));
+            }
+        }
+        paths.dedup();
+        for path in paths {
+            if !path_is_allowed(path, roots) {
+                problems.push(format!(
+                    "{rel}: {path} is outside the permitted trees ({})",
+                    roots.join(", ")
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// The two paths of a `diff --git a/<old> b/<new>` line. A path may hold a
+/// space, so the split where both sides are equal is tried first.
+fn git_header_paths(rest: &str) -> Option<(&str, &str)> {
+    let paths = rest.strip_prefix("a/")?;
+    paths
+        .match_indices(" b/")
+        .filter_map(|(at, sep)| Some((paths.get(..at)?, paths.get(at + sep.len()..)?)))
+        .find(|(old, new)| old == new)
+        .or_else(|| paths.split_once(" b/"))
+}
+
+/// The file mode an extended git header names, if the line is one.
+fn header_mode(line: &str) -> Option<&str> {
+    for prefix in [
+        "old mode ",
+        "new mode ",
+        "new file mode ",
+        "deleted file mode ",
+    ] {
+        if let Some(mode) = line.strip_prefix(prefix) {
+            return Some(mode.trim());
+        }
+    }
+    let (_, mode) = line.strip_prefix("index ")?.split_once(' ')?;
+    Some(mode.trim())
 }
 
 /// Read the patch list.
@@ -269,6 +349,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             ));
         }
         problems.extend(hunk_count_errors(rel, &diff));
+        problems.extend(header_problems(rel, &diff, &allowed_roots));
         for file in &touched {
             if !path_is_allowed(file, &allowed_roots) {
                 problems.push(format!(
@@ -427,6 +508,26 @@ pub fn self_test() -> Result<String, String> {
         problems.push(String::from("a path inside the allowed tree was refused"));
     }
 
+    // Canary 4e: a header without a `+++` line is inspected too.
+    let regular = "diff --git a/browser/a b b/browser/a b\nold mode 100644\nnew mode 100755\n\
+                   --- a/browser/a b\n+++ b/browser/a b\n@@ -1 +1 @@\n-x\n+y\n";
+    if !header_problems("ok.patch", regular, &["browser/"]).is_empty() {
+        problems.push(String::from("an ordinary git header was refused"));
+    }
+    for smuggled in [
+        "--- a/etc/x\n+++ /dev/null\n",
+        "diff --git a/etc/x b/etc/x\nold mode 100644\nnew mode 100755\n",
+        "diff --git a/browser/x b/etc/x\n",
+        "rename to etc/x\n",
+        "new file mode 120000\n",
+        "index 1..2 160000\n",
+        "GIT binary patch\n",
+    ] {
+        if header_problems("bad.patch", smuggled, &["browser/"]).is_empty() {
+            problems.push(format!("VACUOUS: the header {smuggled:?} passed"));
+        }
+    }
+
     // Canary 5: the brand list must not be empty, otherwise the scan searches for nothing.
     // The same outcome arises if the syllables do not join; the joined form is what is measured.
     if forbidden_brand_tokens().iter().any(|t| t.len() < 5) {
@@ -455,7 +556,8 @@ pub fn self_test() -> Result<String, String> {
     }
     Ok(String::from(
         "budlum-explorer patchset self-test OK: duplicates are refused, a deletion target is not counted, \
-         the 'b/' prefix is stripped, a miscounted hunk is refused, the brand list is populated \
+         the 'b/' prefix is stripped, a miscounted hunk is refused, a header that names \
+         another tree or no regular file is refused, the brand list is populated \
          and the gate does not pass on a tree it cannot read",
     ))
 }

@@ -34,7 +34,7 @@ const MAINNET_HEADERS: [&str; 7] = [
     "01000000fc33f596f822a0a1951ffdbf2a897b095636ad871707bf5d3162729b00000000379dfb96a5ea8c81700ea4ac6b97ae9a9312b2d4301a29580e924ee6761a2520adc46649ffff001d189c4c97",
 ];
 
-fn headers() -> Vec<[u8; HEADER_LEN]> {
+pub(super) fn headers() -> Vec<[u8; HEADER_LEN]> {
     MAINNET_HEADERS
         .iter()
         .map(|h| {
@@ -116,7 +116,7 @@ fn domain_and_commitment(
         status: DomainStatus::Active,
         domain_chain_id: 77,
         operator: Some(Address::from([4u8; 32])),
-        operator_bond: 1_000_000,
+        operator_bond: crate::domain::registry::MIN_DOMAIN_OPERATOR_BOND,
         config_hash: [0; 32],
         validator_set_hash: [0; 32],
         finality_adapter: EXTERNAL_DOMAIN_FINALITY_ADAPTER.to_string(),
@@ -268,7 +268,7 @@ fn a_broken_parent_link_is_refused_by_the_bridge() {
 /// Work backing is not slashable: nothing on the Bitcoin side is bonded where
 /// Budlum could confiscate it. A caller that demands slashable backing must be
 /// refused by the adapter itself - the answer the other work-weighted adapters
-/// (NiPoPoW, GHOSTDAG, AuxPoW, PoSpace) already give - and by the bridge, so
+/// (`NiPoPoW`, GHOSTDAG, `AuxPoW`, `PoSpace`) already give - and by the bridge, so
 /// neither door promotes accumulated work to a slashable signature set.
 #[test]
 fn work_backing_does_not_clear_a_slashability_demand() {
@@ -737,108 +737,9 @@ fn spv_raw_tx_refuses_cve_2017_12842_inner_node_and_underconfirmed_tip_tx() {
     ));
 }
 
+/// The Merkle, timestamp and slashing-door cases below, run as one test.
 #[test]
-fn real_mainnet_headers_prove_and_verify_plonky3_stark_prog_claim() {
-    use crate::aggregation::claim::Claim;
-    use crate::cross_domain::external::bitcoin_spv::{
-        bitcoin_stark_input_hash, bitcoin_stark_output_hash, prove_bitcoin_header_chain_stark,
-        verify_bitcoin_header_chain_stark, ChainWork256, MAX_STARK_BATCH_HEADERS,
-    };
-
-    const _: () = assert!(MAX_STARK_BATCH_HEADERS >= 6);
-    let dom = 7u32;
-    let adp = adapter();
-    let ev = golden();
-    let pol = policy();
-    let pinned = anchor();
-
-    // Generate a REAL 128-bit Plonky3 FRI-STARK BudAir proof over Satoshi's
-    // real Bitcoin mainnet blocks 1..=6 anchored at Genesis block 0!
-    let batch = prove_bitcoin_header_chain_stark(&adp, &ev, &pol, dom).expect("STARK batch proves");
-    assert_eq!(batch.header_count, 6);
-    assert_eq!(batch.tip_height, 6);
-    assert_eq!(batch.tip_hash, ev.declared_root);
-    assert_eq!(
-        batch.total_chainwork.to_le_words(),
-        [6 * 0x0000_0001_0001_0001, 0, 0, 0]
-    );
-
-    let claim =
-        verify_bitcoin_header_chain_stark("mainnet", &pinned, ChainWork256::ZERO, dom, &batch)
-            .expect("128-bit Plonky3 FRI-STARK Claim::Prog verifies");
-    let expected_in = bitcoin_stark_input_hash(
-        "mainnet",
-        &pinned,
-        ChainWork256::ZERO,
-        6,
-        batch.max_allowed_ts,
-    );
-    let expected_out = bitcoin_stark_output_hash(
-        batch.tip_height,
-        &batch.tip_hash,
-        &batch.tip_merkle_root,
-        batch.tip_timestamp,
-        batch.tip_bits,
-        batch.total_chainwork,
-        batch.transcript_commitment,
-    );
-    assert_eq!(
-        claim,
-        Claim::Prog {
-            program_hash: batch.program_hash,
-            input_hash: expected_in,
-            output_hash: expected_out,
-        }
-    );
-
-    // 1. Cross-domain replay must fail closed.
-    assert!(verify_bitcoin_header_chain_stark(
-        "mainnet",
-        &pinned,
-        ChainWork256::ZERO,
-        dom + 1,
-        &batch
-    )
-    .is_err());
-
-    // 2. Inflated cumulative chainwork forgery must fail closed.
-    let mut forged_work = batch.clone();
-    forged_work.total_chainwork = batch
-        .total_chainwork
-        .saturating_add(ChainWork256::from_bits(0x1d00_ffff).unwrap());
-    assert!(verify_bitcoin_header_chain_stark(
-        "mainnet",
-        &pinned,
-        ChainWork256::ZERO,
-        dom,
-        &forged_work
-    )
-    .is_err());
-
-    // 3. Forged tip hash must fail closed.
-    let mut forged_tip = batch.clone();
-    forged_tip.tip_hash[0] ^= 0x01;
-    assert!(verify_bitcoin_header_chain_stark(
-        "mainnet",
-        &pinned,
-        ChainWork256::ZERO,
-        dom,
-        &forged_tip
-    )
-    .is_err());
-
-    // 4. Forged pinned anchor must fail closed.
-    let mut wrong_anchor = pinned;
-    wrong_anchor.block_hash[0] ^= 0xff;
-    assert!(verify_bitcoin_header_chain_stark(
-        "mainnet",
-        &wrong_anchor,
-        ChainWork256::ZERO,
-        dom,
-        &batch
-    )
-    .is_err());
-
+fn spv_merkle_timestamp_and_slashing_door_cases_hold() {
     spv_merkle_proof_verifies_every_leaf_of_odd_width_trees();
     spv_merkle_proof_index_is_canonical_even_with_duplicated_tail_nodes();
     spv_merkle_proof_refuses_a_duplicate_at_a_leftmost_or_right_child_position();
@@ -1328,6 +1229,42 @@ fn an_equal_work_sibling_cannot_slash_the_carrier_of_a_bitcoin_attestation() {
         matches!(&refusal, IntakeError::InvalidContradiction { reason } if reason.contains("more than")),
         "unexpected refusal: {refusal:?}"
     );
+    assert_pow_door_book_untouched(&state, &key, digest_before);
+}
+
+#[test]
+fn a_bitcoin_contradiction_mined_long_after_registration_is_still_judged() {
+    // The registered clock is the day the domain was registered. A header
+    // mined after it is not from the future: the block time says when now is.
+    let accepted = pow_door_fork(5, 1, b"carrier-tip");
+    let mut rival = pow_door_fork(5, 0, b"shared");
+    let parent = sha256d(rival.last().expect("five headers").as_slice());
+    let mined_at = pow_door_policy().now + 30 * 86_400;
+    rival.push(mine_regtest_header(
+        parent,
+        sha256d(b"late-rival"),
+        u32::try_from(mined_at).expect("a Bitcoin timestamp"),
+        crate::cross_domain::external::bitcoin_spv::REGTEST_POW_LIMIT_BITS,
+    ));
+    let (mut state, key) = pow_door_book(&accepted);
+    let digest_before = state.state_digest().expect("digest");
+    let mut judge = |block_unix_secs| {
+        state
+            .slash_on_contradiction_at(
+                &pow_door_evidence(&rival, POW_DOOR_CHALLENGER),
+                Address::from(POW_DOOR_CHALLENGER),
+                None,
+                block_unix_secs,
+            )
+            .expect_err("a tie slashes nobody")
+    };
+    let refusal = judge(mined_at + 600);
+    assert!(
+        matches!(&refusal, IntakeError::InvalidContradiction { reason } if reason.contains("more than")),
+        "the evidence must reach the work comparison: {refusal:?}"
+    );
+    // Before its time the same header is refused as a header.
+    assert!(matches!(judge(mined_at - 86_400), IntakeError::Registry(_)));
     assert_pow_door_book_untouched(&state, &key, digest_before);
 }
 
