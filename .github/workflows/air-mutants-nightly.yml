@@ -53,6 +53,11 @@ jobs:
     # per-shard cost: it is the same 32 jobs, released at once instead of in
     # eight waves. (GitHub's concurrent-job limit, not this number, decides
     # how many actually start together; the queue behind it is the same work.)
+    #
+    # MEASURED 2026-12-12 and 2026-12-19: half of the shards hit the cap,
+    # because every mutant paid for the whole suite. The first test that fails
+    # is now the last one that runs (nextest), and
+    # `air_fingerprint_tests` compares every constraint within a second.
     name: cargo mutants AIR shard ${{ matrix.shard_index }}/32
     runs-on: ubuntu-latest
     timeout-minutes: 350
@@ -78,8 +83,14 @@ jobs:
           shared-key: budzero-air-mutants-${{ matrix.shard_index }}
           workspaces: budzero
           cache-on-failure: true
-      - name: cargo install cargo-mutants
-        run: cargo install cargo-mutants --locked
+      - name: Install cargo-mutants and nextest (pinned)
+        run: |
+          set -euo pipefail
+          cargo install cargo-mutants --locked --version 27.1.0
+          curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/nextest.tar.gz \
+            https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.140/cargo-nextest-0.9.140-x86_64-unknown-linux-gnu.tar.gz
+          echo "4ee9aaa0d0171a985a5d0eb735b87355894c1c455972e9674fb9fdbd1387c9a3  /tmp/nextest.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/nextest.tar.gz -C ~/.cargo/bin/
       # The baseline is not skipped: the unmutated tree has to be green before
       # a verdict is trusted. A timeout is never counted as caught.
       - name: cargo mutants (AIR constraint shard ${{ matrix.shard_index }}/32)
@@ -88,7 +99,7 @@ jobs:
           set -euo pipefail
           shard='${{ matrix.shard_index }}'
           shards=32
-          cargo mutants --in-place --timeout 900 \
+          cargo mutants --in-place --timeout 900 --test-tool nextest \
             --shard "${shard}/${shards}" \
             --file bud-proof/src/plonky3_air.rs -- --lib
       - name: Summarize AIR mutant shard outcomes
