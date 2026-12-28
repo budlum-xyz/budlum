@@ -5,12 +5,15 @@
 //! anchored on chain by a `SettlementTx::NotaryAnchor` into the
 //! [`NotaryRegistry`], whose root is the `notary_v1` leaf of the Module Root
 //! Tree. The next deep lock certifies a state root that holds it.
+//! The row stands for `NOTARY_KEEP_BLOCKS`; a proof taken in that time holds
+//! for good.
 //!
 //! The offline proof ([`NotaryTimestampProof`]) is a chain of hashes from the
 //! entry to the state root a deep lock's LDF certificate signs:
 //!
 //! ```text
-//! entry -> notary batch root -> notary_v1 module root -> module_tree_root
+//! entry -> notary batch root (Merkle root and batch size)
+//!       -> notary_v1 module root -> module_tree_root
 //!       -> state root (accounts root, module_tree_root, header summary)
 //!       -> deep lock certificate subject, signed by 2/3 of both lanes
 //! ```
@@ -49,13 +52,19 @@ const MAX_NOTARY_LABEL_BYTES: usize = 256;
 const MAX_NOTARY_MERKLE_DEPTH: usize = 32;
 
 /// Domain tag of the notary registry's keyed tree.
-pub const NOTARY_REGISTRY_DOMAIN: &[u8] = b"BDLM_NOTARY_REGISTRY_V1";
+pub(crate) const NOTARY_REGISTRY_DOMAIN: &[u8] = b"BDLM_NOTARY_REGISTRY_V1";
 
 /// The Module Root Tree tag of the notary registry.
 pub const NOTARY_MODULE_TAG: &str = "notary_v1";
 
-/// The most notary batch roots one chain keeps.
-pub const MAX_NOTARY_ROOTS: usize = 1 << 20;
+/// The most notary batch roots one chain keeps at a time. Each holds up to
+/// `2^32` entries, and a block that anchors one hashes them all.
+pub(crate) const MAX_NOTARY_ROOTS: usize = 1 << 16;
+
+/// How long an anchored root stays in the registry: 30 days of one-second
+/// blocks. The deep locks of that time each certify a state that holds it,
+/// and a proof against any of them needs no row afterwards.
+pub(crate) const NOTARY_KEEP_BLOCKS: u64 = 30 * 24 * 3_600;
 
 /// A single notarized digest entry committed at `height`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,14 +178,16 @@ pub enum NotaryError {
 pub struct NotaryAnchorRecord {
     /// The height of the block that anchored the batch.
     pub height: u64,
-    /// How many entries the batch holds.
+    /// How many entries the anchoring transaction said the batch holds. Any
+    /// account may anchor a root it has seen, so this is its word only: the
+    /// batch root itself commits the size a proof is judged by.
     pub entry_count: u64,
 }
 
 impl NotaryAnchorRecord {
     /// The value the registry tree holds for the batch root.
     #[must_use]
-    pub fn leaf_value(&self) -> [u8; 32] {
+    pub(crate) fn leaf_value(&self) -> [u8; 32] {
         hash_fields_bytes(&[
             b"BDLM_NOTARY_ANCHOR_V1",
             &self.height.to_le_bytes(),
@@ -228,6 +239,25 @@ impl NotaryRegistry {
             },
         );
         Ok(())
+    }
+
+    /// What the next anchor locks beside its fee until its row retires.
+    pub(crate) fn anchor_deposit(&self) -> u64 {
+        crate::tokenomics::pool_deposit::crowding_floor(self.roots.len(), MAX_NOTARY_ROOTS)
+    }
+
+    /// The roots that have stood [`NOTARY_KEEP_BLOCKS`] at height `now`.
+    pub(crate) fn due(&self, now: u64) -> Vec<[u8; 32]> {
+        self.roots
+            .iter()
+            .filter(|(_, record)| now.saturating_sub(record.height) >= NOTARY_KEEP_BLOCKS)
+            .map(|(root, _)| *root)
+            .collect()
+    }
+
+    /// Take a root out of the registry.
+    pub(crate) fn retire(&mut self, root: &[u8; 32]) {
+        self.roots.remove(root);
     }
 
     fn tree(&self) -> KeyedMerkle {
@@ -372,11 +402,6 @@ pub fn verify_notary_proof_offline(
         &proof.notary_root,
         MAX_NOTARY_MERKLE_DEPTH,
     )?;
-    if proof.entry.leaf_count != proof.anchor.entry_count {
-        return Err(NotaryError::InvalidMerkleProof(
-            "batch size disagrees with the anchored entry count",
-        ));
-    }
     if entry.height > proof.anchor.height {
         return Err(NotaryError::EntryAfterAnchor {
             entry_height: entry.height,
@@ -424,6 +449,20 @@ pub fn verify_notary_proof_offline(
         deep_lock_height: subject.height,
         deep_lock_digest: proof.deep_lock.digest(),
     })
+}
+
+/// The root a batch is anchored under: its Merkle root bound to its size.
+///
+/// The size used to stand only next to the root, in a field the anchoring
+/// transaction filled in. Whoever saw the transaction first could anchor the
+/// same root with another size; a root is anchored once, so the batch could
+/// never be proven again.
+fn batch_root(merkle_root: &[u8; 32], leaf_count: u64) -> [u8; 32] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"BDLM_NOTARY_BATCH_V1");
+    hasher.update(leaf_count.to_le_bytes());
+    hasher.update(merkle_root);
+    hasher.finalize().into()
 }
 
 /// Bijective SHA3-256 Merkle inclusion verifier for notary batches.
@@ -496,7 +535,7 @@ fn verify_sha3_merkle_inclusion(
             "inclusion path stopped before reaching the Merkle root",
         ));
     }
-    if !bool::from(current.ct_eq(expected_root)) {
+    if !bool::from(batch_root(&current, leaf_count).ct_eq(expected_root)) {
         return Err(NotaryError::InvalidMerkleProof(
             "reconstructed Merkle root does not match commitment",
         ));
@@ -523,7 +562,6 @@ fn build_notary_inclusion_proof(
         entry.validate()?;
         leaves.push(entry.leaf_digest());
     }
-    let root = merkle_root(&leaves, combine_sha3, promote_sha3);
     let siblings = merkle_proof(&leaves, entry_index, combine_sha3, promote_sha3).ok_or(
         NotaryError::IndexOutOfRange {
             index: entry_index,
@@ -546,6 +584,10 @@ fn build_notary_inclusion_proof(
             index: entry_index,
             count: entries.len(),
         })?;
+    let root = batch_root(
+        &merkle_root(&leaves, combine_sha3, promote_sha3),
+        leaf_count,
+    );
     Ok((
         root,
         NotaryInclusionProof {
@@ -585,6 +627,20 @@ mod tests {
                     MAX_NOTARY_MERKLE_DEPTH,
                 )
                 .unwrap();
+                // The root commits the size: no other count proves under it.
+                for count in 1..=16u64 {
+                    if count != p.leaf_count {
+                        assert!(verify_sha3_merkle_inclusion(
+                            p.entry.leaf_digest(),
+                            p.leaf_index,
+                            count,
+                            &p.siblings,
+                            &batch.root,
+                            MAX_NOTARY_MERKLE_DEPTH,
+                        )
+                        .is_err());
+                    }
+                }
             }
         }
         assert_eq!(build_notary_batch(&[]), Err(NotaryError::EmptyBatch));

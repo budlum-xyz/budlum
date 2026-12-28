@@ -25,7 +25,7 @@ pub fn claim_fee(params: &AggParams, claim: &Claim) -> u64 {
 /// The split is exposed for a wallet or an explorer that shows what a
 /// claim pays to whom; [`settle`] is the caller on the chain.
 #[must_use]
-pub fn split_segment_fees(params: &AggParams, total: u64) -> (u64, u64) {
+pub(crate) fn split_segment_fees(params: &AggParams, total: u64) -> (u64, u64) {
     let bps = u128::from(params.agg_share_bps).min(BPS);
     let share = u128::from(total).saturating_mul(bps) / BPS;
     let share = u64::try_from(share).unwrap_or(total).min(total);
