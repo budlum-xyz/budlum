@@ -10,7 +10,7 @@
 //! tie-break.
 //!
 //! This gate refuses a widening of that rule. The ordering structure must
-//! stay a `BTreeMap<u64, BTreeSet<String>>` keyed by fee, the per-sender index
+//! stay a `BTreeMap<u128, BTreeSet<String>>` keyed by fee per byte, the per-sender index
 //! must keep its inner map ordered, `get_sorted_transactions` must read the
 //! fee map in reverse rather than sorting an ad-hoc vector, the tie-break test
 //! must exist, and no new "by priority / by who pays more per sender" index may
@@ -89,7 +89,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     let mut problems: Vec<String> = Vec::new();
     let mut checked = 0usize;
 
-    if src.contains("by_fee: BTreeMap<u64, BTreeSet<String>>") {
+    if src.contains("by_fee: BTreeMap<u128, BTreeSet<String>>") {
         checked += 1;
     } else {
         let line = src
@@ -97,7 +97,7 @@ pub fn run(root: &Path) -> Result<String, String> {
             .find(|l| l.trim_start().starts_with("by_fee:"))
             .unwrap_or("by_fee is gone");
         problems.push(format!(
-            "the fee index is `{}` rather than `BTreeMap<u64, BTreeSet<String>>`. The inner set \
+            "the fee index is `{}` rather than `BTreeMap<u128, BTreeSet<String>>`. The inner set \
              is what makes a same-fee tie canonical: an unordered collection hands block \
              construction to whatever the allocator's iteration order happens to be.",
             line.trim()
@@ -185,15 +185,15 @@ pub fn run(root: &Path) -> Result<String, String> {
 pub fn self_test() -> Result<String, String> {
     let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-pool")?;
     std::fs::create_dir_all(dir.join("src/mempool")).map_err(|e| e.to_string())?;
-    let good = "pub struct Pool {\n    by_sender: HashMap<Address, BTreeMap<u64, String>>,\n    by_fee: BTreeMap<u64, BTreeSet<String>>,\n    min_fee: u64,\n}\n\nfn charged_bytes(tx: &Transaction) -> usize { tx.data.len() }\n\nimpl Pool {\n    pub fn get_sorted_transactions(&self, limit: usize) -> Vec<Transaction> {\n        for (_, hashes) in self.by_fee.iter().rev() { for h in hashes { push(h); } }\n        out\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn test_same_fee_canonical_order_by_hash() { assert_eq!(1, 1); }\n}\n";
+    let good = "pub struct Pool {\n    by_sender: HashMap<Address, BTreeMap<u64, String>>,\n    by_fee: BTreeMap<u128, BTreeSet<String>>,\n    min_fee: u64,\n}\n\nfn charged_bytes(tx: &Transaction) -> usize { tx.data.len() }\n\nimpl Pool {\n    pub fn get_sorted_transactions(&self, limit: usize) -> Vec<Transaction> {\n        for (_, hashes) in self.by_fee.iter().rev() { for h in hashes { push(h); } }\n        out\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn test_same_fee_canonical_order_by_hash() { assert_eq!(1, 1); }\n}\n";
     std::fs::write(dir.join("src/mempool/pool.rs"), good).map_err(|e| e.to_string())?;
     if run(&dir).is_err() {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(String::from("canary: a canonical pool was refused"));
     }
     let unordered = good.replace(
-        "by_fee: BTreeMap<u64, BTreeSet<String>>",
-        "by_fee: HashMap<u64, BTreeSet<String>>",
+        "by_fee: BTreeMap<u128, BTreeSet<String>>",
+        "by_fee: HashMap<u128, BTreeSet<String>>",
     );
     std::fs::write(dir.join("src/mempool/pool.rs"), unordered).map_err(|e| e.to_string())?;
     if run(&dir).is_ok() {
