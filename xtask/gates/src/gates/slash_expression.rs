@@ -1,17 +1,13 @@
-//! The slash expression has exactly one home (two files, kept identical).
+//! The slash expression has exactly one home.
 //!
 //! Ported from `scripts/check-slash-expression-has-one-home.sh`. The
 //! stake-to-u64 slash arithmetic (`stake/bond ... u128 ... * ... u128 ...
-//! / FIXED_POINT_SCALE ... as u64`) may only appear inside the two canonical
-//! `slash_penalty` bodies, and those two bodies must be identical and still
-//! clamp.
+//! / FIXED_POINT_SCALE ... as u64`) may only appear inside the canonical
+//! `slash_penalty` body, and that body must still clamp to the bond.
 
 use std::path::Path;
 
-const HOMES: &[&str] = &[
-    "src/core/chain_config.rs",
-    "budzero/verifier-registry/src/params.rs",
-];
+const HOME: &str = "src/core/chain_config.rs";
 
 /// Source roots walked for inline copies. Every entry must exist.
 const SCAN_ROOTS: &[&str] = &["src", "budzero", "crates", "bud"];
@@ -346,12 +342,11 @@ fn normalized(body: &str) -> String {
 
 /// # Errors
 ///
-/// Returns a finding when the expression appears outside the homes, the homes
-/// drift, or the clamp is gone.
+/// Returns a finding when the expression appears outside its home, or the
+/// clamp is gone.
 pub fn run(root: &Path) -> Result<String, String> {
-    // Part 1: no inline copies outside the homes.
+    // Part 1: no inline copies outside the home.
     let mut scanned = 0usize;
-    let mut homes_seen = 0usize;
     let mut offenders: Vec<String> = Vec::new();
     // Only the crate source roots are scanned, matching the shell gate's
     // os.walk over the repo minus skip-dirs: the gate's own source under
@@ -382,8 +377,7 @@ pub fn run(root: &Path) -> Result<String, String> {
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                if HOMES.contains(&rel.as_str()) {
-                    homes_seen += 1;
+                if rel == HOME {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else {
@@ -409,7 +403,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
     if !offenders.is_empty() {
         let mut msg = format!(
-            "the slash expression is written out at {} place(s) outside its two homes:\n",
+            "the slash expression is written out at {} place(s) outside its home:\n",
             offenders.len()
         );
         for o in &offenders {
@@ -425,32 +419,18 @@ pub fn run(root: &Path) -> Result<String, String> {
         return Err(msg);
     }
 
-    // Part 2: the two homes agree and both clamp.
-    let mut bodies: Vec<String> = Vec::new();
-    for rel in HOMES {
-        let code = code_of(root, rel)?;
-        let body =
-            slash_body(&code).ok_or_else(|| format!("no `pub fn slash_penalty` in {rel}"))?;
-        bodies.push(normalized(&body));
-    }
-    if bodies[0] != bodies[1] {
-        return Err(format!(
-            "FAIL: the two slash_penalty bodies have drifted apart.\n  {}:\n    {}\n  {}:\n    {}",
-            HOMES[0],
-            bodies[0].chars().take(200).collect::<String>(),
-            HOMES[1],
-            bodies[1].chars().take(200).collect::<String>()
-        ));
-    }
-    if !clamps_to_stake(&bodies[0]) {
+    // Part 2: the home clamps.
+    let body = slash_body(&code_of(root, HOME)?)
+        .ok_or_else(|| format!("no `pub fn slash_penalty` in {HOME}"))?;
+    if !clamps_to_stake(&normalized(&body)) {
         return Err(String::from(
-            "FAIL: slash_penalty no longer clamps; the identity check would be \
-             comparing two copies of the bug.",
+            "slash_penalty no longer clamps to the bond, so a ratio above \
+             FIXED_POINT_SCALE pays out more than the bond holds.",
         ));
     }
 
     Ok(format!(
-        "Slash expression OK: {scanned} .rs files scanned, {homes_seen} canonical home(s) found, no inline copies.\nBoth slash_penalty bodies agree and both still clamp."
+        "Slash expression OK: {scanned} .rs files scanned, no inline copies, and slash_penalty clamps."
     ))
 }
 
@@ -470,7 +450,6 @@ pub fn self_test() -> Result<String, String> {
         std::fs::write(sub.join("a.rs"), "fn f() {}\n").unwrap();
     }
     let _ = std::fs::create_dir_all(dir.join("src/core"));
-    let _ = std::fs::create_dir_all(dir.join("budzero/verifier-registry/src"));
     // A clamp written with an early return, the same clamp written as a
     // tail expression, and the in-tree shape that caps the narrow value with
     // an `if`: all three are the operation, and all three must pass.
@@ -487,7 +466,6 @@ pub fn self_test() -> Result<String, String> {
         ("cap bound to a name", bound),
     ] {
         std::fs::write(dir.join("src/core/chain_config.rs"), clamp).unwrap();
-        std::fs::write(dir.join("budzero/verifier-registry/src/params.rs"), clamp).unwrap();
         if let Err(e) = run(&dir) {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(format!(
@@ -495,7 +473,7 @@ pub fn self_test() -> Result<String, String> {
             ));
         }
     }
-    // Both homes agree, and neither clamps: identical copies of the bug. The
+    // Homes that do not clamp. The
     // second fixture names `stake` in the block the comparison opens, then
     // throws that value away and keeps the truncating cast. The third and
     // fourth guard the overflow and return the bare cast on the other side,
@@ -525,28 +503,29 @@ pub fn self_test() -> Result<String, String> {
         ),
     ] {
         std::fs::write(dir.join("src/core/chain_config.rs"), bug).unwrap();
-        std::fs::write(dir.join("budzero/verifier-registry/src/params.rs"), bug).unwrap();
         if run(&dir).is_ok() {
             let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("canary: two agreeing homes that {tag} passed"));
+            return Err(format!("canary: a home that would {tag} passed"));
         }
     }
+    // A second copy of the arithmetic outside the home.
     std::fs::write(dir.join("src/core/chain_config.rs"), body).unwrap();
-    std::fs::write(dir.join("budzero/verifier-registry/src/params.rs"), body).unwrap();
-    // Drift one home.
-    let drifted = body.replace("u64::MAX", "u64::MIN");
-    std::fs::write(dir.join("budzero/verifier-registry/src/params.rs"), drifted).unwrap();
+    std::fs::write(
+        dir.join("src/m0/a.rs"),
+        "fn f(stake: u64, r: u64) -> u64 {\n    (stake as u128 * r as u128 / FIXED_POINT_SCALE) as u64\n}\n",
+    )
+    .unwrap();
     if run(&dir).is_ok() {
         let _ = std::fs::remove_dir_all(&dir);
-        return Err(String::from("canary: a diverging slash_penalty passed"));
+        return Err(String::from("canary: an inline copy passed"));
     }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(String::from(
         "slash canary OK (an early-return clamp, a tail-expression clamp, an if/else \
          cap in either direction and a cap bound to a name PASS, a maximum and a \
-         capped literal FAIL, two agreeing unclamped homes FAIL, a \
+         capped literal FAIL, an unclamped home FAILs, a \
          discarded `{ stake }` block FAILs, a bare cast after the guard FAILs on both \
-         shapes, a cap on a value that is not returned FAILs, a diverging home FAILs).",
+         shapes, a cap on a value that is not returned FAILs, an inline copy FAILs).",
     ))
 }
 

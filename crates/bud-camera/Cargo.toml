@@ -1,0 +1,27 @@
+[package]
+name = "bud-camera"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "B.U.D. from a screen to a camera: glyph pictures, the reference scene mode, and the bench that measures both"
+
+# Pictures in, frame bytes out. It carries numbers with a fraction, so nothing
+# a node links may depend on it.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_import_braces = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+
+# The readers walk whole pictures: a test without this takes minutes.
+[profile.dev]
+opt-level = 2
