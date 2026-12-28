@@ -1,10 +1,13 @@
-//! A small JSON reader.
+//! A small JSON reader and writer.
 //!
 //! The scripts this crate replaces leaned on `jq`, `python3 -c` and `grep` to
 //! read a handful of fields out of RPC replies and the SBOM. This module reads
 //! the whole document into a tree, so a field is looked up by name instead of
 //! being matched as text. It validates strictly: trailing bytes, a missing
-//! comma or an unclosed string is an error, not a partial answer.
+//! comma or an unclosed string is an error, not a partial answer. A value
+//! prints as one line of JSON.
+
+use std::fmt;
 
 /// One parsed JSON value. Numbers keep their source text; nothing here needs
 /// arithmetic on them.
@@ -29,6 +32,18 @@ impl Value {
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Value::Object(members) => members.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// The member `key` of an object, to change it.
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        match self {
+            Value::Object(members) => members
+                .iter_mut()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v),
             _ => None,
         }
     }
@@ -64,6 +79,43 @@ impl Value {
             _ => None,
         }
     }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => f.write_str("null"),
+            Value::Bool(value) => write!(f, "{value}"),
+            Value::Number(digits) => f.write_str(digits),
+            Value::String(text) => quoted(f, text),
+            Value::Array(items) => {
+                for (place, item) in items.iter().enumerate() {
+                    write!(f, "{}{item}", if place == 0 { "[" } else { "," })?;
+                }
+                f.write_str(if items.is_empty() { "[]" } else { "]" })
+            }
+            Value::Object(members) => {
+                for (place, (key, value)) in members.iter().enumerate() {
+                    f.write_str(if place == 0 { "{" } else { "," })?;
+                    quoted(f, key)?;
+                    write!(f, ":{value}")?;
+                }
+                f.write_str(if members.is_empty() { "{}" } else { "}" })
+            }
+        }
+    }
+}
+
+fn quoted(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+    f.write_str("\"")?;
+    for ch in text.chars() {
+        match ch {
+            '"' | '\\' => write!(f, "\\{ch}")?,
+            '\0'..='\u{1F}' => write!(f, "\\u{:04x}", u32::from(ch))?,
+            _ => write!(f, "{ch}")?,
+        }
+    }
+    f.write_str("\"")
 }
 
 /// Parse one complete JSON document.
@@ -336,6 +388,16 @@ mod tests {
                 .map(<[_]>::len),
             Some(4)
         );
+    }
+
+    #[test]
+    fn a_value_prints_as_what_it_was_read_from() {
+        let text = r#"{"a":[1,-2.5e3,[],{}],"b\"\\\u000a":"\u0001é","c":null,"d":true}"#;
+        let mut value = parse(text).expect("valid");
+        assert_eq!(value.to_string(), text);
+        *value.get_mut("a").expect("a member") = Value::Null;
+        assert!(value.to_string().starts_with(r#"{"a":null,"#));
+        assert!(value.get_mut("z").is_none());
     }
 
     #[test]

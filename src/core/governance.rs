@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Accepted parameter proposals activate after this delay.
-pub const GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS: u64 = 10;
+pub(crate) const GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS: u64 = 10;
 
 /// Activation delay for proposals that change what the chain enforces about
 /// itself, rather than a tunable number.
@@ -14,7 +14,7 @@ pub const GOVERNANCE_PARAMETER_ACTIVATION_DELAY_EPOCHS: u64 = 10;
 /// encryption policy, a constitution parameter or an unfrozen domain changes
 /// the rules other checks are written against, and an operator who disagrees
 /// needs time to react before it takes effect.
-pub const GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS: u64 = 20;
+pub(crate) const GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS: u64 = 20;
 
 /// Activation delay for proposals that take stake or verifier standing away
 /// from a specific account.
@@ -23,7 +23,7 @@ pub const GOVERNANCE_POLICY_ACTIVATION_DELAY_EPOCHS: u64 = 20;
 /// long window lets a proven equivocator keep signing. Still non-zero, because
 /// a governance slash names one account and the accused needs a window in
 /// which the decision can be seen and contested.
-pub const GOVERNANCE_TARGETED_ACTION_DELAY_EPOCHS: u64 = 5;
+pub(crate) const GOVERNANCE_TARGETED_ACTION_DELAY_EPOCHS: u64 = 5;
 
 /// The longest external network name an anchor vote may install.
 ///
@@ -59,7 +59,7 @@ const _: () = {
 /// `matches!(.., ParameterUpdate(..))`, so every variant added after it
 /// silently inherited a zero delay.
 #[must_use]
-pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
+pub(crate) const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
     match p_type {
         // Tunable numbers and parameter strings.
         ProposalType::ChangeBaseFee(_)
@@ -92,8 +92,15 @@ pub const fn activation_delay_epochs(p_type: &ProposalType) -> u64 {
     }
 }
 
+/// Proposals open for votes at once, over every proposer. A bound on state and
+/// on the work of an epoch boundary; see [`GovernanceState::open_proposal`] for
+/// who holds a slot once it is reached.
+const MAX_ACTIVE_PROPOSALS: usize = 100;
+/// Proposals one proposer may have open at once.
+const MAX_ACTIVE_PROPOSALS_PER_PROPOSER: usize = 8;
+
 /// Minimal on-chain governance is parameter-only and whitelist-bound.
-pub const GOVERNANCE_PARAMETER_WHITELIST: &[&str] = &[
+pub(crate) const GOVERNANCE_PARAMETER_WHITELIST: &[&str] = &[
     "min_stake",
     "unbonding_epochs",
     "double_sign_slash_ratio_fixed",
@@ -111,7 +118,7 @@ pub const GOVERNANCE_PARAMETER_WHITELIST: &[&str] = &[
 ];
 
 #[must_use]
-pub fn is_governance_parameter_whitelisted(key: &str) -> bool {
+pub(crate) fn is_governance_parameter_whitelisted(key: &str) -> bool {
     GOVERNANCE_PARAMETER_WHITELIST.contains(&key)
         || crate::bud::params::BUD_GOVERNANCE_KEYS.contains(&key)
 }
@@ -121,7 +128,7 @@ pub fn is_governance_parameter_whitelisted(key: &str) -> bool {
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub fn validate_governance_parameter_update(key: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_governance_parameter_update(key: &str, value: &str) -> Result<(), String> {
     if !is_governance_parameter_whitelisted(key) {
         return Err(format!("governance parameter is not whitelisted: {key}"));
     }
@@ -248,7 +255,7 @@ pub enum ProposalType {
     DewhitelistVerifier {
         address: Address,
     },
-    /// DAO-managed encryption parameters for Pollen/B.U.D.
+    /// DAO-managed encryption parameters for the data market and B.U.D.
     /// This is parameter-only governance: no decrypt/key/read override exists.
     SetEncryptionPolicy(crate::data_market::EncryptionPolicy),
     /// Constitution Engine parameter update. Hard guardrails are
@@ -262,7 +269,7 @@ pub enum ProposalType {
     /// Anti-replay: proposal id itself is unique and executed only once (Passed->Executed).
     /// Award the governance verification badge to a `budlum.xyz` app.
     ///
-    /// Distinct from `BudlumxyzAttestApp`, which is the developer's own
+    /// Distinct from the attestation transaction, which is the developer's own
     /// ownership claim. This one is the audited badge, and it moves only
     /// through a vote because the whole point of `verified` is that somebody
     /// other than the developer stood behind it.
@@ -485,12 +492,28 @@ impl ProposalType {
         use crate::consensus::universal_finality::GatedAction;
         match self {
             Self::UnfreezeConsensusDomain { .. }
+            | Self::ResetConsensusDomainTip { .. }
             | Self::PoaAddAdmin { .. }
             | Self::PoaRemoveAdmin { .. }
             | Self::InstallBridgeCeiling { .. } => GatedAction::DomainRegistry,
             Self::TakedownContent { .. } => GatedAction::GovernanceTakedown,
             _ => GatedAction::GovernanceParam,
         }
+    }
+
+    /// Whether only the block executor can apply this kind, out of
+    /// [`GovernanceState::take_passed_actions`]. The epoch boundary has no
+    /// writer for them, so it leaves such a decision `Passed` instead of
+    /// recording it as executed with nothing changed.
+    #[must_use]
+    pub const fn applied_by_the_executor_alone(&self) -> bool {
+        matches!(
+            self,
+            Self::UnfreezeConsensusDomain { .. }
+                | Self::ResetConsensusDomainTip { .. }
+                | Self::PinExternalAnchor { .. }
+                | Self::InstallBridgeCeiling { .. }
+        )
     }
 }
 
@@ -500,6 +523,13 @@ pub enum ProposalStatus {
     Passed,
     Failed,
     Executed,
+    /// The vote passed but the state it was meant to change refused it when
+    /// it came due: the bound it named no longer held, the anchor it expected
+    /// had moved, the domain it named was gone. Recorded instead of
+    /// `Executed`, so a reader can tell a decision that took effect from one
+    /// that did not, and kept out of the block's verdict, so a decision that
+    /// cannot apply never stops the chain.
+    Refused,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -620,26 +650,62 @@ impl Proposal {
         current_epoch >= self.activation_epoch()
     }
 
-    /// Performs the requested operation.
+    /// One address's ballot across both lanes: `stake` weighs in lane A and
+    /// `bond` in lane B.
+    ///
+    /// An address may hold a validator seat and a work bond at once, and
+    /// [`LaneTotals`] then counts it in both lanes. A ballot that weighed in
+    /// one lane only would leave the other weight in its lane's total with
+    /// nobody able to cast it, so one ballot carries both. Each lane takes an
+    /// address once; an address that joined its second lane after it voted
+    /// may add that weight, in the same direction.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
-    pub fn add_vote(
+    /// The proposal is not active, its window is closed, the address holds no
+    /// weight it has not cast yet, or it voted the other way before. Nothing
+    /// is recorded on a refusal.
+    pub fn cast_vote(
         &mut self,
         voter: Address,
         stake: u64,
+        bond: u128,
+        vote_for: bool,
+        current_epoch: u64,
+    ) -> Result<(), String> {
+        let lane_a = stake > 0 && !self.voter_weights.contains_key(&voter);
+        let lane_b = bond > 0 && !self.lane_b_weights.contains_key(&voter);
+        if !lane_a && !lane_b {
+            self.check_ballot(&voter, vote_for, current_epoch)?;
+            return Err(if stake == 0 && bond == 0 {
+                "Governance vote weight must be non-zero".into()
+            } else {
+                "Already voted".into()
+            });
+        }
+        // Both lanes refuse on the same conditions, so a ballot the first
+        // lane took is one the second takes too: no half-recorded vote.
+        if lane_a {
+            self.add_vote(voter, stake, vote_for, current_epoch)?;
+        }
+        if lane_b {
+            self.add_lane_b_vote(voter, bond, vote_for, current_epoch)?;
+        }
+        Ok(())
+    }
+
+    /// What every ballot is held to, whichever lane weighs it.
+    fn check_ballot(
+        &self,
+        voter: &Address,
         vote_for: bool,
         current_epoch: u64,
     ) -> Result<(), String> {
         if self.status != ProposalStatus::Active {
             return Err("Proposal is not active".into());
         }
-        if voter == Address::zero() {
+        if *voter == Address::zero() {
             return Err("Zero address cannot vote on governance proposals".into());
-        }
-        if stake == 0 {
-            return Err("Governance vote stake must be non-zero".into());
         }
         if current_epoch < self.start_epoch {
             return Err("Voting period has not started".into());
@@ -648,7 +714,35 @@ impl Proposal {
         if current_epoch >= self.end_epoch {
             return Err("Voting period has ended".into());
         }
-        if self.voters.contains_key(&voter) {
+        if self
+            .voters
+            .get(voter)
+            .is_some_and(|earlier| *earlier != vote_for)
+        {
+            return Err("Already voted the other way".into());
+        }
+        Ok(())
+    }
+
+    /// A lane A (validator) vote, weighted by its stake. Lane A takes an
+    /// address once.
+    ///
+    /// # Errors
+    ///
+    /// The ballot conditions of [`Proposal::cast_vote`], a zero stake, or an
+    /// address lane A already counted.
+    fn add_vote(
+        &mut self,
+        voter: Address,
+        stake: u64,
+        vote_for: bool,
+        current_epoch: u64,
+    ) -> Result<(), String> {
+        self.check_ballot(&voter, vote_for, current_epoch)?;
+        if stake == 0 {
+            return Err("Governance vote stake must be non-zero".into());
+        }
+        if self.voter_weights.contains_key(&voter) {
             return Err("Already voted".into());
         }
 
@@ -663,36 +757,25 @@ impl Proposal {
     }
 
     /// A lane B (work lane) member's vote, weighted by its bond. The voter
-    /// map is shared with lane A: the lanes are disjoint, and nobody votes
-    /// twice.
+    /// map is shared with lane A, so an address in both lanes votes one way;
+    /// lane B takes an address once.
     ///
     /// # Errors
     ///
-    /// The proposal is not active, its window closed, or the voter voted.
-    pub fn add_lane_b_vote(
+    /// The ballot conditions of [`Proposal::cast_vote`], a zero bond, or an
+    /// address lane B already counted.
+    fn add_lane_b_vote(
         &mut self,
         voter: Address,
         bond: u128,
         vote_for: bool,
         current_epoch: u64,
     ) -> Result<(), String> {
-        if self.status != ProposalStatus::Active {
-            return Err("Proposal is not active".into());
-        }
-        // The same voter bounds as the validator lane.
-        if voter == Address::zero() {
-            return Err("Zero address cannot vote on governance proposals".into());
-        }
+        self.check_ballot(&voter, vote_for, current_epoch)?;
         if bond == 0 {
             return Err("Governance vote bond must be non-zero".into());
         }
-        if current_epoch < self.start_epoch {
-            return Err("Voting period has not started".into());
-        }
-        if current_epoch >= self.end_epoch {
-            return Err("Voting period has ended".into());
-        }
-        if self.voters.contains_key(&voter) {
+        if self.lane_b_weights.contains_key(&voter) {
             return Err("Already voted".into());
         }
         if vote_for {
@@ -728,6 +811,37 @@ impl Proposal {
         }
         self.voter_weights
             .insert(*voter, current.saturating_sub(applied));
+    }
+
+    /// The lane B twin of [`Proposal::reduce_vote_weight`]: reduce only the
+    /// bond snapshotted for a work-lane voter. The address stays in
+    /// `voters`, so a member that leaves and bonds again cannot vote twice.
+    pub fn reduce_lane_b_vote_weight(&mut self, voter: &Address, reduction: u128) {
+        let Some(vote_for) = self.voters.get(voter).copied() else {
+            return;
+        };
+        let Some(weight) = self.lane_b_weights.get_mut(voter) else {
+            return;
+        };
+        let applied = (*weight).min(reduction);
+        if applied == 0 {
+            return;
+        }
+        *weight = weight.saturating_sub(applied);
+        if vote_for {
+            self.lane_b_for = self.lane_b_for.saturating_sub(applied);
+        } else {
+            self.lane_b_against = self.lane_b_against.saturating_sub(applied);
+        }
+    }
+
+    /// Close an open proposal without a tally. Its window ends now, so the
+    /// retention of closed proposals counts from here and not from an
+    /// activation epoch it never reaches.
+    fn close_untallied(&mut self, current_epoch: u64) {
+        self.status = ProposalStatus::Failed;
+        self.end_epoch = self.end_epoch.min(current_epoch);
+        self.activation_epoch = Some(current_epoch);
     }
 
     /// Tally the proposal once its window has closed: it passes when the
@@ -875,17 +989,48 @@ impl GovernanceState {
         hasher.finalize().into()
     }
 
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn create_proposal(
+    /// [`Self::open_proposal`] for a table where no proposer carries stake: a
+    /// full table refuses the newcomer.
+    #[cfg(test)]
+    pub(crate) fn create_proposal(
         &mut self,
         proposer: Address,
         p_type: ProposalType,
         current_epoch: u64,
         duration: u64,
+    ) -> Result<u64, String> {
+        self.open_proposal(
+            proposer,
+            p_type,
+            current_epoch,
+            duration,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    /// Open a proposal for `proposer` and return its id.
+    ///
+    /// `stakes` holds the live eligible stake of the proposer and of everyone
+    /// who has a proposal open. It decides who keeps a slot once
+    /// `MAX_ACTIVE_PROPOSALS` are open. The table used to refuse every
+    /// newcomer then, and a slot costs one flat fee and stays taken for the
+    /// whole voting window: a dozen validators at the bond floor could hold
+    /// every slot for years and leave the chain with no way to vote on
+    /// anything, a scheme retirement or a domain unfreeze included. The
+    /// weakest open proposal now yields to a proposer with more stake.
+    ///
+    /// # Errors
+    ///
+    /// The proposal carries a value its execution would refuse, the duration
+    /// is out of bounds, or no slot is open to this proposer. Nothing is
+    /// written on a refusal.
+    pub fn open_proposal(
+        &mut self,
+        proposer: Address,
+        p_type: ProposalType,
+        current_epoch: u64,
+        duration: u64,
+        stakes: &std::collections::BTreeMap<Address, u64>,
     ) -> Result<u64, String> {
         if proposer == Address::zero() {
             return Err("governance proposer must be non-zero".into());
@@ -928,7 +1073,13 @@ impl GovernanceState {
                     return Err("ChangeBlockReward must be 0: validator income is fee-only".into());
                 }
             }
-            ProposalType::SlashValidator { evidence_hash, .. } => {
+            ProposalType::SlashValidator {
+                address,
+                evidence_hash,
+            } => {
+                if *address == Address::zero() {
+                    return Err("SlashValidator address must be non-zero".into());
+                }
                 if evidence_hash == &[0u8; 32] {
                     return Err("SlashValidator evidence_hash must be non-zero".into());
                 }
@@ -1081,7 +1232,31 @@ impl GovernanceState {
                     return Err("PoA compliance reason_hash must be non-zero".into());
                 }
             }
-            _ => {}
+            ProposalType::WhitelistVerifier { address }
+            | ProposalType::DewhitelistVerifier { address } => {
+                if *address == Address::zero() {
+                    return Err("the verifier address must be non-zero".into());
+                }
+            }
+            // The two B.U.D. kinds: an input execution always refuses must
+            // not take a slot, and a takedown without a reason leaves no
+            // trail.
+            ProposalType::RecommitSegment { space_root, .. } => {
+                if space_root == &[0u8; 32] {
+                    return Err("RecommitSegment space_root must be non-zero".into());
+                }
+            }
+            ProposalType::TakedownContent {
+                content,
+                reason_hash,
+            } => {
+                if content.kind != crate::bud::content_id::ContentIdKind::Public {
+                    return Err("TakedownContent reaches public content only".into());
+                }
+                if reason_hash == &[0u8; 32] {
+                    return Err("TakedownContent reason_hash must be non-zero".into());
+                }
+            }
         }
 
         // Validate proposal duration
@@ -1098,20 +1273,8 @@ impl GovernanceState {
             ));
         }
 
-        // Limit active proposals to prevent state bloat
-        const MAX_ACTIVE_PROPOSALS: usize = 100;
-        const MAX_ACTIVE_PROPOSALS_PER_PROPOSER: usize = 8;
-        // Epochs a Failed or Executed proposal stays in state after its
-        // activation epoch.
+        // Epochs a closed proposal stays in state after its activation epoch.
         const CLOSED_PROPOSAL_RETENTION_EPOCHS: u64 = 1_000;
-        let active_count = self
-            .proposals
-            .iter()
-            .filter(|p| p.status == ProposalStatus::Active)
-            .count();
-        if active_count >= MAX_ACTIVE_PROPOSALS {
-            return Err("Too many active proposals".into());
-        }
         // The fee multiplier is keyed per epoch, so spreading proposals over
         // many epochs keeps every one at 1x. Bound the open slots one
         // proposer can hold at once.
@@ -1123,6 +1286,7 @@ impl GovernanceState {
         if proposer_active >= MAX_ACTIVE_PROPOSALS_PER_PROPOSER {
             return Err("Too many active proposals for this proposer".into());
         }
+        let displaced = self.slot_to_displace(&proposer, stakes)?;
 
         // Proposal bandwidth is fee-gated, not hard-capped per proposer. Keep
         // Only the current/future epoch counters so the fee schedule itself does
@@ -1134,10 +1298,13 @@ impl GovernanceState {
         // retention window so the state and its root stay bounded.
         // Active and Passed proposals are kept: they can still change state.
         self.proposals.retain(|p| {
-            !matches!(p.status, ProposalStatus::Failed | ProposalStatus::Executed)
-                || p.activation_epoch()
-                    .checked_add(CLOSED_PROPOSAL_RETENTION_EPOCHS)
-                    .is_none_or(|keep_until| keep_until >= current_epoch)
+            !matches!(
+                p.status,
+                ProposalStatus::Failed | ProposalStatus::Executed | ProposalStatus::Refused
+            ) || p
+                .activation_epoch()
+                .checked_add(CLOSED_PROPOSAL_RETENTION_EPOCHS)
+                .is_none_or(|keep_until| keep_until >= current_epoch)
         });
 
         let end_epoch = current_epoch
@@ -1155,6 +1322,36 @@ impl GovernanceState {
             .checked_add(1)
             .ok_or_else(|| "Proposal id space is exhausted".to_string())?;
         let mut proposal = Proposal::new(id, proposer, p_type, current_epoch, duration);
+        let activation_epoch = end_epoch
+            .checked_add(activation_delay_epochs(&proposal.p_type))
+            .ok_or_else(|| "Proposal activation_epoch overflow".to_string())?;
+        // An amendment names the epoch it takes effect from. The voters
+        // agreed to that epoch, so the parameter is not written before it. A
+        // passed proposal stays in state until it activates, so the epoch may
+        // not lie further ahead than the longest vote does.
+        let activation_epoch = match &proposal.p_type {
+            ProposalType::SetConstitutionParameter(parameter) => {
+                if parameter.effective_epoch
+                    > activation_epoch.saturating_add(MAX_PROPOSAL_DURATION)
+                {
+                    return Err(format!(
+                        "a constitution parameter may take effect at most {MAX_PROPOSAL_DURATION} \
+                         epochs after its vote activates"
+                    ));
+                }
+                activation_epoch.max(parameter.effective_epoch)
+            }
+            _ => activation_epoch,
+        };
+        // Nothing below refuses, so a displaced proposal always makes room
+        // for one that opens.
+        if let Some(weakest) = displaced.and_then(|id| self.find_proposal_mut(id)) {
+            tracing::info!(
+                "Governance proposal {} yields its slot to proposal {id}",
+                weakest.id
+            );
+            weakest.close_untallied(current_epoch);
+        }
         // Every proposal type gets a delay.
         //
         // Only `ParameterUpdate` used to. The other eight fell through to
@@ -1166,11 +1363,7 @@ impl GovernanceState {
         // A delay is what turns a passed vote into something observable before
         // it binds. Without it, the first time anyone learns a domain was
         // unfrozen is when it is already unfrozen.
-        proposal.activation_epoch = Some(
-            end_epoch
-                .checked_add(activation_delay_epochs(&proposal.p_type))
-                .ok_or_else(|| "Proposal activation_epoch overflow".to_string())?,
-        );
+        proposal.activation_epoch = Some(activation_epoch);
         self.proposals.push(proposal);
         self.next_proposal_id = next_proposal_id;
         // Increment only after proposal creation succeeds; the next submission
@@ -1181,6 +1374,31 @@ impl GovernanceState {
             .or_insert(0);
         *count += 1;
         Ok(id)
+    }
+
+    /// The open proposal that yields its slot to `proposer`, or `None` while a
+    /// slot is free.
+    ///
+    /// An open proposal weighs the larger of its proposer's live stake and the
+    /// stake that voted for it, so support protects a proposal whoever opened
+    /// it. The lightest one yields, the newest among equals, and only to a
+    /// proposer that outweighs it.
+    fn slot_to_displace(
+        &self,
+        proposer: &Address,
+        stakes: &std::collections::BTreeMap<Address, u64>,
+    ) -> Result<Option<u64>, String> {
+        let stake_of = |address: &Address| stakes.get(address).copied().unwrap_or(0);
+        let open = self.active_proposals();
+        if open.len() < MAX_ACTIVE_PROPOSALS {
+            return Ok(None);
+        }
+        open.into_iter()
+            .map(|p| (stake_of(&p.proposer).max(p.votes_for), p.id))
+            .min_by_key(|(weight, id)| (*weight, std::cmp::Reverse(*id)))
+            .filter(|(weight, _)| stake_of(proposer) > *weight)
+            .map(|(_, id)| Some(id))
+            .ok_or_else(|| "Too many active proposals".into())
     }
 
     pub fn find_proposal_mut(&mut self, id: u64) -> Option<&mut Proposal> {
@@ -1195,8 +1413,6 @@ impl GovernanceState {
             .collect()
     }
 
-    /// Cancel a proposal. Only the original proposer can cancel.
-    /// The proposal must still be Active.
     /// Fee multiplier for the proposer's next submission in this epoch.
     /// With `count` already accepted proposals, next cost is `2^count`:
     /// First = 1x, second = 2x, third = 4x. Overflow saturates fail-closed.
@@ -1213,29 +1429,6 @@ impl GovernanceState {
             .unwrap_or(u64::MAX)
     }
 
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn cancel_proposal(&mut self, proposal_id: u64, caller: &Address) -> Result<(), String> {
-        let proposal = self
-            .proposals
-            .iter_mut()
-            .find(|p| p.id == proposal_id)
-            .ok_or_else(|| format!("Proposal {proposal_id} not found"))?;
-
-        if proposal.proposer != *caller {
-            return Err("Only the proposer can cancel the proposal".into());
-        }
-        if proposal.status != ProposalStatus::Active {
-            return Err("Proposal is not active".into());
-        }
-
-        proposal.status = ProposalStatus::Failed;
-        Ok(())
-    }
-
     /// Emit the actions of the passed proposals this module hands to the
     /// executor, and mark those proposals `Executed`.
     ///
@@ -1250,11 +1443,23 @@ impl GovernanceState {
     /// A passed proposal is executed only once its activation delay has
     /// elapsed at `current_epoch`. The delay is the same one `advance_epoch`
     /// honours, so no caller can turn a fresh vote into state early.
-    pub fn execute_passed_proposals(&mut self, current_epoch: u64) -> Vec<GovernanceAction> {
+    ///
+    /// Each action carries the id of the proposal it came from, so the block
+    /// executor can record a refusal against the decision that was refused
+    /// (see [`Self::refuse_executed`]).
+    ///
+    /// `admitted` is the caller's finality gate: a proposal it holds back
+    /// stays `Passed` and is offered again in a later block.
+    pub fn take_passed_actions(
+        &mut self,
+        current_epoch: u64,
+        admitted: impl Fn(&Proposal) -> bool,
+    ) -> Vec<(u64, GovernanceAction)> {
         let mut actions = Vec::new();
         for proposal in &mut self.proposals {
             if proposal.status != ProposalStatus::Passed
                 || !proposal.activation_ready(current_epoch)
+                || !admitted(proposal)
             {
                 continue;
             }
@@ -1339,10 +1544,21 @@ impl GovernanceState {
             };
             if let Some(a) = action {
                 proposal.status = ProposalStatus::Executed;
-                actions.push(a);
+                actions.push((proposal.id, a));
             }
         }
         actions
+    }
+
+    /// Record that a passed decision was refused by the state it was meant to
+    /// change. Only a proposal this block marked `Executed` moves; any other
+    /// status is left as it is.
+    pub fn refuse_executed(&mut self, proposal_id: u64) {
+        if let Some(proposal) = self.find_proposal_mut(proposal_id) {
+            if proposal.status == ProposalStatus::Executed {
+                proposal.status = ProposalStatus::Refused;
+            }
+        }
     }
 }
 
@@ -1515,6 +1731,58 @@ mod tests {
         assert_eq!(p.status, ProposalStatus::Passed);
     }
 
+    /// An address that holds a validator seat and a work bond is counted in
+    /// both lane totals, so its one ballot must weigh in both. The executor
+    /// used to put it in lane A alone, and its bond stayed in lane B's total
+    /// as weight nobody could cast.
+    #[test]
+    fn one_ballot_carries_both_lane_weights_of_an_address() {
+        let dual = Address::from([7u8; 32]);
+        let fresh = || Proposal::new(0, dual, ProposalType::ChangeBaseFee(2), 0, 10);
+        let totals = LaneTotals {
+            lane_a: 100,
+            lane_b: 60,
+        };
+
+        let mut p = fresh();
+        p.cast_vote(dual, 100, 60, true, 0).unwrap();
+        assert_eq!((p.votes_for, p.lane_b_for), (100, 60));
+        assert_eq!(
+            p.cast_vote(dual, 100, 60, true, 0).unwrap_err(),
+            "Already voted"
+        );
+        assert_eq!((p.votes_for, p.lane_b_for), (100, 60));
+        p.finalize(totals, 10);
+        assert_eq!(p.status, ProposalStatus::Passed);
+
+        // A bond posted after the lane A ballot adds its weight once, and
+        // only in the direction the address already took.
+        let mut late = fresh();
+        late.cast_vote(dual, 100, 0, true, 0).unwrap();
+        assert_eq!(
+            late.cast_vote(dual, 100, 60, false, 1).unwrap_err(),
+            "Already voted the other way"
+        );
+        assert_eq!((late.votes_for, late.lane_b_against), (100, 0));
+        late.cast_vote(dual, 100, 60, true, 1).unwrap();
+        assert_eq!((late.votes_for, late.lane_b_for), (100, 60));
+        assert!(late.cast_vote(dual, 100, 60, true, 1).is_err());
+
+        // Weight that left a lane does not come back with a second ballot.
+        late.reduce_lane_b_vote_weight(&dual, u128::MAX);
+        assert_eq!(late.lane_b_for, 0);
+        assert!(late.cast_vote(dual, 0, 60, true, 1).is_err());
+
+        // No weight, no ballot; and nothing is recorded for the address.
+        let mut none = fresh();
+        assert!(none.cast_vote(dual, 0, 0, true, 0).is_err());
+        assert!(none.voters.is_empty());
+        // The window and the zero address bind the combined ballot too.
+        assert!(none.cast_vote(dual, 1, 1, true, 10).is_err());
+        assert!(none.cast_vote(Address::zero(), 1, 1, true, 0).is_err());
+        assert!(none.voters.is_empty());
+    }
+
     use super::*;
     use crate::core::address::Address;
     use crate::core::constitution::{ConstitutionParameterKey, ConstitutionValue};
@@ -1629,7 +1897,11 @@ mod tests {
             proposal.status = ProposalStatus::Passed;
             gov.proposals.push(proposal);
         }
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX, |_| true)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert!(
             actions.is_empty(),
             "no action: the account state applies these"
@@ -1643,7 +1915,7 @@ mod tests {
     }
 
     #[test]
-    fn governance_execute_passed_proposals_whitelist() {
+    fn governance_take_passed_actions_whitelist() {
         let mut gov = GovernanceState::default();
         let verifier = Address::from([0xAA; 32]);
         let proposer = Address::from([0x01; 32]);
@@ -1662,7 +1934,11 @@ mod tests {
         proposal.add_vote(proposer, 100_000, true, 0).unwrap();
         proposal.status = ProposalStatus::Passed; // simulate passage
 
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX, |_| true)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0], GovernanceAction::WhitelistVerifier(verifier));
 
@@ -1672,7 +1948,7 @@ mod tests {
     }
 
     #[test]
-    fn governance_execute_passed_proposals_waits_for_activation() {
+    fn governance_take_passed_actions_waits_for_activation() {
         let mut gov = GovernanceState::default();
         let verifier = Address::from([0xAB; 32]);
         let proposer = Address::from([0x01; 32]);
@@ -1695,22 +1971,26 @@ mod tests {
 
         // Voting closed, delay still running: nothing binds, status unchanged.
         assert!(gov
-            .execute_passed_proposals(proposal_end_epoch(&gov, 0))
+            .take_passed_actions(proposal_end_epoch(&gov, 0), |_| true)
             .is_empty());
-        assert!(gov.execute_passed_proposals(activation - 1).is_empty());
+        assert!(gov.take_passed_actions(activation - 1, |_| true).is_empty());
         assert_eq!(
             gov.find_proposal_mut(0).unwrap().status,
             ProposalStatus::Passed
         );
 
         // The activation epoch executes it exactly once.
-        let actions = gov.execute_passed_proposals(activation);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(activation, |_| true)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(actions, vec![GovernanceAction::WhitelistVerifier(verifier)]);
         assert_eq!(
             gov.find_proposal_mut(0).unwrap().status,
             ProposalStatus::Executed
         );
-        assert!(gov.execute_passed_proposals(activation + 1).is_empty());
+        assert!(gov.take_passed_actions(activation + 1, |_| true).is_empty());
     }
 
     fn proposal_end_epoch(gov: &GovernanceState, id: u64) -> u64 {
@@ -1722,7 +2002,7 @@ mod tests {
     }
 
     #[test]
-    fn governance_execute_passed_proposals_dewhitelist() {
+    fn governance_take_passed_actions_dewhitelist() {
         let mut gov = GovernanceState::default();
         let verifier = Address::from([0xBB; 32]);
         let proposer = Address::from([0x01; 32]);
@@ -1739,7 +2019,11 @@ mod tests {
         proposal.add_vote(proposer, 100_000, true, 0).unwrap();
         proposal.status = ProposalStatus::Passed;
 
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX, |_| true)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0], GovernanceAction::DewhitelistVerifier(verifier));
     }
@@ -1755,7 +2039,11 @@ mod tests {
         let proposal = gov.find_proposal_mut(0).unwrap();
         proposal.status = ProposalStatus::Passed;
 
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX, |_| true)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert!(
             actions.is_empty(),
             "ChangeBaseFee should not produce governance actions"
@@ -1802,7 +2090,11 @@ mod tests {
         let proposal = gov.find_proposal_mut(0).unwrap();
         proposal.add_vote(proposer, 100_000, true, 0).unwrap();
         proposal.status = ProposalStatus::Passed;
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX, |_| true)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(actions, vec![GovernanceAction::SetEncryptionPolicy(policy)]);
     }
 
@@ -1847,11 +2139,56 @@ mod tests {
         let proposal = gov.find_proposal_mut(0).unwrap();
         proposal.add_vote(proposer, 100_000, true, 0).unwrap();
         proposal.status = ProposalStatus::Passed;
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX, |_| true)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(
             actions,
             vec![GovernanceAction::SetConstitutionParameter(update)]
         );
+    }
+
+    /// An amendment is not in force before the epoch it names, and that epoch
+    /// may not hold the passed proposal in state without end.
+    #[test]
+    fn an_amendment_waits_for_the_epoch_it_names() {
+        let mut gov = GovernanceState::default();
+        let proposer = Address::from([0x01; 32]);
+        let amendment = |effective_epoch| {
+            ProposalType::SetConstitutionParameter(ConstitutionParameter::new(
+                ConstitutionParameterKey::MinConstitutionProposalEpochs,
+                ConstitutionValue::U64(50),
+                effective_epoch,
+                [2u8; 32],
+            ))
+        };
+        let late = gov
+            .create_proposal(proposer, amendment(500), 0, 10)
+            .unwrap();
+        let early = gov.create_proposal(proposer, amendment(1), 0, 10).unwrap();
+        for id in [late, early] {
+            gov.find_proposal_mut(id).unwrap().status = ProposalStatus::Passed;
+        }
+        let taken = |gov: &mut GovernanceState, epoch| -> Vec<u64> {
+            gov.take_passed_actions(epoch, |_| true)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        // An epoch that is already past changes nothing about the delay.
+        let own_delay = gov.find_proposal_mut(early).unwrap().activation_epoch();
+        assert!(own_delay > 10);
+        assert!(taken(&mut gov, own_delay - 1).is_empty());
+        assert_eq!(taken(&mut gov, own_delay), [early]);
+        assert!(taken(&mut gov, 499).is_empty());
+        assert_eq!(taken(&mut gov, 500), [late]);
+
+        let err = gov
+            .create_proposal(proposer, amendment(u64::MAX), 0, 10)
+            .unwrap_err();
+        assert!(err.contains("at most"), "{err}");
     }
 
     /// The constitution's `MinConstitutionProposalEpochs` binds
@@ -2127,6 +2464,169 @@ mod l4_tests {
             .is_ok());
     }
 
+    /// A table filled by thirteen proposers with `stake` each, every slot for
+    /// the longest window a proposal may ask for.
+    fn full_table(stake: u64) -> (GovernanceState, std::collections::BTreeMap<Address, u64>) {
+        let mut gov = GovernanceState::default();
+        let mut stakes = std::collections::BTreeMap::new();
+        for seat in 1u8..=13 {
+            let squatter = Address::from([seat; 32]);
+            stakes.insert(squatter, stake);
+            for _ in 0..MAX_ACTIVE_PROPOSALS_PER_PROPOSER {
+                if gov.active_proposal_count() == MAX_ACTIVE_PROPOSALS {
+                    break;
+                }
+                gov.open_proposal(
+                    squatter,
+                    ProposalType::ChangeBaseFee(100),
+                    0,
+                    100_000,
+                    &stakes,
+                )
+                .unwrap_or_else(|e| panic!("seat {seat}: {e}"));
+            }
+        }
+        assert_eq!(gov.active_proposal_count(), MAX_ACTIVE_PROPOSALS);
+        (gov, stakes)
+    }
+
+    /// Thirteen validators at the bond floor could hold every proposal slot
+    /// for 100,000 epochs, and nobody else could then vote on anything. The
+    /// newest of the lightest proposals now yields to more stake, and an
+    /// equal or a smaller stake still finds the table full.
+    #[test]
+    fn a_full_table_yields_its_lightest_slot_to_more_stake() {
+        let (mut gov, mut stakes) = full_table(1_000);
+        let newest = gov.active_proposals().last().unwrap().id;
+
+        for (byte, stake) in [(0xC1u8, 999u64), (0xC2, 1_000)] {
+            let light = Address::from([byte; 32]);
+            stakes.insert(light, stake);
+            let before = gov.root();
+            let err = gov
+                .open_proposal(light, ProposalType::ChangeBaseFee(200), 7, 10, &stakes)
+                .expect_err("no more stake than the lightest proposal, no slot");
+            assert_eq!(err, "Too many active proposals");
+            assert_eq!(gov.root(), before, "a refusal writes nothing");
+        }
+
+        let heavy = Address::from([0xC3; 32]);
+        stakes.insert(heavy, 1_001);
+        let opened = gov
+            .open_proposal(heavy, ProposalType::ChangeBaseFee(200), 7, 10, &stakes)
+            .expect("more stake than the lightest proposal takes its slot");
+        assert_eq!(gov.active_proposal_count(), MAX_ACTIVE_PROPOSALS);
+        assert_eq!(
+            gov.find_proposal_mut(opened).unwrap().status,
+            ProposalStatus::Active
+        );
+        let displaced = gov.find_proposal_mut(newest).unwrap();
+        assert_eq!(displaced.status, ProposalStatus::Failed);
+        assert_eq!(displaced.end_epoch, 7);
+        assert_eq!(
+            displaced.activation_epoch(),
+            7,
+            "retention counts from the epoch the proposal closed in"
+        );
+    }
+
+    /// Support protects a proposal whoever opened it: the slot goes to the
+    /// lightest proposal, counted by its proposer's stake or by its votes,
+    /// whichever is larger.
+    #[test]
+    fn votes_keep_a_small_proposers_slot() {
+        let (mut gov, mut stakes) = full_table(1_000);
+        let ids: Vec<u64> = gov.active_proposals().iter().map(|p| p.id).collect();
+        let (unbacked, backed) = ids.split_first().unwrap();
+        for id in backed {
+            gov.find_proposal_mut(*id)
+                .unwrap()
+                .add_vote(Address::from([0xD0; 32]), 50_000, true, 0)
+                .unwrap();
+        }
+        let heavy = Address::from([0xD1; 32]);
+        stakes.insert(heavy, 40_000);
+        gov.open_proposal(heavy, ProposalType::ChangeBaseFee(200), 1, 10, &stakes)
+            .expect("the one proposal without votes yields");
+        assert_eq!(
+            gov.find_proposal_mut(*unbacked).unwrap().status,
+            ProposalStatus::Failed
+        );
+        assert_eq!(
+            gov.open_proposal(heavy, ProposalType::ChangeBaseFee(200), 1, 10, &stakes)
+                .expect_err("every other open proposal outweighs this proposer"),
+            "Too many active proposals"
+        );
+    }
+
+    /// A value the execution of a passed vote always refuses must not take a
+    /// slot for a whole voting window.
+    #[test]
+    fn a_vote_that_could_never_apply_is_refused_when_it_opens() {
+        use crate::bud::content_id::{ContentId, ContentIdKind};
+        let content = |kind| ContentId {
+            kind,
+            digest: [0x71; 32],
+            len: 32,
+        };
+        let member = Address::from([0x72; 32]);
+        let cases = [
+            (
+                ProposalType::SlashValidator {
+                    address: Address::zero(),
+                    evidence_hash: [1; 32],
+                },
+                ProposalType::SlashValidator {
+                    address: member,
+                    evidence_hash: [1; 32],
+                },
+            ),
+            (
+                ProposalType::WhitelistVerifier {
+                    address: Address::zero(),
+                },
+                ProposalType::WhitelistVerifier { address: member },
+            ),
+            (
+                ProposalType::DewhitelistVerifier {
+                    address: Address::zero(),
+                },
+                ProposalType::DewhitelistVerifier { address: member },
+            ),
+            (
+                ProposalType::TakedownContent {
+                    content: content(ContentIdKind::Sealed),
+                    reason_hash: [2; 32],
+                },
+                ProposalType::TakedownContent {
+                    content: content(ContentIdKind::Public),
+                    reason_hash: [2; 32],
+                },
+            ),
+            (
+                ProposalType::TakedownContent {
+                    content: content(ContentIdKind::Public),
+                    reason_hash: [0; 32],
+                },
+                ProposalType::TakedownContent {
+                    content: content(ContentIdKind::Public),
+                    reason_hash: [3; 32],
+                },
+            ),
+        ];
+        let proposer = Address::from([0x73; 32]);
+        for (refused, accepted) in cases {
+            let mut gov = GovernanceState::default();
+            assert!(
+                gov.create_proposal(proposer, refused.clone(), 0, 10)
+                    .is_err(),
+                "{refused:?} can never apply"
+            );
+            assert!(gov.proposals.is_empty());
+            assert!(gov.create_proposal(proposer, accepted, 0, 10).is_ok());
+        }
+    }
+
     /// Closed proposals leave state after the retention window.
     #[test]
     fn closed_proposals_are_pruned() {
@@ -2292,8 +2792,12 @@ mod l4_tests {
         proposal.status = ProposalStatus::Passed;
 
         // Nothing happens before the vote is ready.
-        assert!(gov.execute_passed_proposals(0).is_empty());
-        let actions = gov.execute_passed_proposals(u64::MAX);
+        assert!(gov.take_passed_actions(0, |_| true).is_empty());
+        let actions: Vec<crate::core::governance::GovernanceAction> = gov
+            .take_passed_actions(u64::MAX, |_| true)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
         assert_eq!(
             actions,
             vec![GovernanceAction::PinExternalAnchor {
