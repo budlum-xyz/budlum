@@ -1,6 +1,6 @@
 //! WIRING: library - `verify_execution_block_finality` is reached through the
 //! receipt check the relayer binary runs.
-//! WIRING: library - verify_execution_field_branch, verify_rlp_header, verify_receipt_inclusion, verify_storage_inclusion: the proof checks a relayer or a wallet runs on an Ethereum header, receipt or storage slot it was handed; no chain door takes them yet.
+//! WIRING: library - `verify_execution_field_branch`, `verify_rlp_header`, `verify_receipt_inclusion`, `verify_storage_inclusion`: the proof checks a relayer or a wallet runs on an Ethereum header, receipt or storage slot it was handed; no chain door takes them yet.
 //! Ethereum `PoS` sync committee light client, Altair-and-later finality.
 //!
 //! **BLS variant.** This module follows the Altair *structure* - 512 keys,
@@ -182,12 +182,12 @@ pub const SYNC_COMMITTEE_SIZE: usize = 512;
 
 /// The participation threshold, two thirds, for Altair finality:
 /// 512 * 2 / 3 = 341.33, rounded up to 342.
-pub const PARTICIPATION_THRESHOLD: usize = (SYNC_COMMITTEE_SIZE * 2) / 3 + 1;
+pub(crate) const PARTICIPATION_THRESHOLD: usize = (SYNC_COMMITTEE_SIZE * 2) / 3 + 1;
 
 /// The BLS public key size, G1 compressed on BLS12-381. Ethereum mainnet's
 /// minimal-pubkey-size variant puts public keys in G1 (a compressed G1
 /// point is 48 bytes).
-pub const BLS_PUBKEY_LEN: usize = 48;
+pub(crate) const BLS_PUBKEY_LEN: usize = 48;
 
 /// The BLS signature size, G2 compressed. Ethereum mainnet puts signatures
 /// in G2 (a compressed G2 point is 96 bytes).
@@ -217,7 +217,7 @@ pub struct SyncAggregate {
 
 impl SyncAggregate {
     /// The participation count, the number of set bits in the bitmap.
-    pub fn participation_count(&self) -> usize {
+    pub(crate) fn participation_count(&self) -> usize {
         self.sync_committee_bits
             .iter()
             .map(|b| b.count_ones() as usize)
@@ -817,20 +817,6 @@ pub fn validate_sync_committee_pubkeys(
     Ok(())
 }
 
-/// The period rotation: on a finalized header, `next_sync_committee` becomes
-/// the current one.
-///
-/// A rotation without the branch that proves `next_sync_committee` to the
-/// finalized state is REFUSED.
-///
-/// # Errors
-///
-/// Returns an error if the operation fails.
-pub fn rotate_period(state: &mut SyncCommitteeState) -> Result<(), SyncCommitteeError> {
-    let _never_rotates_without_the_branch = state.current_period;
-    Err(SyncCommitteeError::RotationBranchRequired)
-}
-
 /// WIRING: exposed for external EVM light-client integrations that supply the
 /// finalized `BeaconState` branch and next committee.
 ///
@@ -1264,12 +1250,25 @@ pub struct BeaconForkSchedule {
 
 impl BeaconForkSchedule {
     /// Resolve exact [`BeaconChainParams`] (`fork_version` + `finalized_root_gindex`)
-    /// active at `signature_slot`.
+    /// a sync aggregate included at `signature_slot` is signed under: those of
+    /// the slot before it. The committee signs the previous slot's block with
+    /// that slot's fork version, so the last block before a fork is signed
+    /// under the old one though its aggregate stands in the new fork's first
+    /// block (`validate_light_client_update` of the consensus specification).
     ///
     /// Convenience: exposed for fork-boundary light-client verification.
     #[must_use]
     pub const fn params_for_signature_slot(&self, signature_slot: u64) -> BeaconChainParams {
-        let epoch = signature_slot / 32;
+        self.params_for_state_slot(signature_slot.saturating_sub(1))
+    }
+
+    /// Resolve [`BeaconChainParams`] active at a header's own `slot`, for
+    /// branches rooted in its state root.
+    ///
+    /// Convenience: exposed for cross-fork period rotation checks.
+    #[must_use]
+    pub const fn params_for_state_slot(&self, state_slot: u64) -> BeaconChainParams {
+        let epoch = state_slot / 32;
         if epoch >= self.electra_fork_epoch {
             BeaconChainParams {
                 fork_version: self.electra_fork_version,
@@ -1283,16 +1282,6 @@ impl BeaconForkSchedule {
                 finalized_root_gindex: FINALIZED_ROOT_GINDEX_DENEB,
             }
         }
-    }
-
-    /// Resolve [`BeaconChainParams`] active at a finalized header's own `slot`
-    /// (for branches rooted in `finalized_header.state_root`, such as
-    /// `next_sync_committee`).
-    ///
-    /// Convenience: exposed for cross-fork period rotation checks.
-    #[must_use]
-    pub const fn params_for_state_slot(&self, state_slot: u64) -> BeaconChainParams {
-        self.params_for_signature_slot(state_slot)
     }
 }
 
@@ -2218,25 +2207,6 @@ mod tests {
         );
     }
 
-    /// Rotation without the branch
-    /// proving `next_sync_committee` to the finalized state REFUSES. The old
-    /// test pinned the unconditional swap - a controlled committee handed in
-    /// on a `SyncCommitteeState` became the signer on the next period. What
-    /// is pinned now is that the swap cannot happen without evidence.
-    #[test]
-    fn rotate_period_without_the_branch_refuses() {
-        let mut state = dummy_state();
-        state.next_sync_committee[0] = [0xAA; BLS_PUBKEY_LEN];
-        let original_period = state.current_period;
-        let original_committee = state.current_sync_committee;
-        assert_eq!(
-            rotate_period(&mut state),
-            Err(SyncCommitteeError::RotationBranchRequired)
-        );
-        assert_eq!(state.current_period, original_period);
-        assert_eq!(state.current_sync_committee, original_committee);
-    }
-
     #[test]
     fn full_participation_all_zero_pubkeys_fails_signature() {
         // Zero bytes are not a G1 point, so the first participating key
@@ -2453,7 +2423,7 @@ mod tests {
 
         // A state for another period holds other keys; refused before any
         // curve arithmetic.
-        let mut later = state.clone();
+        let mut later = state;
         later.current_period = 9;
         assert_eq!(
             verify_execution_block_finality(
@@ -3591,6 +3561,32 @@ mod tests {
             zero_state.hash_tree_root(),
             Err(SyncCommitteeError::InvalidExecutionPayload(_))
         ));
+    }
+
+    /// The committee signs the last block before a fork under the old fork
+    /// version, though the aggregate stands in the new fork's first block.
+    #[test]
+    fn the_last_block_before_a_fork_is_signed_under_the_old_version() {
+        let schedule = BeaconForkSchedule {
+            genesis_validators_root: [0x4B; 32],
+            deneb_fork_version: [4, 0, 0, 0],
+            electra_fork_version: [5, 0, 0, 0],
+            electra_fork_epoch: 512,
+        };
+        let first = 512 * 32;
+        for (attested, version) in [
+            (0, schedule.deneb_fork_version),
+            (first - 1, schedule.deneb_fork_version),
+            (first, schedule.electra_fork_version),
+        ] {
+            let signed = schedule.params_for_signature_slot(attested + 1);
+            assert_eq!(signed.fork_version, version, "slot {attested}");
+            assert_eq!(signed, schedule.params_for_state_slot(attested));
+        }
+        assert_eq!(
+            schedule.params_for_signature_slot(0),
+            schedule.params_for_state_slot(0)
+        );
     }
 
     #[test]

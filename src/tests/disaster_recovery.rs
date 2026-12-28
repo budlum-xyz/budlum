@@ -117,7 +117,13 @@ mod tests {
             &b"an nft burned before a restart stays burned".repeat(4),
             &profile,
             &crate::bud::limits::BudLimits::default(),
-            crate::bud::pipeline::test_space(&profile),
+            crate::bud::pipeline::SpacePlan::of(
+                &profile,
+                &crate::bud::params::BudParams::NEW_CHAIN,
+                0,
+                crate::bud::placement::Durability::Kale,
+            )
+            .expect("space"),
         )
         .expect("public upload");
         let object = upload.record.commitment;
@@ -150,9 +156,11 @@ mod tests {
                 Vec::new(),
                 bc.chain_id,
                 TransactionType::Bud(Box::new(crate::bud::tx::BudTx::RegisterObject {
-                    record: upload.record.clone(),
+                    record: upload.record,
                     lifetime_epochs: 100,
                     gateway: None,
+                    max_fee: None,
+                    ticket: None,
                 })),
             );
             register_tx.sign(&alice_keypair);
@@ -385,7 +393,7 @@ async fn test_chaos_v2_ultimate_byzantine_recovery() {
         let height_before = (bc.chain.len() as u64).saturating_sub(1);
         let error = bc.try_reorg(longer_chain).unwrap_err();
         assert!(
-            error.contains("state root") || error.contains("consensus validation"),
+            error.contains("carries no lanes"),
             "unexpected rejection: {error}"
         );
         assert_eq!(
@@ -410,8 +418,8 @@ async fn test_chaos_v2_ultimate_byzantine_recovery() {
 /// close through `apply_epoch_close_liveness`, and because no epoch boundary is
 /// crossed in a period with no blocks, the counter still does not move - but
 /// this time for the right reason: there is no epoch to close. The test locks
-/// resume determinism; the liveness behaviour
-/// `liveness_consensus.rs`'te sabitlenir.
+/// resume determinism; the liveness behaviour is pinned in
+/// `liveness_consensus.rs`.
 #[tokio::test]
 async fn test_chaos_v2_chain_halt_full_silence_and_resume() {
     let consensus = Arc::new(PoWEngine::new(0));

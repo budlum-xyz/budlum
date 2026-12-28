@@ -32,5 +32,5 @@ pub use types::{
     BudAmount, CodeInfo, EeCall, EeCallKind, EeFault, EeId, EeIdentity, EeLog, EeOutcome, EeQuery,
     EeRefusal, HostError, Namespace, OutOfGas, OutcomeStatus, RefusalCode, UniversalCall,
     UniversalResult, WireError, BUDLUM_DEVNET_CHAIN_ID, BUDLUM_MAINNET_CHAIN_ID,
-    BUDLUM_TESTNET_CHAIN_ID,
+    BUDLUM_TESTNET_CHAIN_ID, MAX_LOG_TOPICS,
 };
