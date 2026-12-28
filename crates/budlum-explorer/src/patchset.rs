@@ -273,9 +273,10 @@ fn path_stays_in_tree(path: &str) -> bool {
 }
 
 /// Inspect non-body diff headers that `touched_files` does not include
-/// (`--- a/...` source/deletion targets, git rename/copy headers, and binary
-/// patch sections) so a patch cannot smuggle out-of-tree deletions, renames, or
-/// opaque binary payloads alongside a benign `+++ b/` hunk.
+/// (`--- a/...` source/deletion targets, git rename/copy headers, the
+/// `diff --git` line itself, file modes and binary patch sections) so a patch
+/// cannot smuggle out-of-tree deletions, renames, mode changes, empty files,
+/// symlinks or opaque binary payloads alongside a benign `+++ b/` hunk.
 fn extra_header_problems(name: &str, diff: &str, allowed_roots: &[&str]) -> Vec<String> {
     let mut problems = Vec::new();
     let (mut old_left, mut new_left) = (0usize, 0usize);
@@ -312,6 +313,28 @@ fn extra_header_problems(name: &str, diff: &str, allowed_roots: &[&str]) -> Vec<
             }
             continue;
         }
+        // A mode change and an empty new file have no `+++` line: only this
+        // header names them.
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            match git_header_paths(rest) {
+                Some((old, new)) => {
+                    check_path(&mut problems, old);
+                    if new != old {
+                        check_path(&mut problems, new);
+                    }
+                }
+                None => problems.push(format!("{name}: unreadable header {line:?}")),
+            }
+            continue;
+        }
+        if let Some(mode) = header_mode(line) {
+            if !matches!(mode, "100644" | "100755") {
+                problems.push(format!(
+                    "{name}: file mode {mode} is not a regular file; a symlink or a \
+                     submodule points out of the tree"
+                ));
+            }
+        }
         for prefix in ["rename from ", "rename to ", "copy from ", "copy to "] {
             if let Some(rest) = line.strip_prefix(prefix) {
                 check_path(&mut problems, rest.trim());
@@ -324,6 +347,33 @@ fn extra_header_problems(name: &str, diff: &str, allowed_roots: &[&str]) -> Vec<
         }
     }
     problems
+}
+
+/// The two paths of a `diff --git a/<old> b/<new>` line. A path may hold a
+/// space, so the split where both sides are equal is tried first.
+fn git_header_paths(rest: &str) -> Option<(&str, &str)> {
+    let paths = rest.strip_prefix("a/")?;
+    paths
+        .match_indices(" b/")
+        .filter_map(|(at, sep)| Some((paths.get(..at)?, paths.get(at + sep.len()..)?)))
+        .find(|(old, new)| old == new)
+        .or_else(|| paths.split_once(" b/"))
+}
+
+/// The file mode an extended git header names, if the line is one.
+fn header_mode(line: &str) -> Option<&str> {
+    for prefix in [
+        "old mode ",
+        "new mode ",
+        "new file mode ",
+        "deleted file mode ",
+    ] {
+        if let Some(mode) = line.strip_prefix(prefix) {
+            return Some(mode.trim());
+        }
+    }
+    let (_, mode) = line.strip_prefix("index ")?.split_once(' ')?;
+    Some(mode.trim())
 }
 
 /// Every hunk header's line counts against the lines that follow it.
@@ -531,6 +581,29 @@ mod tests {
             check_patch_shape("p.patch", ok, &["browser/"]),
             Verdict::Pass(_)
         ));
+    }
+
+    #[test]
+    fn a_header_without_a_hunk_is_inspected_too() {
+        let ok = "diff --git a/browser/x b/browser/x\nindex 1..2 100644\n\
+                  --- a/browser/x\n+++ b/browser/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let shape =
+            |extra: &str| check_patch_shape("p.patch", &format!("{ok}{extra}"), &["browser/"]);
+        assert!(shape("").is_ok());
+        assert!(shape(
+            "diff --git a/browser/a b b/browser/a b\nold mode 100644\nnew mode 100755\n"
+        )
+        .is_ok());
+        for smuggled in [
+            "diff --git a/etc/x b/etc/x\nold mode 100644\nnew mode 100755\n",
+            "diff --git a/etc/x b/etc/x\nnew file mode 100644\nindex 000..e69\n",
+            "diff --git a/browser/x b/etc/x\nnew mode 100755\n",
+            "diff --git \"a/browser/x\" \"b/browser/x\"\nnew mode 100755\n",
+            "diff --git a/browser/l b/browser/l\nnew file mode 120000\n",
+            "diff --git a/browser/m b/browser/m\nindex 1..2 160000\n",
+        ] {
+            assert!(matches!(shape(smuggled), Verdict::Fail(_)), "{smuggled}");
+        }
     }
 
     #[test]

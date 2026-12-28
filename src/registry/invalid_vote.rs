@@ -96,12 +96,6 @@ impl InvalidVoteTracker {
         self.current_epoch == 0 && self.counts.is_empty() && self.reported.is_empty()
     }
 
-    /// Current invalid-vote count for a validator in the tracker's active epoch.
-    #[must_use]
-    pub fn invalid_count(&self, validator: &Address) -> u64 {
-        self.counts.get(validator).copied().unwrap_or(0)
-    }
-
     #[must_use]
     pub fn tracked_validator_count(&self) -> usize {
         let mut validators = BTreeSet::new();
@@ -121,7 +115,11 @@ impl InvalidVoteTracker {
     /// `epoch`. Returns `Some(report)` exactly once, on the vote that crosses
     /// [`RegistryParams::max_invalid_votes_per_epoch`] for this validator this
     /// Epoch. A threshold of 0 disables spam slashing entirely.
-    pub fn record_invalid_vote(
+    ///
+    /// The node counts only votes that carry their sample; this bare counter
+    /// is for tests.
+    #[cfg(test)]
+    pub(crate) fn record_invalid_vote(
         &mut self,
         epoch: u64,
         validator: Address,
@@ -290,6 +288,15 @@ impl InvalidVoteTracker {
             hasher.update(addr.0);
         }
         hasher.finalize().into()
+    }
+}
+
+#[cfg(test)]
+impl InvalidVoteTracker {
+    /// Current invalid-vote count for a validator in the tracker's active epoch.
+    #[must_use]
+    pub fn invalid_count(&self, validator: &Address) -> u64 {
+        self.counts.get(validator).copied().unwrap_or(0)
     }
 }
 

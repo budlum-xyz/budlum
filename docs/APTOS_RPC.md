@@ -9,7 +9,7 @@ This is not a claim that the Aptos SDK conformance suite is complete.
 
 ## Listener and admission behavior
 
-Normal public node startup opens the dedicated `127.0.0.1:18549` listener. It serves Aptos REST only and has no JSON-RPC dispatcher. The bind must be a numeric loopback socket. A non-loopback bind, a shared JSON-RPC/Aptos address, or a bind failure stops startup instead of silently exposing or dropping the gateway.
+Normal public node startup opens the dedicated `127.0.0.1:18549` listener. It serves Aptos REST only and has no JSON-RPC dispatcher. The bind must be a numeric loopback socket. A non-loopback bind, a shared JSON-RPC/Aptos address, or a bind failure stops startup instead of silently exposing or dropping the gateway. `BUDLUM_APTOS_LISTENER` names another address, or `none` for no listener: a second public node on one machine needs one of the two.
 
 The dedicated listener reuses RPC IP admission, authentication, CORS, rate, connection-limit, and TLS configuration. The public reverse-proxy address `https://aptos.<TESTNET_DOMAIN>/v1` still needs separate proxy configuration before it is ready.
 

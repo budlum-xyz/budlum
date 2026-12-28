@@ -1248,4 +1248,39 @@ mod tests {
             ))
         );
     }
+
+    /// What may change: the schedule word that leaves the window before any
+    /// round reads it, the schedule carry of a round that takes its word from
+    /// the message, the output columns of a round that is not the last, and
+    /// nothing else of an active row.
+    #[test]
+    fn no_other_cell_of_a_bound_compression_is_the_provers_to_choose() {
+        let blocks = pad_sha256_blocks(&[0xA7; 80]);
+        let middle = sha256_compress(SHA256_IV, blocks[0]);
+        let claims = vec![
+            Sha256CompressionClaim {
+                input_state: SHA256_IV,
+                block_words: blocks[0],
+                output_state: middle,
+            },
+            Sha256CompressionClaim {
+                input_state: middle,
+                block_words: blocks[1],
+                output_state: sha256_compress(middle, blocks[1]),
+            },
+        ];
+        let trace = build_sha256_trace(&claims);
+        let air = BoundSha256Air { claims };
+        let rows = [0, 1, 15, 16, 17, 40, 62, 63, 64, 65, 79, 80, 126, 127];
+        let free = crate::free_cells::free_cells_of(&air, &trace, &[], rows, None);
+        for (row, column) in free {
+            let round = row % ROWS_PER_COMPRESSION;
+            let may_be_free = match column {
+                COL_W_BUF => round == 0,
+                COL_W_CARRY_B0 | COL_W_CARRY_B1 => round < 16,
+                c => c >= COL_OUT_WORDS && round != ROWS_PER_COMPRESSION - 1,
+            };
+            assert!(may_be_free, "row {row} column {column}");
+        }
+    }
 }

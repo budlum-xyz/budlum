@@ -25,7 +25,7 @@ use std::time::Instant;
 
 /// Target upper bound in nanoseconds per BGU at the 95th percentile.
 /// At `16 ns / BGU`, a full `60_000_000 BGU` block executes in at most `960 ms`.
-pub const TARGET_MAX_NS_PER_BGU_P95: u64 = 16;
+pub(crate) const TARGET_MAX_NS_PER_BGU_P95: u64 = 16;
 
 /// Calibrated native-unit-to-BGU conversion schedule committed into genesis parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl Default for CalibratedBguSchedule {
 impl CalibratedBguSchedule {
     /// Adjusts any factor whose measured `p95_ns_per_bgu` exceeds [`TARGET_MAX_NS_PER_BGU_P95`].
     #[must_use]
-    pub const fn recalibrate_factor(base_factor: u64, measured_ns_per_bgu: u64) -> u64 {
+    pub(crate) const fn recalibrate_factor(base_factor: u64, measured_ns_per_bgu: u64) -> u64 {
         if measured_ns_per_bgu <= TARGET_MAX_NS_PER_BGU_P95 {
             return base_factor;
         }

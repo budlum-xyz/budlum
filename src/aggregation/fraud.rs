@@ -4,11 +4,18 @@
 //! `(tick_pi, merge_pi, master_pi)` and requires an LMS ownership
 //! attestation (`SegmentAttestation`) from each `segment.aggregator`, while leaf
 //! witness verification (`ObjectKind::{Signature, StarkProof, PcsOpening}`) runs
-//! outside the fold AIR until recursive leaf verification lands. To eliminate
+//! outside the fold AIR. Program claims have a proof of their own
+//! ([`super::leaf_proof`]); signature and polynomial claims have no circuit, and
+//! for them the rules of this module are what a frame rests on. To eliminate
 //! both unbonded claim forgery AND griefing slashes against honest aggregators:
 //!
-//! 1. `Mainnet` and `Testnet` reject `AggMode::On` unconditionally in both
-//!    `validate_params` and `check_block_with_backend_and_airs`.
+//! 1. `Mainnet` rejects `AggMode::On` unconditionally in both
+//!    `validate_params` and `check_block_with_backend_and_airs`. `Testnet`
+//!    rejects it until the Rung-4 conditions are pinned (a positive
+//!    `activation_height` and `require_proven_ticks`), and treats it as `Off`
+//!    below the activation height. Leaf validity is not proven by the fold:
+//!    without a [`super::leaf_proof::LeafProof`] it rests on the bonded
+//!    aggregator's attestation and the challenge and slashing rules below.
 //! 2. Every segment verified by an attestation-backed backend (`StarkBackend`)
 //!    must be signed by an active, unslashed, unjailed validator holding at
 //!    least its class bond floor (`verify_bonded_segment_aggregators`).
@@ -40,7 +47,9 @@
 //! `slash_conflicting_segment_attestation`, `ContradictingSegmentEvidence`,
 //! `SegmentChallengeBook`, `SegmentChallengeRequest`, `RespondChallengeRequest`,
 //! `ChallengeOutcome`, `UnbackedSegmentChallenge`, `SegmentFraudReason`, and
-//! `SegmentFraudReport` provide the watchtower and consensus fraud-proof doors.
+//! `SegmentFraudReport` are library code for a watchtower and a fraud-proof
+//! transaction. Neither exists: the aggregation layer is closed on every
+//! launch network.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -56,7 +65,7 @@ use super::object::derive_claim;
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::chain_config::FIXED_POINT_SCALE;
-use crate::crypto::scheme::{SchemeId, SchemeStatusRegistry};
+use crate::crypto::scheme::SchemeStatusRegistry;
 use crate::domain::types::{DomainId, Hash32};
 
 /// Whistleblower share (in basis points) paid from a slashed aggregator bond.
@@ -249,7 +258,7 @@ pub fn backing_envelopes_digest(envelopes: &[Envelope]) -> Hash32 {
 }
 
 /// Rejects oversized witness envelope slices before hashing or leaf
-/// verification so an unauthenticated caller cannot trigger CPU/memory DoS.
+/// verification so an unauthenticated caller cannot trigger CPU/memory `DoS`.
 fn validate_backing_envelopes_bounds(backing_envelopes: &[Envelope]) -> Result<(), String> {
     if backing_envelopes.len() > MAX_BACKING_ENVELOPES_PER_RESPONSE {
         return Err(format!(
@@ -322,7 +331,7 @@ fn verify_backing_response_signature(
     response_signature: &[u8],
 ) -> Result<(), String> {
     let refused = || "aggregator fraud: invalid aggregator backing-response signature".to_string();
-    if !registry.scheme_verifies(SchemeId::LMS_SHA256) {
+    if !registry.scheme_verifies(super::agg_key::AGGREGATOR_SCHEME) {
         return Err(refused());
     }
     let msg = backing_response_message(chain_id, domain, segment, backing_envelopes);
@@ -1014,6 +1023,7 @@ impl SegmentChallengeBook {
 mod bounds_tests {
     use super::*;
     use crate::aggregation::envelope::ObjectKind;
+    use crate::crypto::scheme::SchemeId;
 
     fn envelope(bytes: usize) -> Envelope {
         Envelope {

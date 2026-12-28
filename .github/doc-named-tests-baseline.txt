@@ -1,0 +1,3 @@
+# Test names cited in documents and comments that nothing in the tree defines.
+# Known debt only: the doc-named-tests-exist gate refuses a new entry and a
+# line that no longer fails. Fix the citation and delete its line.

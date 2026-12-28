@@ -18,8 +18,11 @@ use budlum_core::bud::composite::{
     MapPlan,
 };
 use budlum_core::bud::content_id::{ContentIdKind, PublicHasher};
+use budlum_core::bud::fees::fee_bound;
 use budlum_core::bud::limits::Profile;
-use budlum_core::bud::pipeline::{fresh_sealed_salt, prepare_public_map, prepare_sealed_map};
+use budlum_core::bud::pipeline::{
+    fresh_sealed_salt, prepare_public_map, prepare_sealed_map, SpacePlan,
+};
 use budlum_core::bud::reference::SketchBuilder;
 use budlum_core::bud::tx::BudTx;
 use serde_json::json;
@@ -90,7 +93,7 @@ struct LocalBase {
 }
 
 /// The content id of the file at `path`, in one pass.
-fn public_id(path: &Path) -> Result<budlum_core::bud::content_id::ContentId, String> {
+pub(super) fn public_id(path: &Path) -> Result<budlum_core::bud::content_id::ContentId, String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = PublicHasher::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -130,6 +133,7 @@ impl Session {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
+        let mut left = budget;
         for key in within_budget(&answer, budget) {
             let held = self.call(
                 "bud_storageGetObject",
@@ -137,7 +141,14 @@ impl Session {
             )?;
             let live = held.get("status").and_then(Value::as_str) == Some("live");
             let confirmed = held.get("custody_confirmed").and_then(Value::as_bool) == Some(true);
-            if live && confirmed {
+            if !(live && confirmed) {
+                continue;
+            }
+            // The index only claims a length; the record names the one that
+            // will be downloaded.
+            let len = self.record_of(&key)?.0.content_id.len;
+            if len <= left {
+                left -= len;
                 out.push(key);
             }
         }
@@ -231,7 +242,7 @@ struct RefJob<'a> {
     alone: u64,
     span: u64,
     limits: budlum_core::bud::limits::BudLimits,
-    symbols_per_segment: u32,
+    space: SpacePlan,
     lifetime_epochs: u64,
 }
 
@@ -284,7 +295,7 @@ pub(super) fn put_referenced(
         alone,
         span: part_span(max, sealed).map_err(|e| e.to_string())?,
         limits: *s.limits()?,
-        symbols_per_segment: plan.symbols_per_segment,
+        space: plan.space,
         lifetime_epochs: plan.lifetime_epochs,
     };
     let found = if wants_discovery(how.public, len, args.budget) {
@@ -384,14 +395,14 @@ fn store_as_map(
             fresh_sealed_salt(),
             &map.bases,
             &job.limits,
-            job.symbols_per_segment,
+            job.space,
         ),
         None => prepare_public_map(
             map.payload.clone(),
             public_id(job.file)?,
             &map.bases,
             &Profile::P0,
-            job.symbols_per_segment,
+            job.space,
         ),
     }
     .map_err(|e| format!("coding the map: {e:?}"))?;
@@ -442,14 +453,7 @@ fn code_parts(
         let spliced = Spliced::new(job.file, stretches.to_vec(), start, plen);
         let key = top.map(|t| leaf_key(t, &shape, i));
         let salt = key.as_ref().map(|_| fresh_sealed_salt());
-        let stream = code(
-            s,
-            &spliced,
-            key.as_ref(),
-            salt,
-            &job.limits,
-            job.symbols_per_segment,
-        )?;
+        let stream = code(s, &spliced, key.as_ref(), salt, &job.limits, job.space)?;
         let (record, _) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
         parts.push(Part {
             base: NamedBase {
@@ -489,6 +493,7 @@ fn map_way_fee(s: &mut Session, job: &RefJob<'_>, laid: &RefLaid) -> Result<u64,
     let (field, value) = job.how.lifetime.request_field();
     if let Some(map) = request.as_object_mut() {
         map.insert(field.to_string(), json!(value));
+        map.insert("class".to_owned(), json!(s.class.name()));
     }
     let answer = s.call("bud_storagePlan", request)?;
     let item = |name: &str| {
@@ -513,10 +518,18 @@ fn register_and_deliver(
     laid: &RefLaid,
 ) -> Result<(), String> {
     for p in &laid.parts {
+        let fee = s
+            .plan(
+                p.record.object_len,
+                super::Lifetime::Epochs(job.lifetime_epochs),
+            )?
+            .fee_atoms;
         let hash = s.send_bud(BudTx::RegisterObject {
             record: p.record.clone(),
             lifetime_epochs: job.lifetime_epochs,
             gateway: None,
+            max_fee: Some(fee_bound(fee)),
+            ticket: None,
         })?;
         s.wait_included(&[hash])?;
     }
@@ -526,9 +539,11 @@ fn register_and_deliver(
         parts: laid.map.parts.clone(),
         lifetime_epochs: job.lifetime_epochs,
         gateway: None,
+        max_fee: None,
+        ticket: None,
     })?;
     s.wait_included(&[hash])?;
-    let object = laid.prepared.record.commitment;
+    let object = s.settled_key(&laid.prepared.record.commitment)?;
     let visibility = if job.sealed {
         EntryVisibility::Sealed
     } else {
@@ -558,21 +573,14 @@ fn register_and_deliver(
     s.wait_included(&pending)?;
     for p in &laid.parts {
         let spliced = Spliced::new(job.file, laid.stretches.clone(), p.start, p.len);
-        let stream = code(
-            s,
-            &spliced,
-            p.key.as_ref(),
-            p.salt,
-            &job.limits,
-            job.symbols_per_segment,
-        )?;
+        let stream = code(s, &spliced, p.key.as_ref(), p.salt, &job.limits, job.space)?;
         let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
         if record.commitment != p.base.key {
             return Err("the file changed while it was uploaded".into());
         }
-        s.deliver_stream(&stream, &record.commitment, &roots)?;
+        s.deliver_stream(&stream, &record.commitment, &p.base.key, &roots)?;
     }
-    s.deliver(&laid.prepared)?;
+    s.deliver(&laid.prepared, &object)?;
     s.finish_catalog(&cat_prepared, head)?;
     let _ = std::io::stdout().flush();
     println!("object: {}", hex::encode(object));
@@ -586,25 +594,14 @@ fn code<'a>(
     key: Option<&ContentKey>,
     salt: Option<[u8; 32]>,
     limits: &budlum_core::bud::limits::BudLimits,
-    symbols_per_segment: u32,
+    space: SpacePlan,
 ) -> Result<StreamUpload<'a>, String> {
     match (key, salt) {
-        (Some(k), Some(salt)) => StreamUpload::sealed(
-            spliced,
-            k,
-            salt,
-            &Profile::P0,
-            limits,
-            symbols_per_segment,
-            &s.state_dir,
-        ),
-        _ => StreamUpload::public(
-            spliced,
-            &Profile::P0,
-            limits,
-            symbols_per_segment,
-            &s.state_dir,
-        ),
+        (Some(k), Some(salt)) => {
+            StreamUpload::sealed(spliced, k, salt, &Profile::P0, limits, space, &s.state_dir)
+                .and_then(|stream| stream.padded(s.padding))
+        }
+        _ => StreamUpload::public(spliced, &Profile::P0, limits, space, &s.state_dir),
     }
     .map_err(|e| format!("coding a part: {e:?}"))
 }

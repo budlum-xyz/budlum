@@ -125,6 +125,17 @@ fn check_prover_source(src: &str) -> Result<usize, String> {
     Ok(verified)
 }
 
+/// The decimal number right after `marker` in `compact`, if any.
+fn leading_number(compact: &str, marker: &str) -> Option<u64> {
+    let rest = &compact[compact.find(marker)? + marker.len()..];
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '_')
+        .filter(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
 /// Run the proof hash-width gate against the repository root.
 ///
 /// # Errors
@@ -142,26 +153,29 @@ fn check_vk_pin_sources(
     let mut verified = 0usize;
     let mut problems = String::new();
 
-    if air_compact.contains("TRACE_WIDTH:usize=1073")
-        && verifier_compact.contains("CANONICAL_BUD_AIR_TRACE_WIDTH:usize=1073")
-    {
-        verified += 1;
-    } else {
-        let _ = write!(
-            problems,
-            "\n  {VERIFIER_PATH}: BudAir TRACE_WIDTH pin (1073) drifted from {AIR_PATH}"
-        );
-    }
-
-    if air_compact.contains("PREPROCESSED_WIDTH:usize=8")
-        && verifier_compact.contains("CANONICAL_BUD_AIR_PREPROCESSED_WIDTH:usize=8")
-    {
-        verified += 1;
-    } else {
-        let _ = write!(
-            problems,
-            "\n  {VERIFIER_PATH}: BudAir PREPROCESSED_WIDTH pin (8) drifted from {AIR_PATH}"
-        );
+    for (air_name, pin_name) in [
+        (
+            "pubconstTRACE_WIDTH:usize=",
+            "CANONICAL_BUD_AIR_TRACE_WIDTH:usize=",
+        ),
+        (
+            "pubconstPREPROCESSED_WIDTH:usize=",
+            "CANONICAL_BUD_AIR_PREPROCESSED_WIDTH:usize=",
+        ),
+    ] {
+        let air_value = leading_number(&air_compact, air_name);
+        let pin_value = leading_number(&verifier_compact, pin_name);
+        match (air_value, pin_value) {
+            (Some(a), Some(p)) if a == p => verified += 1,
+            _ => {
+                let _ = write!(
+                    problems,
+                    "\n  {VERIFIER_PATH}: BudAir `{pin_name}` pin ({}) drifted from {AIR_PATH} ({})",
+                    pin_value.map_or_else(|| "missing".to_string(), |v| v.to_string()),
+                    air_value.map_or_else(|| "missing".to_string(), |v| v.to_string()),
+                );
+            }
+        }
     }
 
     if prover_compact.contains("log_blowup:3")

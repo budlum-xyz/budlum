@@ -200,7 +200,7 @@ fn bns_every_type_has_a_shape_check_at_admission() {
     use crate::consensus::pow::PoWEngine;
     use std::sync::Arc;
 
-    let chain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, DEFAULT_CHAIN_ID, None);
+    let mut chain = Blockchain::new(Arc::new(PoWEngine::new(0)), None, DEFAULT_CHAIN_ID, None);
     let key = KeyPair::generate().unwrap();
     let types = [
         TransactionType::BnsCreateOffer,

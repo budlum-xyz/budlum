@@ -145,6 +145,7 @@ const fn literal_codec_allowed(codec: CodecId) -> bool {
             codec,
             BLOCK_FRAME
                 | REFERENCE_MAP
+                | crate::QRV
                 | codecs::DERIVATION
                 | codecs::VERSION_DELTA
                 | codecs::SHARED_DICTIONARY
@@ -334,6 +335,8 @@ pub enum MapEntry {
         len: u64,
         /// The literal's codec.
         codec: CodecId,
+        /// Where its coded bytes start in the payload.
+        at: u64,
         /// Its coded bytes.
         coded_len: u64,
     },
@@ -386,6 +389,7 @@ pub fn walk_map<R: Read, F: FnMut(&MapEntry)>(
                 if len == 0 || len > MAX_BLOCK_BYTES || coded_len > MAX_LITERAL_CODED {
                     return Err(bad("literal entry"));
                 }
+                let at = src.read;
                 let mut left = coded_len;
                 while left > 0 {
                     let step =
@@ -396,6 +400,7 @@ pub fn walk_map<R: Read, F: FnMut(&MapEntry)>(
                 visit(&MapEntry::Literal {
                     len,
                     codec,
+                    at,
                     coded_len,
                 });
             }

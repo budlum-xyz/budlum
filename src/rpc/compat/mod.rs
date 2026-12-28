@@ -1,8 +1,7 @@
-//! Compatibility Lane RPC and REST gateways:
-//! - Ethereum JSON-RPC (`127.0.0.1:18547`)
-//! - Solana JSON-RPC (`127.0.0.1:18548`)
-//! - Aptos REST (`127.0.0.1:18549`)
-//! - `CometBFT` RPC & Cosmos LCD (`127.0.0.1:18550` / `127.0.0.1:18551`)
+//! Compatibility Lane RPC and REST gateways. The node serves the Solana subset
+//! on `127.0.0.1:18548`, the Aptos REST subset on `127.0.0.1:18549`, and the
+//! opening Ethereum table on its own RPC listener. The Cosmos gateway and the
+//! full Ethereum gateway are libraries: no node opens a socket for them.
 //!
 //! Every gateway follows the `method_class.rs` discipline: each method's listener
 //! and effect are declared in a single table, and no method mutates consensus
@@ -71,7 +70,7 @@ impl CompatMethodClass {
     }
 }
 
-/// Configuration for `[compat.ethereum]` (`127.0.0.1:18547`).
+/// The limits of the Ethereum gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EthereumCompatConfig {
     pub enabled: bool,
@@ -80,7 +79,6 @@ pub struct EthereumCompatConfig {
     pub max_total_filters: usize,
     pub filter_ttl_secs: u64,
     pub max_log_block_range: u64,
-    pub max_logs_returned: usize,
     pub max_requests_per_window: u32,
 }
 
@@ -93,13 +91,12 @@ impl Default for EthereumCompatConfig {
             max_total_filters: 256,
             filter_ttl_secs: 300,
             max_log_block_range: 2_000,
-            max_logs_returned: 10_000,
             max_requests_per_window: 120,
         }
     }
 }
 
-/// Configuration for `[compat.solana]` (`127.0.0.1:18548`).
+/// The limits of the Solana gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolanaCompatConfig {
     pub enabled: bool,
@@ -119,7 +116,7 @@ impl Default for SolanaCompatConfig {
     }
 }
 
-/// Configuration for `[compat.aptos]` (`127.0.0.1:18549`).
+/// The limits of the Aptos gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AptosCompatConfig {
     pub enabled: bool,
@@ -135,7 +132,7 @@ impl Default for AptosCompatConfig {
     }
 }
 
-/// Configuration for `[compat.cosmos]` (`127.0.0.1:18550` and `127.0.0.1:18551`).
+/// The limits of the Cosmos gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CosmosCompatConfig {
     pub enabled: bool,
@@ -153,15 +150,6 @@ impl Default for CosmosCompatConfig {
             max_tx_search_results: 100,
         }
     }
-}
-
-/// Top-level `[compat]` node configuration section.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompatRpcConfig {
-    pub ethereum: EthereumCompatConfig,
-    pub solana: SolanaCompatConfig,
-    pub aptos: AptosCompatConfig,
-    pub cosmos: CosmosCompatConfig,
 }
 
 /// JSON-RPC 2.0 request envelope.

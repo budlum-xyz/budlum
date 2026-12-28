@@ -1,0 +1,5 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The overflow-free quorum thresholds that Budlum's Rust uses in
+# src/consensus/quorum_math.rs. A green build proves each contract.
+rattle_library(name = "quorum", deps = ["@rattle//library/std"])

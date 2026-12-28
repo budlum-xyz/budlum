@@ -253,7 +253,6 @@ impl ProofSystem {
     /// What the system's soundness rests on: Groth16 and PLONK on a
     /// pairing over an elliptic curve, the STARK systems on a hash function.
     #[must_use]
-    /// WIRING: cross-domain surface - the relayer/bridge doors that read it land with their wiring.
     pub const fn assumption_class(self) -> AssumptionClass {
         match self {
             Self::Groth16 | Self::Plonk => AssumptionClass::ClassicalPairing,
@@ -350,7 +349,7 @@ impl FinalityAttestation {
     /// `attested_tx_root`). Returns `false` if any root or presence flag
     /// diverges.
     #[must_use]
-    pub fn commits_same_roots(&self, other: &Self) -> bool {
+    pub(crate) fn commits_same_roots(&self, other: &Self) -> bool {
         use subtle::ConstantTimeEq;
         let same_state = self.state_root.ct_eq(&other.state_root);
         let same_block = optional_root_ct_eq(
@@ -712,8 +711,20 @@ pub trait ExternalFinalityAdapter: Send + Sync {
         None
     }
 
+    /// Whether `second`, verified for the slot `accepted` stands in, shows
+    /// that one of the two is false.
+    ///
+    /// By default a slot has one true claim, so any difference in the roots is
+    /// a contradiction. An adapter whose one block holds several claims the
+    /// submitter may choose from (the blobs of a
+    /// namespace) overrides this: two claims out of one block are both true,
+    /// and reading them as a contradiction takes the bond of an honest prover.
+    fn contradicts(&self, accepted: &FinalityAttestation, second: &FinalityAttestation) -> bool {
+        !second.commits_same_roots(accepted)
+    }
+
     /// Returns `true` when this adapter instance holds a pinned trust anchor
-    /// (validator committee, PoW checkpoint header, or ZK program/chain pin).
+    /// (validator committee, `PoW` checkpoint header, or ZK program/chain pin).
     ///
     /// The default is deliberately closed: a new or third-party adapter cannot
     /// claim an anchor merely by omitting this method. An implementation must

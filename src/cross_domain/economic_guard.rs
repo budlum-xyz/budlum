@@ -9,7 +9,9 @@
 //!
 //! 1. **Backing-derived window ceiling ([`effective_ceiling_atoms`])**:
 //!    - [`SecurityBacking::None`] and unbonded [`SecurityBacking::Authority`]
-//!      yield **zero** (`0` atoms) unconditionally.
+//!      yield **zero** (`0` atoms) unconditionally. An authority quorum has
+//!      no stake to lose, so what a bank's domain moves is bounded by the
+//!      bond of the prover that answers for it with a pinned key.
 //!    - Slashable [`SecurityBacking::SignatureSet`] is divided by
 //!      `max(1, shared_consumer_count)` (over-leverage haircut) and scaled by
 //!      `stake_haircut_bps / 10_000` (default `3_333` bps, matching the `1/3`
@@ -69,47 +71,28 @@ use subtle::ConstantTimeEq;
 
 /// Canonical Budlum mainnet chain identifier where strict economic-guard domain
 /// registration is mandatory.
-///
-/// WIRING: checked by [`BridgeEconomicGuard::for_chain_id`] and
-/// [`crate::cross_domain::bridge_tx::enable_chain_economic_guard_mode`].
-pub const MAINNET_GUARD_CHAIN_ID: u64 = 45_260;
+pub(crate) const MAINNET_GUARD_CHAIN_ID: u64 = 45_260;
 /// Canonical Budlum public testnet chain identifier where strict economic-guard
 /// domain registration is mandatory.
-///
-/// WIRING: checked by [`BridgeEconomicGuard::for_chain_id`] and
-/// [`crate::cross_domain::bridge_tx::enable_chain_economic_guard_mode`].
-pub const TESTNET_GUARD_CHAIN_ID: u64 = 45_261;
-/// Hard fail-closed upper bound on stored contradiction and per-offender replay
-/// entries. Entries are never evicted (FIFO/LRU eviction would reopen historical
-/// slashing replays); once full, governance snapshot pruning is required.
-///
-/// WIRING: enforced prior to insertion inside
-/// [`BridgeEconomicGuard::submit_contradiction`].
-pub const MAX_GUARD_REPLAY_ENTRIES: usize = 65_536;
+pub(crate) const TESTNET_GUARD_CHAIN_ID: u64 = 45_261;
+/// Upper bound on stored contradiction and per-offender replay entries. Entries
+/// leave only with their epoch. Once full, evidence that would only add an
+/// entry is refused; evidence that freezes a domain or takes a bond is not.
+pub(crate) const MAX_GUARD_REPLAY_ENTRIES: usize = 65_536;
 
 /// Number of Budlum blocks per replay-pruning epoch for contradiction evidence.
-///
-/// WIRING: enforced by [`BridgeEconomicGuard::prune_expired_replay_entries`] and [`BridgeEconomicGuard::submit_contradiction`].
-pub const GUARD_REPLAY_EPOCH_BLOCKS: u64 = 1_000;
+pub(crate) const GUARD_REPLAY_EPOCH_BLOCKS: u64 = 1_000;
 
 /// Number of recent replay epochs retained before expired contradiction replay
 /// entries are deterministically pruned at epoch boundaries.
-///
-/// WIRING: enforced by [`BridgeEconomicGuard::prune_expired_replay_entries`].
-pub const GUARD_REPLAY_RETENTION_EPOCHS: u64 = 4;
+pub(crate) const GUARD_REPLAY_RETENTION_EPOCHS: u64 = 4;
 
 /// Default Byzantine corruption haircut on slashable validator stake (`33.33%`).
-///
-/// WIRING: default protocol constant for [`DomainCeilingPolicy`].
-pub const DEFAULT_STAKE_HAIRCUT_BPS: u64 = 3_333;
+const DEFAULT_STAKE_HAIRCUT_BPS: u64 = 3_333;
 /// Default haircut on directly slashable prover bond collateral (`90.00%`).
-///
-/// WIRING: default protocol constant for [`DomainCeilingPolicy`].
-pub const DEFAULT_BOND_HAIRCUT_BPS: u64 = 9_000;
+const DEFAULT_BOND_HAIRCUT_BPS: u64 = 9_000;
 /// Default challenger reward fraction taken out of a slashed prover bond (`10.00%`).
-///
-/// WIRING: default protocol constant for [`DomainCeilingPolicy`].
-pub const DEFAULT_FINDER_REWARD_BPS: u64 = 1_000;
+const DEFAULT_FINDER_REWARD_BPS: u64 = 1_000;
 
 /// Hard protocol ceiling on the contradiction finder reward.
 ///
@@ -117,15 +100,9 @@ pub const DEFAULT_FINDER_REWARD_BPS: u64 = 1_000;
 /// share lets a slashed prover reclaim its own bond through a second
 /// address. Capped at 20%, at least 80% of every slashed bond burns no
 /// matter who reports the contradiction.
-///
-/// WIRING: enforced by the policy check that runs before a guard is built,
-/// so a policy above the ceiling is refused at construction rather than
-/// when the reward is paid out.
-pub const MAX_FINDER_REWARD_BPS: u64 = 2_000;
+pub(crate) const MAX_FINDER_REWARD_BPS: u64 = 2_000;
 /// Default rolling flow-accounting window length in blocks.
-///
-/// WIRING: default protocol constant for [`DomainCeilingPolicy`].
-pub const DEFAULT_GUARD_WINDOW_BLOCKS: u64 = 7_200;
+const DEFAULT_GUARD_WINDOW_BLOCKS: u64 = 7_200;
 
 /// Admin-keyless circuit-breaker state for a guarded domain.
 ///
@@ -194,104 +171,6 @@ impl Default for DomainCeilingPolicy {
     }
 }
 
-/// Direction of a guarded cross-domain bridge transfer.
-///
-/// WIRING: Dispatched by [`BridgeEconomicGuard::check_and_record_directional_flow`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BridgeFlowDirection {
-    /// Inbound mint / lock onto Budlum.
-    Deposit,
-    /// Outbound burn / unlock leaving Budlum.
-    Withdraw,
-}
-
-/// Default timelock delay (in Budlum blocks) for oversized single withdrawals
-/// when `large_withdraw_delay_blocks` is omitted (`0`).
-///
-/// WIRING: Consumed by [`BridgeEconomicGuard::queue_large_withdrawal`].
-pub const DEFAULT_LARGE_WITHDRAW_DELAY_BLOCKS: u64 = 16;
-
-/// Default timed circuit-breaker pause duration (in Budlum blocks) when
-/// `circuit_pause_duration_blocks` is omitted (`0`).
-///
-/// WIRING: Consumed by [`BridgeEconomicGuard::observe_reorg_depth`].
-pub const DEFAULT_CIRCUIT_PAUSE_DURATION_BLOCKS: u64 = 64;
-
-/// Mandatory cooldown blocks after a timed reorg circuit-breaker pause expires
-/// before another guardian/reorg pause can be triggered on the same domain.
-///
-/// Prevents compromised-guardian re-pausing griefing that could permanently
-/// freeze bridge liquidity while preserving urgent one-shot incident pauses.
-///
-/// WIRING: Enforced by [`BridgeEconomicGuard::observe_reorg_depth_with_scope`]
-/// and updated by [`BridgeEconomicGuard::resume_if_pause_expired`].
-pub const REORG_PAUSE_COOLDOWN_BLOCKS: u64 = 64;
-
-/// Scope of an active timed reorg circuit-breaker pause.
-///
-/// Distinguishes a total emergency freeze from an asymmetric guard that halts
-/// fresh inbound deposits and unqueued fast exits while letting previously
-/// matured timelocked withdrawals complete once ready.
-///
-/// WIRING: Recorded on [`CircuitBreakerPause::scope`] and checked by
-/// [`BridgeEconomicGuard::claim_queued_withdrawal`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum GuardianPauseScope {
-    /// Pause all inbound bridge flows, fast exits, and queued timelock claims.
-    #[default]
-    FullBridgeFreeze,
-    /// Halt fresh inbound deposits and unqueued fast exits, while allowing
-    /// already-queued withdrawals whose timelock has matured to settle.
-    DepositsAndFastExitsOnly,
-}
-
-/// Per-domain asymmetric deposit/withdraw controls, single-transaction
-/// withdrawal caps, and deterministic reorg auto-pause thresholds.
-///
-/// WIRING: Stored per domain inside `BridgeEconomicGuard::flow_controls`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct DomainFlowControls {
-    /// Optional rolling-window ceiling for inbound deposits (`0` uses the
-    /// domain's general `effective_ceiling_atoms`).
-    pub deposit_window_cap_atoms: u128,
-    /// Single-transaction withdrawal threshold (`0` disables timelock queueing).
-    pub max_single_tx_withdraw_atoms: u128,
-    /// Timelock delay in blocks for withdrawals exceeding `max_single_tx_withdraw_atoms`.
-    pub large_withdraw_delay_blocks: u64,
-    /// Reorg depth threshold (`>= threshold`) that triggers automatic circuit
-    /// pause (`0` disables automatic reorg pauses).
-    pub auto_pause_reorg_depth_threshold: u64,
-    /// Duration in Budlum blocks of an automatic reorg-triggered pause.
-    pub circuit_pause_duration_blocks: u64,
-}
-
-/// Active timed circuit-breaker pause triggered by an observed foreign-domain
-/// reorg above the domain's configured depth threshold.
-///
-/// WIRING: Stored per domain inside `BridgeEconomicGuard::domain_pauses`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CircuitBreakerPause {
-    pub paused_at_height: u64,
-    pub pause_expires_at_height: u64,
-    pub reorg_depth: u64,
-    /// Pause scope distinguishing full freezes from new-deposit-only halts.
-    #[serde(default)]
-    pub scope: GuardianPauseScope,
-}
-
-/// Queued oversized single withdrawal waiting for its timelock expiry.
-///
-/// WIRING: Returned and settled by [`BridgeEconomicGuard::claim_queued_withdrawal`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueuedBridgeWithdrawal {
-    pub withdrawal_id: Hash32,
-    pub domain_id: DomainId,
-    pub recipient: Address,
-    pub amount_atoms: u128,
-    pub queued_at_height: u64,
-    pub ready_at_height: u64,
-}
-
 /// Mutable consensus state tracked per guarded external domain.
 ///
 /// WIRING: stored per domain inside [`BridgeEconomicGuard`] and exposed via
@@ -336,11 +215,9 @@ pub struct DomainEconomicRecord {
 /// the flow was refused, nothing moved, and the numbers here are the numbers
 /// the refusal carries.
 ///
-/// WIRING: read through [`BridgeEconomicGuard::window_breaches`], the guard's
-/// own sweep that a bridge operator (or a monitoring loop) calls after a
-/// refused flow to find out which domains tried to move more than their
-/// window allowed. The sweep is the production reader: without it the field
-/// would be a number nobody asks for.
+/// exposed for: `src/rpc/server.rs`, which answers it with the domain's guard
+/// record (`bud_getBridgeGuard`), so an operator sees which domain tried to
+/// move more than its window allowed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowBreach {
     /// Height at which the refused flow was presented.
@@ -437,11 +314,8 @@ impl GuardedExternalAdapter {
 
     /// Canonical domain-separated SHA3-256 commitment binding the adapter kind,
     /// external network name, and pinned committee digest.
-    ///
-    /// WIRING: compared in constant time before any external backing update,
-    /// circuit-breaker freeze, or prover bond slash.
     #[must_use]
-    pub fn canonical_pin_digest(&self) -> Hash32 {
+    pub(crate) fn canonical_pin_digest(&self) -> Hash32 {
         let inner = match self {
             Self::RestakingAvs { pinned, .. } => pinned.canonical_pin_digest(),
             Self::AuxPowPop { pinned, .. } => pinned.canonical_pin_digest(),
@@ -597,44 +471,6 @@ pub enum EconomicGuardError {
         /// Maximum entries permitted without governance snapshot pruning.
         capacity: usize,
     },
-    /// Domain circuit breaker is temporarily paused following a deep reorg.
-    DomainPaused {
-        /// Guarded domain identifier.
-        domain_id: DomainId,
-        /// Height at or after which timed pause recovery may resume flows.
-        pause_expires_at_height: u64,
-        /// Observed reorg depth that triggered the pause.
-        reorg_depth: u64,
-    },
-    /// Domain is within the mandatory post-pause cooldown window and cannot be re-paused yet.
-    ReorgPauseCooldownActive {
-        /// Guarded domain identifier.
-        domain_id: DomainId,
-        /// Current Budlum block height.
-        current_height: u64,
-        /// Height at or after which a new timed pause may be armed.
-        cooldown_until_height: u64,
-    },
-    /// Withdrawal exceeds `max_single_tx_withdraw_atoms` and must use the timelock queue.
-    LargeWithdrawalRequiresTimelock {
-        /// Guarded domain identifier.
-        domain_id: DomainId,
-        /// Requested withdrawal amount in atoms.
-        amount_atoms: u128,
-        /// Maximum instant single-tx withdrawal cap.
-        max_single_tx_withdraw_atoms: u128,
-    },
-    /// Queued withdrawal has not yet reached `ready_at_height`.
-    WithdrawalTimelockActive {
-        /// Queued withdrawal identifier.
-        withdrawal_id: Hash32,
-        /// Target claim height.
-        ready_at_height: u64,
-        /// Current Budlum block height.
-        current_height: u64,
-    },
-    /// Queued withdrawal identifier was not found (never queued or already claimed).
-    UnknownQueuedWithdrawal(Hash32),
     /// Contradiction or external adapter proof failed verification.
     InvalidEvidence(String),
     /// A flow named a height whose window precedes the domain's active
@@ -656,6 +492,8 @@ pub enum EconomicGuardError {
     /// bond names no fresh offender: it would slash nothing and only take a
     /// slot in the replay ledger every other domain shares.
     RedundantEvidence(Hash32),
+    /// A prover bond that cannot start, or finish, its way out.
+    BondExitRefused(&'static str),
 }
 
 impl std::fmt::Display for EconomicGuardError {
@@ -694,47 +532,6 @@ impl std::fmt::Display for EconomicGuardError {
                 f,
                 "economic guard replay ledger reached fail-closed capacity {capacity}"
             ),
-            Self::DomainPaused {
-                domain_id,
-                pause_expires_at_height,
-                reorg_depth,
-            } => write!(
-                f,
-                "domain {domain_id} circuit breaker paused after reorg depth {reorg_depth} \
-                 until height {pause_expires_at_height}"
-            ),
-            Self::ReorgPauseCooldownActive {
-                domain_id,
-                current_height,
-                cooldown_until_height,
-            } => write!(
-                f,
-                "domain {domain_id} reorg pause cooldown active until height \
-                 {cooldown_until_height} (current={current_height})"
-            ),
-            Self::LargeWithdrawalRequiresTimelock {
-                domain_id,
-                amount_atoms,
-                max_single_tx_withdraw_atoms,
-            } => write!(
-                f,
-                "domain {domain_id} withdrawal {amount_atoms} exceeds single-tx limit \
-                 {max_single_tx_withdraw_atoms} and requires timelock queue"
-            ),
-            Self::WithdrawalTimelockActive {
-                withdrawal_id,
-                ready_at_height,
-                current_height,
-            } => write!(
-                f,
-                "queued withdrawal {} locked until height {ready_at_height} (current={current_height})",
-                hex::encode(withdrawal_id)
-            ),
-            Self::UnknownQueuedWithdrawal(id) => write!(
-                f,
-                "queued withdrawal {} does not exist",
-                hex::encode(id)
-            ),
             Self::WindowRegressed {
                 domain_id,
                 window,
@@ -756,6 +553,7 @@ impl std::fmt::Display for EconomicGuardError {
                 "evidence {} against a frozen domain with no live bond slashes no one",
                 hex::encode(digest)
             ),
+            Self::BondExitRefused(reason) => write!(f, "prover bond exit refused: {reason}"),
             Self::InvalidEvidence(msg) => write!(f, "invalid contradiction evidence: {msg}"),
         }
     }
@@ -764,11 +562,8 @@ impl std::fmt::Display for EconomicGuardError {
 impl std::error::Error for EconomicGuardError {}
 
 /// Canonical signing preimage for a prover state-root statement.
-///
-/// WIRING: signed by bonded bridge provers and verified inside
-/// [`BridgeEconomicGuard::submit_contradiction`].
 #[must_use]
-pub fn contradiction_statement_bytes(
+pub(crate) fn contradiction_statement_bytes(
     domain_id: DomainId,
     domain_height: u64,
     state_root: &Hash32,
@@ -986,7 +781,24 @@ fn hash_prover_bond(bond: &ProverBond) -> Hash32 {
     for leaf in &slash_leaves {
         fields.push(leaf);
     }
+    // A standing bond hashes as it always did; one that is leaving adds when
+    // it began to, or two nodes could disagree on the day it may be taken out.
+    let leaving_since = bond.unbonding_epoch.map(u64::to_le_bytes);
+    if let Some(epoch) = &leaving_since {
+        fields.push(epoch);
+    }
     hash_fields_bytes(&fields)
+}
+
+/// The haircut worth of the bond standing behind `record`. A bond that has
+/// begun to leave stays slashable for its window and backs nothing new: value
+/// moved on its last day would outlive the bond that answers for it.
+fn standing_bond_cap(record: &DomainEconomicRecord) -> Option<u128> {
+    record
+        .prover_bond
+        .as_ref()
+        .filter(|bond| bond.unbonding_epoch.is_none())
+        .map(|bond| mul_bps_floor(bond.live_atoms(), record.policy.bond_haircut_bps))
 }
 
 /// Pure-integer computation of a domain's per-window bridge ceiling in atoms.
@@ -1016,10 +828,7 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
         return 0;
     }
     let policy = &record.policy;
-    let bond_cap = record
-        .prover_bond
-        .as_ref()
-        .map(|b| mul_bps_floor(b.live_atoms(), policy.bond_haircut_bps));
+    let bond_cap = standing_bond_cap(record);
 
     match &policy.backing {
         SecurityBacking::None => 0,
@@ -1068,9 +877,14 @@ pub fn effective_ceiling_atoms(record: &DomainEconomicRecord) -> u128 {
 /// strict `0` ceiling in that block so bridge outflows halt immediately when a
 /// domain leaves the `Established` bucket.
 ///
-/// WIRING: enforced by [`BridgeEconomicGuard::check_and_record_flow_with_certificate`] on every bridge mint and unlock.
+/// A quorum with nothing of its own at stake - an authority set - admits no
+/// value by itself. It moves value on a prover's bond alone, and only a bond
+/// that can be taken: the prover has pinned the key a contradiction is proven
+/// against. Its ceiling was zero whatever stood behind it, so a bank's domain
+/// could be given a ceiling and never move an atom, and units minted on it
+/// had no way back.
 #[must_use]
-pub fn effective_ceiling_from_certificate_row(
+pub(crate) fn effective_ceiling_from_certificate_row(
     record: &DomainEconomicRecord,
     entry: &crate::consensus::universal_finality::DomainFinalityEntry,
 ) -> u128 {
@@ -1086,10 +900,14 @@ pub fn effective_ceiling_from_certificate_row(
     ) {
         return 0;
     }
-    if !entry.guarantee.admits_cross_domain_value() {
-        return 0;
-    }
     let policy_cap = effective_ceiling_atoms(record);
+    if !entry.guarantee.admits_cross_domain_value() {
+        return if entry.guarantee.moves_value_on_a_bond() {
+            policy_cap.min(answerable_bond_cap(record))
+        } else {
+            0
+        };
+    }
     let cert_bound = crate::consensus::universal_finality::EconomicSecurityBound::derive(
         &entry.guarantee,
         entry.bond_atoms,
@@ -1098,6 +916,30 @@ pub fn effective_ceiling_from_certificate_row(
     // Weakest link: a row whose bond derives a zero outflow ceiling admits
     // nothing, rather than falling back to the looser policy cap.
     policy_cap.min(cert_bound.safe_value_outflow_ceiling_atoms)
+}
+
+/// The ceiling the bridge doors hold `record`'s domain to under
+/// `certificate`: its certificate row's, or the policy's own where the
+/// certificate has no row for it.
+#[must_use]
+pub fn ceiling_under(
+    record: &DomainEconomicRecord,
+    domain_id: DomainId,
+    certificate: Option<&crate::consensus::universal_finality::GlobalFinalityCertificate>,
+) -> u128 {
+    match certificate.and_then(|certificate| certificate.prove_domain(domain_id)) {
+        Some(proof) => effective_ceiling_from_certificate_row(record, &proof.entry),
+        None => effective_ceiling_atoms(record),
+    }
+}
+
+/// The haircut bond of a prover whose key is pinned; zero without either, as
+/// a bond no evidence reaches backs nothing.
+fn answerable_bond_cap(record: &DomainEconomicRecord) -> u128 {
+    if record.policy.prover_ed25519_pubkey.is_none() {
+        return 0;
+    }
+    standing_bond_cap(record).unwrap_or(0)
 }
 
 /// Consensus-deterministic adaptive escrow ceiling and contradiction slashing
@@ -1116,18 +958,6 @@ pub struct BridgeEconomicGuard {
     replay_pruned_before_epoch: u64,
     #[serde(default)]
     require_configured_domains: bool,
-    #[serde(default)]
-    flow_controls: BTreeMap<DomainId, DomainFlowControls>,
-    #[serde(default)]
-    domain_pauses: BTreeMap<DomainId, CircuitBreakerPause>,
-    #[serde(default)]
-    reorg_pause_cooldown_until: BTreeMap<DomainId, u64>,
-    #[serde(default)]
-    deposit_window_usage: BTreeMap<DomainId, (u64, u128)>,
-    #[serde(default, with = "crate::core::map_keys")]
-    queued_withdrawals: BTreeMap<Hash32, QueuedBridgeWithdrawal>,
-    #[serde(default)]
-    next_withdrawal_nonce: u64,
 }
 
 impl BridgeEconomicGuard {
@@ -1152,8 +982,8 @@ impl BridgeEconomicGuard {
     }
 
     /// Construct an economic guard scoped to `chain_id`: strict fail-closed on
-    /// mainnet ([`MAINNET_GUARD_CHAIN_ID`]) and public testnet
-    /// ([`TESTNET_GUARD_CHAIN_ID`]), permissive on local devnet IDs.
+    /// mainnet (`MAINNET_GUARD_CHAIN_ID`) and public testnet
+    /// (`TESTNET_GUARD_CHAIN_ID`), permissive on local devnet IDs.
     ///
     /// WIRING: invoked by
     /// [`crate::cross_domain::bridge_tx::enable_chain_economic_guard_mode`].
@@ -1204,178 +1034,6 @@ impl BridgeEconomicGuard {
             && self.slashed_offender_epochs.is_empty()
             && self.replay_pruned_before_epoch == 0
             && !self.require_configured_domains
-            && self.flow_controls.is_empty()
-            && self.domain_pauses.is_empty()
-            && self.reorg_pause_cooldown_until.is_empty()
-            && self.deposit_window_usage.is_empty()
-            && self.queued_withdrawals.is_empty()
-            && self.next_withdrawal_nonce == 0
-    }
-
-    /// Configure asymmetric deposit/withdraw controls and reorg auto-pause
-    /// parameters for `domain_id`.
-    ///
-    /// WIRING: Governance/bridge domain configuration door paired with
-    /// [`crate::cross_domain::bridge::BridgeState`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EconomicGuardError::UnknownDomain`] if `domain_id` is absent.
-    pub fn configure_domain_flow_controls(
-        &mut self,
-        domain_id: DomainId,
-        controls: DomainFlowControls,
-    ) -> Result<(), EconomicGuardError> {
-        if !self.domains.contains_key(&domain_id) {
-            return Err(EconomicGuardError::UnknownDomain(domain_id));
-        }
-        self.flow_controls.insert(domain_id, controls);
-        Ok(())
-    }
-
-    /// Inspect any active circuit-breaker pause on `domain_id`.
-    ///
-    /// WIRING: Read-only telemetry accessor for bridge operators and gates.
-    #[must_use]
-    pub fn domain_pause(&self, domain_id: DomainId) -> Option<&CircuitBreakerPause> {
-        self.domain_pauses.get(&domain_id)
-    }
-
-    fn ensure_not_paused(&self, domain_id: DomainId) -> Result<(), EconomicGuardError> {
-        if let Some(pause) = self.domain_pauses.get(&domain_id) {
-            return Err(EconomicGuardError::DomainPaused {
-                domain_id,
-                pause_expires_at_height: pause.pause_expires_at_height,
-                reorg_depth: pause.reorg_depth,
-            });
-        }
-        Ok(())
-    }
-
-    /// Trigger a timed circuit-breaker pause on `domain_id` if an observed
-    /// foreign-domain reorg depth meets or exceeds its configured threshold.
-    ///
-    /// WIRING: Consensus reorg watcher entry point enforcing timed bridge pause.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EconomicGuardError::UnknownDomain`] if `domain_id` is absent
-    /// or [`EconomicGuardError::DomainFrozen`] if the domain is permanently
-    /// frozen by contradiction.
-    pub fn observe_reorg_depth(
-        &mut self,
-        domain_id: DomainId,
-        reorg_depth: u64,
-        current_height: u64,
-    ) -> Result<bool, EconomicGuardError> {
-        self.observe_reorg_depth_with_scope(
-            domain_id,
-            reorg_depth,
-            current_height,
-            GuardianPauseScope::FullBridgeFreeze,
-        )
-    }
-
-    /// Trigger a scoped timed circuit-breaker pause on `domain_id` if an
-    /// observed foreign-domain reorg depth meets or exceeds its threshold and
-    /// any post-pause cooldown window has expired.
-    ///
-    /// WIRING: Scoped consensus reorg watcher enforcing bounded pause duration
-    /// and cooldown against repeated re-pausing griefing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EconomicGuardError::UnknownDomain`],
-    /// [`EconomicGuardError::DomainFrozen`], or
-    /// [`EconomicGuardError::ReorgPauseCooldownActive`] when a prior pause
-    /// recently expired.
-    pub fn observe_reorg_depth_with_scope(
-        &mut self,
-        domain_id: DomainId,
-        reorg_depth: u64,
-        current_height: u64,
-        scope: GuardianPauseScope,
-    ) -> Result<bool, EconomicGuardError> {
-        self.ensure_domain_not_frozen(domain_id)?;
-        if !self.domains.contains_key(&domain_id) {
-            return Err(EconomicGuardError::UnknownDomain(domain_id));
-        }
-        let Some(controls) = self.flow_controls.get(&domain_id) else {
-            return Ok(false);
-        };
-        if controls.auto_pause_reorg_depth_threshold == 0
-            || reorg_depth < controls.auto_pause_reorg_depth_threshold
-        {
-            return Ok(false);
-        }
-        if let Some(&cooldown_until_height) = self.reorg_pause_cooldown_until.get(&domain_id) {
-            if current_height < cooldown_until_height {
-                return Err(EconomicGuardError::ReorgPauseCooldownActive {
-                    domain_id,
-                    current_height,
-                    cooldown_until_height,
-                });
-            }
-        }
-        let duration = if controls.circuit_pause_duration_blocks == 0 {
-            DEFAULT_CIRCUIT_PAUSE_DURATION_BLOCKS
-        } else {
-            controls.circuit_pause_duration_blocks
-        };
-        let expires = current_height.saturating_add(duration);
-        self.domain_pauses.insert(
-            domain_id,
-            CircuitBreakerPause {
-                paused_at_height: current_height,
-                pause_expires_at_height: expires,
-                reorg_depth,
-                scope,
-            },
-        );
-        Ok(true)
-    }
-
-    /// Clear a timed reorg circuit-breaker pause once `current_height` reaches
-    /// or passes `pause_expires_at_height`, and arm the mandatory cooldown window
-    /// before another timed pause can re-lock the domain.
-    ///
-    /// Never clears `FrozenByContradiction`: contradiction freezes are permanent
-    /// and fail closed with [`EconomicGuardError::DomainFrozen`].
-    ///
-    /// WIRING: Block-height recovery door for timed reorg pauses.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EconomicGuardError::DomainFrozen`] when permanently frozen by
-    /// contradiction.
-    pub fn resume_if_pause_expired(
-        &mut self,
-        domain_id: DomainId,
-        current_height: u64,
-    ) -> Result<bool, EconomicGuardError> {
-        if let Some(rec) = self.domains.get(&domain_id) {
-            if let DomainGuardStatus::FrozenByContradiction {
-                evidence_digest, ..
-            } = rec.status
-            {
-                return Err(EconomicGuardError::DomainFrozen {
-                    domain_id,
-                    evidence_digest,
-                });
-            }
-        }
-        let should_resume = self
-            .domain_pauses
-            .get(&domain_id)
-            .is_some_and(|p| current_height >= p.pause_expires_at_height);
-        if should_resume {
-            self.domain_pauses.remove(&domain_id);
-            self.reorg_pause_cooldown_until.insert(
-                domain_id,
-                current_height.saturating_add(REORG_PAUSE_COOLDOWN_BLOCKS),
-            );
-        }
-        Ok(should_resume)
     }
 
     /// Inspect the guard record for `domain_id`, if configured.
@@ -1394,29 +1052,6 @@ impl BridgeEconomicGuard {
             .window_breach
             .as_ref()
             .map(|breach| now_height.saturating_sub(breach.height))
-    }
-
-    /// Every domain whose last refused flow exceeded its window ceiling,
-    /// paired with the witness of that refusal.
-    ///
-    /// A refused flow on its own is ordinary traffic control: the caller is
-    /// told `CeilingExceeded` and nothing moves. This sweep is how an operator
-    /// or a monitoring loop finds the refusals that were not ordinary, without
-    /// having to poll every domain record one at a time. The result is sorted
-    /// by domain id so two nodes reading the same guard see the same list.
-    ///
-    /// WIRING: the production reader of [`DomainEconomicRecord::window_breach`].
-    #[must_use]
-    pub fn window_breaches(&self) -> Vec<(DomainId, &WindowBreach)> {
-        self.domains
-            .iter()
-            .filter_map(|(domain_id, record)| {
-                record
-                    .window_breach
-                    .as_ref()
-                    .map(|breach| (*domain_id, breach))
-            })
-            .collect()
     }
 
     /// Configure or update a domain's ceiling policy and optional prover bond.
@@ -1467,6 +1102,110 @@ impl BridgeEconomicGuard {
             },
         );
         Ok(())
+    }
+
+    /// [`Self::configure_domain`] at block `height`, for a chain that already
+    /// moved value: a window of another length numbers the blocks anew, so what
+    /// the open window used is carried into the one `height` falls in. Under
+    /// the old number a longer window lay in the past, and every flow of the
+    /// domain was refused as regressed until the height caught up with it.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::configure_domain`].
+    pub(crate) fn reconfigure_domain(
+        &mut self,
+        domain_id: DomainId,
+        policy: DomainCeilingPolicy,
+        prover_bond: Option<ProverBond>,
+        height: u64,
+    ) -> Result<(), EconomicGuardError> {
+        let used = self.window_flow(domain_id, height);
+        let old_len = self.record(domain_id).map(|r| r.policy.window_blocks);
+        let new_len = policy.window_blocks;
+        self.configure_domain(domain_id, policy, prover_bond)?;
+        if old_len != Some(new_len) {
+            if let Some(record) = self.domains.get_mut(&domain_id) {
+                record.active_window = height / new_len.max(1);
+                record.window_used_atoms = used;
+            }
+        }
+        Ok(())
+    }
+
+    /// Start the exit of the bond `prover` keeps behind `domain_id`: from
+    /// `epoch` on it backs no new flow, and evidence still takes it until the
+    /// unbonding window has passed. A frozen domain does not hold the bond
+    /// back, as its freeze has no end.
+    ///
+    /// # Errors
+    ///
+    /// [`EconomicGuardError::BondExitRefused`] when `prover` has no live bond
+    /// there, or the bond is already leaving.
+    pub(crate) fn begin_bond_exit(
+        &mut self,
+        domain_id: DomainId,
+        prover: &Address,
+        epoch: u64,
+    ) -> Result<(), EconomicGuardError> {
+        let bond = self
+            .domains
+            .get_mut(&domain_id)
+            .and_then(|record| record.prover_bond.as_mut())
+            .filter(|bond| bond.prover == *prover && bond.live_atoms() > 0)
+            .ok_or(EconomicGuardError::BondExitRefused(
+                "the sender keeps no live bond behind this domain",
+            ))?;
+        if bond.unbonding_epoch.is_some() {
+            return Err(EconomicGuardError::BondExitRefused(
+                "the bond is already leaving",
+            ));
+        }
+        bond.unbonding_epoch = Some(epoch);
+        Ok(())
+    }
+
+    /// What `prover` may take out from behind `domain_id` at `epoch`: the
+    /// whole live bond once its exit has served `window_epochs`.
+    ///
+    /// # Errors
+    ///
+    /// [`EconomicGuardError::BondExitRefused`] when `prover` has no live bond
+    /// there, its exit has not begun or its window has not passed.
+    pub(crate) fn matured_bond(
+        &self,
+        domain_id: DomainId,
+        prover: &Address,
+        epoch: u64,
+        window_epochs: u64,
+    ) -> Result<u128, EconomicGuardError> {
+        let bond = self
+            .record(domain_id)
+            .and_then(|record| record.prover_bond.as_ref())
+            .filter(|bond| bond.prover == *prover && bond.live_atoms() > 0)
+            .ok_or(EconomicGuardError::BondExitRefused(
+                "the sender keeps no live bond behind this domain",
+            ))?;
+        if bond.unbonding_epoch.is_none() {
+            return Err(EconomicGuardError::BondExitRefused(
+                "the exit of the bond has not begun",
+            ));
+        }
+        if !bond.unbonding_matured(epoch, window_epochs) {
+            return Err(EconomicGuardError::BondExitRefused(
+                "the unbonding window of the bond has not passed",
+            ));
+        }
+        Ok(bond.live_atoms())
+    }
+
+    /// Clear the bond behind `domain_id` with the key it pinned: nobody is
+    /// left to answer for that key.
+    pub(crate) fn clear_bond(&mut self, domain_id: DomainId) {
+        if let Some(record) = self.domains.get_mut(&domain_id) {
+            record.prover_bond = None;
+            record.policy.prover_ed25519_pubkey = None;
+        }
     }
 
     /// Take the backing the external-domain intake just verified for
@@ -1559,43 +1298,12 @@ impl BridgeEconomicGuard {
     /// Returns [`EconomicGuardError::UnknownDomain`],
     /// [`EconomicGuardError::DomainFrozen`], or
     /// [`EconomicGuardError::CeilingExceeded`] before any state change.
-    fn ensure_not_paused_for_timelock_claim(
-        &self,
-        domain_id: DomainId,
-    ) -> Result<(), EconomicGuardError> {
-        if let Some(pause) = self.domain_pauses.get(&domain_id) {
-            if matches!(pause.scope, GuardianPauseScope::FullBridgeFreeze) {
-                return Err(EconomicGuardError::DomainPaused {
-                    domain_id,
-                    pause_expires_at_height: pause.pause_expires_at_height,
-                    reorg_depth: pause.reorg_depth,
-                });
-            }
-        }
-        Ok(())
-    }
-
     pub fn check_and_record_flow(
         &mut self,
         domain_id: DomainId,
         amount_atoms: u128,
         current_height: u64,
     ) -> Result<(), EconomicGuardError> {
-        self.check_and_record_flow_inner(domain_id, amount_atoms, current_height, false)
-    }
-
-    fn check_and_record_flow_inner(
-        &mut self,
-        domain_id: DomainId,
-        amount_atoms: u128,
-        current_height: u64,
-        allow_scoped_timelock_exit: bool,
-    ) -> Result<(), EconomicGuardError> {
-        if allow_scoped_timelock_exit {
-            self.ensure_not_paused_for_timelock_claim(domain_id)?;
-        } else {
-            self.ensure_not_paused(domain_id)?;
-        }
         let Some(rec) = self.domains.get(&domain_id) else {
             if self.require_configured_domains {
                 return Err(EconomicGuardError::UnknownDomain(domain_id));
@@ -1708,7 +1416,6 @@ impl BridgeEconomicGuard {
         current_height: u64,
         certificate: &crate::consensus::universal_finality::GlobalFinalityCertificate,
     ) -> Result<(), EconomicGuardError> {
-        self.ensure_not_paused(domain_id)?;
         // The ceiling is read from the certificate derived for this very
         // height, and only after its rows recompose to its digest: a stale or
         // hand-built row with a larger bond would otherwise loosen it.
@@ -1749,10 +1456,7 @@ impl BridgeEconomicGuard {
         } else {
             0
         };
-        let ceiling = match certificate.prove_domain(domain_id) {
-            Some(proof) => effective_ceiling_from_certificate_row(rec, &proof.entry),
-            None => effective_ceiling_atoms(rec),
-        };
+        let ceiling = ceiling_under(rec, domain_id, Some(certificate));
         let Some(next_used) = used.checked_add(amount_atoms) else {
             return Err(EconomicGuardError::CeilingExceeded {
                 domain_id,
@@ -1785,212 +1489,24 @@ impl BridgeEconomicGuard {
         Ok(())
     }
 
-    /// Verify and record an asymmetric directional bridge transfer.
-    ///
-    /// WIRING: Directional bridge guard entry point enforcing asymmetric deposit
-    /// caps and per-tx withdrawal timelock queueing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EconomicGuardError`] before mutating state if the domain is
-    /// missing (strict mode), frozen, paused, exceeds its single-tx withdrawal
-    /// threshold, or breaches the directional window ceiling.
-    pub fn check_and_record_directional_flow(
-        &mut self,
-        domain_id: DomainId,
-        direction: BridgeFlowDirection,
-        amount_atoms: u128,
-        current_height: u64,
-    ) -> Result<(), EconomicGuardError> {
-        match direction {
-            BridgeFlowDirection::Withdraw => {
-                self.ensure_not_paused(domain_id)?;
-                self.ensure_domain_not_frozen(domain_id)?;
-                if let Some(controls) = self.flow_controls.get(&domain_id) {
-                    if controls.max_single_tx_withdraw_atoms > 0
-                        && amount_atoms > controls.max_single_tx_withdraw_atoms
-                    {
-                        return Err(EconomicGuardError::LargeWithdrawalRequiresTimelock {
-                            domain_id,
-                            amount_atoms,
-                            max_single_tx_withdraw_atoms: controls.max_single_tx_withdraw_atoms,
-                        });
-                    }
-                }
-                self.check_and_record_flow(domain_id, amount_atoms, current_height)
+    /// The atoms `domain_id` moved in the window `height` falls in.
+    #[must_use]
+    pub fn window_flow(&self, domain_id: DomainId, height: u64) -> u128 {
+        self.domains.get(&domain_id).map_or(0, |record| {
+            let window = height / record.policy.window_blocks.max(1);
+            if window == record.active_window {
+                record.window_used_atoms
+            } else {
+                0
             }
-            BridgeFlowDirection::Deposit => {
-                self.ensure_not_paused(domain_id)?;
-                if !self
-                    .flow_controls
-                    .get(&domain_id)
-                    .is_some_and(|c| c.deposit_window_cap_atoms > 0)
-                {
-                    return self.check_and_record_flow(domain_id, amount_atoms, current_height);
-                }
-                let Some(rec) = self.domains.get(&domain_id) else {
-                    if self.require_configured_domains {
-                        return Err(EconomicGuardError::UnknownDomain(domain_id));
-                    }
-                    return Ok(());
-                };
-                if let DomainGuardStatus::FrozenByContradiction {
-                    evidence_digest, ..
-                } = rec.status
-                {
-                    return Err(EconomicGuardError::DomainFrozen {
-                        domain_id,
-                        evidence_digest,
-                    });
-                }
-                let win_len = rec.policy.window_blocks.max(1);
-                let window_idx = current_height / win_len;
-                let (prev_win, prev_used) = self
-                    .deposit_window_usage
-                    .get(&domain_id)
-                    .copied()
-                    .unwrap_or((0, 0));
-                let used = if prev_win == window_idx { prev_used } else { 0 };
-                let base_ceiling = effective_ceiling_atoms(rec);
-                let ceiling = self
-                    .flow_controls
-                    .get(&domain_id)
-                    .filter(|c| c.deposit_window_cap_atoms > 0)
-                    .map_or(base_ceiling, |c| {
-                        base_ceiling.min(c.deposit_window_cap_atoms)
-                    });
-                let Some(next_used) = used.checked_add(amount_atoms) else {
-                    return Err(EconomicGuardError::CeilingExceeded {
-                        domain_id,
-                        requested_atoms: amount_atoms,
-                        window_used_atoms: used,
-                        ceiling_atoms: ceiling,
-                    });
-                };
-                if next_used > ceiling || (amount_atoms == 0 && ceiling == 0) {
-                    self.record_window_breach(
-                        domain_id,
-                        current_height,
-                        window_idx,
-                        amount_atoms,
-                        used,
-                        ceiling,
-                    );
-                    return Err(EconomicGuardError::CeilingExceeded {
-                        domain_id,
-                        requested_atoms: amount_atoms,
-                        window_used_atoms: used,
-                        ceiling_atoms: ceiling,
-                    });
-                }
-                self.deposit_window_usage
-                    .insert(domain_id, (window_idx, next_used));
-                Ok(())
-            }
-        }
-    }
-
-    /// Queue a large single withdrawal behind its configured block timelock.
-    ///
-    /// WIRING: Oversized withdrawal staging door paired with [`Self::claim_queued_withdrawal`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EconomicGuardError`] when the domain is unknown (or zero
-    /// amount), frozen, or paused.
-    pub fn queue_large_withdrawal(
-        &mut self,
-        domain_id: DomainId,
-        recipient: Address,
-        amount_atoms: u128,
-        current_height: u64,
-    ) -> Result<Hash32, EconomicGuardError> {
-        if amount_atoms == 0 {
-            return Err(EconomicGuardError::InvalidPolicy(
-                "queued withdrawal amount must be positive".into(),
-            ));
-        }
-        if !self.domains.contains_key(&domain_id) {
-            return Err(EconomicGuardError::UnknownDomain(domain_id));
-        }
-        self.ensure_domain_not_frozen(domain_id)?;
-        self.ensure_not_paused(domain_id)?;
-        let delay =
-            self.flow_controls
-                .get(&domain_id)
-                .map_or(DEFAULT_LARGE_WITHDRAW_DELAY_BLOCKS, |c| {
-                    if c.large_withdraw_delay_blocks == 0 {
-                        DEFAULT_LARGE_WITHDRAW_DELAY_BLOCKS
-                    } else {
-                        c.large_withdraw_delay_blocks
-                    }
-                });
-        let nonce = self.next_withdrawal_nonce;
-        self.next_withdrawal_nonce = self.next_withdrawal_nonce.saturating_add(1);
-        let withdrawal_id = hash_fields_bytes(&[
-            b"BDLM_ECON_GUARD_TIMELOCK_WD_V1",
-            &domain_id.to_le_bytes(),
-            recipient.as_bytes(),
-            &amount_atoms.to_le_bytes(),
-            &current_height.to_le_bytes(),
-            &nonce.to_le_bytes(),
-        ]);
-        let queued = QueuedBridgeWithdrawal {
-            withdrawal_id,
-            domain_id,
-            recipient,
-            amount_atoms,
-            queued_at_height: current_height,
-            ready_at_height: current_height.saturating_add(delay),
-        };
-        self.queued_withdrawals.insert(withdrawal_id, queued);
-        Ok(withdrawal_id)
-    }
-
-    /// Claim a timelocked withdrawal once `current_height >= ready_at_height`
-    /// and the domain remains neither frozen nor paused and has available
-    /// rolling-window ceiling.
-    ///
-    /// WIRING: Timelock release path enforcing [`Self::check_and_record_flow`] at claim height.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EconomicGuardError`] if the ID is unknown, timelock has not
-    /// elapsed, or the domain is frozen, paused, or over ceiling.
-    pub fn claim_queued_withdrawal(
-        &mut self,
-        withdrawal_id: Hash32,
-        current_height: u64,
-    ) -> Result<QueuedBridgeWithdrawal, EconomicGuardError> {
-        let entry = self
-            .queued_withdrawals
-            .get(&withdrawal_id)
-            .cloned()
-            .ok_or(EconomicGuardError::UnknownQueuedWithdrawal(withdrawal_id))?;
-        if current_height < entry.ready_at_height {
-            return Err(EconomicGuardError::WithdrawalTimelockActive {
-                withdrawal_id,
-                ready_at_height: entry.ready_at_height,
-                current_height,
-            });
-        }
-        self.check_and_record_flow_inner(
-            entry.domain_id,
-            entry.amount_atoms,
-            current_height,
-            true,
-        )?;
-        self.queued_withdrawals.remove(&withdrawal_id);
-        Ok(entry)
+        })
     }
 
     /// Deterministically prune replay-ledger entries from epochs older than
     /// `current_epoch - GUARD_REPLAY_RETENTION_EPOCHS`, advancing the monotonic
     /// replay horizon so pruned evidence can never be replayed and a table-fill
     /// attack in an earlier epoch cannot block fresh contradiction proofs.
-    ///
-    /// WIRING: invoked automatically by [`BridgeEconomicGuard::submit_contradiction`].
-    pub fn prune_expired_replay_entries(&mut self, current_height: u64) -> usize {
+    fn prune_expired_replay_entries(&mut self, current_height: u64) -> usize {
         let current_epoch = current_height / GUARD_REPLAY_EPOCH_BLOCKS;
         let cutoff = current_epoch.saturating_sub(GUARD_REPLAY_RETENTION_EPOCHS);
         if cutoff <= self.replay_pruned_before_epoch {
@@ -2032,10 +1548,8 @@ impl BridgeEconomicGuard {
     }
 
     /// Return the earliest replay epoch still accepted by this guard.
-    ///
-    /// WIRING: inspected alongside [`BridgeEconomicGuard::submit_contradiction`] epoch-horizon enforcement.
-    #[must_use]
-    pub const fn replay_pruned_before_epoch(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) const fn replay_pruned_before_epoch(&self) -> u64 {
         self.replay_pruned_before_epoch
     }
 
@@ -2237,19 +1751,17 @@ impl BridgeEconomicGuard {
                     &domain_id.to_le_bytes(),
                     &res.evidence_digest,
                 ]);
+                // `height` is not in the signed votes: keyed by it, one fault
+                // would count again for every height a submitter writes down.
                 let locus = match proof.as_ref() {
-                    SimplexSlashingProof::DoubleNotarize {
-                        epoch,
-                        view,
-                        height,
-                        ..
-                    } => hash_fields_bytes(&[
-                        b"BDLM_ECON_GUARD_OFFENDER_V1",
-                        &[1u8],
-                        &epoch.to_le_bytes(),
-                        &view.to_le_bytes(),
-                        &height.to_le_bytes(),
-                    ]),
+                    SimplexSlashingProof::DoubleNotarize { epoch, view, .. } => {
+                        hash_fields_bytes(&[
+                            b"BDLM_ECON_GUARD_OFFENDER_V1",
+                            &[1u8],
+                            &epoch.to_le_bytes(),
+                            &view.to_le_bytes(),
+                        ])
+                    }
                     SimplexSlashingProof::FinalizeAndSkip { epoch, view, .. } => {
                         hash_fields_bytes(&[
                             b"BDLM_ECON_GUARD_OFFENDER_V1",
@@ -2398,6 +1910,10 @@ impl BridgeEconomicGuard {
         if self.consumed_evidence.contains(&evidence_digest) {
             return Err(EconomicGuardError::DuplicateEvidence(evidence_digest));
         }
+        // Evidence that freezes a domain or takes its bond acts at most twice
+        // per domain, so it is taken even when the ledger is full: whoever
+        // fills the ledger must not buy silence for a real contradiction.
+        let mut decisive = true;
         if let Some(existing) = self.domains.get(&domain_id) {
             if let DomainGuardStatus::FrozenByContradiction {
                 evidence_digest: frozen_digest,
@@ -2413,6 +1929,7 @@ impl BridgeEconomicGuard {
                     .prover_bond
                     .as_ref()
                     .is_some_and(|b| b.live_atoms() > 0);
+                decisive = bond_live;
                 // On a frozen domain, evidence that takes nothing (no live
                 // bond, no external weight not yet slashed) only grows the
                 // replay ledger.
@@ -2421,12 +1938,13 @@ impl BridgeEconomicGuard {
                 }
             }
         }
-        if self.consumed_evidence.len().saturating_add(1) > MAX_GUARD_REPLAY_ENTRIES
-            || self
-                .slashed_offenders
-                .len()
-                .saturating_add(new_offender_keys.len())
-                > MAX_GUARD_REPLAY_ENTRIES
+        if !decisive
+            && (self.consumed_evidence.len().saturating_add(1) > MAX_GUARD_REPLAY_ENTRIES
+                || self
+                    .slashed_offenders
+                    .len()
+                    .saturating_add(new_offender_keys.len())
+                    > MAX_GUARD_REPLAY_ENTRIES)
         {
             return Err(EconomicGuardError::ReplayLedgerFull {
                 capacity: MAX_GUARD_REPLAY_ENTRIES,
@@ -2577,64 +2095,21 @@ impl BridgeEconomicGuard {
         if self.replay_pruned_before_epoch > 0 {
             fields.push(&pruned_epoch_le);
         }
-        let mut extra_control_leaves: Vec<Hash32> = Vec::new();
-        for (domain_id, ctrl) in &self.flow_controls {
-            extra_control_leaves.push(hash_fields_bytes(&[
-                b"BDLM_ECON_GUARD_CTRL_V1",
-                &domain_id.to_le_bytes(),
-                &ctrl.deposit_window_cap_atoms.to_le_bytes(),
-                &ctrl.max_single_tx_withdraw_atoms.to_le_bytes(),
-                &ctrl.large_withdraw_delay_blocks.to_le_bytes(),
-                &ctrl.auto_pause_reorg_depth_threshold.to_le_bytes(),
-                &ctrl.circuit_pause_duration_blocks.to_le_bytes(),
-            ]));
-        }
-        for (domain_id, pause) in &self.domain_pauses {
-            let scope_byte = match pause.scope {
-                GuardianPauseScope::FullBridgeFreeze => 0u8,
-                GuardianPauseScope::DepositsAndFastExitsOnly => 1u8,
-            };
-            extra_control_leaves.push(hash_fields_bytes(&[
-                b"BDLM_ECON_GUARD_PAUSE_V1",
-                &domain_id.to_le_bytes(),
-                &pause.paused_at_height.to_le_bytes(),
-                &pause.pause_expires_at_height.to_le_bytes(),
-                &pause.reorg_depth.to_le_bytes(),
-                &[scope_byte],
-            ]));
-        }
-        for (domain_id, until_height) in &self.reorg_pause_cooldown_until {
-            extra_control_leaves.push(hash_fields_bytes(&[
-                b"BDLM_ECON_GUARD_PAUSE_COOLDOWN_V1",
-                &domain_id.to_le_bytes(),
-                &until_height.to_le_bytes(),
-            ]));
-        }
-        for (domain_id, (win_idx, used)) in &self.deposit_window_usage {
-            extra_control_leaves.push(hash_fields_bytes(&[
-                b"BDLM_ECON_GUARD_DEPOSIT_V1",
-                &domain_id.to_le_bytes(),
-                &win_idx.to_le_bytes(),
-                &used.to_le_bytes(),
-            ]));
-        }
-        for (wd_id, wd) in &self.queued_withdrawals {
-            extra_control_leaves.push(hash_fields_bytes(&[
-                b"BDLM_ECON_GUARD_QUEUE_WD_V1",
-                wd_id,
-                &wd.domain_id.to_le_bytes(),
-                wd.recipient.as_bytes(),
-                &wd.amount_atoms.to_le_bytes(),
-                &wd.queued_at_height.to_le_bytes(),
-                &wd.ready_at_height.to_le_bytes(),
-            ]));
-        }
-        for leaf in &extra_control_leaves {
-            fields.push(leaf);
-        }
-        let nonce_le = self.next_withdrawal_nonce.to_le_bytes();
-        if self.next_withdrawal_nonce > 0 {
-            fields.push(&nonce_le);
+        // The epoch of a row decides when it is pruned.
+        let epochs: Vec<Vec<u8>> = [
+            &self.consumed_evidence_epochs,
+            &self.slashed_offender_epochs,
+        ]
+        .into_iter()
+        .map(|rows| {
+            rows.iter()
+                .flat_map(|(key, epoch)| key.iter().copied().chain(epoch.to_le_bytes()))
+                .collect()
+        })
+        .collect();
+        if epochs.iter().any(|rows| !rows.is_empty()) {
+            fields.push(b"epochs");
+            fields.extend(epochs.iter().map(Vec::as_slice));
         }
         hash_fields_bytes(&fields)
     }
@@ -3137,7 +2612,7 @@ mod tests {
                 DomainCeilingPolicy {
                     pinned_adapter: Some(GuardedExternalAdapter::RestakingAvs {
                         network: net.into(),
-                        pinned: honest_pinned.clone(),
+                        pinned: honest_pinned,
                     }),
                     ..DomainCeilingPolicy::default()
                 },
@@ -3170,7 +2645,7 @@ mod tests {
             BridgeTxContext, BridgeTxError, LockRequest, ProvenBridgeEvent,
         };
         use crate::cross_domain::event_tree::DomainEventTree;
-        use crate::domain::plugin::default_domain;
+        use crate::domain::default_domain;
         use crate::domain::types::{ConsensusKind, DomainCommitment};
         use crate::domain::POW_HEADER_CHAIN_ADAPTER;
         use crate::registry::role::roles::RELAYER;
@@ -3394,6 +2869,8 @@ mod tests {
             key_block_seqno: 500,
             utime_since: 1_700_000_000,
             utime_until: 1_700_065_536,
+            workchain_id: 0,
+            account_prefix: 0,
             validators: vec![TonValidator {
                 ed25519_pubkey: k_ed.public_key_bytes(),
                 weight: 7_700,
@@ -3676,7 +3153,8 @@ mod tests {
                     proof: Box::new(SimplexSlashingProof::DoubleNotarize {
                         epoch: 4,
                         view: 25,
-                        height: 25,
+                        // The height is the submitter's word, not a signed one.
+                        height: 26,
                         block_digest_a: [0x62; 32],
                         sigs_a: vec![sx_second],
                         block_digest_b: [0x61; 32],
@@ -3690,6 +3168,70 @@ mod tests {
                 sx_out.evidence_digest
             ))
         );
+    }
+
+    /// An authority quorum moves value on its prover's bond, and only on one
+    /// evidence can reach. A ceiling whose policy names something else does
+    /// not stand in for the bond.
+    #[test]
+    fn an_authority_domain_moves_value_on_a_bond_with_a_pinned_key() {
+        use crate::consensus::universal_finality::{
+            compose, DomainFinalityEntry, FinalityBinds, FinalityGuarantee, FinalityVerdict,
+        };
+        use crate::domain::types::ConsensusKind;
+
+        let domain_id = 4_242u32;
+        let row = |kind: ConsensusKind, confirmations: u64| {
+            let domain =
+                crate::domain::default_domain(domain_id, kind, 4_242, "under-test", confirmations);
+            DomainFinalityEntry {
+                domain_id,
+                height: 12,
+                checkpoint_height: 50,
+                state_root: [0x11; 32],
+                adapter_id: domain.finality_adapter.clone(),
+                adapter_version: 1,
+                finality_proof_hash: [0x22; 32],
+                guarantee_backing_hash: [0x33; 32],
+                bond_atoms: 300_000,
+                binds: FinalityBinds::ALL,
+                guarantee: FinalityGuarantee::for_domain(&domain),
+                independence_group_id: None,
+                verdict: FinalityVerdict::Established,
+            }
+        };
+        let ceiling = |policy: DomainCeilingPolicy, bond: Option<ProverBond>, row| {
+            let mut guard = BridgeEconomicGuard::new();
+            guard.configure_domain(domain_id, policy, bond).unwrap();
+            let certificate = compose(&[row]).expect("an established row");
+            ceiling_under(
+                guard.record(domain_id).unwrap(),
+                domain_id,
+                Some(&certificate),
+            )
+        };
+        let authority = |pinned: bool| DomainCeilingPolicy {
+            backing: SecurityBacking::Authority { count: 3 },
+            prover_ed25519_pubkey: pinned.then_some([7; 32]),
+            ..DomainCeilingPolicy::default()
+        };
+        let bond = || Some(make_bond(Address::from([0xB4; 32]), 10_000));
+        let bank = || row(ConsensusKind::PoA, 1);
+
+        assert_eq!(ceiling(authority(true), None, bank()), 0);
+        assert_eq!(ceiling(authority(false), bond(), bank()), 0);
+        assert_eq!(ceiling(authority(true), bond(), bank()), 9_000);
+        // A work cap is no backing for a quorum, with or without the bond.
+        let work = |pinned: bool| DomainCeilingPolicy {
+            backing: SecurityBacking::Work { difficulty_bits: 1 },
+            work_window_cap_atoms: 50_000,
+            min_work_difficulty_bits: 0,
+            ..authority(pinned)
+        };
+        assert_eq!(ceiling(work(true), None, bank()), 0);
+        assert_eq!(ceiling(work(true), bond(), bank()), 9_000);
+        // Shallow work is no quorum: a bond does not make up for its depth.
+        assert_eq!(ceiling(work(true), bond(), row(ConsensusKind::PoW, 1)), 0);
     }
 
     #[test]
@@ -3806,6 +3348,22 @@ mod tests {
         ));
     }
 
+    /// The epoch a row was written in decides when it is pruned, so a file
+    /// that names another epoch must not carry the same root.
+    #[test]
+    fn the_root_binds_the_epoch_of_every_replay_row() {
+        let mut guard = BridgeEconomicGuard::new();
+        guard.consumed_evidence.insert([1; 32]);
+        guard.slashed_offenders.insert([2; 32]);
+        let mut roots = std::collections::BTreeSet::new();
+        for (evidence, offender) in [(3, 3), (4, 3), (3, 4)] {
+            guard.consumed_evidence_epochs.insert([1; 32], evidence);
+            guard.slashed_offender_epochs.insert([2; 32], offender);
+            roots.insert(guard.root());
+        }
+        assert_eq!(roots.len(), 3);
+    }
+
     #[test]
     fn epoch_boundary_pruning_prevents_replay_table_exhaustion_attack() {
         let ed_kp = KeyPair::generate().expect("ed25519 key");
@@ -3842,6 +3400,15 @@ mod tests {
             state_root_b: root_b,
             ed25519_sig_b: ed_kp.sign(&stmt_b).to_vec(),
         };
+
+        // A full table does not shield a domain whose first contradiction it is.
+        let mut full = guard.clone();
+        full.submit_contradiction(domain_id, &evidence, Address::from([0x77; 32]), 10)
+            .expect("the first contradiction of a domain is always heard");
+        assert!(matches!(
+            full.record(domain_id).expect("record").status,
+            DomainGuardStatus::FrozenByContradiction { .. }
+        ));
 
         // In epoch 0 the table is full, but once we cross the retention window
         // into epoch 5, expired epoch-0 entries are deterministically pruned
@@ -3912,84 +3479,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn directional_flow_timelock_and_reorg_circuit_pause_enforce_invariants() {
-        let mut guard = BridgeEconomicGuard::new();
-        let policy = DomainCeilingPolicy {
-            backing: SecurityBacking::Work {
-                difficulty_bits: 16,
-            },
-            work_window_cap_atoms: 1_000,
-            min_work_difficulty_bits: 10,
-            window_blocks: 100,
-            ..DomainCeilingPolicy::default()
-        };
-        guard.configure_domain(88, policy, None).unwrap();
-        guard
-            .configure_domain_flow_controls(
-                88,
-                DomainFlowControls {
-                    deposit_window_cap_atoms: 400,
-                    max_single_tx_withdraw_atoms: 250,
-                    large_withdraw_delay_blocks: 10,
-                    auto_pause_reorg_depth_threshold: 4,
-                    circuit_pause_duration_blocks: 20,
-                },
-            )
-            .unwrap();
-
-        // Asymmetric deposit cap (400) independent of withdrawal cap (1000).
-        guard
-            .check_and_record_directional_flow(88, BridgeFlowDirection::Deposit, 350, 10)
-            .unwrap();
-        assert!(matches!(
-            guard.check_and_record_directional_flow(88, BridgeFlowDirection::Deposit, 60, 10),
-            Err(EconomicGuardError::CeilingExceeded {
-                ceiling_atoms: 400,
-                ..
-            })
-        ));
-
-        // Oversized single withdrawal (> 250) requires timelock queueing.
-        assert!(matches!(
-            guard.check_and_record_directional_flow(88, BridgeFlowDirection::Withdraw, 300, 11),
-            Err(EconomicGuardError::LargeWithdrawalRequiresTimelock { .. })
-        ));
-        let recipient = Address::from([0x91; 32]);
-        let wd_id = guard
-            .queue_large_withdrawal(88, recipient, 300, 11)
-            .unwrap();
-        assert!(matches!(
-            guard.claim_queued_withdrawal(wd_id, 20),
-            Err(EconomicGuardError::WithdrawalTimelockActive {
-                ready_at_height: 21,
-                ..
-            })
-        ));
-
-        // Reorg depth >= 4 trips timed pause and blocks both direct flows and timelock claims.
-        assert!(guard.observe_reorg_depth(88, 5, 21).unwrap());
-        assert!(matches!(
-            guard.check_and_record_flow(88, 10, 22),
-            Err(EconomicGuardError::DomainPaused { .. })
-        ));
-        assert!(matches!(
-            guard.claim_queued_withdrawal(wd_id, 25),
-            Err(EconomicGuardError::DomainPaused { .. })
-        ));
-
-        // After pause expires at height 41, resume unlocks the domain and claim succeeds.
-        assert!(!guard.resume_if_pause_expired(88, 40).unwrap());
-        assert!(guard.resume_if_pause_expired(88, 41).unwrap());
-        let claimed = guard.claim_queued_withdrawal(wd_id, 41).unwrap();
-        assert_eq!(claimed.amount_atoms, 300);
-
-        // JSON serialization must remain valid (all map keys strings/integers).
-        let json = serde_json::to_string(&guard).expect("serialize JSON");
-        let parsed: BridgeEconomicGuard = serde_json::from_str(&json).expect("roundtrip JSON");
-        assert_eq!(parsed.root(), guard.root());
-    }
-
     fn pending_certificate_entry(
         domain_id: u32,
     ) -> crate::consensus::universal_finality::DomainFinalityEntry {
@@ -4021,34 +3510,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_window_breach_sweep_names_only_the_domains_whose_last_flow_was_refused() {
-        let mut guard = BridgeEconomicGuard::new();
-        guard
-            .configure_domain(21, signature_set_policy(3_000, 100), Some(stake_bond()))
-            .expect("valid policy for the breached domain");
-        guard
-            .configure_domain(22, signature_set_policy(3_000, 100), Some(stake_bond()))
-            .expect("valid policy for the quiet domain");
-
-        assert!(
-            guard.window_breaches().is_empty(),
-            "a guard nobody has pushed past its ceiling has nothing to report"
-        );
-
-        guard
-            .check_and_record_flow(21, 2_000, 100)
-            .expect_err("2_000 > 999 is a breach");
-        guard.check_and_record_flow(22, 900, 100).expect("900 fits");
-
-        let breaches = guard.window_breaches();
-        assert_eq!(breaches.len(), 1, "only the refused domain is named");
-        assert_eq!(breaches[0].0, 21);
-        assert_eq!(breaches[0].1.requested_atoms, 2_000);
-        assert_eq!(breaches[0].1.ceiling_atoms, 999);
-    }
-
-    /// A bond whose 90% haircut (1_800) clears the 999-atom stake cap these
+    /// A bond whose 90% haircut (`1_800`) clears the 999-atom stake cap these
     /// tests use, so the stake cap stays the window they measure.
     fn stake_bond() -> ProverBond {
         make_bond(Address::from([0xB3; 32]), 2_000)
@@ -4258,6 +3720,38 @@ mod tests {
         assert_eq!(guard.root(), before);
     }
 
+    /// A decision on the length of the window neither closes the domain nor
+    /// gives back what the open window used.
+    #[test]
+    fn a_window_of_another_length_keeps_the_domain_open_and_its_use_counted() {
+        let policy = |blocks| signature_set_policy(3_000, blocks);
+        let height = 100_005;
+        for new_len in [1, 7, 10, 100, 1_000_000] {
+            let mut guard = BridgeEconomicGuard::production();
+            guard
+                .reconfigure_domain(999, policy(10), Some(stake_bond()), height)
+                .unwrap();
+            let ceiling = effective_ceiling_atoms(guard.record(999).unwrap());
+            assert!(ceiling > 1);
+            guard
+                .check_and_record_flow(999, ceiling - 1, height)
+                .unwrap();
+            guard
+                .reconfigure_domain(999, policy(new_len), Some(stake_bond()), height)
+                .unwrap();
+            assert_eq!(guard.window_flow(999, height), ceiling - 1);
+            assert!(matches!(
+                guard.check_and_record_flow(999, 2, height),
+                Err(EconomicGuardError::CeilingExceeded { .. })
+            ));
+            guard.check_and_record_flow(999, 1, height).unwrap();
+            // The next window starts empty.
+            guard
+                .check_and_record_flow(999, ceiling, height + new_len)
+                .unwrap();
+        }
+    }
+
     /// A zero challenger is refused, a frozen domain's bond is not
     /// reconfigured away, and once the bond is swept, evidence naming no
     /// fresh offender cannot take a slot in the shared replay ledger.
@@ -4431,104 +3925,5 @@ mod tests {
         assert_eq!(guard.root(), before);
         let rec = guard.record(405).unwrap();
         assert_eq!((rec.active_window, rec.window_used_atoms), (0, u128::MAX));
-    }
-
-    #[test]
-    fn guardian_pause_cooldown_prevents_repausing_griefing() {
-        let mut guard = BridgeEconomicGuard::new();
-        let policy = DomainCeilingPolicy {
-            backing: SecurityBacking::Work {
-                difficulty_bits: 16,
-            },
-            work_window_cap_atoms: 1_000,
-            min_work_difficulty_bits: 10,
-            window_blocks: 100,
-            ..DomainCeilingPolicy::default()
-        };
-        guard.configure_domain(91, policy, None).unwrap();
-        guard
-            .configure_domain_flow_controls(
-                91,
-                DomainFlowControls {
-                    deposit_window_cap_atoms: 500,
-                    max_single_tx_withdraw_atoms: 250,
-                    large_withdraw_delay_blocks: 10,
-                    auto_pause_reorg_depth_threshold: 4,
-                    circuit_pause_duration_blocks: 20,
-                },
-            )
-            .unwrap();
-
-        // First pause triggers cleanly and expires at height 120.
-        assert!(guard.observe_reorg_depth(91, 5, 100).unwrap());
-        assert!(guard.resume_if_pause_expired(91, 120).unwrap());
-
-        // Immediate re-pause during mandatory cooldown (120..184) must fail closed.
-        assert!(matches!(
-            guard.observe_reorg_depth(91, 6, 125),
-            Err(EconomicGuardError::ReorgPauseCooldownActive {
-                domain_id: 91,
-                current_height: 125,
-                cooldown_until_height: 184,
-            })
-        ));
-
-        // After cooldown expires at height 184, another genuine reorg pause works.
-        assert!(guard.observe_reorg_depth(91, 6, 184).unwrap());
-    }
-
-    #[test]
-    fn scoped_guardian_pause_blocks_deposits_and_fast_exits_while_preserving_matured_withdrawals() {
-        let mut guard = BridgeEconomicGuard::new();
-        let policy = DomainCeilingPolicy {
-            backing: SecurityBacking::Work {
-                difficulty_bits: 16,
-            },
-            work_window_cap_atoms: 1_000,
-            min_work_difficulty_bits: 10,
-            window_blocks: 200,
-            ..DomainCeilingPolicy::default()
-        };
-        guard.configure_domain(92, policy, None).unwrap();
-        guard
-            .configure_domain_flow_controls(
-                92,
-                DomainFlowControls {
-                    deposit_window_cap_atoms: 500,
-                    max_single_tx_withdraw_atoms: 200,
-                    large_withdraw_delay_blocks: 10,
-                    auto_pause_reorg_depth_threshold: 4,
-                    circuit_pause_duration_blocks: 30,
-                },
-            )
-            .unwrap();
-
-        // Queue a timelocked withdrawal before the incident pause starts.
-        let wd_id = guard
-            .queue_large_withdrawal(92, Address::from([0x77; 32]), 300, 10)
-            .unwrap();
-
-        // Guardian triggers scoped pause halting deposits and unqueued fast exits.
-        assert!(guard
-            .observe_reorg_depth_with_scope(92, 5, 15, GuardianPauseScope::DepositsAndFastExitsOnly)
-            .unwrap());
-
-        assert!(matches!(
-            guard.check_and_record_directional_flow(92, BridgeFlowDirection::Deposit, 50, 20),
-            Err(EconomicGuardError::DomainPaused { .. })
-        ));
-        assert!(matches!(
-            guard.check_and_record_flow(92, 50, 20),
-            Err(EconomicGuardError::DomainPaused { .. })
-        ));
-
-        // Already-queued withdrawal cannot be claimed early, yet once matured at
-        // height 20 it can still be claimed without being held hostage by the guardian.
-        assert!(matches!(
-            guard.claim_queued_withdrawal(wd_id, 19),
-            Err(EconomicGuardError::WithdrawalTimelockActive { .. })
-        ));
-        let claimed = guard.claim_queued_withdrawal(wd_id, 20).unwrap();
-        assert_eq!(claimed.amount_atoms, 300);
     }
 }

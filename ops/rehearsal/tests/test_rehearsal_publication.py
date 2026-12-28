@@ -31,22 +31,67 @@ class RehearsalPublicationTests(unittest.TestCase):
         for index in range(1, 9):
             address = f"{index:064x}"
             self.records[address] = {
-                "scheme_id": self.ceremony.BLS_SCHEME,
-                "vrf_public_key": [index] * 32,
-                "bls_public_key": [index] * 96,
-                "pop_signature": [index] * 48,
-                "lane_key": [index] * 56,
+                "validator": address,
+                "registration": {
+                    "scheme_id": self.ceremony.BLS_SCHEME,
+                    "bls_public_key": [index] * 96,
+                    "pop_signature": [index] * 48,
+                    "lane_key": [index] * 72,
+                    "hcle_commitment": [index] * 32,
+                    "hcle_length": 1 << 20,
+                },
             }
+        self.members = Path(self.temp.name) / "members"
+        self.members.mkdir()
+        for index in range(1, 9):
+            (self.members / f"{index}.json").write_text(json.dumps({
+                "address": f"{index + 0x100:064x}",
+                "lane_key": f"{index:02x}" * 76,
+                "hcle_commitment": f"{index:02x}" * 32,
+            }))
+        self.echo = Path(self.temp.name) / "echo.json"
+        self.echo.write_text(json.dumps({
+            "chain_id": 45261,
+            "poa_authority_keys": [f"{index:02x}" * 2624 for index in range(1, 5)],
+            "bft_validators": [
+                {
+                    "address": f"{index + 0x200:064x}",
+                    "bls_public_key": f"{index:02x}" * 96,
+                    "pop_signature": f"{index:02x}" * 48,
+                    "lane_key": f"{index:02x}" * 72,
+                }
+                for index in range(1, 5)
+            ],
+        }))
 
-    def assemble(self, _staging, output_path, timestamp_ms):
+    def run_wrapper(self):
+        return self.ceremony.main([
+            str(self.registrations), str(self.output),
+            "--work-members", str(self.members),
+            "--echo-domain-record", str(self.echo),
+            "--heir-ledger", "0x" + "0b" * 20,
+            "--heir-period", "1300",
+            "--heir-committee", "0x" + "cd" * 32,
+        ])
+
+    def assemble(self, ceremony, output_path, timestamp_ms):
         template = json.loads((ROOT / "config/ceremony-rehearsal-template.json").read_text())
         genesis = {name: template[name] for name in self.ceremony.TEMPLATE_FIELDS}
         genesis["timestamp"] = timestamp_ms
         genesis["validators"] = list(self.records)
-        genesis["validator_consensus_keys"] = [
-            {"validator": address, "registration": registration}
-            for address, registration in self.records.items()
+        genesis["validator_consensus_keys"] = list(self.records.values())
+        genesis["work_lane"] = list(ceremony["work"].values())
+        genesis["bootstrap_domains"] = [
+            {"id": 3, "bft_validator_keys": ceremony["echo"]["bft_validators"]},
+            {"id": 4, "poa_authority_keys": ceremony["echo"]["poa_authority_keys"]},
         ]
+        genesis["heir"] = {
+            "ledger_address": "0x" + ceremony["heir"]["ledger"],
+            "checkpoint": {
+                "period": ceremony["heir"]["period"],
+                "sync_committee_root": "0x" + ceremony["heir"]["committee"],
+            },
+        }
         genesis["tokenomics_addresses"] = {
             name: self.ceremony.reserved_address(tag)
             for name, tag in (("community", 1), ("liquidity", 2), ("ecosystem", 3),
@@ -61,13 +106,13 @@ class RehearsalPublicationTests(unittest.TestCase):
         with mock.patch.object(self.ceremony, "stage_public_records", return_value=self.records), \
              mock.patch.object(self.ceremony, "run_genesis_assembler", side_effect=self.assemble) as assembler, \
              mock.patch.object(self.ceremony.time, "time_ns", return_value=stamp_ms * 1_000_000):
-            self.assertEqual(self.ceremony.main([str(self.registrations), str(self.output)]), 0)
+            self.assertEqual(self.run_wrapper(), 0)
             genesis_path = self.output / "rehearsal-genesis.json"
             original = genesis_path.read_bytes()
             self.assertEqual(json.loads(original)["timestamp"], stamp_ms)
             self.assertNotEqual(stamp_ms, json.loads((ROOT / "config/ceremony-rehearsal-template.json").read_text())["timestamp"])
             self.assertEqual(assembler.call_count, 1)
-            self.assertEqual(self.ceremony.main([str(self.registrations), str(self.output)]), 0)
+            self.assertEqual(self.run_wrapper(), 0)
             self.assertEqual(assembler.call_count, 1, "a retry must not replace a live genesis")
             self.assertEqual(genesis_path.read_bytes(), original)
             self.assertEqual(
@@ -80,16 +125,16 @@ class RehearsalPublicationTests(unittest.TestCase):
         with mock.patch.object(self.ceremony, "stage_public_records", return_value=self.records), \
              mock.patch.object(self.ceremony, "run_genesis_assembler", side_effect=self.assemble), \
              mock.patch.object(self.ceremony.time, "time_ns", return_value=stamp_ms * 1_000_000):
-            self.assertEqual(self.ceremony.main([str(self.registrations), str(self.output)]), 0)
+            self.assertEqual(self.run_wrapper(), 0)
             genesis_path = self.output / "rehearsal-genesis.json"
             original = genesis_path.read_bytes()
             changed = dict(self.records)
             changed.pop(next(iter(changed)))
             with mock.patch.object(self.ceremony, "stage_public_records", return_value=changed):
-                self.assertNotEqual(self.ceremony.main([str(self.registrations), str(self.output)]), 0)
+                self.assertNotEqual(self.run_wrapper(), 0)
             self.assertEqual(genesis_path.read_bytes(), original)
             (self.output / "rehearsal-genesis.sha256").unlink()
-            self.assertNotEqual(self.ceremony.main([str(self.registrations), str(self.output)]), 0)
+            self.assertNotEqual(self.run_wrapper(), 0)
             self.assertEqual(genesis_path.read_bytes(), original)
 
 

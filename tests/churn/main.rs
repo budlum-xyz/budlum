@@ -216,33 +216,6 @@ impl ChurnSimulator {
                 .observe_block(self.height, epoch, self.finalized_height);
         }
 
-        // If recovery committee is ready at an epoch boundary, re-seat from
-        // surviving online Full validators on the available chain.
-        if self.cfg.epoch_blocks > 0
-            && self.height.is_multiple_of(self.cfg.epoch_blocks)
-            && self.recovery.recovery_committee_ready(epoch)
-        {
-            let available_presence: Vec<([u8; 32], ValidatorClass, bool)> = self
-                .validators
-                .iter()
-                .map(|v| (v.address, v.class, v.online))
-                .collect();
-            if let Some(recovered) = self.recovery.derive_recovery_committee(
-                epoch,
-                self.cfg.active_seat_cap,
-                &available_presence,
-            ) {
-                let recovered_candidates: Vec<([u8; 32], ValidatorClass)> = recovered
-                    .into_iter()
-                    .map(|addr| (addr, ValidatorClass::Full))
-                    .collect();
-                self.seat_tracker = SeatHandoverTracker::from_epoch_candidates(
-                    self.cfg.active_seat_cap,
-                    &recovered_candidates,
-                );
-            }
-        }
-
         if let Some(ref m) = self.metrics {
             m.finality_lag
                 .set(i64::try_from(self.height.saturating_sub(self.finalized_height)).unwrap_or(0));
@@ -497,9 +470,10 @@ fn finality_stall_enters_recovery_mode() {
     // 12 Full validators, 12 active seats -> quorum = 9.
     // 6 Full validators crash simultaneously (50% > 1/3): finality stalls,
     // available chain keeps advancing, at lag == 40 blocks `budlum_finality_stalled`
-    // becomes 1 and recovery mode activates; after 1 full epoch in recovery mode
-    // the surviving 6 Full validators form the recovery committee and finality
-    // resumes, returning `budlum_finality_stalled` to 0.
+    // becomes 1 and recovery mode activates. No committee is drawn from the
+    // survivors (that would let each side of a partition finalize on its own):
+    // the stall holds until the seats return, and then finality resumes,
+    // returning `budlum_finality_stalled` to 0.
     let mut sim = ChurnSimulator::new(
         ChurnConfig {
             full_count: 12,
@@ -534,13 +508,19 @@ fn finality_stall_enters_recovery_mode() {
     assert!(sim.recovery.is_stalled());
     assert_eq!(sim.stalled_metric(), 1);
 
-    // Advance past the next epoch boundary (height 60 => epoch 2 > entered epoch 1)
-    // and one more checkpoint (height 65): surviving 6 Full validators form the
-    // recovery committee, finalize height 65, and clear `budlum_finality_stalled`!
+    // Past the next epoch boundary the stall still holds: the survivors alone
+    // finalize nothing.
     while sim.height < 65 {
         sim.step_block(false);
     }
-    assert_eq!(sim.finalized_height, 65);
+    assert_eq!(sim.finalized_height, 5);
+    assert!(sim.recovery.is_stalled());
+    // The crashed seats return: the next checkpoint finalizes.
+    sim.set_full_online_prefix(12);
+    while sim.height < 70 {
+        sim.step_block(false);
+    }
+    assert_eq!(sim.finalized_height, 70);
     assert!(!sim.recovery.is_stalled());
     assert_eq!(sim.stalled_metric(), 0);
 }

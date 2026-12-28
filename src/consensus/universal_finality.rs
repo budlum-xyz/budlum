@@ -186,8 +186,9 @@ impl FinalityGuarantee {
     /// WIRING: proof-aware settlement route surface paired with `CommitmentAttestation::for_proof`.
     #[must_use]
     pub fn for_proof(domain: &ConsensusDomain, proof: &crate::domain::FinalityProof) -> Self {
-        // Raw bytes are refused by every adapter and bind nothing: the
-        // guarantee is the empty one, whatever the domain's kind.
+        // The envelope of an external proof binds no field of the commitment
+        // (`CommitmentAttestation::for_proof`): the guarantee is the empty
+        // one, whatever the domain's kind.
         if matches!(proof, crate::domain::FinalityProof::Raw(_)) {
             return Self::no_observed_backing();
         }
@@ -1273,12 +1274,28 @@ impl FinalityGuarantee {
         }
     }
 
+    /// This guarantee without the two claims a certificate row does not
+    /// digest ([`absorb_guarantee_keccak`]): the hub echo binding and the
+    /// data availability flag. Both live in the facts of a domain, which
+    /// have digests of their own.
+    #[must_use]
+    const fn as_sealed(mut self) -> Self {
+        self.attestation.hub_echo = false;
+        self.data_availability = false;
+        self
+    }
+
     /// Associative, commutative weakest-link meet across two domain guarantees.
     ///
     /// Public because the global certificate composer ([`compose`]) folds the
     /// same operation across an arbitrary domain set: a caller that can compose
     /// a route must be able to compose the identical lattice by hand and get the
     /// identical guarantee.
+    ///
+    /// The axes meet one by one, and whether value may move is no axis: it is
+    /// asked of every leg, never of the meet. Deep work met with a quorum that
+    /// has nothing at stake reads as deep work, which alone would move value,
+    /// although the quorum behind it would not.
     #[must_use]
     pub fn meet(&self, other: &Self) -> Self {
         Self {
@@ -1322,6 +1339,24 @@ impl FinalityGuarantee {
             FinalityReversibility::DeterministicQuorum
             | FinalityReversibility::DataAvailabilitySampled { .. } => false,
         }
+    }
+
+    /// Whether value may leave this source on a prover's bond although the
+    /// source has nothing of its own at stake: a quorum that authenticates its
+    /// events and tolerates a fault, whose members lose nothing by lying. The
+    /// bridge guard bounds what such a domain moves by that bond
+    /// (`cross_domain::economic_guard`). Work too shallow to count and sampled
+    /// data are no quorum, and a bond does not repair them.
+    #[must_use]
+    pub(crate) const fn moves_value_on_a_bond(&self) -> bool {
+        self.attestation.event_root
+            && self.fault_tolerance_bps > 0
+            && self.fault_tolerance_bps <= BPS_SCALE
+            && !self.slashable_backing
+            && matches!(
+                self.reversibility,
+                FinalityReversibility::DeterministicQuorum
+            )
     }
 
     /// Deterministic human-readable security label describing the exact
@@ -1446,15 +1481,6 @@ pub fn compose_cross_domain_route(
             && target.fault_tolerance_bps > 0,
         hop_count: 2,
     }
-}
-
-/// Compose the weakest-link [`FinalityGuarantee`] across a domain bundle.
-///
-/// WIRING: `N`-domain atomic bundle finality composer complementing `compose_cross_domain_route`.
-#[must_use]
-pub fn compose_multi_domain_finality(domains: &[FinalityGuarantee]) -> Option<FinalityGuarantee> {
-    let (first, rest) = domains.split_first()?;
-    Some(rest.iter().fold(*first, |acc, next| acc.meet(next)))
 }
 
 /// The set of commitment fields a finality proof actually bound.
@@ -1699,7 +1725,10 @@ pub struct DomainFinalityEntry {
     pub finality_proof_hash: [u8; 32],
     /// Digest of the cryptographic/economic backing anchor (validator set or config hash).
     pub guarantee_backing_hash: [u8; 32],
-    /// Escrowed slashable operator bond backing this domain (in atoms).
+    /// The operator's bond for this domain (in atoms): a deposit that comes
+    /// home when the domain retires. It bounds the value a row admits; the
+    /// collateral a contradiction takes is the prover bond of
+    /// [`crate::cross_domain::economic_guard`], which has a ceiling of its own.
     pub bond_atoms: u128,
     /// Which attestation fields this row actually bound, as a bit set drawn
     /// from [`FinalityBinds::STATE_ROOT`] and friends.
@@ -1973,6 +2002,11 @@ impl DomainFinalityInclusionProof {
         if !self.bucket.matches_verdict(self.entry.verdict) {
             return false;
         }
+        // A claim the row digest does not cover can be written into an honest
+        // proof by whoever relays it: the row may not carry one.
+        if self.entry.guarantee != self.entry.guarantee.as_sealed() {
+            return false;
+        }
         let Ok(leaf_count_usize) = usize::try_from(self.leaf_count) else {
             return false;
         };
@@ -2161,6 +2195,11 @@ pub fn compose(
                 found: entry.checkpoint_height,
             });
         }
+        // The certificate holds only what its digest seals.
+        let entry = DomainFinalityEntry {
+            guarantee: entry.guarantee.as_sealed(),
+            ..entry.clone()
+        };
         match entry.verdict {
             FinalityVerdict::Established => {
                 // A row may not claim a binding it did not compute: `binds` is
@@ -2175,10 +2214,10 @@ pub fn compose(
                         domain_id: entry.domain_id,
                     });
                 }
-                established.push(entry.clone());
+                established.push(entry);
             }
-            FinalityVerdict::Pending { .. } => pending.push(entry.clone()),
-            FinalityVerdict::Refuted { .. } => refuted.push(entry.clone()),
+            FinalityVerdict::Pending { .. } => pending.push(entry),
+            FinalityVerdict::Refuted { .. } => refuted.push(entry),
         }
     }
 
@@ -2420,27 +2459,6 @@ impl EconomicSecurityBound {
         Some(Self::derive(conjunction, total, routing_ceiling_atoms))
     }
 
-    /// Derive the weakest-link economic security bound across a multi-domain
-    /// atomic settlement bundle `(guarantee, slashable_bond_atoms, routing_ceiling_atoms)`.
-    /// WIRING: `N`-domain economic outflow conservation surface paired with `compose_multi_domain_finality`.
-    #[must_use]
-    pub fn derive_multi_domain(legs: &[(FinalityGuarantee, u128, u128)]) -> Option<Self> {
-        let (first, rest) = legs.split_first()?;
-        let mut combined = Self::derive(&first.0, first.1, first.2);
-        for (g, bond, ceiling) in rest {
-            let b = Self::derive(g, *bond, *ceiling);
-            combined = Self {
-                slashable_bond_atoms: combined.slashable_bond_atoms.min(b.slashable_bond_atoms),
-                routing_ceiling_atoms: combined.routing_ceiling_atoms.min(b.routing_ceiling_atoms),
-                corruption_cost_atoms: combined.corruption_cost_atoms.min(b.corruption_cost_atoms),
-                safe_value_outflow_ceiling_atoms: combined
-                    .safe_value_outflow_ceiling_atoms
-                    .min(b.safe_value_outflow_ceiling_atoms),
-            };
-        }
-        Some(combined)
-    }
-
     /// Enforce value-outflow conservation: rejects zero-admitted domains,
     /// integer overflow, and any transfer that would push cumulative pending
     /// outflow past `safe_value_outflow_ceiling_atoms`.
@@ -2478,7 +2496,7 @@ impl EconomicSecurityBound {
 mod tests {
     use super::*;
     use crate::cross_domain::external::da_sampling::{DaCommitteeMember, PinnedDaCommittee};
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
 
     fn hub_guarantee() -> FinalityGuarantee {
         FinalityGuarantee {
@@ -2892,20 +2910,13 @@ mod tests {
 
         let hub = FinalityGuarantee::settlement_hub();
         assert_eq!(g_bv.meet(&hub), hub.meet(&g_bv));
-        assert_eq!(compose_multi_domain_finality(&[]), None);
-        let composed =
-            compose_multi_domain_finality(&[hub, g_bv, g_my]).expect("non-empty composition");
+        let composed = hub.meet(&g_bv).meet(&g_my);
         assert_eq!(
             composed.reversibility,
             FinalityReversibility::ProbabilisticWork { confirmations: 6 }
         );
         assert_eq!(composed.fault_tolerance_bps, BFT_FAULT_TOLERANCE_BPS);
         assert!(!composed.slashable_backing);
-
-        let econ =
-            EconomicSecurityBound::derive_multi_domain(&[(hub, 90_000, 50_000), (g_bv, 0, 20_000)])
-                .expect("econ");
-        assert_eq!(econ.safe_value_outflow_ceiling_atoms, 20_000);
     }
 
     // --- Global certificate composer ---------------------------------------
@@ -3219,7 +3230,7 @@ mod tests {
             reason: FinalityPendingReason::EvidenceMissing,
         };
         cases.push(("verdict.pending_missing", c));
-        let mut c = base.clone();
+        let mut c = base;
         c.verdict = FinalityVerdict::Pending {
             reason: FinalityPendingReason::BondUnverified,
         };
@@ -3323,6 +3334,46 @@ mod tests {
             hub.label(),
             "deterministic-quorum|hash|slashable|ft=3333bps"
         );
+    }
+
+    #[test]
+    fn a_claim_outside_the_row_digest_never_travels_with_a_certificate() {
+        // A work domain's row arrives with its hub echo claim, which the row
+        // digest does not cover.
+        let mut row = cert_entry(
+            7,
+            4_999,
+            FinalityReversibility::ProbabilisticWork { confirmations: 6 },
+            FinalityVerdict::Established,
+        );
+        row.guarantee.attestation.hub_echo = true;
+        row.guarantee.data_availability = true;
+        let cert = compose(&[row]).expect("one established domain");
+        assert!(!cert.established[0].guarantee.attestation.hub_echo);
+        assert!(!cert.established[0].guarantee.data_availability);
+        cert.verify_integrity().expect("composed as sealed");
+        let honest = cert.prove_domain(7).expect("row 7");
+        assert!(honest.verify(&cert.established_root));
+
+        // A relay that writes either claim into the honest proof, or into the
+        // certificate itself, changes no digest and is refused.
+        for flip in [
+            |g: &mut FinalityGuarantee| g.data_availability = true,
+            |g: &mut FinalityGuarantee| g.attestation.hub_echo = true,
+        ] {
+            let mut proof = honest.clone();
+            flip(&mut proof.entry.guarantee);
+            assert_eq!(proof.entry.row_digest(), honest.entry.row_digest());
+            assert!(!proof.verify(&cert.established_root));
+
+            let mut dressed = cert.clone();
+            flip(&mut dressed.established[0].guarantee);
+            flip(dressed.guarantee.as_mut().expect("folded guarantee"));
+            assert_eq!(
+                dressed.verify_integrity(),
+                Err(FinalityComposeError::IntegrityMismatch)
+            );
+        }
     }
 
     #[test]
@@ -3624,7 +3675,7 @@ mod external_backing_tests {
 
     #[test]
     fn a_raw_finality_proof_carries_no_guarantee() {
-        let mut domain = crate::domain::plugin::default_domain(
+        let mut domain = crate::domain::default_domain(
             99,
             crate::domain::types::ConsensusKind::PoS,
             9_999,
@@ -4572,8 +4623,8 @@ mod external_backing_tests {
     /// Which families may bind an event root, and therefore may reach
     /// `admits_cross_domain_value`, is a value-authority boundary. Five
     /// families sign a commitment that covers events: a chained-HotStuff QC,
-    /// a Bullshark certificate, a Mysticeti commitment, a BitVM2 disproof of
-    /// the executed program's outputs and a HoneyBadger ACS output. Every
+    /// a Bullshark certificate, a Mysticeti commitment, a `BitVM2` disproof of
+    /// the executed program's outputs and a `HoneyBadger` ACS output. Every
     /// other family commits to a block or a state, never to an event.
     #[test]
     fn only_named_families_bind_an_event_root() {

@@ -91,7 +91,7 @@ impl DomainCharter {
     }
 
     /// The same charter, ignoring status. Re-submitting it is a no-op
-    /// (`charter_is_idempotent_for_same_endpoint`).
+    /// (`charter_refuses_non_canonical_endpoint` in `src/object_layer/tests.rs`).
     #[must_use]
     pub fn same_binding(&self, other: &Self) -> bool {
         let mut a = self.clone();

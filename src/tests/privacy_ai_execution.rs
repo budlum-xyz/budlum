@@ -1,8 +1,7 @@
 //! Private transfer submit + AI execution guest skeleton tests.
 
-use crate::ai::execution::{
-    build_fixed_point_mlp_guest, input_commitment, program_hash_from_words, FixedPointMlpSpec,
-};
+use crate::ai::execution::guest::build_fixed_point_mlp_guest;
+use crate::ai::execution::{input_commitment, stark_program_hash_from_words, FixedPointMlpSpec};
 use crate::core::account::AccountState;
 use crate::core::address::Address;
 #[cfg(test)]
@@ -30,7 +29,7 @@ fn policy_account(
 ) -> crate::crypto::key_derivation::PolicyAccount {
     crate::crypto::key_derivation::RootSecret::derive(&[7u8; 32], "")
         .unwrap()
-        .policy_account(0, 0, 0, row, 0)
+        .policy_account(0, 0, 0, &[0; 32], row, 0)
         .unwrap()
 }
 
@@ -73,7 +72,8 @@ fn private_transfer_with_policy_authorization_executes() {
         chain_id,
         TransactionType::PrivateTransferSubmit(Box::new(submit)),
     );
-    tx.sign_v9(&mut account.signer, 0, &[5u8; 32]).unwrap();
+    tx.sign_v10(&mut account.signer, 0, tx.nonce == 0, &[5u8; 32])
+        .unwrap();
 
     assert!(tx.verify_in(&state.scheme_registry));
     // The policy authorization itself is accepted - the executor reaches
@@ -186,7 +186,7 @@ fn private_transfer_double_spend_fails() {
         0,
         vec![],
         crate::core::transaction::DEFAULT_CHAIN_ID,
-        TransactionType::PrivateTransferSubmit(Box::new(sub.clone())),
+        TransactionType::PrivateTransferSubmit(Box::new(sub)),
     );
     tx.sign(&kp);
     // The first transfer is refused at the bundle door (YK1..YK4 cannot be
@@ -315,8 +315,8 @@ fn ai_mlp_guest_program_hash_stable() {
     };
     let ic = input_commitment(&[1, 2]);
     let w = build_fixed_point_mlp_guest(&spec, &ic).unwrap();
-    let h1 = program_hash_from_words(&w);
-    let h2 = program_hash_from_words(&w);
+    let h1 = stark_program_hash_from_words(&w);
+    let h2 = stark_program_hash_from_words(&w);
     assert_eq!(h1, h2);
     assert_ne!(h1, [0u8; 32]);
 
@@ -327,7 +327,7 @@ fn ai_mlp_guest_program_hash_stable() {
         biases: vec![0, 0, 0],
     };
     let w_other = build_fixed_point_mlp_guest(&other, &ic).unwrap();
-    assert_ne!(h1, program_hash_from_words(&w_other));
+    assert_ne!(h1, stark_program_hash_from_words(&w_other));
 }
 
 #[test]
@@ -445,7 +445,7 @@ fn signed_tx(kp: &KeyPair, chain_id: u64, tx_type: TransactionType) -> Transacti
 #[test]
 fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
     use crate::core::chain_config::Network;
-    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::L5);
+    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::D3W8);
     let from = Address::from(account.address);
     for (leaf, chain_id) in [(0u32, Network::Mainnet.chain_id().value()), (1, 999_999)] {
         let mut state = funded_state(from, 1_000_000);
@@ -478,7 +478,8 @@ fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
             chain_id,
             TransactionType::PrivateTransferSubmit(Box::new(sub)),
         );
-        tx.sign_v9(&mut account.signer, leaf, &[5u8; 32]).unwrap();
+        tx.sign_v10(&mut account.signer, leaf, tx.nonce == 0, &[5u8; 32])
+            .unwrap();
         let validation_error = state
             .validate_transaction(&tx)
             .expect_err("the transaction admission gate must refuse this chain id");
@@ -497,7 +498,7 @@ fn private_transfer_admission_and_execution_are_closed_on_public_chains() {
 #[test]
 fn note_insert_admission_and_execution_are_closed_on_public_chains() {
     use crate::core::chain_config::Network;
-    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::L5);
+    let mut account = policy_account(crate::crypto::auth_policy::DeviceRow::D3W8);
     let from = Address::from(account.address);
     for (leaf, chain_id) in [(0u32, Network::Mainnet.chain_id().value()), (1, 999_999)] {
         let mut state = funded_state(from, 1_000_000);
@@ -512,7 +513,8 @@ fn note_insert_admission_and_execution_are_closed_on_public_chains() {
             chain_id,
             TransactionType::PrivacyNoteInsert(c),
         );
-        tx.sign_v9(&mut account.signer, leaf, &[5u8; 32]).unwrap();
+        tx.sign_v10(&mut account.signer, leaf, tx.nonce == 0, &[5u8; 32])
+            .unwrap();
         let validation_error = state
             .validate_transaction(&tx)
             .expect_err("the transaction admission gate must refuse this chain id");
@@ -569,7 +571,7 @@ fn private_transfer_spending_an_unregistered_commitment_is_refused() {
     let from = Address::from(kp.public_key_bytes());
     let mut state = funded_state(from, 1_000_000);
     let (sub, c_in, c_out) = transfer_fixture(&kp, &mut state);
-    state.note_registry = L1NoteRegistry::default();
+    state.note_registry = L1NoteRegistry::default().into();
     let tx = signed_tx(
         &kp,
         crate::core::transaction::DEFAULT_CHAIN_ID,
@@ -738,6 +740,7 @@ fn ai_execution_proof_is_open_on_devnet() {
         gas_used: 1,
         weights_digest: None,
         public_inputs: None,
+        model_weights: None,
     };
     let tx_devnet = signed_tx(
         &kp,

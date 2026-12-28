@@ -1,15 +1,15 @@
 //! B.U.D. universal object gate (`bud-object-is-universal`).
 //!
 //! Enforces that:
-//! 1. `src/bud/bof1.rs` implements the canonical binary BOF-1
+//! 1. `crates/bud-core/src/bof1.rs` implements the canonical binary BOF-1
 //!    representation and holds each flag to its testnet state in
 //!    `validate_testnet`: a live object (`Flags::LIVE`, open on testnet)
 //!    must name the object before it, and the shared-context flag
-//!    (`Flags::HAS_CONTEXT`) is refused. `src/bud/text.rs` implements the
+//!    (`Flags::HAS_CONTEXT`) is refused. `crates/bud-core/src/text.rs` implements the
 //!    canonical text (`encode_text`, `decode_text`), and 0-byte content is
 //!    admitted (`max_object_bytes` only caps the upper bound, never
 //!    rejecting `len == 0`).
-//! 2. `src/bud/two_path.rs` keeps the Y10-Y12 pixel round trip
+//! 2. `crates/bud-core/src/two_path.rs` keeps the Y10-Y12 pixel round trip
 //!    (`verify_upload_two_path_and_round_trip`) its tests run over every
 //!    content class. An upload renders no pixels, so the round trip is
 //!    built for tests only.
@@ -64,10 +64,10 @@ fn strip_line_comments(src: &str) -> String {
 pub fn run(root: &Path) -> Result<String, String> {
     let mut problems: Vec<String> = Vec::new();
 
-    let bof1_raw = read_rel(root, "src/bud/bof1.rs")?;
-    let text_raw = read_rel(root, "src/bud/text.rs")?;
-    let two_path_raw = read_rel(root, "src/bud/two_path.rs")?;
-    let limits_raw = read_rel(root, "src/bud/limits.rs")?;
+    let bof1_raw = read_rel(root, "crates/bud-core/src/bof1.rs")?;
+    let text_raw = read_rel(root, "crates/bud-core/src/text.rs")?;
+    let two_path_raw = read_rel(root, "crates/bud-core/src/two_path.rs")?;
+    let limits_raw = read_rel(root, "crates/bud-core/src/limits.rs")?;
 
     let bof1_prod = strip_line_comments(strip_cfg_test(&bof1_raw));
     let text_prod = strip_line_comments(strip_cfg_test(&text_raw));
@@ -82,7 +82,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !text_prod.contains(token) {
             problems.push(format!(
-                "`src/bud/text.rs` is missing required BOF-1 text symbol `{token}`."
+                "`crates/bud-core/src/text.rs` is missing required BOF-1 text symbol `{token}`."
             ));
         }
     }
@@ -90,7 +90,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     for token in ["validate_testnet", "Flags::LIVE", "Flags::HAS_CONTEXT"] {
         if !bof1_prod.contains(token) {
             problems.push(format!(
-                "`src/bud/bof1.rs` is missing required BOF-1 symbol `{token}`."
+                "`crates/bud-core/src/bof1.rs` is missing required BOF-1 symbol `{token}`."
             ));
         }
     }
@@ -103,19 +103,21 @@ pub fn run(root: &Path) -> Result<String, String> {
     ] {
         if !two_path_prod.contains(token) {
             problems.push(format!(
-                "`src/bud/two_path.rs` is missing required symbol `{token}`."
+                "`crates/bud-core/src/two_path.rs` is missing required symbol `{token}`."
             ));
         }
     }
 
     if limits_prod.contains("len == 0") && limits_prod.contains("Err(") {
         problems.push(String::from(
-            "`src/bud/limits.rs` rejects 0-byte content; 0-byte content must be admitted as a universal BOF-1 object.",
+            "`crates/bud-core/src/limits.rs` rejects 0-byte content; 0-byte content must be admitted as a universal BOF-1 object.",
         ));
     }
 
-    let bud_dir = root.join("src/bud");
-    if let Ok(entries) = std::fs::read_dir(&bud_dir) {
+    for tree in ["src/bud", "crates/bud-core/src"] {
+        let Ok(entries) = std::fs::read_dir(root.join(tree)) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_file() && path.extension().is_some_and(|e| e == "rs") {
@@ -130,7 +132,7 @@ pub fn run(root: &Path) -> Result<String, String> {
                 for legacy in &legacy_names {
                     if prod.contains(legacy.as_str()) {
                         problems.push(format!(
-                            "`src/bud/{name}` references legacy type `{legacy}`; only `bud::Object` is permitted."
+                            "`{tree}/{name}` references legacy type `{legacy}`; only `bud::Object` is permitted."
                         ));
                     }
                 }
@@ -184,16 +186,16 @@ pub fn decode_optical_path() {}
 ";
         let clean_limits = "pub fn admit_object(len: u64, max: u64) -> bool { len <= max }\n";
 
-        put("src/bud/bof1.rs", clean_bof1)?;
-        put("src/bud/text.rs", clean_text)?;
-        put("src/bud/two_path.rs", clean_two_path)?;
-        put("src/bud/limits.rs", clean_limits)?;
+        put("crates/bud-core/src/bof1.rs", clean_bof1)?;
+        put("crates/bud-core/src/text.rs", clean_text)?;
+        put("crates/bud-core/src/two_path.rs", clean_two_path)?;
+        put("crates/bud-core/src/limits.rs", clean_limits)?;
         run(&dir).map_err(|e| format!("canary: clean tree failed: {e}"))?;
 
         // Canary 1: legacy pre-BOF-1 struct inside bud must fail.
         let forbidden = ["Three", "Rec", "ipe"].concat();
         put(
-            "src/bud/two_path.rs",
+            "crates/bud-core/src/two_path.rs",
             &format!("{clean_two_path}\npub struct {forbidden};\n"),
         )?;
         if run(&dir).is_ok() {
@@ -201,11 +203,11 @@ pub fn decode_optical_path() {}
                 "canary: forbidden legacy struct in bud passed",
             ));
         }
-        put("src/bud/two_path.rs", clean_two_path)?;
+        put("crates/bud-core/src/two_path.rs", clean_two_path)?;
 
         // Canary 2: missing BOF-1 text format must fail.
         put(
-            "src/bud/text.rs",
+            "crates/bud-core/src/text.rs",
             &clean_text.replace("decode_text", "missing_fn"),
         )?;
         if run(&dir).is_ok() {

@@ -8,18 +8,20 @@ by name instead of answered with a guess.
 
 The gateways:
 
-| Gateway | Local listener (target) | Code |
+| Gateway | Local listener | Code |
 |---|---|---|
 | Budlum (`bud_*`) | `127.0.0.1:18545` | `src/rpc` |
-| Ethereum JSON-RPC | `127.0.0.1:18547` (HTTP and WebSocket) | `src/rpc/compat/ethereum.rs`; opening RPC table in `ethereum/opening.rs` |
-| Solana JSON-RPC | `127.0.0.1:18548` (HTTP and WebSocket) | existing standalone module: `src/rpc/compat/solana.rs` |
-| Aptos REST | `127.0.0.1:18549` | existing standalone module: `src/rpc/compat/aptos.rs` |
-| CometBFT RPC subset | `127.0.0.1:18550` | existing standalone module: `src/rpc/compat/cosmos.rs` |
-| Cosmos REST (LCD) subset | `127.0.0.1:18551` | existing standalone module: `src/rpc/compat/cosmos.rs` |
+| Ethereum JSON-RPC | the `bud_*` listener | the opening table in `src/rpc/compat/ethereum/opening.rs` |
+| Solana JSON-RPC | `127.0.0.1:18548` (HTTP and WebSocket) | `src/rpc/compat/solana.rs`, `docs/SOLANA_RPC.md` |
+| Aptos REST | `127.0.0.1:18549` | `src/rpc/compat/aptos.rs`, `docs/APTOS_RPC.md` |
+| CometBFT RPC subset | none: no node serves it | `src/rpc/compat/cosmos.rs` |
+| Cosmos REST (LCD) subset | none: no node serves it | `src/rpc/compat/cosmos.rs` |
 
-The standalone modules are not, by themselves, evidence that dedicated sockets
-or third-party client conformance are live. The opening delivery below is the
-subset wired into the main `RpcServer`; dedicated-listener work remains open.
+The Solana and Aptos listeners open with every public node.
+`BUDLUM_SOLANA_LISTENER` and `BUDLUM_APTOS_LISTENER` move or close them. The
+node config file has no section for the gateways: a file with a `[compat.*]`
+section is refused at start, because nothing would read it. None of this is
+evidence that third-party client conformance is complete.
 
 ## The Ethereum gateway
 
@@ -137,8 +139,7 @@ Budlum native proof is `bud_getAccountProof`. A client that asks anyway gets
 
 ### What remains for delivery 2/2
 
-* the dedicated listener on `127.0.0.1:18547` (HTTP and WebSocket) and its
- `[compat.ethereum]` configuration,
+* a dedicated listener (HTTP and WebSocket) and its configuration,
 * `eth_subscribe` / `eth_unsubscribe` (`newHeads`, `logs`,
  `newPendingTransactions`): the gateway table marks both rows pending and the
  startup check refuses to serve them,

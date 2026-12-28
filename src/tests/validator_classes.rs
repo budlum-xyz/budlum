@@ -60,7 +60,7 @@ fn fixture_for(owner: Address, chain_id: u64) -> Fixture {
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
             lane_key: keys
-                .lane_key_bytes(chain_id)
+                .test_lane_key_bytes(chain_id)
                 .expect("the fixture has a lane key"),
             leader_commitment: LeaderCommitment {
                 commitment: [7u8; 32],
@@ -171,6 +171,176 @@ fn validator_registration_requires_class_min_stake() {
         "a mobile validator holds no consensus seat"
     );
     assert_eq!(state.validator_directory.get(&m.owner).unwrap().stake, 100);
+}
+
+/// Governance may vote the bond floor of a seat above the network's. The
+/// `Register` door and the class change read the network constant alone, so a
+/// bond the vote had ruled out still bought a seat. The vote prices a seat; a
+/// phone keeps its own floor.
+#[test]
+fn a_voted_bond_floor_binds_the_registration_door() {
+    let mut state = AccountState::new();
+    let mut params = *state.registry.params();
+    params.min_stake = 4_000;
+    state.registry.set_params(params);
+
+    let f = fixture(0x81, DEFAULT_CHAIN_ID);
+    state.add_balance(&f.owner, 10_000);
+    let register = |amount, class, n, f: &Fixture| {
+        tx(
+            f.owner,
+            amount,
+            0,
+            DEFAULT_CHAIN_ID,
+            ValidatorTx::Register(Box::new(registration(f, class, n))),
+        )
+    };
+    for below in [1_000, 3_999] {
+        assert_eq!(
+            apply(&mut state, &register(below, ValidatorClass::Full, 0x81, &f)).unwrap_err(),
+            "validator_stake_below_class_floor",
+            "a bond of {below} under a voted floor of 4,000"
+        );
+    }
+    assert!(!state.validators.contains_key(&f.owner));
+    apply(&mut state, &register(4_000, ValidatorClass::Full, 0x81, &f)).unwrap();
+    assert!(state.validators.get(&f.owner).unwrap().active);
+
+    let m = fixture(0x82, DEFAULT_CHAIN_ID);
+    state.add_balance(&m.owner, 10_000);
+    apply(
+        &mut state,
+        &register(1_000, ValidatorClass::Mobile, 0x82, &m),
+    )
+    .expect("the vote does not price a phone");
+    let to_full = tx(
+        m.owner,
+        0,
+        1,
+        DEFAULT_CHAIN_ID,
+        ValidatorTx::ChangeClass {
+            new_class: ValidatorClass::Full,
+            seat: Some(m.seat.clone()),
+        },
+    );
+    assert_eq!(
+        apply(&mut state, &to_full).unwrap_err(),
+        "validator_stake_below_class_floor",
+        "a mobile bond at the network floor does not buy a seat under the vote"
+    );
+}
+
+/// A Mobile bond leaves its owner's balance for the directory record and for
+/// nothing else, so the supply ledger has to find it there. It did not: each
+/// non-seat registration took its bond out of `total_bud_committed` and gave
+/// the same amount back as issuance headroom under the cap, room a bridge
+/// mint could then fill.
+#[test]
+fn a_directory_bond_still_counts_against_the_supply_cap() {
+    let m = fixture(0x7A, DEFAULT_CHAIN_ID);
+    let mut state = funded(&m.owner, 10_000);
+    let committed = state.total_bud_committed();
+    let headroom = state.supply_capacity_remaining();
+    let register = tx(
+        m.owner,
+        100,
+        0,
+        DEFAULT_CHAIN_ID,
+        ValidatorTx::Register(Box::new(registration(&m, ValidatorClass::Mobile, 0x7A))),
+    );
+    apply(&mut state, &register).unwrap();
+    assert_eq!(state.validator_directory.get(&m.owner).unwrap().stake, 100);
+    assert!(!state.validators.contains_key(&m.owner));
+    // Only the fee of 1 is in flight; the block's fee split pays it out.
+    assert_eq!(
+        state.total_bud_committed(),
+        committed - 1,
+        "the bond is still committed supply"
+    );
+    assert_eq!(
+        state.supply_capacity_remaining(),
+        headroom + 1,
+        "the bond opens no issuance headroom"
+    );
+}
+
+/// The bond of a Mobile validator had no way back: `Unstake` reads the
+/// consensus set, and the record that held it was never removed.
+#[test]
+fn a_mobile_validator_leaves_with_its_bond_and_may_return() {
+    let m = fixture(0x7B, DEFAULT_CHAIN_ID);
+    let mut state = funded(&m.owner, 10_000);
+    let register = |nonce| {
+        let registration = registration(&m, ValidatorClass::Mobile, 0x7B);
+        let register = ValidatorTx::Register(Box::new(registration));
+        tx(m.owner, 100, nonce, DEFAULT_CHAIN_ID, register)
+    };
+    let leave = |nonce| tx(m.owner, 0, nonce, DEFAULT_CHAIN_ID, ValidatorTx::Leave);
+    let raise = |nonce| {
+        let quota = 2 << 30;
+        let update = ValidatorTx::UpdateCustodyQuota {
+            owner: m.owner,
+            new_quota_bytes: quota,
+            seq: 0,
+            operator_signature: operator_sign(0x7B, DEFAULT_CHAIN_ID, &m.owner, quota, 0),
+        };
+        tx(m.owner, 0, nonce, DEFAULT_CHAIN_ID, update)
+    };
+    assert_eq!(
+        apply(&mut state, &leave(0)).unwrap_err(),
+        "validator_not_registered"
+    );
+    apply(&mut state, &register(0)).unwrap();
+    apply(&mut state, &raise(1)).unwrap();
+    assert_eq!(
+        apply(&mut state, &leave(2)).unwrap_err(),
+        "validator_quota_pending"
+    );
+    state.advance_epoch(1_000, DEFAULT_CHAIN_ID);
+
+    let committed = state.total_bud_committed();
+    apply(&mut state, &leave(2)).expect("the owner leaves");
+    assert!(state.validator_directory.get(&m.owner).is_none());
+    assert_eq!(state.total_bud_committed(), committed - 1, "only the fee");
+    let window = state.registry.params().unbonding_epochs;
+    let entry = &state.unbonding_queue[0];
+    assert_eq!((entry.address, entry.amount), (m.owner, 100));
+    assert_eq!(entry.release_epoch, state.epoch_index + window);
+
+    // The signature given to the first record does not fit the second.
+    apply(&mut state, &register(3)).expect("the owner returns");
+    assert_eq!(
+        apply(&mut state, &raise(4)).unwrap_err(),
+        "validator_quota_sequence"
+    );
+
+    let before = state.get_balance(&m.owner);
+    for step in 0..=window {
+        state.advance_epoch(2_000 + u128::from(step), DEFAULT_CHAIN_ID);
+    }
+    assert_eq!(
+        state.get_balance(&m.owner),
+        before + 100,
+        "the bond is home"
+    );
+}
+
+/// A Full validator's stake is in the consensus set and leaves there.
+#[test]
+fn a_full_validator_does_not_leave_through_the_directory() {
+    let f = fixture(0x7C, DEFAULT_CHAIN_ID);
+    let mut state = funded(&f.owner, 10_000);
+    let register = ValidatorTx::Register(Box::new(registration(&f, ValidatorClass::Full, 0x7C)));
+    apply(
+        &mut state,
+        &tx(f.owner, 1_000, 0, DEFAULT_CHAIN_ID, register),
+    )
+    .unwrap();
+    let leave = tx(f.owner, 0, 1, DEFAULT_CHAIN_ID, ValidatorTx::Leave);
+    assert_eq!(
+        apply(&mut state, &leave).unwrap_err(),
+        "validator_full_leaves_by_unstake"
+    );
 }
 
 #[test]
@@ -322,18 +492,34 @@ fn change_class_activates_next_epoch() {
     );
 
     // Opportunistic to Full: the seat fields arrive with the request, the bond
-    // moves into the consensus set at the epoch boundary.
-    let upgrade = tx(
-        f.owner,
-        0,
-        2,
-        DEFAULT_CHAIN_ID,
-        ValidatorTx::ChangeClass {
-            new_class: ValidatorClass::Full,
-            seat: Some(f.seat.clone()),
-        },
+    // moves into the consensus set at the epoch boundary. A devnet test key
+    // signs 16 blocks, and the seat starts in epoch 2, at block 20: a key that
+    // is over by then is refused now, not dropped at the boundary.
+    let upgrade = |seat| {
+        tx(
+            f.owner,
+            0,
+            2,
+            DEFAULT_CHAIN_ID,
+            ValidatorTx::ChangeClass {
+                new_class: ValidatorClass::Full,
+                seat: Some(seat),
+            },
+        )
+    };
+    assert_eq!(state.epoch_index, 1);
+    assert_eq!(
+        apply(&mut state, &upgrade(f.seat.clone())).unwrap_err(),
+        "validator_lane_key_refused"
     );
-    apply(&mut state, &upgrade).unwrap();
+    let mut seat = f.seat.clone();
+    seat.lane_key = ValidatorKeys::generate()
+        .unwrap()
+        .lane_signer_in_era(DEFAULT_CHAIN_ID, 8, None)
+        .unwrap()
+        .key()
+        .to_bytes();
+    apply(&mut state, &upgrade(seat)).unwrap();
     assert!(!state.validators.contains_key(&f.owner));
     state.advance_epoch(2_000, DEFAULT_CHAIN_ID);
     let record = state.validator_directory.get(&f.owner).unwrap();
@@ -1265,6 +1451,43 @@ fn resume_validator_is_suspension_only_and_activates_one_epoch_later() {
     );
 }
 
+/// `Stake` with `RegisterConsensusKeys`, and a genesis entry without a peer
+/// key, seat a validator that has no directory record. Its suspension used to
+/// be final: `Resume` asked for the record and `Register` refuses a seated
+/// owner.
+#[test]
+fn a_seat_without_a_directory_record_can_resume() {
+    let f = fixture(0x71, DEFAULT_CHAIN_ID);
+    let mut state = funded(&f.owner, 10_000);
+    let register = ValidatorTx::Register(Box::new(registration(&f, ValidatorClass::Full, 0x71)));
+    apply(
+        &mut state,
+        &tx(f.owner, 1_000, 0, DEFAULT_CHAIN_ID, register),
+    )
+    .unwrap();
+    state.validator_directory.remove(&f.owner);
+
+    let mut params = *state.registry.params();
+    params.liveness_max_missed_epochs = 1;
+    state
+        .liveness
+        .record_epoch(1, &[f.owner], |_| false, &params);
+    state.validators.get_mut(&f.owner).unwrap().active = false;
+    state.epoch_index = 1;
+
+    let resume = |who: Address, nonce| tx(who, 0, nonce, DEFAULT_CHAIN_ID, ValidatorTx::Resume);
+    let stranger = Address::from([0x72; 32]);
+    state.add_balance(&stranger, 100);
+    assert_eq!(
+        apply(&mut state, &resume(stranger, 0)).unwrap_err(),
+        "validator_not_registered"
+    );
+    apply(&mut state, &resume(f.owner, 1)).expect("a seated validator asks to resume");
+    state.advance_epoch(2, DEFAULT_CHAIN_ID);
+    assert!(!state.liveness.is_suspended(&f.owner));
+    assert!(state.validators[&f.owner].active);
+}
+
 #[test]
 fn duty_lane_full_never_deletes_another_validators_single_live_batch() {
     let keys: Vec<KeyPair> = (61u8..66u8)
@@ -1462,8 +1685,13 @@ fn the_duty_worker_pays_the_floor_its_lane_admits() {
     assert!(view.duty_signer);
     assert_eq!(view.fee, chain.state.base_fee);
 
-    let duty = Box::new(BudTx::CustodyAck { object: [9u8; 32] });
-    let mut unpaid = view.transaction(owner, duty.clone(), view.nonce);
+    let duty = crate::bud::duty::DutySend {
+        tx: BudTx::CustodyAck { object: [9u8; 32] },
+        proofs: Vec::new(),
+        acks: 1,
+        answers: 0,
+    };
+    let mut unpaid = view.transaction(owner, &duty, view.nonce);
     unpaid.fee = 0;
     unpaid.max_fee = 0;
     unpaid.hash = unpaid.calculate_hash();
@@ -1471,11 +1699,53 @@ fn the_duty_worker_pays_the_floor_its_lane_admits() {
     let refusal = chain.add_transaction(unpaid).unwrap_err();
     assert!(refusal.contains("Fee too low"), "{refusal}");
 
-    let mut tx = view.transaction(owner, duty, view.nonce);
+    let mut tx = view.transaction(owner, &duty, view.nonce);
     tx.hash = tx.calculate_hash();
     tx.sign(&key);
     chain
         .add_transaction(tx)
         .expect("a duty transaction at the floor enters the lane");
     assert_eq!(chain.mempool.len(), 1);
+}
+
+/// A transaction no block takes, a purchase at a price that has moved, held
+/// its nonce until the pool forgot it an hour later, and every custody answer
+/// waited behind it. The next one pays a little more and takes its place.
+#[test]
+fn a_duty_goes_over_what_no_block_takes() {
+    use crate::chain::blockchain::Blockchain;
+    use crate::consensus::pow::PoWEngine;
+    let key = KeyPair::from_seed(&[52u8; 32]).unwrap();
+    let engine = std::sync::Arc::new(PoWEngine::new(0));
+    let mut chain = Blockchain::new(engine, None, DEFAULT_CHAIN_ID, None);
+    let owner = register_class(&mut chain.state, &key, ValidatorClass::Mobile, 52);
+    let send = |chain: &mut Blockchain, tx: BudTx| {
+        let duty = crate::bud::duty::DutySend {
+            tx,
+            proofs: Vec::new(),
+            acks: 0,
+            answers: 0,
+        };
+        let view = chain.bud_duty_view(&owner);
+        let mut tx = view.transaction(owner, &duty, view.nonce);
+        tx.sign(&key);
+        chain.add_transaction(tx.clone()).map(|()| tx.fee)
+    };
+    let purchase = BudTx::BuyTickets {
+        season: 9,
+        class: 1,
+        blinded: vec![0; 48],
+        max_fee: Some(1),
+        nonce: 0,
+    };
+    let first = send(&mut chain, purchase.clone()).unwrap();
+    let ack = BudTx::CustodyAck { object: [9; 32] };
+    let over = send(&mut chain, ack.clone()).unwrap();
+    assert!(over > first);
+    let floor = send(&mut chain, BudTx::CustodyAck { object: [8; 32] }).unwrap();
+    assert!(floor <= first, "a duty over a duty pays no more");
+    assert!(send(&mut chain, purchase.clone()).unwrap() > floor);
+    let over = send(&mut chain, ack).unwrap();
+    assert!(send(&mut chain, purchase).unwrap() > over);
+    assert_eq!(chain.mempool.len(), 1, "one nonce, one transaction");
 }

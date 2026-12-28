@@ -14,10 +14,15 @@ custom-heap = []
 custom-panic = []
 
 [dependencies]
-solana-program = "2"
+solana-program = "6"
 borsh = { version = "1", features = ["derive"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
 
 [workspace]
+
+# A release build wraps in silence unless this is set, while the tests, which
+# run under the dev profile, panic either way.
+[profile.release]
+overflow-checks = true

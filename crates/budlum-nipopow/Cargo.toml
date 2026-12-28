@@ -21,3 +21,8 @@ unused_import_braces = "deny"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# A release build wraps in silence unless this is set, while the tests, which
+# run under the dev profile, panic either way.
+[profile.release]
+overflow-checks = true

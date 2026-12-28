@@ -73,10 +73,8 @@ fn prove_source(source: &str) -> Result<(ProofEnvelope, ExecutionPublicInputs, V
     k.finalize(&mut program_hash);
 
     let initial_state_root = bud_proof::initial_state_root_of(
-        bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(&vm.trace)),
-        bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-            &vm.trace,
-        )),
+        &bud_proof::initial_memory_reads(&vm.trace),
+        &bud_proof::initial_register_reads(&vm.trace),
     );
 
     let pi = ExecutionPublicInputs {
@@ -87,11 +85,13 @@ fn prove_source(source: &str) -> Result<(ProofEnvelope, ExecutionPublicInputs, V
         sender: vm.context.sender,
         nonce: vm.context.nonce,
         block_height: vm.context.block_height,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: vm.gas_used,
         exit_code: 0,
         trace_len: vm.trace.len() as u64,
-        event_digest: bud_proof::event_digest_from_events(&receipt.events),
+        event_digest: receipt.event_digest,
         state_writes_digest: [0u8; 32],
     };
 

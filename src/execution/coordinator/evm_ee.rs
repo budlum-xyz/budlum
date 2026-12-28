@@ -30,6 +30,7 @@ use crate::execution::coordinator::universal_call::{
     encode_precompile_return, uol_selector, wrap_static_universal_input, DecodedUolPrecompileCall,
     EVM_UNIVERSAL_PRECOMPILE, EVM_UOL_PRECOMPILE,
 };
+use crate::execution::coordinator::wasm_ee::wasm_principal_to_evm20;
 use budlum_uel_abi::{
     BlockContext, BudAmount, CodeInfo, EeCall, EeCallKind, EeFault, EeId, EeIdentity, EeLog,
     EeOutcome, EeQuery, EeRefusal, ExecutionEnvironment, HostApi, HostError, HostRead, Namespace,
@@ -40,21 +41,28 @@ use sha3::{Digest, Keccak256};
 use std::collections::BTreeMap;
 
 /// Maximum deployed runtime EVM bytecode size (EIP-170: 24 KiB).
-pub const MAX_EVM_BYTECODE_BYTES: usize = 24_576;
+const MAX_EVM_BYTECODE_BYTES: usize = 24_576;
 /// Maximum initcode size at deployment (EIP-3860: 48 KiB).
-pub const MAX_EVM_INITCODE_BYTES: usize = 49_152;
+const MAX_EVM_INITCODE_BYTES: usize = 49_152;
 /// Maximum EVM call/create nesting depth per EIP-150 (`1024`).
 const MAX_EVM_CALL_DEPTH: u32 = 1_024;
+/// Maximum operand stack depth of one frame, as in the Yellow Paper. A `DUP`
+/// costs 3 BGU and keeps 32 bytes: without the bound one transaction buys
+/// hundreds of megabytes of stack.
+const MAX_EVM_STACK_WORDS: usize = 1_024;
+/// Cost of reaching another account with `CALL` and its variants (EIP-2929 cold
+/// access). Every such call looks up an account and loads its code.
+const GAS_CALL_ACCOUNT_ACCESS: u64 = 2_600;
 /// Cold `SSTORE` zero-to-nonzero base cost in EVM gas / BGU.
-pub const GAS_SSTORE_SET: u64 = 20_000;
+const GAS_SSTORE_SET: u64 = 20_000;
 /// Warm / nonzero-to-nonzero `SSTORE` reset cost in EVM gas / BGU.
-pub const GAS_SSTORE_RESET: u64 = 2_900;
+const GAS_SSTORE_RESET: u64 = 2_900;
 /// Additional state-growth charge per new persisted byte (`52` key + `32` value = `84` bytes).
 pub const STATE_GROWTH_GAS_PER_BYTE: u64 = 16;
 /// New bytes added to `ee/evm/storage` when a fresh `(addr20 || slot32) -> word32` slot opens.
-pub const EVM_STORAGE_ENTRY_BYTES: u64 = 84;
+pub(crate) const EVM_STORAGE_ENTRY_BYTES: u64 = 84;
 /// Bytecode header for canonical in-tree ERC-20 / ERC-721 home token contracts.
-pub const STD_EVM_TOKEN_PREFIX: &[u8] = b"BDLM_EVM_STD_TOKEN_V1";
+const STD_EVM_TOKEN_PREFIX: &[u8] = b"BDLM_EVM_STD_TOKEN_V1";
 
 /// Metadata for a canonical in-tree ERC-20 or ERC-721 home contract on EVM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,10 +99,8 @@ pub fn solidity_selector(sig: &str) -> [u8; 4] {
 }
 
 /// Computes an EVM `CREATE` address `keccak256(rlp([sender20, nonce]))[12..32]`.
-///
-/// exposed for: EVM contract deployment helpers and migration verification.
 #[must_use]
-pub fn compute_create_address(sender: &[u8; 20], nonce: u64) -> [u8; 20] {
+fn compute_create_address(sender: &[u8; 20], nonce: u64) -> [u8; 20] {
     let encoded = rlp::encode(&Item::List(vec![
         Item::String(sender.to_vec()),
         Item::String(rlp::encode_uint_bytes(nonce)),
@@ -106,7 +112,7 @@ pub fn compute_create_address(sender: &[u8; 20], nonce: u64) -> [u8; 20] {
 
 /// Computes EVM `CREATE2` address `keccak256(0xff || sender || salt || keccak256(init))[12..32]`.
 #[must_use]
-pub fn compute_create2_address(sender: &[u8; 20], salt: &[u8; 32], init_code: &[u8]) -> [u8; 20] {
+fn compute_create2_address(sender: &[u8; 20], salt: &[u8; 32], init_code: &[u8]) -> [u8; 20] {
     let init_hash: [u8; 32] = Keccak256::digest(init_code).into();
     let mut preimage = Vec::with_capacity(85);
     preimage.push(0xff);
@@ -190,6 +196,16 @@ fn target_collides_with_native_alias(host: &dyn HostRead, addr20: &[u8; 20]) -> 
     probe.extend_from_slice(b"evm:");
     probe.extend_from_slice(addr20);
     host.read(&alias_ns, &probe).ok().flatten().is_some()
+}
+
+/// Whether `addr20` is one of Ethereum's own precompiles, `0x01` to `0x11`.
+///
+/// This environment has none of them. As plain empty accounts they answered
+/// every call with success and no data: a contract that hashes through `0x02`
+/// or checks a signature through `0x01` went on with whatever its memory held.
+fn is_ethereum_precompile(addr20: &[u8; 20]) -> bool {
+    let [zeros @ .., last] = addr20;
+    zeros.iter().all(|b| *b == 0) && (0x01..=0x11).contains(last)
 }
 
 fn storage_key(addr: &[u8; 20], slot: &[u8; 32]) -> [u8; 52] {
@@ -391,6 +407,18 @@ fn decode_abi_u128(args: &[u8], offset: usize) -> Result<u128, String> {
     Ok(U256Word(arr).to_u128_saturating())
 }
 
+/// Decodes a token id. An id past `u128` is refused, not saturated: every such
+/// id would name the same token.
+fn decode_abi_token_id(args: &[u8], offset: usize) -> Result<u128, String> {
+    let w = args
+        .get(offset..offset + 32)
+        .ok_or_else(|| String::from("ABI uint256 word truncated"))?;
+    let arr: [u8; 32] = w.try_into().map_err(|_| String::from("ABI word len"))?;
+    U256Word(arr)
+        .to_u128_checked()
+        .ok_or_else(|| String::from("token id exceeds u128"))
+}
+
 fn map_slot(tag: &[u8], a: &[u8], b: &[u8]) -> [u8; 32] {
     let mut h = Keccak256::new();
     h.update(tag);
@@ -477,7 +505,7 @@ fn execute_std_evm_token(
         }
         AssetStandard::NonFungible => {
             if sel == solidity_selector("ownerOf(uint256)") {
-                let tid = decode_abi_u128(args, 0)?;
+                let tid = decode_abi_token_id(args, 0)?;
                 let owner_w = sload_word(
                     host,
                     self_addr,
@@ -489,7 +517,7 @@ fn execute_std_evm_token(
                 return Ok((OutcomeStatus::Success, owner_w.to_vec()));
             }
             if sel == solidity_selector("tokenURI(uint256)") {
-                let tid = decode_abi_u128(args, 0)?;
+                let tid = decode_abi_token_id(args, 0)?;
                 let uri = format!("{}{}", spec.base_uri, tid);
                 return Ok((OutcomeStatus::Success, abi_encode_string(&uri)));
             }
@@ -498,7 +526,7 @@ fn execute_std_evm_token(
             }
             if sel == solidity_selector("approve(address,uint256)") {
                 let to = decode_abi_addr(args, 0)?;
-                let tid = decode_abi_u128(args, 32)?;
+                let tid = decode_abi_token_id(args, 32)?;
                 let owner = U256Word(sload_word(
                     host,
                     self_addr,
@@ -521,7 +549,7 @@ fn execute_std_evm_token(
             {
                 let from = decode_abi_addr(args, 0)?;
                 let to = decode_abi_addr(args, 32)?;
-                let tid = decode_abi_u128(args, 64)?;
+                let tid = decode_abi_token_id(args, 64)?;
                 let owner_slot = map_slot(b"nft_owner", &tid.to_be_bytes(), &[]);
                 let owner = U256Word(sload_word(host, self_addr, &owner_slot)?).to_addr20();
                 let appr_slot = map_slot(b"nft_appr", &tid.to_be_bytes(), &[]);
@@ -568,6 +596,23 @@ fn transfer_erc20(
         &U256Word::from_u128(to_bal.saturating_add(amt)).0,
     )?;
     Ok((OutcomeStatus::Success, U256Word::from_u64(1).0.to_vec()))
+}
+
+/// Records a pointer's call to its home. A static frame may not log: emitting
+/// there failed the whole call, so a contract that read a pointer balance the
+/// way every Solidity `view` call does, with `STATICCALL`, got a failure.
+fn log_pointer_call(
+    host: &mut dyn HostApi,
+    home_ee: EeId,
+    home_ref: &[u8],
+    ok: bool,
+    is_static: bool,
+) -> Result<(), String> {
+    if is_static {
+        return Ok(());
+    }
+    host.emit_log(encode_evm_universal_call_log(home_ee, home_ref, ok))
+        .map_err(|e| e.to_string())
 }
 
 fn execute_evm_pointer_to_wasm(
@@ -626,8 +671,7 @@ fn execute_evm_pointer_to_wasm(
                 is_static: read_only,
             })
             .map_err(|e| e.to_string())?;
-        let log = encode_evm_universal_call_log(EeId::WASM, &home_target, res.success);
-        host.emit_log(log).map_err(|e| e.to_string())?;
+        log_pointer_call(host, EeId::WASM, &home_target, res.success, is_static)?;
         Ok((res.success, res.output))
     };
 
@@ -740,7 +784,7 @@ fn execute_evm_pointer_to_wasm(
         }
         AssetStandard::NonFungible => {
             if sel == solidity_selector("ownerOf(uint256)") {
-                let tid = decode_abi_u128(args, 0)?;
+                let tid = decode_abi_token_id(args, 0)?;
                 let q = serde_json::json!({
                     "query": { "owner_of": { "token_id": tid.to_string() } }
                 });
@@ -748,15 +792,20 @@ fn execute_evm_pointer_to_wasm(
                 if !ok {
                     return Ok((OutcomeStatus::Revert, out));
                 }
-                let owner_text = String::from_utf8_lossy(&out);
-                return Ok((OutcomeStatus::Success, abi_encode_string(&owner_text)));
+                // `ownerOf` returns an address. Handing back the ABI string
+                // made every Solidity caller read its offset word: owner 0x20.
+                let owner = wasm_principal_to_evm20(&String::from_utf8_lossy(&out));
+                return Ok((
+                    OutcomeStatus::Success,
+                    U256Word::from_addr20(&owner).0.to_vec(),
+                ));
             }
             if is_static {
                 return Ok((OutcomeStatus::Revert, b"static pointer write".to_vec()));
             }
             if sel == solidity_selector("approve(address,uint256)") {
                 let spender20 = decode_abi_addr(args, 0)?;
-                let tid = decode_abi_u128(args, 32)?;
+                let tid = decode_abi_token_id(args, 32)?;
                 let msg = serde_json::json!({
                     "execute": {
                         "approve": {
@@ -778,8 +827,24 @@ fn execute_evm_pointer_to_wasm(
             if sel == solidity_selector("safeTransferFrom(address,address,uint256)")
                 || sel == solidity_selector("transferFrom(address,address,uint256)")
             {
+                let from20 = decode_abi_addr(args, 0)?;
                 let to20 = decode_abi_addr(args, 32)?;
-                let tid = decode_abi_u128(args, 64)?;
+                let tid = decode_abi_token_id(args, 64)?;
+                // `transfer_nft` moves a token its sender owns, whoever the
+                // caller named as `from`. ERC-721 callers rely on the check: an
+                // escrow pulls with `transferFrom(msg.sender, this, id)`, and
+                // for a token it already holds that call has to fail, or the
+                // sender is credited with somebody else's deposit.
+                let q = serde_json::json!({
+                    "query": { "owner_of": { "token_id": tid.to_string() } }
+                });
+                let (ok, owner) = call_wasm(host, caller_wasm.clone().into_bytes(), q, true)?;
+                if !ok || owner != derive_foreign_cosmos_bech32(&from20).into_bytes() {
+                    return Ok((
+                        OutcomeStatus::Revert,
+                        b"nft transfer from incorrect owner".to_vec(),
+                    ));
+                }
                 let msg = serde_json::json!({
                     "execute": {
                         "transfer_nft": {
@@ -961,8 +1026,7 @@ fn execute_evm_pointer_to_svm_or_move(
             is_static: read_only,
         })
         .map_err(|e| e.to_string())?;
-    let log = encode_evm_universal_call_log(home_ee, &ptr.home_ref, res.success);
-    host.emit_log(log).map_err(|e| e.to_string())?;
+    log_pointer_call(host, home_ee, &ptr.home_ref, res.success, is_static)?;
     if !res.success {
         return Ok((OutcomeStatus::Revert, res.output));
     }
@@ -1018,8 +1082,7 @@ fn execute_evm_pointer_to_expansion(
             is_static,
         })
         .map_err(|e| e.to_string())?;
-    let log = encode_evm_universal_call_log(home_ee, &ptr.home_ref, res.success);
-    host.emit_log(log).map_err(|e| e.to_string())?;
+    log_pointer_call(host, home_ee, &ptr.home_ref, res.success, is_static)?;
     if !res.success {
         return Ok((OutcomeStatus::Revert, res.output));
     }
@@ -1180,12 +1243,28 @@ fn uol_write_balance(
     bal: u128,
 ) -> Result<(), String> {
     let val = (bal > 0).then(|| bal.to_le_bytes());
-    host.write(
+    uol_write_row(
+        host,
         ns,
         &uol_bal_key(class_id, holder),
         val.as_ref().map(<[u8; 16]>::as_slice),
     )
-    .map_err(|e| e.to_string())
+}
+
+/// Writes one UOL row and charges its bytes. A holder is as long as the caller
+/// makes it, so at a flat price a row of any size cost the same.
+fn uol_write_row(
+    host: &mut dyn HostApi,
+    ns: &Namespace,
+    key: &[u8],
+    value: Option<&[u8]>,
+) -> Result<(), String> {
+    if let Some(value) = value {
+        let bytes = u64::try_from(key.len().saturating_add(value.len())).unwrap_or(u64::MAX);
+        host.charge(bytes.saturating_mul(STATE_GROWTH_GAS_PER_BYTE))
+            .map_err(|_| String::from("out of gas storing a UOL row"))?;
+    }
+    host.write(ns, key, value).map_err(|e| e.to_string())
 }
 
 fn invoke_uol_precompile(
@@ -1264,9 +1343,9 @@ fn invoke_uol_precompile(
                         b"UOL caller is not asset holder".to_vec(),
                     ));
                 }
-                if let Err(e) = host.write(&ns, &hk, Some(&to)) {
+                if let Err(e) = uol_write_row(host, &ns, &hk, Some(&to)) {
                     let _ = host.checkpoint_rollback(cp);
-                    return Err(e.to_string());
+                    return Err(e);
                 }
             }
             if amount > 0 {
@@ -1394,13 +1473,7 @@ fn invoke_uol_precompile(
                 expiry,
             };
             let enc = encode_uol_offer_bytes(&rec);
-            let growth_gas = u64::try_from(enc.len())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(16);
-            host.charge(growth_gas)
-                .map_err(|_| String::from("out of gas storing UOL offer"))?;
-            host.write(&ns, &offer_key, Some(&enc))
-                .map_err(|e| e.to_string())?;
+            uol_write_row(host, &ns, &offer_key, Some(&enc))?;
             Ok((OutcomeStatus::Success, offer_id.to_vec()))
         }
         DecodedUolPrecompileCall::Accept { offer_id } => {
@@ -1509,9 +1582,9 @@ fn invoke_uol_precompile(
                         b"UOL maker no longer holds offered asset".to_vec(),
                     ));
                 }
-                if let Err(e) = host.write(&ns, &hk, Some(caller20)) {
+                if let Err(e) = uol_write_row(host, &ns, &hk, Some(caller20)) {
                     let _ = host.checkpoint_rollback(cp);
-                    return Err(e.to_string());
+                    return Err(e);
                 }
             }
             if offer.amount > 0 {
@@ -1559,6 +1632,37 @@ fn invoke_uol_precompile(
                 return Err(e.to_string());
             }
             host.checkpoint_commit(cp).map_err(|e| e.to_string())?;
+            Ok((OutcomeStatus::Success, U256Word::from_u64(1).0.to_vec()))
+        }
+        // Without this an offer that names its taker and no expiry stood for as
+        // long as the taker cared to wait: the maker could only move the asset
+        // away, and it sold at the old price the day it came back.
+        DecodedUolPrecompileCall::Cancel { offer_id } => {
+            let refuse = |why: &[u8]| Ok((OutcomeStatus::Revert, why.to_vec()));
+            if is_static {
+                return refuse(b"UOL cancel inside static call");
+            }
+            let key = uol_offer_key(&offer_id);
+            let Some(raw) = host.read(&ns, &key).map_err(|e| e.to_string())? else {
+                return refuse(b"UOL unknown offerId");
+            };
+            if decode_uol_offer_bytes(&raw)?.maker != *caller20 {
+                return refuse(b"UOL caller did not make the offer");
+            }
+            host.write(&ns, &key, None).map_err(|e| e.to_string())?;
+            let mut topic = [0u8; 32];
+            if let Some(dst) = topic.get_mut(..4) {
+                dst.copy_from_slice(&uol_selector("cancel(bytes32)"));
+            }
+            host.emit_log(EeLog {
+                emitter: EeIdentity {
+                    ee: EeId::EVM,
+                    id: EVM_UOL_PRECOMPILE.to_vec(),
+                },
+                topics: vec![topic.to_vec()],
+                data: offer_id.to_vec(),
+            })
+            .map_err(|e| e.to_string())?;
             Ok((OutcomeStatus::Success, U256Word::from_u64(1).0.to_vec()))
         }
     }
@@ -1613,9 +1717,13 @@ fn invoke_universal_precompile(
     };
     match host.universal_call(ucall) {
         Ok(ures) => {
-            let log =
-                encode_evm_universal_call_log(decoded.target_ee, &decoded.target, ures.success);
-            host.emit_log(log).map_err(|e| e.to_string())?;
+            // A static frame may not log. Emitting here failed the whole call,
+            // so a `view` function could never use `staticCall`.
+            if !force_static {
+                let log =
+                    encode_evm_universal_call_log(decoded.target_ee, &decoded.target, ures.success);
+                host.emit_log(log).map_err(|e| e.to_string())?;
+            }
             let ret = encode_precompile_return(ures.success, &ures.output);
             Ok((OutcomeStatus::Success, ret))
         }
@@ -1626,7 +1734,7 @@ fn invoke_universal_precompile(
 }
 
 /// Hard ceiling on interpreter memory (16 MiB), independent of gas.
-pub const MAX_EVM_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EVM_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 
 /// EVM memory-expansion cost for growing the highest touched word from `old_bytes` to `new_bytes`.
 fn memory_expansion_gas(old_bytes: usize, new_bytes: usize) -> u64 {
@@ -1690,31 +1798,22 @@ fn mem_write(
     Ok(())
 }
 
+/// Lengths of the [`EvmStackHost`] journals when a frame or checkpoint opened.
+#[derive(Clone, Copy)]
+struct EvmHostMark {
+    writes: usize,
+    logs: usize,
+}
+
 struct EvmFrameOverlay {
     gas_limit: u64,
     gas_used: u64,
     is_static: bool,
-    staged_writes: BTreeMap<(String, Vec<u8>), Option<Vec<u8>>>,
-    staged_logs: Vec<EeLog>,
-    staged_transfers: Vec<(EeIdentity, EeIdentity, u128)>,
-    balance_deltas: BTreeMap<(u8, Vec<u8>), i128>,
+    mark: EvmHostMark,
     root_cp_id: Option<u64>,
 }
 
 impl EvmFrameOverlay {
-    fn new(gas_limit: u64, is_static: bool, root_cp_id: Option<u64>) -> Self {
-        Self {
-            gas_limit,
-            gas_used: 0,
-            is_static,
-            staged_writes: BTreeMap::new(),
-            staged_logs: Vec::new(),
-            staged_transfers: Vec::new(),
-            balance_deltas: BTreeMap::new(),
-            root_cp_id,
-        }
-    }
-
     const fn remaining(&self) -> u64 {
         self.gas_limit.saturating_sub(self.gas_used)
     }
@@ -1723,18 +1822,31 @@ impl EvmFrameOverlay {
 struct EvmHostCheckpoint {
     id: u64,
     overlay_idx: usize,
-    staged_writes: BTreeMap<(String, Vec<u8>), Option<Vec<u8>>>,
-    staged_logs_len: usize,
-    staged_transfers_len: usize,
-    balance_deltas: BTreeMap<(u8, Vec<u8>), i128>,
+    mark: EvmHostMark,
     root_cp_id: Option<u64>,
 }
 
+type EvmWriteKey = (String, Vec<u8>);
+
 /// Heap-backed stack of EVM frame overlays providing bounded nested gas
 /// accounting, static-context propagation, and atomic rollback on revert or OOG.
+///
+/// Staged state is one map per kind with an undo journal, and the gas of a
+/// frame reaches its parent when the frame closes. An opcode, a read and a
+/// `CALL` therefore cost the same at depth 1 and at depth 1000: the price in
+/// BGU does not grow with depth, so the work must not either.
+///
+/// BUD is not staged. A transfer goes to the root host when it is made, under
+/// the root checkpoint its frame opened. Staged to the end, a transfer the root
+/// refuses failed the whole transaction: a recipient could undo its caller by
+/// trying to pay out of its own balance. A cross-environment call also ran
+/// against balances the EVM had already spent.
 struct EvmStackHost<'a> {
     root: &'a mut dyn HostApi,
     overlays: Vec<EvmFrameOverlay>,
+    staged_writes: BTreeMap<EvmWriteKey, Option<Vec<u8>>>,
+    write_journal: Vec<(EvmWriteKey, Option<Option<Vec<u8>>>)>,
+    staged_logs: Vec<EeLog>,
     next_checkpoint_id: u64,
     checkpoints: Vec<EvmHostCheckpoint>,
 }
@@ -1744,148 +1856,154 @@ impl<'a> EvmStackHost<'a> {
         Self {
             root,
             overlays: Vec::new(),
+            staged_writes: BTreeMap::new(),
+            write_journal: Vec::new(),
+            staged_logs: Vec::new(),
             next_checkpoint_id: 1,
             checkpoints: Vec::new(),
         }
     }
 
+    const fn mark(&self) -> EvmHostMark {
+        EvmHostMark {
+            writes: self.write_journal.len(),
+            logs: self.staged_logs.len(),
+        }
+    }
+
+    /// Undoes, newest first, everything staged after `mark`.
+    fn undo_to(&mut self, mark: EvmHostMark) {
+        while self.write_journal.len() > mark.writes {
+            let Some((key, before)) = self.write_journal.pop() else {
+                break;
+            };
+            match before {
+                Some(staged) => {
+                    self.staged_writes.insert(key, staged);
+                }
+                None => {
+                    self.staged_writes.remove(&key);
+                }
+            }
+        }
+        self.staged_logs.truncate(mark.logs);
+    }
+
+    /// Opens a frame. The caller keeps `gas_limit` within [`Self::remaining`],
+    /// which is what lets [`HostApi::charge`] look at the top frame alone.
     fn push_overlay(&mut self, gas_limit: u64, is_static: bool) {
-        let inherited_static = is_static || self.overlays.iter().any(|o| o.is_static);
+        let gas_limit = if self.overlays.is_empty() {
+            gas_limit
+        } else {
+            gas_limit.min(self.remaining())
+        };
+        let is_static = is_static || self.active_is_static();
         let root_cp_id = self.root.checkpoint_begin().ok();
-        self.overlays.push(EvmFrameOverlay::new(
+        self.overlays.push(EvmFrameOverlay {
             gas_limit,
-            inherited_static,
+            gas_used: 0,
+            is_static,
+            mark: self.mark(),
             root_cp_id,
-        ));
+        });
     }
 
     fn remaining(&self) -> u64 {
         self.overlays.last().map_or(0, EvmFrameOverlay::remaining)
     }
 
-    fn discard_top_overlay(&mut self) {
-        if let Some(top) = self.overlays.pop() {
-            let depth = self.overlays.len();
-            self.checkpoints.retain(|cp| cp.overlay_idx < depth);
-            if let Some(cp_id) = top.root_cp_id {
-                let _ = self.root.checkpoint_rollback(cp_id);
+    /// Closes the top frame and charges what it used to the frame below.
+    ///
+    /// A checkpoint the frame left open is closed with it, innermost first: the
+    /// root host takes them back in that order only.
+    fn pop_overlay(&mut self, keep: bool) -> Option<EvmFrameOverlay> {
+        let top = self.overlays.pop()?;
+        let depth = self.overlays.len();
+        while self
+            .checkpoints
+            .last()
+            .is_some_and(|cp| cp.overlay_idx >= depth)
+        {
+            if let Some(cp_id) = self.checkpoints.pop().and_then(|cp| cp.root_cp_id) {
+                let _ = if keep {
+                    self.root.checkpoint_commit(cp_id)
+                } else {
+                    self.root.checkpoint_rollback(cp_id)
+                };
             }
+        }
+        if let Some(parent) = self.overlays.last_mut() {
+            parent.gas_used = parent
+                .gas_used
+                .saturating_add(top.gas_used)
+                .min(parent.gas_limit);
+        }
+        Some(top)
+    }
+
+    fn undo_overlay(&mut self, top: &EvmFrameOverlay) {
+        self.undo_to(top.mark);
+        if let Some(cp_id) = top.root_cp_id {
+            let _ = self.root.checkpoint_rollback(cp_id);
         }
     }
 
+    fn discard_top_overlay(&mut self) {
+        if let Some(top) = self.pop_overlay(false) {
+            self.undo_overlay(&top);
+        }
+    }
+
+    /// Closes the top frame and keeps what it staged; the outermost frame hands
+    /// it to the root host. A frame that cannot be kept is closed and undone,
+    /// so the caller must not discard it a second time.
     fn commit_top_overlay(&mut self) -> Result<(), HostError> {
-        let Some(top) = self.overlays.pop() else {
+        let Some(top) = self.pop_overlay(true) else {
             return Ok(());
         };
-        let depth = self.overlays.len();
-        self.checkpoints.retain(|cp| cp.overlay_idx < depth);
+        let kept = if self.overlays.is_empty() {
+            self.flush_to_root()
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
+            top.root_cp_id
+                .map_or(Ok(()), |cp_id| self.root.checkpoint_commit(cp_id))
+        });
+        if kept.is_err() {
+            self.undo_overlay(&top);
+        }
+        kept
+    }
 
-        let mut parsed_writes = Vec::with_capacity(top.staged_writes.len());
-        for ((ns_str, key), val) in top.staged_writes {
-            match Namespace::new(&ns_str) {
-                Ok(ns) => parsed_writes.push((ns_str, ns, key, val)),
-                Err(e) => {
-                    if let Some(cp_id) = top.root_cp_id {
-                        let _ = self.root.checkpoint_rollback(cp_id);
-                    }
-                    return Err(HostError::Invalid(format!("bad staged namespace: {e}")));
-                }
-            }
+    fn flush_to_root(&mut self) -> Result<(), HostError> {
+        for ((ns_str, key), val) in std::mem::take(&mut self.staged_writes) {
+            let ns = Namespace::new(&ns_str)
+                .map_err(|e| HostError::Invalid(format!("bad staged namespace: {e}")))?;
+            self.root.write(&ns, &key, val.as_deref())?;
         }
-
-        if let Some(parent) = self.overlays.last_mut() {
-            for (k, d) in &top.balance_deltas {
-                let cur = parent.balance_deltas.get(k).copied().unwrap_or(0);
-                if cur.checked_add(*d).is_none() {
-                    if let Some(cp_id) = top.root_cp_id {
-                        let _ = self.root.checkpoint_rollback(cp_id);
-                    }
-                    return Err(HostError::Invalid(String::from("balance delta overflow")));
-                }
-            }
-            if let Some(cp_id) = top.root_cp_id {
-                if let Err(e) = self.root.checkpoint_commit(cp_id) {
-                    let _ = self.root.checkpoint_rollback(cp_id);
-                    return Err(e);
-                }
-            }
-            for (k, d) in top.balance_deltas {
-                let entry = parent.balance_deltas.entry(k).or_insert(0);
-                *entry += d;
-            }
-            parent.staged_transfers.extend(top.staged_transfers);
-            for (ns_str, _, key, val) in parsed_writes {
-                parent.staged_writes.insert((ns_str, key), val);
-            }
-            parent.staged_logs.extend(top.staged_logs);
-            return Ok(());
-        }
-        for (from, to, attos) in top.staged_transfers {
-            if let Err(e) = self.root.bud_transfer(&from, &to, attos) {
-                if let Some(cp_id) = top.root_cp_id {
-                    let _ = self.root.checkpoint_rollback(cp_id);
-                }
-                return Err(e);
-            }
-        }
-        for (_, ns, key, val) in parsed_writes {
-            if let Err(e) = self.root.write(&ns, &key, val.as_deref()) {
-                if let Some(cp_id) = top.root_cp_id {
-                    let _ = self.root.checkpoint_rollback(cp_id);
-                }
-                return Err(e);
-            }
-        }
-        for log in top.staged_logs {
-            if let Err(e) = self.root.emit_log(log) {
-                if let Some(cp_id) = top.root_cp_id {
-                    let _ = self.root.checkpoint_rollback(cp_id);
-                }
-                return Err(e);
-            }
-        }
-        if let Some(cp_id) = top.root_cp_id {
-            if let Err(e) = self.root.checkpoint_commit(cp_id) {
-                let _ = self.root.checkpoint_rollback(cp_id);
-                return Err(e);
-            }
+        for log in std::mem::take(&mut self.staged_logs) {
+            self.root.emit_log(log)?;
         }
         Ok(())
     }
 
     fn active_is_static(&self) -> bool {
-        self.overlays.iter().any(|o| o.is_static)
+        self.overlays.last().is_some_and(|o| o.is_static)
     }
 }
 
 impl HostRead for EvmStackHost<'_> {
     fn read(&self, ns: &Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, HostError> {
         let lookup = (ns.as_str().to_string(), key.to_vec());
-        for overlay in self.overlays.iter().rev() {
-            if let Some(staged) = overlay.staged_writes.get(&lookup) {
-                return Ok(staged.clone());
-            }
+        if let Some(staged) = self.staged_writes.get(&lookup) {
+            return Ok(staged.clone());
         }
         self.root.read(ns, key)
     }
 
     fn bud_balance(&self, who: &EeIdentity) -> Result<BudAmount, HostError> {
-        let base = self.root.bud_balance(who)?.0;
-        let key = (who.ee.0, who.id.clone());
-        let mut delta: i128 = 0;
-        for overlay in &self.overlays {
-            if let Some(&d) = overlay.balance_deltas.get(&key) {
-                delta = delta
-                    .checked_add(d)
-                    .ok_or_else(|| HostError::Invalid(String::from("balance delta overflow")))?;
-            }
-        }
-        let adjusted = if delta >= 0 {
-            base.saturating_add(delta.unsigned_abs())
-        } else {
-            base.saturating_sub(delta.unsigned_abs())
-        };
-        Ok(BudAmount(adjusted))
+        self.root.bud_balance(who)
     }
 }
 
@@ -1907,15 +2025,15 @@ impl HostApi for EvmStackHost<'_> {
                 ns.as_str()
             )));
         }
-        if let Some(top) = self.overlays.last_mut() {
-            top.staged_writes.insert(
-                (ns.as_str().to_string(), key.to_vec()),
-                value.map(<[u8]>::to_vec),
-            );
-            Ok(())
-        } else {
-            self.root.write(ns, key, value)
+        if self.overlays.is_empty() {
+            return self.root.write(ns, key, value);
         }
+        let slot = (ns.as_str().to_string(), key.to_vec());
+        let before = self
+            .staged_writes
+            .insert(slot.clone(), value.map(<[u8]>::to_vec));
+        self.write_journal.push((slot, before));
+        Ok(())
     }
 
     fn universal_call(&mut self, mut call: UniversalCall) -> Result<UniversalResult, HostError> {
@@ -1928,7 +2046,17 @@ impl HostApi for EvmStackHost<'_> {
             }
         }
         call.gas_limit = call.gas_limit.min(self.remaining());
-        self.root.universal_call(call)
+        let result = self.root.universal_call(call)?;
+        // The host charged the callee's gas to the transaction. The frame that
+        // made the call used it too: without this a sub-call capped at a small
+        // budget could spend its caller's whole budget in another environment.
+        if let Some(top) = self.overlays.last_mut() {
+            top.gas_used = top
+                .gas_used
+                .saturating_add(result.gas_used)
+                .min(top.gas_limit);
+        }
+        Ok(result)
     }
 
     fn emit_log(&mut self, log: EeLog) -> Result<(), HostError> {
@@ -1937,38 +2065,27 @@ impl HostApi for EvmStackHost<'_> {
                 "LOG forbidden in static EVM sub-call",
             )));
         }
-        if let Some(top) = self.overlays.last_mut() {
-            top.staged_logs.push(log);
-            Ok(())
-        } else {
-            self.root.emit_log(log)
+        if self.overlays.is_empty() {
+            return self.root.emit_log(log);
         }
+        self.staged_logs.push(log);
+        Ok(())
     }
 
     fn charge(&mut self, bgu: u64) -> Result<(), OutOfGas> {
-        if self.overlays.is_empty() {
+        let Some(top) = self.overlays.last_mut() else {
             return self.root.charge(bgu);
-        }
-        for overlay in self.overlays.iter().rev() {
-            let next = overlay.gas_used.checked_add(bgu).ok_or(OutOfGas)?;
-            if next > overlay.gas_limit {
-                let avail = self.overlays.last().map_or(0, EvmFrameOverlay::remaining);
-                if avail > 0 {
-                    let _ = self.root.charge(avail);
-                    for ov in &mut self.overlays {
-                        ov.gas_used = ov.gas_used.saturating_add(avail).min(ov.gas_limit);
-                    }
-                }
-                if let Some(top) = self.overlays.last_mut() {
-                    top.gas_used = top.gas_limit;
-                }
-                return Err(OutOfGas);
+        };
+        let avail = top.remaining();
+        if bgu > avail {
+            if avail > 0 {
+                let _ = self.root.charge(avail);
             }
+            top.gas_used = top.gas_limit;
+            return Err(OutOfGas);
         }
         self.root.charge(bgu)?;
-        for overlay in &mut self.overlays {
-            overlay.gas_used = overlay.gas_used.saturating_add(bgu);
-        }
+        top.gas_used = top.gas_used.saturating_add(bgu);
         Ok(())
     }
 
@@ -1986,42 +2103,20 @@ impl HostApi for EvmStackHost<'_> {
                 "value transfer forbidden in static EVM sub-call",
             )));
         }
-        let delta = i128::try_from(attos)
-            .map_err(|_| HostError::Invalid(String::from("transfer amount exceeds i128")))?;
-        let cur_from = self.bud_balance(from)?.0;
-        if cur_from < attos {
+        // Without its root checkpoint a frame could not take the transfer back.
+        if self.overlays.iter().any(|o| o.root_cp_id.is_none()) {
+            return Err(HostError::Denied(String::from(
+                "value transfer needs a checkpoint in every open frame",
+            )));
+        }
+        if self.root.bud_balance(from)?.0 < attos {
             return Err(HostError::Denied(String::from("insufficient EVM balance")));
         }
-        if let Some(top) = self.overlays.last_mut() {
-            if from != to {
-                let from_key = (from.ee.0, from.id.clone());
-                let next_from = top
-                    .balance_deltas
-                    .get(&from_key)
-                    .copied()
-                    .unwrap_or(0)
-                    .checked_sub(delta)
-                    .ok_or_else(|| HostError::Invalid(String::from("balance delta underflow")))?;
-                let to_key = (to.ee.0, to.id.clone());
-                let next_to = top
-                    .balance_deltas
-                    .get(&to_key)
-                    .copied()
-                    .unwrap_or(0)
-                    .checked_add(delta)
-                    .ok_or_else(|| HostError::Invalid(String::from("balance delta overflow")))?;
-                top.balance_deltas.insert(from_key, next_from);
-                top.balance_deltas.insert(to_key, next_to);
-            }
-            top.staged_transfers.push((from.clone(), to.clone(), attos));
-            Ok(())
-        } else {
-            self.root.bud_transfer(from, to, attos)
-        }
+        self.root.bud_transfer(from, to, attos)
     }
 
     fn checkpoint_begin(&mut self) -> Result<u64, HostError> {
-        let Some(top) = self.overlays.last() else {
+        let Some(overlay_idx) = self.overlays.len().checked_sub(1) else {
             return self.root.checkpoint_begin();
         };
         let id = self.next_checkpoint_id;
@@ -2033,11 +2128,8 @@ impl HostApi for EvmStackHost<'_> {
         self.next_checkpoint_id = next_id;
         self.checkpoints.push(EvmHostCheckpoint {
             id,
-            overlay_idx: self.overlays.len() - 1,
-            staged_writes: top.staged_writes.clone(),
-            staged_logs_len: top.staged_logs.len(),
-            staged_transfers_len: top.staged_transfers.len(),
-            balance_deltas: top.balance_deltas.clone(),
+            overlay_idx,
+            mark: self.mark(),
             root_cp_id,
         });
         Ok(id)
@@ -2081,12 +2173,7 @@ impl HostApi for EvmStackHost<'_> {
         let Some(cp) = self.checkpoints.pop() else {
             return Err(HostError::Invalid(String::from("missing checkpoint")));
         };
-        if let Some(ov) = self.overlays.last_mut() {
-            ov.staged_writes = cp.staged_writes;
-            ov.staged_logs.truncate(cp.staged_logs_len);
-            ov.staged_transfers.truncate(cp.staged_transfers_len);
-            ov.balance_deltas = cp.balance_deltas;
-        }
+        self.undo_to(cp.mark);
         if let Some(rcp) = cp.root_cp_id {
             self.root.checkpoint_rollback(rcp)?;
         }
@@ -2106,7 +2193,31 @@ struct EvmExecFrame {
     mem: Vec<u8>,
     returndata: Vec<u8>,
     pc: usize,
+    /// Whether each code offset is a `JUMPDEST` opcode, not push data.
+    jumpdests: Vec<bool>,
     pending_ret: Option<(usize, usize)>,
+}
+
+/// Marks the `0x5b` bytes that are opcodes. One inside the immediate of a
+/// `PUSH` is data: jumping there runs instructions no disassembly of the
+/// contract shows, so a reviewed contract could hide code in a constant.
+fn valid_jumpdests(code: &[u8]) -> Vec<bool> {
+    let mut valid = vec![false; code.len()];
+    let mut pc = 0usize;
+    while let Some(&op) = code.get(pc) {
+        if op == 0x5b {
+            if let Some(slot) = valid.get_mut(pc) {
+                *slot = true;
+            }
+        }
+        let immediate = if (0x60..=0x7f).contains(&op) {
+            usize::from(op - 0x5f)
+        } else {
+            0
+        };
+        pc = pc.saturating_add(1).saturating_add(immediate);
+    }
+    valid
 }
 
 enum EvmFrameOutcome {
@@ -2135,6 +2246,7 @@ fn step_evm_frame(
         mem,
         returndata,
         pc,
+        jumpdests,
         pending_ret,
     } = frame;
     let self_addr = &*self_addr;
@@ -2148,6 +2260,9 @@ fn step_evm_frame(
     while let Some(&op) = code.get(*pc) {
         *pc += 1;
         host.charge(3).map_err(|_| String::from("out of gas"))?;
+        if stack.len() > MAX_EVM_STACK_WORDS {
+            return evm_revert(b"stack overflow");
+        }
         match op {
             0x00 => return Ok(EvmFrameOutcome::Done(OutcomeStatus::Success, Vec::new())),
             0x01 => {
@@ -2341,7 +2456,7 @@ fn step_evm_frame(
                 let Some(dest) = dest_w.to_usize_checked() else {
                     return evm_revert(b"bad jump dest");
                 };
-                if code.get(dest).copied() != Some(0x5b) {
+                if !jumpdests.get(dest).copied().unwrap_or(false) {
                     return evm_revert(b"invalid JUMPDEST");
                 }
                 (*pc) = dest + 1;
@@ -2354,7 +2469,7 @@ fn step_evm_frame(
                     let Some(dest) = dest_w.to_usize_checked() else {
                         return evm_revert(b"bad jumpi dest");
                     };
-                    if code.get(dest).copied() != Some(0x5b) {
+                    if !jumpdests.get(dest).copied().unwrap_or(false) {
                         return evm_revert(b"invalid JUMPDEST");
                     }
                     (*pc) = dest + 1;
@@ -2485,6 +2600,10 @@ fn step_evm_frame(
                         return Err(());
                     }
                     if val_u128 > 0 {
+                        // As in a deploy: a token has no way to pay value out.
+                        if decode_std_evm_token_code(&init).is_some() {
+                            return Err(());
+                        }
                         let from_id = EeIdentity {
                             ee: EeId::EVM,
                             id: self_addr.to_vec(),
@@ -2499,17 +2618,17 @@ fn step_evm_frame(
                     deploy_runtime_code(host, &child20, &init).map_err(|_| ())?;
                     Ok(child20)
                 })();
-                match created {
-                    Ok(child20) if host.commit_top_overlay().is_ok() => {
-                        returndata.clear();
-                        stack.push(U256Word::from_addr20(&child20));
-                    }
-                    _ => {
-                        host.discard_top_overlay();
-                        returndata.clear();
-                        stack.push(U256Word::ZERO);
-                    }
-                }
+                returndata.clear();
+                let created = if let Ok(child20) = created {
+                    // A failed commit has already closed the frame.
+                    host.commit_top_overlay().is_ok().then_some(child20)
+                } else {
+                    host.discard_top_overlay();
+                    None
+                };
+                stack.push(
+                    created.map_or(U256Word::ZERO, |child20| U256Word::from_addr20(&child20)),
+                );
             }
             0xf1 | 0xf2 | 0xf4 | 0xfa => {
                 let call_is_static = is_static || op == 0xfa;
@@ -2569,6 +2688,11 @@ fn step_evm_frame(
                         b"value in STATICCALL".to_vec(),
                     ));
                 }
+                host.charge(
+                    GAS_CALL_ACCOUNT_ACCESS
+                        .saturating_add(3u64.saturating_mul((in_len as u64).div_ceil(32))),
+                )
+                .map_err(|_| String::from("out of gas in CALL"))?;
                 grow_mem(mem, host, in_off, in_len)?;
                 grow_mem(mem, host, ret_off, ret_len)?;
                 let sub_in = mem.get(in_off..in_off + in_len).unwrap_or(&[]).to_vec();
@@ -2645,7 +2769,7 @@ fn step_evm_frame(
                 ) {
                     Ok(PreparedTarget::Bytecode(child)) => {
                         *pending_ret = Some((ret_off, ret_len));
-                        return Ok(EvmFrameOutcome::CallChild(Box::new(child)));
+                        return Ok(EvmFrameOutcome::CallChild(child));
                     }
                     Ok(PreparedTarget::Finished(OutcomeStatus::Success, sub_out)) => {
                         if host.commit_top_overlay().is_ok() {
@@ -2786,7 +2910,7 @@ struct EvmTargetDispatch<'a> {
 
 enum PreparedTarget {
     Finished(OutcomeStatus, Vec<u8>),
-    Bytecode(EvmExecFrame),
+    Bytecode(Box<EvmExecFrame>),
 }
 
 fn prepare_evm_target(
@@ -2812,6 +2936,16 @@ fn prepare_evm_target(
     }
     let storage_addr = exec_addr.unwrap_or(code_addr);
     let is_delegated = exec_addr.is_some();
+    // Neither precompile can pay value back out, so value sent to one is lost.
+    // `CALL` refuses it before it gets here; a transaction or a call from
+    // another environment arrives here directly.
+    if value_wei > 0 && (code_addr == &EVM_UNIVERSAL_PRECOMPILE || code_addr == &EVM_UOL_PRECOMPILE)
+    {
+        return Ok(PreparedTarget::Finished(
+            OutcomeStatus::Revert,
+            b"universal precompile rejects msg.value".to_vec(),
+        ));
+    }
     if code_addr == &EVM_UNIVERSAL_PRECOMPILE {
         if is_delegated {
             return Ok(PreparedTarget::Finished(
@@ -2832,11 +2966,27 @@ fn prepare_evm_target(
         let (st, out) = invoke_uol_precompile(ctx.height, caller20, input, is_static, host)?;
         return Ok(PreparedTarget::Finished(st, out));
     }
+    if is_ethereum_precompile(code_addr) {
+        return Ok(PreparedTarget::Finished(
+            OutcomeStatus::Revert,
+            b"Ethereum precompile not available".to_vec(),
+        ));
+    }
     let code = load_contract_code(host, code_addr)?;
     if code.is_empty() {
         return Ok(PreparedTarget::Finished(OutcomeStatus::Success, Vec::new()));
     }
-    match verify_canonical_pointer_bytecode(&code, EeId::EVM, code_addr) {
+    let pointer = verify_canonical_pointer_bytecode(&code, EeId::EVM, code_addr);
+    let token = decode_std_evm_token_code(&code);
+    // Neither runtime has a way to pay BUD out, as a Solidity token without a
+    // payable function has not: value sent to one would be lost.
+    if value_wei > 0 && !is_delegated && (token.is_some() || matches!(pointer, Ok(Some(_)))) {
+        return Ok(PreparedTarget::Finished(
+            OutcomeStatus::Revert,
+            b"token contract rejects msg.value".to_vec(),
+        ));
+    }
+    match pointer {
         Err(reason) => {
             return Ok(PreparedTarget::Finished(
                 OutcomeStatus::Revert,
@@ -2864,7 +3014,7 @@ fn prepare_evm_target(
         }
         Ok(None) => {}
     }
-    if let Some(spec) = decode_std_evm_token_code(&code) {
+    if let Some(spec) = token {
         if exec_addr.is_some() {
             return Ok(PreparedTarget::Finished(
                 OutcomeStatus::Revert,
@@ -2875,7 +3025,8 @@ fn prepare_evm_target(
             execute_std_evm_token(&spec, storage_addr, caller20, input, is_static, host)?;
         return Ok(PreparedTarget::Finished(st, out));
     }
-    Ok(PreparedTarget::Bytecode(EvmExecFrame {
+    let jumpdests = valid_jumpdests(&code);
+    Ok(PreparedTarget::Bytecode(Box::new(EvmExecFrame {
         self_addr: *storage_addr,
         caller20: *caller20,
         value_wei,
@@ -2887,8 +3038,9 @@ fn prepare_evm_target(
         mem: Vec::new(),
         returndata: Vec::new(),
         pc: 0,
+        jumpdests,
         pending_ret: None,
-    }))
+    })))
 }
 
 fn dispatch_evm_target(
@@ -2906,7 +3058,7 @@ fn dispatch_evm_target(
             host.discard_top_overlay();
             return Ok((status, out));
         }
-        Ok(PreparedTarget::Bytecode(frame)) => frame,
+        Ok(PreparedTarget::Bytecode(frame)) => *frame,
         Err(e) => {
             host.discard_top_overlay();
             return Err(e);
@@ -3076,6 +3228,13 @@ impl ExecutionEnvironment for EvmEe {
                     return Ok(EeOutcome {
                         status: OutcomeStatus::Revert,
                         output: b"target collides with registered alias".to_vec(),
+                        gas_used: 21_000,
+                    });
+                }
+                if call.value.0 > 0 && decode_std_evm_token_code(unwrapped_input).is_some() {
+                    return Ok(EeOutcome {
+                        status: OutcomeStatus::Revert,
+                        output: b"token contract rejects msg.value".to_vec(),
                         gas_used: 21_000,
                     });
                 }
@@ -3628,6 +3787,40 @@ mod tests {
         assert_eq!(st_h, OutcomeStatus::Success);
         assert_eq!(&holder_out[64..84], &taker);
 
+        // The taker sends the asset back and the same offer is made again:
+        // only its maker takes it down, and then nobody can accept it.
+        let mut back = Vec::from(uol_selector("transfer(bytes32,bytes32,bytes,uint128)"));
+        back.extend_from_slice(&class_id);
+        back.extend_from_slice(&asset_id);
+        let mut word = [0u8; 32];
+        word[31] = 128;
+        back.extend_from_slice(&word);
+        back.extend_from_slice(&[0u8; 32]);
+        word[31] = 20;
+        back.extend_from_slice(&word);
+        let mut to = [0u8; 32];
+        to[..20].copy_from_slice(&maker);
+        back.extend_from_slice(&to);
+        let mut run = |who: &[u8; 20], input: &[u8], is_static: bool| {
+            invoke_uol_precompile(10, who, input, is_static, &mut host).unwrap()
+        };
+        assert_eq!(run(&taker, &back, false).0, OutcomeStatus::Success);
+        assert_eq!(
+            run(&maker, &offer_calldata, false),
+            (OutcomeStatus::Success, offer_out.clone())
+        );
+        let mut cancel_cd = Vec::from(uol_selector("cancel(bytes32)"));
+        cancel_cd.extend_from_slice(&offer_out);
+        assert_eq!(
+            run(&taker, &cancel_cd, false).1,
+            b"UOL caller did not make the offer"
+        );
+        assert_eq!(run(&maker, &cancel_cd, true).0, OutcomeStatus::Revert);
+        assert_eq!(run(&maker, &cancel_cd, false).0, OutcomeStatus::Success);
+        assert_eq!(run(&taker, &accept_cd, false).1, b"UOL unknown offerId");
+        assert_eq!(run(&maker, &cancel_cd, false).1, b"UOL unknown offerId");
+        assert_eq!(run(&maker, &back, false).0, OutcomeStatus::Success);
+
         // Expired offers revert and unknown asset transfers revert cleanly.
         let (st_exp, _) =
             invoke_uol_precompile(1_000, &maker, &offer_calldata, false, &mut host).unwrap();
@@ -3873,5 +4066,495 @@ mod tests {
             "an ordinary CALL is not refused by the delegated-call guard"
         );
         assert_eq!(status, OutcomeStatus::Success, "totalSupply answers");
+    }
+
+    fn call(host: &mut MemoryHost, target: [u8; 20], input: Vec<u8>) -> EeOutcome {
+        EvmEe::new()
+            .execute(
+                &test_ctx(),
+                &EeCall {
+                    kind: EeCallKind::Call,
+                    caller: EeIdentity {
+                        ee: EeId::EVM,
+                        id: vec![0x01; 20],
+                    },
+                    target: EeIdentity {
+                        ee: EeId::EVM,
+                        id: target.to_vec(),
+                    },
+                    value: BudAmount(0),
+                    input,
+                    gas_limit: 5_000_000,
+                    depth: 0,
+                    tx_hash: [0u8; 32],
+                },
+                host,
+            )
+            .unwrap()
+    }
+
+    /// `0x5b` inside a `PUSH` immediate is data, not a jump target.
+    #[test]
+    fn a_jump_into_push_data_reverts() {
+        let mut host = MemoryHost::new(50_000_000);
+        // PUSH1 4, JUMP, PUSH1 0x5b, STOP: offset 4 is the immediate.
+        deploy(
+            &mut host,
+            [0xE1; 20],
+            vec![0x60, 0x04, 0x56, 0x60, 0x5b, 0x00],
+        );
+        let out = call(&mut host, [0xE1; 20], Vec::new());
+        assert_eq!(out.status, OutcomeStatus::Revert);
+        assert_eq!(out.output, b"invalid JUMPDEST");
+        // The same jump to a real JUMPDEST runs.
+        deploy(&mut host, [0xE2; 20], vec![0x60, 0x03, 0x56, 0x5b, 0x00]);
+        let out = call(&mut host, [0xE2; 20], Vec::new());
+        assert_eq!(out.status, OutcomeStatus::Success);
+    }
+
+    #[test]
+    fn a_stack_past_1024_words_reverts() {
+        let mut host = MemoryHost::new(50_000_000);
+        deploy(&mut host, [0xE3; 20], vec![0x5f; 1_024]);
+        deploy(
+            &mut host,
+            [0xE4; 20],
+            [vec![0x5f; 1_025], vec![0x00]].concat(),
+        );
+        let full = call(&mut host, [0xE3; 20], Vec::new());
+        assert_eq!(full.status, OutcomeStatus::Success);
+        let over = call(&mut host, [0xE4; 20], Vec::new());
+        assert_eq!(over.status, OutcomeStatus::Revert);
+        assert_eq!(over.output, b"stack overflow");
+    }
+
+    /// Gas a callee in another environment burned counts against the frame that
+    /// called it, and reaches the parent when the frame closes.
+    #[test]
+    fn a_universal_call_spends_the_budget_of_the_frame_that_made_it() {
+        let mut root = MemoryHost::new(1_000_000).with_universal_handler(Box::new(|_| {
+            Ok(UniversalResult {
+                success: true,
+                output: Vec::new(),
+                gas_used: 7_000,
+            })
+        }));
+        let mut host = EvmStackHost::new(&mut root);
+        host.push_overlay(100_000, false);
+        host.push_overlay(10_000, false);
+        let ucall = || UniversalCall {
+            from: EeIdentity {
+                ee: EeId::EVM,
+                id: vec![0xAA; 20],
+            },
+            to_ee: EeId::WASM,
+            target: EeIdentity {
+                ee: EeId::WASM,
+                id: b"callee".to_vec(),
+            },
+            value: BudAmount(0),
+            input: Vec::new(),
+            gas_limit: u64::MAX,
+            is_static: false,
+        };
+        host.universal_call(ucall()).unwrap();
+        assert_eq!(host.remaining(), 3_000);
+        host.universal_call(ucall()).unwrap();
+        assert_eq!(host.remaining(), 0);
+        assert!(host.charge(1).is_err());
+        host.discard_top_overlay();
+        assert_eq!(host.remaining(), 90_000);
+        assert_eq!(root.universal_calls[1].gas_limit, 3_000);
+    }
+
+    /// Staged writes, balances and logs of a discarded frame or checkpoint are
+    /// undone, those of a committed one stay with its parent.
+    #[test]
+    fn staged_state_follows_the_frame_that_staged_it() {
+        let who = |b: u8| EeIdentity {
+            ee: EeId::EVM,
+            id: vec![b; 20],
+        };
+        let ns = Namespace::new(NS_EVM_STORAGE).unwrap();
+        let mut root = MemoryHost::new(1_000_000);
+        root.balances.insert(who(1), 100);
+        let mut host = EvmStackHost::new(&mut root);
+        host.push_overlay(500_000, false);
+        host.write(&ns, b"k", Some(b"a")).unwrap();
+        host.bud_transfer(&who(1), &who(2), 10).unwrap();
+
+        host.push_overlay(100_000, false);
+        host.write(&ns, b"k", Some(b"b")).unwrap();
+        host.bud_transfer(&who(2), &who(3), 10).unwrap();
+        host.discard_top_overlay();
+        assert_eq!(host.read(&ns, b"k").unwrap(), Some(b"a".to_vec()));
+        assert_eq!(host.bud_balance(&who(2)).unwrap().0, 10);
+        assert_eq!(host.bud_balance(&who(3)).unwrap().0, 0);
+
+        // A frame closed with a checkpoint still open leaves the root host in
+        // step: the frame below can still commit.
+        host.push_overlay(100_000, false);
+        host.checkpoint_begin().unwrap();
+        host.write(&ns, b"k", None).unwrap();
+        host.bud_transfer(&who(1), &who(3), 5).unwrap();
+        host.commit_top_overlay().unwrap();
+        assert_eq!(host.read(&ns, b"k").unwrap(), None);
+
+        let cp = host.checkpoint_begin().unwrap();
+        host.write(&ns, b"k", Some(b"c")).unwrap();
+        host.bud_transfer(&who(1), &who(2), 85).unwrap();
+        assert!(host.bud_transfer(&who(1), &who(2), 1).is_err());
+        host.checkpoint_rollback(cp).unwrap();
+        host.commit_top_overlay().unwrap();
+
+        assert_eq!(root.read(&ns, b"k").unwrap(), None);
+        assert_eq!(
+            [1, 2, 3].map(|b| root.bud_balance(&who(b)).unwrap().0),
+            [85, 10, 5]
+        );
+    }
+
+    /// `staticCall` works from a static frame, where no log may be written.
+    #[test]
+    fn a_static_frame_can_make_a_static_universal_call() {
+        let mut host = MemoryHost::new(50_000_000).with_universal_handler(Box::new(|c| {
+            assert!(c.is_static);
+            Ok(UniversalResult {
+                success: true,
+                output: b"answer".to_vec(),
+                gas_used: 0,
+            })
+        }));
+        let payload = crate::execution::coordinator::universal_call::encode_precompile_static_call(
+            EeId::WASM,
+            b"callee",
+            b"q",
+            50_000,
+        );
+        let out = call(
+            &mut host,
+            EVM_UNIVERSAL_PRECOMPILE,
+            wrap_static_universal_input(&payload),
+        );
+        assert_eq!(out.status, OutcomeStatus::Success);
+        assert_eq!(out.output, encode_precompile_return(true, b"answer"));
+        assert!(host.logs.is_empty());
+    }
+
+    /// An escrow that already holds a token cannot be made to believe that
+    /// somebody else just deposited it.
+    #[test]
+    fn an_nft_pointer_moves_a_token_only_from_its_named_owner() {
+        let holder = [0x01u8; 20];
+        let owner = derive_foreign_cosmos_bech32(&holder);
+        let mut host = MemoryHost::new(50_000_000).with_universal_handler(Box::new(
+            move |c: UniversalCall| {
+                Ok(UniversalResult {
+                    success: true,
+                    output: if c.is_static {
+                        owner.clone().into_bytes()
+                    } else {
+                        b"moved".to_vec()
+                    },
+                    gas_used: 0,
+                })
+            },
+        ));
+        let ptr = PointerDescriptor {
+            asset_id: [0; 32],
+            home_ee: EeId::WASM.0,
+            home_ref: b"home".to_vec(),
+            standard: AssetStandard::NonFungible,
+            decimals: 0,
+            symbol: String::from("N"),
+            name: String::from("N"),
+        };
+        let word = |a: &[u8; 20]| U256Word::from_addr20(a).0;
+        let transfer = |from: &[u8; 20], tid: [u8; 32]| {
+            [
+                solidity_selector("transferFrom(address,address,uint256)").to_vec(),
+                word(from).to_vec(),
+                word(&holder).to_vec(),
+                tid.to_vec(),
+            ]
+            .concat()
+        };
+        let mut run = |input: Vec<u8>| {
+            execute_evm_pointer_to_wasm(&ptr, &holder, &input, false, 1_000_000, &mut host)
+        };
+        let one = U256Word::from_u64(1).0;
+        let (status, out) = run(transfer(&[0x02; 20], one)).unwrap();
+        assert_eq!(status, OutcomeStatus::Revert);
+        assert_eq!(out, b"nft transfer from incorrect owner");
+        let (status, out) = run(transfer(&holder, one)).unwrap();
+        assert_eq!((status, out), (OutcomeStatus::Success, b"moved".to_vec()));
+
+        let owner_of = [solidity_selector("ownerOf(uint256)").to_vec(), one.to_vec()].concat();
+        assert_eq!(
+            run(owner_of).unwrap(),
+            (OutcomeStatus::Success, word(&holder).to_vec())
+        );
+        // Ids past u128 all read as the same token before.
+        assert!(run(transfer(&holder, [0xFF; 32])).is_err());
+    }
+
+    fn install_pointer(host: &mut MemoryHost, home_ee: EeId) -> [u8; 20] {
+        use crate::execution::coordinator::assets::{
+            derive_pointer_address, encode_pointer_bytecode,
+        };
+        let asset_id = crate::execution::coordinator::state::derive_uel_asset_id(home_ee, b"home");
+        let code = encode_pointer_bytecode(&PointerDescriptor {
+            asset_id,
+            home_ee: home_ee.0,
+            home_ref: b"home".to_vec(),
+            standard: AssetStandard::Fungible,
+            decimals: 6,
+            symbol: String::from("P"),
+            name: String::from("P"),
+        })
+        .unwrap();
+        let addr: [u8; 20] = derive_pointer_address(&asset_id, EeId::EVM)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let hash: [u8; 32] = Keccak256::digest(&code).into();
+        host.write(&Namespace::new(NS_EVM_CODE).unwrap(), &hash, Some(&code))
+            .unwrap();
+        let rec = EvmAccountRecord {
+            nonce: 1,
+            code_hash: Some(hex::encode(hash)),
+            imported_from: None,
+        };
+        write_account_rec(host, &addr, &rec).unwrap();
+        addr
+    }
+
+    /// Solidity reads a balance with `STATICCALL`. A pointer answered that read
+    /// with a failure, because it logged the call to its home.
+    #[test]
+    fn a_contract_reads_a_pointer_balance_with_staticcall() {
+        for (n, home) in [EeId::WASM, EeId::SVM, EeId::MOVE, EeId::MOVE_SUI]
+            .into_iter()
+            .enumerate()
+        {
+            let mut host = MemoryHost::new(50_000_000).with_universal_handler(Box::new(|c| {
+                assert!(c.is_static);
+                Ok(UniversalResult {
+                    success: true,
+                    output: if c.to_ee == EeId::WASM {
+                        br#"{"balance":"7"}"#.to_vec()
+                    } else {
+                        7u128.to_le_bytes().to_vec()
+                    },
+                    gas_used: 0,
+                })
+            }));
+            let pointer = install_pointer(&mut host, home);
+            // Forward the calldata with STATICCALL, return the answer and the
+            // success flag.
+            let mut code = vec![0x36, 0x5f, 0x5f, 0x37, 0x60, 0x20, 0x5f, 0x36, 0x5f];
+            push20(&mut code, pointer);
+            code.extend_from_slice(&[0x62, 0x0f, 0x42, 0x40, 0xfa, 0x60, 0x20, 0x52]);
+            code.extend_from_slice(&[0x60, 0x40, 0x5f, 0xf3]);
+            let reader = [0x70 + u8::try_from(n).unwrap(); 20];
+            deploy(&mut host, reader, code);
+            let query = [
+                solidity_selector("balanceOf(address)").to_vec(),
+                U256Word::from_addr20(&[0x01; 20]).0.to_vec(),
+            ]
+            .concat();
+            let out = call(&mut host, reader, query.clone());
+            assert_eq!(out.status, OutcomeStatus::Success);
+            assert_eq!(
+                out.output,
+                [U256Word::from_u64(7).0, U256Word::from_u64(1).0].concat(),
+                "home {home:?}"
+            );
+            assert!(host.logs.is_empty());
+            // Outside a static frame the call is still logged.
+            assert_eq!(
+                call(&mut host, pointer, query).status,
+                OutcomeStatus::Success
+            );
+            assert_eq!(host.logs.len(), 1);
+        }
+    }
+
+    /// A token runtime has no way to pay BUD out, so it takes none in.
+    #[test]
+    fn a_token_and_a_pointer_refuse_value() {
+        let mut host = MemoryHost::new(50_000_000).with_universal_handler(Box::new(|_| {
+            Ok(UniversalResult {
+                success: true,
+                output: Vec::new(),
+                gas_used: 0,
+            })
+        }));
+        let pointer = install_pointer(&mut host, EeId::WASM);
+        let token_code = encode_std_evm_token_code(&StdEvmTokenSpec {
+            standard: AssetStandard::Fungible,
+            name: String::from("T"),
+            symbol: String::from("T"),
+            decimals: 6,
+            initial_holder: [0x01; 20],
+            initial_supply_or_token_id: 1_000,
+            base_uri: String::new(),
+        })
+        .unwrap();
+        let token = [0x66; 20];
+        deploy(&mut host, token, token_code.clone());
+        let payable = [0x67; 20];
+        deploy(&mut host, payable, vec![0x00]);
+        let transfer = [
+            solidity_selector("transfer(address,uint256)").to_vec(),
+            U256Word::from_addr20(&[0x02; 20]).0.to_vec(),
+            U256Word::from_u64(1).0.to_vec(),
+        ]
+        .concat();
+        let mut run = |kind: EeCallKind, target: [u8; 20], value: u128, input: &[u8]| {
+            EvmEe::new()
+                .execute(
+                    &test_ctx(),
+                    &EeCall {
+                        kind,
+                        caller: EeIdentity {
+                            ee: EeId::EVM,
+                            id: vec![0x01; 20],
+                        },
+                        target: EeIdentity {
+                            ee: EeId::EVM,
+                            id: target.to_vec(),
+                        },
+                        value: BudAmount(value),
+                        input: input.to_vec(),
+                        gas_limit: 5_000_000,
+                        depth: 0,
+                        tx_hash: [0u8; 32],
+                    },
+                    &mut host,
+                )
+                .unwrap()
+                .status
+        };
+        for target in [pointer, token] {
+            assert_eq!(
+                run(EeCallKind::Call, target, 5, &transfer),
+                OutcomeStatus::Revert
+            );
+            assert_eq!(
+                run(EeCallKind::Call, target, 0, &transfer),
+                OutcomeStatus::Success
+            );
+        }
+        assert_eq!(
+            run(EeCallKind::Call, payable, 5, &transfer),
+            OutcomeStatus::Success
+        );
+        assert_eq!(
+            run(EeCallKind::Deploy, [0x68; 20], 5, &token_code),
+            OutcomeStatus::Revert
+        );
+        assert_eq!(
+            run(EeCallKind::Deploy, [0x68; 20], 0, &token_code),
+            OutcomeStatus::Success
+        );
+    }
+
+    /// A deploy refused value for a token and `CREATE` did not: the BUD went to
+    /// a contract that can never pay it out.
+    #[test]
+    fn a_token_made_with_create_refuses_value() {
+        let creator = [0x71; 20];
+        let token_code = encode_std_evm_token_code(&StdEvmTokenSpec {
+            standard: AssetStandard::Fungible,
+            name: String::from("T"),
+            symbol: String::from("T"),
+            decimals: 6,
+            initial_holder: [0x01; 20],
+            initial_supply_or_token_id: 1_000,
+            base_uri: String::new(),
+        })
+        .unwrap();
+        // Creates a contract from the calldata and returns its address.
+        let create_with = |value: u8, init: &[u8]| {
+            let mut host = MemoryHost::new(50_000_000);
+            host.balances.insert(
+                EeIdentity {
+                    ee: EeId::EVM,
+                    id: creator.to_vec(),
+                },
+                777,
+            );
+            let mut code = vec![0x36, 0x5f, 0x5f, 0x37, 0x36, 0x5f];
+            push1(&mut code, value);
+            code.extend_from_slice(&[0xf0, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]);
+            deploy(&mut host, creator, code);
+            let out = call(&mut host, creator, init.to_vec());
+            assert_eq!(out.status, OutcomeStatus::Success);
+            !out.output.iter().all(|b| *b == 0)
+        };
+        assert!(!create_with(5, &token_code));
+        assert!(create_with(0, &token_code));
+        assert!(create_with(5, &[0x00]));
+    }
+
+    /// Ethereum's precompiles are not here, and a call to one used to succeed
+    /// with no data.
+    #[test]
+    fn a_call_to_an_absent_ethereum_precompile_fails() {
+        for (last, status) in [
+            (0x01, OutcomeStatus::Revert),
+            (0x02, OutcomeStatus::Revert),
+            (0x11, OutcomeStatus::Revert),
+            (0x12, OutcomeStatus::Success),
+        ] {
+            let mut host = MemoryHost::new(1_000_000);
+            let mut target = [0u8; 20];
+            target[19] = last;
+            let out = call(&mut host, target, vec![0xAB; 32]);
+            assert_eq!(out.status, status, "0x{last:02x}");
+            // A contract that asks sees the call fail.
+            let asker = [0x72; 20];
+            let mut code = vec![0x5f, 0x5f, 0x5f, 0x5f];
+            push20(&mut code, target);
+            code.extend_from_slice(&[0x61, 0xff, 0xff, 0xfa, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]);
+            deploy(&mut host, asker, code);
+            let seen = call(&mut host, asker, Vec::new());
+            assert_eq!(
+                seen.output,
+                U256Word::from_u64(u64::from(status == OutcomeStatus::Success))
+                    .0
+                    .to_vec()
+            );
+        }
+    }
+
+    /// The holder of a UOL row is as long as the sender writes it, and every
+    /// byte of it stays in the state.
+    #[test]
+    fn a_uol_transfer_pays_for_the_row_it_stores() {
+        let class_id = [0xC1; 32];
+        let holder = [0x01; 20];
+        let ns = Namespace::new(NS_UEL_ASSETS).unwrap();
+        let spent = |to_len: usize| {
+            let mut host = MemoryHost::new(50_000_000);
+            host.write(
+                &ns,
+                &uol_bal_key(&class_id, &holder),
+                Some(&5u128.to_le_bytes()),
+            )
+            .unwrap();
+            let mut input = uol_selector("transfer(bytes32,bytes32,bytes,uint128)").to_vec();
+            input.extend_from_slice(&class_id);
+            input.extend_from_slice(&[0; 32]);
+            input.extend_from_slice(&U256Word::from_u64(128).0);
+            input.extend_from_slice(&U256Word::from_u64(1).0);
+            input.extend_from_slice(&U256Word::from_u64(to_len as u64).0);
+            input.extend_from_slice(&vec![0xAB; to_len]);
+            let (status, _) = invoke_uol_precompile(1, &holder, &input, false, &mut host).unwrap();
+            assert_eq!(status, OutcomeStatus::Success);
+            host.gas_charged
+        };
+        assert_eq!(spent(4_020) - spent(20), 4_000 * STATE_GROWTH_GAS_PER_BYTE);
     }
 }

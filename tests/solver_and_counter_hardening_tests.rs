@@ -10,7 +10,6 @@ use budlum_core::settlement::liquidation_proof::{
     evaluate_quote_against_proven_twap, AmmReserveSnapshot, LiquidationError,
     DEFAULT_QUOTE_DEVIATION_WARN_BPS,
 };
-use budlum_core::socialfi::nft_folders::{NftFolderRegistry, SocialFiBudError};
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
     match res {
@@ -150,23 +149,7 @@ fn solver_concentration_report_alerts_when_single_solver_exceeds_share_threshold
 
 #[test]
 fn checked_counters_refuse_u64_max_overwrite_and_grace_overflow() {
-    // 1. SocialFi NftFolderRegistry refuses u64::MAX next_folder_id instead of saturating/overwriting.
-    let saturated_json = serde_json::json!({
-        "commitments": {},
-        "folders": {},
-        "owner_folders": {},
-        "next_folder_id": u64::MAX
-    });
-    let mut folders: NftFolderRegistry = must(
-        serde_json::from_value(saturated_json),
-        "deserialize saturated NftFolderRegistry",
-    );
-    assert_eq!(
-        folders.create_folder(addr(0x11), "vault"),
-        Err(SocialFiBudError::FolderLimitExceeded)
-    );
-
-    // 2. Pollen MarketplaceRegistry refuses u64::MAX next_offer_id instead of saturating.
+    // 1. Pollen MarketplaceRegistry refuses u64::MAX next_offer_id instead of saturating.
     let mut market = MarketplaceRegistry::new();
     market.next_offer_id = u64::MAX;
     let cid = ContentId::from_public_digest([0x44; 32], 0);
@@ -176,7 +159,7 @@ fn checked_counters_refuse_u64_max_overwrite_and_grace_overflow() {
         "u64::MAX next_offer_id must fail closed"
     );
 
-    // 3. BNS renew refuses expires_at + GRACE_PERIOD overflow near u64::MAX.
+    // 2. BNS renew refuses expires_at + GRACE_PERIOD overflow near u64::MAX.
     let near_max = u64::MAX - BnsRegistry::GRACE_PERIOD + 1;
     let bns_json = serde_json::json!({
         "names": {

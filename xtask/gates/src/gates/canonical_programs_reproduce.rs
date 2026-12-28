@@ -113,7 +113,7 @@ fn canonical_program_hash_pins() -> [&'static str; 4] {
         // Storage challenge [VerifyMerkle rd=1 rs1=2 rs2=3 imm=256, Halt].
         "3adbf9c8e6afb8ef243e9063ad25ccd2b890d91e2bd88816a1a909ce2c5b15d4",
         // Matmul guest [2,3,2].
-        "4c4e86b4d34230df02acb991eb3111e459fb8bf06dd2b65b78c143b7f8b7e8c7",
+        "f007608b0b149cb2706caeecd263558684495e359dbc70028f5b20a815bd8dd8",
         // Private-transfer check (12 instructions).
         "313a4da25d92952dbd14ce71c2f30fdab7cd47a397a612403f7da1562dabf154",
         // Syscall-context check (7 instructions).
@@ -137,14 +137,6 @@ fn canonical_set_digest() -> Result<[u8; 32], String> {
 /// threshold was chosen high enough to catch a single surface being deleted and
 /// low enough not to trip on small reorganizations.
 const MIN_CANONICAL_PRODUCERS: usize = 4;
-
-/// The only place whose use of a domain tag is JUSTIFIED.
-///
-/// `program_hash_from_words` is a record identity: SHA3-256 plus the
-/// `BDLM_AI_GUEST_PROGRAM_V1` tag and the guest version. It is not the value
-/// the proof binds and must not be confused with it; the source marks it as
-/// "not interchangeable" as well.
-const TAGGED_ALLOWLIST: &[&str] = &["src/ai/execution/guest.rs"];
 
 /// The canonical feed: every word little-endian, no tag.
 ///
@@ -204,7 +196,6 @@ const OP_MUL: u64 = 0x03;
 const OP_GT: u64 = 0x0D;
 const OP_LOAD: u64 = 0x14;
 const OP_STORE: u64 = 0x15;
-const OP_POSEIDON: u64 = 0x19;
 const OP_LOG: u64 = 0x1A;
 const OP_SYSCALL: u64 = 0x1D;
 
@@ -217,7 +208,6 @@ const GR_W: u64 = 5; // weight
 const GR_X: u64 = 6; // activation
 const GR_T: u64 = 7; // product / temporary
 const GR_SEL: u64 = 8; // ReLU selector bit
-const GR_HASH: u64 = 9; // rolling Poseidon commitment
 
 const GUEST_MAX_MLP_WIDTH: usize = 64;
 const GUEST_WORD_BYTES: usize = 8;
@@ -349,18 +339,17 @@ fn matmul_emit_neuron(
 /// Per output neuron: bias load, then per input a weight load, an activation
 /// load, a multiply and an add; hidden layers get a branchless `ReLU`
 /// (`acc *= 1 - (acc > HALF)`) and a pong->ping copy; the final layer stores
-/// into the output region and folds each output into the rolling `Poseidon`
-/// commitment, which is logged before `Halt`.
+/// into the output region and logs each output, so the event digest is the
+/// 256-bit event chain over the outputs in order.
 fn regenerate_matmul_guest_program(dims: &[u16]) -> Result<Vec<u64>, String> {
     let layout = matmul_guest_layout(dims)?;
     let mut prog: Vec<u64> = Vec::with_capacity(16);
 
-    // Prologue: constants and the rolling commitment at zero.
+    // Prologue: constants.
     prog.push(encode_instruction(OP_LOAD, GR_ZERO, 0, 0, 0));
     prog.push(encode_instruction(OP_SUB, GR_ZERO, GR_ZERO, GR_ZERO, 0));
     prog.push(encode_instruction(OP_LOAD, GR_ONE, 0, 0, 1));
     matmul_emit_half(&mut prog);
-    prog.push(encode_instruction(OP_ADD, GR_HASH, GR_ZERO, GR_ZERO, 0));
 
     let n_layers = dims.len() - 1;
     let mut w_off = 0usize;
@@ -376,9 +365,8 @@ fn regenerate_matmul_guest_program(dims: &[u16]) -> Result<Vec<u64>, String> {
             if !hidden {
                 let out_addr = matmul_byte_addr(layout.output + o)?;
                 prog.push(encode_instruction(OP_STORE, 0, GR_ZERO, GR_ACC, out_addr));
-                // Fold the output into the rolling Poseidon commitment so the
-                // logged value depends on every output.
-                prog.push(encode_instruction(OP_POSEIDON, GR_HASH, GR_HASH, GR_ACC, 0));
+                // Log the output under the event chain.
+                prog.push(encode_instruction(OP_LOG, 0, GR_ACC, 0, 0));
             }
         }
 
@@ -396,7 +384,6 @@ fn regenerate_matmul_guest_program(dims: &[u16]) -> Result<Vec<u64>, String> {
         b_off += out_d;
     }
 
-    prog.push(encode_instruction(OP_LOG, 0, GR_HASH, 0, 0));
     prog.push(encode_instruction(OP_HALT, 0, 0, 0, 0));
     Ok(prog)
 }
@@ -416,19 +403,19 @@ fn matmul_guest_program_hash(dims: &[u16]) -> Result<[u8; 32], String> {
 const PINNED_MATMUL_PROGRAM_HASHES: &[(&[u16], &str)] = &[
     (
         &[2, 3, 2],
-        "4c4e86b4d34230df02acb991eb3111e459fb8bf06dd2b65b78c143b7f8b7e8c7",
+        "f007608b0b149cb2706caeecd263558684495e359dbc70028f5b20a815bd8dd8",
     ),
     (
         &[3, 4, 2],
-        "0d3fac206034bd666834220cb4a6b29e9aeda4c9124a02914cce74ad8d29f541",
+        "58795991c6fe2ffc9abdec868327429c745cae5e7584f2e3b5995d94f485f9c3",
     ),
     (
         &[1, 1],
-        "2216a1ff61cda10e45cf6a98b124895913dd04d37eb67eeb5e475774e8e04799",
+        "b75ee1e126d30c6a93a82bc887124031ced3eff42187cbf0cf34008155434ae1",
     ),
     (
         &[4, 4, 4, 4, 2],
-        "de98ca525e706cb13eaa267cc815d608d5366de43b462085e4615c74d6a555ad",
+        "40ffb82dac603f6358af1bcb882615478a5aaf1f30d8cba01effcf5fe380e218",
     ),
 ];
 
@@ -684,7 +671,7 @@ fn is_scannable(path: &Path) -> bool {
 /// locations by hand. If the same hash is produced in a fourth place tomorrow, a
 /// hand-kept list would stay silent - and that silence is exactly what the gate
 /// exists to protect against. The measurement confirmed it: the tree had more
-/// (`src/execution/zkvm.rs`, `src/ai_inference/verify.rs`).
+/// (`src/execution/zkvm.rs`, for one).
 ///
 /// The gate now says "find whatever is there and inspect it" rather than "inspect what I know about".
 fn discover_producers(root: &Path) -> Vec<Producer> {
@@ -894,19 +881,14 @@ pub fn run(root: &Path) -> Result<String, String> {
         ));
     }
 
-    // A tagged hash may only exist in a known and justified place.
-    // `program_hash_from_words` is a RECORD identity (SHA3-256 + a domain tag),
-    // not the value the proof binds; the two differ deliberately. A tag appearing
-    // anywhere else is a production silently diverging from the canonical value.
+    // A tag in the feed is a production silently diverging from the value the
+    // proof binds.
     for p in producers.iter().filter(|p| p.tagged) {
-        if !TAGGED_ALLOWLIST.contains(&p.file.as_str()) {
-            findings.push(format!(
-                "{}:{}: the program-hash production carries a domain tag and this file \
-                 is not among the justified exceptions; a tagged hash diverges from \
-                 the verifier's value",
-                p.file, p.line
-            ));
-        }
+        findings.push(format!(
+            "{}:{}: the program-hash production carries a domain tag; a tagged hash \
+             diverges from the verifier's value",
+            p.file, p.line
+        ));
     }
 
     // Is the verifier surface still there: it is the authority for the canonical form.
@@ -1440,10 +1422,11 @@ mod tests {
         assert_eq!(l.act_out, 19 + GUEST_MAX_MLP_WIDTH);
         assert_eq!(l.output, 19 + 2 * GUEST_MAX_MLP_WIDTH);
         let prog = regenerate_matmul_guest_program(&[2, 3, 2]).unwrap();
-        // 11 (prologue) + 45 (hidden layer 2x3) + 32 (final layer 3x2) + 2 (Log, Halt)
+        // 10 (prologue) + 45 (hidden layer 2x3) + 32 (final layer 3x2, one Log
+        // per output) + 1 (Halt)
         assert_eq!(
             prog.len(),
-            90,
+            88,
             "the reproduced stream length must match the estimate"
         );
     }

@@ -20,32 +20,18 @@
 //!   The registry only applies a slash for reports whose provenance it trusts,
 //!   So it never has to understand every consensus flavour.
 //!
-//! ## The permissionless route
+//! ## No report from outside
 //!
-//! `bud_submitSlashingReport` accepts a report from anybody. The RPC layer
-//! overwrites the caller's claimed provenance with
-//! [`ProofProvenance::Unverified`], because a submitter that could certify
-//! its own report could slash any validator it liked.
+//! `bud_submitSlashingReport` refuses every report. Two signatures over two
+//! bare block hashes do not say that the blocks stand at one height: an
+//! honest validator signs a new hash at every height, and two of its blocks
+//! copied into a report would look like an offence. The endpoint therefore
+//! promotes nothing, charges nothing and never reaches the chain.
 //!
-//! That left a question the code answered badly for a while: an `Unverified`
-//! report is refused by [`SlashingReport::is_actionable`], and the refusal
-//! took the path that burns the anti-spam fee. The endpoint charged for every
-//! submission and could act on none of them, so a reporter holding genuine
-//! proof of an equivocation paid to be ignored, which is the opposite of the
-//! incentive a permissionless reporting channel needs.
-//!
-//! `SlashingReport::verify_double_sign` (test-only since the CWE-347 fix) is the answer. A double-sign proof
-//! does not need a trusted sender: it carries two signatures by the offender
-//! over two different block hashes at one height, and only the offender's key
-//! can produce that pair. The chain checks the pair itself, before charging
-//! anything, and promotes the report to [`ProofProvenance::ConsensusVerified`]
-//! on the strength of the cryptography.
-//!
-//! The other conditions have no such self-contained proof. Liveness is a
-//! claim about what did not happen and invalid-relay conditions are claims
-//! about execution, so both need the context only consensus holds. Reports of
-//! those still arrive through the consensus path, and the RPC route refuses
-//! them rather than pretending it verified something.
+//! What slashes travels in a block and is proven there: two full headers of
+//! one height in `slashing_evidence`, or votes that commit to their height
+//! and epoch in `slashing_reports`. A node that sees either puts it into the
+//! next block it produces, so a witness needs no privileged sender.
 
 use crate::core::address::Address;
 use crate::registry::permissionless::SlashingCondition;
@@ -57,7 +43,6 @@ use serde::{Deserialize, Serialize};
 /// The registry uses this to decide whether it may act on a report without
 /// Re-implementing consensus-specific checks it cannot perform generically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-/// WIRING: registry surface - the delegation door that reads it lands with its wiring.
 pub enum ProofProvenance {
     /// Verified by the local consensus engine (signatures/quorum checked).
     ConsensusVerified,
@@ -163,8 +148,7 @@ pub struct SlashingReport {
     pub reporter: Option<Address>,
 }
 
-/// Shape bounds matching the sibling verifier-registry
-/// evidence: a post-quantum signature (ML-DSA-87, under 5 KiB) still fits.
+/// Shape bounds of the evidence: a post-quantum signature (ML-DSA-87, under 5 KiB) still fits.
 const MAX_BLOCK_HASH_LEN: usize = 128;
 const MAX_SIGNATURE_LEN: usize = 8192;
 const MAX_EVIDENCE_TAG_LEN: usize = 64;
@@ -194,21 +178,8 @@ pub enum EvidenceError {
     InsufficientInvalidVoteCount,
     /// The registry was asked to act on an unverified report.
     Unverified,
-    /// A block hash is not 32 bytes of hex, so nothing signed it.
+    /// A block hash in the proof is blank: it names no block.
     MalformedBlockHash,
-    /// A signature in the proof does not verify under the offender's key.
-    ///
-    /// This is the answer to a forged report: producing the pair requires the
-    /// offender's key, so a submitter who does not hold it cannot get past
-    /// this point no matter what it claims.
-    SignatureDoesNotVerify,
-    /// A double-sign proof names a role other than validator. Only a
-    /// validator produces the signed headers this proof is built from.
-    WrongRoleForProof,
-    /// `SlashingReport::verify_double_sign` was handed a proof that is not
-    /// a double-sign proof. The other conditions are not provable from the
-    /// report alone; see the note on the RPC path.
-    WrongProofForVerification,
     /// A double-sign proof's `kind` and `epoch` disagree: voting messages
     /// are bound to an epoch, block headers have none.
     KindEpochMismatch,
@@ -242,16 +213,7 @@ impl std::fmt::Display for EvidenceError {
                 write!(f, "cannot slash on an unverified evidence report")
             }
             Self::MalformedBlockHash => {
-                write!(f, "block hash is not 32 bytes of hex")
-            }
-            Self::SignatureDoesNotVerify => {
-                write!(f, "signature does not verify under the offender's key")
-            }
-            Self::WrongRoleForProof => {
-                write!(f, "double-sign proof names a role other than validator")
-            }
-            Self::WrongProofForVerification => {
-                write!(f, "proof is not a double-sign proof")
+                write!(f, "block hash is blank")
             }
             Self::KindEpochMismatch => {
                 write!(f, "double-sign proof kind and epoch disagree")
@@ -265,9 +227,7 @@ impl std::error::Error for EvidenceError {}
 impl SlashingReport {
     /// Builds an [`ProofProvenance::Unverified`] report - the only thing a
     /// public constructor may certify. Consensus-verified reports come from
-    /// `SlashingReport::new_verified` or a cryptographic self-proof
-    /// ([`SlashingReport::promote_self_proven`]), never from a claim
-    /// (CWE-347).
+    /// `SlashingReport::new_verified`, never from a claim (CWE-347).
     pub const fn new(
         offender: Address,
         role: RoleId,
@@ -315,30 +275,6 @@ impl SlashingReport {
         self.provenance = ProofProvenance::Unverified;
     }
 
-    /// Promotes the report on the strength of its own cryptographic proof
-    /// A double-sign proof carries two signatures by the
-    /// offender over two different hashes at one height, so it needs no
-    /// trusted sender. Runs [`SlashingReport::verify_double_sign`] first -
-    /// nothing promotes without opening the signatures.
-    ///
-    /// WIRING: kept fail-closed until self-proving equivocation proofs carry
-    /// full height-bound headers rather than bare digests; RPC submission
-    /// leaves external reports `Unverified` for consensus-side verification.
-    ///
-    /// # Errors
-    ///
-    /// [`EvidenceError`] from the verification; the report stays
-    /// [`ProofProvenance::Unverified`] and the caller must refuse it.
-    pub fn promote_self_proven(&mut self) -> Result<(), EvidenceError> {
-        self.verify_double_sign()?;
-        // A pair of signatures over two bare 32-byte digests is not an
-        // equivocation proof: the proof's `height` is not part of either signed
-        // message, so two ordinary blocks this validator produced at DIFFERENT
-        // heights verify here equally well. Only consensus holds both headers
-        // at the claimed height and may certify `ConsensusVerified`.
-        Err(EvidenceError::Unverified)
-    }
-
     /// Convenience: a consensus-verified double-sign against the validator
     /// role. The proof travels whole (seven separate
     /// arguments were the shape the stale `too_many_arguments` allow hid).
@@ -359,32 +295,6 @@ impl SlashingReport {
         reporter: Option<Address>,
     ) -> Self {
         Self::new_verified(offender, role, proof, reporter)
-    }
-
-    /// Convenience: a consensus-verified invalid-signature-spam fault.
-    ///
-    /// Provenance is `ConsensusVerified` because the node's own consensus layer
-    /// Cryptographically rejected every one of the `count` votes at ingest, the
-    /// Count is the node's first-hand observation, not an external claim.
-    pub fn consensus_invalid_signature_spam(
-        offender: Address,
-        role: RoleId,
-        epoch: u64,
-        count: u64,
-        threshold: u64,
-        reporter: Option<Address>,
-    ) -> Self {
-        Self::new_verified(
-            offender,
-            role,
-            SlashingProof::InvalidSignatureSpam {
-                epoch,
-                count,
-                threshold,
-                samples: Vec::new(),
-            },
-            reporter,
-        )
     }
 
     pub(crate) fn consensus_invalid_signature_spam_with_samples(
@@ -495,7 +405,8 @@ impl SlashingReport {
     }
 
     /// Attester invalid attestation - supply-chain forged attestation.
-    pub fn consensus_invalid_attester_proof(
+    #[cfg(test)]
+    pub(crate) fn consensus_invalid_attester_proof(
         offender: Address,
         reason: String,
         reporter: Option<Address>,
@@ -505,23 +416,6 @@ impl SlashingReport {
             roles::ATTESTER,
             SlashingProof::Other {
                 tag: "attester_invalid_attestation".into(),
-                data: reason.into_bytes(),
-            },
-            reporter,
-        )
-    }
-
-    /// Content validator invalid validation - `SocialFi` content forgery.
-    pub fn consensus_invalid_content_validation(
-        offender: Address,
-        reason: String,
-        reporter: Option<Address>,
-    ) -> Self {
-        Self::new_verified(
-            offender,
-            roles::CONTENT_VALIDATOR,
-            SlashingProof::Other {
-                tag: "content_validator_malicious".into(),
                 data: reason.into_bytes(),
             },
             reporter,
@@ -729,102 +623,6 @@ impl SlashingReport {
             ProofProvenance::Unverified => Err(EvidenceError::Unverified),
         }
     }
-
-    /// Check a double-sign proof cryptographically and say whether it holds.
-    ///
-    /// This is what a submitter cannot fake and a node can check without any
-    /// context beyond the report itself: two signatures over two different
-    /// block hashes at one height, both valid under the offender's key.
-    ///
-    /// Equivocation is exactly that pair. A validator that signed one block
-    /// at height *h* produced one hash; a validator that signed two produced
-    /// two, and both signatures verify under its own key. Nobody else can
-    /// construct that pair, because constructing it requires the key.
-    ///
-    /// # What is verified and what is not
-    ///
-    /// Verified here: both hashes are well-formed, they differ, each
-    /// signature is a valid signature by `offender` over the corresponding
-    /// hash, and the report names the validator role.
-    ///
-    /// Not verified here: that either block was ever part of this chain. That
-    /// is deliberate and it is not a gap. A validator that signs two
-    /// conflicting blocks at one height has equivocated whether or not either
-    /// block was accepted, and requiring one of them to be canonical would
-    /// make the offence unreportable in the case that matters most, where the
-    /// validator withheld both and showed each to a different half of the
-    /// network.
-    ///
-    /// The height in the proof is carried for the record and for the
-    /// duplicate check the registry performs. It is not part of the signed
-    /// message, so it cannot be verified from the signatures alone, and this
-    /// function does not pretend otherwise.
-    ///
-    /// # Errors
-    ///
-    /// [`EvidenceError`] naming the first check that failed. A caller must
-    /// treat every error as "not proven" rather than "proven innocent": a
-    /// malformed report is not evidence of anything.
-    /// Production again: the permissionless route earns
-    /// its promotion HERE, by opening the signatures - not by claiming a
-    /// provenance (CWE-347's rule stands: claims certify nothing).
-    /// WIRING: registry surface - the delegation door that reads it lands with its wiring.
-    pub fn verify_double_sign(&self) -> Result<(), EvidenceError> {
-        self.validate_shape()?;
-
-        if self.role != roles::VALIDATOR {
-            return Err(EvidenceError::WrongRoleForProof);
-        }
-
-        let SlashingProof::DoubleSign {
-            kind: DoubleSignKind::BlockHeader,
-            epoch: None,
-            block_hash_1,
-            block_hash_2,
-            signature_1,
-            signature_2,
-            ..
-        } = &self.proof
-        else {
-            return Err(EvidenceError::WrongProofForVerification);
-        };
-
-        // The hashes travel as hex because that is how a block carries its
-        // own. What was signed is the 32 raw bytes underneath, so a report
-        // whose hex does not decode to 32 bytes never had a signature over a
-        // block hash at all.
-        let h1 = decode_block_hash(block_hash_1)?;
-        let h2 = decode_block_hash(block_hash_2)?;
-
-        // `validate_shape` already rejected identical hex. This catches the
-        // same claim written two ways, e.g. differing only in case, which
-        // would otherwise present one signature twice as if it were two.
-        if h1 == h2 {
-            return Err(EvidenceError::NonConflictingHashes);
-        }
-
-        let key = self.offender.as_bytes();
-        crate::crypto::primitives::verify_signature(&h1, signature_1, key)
-            .map_err(|_| EvidenceError::SignatureDoesNotVerify)?;
-        crate::crypto::primitives::verify_signature(&h2, signature_2, key)
-            .map_err(|_| EvidenceError::SignatureDoesNotVerify)?;
-
-        Ok(())
-    }
-}
-
-/// Decode a block hash from the hex a report carries into the bytes that were
-/// signed. Used by `verify_double_sign`, which opens the signatures again
-/// since.
-fn decode_block_hash(hex_hash: &str) -> Result<[u8; 32], EvidenceError> {
-    let trimmed = hex_hash.trim();
-    let body = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    let raw = hex::decode(body).map_err(|_| EvidenceError::MalformedBlockHash)?;
-    raw.try_into()
-        .map_err(|_| EvidenceError::MalformedBlockHash)
 }
 
 #[cfg(test)]
@@ -1009,176 +807,6 @@ mod tests {
     // without any operator in the loop, so the interesting cases are the
     // forgeries, not the happy path.
 
-    /// Build a report whose signatures a real key actually produced.
-    fn signed_double_sign(
-        keys: &crate::crypto::primitives::KeyPair,
-        hash_1: [u8; 32],
-        hash_2: [u8; 32],
-    ) -> SlashingReport {
-        SlashingReport::new(
-            Address::from(keys.public_key_bytes()),
-            roles::VALIDATOR,
-            SlashingProof::DoubleSign {
-                height: 7,
-                kind: DoubleSignKind::BlockHeader,
-                epoch: None,
-                block_hash_1: hex::encode(hash_1),
-                block_hash_2: hex::encode(hash_2),
-                signature_1: keys.sign(&hash_1).to_vec(),
-                signature_2: keys.sign(&hash_2).to_vec(),
-            },
-            None,
-        )
-    }
-
-    #[test]
-    fn a_real_equivocation_verifies_without_any_trusted_submitter() {
-        let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let r = signed_double_sign(&keys, [1u8; 32], [2u8; 32]);
-
-        // Arrives unverified, and is provable anyway. That is the whole
-        // point: the proof carries its own authority.
-        assert_eq!(r.provenance, ProofProvenance::Unverified);
-        assert_eq!(r.verify_double_sign(), Ok(()));
-    }
-
-    #[test]
-    fn a_forged_report_against_an_innocent_validator_is_refused() {
-        // The attack the endpoint has to survive: name somebody else as the
-        // offender and hope the node takes the report at face value.
-        let victim = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let attacker = crate::crypto::primitives::KeyPair::generate().unwrap();
-
-        let mut r = signed_double_sign(&attacker, [1u8; 32], [2u8; 32]);
-        r.offender = Address::from(victim.public_key_bytes());
-
-        assert_eq!(
-            r.verify_double_sign(),
-            Err(EvidenceError::SignatureDoesNotVerify),
-            "signatures by one key must not slash the holder of another"
-        );
-    }
-
-    #[test]
-    fn a_report_with_invented_signatures_is_refused() {
-        // The cheapest forgery: real-looking hashes, garbage signatures.
-        let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let r = SlashingReport::new(
-            Address::from(keys.public_key_bytes()),
-            roles::VALIDATOR,
-            SlashingProof::DoubleSign {
-                height: 7,
-                kind: DoubleSignKind::BlockHeader,
-                epoch: None,
-                block_hash_1: hex::encode([1u8; 32]),
-                block_hash_2: hex::encode([2u8; 32]),
-                signature_1: vec![0u8; 64],
-                signature_2: vec![0u8; 64],
-            },
-            None,
-        );
-        assert_eq!(
-            r.verify_double_sign(),
-            Err(EvidenceError::SignatureDoesNotVerify)
-        );
-    }
-
-    #[test]
-    fn one_signature_presented_twice_is_not_an_equivocation() {
-        // Signing a single block is not an offence. A report that shows the
-        // same hash twice is showing one signature, and the differing-hash
-        // check is what stops it counting as two.
-        let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let r = signed_double_sign(&keys, [1u8; 32], [1u8; 32]);
-        assert_eq!(
-            r.verify_double_sign(),
-            Err(EvidenceError::NonConflictingHashes)
-        );
-    }
-
-    #[test]
-    fn the_same_hash_in_a_different_case_is_still_the_same_hash() {
-        // `validate_shape` compares the hex strings, so upper and lower case
-        // spellings of one hash pass it. Decoding first is what catches this:
-        // otherwise one signature over one block, written twice, would be
-        // accepted as proof of equivocation and slash an honest validator.
-        let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let hash = [0xABu8; 32];
-        let mut r = signed_double_sign(&keys, hash, hash);
-        let SlashingProof::DoubleSign {
-            kind: DoubleSignKind::BlockHeader,
-            epoch: None,
-            block_hash_1,
-            block_hash_2,
-            ..
-        } = &mut r.proof
-        else {
-            unreachable!()
-        };
-        *block_hash_1 = block_hash_1.to_lowercase();
-        *block_hash_2 = block_hash_2.to_uppercase();
-        assert_ne!(block_hash_1, block_hash_2, "the strings differ");
-        assert!(
-            r.validate_shape().is_err(),
-            "case-insensitive shape check already catches equal hex hashes"
-        );
-
-        assert_eq!(
-            r.verify_double_sign(),
-            Err(EvidenceError::NonConflictingHashes),
-            "and the byte comparison catches it"
-        );
-    }
-
-    #[test]
-    fn a_hash_that_is_not_thirty_two_bytes_never_signed_a_block() {
-        let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let mut r = signed_double_sign(&keys, [1u8; 32], [2u8; 32]);
-        let SlashingProof::DoubleSign { block_hash_1, .. } = &mut r.proof else {
-            unreachable!()
-        };
-        // The value the old tests used: two hex characters, one byte.
-        *block_hash_1 = "aa".into();
-        assert_eq!(
-            r.verify_double_sign(),
-            Err(EvidenceError::MalformedBlockHash)
-        );
-    }
-
-    #[test]
-    fn only_a_double_sign_proof_can_be_proven_from_the_report_alone() {
-        // Liveness is a claim about what did not happen over a window. There
-        // is no signature to check, so this route must refuse it rather than
-        // wave it through as verified.
-        let r = SlashingReport::consensus_liveness(
-            addr(1),
-            roles::VALIDATOR,
-            SlashingProof::Liveness {
-                window_start_epoch: 1,
-                window_end_epoch: 10,
-                missed: 9,
-                expected: 10,
-            },
-            None,
-        );
-        assert_eq!(
-            r.verify_double_sign(),
-            Err(EvidenceError::WrongProofForVerification)
-        );
-    }
-
-    #[test]
-    fn a_double_sign_proof_filed_under_another_role_is_refused() {
-        let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let mut r = signed_double_sign(&keys, [1u8; 32], [2u8; 32]);
-        r.role = roles::RELAYER;
-        assert_eq!(
-            r.verify_double_sign(),
-            Err(EvidenceError::WrongRoleForProof),
-            "only a validator signs the headers this proof is built from"
-        );
-    }
-
     /// Shape bounds refuse oversized fields, and the
     /// public constructor cannot certify its own report.
     #[test]
@@ -1222,68 +850,20 @@ mod tests {
         assert_eq!(r.provenance(), ProofProvenance::Unverified);
     }
 
-    /// The promotion flow is real - a report only earns
-    /// `ConsensusVerified` by opening its own double-sign signatures. Junk
-    /// signatures refuse and the report stays Unverified.
+    /// A provenance that rode in through serde is not the receiver's own: the
+    /// intake demotes it.
     #[test]
-    fn promotion_needs_a_self_contained_proof() {
-        let offender = Address::from([1u8; 32]);
-        let proof = SlashingProof::DoubleSign {
-            height: 7,
-            kind: DoubleSignKind::BlockHeader,
-            epoch: None,
-            block_hash_1: "aa".into(),
-            block_hash_2: "bb".into(),
-            signature_1: vec![0xAA; 64],
-            signature_2: vec![0xBB; 64],
-        };
-        let mut r = SlashingReport::new(offender, roles::VALIDATOR, proof, None);
-        assert!(
-            r.promote_self_proven().is_err(),
-            "junk signatures cannot certify"
-        );
-        assert_eq!(r.provenance(), ProofProvenance::Unverified);
-        // A liveness claim has no self-contained proof at all.
+    fn a_claimed_provenance_is_demoted() {
         let proof = SlashingProof::Liveness {
             window_start_epoch: 0,
             window_end_epoch: 10,
             missed: 9,
             expected: 10,
         };
-        let mut r = SlashingReport::new(offender, roles::VALIDATOR, proof, None);
-        assert!(r.promote_self_proven().is_err());
-        assert_eq!(r.provenance(), ProofProvenance::Unverified);
-        // And demote answers a claim that rode in through serde.
+        let offender = Address::from([1u8; 32]);
+        let mut r = SlashingReport::new_verified(offender, roles::VALIDATOR, proof, None);
+        assert_eq!(r.provenance(), ProofProvenance::ConsensusVerified);
         r.demote_to_unverified();
-        assert_eq!(r.provenance(), ProofProvenance::Unverified);
-    }
-
-    #[test]
-    fn double_sign_over_bare_hashes_cannot_self_promote_without_consensus() {
-        use ed25519_dalek::{Signer, SigningKey};
-        let sk = SigningKey::from_bytes(&[7u8; 32]);
-        let pk_bytes = sk.verifying_key().to_bytes();
-        let offender = Address::from(pk_bytes);
-        let h1 = hex::encode([0x11u8; 32]);
-        let h2 = hex::encode([0x22u8; 32]);
-        let s1 = sk.sign(&[0x11u8; 32]).to_bytes().to_vec();
-        let s2 = sk.sign(&[0x22u8; 32]).to_bytes().to_vec();
-        let proof = SlashingProof::DoubleSign {
-            height: 42,
-            kind: DoubleSignKind::BlockHeader,
-            epoch: None,
-            block_hash_1: h1,
-            block_hash_2: h2,
-            signature_1: s1,
-            signature_2: s2,
-        };
-        let mut r = SlashingReport::new(
-            offender,
-            roles::VALIDATOR,
-            proof,
-            Some(Address::from([9u8; 32])),
-        );
-        assert_eq!(r.promote_self_proven(), Err(EvidenceError::Unverified));
         assert_eq!(r.provenance(), ProofProvenance::Unverified);
     }
 
@@ -1432,29 +1012,6 @@ mod tests {
         assert_eq!(
             blank_tag.validate_shape(),
             Err(EvidenceError::EmptyProofTag)
-        );
-
-        // 0x-prefixed 32-byte hex accepted by validate_shape must also decode in verify_double_sign.
-        let keys = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let h1 = [0x11u8; 32];
-        let h2 = [0x22u8; 32];
-        let prefixed = SlashingReport::new(
-            Address::from(keys.public_key_bytes()),
-            roles::VALIDATOR,
-            SlashingProof::DoubleSign {
-                height: 7,
-                kind: DoubleSignKind::BlockHeader,
-                epoch: None,
-                block_hash_1: format!("0x{}", hex::encode(h1)),
-                block_hash_2: format!("0X{}", hex::encode(h2)),
-                signature_1: keys.sign(&h1).to_vec(),
-                signature_2: keys.sign(&h2).to_vec(),
-            },
-            None,
-        );
-        assert!(
-            prefixed.verify_double_sign().is_ok(),
-            "0x-prefixed canonical 32-byte hashes accepted by validate_shape must verify"
         );
     }
 }

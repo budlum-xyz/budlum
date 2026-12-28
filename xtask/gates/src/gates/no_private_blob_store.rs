@@ -197,6 +197,18 @@ fn findings(root: &Path) -> String {
 ///
 /// A finding, as a sentence.
 pub fn run(root: &Path) -> Result<String, String> {
+    // A module that moved is a module nobody scans.
+    let gone: Vec<&str> = MODULE_DIRS
+        .iter()
+        .copied()
+        .filter(|dir| !root.join(dir).is_dir())
+        .collect();
+    if !gone.is_empty() {
+        return Err(format!(
+            "FAIL: no such module directory: {}. Name the module's new place in MODULE_DIRS.",
+            gone.join(", ")
+        ));
+    }
     let found = findings(root);
     if !found.is_empty() {
         return Err(format!(
@@ -226,6 +238,9 @@ pub fn self_test() -> Result<String, String> {
             }
             std::fs::write(&p, body).map_err(|e| e.to_string())
         };
+        for module in MODULE_DIRS {
+            std::fs::create_dir_all(dir.join(module)).map_err(|e| e.to_string())?;
+        }
         put(
             "src/socialfi/post.rs",
             "pub struct Post {\n    pub commitment: [u8; 32],\n}\n\n#[cfg(test)]\nmod tests {\n    fn f() { std::fs::write(\"x\", b\"\").ok(); }\n}\n",
@@ -238,6 +253,12 @@ pub fn self_test() -> Result<String, String> {
         if run(&dir).is_ok() {
             return Err(String::from("canary: a module file write passed"));
         }
+        let moved = dir.join("src/ai");
+        std::fs::remove_dir(&moved).map_err(|e| e.to_string())?;
+        if !run(&dir).is_err_and(|e| e.contains("src/ai")) {
+            return Err(String::from("canary: a module that moved was not missed"));
+        }
+        std::fs::create_dir(&moved).map_err(|e| e.to_string())?;
         put(
             "src/socialfi/post.rs",
             "pub fn open() { let _ = sled::open(\"posts\"); }\n",

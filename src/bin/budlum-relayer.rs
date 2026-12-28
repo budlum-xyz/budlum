@@ -25,9 +25,9 @@
 //!   deposit event, which becomes an MPT and header-chain proof. The current
 //!   bridge adapter still refuses placeholder proof assembly, so it submits
 //!   nothing until an external-domain light-client anchor exists.
-//! - **`BudToEth` (adapter design):** a Budlum burn event plus a finality proof
-//!   becomes a `claimUnlock` transaction to an Ethereum bridge contract. The
-//!   contract deployment and adapter remain quarantined by.
+//!
+//! Nothing goes to Ethereum: every bridge burn is released on the hub, and the
+//! node refuses one that names an Ethereum recipient.
 //!
 //! Intent owners and solvers use signed `SettlementTx::RelayerIntent` writes:
 //! the node verifies the anchored receipt and pays the winning solver from
@@ -54,8 +54,7 @@ use std::time::Duration;
 
 /// The relayer CLI configuration, permissionless.
 #[derive(Debug, Clone)]
-/// exposed for: public surface of this module - production readers land with the wiring change.
-pub struct RelayerConfig {
+struct RelayerConfig {
     pub eth_rpc_url: String,
     /// Additional independent Ethereum RPC endpoints for multi-source
     /// cross-checking: if any source disagrees on block height or deposit logs,
@@ -63,7 +62,6 @@ pub struct RelayerConfig {
     pub eth_rpc_secondary_urls: Vec<String>,
     pub budlum_rpc_url: String,
     pub bridge_address: String,
-    pub direction: RelayDirection,
     pub required_confirmations: u32,
     /// The relayer's Budlum address, in hex, 32 bytes, optionally 0x-prefixed.
     /// The stake is checked for the RELAYER role in the permissionless registry.
@@ -77,27 +75,23 @@ pub struct RelayerConfig {
     pub cursor_file: Option<String>,
 }
 
-/// The relay direction.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RelayDirection {
-    EthToBud,
-    BudToEth,
-}
-
-impl RelayDirection {
-    /// Parse a `--direction` value.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for any value other than the four spellings below.
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s.to_lowercase().as_str() {
-            "eth-to-bud" | "eth" => Ok(Self::EthToBud),
-            "bud-to-eth" | "bud" => Ok(Self::BudToEth),
-            _ => Err(format!(
-                "Unknown direction '{s}'; expected 'eth-to-bud' or 'bud-to-eth'"
-            )),
-        }
+/// Check a `--direction` value: deposits come in from Ethereum, and nothing
+/// goes out to it.
+///
+/// # Errors
+///
+/// Any value but `eth-to-bud` (or `eth`).
+fn check_direction(direction: &str) -> Result<(), String> {
+    match direction.to_lowercase().as_str() {
+        "eth-to-bud" | "eth" => Ok(()),
+        "bud-to-eth" | "bud" => Err(
+            "nothing is relayed to Ethereum: every bridge burn is released on the hub, \
+             see `bud bridge unlock`"
+                .into(),
+        ),
+        _ => Err(format!(
+            "Unknown direction '{direction}'; expected 'eth-to-bud'"
+        )),
     }
 }
 
@@ -108,7 +102,6 @@ impl Default for RelayerConfig {
             eth_rpc_secondary_urls: Vec::new(),
             budlum_rpc_url: "http://localhost:8545".to_string(),
             bridge_address: "0x0".to_string(),
-            direction: RelayDirection::EthToBud,
             required_confirmations: 64,
             relayer_address: "0x0".to_string(),
             poll_interval_secs: 10,
@@ -236,7 +229,7 @@ fn reconcile_deposit_logs(
 
 /// Minimal Ethereum deposit event, parsed from `eth_getLogs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EthDepositEvent {
+struct EthDepositEvent {
     pub tx_hash: String,
     pub block_number: u64,
     pub log_index: u64,
@@ -246,26 +239,16 @@ pub struct EthDepositEvent {
     pub nonce: u64,
 }
 
-/// Minimal Budlum burn event, read over Budlum RPC.
-#[derive(Debug, Clone)]
-pub struct BudlumBurnEvent {
-    pub message_id: String,
-    pub asset_id: String,
-    pub amount: u128,
-    pub recipient_eth: String,
-    pub burn_height: u64,
-}
-
 /// The Budlum JSON-RPC client, the gate onto the permissionless registry.
 #[derive(Debug, Clone)]
-pub struct BudlumClient {
+struct BudlumClient {
     pub url: String,
     pub client: reqwest::Client,
 }
 
 impl BudlumClient {
     #[must_use]
-    pub fn new(url: String) -> Self {
+    fn new(url: String) -> Self {
         // reqwest is built with the provider-less rustls feature, so it uses the
         // process-wide provider. `main` installs Budlum's TLS 1.3 hybrid-only
         // provider before anything runs; doing it here too keeps a client built
@@ -287,7 +270,7 @@ impl BudlumClient {
     ///
     /// Returns an error when the request cannot be sent, the body is over
     /// the size cap or not JSON, or the node answers with an `error` field.
-    pub async fn rpc_call(
+    async fn rpc_call(
         &self,
         method: &str,
         params: serde_json::Value,
@@ -324,7 +307,7 @@ impl BudlumClient {
     ///
     /// Returns an error when the RPC call fails or the answer has neither a
     /// `members` array nor the shape of one.
-    pub async fn is_active_relayer(&self, address: &str) -> Result<bool, String> {
+    async fn is_active_relayer(&self, address: &str) -> Result<bool, String> {
         let params = serde_json::json!([3]); // RELAYER role id
         let val = self.rpc_call("bud_registryActiveMembers", params).await?;
 
@@ -347,7 +330,7 @@ impl BudlumClient {
     /// # Errors
     ///
     /// Returns the RPC error, unchanged.
-    pub async fn submit_relay_proof(
+    async fn submit_relay_proof(
         &self,
         message_id: &str,
         relayer_addr: &str,
@@ -362,7 +345,7 @@ impl BudlumClient {
 /// The Ethereum JSON-RPC client, observing deposits for the permissionless
 /// relayer.
 #[derive(Debug, Clone)]
-pub struct EthClient {
+struct EthClient {
     pub url: String,
     pub bridge_address: String,
     pub client: reqwest::Client,
@@ -370,7 +353,7 @@ pub struct EthClient {
 
 impl EthClient {
     #[must_use]
-    pub fn new(url: String, bridge_address: String) -> Self {
+    fn new(url: String, bridge_address: String) -> Self {
         // reqwest is built with the provider-less rustls feature, so it uses the
         // process-wide provider. `main` installs Budlum's TLS 1.3 hybrid-only
         // provider before anything runs; doing it here too keeps a client built
@@ -426,7 +409,7 @@ impl EthClient {
     ///
     /// Returns an error when the call fails or the answer is not a hex
     /// string.
-    pub async fn get_block_number(&self) -> Result<u64, String> {
+    async fn get_block_number(&self) -> Result<u64, String> {
         let val = self
             .rpc_call("eth_blockNumber", serde_json::json!([]))
             .await?;
@@ -448,7 +431,7 @@ impl EthClient {
     /// # Errors
     ///
     /// Returns the RPC error, unchanged.
-    pub async fn get_deposit_logs(
+    async fn get_deposit_logs(
         &self,
         from_block: u64,
         to_block: u64,
@@ -521,10 +504,7 @@ impl EthClient {
     ///
     /// Always, until the proof assembly exists: a placeholder proof is never
     /// submitted.
-    pub fn build_deposit_proof(
-        &self,
-        event: &EthDepositEvent,
-    ) -> Result<serde_json::Value, String> {
+    fn build_deposit_proof(&self, event: &EthDepositEvent) -> Result<serde_json::Value, String> {
         let _ = event;
         Err(
             "EthToBud deposit proof assembly is not implemented yet; refusing to submit placeholder proofs"
@@ -539,7 +519,7 @@ impl EthClient {
 ///
 /// Returns an error for an unknown flag, a flag without its value, a value
 /// that does not parse, or `--relayer-key`.
-pub fn parse_args(args: &[String]) -> Result<RelayerConfig, String> {
+fn parse_args(args: &[String]) -> Result<RelayerConfig, String> {
     let mut config = RelayerConfig::default();
     let mut i = 1;
     while i < args.len() {
@@ -571,8 +551,7 @@ pub fn parse_args(args: &[String]) -> Result<RelayerConfig, String> {
             }
             "--direction" => {
                 i += 1;
-                config.direction =
-                    RelayDirection::parse(args.get(i).ok_or("--direction requires a value")?)?;
+                check_direction(args.get(i).ok_or("--direction requires a value")?)?;
             }
             "--confirmations" => {
                 i += 1;
@@ -634,8 +613,8 @@ pub fn parse_args(args: &[String]) -> Result<RelayerConfig, String> {
 
 /// What the binary can do today. Shown in the usage text so `--help` does not
 /// promise a working relay.
-const STATUS_NOTICE: &str = "STATUS: not mainnet ready. No direction relays yet: eth-to-bud \
-cannot build deposit proofs, bud-to-eth only reports burns. Nothing is submitted.";
+const STATUS_NOTICE: &str = "STATUS: not mainnet ready. Nothing is relayed yet: \
+deposit proofs cannot be built. Nothing is submitted.";
 
 fn print_usage() {
     eprintln!("budlum-relayer - Universal Relayer (permissionless + unified registry)");
@@ -643,9 +622,7 @@ fn print_usage() {
     eprintln!();
     eprintln!("Usage:");
     eprintln!("  budlum-relayer --eth-rpc <URL> --budlum-rpc <URL> --bridge-address <ADDR>");
-    eprintln!(
-        "                 --relayer-address <BUDLUM_ADDR> --direction <eth-to-bud|bud-to-eth>"
-    );
+    eprintln!("                 --relayer-address <BUDLUM_ADDR> [--direction eth-to-bud]");
     eprintln!("                 [--confirmations N] [--poll-interval S] [--min-stake 1000]");
     eprintln!();
     eprintln!("Options:");
@@ -654,7 +631,7 @@ fn print_usage() {
     eprintln!("  --budlum-rpc <URL>         Budlum RPC endpoint");
     eprintln!("  --bridge-address <ADDR>    Ethereum bridge contract address");
     eprintln!("  --relayer-address <ADDR>   Relayer's Budlum address (hex, for registry check)");
-    eprintln!("  --direction <DIR>          eth-to-bud | bud-to-eth");
+    eprintln!("  --direction <DIR>          eth-to-bud, the only one");
     eprintln!("  --confirmations <N>        N-confirmation threshold (default: 64)");
     eprintln!("  --poll-interval <S>        Poll interval seconds (default: 10)");
     eprintln!(
@@ -669,18 +646,16 @@ fn print_usage() {
     eprintln!(
         "  - Slashing: the relayer_invalid_proof tag leads to a 100% MaliciousBehaviour slash"
     );
-    eprintln!("  - Challenge: open relayer set + bad relay challenge via bud_submitSlashingReport");
+    eprintln!("  - Challenge: the evidence in a block slashes; no node takes a report over RPC");
 }
 
 /// Validates the config and initialises the Ethereum and Budlum clients.
 ///
 /// # Errors
 ///
-/// Returns an error for a placeholder bridge address, and for a placeholder
-/// relayer address in the submitting direction.
-pub fn run_relayer(config: &RelayerConfig) -> Result<(), String> {
+/// Returns an error for a placeholder bridge or relayer address.
+fn run_relayer(config: &RelayerConfig) -> Result<(), String> {
     eprintln!("budlum-relayer D1 permissionless starting:");
-    eprintln!("  direction: {:?}", config.direction);
     eprintln!("  eth-rpc: {}", config.eth_rpc_url);
     eprintln!("  budlum-rpc: {}", config.budlum_rpc_url);
     eprintln!("  bridge: {}", config.bridge_address);
@@ -726,14 +701,7 @@ pub fn run_relayer(config: &RelayerConfig) -> Result<(), String> {
             ));
         }
     }
-    if let Err(e) = validate_relayer_address(&config.relayer_address) {
-        // The submitting direction must name a real relayer. BudToEth submits
-        // nothing, so it only warns and its registry check reports "not active".
-        if config.direction == RelayDirection::EthToBud {
-            return Err(e);
-        }
-        eprintln!("WARN: {e}");
-    }
+    validate_relayer_address(&config.relayer_address)?;
 
     Ok(())
 }
@@ -1053,182 +1021,6 @@ const fn advance_cursor(
     }
 }
 
-/// `BudToEth` direction: scan finalized Budlum blocks for burn events.
-///
-/// # What this used to be
-///
-/// A timer. It polled at an interval, incremented a local counter and printed
-/// "poll tick"; it never read a burn event, never built a proof and never
-/// submitted anything. An operator running `--direction bud-to-eth` saw
-/// healthy-looking ticks while nothing was relayed. The opposite direction
-/// already refused rather than pretending, so the two halves of the same
-/// binary disagreed about what an unimplemented path should do.
-///
-/// # What it does now
-///
-/// Scans blocks over Budlum RPC and finds real burn transactions
-/// (`BurnBridgeTransferWithEvent`). There is no `bud_getBridgeBurnEvents`
-/// method, so the scan walks `bud_getBlockByNumber` and filters on the
-/// transaction type the node already exposes.
-///
-/// # What it deliberately does not do
-///
-/// It does not submit to Ethereum. The claim needs a Budlum finality proof
-/// (BLS aggregate / QC) and an Ethereum bridge contract to verify it; the
-/// Solidity side does not exist yet (settlement contract pending). So a discovered burn is
-/// reported and counted, and the submit step **refuses loudly** instead of
-/// sending a placeholder. That is the same contract the `EthToBud` direction
-/// keeps: refuse, do not pretend.
-///
-/// The difference from before is that the refusal is now about a real burn
-/// that was really found, not a counter that was never connected to anything.
-async fn run_bud_to_eth_loop(config: RelayerConfig) {
-    let budlum_client = BudlumClient::new(config.budlum_rpc_url.clone());
-
-    // No `EthClient` is built for this direction. One used to be, kept alive at
-    // the end of the loop with `let _ = &eth_client;`; since it made no call, it
-    // only produced the appearance that "the Ethereum side is wired". Holding a
-    // client when there is no submission path implies a capability that does not
-    // exist.
-    //
-    // Nothing is submitted in this direction, so the registry gate is
-    // advisory here: the check reports the bond state and the scan runs
-    // either way. The submitting direction enforces it.
-    let _ = check_relayer_active(&budlum_client, &config).await;
-
-    eprintln!(
-        "BudToEth: scanning for burn events. Submission to Ethereum is NOT available \
-         (no bridge contract deployed yet) - discovered burns are reported, never \
-         submitted with a placeholder proof."
-    );
-
-    let mut interval = tokio::time::interval(Duration::from_secs(config.poll_interval_secs));
-    // `None` until the first head is read, then the next height to scan.
-    let mut next_height: Option<u64> = None;
-    let mut total_burns: u64 = 0;
-
-    loop {
-        interval.tick().await;
-
-        let head = match budlum_head_height(&budlum_client).await {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("BudToEth: cannot read head height: {e}");
-                continue;
-            }
-        };
-
-        // First pass starts at the head: replaying the whole chain on every
-        // restart would hammer the node and re-report burns already seen.
-        let from = *next_height.get_or_insert(head);
-        if from > head {
-            continue; // no new block
-        }
-
-        // The cursor advances only past heights that were really scanned. A
-        // failed block ends the pass and the next tick retries from that
-        // height, so one RPC failure cannot drop a burn from the report
-        // forever.
-        for height in from..=head {
-            match burn_events_in_block(&budlum_client, height).await {
-                Ok(burns) => {
-                    for tx_hash in burns {
-                        total_burns += 1;
-                        eprintln!(
-                            "BudToEth: burn found at height {height} (tx {tx_hash}) - \
-                             NOT submitted: finality proof + Ethereum bridge contract \
-                             missing (settlement contract pending). Total seen: {total_burns}"
-                        );
-                    }
-                    next_height = Some(height + 1);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "BudToEth: block {height} scan failed: {e}; retrying from it next tick"
-                    );
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// Current Budlum head height over RPC.
-async fn budlum_head_height(client: &BudlumClient) -> Result<u64, String> {
-    let val = client
-        .rpc_call("bud_blockNumber", serde_json::json!([]))
-        .await?;
-    parse_hex_height(&val)
-}
-
-/// Hashes of burn transactions in one block.
-///
-/// The node renders the transaction type with `{:?}`, so the wire value is the
-/// variant name. The burn used to be applied by an operator RPC and is a
-/// `BridgeBurn` transaction now, so this matches `BridgeBurn(..)`; the old
-/// `BurnBridgeTransferWithEvent` name is kept in the match because a node on an
-/// older build still renders it that way, and a relayer that silently stopped
-/// detecting burns would look healthy while relaying nothing. Matching on a
-/// prefix keeps a variant that carries fields from being missed.
-async fn burn_events_in_block(client: &BudlumClient, height: u64) -> Result<Vec<String>, String> {
-    let block = client
-        .rpc_call("bud_getBlockByNumber", block_by_number_params(height))
-        .await?;
-    Ok(burn_hashes_from_block(&block))
-}
-
-/// Positional parameters of `bud_getBlockByNumber`: exactly one `u64`.
-///
-/// The node declares `number: u64` (src/rpc/api.rs). A hex string or an extra
-/// flag is an invalid-params error, so every scan would fail.
-fn block_by_number_params(height: u64) -> serde_json::Value {
-    serde_json::json!([height])
-}
-
-/// How a block payload renders a bridge burn transaction (`{:?}` of
-/// `TransactionType::Bridge(BridgeTx::BurnWithEvent(..))`).
-const BURN_TX_TYPE_PREFIX: &str = "Bridge(BurnWithEvent(";
-
-/// Burn transaction hashes in a block payload.
-///
-/// Split from the RPC call so the filter can be tested without a node: the
-/// part that can be wrong here is the matching, not the HTTP.
-fn burn_hashes_from_block(block: &serde_json::Value) -> Vec<String> {
-    let Some(txs) = block.get("transactions").and_then(|t| t.as_array()) else {
-        return Vec::new();
-    };
-    txs.iter()
-        .filter(|tx| {
-            tx.get("type").and_then(|t| t.as_str()).is_some_and(|ty| {
-                // Three shapes: the in-block `BridgeBurn(..)` transaction that
-                // carries a burn now, the retirement-era
-                // `Bridge(BurnWithEvent(..))` rendering, and the operator-RPC
-                // name an older build still prints. A relayer that silently
-                // stopped detecting burns would look healthy while relaying
-                // nothing, so none of them is dropped.
-                ty.starts_with("BridgeBurn(")
-                    || ty.starts_with(BURN_TX_TYPE_PREFIX)
-                    || ty.starts_with("BurnBridgeTransferWithEvent")
-            })
-        })
-        .map(|tx| {
-            tx.get("hash")
-                .and_then(|h| h.as_str())
-                .unwrap_or("<no hash>")
-                .to_string()
-        })
-        .collect()
-}
-
-/// Parse a hex block height as returned by `bud_blockNumber`.
-fn parse_hex_height(val: &serde_json::Value) -> Result<u64, String> {
-    let hex = val
-        .as_str()
-        .ok_or_else(|| "bud_blockNumber did not return a string".to_string())?;
-    u64::from_str_radix(hex.trim_start_matches("0x"), 16)
-        .map_err(|e| format!("bud_blockNumber is not hex: {e}"))
-}
-
 fn main() -> ExitCode {
     budlum_core::crypto::tls::install_default_provider();
     // The Semgrep rule `rust.lang.security.args.args` targets argv[0] being used
@@ -1261,15 +1053,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let outcome = rt.block_on(async {
-        match config.direction {
-            RelayDirection::EthToBud => run_eth_to_bud_loop(config).await,
-            RelayDirection::BudToEth => {
-                run_bud_to_eth_loop(config).await;
-                Ok(())
-            }
-        }
-    });
+    let outcome = rt.block_on(run_eth_to_bud_loop(config));
 
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -1283,8 +1067,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        advance_cursor, block_by_number_params, burn_hashes_from_block, check_body_len,
-        parse_hex_height, scan_window, MAX_LOG_SCAN_BLOCKS, MAX_RPC_BODY_BYTES,
+        advance_cursor, check_body_len, scan_window, MAX_LOG_SCAN_BLOCKS, MAX_RPC_BODY_BYTES,
         MAX_WINDOW_ATTEMPTS, STATUS_NOTICE,
     };
 
@@ -1364,7 +1147,6 @@ mod tests {
     fn eth_to_bud_does_not_start_with_a_placeholder_relayer_address() {
         let config = RelayerConfig {
             bridge_address: format!("0x{}", "11".repeat(20)),
-            direction: RelayDirection::EthToBud,
             ..RelayerConfig::default()
         };
         assert!(run_relayer(&config).is_err());
@@ -1382,93 +1164,14 @@ mod tests {
         assert!(STATUS_NOTICE.contains("Nothing is submitted"));
     }
 
-    fn block_with(types: &[&str]) -> serde_json::Value {
-        let txs: Vec<serde_json::Value> = types
-            .iter()
-            .enumerate()
-            .map(|(i, t)| serde_json::json!({ "hash": format!("0x{i:02x}"), "type": t }))
-            .collect();
-        serde_json::json!({ "transactions": txs })
-    }
-
-    /// The node takes one numeric height; a hex string plus a flag is refused.
-    #[test]
-    fn block_by_number_sends_one_numeric_parameter() {
-        assert_eq!(block_by_number_params(42), serde_json::json!([42]));
-    }
-
-    /// The loop used to report nothing because it read nothing. A block that
-    /// really carries a burn must yield that burn.
-    #[test]
-    fn a_burn_transaction_is_found() {
-        let b = block_with(&["Transfer", "Bridge(BurnWithEvent(BurnRequest))", "Transfer"]);
-        assert_eq!(burn_hashes_from_block(&b), vec!["0x01".to_string()]);
-    }
-
-    /// A variant rendered with its fields still has to match: `{:?}` prints
-    /// `Bridge(BurnWithEvent(BurnRequest { .. }))` or `BridgeBurn(BridgeBurnTx
-    /// { .. })`, and an equality test would miss the nested rendering.
-    #[test]
-    fn a_burn_rendered_with_fields_is_found() {
-        let b = block_with(&["BridgeBurn(BridgeBurnTx { domain: 2 })"]);
-        assert_eq!(burn_hashes_from_block(&b).len(), 1);
-    }
-
-    /// The door the burn moved to: an in-block `BridgeBurn` transaction.
-    #[test]
-    fn the_in_block_burn_transaction_is_found() {
-        let b = block_with(&["Transfer", "BridgeBurn(BridgeBurnTx)", "Transfer"]);
-        assert_eq!(burn_hashes_from_block(&b), vec!["0x01".to_string()]);
-    }
-
-    /// A node on an older build still renders the old name, and a relayer that
-    /// stopped seeing those burns would relay nothing while looking healthy.
-    #[test]
-    fn the_legacy_render_is_still_found() {
-        let b = block_with(&["BurnBridgeTransferWithEvent"]);
-        assert_eq!(burn_hashes_from_block(&b).len(), 1);
-    }
-
-    /// A near-miss name must not count. Matching too loosely would report
-    /// ordinary bridge traffic as burns.
-    #[test]
-    fn other_bridge_transactions_are_not_burns() {
-        let b = block_with(&[
-            "Bridge(Mint(ProvenBridgeEvent))",
-            "Bridge(Lock(LockRequest))",
-            "Transfer",
-        ]);
-        assert!(burn_hashes_from_block(&b).is_empty());
-    }
-
-    #[test]
-    fn a_block_without_transactions_yields_nothing() {
-        assert!(burn_hashes_from_block(&serde_json::json!({})).is_empty());
-        assert!(burn_hashes_from_block(&serde_json::Value::Null).is_empty());
-        assert!(burn_hashes_from_block(&block_with(&[])).is_empty());
-    }
-
-    #[test]
-    fn the_head_height_is_parsed_as_hex() {
-        assert_eq!(parse_hex_height(&serde_json::json!("0x10")).unwrap(), 16);
-        assert_eq!(parse_hex_height(&serde_json::json!("0x0")).unwrap(), 0);
-        assert!(parse_hex_height(&serde_json::json!(16)).is_err());
-        assert!(parse_hex_height(&serde_json::json!("zzz")).is_err());
-    }
-
     use super::*;
 
     #[test]
-    fn parse_direction() {
-        assert_eq!(
-            RelayDirection::parse("eth-to-bud").unwrap(),
-            RelayDirection::EthToBud
-        );
-        assert_eq!(
-            RelayDirection::parse("bud-to-eth").unwrap(),
-            RelayDirection::BudToEth
-        );
-        assert!(RelayDirection::parse("invalid").is_err());
+    fn only_deposits_have_a_direction() {
+        assert!(check_direction("eth-to-bud").is_ok());
+        let refused = check_direction("bud-to-eth").unwrap_err();
+        assert!(refused.contains("released on the hub"), "{refused}");
+        assert!(check_direction("invalid").is_err());
     }
 
     #[test]
@@ -1495,7 +1198,6 @@ mod tests {
         ];
         let cfg = parse_args(&args).unwrap();
         assert_eq!(cfg.relayer_address, "0xabcd");
-        assert_eq!(cfg.direction, RelayDirection::EthToBud);
     }
 
     #[test]

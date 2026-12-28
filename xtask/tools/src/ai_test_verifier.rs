@@ -2,7 +2,7 @@
 //!
 //! It reads `bud_aiOpenRequests` from a node and answers each open request
 //! once through `bud ai-answer`, with a fixed test transform of the input
-//! commitment as the output commitment. The answers are attestation only:
+//! commitment as the output. The answers are attestation only:
 //! they prove the request, result, k-of-n agreement and fee paths work, not
 //! that any inference happened.
 //!
@@ -108,7 +108,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<String, String> {
                 command.args(["--password-file", file]);
             }
             let status = command
-                .args(["--request-id", &request_id, "--output-commitment", &output])
+                .args(["--request-id", &request_id, "--output", &output])
                 .status()
                 .map_err(|e| format!("cannot run bud: {e}"))?;
             if !status.success() {

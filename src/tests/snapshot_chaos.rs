@@ -90,7 +90,7 @@ mod tests {
         *value = serde_json::Value::from(9_000_000u64);
         std::fs::write(&file, serde_json::to_string_pretty(&j).unwrap()).expect("rewrite");
 
-        let res = pm.load_latest_snapshot_v2();
+        let res = pm.load_latest_snapshot_v2(u64::MAX);
         assert!(res.is_err(), "an integrity violation has to be refused");
         assert!(
             !file.exists(),
@@ -126,7 +126,7 @@ mod tests {
         forged
             .register("evil.bud".to_string(), eve, 0, 100)
             .expect("register");
-        snap.bns_registry = Some(forged);
+        snap.bns_registry = Some(forged.into());
 
         // Schema-4: the BNS registry is part of the digest, so the mutation has
         // to be refused.
@@ -263,7 +263,7 @@ mod tests {
         // After the fix a SINGLE call is enough: the loader quarantines the half
         // file and falls back to the older valid candidate on its own.
         let first = pm
-            .load_latest_snapshot_v2()
+            .load_latest_snapshot_v2(u64::MAX)
             .expect("it has to fall back to the older one")
             .expect("older present");
         assert_eq!(first.height, 10);

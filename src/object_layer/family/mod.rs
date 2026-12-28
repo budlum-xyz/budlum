@@ -606,7 +606,7 @@ mod tests {
         // Baseline valid non-EVM slice proof succeeds.
         let valid_proof = HomeSliceProof {
             state_root: leaf,
-            contract_account_proof: vec![raw_merkle.clone()],
+            contract_account_proof: vec![raw_merkle],
             storage_proofs: Vec::new(),
         };
         assert_eq!(
@@ -615,7 +615,7 @@ mod tests {
         );
 
         // Non-empty unverified storage_proofs on a non-EVM family must be refused.
-        let mut with_storage = valid_proof.clone();
+        let mut with_storage = valid_proof;
         with_storage.storage_proofs = vec![([0xAA; 32], [0xBB; 32], vec![vec![0xDE, 0xAD]])];
         assert_eq!(
             profile.verify_home_slice_proof("solana:devnet", &contract, &slice, &with_storage),

@@ -26,16 +26,6 @@ const INITIAL_STATE: &[(&str, &str, &str)] = &[
         "a fresh account state starts at genesis statuses",
     ),
     (
-        "src/core/account.rs",
-        "with_storage",
-        "a fresh account state over a store starts at genesis statuses",
-    ),
-    (
-        "src/core/account.rs",
-        "from_snapshot",
-        "a snapshot written before the registry existed restores genesis statuses",
-    ),
-    (
         "src/chain/blockchain.rs",
         "new_with_genesis",
         "a new chain starts from the genesis state",
@@ -49,6 +39,11 @@ const INITIAL_STATE: &[(&str, &str, &str)] = &[
         "src/consensus/poa.rs",
         "standalone_registry",
         "the registry-less PoA trait methods score under genesis statuses; the chain's fork choice calls is_better_chain_under with its own registry",
+    ),
+    (
+        "src/chain/genesis.rs",
+        "validate_launch_lanes",
+        "the launch check reads the genesis file under the statuses the first block starts from",
     ),
 ];
 
@@ -81,14 +76,25 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, std::path::PathBuf)>) {
     }
 }
 
-/// Every `(file, function)` in production code that builds a genesis registry
+/// A file and the function in it.
+type Site = (String, String);
+
+/// Every [`Site`] in production code that builds a genesis registry
 /// outside the initial-state constructors. Test items are stripped before the
 /// scan, so a line number would not match the file; the function names the
 /// site.
-fn offenders(root: &Path) -> Vec<(String, String)> {
+///
+/// Beside them, the constructors of the list whose file still stands and no
+/// longer makes the call: a name left there lets a later call through unread.
+fn offenders(root: &Path) -> (Vec<Site>, Vec<Site>) {
     let mut files = Vec::new();
     walk(&root.join("src"), root, &mut files);
     let mut out = Vec::new();
+    let mut idle: Vec<Site> = INITIAL_STATE
+        .iter()
+        .filter(|(file, ..)| root.join(file).is_file())
+        .map(|(file, function, _)| ((*file).to_string(), (*function).to_string()))
+        .collect();
     for (rel, path) in files {
         let Some(text) = super::pq_scan::production_text(&path) else {
             continue;
@@ -102,12 +108,14 @@ fn offenders(root: &Path) -> Vec<(String, String)> {
             let allowed = INITIAL_STATE
                 .iter()
                 .any(|(file, f, _)| *file == rel && *f == function);
-            if !allowed {
+            if allowed {
+                idle.retain(|(file, f)| *file != rel || *f != function);
+            } else {
                 out.push((rel.clone(), function));
             }
         }
     }
-    out
+    (out, idle)
 }
 
 /// Run the gate.
@@ -116,7 +124,16 @@ fn offenders(root: &Path) -> Vec<(String, String)> {
 ///
 /// A finding, as a sentence.
 pub fn run(root: &Path) -> Result<String, String> {
-    let found = offenders(root);
+    let (found, idle) = offenders(root);
+    if !idle.is_empty() {
+        return Err(format!(
+            "FAIL: INITIAL_STATE names constructors that build no genesis registry any more: {}. Remove them.",
+            idle.iter()
+                .map(|(file, function)| format!("{file} (fn {function})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if found.is_empty() {
         return Ok(format!(
             "scheme registry is the chain's OK: production code builds a genesis registry only in {} initial-state constructors",
@@ -147,12 +164,12 @@ pub fn self_test() -> Result<String, String> {
         let src = dir.join("src/core");
         std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
         let account = src.join("account.rs");
-        std::fs::write(
-            &account,
-            "pub fn new() -> S { S { r: SchemeStatusRegistry::genesis() } }\n\
-             #[cfg(test)]\nmod tests {\n    fn t() { let _ = SchemeStatusRegistry::genesis(); }\n}\n",
-        )
-        .map_err(|e| e.to_string())?;
+        let constructor = |name: &str| {
+            format!("pub fn {name}() -> S {{ S {{ r: SchemeStatusRegistry::genesis() }} }}\n")
+        };
+        let constructor = constructor("new");
+        let tests = "#[cfg(test)]\nmod tests {\n    fn t() { let _ = SchemeStatusRegistry::genesis(); }\n}\n";
+        std::fs::write(&account, constructor.clone() + tests).map_err(|e| e.to_string())?;
         run(&dir).map_err(|e| format!("canary: a clean tree was refused: {e}"))?;
 
         let verifier = src.join("verify.rs");
@@ -174,11 +191,17 @@ pub fn self_test() -> Result<String, String> {
 
         std::fs::write(
             &account,
-            "pub fn verify_account() -> bool { verify_in(&SchemeStatusRegistry::genesis(), b\"\") }\n",
+            constructor
+                + "pub fn verify_account() -> bool { verify_in(&SchemeStatusRegistry::genesis(), b\"\") }\n",
         )
         .map_err(|e| e.to_string())?;
-        if run(&dir).is_ok() {
+        if !run(&dir).is_err_and(|e| e.contains("verify_account")) {
             return Err("canary: a non-constructor in an allowed file was let through".into());
+        }
+        std::fs::write(&account, "pub fn new() -> S { S::default() }\n")
+            .map_err(|e| e.to_string())?;
+        if !run(&dir).is_err_and(|e| e.contains("(fn new)")) {
+            return Err("canary: a constructor that makes no call kept its place".into());
         }
         Ok("scheme registry gate self-test OK: production genesis verification refused, tests and constructors pass".to_string())
     })();

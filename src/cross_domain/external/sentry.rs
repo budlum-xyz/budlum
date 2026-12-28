@@ -5,9 +5,16 @@
 //! observations (height, state root, finality timestamp, remaining light-client
 //! trusting window, cryptographic quantum posture, and shared-security restake
 //! concentration). `ConsensusSentry` evaluates every observation without floats,
-//! wall-clock reads, or privileged admin overrides, escalates per-domain circuit
-//! state monotonically on faults, commits a length-prefixed SHA-256 audit root,
-//! and emits canonical human- and machine-readable status lines.
+//! wall-clock reads, or privileged admin overrides, commits a length-prefixed
+//! SHA-256 audit root, and emits canonical human- and machine-readable status
+//! lines.
+//!
+//! A domain's circuit is the strictest level among its [`SentryHold`]s, the
+//! reasons that keep it out of `Open`. A hold goes with its reason: silence
+//! ends with fresh finality, a registry freeze with the thaw, quantum exposure
+//! with the alarm. A safety fault (two roots for one height, a deep reorg, a
+//! restake share at the BFT ceiling) goes only with a governance decision, and
+//! not before the cooldown since the fault has passed.
 //!
 //! Convenience: exposed for external finality intake, RPC health surfaces,
 //! governance slashing hooks, and testnet launch-gate verification.
@@ -21,42 +28,51 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 /// Domain-separation tag for an individual `SentryAlert` digest.
-pub const DOMAIN_SENTRY_EVENT: &[u8] = b"BDLM_SENTRY_EVENT_V1";
+const DOMAIN_SENTRY_EVENT: &[u8] = b"BDLM_SENTRY_EVENT_V1";
 
 /// Domain-separation tag for `ConsensusSentry::state_root`.
-pub const DOMAIN_SENTRY_AUDIT_ROOT: &[u8] = b"BDLM_SENTRY_AUDIT_ROOT_V1";
+pub const DOMAIN_SENTRY_AUDIT_ROOT: &[u8] = b"BDLM_SENTRY_AUDIT_ROOT_V2";
 
 /// Domain-separation tag for `TestnetLaunchVerdict::commitment`.
-pub const DOMAIN_SENTRY_LAUNCH_VERDICT: &[u8] = b"BDLM_SENTRY_LAUNCH_VERDICT_V1";
+const DOMAIN_SENTRY_LAUNCH_VERDICT: &[u8] = b"BDLM_SENTRY_LAUNCH_VERDICT_V1";
 
-/// Maximum watched consensus domains before fail-closed refusal.
+/// Maximum watched domains of one key family before fail-closed refusal.
+///
+/// The Sentry watches two families: consensus domains under `domain:<id>`,
+/// which the value gates read, and external intake domains under
+/// `ext:<key>`. Each family has room of its own, so a crowd of external
+/// domains cannot push a consensus domain out of the watch: an unwatched
+/// domain reads as clear.
 pub const MAX_SENTRY_DOMAINS: usize = crate::domain::registry::MAX_REGISTERED_DOMAINS;
 const _: () = assert!(MAX_SENTRY_DOMAINS == crate::domain::registry::MAX_REGISTERED_DOMAINS);
 
+/// Key prefix of an external intake domain.
+const EXTERNAL_KEY_PREFIX: &str = "ext:";
+
 /// Maximum retained alerts in the bounded on-chain ring log.
-pub const MAX_SENTRY_EVENTS: usize = 4_096;
+const MAX_SENTRY_EVENTS: usize = 4_096;
 
 /// Maximum identifier byte length accepted for a domain key.
-pub const MAX_DOMAIN_ID_LEN: usize = 128;
+pub(crate) const MAX_DOMAIN_ID_LEN: usize = 128;
 
 /// Default maximum shared-security restaking share per domain (30.0000% = `300_000` ppm),
 /// preserving a strict safety margin below the 1/3 BFT corruption threshold.
-pub const DEFAULT_MAX_RESTAKE_SHARE_PPM: u32 = 300_000;
+pub(crate) const DEFAULT_MAX_RESTAKE_SHARE_PPM: u32 = 300_000;
 
 /// Hard classical BFT adversarial corruption ceiling (33.3333% = `333_333` ppm).
-pub const BFT_CORRUPTION_CEILING_PPM: u32 = 333_333;
+pub(crate) const BFT_CORRUPTION_CEILING_PPM: u32 = 333_333;
 
 /// One hundred percent in parts per million.
-pub const FULL_SCALE_PPM: u32 = 1_000_000;
+const FULL_SCALE_PPM: u32 = 1_000_000;
 
 /// Canonical Budlum Testnet EVM chain identifier.
-pub const CANONICAL_TESTNET_EVM_CHAIN_ID: u64 = 45_261;
+pub(crate) const CANONICAL_TESTNET_EVM_CHAIN_ID: u64 = 45_261;
 
 /// Canonical Budlum Testnet Aptos chain identifier.
-pub const CANONICAL_TESTNET_APTOS_CHAIN_ID: u8 = 205;
+pub(crate) const CANONICAL_TESTNET_APTOS_CHAIN_ID: u8 = 205;
 
 /// Canonical Budlum Testnet Cosmos chain identifier.
-pub const CANONICAL_TESTNET_COSMOS_CHAIN_ID: &str = "budlum-testnet-1";
+pub(crate) const CANONICAL_TESTNET_COSMOS_CHAIN_ID: &str = "budlum-testnet-1";
 
 fn update_lp(hasher: &mut Sha256, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -140,6 +156,139 @@ impl SentryCircuitState {
             Self::Throttled => 1,
             Self::Halted => 2,
             Self::Frozen => 3,
+        }
+    }
+}
+
+/// One reason the Sentry keeps a domain's circuit out of `Open`.
+///
+/// The circuit used to be one level that only rose. An hour without finality
+/// closed a domain to every value move for good: the next commitment arrived,
+/// and nothing lowered the level again. A hold names the reason instead, so
+/// each one can end the way it began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SentryHold {
+    /// No fresh finality within `max_finality_stall_secs`. Goes when the
+    /// finalized height advances.
+    FinalityStall,
+    /// Rejected proofs reached the threshold. Goes when the finalized height
+    /// advances.
+    ProofFailures,
+    /// The finalized height fell back by at most `max_reorg_blocks`. Goes when
+    /// the replacing branch passes the old height.
+    ShallowReorg,
+    /// The light-client trusting window is below its margin. Follows the
+    /// window.
+    TrustingWindowLow,
+    /// The light-client trusting window ran out. Follows the window.
+    TrustingWindowExpired,
+    /// The restake share is above the policy cap. Follows the share.
+    RestakeOverCap,
+    /// The domain registry holds the domain `Frozen`. Follows the registry.
+    RegistryFrozen,
+    /// A domain on classical cryptography under the quantum alarm. Follows the
+    /// alarm and the posture the domain has shown.
+    QuantumExposure,
+    /// Two distinct roots for one finalized height. Only governance lifts it.
+    ConflictingFinality,
+    /// The finalized height fell back deeper than `max_reorg_blocks`. Only
+    /// governance lifts it.
+    DeepReorg,
+    /// The restake share reached the BFT corruption ceiling. Only governance
+    /// lifts it.
+    RestakeAtCeiling,
+}
+
+impl SentryHold {
+    /// The circuit level this hold asks for.
+    #[must_use]
+    pub const fn level(self) -> SentryCircuitState {
+        match self {
+            Self::TrustingWindowLow | Self::RestakeOverCap => SentryCircuitState::Throttled,
+            Self::FinalityStall
+            | Self::ProofFailures
+            | Self::ShallowReorg
+            | Self::TrustingWindowExpired
+            | Self::RegistryFrozen => SentryCircuitState::Halted,
+            Self::QuantumExposure
+            | Self::ConflictingFinality
+            | Self::DeepReorg
+            | Self::RestakeAtCeiling => SentryCircuitState::Frozen,
+        }
+    }
+
+    /// Whether only a governance decision lifts this hold.
+    #[must_use]
+    pub const fn needs_governance(self) -> bool {
+        matches!(
+            self,
+            Self::ConflictingFinality | Self::DeepReorg | Self::RestakeAtCeiling
+        )
+    }
+
+    /// Canonical label for RPC and the audit report.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FinalityStall => "FINALITY_STALL",
+            Self::ProofFailures => "PROOF_FAILURES",
+            Self::ShallowReorg => "SHALLOW_REORG",
+            Self::TrustingWindowLow => "TRUSTING_WINDOW_LOW",
+            Self::TrustingWindowExpired => "TRUSTING_WINDOW_EXPIRED",
+            Self::RestakeOverCap => "RESTAKE_OVER_CAP",
+            Self::RegistryFrozen => "REGISTRY_FROZEN",
+            Self::QuantumExposure => "QUANTUM_EXPOSURE",
+            Self::ConflictingFinality => "CONFLICTING_FINALITY",
+            Self::DeepReorg => "DEEP_REORG",
+            Self::RestakeAtCeiling => "RESTAKE_AT_CEILING",
+        }
+    }
+
+    const fn severity(self) -> SentrySeverity {
+        match self {
+            Self::TrustingWindowLow => SentrySeverity::Medium,
+            Self::FinalityStall
+            | Self::ProofFailures
+            | Self::ShallowReorg
+            | Self::TrustingWindowExpired
+            | Self::RestakeOverCap
+            | Self::RegistryFrozen => SentrySeverity::High,
+            Self::QuantumExposure
+            | Self::ConflictingFinality
+            | Self::DeepReorg
+            | Self::RestakeAtCeiling => SentrySeverity::Critical,
+        }
+    }
+
+    const fn action(self) -> SentryAction {
+        match self {
+            Self::TrustingWindowLow => SentryAction::DemandHeaderRefresh,
+            Self::RestakeOverCap => SentryAction::CapRestakeIntake,
+            Self::FinalityStall
+            | Self::ProofFailures
+            | Self::ShallowReorg
+            | Self::TrustingWindowExpired
+            | Self::RegistryFrozen => SentryAction::HaltInboundBridge,
+            Self::QuantumExposure => SentryAction::IsolateClassicalDomain,
+            Self::ConflictingFinality | Self::DeepReorg | Self::RestakeAtCeiling => {
+                SentryAction::FreezeDomainAndSlash
+            }
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::FinalityStall => 0,
+            Self::ProofFailures => 1,
+            Self::ShallowReorg => 2,
+            Self::TrustingWindowLow => 3,
+            Self::TrustingWindowExpired => 4,
+            Self::RestakeOverCap => 5,
+            Self::RegistryFrozen => 6,
+            Self::QuantumExposure => 7,
+            Self::ConflictingFinality => 8,
+            Self::DeepReorg => 9,
+            Self::RestakeAtCeiling => 10,
         }
     }
 }
@@ -232,6 +381,8 @@ pub enum SentryFindingKind {
     RestakingContagion { share_ppm: u32, ceiling_ppm: u32 },
     /// CRQC posture activated while domain relies strictly on classical crypto.
     ClassicalExposureUnderCrqc,
+    /// The domain registry holds the domain frozen.
+    FrozenInRegistry,
 }
 
 impl SentryFindingKind {
@@ -292,6 +443,9 @@ impl SentryFindingKind {
             Self::ClassicalExposureUnderCrqc => {
                 h.update([7u8]);
             }
+            Self::FrozenInRegistry => {
+                h.update([8u8]);
+            }
         }
     }
 }
@@ -318,6 +472,25 @@ pub struct SentryDomainPolicy {
 }
 
 impl SentryDomainPolicy {
+    /// The thresholds every domain of this chain is watched under.
+    ///
+    /// `consensus_family` is taken from the domain's own record, whose name a
+    /// registrant chooses. It is cut to what [`Self::validate`] accepts: a
+    /// name too long for the Sentry must not leave the domain unwatched.
+    #[must_use]
+    pub fn standard(consensus_family: &str, quantum_posture: DomainQuantumPosture) -> Self {
+        Self {
+            consensus_family: bounded_family(consensus_family),
+            quantum_posture,
+            max_finality_stall_secs: 3_600,
+            min_trusting_window_secs: 600,
+            max_reorg_blocks: 6,
+            max_consecutive_proof_failures: 3,
+            max_restake_share_ppm: DEFAULT_MAX_RESTAKE_SHARE_PPM,
+            recovery_cooldown_secs: 3_600,
+        }
+    }
+
     /// Validate deterministic bounds on all policy thresholds.
     ///
     /// exposed for: domain registration validation.
@@ -366,6 +539,21 @@ pub struct SentryObservation {
     pub restake_share_ppm: u32,
 }
 
+/// What the block-end pass knows about one watched domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentrySample {
+    /// Sentry key (`domain:<id>` or `ext:<key>`).
+    pub domain_id: String,
+    /// Consensus family named by the domain's own record.
+    pub consensus_family: String,
+    /// Posture the domain's record and observed evidence show today.
+    pub quantum_posture: DomainQuantumPosture,
+    /// Height and root of the domain's finalized tip, once it has one.
+    pub tip: Option<(u64, [u8; 32])>,
+    /// Whether the domain registry holds the domain `Frozen`.
+    pub registry_frozen: bool,
+}
+
 /// Signed-free, deterministic alert committed to the Sentry audit log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentryAlert {
@@ -394,32 +582,50 @@ impl SentryAlert {
         action: SentryAction,
         resulting_state: SentryCircuitState,
     ) -> Self {
-        let mut h = Sha256::new();
-        update_lp(&mut h, DOMAIN_SENTRY_EVENT);
-        update_lp(&mut h, domain_id.as_bytes());
-        h.update(observed_at_secs.to_le_bytes());
-        h.update([severity.code(), action.code(), resulting_state.code()]);
-        kind.hash_into(&mut h);
-        let event_id: [u8; 32] = h.finalize().into();
-        Self {
+        let mut alert = Self {
             domain_id,
             observed_at_secs,
             severity,
             kind,
             action,
             resulting_state,
-            event_id,
-        }
+            event_id: [0u8; 32],
+        };
+        alert.event_id = alert.digest();
+        alert
+    }
+
+    /// The id the alert's own fields give it.
+    fn digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        update_lp(&mut h, DOMAIN_SENTRY_EVENT);
+        update_lp(&mut h, self.domain_id.as_bytes());
+        h.update(self.observed_at_secs.to_le_bytes());
+        h.update([
+            self.severity.code(),
+            self.action.code(),
+            self.resulting_state.code(),
+        ]);
+        self.kind.hash_into(&mut h);
+        h.finalize().into()
     }
 }
 
 /// Tracked canonical state for one watched consensus domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchedDomainState {
-    /// Immutable policy thresholds bound at registration.
+    /// Policy thresholds bound at registration. The posture and the family
+    /// name follow the domain's own record.
     pub policy: SentryDomainPolicy,
-    /// Current circuit-breaker state.
+    /// Current circuit-breaker state: the strictest level among `holds`.
     pub circuit: SentryCircuitState,
+    /// The reasons the circuit is not `Open`.
+    #[serde(default)]
+    pub holds: BTreeSet<SentryHold>,
+    /// A governance decision recovers this domain once the cooldown since the
+    /// last escalation has passed.
+    #[serde(default)]
+    pub recovery_approved: bool,
     /// Highest accepted finalized height (`None` before first valid observation).
     pub last_height: Option<u64>,
     /// State root committed at `last_height`.
@@ -432,6 +638,37 @@ pub struct WatchedDomainState {
     pub consecutive_proof_failures: u32,
     /// Latest observed shared-security restake share in ppm.
     pub latest_restake_share_ppm: u32,
+}
+
+impl WatchedDomainState {
+    /// The labels of the holds that stand, in their canonical order.
+    #[must_use]
+    pub fn hold_labels(&self) -> Vec<&'static str> {
+        self.holds.iter().map(|hold| hold.label()).collect()
+    }
+
+    /// Bring the circuit in line with the holds that stand.
+    fn settle(&mut self) {
+        self.circuit = self
+            .holds
+            .iter()
+            .map(|hold| hold.level())
+            .max()
+            .unwrap_or(SentryCircuitState::Open);
+    }
+
+    fn release(&mut self, gone: &[SentryHold]) {
+        self.holds.retain(|hold| !gone.contains(hold));
+        self.settle();
+    }
+
+    /// Whether the tracked head stands still: under the quantum alarm a
+    /// classical domain's finality can be forged, and a safety fault leaves
+    /// the last good head as the anchor until governance has judged it.
+    fn head_is_pinned(&self) -> bool {
+        self.holds.contains(&SentryHold::QuantumExposure)
+            || (!self.recovery_approved && self.holds.iter().any(|hold| hold.needs_governance()))
+    }
 }
 
 /// Errors returned by `ConsensusSentry` registration, observation, and recovery.
@@ -488,6 +725,18 @@ impl ConsensusSentry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty() && self.alerts.is_empty() && !self.crqc_alarm_active
+    }
+
+    /// Whether every alert is the one its id names, and the ids that keep an
+    /// alert from being raised twice are those of the alerts. The root binds
+    /// the ids of the alerts alone.
+    pub(crate) fn alerts_agree(&self) -> bool {
+        let ids: BTreeSet<[u8; 32]> = self.alerts.iter().map(|alert| alert.event_id).collect();
+        ids == self.seen_event_ids
+            && self
+                .alerts
+                .iter()
+                .all(|alert| alert.digest() == alert.event_id)
     }
 
     /// Borrow all deterministically tracked watched domains.
@@ -555,30 +804,97 @@ impl ConsensusSentry {
         if self.domains.contains_key(&id) {
             return Err(SentryError::DuplicateDomain(id));
         }
-        if self.domains.len() >= MAX_SENTRY_DOMAINS {
+        let external = id.starts_with(EXTERNAL_KEY_PREFIX);
+        let family_size = self
+            .domains
+            .keys()
+            .filter(|key| key.starts_with(EXTERNAL_KEY_PREFIX) == external)
+            .count();
+        if family_size >= MAX_SENTRY_DOMAINS {
             return Err(SentryError::DomainCapacityExceeded {
                 max: MAX_SENTRY_DOMAINS,
             });
         }
-        let initial_circuit = if self.crqc_alarm_active && !policy.quantum_posture.survives_crqc() {
-            SentryCircuitState::Frozen
-        } else {
-            SentryCircuitState::Open
+        let mut state = WatchedDomainState {
+            policy,
+            circuit: SentryCircuitState::Open,
+            holds: BTreeSet::new(),
+            recovery_approved: false,
+            last_height: None,
+            last_state_root: None,
+            last_progress_secs: None,
+            last_escalation_secs: None,
+            consecutive_proof_failures: 0,
+            latest_restake_share_ppm: 0,
         };
-        self.domains.insert(
-            id,
-            WatchedDomainState {
-                policy,
-                circuit: initial_circuit,
-                last_height: None,
-                last_state_root: None,
-                last_progress_secs: None,
-                last_escalation_secs: None,
-                consecutive_proof_failures: 0,
-                latest_restake_share_ppm: 0,
-            },
-        );
+        if self.crqc_alarm_active && !state.policy.quantum_posture.survives_crqc() {
+            state.holds.insert(SentryHold::QuantumExposure);
+            state.settle();
+        }
+        self.domains.insert(id, state);
         Ok(())
+    }
+
+    /// Bring one domain's record in line with what the chain knows about it at
+    /// the end of a block, and return how many alerts that raised.
+    ///
+    /// A domain that is not watched yet is registered here. The posture is
+    /// read again every time: a domain is registered before it has shown any
+    /// evidence, so the first reading is a guess, and an alarm that acted on
+    /// it would isolate a domain already shown to rest on hashes, or spare one
+    /// shown to rest on a classical signature.
+    pub fn watch(&mut self, sample: &SentrySample, now_secs: u64) -> usize {
+        let id = sample.domain_id.as_str();
+        if let Some(state) = self.domains.get_mut(id) {
+            state.policy.quantum_posture = sample.quantum_posture;
+            state.policy.consensus_family = bounded_family(&sample.consensus_family);
+        } else if let Err(error) = self.register_domain(
+            id,
+            SentryDomainPolicy::standard(&sample.consensus_family, sample.quantum_posture),
+        ) {
+            tracing::error!("the sentry cannot watch {id}: {error:?}");
+            return 0;
+        }
+        let mut raised = Vec::new();
+        raised.extend(self.judge_quantum_exposure(id, now_secs));
+        if sample.registry_frozen {
+            raised.extend(self.raise(
+                id,
+                now_secs,
+                SentryHold::RegistryFrozen,
+                SentryFindingKind::FrozenInRegistry,
+            ));
+        } else {
+            self.release(id, &[SentryHold::RegistryFrozen]);
+        }
+        if let Some((height, state_root)) = sample.tip {
+            match self.observe(&SentryObservation {
+                domain_id: sample.domain_id.clone(),
+                height,
+                state_root,
+                observed_at_secs: now_secs,
+                remaining_trust_window_secs: None,
+                restake_share_ppm: 0,
+            }) {
+                Ok(alerts) => raised.extend(alerts),
+                Err(error) => tracing::warn!("the sentry refused a sample of {id}: {error:?}"),
+            }
+        }
+        raised.len()
+    }
+
+    /// Drop the record of every domain `keep` does not name. A domain that
+    /// left its registry has nothing to protect, and its record would hold a
+    /// place a live domain needs.
+    pub fn retain_domains(&mut self, keep: &BTreeSet<String>) {
+        self.domains.retain(|id, _| keep.contains(id));
+    }
+
+    /// Drop the record of a domain that left the registry. Its alerts stay:
+    /// they are the history of what happened, not a claim about a domain that
+    /// still exists.
+    pub fn forget_domain(&mut self, domain_id: &str) {
+        self.domains.remove(domain_id);
     }
 
     /// Activate the global CRQC quantum threat posture: immediately isolates every
@@ -588,26 +904,42 @@ impl ConsensusSentry {
     /// Convenience: exposed for governance/protocol quantum emergency hooks.
     pub fn activate_crqc_alarm(&mut self, observed_at_secs: u64) -> Vec<SentryAlert> {
         self.crqc_alarm_active = true;
-        let classical_ids: Vec<String> = self
-            .domains
-            .iter()
-            .filter(|(_, d)| !d.policy.quantum_posture.survives_crqc())
-            .map(|(id, _)| id.clone())
-            .collect();
-        let mut emitted = Vec::new();
-        for id in classical_ids {
-            if let Some(alert) = self.escalate_and_record(
-                &id,
-                observed_at_secs,
-                SentrySeverity::Critical,
-                SentryFindingKind::ClassicalExposureUnderCrqc,
-                SentryAction::IsolateClassicalDomain,
-                SentryCircuitState::Frozen,
-            ) {
-                emitted.push(alert);
-            }
+        let ids: Vec<String> = self.domains.keys().cloned().collect();
+        ids.iter()
+            .filter_map(|id| self.judge_quantum_exposure(id, observed_at_secs))
+            .collect()
+    }
+
+    /// End the global CRQC posture: every domain the alarm isolated loses that
+    /// hold. Whatever else holds its circuit stays.
+    pub fn lift_crqc_alarm(&mut self) {
+        self.crqc_alarm_active = false;
+        for state in self.domains.values_mut() {
+            state.release(&[SentryHold::QuantumExposure]);
         }
-        emitted
+    }
+
+    /// Hold a classical domain under the alarm and release every other one.
+    fn judge_quantum_exposure(
+        &mut self,
+        domain_id: &str,
+        observed_at_secs: u64,
+    ) -> Option<SentryAlert> {
+        let exposed = self.crqc_alarm_active
+            && self
+                .domains
+                .get(domain_id)
+                .is_some_and(|state| !state.policy.quantum_posture.survives_crqc());
+        if !exposed {
+            self.release(domain_id, &[SentryHold::QuantumExposure]);
+            return None;
+        }
+        self.raise(
+            domain_id,
+            observed_at_secs,
+            SentryHold::QuantumExposure,
+            SentryFindingKind::ClassicalExposureUnderCrqc,
+        )
     }
 
     /// Record a rejected proof submission against `domain_id` and halt inbound
@@ -631,23 +963,21 @@ impl ConsensusSentry {
             )
         };
         if count >= threshold {
-            return Ok(self.escalate_and_record(
+            return Ok(self.raise(
                 domain_id,
                 observed_at_secs,
-                SentrySeverity::High,
+                SentryHold::ProofFailures,
                 SentryFindingKind::RepeatedProofFailure {
                     consecutive_failures: count,
                     threshold,
                 },
-                SentryAction::HaltInboundBridge,
-                SentryCircuitState::Halted,
             ));
         }
         Ok(None)
     }
 
     /// Poll liveness across all watched domains at `now_secs`, halting any domain
-    /// whose silence exceeds `max_finality_stall_secs`.
+    /// whose silence exceeds `max_finality_stall_secs` until it finalizes again.
     ///
     /// Convenience: exposed for per-block/per-epoch Sentry tick evaluation.
     pub fn check_liveness(&mut self, now_secs: u64) -> Vec<SentryAlert> {
@@ -666,26 +996,26 @@ impl ConsensusSentry {
             .collect();
         let mut emitted = Vec::new();
         for (id, silent_secs, max_allowed_secs) in stalled {
-            if let Some(alert) = self.escalate_and_record(
+            emitted.extend(self.raise(
                 &id,
                 now_secs,
-                SentrySeverity::High,
+                SentryHold::FinalityStall,
                 SentryFindingKind::FinalityStall {
                     silent_secs,
                     max_allowed_secs,
                 },
-                SentryAction::HaltInboundBridge,
-                SentryCircuitState::Halted,
-            ) {
-                emitted.push(alert);
-            }
+            ));
         }
         emitted
     }
 
-    /// Evaluate a new canonical finality observation for a registered domain,
-    /// escalating circuit state monotonically on safety, liveness, restaking, or
-    /// quantum-posture violations.
+    /// Evaluate a new canonical finality observation for a registered domain:
+    /// raise a hold for every safety, liveness, restaking or quantum-posture
+    /// violation it shows, and release the holds whose reason it ends.
+    ///
+    /// An alert is written when a hold begins, not while it stands. The same
+    /// silence used to write one in every block, and a stalled domain pushed
+    /// everybody else's evidence out of the bounded log.
     ///
     /// Convenience: exposed for external finality intake pipelines.
     pub fn observe(&mut self, obs: &SentryObservation) -> Result<Vec<SentryAlert>, SentryError> {
@@ -695,199 +1025,224 @@ impl ConsensusSentry {
         if obs.restake_share_ppm > FULL_SCALE_PPM {
             return Err(SentryError::InvalidRestakeSharePpm(obs.restake_share_ppm));
         }
-
-        let snapshot = self
+        let id = obs.domain_id.as_str();
+        let now = obs.observed_at_secs;
+        let before = self
             .domains
-            .get(&obs.domain_id)
+            .get(id)
             .cloned()
             .ok_or_else(|| SentryError::UnknownDomain(obs.domain_id.clone()))?;
-
-        if let Some(prev_ts) = snapshot.last_progress_secs {
-            if obs.observed_at_secs < prev_ts {
-                return Err(SentryError::TimestampRegression {
-                    got: obs.observed_at_secs,
-                    min: prev_ts,
-                });
+        if let Some(min) = before.last_progress_secs {
+            if now < min {
+                return Err(SentryError::TimestampRegression { got: now, min });
             }
         }
-
+        let advances = before.last_height.is_none_or(|prev| obs.height > prev);
         let mut emitted = Vec::new();
-        let mut safety_fault = false;
 
         // 1. CRQC posture enforcement.
-        if self.crqc_alarm_active && !snapshot.policy.quantum_posture.survives_crqc() {
-            safety_fault = true;
-            if let Some(a) = self.escalate_and_record(
-                &obs.domain_id,
-                obs.observed_at_secs,
-                SentrySeverity::Critical,
-                SentryFindingKind::ClassicalExposureUnderCrqc,
-                SentryAction::IsolateClassicalDomain,
-                SentryCircuitState::Frozen,
-            ) {
-                emitted.push(a);
-            }
-        }
+        emitted.extend(self.judge_quantum_exposure(id, now));
 
-        // 2. Finality safety checks: same-height equivocation and height regression.
-        if let (Some(prev_h), Some(prev_root)) = (snapshot.last_height, snapshot.last_state_root) {
+        // 2. Finality safety: same-height equivocation and height regression.
+        if let (Some(prev_h), Some(prev_root)) = (before.last_height, before.last_state_root) {
             if obs.height == prev_h && !bool::from(obs.state_root.ct_eq(&prev_root)) {
-                safety_fault = true;
-                if let Some(a) = self.escalate_and_record(
-                    &obs.domain_id,
-                    obs.observed_at_secs,
-                    SentrySeverity::Critical,
-                    SentryFindingKind::ConflictingFinality {
-                        height: obs.height,
-                        prior_root: prev_root,
-                        conflicting_root: obs.state_root,
-                    },
-                    SentryAction::FreezeDomainAndSlash,
-                    SentryCircuitState::Frozen,
-                ) {
-                    emitted.push(a);
+                if before.holds.contains(&SentryHold::ShallowReorg) {
+                    // The branch that replaced the old one has reached the old
+                    // height. The reorg is known and holds the circuit; its
+                    // second half is not an equivocation of its own.
+                    if let Some(state) = self.domains.get_mut(id) {
+                        if !state.head_is_pinned() {
+                            state.last_state_root = Some(obs.state_root);
+                        }
+                    }
+                } else {
+                    emitted.extend(self.raise(
+                        id,
+                        now,
+                        SentryHold::ConflictingFinality,
+                        SentryFindingKind::ConflictingFinality {
+                            height: obs.height,
+                            prior_root: prev_root,
+                            conflicting_root: obs.state_root,
+                        },
+                    ));
                 }
             } else if obs.height < prev_h {
-                safety_fault = true;
-                let rollback = prev_h - obs.height;
-                let (sev, next_state, action) = if rollback > snapshot.policy.max_reorg_blocks {
-                    (
-                        SentrySeverity::Critical,
-                        SentryCircuitState::Frozen,
-                        SentryAction::FreezeDomainAndSlash,
-                    )
+                let rollback_blocks = prev_h - obs.height;
+                let hold = if rollback_blocks > before.policy.max_reorg_blocks {
+                    SentryHold::DeepReorg
                 } else {
-                    (
-                        SentrySeverity::High,
-                        SentryCircuitState::Halted,
-                        SentryAction::HaltInboundBridge,
-                    )
+                    SentryHold::ShallowReorg
                 };
-                if let Some(a) = self.escalate_and_record(
-                    &obs.domain_id,
-                    obs.observed_at_secs,
-                    sev,
+                emitted.extend(self.raise(
+                    id,
+                    now,
+                    hold,
                     SentryFindingKind::FinalityReorg {
                         finalized_height: prev_h,
                         regressed_height: obs.height,
-                        rollback_blocks: rollback,
+                        rollback_blocks,
                     },
-                    action,
-                    next_state,
-                ) {
-                    emitted.push(a);
-                }
+                ));
             }
         }
 
-        // 3. Liveness gap check before advancing progress timestamp.
-        if let Some(prev_ts) = snapshot.last_progress_secs {
-            let silent = obs.observed_at_secs.saturating_sub(prev_ts);
-            if silent > snapshot.policy.max_finality_stall_secs {
-                if let Some(a) = self.escalate_and_record(
-                    &obs.domain_id,
-                    obs.observed_at_secs,
-                    SentrySeverity::High,
-                    SentryFindingKind::FinalityStall {
-                        silent_secs: silent,
-                        max_allowed_secs: snapshot.policy.max_finality_stall_secs,
-                    },
-                    SentryAction::HaltInboundBridge,
-                    SentryCircuitState::Halted,
-                ) {
-                    emitted.push(a);
-                }
-            }
-        }
-
-        // 4. Light-client trusting-period decay warning.
-        if snapshot.policy.min_trusting_window_secs > 0 {
-            if let Some(remaining) = obs.remaining_trust_window_secs {
-                if remaining < snapshot.policy.min_trusting_window_secs {
-                    let (sev, action, target) = if remaining == 0 {
-                        (
-                            SentrySeverity::High,
-                            SentryAction::HaltInboundBridge,
-                            SentryCircuitState::Halted,
-                        )
-                    } else {
-                        (
-                            SentrySeverity::Medium,
-                            SentryAction::DemandHeaderRefresh,
-                            SentryCircuitState::Throttled,
-                        )
-                    };
-                    if let Some(a) = self.escalate_and_record(
-                        &obs.domain_id,
-                        obs.observed_at_secs,
-                        sev,
-                        SentryFindingKind::TrustingWindowLow {
-                            remaining_secs: remaining,
-                            min_required_secs: snapshot.policy.min_trusting_window_secs,
+        // 3. Liveness: silence ends with a height that advances.
+        if !advances {
+            if let Some(prev_ts) = before.last_progress_secs {
+                let silent_secs = now.saturating_sub(prev_ts);
+                let max_allowed_secs = before.policy.max_finality_stall_secs;
+                if silent_secs > max_allowed_secs {
+                    emitted.extend(self.raise(
+                        id,
+                        now,
+                        SentryHold::FinalityStall,
+                        SentryFindingKind::FinalityStall {
+                            silent_secs,
+                            max_allowed_secs,
                         },
-                        action,
-                        target,
-                    ) {
-                        emitted.push(a);
-                    }
+                    ));
                 }
             }
+        }
+
+        // 4. Light-client trusting-period decay: the two holds follow the
+        // window in both directions.
+        let min_required_secs = before.policy.min_trusting_window_secs;
+        let window_hold = match obs.remaining_trust_window_secs {
+            Some(0) if min_required_secs > 0 => Some(SentryHold::TrustingWindowExpired),
+            Some(remaining) if remaining < min_required_secs => Some(SentryHold::TrustingWindowLow),
+            _ => None,
+        };
+        for hold in [
+            SentryHold::TrustingWindowLow,
+            SentryHold::TrustingWindowExpired,
+        ] {
+            if window_hold != Some(hold) {
+                self.release(id, &[hold]);
+            }
+        }
+        if let Some(hold) = window_hold {
+            emitted.extend(self.raise(
+                id,
+                now,
+                hold,
+                SentryFindingKind::TrustingWindowLow {
+                    remaining_secs: obs.remaining_trust_window_secs.unwrap_or(0),
+                    min_required_secs,
+                },
+            ));
         }
 
         // 5. shared-security restaking contagion guard (30% cap / 33.33% BFT cliff).
-        if obs.restake_share_ppm > snapshot.policy.max_restake_share_ppm {
-            let (sev, action, target) = if obs.restake_share_ppm >= BFT_CORRUPTION_CEILING_PPM {
-                (
-                    SentrySeverity::Critical,
-                    SentryAction::FreezeDomainAndSlash,
-                    SentryCircuitState::Frozen,
-                )
+        let ceiling_ppm = before.policy.max_restake_share_ppm;
+        if obs.restake_share_ppm > ceiling_ppm {
+            let hold = if obs.restake_share_ppm >= BFT_CORRUPTION_CEILING_PPM {
+                SentryHold::RestakeAtCeiling
             } else {
-                (
-                    SentrySeverity::High,
-                    SentryAction::CapRestakeIntake,
-                    SentryCircuitState::Throttled,
-                )
+                SentryHold::RestakeOverCap
             };
-            if let Some(a) = self.escalate_and_record(
-                &obs.domain_id,
-                obs.observed_at_secs,
-                sev,
+            emitted.extend(self.raise(
+                id,
+                now,
+                hold,
                 SentryFindingKind::RestakingContagion {
                     share_ppm: obs.restake_share_ppm,
-                    ceiling_ppm: snapshot.policy.max_restake_share_ppm,
+                    ceiling_ppm,
                 },
-                action,
-                target,
-            ) {
-                emitted.push(a);
-            }
+            ));
+        } else {
+            self.release(id, &[SentryHold::RestakeOverCap]);
         }
 
-        // Advance canonical head ONLY when no safety violation occurred and the
-        // domain is not frozen.
-        if let Some(state) = self.domains.get_mut(&obs.domain_id) {
+        // 6. A height above everything seen before is fresh finality: the head
+        // moves, and the holds that waited for it go.
+        if let Some(state) = self.domains.get_mut(id) {
             state.latest_restake_share_ppm = obs.restake_share_ppm;
-            if !safety_fault && state.circuit != SentryCircuitState::Frozen {
-                let advances = state.last_height.is_none_or(|prev| obs.height > prev);
-                if advances {
-                    state.last_height = Some(obs.height);
-                    state.last_state_root = Some(obs.state_root);
-                    state.last_progress_secs = Some(obs.observed_at_secs);
-                    state.consecutive_proof_failures = 0;
-                }
+            if advances && !state.head_is_pinned() {
+                state.last_height = Some(obs.height);
+                state.last_state_root = Some(obs.state_root);
+                state.last_progress_secs = Some(now);
+                state.consecutive_proof_failures = 0;
+                state.release(&[
+                    SentryHold::FinalityStall,
+                    SentryHold::ProofFailures,
+                    SentryHold::ShallowReorg,
+                ]);
             }
         }
 
         Ok(emitted)
     }
 
-    /// Recover a domain back to `SentryCircuitState::Open` strictly after
-    /// `recovery_cooldown_secs` have elapsed since its last escalation (intended
-    /// exclusively for finalized on-chain governance execution, never an admin key).
+    /// Carry a finalized governance decision about `domain_id` into the watch.
     ///
-    /// Convenience: exposed for governance circuit-breaker recovery execution.
-    pub fn recover_after_governance_cooldown(
+    /// The head moves to `anchor` at once, or is forgotten when the domain
+    /// starts again from its genesis: whatever is seen from here on is judged
+    /// against the history the vote accepted, not against the one it gave up.
+    /// A domain held by a safety fault opens only when
+    /// `recovery_cooldown_secs` have passed since the fault. A decision can
+    /// execute inside that window, so the approval is kept and
+    /// [`Self::complete_approved_recoveries`] carries it out.
+    ///
+    /// # Errors
+    ///
+    /// A domain the Sentry does not watch, or an anchor with a zero root.
+    pub fn apply_governance_decision(
+        &mut self,
+        domain_id: &str,
+        now_secs: u64,
+        anchor: Option<(u64, [u8; 32])>,
+    ) -> Result<(), SentryError> {
+        if anchor.is_some_and(|(_, root)| root == [0u8; 32]) {
+            return Err(SentryError::ZeroStateRoot);
+        }
+        let state = self
+            .domains
+            .get_mut(domain_id)
+            .ok_or_else(|| SentryError::UnknownDomain(domain_id.to_string()))?;
+        state.last_height = anchor.map(|(height, _)| height);
+        state.last_state_root = anchor.map(|(_, root)| root);
+        state.last_progress_secs = anchor.map(|_| now_secs);
+        state.consecutive_proof_failures = 0;
+        state.recovery_approved = state.holds.iter().any(|hold| hold.needs_governance());
+        state.release(&[
+            SentryHold::FinalityStall,
+            SentryHold::ProofFailures,
+            SentryHold::ShallowReorg,
+        ]);
+        Ok(())
+    }
+
+    /// Open every domain whose approved recovery has waited out its cooldown,
+    /// and return their keys. A recovery the quantum alarm blocks waits for
+    /// the alarm as well.
+    pub fn complete_approved_recoveries(&mut self, now_secs: u64) -> Vec<String> {
+        let approved: Vec<String> = self
+            .domains
+            .iter()
+            .filter(|(_, state)| state.recovery_approved)
+            .map(|(id, _)| id.clone())
+            .collect();
+        approved
+            .into_iter()
+            .filter(|id| {
+                self.recover_after_governance_cooldown(id, now_secs, None)
+                    .is_ok()
+            })
+            .collect()
+    }
+
+    /// Lift the safety holds of a domain strictly after `recovery_cooldown_secs`
+    /// have elapsed since its last escalation (intended exclusively for
+    /// finalized on-chain governance execution, never an admin key). A hold
+    /// that follows something still true, such as a registry freeze, stays.
+    ///
+    /// # Errors
+    ///
+    /// An unknown domain, a zero anchor root, a cooldown that still runs, or a
+    /// classical domain under the quantum alarm.
+    pub(crate) fn recover_after_governance_cooldown(
         &mut self,
         domain_id: &str,
         now_secs: u64,
@@ -914,12 +1269,15 @@ impl ConsensusSentry {
                 });
             }
         }
-        state.circuit = SentryCircuitState::Open;
+        state.recovery_approved = false;
         state.consecutive_proof_failures = 0;
+        state.holds.retain(|hold| !hold.needs_governance());
+        state.release(&[SentryHold::ProofFailures]);
         if let Some((height, root)) = new_anchor {
             state.last_height = Some(height);
             state.last_state_root = Some(root);
             state.last_progress_secs = Some(now_secs);
+            state.release(&[SentryHold::FinalityStall, SentryHold::ShallowReorg]);
         }
         Ok(())
     }
@@ -937,12 +1295,29 @@ impl ConsensusSentry {
         h.update((self.domains.len() as u64).to_le_bytes());
         for (id, d) in &self.domains {
             update_lp(&mut h, id.as_bytes());
+            // Every field decides a later transition: the thresholds when a
+            // hold begins, the escalation time and the approval when it ends.
+            // A node restored with another value would agree today and open a
+            // circuit in another block.
             update_lp(&mut h, d.policy.consensus_family.as_bytes());
+            h.update(d.policy.max_finality_stall_secs.to_le_bytes());
+            h.update(d.policy.min_trusting_window_secs.to_le_bytes());
+            h.update(d.policy.max_reorg_blocks.to_le_bytes());
+            h.update(d.policy.max_consecutive_proof_failures.to_le_bytes());
+            h.update(d.policy.max_restake_share_ppm.to_le_bytes());
+            h.update(d.policy.recovery_cooldown_secs.to_le_bytes());
             h.update([d.policy.quantum_posture.code(), d.circuit.code()]);
-            h.update(d.last_height.unwrap_or(0).to_le_bytes());
-            h.update([u8::from(d.last_height.is_some())]);
+            h.update((d.holds.len() as u64).to_le_bytes());
+            for hold in &d.holds {
+                h.update([hold.code()]);
+            }
+            h.update([u8::from(d.recovery_approved)]);
+            for moment in [d.last_height, d.last_progress_secs, d.last_escalation_secs] {
+                h.update([u8::from(moment.is_some())]);
+                h.update(moment.unwrap_or(0).to_le_bytes());
+            }
+            h.update([u8::from(d.last_state_root.is_some())]);
             h.update(d.last_state_root.unwrap_or([0u8; 32]));
-            h.update(d.last_progress_secs.unwrap_or(0).to_le_bytes());
             h.update(d.consecutive_proof_failures.to_le_bytes());
             h.update(d.latest_restake_share_ppm.to_le_bytes());
         }
@@ -971,9 +1346,14 @@ impl ConsensusSentry {
             let h_str = d
                 .last_height
                 .map_or_else(|| "none".to_string(), |v| v.to_string());
+            let holds = if d.holds.is_empty() {
+                "none".to_string()
+            } else {
+                d.hold_labels().join("+")
+            };
             let _ = writeln!(
                 out,
-                "domain.{id}=circuit:{} family:{} height:{h_str} restake_ppm:{} pq_safe:{}",
+                "domain.{id}=circuit:{} holds:{holds} family:{} height:{h_str} restake_ppm:{} pq_safe:{}",
                 d.circuit.as_str(),
                 d.policy.consensus_family,
                 d.latest_restake_share_ppm,
@@ -983,30 +1363,37 @@ impl ConsensusSentry {
         out
     }
 
-    fn escalate_and_record(
+    /// Raise `hold` on a domain. The alert is written when the hold begins.
+    ///
+    /// A safety fault after governance approved a recovery was not part of
+    /// what the vote saw: it voids the approval, starts the cooldown over and
+    /// is written down again even though its hold already stands.
+    fn raise(
         &mut self,
         domain_id: &str,
         observed_at_secs: u64,
-        severity: SentrySeverity,
+        hold: SentryHold,
         kind: SentryFindingKind,
-        action: SentryAction,
-        target_state: SentryCircuitState,
     ) -> Option<SentryAlert> {
-        let resulting_state = {
-            let state = self.domains.get_mut(domain_id)?;
-            if target_state > state.circuit {
-                state.circuit = target_state;
-                state.last_escalation_secs = Some(observed_at_secs);
-            }
-            state.circuit
-        };
+        let state = self.domains.get_mut(domain_id)?;
+        let level_before = state.circuit;
+        let begins = state.holds.insert(hold);
+        let voids_approval =
+            hold.needs_governance() && std::mem::take(&mut state.recovery_approved);
+        if !begins && !voids_approval {
+            return None;
+        }
+        state.settle();
+        if state.circuit > level_before || hold.needs_governance() {
+            state.last_escalation_secs = Some(observed_at_secs);
+        }
         let alert = SentryAlert::new(
             domain_id.to_string(),
             observed_at_secs,
-            severity,
+            hold.severity(),
             kind,
-            action,
-            resulting_state,
+            hold.action(),
+            state.circuit,
         );
         if !self.seen_event_ids.insert(alert.event_id) {
             return None;
@@ -1018,6 +1405,12 @@ impl ConsensusSentry {
         }
         self.alerts.push(alert.clone());
         Some(alert)
+    }
+
+    fn release(&mut self, domain_id: &str, gone: &[SentryHold]) {
+        if let Some(state) = self.domains.get_mut(domain_id) {
+            state.release(gone);
+        }
     }
 }
 
@@ -1178,6 +1571,19 @@ pub fn evaluate_testnet_readiness(snapshot: &TestnetReadinessSnapshot) -> Testne
         ready,
         blockers,
         commitment,
+    }
+}
+
+/// `family` cut to at most [`MAX_DOMAIN_ID_LEN`] bytes on a character
+/// boundary, or a fixed name when it is empty.
+fn bounded_family(family: &str) -> String {
+    let mut end = family.len().min(MAX_DOMAIN_ID_LEN);
+    while !family.is_char_boundary(end) {
+        end -= 1;
+    }
+    match family.get(..end) {
+        None | Some("") => "consensus-domain".to_string(),
+        Some(cut) => cut.to_string(),
     }
 }
 
@@ -1511,6 +1917,334 @@ mod tests {
             sentry.domain("aptos:bft").unwrap().circuit,
             SentryCircuitState::Open
         );
+    }
+
+    fn seen(domain_id: &str, height: u64, root: u8, observed_at_secs: u64) -> SentryObservation {
+        SentryObservation {
+            domain_id: domain_id.into(),
+            height,
+            state_root: [root; 32],
+            observed_at_secs,
+            remaining_trust_window_secs: None,
+            restake_share_ppm: 0,
+        }
+    }
+
+    fn sample(domain_id: &str, posture: DomainQuantumPosture, tip: Option<u64>) -> SentrySample {
+        SentrySample {
+            domain_id: domain_id.into(),
+            consensus_family: "tendermint-bft-v1".into(),
+            quantum_posture: posture,
+            tip: tip.map(|height| (height, [0x61; 32])),
+            registry_frozen: false,
+        }
+    }
+
+    fn circuit(sentry: &ConsensusSentry, domain_id: &str) -> SentryCircuitState {
+        sentry.domain(domain_id).expect("watched").circuit
+    }
+
+    /// The circuit only ever rose. One hour of silence closed a domain to
+    /// every mint, unlock and arrival for good, although the next finalized
+    /// block had long arrived.
+    #[test]
+    fn silence_halts_a_domain_and_fresh_finality_opens_it_again() {
+        let mut sentry = ConsensusSentry::new();
+        sentry
+            .register_domain("d", default_policy(DomainQuantumPosture::PurePostQuantum))
+            .unwrap();
+        sentry.observe(&seen("d", 10, 1, 1_000)).unwrap();
+        assert!(sentry.check_liveness(1_600).is_empty());
+        assert_eq!(sentry.check_liveness(1_601).len(), 1);
+        assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Halted);
+
+        // The silence is one event, however many blocks it lasts. It used to
+        // write one alert a block and push everybody else out of the log.
+        for block in 0..10_000 {
+            let now = 1_602 + block;
+            assert!(sentry.observe(&seen("d", 10, 1, now)).unwrap().is_empty());
+            assert!(sentry.check_liveness(now).is_empty());
+        }
+        assert_eq!(sentry.alerts().len(), 1);
+
+        assert!(sentry
+            .observe(&seen("d", 11, 2, 12_000))
+            .unwrap()
+            .is_empty());
+        assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Open);
+        assert!(sentry.domain("d").unwrap().holds.is_empty());
+        // The next outage is a new event.
+        assert_eq!(sentry.check_liveness(12_601).len(), 1);
+        assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Halted);
+    }
+
+    /// Progress ends silence, not a safety fault. Governance ends that one,
+    /// and the head starts again from what the vote accepted.
+    #[test]
+    fn a_safety_fault_outlives_progress_until_governance_has_judged_it() {
+        let mut sentry = ConsensusSentry::new();
+        sentry
+            .register_domain("d", default_policy(DomainQuantumPosture::PurePostQuantum))
+            .unwrap();
+        sentry.observe(&seen("d", 10, 1, 1_000)).unwrap();
+        sentry.observe(&seen("d", 10, 2, 1_100)).unwrap();
+        for height in 11..40 {
+            sentry
+                .observe(&seen("d", height, 3, 1_100 + height))
+                .unwrap();
+            assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Frozen);
+        }
+        assert_eq!(sentry.domain("d").unwrap().last_height, Some(10));
+
+        // Inside the cooldown (7,200 s after the fault) the approval waits.
+        sentry
+            .apply_governance_decision("d", 2_000, Some((39, [3; 32])))
+            .unwrap();
+        assert!(sentry.domain("d").unwrap().recovery_approved);
+        assert!(sentry.complete_approved_recoveries(8_299).is_empty());
+        assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Frozen);
+        assert_eq!(sentry.complete_approved_recoveries(8_300), vec!["d"]);
+        assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Open);
+        assert!(!sentry.domain("d").unwrap().recovery_approved);
+
+        assert!(sentry.observe(&seen("d", 40, 4, 8_301)).unwrap().is_empty());
+        assert_eq!(sentry.domain("d").unwrap().last_height, Some(40));
+        assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Open);
+    }
+
+    /// The vote judged the faults it could see. One that comes after it voids
+    /// the approval and starts the cooldown over.
+    #[test]
+    fn a_fault_after_the_vote_voids_the_approval() {
+        let mut sentry = ConsensusSentry::new();
+        sentry
+            .register_domain("d", default_policy(DomainQuantumPosture::PurePostQuantum))
+            .unwrap();
+        sentry.observe(&seen("d", 10, 1, 1_000)).unwrap();
+        sentry.observe(&seen("d", 10, 2, 1_000)).unwrap();
+        sentry
+            .apply_governance_decision("d", 2_000, Some((10, [2; 32])))
+            .unwrap();
+        // The approved history goes on during the cooldown and is judged.
+        sentry.observe(&seen("d", 11, 5, 3_000)).unwrap();
+        assert_eq!(sentry.domain("d").unwrap().last_height, Some(11));
+        let again = sentry.observe(&seen("d", 11, 6, 3_500)).unwrap();
+        assert_eq!(again.len(), 1, "the fault is written down again");
+        assert!(!sentry.domain("d").unwrap().recovery_approved);
+        assert!(sentry.complete_approved_recoveries(100_000).is_empty());
+        assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Frozen);
+        assert_eq!(
+            sentry.recover_after_governance_cooldown("d", 10_699, None),
+            Err(SentryError::RecoveryCooldownActive {
+                ready_at_secs: 10_700,
+                now_secs: 10_699,
+            })
+        );
+    }
+
+    /// A shallow reorg holds the circuit until the replacing branch passes the
+    /// old height. Reaching that height with another root is the second half of
+    /// the same reorg, not an equivocation.
+    #[test]
+    fn a_shallow_reorg_ends_when_the_new_branch_passes_the_old_height() {
+        let mut policy = default_policy(DomainQuantumPosture::PurePostQuantum);
+        policy.max_reorg_blocks = 2;
+        let mut sentry = ConsensusSentry::new();
+        sentry.register_domain("btc", policy).unwrap();
+        sentry.observe(&seen("btc", 100, 1, 1_000)).unwrap();
+        assert_eq!(sentry.observe(&seen("btc", 99, 2, 1_010)).unwrap().len(), 1);
+        assert_eq!(circuit(&sentry, "btc"), SentryCircuitState::Halted);
+        assert!(sentry
+            .observe(&seen("btc", 100, 3, 1_020))
+            .unwrap()
+            .is_empty());
+        assert_eq!(circuit(&sentry, "btc"), SentryCircuitState::Halted);
+        assert!(sentry
+            .observe(&seen("btc", 101, 4, 1_030))
+            .unwrap()
+            .is_empty());
+        assert_eq!(circuit(&sentry, "btc"), SentryCircuitState::Open);
+        // Without a reorg in front of it the same picture is an equivocation.
+        assert_eq!(
+            sentry.observe(&seen("btc", 101, 5, 1_040)).unwrap().len(),
+            1
+        );
+        assert_eq!(circuit(&sentry, "btc"), SentryCircuitState::Frozen);
+    }
+
+    /// The trusting window and the restake share go both ways.
+    #[test]
+    fn window_and_restake_holds_follow_what_they_measure() {
+        let mut sentry = ConsensusSentry::new();
+        sentry
+            .register_domain("ibc", default_policy(DomainQuantumPosture::PurePostQuantum))
+            .unwrap();
+        let measured = |height, window, share| SentryObservation {
+            remaining_trust_window_secs: Some(window),
+            restake_share_ppm: share,
+            ..seen("ibc", height, 1, 1_000 + height)
+        };
+        sentry.observe(&measured(1, 3_599, 300_001)).unwrap();
+        assert_eq!(
+            sentry.domain("ibc").unwrap().hold_labels(),
+            vec!["TRUSTING_WINDOW_LOW", "RESTAKE_OVER_CAP"]
+        );
+        assert_eq!(circuit(&sentry, "ibc"), SentryCircuitState::Throttled);
+        sentry.observe(&measured(2, 0, 300_000)).unwrap();
+        assert_eq!(
+            sentry.domain("ibc").unwrap().hold_labels(),
+            vec!["TRUSTING_WINDOW_EXPIRED"]
+        );
+        assert_eq!(circuit(&sentry, "ibc"), SentryCircuitState::Halted);
+        sentry.observe(&measured(3, 3_600, 0)).unwrap();
+        assert_eq!(circuit(&sentry, "ibc"), SentryCircuitState::Open);
+    }
+
+    /// The posture is read again with every sample. It was bound at
+    /// registration, before the domain had shown anything, so an alarm would
+    /// have isolated Bitcoin for good and spared a domain that had meanwhile
+    /// shown a classical signature.
+    #[test]
+    fn the_quantum_hold_follows_the_alarm_and_the_posture() {
+        use DomainQuantumPosture::{ClassicalOnly, PurePostQuantum};
+        let mut sentry = ConsensusSentry::new();
+        assert_eq!(sentry.watch(&sample("btc", ClassicalOnly, Some(1)), 10), 0);
+        assert_eq!(
+            sentry.watch(&sample("bls", PurePostQuantum, Some(1)), 10),
+            0
+        );
+        sentry.watch(&sample("btc", PurePostQuantum, Some(2)), 20);
+        sentry.watch(&sample("bls", ClassicalOnly, Some(2)), 20);
+
+        let alerts = sentry.activate_crqc_alarm(30);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].domain_id, "bls");
+        assert_eq!(circuit(&sentry, "btc"), SentryCircuitState::Open);
+        assert_eq!(circuit(&sentry, "bls"), SentryCircuitState::Frozen);
+        // An alarm that stands says so once.
+        assert!(sentry.activate_crqc_alarm(40).is_empty());
+        // Finality seen under the alarm may be forged: the head stands still.
+        sentry.watch(&sample("bls", ClassicalOnly, Some(3)), 40);
+        assert_eq!(sentry.domain("bls").unwrap().last_height, Some(2));
+        // A domain registered under the alarm is held from the first moment.
+        sentry
+            .register_domain("late", default_policy(ClassicalOnly))
+            .unwrap();
+        assert_eq!(circuit(&sentry, "late"), SentryCircuitState::Frozen);
+
+        sentry.lift_crqc_alarm();
+        for id in ["btc", "bls", "late"] {
+            assert_eq!(circuit(&sentry, id), SentryCircuitState::Open, "{id}");
+        }
+        sentry.watch(&sample("bls", ClassicalOnly, Some(3)), 50);
+        assert_eq!(sentry.domain("bls").unwrap().last_height, Some(3));
+    }
+
+    /// The registry's own freeze holds the circuit and lets it go. It was
+    /// written as three failed proofs in every block, and a thawed domain
+    /// stayed closed.
+    #[test]
+    fn a_registry_freeze_holds_the_circuit_exactly_as_long_as_it_stands() {
+        let mut sentry = ConsensusSentry::new();
+        let mut frozen = sample("d", DomainQuantumPosture::PurePostQuantum, Some(5));
+        frozen.registry_frozen = true;
+        assert_eq!(sentry.watch(&frozen, 10), 1);
+        for now in 11..500 {
+            assert_eq!(sentry.watch(&frozen, now), 0);
+        }
+        assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Halted);
+        assert_eq!(
+            sentry.domain("d").unwrap().consecutive_proof_failures,
+            0,
+            "nobody's proof failed"
+        );
+        frozen.registry_frozen = false;
+        sentry.watch(&frozen, 500);
+        assert_eq!(circuit(&sentry, "d"), SentryCircuitState::Open);
+    }
+
+    /// The two key families have room of their own: external domains cannot
+    /// push a consensus domain out of the watch, where it would read as clear.
+    #[test]
+    fn a_crowd_of_external_domains_leaves_room_for_consensus_domains() {
+        let policy = SentryDomainPolicy::standard("x", DomainQuantumPosture::PurePostQuantum);
+        let mut sentry = ConsensusSentry::new();
+        for index in 0..MAX_SENTRY_DOMAINS {
+            sentry
+                .register_domain(format!("ext:{index:064x}"), policy.clone())
+                .unwrap();
+        }
+        assert_eq!(
+            sentry.register_domain(format!("ext:{MAX_SENTRY_DOMAINS:064x}"), policy.clone()),
+            Err(SentryError::DomainCapacityExceeded {
+                max: MAX_SENTRY_DOMAINS
+            })
+        );
+        sentry
+            .register_domain(ConsensusSentry::domain_key_for_id(7), policy)
+            .unwrap();
+        // A domain that left its registry frees its place.
+        sentry.retain_domains(&BTreeSet::from([ConsensusSentry::domain_key_for_id(7)]));
+        assert_eq!(sentry.domain_count(), 1);
+    }
+
+    /// A registrant names its own family. A name the policy refuses left the
+    /// domain without a record, and no record reads as an open circuit.
+    #[test]
+    fn no_family_name_leaves_a_domain_unwatched() {
+        for name in [
+            String::new(),
+            "x".repeat(MAX_DOMAIN_ID_LEN + 1),
+            "\u{4e16}".repeat(MAX_DOMAIN_ID_LEN),
+        ] {
+            let mut sentry = ConsensusSentry::new();
+            let mut watched = sample("d", DomainQuantumPosture::ClassicalOnly, None);
+            watched.consensus_family = name;
+            sentry.watch(&watched, 1);
+            let policy = &sentry.domain("d").expect("watched").policy;
+            assert!(policy.validate().is_ok());
+        }
+    }
+
+    /// Two nodes that differ in anything a later transition reads must not
+    /// agree on the root.
+    #[test]
+    fn the_audit_root_commits_every_field_a_transition_reads() {
+        let mut sentry = ConsensusSentry::new();
+        sentry.watch(
+            &sample("d", DomainQuantumPosture::PurePostQuantum, Some(9)),
+            100,
+        );
+        let root = sentry.state_root();
+        type Change = fn(&mut WatchedDomainState);
+        let changes: [(&str, Change); 14] = [
+            ("holds", |d| {
+                d.holds.insert(SentryHold::FinalityStall);
+            }),
+            ("approval", |d| d.recovery_approved = true),
+            ("escalation", |d| d.last_escalation_secs = Some(0)),
+            ("height", |d| d.last_height = Some(8)),
+            ("no height", |d| d.last_height = None),
+            ("root", |d| d.last_state_root = Some([0; 32])),
+            ("no root", |d| d.last_state_root = None),
+            ("progress", |d| d.last_progress_secs = Some(99)),
+            ("failures", |d| d.consecutive_proof_failures = 1),
+            ("stall limit", |d| d.policy.max_finality_stall_secs = 1),
+            ("window margin", |d| d.policy.min_trusting_window_secs = 1),
+            ("reorg depth", |d| d.policy.max_reorg_blocks = 1),
+            ("proof limit", |d| {
+                d.policy.max_consecutive_proof_failures = 1
+            }),
+            ("cooldown", |d| d.policy.recovery_cooldown_secs = 1),
+        ];
+        for (name, change) in changes {
+            let mut other = sentry.clone();
+            change(other.domains.get_mut("d").expect("watched"));
+            assert_ne!(other.state_root(), root, "{name}");
+        }
+        let json = serde_json::to_string(&sentry).expect("encodes");
+        let back: ConsensusSentry = serde_json::from_str(&json).expect("decodes");
+        assert_eq!(back.state_root(), root);
     }
 
     #[test]

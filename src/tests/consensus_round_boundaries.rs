@@ -41,7 +41,7 @@ mod consensus_round_boundary_tests {
             validator.hcle = crate::consensus::hash_chain_election::HcleRegistration::genesis(
                 address.0,
                 hcle.commitment(),
-                hcle.remaining(),
+                hcle.length(),
             )
             .ok();
             validator.active = true;
@@ -385,8 +385,7 @@ mod consensus_round_boundary_tests {
         block.hcle_reveal = keys
             .hcle_chain(block.chain_id)
             .expect("the fixture has a lane seed")
-            .next_reveal()
-            .expect("the fixture chain has links left");
+            .first_reveal();
         // Evidence over two different heights is structurally invalid.
         use crate::consensus::pos::SlashingEvidence;
         use crate::core::block::BlockHeader;

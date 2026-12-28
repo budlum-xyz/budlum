@@ -488,8 +488,12 @@ fn review_2_foreign_cross_scheme_signature_and_chain_id_confusion() {
         &pq_target,
         BUDLUM_EVM_CHAIN_ID,
     );
-    let (pq_pk, pq_sig) =
-        super::test_policy_statement(&pq_seed, crate::crypto::ctx::ADOPT_FOREIGN_V1, &digest);
+    let (pq_pk, pq_sig) = super::test_policy_statement(
+        &pq_seed,
+        crate::crypto::ctx::ADOPT_FOREIGN_V1,
+        BUDLUM_EVM_CHAIN_ID,
+        &digest,
+    );
 
     let confused_adopt = ForeignTx::Adopt(AdoptForeignAccountTx {
         scheme: ForeignScheme::EthereumSecp256k1,
@@ -1147,6 +1151,7 @@ fn batch3_bridge_auth_and_evm_value_deploy_and_checkpoint_isolation() {
             id: vec![0x99u8; 20],
         },
         transport_failure: None,
+        read_refused: std::cell::Cell::new(false),
     };
     let wasm_ns =
         budlum_uel_abi::Namespace::new(crate::execution::coordinator::state::NS_WASM_STORE)

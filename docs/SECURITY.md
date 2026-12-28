@@ -89,9 +89,14 @@ Out of scope:
 
 ---
 
-## Recognition Program
+## Recognition Program (in force today)
 
-Budlum does not operate a monetary bug bounty. In its place, researchers who
+Two programmes are described in this file. This one is the programme in force
+today, before mainnet. The monetary bug bounty under "Bug Bounty (opens with
+mainnet v1)" below is not in force yet; it opens with the mainnet v1 launch
+and its amounts apply from then on.[^bounty]
+
+Until then Budlum does not operate a monetary bug bounty. In its place, researchers who
 report critical vulnerabilities that are confirmed and fixed receive a
 lifetime, non-transferable domain name of their choice under the Budlum
 namespace, free of charge, for as long as the project remains active.
@@ -175,9 +180,9 @@ Sensitive paths include:
 - `src/core/`
 - `src/network/`
 - `src/mempool/`
-- `src/storage/`
+- `src/persistence/`
 - `src/rpc/`
-- `proto/protocol.proto`
+- `proto/budlum/network/protocol.proto`, `proto/budlum/bud/v1/bud.proto`, `proto/budlum/execution/v1/ee.proto`
 
 ---
 
@@ -192,7 +197,7 @@ is not evidence, so the canary is part of the gate rather than an extra.
 | `cargo clippy -D warnings` | lint-clean on lib and tests | gate |
 | clippy `pedantic` + `nursery` | ratchet, count may not increase | gate |
 | Miri | undefined behaviour in crypto and BudZero | gate |
-| `cargo fuzz` | 9 of 11 targets, 60s each per PR; the two EVM targets are nightly/manual | gate |
+| `cargo fuzz` | 37 targets: 17 run 60s each on every PR (`ci.yml`, Fuzz Quick), 34 run 4h each weekly (`fuzz-nightly.yml`); `every-fuzz-target-is-run` requires each to be in at least one. The consensus-decoder targets also replay their seeds on stable in every test run (`src/tests/fuzz_entry_seeds.rs`) | gate |
 | CodeQL, Semgrep | static analysis | gate |
 | `cargo audit`, `cargo deny`, OSV, Grype | advisories, licences, supply chain | gate |
 | `cargo geiger` | first-party `unsafe` must stay at zero, backing `#![forbid(unsafe_code)]` | gate |
@@ -202,7 +207,7 @@ is not evidence, so the canary is part of the gate rather than an extra.
 | `cargo bloat` | binary size | report, not a gate, no calibrated threshold yet |
 | Kani | bond arithmetic, QC Merkle paths, finality bitmap accounting, fee and seat arithmetic | gate |
 
-**Kani is integrated for bond arithmetic.** An earlier `scripts/check-kani.sh`
+**Kani is integrated for bond arithmetic.** An earlier shell script under `scripts/`
 printed a stub message and pointed at a `src/crypto/kani.rs` that was not in the
 tree; no workflow ran it, and there were no `#[kani::proof]` harnesses anywhere.
 It was removed rather than left to imply coverage that did not exist.
@@ -278,9 +283,10 @@ For critical vulnerabilities, public details may be delayed until a safe patch p
 
 ---
 
-## Bug Bounty
+## Bug Bounty (opens with mainnet v1)
 
 Budlum Core will run a bug bounty programme from the mainnet v1 launch onwards.
+Until that launch the recognition programme above is the one in force.
 
 | Severity | Reward (USD) |
 |--------|------------|
@@ -317,3 +323,7 @@ draining real funds on mainnet, leaking user data.
 ## Disclaimer
 
 Budlum Core is experimental software. Do not use it to secure real funds, production validator keys, or sensitive private data without an independent security review.
+
+[^bounty]: The two programmes used to sit in this file without saying which one
+    applies, so the file read as both "no monetary bounty" and "up to $100,000".
+    Both statements stand, each for its own period; the amounts are unchanged.

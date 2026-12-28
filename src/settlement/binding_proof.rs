@@ -112,8 +112,10 @@ pub struct BindingProof {
     pub opening: Opening,
     /// The commitment the root comes from (zero for a hub checkpoint).
     pub commitment: CommitmentPointer,
-    /// The public B.U.D. object that archives the opening.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The public B.U.D. object that archives the opening. Serialized even
+    /// when `None`: a proof-carrying transaction crosses the wire in
+    /// `bincode`, which is not self describing.
+    #[serde(default)]
     pub archive: Option<[u8; 32]>,
 }
 
@@ -364,11 +366,14 @@ impl BindingProof {
     }
 }
 
+/// Decode an opening. Trailing bytes are refused: the envelope digest hashes
+/// the opening bytes, so bytes the decoder ignores would give one fact many
+/// envelope digests.
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     use bincode::Options;
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .allow_trailing_bytes()
+        .reject_trailing_bytes()
         .with_limit(MAX_OPENING_BYTES as u64)
         .deserialize(bytes)
         .map_err(|e| format!("the opening does not decode: {e}"))
@@ -432,11 +437,7 @@ pub fn apply_attachments(
             ProofAttachment::Binding(proof) => {
                 let fact = proof.verify(state)?;
                 let id = fact.id();
-                state
-                    .settlement
-                    .facts
-                    .record(fact, tx.from, height, proof.archive)
-                    .map_err(|e| e.to_string())?;
+                state.record_priced_fact(fact, tx.from, tx.fee, proof.archive)?;
                 state.tx_facts.insert(id);
             }
             ProofAttachment::Fact(id) => {
@@ -525,7 +526,7 @@ mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::{DomainEvent, DomainEventKind, DomainEventTree};
-    use crate::domain::plugin::default_domain;
+    use crate::domain::default_domain;
     use crate::domain::types::{ConsensusKind, DomainCommitment};
 
     const DEV: u64 = 45_262;
@@ -543,7 +544,7 @@ mod tests {
         }
     }
 
-    /// A hub state with a PoA domain whose commitment at height 3 commits
+    /// A hub state with a `PoA` domain whose commitment at height 3 commits
     /// the event root of two events.
     fn hub() -> (AccountState, DomainEventTree, DomainCommitment) {
         let mut state = AccountState::new();
@@ -651,6 +652,66 @@ mod tests {
         assert!(archived.verify(&state).is_err());
     }
 
+    /// A proof-carrying transfer pays for its proofs at admission.
+    ///
+    /// Any transaction type may carry binding proofs, and the executor
+    /// verifies and records each one before the action. The admission rule
+    /// priced a transfer with the transfer formula alone, so a transfer could
+    /// carry `MAX_PROOFS_PER_TX` binding proofs and be admitted for the floor
+    /// of a bare transfer, while `required_fee`, the figure `bud_estimateGas`
+    /// answers with, asked for the attachment fee on top.
+    #[test]
+    fn a_transfer_pays_for_its_binding_proofs_at_admission() {
+        let (mut state, tree, _) = hub();
+        state.base_fee = 10;
+        let keypair = crate::crypto::primitives::KeyPair::generate().unwrap();
+        let sender = Address::from(keypair.public_key_bytes());
+        state.add_balance(&sender, 1_000_000);
+        let signed = |fee: u64| {
+            let mut tx = crate::core::transaction::Transaction::new_with_chain_id(
+                sender,
+                Address::from([0x33; 32]),
+                1,
+                fee,
+                0,
+                Vec::new(),
+                DEV,
+                crate::core::transaction::TransactionType::Transfer,
+            );
+            tx.proofs = vec![ProofAttachment::Binding(Box::new(event_proof(&tree, 1)))];
+            tx.sign(&keypair);
+            tx
+        };
+        let floor = state.required_fee(&signed(0));
+        let bare = state
+            .registry
+            .params()
+            .required_transfer_fee(1, state.base_fee);
+        assert_eq!(
+            floor,
+            bare + attachment_fee(state.base_fee, &signed(0).proofs),
+            "the floor of a proof-carrying transfer is the transfer fee plus the attachments"
+        );
+        assert!(
+            state.validate_transaction(&signed(floor - 1)).is_err(),
+            "a transfer that does not pay for its proofs must be refused"
+        );
+        let at_floor = state.validate_transaction(&signed(floor));
+        assert!(at_floor.is_ok(), "{at_floor:?}");
+    }
+
+    #[test]
+    fn an_opening_with_trailing_bytes_is_refused() {
+        let (state, tree, _) = hub();
+        let honest = event_proof(&tree, 1);
+        assert!(honest.verify(&state).is_ok());
+        let mut padded = honest.clone();
+        padded.opening.bytes.push(0);
+        assert_ne!(padded.digest(), honest.digest());
+        let err = padded.verify(&state).unwrap_err();
+        assert!(err.contains("does not decode"), "{err}");
+    }
+
     #[test]
     fn a_fact_is_recorded_once_used_by_id_and_pays_its_prover() {
         let (mut state, tree, _) = hub();
@@ -694,6 +755,39 @@ mod tests {
         assert_eq!(state.settlement.facts.expire(later), 1);
         state.current_block_height = later;
         assert!(apply_attachments(&mut state, &second).is_err());
+    }
+
+    #[test]
+    fn an_expired_consumed_fact_cannot_be_recorded_and_consumed_again() {
+        let (state, tree, _) = hub();
+        let fact = event_proof(&tree, 1).verify(&state).unwrap();
+        let id = fact.id();
+        let who = Address::from([1; 32]);
+        let mut ledger = crate::settlement::registries::FactLedger::default();
+        let empty_root = ledger.root();
+        assert_eq!(ledger.record(fact.clone(), who, 50, None), Ok(true));
+        ledger.consume(&id, 50).unwrap();
+        let later = 50 + crate::settlement::registries::FACT_TTL_BLOCKS;
+
+        // Expired but not swept yet: proving it again must not reopen it.
+        assert!(ledger.record(fact.clone(), who, later, None).is_err());
+        assert!(ledger.consume(&id, later).is_err());
+
+        // Swept: the record is gone, the spend is not.
+        assert_eq!(ledger.expire(later), 1);
+        assert!(ledger.get(&id).is_none());
+        assert!(!ledger.is_empty());
+        assert_ne!(ledger.root(), empty_root);
+        assert!(ledger.record(fact.clone(), who, later + 1, None).is_err());
+        assert!(ledger.consume(&id, later + 1).is_err());
+
+        // An unconsumed fact that expires may still be proven again.
+        let mut fresh = crate::settlement::registries::FactLedger::default();
+        assert_eq!(fresh.record(fact.clone(), who, 50, None), Ok(true));
+        assert_eq!(fresh.expire(later), 1);
+        assert!(fresh.is_empty());
+        assert_eq!(fresh.root(), empty_root);
+        assert_eq!(fresh.record(fact, who, later, None), Ok(true));
     }
 
     #[test]

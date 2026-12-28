@@ -291,6 +291,9 @@ pub fn run(root: &Path) -> Result<String, String> {
         scan_file(rel, &text, &mut findings);
     }
 
+    if scanned == 0 {
+        return Err(String::from("FAIL: no Rust file was read; wrong root?"));
+    }
     if findings.is_empty() {
         return Ok(format!(
             "sources are whole OK: {scanned} Rust file(s), no elided body and no item-less module"

@@ -19,23 +19,28 @@
 //! the disk), which finishes a delivery that was cut short.
 
 use super::{
-    open_key_entropy, parse_rpc_u64, rpc_call, send_v5_hash, v5_template, TransactionType,
-    V5Signer, WalletKey,
+    open_key_entropy, parse_rpc_u64, rpc_call, rpc_call_body_within, send_v5_hash, v5_template,
+    TransactionType, V5Signer, WalletKey, RESPONSE_READ_ERROR,
 };
+use budlum_core::bud::armor::Armor;
 use budlum_core::bud::bof1::Object;
 use budlum_core::bud::client::{self, GrantRequest, Share};
 use budlum_core::bud::content_id::{ContentIdKind, ContentKey};
 use budlum_core::bud::custody::{prove_segment_root, PathStep};
+use budlum_core::bud::fees::fee_bound;
 use budlum_core::bud::fountain::{FountainError, Symbol};
 use budlum_core::bud::grants::{Capsule, GrantPolicy};
 use budlum_core::bud::limits::BudLimits;
 use budlum_core::bud::meter::Meter;
+use budlum_core::bud::outer::{Layout, ParityWriter};
 use budlum_core::bud::pipeline::{
     decode_object, fresh_sealed_salt, verify_object_symbols, ObjectRecord, PipelineError,
-    PreparedUpload,
+    PreparedUpload, SpacePlan,
 };
-use budlum_core::bud::registry::ObjectKey;
-use budlum_core::bud::segment::{commit_object, Segmentation};
+use budlum_core::bud::placement::Durability;
+use budlum_core::bud::registry::{BudRegistry, ObjectKey};
+use budlum_core::bud::seal::Padding;
+use budlum_core::bud::segment::{commit_object, SegmentHint, Segmentation};
 use budlum_core::bud::stream::{FileSource, Reopen, SegmentFetch, StreamUpload};
 use budlum_core::bud::tx::BudTx;
 use budlum_core::bud::visibility::{self, Visibility};
@@ -43,21 +48,38 @@ use budlum_core::bud::wallet_data::{
     Catalog, CatalogEntry, CatalogGrant, CatalogOp, CatalogView, DataRoot, EntryVisibility,
     GrantOrigin,
 };
-use budlum_core::socialfi::nft_folders::derive_bud_nft_id;
+use budlum_core::bud::VerifiedSymbolItem;
+use budlum_core::socialfi::derive_bud_nft_id;
 use budlum_core::socialfi::{NftMeta, NftMintData};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "storage_collection.rs"]
+mod collection;
 #[path = "storage_composite.rs"]
 mod composite_put;
+#[path = "storage_film.rs"]
+mod film;
+#[path = "storage_home.rs"]
+pub(crate) mod home;
+#[path = "storage_live.rs"]
+mod live;
+#[path = "storage_members.rs"]
+mod members;
 #[path = "storage_qr.rs"]
 mod qr;
 #[path = "storage_refs.rs"]
 mod refs_put;
 #[path = "storage_site.rs"]
 mod site;
+#[path = "storage_sources.rs"]
+mod sources;
+#[path = "storage_table.rs"]
+mod table;
 
 /// The lifetime every catalog version is paid for. A new version replaces
 /// the last one at each change, so this bounds only a wallet left alone.
@@ -65,6 +87,182 @@ const CATALOG_DAYS: u64 = 365;
 
 /// How often a wait polls the node.
 const POLL: Duration = Duration::from_secs(3);
+
+/// How long one batch is offered again to a holder that refused it. A
+/// holder takes pushes against a per-second budget, so a refusal from it
+/// clears within seconds.
+const PUSH_RETRY_FOR: Duration = Duration::from_secs(120);
+
+/// The first pause before a refused batch is offered again; it doubles up
+/// to [`PUSH_PAUSE_MAX`].
+const PUSH_PAUSE: Duration = Duration::from_secs(1);
+
+/// The longest pause between two offers of one batch.
+const PUSH_PAUSE_MAX: Duration = Duration::from_secs(8);
+
+/// How long one push waits for the node's answer. The node stores the batch,
+/// then relays it and waits up to 15 seconds for the holder's receipt
+/// (`BUD_PUSH_TIMEOUT` in the node), so an answer can take longer than an
+/// ordinary call's timeout. A client that gave up first counted a push the
+/// node was still finishing as a failure.
+const PUSH_CALL_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The start of the error a door's HTTP 429 answer becomes: the push was
+/// over the door's per-address budget and was not taken.
+const TOO_MANY: &str = "RPC HTTP 429";
+
+/// Hand one batch to its holder through `call` (`bud_storagePutSymbols`),
+/// offering it again while the holder refuses it, the door answers HTTP 429
+/// or the node's answer does not arrive in time, until `deadline`. Offering a batch again is safe: a
+/// holder keeps a symbol once. A batch the holder never took is an error:
+/// its share is not whole, so the holder cannot acknowledge the object, and
+/// a delivery that went on would report an object that can never be
+/// confirmed. Any other RPC failure ends the delivery at once.
+fn push_batch(
+    call: &mut dyn FnMut() -> Result<Value, String>,
+    deadline: Instant,
+    first_pause: Duration,
+) -> Result<(), String> {
+    let mut pause = first_pause;
+    loop {
+        let err = match call() {
+            Ok(answer) => match answer.get("relay_error").and_then(Value::as_str) {
+                None => return Ok(()),
+                Some(err) => err.to_string(),
+            },
+            Err(err) if err.starts_with(RESPONSE_READ_ERROR) || err.starts_with(TOO_MANY) => err,
+            Err(err) => return Err(err),
+        };
+        if Instant::now() >= deadline {
+            return Err(err);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(PUSH_PAUSE_MAX);
+    }
+}
+
+/// How many holders of one segment are handed their shares at once. A push
+/// waits for its holder's receipt, so one holder at a time left the others
+/// idle; each holder stores on its own node.
+const PUSH_WORKERS: usize = 4;
+
+/// The most calls one run sends per second, pushes of all its workers
+/// included: under the 600 a minute (`rate_limit_per_minute` in
+/// `config/testnet.toml`) a door takes from one address, with room left for
+/// other clients there. A door answers a call past its budget with HTTP 429.
+const CALLS_PER_SEC: u32 = 8;
+
+/// Spaces calls evenly at most `per_sec` a second, shared by threads.
+struct Pace {
+    gap: Duration,
+    next: Mutex<Instant>,
+}
+
+impl Pace {
+    fn new(per_sec: u32) -> Self {
+        Self {
+            gap: Duration::from_secs(1) / per_sec.max(1),
+            next: Mutex::new(Instant::now()),
+        }
+    }
+
+    /// Wait for this caller's turn.
+    fn wait(&self) {
+        let now = Instant::now();
+        let at = match self.next.lock() {
+            Ok(mut next) => {
+                let at = (*next).max(now);
+                *next = at + self.gap;
+                at
+            }
+            Err(_) => now,
+        };
+        std::thread::sleep(at.saturating_duration_since(now));
+    }
+}
+
+/// Hand `share` of `segment` to its holder, batch by batch, through the
+/// door at `rpc`.
+fn push_share(
+    rpc: &str,
+    cut: &client::Cutter<'_>,
+    pace: &Pace,
+    object_hex: &str,
+    segment: u64,
+    share: &Share,
+) -> Result<(), String> {
+    let holder = hex::encode(share.holder);
+    for batch in cut
+        .cut(share)
+        .map_err(|e| format!("cutting a share: {e}"))?
+    {
+        let body = push_body(&holder, object_hex, segment, &batch)?;
+        push_batch(
+            &mut || {
+                pace.wait();
+                rpc_call_body_within(rpc, &body, PUSH_CALL_TIMEOUT)
+            },
+            Instant::now() + PUSH_RETRY_FOR,
+            PUSH_PAUSE,
+        )
+        .map_err(|err| {
+            format!(
+                "holder {holder} did not take segment {segment} of {object_hex}: {err}; \
+                 run `bud storage deliver {object_hex} --file <the file>` later"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// The JSON-RPC body of one `bud_storagePutSymbols` push, written straight
+/// from the items. Built as a `serde_json::Value` first, every byte of a
+/// symbol was a value of its own, tens of times the batch's size, and four
+/// workers held four of them: the 64 MiB rehearsal put went from 219 MB to
+/// 343 MB resident.
+fn push_body(
+    holder: &str,
+    object_hex: &str,
+    segment: u64,
+    items: &[VerifiedSymbolItem],
+) -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    struct Push<'a> {
+        holder: &'a str,
+        object: &'a str,
+        segment: u64,
+        items: &'a [VerifiedSymbolItem],
+    }
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        jsonrpc: &'static str,
+        method: &'static str,
+        params: [Push<'a>; 1],
+        id: u32,
+    }
+    serde_json::to_string(&Body {
+        jsonrpc: "2.0",
+        method: "bud_storagePutSymbols",
+        params: [Push {
+            holder,
+            object: object_hex,
+            segment,
+            items,
+        }],
+        id: 1,
+    })
+    .map_err(|e| format!("request serialization: {e}"))
+}
+
+/// Say on stderr how far a delivery of `total` segments is, once each
+/// segment is handed to all its holders: a large upload runs for long.
+fn segment_progress(segment: u64, total: usize, started: Instant) {
+    eprintln!(
+        "segment {} of {total} handed over ({}s)",
+        segment.saturating_add(1),
+        started.elapsed().as_secs()
+    );
+}
 
 /// Base candidates a near-copy upload views before storing alone.
 const BASE_CANDIDATES: usize = 3;
@@ -82,6 +280,15 @@ pub(super) enum StorageAction {
         /// Upload in the open: anyone reads it.
         #[arg(long)]
         public: bool,
+        /// Seal without padding. The object is then as long as its
+        /// ciphertext, and its length on the chain tells the file's.
+        #[arg(long, conflicts_with = "public")]
+        no_pad: bool,
+        /// How many holders may vanish before the object is in danger, and
+        /// so what it costs: kale (a third of them), denge (a fifth), yalin
+        /// (an eighth). It is fixed for the object's life.
+        #[arg(long, value_parser = parse_class, default_value = "kale")]
+        class: Durability,
         #[command(flatten)]
         lifetime: LifetimeArgs,
         /// Mint a `SocialFi` NFT over the object and bind it.
@@ -116,6 +323,119 @@ pub(super) enum StorageAction {
         /// most, for a public upload longer than one codec block (0: none).
         #[arg(long, default_value_t = 256 << 20)]
         ref_budget: u64,
+        /// Add this many parity segments (1, 2 or 3) to every 64 segments:
+        /// as many of them may then lose every holder and come back. The
+        /// parity is paid like the file, by its stored bytes, and is
+        /// renewed and deleted with it.
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u8).range(1..=3),
+            conflicts_with_all = ["dictionary", "dedup", "refs", "ref_files"]
+        )]
+        outer: Option<u8>,
+        /// Store the content as the codec register codes it, not as a QR
+        /// video.
+        #[arg(long)]
+        raw: bool,
+        /// Store the file as an object of its own, registered by this
+        /// account. On a device that is a home (`bud home start`) a sealed
+        /// file goes into the open volume of the personal circle otherwise,
+        /// and `bud storage flush` records it.
+        #[arg(long)]
+        alone: bool,
+        /// The object this file is the next version of (its commitment): it
+        /// is stored as its differences from that version.
+        #[arg(
+            long,
+            requires = "public",
+            conflicts_with_all = ["raw", "dictionary", "dedup", "refs", "ref_files", "outer"]
+        )]
+        version_of: Option<String>,
+        /// Write the file's QR video here and send nothing.
+        #[arg(long, conflicts_with_all = ["raw", "mint"])]
+        qr_video: Option<PathBuf>,
+    },
+    /// Small files that share one placed segment, through a gateway's ticket
+    /// or in this wallet's own volumes.
+    Volume {
+        #[command(subcommand)]
+        action: members::VolumeAction,
+    },
+    /// Write one of this wallet's sealed objects again: over its nearest
+    /// contents, over the one `--version-of` names, or alone. The key stays,
+    /// so grants stay; the old object is kept for a probation.
+    Rewrite {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The object: catalog name or commitment.
+        target: String,
+        /// Lean on nothing.
+        #[arg(long, conflicts_with = "version_of")]
+        alone: bool,
+        /// The content it is the next version of.
+        #[arg(long)]
+        version_of: Option<String>,
+        /// Seconds to wait for the holders and the transactions.
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Take a rewriting back within its probation: the old object stands.
+    Rollback {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The old object's commitment.
+        object: String,
+        /// Seconds to wait for the transactions.
+        #[arg(long, default_value_t = 600)]
+        wait_secs: u64,
+    },
+    /// Look after what this wallet's contents lean on: renew the sources
+    /// with them, copy a public source thirty days before it ends, and once
+    /// a month sample the sources' shares and upload again what is missing.
+    Keep {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Sample now, whenever the last time was.
+        #[arg(long)]
+        now: bool,
+        /// Seconds to wait for the holders and the transactions.
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
+    },
+    /// Live streams: publish, watch, hand out.
+    Live {
+        #[command(subcommand)]
+        action: live::LiveAction,
+    },
+    /// Collections that grow by their changes: keys and values, or rows. Each
+    /// write stores what changed; every 64th stores the whole.
+    Coll {
+        #[command(subcommand)]
+        action: table::TableAction,
+    },
+    /// Store the files of a directory as one collection: by name, each as a
+    /// QR video that leans on the nearest of those before it. Run again, it
+    /// adds the files that are new. `volume get --volume <name> --file` reads
+    /// one.
+    PutCollection {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The directory.
+        dir: PathBuf,
+        /// The name the catalog lists the collection under.
+        #[arg(long, required = true)]
+        name: String,
+        /// Store the files in the open: anyone reads them.
+        #[arg(long)]
+        public: bool,
+        /// How many holders may vanish: kale, denge or yalin.
+        #[arg(long, value_parser = parse_class, default_value = "kale")]
+        class: Durability,
+        #[command(flatten)]
+        lifetime: LifetimeArgs,
+        /// Seconds to wait for the placement and the transactions.
+        #[arg(long, default_value_t = 1800)]
+        wait_secs: u64,
     },
     /// Train a shared dictionary for one class of small public objects from
     /// sample files, and write it out to publish with `put --public`.
@@ -167,6 +487,17 @@ pub(super) enum StorageAction {
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
     },
+    /// Close the open volume of the personal circle and record it.
+    Flush,
+    /// Put the content of an older sealed object into the open volume, where
+    /// neither its length nor its owner shows. Worth it when the object would
+    /// be renewed.
+    ToVolume {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment.
+        target: String,
+    },
     /// Download an object to a file.
     Get {
         #[command(flatten)]
@@ -199,7 +530,12 @@ pub(super) enum StorageAction {
         /// byte: to `--out`, or to standard output.
         #[arg(long)]
         bof: bool,
-        /// With `--bof`: write the text here. With `--import`: write the
+        /// Write the object's bytes in one of three alphabets instead, one
+        /// line a scene: b94 where bytes are counted, z85 for source text,
+        /// b32768 where characters are.
+        #[arg(long, conflicts_with_all = ["bof", "explain", "import"], value_parser = parse_armor)]
+        armor: Option<Armor>,
+        /// With `--bof` or `--armor`: write the text here. With `--import`: write the
         /// content here.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -256,6 +592,20 @@ pub(super) enum StorageAction {
         /// Render: the container.
         #[arg(long, value_enum, default_value = "png-dir")]
         format: qr::QrFormat,
+        /// QR codes one picture of a QR video holds: 1, 3, 6, 9 or 24. The
+        /// video is the object's own: each picture is what one scene adds.
+        #[arg(
+            long = "ust-uste",
+            visible_alias = "stack",
+            value_parser = parse_stack,
+            conflicts_with_all = ["broadcast", "offline", "single", "text_out"]
+        )]
+        stack: Option<u8>,
+        /// Every picture stands alone: the object's fountain symbols, for a
+        /// channel nobody answers on. What every object but a public QR
+        /// video is drawn as.
+        #[arg(long)]
+        broadcast: bool,
         /// Render: `screen` (RGB, 4 pixels a module) or `dense` (1 pixel a
         /// module, 1 bit grey or a 4 bit palette).
         #[arg(long, value_enum, default_value = "screen")]
@@ -263,11 +613,15 @@ pub(super) enum StorageAction {
         /// Symbols a picture carries in colour planes: 1 or 3.
         #[arg(long, default_value = "1", value_parser = qr::parse_planes)]
         planes: u8,
-        /// Symbols a picture carries in tiles: AxB, 1 to 4 each.
+        /// Symbols a picture carries in tiles: `AxB`, 1 to 4 each.
         #[arg(long, default_value = "1x1", value_parser = qr::parse_tiles)]
         tiles: (u8, u8),
         /// Render: frame under the record's profile (`p0`) or reframe for a
-        /// camera (`p1`, `p1:<version>,<symbol>,<fps>`).
+        /// camera (`p1`, `p1:<version>,<symbol>,<fps>`), or draw the
+        /// record's symbols as glyph pictures (`p2-a` to `p2-d`, `p2-e27`,
+        /// `p2-e64`, `p2-f`) or a session read against taught colours
+        /// (`reference`, `reference:<cell px>`). Play and `--score` need the
+        /// same word for the last two kinds.
         #[arg(long, default_value = "p0", value_parser = qr::parse_optical)]
         optical: qr::Optical,
         /// Render: write every base's container beside the object's.
@@ -284,6 +638,32 @@ pub(super) enum StorageAction {
         /// what it read.
         #[arg(long)]
         score: Option<PathBuf>,
+    },
+    /// Set the glyph pictures and the reference mode side by side over a
+    /// modelled screen and camera. No rate it prints was read by a phone.
+    QrMeasure {
+        /// One model: `good`, `middle` or `poor`; all three by default.
+        #[arg(long)]
+        channel: Option<String>,
+        /// Data pictures a way shows.
+        #[arg(long, default_value_t = 4)]
+        scenes: usize,
+    },
+    /// Read a content back from QR codes somebody sent: a directory of
+    /// pictures, a GIF, an APNG, a frame stream or a video. Asks no node
+    /// unless what the pictures show leans on other contents or is sealed.
+    /// Any other video needs `ffmpeg` on the path.
+    QrImport {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The pictures or the film.
+        input: PathBuf,
+        /// Where to write the content.
+        #[arg(long)]
+        out: PathBuf,
+        /// Symbols a picture carries in colour planes: 1 or 3.
+        #[arg(long, default_value = "1", value_parser = qr::parse_planes)]
+        planes: u8,
     },
     /// Print a public object's Embedded Link (hex and its Base45 corner
     /// text), or with `--resolve` the object a link names. With `--mark`
@@ -335,6 +715,23 @@ pub(super) enum StorageAction {
         #[command(flatten)]
         lifetime: LifetimeArgs,
     },
+    /// Write a file as a QR video without storing it, and say how many bytes,
+    /// QR codes and characters it takes, what of it B.U.D. already holds and
+    /// what storing it costs.
+    Scenes {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// The file.
+        file: PathBuf,
+        /// As it would be stored sealed: only over the wallet's own contents.
+        #[arg(long)]
+        sealed: bool,
+        /// How many holders may vanish: kale, denge or yalin.
+        #[arg(long, value_parser = parse_class, default_value = "kale")]
+        class: Durability,
+        #[command(flatten)]
+        lifetime: LifetimeArgs,
+    },
     /// Pay for more time: `--days`, `--hours`, `--epochs` or `--until`.
     Renew {
         #[command(flatten)]
@@ -343,6 +740,18 @@ pub(super) enum StorageAction {
         target: String,
         #[command(flatten)]
         lifetime: LifetimeArgs,
+    },
+    /// Say that the shorter encoding accepted for an object does not open: a
+    /// second committee looks. Locks half the proposer's bond, which is lost
+    /// when the committee finds nothing wrong.
+    ChallengeReencode {
+        #[command(flatten)]
+        signer: V5Signer,
+        /// Catalog name or commitment of the object that stands.
+        target: String,
+        /// The most to lock, in atoms.
+        #[arg(long)]
+        max_deposit: u64,
     },
     /// Delete an object and drop it from the catalog.
     Delete {
@@ -359,7 +768,8 @@ pub(super) enum StorageAction {
         signer: V5Signer,
         /// Catalog name or commitment.
         target: String,
-        /// The grantee's receive key (`bud storage receive-key`).
+        /// The grantee's receive key (`bud storage receive-key`), or the
+        /// name of a circle.
         #[arg(long, required = true)]
         to: String,
         /// The grantee may open it once.
@@ -381,8 +791,12 @@ pub(super) enum StorageAction {
     Revoke {
         #[command(flatten)]
         signer: V5Signer,
-        /// The grant tag (`bud storage ls` lists them).
+        /// The grant tag (`bud storage ls` lists them), or with `--to` the
+        /// file.
         grant_tag: String,
+        /// The circle a file is taken back from.
+        #[arg(long)]
+        to: Option<String>,
         #[arg(long, default_value_t = 1800)]
         wait_secs: u64,
     },
@@ -482,6 +896,8 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             signer,
             file,
             public,
+            no_pad,
+            class,
             lifetime,
             mint,
             name,
@@ -492,8 +908,47 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             refs,
             ref_files,
             ref_budget,
+            outer,
+            raw,
+            alone,
+            version_of,
+            qr_video,
         } => {
+            if let Some(out) = qr_video {
+                return film::write_local(file, out);
+            }
+            // What asks for an object of its own gets one.
+            let own = *public
+                || *alone
+                || *mint
+                || *no_pad
+                || *raw
+                || *dedup
+                || outer.is_some()
+                || lifetime.is_given();
+            if !own && home::is_home() {
+                let path = file.to_string_lossy();
+                let mut words = vec!["file", "put", path.as_ref()];
+                words.extend(name.iter().flat_map(|n| ["--name", n.as_str()]));
+                return home::hand(&words);
+            }
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            s.class = *class;
+            s.outer = *outer;
+            s.film = film::FilmHow {
+                raw: *raw,
+                version_of: match version_of {
+                    Some(of) => Some(resolve(&s.load_catalog()?.0.view(), of)?.object),
+                    None => None,
+                },
+                // An NFT may leave the wallet: what it holds opens alone.
+                alone: *mint && !*public,
+                without: Vec::new(),
+            };
+            if *no_pad {
+                s.padding = Padding::None;
+                println!("no padding: the object's real length will be visible on the chain");
+            }
             let name = match name {
                 Some(n) => n.clone(),
                 None => file
@@ -523,16 +978,35 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let len = std::fs::metadata(file)
                 .map_err(|e| format!("cannot read {}: {e}", file.display()))?
                 .len();
-            if (args.dedup
-                || !args.refs.is_empty()
-                || !args.ref_files.is_empty()
-                || refs_put::wants_discovery(how.public, len, args.budget))
+            let by_hand = args.dedup || !args.refs.is_empty() || !args.ref_files.is_empty();
+            // A QR video finds its own sources.
+            s.film.raw |= by_hand || how.dictionary.is_some() || s.outer.is_some();
+            let filmed = s.machine()?.is_some();
+            if (by_hand || !filmed && refs_put::wants_discovery(how.public, len, args.budget))
                 && how.dictionary.is_none()
+                && s.outer.is_none()
                 && refs_put::put_referenced(&mut s, file, &how, &name, kind, &args)?
             {
                 return Ok(());
             }
             put(&mut s, file, &how, &name, kind)
+        }
+        StorageAction::Volume { action } => members::run(rpc_url, action),
+        StorageAction::Coll { action } => table::run(rpc_url, action),
+        StorageAction::Live { action } => live::run(rpc_url, action),
+        StorageAction::PutCollection {
+            signer,
+            dir,
+            name,
+            public,
+            class,
+            lifetime,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            s.class = *class;
+            let lifetime = lifetime.resolve(unix_now())?;
+            collection::put_collection(&mut s, dir, name, *public, lifetime)
         }
         StorageAction::Dictionary {
             class,
@@ -559,12 +1033,24 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             serve_s3(&mut s, bucket, listen, lifetime)
         }
+        StorageAction::Flush => home::hand(&["file", "flush"]),
+        StorageAction::ToVolume { signer, target } => {
+            home::to_volume(&Session::open(rpc_url, signer, 0)?, target)
+        }
         StorageAction::Get {
             signer,
             target,
             out,
             grant,
         } => {
+            // A file of a circle opens with the circle's keys; what does not
+            // is an object of its own.
+            if let (None, Some(name)) = (grant, target) {
+                if parse_key(name).is_err() && home::is_home() && home::get(name, out)? {
+                    println!("wrote {}", out.display());
+                    return Ok(());
+                }
+            }
             let s = Session::open(rpc_url, signer, 0)?;
             let (object, key) = match grant {
                 Some(path) => {
@@ -591,6 +1077,7 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             from,
             lines,
             bof,
+            armor,
             out,
             import,
             offline,
@@ -622,6 +1109,9 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let target = target.as_deref().ok_or("name the object")?;
             let (cat, _) = s.load_catalog()?;
             let t = resolve(&cat.view(), target)?;
+            if let Some(armor) = armor {
+                return qr::text::print_armor(&s, &t.object, *armor, out.as_deref());
+            }
             if *bof {
                 return qr::text::print_text(&s, &t.object, out.as_deref());
             }
@@ -632,14 +1122,31 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             let bytes = s.open_content(&t)?;
             let text = std::str::from_utf8(&bytes).map_err(|_| "the object is not UTF-8 text")?;
             let take = lines.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            let on_terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
             for line in text
                 .lines()
                 .skip(usize::try_from(*from).unwrap_or(usize::MAX))
                 .take(take)
             {
-                println!("{line}");
+                if on_terminal {
+                    println!("{}", shown_line(line));
+                } else {
+                    println!("{line}");
+                }
             }
             Ok(())
+        }
+        StorageAction::QrMeasure { channel, scenes } => {
+            qr::camera::bench(channel.as_deref(), *scenes)
+        }
+        StorageAction::QrImport {
+            signer,
+            input,
+            out,
+            planes,
+        } => {
+            let s = Session::open(rpc_url, signer, 0)?;
+            qr::film_import::import(&s, input, *planes, out)
         }
         StorageAction::Qr {
             signer,
@@ -660,9 +1167,14 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             offline,
             expect,
             score,
+            stack,
+            broadcast,
         } => {
             if let Some(dir) = score {
-                return qr::score(dir, *planes);
+                return match optical {
+                    qr::Optical::Camera(c) => qr::camera::score(dir, *c),
+                    qr::Optical::P0 | qr::Optical::P1(_) => qr::score(dir, *planes),
+                };
             }
             let pres = qr::Presentation {
                 format: *format,
@@ -675,6 +1187,21 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             };
             let s = Session::open(rpc_url, signer, 0)?;
             let expect = expect.as_deref().map(parse_key).transpose()?;
+            // Photos of glyphs become a frame stream first; from there on
+            // they are read as any other.
+            let mut photos = None;
+            if let (Some(path), qr::Optical::Camera(camera)) = (play, optical) {
+                std::fs::create_dir_all(&s.state_dir)
+                    .map_err(|e| format!("{}: {e}", s.state_dir.display()))?;
+                let read = s
+                    .state_dir
+                    .join(format!("camera-{}.budfrms", std::process::id()));
+                let hint = expect.unwrap_or_default();
+                let guard = qr::camera::transcribe(path, *camera, &hint, &read)?;
+                photos = Some((read, guard));
+            }
+            let read = photos.as_ref().map(|(path, _)| path.clone());
+            let play = if read.is_some() { &read } else { play };
             if let Some(input) = from_text {
                 let dest = out.as_ref().ok_or("--from-text needs --out")?;
                 let (commitment, frames) =
@@ -725,6 +1252,21 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                     "{target} is {}, not the expected commitment",
                     hex::encode(t.object)
                 ));
+            }
+            let film = stack.is_some()
+                || !broadcast && !self_contained && text_out.is_none() && {
+                    let (record, _) = s.record_of(&t.object)?;
+                    record.codec == bud_codec::QRV
+                };
+            match (out_dir, play, single) {
+                (Some(dir), None, None) if film => {
+                    return s.draw_film(&t.object, stack.unwrap_or(1), dir);
+                }
+                (None, Some(path), None) if film && path.is_dir() => {
+                    let out = out.as_ref().ok_or("--play needs --out")?;
+                    return s.play_pictures(&t.object, path, out);
+                }
+                _ => {}
             }
             match (out_dir, play, single) {
                 (Some(dir), None, None) => qr::render(&s, &t.object, dir, &pres),
@@ -849,6 +1391,36 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             };
             price(rpc_url, len, *sealed, lifetime.resolve(unix_now())?)
         }
+        StorageAction::Scenes {
+            signer,
+            file,
+            sealed,
+            class,
+            lifetime,
+        } => {
+            let mut s = Session::open(rpc_url, signer, 0)?;
+            s.class = *class;
+            film::scenes(&s, file, *sealed, lifetime.resolve(unix_now())?)
+        }
+        StorageAction::ChallengeReencode {
+            signer,
+            target,
+            max_deposit,
+        } => {
+            let mut s = Session::open(rpc_url, signer, 600)?;
+            let (cat, _) = s.load_catalog()?;
+            let old = resolve(&cat.view(), target)?.object;
+            let hash = s.send_bud(BudTx::ChallengeReencode {
+                old,
+                max_deposit: *max_deposit,
+            })?;
+            s.wait_included(&[hash])?;
+            println!(
+                "challenged the shorter encoding of {}; `status` shows the vote",
+                hex::encode(old)
+            );
+            Ok(())
+        }
         StorageAction::Renew {
             signer,
             target,
@@ -872,8 +1444,28 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
                 .and_then(Value::as_u64)
                 .ok_or("the object is not live")?
                 .saturating_add(extra_epochs);
-            composite_put::renew_to(&mut s, &t.object, end, 0)?;
+            composite_put::renew_to(&mut s, &t.object, end, extra_epochs, 0)?;
+            // What it is played with lives as long.
+            let also = match &t.entry {
+                Some(e) if e.kind == members::BATCH_KIND => {
+                    collection::renewed_together(&s, &t.object)?
+                }
+                _ => sources::beneath(&cat.view(), &t.object),
+            };
+            for source in also {
+                composite_put::renew_to(&mut s, &source, end, extra_epochs, 0)?;
+            }
             println!("renewed {} by {extra_epochs} epochs", hex::encode(t.object));
+            let sealed = t
+                .entry
+                .as_ref()
+                .is_some_and(|e| e.visibility != EntryVisibility::Public);
+            if sealed && home::is_home() {
+                println!(
+                    "its length and its owner show on the chain; `bud storage to-volume {target}` \
+                     puts it where they do not"
+                );
+            }
             Ok(())
         }
         StorageAction::Delete {
@@ -882,7 +1474,49 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             wait_secs,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            let object = resolve(&s.load_catalog()?.0.view(), target)?.object;
+            sources::free_dependents(&mut s, &object)?;
             delete(&mut s, target)
+        }
+        StorageAction::Rewrite {
+            signer,
+            target,
+            alone,
+            version_of,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            let view = s.load_catalog()?.0.view();
+            let object = resolve(&view, target)?.object;
+            let how = film::FilmHow {
+                alone: *alone,
+                version_of: match version_of {
+                    Some(of) => Some(resolve(&view, of)?.object),
+                    None => None,
+                },
+                // Not over what stands on it: a row of videos has an end.
+                without: vec![object],
+                raw: false,
+            };
+            let new = sources::rewrite(&mut s, &object, how)?;
+            println!("object: {}", hex::encode(new));
+            Ok(())
+        }
+        StorageAction::Rollback {
+            signer,
+            object,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            sources::rollback(&mut s, object)
+        }
+        StorageAction::Keep {
+            signer,
+            now,
+            wait_secs,
+        } => {
+            let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            sources::keep(&mut s, *now)
         }
         StorageAction::Grant {
             signer,
@@ -894,9 +1528,14 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             out,
             wait_secs,
         } => {
+            // Another circle is named, not a key: the file is shared there.
+            if hex::decode(to.trim_start_matches("0x")).is_err() && home::is_home() {
+                return home::hand(&["file", "grant", target, "--to", to]);
+            }
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
+            let target = sources::whole(&mut s, target)?;
             let req = GrantArgs {
-                target,
+                target: &target,
                 to,
                 once: *once,
                 until: *until,
@@ -908,8 +1547,12 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
         StorageAction::Revoke {
             signer,
             grant_tag,
+            to,
             wait_secs,
         } => {
+            if let Some(to) = to {
+                return home::hand(&["file", "revoke", grant_tag, "--to", to]);
+            }
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
             revoke(&mut s, grant_tag)
         }
@@ -941,7 +1584,8 @@ pub(super) fn run(rpc_url: &str, action: &StorageAction) -> Result<(), String> {
             wait_secs,
         } => {
             let mut s = Session::open(rpc_url, signer, *wait_secs)?;
-            sell(&mut s, target, *price, bond.unwrap_or(*price))
+            let target = sources::whole(&mut s, target)?;
+            sell(&mut s, &target, *price, bond.unwrap_or(*price))
         }
         StorageAction::Buy {
             signer,
@@ -1058,6 +1702,36 @@ impl Lifetime {
             Self::Days(n) => ("lifetime_days", n),
             Self::Secs(n) => ("lifetime_secs", n),
         }
+    }
+
+    /// The epochs this lifetime is on the chain `chain_id`, counted here: the
+    /// chain knows no longest lifetime and charges what the wallet signed.
+    fn epochs_on(self, chain_id: u64) -> u64 {
+        let epoch_secs = budlum_core::core::chain_config::epoch_seconds_for_chain_id(chain_id);
+        let chain = budlum_core::bud::params::BudParams::TESTNET.with_epoch_secs(epoch_secs);
+        match self {
+            Self::Epochs(n) => n,
+            Self::Days(n) => chain.epochs_for(n.saturating_mul(86_400)),
+            Self::Secs(n) => chain.epochs_for(n),
+        }
+    }
+
+    /// Refuse a plan whose lifetime is not the one asked for.
+    ///
+    /// # Errors
+    ///
+    /// The two lifetimes, or a missing `--signing-chain-id`.
+    pub(super) fn check_planned(self, planned: u64) -> Result<(), String> {
+        let asked = match self {
+            Self::Epochs(n) => n,
+            Self::Days(_) | Self::Secs(_) => self.epochs_on(super::requested_chain_id()?),
+        };
+        if planned != asked {
+            return Err(format!(
+                "the node plans {planned} epochs for a lifetime of {asked}: nothing signed"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1466,8 +2140,7 @@ fn parse_plan(v: &Value) -> Result<(Plan, BudLimits), String> {
             .get("registrable")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        symbols_per_segment: u32::try_from(num("symbols_per_segment")?)
-            .map_err(|_| "symbols_per_segment out of range")?,
+        space: client::space_from_plan(v).map_err(|e| e.to_string())?,
         lifetime_epochs: num("lifetime_epochs")?,
         epoch: num("epoch")?,
         epochs_per_day: num("epochs_per_day")?.max(1),
@@ -1481,6 +2154,22 @@ fn parse_plan(v: &Value) -> Result<(Plan, BudLimits), String> {
         needed_holders: num("needed_holders")?,
     };
     Ok((plan, limits))
+}
+
+fn parse_stack(raw: &str) -> Result<u8, String> {
+    raw.parse()
+        .ok()
+        .filter(|n| [1, 3, 6, 9, 24].contains(n))
+        .ok_or_else(|| "one of: 1, 3, 6, 9, 24".to_owned())
+}
+
+/// `--armor`: b94, z85 or b32768.
+fn parse_armor(raw: &str) -> Result<Armor, String> {
+    Armor::by_name(raw).ok_or_else(|| "one of: b94, z85, b32768".to_owned())
+}
+
+fn parse_class(raw: &str) -> Result<Durability, String> {
+    Durability::by_name(raw).ok_or_else(|| "one of: kale, denge, yalin".to_owned())
 }
 
 /// `bud storage price`: one plan, printed; nothing is sent.
@@ -1524,6 +2213,34 @@ fn price(rpc_url: &str, len: u64, sealed: bool, lifetime: Lifetime) -> Result<()
             plan.fee_atoms
         ),
     }
+    for class in answer
+        .get("classes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let read = |field: &str| class.get(field).and_then(Value::as_u64).unwrap_or(0);
+        let name = class
+            .get("class")
+            .cloned()
+            .and_then(|c| serde_json::from_value::<Durability>(c).ok())
+            .map_or("?", Durability::name);
+        println!(
+            "  --class {name}: {} holders may vanish, {} physical bytes, fee {} atoms",
+            read("fault_tolerance"),
+            read("user_physical_bytes"),
+            read("fee_atoms")
+        );
+    }
+    let read = |field: &str| answer.get(field).and_then(Value::as_u64).unwrap_or(0);
+    let (full, times) = (read("utilization_ppm"), read("price_x100").max(100));
+    println!(
+        "the network is {}.{} % full; this epoch's price is {}.{:02} times the listed one",
+        full / 10_000,
+        full / 1_000 % 10,
+        times / 100,
+        times % 100
+    );
     check_lifetime(&plan)?;
     println!(
         "the network takes {capacity} more object bytes; {} of {} Full custodians a \
@@ -1552,7 +2269,8 @@ fn check_lifetime(plan: &Plan) -> Result<(), String> {
 /// What `bud_storagePlan` answers, the fields a command reads.
 struct Plan {
     registrable: bool,
-    symbols_per_segment: u32,
+    /// How a record registered now is coded.
+    space: SpacePlan,
     lifetime_epochs: u64,
     epoch: u64,
     epochs_per_day: u64,
@@ -1572,7 +2290,9 @@ struct Target {
     entry: Option<CatalogEntry>,
 }
 
-/// How long a delivery waits for placements, and whether it said so.
+/// How long a delivery waits for placements, whether it said so, and the
+/// holders that took nothing in `PUSH_TRIES` tries: they are asked once per
+/// share after that, and get what they miss from the other holders.
 struct Wait {
     deadline: Instant,
     told: bool,
@@ -1585,6 +2305,27 @@ impl Wait {
             told: false,
         }
     }
+}
+
+/// Merge the catalog version this machine sealed last into `cat`, the one
+/// read at `head`. Two devices that write over the same version leave the
+/// chain pointing at one of the two; the other still stands as an object of
+/// this wallet, and its entries (and the origins that revoke its grants)
+/// come back here. A version that is not `live` on the chain never landed,
+/// or was replaced by one that carries it, and adds nothing.
+fn merge_standing(
+    cat: &mut Catalog,
+    head: Option<ObjectKey>,
+    (object, key): &(Object, ObjectKey),
+    root: &DataRoot,
+    live: &dyn Fn(&ObjectKey) -> Result<bool, String>,
+) -> Result<(), String> {
+    if head == Some(*key) || !live(key)? {
+        return Ok(());
+    }
+    let (ours, _) = Catalog::open(object, root).map_err(|e| format!("catalog: {e}"))?;
+    cat.merge(&ours);
+    Ok(())
 }
 
 /// A file removed when this goes out of scope, unless kept.
@@ -1608,6 +2349,39 @@ impl Drop for TempFile {
     }
 }
 
+/// The most objects open inside one another in one view. The chain admits maps
+/// three deep over plain content, or a derivative over its base, and a row of
+/// QR videos 64 long; the rest is room.
+const MAX_VIEW_NESTING: u8 = 72;
+
+/// How many objects a view is inside of. A node's record, or a container
+/// lying beside a played one, can name an object as its own base, and the
+/// check of the base's content comes only after the base was viewed.
+#[derive(Clone, Default)]
+struct Nesting(Arc<AtomicU8>);
+
+/// One object open in a [`Nesting`], closed when dropped.
+struct Nested(Nesting);
+
+impl Nesting {
+    fn enter(&self) -> Result<Nested, String> {
+        let open = self.0.fetch_add(1, Ordering::Relaxed);
+        if open >= MAX_VIEW_NESTING {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+            return Err(format!(
+                "more than {MAX_VIEW_NESTING} objects stand on one another: no chain admits that"
+            ));
+        }
+        Ok(Nested(self.clone()))
+    }
+}
+
+impl Drop for Nested {
+    fn drop(&mut self) {
+        self.0 .0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// One invocation: the wallet, its Data Root, the node and the nonce run.
 struct Session {
     rpc: String,
@@ -1616,6 +2390,12 @@ struct Session {
     device: u32,
     state_dir: PathBuf,
     fee: Option<u64>,
+    /// The durability class this run stores under.
+    class: Durability,
+    /// How this run pads what it seals.
+    padding: Padding,
+    /// Parity segments this run adds to every group of an upload.
+    outer: Option<u8>,
     next_nonce: Option<u64>,
     wait: Duration,
     /// The chain's limits, read from the first plan this run asks for: a
@@ -1624,6 +2404,18 @@ struct Session {
     /// The directory a played container sits in: a base's container there
     /// is read before the network.
     local: std::cell::RefCell<Option<PathBuf>>,
+    /// The objects the view in progress is inside of.
+    nesting: Nesting,
+    /// The pace every `bud_storage*` call and push of this run keeps.
+    pace: Pace,
+    /// What this run asks of the QR video machine.
+    film: film::FilmHow,
+    /// The machine, looked for once.
+    machine: std::cell::OnceCell<Option<budlum_core::bud::film_process::Machine>>,
+    /// What the chain lets a QR video lean on, from the first plan.
+    refs: std::cell::OnceCell<budlum_core::bud::params::RefParams>,
+    /// How many videos deep the running view is.
+    playing: std::cell::Cell<usize>,
 }
 
 impl Session {
@@ -1641,15 +2433,27 @@ impl Session {
             device,
             state_dir,
             fee: signer.fee,
+            class: Durability::Kale,
+            padding: Padding::Padme,
+            outer: None,
             next_nonce: None,
             wait: Duration::from_secs(wait_secs),
             limits: std::cell::OnceCell::new(),
             local: std::cell::RefCell::new(None),
+            nesting: Nesting::default(),
+            pace: Pace::new(CALLS_PER_SEC),
+            film: film::FilmHow::default(),
+            machine: std::cell::OnceCell::new(),
+            refs: std::cell::OnceCell::new(),
+            playing: std::cell::Cell::new(0),
         })
     }
 
     /// Call a `bud_storage*` method: its one parameter is a JSON object.
+    /// Every call of this run waits its turn on one [`Pace`], so a view of
+    /// many pages stays inside the door's budget for one address.
     fn call(&self, method: &str, request: Value) -> Result<Value, String> {
+        self.pace.wait();
         rpc_call(&self.rpc, method, json!([request]))
     }
 
@@ -1657,20 +2461,23 @@ impl Session {
         hex::encode(self.key.address().0)
     }
 
+    /// The nonce the next transaction of this run is sent with.
+    fn nonce(&self) -> Result<u64, String> {
+        if let Some(n) = self.next_nonce {
+            return Ok(n);
+        }
+        let value = rpc_call(
+            &self.rpc,
+            "bud_getNonce",
+            json!([self.key.address().to_hex()]),
+        )?;
+        parse_rpc_u64(&value, "bud_getNonce")
+    }
+
     /// Sign and send a transaction of `tx_type` carrying `data`, at the next
     /// nonce of this run.
     fn send(&mut self, tx_type: TransactionType, data: Vec<u8>) -> Result<String, String> {
-        let nonce = match self.next_nonce {
-            Some(n) => n,
-            None => {
-                let value = rpc_call(
-                    &self.rpc,
-                    "bud_getNonce",
-                    json!([self.key.address().to_hex()]),
-                )?;
-                parse_rpc_u64(&value, "bud_getNonce")?
-            }
-        };
+        let nonce = self.nonce()?;
         let mut tx = v5_template(tx_type, 0, self.fee);
         tx.data = data;
         let hash = send_v5_hash(&self.rpc, &self.key, tx, Some(nonce))?;
@@ -1723,15 +2530,46 @@ impl Session {
         let (field, value) = lifetime.request_field();
         if let Some(map) = request.as_object_mut() {
             map.insert(field.to_string(), json!(value));
+            map.insert("class".to_owned(), json!(self.class.name()));
         }
-        let (plan, limits) = parse_plan(&self.call("bud_storagePlan", request)?)?;
+        let answer = self.call("bud_storagePlan", request)?;
+        let (plan, limits) = parse_plan(&answer)?;
+        lifetime.check_planned(plan.lifetime_epochs)?;
         let _ = self.limits.set(limits);
+        if let Some(refs) = answer
+            .get("refs")
+            .and_then(|r| serde_json::from_value(r.clone()).ok())
+        {
+            let _ = self.refs.set(refs);
+        }
         Ok(plan)
     }
 
-    /// The wallet catalog the chain points at, and that version's object.
-    /// A wallet that never wrote one starts empty.
+    /// The wallet catalog the chain points at with what this machine wrote
+    /// and another device's version left out, and the object pointed at. A
+    /// wallet that never wrote one starts empty.
     fn load_catalog(&self) -> Result<(Catalog, Option<ObjectKey>), String> {
+        let (mut cat, head) = self.pointed_catalog()?;
+        // The copy kept here only adds to what the chain points at: one that
+        // does not read is said and left.
+        let local = self.local_catalog().unwrap_or_else(|e| {
+            eprintln!("note: the catalog copy kept here does not read: {e}");
+            None
+        });
+        if let Some(local) = local {
+            merge_standing(&mut cat, head, &local, &self.root, &|key| {
+                let answer = self.call(
+                    "bud_storageGetObject",
+                    json!({ "object": hex::encode(key) }),
+                )?;
+                Ok(answer.get("status").and_then(Value::as_str) == Some("live"))
+            })?;
+        }
+        Ok((cat, head))
+    }
+
+    /// The wallet catalog the chain points at, and that version's object.
+    fn pointed_catalog(&self) -> Result<(Catalog, Option<ObjectKey>), String> {
         let ptr = self.call(
             "bud_storageGetCatalog",
             json!({ "tag": hex::encode(self.root.catalog_tag()) }),
@@ -1791,13 +2629,15 @@ impl Session {
             .map_err(|e| format!("catalog: {e}"))?;
         let encoded = object.encode().map_err(|e| format!("catalog: {e:?}"))?;
         let plan = self.plan(encoded.len() as u64, Lifetime::Days(CATALOG_DAYS))?;
-        let prepared = client::prepare_sealed(&object, plan.symbols_per_segment)
-            .map_err(|e| format!("catalog: {e}"))?;
+        let prepared =
+            client::prepare_sealed(&object, plan.space).map_err(|e| format!("catalog: {e}"))?;
         write_private(&self.state_dir.join("catalog.bof"), &encoded)?;
         pending.push(self.send_bud(BudTx::RegisterObject {
             record: prepared.record.clone(),
             lifetime_epochs: plan.lifetime_epochs,
             gateway: None,
+            max_fee: Some(fee_bound(plan.fee_atoms)),
+            ticket: None,
         })?);
         pending.push(self.send_bud(BudTx::SetCatalog {
             tag: self.root.catalog_tag(),
@@ -1808,12 +2648,26 @@ impl Session {
 
     /// Deliver a new catalog version, then delete the version it replaced:
     /// each version holds every device's whole log.
+    /// The key this wallet's registration of `commitment` stands under. The
+    /// commitment is public from the moment the transaction is sent, and an
+    /// account that registers it first takes the key: the chain then keeps
+    /// this wallet's own object under a key scoped to the wallet. Delivering
+    /// to the other one would confirm an object its owner can delete.
+    fn settled_key(&self, commitment: &ObjectKey) -> Result<ObjectKey, String> {
+        settled_key(commitment, &self.key.address().0, &|key| {
+            self.call(
+                "bud_storageGetObject",
+                json!({ "object": hex::encode(key) }),
+            )
+        })
+    }
+
     fn finish_catalog(
         &mut self,
         prepared: &PreparedUpload,
         prev: Option<ObjectKey>,
     ) -> Result<(), String> {
-        self.deliver(prepared)?;
+        self.deliver(prepared, &prepared.record.commitment)?;
         if let Some(prev) = prev.filter(|p| *p != prepared.record.commitment) {
             if let Err(e) = self.send_bud(BudTx::DeleteObject { object: prev }) {
                 eprintln!("note: the previous catalog version stays until it expires: {e}");
@@ -1823,14 +2677,18 @@ impl Session {
     }
 
     /// Wait for each segment's placement and hand every holder its share.
-    fn deliver(&self, prepared: &PreparedUpload) -> Result<(), String> {
-        let object = prepared.record.commitment;
-        let mut wait = Wait::until(Instant::now() + self.wait);
+    fn deliver(&self, prepared: &PreparedUpload, object: &ObjectKey) -> Result<(), String> {
+        let started = Instant::now();
+        let mut wait = Wait::until(started + self.wait);
+        let total = prepared.segments.len();
+        let mut hints = prepared.segment_hints().into_iter();
         for (segment, symbols) in (0u64..).zip(&prepared.segments) {
+            let hint = hints.next();
             let path = prepared
                 .segment_path(segment)
                 .ok_or("the upload has no path for a segment")?;
-            self.deliver_segment(&object, segment, symbols, &path, &mut wait)?;
+            self.deliver_segment(object, segment, symbols, (&path, hint.as_ref()), &mut wait)?;
+            segment_progress(segment, total, started);
         }
         println!("delivered {}", hex::encode(object));
         Ok(())
@@ -1842,10 +2700,12 @@ impl Session {
     fn deliver_stream(
         &self,
         stream: &StreamUpload<'_>,
+        commitment: &ObjectKey,
         object: &ObjectKey,
         roots: &[[u8; 32]],
     ) -> Result<(), String> {
-        let mut wait = Wait::until(Instant::now() + self.wait);
+        let started = Instant::now();
+        let mut wait = Wait::until(started + self.wait);
         let mut failure = None;
         let coded = stream.for_each_segment(|segment, symbols, root| {
             let index = usize::try_from(segment).map_err(|_| PipelineError::TooLarge)?;
@@ -1853,17 +2713,20 @@ impl Session {
                 .then(|| prove_segment_root(roots, index))
                 .flatten()
                 .ok_or(PipelineError::CommitmentMismatch)?;
-            self.deliver_segment(object, segment, symbols, &path, &mut wait)
+            let hint = stream.segment_hint(segment);
+            self.deliver_segment(object, segment, symbols, (&path, hint.as_ref()), &mut wait)
                 .map_err(|e| {
                     failure = Some(e);
                     PipelineError::ContentMismatch
-                })
+                })?;
+            segment_progress(segment, roots.len(), started);
+            Ok(())
         });
         if let Some(e) = failure {
             return Err(e);
         }
         match coded {
-            Ok(commitment) if commitment == *object => {
+            Ok(coded) if coded == *commitment => {
                 println!("delivered {}", hex::encode(object));
                 Ok(())
             }
@@ -1874,6 +2737,91 @@ impl Session {
         }
     }
 
+    /// What `rows` parity segments a group cost for the data object of
+    /// `record` over `epochs`.
+    fn outer_plan(&self, record: &ObjectRecord, rows: u8, epochs: u64) -> Result<Plan, String> {
+        let len = Layout::new(record.object_len, &record.profile, rows)
+            .and_then(|l| l.parity_len())
+            .ok_or("the object has no outer code")?;
+        let plan = self.plan(len, Lifetime::Epochs(epochs))?;
+        if len > self.limits()?.max_object_bytes {
+            return Err("the parity is longer than one object may be".to_owned());
+        }
+        Ok(plan)
+    }
+
+    /// Make the parity of the registered object `record` codes from
+    /// `stream`, register it once, and hand it to its holders. Running it
+    /// again only delivers.
+    fn put_outer(
+        &mut self,
+        stream: &StreamUpload<'_>,
+        record: &ObjectRecord,
+        object: &ObjectKey,
+        rows: u8,
+    ) -> Result<(), String> {
+        let layout = Layout::new(record.object_len, &record.profile, rows)
+            .ok_or("the object has no outer code")?;
+        std::fs::create_dir_all(&self.state_dir)
+            .map_err(|e| format!("{}: {e}", self.state_dir.display()))?;
+        let spool = Spooled(
+            self.state_dir
+                .join(format!("{}.parity", hex::encode(object))),
+        );
+        let file =
+            std::fs::File::create(&spool.0).map_err(|e| format!("{}: {e}", spool.0.display()))?;
+        let mut writer = ParityWriter::new(layout, std::io::BufWriter::new(file));
+        let mut failure: Option<std::io::Error> = None;
+        let read = stream.for_each_segment_bytes(|bytes| {
+            writer.push(bytes).map_err(|e| {
+                failure = Some(e);
+                PipelineError::ContentMismatch
+            })
+        });
+        read.map_err(|e| match failure.take() {
+            Some(io) => format!("parity: {io}"),
+            None => format!("parity: {e:?}"),
+        })?;
+        writer.finish().map_err(|e| format!("parity: {e}"))?;
+        let source =
+            FileSource::open(&spool.0).map_err(|e| format!("{}: {e}", spool.0.display()))?;
+        let limits = *self.limits()?;
+        let parity = StreamUpload::bare(&source, &record.profile, &limits, SpacePlan::from(record))
+            .map_err(|e| format!("parity: {e:?}"))?;
+        let (parity_record, roots) = parity.record().map_err(|e| format!("parity: {e:?}"))?;
+        let key = parity_record.commitment;
+        let answer = self.call(
+            "bud_storageGetObject",
+            json!({ "object": hex::encode(object) }),
+        )?;
+        let known = answer
+            .get("outer")
+            .and_then(|o| o.get("object"))
+            .and_then(Value::as_str)
+            .map(parse_key)
+            .transpose()?;
+        match known {
+            Some(known) if known == key || known == self.settled_key(&key)? => {}
+            Some(_) => return Err("the object has another parity on the chain".to_owned()),
+            None => {
+                let end = answer
+                    .get("expires_at_epoch")
+                    .and_then(Value::as_u64)
+                    .ok_or("the object is not live")?;
+                let now = self.outer_plan(record, rows, 1)?.epoch;
+                let plan = self.outer_plan(record, rows, end.saturating_sub(now).max(1))?;
+                let hash = self.send_bud(BudTx::RegisterOuter {
+                    record: parity_record,
+                    outer_of: *object,
+                    parity: rows,
+                    max_fee: Some(fee_bound(plan.fee_atoms)),
+                })?;
+                self.wait_included(&[hash])?;
+            }
+        }
+        self.deliver_stream(&parity, &key, &self.settled_key(&key)?, &roots)
+    }
+
     /// Hand every holder of `segment` its share of `symbols`, waiting for
     /// the placement to be drawn first.
     fn deliver_segment(
@@ -1881,7 +2829,7 @@ impl Session {
         object: &ObjectKey,
         segment: u64,
         symbols: &[Symbol],
-        path: &[PathStep],
+        (path, hint): (&[PathStep], Option<&SegmentHint>),
         wait: &mut Wait,
     ) -> Result<(), String> {
         let object_hex = hex::encode(object);
@@ -1906,29 +2854,37 @@ impl Session {
             }
             std::thread::sleep(POLL);
         };
-        for share in &shares {
-            for batch in client::cut_share(object, symbols, path, share)
-                .map_err(|e| format!("cutting a share: {e}"))?
-            {
-                let items = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
-                let answer = self.call(
-                    "bud_storagePutSymbols",
-                    json!({
-                        "holder": hex::encode(share.holder),
-                        "object": object_hex,
-                        "segment": segment,
-                        "items": items,
-                    }),
-                )?;
-                if let Some(err) = answer.get("relay_error").and_then(Value::as_str) {
-                    eprintln!(
-                        "note: holder {} did not take segment {segment} yet: {err}",
-                        hex::encode(share.holder)
-                    );
+        let cut = client::Cutter::new(symbols, path, hint);
+        let pace = &self.pace;
+        let next = AtomicUsize::new(0);
+        let failure: Mutex<Option<String>> = Mutex::new(None);
+        let rpc = self.rpc.as_str();
+        // Each worker takes the next share and hands it over batch by
+        // batch; the holders store in parallel, and the session's pace keeps
+        // the pushes inside the door's budget for one address.
+        let worker = || {
+            while failure.lock().is_ok_and(|f| f.is_none()) {
+                let Some(share) = shares.get(next.fetch_add(1, Ordering::SeqCst)) else {
+                    return;
+                };
+                if let Err(err) = push_share(rpc, &cut, pace, &object_hex, segment, share) {
+                    if let Ok(mut slot) = failure.lock() {
+                        slot.get_or_insert(err);
+                    }
+                    return;
                 }
             }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..PUSH_WORKERS.min(shares.len()) {
+                scope.spawn(worker);
+            }
+        });
+        match failure.into_inner() {
+            Ok(None) => Ok(()),
+            Ok(Some(err)) => Err(err),
+            Err(_) => Err(String::from("a delivery worker failed")),
         }
-        Ok(())
     }
 
     /// The record of a live object and its segmentation.
@@ -1950,7 +2906,7 @@ impl Session {
         let (record, seg) = self.record_of(object)?;
         let mut symbols = Vec::new();
         for segment in 0..seg.count() {
-            symbols.extend(self.fetch_segment(object, &seg, segment)?.symbols);
+            symbols.extend(self.fetch_segment(object, &seg, segment)?.into_symbols());
         }
         Ok((record, symbols))
     }
@@ -1981,6 +2937,7 @@ impl Session {
         key: Option<&ContentKey>,
         out: &mut dyn Write,
     ) -> Result<u64, String> {
+        let _nested = self.nesting.enter()?;
         let (record, seg) = self.record_of(object)?;
         // A container beside a played one is read before the network.
         if let Some((file, guard)) = qr::local_object(self, object, &record)? {
@@ -1989,7 +2946,7 @@ impl Session {
             return len;
         }
         // A map reads its bases through one spool file at a time.
-        if record.reference.map.is_some() {
+        if record.reference.map.is_some() && record.codec != bud_codec::QRV {
             return self.view_map(object, &record, key, None, out);
         }
         // A derivative is small (one base-codec block): its base is viewed
@@ -2000,7 +2957,7 @@ impl Session {
             let (base_record, _) = self.record_of(&base)?;
             let mut symbols = Vec::new();
             for segment in 0..seg.count() {
-                symbols.extend(self.fetch_segment(object, &seg, segment)?.symbols);
+                symbols.extend(self.fetch_segment(object, &seg, segment)?.into_symbols());
             }
             let content = if client::derivative_base_in_memory(base_record.content_id.len) {
                 let mut base_content = Vec::new();
@@ -2028,11 +2985,9 @@ impl Session {
             out.write_all(&content).map_err(|e| e.to_string())?;
             return u64::try_from(content.len()).map_err(|e| e.to_string());
         }
-        client::open_view_stream(&record, key, out, |segment| {
+        self.view_played((object, &record), key, out, |segment| {
             self.fetch_segment(object, &seg, segment)
-                .map_err(|e| PipelineError::Fountain(FountainError::Io(e)))
         })
-        .map_err(|e| e.to_string())
     }
 
     /// [`Self::view_to`] into a new file at `path`, readable by this user
@@ -2144,7 +3099,7 @@ impl Session {
         &self,
         source: &FileSource,
         dict: &ObjectKey,
-        symbols_per_segment: u32,
+        space: SpacePlan,
     ) -> Result<Option<PreparedUpload>, String> {
         if source.content_len() > bud_codec::MAX_BLOCK_BYTES {
             return Err("a shared dictionary codes objects of at most 8 MiB".to_owned());
@@ -2159,13 +3114,9 @@ impl Session {
             .reopen()
             .and_then(|mut r| r.read_to_end(&mut content))
             .map_err(|e| format!("cannot read the source: {e}"))?;
-        let prepared = client::prepare_derived(
-            &content,
-            (&dictionary, *dict),
-            symbols_per_segment,
-            self.limits()?,
-        )
-        .map_err(|e| format!("coding: {e}"))?;
+        let prepared =
+            client::prepare_derived(&content, (&dictionary, *dict), space, self.limits()?)
+                .map_err(|e| format!("coding: {e}"))?;
         match &prepared {
             Some(p) => println!(
                 "coded against dictionary {}: {} bytes",
@@ -2185,7 +3136,7 @@ impl Session {
         &self,
         source: &FileSource,
         record: &ObjectRecord,
-        symbols_per_segment: u32,
+        space: SpacePlan,
     ) -> Result<Option<PreparedUpload>, String> {
         let Some(sketch) = record.reference.sketch else {
             return Ok(None);
@@ -2241,13 +3192,9 @@ impl Session {
             if self.view_to(&base, None, &mut base_content).is_err() {
                 continue;
             }
-            if let Some(prepared) = client::prepare_derived(
-                &content,
-                (&base_content, base),
-                symbols_per_segment,
-                self.limits()?,
-            )
-            .map_err(|e| format!("coding: {e}"))?
+            if let Some(prepared) =
+                client::prepare_derived(&content, (&base_content, base), space, self.limits()?)
+                    .map_err(|e| format!("coding: {e}"))?
             {
                 println!(
                     "near copy of {}: storing a {}-byte delta",
@@ -2367,7 +3314,8 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
         FileSource::open(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let len = source.content_len();
     // Content longer than one object goes as parts and a map.
-    if budlum_core::bud::composite::needs_parts(len, s.limits()?.max_object_bytes) {
+    let long = budlum_core::bud::composite::needs_parts(len, s.limits()?.max_object_bytes);
+    if long || len > budlum_core::bud::film::MAX_FILM_CONTENT && s.machine()?.is_some() {
         if dictionary.is_some() {
             return Err("a shared dictionary codes objects of at most 8 MiB".to_owned());
         }
@@ -2388,36 +3336,40 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
     } else {
         EntryVisibility::Sealed
     };
-    let stream = code(
-        s,
-        &source,
-        visibility,
-        (s.device, index),
-        plan.symbols_per_segment,
-    )?;
+    let sealed_at = (!public).then_some((s.device, index));
+    let (stream, film) = s.code_best(&source, sealed_at, plan.space)?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
     // Public content coded against a named shared dictionary, or close to
     // a base already held, is stored as a derivative.
     let derived = match (public, dictionary) {
-        (true, Some(dict)) => s.derive_from_dictionary(&source, &dict, plan.symbols_per_segment)?,
-        (true, None) => s.derive_from_base(&source, &record, plan.symbols_per_segment)?,
+        (true, Some(dict)) => s.derive_from_dictionary(&source, &dict, plan.space)?,
+        // Parity keeps the object it is made of, so that is the one stored.
+        _ if s.outer.is_some() || film.is_some() => None,
+        (true, None) => s.derive_from_base(&source, &record, plan.space)?,
         (false, _) => None,
     };
     let record = derived.as_ref().map_or(record, |d| d.record.clone());
-    let object = record.commitment;
+    let commitment = record.commitment;
+    let object = s.settled_key(&commitment)?;
     if cat.view().entries.contains_key(&object) {
         return Err(format!(
             "the wallet already holds this object ({}); `bud storage deliver` finishes it",
             hex::encode(object)
         ));
     }
+    let (tx, fee) = s.registration(
+        &stream,
+        (&record, &roots),
+        film.as_ref(),
+        plan.lifetime_epochs,
+    )?;
     println!(
         "{} {} bytes as {} for {} epochs, fee {} atoms",
         if public { "uploading" } else { "sealing" },
         len,
         hex::encode(object),
         plan.lifetime_epochs,
-        plan.fee_atoms
+        fee
     );
     // Public content the network already holds under another owner
     // deduplicates onto that object: the uploader stands on it only
@@ -2437,13 +3389,21 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
             );
         }
     }
-    composite_put::covers(plan.fee_atoms, s.spendable()?)?;
-    let hash = s.send_bud(BudTx::RegisterObject {
-        record,
-        lifetime_epochs: plan.lifetime_epochs,
-        gateway: None,
-    })?;
+    let parity_fee = match s.outer {
+        Some(rows) => s.outer_plan(&record, rows, plan.lifetime_epochs)?.fee_atoms,
+        None => 0,
+    };
+    if parity_fee > 0 {
+        println!("and its parity, fee {parity_fee} atoms");
+    }
+    composite_put::covers(fee.saturating_add(parity_fee), s.spendable()?)?;
+    let data_record = record;
+    if let Some(film) = &film {
+        film.keep_for(s, &object)?;
+    }
+    let hash = s.send_bud(tx)?;
     s.wait_included(&[hash])?;
+    let object = s.settled_key(&commitment)?;
     let nft = if mint {
         Some(s.mint_and_bind(&object, name, visibility)?)
     } else {
@@ -2463,12 +3423,30 @@ fn put(s: &mut Session, file: &Path, how: &PutHow, name: &str, kind: &str) -> Re
         }),
     )
     .map_err(|e| e.to_string())?;
+    if !public {
+        let leans = film.as_ref().map_or([].as_slice(), |f| &f.sources);
+        cat.append(s.device, s.leans(object, file, leans)?)
+            .map_err(|e| e.to_string())?;
+    }
     let mut pending = Vec::new();
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
     s.wait_included(&pending)?;
     match &derived {
-        Some(prepared) => s.deliver(prepared)?,
-        None => s.deliver_stream(&stream, &object, &roots)?,
+        Some(prepared) => s.deliver(prepared, &object)?,
+        None => {
+            s.deliver_stream(&stream, &commitment, &object, &roots)?;
+            if let Some(rows) = s.outer {
+                s.put_outer(&stream, &data_record, &object, rows)?;
+            }
+        }
+    }
+    if film.is_some() {
+        let _ = std::fs::remove_file(film::kept(s, &object));
+    }
+    if public {
+        s.leave_traces(&source, &object);
+    } else {
+        s.keep_traces(&source, &object);
     }
     s.finish_catalog(&cat_prepared, head)?;
     println!("object: {}", hex::encode(object));
@@ -2483,24 +3461,24 @@ fn code<'a>(
     source: &'a dyn Reopen,
     visibility: EntryVisibility,
     path: (u32, u64),
-    symbols_per_segment: u32,
+    space: SpacePlan,
 ) -> Result<StreamUpload<'a>, String> {
     match visibility {
-        EntryVisibility::Sealed => client::seal_stream(
-            source,
-            &s.root,
-            path,
-            symbols_per_segment,
-            s.limits()?,
-            &s.state_dir,
-        ),
-        EntryVisibility::Public => client::prepare_upload_stream(
-            source,
-            None,
-            symbols_per_segment,
-            s.limits()?,
-            &s.state_dir,
-        ),
+        EntryVisibility::Sealed => {
+            let limits = s.limits()?;
+            client::seal_stream(
+                source,
+                &s.root,
+                path,
+                space,
+                limits,
+                &s.state_dir,
+                s.padding,
+            )
+        }
+        EntryVisibility::Public => {
+            client::prepare_upload_stream(source, None, space, s.limits()?, &s.state_dir)
+        }
     }
     .map_err(|e| format!("coding: {e}"))
 }
@@ -2515,9 +3493,9 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
         if answer.get("status").and_then(Value::as_str) == Some("live")
             && answer.get("custody_confirmed").and_then(Value::as_bool) != Some(true)
         {
-            let sps = record_sps(&answer)?;
-            let prepared = client::prepare_sealed(&object, sps).map_err(|e| e.to_string())?;
-            s.deliver(&prepared)?;
+            let space = coded_space(&answer)?;
+            let prepared = client::prepare_sealed(&object, space).map_err(|e| e.to_string())?;
+            s.deliver(&prepared, &key)?;
         }
     }
     let Some(target) = target else {
@@ -2535,36 +3513,87 @@ fn deliver_cmd(s: &mut Session, target: Option<&str>, file: Option<&Path>) -> Re
         "bud_storageGetObject",
         json!({ "object": hex::encode(t.object) }),
     )?;
+    // A QR video waits beside the wallet until its shares are out.
+    if let Some(film) = film::Film::waiting(s, &t.object)? {
+        let sealed_at =
+            (entry.visibility == EntryVisibility::Sealed).then_some((entry.device, entry.index));
+        let space = coded_space(&answer)?;
+        let mut stream = s.film_at(&film, &source, sealed_at, space)?;
+        let (mut record, mut roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+        if sealed_at.is_some() && s.settled_key(&record.commitment)? != t.object {
+            s.padding = Padding::None;
+            stream = s.film_at(&film, &source, sealed_at, space)?;
+            (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+        }
+        if s.settled_key(&record.commitment)? != t.object {
+            return Err(format!(
+                "{} is not the content of {}",
+                file.display(),
+                hex::encode(t.object)
+            ));
+        }
+        s.deliver_stream(&stream, &record.commitment, &t.object, &roots)?;
+        let _ = std::fs::remove_file(film::kept(s, &t.object));
+        return Ok(());
+    }
     // A composite is delivered from its file and the journal beside it.
     if answer.get("bases").is_some_and(|b| !b.is_null()) {
         return composite_put::deliver_composite(s, file, &entry);
     }
     // The seal salt derives from the Data Root, the path and the content,
     // so any device of this wallet rebuilds the same object.
-    let stream = code(
-        s,
-        &source,
-        entry.visibility,
-        (entry.device, entry.index),
-        record_sps(&answer)?,
-    )?;
-    let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
-    if record.commitment != t.object {
+    let space = coded_space(&answer)?;
+    let path = (entry.device, entry.index);
+    let mut stream = code(s, &source, entry.visibility, path, space)?;
+    let (mut record, mut roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+    // The catalog does not say how the object was padded: the other way is
+    // tried before the file is called another one.
+    if entry.visibility == EntryVisibility::Sealed && s.settled_key(&record.commitment)? != t.object
+    {
+        s.padding = Padding::None;
+        stream = code(s, &source, entry.visibility, path, space)?;
+        (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
+    }
+    if s.settled_key(&record.commitment)? != t.object {
         return Err(format!(
             "{} does not rebuild object {}",
             file.display(),
             hex::encode(t.object)
         ));
     }
-    s.deliver_stream(&stream, &t.object, &roots)
+    s.deliver_stream(&stream, &record.commitment, &t.object, &roots)?;
+    if let Some(rows) = outer_rows(&answer) {
+        s.put_outer(&stream, &record, &t.object, rows)?;
+    }
+    Ok(())
 }
 
-fn record_sps(answer: &Value) -> Result<u32, String> {
+/// The parity rows of a live object that has an outer code.
+fn outer_rows(answer: &Value) -> Option<u8> {
     answer
-        .get("symbols_per_segment")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| "the object is not live".to_owned())
+        .get("outer")?
+        .get("parity")?
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+}
+
+/// A file of this run, removed when it is dropped.
+struct Spooled(PathBuf);
+
+impl Drop for Spooled {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// How a live object was coded, read from its record.
+fn coded_space(answer: &Value) -> Result<SpacePlan, String> {
+    let record: ObjectRecord = answer
+        .get("record")
+        .cloned()
+        .and_then(|r| serde_json::from_value(r).ok())
+        .ok_or("the object is not live")?;
+    Ok(SpacePlan::from(&record))
 }
 
 /// What `bud storage grant --out` writes for the grantee.
@@ -2807,8 +3836,49 @@ struct SaleTicket {
     seed: String,
 }
 
+/// The terms a node's answer gives for the online listing `id`, taken only if
+/// they are the ones the id stands for. A purchase names the id alone, so a
+/// node that shows another price or another receive key is found out here,
+/// before anything is signed. The bond is not part of the id and reads zero.
+fn listing_terms(
+    id: &[u8; 32],
+    answer: &Value,
+) -> Result<budlum_core::data_market::sale::ListingTerms, String> {
+    use budlum_core::data_market::sale::{listing_id, ListingTerms, SaleMode};
+    if answer.get("mode").and_then(Value::as_str) != Some("online") {
+        return Err("no online listing with this id".into());
+    }
+    let text = |field: &str| {
+        answer
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("the listing names no {field}"))
+    };
+    let terms = ListingTerms {
+        object: parse_key(text("object")?)?,
+        price_atoms: answer
+            .get("price_atoms")
+            .and_then(Value::as_u64)
+            .ok_or("the listing names no price")?,
+        key_digest: parse_key(text("key_digest")?)?,
+        mode: SaleMode::Online {
+            receive_key: hex::decode(text("receive_key")?)
+                .map_err(|_| "a malformed receive key")?,
+        },
+        bond_atoms: 0,
+        preview: match answer.get("preview") {
+            None | Some(Value::Null) => None,
+            Some(preview) => Some(parse_key(preview.as_str().ok_or("a malformed preview")?)?),
+        },
+    };
+    if listing_id(&parse_key(text("seller")?)?, &terms) != *id {
+        return Err("the node's terms are not the ones this listing id stands for".into());
+    }
+    Ok(terms)
+}
+
 fn sell(s: &mut Session, target: &str, price: u64, bond: u64) -> Result<(), String> {
-    use budlum_core::data_market::sale::{listing_id, sale_key_digest};
+    use budlum_core::data_market::sale::{listing_id, sale_key_digest, ListingTerms, SaleMode};
     let (mut cat, head) = s.load_catalog()?;
     let t = resolve(&cat.view(), target)?;
     let mut entry = t
@@ -2839,13 +3909,23 @@ fn sell(s: &mut Session, target: &str, price: u64, bond: u64) -> Result<(), Stri
         .root
         .receive_key()
         .map_err(|e| format!("receive key: {e}"))?;
-    let key_digest = sale_key_digest(&t.object, &content_key.0);
+    let receive_key = receive.public_key().to_vec();
+    let terms = ListingTerms {
+        object: t.object,
+        price_atoms: price,
+        key_digest: sale_key_digest(&t.object, &content_key.0),
+        mode: SaleMode::Online {
+            receive_key: receive_key.clone(),
+        },
+        bond_atoms: bond,
+        preview: None,
+    };
     pending.push(s.send_bud(BudTx::ListForSale {
         nft: derive_bud_nft_id(id),
         object: t.object,
         price_atoms: price,
-        key_digest,
-        receive_key: receive.public_key().to_vec(),
+        key_digest: terms.key_digest,
+        receive_key,
         board_grant: None,
         bond_atoms: bond,
         preview: None,
@@ -2854,45 +3934,47 @@ fn sell(s: &mut Session, target: &str, price: u64, bond: u64) -> Result<(), Stri
     s.wait_included(&pending)?;
     let mut seller = [0u8; 32];
     seller.copy_from_slice(&s.key.address().0);
-    println!(
-        "listed {}",
-        hex::encode(listing_id(&seller, &t.object, &key_digest))
-    );
+    println!("listed {}", hex::encode(listing_id(&seller, &terms)));
     s.finish_catalog(&cat_prepared, head)
+}
+
+/// The ticket holds the only seed that opens or disputes its purchase, so a
+/// second purchase never replaces it.
+fn check_ticket_is_free(ticket: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(ticket) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", ticket.display())),
+        Ok(_) => Err(format!(
+            "{} exists; the ticket of a purchase is never overwritten: name another file",
+            ticket.display()
+        )),
+    }
 }
 
 fn buy(s: &mut Session, listing: &str, ticket: &Path) -> Result<(), String> {
     use budlum_core::crypto::hpke::encapsulate_seeded;
-    use budlum_core::data_market::sale::sale_id;
+    use budlum_core::data_market::sale::{sale_id, SaleMode};
     let id = parse_key(listing)?;
+    check_ticket_is_free(ticket)?;
     let answer = s.call("bud_storageGetSale", json!({ "listing": hex::encode(id) }))?;
-    if answer.get("mode").and_then(Value::as_str) != Some("online") {
+    let terms = listing_terms(&id, &answer)?;
+    let SaleMode::Online { receive_key } = &terms.mode else {
         return Err("no online listing with this id".into());
-    }
-    let receive_key = answer
-        .get("receive_key")
-        .and_then(Value::as_str)
-        .ok_or("the listing names no receive key")
-        .and_then(|k| hex::decode(k).map_err(|_| "a malformed receive key"))?;
-    let object = answer
-        .get("object")
-        .and_then(Value::as_str)
-        .ok_or("the listing names no object")?
-        .to_owned();
+    };
     let mut seed = [0u8; 32];
     {
         use rand::Rng;
         rand::rng().fill_bytes(&mut seed);
     }
     let (encapsulated, _) =
-        encapsulate_seeded(&receive_key, &seed).map_err(|e| format!("encapsulate: {e}"))?;
+        encapsulate_seeded(receive_key, &seed).map_err(|e| format!("encapsulate: {e}"))?;
     let mut buyer = [0u8; 32];
     buyer.copy_from_slice(&s.key.address().0);
     let sale = sale_id(&id, &buyer, &encapsulated, 0);
     let record = SaleTicket {
         listing: hex::encode(id),
         sale: hex::encode(sale),
-        object,
+        object: hex::encode(terms.object),
         seed: hex::encode(seed),
     };
     // The ticket is written before the payment: without its seed the key
@@ -2904,7 +3986,12 @@ fn buy(s: &mut Session, listing: &str, ticket: &Path) -> Result<(), String> {
         encapsulated,
     })?;
     s.wait_included(&[hash])?;
-    println!("bought: sale {}, ticket {}", record.sale, ticket.display());
+    println!(
+        "bought for {} atoms: sale {}, ticket {}",
+        terms.price_atoms,
+        record.sale,
+        ticket.display()
+    );
     Ok(())
 }
 
@@ -2960,7 +4047,7 @@ fn answer(s: &mut Session, listing: &str) -> Result<(), String> {
 
 fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
     use budlum_core::crypto::hpke::encapsulate_seeded;
-    use budlum_core::data_market::sale::{apply_mask, sale_key_digest, sale_mask};
+    use budlum_core::data_market::sale::{apply_mask, sale_key_digest, sale_mask, SaleMode};
     let raw = std::fs::read_to_string(ticket)
         .map_err(|e| format!("cannot read {}: {e}", ticket.display()))?;
     let record: SaleTicket =
@@ -2970,7 +4057,20 @@ fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
         parse_key(&record.seed)?,
         parse_key(&record.object)?,
     );
-    let listing = s.call("bud_storageGetSale", json!({ "listing": record.listing }))?;
+    // Read against the id the ticket names: a node that shows another key or
+    // digest makes the right key look wrong, and the dispute publishes the seed.
+    let listing = parse_key(&record.listing)?;
+    let answer = s.call(
+        "bud_storageGetSale",
+        json!({ "listing": hex::encode(listing) }),
+    )?;
+    let terms = listing_terms(&listing, &answer)?;
+    let SaleMode::Online { receive_key } = &terms.mode else {
+        return Err("no online listing with this id".into());
+    };
+    if terms.object != object {
+        return Err("the ticket names another object than its listing".into());
+    }
     let state = s.call("bud_storageGetSale", json!({ "sale": record.sale }))?;
     if state.get("stage").and_then(Value::as_str) != Some("key_posted") {
         return Err("the seller has not posted the key yet".into());
@@ -2980,20 +4080,10 @@ fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
         .and_then(Value::as_str)
         .ok_or("no masked key")
         .and_then(|h| parse_key(h).map_err(|_| "a malformed masked key"))?;
-    let receive_key = listing
-        .get("receive_key")
-        .and_then(Value::as_str)
-        .and_then(|h| hex::decode(h).ok())
-        .ok_or("the listing names no receive key")?;
-    let digest = listing
-        .get("key_digest")
-        .and_then(Value::as_str)
-        .ok_or("the listing names no key digest")
-        .and_then(|h| parse_key(h).map_err(|_| "a malformed digest"))?;
     let (_, secret) =
-        encapsulate_seeded(&receive_key, &seed).map_err(|e| format!("encapsulate: {e}"))?;
+        encapsulate_seeded(receive_key, &seed).map_err(|e| format!("encapsulate: {e}"))?;
     let key = apply_mask(&masked, &sale_mask(&sale, &secret));
-    if sale_key_digest(&object, &key) != digest {
+    if sale_key_digest(&object, &key) != terms.key_digest {
         // The key is wrong: the seed proves it and the chain refunds.
         let hash = s.send_bud(BudTx::DisputeSale { sale, seed })?;
         s.wait_included(&[hash])?;
@@ -3005,8 +4095,118 @@ fn unlock(s: &mut Session, ticket: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// See [`Session::settled_key`]; `ask` reads one object's answer.
+fn settled_key(
+    commitment: &ObjectKey,
+    me: &[u8; 32],
+    ask: &dyn Fn(&ObjectKey) -> Result<Value, String>,
+) -> Result<ObjectKey, String> {
+    let mine = |answer: &Value| {
+        answer.get("status").and_then(Value::as_str) == Some("live")
+            && answer.get("owner").and_then(Value::as_str) == Some(hex::encode(me).as_str())
+    };
+    if mine(&ask(commitment)?) {
+        return Ok(*commitment);
+    }
+    let scoped = BudRegistry::claimant_scoped_key(commitment, me);
+    Ok(if mine(&ask(&scoped)?) {
+        scoped
+    } else {
+        *commitment
+    })
+}
+
+/// Whether a terminal acts on `c` instead of showing it: a control character
+/// other than a tab can move the cursor, rewrite what stands above it or set
+/// the window title, and a direction override turns the text after it around.
+pub(super) fn steers_terminal(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') || (c.is_control() && c != '\t')
+}
+
+/// A line somebody else wrote as a terminal may show it: what would steer
+/// the terminal is spelled out.
+pub(super) fn shown_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if steers_terminal(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Where the new copy of `publish` and `reseal` stands on the chain.
+#[derive(Debug, PartialEq, Eq)]
+enum NewCopy {
+    /// Not registered.
+    Absent,
+    /// Live and this wallet's own.
+    Own { confirmed: bool, expires: u64 },
+}
+
+/// Read the chain's answer about the new copy `object`, for the wallet `me`.
+///
+/// The old object goes only once the new one replaces it for this wallet. A
+/// copy another account owns does not: its owner may delete it or let it
+/// expire, and the content would be gone with it.
+fn new_copy(answer: &Value, object: &ObjectKey, me: &str) -> Result<NewCopy, String> {
+    if answer.get("status").and_then(Value::as_str) != Some("live") {
+        return Ok(NewCopy::Absent);
+    }
+    let kept = "the object this wallet holds is left as it is";
+    let owner = answer.get("owner").and_then(Value::as_str).unwrap_or("?");
+    if owner != me {
+        return Err(format!(
+            "this content already stands as {}, owned by {owner}, who may delete it or let it \
+             expire: {kept}",
+            hex::encode(object)
+        ));
+    }
+    if answer.get("retiring").and_then(Value::as_bool) != Some(false) {
+        return Err(format!(
+            "{} is being handed over to another owner: {kept}",
+            hex::encode(object)
+        ));
+    }
+    Ok(NewCopy::Own {
+        confirmed: answer.get("custody_confirmed").and_then(Value::as_bool) == Some(true),
+        expires: answer
+            .get("expires_at_epoch")
+            .and_then(Value::as_u64)
+            .ok_or("the node names no expiry for the object")?,
+    })
+}
+
+/// Wait until the holders confirmed the new copy `object`.
+fn wait_confirmed(s: &Session, object: &ObjectKey) -> Result<(), String> {
+    let object_hex = hex::encode(object);
+    let deadline = Instant::now() + s.wait.max(Duration::from_secs(60));
+    loop {
+        let answer = s.call("bud_storageGetObject", json!({ "object": object_hex }))?;
+        match new_copy(&answer, object, &s.address_hex())? {
+            NewCopy::Own {
+                confirmed: true, ..
+            } => return Ok(()),
+            NewCopy::Absent => return Err(format!("{object_hex} is not live")),
+            NewCopy::Own { .. } => {}
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the holders have not confirmed {object_hex} yet; the old object is kept, run \
+                 the same command again to finish"
+            ));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 /// `publish` and `reseal`: the content moves to a new object of the other
-/// visibility, the NFT follows, the old object is deleted.
+/// visibility, the NFT follows, the old object is deleted. Everything of the
+/// old object, its catalog line with the key included, stays until the
+/// holders confirmed the new one, so a step that fails loses nothing and the
+/// same command goes on from there.
 fn change_visibility(
     s: &mut Session,
     target: &str,
@@ -3042,14 +4242,64 @@ fn change_visibility(
     let plan = s.plan(len, lifetime)?;
     check_lifetime(&plan)?;
     let index = cat.next_index(s.device);
-    let stream = code(s, &source, to, (s.device, index), plan.symbols_per_segment)?;
+    let sealed_at = (to == EntryVisibility::Sealed).then_some((s.device, index));
+    let (stream, film) = s.code_best(&source, sealed_at, plan.space)?;
     let (record, roots) = stream.record().map_err(|e| format!("coding: {e:?}"))?;
-    let object = record.commitment;
-    let mut pending = vec![s.send_bud(BudTx::RegisterObject {
-        record,
-        lifetime_epochs: plan.lifetime_epochs,
-        gateway: None,
-    })?];
+    let commitment = record.commitment;
+    let mut object = s.settled_key(&commitment)?;
+    if let Some(held) = cat.view().entries.get(&object) {
+        return Err(format!(
+            "the wallet already holds this content as `{}` ({}); `bud storage delete` removes \
+             the other",
+            held.name,
+            hex::encode(object)
+        ));
+    }
+    let answer = s.call(
+        "bud_storageGetObject",
+        json!({ "object": hex::encode(object) }),
+    )?;
+    let confirmed = match new_copy(&answer, &object, &s.address_hex())? {
+        NewCopy::Absent => {
+            let (tx, fee) = s.registration(
+                &stream,
+                (&record, &roots),
+                film.as_ref(),
+                plan.lifetime_epochs,
+            )?;
+            composite_put::covers(fee, s.spendable()?)?;
+            if let Some(film) = &film {
+                film.keep_for(s, &object)?;
+            }
+            let hash = s.send_bud(tx)?;
+            s.wait_included(&[hash])?;
+            object = s.settled_key(&commitment)?;
+            false
+        }
+        // An earlier run registered it, or the wallet stored it by itself:
+        // it still lives as long as this command promises.
+        NewCopy::Own { confirmed, expires } => {
+            let end = plan.epoch.saturating_add(plan.lifetime_epochs);
+            let extra = end.saturating_sub(expires);
+            if extra > 0 {
+                composite_put::renew_to(s, &object, end, extra, 0)?;
+            }
+            confirmed
+        }
+    };
+    if !confirmed {
+        s.deliver_stream(&stream, &commitment, &object, &roots)?;
+        wait_confirmed(s, &object)?;
+    }
+    if film.is_some() {
+        let _ = std::fs::remove_file(film::kept(s, &object));
+    }
+    if to == EntryVisibility::Public {
+        s.leave_traces(&source, &object);
+    } else {
+        s.keep_traces(&source, &object);
+    }
+    let mut pending = Vec::new();
     if let Some(id) = entry.nft {
         pending.push(
             s.send_bud(BudTx::MoveNft {
@@ -3075,9 +4325,15 @@ fn change_visibility(
         },
     )
     .map_err(|e| e.to_string())?;
+    // A public one's sources stand on the chain, a sealed one's only here.
+    let leans = film
+        .as_ref()
+        .filter(|_| to == EntryVisibility::Sealed)
+        .map_or([].as_slice(), |f| &f.sources);
+    cat.append(s.device, s.leans(object, &plain, leans)?)
+        .map_err(|e| e.to_string())?;
     let cat_prepared = s.commit_catalog(&cat, head, &mut pending)?;
     s.wait_included(&pending)?;
-    s.deliver_stream(&stream, &object, &roots)?;
     s.finish_catalog(&cat_prepared, head)?;
     let hash = s.send_bud(BudTx::DeleteObject { object: t.object })?;
     s.wait_included(&[hash])?;
@@ -3116,12 +4372,10 @@ fn status(s: &Session, t: &Target) -> Result<(), String> {
         "repairs_due": answer.get("repairs_due"),
         "owner": answer.get("owner"),
         "handover": handover_line(&answer),
+        "reencoding": answer.get("reencoding"),
         "placement": placement,
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-    );
+    println!("{}", super::shown_json(&out));
     Ok(())
 }
 
@@ -3387,7 +4641,8 @@ impl S3Reply {
             S3Body::File { len, .. } => *len,
         };
         let mut head = format!(
-            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {len}\r\nConnection: close\r\n",
+            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {len}\r\n\
+             X-Content-Type-Options: nosniff\r\nConnection: close\r\n",
             self.status, self.content_type
         );
         if let Some(etag) = self.etag {
@@ -3410,34 +4665,66 @@ impl S3Reply {
     }
 }
 
+/// Why a body in `aws-chunked` framing is refused, and what to set.
+const CHUNKED: &str = "the face takes a plain body, not aws-chunked: set the client's \
+     request checksum calculation to when_required and turn payload signing off";
+
+/// How long the face waits on one read or write: it serves one call at a
+/// time, so a silent connection must not hold it.
+const FROM_A_PAGE: &str = "the face does not answer a request made by a web page";
+
+const S3_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The request line, headers and the rest of the stream of one call.
 struct S3Request {
     method: String,
     target: String,
     content_length: Option<u64>,
     content_type: String,
-    reader: std::io::BufReader<std::net::TcpStream>,
+    reader: std::io::BufReader<Box<dyn Read>>,
 }
 
-fn read_s3_request(stream: &std::net::TcpStream) -> Result<S3Request, String> {
+/// Whether a `Host` header names this machine's loopback: `localhost` or a
+/// loopback address, with or without a port.
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or("", |(name, _)| name),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Read one call's request line and headers.
+///
+/// The face opens sealed objects and spends for whoever calls it, so a
+/// request must name the loopback it was sent to: a web page whose name was
+/// pointed at this machine carries its own name there. A body in `aws-chunked`
+/// framing is refused, since its frames would be stored as content.
+fn read_s3_request(stream: Box<dyn Read>) -> Result<S3Request, String> {
     use std::io::BufRead as _;
-    const MAX_HEAD: usize = 16 * 1024;
-    let mut reader = std::io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let mut line = String::new();
-    let mut head_len = 0usize;
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-    head_len += line.len();
+    const MAX_HEAD: u64 = 16 * 1024;
+    let mut reader = std::io::BufReader::new(stream);
+    let mut head = Read::by_ref(&mut reader).take(MAX_HEAD);
+    let mut next_line = || -> Result<String, String> {
+        let mut line = String::new();
+        head.read_line(&mut line).map_err(|e| e.to_string())?;
+        if line.ends_with('\n') {
+            Ok(line)
+        } else {
+            Err(String::from("the request head is cut short or over 16 KiB"))
+        }
+    };
+    let line = next_line()?;
     let mut parts = line.split_whitespace();
     let method = parts.next().ok_or("an empty request")?.to_string();
     let target = parts.next().ok_or("a request with no target")?.to_string();
     let (mut content_length, mut content_type) = (None, String::from("application/octet-stream"));
+    let mut host = None;
     loop {
-        let mut header = String::new();
-        reader.read_line(&mut header).map_err(|e| e.to_string())?;
-        head_len += header.len();
-        if head_len > MAX_HEAD {
-            return Err(String::from("the request head is over 16 KiB"));
-        }
+        let header = next_line()?;
         let header = header.trim_end();
         if header.is_empty() {
             break;
@@ -3446,9 +4733,31 @@ fn read_s3_request(stream: &std::net::TcpStream) -> Result<S3Request, String> {
             match name.trim().to_ascii_lowercase().as_str() {
                 "content-length" => content_length = value.trim().parse().ok(),
                 "content-type" => content_type = value.trim().chars().take(128).collect(),
+                "host" if host.is_some() => {
+                    return Err(String::from("the request names two hosts"));
+                }
+                "host" => host = Some(value.trim().to_string()),
+                // A page of another site can make the browser on this machine
+                // ask, and learn from the outcome which keys exist. A program
+                // that speaks S3 sends neither header.
+                "origin" => return Err(String::from(FROM_A_PAGE)),
+                "sec-fetch-site" if !value.trim().eq_ignore_ascii_case("none") => {
+                    return Err(String::from(FROM_A_PAGE));
+                }
+                "content-encoding" if value.to_ascii_lowercase().contains("aws-chunked") => {
+                    return Err(String::from(CHUNKED));
+                }
+                "x-amz-content-sha256" if value.trim().starts_with("STREAMING-") => {
+                    return Err(String::from(CHUNKED));
+                }
                 _ => {}
             }
         }
+    }
+    if !host.as_deref().is_some_and(is_loopback_host) {
+        return Err(String::from(
+            "the request does not name this machine's loopback as its host",
+        ));
     }
     Ok(S3Request {
         method,
@@ -3485,7 +4794,13 @@ fn serve_s3(
     println!("S3 face for {bucket} on http://{addr} (path-style; objects sealed on this machine)");
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        let reply = match read_s3_request(&stream) {
+        let request = stream
+            .set_read_timeout(Some(S3_IO_TIMEOUT))
+            .and_then(|()| stream.set_write_timeout(Some(S3_IO_TIMEOUT)))
+            .and_then(|()| stream.try_clone())
+            .map_err(|e| e.to_string())
+            .and_then(|reader| read_s3_request(Box::new(reader)));
+        let reply = match request {
             Ok(request) => s3_call(s, bucket, lifetime, request),
             Err(e) => S3Reply::xml(
                 400,
@@ -3561,8 +4876,10 @@ fn s3_call(
                 return fail(404, "NoSuchKey", format!("no object {key}"));
             };
             let content_key = s.key_of(&entry);
-            let path = std::env::temp_dir().join(format!(
-                "bud-s3-{}-{}",
+            // The opened content stays in the wallet's own folder: a shared
+            // one lets another account place the file first.
+            let path = s.state_dir.join(format!(
+                ".bud-s3-{}-{}",
                 std::process::id(),
                 hex::encode(entry.object)
             ));
@@ -3600,7 +4917,9 @@ fn s3_call(
                     "a larger file goes through bud storage put".into(),
                 );
             }
-            let path = std::env::temp_dir().join(format!("bud-s3-put-{}", std::process::id()));
+            let path = s
+                .state_dir
+                .join(format!(".bud-s3-put-{}", std::process::id()));
             let guard = TempFile::new(&path);
             let copied = create_private(&path).and_then(|mut file| {
                 let mut body = (&mut request.reader).take(len);
@@ -3611,7 +4930,7 @@ fn s3_call(
                 Ok(_) => return fail(400, "IncompleteBody", "the body ended early".into()),
                 Err(e) => return fail(500, "InternalError", e),
             }
-            let kind = request.content_type.clone();
+            let kind = request.content_type;
             // `--until` is read again at each upload: the time left shrinks.
             let lifetime = match lifetime.resolve(unix_now()) {
                 Ok(l) => l,
@@ -3624,6 +4943,9 @@ fn s3_call(
                 dictionary: None,
             };
             if let Err(e) = put(s, &path, &how, &name, &kind) {
+                // A transaction that never landed leaves a gap after it: the
+                // next call reads the nonce from the chain again.
+                s.next_nonce = None;
                 return fail(500, "InternalError", e);
             }
             drop(guard);
@@ -3644,7 +4966,22 @@ fn s3_call(
     }
 }
 
-fn create_private(path: &Path) -> Result<std::fs::File, String> {
+/// A new directory only this user reads.
+fn create_private_dir(path: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let _ = std::fs::remove_dir_all(path);
+    builder
+        .create(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub(super) fn create_private(path: &Path) -> Result<std::fs::File, String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -3655,14 +4992,39 @@ fn create_private(path: &Path) -> Result<std::fs::File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = options.open(path).map_err(at)?;
+    // The mode above is for a file made here. One that stood already keeps
+    // its own, and would show the new content to whoever could read the old.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata().map_err(at)?;
+        if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(at)?;
+        }
+    }
+    Ok(file)
 }
 
+/// Write `bytes` to `path` for this user alone. A plain file is replaced in
+/// one step: a catalog copy, a resume journal or a device number cut in the
+/// middle would stop later commands or name another device.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    create_private(path)?
-        .write_all(bytes)
+    let plain = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !plain {
+        return create_private(path)?
+            .write_all(bytes)
+            .map_err(|e| format!("{}: {e}", path.display()));
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    budlum_core::crypto::key_file::write_atomic_owner_only(path, bytes)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -3722,11 +5084,11 @@ mod lifetime_tests {
         use budlum_core::bud::registry::BudRegistry;
         let mut params = BudParams::TESTNET;
         params.limits.max_object_bytes = 2 << 20;
-        params.limits.sessions_per_account = 1;
+        params.limits.upload_session_secs = 60;
         let mut registry = BudRegistry::default();
         registry.set_params(params);
         let answer = registry
-            .storage_plan(1, 16, 0, None)
+            .storage_plan(1, 16, 0, None, Durability::Kale)
             .map_err(|e| format!("{e:?}"))
             .and_then(|plan| serde_json::to_value(plan).map_err(|e| e.to_string()))
             .expect("a plan");
@@ -3767,6 +5129,460 @@ mod lifetime_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_cannot_stretch_the_lifetime_the_wallet_pays_for() {
+        // 150 seconds an epoch on the testnet, 600 on mainnet.
+        assert_eq!(Lifetime::Days(30).epochs_on(45_261), 17_280);
+        assert_eq!(Lifetime::Days(30).epochs_on(45_260), 4_320);
+        assert_eq!(Lifetime::Secs(601).epochs_on(45_260), 2);
+        assert_eq!(Lifetime::Epochs(16).epochs_on(45_260), 16);
+        assert_eq!(Lifetime::Epochs(16).check_planned(16), Ok(()));
+        for planned in [0, 15, 17, u64::MAX] {
+            let error = Lifetime::Epochs(16)
+                .check_planned(planned)
+                .expect_err("another lifetime than the one asked for");
+            assert!(error.contains("nothing signed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_upload_is_delivered_to_the_wallets_own_registration() {
+        let (commitment, me, other) = ([7; 32], [1; 32], [2; 32]);
+        let scoped = BudRegistry::claimant_scoped_key(&commitment, &me);
+        let owned = |owner: Option<[u8; 32]>| match owner {
+            Some(o) => json!({ "status": "live", "owner": hex::encode(o) }),
+            None => json!({ "status": "unknown" }),
+        };
+        let settled = |at_commitment, at_scoped| {
+            settled_key(&commitment, &me, &|key| {
+                Ok(owned(if *key == commitment {
+                    at_commitment
+                } else {
+                    assert_eq!(*key, scoped);
+                    at_scoped
+                }))
+            })
+        };
+        // The usual registration, whoever else looked at it.
+        assert_eq!(settled(Some(me), None), Ok(commitment));
+        // Another account got the commitment first: ours is the scoped one,
+        // also once the other one is gone.
+        assert_eq!(settled(Some(other), Some(me)), Ok(scoped));
+        assert_eq!(settled(None, Some(me)), Ok(scoped));
+        // Deduplicated onto a public copy, or not registered yet.
+        assert_eq!(settled(Some(other), None), Ok(commitment));
+        assert_eq!(settled(None, None), Ok(commitment));
+        // A node that shows nothing readable is not guessed around.
+        assert!(settled_key(&commitment, &me, &|_| Err(String::from("no answer"))).is_err());
+    }
+
+    #[test]
+    fn a_text_object_cannot_steer_the_terminal() {
+        assert_eq!(shown_line("a\tpäivä ☕"), "a\tpäivä ☕");
+        assert_eq!(shown_line("a\u{202e}b"), "a\\u{202e}b");
+        assert_eq!(
+            shown_line("\u{1b}]0;x\u{7}\u{9b}2J\rok"),
+            "\\u{1b}]0;x\\u{7}\\u{9b}2J\\rok"
+        );
+    }
+
+    #[test]
+    fn the_old_object_goes_only_for_a_copy_the_wallet_owns() {
+        let (object, me) = ([7; 32], hex::encode([1; 32]));
+        let read = |answer: &Value| new_copy(answer, &object, &me);
+        for absent in [
+            Value::Null,
+            json!({ "status": "unknown" }),
+            json!({ "status": "replaced" }),
+        ] {
+            assert_eq!(read(&absent), Ok(NewCopy::Absent));
+        }
+        let own = json!({
+            "status": "live",
+            "owner": me,
+            "retiring": false,
+            "custody_confirmed": true,
+            "expires_at_epoch": 90,
+        });
+        let standing = |confirmed| NewCopy::Own {
+            confirmed,
+            expires: 90,
+        };
+        assert_eq!(read(&own), Ok(standing(true)));
+        for unsaid in [json!(false), Value::Null, json!("true")] {
+            let mut shown = own.clone();
+            shown["custody_confirmed"] = unsaid;
+            assert_eq!(read(&shown), Ok(standing(false)));
+        }
+        for (field, value) in [
+            ("owner", json!(hex::encode([2; 32]))),
+            ("owner", Value::Null),
+            ("retiring", json!(true)),
+            ("retiring", Value::Null),
+            ("expires_at_epoch", Value::Null),
+        ] {
+            let mut shown = own.clone();
+            shown[field] = value;
+            assert!(read(&shown).is_err(), "{field}: {shown}");
+        }
+    }
+
+    #[test]
+    fn a_second_purchase_never_replaces_a_ticket() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ticket = dir.path().join("ticket.json");
+        assert_eq!(check_ticket_is_free(&ticket), Ok(()));
+        write_private(&ticket, b"seed").expect("writes");
+        let error = check_ticket_is_free(&ticket).expect_err("a ticket stands there");
+        assert!(error.contains("never overwritten"), "{error}");
+    }
+
+    #[test]
+    fn a_node_cannot_show_a_buyer_other_terms() {
+        use budlum_core::data_market::sale::{listing_id, ListingTerms, SaleMode};
+        let terms = ListingTerms {
+            object: [2; 32],
+            price_atoms: 700,
+            key_digest: [3; 32],
+            mode: SaleMode::Online {
+                receive_key: vec![4; 1216],
+            },
+            bond_atoms: 0,
+            preview: Some([5; 32]),
+        };
+        let id = listing_id(&[1; 32], &terms);
+        let honest = json!({
+            "mode": "online",
+            "seller": hex::encode([1; 32]),
+            "object": hex::encode([2; 32]),
+            "price_atoms": 700,
+            "key_digest": hex::encode([3; 32]),
+            "receive_key": hex::encode(vec![4; 1216]),
+            "preview": hex::encode([5; 32]),
+            "bond_atoms": 900,
+        });
+        assert_eq!(listing_terms(&id, &honest), Ok(terms));
+        for (field, value) in [
+            ("price_atoms", json!(7)),
+            ("receive_key", json!(hex::encode(vec![6; 1216]))),
+            ("object", json!(hex::encode([6; 32]))),
+            ("key_digest", json!(hex::encode([6; 32]))),
+            ("seller", json!(hex::encode([6; 32]))),
+            ("preview", Value::Null),
+        ] {
+            let mut shown = honest.clone();
+            shown[field] = value;
+            assert!(listing_terms(&id, &shown).is_err(), "{field}");
+        }
+        assert!(listing_terms(&id, &Value::Null).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_others_could_read_is_closed_before_it_is_written() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o777;
+        let open = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "old and longer").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            path
+        };
+
+        let streamed = open("streamed");
+        let mut file = create_private(&streamed).unwrap();
+        assert_eq!(mode(&streamed), 0o600, "before the first byte");
+        file.write_all(b"new").unwrap();
+        assert_eq!(std::fs::read(&streamed).unwrap(), b"new");
+
+        // Replaced in one step: who holds the old file open reads the old one.
+        let whole = open("whole");
+        let mut reader = std::fs::File::open(&whole).unwrap();
+        write_private(&whole, b"new").unwrap();
+        let mut held = String::new();
+        reader.read_to_string(&mut held).unwrap();
+        assert_eq!(held, "old and longer");
+        assert_eq!(std::fs::read(&whole).unwrap(), b"new");
+        assert_eq!(mode(&whole), 0o600);
+
+        // A link is followed, not replaced, and a missing folder is made.
+        let target = open("target");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_private(&link, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(mode(&target), 0o600);
+        let deep = dir.path().join("a/b/deep");
+        write_private(&deep, b"new").unwrap();
+        assert_eq!(mode(&deep), 0o600);
+    }
+
+    #[test]
+    fn a_catalog_version_another_device_wrote_past_comes_back() {
+        let root = DataRoot::from_seed(&[3; 32]);
+        let sealed = |cat: &Catalog, prev| {
+            let object = cat.seal(&root, fresh_sealed_salt(), prev).unwrap();
+            let bytes = object.encode().unwrap();
+            let profile = budlum_core::bud::limits::Profile::P0;
+            let key = commit_object(&bytes, &profile).unwrap();
+            (object, key)
+        };
+        let mut base = Catalog::new();
+        base.append(1, CatalogOp::Add(entry("base", 1))).unwrap();
+        let mut mine = base.clone();
+        mine.append(1, CatalogOp::Add(entry("mine", 2))).unwrap();
+        let mut theirs = base.clone();
+        theirs
+            .append(9, CatalogOp::Add(entry("theirs", 3)))
+            .unwrap();
+        let local = sealed(&mine, None);
+        let head = Some([8; 32]);
+        let names = |cat: &Catalog| -> Vec<String> {
+            cat.view().entries.into_values().map(|e| e.name).collect()
+        };
+
+        // Theirs landed last: the chain points past mine, which still stands.
+        let mut cat = theirs.clone();
+        merge_standing(&mut cat, head, &local, &root, &|_| Ok(true)).unwrap();
+        assert_eq!(names(&cat), ["base", "mine", "theirs"]);
+        assert!(cat.next_index(1) > 2, "the index of mine is not used again");
+
+        // Mine never landed (or was replaced): nothing of it is shown.
+        let mut cat = theirs.clone();
+        merge_standing(&mut cat, head, &local, &root, &|_| Ok(false)).unwrap();
+        assert_eq!(names(&cat), ["base", "theirs"]);
+
+        // The pointed version is read already; the chain is not asked.
+        let mut cat = mine.clone();
+        let asked = |_: &ObjectKey| Err(String::from("asked"));
+        merge_standing(&mut cat, Some(local.1), &local, &root, &asked).unwrap();
+        assert_eq!(names(&cat), ["base", "mine"]);
+        assert!(merge_standing(&mut cat, head, &local, &root, &asked).is_err());
+    }
+
+    #[test]
+    fn the_s3_face_answers_only_a_plain_request_to_loopback() {
+        let read = |head: &str| {
+            let bytes = std::io::Cursor::new(head.as_bytes().to_vec());
+            read_s3_request(Box::new(bytes))
+        };
+        let with = |headers: &str| read(&format!("PUT /a.bud/k HTTP/1.1\r\n{headers}\r\nbody"));
+        for host in [
+            "localhost:9000",
+            "127.0.0.1:9000",
+            "127.0.0.1",
+            "[::1]:9000",
+        ] {
+            let mut request = with(&format!("Host: {host}\r\nContent-Length: 4\r\n")).unwrap();
+            assert_eq!(request.content_length, Some(4));
+            let mut body = String::new();
+            request.reader.read_to_string(&mut body).unwrap();
+            assert_eq!(body, "body");
+        }
+        for headers in [
+            "",
+            "Host: evil.example:9000\r\n",
+            "Host: 127.0.0.1.evil.example\r\n",
+            "Host: localhost\r\nHost: evil.example\r\n",
+            "Host: localhost\r\nOrigin: https://evil.example\r\n",
+            "Host: localhost\r\nOrigin: null\r\n",
+            "Host: localhost\r\nSec-Fetch-Site: cross-site\r\n",
+            "Host: localhost\r\nsec-fetch-site: same-site\r\n",
+            "Host: localhost\r\nContent-Encoding: aws-chunked\r\n",
+            "Host: localhost\r\nx-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER\r\n",
+        ] {
+            assert!(with(headers).is_err(), "{headers}");
+        }
+        assert!(with("Host: localhost\r\nSec-Fetch-Site: none\r\n").is_ok());
+        // A head that ends early or never ends is no request.
+        assert!(read("GET /a.bud/k HTTP/1.1\r\nHost: localhost\r\n").is_err());
+        assert!(read(&"x".repeat(1 << 20)).is_err());
+    }
+
+    /// A batch the holder refused is offered again until it is taken; one
+    /// that is never taken fails the delivery instead of being reported as
+    /// handed over. A refusal used to print a note and move on, so the
+    /// holder's share stayed short and the object was never confirmed.
+    #[test]
+    fn a_refused_batch_is_offered_again_and_a_lasting_refusal_fails_the_delivery() {
+        let refused = json!({ "relay_error": "RateLimited" });
+        let taken = json!({ "relay_error": null, "relayed": 64 });
+        let mut answers = vec![taken, refused.clone(), refused.clone()];
+        let mut offers = 0;
+        let far = Instant::now() + Duration::from_secs(60);
+        push_batch(
+            &mut || {
+                offers += 1;
+                answers.pop().ok_or_else(|| String::from("asked too often"))
+            },
+            far,
+            Duration::ZERO,
+        )
+        .expect("the third offer is taken");
+        assert_eq!(offers, 3, "each refusal is followed by one more offer");
+
+        let mut lasting = 0;
+        let err = push_batch(
+            &mut || {
+                lasting += 1;
+                Ok(refused.clone())
+            },
+            Instant::now(),
+            Duration::ZERO,
+        )
+        .expect_err("a batch never taken is an error");
+        assert_eq!(err, "RateLimited");
+        assert_eq!(lasting, 1, "a passed deadline stops at the first refusal");
+
+        let mut broken = || Err::<Value, String>(String::from("node down"));
+        assert_eq!(
+            push_batch(&mut broken, far, Duration::ZERO),
+            Err(String::from("node down")),
+            "an RPC failure is not a refusal to wait out"
+        );
+    }
+
+    /// The node answers a push only after it relayed the batch and waited
+    /// for the holder's receipt. A client whose read gave up first used to
+    /// end the whole delivery on a batch the node was still finishing (the
+    /// 4 GiB nightly round trip failed that way); the push now waits longer
+    /// than the node does, and a timed-out read is offered again.
+    #[test]
+    fn a_push_waits_out_the_nodes_relay_and_offers_a_timed_out_batch_again() {
+        assert!(
+            PUSH_CALL_TIMEOUT
+                > Duration::from_secs(15) + Duration::from_secs(super::super::RPC_TIMEOUT_SECS),
+            "a push must outwait the node's 15 s relay budget plus an ordinary call"
+        );
+        let timed_out =
+            format!("{RESPONSE_READ_ERROR}: Resource temporarily unavailable (os error 11)");
+        let taken = json!({ "relay_error": null, "relayed": 64 });
+        let mut answers = vec![Ok(taken), Err(timed_out.clone())];
+        let mut offers = 0;
+        push_batch(
+            &mut || {
+                offers += 1;
+                answers
+                    .pop()
+                    .unwrap_or_else(|| Err(String::from("asked too often")))
+            },
+            Instant::now() + Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .expect("the batch is taken once the node answers");
+        assert_eq!(offers, 2, "a timed-out read is followed by one more offer");
+
+        let err = push_batch(
+            &mut || Err(timed_out.clone()),
+            Instant::now(),
+            Duration::ZERO,
+        )
+        .expect_err("a batch whose answer never arrives is an error");
+        assert_eq!(err, timed_out);
+
+        let mut refused_rpc = 0;
+        let err = push_batch(
+            &mut || {
+                refused_rpc += 1;
+                Err(String::from("JSON-RPC error: invalid params"))
+            },
+            Instant::now() + Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .expect_err("an RPC refusal ends the delivery");
+        assert_eq!(err, "JSON-RPC error: invalid params");
+        assert_eq!(refused_rpc, 1, "an RPC refusal is not offered again");
+    }
+
+    /// A door answers a push past its per-address budget with HTTP 429 and
+    /// keeps nothing of it. That push is offered again after a pause, as a
+    /// holder's refusal is; it used to end the whole delivery.
+    #[test]
+    fn a_push_over_the_doors_budget_is_offered_again() {
+        let over = String::from("RPC HTTP 429: \"Too many requests\"");
+        assert!(over.starts_with(TOO_MANY));
+        let taken = json!({ "relay_error": null, "relayed": 64 });
+        let mut answers = vec![Ok(taken), Err(over.clone()), Err(over.clone())];
+        let mut offers = 0;
+        push_batch(
+            &mut || {
+                offers += 1;
+                answers
+                    .pop()
+                    .unwrap_or_else(|| Err(String::from("asked too often")))
+            },
+            Instant::now() + Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .expect("the batch is taken once the door has budget again");
+        assert_eq!(offers, 3);
+        let err = push_batch(&mut || Err(over.clone()), Instant::now(), Duration::ZERO)
+            .expect_err("a push the door never takes is an error");
+        assert_eq!(err, over);
+    }
+
+    /// The workers of one delivery share one pace: together they send no
+    /// more than [`CALLS_PER_SEC`] a second, under the door's 600 a minute
+    /// for one address.
+    #[test]
+    fn the_delivery_workers_share_one_pace_under_the_doors_budget() {
+        assert!(u64::from(CALLS_PER_SEC) * 60 < 600);
+        let pace = Pace::new(50);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        pace.wait();
+                    }
+                });
+            }
+        });
+        // Twenty turns 20 ms apart: the last starts 380 ms after the first.
+        assert!(
+            start.elapsed() >= Duration::from_millis(380),
+            "twenty paced calls took {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A push body is written straight from the items, and says what the
+    /// `serde_json::Value` it replaced said: the door reads the same call.
+    #[test]
+    fn a_push_body_is_the_call_the_value_tree_made() {
+        let symbols: Vec<budlum_core::bud::fountain::Symbol> = (0..3u32)
+            .map(|esi| budlum_core::bud::fountain::Symbol {
+                segment: 2,
+                esi,
+                data: vec![u8::try_from(esi).unwrap(); 40],
+            })
+            .collect();
+        let share = Share {
+            mobile: false,
+            segment: 2,
+            first_esi: 0,
+            symbols: 3,
+            holder: [5; 32],
+        };
+        let batch = client::cut_share(&symbols, &[], None, &share)
+            .unwrap()
+            .remove(0);
+        let body = push_body(&hex::encode([5u8; 32]), &hex::encode([6u8; 32]), 2, &batch).unwrap();
+        let tree = json!({
+            "jsonrpc": "2.0",
+            "method": "bud_storagePutSymbols",
+            "params": [{
+                "holder": hex::encode([5u8; 32]),
+                "object": hex::encode([6u8; 32]),
+                "segment": 2,
+                "items": serde_json::to_value(&batch).unwrap(),
+            }],
+            "id": 1,
+        });
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), tree);
+    }
 
     fn entry(name: &str, b: u8) -> CatalogEntry {
         CatalogEntry {

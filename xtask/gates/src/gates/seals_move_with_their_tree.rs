@@ -529,6 +529,22 @@ fn evaluate(root: &Path, declared_base: Option<&str>) -> Result<String, String> 
         ));
     }
     let range = window(root, declared_base)?;
+    // Without a declared base the window is the last `WINDOW` commits, and a
+    // repository shorter than that is judged whole and reported as "full
+    // history". A shallow checkout is not shorter, it is cut: its boundary
+    // commit reads as parentless and lists the whole tree as its change, so
+    // a seal-alone commit beyond the cut dresses as a joint change. Measured:
+    // a depth-1 clone GREEN ("1 commit(s) inspected in full history") on the
+    // same head that a full clone judged RED.
+    if range.is_none()
+        && git(root, &["rev-parse", "--is-shallow-repository"]).is_ok_and(|s| s.trim() == "true")
+    {
+        return Err(format!(
+            "the checkout is shallow and holds fewer than {WINDOW} commits, so it is not \
+             the full history it would be reported as - fetch the full history \
+             (fetch-depth: 0) or at least {WINDOW} commits"
+        ));
+    }
     let shas = commits(root, range.as_deref())?;
     // A declared base that resolves to an empty window is not a verdict:
     // judging nothing must never read as green. The local fallbacks keep
@@ -838,11 +854,19 @@ fn canary_cutoffs(base: &Path) -> Result<(), String> {
         .output()
         .is_ok_and(|o| o.status.success());
     if cloned {
-        let verdict = evaluate(&shallow, Some("any-base"));
+        let declared = evaluate(&shallow, Some("any-base"));
+        // The same cut without a declared base: shorter than the window, it
+        // must not be reported as the full history.
+        let local = evaluate(&shallow, None);
         let _ = std::fs::remove_dir_all(&shallow);
-        if verdict.is_ok() {
+        if declared.is_ok() {
             return Err(String::from(
                 "canary `shallow-checkout` passed when it must fail closed",
+            ));
+        }
+        if local.is_ok() {
+            return Err(String::from(
+                "canary `shallow-checkout-local` passed when it must fail closed",
             ));
         }
     } else {

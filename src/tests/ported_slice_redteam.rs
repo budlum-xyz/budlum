@@ -26,9 +26,10 @@ use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::domain::ConsensusKind;
 use crate::registry::{
-    address_of_did, credential_id, did_of, execute_identity_tx, field_commitment, fill_template,
-    template_slots, CredentialCommitment, FieldCommitment, FillError, IdentityError, IdentityOp,
-    IdentityRecord, IdentityRegistry, IdentityTx, MethodKind, SlotDisclosure, VerificationMethod,
+    address_of_did, credential_id, did_of, execute_identity_tx, field_commitment, template_slots,
+    test_support::filled as fill_template, CredentialCommitment, FieldCommitment, FillError,
+    IdentityError, IdentityOp, IdentityRecord, IdentityRegistry, IdentityTx, MethodKind,
+    SlotDisclosure, VerificationMethod,
 };
 
 fn addr(byte: u8) -> Address {

@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SCAN_ROOTS: &[&str] = &["src", "budzero", "crates/wallet-core"];
+const SCAN_ROOTS: &[&str] = &["src", "budzero", "crates/bud-core", "crates/wallet-core"];
 
 /// Substrings that make a function name promise a refusal (the shell
 /// PROMISE regex, precomputed).

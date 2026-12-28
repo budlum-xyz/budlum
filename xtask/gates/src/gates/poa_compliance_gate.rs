@@ -9,16 +9,14 @@
 use std::path::Path;
 
 pub(crate) const TESTS: &[&str] = &[
-    "poa_compliance_rejects_permissionless_screening",
-    "poa_compliance_screening_updates_status",
     "poa_compliance_requires_admin_for_freeze",
     "poa_compliance_freeze_is_poa_only",
     "poa_compliance_audit_log_is_append_only",
     "poa_compliance_rejects_zero_evidence_hashes",
-    "poa_compliance_records_travel_rule_metadata_hash",
-    "poa_compliance_rejects_permissionless_travel_rule_metadata",
-    "poa_compliance_exports_audit_csv",
-    "poa_compliance_exports_audit_json",
+    "poa_compliance_root_binds_collection_boundaries_and_caps_audit_log",
+    "poa_compliance_freezes_are_domain_scoped",
+    "poa_compliance_enforces_per_domain_freeze_capacity_cap_and_allows_unfreeze",
+    "poa_compliance_deserialization_refuses_split_brain_zero_and_over_cap_payloads",
 ];
 
 pub fn run(_root: &Path, log: &Path) -> Result<String, String> {

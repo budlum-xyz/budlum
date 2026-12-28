@@ -95,10 +95,7 @@ impl Tree {
     /// Reduce the `count` leaves in the level to the root, which ends in
     /// its first 32 cells. Pairs are hashed; an odd last node is promoted
     /// as it is. The cell `count` holds the number of leaves, at least 1.
-    ///
-    /// WIRING: [`agg_tick`] is the caller; the tests also run the tree on
-    /// its own, against the root of the claim layer for every width.
-    pub fn emit_root(&self, asm: &mut Asm, keccak: &Keccak, bytes: &Bytes, count: u64) {
+    pub(crate) fn emit_root(&self, asm: &mut Asm, keccak: &Keccak, bytes: &Bytes, count: u64) {
         let digest_bytes = Asm::address(HASH_BYTES);
         asm.region("merkle");
         asm.load_abs(R[1], count);

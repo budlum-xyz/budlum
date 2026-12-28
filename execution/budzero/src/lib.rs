@@ -643,7 +643,8 @@ impl ExecutionEnvironment for BudZeroWorker {
 
                 let receipt = vm.run_receipt(&program);
                 let total_gas = receipt.gas_used.saturating_add(ucall_gas);
-                if total_gas > call.gas_limit || host.charge(total_gas).is_err() {
+                // The host has charged the callee's gas.
+                if total_gas > call.gas_limit || host.charge(receipt.gas_used).is_err() {
                     let _ = host.checkpoint_rollback(call_cp);
                     return Ok(EeOutcome {
                         status: OutcomeStatus::OutOfGas,

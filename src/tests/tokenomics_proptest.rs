@@ -65,7 +65,7 @@ mod tests {
             );
             assert!(
                 supply <= u128::from(BUD_TOTAL_SUPPLY),
-                "circulating_supply ({supply}) sabit {BUD_TOTAL_SUPPLY} arz tavanini asamaz"
+                "circulating_supply ({supply}) cannot exceed the fixed {BUD_TOTAL_SUPPLY} supply cap"
             );
         }
 
@@ -169,35 +169,6 @@ mod tests {
                 "Locked ({locked}) should not exceed total ({total})"
             );
         }
-
-        /// INVARIANT 5: validator reward consistency.
-        ///
-        /// calculate_epoch_reward(0) is nothing at all, the reward never
-        /// decreases with stake, and a year of epochs never pays more than
-        /// the annual yield the parameters promise (there is no floor that
-        /// could push a dust stake above its share).
-        #[test]
-        fn epoch_reward_consistency(
-            stake in 0..100_000_000_000u64,
-        ) {
-            let params = TokenomicsParams::default();
-            let reward = params.calculate_epoch_reward(stake);
-
-            if stake == 0 {
-                assert_eq!(reward, 0, "Zero stake must produce no reward at all");
-            }
-            assert!(
-                params.calculate_epoch_reward(stake.saturating_add(1)) >= reward,
-                "the reward must not decrease with stake"
-            );
-            let annual_yield = (u128::from(stake) * u128::from(params.validator_annual_yield_ratio_fixed))
-                / u128::from(crate::core::chain_config::FIXED_POINT_SCALE);
-            let paid = u128::from(reward) * u128::from(params.epochs_per_year);
-            assert!(
-                paid <= annual_yield,
-                "a year of epoch rewards ({paid}) exceeds the annual yield ({annual_yield})"
-            );
-        }
     }
 
     proptest! {
@@ -228,21 +199,6 @@ mod tests {
                 ..TokenomicsParams::default()
             };
             assert!(params.annual_burn_amount() <= reserve);
-        }
-
-        /// The epoch reward can never exceed the stake it is paid on.
-        #[test]
-        fn epoch_reward_never_exceeds_the_stake(
-            stake in 0u64..=4_000_000_000_000_000u64,
-            ratio in 0u64..=u64::MAX,
-            epochs in 0u64..=1_000_000u64,
-        ) {
-            let params = TokenomicsParams {
-                validator_annual_yield_ratio_fixed: ratio,
-                epochs_per_year: epochs,
-                ..TokenomicsParams::default()
-            };
-            assert!(params.calculate_epoch_reward(stake) <= stake);
         }
     }
 }

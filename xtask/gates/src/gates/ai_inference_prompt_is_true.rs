@@ -142,7 +142,7 @@ const BACKED_PROMISES: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// Read a `pub const NAME: TYPE = EXPR;` and evaluate the arithmetic in `EXPR`.
+/// Read a `const NAME: TYPE = EXPR;`, public or not, and evaluate the arithmetic in `EXPR`.
 ///
 /// Only `*` over decimal integers, which is what the four constants use. A
 /// wider evaluator would be a small expression language inside a gate, and a
@@ -164,7 +164,7 @@ fn const_value(source: &str, name: &str) -> Result<u64, String> {
 ///
 /// When the constant is missing, unterminated, or not a product of integers.
 fn const_value_of_type(source: &str, name: &str, ty: &str, path: &str) -> Result<u64, String> {
-    let needle = format!("pub const {name}: {ty} = ");
+    let needle = format!("const {name}: {ty} = ");
     let start = source
         .find(&needle)
         .ok_or_else(|| format!("{name} is gone from {path}"))?

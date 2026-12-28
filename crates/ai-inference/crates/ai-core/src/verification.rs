@@ -11,10 +11,6 @@
 
 use sha2::{Digest, Sha256};
 
-/// Testnet default committee size (`n = 5`).
-pub const DEFAULT_COMMITTEE_N: u8 = 5;
-/// Testnet default quorum threshold (`k = 4`).
-pub const DEFAULT_COMMITTEE_K: u8 = 4;
 /// Testnet default optimistic challenge window in blocks (`100`).
 pub const DEFAULT_CHALLENGE_WINDOW_BLOCKS: u64 = 100;
 /// Testnet default secondary audit sampling rate in basis points (`1% = 100 bps`).

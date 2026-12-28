@@ -1,0 +1,12 @@
+# What a checkout holds besides its sources never enters a build context.
+.git
+.dockerignore
+**/target
+**/node_modules
+**/__pycache__
+**/.env
+**/.env.*
+# Node state and keys: the profiles in config/ write them here.
+/data
+/secrets
+/pq-signature

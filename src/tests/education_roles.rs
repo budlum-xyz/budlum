@@ -14,7 +14,10 @@ use crate::education_domain::{ROLE_INDUSTRY_SPONSOR, ROLE_RESEARCH_CONTRIBUTOR};
 #[test]
 fn education_roles_are_distinct_registry_ids() {
     assert_ne!(ROLE_INDUSTRY_SPONSOR, ROLE_RESEARCH_CONTRIBUTOR);
-    assert_eq!(ROLE_INDUSTRY_SPONSOR.value(), 10);
+    assert_eq!(ROLE_INDUSTRY_SPONSOR.value(), 12);
+    for role in [ROLE_INDUSTRY_SPONSOR, ROLE_RESEARCH_CONTRIBUTOR] {
+        assert_eq!(format!("{role}"), format!("role#{}", role.value()));
+    }
     assert_eq!(ROLE_RESEARCH_CONTRIBUTOR.value(), 11);
 }
 

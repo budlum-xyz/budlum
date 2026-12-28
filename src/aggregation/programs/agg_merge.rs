@@ -5,14 +5,18 @@
 //! 1. Both child program hashes belong to the strict Phase 3 allowlist
 //!    `{tick_program_hash, self_program_hash}` (an unauthorized child program
 //!    hash fails the guest `Assert` instruction and never produces a valid proof).
-//! 2. `left_pi`, `right_pi`, and `merge_pi` are published verbatim to the
-//!    `BudAir` `state_writes_digest` commitment (24 `SWrite` slots = 96 bytes),
+//!    `tick_program_hash` is part of the code, so `self_program_hash` commits to
+//!    it. A program cannot contain its own hash: that one is read from memory
+//!    and published, for the verifier to compare with the program it runs.
+//! 2. `left_pi`, `right_pi`, `merge_pi` and `self_program_hash` are published
+//!    verbatim to the `BudAir` `state_writes_digest` commitment (32 `SWrite`
+//!    slots = 128 bytes),
 //!    while the single `Keccak-f[1600]` compression
 //!    `merge_pi = H(TAG_AGG_MERGE || left_pi || right_pi)` is offloaded and
 //!    cryptographically proven by [`bud_proof::chips::keccak::prove_bound_keccak_f`].
 //!
 //! Storing each 32-byte digest as 8 little-endian `u32` limbs keeps the guest
-//! trace at **~208 VM steps** (`2^10 = 1,024` `BudAir` rows), proving in ~1.2 s
+//! trace within `2^10 = 1,024` `BudAir` rows, proving in ~1.2 s
 //! and verifying in ~57 ms under `MainnetActivation::default()`.
 //!
 //! WIRING: `StarkBackend` binds `agg_merge(&agg_tick_program_hash())` to derive
@@ -38,7 +42,6 @@ pub(super) struct MergeCells {
     pub(super) right_prog: u64,
     pub(super) right_pi: u64,
     pub(super) merge_pi: u64,
-    pub(super) tick_prog: u64,
     pub(super) self_prog: u64,
 }
 
@@ -117,17 +120,26 @@ pub fn published_writes_digest_many(digests: &[&Hash32]) -> Hash32 {
     out
 }
 
+/// The 32-bit little-endian limbs of a digest, as the guest holds them.
+pub(super) fn digest_limbs(digest: &Hash32) -> [u64; LIMBS] {
+    let mut limbs = [0u64; LIMBS];
+    for (limb, chunk) in limbs.iter_mut().zip(digest.as_chunks::<4>().0) {
+        *limb = u64::from(u32::from_le_bytes(*chunk));
+    }
+    limbs
+}
+
 /// Emits guest instructions asserting that the 8-limb digest at `prog_cell`
-/// equals either `tick_cell` or `self_cell`.
-fn emit_check_allowlisted(a: &mut Asm, prog_cell: u64, tick_cell: u64, self_cell: u64) {
+/// is `tick_hash`, a constant of the code, or the digest at `self_cell`.
+fn emit_check_allowlisted(a: &mut Asm, prog_cell: u64, tick_hash: &Hash32, self_cell: u64) {
     let check_self = a.label();
     let ok_label = a.label();
 
-    // Check equality with tick_prog.
+    // Check equality with the tick program hash.
     a.li(R[4], 0);
-    for i in 0..LIMBS as u64 {
+    for (i, limb) in (0u64..).zip(digest_limbs(tick_hash)) {
         a.load_abs(R[1], prog_cell + i);
-        a.load_abs(R[2], tick_cell + i);
+        a.li(R[2], limb);
         a.neq(R[3], R[1], R[2]);
         a.add(R[4], R[4], R[3]);
     }
@@ -174,17 +186,17 @@ pub fn agg_merge(tick_program_hash: &Hash32) -> Result<AggMergeProgram, AggMerge
         right_prog: a.alloc(LIMBS as u64),
         right_pi: a.alloc(LIMBS as u64),
         merge_pi: a.alloc(LIMBS as u64),
-        tick_prog: a.alloc(LIMBS as u64),
         self_prog: a.alloc(LIMBS as u64),
     };
 
-    emit_check_allowlisted(&mut a, cells.left_prog, cells.tick_prog, cells.self_prog);
-    emit_check_allowlisted(&mut a, cells.right_prog, cells.tick_prog, cells.self_prog);
+    emit_check_allowlisted(&mut a, cells.left_prog, tick_program_hash, cells.self_prog);
+    emit_check_allowlisted(&mut a, cells.right_prog, tick_program_hash, cells.self_prog);
 
     let limb_step = u32::try_from(LIMBS).unwrap_or(8);
     emit_publish_digest(&mut a, cells.left_pi, 0);
     emit_publish_digest(&mut a, cells.right_pi, limb_step);
     emit_publish_digest(&mut a, cells.merge_pi, limb_step.saturating_mul(2));
+    emit_publish_digest(&mut a, cells.self_prog, limb_step.saturating_mul(3));
     a.halt();
 
     let program = a.finish().map_err(AggMergeError::Assemble)?;

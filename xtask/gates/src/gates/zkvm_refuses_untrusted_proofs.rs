@@ -146,11 +146,11 @@ pub fn run(root: &Path) -> Result<String, String> {
             callers.join(", ")
         ));
     }
-    if zkvm.contains("pub fn execute_bytecode_mainnet") {
+    if zkvm.contains("pub fn execute_for_block") {
         checked += 1;
     } else {
         problems.push(
-            "`execute_bytecode_mainnet` is gone from `zkvm.rs`. The gated entry point is the \
+            "`execute_for_block` is gone from `zkvm.rs`. The gated entry point is the \
              only one this gate assumes exists; without it the ungated one becomes the default \
              rather than the exception."
                 .to_string(),
@@ -197,7 +197,8 @@ pub fn self_test() -> Result<String, String> {
         }\n\
     }\n";
     let verifier = "pub const MAX_PROOF_BYTES: usize = 1 << 20;\n";
-    let zkvm = "pub fn execute_bytecode_ungated(b: &[u8]) {}\npub fn execute_bytecode_mainnet(b: &[u8]) {}\n";
+    let zkvm =
+        "pub fn execute_bytecode_ungated(b: &[u8]) {}\npub fn execute_for_block(b: &[u8]) {}\n";
     std::fs::write(dir.join("src/execution/executor.rs"), exec).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("src/execution/proof_verifier.rs"), verifier)
         .map_err(|e| e.to_string())?;

@@ -74,6 +74,11 @@ fn tool_is_absent(out: &str) -> bool {
         .any(|l| l.contains("no such command") && l.contains("vet"))
 }
 
+/// Whether the scan stopped because a host did not answer.
+fn download_failed(out: &str) -> bool {
+    count_from_output(out).is_none() && !is_clean_report(out) && out.contains("download of")
+}
+
 /// How far above the measured count the baseline may sit, in percent.
 const STALL_SLACK_PERCENT: u64 = 10;
 
@@ -87,7 +92,17 @@ fn baseline_too_slack(n: u64, base: u64) -> bool {
 /// Returns a finding when the unvetted count exceeds the baseline.
 pub fn run(root: &Path) -> Result<String, String> {
     let base = baseline(root)?;
-    let output = run_vet(root)?;
+    let mut output = run_vet(root)?;
+    // The scan reads the audits of others from their own hosts. A host that
+    // does not answer says nothing about this tree: ask again, and refuse in
+    // the end all the same.
+    for seconds in [5, 20, 60] {
+        if !download_failed(&output) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        output = run_vet(root)?;
+    }
     if tool_is_absent(&output) {
         // A pass without the scanner proves nothing. Only a job that says the
         // tool is optional, because another job decides the ratchet, may skip.
@@ -182,6 +197,15 @@ pub fn self_test() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failed_download_is_asked_again() {
+        let down = "ERROR   x failed to start download of https://example.org/audits.toml\n\
+                    HTTP status server error (503 Service Unavailable)";
+        assert!(download_failed(down));
+        assert!(!download_failed("  12 unvetted dependencies:\n"));
+        assert!(!download_failed("ERROR   x the store is broken"));
+    }
 
     #[test]
     fn a_baseline_far_above_the_count_is_slack() {

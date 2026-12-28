@@ -459,7 +459,7 @@ fn degree_bits_is_bounded_before_it_is_shifted() {
 #[test]
 fn quotient_recomposition_states_its_own_precondition() {
     let src = code(VERIFIER).join("\n");
-    let start = first(VERIFIER, "pub fn recompose_quotient_from_chunks");
+    let start = first(VERIFIER, "fn recompose_quotient_from_chunks");
     let body: String = code(VERIFIER)
         .iter()
         .skip(start)
@@ -490,7 +490,7 @@ fn quotient_recomposition_states_its_own_precondition() {
 /// A refusal that a caller can ignore is not a refusal.
 #[test]
 fn the_recomposition_refusal_cannot_be_discarded_by_a_caller() {
-    let sig_at = first(VERIFIER, "pub fn recompose_quotient_from_chunks");
+    let sig_at = first(VERIFIER, "fn recompose_quotient_from_chunks");
     let ret: String = code(VERIFIER)
         .iter()
         .skip(sig_at)

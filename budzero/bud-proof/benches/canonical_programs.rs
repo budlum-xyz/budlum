@@ -68,7 +68,6 @@ fn matmul_guest_program_2_3_2() -> Vec<u64> {
     const R_X: u8 = 6;
     const R_T: u8 = 7;
     const R_SEL: u8 = 8;
-    const R_HASH: u8 = 9;
     const MAX_WIDTH: usize = 64;
 
     let byte_addr = |word: usize| -> i32 {
@@ -90,7 +89,6 @@ fn matmul_guest_program_2_3_2() -> Vec<u64> {
     prog.push(instruction(Opcode::Load, R_T, 0, 0, i32::MAX));
     prog.push(instruction(Opcode::Add, R_T, R_T, R_ONE, 0));
     prog.push(instruction(Opcode::Sub, R_HALF, R_HALF, R_T, 0));
-    prog.push(instruction(Opcode::Add, R_HASH, R_ZERO, R_ZERO, 0));
 
     // dims [2,3,2]: input 0..2, weights 2..14, biases 14..19,
     // act_in 19..83, act_out 83..147, output 147..149.
@@ -145,12 +143,11 @@ fn matmul_guest_program_2_3_2() -> Vec<u64> {
         prog.push(instruction(Opcode::Store, 0, R_ZERO, R_ACC, dst));
         let out = byte_addr(output_base + o);
         prog.push(instruction(Opcode::Store, 0, R_ZERO, R_ACC, out));
-        prog.push(instruction(Opcode::Poseidon, R_HASH, R_HASH, R_ACC, 0));
+        prog.push(instruction(Opcode::Log, 0, R_ACC, 0, 0));
     }
 
-    prog.push(instruction(Opcode::Log, 0, R_HASH, 0, 0));
     prog.push(instruction(Opcode::Halt, 0, 0, 0, 0));
-    assert_eq!(prog.len(), 90, "matmul [2,3,2] must be 90 instructions");
+    assert_eq!(prog.len(), 88, "matmul [2,3,2] must be 88 instructions");
     // The length is the shape of the emitter, not its
     // identity - an emitter that drifted in ORDER still measured 90 rows and
     // the benchmark proved a program that is not the canonical guest. Pin the
@@ -158,7 +155,7 @@ fn matmul_guest_program_2_3_2() -> Vec<u64> {
     // `canonical_matmul_program_hash_pins`, dims [2,3,2]); keccak over the
     // little-endian words is exactly the bench's own program_hash.
     const CANONICAL_MATMUL_2_3_2: &str =
-        "4c4e86b4d34230df02acb991eb3111e459fb8bf06dd2b65b78c143b7f8b7e8c7";
+        "f007608b0b149cb2706caeecd263558684495e359dbc70028f5b20a815bd8dd8";
     let hash_hex: String = program_hash(&prog)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -225,12 +222,8 @@ fn run_one_with_seed(name: &str, program: &[u64], samples: u32, seed: impl Fn(&m
         trace_rows = vm.trace.len();
 
         let initial_state_root = bud_proof::initial_state_root_of(
-            bud_proof::memory_image_commitment_of_reads(&bud_proof::initial_memory_reads(
-                &vm.trace,
-            )),
-            bud_proof::register_image_commitment_of_reads(&bud_proof::initial_register_reads(
-                &vm.trace,
-            )),
+            &bud_proof::initial_memory_reads(&vm.trace),
+            &bud_proof::initial_register_reads(&vm.trace),
         );
 
         let inputs = ExecutionPublicInputs {
@@ -242,11 +235,13 @@ fn run_one_with_seed(name: &str, program: &[u64], samples: u32, seed: impl Fn(&m
             sender: 0,
             nonce: 0,
             block_height: 0,
+            sender_words: vm.syscall_sender_words(),
+            memory_words: vm.memory_words(),
             gas_limit: vm.gas_limit,
             gas_used: vm.gas_used,
             exit_code: receipt.exit_code,
             trace_len: vm.trace.len() as u64,
-            event_digest: bud_proof::event_digest_from_events(&receipt.events),
+            event_digest: receipt.event_digest,
             state_writes_digest: receipt.state_writes_digest,
         };
 

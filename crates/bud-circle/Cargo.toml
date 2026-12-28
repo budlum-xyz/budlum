@@ -1,0 +1,38 @@
+[package]
+name = "bud-circle"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "B.U.D.: a small network made of keys alone. Its members, its journal, its sealed volumes and what survives a lost device"
+
+[dependencies]
+bud-core = { path = "../bud-core", default-features = false, features = ["link"] }
+chacha20poly1305 = "0.11"
+hex = "0.4"
+openmls = { version = "=0.10.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "=0.5.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = "=0.7.0"
+rand = "0.10.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+zeroize = { version = "=1.9.2", features = ["alloc", "serde"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_import_braces = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+
+[profile.test]
+opt-level = 1

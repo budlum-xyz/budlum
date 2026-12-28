@@ -1,5 +1,5 @@
-//! Node-local persistence: the key-value store, its storage traits, the
-//! proof-bearing state trie, pruning policy and block witness retention.
+//! Node-local persistence: the key-value store, pruning policy and block
+//! witness retention.
 //!
 //! This is not content storage. Content lives in `crate::bud`;
 //! this tree holds the node's own chain state on its own disk: accounts,
@@ -9,14 +9,12 @@
 //!
 //! | Module | Content |
 //! |---|---|
-//! | [`db`] | The sled-backed store: chain state, accounts, blocks |
-//! | [`traits`] | The storage traits and the durable commit batch |
+//! | [`db`] | The sled-backed store: chain state, accounts, blocks, and the durable commit batch |
 //! | [`pruning`] | Node mode and the historical-state pruning policy |
 //! | [`witness_retention`] | How long block witnesses are kept per node kind |
 
 pub mod db;
 pub mod pruning;
-pub mod traits;
 pub mod witness_retention;
 
 pub use pruning::{NodeMode, PruningPolicy};
