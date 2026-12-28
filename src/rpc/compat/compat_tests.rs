@@ -482,3 +482,97 @@ fn a_response_that_does_not_encode_goes_out_as_an_internal_error() {
     );
     assert!(fallback.get("result").is_none());
 }
+
+/// A good envelope is not a sent transaction: none of these gateways owns a
+/// mempool, so none of them may answer with a hash or a success code.
+#[test]
+fn a_gateway_without_a_mempool_never_says_a_transaction_was_sent() {
+    use crate::execution::coordinator::foreign::aptos::{
+        sign_aptos_ed25519_tx, AptosPayloadKind, BUDLUM_APTOS_CHAIN_ID,
+    };
+    use crate::execution::coordinator::foreign::cosmos::{
+        sign_cosmos_tx_direct, BUDLUM_COSMOS_CHAIN_ID,
+    };
+    const NOW: u64 = 1_700_000_000;
+    let state = AccountState::new();
+
+    let tx = sign_cosmos_tx_direct(
+        &[0x31; 32],
+        BUDLUM_COSMOS_CHAIN_ID,
+        0,
+        0,
+        200_000,
+        500,
+        vec![(
+            String::from("/cosmos.bank.v1beta1.MsgSend"),
+            b"send-payload".to_vec(),
+        )],
+    )
+    .expect("sign cosmos");
+    let mut cosmos = CosmosCompatGateway::new(CosmosCompatConfig::default(), 50);
+    for method in [
+        "broadcast_tx_sync",
+        "broadcast_tx_async",
+        "broadcast_tx_commit",
+        "tx",
+        "tx_search",
+        "validators",
+        "block",
+        "block_results",
+        "blockchain",
+    ] {
+        let params = serde_json::json!({ "tx": hex::encode(&tx) });
+        let resp = cosmos.handle_rpc(&rpc_req(method, params), &state);
+        assert!(resp.result.is_none(), "{method} must not invent an answer");
+        let error = resp.error.expect("a refusal");
+        assert_eq!(error.code, EE_UNAVAILABLE, "{method}: {}", error.message);
+        assert!(error.message.contains("bud_"), "{method} names a door");
+    }
+    let balance = cosmos.handle_rpc(
+        &rpc_req(
+            "abci_query",
+            serde_json::json!({ "path": "/cosmos.bank.v1beta1.Query/Balance", "data": "" }),
+        ),
+        &state,
+    );
+    assert_eq!(balance.error.expect("a refusal").code, EE_UNAVAILABLE);
+
+    let payload = AptosPayloadKind::EntryFunction {
+        module_address: [0; 32],
+        module_name: String::from("aptos_account"),
+        function_name: String::from("transfer"),
+        args_bcs: vec![1, 2, 3, 4],
+    };
+    let raw = sign_aptos_ed25519_tx(
+        &[0x51; 32],
+        0,
+        &payload,
+        100_000,
+        100,
+        NOW + 60,
+        BUDLUM_APTOS_CHAIN_ID,
+    );
+    let mut aptos = AptosCompatGateway::new(AptosCompatConfig::default(), 50, NOW);
+    for (verb, path) in [
+        ("POST", "/v1/transactions"),
+        ("POST", "/v1/transactions/simulate"),
+        ("POST", "/v1/view"),
+        ("GET", "/v1/estimate_gas_price"),
+    ] {
+        let resp = aptos.handle_rest(verb, path, Some(&raw), &state);
+        assert_eq!(resp.status, 503, "{path}: {}", resp.body);
+        assert!(resp.body.get("hash").is_none(), "{path}");
+    }
+
+    let mut eth = EthereumCompatGateway::new(EthereumCompatConfig::default());
+    for method in ["debug_traceTransaction", "debug_traceCall"] {
+        let resp = eth.handle_request(
+            CompatListener::Operator,
+            "127.0.0.1",
+            NOW,
+            &rpc_req(method, serde_json::json!(["0x00"])),
+            &state,
+        );
+        assert_eq!(resp.error.expect("a refusal").code, EE_UNAVAILABLE);
+    }
+}
