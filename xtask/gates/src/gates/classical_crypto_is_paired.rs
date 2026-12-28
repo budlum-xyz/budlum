@@ -50,10 +50,16 @@ const CLASSICAL_TOKENS: &[&str] = &[
     "noise::Config",
 ];
 
-/// The five permitted items (`f` is restricted to
+/// The only files whose use may be of category `g`.
+const NO_LOSS_PATHS: &[&str] = &[
+    "crates/bud-core/src/ticket.rs",
+    "crates/bud-party/src/phone.rs",
+];
+
+/// The six permitted items (`f` is restricted to
 /// `src/execution/coordinator/foreign/`). The letter `e` named enclosure
 /// attestation, which the tree no longer has; it is not reused.
-const ALLOWED_CATEGORIES: &[&str] = &["a", "b", "c", "d", "f"];
+const ALLOWED_CATEGORIES: &[&str] = &["a", "b", "c", "d", "f", "g"];
 
 /// Path prefix within which category `f` (UEL Compatibility Lane) is allowed.
 const FOREIGN_LANE_PREFIX: &str = "src/execution/coordinator/foreign/";
@@ -115,6 +121,12 @@ pub fn parse_allowlist(text: &str) -> Result<(u64, Vec<Entry>), String> {
                 return Err(format!(
                     "entry {} names item `{}`; the items are a to f",
                     entry.path, entry.category
+                ));
+            }
+            if entry.category == "g" && !NO_LOSS_PATHS.contains(&entry.path.as_str()) {
+                return Err(format!(
+                    "entry {} uses category `g`, which is for {NO_LOSS_PATHS:?}",
+                    entry.path
                 ));
             }
             if entry.category == "f" {
@@ -363,13 +375,18 @@ pub fn self_test() -> Result<String, String> {
         return Err(String::from("a whole-file entry did not cover its sites"));
     }
     if parse_allowlist("unregistered_baseline = 0\n[[entry]]\npath = \"p\"\nfunction = \"*\"\npq_companion = \"x\"\ncategory = \"z\"\n").is_ok() {
-        return Err(String::from("an item outside a to f was accepted"));
+        return Err(String::from("an item outside a to g was accepted"));
     }
     let bad_f_path = "unregistered_baseline = 0\n[[entry]]\npath = \"src/core/tx.rs\"\n\
         function = \"*\"\npq_companion = \"K-3 classical isolation\"\ncategory = \"f\"\n";
     if parse_allowlist(bad_f_path).is_ok() {
         return Err(String::from(
             "category f outside src/execution/coordinator/foreign/ was accepted",
+        ));
+    }
+    if parse_allowlist(&bad_f_path.replace("\"f\"", "\"g\"")).is_ok() {
+        return Err(String::from(
+            "category g outside the two files it is for was accepted",
         ));
     }
     let bad_f_k3 = "unregistered_baseline = 0\n[[entry]]\n\
