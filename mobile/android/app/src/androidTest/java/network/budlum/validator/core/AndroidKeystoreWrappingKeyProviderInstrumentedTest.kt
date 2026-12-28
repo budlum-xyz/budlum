@@ -64,6 +64,18 @@ class AndroidKeystoreWrappingKeyProviderInstrumentedTest {
         }.isFailure)
     }
 
+    /** The vault as the app builds it, over the Keystore that refuses a caller IV. */
+    @Test
+    fun the_vault_wraps_and_unwraps_with_a_keystore_key() {
+        val vault = KeystoreKeyVault(AndroidKeystoreWrappingKeyProvider())
+        val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val first = vault.wrapKey(KeyPurpose.PresenceBls12381, secret)
+        val second = vault.wrapKey(KeyPurpose.PresenceBls12381, secret)
+        assertTrue("two wraps never share an IV", !first.iv.contentEquals(second.iv))
+        assertArrayEquals(secret, vault.unwrapKey(first))
+        assertArrayEquals(secret, vault.unwrapKey(second))
+    }
+
     @Test
     fun concurrent_lookups_use_the_same_wrapping_key() {
         val provider = AndroidKeystoreWrappingKeyProvider()

@@ -13,7 +13,7 @@ use crate::core::account::AccountState;
 use crate::core::address::Address;
 use crate::core::transaction::{Transaction, TransactionType};
 use crate::execution::executor::Executor;
-use crate::socialfi::nft_folders::derive_bud_nft_id;
+use crate::socialfi::derive_bud_nft_id;
 use crate::socialfi::{NftMeta, NftMintData};
 use crate::validators::{ValidatorClass, ValidatorRegistration};
 
@@ -295,13 +295,47 @@ fn each_party_binds_one_nft_to_a_confirmed_record() {
     // Leaving takes the party's confirmation and its NFT off the record.
     bud(&mut state, 1, BudTx::LeavePartyRecord { record: key }).unwrap();
     assert!(state.bud.party_nft(&derive_bud_nft_id(first)).is_none());
-    assert!(state.bud.party_nft(&derive_bud_nft_id(theirs)).is_some());
+    // The record every party confirmed outlives its confirmation window for
+    // the others: one party cannot take it from them.
+    let past = state.bud.params().party_pending_epochs() + 2;
+    assert!(past < 1_000);
+    step_to(&mut state, past);
+    assert_eq!(
+        state.bud.party_nft(&derive_bud_nft_id(theirs)),
+        Some((key, addr(2)))
+    );
     bud(&mut state, 2, BudTx::LeavePartyRecord { record: key }).unwrap();
     assert!(
         state.bud.party_record(&key).is_none(),
         "no confirmation is left"
     );
     assert!(state.bud.party_nft(&derive_bud_nft_id(theirs)).is_none());
+}
+
+/// Naming somebody as a party takes none of its room: only what an account
+/// confirmed counts against its limit.
+#[test]
+fn a_record_written_over_somebody_takes_none_of_its_room() {
+    let mut state = state_with(&[1, 2, 3], &[4]);
+    let mut params = *state.bud.params();
+    params.party.max_records_per_account = 1;
+    state.bud.set_params(params);
+    register(&mut state, 1, &[1, 2], 1_000).unwrap();
+    // The registrar is at its limit, the party it named is not.
+    assert!(register(&mut state, 1, &[1, 3], 1_000).is_err());
+    let own = register(&mut state, 2, &[2, 3], 1_000).unwrap();
+    confirm(&mut state, 3, own).unwrap();
+    // Confirming counts as registering does.
+    let more = {
+        let mut params = *state.bud.params();
+        params.party.max_records_per_account = 2;
+        state.bud.set_params(params);
+        register(&mut state, 1, &[1, 3], 1_000).unwrap()
+    };
+    params.party.max_records_per_account = 1;
+    state.bud.set_params(params);
+    let refused = confirm(&mut state, 3, more).unwrap_err();
+    assert!(refused.contains("as many records"), "{refused}");
 }
 
 #[test]
@@ -404,6 +438,8 @@ fn the_party_record_fuzz_seeds_decode_to_their_transactions() {
                 parts: vec![1],
                 lifetime_epochs: 50,
                 gateway: Some([3; 32]),
+                max_fee: None,
+                ticket: None,
             },
         ),
         (
@@ -498,7 +534,7 @@ fn sealed_object(state: &mut AccountState, owner: u8, content: &[u8]) -> [u8; 32
 fn a_promoted_nft_moves_from_the_record_to_the_object() {
     use crate::bud::lineage::{verify_chain, TransitionKind};
     let mut state = state_with(&[1, 2], &[5]);
-    state.bud = crate::bud::registry::BudRegistry::with_full_custodians(4);
+    state.bud = crate::bud::registry::BudRegistry::with_full_custodians(4).into();
     let key = confirmed_pair(&mut state, 1_000);
     let id = mint(&mut state, 1, key).unwrap();
     bind(&mut state, 1, id, key).unwrap();
@@ -595,4 +631,24 @@ fn party_custody_is_open_on_testnet() {
     assert!(crate::network::party::PartyConfig::default()
         .validate()
         .is_ok());
+}
+
+/// A party call is a sealed live chain: its first link is an object a testnet
+/// node reads from the first block on, and only its sender's key opens it.
+#[test]
+fn bud_live_is_open_on_testnet() {
+    use crate::bud::party::chain::{open_link, seal_link, LinkCodec, PartyHead};
+    use crate::bud::party::session::SessionSecret;
+    use crate::bud::{bof1::Flags, live::ACTIVATION, meter::Meter, Object};
+    assert!(ACTIVATION.is_open_at(0));
+    let (secret, id) = (SessionSecret::from_bytes([3; 32]), [1; 32]);
+    let key = secret.sender_key(&id, &[4; 32]);
+    let origin = PartyHead::origin(&id, &[4; 32]).head;
+    let (link, _) = seal_link(b"a word", &key, 0, &origin, [1; 32], LinkCodec::Chosen).unwrap();
+    let object = Object::decode(&link, &mut Meter::for_object(link.len() as u64)).unwrap();
+    assert_eq!(object.validate_testnet(), Ok(()));
+    assert!(object.header.is_sealed() && object.header.flags.has(Flags::LIVE));
+    assert_eq!(object.header.prev_object, Some(origin));
+    assert_eq!(open_link(&link, &key, 0).unwrap(), b"a word");
+    assert!(open_link(&link, &secret.sender_key(&id, &[5; 32]), 0).is_err());
 }

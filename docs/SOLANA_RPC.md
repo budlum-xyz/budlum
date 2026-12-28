@@ -8,7 +8,9 @@ presented as an invented SVM account, balance, blockhash, or transaction.
 ## Listeners and admission
 
 The public node opens `127.0.0.1:18548` for HTTP and WebSocket JSON-RPC. The
-bind must be loopback and distinct from the primary and Aptos listeners. The
+bind must be loopback and distinct from the primary and Aptos listeners;
+`BUDLUM_SOLANA_LISTENER` names another one, or `none` for no listener, which a
+second public node on one machine needs. The
 dedicated listener contains only the Solana method table: native `bud_*` and
 operator methods are not registered there.
 

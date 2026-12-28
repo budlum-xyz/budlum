@@ -104,6 +104,7 @@ fn every_rule_carries_a_severity() {
     for critical in [
         "BudlumFinalityRecoveryThreshold",
         "BudlumStateRootMismatch",
+        "BudlumNodesDisagreeOnFinality",
         "BudlumRelayReservationNeedsOperator",
     ] {
         let at = ALERT_RULES

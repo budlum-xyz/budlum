@@ -207,6 +207,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             hub_echo: None,
             echo_header: None,
             delivered: Vec::new(),
+            sent: Vec::new(),
         },
         bft_chain_id,
         1,
@@ -227,6 +228,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     register_funded_domain(&mut state, operator, dag_domain).unwrap();
     let dag_registered = state.settlement.domains.get(103).unwrap().clone();
     let dag_built = build_dag_commitment(
+        &SchemeStatusRegistry::genesis(),
         &QuorumBlockSpec {
             domain: dag_registered.clone(),
             parent_hash: [0u8; 32],
@@ -241,6 +243,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             hub_echo: None,
             echo_header: None,
             delivered: Vec::new(),
+            sent: Vec::new(),
         },
         7,
         &comp_authorities,
@@ -256,6 +259,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     register_funded_domain(&mut state, operator, poh_domain).unwrap();
     let poh_registered = state.settlement.domains.get(104).unwrap().clone();
     let poh_built = build_poh_commitment(
+        &SchemeStatusRegistry::genesis(),
         &QuorumBlockSpec {
             domain: poh_registered.clone(),
             parent_hash: [0u8; 32],
@@ -270,6 +274,7 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             hub_echo: None,
             echo_header: None,
             delivered: Vec::new(),
+            sent: Vec::new(),
         },
         [0x50; 32],
         16,
@@ -300,10 +305,17 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         hub_echo: None,
         echo_header: None,
         delivered: Vec::new(),
+        sent: Vec::new(),
     };
     mine_pospace_block_hash(&mut pospace_spec, &comp_authorities[0].authority).unwrap();
-    let pospace_built =
-        build_pospace_commitment(&pospace_spec, 0, &comp_authorities, &comp_keys[..3]).unwrap();
+    let pospace_built = build_pospace_commitment(
+        &SchemeStatusRegistry::genesis(),
+        &pospace_spec,
+        0,
+        &comp_authorities,
+        &comp_keys[..3],
+    )
+    .unwrap();
 
     // Adversarial pre-submission check: mutating 1 bit in each structural family's
     // proof must be rejected fail-closed by `execute_settlement_tx` without mutating
@@ -509,6 +521,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             security_weight: pow_registered.operator_bond,
             pq_attested: false,
             outflow_bps: 0,
+            verification_mode:
+                budlum_core::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         },
         UlpDomainSnapshot {
             domain_id: 102,
@@ -522,6 +536,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             security_weight: bft_registered.operator_bond,
             pq_attested: false,
             outflow_bps: 0,
+            verification_mode:
+                budlum_core::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         },
         UlpDomainSnapshot {
             domain_id: 103,
@@ -535,6 +551,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             security_weight: dag_registered.operator_bond,
             pq_attested: false,
             outflow_bps: 0,
+            verification_mode:
+                budlum_core::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         },
         UlpDomainSnapshot {
             domain_id: 104,
@@ -548,6 +566,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             security_weight: poh_registered.operator_bond,
             pq_attested: false,
             outflow_bps: 0,
+            verification_mode:
+                budlum_core::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         },
         UlpDomainSnapshot {
             domain_id: 105,
@@ -561,35 +581,23 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
             security_weight: pospace_registered.operator_bond,
             pq_attested: false,
             outflow_bps: 0,
+            verification_mode:
+                budlum_core::aggregation::universal_light_proof::UlpVerificationMode::HubVerified,
         },
     ];
 
     let program = compile_ulp_program(HUB_DOMAIN_ID, snapshots.len()).unwrap();
     let settlement_epoch = ulp_expected_settlement_epoch(HUB_CHAIN_ID, CHECKPOINT_HEIGHT);
     let hub_checkpoint_root = state_cert.certificate_digest;
-    let aggregator = budlum_core::aggregation::backend::TickCtx::from_seed(
-        HUB_DOMAIN_ID,
-        &zeroize::Zeroizing::new([0x77; 32]),
-        budlum_budl::lms::LmsHeight::H5,
-    );
-    let registry = SchemeStatusRegistry::genesis();
 
-    let (bundle, sorted_snapshots, metrics) = prove_universal_light_proof(
-        &program,
-        settlement_epoch,
-        hub_checkpoint_root,
-        &snapshots,
-        &aggregator,
-        1,
-        &registry,
-    )
-    .unwrap();
+    let (bundle, sorted_snapshots, metrics) =
+        prove_universal_light_proof(&program, settlement_epoch, hub_checkpoint_root, &snapshots)
+            .unwrap();
 
     assert_eq!(bundle.domains_merkle_root, hub_ulp_root);
     assert_eq!(bundle.domain_count, 5);
     assert!(!bundle.all_pq_attested);
-    assert!(metrics.master_frame_bytes > 0);
-    assert!(metrics.verify_stark_tx_bytes > 0);
+    assert!(metrics.proof_bytes > 0);
 
     let verified_with_snapshots = open_universal_light_proof_with_snapshots(
         &bundle,
@@ -598,7 +606,6 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         &hub_checkpoint_root,
         settlement_epoch,
         &snapshots,
-        &registry,
     )
     .unwrap();
     let verified_succinct = open_universal_light_proof(
@@ -607,7 +614,6 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         HUB_DOMAIN_ID,
         &hub_checkpoint_root,
         settlement_epoch,
-        &registry,
     )
     .unwrap();
     assert_eq!(verified_with_snapshots, verified_succinct);
@@ -630,11 +636,10 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         HUB_DOMAIN_ID,
         &wrong_anchor,
         settlement_epoch,
-        &registry,
     )
     .is_err());
 
-    let mut tampered_bundle = bundle.clone();
+    let mut tampered_bundle = bundle;
     tampered_bundle.domains_merkle_root[0] ^= 0x01;
     assert!(open_universal_light_proof(
         &tampered_bundle,
@@ -642,7 +647,6 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
         HUB_DOMAIN_ID,
         &hub_checkpoint_root,
         settlement_epoch,
-        &registry,
     )
     .is_err());
 
@@ -681,11 +685,8 @@ fn five_consensus_families_settle_into_one_certificate_and_ulp_stark_bundle() {
     let state_cert_bytes = bincode::serialize(&state_cert).unwrap().len();
     let proof_cert_bytes = bincode::serialize(&proof_cert).unwrap().len();
     eprintln!(
-        "MEASURED_MULTI_CONSENSUS: state_cert_bytes={state_cert_bytes} proof_cert_bytes={proof_cert_bytes} stark_object_bytes={} pcs_object_bytes={} verify_stark_tx_bytes={} master_frame_bytes={} vm_trace_steps={} prove_ms={}",
-        metrics.stark_object_bytes,
-        metrics.pcs_object_bytes,
-        metrics.verify_stark_tx_bytes,
-        metrics.master_frame_bytes,
+        "MEASURED_MULTI_CONSENSUS: state_cert_bytes={state_cert_bytes} proof_cert_bytes={proof_cert_bytes} proof_bytes={} vm_trace_steps={} prove_ms={}",
+        metrics.proof_bytes,
         metrics.vm_trace_steps,
         metrics.prove_ms,
     );

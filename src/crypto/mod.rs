@@ -4,7 +4,6 @@ pub mod ctx;
 pub mod domain_tags;
 pub mod facts;
 pub mod hmac;
-pub mod hpke;
 pub mod key_derivation;
 pub mod key_file;
 pub mod key_set_preimage;
@@ -18,13 +17,12 @@ pub mod service_key;
 pub mod signer;
 pub mod tls;
 
-pub use domain_tags::{
-    BUDLUM_PREFIXED_DOMAIN_TAGS, BUDLUM_PREFIXED_NON_DOMAIN_LITERALS, CRITICAL_DOMAIN_TAGS,
-    DOMAIN_TAGS,
-};
+pub use bud_core::hpke;
+pub use domain_tags::DOMAIN_TAGS;
 
 pub use mainnet_policy::{
-    check_mainnet_validator_key_policy, MainnetKeyPolicyViolation, MainnetValidatorKeyConfig,
+    check_mainnet_scheme, check_mainnet_validator_key_policy, MainnetKeyPolicyViolation,
+    MainnetKeyRole, MainnetSchemeViolation, MainnetValidatorKeyConfig,
 };
 
-pub use pkcs11::{HsmPqKey, Pkcs11Signer, Pkcs11VendorCapabilities};
+pub use pkcs11::{Pkcs11Signer, Pkcs11VendorCapabilities};

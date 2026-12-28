@@ -106,6 +106,14 @@ fn execute_expansion_call(
     host: &mut dyn HostApi,
 ) -> Result<EeOutcome, EeRefusal> {
     check_network_open(spec.ee, ctx)?;
+    // No program here can spend BUD: what the coordinator moved to the target
+    // would stay there. A revert gives it back.
+    if call.value.0 > 0 {
+        return Err(EeRefusal {
+            code: RefusalCode::Unsupported,
+            message: format!("{} takes no value", spec.label),
+        });
+    }
     let store_ns = ns(spec.namespace)?;
     match call.kind {
         EeCallKind::Deploy => {

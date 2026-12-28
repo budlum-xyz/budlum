@@ -28,13 +28,13 @@ use crate::consensus::merkle_tree::{combine_sha3, merkle_root, promote_sha3};
 /// The protocol name.
 pub const WITNESS_PROTOCOL: &str = "/budlum/witness/1.0.0";
 /// Transactions one request may ask the witnesses of.
-pub const MAX_WITNESS_REQUEST_IDS: usize = 1_024;
+pub(crate) const MAX_WITNESS_REQUEST_IDS: usize = 1_024;
 /// Largest request frame: a height, a count and the ids.
-pub const MAX_WITNESS_REQUEST_BYTES: usize = 8 + 4 + MAX_WITNESS_REQUEST_IDS * 32;
+const MAX_WITNESS_REQUEST_BYTES: usize = 8 + 4 + MAX_WITNESS_REQUEST_IDS * 32;
 /// Largest response frame (the witness budget of a block is 2,000,000 bytes).
-pub const MAX_WITNESS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_WITNESS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Largest single witness.
-pub const MAX_WITNESS_BYTES: usize = 160 * 1024;
+pub(crate) const MAX_WITNESS_BYTES: usize = 160 * 1024;
 
 /// Ask for the witnesses of some transactions of one block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,7 +143,7 @@ impl WitnessResponse {
 
 /// The leaf of one witness: its transaction id and its bytes.
 #[must_use]
-pub fn witness_leaf(tx_id: &[u8; 32], witness: &[u8]) -> [u8; 32] {
+fn witness_leaf(tx_id: &[u8; 32], witness: &[u8]) -> [u8; 32] {
     let mut hasher = Sha3_256::new();
     hasher.update(b"BDLM_WITNESS_LEAF_V1");
     hasher.update(tx_id);

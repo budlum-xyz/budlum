@@ -434,16 +434,37 @@ def fields_hash(fields) -> bytes:
 
 
 def lane_key_digest_a(key: dict) -> bytes:
-    return fields_hash([b"BDLM_LANE_KEY_V1", bytes([0xA0, int(key["row"])]),
+    param = bytes.fromhex(key["param"])
+    if len(param) != 16:
+        raise ValueError("a lane A key parameter is 16 bytes")
+    return fields_hash([b"BDLM_LANE_KEY_V2", bytes([0xA0, int(key["row"])]), param,
                         bytes.fromhex(key["root"]), int(key["window"]).to_bytes(8, "little"),
                         int(key["era_start"]).to_bytes(8, "little")])
 
 
-def lane_key_digest_b(public_key_hex: str) -> bytes:
-    public_key = bytes.fromhex(public_key_hex)
+def lane_key_digest_b(key: dict) -> bytes:
+    public_key = bytes.fromhex(key["public_key"])
     if len(public_key) != 56:
         raise ValueError("an LMS public key is 56 bytes")
-    return fields_hash([b"BDLM_LANE_KEY_V1", bytes([0xB0]), public_key])
+    return fields_hash([b"BDLM_LANE_KEY_V2", bytes([0xB0]), public_key,
+                        int(key["era_start"]).to_bytes(8, "little")])
+
+
+def lane_key_digest(key: dict) -> bytes:
+    """The key's own shape names its family; a standby key is of the other lane's."""
+    return lane_key_digest_b(key) if "public_key" in key else lane_key_digest_a(key)
+
+
+def lane_b_leaf(member: dict, height: int):
+    """Standard 4 section 4 step 4: the LMS leaf of the member's key at `height`, or None."""
+    keys = [member["key"]] + ([member["next"]] if "next" in member else [])
+    for key in reversed(keys):
+        offset = height - int(key["era_start"])
+        if offset < 0:
+            continue
+        tree_height = 5 * (int(key["public_key"][:8], 16) - 4)
+        return 2 * offset + 1 if 2 * offset + 1 < 2 ** tree_height else None
+    return None
 
 
 def lane_root(members: list, lane: str) -> bytes:
@@ -463,11 +484,15 @@ def lane_root(members: list, lane: str) -> bytes:
             key_digest = lane_key_digest_a(member["key"])
         else:
             export = b""
-            key_digest = lane_key_digest_b(member["public_key"])
+            key_digest = lane_key_digest_b(member["key"])
         fields = [b"BDLM_LANE_MEMBER_V1", member_id, int(member["weight"]).to_bytes(16, "little"),
                   key_digest]
         if export:
             fields.append(export)
+        if "next" in member:
+            fields += [b"next", lane_key_digest(member["next"])]
+        if "standby" in member:
+            fields += [b"standby", lane_key_digest(member["standby"])]
         leaves.append(fields_hash([LANE_SET_DOMAIN, b"\x00", member_id, fields_hash(fields)]))
     if not leaves:
         return fields_hash([LANE_SET_DOMAIN, b"\x02"])
@@ -481,7 +506,7 @@ def lane_root(members: list, lane: str) -> bytes:
 
 
 def subject_digest_of(subject: dict) -> bytes:
-    return fields_hash([b"BDLM_LDF_SUBJECT_V1", int(subject["chain_id"]).to_bytes(8, "little"),
+    return fields_hash([b"BDLM_LDF_SUBJECT_V2", int(subject["chain_id"]).to_bytes(8, "little"),
                         int(subject["height"]).to_bytes(8, "little")]
                        + [bytes.fromhex(subject[k]) for k in
                           ("block_hash", "lock_hash", "state_root", "prev_certificate",
@@ -523,6 +548,8 @@ def signer_order_ok(indices: list, members: int) -> bool:
 # Every refusal standard 4 section 4 names must have a published case.
 REQUIRED_DUAL_SEAL_NEGATIVES = (
     "a_new_member_moves_the_lane_a_root", "a_weight_change_moves_the_lane_b_root",
+    "the_era_start_moves_the_lane_b_root", "a_next_key_moves_the_lane_b_root",
+    "a_standby_key_moves_the_lane_a_root",
     "the_chain_id_moves_both_seals", "the_epoch_moves_only_the_bls_seal",
     "unordered_lane_members_are_refused", "a_short_export_key_is_refused",
     "a_short_lms_key_is_refused", "a_bitmap_bit_past_the_last_member_is_refused",
@@ -685,7 +712,7 @@ def check_dual_seal(vectors: dict) -> tuple:
     root_a, root_b = lane_root(given["lane_a"], "a"), lane_root(given["lane_b"], "b")
     recomputed = {
         "lane_a_key_digests": [lane_key_digest_a(m["key"]).hex() for m in given["lane_a"]],
-        "lane_b_key_digests": [lane_key_digest_b(m["public_key"]).hex() for m in given["lane_b"]],
+        "lane_b_key_digests": [lane_key_digest_b(m["key"]).hex() for m in given["lane_b"]],
         "lane_a_root": root_a.hex(),
         "lane_b_root": root_b.hex(),
         "empty_lane_root": lane_root([], "a").hex(),
@@ -701,6 +728,12 @@ def check_dual_seal(vectors: dict) -> tuple:
                      root_a.hex())
     checks += expect(failures, "dual_seal", "subject_names_lane_b_root", subject["lane_b_root"],
                      root_b.hex())
+    for case in vectors["lane_b_leaves"]:
+        checks += expect(failures, case["name"], "leaf", case["leaf"],
+                         lane_b_leaf(given["lane_b"][case["member"]], int(case["height"])))
+    checks += 1
+    if not {None} < {case["leaf"] for case in vectors["lane_b_leaves"]}:
+        failures.append("coverage: standard 4 requires leaves a member signs and slots it cannot")
     for case in vectors["quorum"]:
         checks += expect(failures, case["name"], "expected", case["expected"],
                          two_thirds(int(case["signed"]), int(case["total"])))
@@ -740,6 +773,13 @@ def check_dual_seal(vectors: dict) -> tuple:
     derived = {
         "a_new_member_moves_the_lane_a_root": (root_a.hex(), None),
         "a_weight_change_moves_the_lane_b_root": (root_b.hex(), None),
+        "the_era_start_moves_the_lane_b_root": (root_b.hex(), None),
+        "a_next_key_moves_the_lane_b_root": (root_b.hex(), lane_root(
+            [{k: v for k, v in given["lane_b"][0].items() if k != "next"}]
+            + given["lane_b"][1:], "b").hex()),
+        "a_standby_key_moves_the_lane_a_root": (root_a.hex(), lane_root(
+            given["lane_a"][:2]
+            + [{k: v for k, v in given["lane_a"][2].items() if k != "standby"}], "a").hex()),
         "the_chain_id_moves_both_seals": ([subject_digest_of(subject).hex(),
                                            seal_a_message(subject, epoch).hex()],
                                           [subject_digest_of({**subject, "chain_id":
@@ -885,7 +925,7 @@ def _canonical(token: str, structs: dict) -> str:
     if _PRIMITIVE.match(base):
         return base + array
     if base in structs:
-        return "tuple(" + ",".join(_canonical(t, structs) for t in structs[base]) + ")" + array
+        return "(" + ",".join(_canonical(t, structs) for t in structs[base]) + ")" + array
     raise ValueError(f"unresolvable solidity type {token!r}")
 
 
@@ -1097,8 +1137,15 @@ MUTATIONS = {
         ("input/lane_a_era_start",
          lambda v: v["input"]["lane_a"][2]["key"].__setitem__("era_start", 3)),
         ("input/lane_b_key",
-         lambda v: v["input"]["lane_b"][1].__setitem__(
-             "public_key", v["input"]["lane_b"][1]["public_key"][:-2] + "00")),
+         lambda v: v["input"]["lane_b"][1]["key"].__setitem__(
+             "public_key", v["input"]["lane_b"][1]["key"]["public_key"][:-2] + "00")),
+        ("input/lane_b_next_era",
+         lambda v: v["input"]["lane_b"][0]["next"].__setitem__("era_start", 7)),
+        ("lane_b_leaves/leaf",
+         lambda v: v["lane_b_leaves"][1].__setitem__("leaf", v["lane_b_leaves"][1]["leaf"] - 1)),
+        ("lane_b_leaves/past_the_eras",
+         lambda v: [n for n in v["lane_b_leaves"] if n["name"] == "past_both_eras"][0]
+         .__setitem__("leaf", 1)),
         ("input/epoch", lambda v: v["input"].__setitem__("epoch", v["input"]["epoch"] + 1)),
         ("input/policy_id", lambda v: v["input"]["subject"].__setitem__("policy_id", 2)),
         ("quorum/one_short_flipped",
@@ -1166,7 +1213,7 @@ def load(directory: str) -> dict:
     documents = {}
     for filename, key in (("finality-certificate-v1.json", "certificate"),
                           ("assurance-bundle-v1.json", "bundle"),
-                          ("dual-seal-v1.json", "dual_seal")):
+                          ("dual-seal-v2.json", "dual_seal")):
         with open(os.path.join(directory, "vectors", filename), "r", encoding="utf-8") as handle:
             documents[key] = json.load(handle)
     return documents

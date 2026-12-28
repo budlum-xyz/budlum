@@ -18,8 +18,7 @@ use std::io::Write;
 
 use bincode::Options;
 use bud_proof::adapter::{
-    initial_state_root_of, memory_image_commitment_of_reads, register_image_commitment_of_reads,
-    ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
+    initial_state_root_of, ExecutionPublicInputs, ProofEnvelope, ProverAdapter,
 };
 use bud_proof::plonky3_prover::{initial_memory_reads, initial_register_reads, Plonky3Adapter};
 use bud_vm::{Vm, VmError};
@@ -28,7 +27,9 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
 use super::agg_merge::{program_hash_of, published_writes_digest_many};
-use super::asm::{Asm, AsmError, R};
+use super::asm::AsmError;
+#[cfg(test)]
+use super::asm::{Asm, R};
 use crate::aggregation::claim::Claim;
 use crate::aggregation::envelope::{Envelope, ObjectKind};
 use crate::aggregation::object::{inflate_exact, ObjectError};
@@ -232,6 +233,10 @@ pub(crate) fn write_cell(vm: &mut Vm, cell: u64, value: u64) {
 
 /// Emits 8 `SWrite` instructions publishing the 8 limbs at `base_cell` into
 /// consecutive storage slots starting at `start_slot`.
+///
+/// Test support only: a program that publishes digests it merely read from
+/// memory proves nothing about them, so no production guest may use this.
+#[cfg(test)]
 pub(crate) fn emit_swrite_digest_cells(a: &mut Asm, base_cell: u64, start_slot: u32) {
     for i in 0..DIGEST_LIMBS_U32 {
         a.load_abs(R[1], base_cell + u64::from(i));
@@ -239,23 +244,20 @@ pub(crate) fn emit_swrite_digest_cells(a: &mut Asm, base_cell: u64, start_slot: 
     }
 }
 
-/// Executes and proves a `BudVM` guest program into a [`StarkProofObject`].
-///
-/// Checks that the guest halts with `exit_code == 0` and commits
-/// `(input_hash, output_hash)` via `SWrite[0..16]`, then generates a real
-/// 128-bit `BudAir` proof bound to `domain`.
+/// Executes a `BudVM` guest program and derives the public inputs its proof
+/// states. The trace stays in `vm`.
 ///
 /// # Errors
 ///
-/// Returns [`ProgClaimError`] if execution asserts, fails, mismatches the
-/// canonical I/O commitment, or STARK proving fails.
-pub fn prove_vm_program(
+/// Returns [`ProgClaimError`] if execution asserts, fails, or mismatches the
+/// canonical I/O commitment.
+pub(crate) fn execute_vm_program(
     program: &[u64],
     vm: &mut Vm,
     input_hash: Hash32,
     output_hash: Hash32,
     domain: DomainId,
-) -> Result<StarkProofObject, ProgClaimError> {
+) -> Result<ExecutionPublicInputs, ProgClaimError> {
     if program.is_empty() || program.len() > MAX_PROG_WORDS {
         return Err(ProgClaimError::InvalidInput("program length out of bounds"));
     }
@@ -280,11 +282,12 @@ pub fn prove_vm_program(
     }
 
     let steps = vm.trace.len();
-    let init_mem = memory_image_commitment_of_reads(&initial_memory_reads(&vm.trace));
-    let init_reg = register_image_commitment_of_reads(&initial_register_reads(&vm.trace));
-    let initial_state_root = initial_state_root_of(init_mem, init_reg);
+    let initial_state_root = initial_state_root_of(
+        &initial_memory_reads(&vm.trace),
+        &initial_register_reads(&vm.trace),
+    );
 
-    let public_inputs = ExecutionPublicInputs {
+    Ok(ExecutionPublicInputs {
         chain_id: u64::from(domain),
         program_hash: program_hash_of(program),
         initial_state_root,
@@ -292,14 +295,35 @@ pub fn prove_vm_program(
         sender: 0,
         nonce: 0,
         block_height: 0,
+        sender_words: vm.syscall_sender_words(),
+        memory_words: vm.memory_words(),
         gas_limit: vm.gas_limit,
         gas_used: receipt.gas_used,
         exit_code: receipt.exit_code,
         trace_len: steps as u64,
         event_digest: [0u8; 32],
         state_writes_digest: receipt.state_writes_digest,
-    };
+    })
+}
 
+/// Executes and proves a `BudVM` guest program into a [`StarkProofObject`].
+///
+/// Checks that the guest halts with `exit_code == 0` and commits
+/// `(input_hash, output_hash)` via `SWrite[0..16]`, then generates a real
+/// 128-bit `BudAir` proof bound to `domain`.
+///
+/// # Errors
+///
+/// Returns [`ProgClaimError`] if execution asserts, fails, mismatches the
+/// canonical I/O commitment, or STARK proving fails.
+pub fn prove_vm_program(
+    program: &[u64],
+    vm: &mut Vm,
+    input_hash: Hash32,
+    output_hash: Hash32,
+    domain: DomainId,
+) -> Result<StarkProofObject, ProgClaimError> {
+    let public_inputs = execute_vm_program(program, vm, input_hash, output_hash, domain)?;
     let proof_envelope = Plonky3Adapter::prove(&vm.trace, &public_inputs, program)
         .map_err(|e| ProgClaimError::ProveFailed(format!("{e:?}")))?;
 
@@ -309,6 +333,53 @@ pub fn prove_vm_program(
         output_hash,
         public_inputs,
         proof_envelope,
+    })
+}
+
+/// The claim an execution stands for, with every check but the proof: the
+/// program and its hash, the domain, the exit code and the published digests.
+///
+/// # Errors
+///
+/// Returns [`ObjectError::Invalid`] if any check fails.
+pub(crate) fn claim_of_execution(
+    domain: DomainId,
+    program: &[u64],
+    input_hash: &Hash32,
+    output_hash: &Hash32,
+    public_inputs: &ExecutionPublicInputs,
+) -> Result<Claim, ObjectError> {
+    if program.is_empty() || program.len() > MAX_PROG_WORDS {
+        return Err(ObjectError::Invalid);
+    }
+    let program_hash = program_hash_of(program);
+    if public_inputs.program_hash != program_hash {
+        return Err(ObjectError::Invalid);
+    }
+    if public_inputs.chain_id != u64::from(domain) {
+        return Err(ObjectError::Invalid);
+    }
+    if public_inputs.exit_code != 0 {
+        return Err(ObjectError::Invalid);
+    }
+    // The claim names a program, an input and an output. Whoever reads it
+    // could not see that the rule ran for another caller or an earlier block.
+    if !crate::prover::runs_without_context(program, public_inputs) {
+        return Err(ObjectError::Invalid);
+    }
+    let expected_writes = published_writes_digest_many(&[input_hash, output_hash]);
+    if public_inputs.state_writes_digest != expected_writes
+        || public_inputs.final_state_root != expected_writes
+    {
+        return Err(ObjectError::Invalid);
+    }
+    public_inputs
+        .validate_shape()
+        .map_err(|_| ObjectError::Invalid)?;
+    Ok(Claim::Prog {
+        program_hash,
+        input_hash: *input_hash,
+        output_hash: *output_hash,
     })
 }
 
@@ -328,28 +399,13 @@ pub fn prove_vm_program(
 ///
 /// Returns [`ObjectError::Invalid`] if any check or STARK verification fails.
 pub fn verify_vm_proof(domain: DomainId, obj: &StarkProofObject) -> Result<Claim, ObjectError> {
-    if obj.program.is_empty() || obj.program.len() > MAX_PROG_WORDS {
-        return Err(ObjectError::Invalid);
-    }
-    let program_hash = program_hash_of(&obj.program);
-    if obj.public_inputs.program_hash != program_hash {
-        return Err(ObjectError::Invalid);
-    }
-    if obj.public_inputs.chain_id != u64::from(domain) {
-        return Err(ObjectError::Invalid);
-    }
-    if obj.public_inputs.exit_code != 0 {
-        return Err(ObjectError::Invalid);
-    }
-    let expected_writes = published_writes_digest_many(&[&obj.input_hash, &obj.output_hash]);
-    if obj.public_inputs.state_writes_digest != expected_writes
-        || obj.public_inputs.final_state_root != expected_writes
-    {
-        return Err(ObjectError::Invalid);
-    }
-    obj.public_inputs
-        .validate_shape()
-        .map_err(|_| ObjectError::Invalid)?;
+    let claim = claim_of_execution(
+        domain,
+        &obj.program,
+        &obj.input_hash,
+        &obj.output_hash,
+        &obj.public_inputs,
+    )?;
     obj.proof_envelope
         .validate_shape()
         .map_err(|_| ObjectError::Invalid)?;
@@ -357,9 +413,5 @@ pub fn verify_vm_proof(domain: DomainId, obj: &StarkProofObject) -> Result<Claim
     Plonky3Adapter::verify(&obj.proof_envelope, &obj.public_inputs, &obj.program)
         .map_err(|_| ObjectError::Invalid)?;
 
-    Ok(Claim::Prog {
-        program_hash,
-        input_hash: obj.input_hash,
-        output_hash: obj.output_hash,
-    })
+    Ok(claim)
 }

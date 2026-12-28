@@ -458,6 +458,39 @@ fn foreign_account_cannot_touch_pq_holdings() {
         .is_ok());
 }
 
+/// An `Adopt` of the Ethereum account of `eth_sk` into `pq_target`, signed by both.
+fn signed_adopt(eth_sk: &[u8; 32], pq_seed: &[u8; 32], pq_target: Address) -> ForeignTx {
+    let eth_addr = evm_address_from_secret_key(eth_sk).expect("evm addr");
+    let digest = adopt_signing_digest(
+        ForeignScheme::EthereumSecp256k1,
+        &eth_addr,
+        &pq_target,
+        BUDLUM_EVM_CHAIN_ID,
+    );
+    let (policy_keys, policy_signature) = crate::execution::coordinator::test_policy_statement(
+        pq_seed,
+        crate::crypto::ctx::ADOPT_FOREIGN_V1,
+        BUDLUM_EVM_CHAIN_ID,
+        &digest,
+    );
+
+    let secp_key = SecpSigningKey::from_bytes((eth_sk).into()).expect("secp key");
+    let (sig, rec_id) = secp_key.sign_prehash_recoverable(&digest);
+    let mut sig65 = Vec::with_capacity(65);
+    sig65.extend_from_slice(&sig.to_bytes());
+    sig65.push(rec_id.to_byte());
+
+    ForeignTx::Adopt(AdoptForeignAccountTx {
+        scheme: ForeignScheme::EthereumSecp256k1,
+        local_id: eth_addr.to_vec(),
+        native_pq_target: pq_target,
+        policy_keys,
+        policy_signature,
+        classical_proof: ClassicalAdoptProof::EthereumSecp256k1 { signature65: sig65 },
+        chain_id: BUDLUM_EVM_CHAIN_ID,
+    })
+}
+
 #[test]
 fn adopt_moves_holdings_once() {
     let mut state = AccountState::new();
@@ -482,35 +515,12 @@ fn adopt_moves_holdings_once() {
         .expect("fund foreign account with sub-atom precision");
     let supply_before = state.total_bud_committed_attos();
 
-    let (pq_seed, pq_target) = crate::execution::coordinator::test_uel_signer(0x33);
-
-    let digest = adopt_signing_digest(
-        ForeignScheme::EthereumSecp256k1,
-        &eth_addr,
-        &pq_target,
-        BUDLUM_EVM_CHAIN_ID,
-    );
-    let (policy_keys, policy_signature) = crate::execution::coordinator::test_policy_statement(
-        &pq_seed,
-        crate::crypto::ctx::ADOPT_FOREIGN_V1,
-        &digest,
-    );
-
-    let secp_key = SecpSigningKey::from_bytes((&eth_sk).into()).expect("secp key");
-    let (sig, rec_id) = secp_key.sign_prehash_recoverable(&digest);
-    let mut sig65 = Vec::with_capacity(65);
-    sig65.extend_from_slice(&sig.to_bytes());
-    sig65.push(rec_id.to_byte());
-
-    let adopt_tx = ForeignTx::Adopt(AdoptForeignAccountTx {
-        scheme: ForeignScheme::EthereumSecp256k1,
-        local_id: eth_addr.to_vec(),
-        native_pq_target: pq_target,
-        policy_keys,
-        policy_signature,
-        classical_proof: ClassicalAdoptProof::EthereumSecp256k1 { signature65: sig65 },
-        chain_id: BUDLUM_EVM_CHAIN_ID,
-    });
+    let adopt = |seed: u8| {
+        let (pq_seed, pq_target) = crate::execution::coordinator::test_uel_signer(seed);
+        signed_adopt(&eth_sk, &pq_seed, pq_target)
+    };
+    let (_, pq_target) = crate::execution::coordinator::test_uel_signer(0x33);
+    let adopt_tx = adopt(0x33);
 
     let outcome = coord
         .process_foreign_envelope(&mut state, &adopt_tx, 1_700_000_000)
@@ -528,7 +538,7 @@ fn adopt_moves_holdings_once() {
     assert_eq!(state.get_attos_balance(&pq_target), exact_attos);
     assert_eq!(state.total_bud_committed_attos(), supply_before);
 
-    // Second Adopt is refused: holdings move at most once.
+    // A second Adopt has nothing to move.
     let second = coord
         .process_foreign_envelope(&mut state, &adopt_tx, 1_700_000_000)
         .expect_err("second Adopt must be refused");
@@ -536,6 +546,29 @@ fn adopt_moves_holdings_once() {
         second,
         ForeignAdmissionError::AccountAlreadyAdopted(pq_target)
     );
+
+    // Paid later, the account cannot spend it. Its heir can fetch it, and
+    // nobody else, even with the classical key.
+    let late = 3 * u128::from(ATTOS_PER_ATOM) + 7;
+    state
+        .transfer_attos_in_unit(
+            &faucet,
+            &foreign_bud_addr,
+            late,
+            crate::core::account::BudEnvUnit::EvmWei,
+        )
+        .expect("a payment to the adopted account");
+    assert_eq!(
+        coord.process_foreign_envelope(&mut state, &adopt(0x34), 1_700_000_000),
+        Err(ForeignAdmissionError::AccountAlreadyAdopted(pq_target))
+    );
+    assert_eq!(state.get_attos_balance(&foreign_bud_addr), late);
+    coord
+        .process_foreign_envelope(&mut state, &adopt_tx, 1_700_000_000)
+        .expect("the heir sweeps again");
+    assert_eq!(state.get_attos_balance(&foreign_bud_addr), 0);
+    assert_eq!(state.get_attos_balance(&pq_target), exact_attos + late);
+    assert_eq!(state.total_bud_committed_attos(), supply_before);
 }
 
 #[test]
@@ -952,12 +985,15 @@ fn uol_k1_home_key_stipend_all_four_chains_alert_and_pq_ceiling() {
 #[test]
 fn non_evm_migration_kit_8_12_3_wasm_svm_and_move() {
     use crate::core::chain_config::Network;
-    use crate::execution::coordinator::migration::{
+    use crate::execution::coordinator::migration::non_evm::{
         compute_ics23_leaf_hash, fold_sha256_merkle, fold_sha3_merkle, move_entries_hash,
         move_migration_digest, move_state_leaf, svm_account_leaf, svm_migration_digest,
-        verify_ics23_existence, wasm_contract_info_proof_key, wasm_migration_digest,
-        wasm_storage_entries_hash, wasm_storage_proof_key, Ics23ExistenceProof, Ics23InnerOp,
-        ImportError, MigrationFeeSchedule, MigrationTx, MigrationTxOutcome, MoveMigrationEntryKind,
+        wasm_contract_info_proof_key, wasm_migration_digest, wasm_storage_entries_hash,
+        wasm_storage_proof_key,
+    };
+    use crate::execution::coordinator::migration::{
+        verify_ics23_existence, Ics23ExistenceProof, Ics23InnerOp, ImportError,
+        MigrationFeeSchedule, MigrationTx, MigrationTxOutcome, MoveMigrationEntryKind,
         MoveMigrationRequest, MoveStateProofEntry, SvmMigrationRequest, WasmMigrationRequest,
     };
     use crate::execution::coordinator::move_ee::{FORBIDDEN_MOVE_MODULES, MOVE_BINARY_MAGIC};
@@ -1035,7 +1071,7 @@ fn non_evm_migration_kit_8_12_3_wasm_svm_and_move() {
         state
             .settlement
             .domains
-            .register(crate::domain::plugin::default_domain(
+            .register(crate::domain::default_domain(
                 domain_id,
                 crate::domain::types::ConsensusKind::PoS,
                 chain_id_val,
@@ -1049,7 +1085,7 @@ fn non_evm_migration_kit_8_12_3_wasm_svm_and_move() {
     state
         .settlement
         .domains
-        .register(crate::domain::plugin::default_domain(
+        .register(crate::domain::default_domain(
             11,
             crate::domain::types::ConsensusKind::PoA,
             99_011,
@@ -1115,7 +1151,7 @@ fn non_evm_migration_kit_8_12_3_wasm_svm_and_move() {
         source_block: 500,
         state_root: wasm_root,
         contract_address: contract_bech32.clone(),
-        creator: creator_bech32.clone(),
+        creator: creator_bech32,
         creator_pubkey33: cos_pk,
         creator_signature64: wasm_sig.normalize_s().to_bytes().to_vec(),
         label: wasm_label,
@@ -1674,7 +1710,7 @@ fn foreign_rejects_weak_ed25519_multied_overflow_and_spoofed_pq_rescue() {
     let pq_wasm = derive_wasm_alias(&pq_dst);
     let spoofed_msg = ProtoMsgSend {
         from_address: derive_foreign_cosmos_bech32(&[0xEE; 20]),
-        to_address: pq_wasm.clone(),
+        to_address: pq_wasm,
         amount: vec![ProtoCoin {
             denom: String::from("ubud"),
             amount: String::from("100"),
@@ -1743,4 +1779,147 @@ fn foreign_rejects_weak_ed25519_multied_overflow_and_spoofed_pq_rescue() {
             1_700_000_000,
         )
         .is_err());
+}
+
+/// A direct transfer to a PQ account pays it whatever wallet signed it. The
+/// Solana, Aptos and Cosmos ones used the nonce up, reported success and moved
+/// nothing.
+#[test]
+fn a_direct_transfer_to_a_pq_account_pays_it_on_every_wallet() {
+    use crate::execution::coordinator::alias::{
+        derive_foreign_account, derive_foreign_cosmos_bech32, derive_move_alias, derive_svm_alias,
+        derive_wasm_alias,
+    };
+    use crate::execution::coordinator::foreign::aptos::aptos_ed25519_address;
+    use crate::execution::coordinator::foreign::cosmos::{
+        cosmos_addr20_from_compressed_pubkey, ProtoCoin, ProtoMsgSend,
+    };
+    use prost::Message as _;
+
+    const NOW: u64 = 1_700_000_000;
+    let heir = Address::from([0x77; 32]);
+    let mut state = AccountState::new();
+    let lane = &mut state.execution_state.foreign_lane;
+    lane.quantum_alert_level = QuantumAlertLevel::Level2Restricted;
+    lane.register_native_pq_account(heir);
+    lane.record_blockhash([0x44; 32]);
+
+    let seed = [0x61; 32];
+    let ed_pk = ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .to_bytes();
+    let (svm_alias, _) = derive_svm_alias(&heir).expect("svm alias");
+    let mut data = 2u32.to_le_bytes().to_vec();
+    data.extend_from_slice(&3_000_000_000u64.to_le_bytes());
+    let solana = ForeignTx::Solana {
+        raw_wire: sign_solana_tx(
+            &seed,
+            false,
+            [0x44; 32],
+            &[svm_alias, [0; 32]],
+            &[SolanaCompiledInstruction {
+                program_id_index: 2,
+                accounts: vec![0, 1],
+                data,
+            }],
+        ),
+        direct_native_pq_recipient: Some(heir),
+    };
+
+    let mut framework = [0u8; 32];
+    framework[31] = 1;
+    let mut args_bcs = derive_move_alias(&heir).to_vec();
+    args_bcs.extend_from_slice(&300_000_000u64.to_le_bytes());
+    let aptos = ForeignTx::Aptos {
+        raw_bcs: sign_aptos_ed25519_tx(
+            &seed,
+            0,
+            &AptosPayloadKind::EntryFunction {
+                module_address: framework,
+                module_name: String::from("aptos_account"),
+                function_name: String::from("transfer"),
+                args_bcs,
+            },
+            100_000,
+            100,
+            NOW + 60,
+            BUDLUM_APTOS_CHAIN_ID,
+        ),
+        direct_native_pq_recipient: Some(heir),
+    };
+
+    let cosmos_pk: [u8; 33] = k256::ecdsa::SigningKey::from_bytes((&seed).into())
+        .expect("key")
+        .verifying_key()
+        .to_sec1_point(true)
+        .as_bytes()
+        .try_into()
+        .expect("33 bytes");
+    let cosmos_id = cosmos_addr20_from_compressed_pubkey(&cosmos_pk);
+    let send = ProtoMsgSend {
+        from_address: derive_foreign_cosmos_bech32(&cosmos_id),
+        to_address: derive_wasm_alias(&heir),
+        amount: vec![ProtoCoin {
+            denom: String::from("ubud"),
+            amount: String::from("3000000"),
+        }],
+    };
+    let cosmos = ForeignTx::Cosmos {
+        tx_raw_bytes: sign_cosmos_tx_direct(
+            &seed,
+            BUDLUM_COSMOS_CHAIN_ID,
+            0,
+            0,
+            150_000,
+            200,
+            vec![(
+                String::from("/cosmos.bank.v1beta1.MsgSend"),
+                send.encode_to_vec(),
+            )],
+        )
+        .expect("signed"),
+        chain_id: String::from(BUDLUM_COSMOS_CHAIN_ID),
+        account_number: 0,
+        direct_native_pq_recipient: Some(heir),
+    };
+
+    // Each sends three BUD in its own unit.
+    let sent = 3 * 1_000_000 * u128::from(ATTOS_PER_ATOM);
+    let mut coord = ExecutionCoordinator::new();
+    for (at, (sender, tx)) in [
+        (
+            derive_foreign_account(ForeignScheme::SolanaEd25519, &ed_pk),
+            solana,
+        ),
+        (
+            derive_foreign_account(ForeignScheme::Aptos, &aptos_ed25519_address(&ed_pk)),
+            aptos,
+        ),
+        (
+            derive_foreign_account(ForeignScheme::CosmosSecp256k1, &cosmos_id),
+            cosmos,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = state.clone();
+        assert!(
+            coord
+                .process_foreign_envelope(&mut state, &tx, NOW)
+                .is_err(),
+            "wallet {at} has nothing to send"
+        );
+        assert!(state.execution_state == before.execution_state);
+
+        state.add_balance(&sender, 5_000_000);
+        coord
+            .process_foreign_envelope(&mut state, &tx, NOW)
+            .expect("the transfer is admitted");
+        assert_eq!(state.get_balance(&sender), 2_000_000, "wallet {at}");
+        assert_eq!(state.get_attos_balance(&heir), (at as u128 + 1) * sent);
+        assert!(coord
+            .process_foreign_envelope(&mut state, &tx, NOW)
+            .is_err());
+    }
 }

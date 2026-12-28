@@ -53,6 +53,8 @@ pub mod ai_test_verifier;
 pub mod audit_deps;
 pub mod audit_guard;
 pub mod backup_drill;
+pub mod class_rule;
+pub mod class_table;
 pub mod clippy_extra_report;
 pub mod contracts;
 pub mod dep_snapshot;
@@ -66,6 +68,7 @@ pub mod placement_table;
 pub mod pq_measure;
 pub mod prepush;
 pub mod propagation;
+pub mod qrv_corpus;
 pub mod report;
 pub mod resource_sample;
 pub mod rpc;
@@ -78,6 +81,7 @@ pub mod step_reachability;
 pub mod support;
 pub mod testnet_genesis;
 pub mod testnet_rehearsal;
+pub mod web_client;
 
 /// Find the repository root.
 ///
@@ -193,7 +197,7 @@ pub fn run_checked(program: &str, args: &[&str], cwd: &Path) -> Result<(), Strin
 
 /// Say whether a program is on `PATH`.
 ///
-/// Shell'deki `command -v X >/dev/null 2>&1` karsiligi.
+/// The equivalent of the shell's `command -v X >/dev/null 2>&1`.
 #[must_use]
 pub fn has_program(program: &str) -> bool {
     let Ok(path) = std::env::var("PATH") else {
@@ -307,7 +311,7 @@ mod tests {
 
     #[test]
     fn has_program_finds_a_shell_builtin_binary() {
-        assert!(has_program("sh"), "`sh` her POSIX sisteminde PATH'te");
+        assert!(has_program("sh"), "`sh` is on PATH on every POSIX system");
         assert!(!has_program("budlum-no-such-program"));
     }
 }

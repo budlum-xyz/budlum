@@ -13,9 +13,9 @@
 //! Python `hashlib.shake_256` (CPython 3, OpenSSL EVP) over edge-length
 //! messages, including the exact rate boundaries.
 
-use keccak::Keccak;
+use keccak::{Backend, BackendClosure, Keccak, ParState1600, State1600};
 
-use super::hash::{frame_bytes, BudlHash};
+use super::hash::{frame_bytes, write_frame, BudlHash, FourChains};
 
 /// Sponge rate for SHAKE-256 in bytes (rate 1088 bits).
 const RATE: usize = 136;
@@ -44,19 +44,60 @@ fn shake256_32(frame: &[u8]) -> [u8; 32] {
     keccak.with_f1600(|f1600| f1600(&mut st));
     // 32 output bytes < 136-byte rate: the read never crosses a boundary,
     // so no re-permutation on this path ever.
+    first_32(&st)
+}
+
+/// Keccak-f[1600] on four states, with as many side by side as the machine
+/// runs: the permutation crate picks its backend when the program starts.
+struct PermuteFour<'a>(&'a mut [State1600; 4]);
+
+impl BackendClosure for PermuteFour<'_> {
+    fn call_once<B: Backend>(self) {
+        let (together, alone) = ParState1600::<B>::slice_as_chunks_mut(self.0);
+        for states in together {
+            B::get_par_f1600()(states);
+        }
+        for state in alone {
+            B::get_f1600()(state);
+        }
+    }
+}
+
+/// The one padded block of a frame shorter than the rate and the frame's
+/// length, or `None` for a longer frame.
+fn single_block(domain: &[u8], parts: &[&[u8]]) -> Option<([u8; RATE], usize)> {
+    let mut block = [0u8; RATE];
+    let mut len = 0usize;
+    let mut fits = true;
+    write_frame(domain, parts, |piece| {
+        let end = len + piece.len();
+        match block.get_mut(len..end) {
+            Some(room) if end < RATE => room.copy_from_slice(piece),
+            _ => fits = false,
+        }
+        len = end;
+    });
+    if !fits {
+        return None;
+    }
+    block[len] ^= 0x1F;
+    block[RATE - 1] ^= 0x80;
+    Some((block, len))
+}
+
+fn first_32(st: &State1600) -> [u8; 32] {
     let mut out = [0u8; 32];
-    for (i, lane) in st[..4].iter().enumerate() {
-        out[8 * i..8 * i + 8].copy_from_slice(&lane.to_le_bytes());
+    for (bytes, lane) in out.chunks_exact_mut(8).zip(st) {
+        bytes.copy_from_slice(&lane.to_le_bytes());
     }
     out
 }
 
 fn xor_block(st: &mut [u64; 25], block: &[u8]) {
     debug_assert_eq!(block.len(), RATE);
-    for (i, chunk) in block.chunks(8).enumerate() {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(chunk);
-        st[i] ^= u64::from_le_bytes(buf);
+    let (words, _) = block.as_chunks::<8>();
+    for (lane, word) in st.iter_mut().zip(words) {
+        *lane ^= u64::from_le_bytes(*word);
     }
 }
 
@@ -74,6 +115,51 @@ pub struct Shake256Hash;
 impl BudlHash for Shake256Hash {
     fn digest32(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
         shake256_32(&frame_bytes(domain, parts))
+    }
+
+    fn walk_four(chains: &FourChains<'_>, values: &[[u8; 32]; 4]) -> [[u8; 32]; 4] {
+        // One step of a chain is one block, and from step to step only the
+        // value and the step number in it change: the block is framed once
+        // and those bytes are written over. A step that needs a second block
+        // takes the general path.
+        let mut blocks = [[0u8; RATE]; 4];
+        let mut frame_len = 0usize;
+        for (chain, block) in blocks.iter_mut().enumerate() {
+            let framed = chains.step_parts(chain, &values[chain], 0, |parts| {
+                single_block(chains.domain, parts)
+            });
+            let Some((first, len)) = framed else {
+                return chains.walk_alone::<Self>(values);
+            };
+            *block = first;
+            frame_len = len;
+        }
+        // The frame ends with the value, the chain number and the step, the
+        // last two of four bytes each behind a four-byte length.
+        let step_at = frame_len - 4;
+        let value_at = step_at - 12 - chains.width;
+        let keccak = Keccak::new();
+        let mut ends = *values;
+        for step in 0..chains.steps {
+            for (block, value) in blocks.iter_mut().zip(&ends) {
+                block[value_at..value_at + chains.width].copy_from_slice(&value[..chains.width]);
+                block[step_at..step_at + 4].copy_from_slice(&step.to_le_bytes());
+            }
+            let mut states = [[0u64; 25]; 4];
+            for (state, block) in states.iter_mut().zip(&blocks) {
+                xor_block(state, block);
+            }
+            keccak.with_backend(PermuteFour(&mut states));
+            for (value, state) in ends.iter_mut().zip(&states) {
+                value[..chains.width].copy_from_slice(&first_32(state)[..chains.width]);
+            }
+        }
+        // The last blocks hold the values one step before the ends.
+        for block in &mut blocks {
+            block.fill(0);
+        }
+        core::hint::black_box(&mut blocks);
+        ends
     }
 }
 
@@ -149,6 +235,36 @@ mod shake256_tests {
             shake256_32(&frame),
             crate::hash::Sha3_256Hash::digest32(b"DOM", &[b"payload"]),
         );
+    }
+
+    #[test]
+    fn four_chains_walked_together_end_where_each_ends_alone() {
+        // The domain lengths put the frame of a step below, at and past the
+        // one-block limit: with a 32-byte value it is `86 + domain` bytes.
+        let long = [b'D'; 80];
+        for width in [16, 24, 32] {
+            for domain in [0, 1, 7, 30, 48, 49, 50, 51, 58, 80] {
+                for steps in [0, 1, 2, 15] {
+                    let chains = FourChains {
+                        domain: &long[..domain],
+                        param: [9; 16],
+                        position: 77u64.to_le_bytes(),
+                        numbers: [3u32, 4, 5, 260].map(u32::to_le_bytes),
+                        width,
+                        steps,
+                    };
+                    let mut values = [[0u8; 32]; 4];
+                    for (i, value) in values.iter_mut().enumerate() {
+                        value[..width].copy_from_slice(&pattern(width + i)[i..]);
+                    }
+                    assert_eq!(
+                        Shake256Hash::walk_four(&chains, &values),
+                        chains.walk_alone::<Shake256Hash>(&values),
+                        "width {width}, domain {domain}, {steps} steps"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

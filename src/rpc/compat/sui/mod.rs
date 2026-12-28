@@ -6,7 +6,6 @@
 //! and enforces launch-closure on `45261` until activation.
 //! Convenience: exposed for CLI, RPC, SDK, and multi-VM runtime callers.
 
-use budlum_uel_abi::EeId;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -17,12 +16,10 @@ use crate::execution::coordinator::foreign::sui::{decode_and_recover_sui_tx, Sui
 /// `1 MIST = 10^9 attoBUD`.
 const ATTO_PER_MIST: u128 = 1_000_000_000;
 /// Maximum Sui RPC request envelope size (1 MiB).
-pub const MAX_SUI_RPC_REQUEST_BYTES: usize = 1 << 20;
+pub(crate) const MAX_SUI_RPC_REQUEST_BYTES: usize = 1 << 20;
 
 /// Canonical Sui coin type string representing native BUD on Sui RPC.
-///
-/// Convenience: returned by `suix_getBalance` and `suix_getAllBalances`.
-pub const SUI_BUD_COIN_TYPE: &str = "0x2::bud::BUD";
+const SUI_BUD_COIN_TYPE: &str = "0x2::bud::BUD";
 
 /// JSON-RPC 2.0 request envelope for Sui compatibility endpoints.
 #[derive(Debug, Clone, Deserialize)]
@@ -90,7 +87,6 @@ fn parse_sui_hex32(raw: &str) -> Option<[u8; 32]> {
 }
 
 fn mist_balance_of(state: &AccountState, sui_addr: &[u8; 32]) -> u64 {
-    let _ = EeId::MOVE_SUI;
     let addr = derive_foreign_account(ForeignScheme::SuiEd25519, sui_addr);
     let Some(acct) = state.accounts.get(&addr) else {
         return 0;
@@ -125,9 +121,7 @@ pub fn handle_sui_jsonrpc(
 }
 
 /// Handle a read-only or height-gated Sui JSON-RPC 2.0 request.
-///
-/// Convenience: entry point for the Sui compatibility gateway.
-pub fn handle_sui_rpc(
+pub(crate) fn handle_sui_rpc(
     state: &AccountState,
     policy: SuiActivationPolicy,
     req: SuiRpcRequest,
@@ -261,9 +255,12 @@ pub fn handle_sui_rpc(
                 return SuiRpcResponse::err(req.id, -32602, "invalid hex envelope");
             };
             match decode_and_recover_sui_tx(&raw, policy) {
-                Ok(dec) => SuiRpcResponse::ok(
+                // The envelope is good, but this handler hands it to no
+                // mempool: a digest would tell a wallet it was sent.
+                Ok(_) => SuiRpcResponse::err(
                     req.id,
-                    json!({ "digest": format!("0x{}", hex::encode(dec.tx_digest)) }),
+                    -32004,
+                    "sui_executeTransactionBlock: nothing was submitted; use bud_sendRawTransaction",
                 ),
                 Err(e) => SuiRpcResponse::err(req.id, -32002, &e.to_string()),
             }
@@ -434,5 +431,54 @@ mod tests {
         let oversized = " ".repeat(MAX_SUI_RPC_REQUEST_BYTES + 1);
         let raw_over = handle_sui_jsonrpc(&state, policy, &oversized);
         assert!(raw_over.contains("-32005"), "raw_over: {raw_over}");
+    }
+
+    /// A good envelope is refused after it is read: a digest would say it was
+    /// submitted, and this handler submits nothing.
+    #[test]
+    fn a_valid_sui_envelope_is_not_reported_as_sent() {
+        use crate::execution::coordinator::foreign::sui::{
+            sui_address_from_ed25519_pubkey, sui_transaction_signing_digest, SignedSuiEnvelope,
+            SuiTransactionData, SUI_ED25519_FLAG,
+        };
+        use ed25519_dalek::Signer as _;
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let tx_data_bytes = serde_json::to_vec(&SuiTransactionData {
+            sender: sui_address_from_ed25519_pubkey(&pk),
+            nonce: 0,
+            ptb_json: br#"{"commands":[]}"#.to_vec(),
+            gas_budget: 100_000,
+            gas_price_mist: 1_000,
+            chain_id: BUDLUM_TESTNET_CHAIN_ID,
+        })
+        .unwrap();
+        let mut sui_signature = vec![SUI_ED25519_FLAG];
+        let digest = sui_transaction_signing_digest(&tx_data_bytes);
+        sui_signature.extend_from_slice(&sk.sign(&digest).to_bytes());
+        sui_signature.extend_from_slice(&pk);
+        let raw = serde_json::to_vec(&SignedSuiEnvelope {
+            tx_data_bytes,
+            sui_signature,
+        })
+        .unwrap();
+        let policy = SuiActivationPolicy {
+            chain_id: BUDLUM_TESTNET_CHAIN_ID,
+            block_height: 100,
+            activation_height: Some(100),
+        };
+        assert!(decode_and_recover_sui_tx(&raw, policy).is_ok());
+        let resp = handle_sui_rpc(
+            &AccountState::new(),
+            policy,
+            SuiRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: json!(1),
+                method: "sui_executeTransactionBlock".into(),
+                params: vec![json!(hex::encode(raw))],
+            },
+        );
+        assert!(resp.result.is_none());
+        assert_eq!(resp.error.unwrap()["code"].as_i64(), Some(-32004));
     }
 }

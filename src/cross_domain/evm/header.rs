@@ -36,6 +36,8 @@ pub struct EthHeader {
     pub hash: [u8; 32],
 }
 
+/// This type is exposed for the callers of `decode_header`.
+///
 /// Header decode / chain verification error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeaderError {

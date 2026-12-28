@@ -41,7 +41,7 @@ where
     skip_all,
     level = "debug"
 )]
-pub fn get_log_quotient_degree_extension<F, EF, A>(
+fn get_log_quotient_degree_extension<F, EF, A>(
     air: &A,
     layout: AirLayout,
     trace_len: usize,
@@ -124,7 +124,12 @@ mod tests {
             constraints: vec![],
             width: 4,
         };
-        let log_degree = get_log_num_quotient_chunks(&air, air_layout(&air, 3), 8, 0);
+        let log_degree = get_log_num_quotient_chunks(
+            &air,
+            air_layout(&air, crate::plonky3_air::AUX_WIDTH),
+            8,
+            0,
+        );
         assert_eq!(log_degree, 0);
     }
 
@@ -134,7 +139,12 @@ mod tests {
             constraints: vec![SymbolicVariable::new(BaseEntry::Main { offset: 0 }, 0)],
             width: 4,
         };
-        let log_degree = get_log_num_quotient_chunks(&air, air_layout(&air, 3), 8, 0);
+        let log_degree = get_log_num_quotient_chunks(
+            &air,
+            air_layout(&air, crate::plonky3_air::AUX_WIDTH),
+            8,
+            0,
+        );
         assert_eq!(log_degree, log2_ceil_usize(1));
     }
 
@@ -148,7 +158,12 @@ mod tests {
             ],
             width: 4,
         };
-        let log_degree = get_log_num_quotient_chunks(&air, air_layout(&air, 3), 8, 0);
+        let log_degree = get_log_num_quotient_chunks(
+            &air,
+            air_layout(&air, crate::plonky3_air::AUX_WIDTH),
+            8,
+            0,
+        );
         assert_eq!(log_degree, log2_ceil_usize(1));
     }
 

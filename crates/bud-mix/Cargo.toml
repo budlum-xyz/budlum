@@ -1,0 +1,25 @@
+[package]
+name = "bud-mix"
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-PolyForm-Shield-1.0.0"
+description = "B.U.D.: films, photographs and pixels foretold by many contexts weighed together, bit for bit"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+bud-codec = { path = "../bud-codec" }
+
+[dev-dependencies]
+sha2 = { version = "0.10", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true
+
+# The eyes ask millions of questions; unoptimised they take minutes.
+[profile.test]
+opt-level = 2

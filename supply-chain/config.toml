@@ -22,6 +22,31 @@ url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 [imports.zcash]
 url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
 
+[[exemptions.aes]]
+version = "0.9.4"
+criteria = "safe-to-deploy"
+notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto block-ciphers crate, already present at 0.8.4 before the bump."
+
+[[exemptions.aes-gcm]]
+version = "0.11.1"
+criteria = "safe-to-deploy"
+notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto AEADs crate, already present at 0.10.3 before the bump."
+
+[[exemptions.argon2]]
+version = "0.5.3"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. RustCrypto Argon2; two unsafe blocks (AVX2 detection and the call it guards), no build script, no I/O. Stretches the password of a password link on the reader's side (crates/bud-core/src/link.rs); no consensus path calls it."
+
+[[exemptions.blake2]]
+version = "0.10.6"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. RustCrypto BLAKE2, a dependency of argon2 alone; unsafe is limited to the SIMD casts, no build script, no I/O."
+
+[[exemptions.blake2]]
+version = "0.11.0"
+criteria = "safe-to-deploy"
+notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto hashes crate, already present at 0.10.6 before the bump."
+
 [[exemptions.clang-sys]]
 version = "1.9.1"
 criteria = "safe-to-deploy"
@@ -42,6 +67,21 @@ version = "0.7.10"
 criteria = "safe-to-deploy"
 notes = "RustCrypto (RustCrypto/traits) bignum; the 0.14 elliptic-curve line requires >=0.7.6 for RUSTSEC-2026-0387, so this version is the one the advisory names as fixed. No build script, no unsafe beyond reviewed Montgomery arithmetic."
 
+[[exemptions.crypto-common]]
+version = "0.1.7"
+criteria = "safe-to-deploy"
+notes = "Incidental patch bump from 0.1.6 (already present) picked up by the resolver while applying the targeted snow 0.10.2 / pin-project-lite 0.2.19 updates (RUSTSEC-2026-0626 and a yanked-release fix); RustCrypto traits crate."
+
+[[exemptions.ctr]]
+version = "0.10.1"
+criteria = "safe-to-deploy"
+notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto block-modes crate, already present at 0.9.2 before the bump."
+
+[[exemptions.digest]]
+version = "0.11.3"
+criteria = "safe-to-deploy"
+notes = "Transitive bump pulled in by curve25519-dalek 5.1.0 after the snow 0.10.2 upgrade (RUSTSEC-2026-0626) changed resolution; RustCrypto traits crate, already present at 0.10.7 before the bump."
+
 [[exemptions.elliptic-curve]]
 version = "0.14.3"
 criteria = "safe-to-deploy"
@@ -56,6 +96,16 @@ notes = "zkcrypto field traits, the interface layer of the curve stack; pure tra
 version = "0.14.0"
 criteria = "safe-to-deploy"
 notes = "Proc macro of ff 0.14 (macro-only, no unsafe, no build script)."
+
+[[exemptions.ghash]]
+version = "0.6.0"
+criteria = "safe-to-deploy"
+notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto universal-hashes crate, already present at 0.5.1 before the bump."
+
+[[exemptions.gif]]
+version = "0.14.2"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. image-rs; forbids unsafe code, no build script. Decodes a public picture for the gateway's view, in its own bounded worker."
 
 [[exemptions.group]]
 version = "0.14.0"
@@ -102,6 +152,11 @@ version = "0.13.0"
 criteria = "safe-to-deploy"
 notes = "Dependency of slh-dsa 0.2 (HMAC for the randomized signing path)."
 
+[[exemptions.image-webp]]
+version = "0.2.5"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. image-rs; forbids unsafe code, no build script, no I/O. Decodes a public picture for the gateway's view."
+
 [[exemptions.k256]]
 version = "0.14.0"
 criteria = "safe-to-deploy"
@@ -142,6 +197,21 @@ version = "0.0.9"
 criteria = "safe-to-deploy"
 notes = "Traits crate of libcrux."
 
+[[exemptions.libp2p-autonat]]
+version = "0.16.0"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. Same project and release train as the libp2p crates already here; no unsafe code, no build script."
+
+[[exemptions.libp2p-dcutr]]
+version = "0.15.0"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. Same project and release train as the libp2p crates already here; no unsafe code, no build script."
+
+[[exemptions.libp2p-relay]]
+version = "0.22.0"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. Same project and release train as the libp2p crates already here; no unsafe code, no build script. A validator turns the server on itself."
+
 [[exemptions.p192]]
 version = "0.14.0-rc.15"
 criteria = "safe-to-deploy"
@@ -157,6 +227,26 @@ version = "0.14.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto NIST P-256 (R1 canary + RFC 9380 suite); same audited codebase line as the 0.13.2 pin, now on the 0.14 graph with crypto-bigint 0.7."
 
+[[exemptions.password-hash]]
+version = "0.5.0"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. RustCrypto, a dependency of argon2 alone; forbids unsafe code, no build script, no I/O."
+
+[[exemptions.pin-project-lite]]
+version = "0.2.19"
+criteria = "safe-to-deploy"
+notes = "Yanked-version fix: 0.2.16/0.2.17 (already present, unaudited) were yanked from crates.io; 0.2.19 is the current non-yanked release of the same already-present dependency."
+
+[[exemptions.png]]
+version = "0.18.1"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. image-rs; forbids unsafe code, no build script. Writes QR frames and decodes a public picture for the gateway's view."
+
+[[exemptions.polyval]]
+version = "0.7.3"
+criteria = "safe-to-deploy"
+notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto universal-hashes crate, already present at 0.6.2 before the bump."
+
 [[exemptions.primefield]]
 version = "0.14.0"
 criteria = "safe-to-deploy"
@@ -166,6 +256,11 @@ notes = "RustCrypto prime-field arithmetic shared by the 0.14 curve crates; pure
 version = "0.14.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto complete-addition-formulas layer under p192/p224/p256; follows the same audited curve code lineage as 0.13.6."
+
+[[exemptions.quick-error]]
+version = "2.0.1"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. One macro that writes error enums, for image-webp; no unsafe code, no build script."
 
 [[exemptions.sec1]]
 version = "0.8.1"
@@ -182,6 +277,11 @@ version = "0.2.0-rc.5"
 criteria = "safe-to-deploy"
 notes = "RustCrypto SLH-DSA (FIPS 205),; ACVP vectors in tests/vectors/pq are mandatory. A release candidate because 0.1.0 needs signature 2.3.0-pre.4, which cannot be unified with ed25519 2.2 under libp2p."
 
+[[exemptions.snow]]
+version = "0.10.2"
+criteria = "safe-to-deploy"
+notes = "RUSTSEC-2026-0626 fix: the 0.10.0 already in this tree (itself unaudited) had a handshake rollback that did not restore CipherState, a DoS and potential key-leak; 0.10.2 is the patched release named by the advisory. Same already-present dependency, upgraded for the fix, not a new addition."
+
 [[exemptions.tls_codec]]
 version = "0.5.0"
 criteria = "safe-to-deploy"
@@ -191,6 +291,11 @@ notes = "Required by libcrux-ml-dsa; its `codec` feature is off, so no code of i
 version = "0.5.0"
 criteria = "safe-to-deploy"
 notes = "Proc macro of tls_codec, never expanded here."
+
+[[exemptions.weezl]]
+version = "0.1.12"
+criteria = "safe-to-deploy"
+notes = "Not audited line by line. image-rs LZW for gif; forbids unsafe code, no build script, no I/O."
 
 [[exemptions.wnaf]]
 version = "0.14.1"
@@ -202,52 +307,17 @@ version = "1.5.0"
 criteria = "safe-to-deploy"
 notes = "Proc macro of zeroize 1.9."
 
-[[exemptions.snow]]
-version = "0.10.2"
+[[exemptions.zlib-rs]]
+version = "0.6.10"
 criteria = "safe-to-deploy"
-notes = "RUSTSEC-2026-0626 fix: the 0.10.0 already in this tree (itself unaudited) had a handshake rollback that did not restore CipherState, a DoS and potential key-leak; 0.10.2 is the patched release named by the advisory. Same already-present dependency, upgraded for the fix, not a new addition."
+notes = "Not audited line by line. An optional backend of flate2 that no feature here turns on: it stands in Cargo.lock and is not compiled."
 
-[[exemptions.blake2]]
-version = "0.11.0"
+[[exemptions.zune-core]]
+version = "0.5.6"
 criteria = "safe-to-deploy"
-notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto hashes crate, already present at 0.10.6 before the bump."
+notes = "Not audited line by line. Shared types of zune-jpeg; forbids unsafe code without SIMD features, no build script."
 
-[[exemptions.aes]]
-version = "0.9.4"
+[[exemptions.zune-jpeg]]
+version = "0.5.19"
 criteria = "safe-to-deploy"
-notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto block-ciphers crate, already present at 0.8.4 before the bump."
-
-[[exemptions.aes-gcm]]
-version = "0.11.1"
-criteria = "safe-to-deploy"
-notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto AEADs crate, already present at 0.10.3 before the bump."
-
-[[exemptions.ctr]]
-version = "0.10.1"
-criteria = "safe-to-deploy"
-notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto block-modes crate, already present at 0.9.2 before the bump."
-
-[[exemptions.ghash]]
-version = "0.6.0"
-criteria = "safe-to-deploy"
-notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto universal-hashes crate, already present at 0.5.1 before the bump."
-
-[[exemptions.polyval]]
-version = "0.7.3"
-criteria = "safe-to-deploy"
-notes = "Transitive bump pulled in by the snow 0.10.2 upgrade (RUSTSEC-2026-0626); RustCrypto universal-hashes crate, already present at 0.6.2 before the bump."
-
-[[exemptions.pin-project-lite]]
-version = "0.2.19"
-criteria = "safe-to-deploy"
-notes = "Yanked-version fix: 0.2.16/0.2.17 (already present, unaudited) were yanked from crates.io; 0.2.19 is the current non-yanked release of the same already-present dependency."
-
-[[exemptions.digest]]
-version = "0.11.3"
-criteria = "safe-to-deploy"
-notes = "Transitive bump pulled in by curve25519-dalek 5.1.0 after the snow 0.10.2 upgrade (RUSTSEC-2026-0626) changed resolution; RustCrypto traits crate, already present at 0.10.7 before the bump."
-
-[[exemptions.crypto-common]]
-version = "0.1.7"
-criteria = "safe-to-deploy"
-notes = "Incidental patch bump from 0.1.6 (already present) picked up by the resolver while applying the targeted snow 0.10.2 / pin-project-lite 0.2.19 updates (RUSTSEC-2026-0626 and a yanked-release fix); RustCrypto traits crate."
+notes = "Not audited line by line. JPEG decoder for the gateway's view; unsafe code is limited to SIMD kernels, no build script."

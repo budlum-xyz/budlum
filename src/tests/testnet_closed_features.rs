@@ -9,17 +9,21 @@ use crate::execution::executor::{check_transaction_features, Executor};
 use crate::privacy::PrivateTransferSubmit;
 
 fn refused_without_mutation(kind: TransactionType) {
+    closed_without_mutation(kind, "privacy_testnet_closed");
+}
+
+fn closed_without_mutation(kind: TransactionType, code: &str) {
     let from = Address::from([21; 32]);
     let mut state = AccountState::new();
     state.add_balance(&from, 1_000);
     let before = state.calculate_state_root();
     let chain = Network::Testnet.chain_id().value();
     let admission = check_transaction_features(chain, &kind).expect_err("admission must close");
-    assert_eq!(admission.code(), "privacy_testnet_closed");
+    assert_eq!(admission.code(), code);
     let tx = Transaction::new_with_chain_id(from, Address::zero(), 0, 1, 0, vec![], chain, kind);
     let error =
         Executor::apply_transaction_checked(&mut state, &tx).expect_err("execution must close");
-    assert_eq!(error.code(), "privacy_testnet_closed");
+    assert_eq!(error.code(), code);
     assert_eq!(state.calculate_state_root(), before);
 }
 
@@ -45,6 +49,26 @@ fn note_registry_is_closed_on_testnet() {
     ));
 }
 
+/// A relay request costs its fee and nobody carries it out: a public network
+/// refuses it before the fee is taken.
+#[test]
+fn relay_request_is_closed_on_testnet() {
+    use crate::core::transaction::{ExternalChain, ExternalTransaction};
+    let request = || {
+        TransactionType::UniversalRelay(ExternalTransaction {
+            chain: ExternalChain::Ethereum,
+            target_address: "0x0000000000000000000000000000000000000001".into(),
+            payload: vec![1],
+            external_nonce: 0,
+        })
+    };
+    closed_without_mutation(request(), "relay_request_closed");
+    let mainnet = Network::Mainnet.chain_id().value();
+    assert!(check_transaction_features(mainnet, &request()).is_err());
+    let devnet = Network::Devnet.chain_id().value();
+    assert!(check_transaction_features(devnet, &request()).is_ok());
+}
+
 #[test]
 fn ai_execution_proof_is_closed_on_testnet() {
     let tx = TransactionType::AiAttachExecutionProof {
@@ -59,6 +83,7 @@ fn ai_execution_proof_is_closed_on_testnet() {
             gas_used: 1,
             weights_digest: None,
             public_inputs: None,
+            model_weights: None,
         },
     };
     let error = check_transaction_features(Network::Testnet.chain_id().value(), &tx)

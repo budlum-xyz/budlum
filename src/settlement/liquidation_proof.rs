@@ -22,8 +22,9 @@
 //! 4. **Deterministic**: same inputs always produce the same liquidation
 //!    outcome. No randomness, no external state reads.
 //!
-//! WIRING: used by the settlement domain to process cross-domain
-//! liquidation transactions against positions backed by external collateral.
+//! WIRING: `bud` compares a quote with the proven TWAP through
+//! `evaluate_quote_against_proven_twap`. The liquidation half is library code:
+//! no transaction reaches it, because no lending position lives in the state.
 
 use serde::{Deserialize, Serialize};
 
@@ -31,17 +32,15 @@ use crate::domain::types::Hash32;
 
 /// Minimum TWAP observation epochs. Prevents single-block manipulation
 /// by requiring at least 3 distinct observations.
-pub const MIN_TWAP_EPOCHS: u64 = 3;
-/// Maximum TWAP observation epochs.
-pub const MAX_TWAP_EPOCHS: u64 = 100;
+pub(crate) const MIN_TWAP_EPOCHS: u64 = 3;
 /// Liquidation penalty in basis points (5%).
-pub const LIQUIDATION_PENALTY_BPS: u64 = 500;
+pub(crate) const LIQUIDATION_PENALTY_BPS: u64 = 500;
 /// BPS denominator.
 const BPS_DEN: u64 = 10_000;
 /// Maximum position count in a batch liquidation.
-pub const MAX_BATCH_SIZE: usize = 64;
+pub(crate) const MAX_BATCH_SIZE: usize = 64;
 /// Maximum TWAP observations per position.
-pub const MAX_OBSERVATIONS: usize = 128;
+pub(crate) const MAX_OBSERVATIONS: usize = 128;
 
 /// An AMM reserve snapshot at a specific state root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,11 +268,11 @@ fn compute_twap_price(observations: &[AmmReserveSnapshot]) -> Result<u128, Liqui
         let duration = observations.get(i + 1).map_or(1u128, |next| {
             u128::from(next.epoch.saturating_sub(obs.epoch))
         });
-        weighted_sum = weighted_sum.saturating_add(
-            price
-                .checked_mul(duration)
-                .ok_or(LiquidationError::PriceOverflow)?,
-        );
+        // A sum cut off at the type would be a lower price than the average.
+        weighted_sum = price
+            .checked_mul(duration)
+            .and_then(|weighted| weighted_sum.checked_add(weighted))
+            .ok_or(LiquidationError::PriceOverflow)?;
         total_duration = total_duration.saturating_add(duration);
     }
 
@@ -316,27 +315,24 @@ pub struct QuoteDeviationAdvisory {
 ///
 /// # Errors
 ///
-/// Returns [`LiquidationError`] when fewer than `MIN_TWAP_EPOCHS` observations
-/// are provided, any reserve is zero, or arithmetic overflows.
+/// Returns [`LiquidationError`] when the observation sequence is malformed,
+/// any reserve is zero, or arithmetic overflows.
 pub fn evaluate_quote_against_proven_twap(
     observations: &[AmmReserveSnapshot],
     quoted_price_scaled: u128,
     warn_threshold_bps: u64,
 ) -> Result<QuoteDeviationAdvisory, LiquidationError> {
-    let obs_len = u64::try_from(observations.len()).unwrap_or(u64::MAX);
-    if obs_len < MIN_TWAP_EPOCHS {
-        return Err(LiquidationError::InsufficientObservations {
-            got: observations.len(),
-            min: MIN_TWAP_EPOCHS,
-        });
-    }
+    // Out of order, an observation weighs nothing and the average moves.
+    validate_observations(observations)?;
     let reference_twap_scaled = compute_twap_price(observations)?;
     if reference_twap_scaled == 0 {
         return Err(LiquidationError::ZeroReserve { epoch: 0 });
     }
     let diff = quoted_price_scaled.abs_diff(reference_twap_scaled);
-    let dev_wide = diff.saturating_mul(u128::from(BPS_DEN)) / reference_twap_scaled;
-    let deviation_bps = u64::try_from(dev_wide).unwrap_or(u64::MAX);
+    let deviation_bps =
+        crate::unification::mul_div_floor(diff, u128::from(BPS_DEN), reference_twap_scaled)
+            .and_then(|bps| u64::try_from(bps).ok())
+            .unwrap_or(u64::MAX);
     Ok(QuoteDeviationAdvisory {
         reference_twap_scaled,
         quoted_price_scaled,
@@ -346,6 +342,43 @@ pub fn evaluate_quote_against_proven_twap(
     })
 }
 
+/// The scale of a price: `10^18`.
+const PRICE_SCALE: u128 = 1_000_000_000_000_000_000;
+
+/// `collateral_y / price` over `debt_x`, in basis points. The products run
+/// over 256 bits: cut off at 128, a large position reads as unhealthy. A ratio
+/// beyond the type is as healthy as it gets.
+fn health_factor_bps(collateral_y: u128, twap_price_scaled: u128, debt_x: u128) -> u128 {
+    use crate::unification::mul_div_floor;
+    let value_x = mul_div_floor(collateral_y, PRICE_SCALE, twap_price_scaled.max(1));
+    value_x
+        .and_then(|value| mul_div_floor(value, u128::from(BPS_DEN), debt_x))
+        .unwrap_or(u128::MAX)
+}
+
+/// The collateral worth `debt_x` at the price, times `multiplier_bps`, and at
+/// most `available_y`.
+fn seizure_y(
+    debt_x: u128,
+    twap_price_scaled: u128,
+    multiplier_bps: u64,
+    available_y: u128,
+) -> u128 {
+    use crate::unification::mul_div_floor;
+    let multiplier = u128::from(multiplier_bps);
+    let bps = u128::from(BPS_DEN);
+    // Where the price times the multiplier passes the type, the debt is priced
+    // first. Only a result past the type is worth all there is.
+    let seized = twap_price_scaled.checked_mul(multiplier).map_or_else(
+        || {
+            mul_div_floor(debt_x, twap_price_scaled, PRICE_SCALE)
+                .and_then(|value| mul_div_floor(value, multiplier, bps))
+        },
+        |price| mul_div_floor(debt_x, price, PRICE_SCALE * bps),
+    );
+    seized.map_or(available_y, |seized| seized.min(available_y))
+}
+
 /// Compute the amount of collateral to seize for a liquidation.
 /// Returns (seized, `debt_repaid`, remainder).
 fn compute_seized_collateral(
@@ -353,17 +386,8 @@ fn compute_seized_collateral(
     collateral_y: u128,
     twap_price_scaled: u128,
 ) -> (u128, u128, u128) {
-    let scale: u128 = 1_000_000_000_000_000_000; // 1e18
     let penalty_multiplier = BPS_DEN + LIQUIDATION_PENALTY_BPS; // 10500
-
-    // debt_in_y = debt_x * price * (1 + penalty) / scale / BPS_DEN
-    // = debt_x * twap_price_scaled * penalty_multiplier / (scale * BPS_DEN)
-    let debt_in_y = debt_x
-        .saturating_mul(twap_price_scaled)
-        .saturating_mul(u128::from(penalty_multiplier))
-        / (scale * u128::from(BPS_DEN));
-
-    let seized = debt_in_y.min(collateral_y);
+    let seized = seizure_y(debt_x, twap_price_scaled, penalty_multiplier, collateral_y);
     let remainder = collateral_y.saturating_sub(seized);
     (seized, debt_x, remainder)
 }
@@ -397,7 +421,7 @@ fn validate_liquidation_params(
 /// # Errors
 ///
 /// Returns [`LiquidationError`] if the observation sequence is malformed,
-/// a position has no debt, or the batch exceeds [`MAX_BATCH_SIZE`].
+/// a position has no debt, or the batch exceeds `MAX_BATCH_SIZE`.
 pub fn execute_liquidation(
     observations: &[AmmReserveSnapshot],
     positions: &[LiquidationPosition],
@@ -412,7 +436,6 @@ pub fn execute_liquidation(
     let twap_epoch = observations.last().map_or(0, |o| o.epoch);
 
     let mut outcomes = Vec::new();
-    let scale: u128 = 1_000_000_000_000_000_000; // 1e18
 
     for pos in positions {
         if pos.debt_x == 0 {
@@ -421,15 +444,7 @@ pub fn execute_liquidation(
             });
         }
 
-        // Health factor = (collateral_y * scale / twap_price) / debt_x * 10000
-        // = collateral_y * scale * 10000 / (twap_price * debt_x)
-        let collateral_value_x = pos.collateral_y.saturating_mul(scale) / twap_price.max(1);
-
-        // health_bps = collateral_value_x * 10000 / debt_x
-        let health_bps = collateral_value_x
-            .saturating_mul(u128::from(BPS_DEN))
-            .checked_div(pos.debt_x)
-            .unwrap_or(u128::from(u64::MAX));
+        let health_bps = health_factor_bps(pos.collateral_y, twap_price, pos.debt_x);
 
         if health_bps > u128::from(pos.maintenance_threshold_bps) {
             // Position is healthy, skip.
@@ -454,13 +469,13 @@ pub fn execute_liquidation(
 
 /// Domain separation tag for AMM reserve Merkle leaves inside a certified domain
 /// state root.
-pub const LIQ_RESERVE_LEAF_TAG: &[u8] = b"BDLM_LIQ_RESERVE_LEAF_V1";
+pub(crate) const LIQ_RESERVE_LEAF_TAG: &[u8] = b"BDLM_LIQ_RESERVE_LEAF_V1";
 
 /// Maximum debt fraction repayable in one liquidation call (50% = 5,000 bps).
-pub const LIQ_CLOSE_FACTOR_MAX_BPS: u64 = 5_000;
+pub(crate) const LIQ_CLOSE_FACTOR_MAX_BPS: u64 = 5_000;
 
 /// Maximum liquidation incentive bonus over debt repaid (15% = 1,500 bps).
-pub const LIQ_BONUS_MAX_BPS: u64 = 1_500;
+pub(crate) const LIQ_BONUS_MAX_BPS: u64 = 1_500;
 
 /// Maximum collateral legs seized across external domains in one liquidation.
 const MAX_COLLATERAL_LEGS: usize = 16;
@@ -477,11 +492,8 @@ pub struct ProvenReserveObservation {
 
 /// Compute the deterministic Merkle leaf committing an AMM reserve observation
 /// inside `domain_id`'s state tree.
-///
-/// Convenience: shared by state-root provers and verifiers building oracle-free
-/// TWAP reserve proofs.
 #[must_use]
-pub fn reserve_observation_leaf(
+pub(crate) fn reserve_observation_leaf(
     domain_id: u32,
     epoch: u64,
     reserve_x: u128,
@@ -609,15 +621,12 @@ pub struct ProvenLiquidationResult {
 /// Derive a [`ProofCarryingHealth`] verdict for `position` after verifying every
 /// [`ProvenReserveObservation`] against `certified_roots` keyed by `(domain_id, epoch)`.
 ///
-/// Convenience: produces an oracle-free, state-root-proven health statement
-/// usable by cross-domain liquidation gates and light verifiers.
-///
 /// # Errors
 ///
 /// Returns [`LiquidationError`] if `position.debt_x == 0`, any observation fails
 /// Merkle proof verification against `certified_roots`, or the TWAP sequence is
 /// malformed.
-pub fn prove_position_health(
+pub(crate) fn prove_position_health(
     position: &LiquidationPosition,
     debt_domain_id: u32,
     certified_roots: &std::collections::BTreeMap<(u32, u64), Hash32>,
@@ -627,6 +636,26 @@ pub fn prove_position_health(
         return Err(LiquidationError::NoDebt {
             position_id: position.position_id,
         });
+    }
+
+    // The liquidator picks the observations. Reserves of two markets are not
+    // one price, and an epoch left out hands its weight to the one before it:
+    // three picked epochs could price a year by its worst block.
+    for pair in observations.windows(2) {
+        if let [before, after] = pair {
+            if before.domain_id != after.domain_id {
+                return Err(LiquidationError::MissingProofAnchor(format!(
+                    "the observations mix the reserves of domains {} and {}",
+                    before.domain_id, after.domain_id
+                )));
+            }
+            if before.snapshot.epoch.checked_add(1) != Some(after.snapshot.epoch) {
+                return Err(LiquidationError::MissingProofAnchor(format!(
+                    "the observations go from epoch {} to {}; every epoch between is needed",
+                    before.snapshot.epoch, after.snapshot.epoch
+                )));
+            }
+        }
     }
 
     let mut snapshots = Vec::with_capacity(observations.len());
@@ -647,12 +676,8 @@ pub fn prove_position_health(
     let twap_price_scaled = compute_twap_price(&snapshots)?;
     let twap_epoch = snapshots.last().map_or(0, |s| s.epoch);
 
-    let scale: u128 = 1_000_000_000_000_000_000;
-    let collateral_value_x = position.collateral_y.saturating_mul(scale) / twap_price_scaled.max(1);
-    let health_bps_u128 = collateral_value_x
-        .saturating_mul(u128::from(BPS_DEN))
-        .checked_div(position.debt_x)
-        .unwrap_or(u128::from(u64::MAX));
+    let health_bps_u128 =
+        health_factor_bps(position.collateral_y, twap_price_scaled, position.debt_x);
     let health_bps = u64::try_from(health_bps_u128).unwrap_or(u64::MAX);
     let liquidatable = health_bps <= position.maintenance_threshold_bps;
 
@@ -769,10 +794,12 @@ pub fn execute_proven_cross_domain_liquidation(
         });
     }
 
-    let max_repay = (position
-        .debt_x
-        .saturating_mul(u128::from(LIQ_CLOSE_FACTOR_MAX_BPS))
-        / u128::from(BPS_DEN))
+    let max_repay = crate::unification::mul_div_floor(
+        position.debt_x,
+        u128::from(LIQ_CLOSE_FACTOR_MAX_BPS),
+        u128::from(BPS_DEN),
+    )
+    .unwrap_or(position.debt_x)
     .max(1)
     .min(position.debt_x);
     if params.repay_debt_x == 0 || params.repay_debt_x > max_repay {
@@ -782,14 +809,12 @@ pub fn execute_proven_cross_domain_liquidation(
         });
     }
 
-    let scale: u128 = 1_000_000_000_000_000_000;
-    let bonus_mult = u128::from(BPS_DEN.saturating_add(params.bonus_bps));
-    let mut target_seize_y = params
-        .repay_debt_x
-        .saturating_mul(health.twap_price_scaled)
-        .saturating_mul(bonus_mult)
-        / (scale * u128::from(BPS_DEN));
-    target_seize_y = target_seize_y.min(position.collateral_y);
+    let target_seize_y = seizure_y(
+        params.repay_debt_x,
+        health.twap_price_scaled,
+        BPS_DEN.saturating_add(params.bonus_bps),
+        position.collateral_y,
+    );
 
     // Deterministic canonical ordering by `(domain_id, asset_id)` so seizure is
     // caller-order-independent across multi-domain collateral legs.
@@ -836,6 +861,61 @@ mod tests {
                 proof: vec![[0x01; 32]],
             })
             .collect()
+    }
+
+    /// Prices whose products pass 128 bits. The sum used to stop at the type,
+    /// so the average came out too low, and the deviation of a quote shrank
+    /// until it warned of nothing.
+    #[test]
+    fn a_large_price_is_averaged_and_compared_whole() {
+        const HIGH: u128 = 200_000_000_000_000_000_000;
+        let epochs = MIN_TWAP_EPOCHS + 1;
+        let high: Vec<_> = (1..=epochs).map(|epoch| (epoch, 1, HIGH)).collect();
+        assert!(matches!(
+            compute_twap_price(&make_observations(&high)),
+            Err(LiquidationError::PriceOverflow)
+        ));
+
+        let price = 10_000_000_000_000_000_u128;
+        let fair: Vec<_> = (1..=epochs).map(|epoch| (epoch, 1, price)).collect();
+        let twap = price * PRICE_SCALE;
+        let advice =
+            |quote| evaluate_quote_against_proven_twap(&make_observations(&fair), quote, 500);
+        let honest = advice(twap).unwrap();
+        assert_eq!((honest.deviation_bps, honest.exceeds_threshold), (0, false));
+        let tenfold = advice(twap * 10).unwrap();
+        assert_eq!(
+            (tenfold.deviation_bps, tenfold.exceeds_threshold),
+            (90_000, true)
+        );
+
+        let mut shuffled = make_observations(&fair);
+        shuffled.swap(0, 1);
+        assert!(matches!(
+            evaluate_quote_against_proven_twap(&shuffled, twap, 500),
+            Err(LiquidationError::NonMonotonicEpochs { .. })
+        ));
+    }
+
+    /// Amounts in 18-decimal units: the products pass 128 bits. They used to
+    /// stop there, and a position worth three times its debt was liquidated.
+    #[test]
+    fn a_large_position_is_priced_whole() {
+        const UNIT: u128 = 1_000_000_000_000_000_000;
+        let price = 2 * UNIT;
+        let debt = 1_000_000 * UNIT;
+        assert_eq!(health_factor_bps(6 * debt, price, debt), 30_000);
+        assert_eq!(health_factor_bps(u128::MAX, 1, 1), u128::MAX);
+        assert_eq!(seizure_y(debt, price, 10_500, 6 * debt), debt * 21 / 10);
+        assert_eq!(seizure_y(debt, price, 10_500, debt), debt);
+        // A price that passes the type once multiplied: one unit of debt still
+        // costs its price and the bonus, not the whole collateral.
+        let dear = 100_000_000_000_000_000 * UNIT;
+        assert_eq!(
+            seizure_y(1, dear, 10_500, u128::MAX),
+            105_000_000_000_000_000
+        );
+        assert_eq!(seizure_y(u128::MAX, price, 10_500, 7), 7);
     }
 
     #[test]
@@ -1002,11 +1082,10 @@ mod tests {
 /// A liquidation as it arrives on chain: everything the engine needs, in one
 /// object, so the door does not have to invent a wire format.
 ///
-/// The fields are the engine's five inputs verbatim. Nothing is derived here:
-/// a request that lies about a root, a reserve or a leg is caught by
-/// `execute_proven_cross_domain_liquidation`, and the door's only extra work is
-/// to drop claimed roots this chain never accepted (see
-/// `domains::execute_liquidation_request`).
+/// The fields are the engine's five inputs verbatim and nothing is derived
+/// here. No transaction carries one yet. A door that takes it must replace the
+/// claimed roots with the ones this chain accepted, and must read the position
+/// and its legs from state: the engine checks them against each other only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiquidationRequest {
     /// The position being liquidated.
@@ -1014,9 +1093,7 @@ pub struct LiquidationRequest {
     /// Roots the sender claims are final, keyed by `(domain, epoch)`.
     ///
     /// The sender supplies these because only it knows which epochs its
-    /// observations cite; the chain then intersects them with what it has
-    /// accepted, which is why an invented root here is harmless rather than
-    /// exploitable.
+    /// observations cite; a door keeps only those the chain has accepted.
     #[serde(with = "crate::core::map_keys")]
     pub certified_roots: std::collections::BTreeMap<(u32, u64), Hash32>,
     /// Reserve observations, each carrying its own inclusion proof.

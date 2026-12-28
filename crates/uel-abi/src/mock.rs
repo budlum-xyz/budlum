@@ -340,14 +340,18 @@ impl HostApi for MemoryHost {
 
     fn universal_call(&mut self, call: UniversalCall) -> Result<UniversalResult, HostError> {
         self.universal_calls.push(call.clone());
-        match self.handler.as_mut() {
-            Some(handler) => handler(call),
-            None => Ok(UniversalResult {
+        let Some(handler) = self.handler.as_mut() else {
+            return Ok(UniversalResult {
                 success: true,
                 output: call.input,
                 gas_used: 0,
-            }),
-        }
+            });
+        };
+        let result = handler(call)?;
+        // The coordinator charges the callee while it runs.
+        self.charge(result.gas_used)
+            .map_err(|_| HostError::OutOfGas)?;
+        Ok(result)
     }
 
     fn emit_log(&mut self, log: EeLog) -> Result<(), HostError> {

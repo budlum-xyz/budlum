@@ -68,7 +68,7 @@ fn chaos_corrupt_view_recovers_within_n_blocks_via_canonical_reversion() {
 
     // Chaos: derived state is corrupted in place (bitrot, racing GC, a bad
     // patch - the health layer cannot and does not care which).
-    let mut damaged = ledger.clone();
+    let mut damaged = ledger;
     damaged.commitment = [0xEE; 32];
 
     match assess(&damaged, &policy, &canonical, &stage_height, 10_000, 100) {
@@ -80,7 +80,7 @@ fn chaos_corrupt_view_recovers_within_n_blocks_via_canonical_reversion() {
             // the reversion rules.
             let event = damaged
                 .revert(
-                    &crate::domain::pq_canonical::sealed(target.clone()),
+                    &crate::domain::pq_canonical::sealed(target),
                     stress,
                     &policy.reversion,
                     &canonical,
@@ -156,7 +156,7 @@ fn chaos_forged_audit_trail_recovers_by_full_reversion_within_n_blocks() {
             // door that trusts nothing inside the ledger.
             forged
                 .revert_after_forgery(
-                    &crate::domain::pq_canonical::sealed(target.clone()),
+                    &crate::domain::pq_canonical::sealed(target),
                     stress,
                     &policy.reversion,
                     &canonical,
@@ -233,7 +233,7 @@ fn chaos_compromised_anchor_reversion_follows_the_canonical_source_by_design() {
     };
     ledger
         .revert(
-            &crate::domain::pq_canonical::sealed(target.clone()),
+            &crate::domain::pq_canonical::sealed(target),
             stress,
             &policy.reversion,
             &adversarial_canonical,

@@ -80,6 +80,7 @@ fn the_mandatory_alert_rules_exist_and_have_metrics() {
     for mandatory in [
         "budlum_finality_stalled",
         "budlum_finality_lag_checkpoints",
+        "budlum_finalized_hash_prefix",
         "budlum_bud_segments_at_risk",
         "budlum_bud_repair_backlog",
         "budlum_relay_reservations",

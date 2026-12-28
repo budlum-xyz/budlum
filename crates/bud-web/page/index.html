@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>B.U.D. makinesi</title>
+<meta name="claude:search" content="Bir dosyayı küçülten, tek karede 24 QR kod taşıyan renkli bir filme ve metne çeviren, sonra bit bit geri açan araç. Kişi fotoğraf, video, resim, yazı ya da zincirdeki bir NFT seçer; tuttuğu dosyanın yeni sürümünün yalnız farkını yazdırır; NFT'nin altına kaç bayt yazılacağını, önceki makineyle farkını, renkli QR karelerini ve her karedeki tek tek QR kodları görür, metni kopyalar, dosyayı filmden ya da metinden geri kurar. Siyah zemin, adaçayı yeşili ve leylak; Budlum'un Broad Universal Database sistemi, kayıpsız sıkıştırıcı, renkli QR kod.">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Unbounded:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#000;--ink:#eef1ea;--soft:#b9c0b2;--sage:#a9c096;--leaf:#141a11;--line:#333c2e;--lilac:#c9b4dc}
+*{box-sizing:border-box;min-width:0}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Figtree,system-ui,sans-serif;overflow-x:clip;-webkit-tap-highlight-color:transparent}
+::selection{background:var(--sage);color:#000}
+.band{padding:28px max(5vw,16px)}
+.in{max-width:1120px;margin:auto}
+h1,h2,.dev{font-family:Unbounded,Figtree,sans-serif;font-weight:500;line-height:1.12;margin:0;text-wrap:balance}
+h1{font-size:clamp(28px,6.4vw,46px);color:var(--sage)}
+h2{font-size:clamp(20px,4vw,26px)}
+p{margin:10px 0 0;max-width:62ch;color:var(--soft)}
+button,.sec{font:600 16px/1.2 Figtree,system-ui,sans-serif;min-height:48px;padding:12px 18px;border-radius:10px;border:1.5px solid var(--sage);background:none;color:var(--sage);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;text-align:center;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+button.ana,.sec.ana{background:var(--sage);color:#000}
+@media (hover:hover){button:hover:not(:disabled),.sec:hover{background:var(--leaf)}button.ana:hover:not(:disabled),.sec.ana:hover{background:#bccfab}}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible,.sec:focus-within{outline:3px solid var(--lilac);outline-offset:2px}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+.row{display:flex;flex-wrap:wrap;gap:10px}
+[hidden]{display:none!important}
+b,.n{font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+.bas{padding-bottom:18px}
+.bas .row{margin-top:18px}
+.ornek{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;margin-top:10px;color:var(--soft)}
+.ornek button{border:0;padding:10px 0;min-height:44px;color:var(--ink);text-decoration:underline;text-underline-offset:4px;text-decoration-color:var(--sage);font-weight:500}
+.ornek button:hover:not(:disabled){background:none}
+#hal{min-height:1.5em;margin-top:6px;color:var(--ink)}
+#cubuk{height:4px;background:var(--line);border-radius:2px;overflow:hidden;margin-top:8px;transition:opacity .2s}
+#cubuk.bitti{opacity:0}
+#cubuk i{display:block;height:100%;width:100%;background:var(--lilac);transform:scaleX(0);transform-origin:left}
+</style>
+<header class="band bas"><div class="in">
+<h1>B.U.D. makinesi</h1>
+<p>Dosyanı seç. NFT'nin altına kaç bayt yazılacağını gör, renkli QR filmini izle, sonra dosyanı o filmden bit bit geri aç. Dosyan bu cihazdan çıkmaz.</p>
+<div class="row"><label class="sec ana">Dosya seç<input type="file" id="dosya"></label></div>
+<div class="ornek" id="ornekler">Örnek:<button data-o="foto.jpg">Fotoğraf</button><button data-o="film.mp4">Video</button><button data-o="resim.png">Resim</button><button data-o="yazi">Yazı</button><button data-o="nft">Zincirdeki NFT</button><button data-o="surum">Yeni sürüm</button></div>
+<p id="hal" role="status" aria-live="polite">Makine yükleniyor…</p>
+<div id="cubuk" aria-hidden="true"><i></i></div>
+</div></header>
+
+<style>
+.sahne{padding-top:6px}
+.iki{display:grid;gap:26px}
+@media (min-width:900px){.iki{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:44px;align-items:start}}
+figure{margin:0}
+#film{width:100%;aspect-ratio:1;display:block;background:#fff;image-rendering:pixelated;border-radius:4px}
+figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:10px;color:var(--soft);font-size:15px;line-height:1.35}
+figcaption b{color:var(--ink);font-weight:600;display:block}
+#oynat{min-height:44px;padding:10px 16px;flex:none}
+.dev{font-size:clamp(30px,8.4vw,48px);color:var(--sage)}
+.dev small{font-size:.5em;color:var(--ink)}
+.cubuklar{display:grid;gap:12px;margin:20px 0 0;padding:0;list-style:none}
+.cubuklar li{display:grid;grid-template-columns:1fr auto;gap:2px 12px;align-items:baseline}
+.cubuklar i{grid-column:1/-1;height:12px;background:var(--line);border-radius:3px;width:100%;transform-origin:left;transition:transform .35s cubic-bezier(.2,.8,.2,1)}
+.cubuklar .yeni i{background:var(--sage)}.cubuklar .yeni b{color:var(--sage)}
+.cubuklar button{min-height:44px;padding:8px 14px;font-size:15px}
+#ne{margin-top:18px}
+.tutma{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}
+#sure{margin-top:6px}
+</style>
+<main>
+<section class="band sahne"><div class="in iki">
+<figure>
+<canvas id="film" width="185" height="185" role="img" aria-label="Renkli QR filmi"></canvas>
+<figcaption><span><b id="kare">Kare</b><span id="kareNe"></span></span><button id="oynat" disabled>Oynat</button></figcaption>
+</figure>
+<div>
+<div class="dev n"><span id="yeni">0</span> <small>bayt</small></div>
+<p id="fark"></p>
+<ul class="cubuklar">
+<li><span id="adi">Dosyan</span><b id="bDosya"></b><i id="cDosya"></i></li>
+<li><span>Önceki makine</span><span><b id="bEski" hidden></b><button id="eski" disabled>Aynı dosyada ölç</button></span><i id="cEski"></i></li>
+<li class="yeni"><span>Bu makine</span><b id="bYeni"></b><i id="cYeni"></i></li>
+</ul>
+<p id="ne"></p>
+<p id="sure" class="n"></p>
+<div class="tutma"><div class="row"><button id="tut" disabled>Bunu B.U.D.'de tut</button><button id="bosalt" hidden>Boşalt</button></div>
+<p id="tutNe" role="status"></p></div>
+</div>
+</div></section>
+
+<style>
+.renk{background:var(--leaf)}
+.kacli{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-top:18px;border:0;padding:0}
+.kacli button{flex-direction:column;gap:4px;padding:10px 4px;border-color:var(--line);color:var(--ink);background:#000;font-family:Unbounded,Figtree,sans-serif;font-weight:500;font-size:20px;min-height:72px}
+.kacli button span{font:500 14px/1.25 Figtree,system-ui,sans-serif;color:var(--soft)}
+.kacli button[aria-pressed=true]{background:var(--sage);border-color:var(--sage);color:#000}
+.kacli button[aria-pressed=true] span{color:#000}
+.bitler{display:grid;gap:6px;margin-top:18px}
+.bitler div{display:grid;grid-template-columns:4.4em repeat(8,minmax(0,1fr));gap:4px;align-items:center;font-size:15px;color:var(--soft)}
+.bitler button{min-height:44px;padding:0;border-width:2px;border-color:transparent;border-radius:6px;color:#fff;font-size:15px;font-weight:600;background:#000}
+.bitler button[aria-pressed=true]{border-color:#fff}
+#hepsi{margin-top:14px}
+</style>
+<section class="band renk"><div class="in iki">
+<div>
+<h2>Bir karede kaç QR dursun?</h2>
+<p>Bayt değişmez, kare sayısı düşer: film daha çabuk biter. 24, ekranın gösterebildiği en çoğudur.</p>
+<div class="kacli" id="kacli" role="group" aria-label="Bir karede kaç QR"></div>
+<p id="hiz" class="n"></p>
+</div>
+<div>
+<h2>Hangi QR hangi renkte?</h2>
+<p id="bitNe"></p>
+<div class="bitler" id="bitler"></div>
+<button id="hepsi" hidden>Hepsini birden göster</button>
+</div>
+</div></section>
+
+<style>
+#metin{margin:16px 0 0;padding:14px;background:var(--leaf);border-radius:8px;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;height:10.5em;overflow:hidden;overflow-wrap:anywhere;white-space:pre-wrap;color:#dfe5d8}
+.alt .row{margin-top:14px}
+#geriNe{min-height:1.5em}
+#icerik{margin:14px 0 0;background:#0b0e0a;border-radius:8px;overflow:hidden}
+#icerik img,#icerik video{display:block;width:100%;max-height:min(64vh,560px);object-fit:contain}
+#icerik pre{margin:0;max-height:300px;overflow:auto;padding:14px;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.tamam{color:var(--sage)}.olmadi{color:#ffb4a4}
+</style>
+<section class="band alt"><div class="in iki">
+<div>
+<h2>NFT'nin altındaki metin</h2>
+<p id="metinNe" class="n"></p>
+<pre id="metin" tabindex="0" aria-label="Metnin başı"></pre>
+<div class="row"><button id="kopya" disabled>Metni kopyala</button><button id="indir" hidden>Metni indir</button></div>
+</div>
+<div>
+<h2>Geri aç</h2>
+<p>Makine dosyayı unutur, yalnız renkli karelere bakar ve dosyanı yeniden kurar.</p>
+<div class="row"><button class="ana" id="geri" disabled>Filmden geri aç</button><label class="sec">Metinden geri aç<input type="file" id="metinDosya" accept=".txt,text/plain"></label></div>
+<p id="geriNe" role="status" aria-live="polite" class="n"></p>
+<div id="icerik" hidden></div>
+<div class="row"><button id="kaydet" hidden>Dosyayı indir</button></div>
+</div>
+</div></section>
+</main>
+
+<style>.son{border-top:1px solid var(--line);font-size:15px}.son p{margin:0 0 8px}</style>
+<footer class="band son"><div class="in">
+<p>Örnekler: roket fotoğrafı SpaceX (CC0), kedi resmi Stéfan van der Walt (CC0), deniz videosu önceki denemelerimizden.</p>
+</div></footer>
+<script src="sayfa.js"></script>
+</body>
+</html>

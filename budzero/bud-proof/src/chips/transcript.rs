@@ -58,7 +58,6 @@ const TRANSCRIPT_SAMPLE_MODE_TAG: u64 = 0x5231_5452; // "R1TR"
 
 /// One deterministic operation in a STARK verifier's Fiat-Shamir transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub enum TranscriptOp {
     /// Absorb one Goldilocks element (`as_canonical_u64().to_le_bytes()`).
     ObserveField(Goldilocks),
@@ -76,7 +75,6 @@ pub enum TranscriptOp {
 
 /// Output produced by each squeezing or grinding operation in [`TranscriptOp`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub enum TranscriptOutput {
     /// Output of [`TranscriptOp::SampleBase`].
     Base(Goldilocks),
@@ -90,7 +88,6 @@ pub enum TranscriptOutput {
 
 /// Errors returned by transcript simulation, proving, or verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub enum TranscriptChipError {
     /// No squeezing or grinding flush occurred in the transcript.
     EmptySchedule,
@@ -106,7 +103,6 @@ pub enum TranscriptChipError {
 
 /// Complete STARK-verified proof of a Fiat-Shamir transcript execution.
 #[derive(Clone)]
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub struct TranscriptProof {
     /// Outputs of every `Sample*` and `CheckGrinding` step in `ops` order.
     pub outputs: Vec<TranscriptOutput>,
@@ -607,7 +603,6 @@ fn execute_schedule(
 /// # Errors
 ///
 /// Refuses invalid bit widths or failed grinding witnesses.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn run_transcript_schedule(
     ops: &[TranscriptOp],
 ) -> Result<Vec<TranscriptOutput>, TranscriptChipError> {
@@ -621,7 +616,6 @@ pub fn run_transcript_schedule(
 ///
 /// Refuses empty flush schedules, invalid bit widths, failed grinding witnesses,
 /// or chip proving errors.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn prove_transcript(ops: &[TranscriptOp]) -> Result<TranscriptProof, TranscriptChipError> {
     let trace_sched = execute_schedule(ops, None)?;
     if trace_sched.keccak_inputs.is_empty() || trace_sched.sample_rows.is_empty() {
@@ -651,7 +645,6 @@ pub fn prove_transcript(ops: &[TranscriptOp]) -> Result<TranscriptProof, Transcr
 ///
 /// Refuses any 1-byte mutation in `ops`, tampered `keccak_outputs`, tampered
 /// `outputs`, failed grinding witnesses, or invalid STARK proofs.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn verify_transcript(
     ops: &[TranscriptOp],
     proof: &TranscriptProof,
@@ -958,5 +951,28 @@ mod tests {
         if let Ok(Ok(forged_b)) = attempt_b {
             assert!(verify_chip_with_preprocessed(&bad_grind_air, &forged_b, 1, &pv_b).is_err());
         }
+    }
+
+    /// The inverse of a low half is read only where a word must be refused,
+    /// that of the high half's distance only where the distance is not zero.
+    #[test]
+    fn no_cell_of_a_sampled_word_is_the_provers_to_choose() {
+        let row = |word, require_noncanonical: bool, grind_bits| SampleCheckRow {
+            word,
+            require_canonical: !require_noncanonical,
+            require_noncanonical,
+            grind_bits,
+        };
+        let air = TranscriptSampleAir::new(vec![
+            row(0x0123_4567_89AB_CDEF, false, 0),
+            row(0xFFFF_FFFF_0000_0000, false, 0),
+            row(0xFFFF_FFFF_0000_0001, true, 0),
+            row(0x0123_4567_89AB_0000, false, 16),
+        ])
+        .expect("air");
+        let trace = air.build_main_trace();
+        let free = crate::free_cells::free_cells_of(&air, &trace, &air.public_values(), 0..4, None);
+        let (high, low) = (COL_HI_DIFF_INV, COL_LO_NONZERO_INV);
+        assert_eq!(free, [(0, low), (1, high), (1, low), (2, high), (3, low)]);
     }
 }

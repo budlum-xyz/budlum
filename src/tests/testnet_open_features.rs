@@ -98,6 +98,7 @@ fn bud_core_is_open_on_testnet() {
         BudTx::RenewObject {
             object: [1; 32],
             extra_epochs: 10,
+            max_fee: None,
         },
         BudTx::ReleaseShares {
             object: [1; 32],
@@ -198,13 +199,15 @@ fn reference_map_is_open_on_testnet() {
     // A map names its bases in its own field only: the sketch a public
     // upload computes for its content does not belong on it.
     map.reference = Default::default();
-    map.reference.map = BudRegistry::map_ref(&bases);
+    map.reference.map = crate::bud::reference::MapRef::of(&bases);
     let tx = BudTx::RegisterMap {
         record: map.clone(),
         bases: bases.clone(),
         parts: Vec::new(),
         lifetime_epochs: 50,
         gateway: None,
+        max_fee: None,
+        ticket: None,
     };
     admitted(vec![tx]);
     let epoch = registry.epoch();
@@ -265,6 +268,56 @@ fn key_release_board_is_open_on_testnet() {
     ]);
 }
 
+/// A seat on the board ends with the stake behind it: a member gone from both
+/// lanes would hold shares with nothing at risk, or never release them.
+#[test]
+fn a_board_seat_ends_with_the_stake_behind_it() {
+    use crate::consensus::ldf::sig::Lane;
+    let members: [Address; 4] = [0x21, 0x22, 0x23, 0x24].map(|n| Address([n; 32]));
+    let mut state = AccountState::new();
+    for member in &members {
+        state.add_balance(member, 1_000);
+        state.add_validator(*member, 50_000);
+        let seat = BudTx::RegisterBoardKey {
+            kem_public: vec![5; crate::crypto::hpke::HPKE_PUBLIC_KEY_LEN],
+            lane: None,
+        };
+        let tx = Transaction::new_with_chain_id(
+            *member,
+            Address::zero(),
+            0,
+            1,
+            0,
+            Vec::new(),
+            testnet(),
+            TransactionType::Bud(Box::new(seat)),
+        );
+        crate::execution::executor::Executor::apply_transaction(&mut state, &tx).unwrap();
+    }
+    let [stays, jailed, left, moves] = members;
+    state.validators.get_mut(&jailed).unwrap().jailed = true;
+    state.validators.get_mut(&jailed).unwrap().jail_until = 1_000;
+    state.validators.remove(&left);
+    let lms = budlum_budl::lms::LmsHeight::H5;
+    let member = crate::consensus::ldf::lanes::WorkMember {
+        bond: 9,
+        key: crate::consensus::ldf::sig::LaneSigner::lms(lms, moves.0, [7; 16]).key(),
+        hcle_commitment: [0; 32],
+        last_leaf: None,
+        recent_leaves: Vec::new(),
+        work_credit: 0,
+        joined_epoch: 0,
+        standby: None,
+    };
+    state.settlement.work_lane.members.insert(moves.0, member);
+    state.step_bud_epoch(1);
+    let lane = |member: &Address| state.bud.board_key(&member.0).map(|key| key.lane);
+    assert_eq!(lane(&stays), Some(Lane::A));
+    assert_eq!(lane(&jailed), None);
+    assert_eq!(lane(&left), None);
+    assert_eq!(lane(&moves), Some(Lane::B));
+}
+
 #[test]
 fn polen_is_open_on_testnet() {
     admitted(vec![
@@ -300,6 +353,17 @@ fn wallet_catalog_is_open_on_testnet() {
     admitted(vec![BudTx::SetCatalog {
         tag: [1; 32],
         object: [2; 32],
+    }]);
+}
+
+#[test]
+fn pointers_is_open_on_testnet() {
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(params.pointer_1_at(0) && !crate::bud::params::BudParams::TESTNET.pointer_1_at(9));
+    admitted(vec![BudTx::SetPointer {
+        tag: [1; 32],
+        object: [2; 32],
+        prev: Some([3; 32]),
     }]);
 }
 
@@ -403,7 +467,164 @@ fn gateway_upload_is_open_on_testnet() {
         record,
         lifetime_epochs: 100,
         gateway: Some([7; 32]),
+        max_fee: None,
+        ticket: None,
     }]);
+}
+
+#[test]
+fn qr_video_is_open_on_testnet() {
+    use crate::bud::film::FilmHead;
+    use crate::bud::rpc::BUD_RPC_METHODS;
+    assert!(BUD_RPC_METHODS.contains(&"bud_storageFindRoot"));
+    assert!(BUD_RPC_METHODS.contains(&"bud_storageFindBase"));
+    assert!(BUD_RPC_METHODS.contains(&"bud_storageOfferTraces"));
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(params.qrv_rule_1_at(0), "testnet is born with QR videos");
+    // The codec register never picks one: only the machine writes it.
+    let text = b"a page of text, and the same page of text again. ".repeat(200);
+    assert_ne!(bud_codec::select(&text).codec, bud_codec::QRV);
+    let mut record = crate::bud::pipeline::prepare_public_upload(
+        b"a film",
+        &crate::bud::limits::Profile::P0,
+        &crate::bud::limits::BudLimits::TESTNET,
+        4_900,
+    )
+    .unwrap()
+    .record;
+    record.codec = bud_codec::QRV;
+    admitted(vec![BudTx::RegisterFilm {
+        record,
+        sources: Vec::new(),
+        head: FilmHead {
+            symbol: Vec::new(),
+            symbol_path: Vec::new(),
+            segment_root: [0; 32],
+            segment_path: Vec::new(),
+        },
+        lifetime_epochs: 100,
+        max_fee: None,
+    }]);
+}
+
+#[test]
+fn collections_is_open_on_testnet() {
+    // A collection is members of volumes that name what they lean on inside
+    // the volume, so the doors are those of volumes and videos.
+    use crate::bud::collection::Kept;
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(params.custody_rule_2_at(0) && params.qrv_rule_1_at(0));
+    let kept = Kept {
+        content: "aa".repeat(32),
+        stored: "bb".repeat(32),
+        sources: vec!["cc".repeat(32)],
+    };
+    let told = serde_json::to_string(&kept).unwrap();
+    assert_eq!(serde_json::from_str::<Kept>(&told).unwrap(), kept);
+}
+
+#[test]
+fn self_shrinking_network_is_open_on_testnet() {
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert_eq!(params.reencode.split_ppm.iter().sum::<u32>(), 1_000_000);
+    assert!(params.qrv_rule_1_at(0));
+    let (old, new) = ([1; 32], [2; 32]);
+    admitted(vec![
+        BudTx::ReencodeObject {
+            old,
+            new,
+            max_bond: 1,
+        },
+        BudTx::VoteReencode {
+            old,
+            new,
+            accept: true,
+        },
+        BudTx::ChallengeReencode {
+            old,
+            max_deposit: 1,
+        },
+    ]);
+}
+
+/// A sealed object leaves for a smaller one of its owner, and comes back
+/// within the probation.
+#[test]
+fn sealed_difference_is_open_on_testnet() {
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(params.reencode.probation_epochs > 0);
+    let (old, new) = ([1; 32], [2; 32]);
+    admitted(vec![
+        BudTx::ReencodeSealed { old, new },
+        BudTx::RollbackReencode { old },
+    ]);
+}
+
+#[test]
+fn small_object_volumes_is_open_on_testnet() {
+    use crate::bud::limits::BudLimits;
+    use crate::bud::placement::Durability;
+    use crate::bud::registry::{TicketClaim, TicketTerms};
+    use crate::bud::rpc::BUD_RPC_METHODS;
+    use crate::bud::volume::{OpenVolume, VolumeBuilder, ZstdBlocks};
+    for method in [
+        "bud_storageGetTicket",
+        "bud_storagePutMember",
+        "bud_storageGetMember",
+        "bud_storageFindMember",
+    ] {
+        assert!(BUD_RPC_METHODS.contains(&method), "{method} is served");
+    }
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(
+        params.custody_rule_2_at(0),
+        "volumes open with custody rule 2, and the testnet is born with it"
+    );
+    let me = [5u8; 32];
+    let mut builder = VolumeBuilder::new(me, true, &BudLimits::TESTNET, Box::new(ZstdBlocks));
+    builder.push(me, false, b"a small post").unwrap();
+    let built = builder.finish().unwrap();
+    let plan = crate::bud::pipeline::SpacePlan::of(
+        &crate::bud::limits::Profile::P0,
+        &params,
+        0,
+        Durability::Kale,
+    )
+    .unwrap();
+    let record = crate::bud::pipeline::prepare_volume(&built.content, plan)
+        .unwrap()
+        .record;
+    let volume = record.commitment;
+    let member = OpenVolume::open(&built.content, &ZstdBlocks)
+        .unwrap()
+        .proof(0)
+        .unwrap();
+    admitted(vec![
+        BudTx::OpenUploadTicket {
+            terms: TicketTerms {
+                max_bytes: 1 << 20,
+                lifetime_epochs: 100,
+                class: Durability::Kale,
+                gateway: [7; 32],
+                max_fee: 1_000,
+            },
+            nonce: 0,
+        },
+        BudTx::RegisterVolume {
+            record,
+            members: built.set,
+            lifetime_epochs: 100,
+            gateway: None,
+            max_fee: None,
+        },
+        BudTx::DeleteMember { volume, member },
+        BudTx::CloseUploadTicket {
+            ticket: [1; 32],
+            claim: TicketClaim::Members(1),
+            keys: vec![1],
+            signature: vec![1],
+        },
+    ]);
 }
 
 #[test]
@@ -483,4 +704,34 @@ fn optical_layouts_is_open_on_testnet() {
     let (out, len) = asm.finish(&commitment, &Profile::P0).unwrap();
     assert_eq!(len, bytes.len() as u64);
     assert_eq!(out.into_inner(), bytes);
+}
+
+#[test]
+fn outer_code_is_open_on_testnet() {
+    use crate::bud::limits::Profile;
+    use crate::bud::outer::{Layout, MAX_PARITY};
+    use crate::bud::placement::Durability;
+    let params = crate::bud::params::BudParams::NEW_CHAIN;
+    assert!(params.custody_rule_2_at(0));
+    let plan =
+        crate::bud::pipeline::SpacePlan::of(&Profile::P0, &params, 0, Durability::Kale).unwrap();
+    let up = crate::bud::pipeline::prepare_public_upload(
+        b"outer code",
+        &Profile::P0,
+        &crate::bud::limits::BudLimits::TESTNET,
+        plan,
+    )
+    .unwrap();
+    let doors = (1..=MAX_PARITY)
+        .map(|parity| {
+            assert!(Layout::new(up.record.object_len, &Profile::P0, parity).is_some());
+            BudTx::RegisterOuter {
+                record: up.record.clone(),
+                outer_of: up.record.commitment,
+                parity,
+                max_fee: Some(1),
+            }
+        })
+        .collect();
+    admitted(doors);
 }

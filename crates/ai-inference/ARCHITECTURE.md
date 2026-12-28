@@ -6,7 +6,7 @@ This file summarises the layers.
 
 ```
 [ On chain - budlum/main/src/ai_inference/ ]        (exists; this repo does not touch it)
-   model registry - operator compute bond - Pollen - B.U.D. - SocialFi
+   model registry - operator compute bond - data market - B.U.D. - SocialFi
                         ^ hash and reference matching
 [ This repo - the off-chain skeleton ]
    ai-core   : ModelId (a 32-byte hash, mirroring the AiModelId form),

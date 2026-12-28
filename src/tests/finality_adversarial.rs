@@ -11,7 +11,7 @@
 //!
 //! * **1.1 Equivocation:** a vote the same voter casts for a DIFFERENT hash still
 //!   does not count, BUT a `DoubleSign` slashing evidence is now
-//!   PRODUCED and passed through the existing `submit_registry_slashing_report` path,
+//!   PRODUCED and rides in the next block this node produces,
 //!   leading to a real slash (see `equivocation_generates_slashing_evidence`).
 //! * **1.3 Invalid signature:** `add_prevote`/`add_precommit` now verify the individual BLS
 //!   signature AT INGEST (Option A). An invalid signature
@@ -603,7 +603,7 @@ fn equivocation_generates_slashing_evidence() {
         chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
         epoch,
         checkpoint_height: cp,
-        checkpoint_hash: block.hash.clone(),
+        checkpoint_hash: block.hash,
         voter_id: equivocator,
         sig_bls: vec![],
         auth_sig: Vec::new(),
@@ -680,7 +680,11 @@ fn equivocation_slashing_record_survives_snapshot_roundtrip() {
     let (honest_bls, honest_pk) = make_test_key(55);
 
     let consensus = Arc::new(PoWEngine::new(0));
-    let mut bc = Blockchain::new(consensus, None, 45262, None);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = crate::persistence::db::Storage::new(dir.path().to_str().unwrap()).expect("store");
+    let metrics = Arc::new(crate::core::metrics::Metrics::new().expect("metrics"));
+    let mut bc =
+        Blockchain::new(consensus, Some(store), 45262, None).with_metrics(Arc::clone(&metrics));
     bc.state.add_balance(&honest, 10_000);
     bc.state.add_validator(honest, 10_000);
     bc.state.add_validator(equivocator, 10_000);
@@ -738,10 +742,31 @@ fn equivocation_slashing_record_survives_snapshot_roundtrip() {
         SlashingProof::DoubleSign { .. }
     ));
 
+    // The operator reads of it: the counter, and an alarm row that a restart
+    // finds again.
+    assert_eq!(metrics.slashing_events_total.get(), 1);
+    let logged = bc.quarantine_ledger.clone();
+    let row = logged
+        .quarantined_entities
+        .get(equivocator.as_bytes())
+        .expect("the offender is on the ledger");
+    assert!(matches!(
+        row.reason,
+        crate::registry::QuarantineReason::OperatorSlash(_)
+    ));
+    assert_eq!(logged.alarms.len(), 1);
+    assert_eq!(
+        logged.alarms.values().next().unwrap().code,
+        "OPERATOR_SLASH"
+    );
+    let _ = bc.produce_block(honest).expect("a block without a slash");
+    assert_eq!(metrics.slashing_events_total.get(), 1);
+    assert_eq!(bc.quarantine_ledger, logged);
+
     // Take a snapshot -> restore it.
     let params = StateSnapshotV2Params {
         height: cp,
-        block_hash: block.hash.clone(),
+        block_hash: block.hash,
         genesis_hash: "aa".repeat(32),
         chain_id: 45262,
         finalized_height: 0,
@@ -767,6 +792,14 @@ fn equivocation_slashing_record_survives_snapshot_roundtrip() {
         history_after[0].report.proof,
         SlashingProof::DoubleSign { .. }
     ));
+
+    // A start reads the ledger back from the store. (The balances of this
+    // chain were set by hand, so no replay reaches its state.)
+    let stored = bc
+        .storage
+        .as_ref()
+        .and_then(|store| store.load_quarantine_ledger().expect("readable"));
+    assert_eq!(stored, Some(logged));
 }
 
 // Repeated invalid signatures -> rate-limit based slash
@@ -847,7 +880,7 @@ fn repeated_invalid_signatures_trigger_slash() {
         chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
         epoch,
         checkpoint_height: cp,
-        checkpoint_hash: block.hash.clone(),
+        checkpoint_hash: block.hash,
         voter_id: spammer,
         sig_bls: final_bad_sig,
         auth_sig: Vec::new(),
@@ -1017,7 +1050,7 @@ fn blockchain_rejects_invalid_vote_signature_at_ingest() {
         chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
         epoch,
         checkpoint_height: cp,
-        checkpoint_hash: block.hash.clone(),
+        checkpoint_hash: block.hash,
         voter_id: honest,
         sig_bls: vec![0u8; 48],
         auth_sig: Vec::new(),
@@ -1215,7 +1248,7 @@ fn forged_or_duplicated_invalid_signature_spam_reports_fail_block_validation() {
         one_bad.auth_signing_message(),
         one_bad.auth_sig.clone(),
         one_bad.signing_message(),
-        one_bad.sig_bls.clone(),
+        one_bad.sig_bls,
     );
     let mut dup_block = template.clone();
     dup_block.slashing_reports = Some(vec![
@@ -1362,6 +1395,21 @@ fn oversized_checkpoint_hash_is_refused_and_oversized_pending_report_is_dropped(
         precommit_err.contains("checkpoint_hash"),
         "got: {precommit_err}"
     );
+
+    // A kept early vote must not carry a megabyte in its lane half.
+    let long_lane = node
+        .handle_precommit(Precommit {
+            chain_id: crate::core::transaction::DEFAULT_CHAIN_ID,
+            epoch: 0,
+            checkpoint_height: 10,
+            checkpoint_hash: "b".repeat(64),
+            voter_id: voter,
+            sig_bls: vec![0; 48],
+            auth_sig: vec![0; 48],
+            lane_sig: vec![0; crate::consensus::ldf::wire::MAX_LANE_SIGNATURE_BYTES + 1],
+        })
+        .expect_err("an oversized lane half must be refused");
+    assert!(long_lane.contains("lane A signature"), "got: {long_lane}");
 
     // Seed an oversized report (> 65,536 bytes) directly into the local queue:
     // block production must drop the un-embeddable entry rather than wedging.
@@ -1520,7 +1568,7 @@ fn a_finality_cert_from_another_chain_is_refused() {
     let cert = crate::chain::finality::FinalityCert {
         epoch: 1,
         checkpoint_height: block.index,
-        checkpoint_hash: block.hash.clone(),
+        checkpoint_hash: block.hash,
         chain_id: OTHER_CHAIN_ID,
         agg_sig_bls: vec![0u8; 48],
         bitmap: vec![1],
@@ -1564,7 +1612,7 @@ fn stale_epoch_cert_is_refused_for_later_checkpoint() {
     let stale_cert = crate::chain::finality::FinalityCert {
         epoch: stale_epoch,
         checkpoint_height: block.index,
-        checkpoint_hash: block.hash.clone(),
+        checkpoint_hash: block.hash,
         chain_id: 45262,
         agg_sig_bls: vec![0u8; 48],
         bitmap: vec![1],
@@ -1607,7 +1655,7 @@ impl PqPrecommitHarness {
     }
 
     fn build(with_committee: bool) -> Result<Self, String> {
-        use crate::consensus::ldf::lanes::LaneMember;
+        use crate::consensus::ldf::lanes::{LaneMember, WorkMember};
         use crate::consensus::ldf::sig::LaneSigner;
         let mut node = Blockchain::new(Arc::new(PoWEngine::new(0)), None, 45262, None);
         let mut keys = Vec::new();
@@ -1638,6 +1686,8 @@ impl PqPrecommitHarness {
                     weight: 10_000,
                     key: lane_key,
                     export_key: Vec::new(),
+                    next: None,
+                    standby: None,
                 })
                 .map_err(|error| format!("{error:?}"))?;
             keys.push((address, validator_keys));
@@ -1660,8 +1710,23 @@ impl PqPrecommitHarness {
                         weight: 1,
                         key: signer.key(),
                         export_key: Vec::new(),
+                        next: None,
+                        standby: None,
                     })
                     .map_err(|error| format!("{error:?}"))?;
+                node.state.settlement.work_lane.members.insert(
+                    id,
+                    WorkMember {
+                        bond: 10_000,
+                        key: signer.key(),
+                        hcle_commitment: [0; 32],
+                        last_leaf: None,
+                        recent_leaves: Vec::new(),
+                        work_credit: 0,
+                        joined_epoch: 0,
+                        standby: None,
+                    },
+                );
                 committee.push((id, signer));
             }
         }
@@ -1927,6 +1992,27 @@ fn no_checkpoint_finalizes_without_its_ldf_certificate() -> Result<(), String> {
     Ok(())
 }
 
+/// A reorg judges the certificates that wait for their lane certificate again.
+/// They used to go with the old fork, though the checkpoint may lie below it.
+#[test]
+fn a_certificate_that_waits_for_the_lanes_waits_on_when_it_is_judged_again() -> Result<(), String> {
+    let mut harness = PqPrecommitHarness::with_committee()?;
+    harness.drive_prevotes()?;
+    for index in 0..3 {
+        let vote = harness.precommit(index)?;
+        harness.node.handle_precommit(vote)?;
+    }
+    for _ in 0..2 {
+        assert_eq!(harness.node.pending_finality_certs.len(), 1);
+        assert_eq!(harness.node.finalized_height, 0);
+        harness.node.retry_pending_finality_certs();
+    }
+    harness.attest_lane_b(3)?;
+    assert_eq!(harness.node.finalized_height, harness.height);
+    assert!(harness.node.pending_finality_certs.is_empty());
+    Ok(())
+}
+
 #[test]
 fn a_valid_hybrid_quorum_still_finalizes() -> Result<(), String> {
     let mut harness = PqPrecommitHarness::with_committee()?;
@@ -1976,5 +2062,91 @@ fn an_invalid_nonempty_lane_attestation_cannot_claim_a_slot() -> Result<(), Stri
         .precommits
         .is_empty());
     assert!(harness.node.handle_precommit(authentic)?.is_none());
+    Ok(())
+}
+
+/// A round opened over a subject the node no longer holds starts over on the
+/// subject it holds, and a refusal that only reflects the node's view of the
+/// checkpoint is told apart from misbehaviour. On the rehearsal network a node
+/// that had just reorged refused every honest attestation as another subject,
+/// banned the RPC node relaying them, and every B.U.D. push that node relayed
+/// from then on closed with `ConnectionClosed`.
+#[test]
+fn a_superseded_round_starts_over_and_a_view_difference_is_not_misbehaviour() -> Result<(), String>
+{
+    use crate::consensus::ldf::aggregate::{LdfAttestation, LdfRound};
+    use crate::consensus::ldf::sig::Lane;
+
+    let mut harness = PqPrecommitHarness::with_committee()?;
+    let height = harness.height;
+    let held = harness
+        .node
+        .ldf_subjects
+        .get(&height)
+        .cloned()
+        .ok_or("checkpoint subject")?;
+    let mut superseded = held.clone();
+    superseded.block_hash[0] ^= 1;
+    harness
+        .node
+        .ldf_rounds
+        .insert(height, LdfRound::new(superseded.clone()));
+
+    harness.attest_lane_b(1)?;
+    assert_eq!(
+        harness.node.ldf_rounds.get(&height).map(LdfRound::digest),
+        Some(held.digest())
+    );
+
+    let (member, signer) = harness.committee.get_mut(1).ok_or("seat 1")?;
+    let other_subject = LdfAttestation {
+        lane: Lane::B,
+        checkpoint_height: height,
+        subject_digest: superseded.digest(),
+        member: *member,
+        signature: signer.sign(height, &superseded.message(Lane::B))?,
+    };
+    let refusal = harness
+        .node
+        .handle_ldf_attestation(other_subject.clone())
+        .err()
+        .ok_or("another subject was taken")?;
+    assert!(
+        Blockchain::ldf_refusal_is_a_view_difference(&refusal),
+        "{refusal}"
+    );
+
+    let ahead = LdfAttestation {
+        checkpoint_height: height + 1,
+        ..other_subject
+    };
+    let refusal = harness
+        .node
+        .handle_ldf_attestation(ahead)
+        .err()
+        .ok_or("an attestation without a subject was taken")?;
+    assert!(
+        Blockchain::ldf_refusal_is_a_view_difference(&refusal),
+        "{refusal}"
+    );
+
+    let (member, signer) = harness.committee.get_mut(2).ok_or("seat 2")?;
+    let mut forged = LdfAttestation {
+        lane: Lane::B,
+        checkpoint_height: height,
+        subject_digest: held.digest(),
+        member: *member,
+        signature: signer.sign(height, &held.message(Lane::B))?,
+    };
+    forged.signature[5] ^= 1;
+    let refusal = harness
+        .node
+        .handle_ldf_attestation(forged)
+        .err()
+        .ok_or("a forged attestation was taken")?;
+    assert!(
+        !Blockchain::ldf_refusal_is_a_view_difference(&refusal),
+        "{refusal}"
+    );
     Ok(())
 }

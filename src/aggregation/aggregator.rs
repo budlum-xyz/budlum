@@ -478,6 +478,11 @@ impl<B: AggBackend> Aggregator<B> {
         self.retain_frames(|_, kept| kept.is_disjoint(frame));
     }
 
+    /// Forget that the pool judged this object: its transaction left the node.
+    pub(super) fn forget_object(&mut self, object_id: &Hash32) {
+        self.pool.forget_object(object_id);
+    }
+
     /// A pending transaction left the node before finality: abandon its claim
     /// in the pool and drop any frame that carries it so zombie frames cannot
     /// occupy the store or poison later merges.

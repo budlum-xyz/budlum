@@ -100,6 +100,10 @@ fn replace_attestation_digest(
     if !new_record.reference.is_default() {
         fields.push(&reference);
     }
+    let placement = new_record.placement_fields();
+    if let Some(p) = &placement {
+        fields.push(p);
+    }
     hash_fields_bytes(&fields)
 }
 
@@ -216,6 +220,17 @@ pub fn admit_object_replacement(
     {
         return Err(ReplaceError::CodecNotOpen(new_record.codec));
     }
+    // A QR video leans on other objects, and only a committee of machines
+    // can say that it plays: `ReencodeObject` is its door.
+    if new_record.codec == bud_codec::QRV {
+        return Err(ReplaceError::CodecNotOpen(new_record.codec));
+    }
+    if old_record.reference.name.is_some() && new_record.reference.name != old_record.reference.name
+    {
+        return Err(ReplaceError::InvalidReplacementRecord(
+            "the same content keeps its name",
+        ));
+    }
 
     if new_record.content_id != old_record.content_id {
         return Err(ReplaceError::ContentIdMismatch {
@@ -239,7 +254,7 @@ pub fn admit_object_replacement(
         ));
     }
     if new_record.symbols_per_segment == 0
-        || new_record.symbols_per_segment > super::pipeline::MAX_SYMBOLS_PER_SEGMENT
+        || new_record.spaces().widest() > super::pipeline::MAX_SYMBOLS_PER_SEGMENT
     {
         return Err(ReplaceError::InvalidReplacementRecord(
             "replacement symbols_per_segment out of bounds",
@@ -252,6 +267,13 @@ pub fn admit_object_replacement(
             "invalid replacement segmentation",
         ));
     };
+    // The class is what the owner picked and paid for: a second
+    // representation keeps it.
+    if new_record.class != old_record.class {
+        return Err(ReplaceError::InvalidReplacementRecord(
+            "a replacement keeps the object's durability class",
+        ));
+    }
     if segmentation.count() == 0 || new_record.segments_root == [0u8; 32] {
         return Err(ReplaceError::InvalidReplacementRecord(
             "replacement segments root missing",
@@ -347,6 +369,9 @@ mod tests {
             symbols_per_segment: 6,
             segments_root: [0xAA; 32],
             reference: Default::default(),
+            class: Default::default(),
+            placement_rule: 1,
+            tail_symbols: 0,
         }
     }
 

@@ -18,16 +18,14 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_matrix::Matrix;
 
 /// Trace rows used by one permutation.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const ROWS_PER_PERMUTATION: usize = NUM_ROUNDS;
 
 /// Trace columns of the chip.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
-pub const COLUMNS: usize = NUM_KECCAK_COLS;
+#[cfg(test)]
+const COLUMNS: usize = NUM_KECCAK_COLS;
 
 /// The most permutations one chip trace accepts. A proof over more rows is split by the
 /// caller; the bound keeps a hostile input from sizing the trace.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub const MAX_PERMUTATIONS: usize = 1 << 14;
 
 /// Why a chip operation was refused.
@@ -43,7 +41,6 @@ pub enum KeccakChipError {
 
 /// Builds the trace of the given permutation inputs (state words in the standard
 /// `x + 5 * y` order).
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn keccak_f_trace(inputs: &[[u64; 25]]) -> Result<RowMajorMatrix<Goldilocks>, KeccakChipError> {
     if inputs.is_empty() {
         return Err(KeccakChipError::Empty);
@@ -55,7 +52,6 @@ pub fn keccak_f_trace(inputs: &[[u64; 25]]) -> Result<RowMajorMatrix<Goldilocks>
 }
 
 /// The input state of permutation `index`, read back from a chip trace.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn input_state(trace: &RowMajorMatrix<Goldilocks>, index: usize) -> [u64; 25] {
     let Some(row) = index.checked_mul(ROWS_PER_PERMUTATION) else {
         return [0u64; 25];
@@ -64,7 +60,6 @@ pub fn input_state(trace: &RowMajorMatrix<Goldilocks>, index: usize) -> [u64; 25
 }
 
 /// The output state of permutation `index`, read back from a chip trace.
-/// exposed for: the proof/VM crate's test-and-tooling surface - production readers land with the prover wiring.
 pub fn output_state(trace: &RowMajorMatrix<Goldilocks>, index: usize) -> [u64; 25] {
     let Some(row) = index
         .checked_mul(ROWS_PER_PERMUTATION)
@@ -142,12 +137,17 @@ mod cols {
 }
 
 /// Proves the given permutations with the BudZero STARK parameters.
+///
+/// Convenience: measured by `examples/chip_measure.rs`. It says
+/// nothing about which permutations it proves; the window proof binds them.
 pub fn prove_keccak_f(inputs: &[[u64; 25]]) -> Result<ChipProof, KeccakChipError> {
     let trace = keccak_f_trace(inputs)?;
     Ok(prove_chip(&KeccakAir {}, trace, &[]))
 }
 
 /// Verifies a Keccak-f chip proof.
+///
+/// Convenience: measured by `examples/chip_measure.rs`.
 pub fn verify_keccak_f(proof: &ChipProof) -> Result<(), KeccakChipError> {
     verify_chip(&KeccakAir {}, proof, &[]).map_err(KeccakChipError::Rejected)
 }

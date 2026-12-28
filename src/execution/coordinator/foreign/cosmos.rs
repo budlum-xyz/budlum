@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 pub const BUDLUM_COSMOS_CHAIN_ID: &str = "budlum-testnet-1";
 
 /// Protobuf `SIGN_MODE_DIRECT` enum constant (`cosmos.tx.signing.v1beta1.SignMode`).
-pub const SIGN_MODE_DIRECT: i32 = 1;
+pub(crate) const SIGN_MODE_DIRECT: i32 = 1;
 
 /// Cosmos `google.protobuf.Any` message wrapper.
 #[derive(Clone, PartialEq, Message)]
@@ -39,14 +39,14 @@ pub struct ProtoCoin {
 }
 
 /// Maximum serialized `cosmos.tx.v1beta1.TxRaw` byte length (`256 KiB`).
-pub const MAX_COSMOS_TX_BYTES: usize = 256 * 1024;
+const MAX_COSMOS_TX_BYTES: usize = 256 * 1024;
 
 /// Maximum messages carried in one Cosmos `TxBody` (`64`).
-pub const MAX_COSMOS_MESSAGES: usize = 64;
+const MAX_COSMOS_MESSAGES: usize = 64;
 
 /// Cosmos `cosmos.bank.v1beta1.MsgSend`.
 #[derive(Clone, PartialEq, Message)]
-pub struct ProtoMsgSend {
+pub(crate) struct ProtoMsgSend {
     #[prost(string, tag = "1")]
     pub from_address: String,
     #[prost(string, tag = "2")]
@@ -75,7 +75,7 @@ pub fn decode_msg_send_recipient(payload: &[u8]) -> Option<String> {
 
 /// Cosmos `cosmos.tx.v1beta1.TxBody`.
 #[derive(Clone, PartialEq, Message)]
-pub struct ProtoTxBody {
+pub(crate) struct ProtoTxBody {
     #[prost(message, repeated, tag = "1")]
     pub messages: Vec<ProtoAny>,
     #[prost(string, tag = "2")]
@@ -159,7 +159,7 @@ pub struct ProtoSignDoc {
 }
 
 /// Permitted Cosmos message type URLs on the UEL WASM Compatibility Lane (8.6.1).
-pub const ALLOWED_COSMOS_MSG_TYPES: &[&str] = &[
+const ALLOWED_COSMOS_MSG_TYPES: &[&str] = &[
     "/cosmwasm.wasm.v1.MsgStoreCode",
     "/cosmwasm.wasm.v1.MsgInstantiateContract",
     "/cosmwasm.wasm.v1.MsgInstantiateContract2",
@@ -192,6 +192,7 @@ pub enum CosmosEnvelopeError {
     UnsupportedPubKeyType(String),
     DisallowedMessageType(String),
     EmptyMessages,
+    UnsupportedTimeoutHeight(u64),
     InvalidSignature(String),
     InvalidFee(String),
 }
@@ -207,6 +208,9 @@ impl std::fmt::Display for CosmosEnvelopeError {
             Self::UnsupportedPubKeyType(t) => write!(f, "unsupported Cosmos pubkey type {t}"),
             Self::DisallowedMessageType(t) => write!(f, "disallowed Cosmos message type {t}"),
             Self::EmptyMessages => write!(f, "Cosmos TxBody carries no messages"),
+            Self::UnsupportedTimeoutHeight(h) => {
+                write!(f, "Cosmos timeout_height {h} is not supported, sign with 0")
+            }
             Self::InvalidSignature(m) => write!(f, "invalid Cosmos secp256k1 signature: {m}"),
             Self::InvalidFee(m) => write!(f, "invalid Cosmos fee: {m}"),
         }
@@ -216,7 +220,7 @@ impl std::fmt::Display for CosmosEnvelopeError {
 /// Pure-Rust ISO/IEC 10118-3 RIPEMD-160 digest used solely for canonical
 /// 20-byte Cosmos address derivation `RIPEMD160(SHA256(compressed_pubkey))`.
 #[must_use]
-pub fn ripemd160(data: &[u8]) -> [u8; 20] {
+pub(crate) fn ripemd160(data: &[u8]) -> [u8; 20] {
     const RL: [usize; 80] = [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9,
         5, 2, 14, 11, 8, 3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12, 1, 9, 11, 10, 0, 8,
@@ -373,6 +377,14 @@ pub fn decode_cosmos_tx(
         return Err(CosmosEnvelopeError::MalformedProto(String::from(
             "non-canonical Cosmos TxBody encoding",
         )));
+    }
+    // The lane does not know the height an envelope lands at. Dropping the bound
+    // would let whoever holds the envelope run it long after its signer had
+    // every reason to think it dead.
+    if body.timeout_height != 0 {
+        return Err(CosmosEnvelopeError::UnsupportedTimeoutHeight(
+            body.timeout_height,
+        ));
     }
     if body.messages.is_empty() {
         return Err(CosmosEnvelopeError::EmptyMessages);
@@ -787,6 +799,31 @@ mod hardening_tests {
         assert!(
             decode_cosmos_tx(&t3, "budlum-45261", 0, "budlum-45261").is_err(),
             "leading-zero amount must be refused"
+        );
+    }
+
+    #[test]
+    fn a_cosmos_tx_that_expires_at_a_height_is_refused() {
+        let sk = SigningKey::from_slice(&[0x55u8; 32]).unwrap();
+        let pk33: [u8; 33] = sk
+            .verifying_key()
+            .to_sec1_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        let sender = derive_foreign_cosmos_bech32(&cosmos_addr20_from_compressed_pubkey(&pk33));
+        let decode = |timeout_height: u64| {
+            let (body, auth) = build_valid_parts(&sk, &sender, &sender, "10", "5", &[]);
+            let mut body = ProtoTxBody::decode(body.as_slice()).unwrap();
+            body.timeout_height = timeout_height;
+            let body = body.encode_to_vec();
+            let raw = signed_raw_with_custom_parts(&sk, body, auth, "budlum-45261", 0, &[]);
+            decode_cosmos_tx(&raw, "budlum-45261", 0, "budlum-45261").map(|tx| tx.sequence)
+        };
+        assert_eq!(decode(0), Ok(0));
+        assert_eq!(
+            decode(9),
+            Err(CosmosEnvelopeError::UnsupportedTimeoutHeight(9))
         );
     }
 }

@@ -18,12 +18,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub const MAX_AUDIT_EXPORT_SPAN_BLOCKS: u64 = 1_000_000;
+/// The blocks one audit export covers at most. A node hashes the commitment
+/// of each covered block when it is asked about an export, on its public
+/// listener too; a longer history takes several exports.
+pub const MAX_AUDIT_EXPORT_SPAN_BLOCKS: u64 = 20_000;
 /// One template per registered domain, so the template ceiling is the domain
 /// ceiling. A smaller number here would let the first registrants take every
 /// template slot and silently shut later domains out of a layer the domain
 /// registry already admitted them to.
-pub const MAX_SOVEREIGN_DOMAIN_TEMPLATES: usize = crate::domain::registry::MAX_REGISTERED_DOMAINS;
+pub(crate) const MAX_SOVEREIGN_DOMAIN_TEMPLATES: usize =
+    crate::domain::registry::MAX_REGISTERED_DOMAINS;
 const _: () =
     assert!(MAX_SOVEREIGN_DOMAIN_TEMPLATES == crate::domain::registry::MAX_REGISTERED_DOMAINS);
 
@@ -89,18 +93,6 @@ pub enum DomainLifecycleState {
 }
 
 impl DomainLifecycleState {
-    #[must_use]
-    pub fn can_transition_to(&self, next: &Self) -> bool {
-        match (self, next) {
-            (Self::Draft, Self::Active | Self::Frozen | Self::Retired) => true,
-            (Self::Active, Self::Frozen | Self::Retired) => true,
-            (Self::Frozen, Self::Active | Self::Retired) => true,
-            (Self::Retired, _) => false,
-            (current, next) if current == next => true,
-            _ => false,
-        }
-    }
-
     pub(crate) fn tag(&self) -> u8 {
         match self {
             Self::Draft => 1,
@@ -175,6 +167,24 @@ pub struct SovereignDomainTemplate {
     pub requires_kyc: bool,
     pub compliance: ComplianceEvidence,
     pub lifecycle: DomainLifecycleState,
+}
+
+/// A template with what the chain knows about the claims in it.
+///
+/// The template is the operator's word on the day it was registered. A domain
+/// that froze since still reads `Active` in it, so a reader gets the state of
+/// the domain beside the claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SovereignTemplateView {
+    #[serde(flatten)]
+    pub template: SovereignDomainTemplate,
+    /// Where the domain stands now.
+    pub domain_status: DomainLifecycleState,
+    /// Whether the domain counts admitted authorities only. `requires_kyc` in
+    /// a template is a claim; this is the rule the chain runs.
+    pub admission_enforced: bool,
+    /// Whether the template names the authority set the domain runs with.
+    pub authority_set_current: bool,
 }
 
 impl SovereignDomainTemplate {
@@ -263,30 +273,34 @@ impl SovereignDomainTemplate {
         }
         Ok(())
     }
-
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn transition_to(&mut self, next: DomainLifecycleState) -> Result<(), String> {
-        if !self.lifecycle.can_transition_to(&next) {
-            return Err("SovereignDomainTemplate lifecycle transition invalid".into());
-        }
-        self.lifecycle = next;
-        self.template_id = self.calculate_id();
-        Ok(())
-    }
 }
 
+/// What an operator hands to an auditor about a stretch of its domain.
+///
+/// The heights are the domain's own. The two roots tie the stretch to the
+/// chain; `Blockchain::sovereign_audit_roots` states them and
+/// `Blockchain::validate_sovereign_audit_export` holds a bundle to them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditExportBundle {
     pub template_id: Hash32,
     pub from_height: u64,
     pub to_height: u64,
+    /// The hash of the first global header that commits every covered block.
     pub global_header_root: Hash32,
+    /// The Merkle root over the leaf hashes of the covered commitments, in
+    /// height order (`settlement::commitment_tree::merkle_root`).
     pub commitment_root: Hash32,
     pub compliance_root: Hash32,
+}
+
+/// The roots of an audit export over a stretch of a domain, as the chain
+/// states them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditRoots {
+    /// The global header [`AuditExportBundle::global_header_root`] names.
+    pub global_height: u64,
+    pub global_header_root: Hash32,
+    pub commitment_root: Hash32,
 }
 
 impl AuditExportBundle {
@@ -306,7 +320,7 @@ impl AuditExportBundle {
         if self.from_height > self.to_height {
             return Err("AuditExportBundle height range invalid".into());
         }
-        if self.to_height.saturating_sub(self.from_height) > MAX_AUDIT_EXPORT_SPAN_BLOCKS {
+        if self.to_height.saturating_sub(self.from_height) >= MAX_AUDIT_EXPORT_SPAN_BLOCKS {
             return Err("AuditExportBundle height range too large".into());
         }
         if !nonzero_hash(&self.global_header_root)
@@ -337,7 +351,7 @@ impl SovereignDomainRegistry {
     ///
     /// # Why this is a separate entry point
     ///
-    /// [`register_template`](Self::register_template) verifies that a template
+    /// `register_template` verifies that a template
     /// is consistent **within itself**: `PoA` requires KYC, and the identity is
     /// recomputed from the fields. It does not look at which domain the
     /// `domain_id` actually points to, which left two of the template's claims
@@ -349,13 +363,15 @@ impl SovereignDomainRegistry {
     /// KYC'd" while the chain kept running permissionless. Each is valid on its
     /// own, and together they lie. The same holds for `operator`: the operator
     /// a template points at has to be the domain's real operator, or an audit
-    /// document could be written in the name of somebody else's domain.
+    /// document could be written in the name of somebody else's domain. And
+    /// for `lifecycle`: a template is a draft, or it says of the domain what
+    /// the chain says of it.
     ///
     /// # Errors
     ///
-    /// When the domain is not registered, when its consensus kind does not
-    /// match the template's, or when the operator differs. Also every error
-    /// [`register_template`](Self::register_template) returns.
+    /// When the domain is not registered or not active, when its consensus
+    /// kind does not match the template's, or when the operator or the
+    /// lifecycle differs. Also every error `register_template` returns.
     pub fn register_template_for_domain(
         &mut self,
         template: SovereignDomainTemplate,
@@ -379,23 +395,46 @@ impl SovereignDomainRegistry {
                 template.domain_id
             ));
         }
+        if !domain.is_active() {
+            return Err(format!(
+                "domain {} is {:?}: only an active domain takes a template",
+                template.domain_id, domain.status
+            ));
+        }
+        if template.lifecycle != DomainLifecycleState::Draft
+            && template.lifecycle != domain.status.into()
+        {
+            return Err(format!(
+                "SovereignDomainTemplate says {:?} of domain {}, which is {:?}",
+                template.lifecycle, template.domain_id, domain.status
+            ));
+        }
         self.register_template(template)
     }
 
-    /// Performs the requested operation.
+    /// Hold `template`, in the place of the one the domain had: a bank whose
+    /// policy, authority set or audit commitment changed presents itself anew.
+    /// The blocks keep every earlier one, and an audit export names the
+    /// template that stands.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
-    pub fn register_template(&mut self, template: SovereignDomainTemplate) -> Result<(), String> {
+    /// An invalid template, a full table, or the template that already stands.
+    pub(crate) fn register_template(
+        &mut self,
+        template: SovereignDomainTemplate,
+    ) -> Result<(), String> {
         template.validate()?;
         if self.templates.len() >= MAX_SOVEREIGN_DOMAIN_TEMPLATES
             && !self.templates.contains_key(&template.domain_id)
         {
             return Err("SovereignDomainRegistry template limit exceeded".into());
         }
-        if self.templates.contains_key(&template.domain_id) {
-            return Err("SovereignDomainRegistry domain already registered".into());
+        if self.templates.get(&template.domain_id) == Some(&template) {
+            return Err(format!(
+                "domain {} already presents itself with this template",
+                template.domain_id
+            ));
         }
         self.templates.insert(template.domain_id, template);
         Ok(())
@@ -437,21 +476,12 @@ impl SovereignDomainRegistry {
             .map(|t| (t.domain_id, t.operator))
     }
 
-    /// Performs the requested operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn transition_lifecycle(
-        &mut self,
-        domain_id: DomainId,
-        next: DomainLifecycleState,
-    ) -> Result<(), String> {
-        let template = self
-            .templates
-            .get_mut(&domain_id)
-            .ok_or_else(|| "SovereignDomainRegistry domain not found".to_string())?;
-        template.transition_to(next)
+    /// Whether every template is the one its id names, filed under its own
+    /// domain. The root binds the id and not the fields behind it.
+    pub(crate) fn templates_agree(&self) -> bool {
+        self.templates
+            .iter()
+            .all(|(id, row)| row.domain_id == *id && row.verify_id())
     }
 
     #[must_use]
@@ -490,8 +520,7 @@ mod tests {
         kind: ConsensusKind,
         adapter: &str,
     ) -> (crate::domain::registry::ConsensusDomainRegistry, Address) {
-        let domain =
-            crate::domain::plugin::default_domain(id, kind, 4000 + u64::from(id), adapter, 0);
+        let domain = crate::domain::default_domain(id, kind, 4000 + u64::from(id), adapter, 0);
         let operator = domain
             .operator
             .expect("a default domain carries an operator");
@@ -585,6 +614,59 @@ mod tests {
             )
             .expect_err("a foreign operator must be refused");
         assert!(err.contains("operator"), "{err}");
+    }
+
+    /// A template is a draft or says of the domain what the chain says of it,
+    /// and only an active domain takes one. Its operator may put a changed one
+    /// in the place of the old.
+    #[test]
+    fn a_template_says_of_its_domain_what_the_chain_says() {
+        let (mut domains, operator) =
+            domain_registry_with(7, ConsensusKind::PoA, "poa-authority-quorum");
+        let mut sovereign = SovereignDomainRegistry::new();
+        let template = |lifecycle, audit: u8| {
+            SovereignDomainTemplate::new(
+                7,
+                SovereignDomainClass::Cbdc,
+                ConsensusKind::PoA,
+                operator,
+                true,
+                ComplianceEvidence {
+                    audit_commitment: [audit; 32],
+                    ..evidence()
+                },
+                lifecycle,
+            )
+        };
+        for claim in [DomainLifecycleState::Frozen, DomainLifecycleState::Retired] {
+            let err = sovereign
+                .register_template_for_domain(template(claim, 4), &domains)
+                .expect_err("the domain is active");
+            assert!(err.contains("which is Active"), "{err}");
+        }
+        for claim in [DomainLifecycleState::Draft, DomainLifecycleState::Active] {
+            let said = template(claim, 4);
+            sovereign
+                .register_template_for_domain(said.clone(), &domains)
+                .expect("a new template");
+            assert_eq!(sovereign.templates[&7], said);
+            let err = sovereign
+                .register_template_for_domain(said, &domains)
+                .expect_err("the same words again change nothing");
+            assert!(err.contains("already presents itself"), "{err}");
+        }
+
+        domains
+            .set_status(7, crate::domain::DomainStatus::Frozen)
+            .unwrap();
+        let root = sovereign.root();
+        for claim in [DomainLifecycleState::Draft, DomainLifecycleState::Active] {
+            let err = sovereign
+                .register_template_for_domain(template(claim, 5), &domains)
+                .expect_err("a frozen domain presents nothing new");
+            assert!(err.contains("only an active domain"), "{err}");
+        }
+        assert_eq!(sovereign.root(), root);
     }
 
     /// A template must not be written for an unregistered domain.
@@ -688,46 +770,6 @@ mod tests {
             DomainLifecycleState::Draft,
         );
         assert!(template.validate().unwrap_err().contains("EnterprisePoa"));
-    }
-
-    #[test]
-    fn lifecycle_transition_rejects_retired_reactivation() {
-        let mut template = SovereignDomainTemplate::new(
-            7,
-            SovereignDomainClass::EnterprisePoa,
-            ConsensusKind::PoA,
-            addr(9),
-            true,
-            evidence(),
-            DomainLifecycleState::Active,
-        );
-        template
-            .transition_to(DomainLifecycleState::Retired)
-            .unwrap();
-        assert!(template
-            .transition_to(DomainLifecycleState::Active)
-            .unwrap_err()
-            .contains("transition"));
-    }
-
-    #[test]
-    fn registry_root_changes_when_lifecycle_transitions() {
-        let template = SovereignDomainTemplate::new(
-            7,
-            SovereignDomainClass::EnterprisePoa,
-            ConsensusKind::PoA,
-            addr(9),
-            true,
-            evidence(),
-            DomainLifecycleState::Draft,
-        );
-        let mut registry = SovereignDomainRegistry::new();
-        registry.register_template(template).unwrap();
-        let before = registry.root();
-        registry
-            .transition_lifecycle(7, DomainLifecycleState::Active)
-            .unwrap();
-        assert_ne!(before, registry.root());
     }
 
     #[test]

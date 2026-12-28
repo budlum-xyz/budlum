@@ -16,8 +16,13 @@ const LDF_WIRE_VERSION: u8 = 1;
 /// Bytes of one transfer chunk.
 pub const LDF_CHUNK_BYTES: usize = 256 * 1024;
 /// The largest lane signature either lane can carry: BUDL L5 (2,676 bytes)
-/// and LMS H15 (2,668 bytes), rounded up.
+/// on lane A and LMS H20 (2,828 bytes), the largest height a lane B key file
+/// accepts, rounded up.
 pub const MAX_LANE_SIGNATURE_BYTES: usize = 4_096;
+const _: () = assert!(
+    budlum_budl::BudlSignature::<budlum_budl::ParamsL5>::encoded_len() <= MAX_LANE_SIGNATURE_BYTES
+        && budlum_budl::lms::LmsHeight::H20.signature_len() <= MAX_LANE_SIGNATURE_BYTES
+);
 /// Bytes of a certificate besides its attestations: the subject and the
 /// length prefixes.
 const SUBJECT_BYTES: usize = 1_024;
@@ -172,6 +177,26 @@ impl LdfCertificateAssembler {
 
 #[cfg(test)]
 mod tests {
+    /// Every lane signature a member can produce fits the cap the decoder
+    /// refuses above: BUDL L5 on lane A, and every LMS height a lane B key
+    /// may use, H20 the largest.
+    #[test]
+    fn the_lane_signature_cap_holds_the_largest_signature_of_either_lane() {
+        use budlum_budl::lms::LmsHeight;
+        let lane_a = budlum_budl::BudlSignature::<budlum_budl::ParamsL5>::encoded_len();
+        assert_eq!(lane_a, 2_676);
+        assert!(lane_a <= super::MAX_LANE_SIGNATURE_BYTES);
+        for height in [
+            LmsHeight::H5,
+            LmsHeight::H10,
+            LmsHeight::H15,
+            LmsHeight::H20,
+        ] {
+            assert!(height.signature_len() <= super::MAX_LANE_SIGNATURE_BYTES);
+        }
+        assert_eq!(LmsHeight::H20.signature_len(), 2_828);
+    }
+
     use super::*;
     use crate::consensus::ldf::certificate::tests::{certify, lanes, subject};
 

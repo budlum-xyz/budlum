@@ -2,7 +2,7 @@
 //! (`crate::settlement::hub_echo`); the confirmed-payment Merkle verifier
 //! awaits the BTC bridge redemption transaction door.
 //!
-//! WIRING: library - verify_confirmed_payment: a client checks a confirmed Bitcoin payment with it; the chain has no BTC redemption door yet, and that door calls this check when it lands.
+//! WIRING: library - `verify_confirmed_payment`: a client checks a confirmed Bitcoin payment with it; the chain has no BTC redemption door yet, and that door calls this check when it lands.
 
 use super::{
     compute_next_work_required_with_limit, median_time_past_floor, meets_target, sha256d,

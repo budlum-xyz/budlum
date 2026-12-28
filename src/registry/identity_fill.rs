@@ -1,9 +1,7 @@
 //! Consent-bound document fill: the half of a credential that gets *used*.
 //!
-//! WIRING: production use arrives through the identity transaction door that
-//! opens [`crate::registry::identity`] (the executor arm and the did:bud RPC
-//! resolver). Until that slice lands, the fill, receipt and refusal rules are
-//! pinned by this module's tests.
+//! `bud identity present` fills and signs on the subject's machine,
+//! `bud_identityVerifyPresentation` checks on the receiving side.
 //!
 //! The registry (see [`crate::registry::identity`]) answers "what did this
 //! subject commit to". This module answers the question a wallet actually
@@ -25,8 +23,9 @@
 //!    presentation verify as nothing.
 //! 3. **Receipts keep no plaintext.** An entry stores the value's digest, the
 //!    salt and the sibling path - enough to re-verify the commitment against
-//!    the credential root forever, and not enough to recover the value. The
-//!    plaintext existed once, in the filled text, between the two hashes.
+//!    the credential root forever. It still confirms a guess: whoever holds
+//!    the salt can try every birth date, so a receipt is kept as private as
+//!    the document it belongs to.
 //!
 //! Substitution is single-pass and positional. A disclosed value carrying `{{`
 //! is refused at the door rather than scanned again, because a fill that
@@ -36,7 +35,8 @@
 use crate::core::address::Address;
 use crate::core::hash::hash_fields_bytes;
 use crate::registry::identity::{
-    disclosure_proof, field_commitment, verify_disclosure, DisclosureProof, IdentityRegistry,
+    disclosure_proof, field_commitment, verify_disclosure, CredentialCommitment, DisclosureProof,
+    IdentityRegistry, StatementCheck, SubjectConsent,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,11 +63,9 @@ impl SlotDisclosure {
     /// The commitment this disclosure claims to open - computed, never
     /// stored, so there is no field to lie through.
     ///
-    /// WIRING: exposed for the wallet/verifier side of the identity door
-    /// named in the module header, which recomputes the claimed commitment
-    /// from the disclosed preimage before checking it against a
-    /// credential; in-tree that check is still pinned by this module's
-    /// tests.
+    /// WIRING: library - a verifier recomputes the claimed commitment before
+    /// it reads the credential; `bud identity prepare` is held to it by the
+    /// test in `src/bin/support/identity_cli.rs`.
     #[must_use]
     pub fn recompute_commitment(&self, schema: &str) -> [u8; 32] {
         field_commitment(
@@ -79,7 +77,8 @@ impl SlotDisclosure {
     }
 }
 
-/// Why a fill was refused.
+/// Why a fill or a receipt was refused. This type is exposed for the callers
+/// of [`build_presentation`] and [`check_receipt_at`], who print it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FillError {
     /// `{{` with no closing `}}`, or a closing marker with no opener.
@@ -110,6 +109,8 @@ pub enum FillError {
     WrongRequester,
     /// The receipt does not cover this document.
     WrongDocument,
+    /// The document is longer than a verifier reads.
+    DocumentTooLong { max: usize },
     /// The receipt opens more fields than a verifier will check. Each entry
     /// costs hashing work, and the receipt comes from outside.
     TooManyEntries { max: usize },
@@ -119,7 +120,8 @@ pub enum FillError {
     UnsignedReceipt,
     /// The signature does not open over [`PresentationReceipt::digest`].
     BadReceiptSignature,
-    /// The signature is valid but the signer is not the receipt's subject.
+    /// The signature is valid but the signer does not speak for the
+    /// receipt's subject now.
     WrongSigner,
 }
 
@@ -156,6 +158,9 @@ impl std::fmt::Display for FillError {
             }
             Self::WrongRequester => write!(f, "this receipt was made for a different requester"),
             Self::WrongDocument => write!(f, "this receipt was made for a different document"),
+            Self::DocumentTooLong { max } => {
+                write!(f, "the filled document is longer than {max} bytes")
+            }
             Self::TooManyEntries { max } => {
                 write!(f, "this receipt opens more than {max} fields")
             }
@@ -165,7 +170,9 @@ impl std::fmt::Display for FillError {
             Self::BadReceiptSignature => {
                 f.write_str("presentation receipt signature does not verify")
             }
-            Self::WrongSigner => f.write_str("presentation receipt signer is not the subject"),
+            Self::WrongSigner => {
+                f.write_str("presentation receipt signer does not speak for the subject")
+            }
         }
     }
 }
@@ -174,9 +181,6 @@ impl std::error::Error for FillError {}
 
 /// One piece of a template: literal text to copy, or a named slot to fill.
 enum Piece<'a> {
-    /// Only the test-only `fill_template` renders literal runs; the
-    /// production walk (`template_slots`) reads the slots alone.
-    #[cfg(test)]
     Text(&'a str),
     Slot(&'a str),
 }
@@ -242,11 +246,10 @@ fn pieces(template: &str) -> Result<Vec<Piece<'_>>, FillError> {
             // the split is on a boundary - but the indexing gate refuses raw
             // slicing at runtime, and `split_at_checked` keeps the refusal
             // fail-closed if the arithmetic above ever changes.
-            let (_text, tail) = rest
+            let (text, tail) = rest
                 .split_at_checked(take)
                 .ok_or_else(|| FillError::MalformedTemplate(take_preview(rest)))?;
-            #[cfg(test)]
-            out.push(Piece::Text(_text));
+            out.push(Piece::Text(text));
             rest = tail;
         }
     }
@@ -272,16 +275,12 @@ fn take_preview(rest: &str) -> String {
 pub fn template_slots(template: &str) -> Result<Vec<String>, FillError> {
     let mut slots = Vec::new();
     for piece in pieces(template)? {
-        match piece {
-            Piece::Slot(name) => {
-                let slot = name.to_string();
-                if slots.contains(&slot) {
-                    return Err(FillError::DuplicateSlot { slot });
-                }
-                slots.push(slot);
+        if let Piece::Slot(name) = piece {
+            let slot = name.to_string();
+            if slots.contains(&slot) {
+                return Err(FillError::DuplicateSlot { slot });
             }
-            #[cfg(test)]
-            Piece::Text(_) => {}
+            slots.push(slot);
         }
     }
     Ok(slots)
@@ -294,8 +293,7 @@ pub fn template_slots(template: &str) -> Result<Vec<String>, FillError> {
 ///
 /// Every [`FillError`] refusal that concerns the template's shape or the
 /// slot/value pairing.
-#[cfg(test)]
-pub fn fill_template(template: &str, disclosures: &[SlotDisclosure]) -> Result<String, FillError> {
+fn fill_template(template: &str, disclosures: &[SlotDisclosure]) -> Result<String, FillError> {
     let parsed = pieces(template)?;
 
     let mut asked: Vec<&str> = Vec::new();
@@ -370,8 +368,8 @@ pub fn fill_template(template: &str, disclosures: &[SlotDisclosure]) -> Result<S
     Ok(out)
 }
 
-/// What a completed presentation leaves behind. No plaintext: the digest is
-/// enough to re-verify forever and is not enough to re-read the value.
+/// What a completed presentation leaves behind. No plaintext, but with its
+/// salts it confirms a guess: it belongs to its reader alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresentationReceipt {
     pub requester: Address,
@@ -379,18 +377,16 @@ pub struct PresentationReceipt {
     pub document_digest: [u8; 32],
     pub epoch: u64,
     pub entries: Vec<ReceiptEntry>,
-    /// The subject's Ed25519 account key - the V4
-    /// derivation makes the key bytes the address itself, so a verifier
-    /// needs no registry lookup to know who must have signed.
+    /// The subject's word on it: an account that speaks for the subject now,
+    /// and its policy signature over [`Self::digest`]. Requester, document
+    /// and epoch are inside the signed bytes, so none of the three can be
+    /// rewritten afterwards.
     #[serde(default)]
-    pub subject_public_key: Vec<u8>,
-    /// Over [`Self::digest`]: requester, document and epoch are inside the
-    /// signed bytes, so none of the three can be rewritten afterwards.
-    #[serde(default)]
-    pub signature: Vec<u8>,
+    pub said: Option<SubjectConsent>,
 }
 
-/// One opened field inside a receipt.
+/// One opened field inside a receipt. This type is exposed for the readers of
+/// a receipt, who list its fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptEntry {
     pub slot: String,
@@ -437,64 +433,60 @@ impl PresentationReceipt {
         acc
     }
 
-    /// Sign the receipt with the subject's account key. The
-    /// signature covers [`Self::digest`] - every field above, requester,
-    /// document digest and epoch included.
-    pub fn sign(&mut self, keypair: &crate::crypto::primitives::KeyPair) {
-        self.subject_public_key = keypair.public_key_bytes().to_vec();
-        let signature = keypair.sign(&self.digest());
-        self.signature = signature.to_vec();
-    }
-
-    /// Verify the subject signature against [`Self::digest`]
-    /// An unsigned receipt, a receipt whose signer is not the
-    /// subject, and a rewritten receipt all answer here - before any
-    /// semantic check trusts the values the signature covers.
+    /// Check that the subject said this receipt: an account that is a live
+    /// method of the subject's document in epoch `now` signed
+    /// [`Self::digest`] on this chain. An unsigned receipt, somebody else's
+    /// word and a rewritten receipt all end here, before any check trusts the
+    /// values the signature covers.
+    ///
+    /// The account is checked by its policy in state, as a consent is
+    /// ([`crate::registry::identity::authorize_issue_consent_in`]): a key the
+    /// guardians replaced presents nothing any more. Unlike a consent it
+    /// stands when the account goes on to sign transactions.
     ///
     /// # Errors
     ///
-    /// [`FillError::UnsignedReceipt`], [`FillError::WrongSigner`], or
-    /// [`FillError::BadReceiptSignature`].
-    pub fn verify_binding(&self) -> Result<(), FillError> {
-        if self.signature.is_empty() || self.subject_public_key.is_empty() {
-            return Err(FillError::UnsignedReceipt);
-        }
-        let mut pk = [0u8; 32];
-        if self.subject_public_key.len() != 32 {
-            return Err(FillError::BadReceiptSignature);
-        }
-        pk.copy_from_slice(&self.subject_public_key);
-        if Address::from(pk) != self.subject {
+    /// [`FillError::UnsignedReceipt`], [`FillError::BadReceiptSignature`] or
+    /// [`FillError::WrongSigner`].
+    fn verify_binding(
+        &self,
+        check: StatementCheck<'_>,
+        registry: &IdentityRegistry,
+        now: u64,
+    ) -> Result<(), FillError> {
+        let said = self.said.as_ref().ok_or(FillError::UnsignedReceipt)?;
+        if !registry.speaks_for(&self.subject, &said.account, now) {
             return Err(FillError::WrongSigner);
         }
-        crate::crypto::primitives::verify_signature(
-            &self.digest(),
-            &self.signature,
-            &self.subject_public_key,
-        )
-        .map_err(|_| FillError::BadReceiptSignature)
+        check
+            .verify_standing(
+                &said.account,
+                &said.public_key,
+                &said.signature,
+                &self.digest(),
+            )
+            .map_err(|_| FillError::BadReceiptSignature)
     }
 }
 
-/// Verifies every disclosure against the registry, fills the template, and
-/// returns the filled document with its receipt.
+/// Fill `template` with `disclosures` and return the filled document with its
+/// receipt, which the subject still has to sign ([`PresentationReceipt::said`]).
 ///
 /// One function on purpose: a fill that skipped verification is exactly the
 /// failure mode this module exists to prevent, because the moment the values
 /// became usable is the moment the signatures stopped being checked.
 ///
-/// The proof is the node's own work - every field commitment is already
-/// on-chain, so a wallet-supplied path could only lie. What the wallet
-/// supplies is the preimage, salt and value, and the recomputation below is
-/// where a lie about either of those lands.
+/// `credential` names a credential of the chain by its id, or says why it
+/// cannot be used now. The paths are computed from what it answers; what the
+/// subject supplies is the preimage, salt and value, and the recomputation
+/// below is where a lie about either of those lands.
 ///
 /// # Errors
 ///
 /// Any [`FillError`]: an unusable credential behind any slot, a mismatched
 /// disclosure, or a template that does not pair with the disclosures.
-#[cfg(test)]
 pub fn build_presentation(
-    registry: &IdentityRegistry,
+    credential: impl Fn(&[u8; 32]) -> Result<CredentialCommitment, String>,
     requester: &Address,
     subject: &Address,
     template: &str,
@@ -507,92 +499,69 @@ pub fn build_presentation(
     }
     let mut entries = Vec::with_capacity(disclosures.len());
     for disclosure in disclosures {
-        let credential = registry
-            .credential(&disclosure.credential_id)
-            .ok_or_else(|| FillError::CredentialNotValid {
-                slot: disclosure.slot.clone(),
-                reason: "unknown to the registry".to_string(),
-            })?;
+        let not_valid = |reason: String| FillError::CredentialNotValid {
+            slot: disclosure.slot.clone(),
+            reason,
+        };
+        let mismatch = || FillError::DisclosureMismatch {
+            slot: disclosure.slot.clone(),
+        };
+        let credential = credential(&disclosure.credential_id).map_err(not_valid)?;
         if &credential.subject != subject {
-            return Err(FillError::CredentialNotValid {
-                slot: disclosure.slot.clone(),
-                reason: "its subject is someone else".to_string(),
-            });
+            return Err(not_valid("its subject is someone else".to_string()));
         }
-        registry
-            .is_credential_valid(&disclosure.credential_id, epoch)
-            .map_err(|e| FillError::CredentialNotValid {
-                slot: disclosure.slot.clone(),
-                reason: e.to_string(),
-            })?;
-        let Some(index) = credential
+        let index = credential
             .fields
             .iter()
             .position(|f| f.name == disclosure.field)
-        else {
-            return Err(FillError::DisclosureMismatch {
-                slot: disclosure.slot.clone(),
-            });
-        };
-        let proof = credential_proof(credential, index).ok_or(FillError::DisclosureMismatch {
-            slot: disclosure.slot.clone(),
-        })?;
-        // `get`, not `[index]`: the position came from the same vec a moment
-        // ago so it is in range, but an index that is merely *probably* in
-        // range is an abort waiting for an edit.
-        let Some(committed) = credential.fields.get(index) else {
-            return Err(FillError::DisclosureMismatch {
-                slot: disclosure.slot.clone(),
-            });
-        };
-        let recomputed = disclosure.recompute_commitment(&credential.schema);
+            .ok_or_else(mismatch)?;
+        let proof = credential_proof(&credential, index).ok_or_else(mismatch)?;
+        let value_digest = value_digest_of(&disclosure.value);
         let opens = verify_disclosure(
             &credential.root(),
             &credential.schema,
             &disclosure.field,
             &disclosure.salt,
-            &value_digest_of(&disclosure.value),
+            &value_digest,
             &proof,
         );
-        if !opens || recomputed != committed.commitment {
-            return Err(FillError::DisclosureMismatch {
-                slot: disclosure.slot.clone(),
-            });
+        if !opens {
+            return Err(mismatch());
         }
         entries.push(ReceiptEntry {
             slot: disclosure.slot.clone(),
             credential_id: disclosure.credential_id,
             field: disclosure.field.clone(),
             salt: disclosure.salt,
-            value_digest: value_digest_of(&disclosure.value),
+            value_digest,
             proof,
         });
     }
-    // The digest is taken before `filled` moves into the tuple. Struct-field
-    // shorthand does not save it: the tuple element above is evaluated first,
-    // so `&filled` below would borrow a value that has already moved.
-    let document_digest = document_digest_of(&filled);
-    Ok((
-        filled,
-        PresentationReceipt {
-            requester: *requester,
-            subject: *subject,
-            document_digest,
-            epoch,
-            entries,
-            // The subject signs the digest before presenting; the
-            // fill itself holds no key and must not pretend to one.
-            subject_public_key: Vec::new(),
-            signature: Vec::new(),
-        },
-    ))
+    // The receiving side finds every opened value in the document again; what
+    // it would refuse is refused here.
+    if filled.len() > MAX_RECEIPT_DOCUMENT_BYTES {
+        return Err(FillError::DocumentTooLong {
+            max: MAX_RECEIPT_DOCUMENT_BYTES,
+        });
+    }
+    let unread = UnreadDocument::new(filled, &entries);
+    unread.read()?;
+    let filled = unread.document;
+    let receipt = PresentationReceipt {
+        requester: *requester,
+        subject: *subject,
+        document_digest: document_digest_of(&filled),
+        epoch,
+        entries,
+        said: None,
+    };
+    Ok((filled, receipt))
 }
 
 /// The wallet-side helper: the proof for one field of a credential. It lives
 /// here so the node and a wallet compute paths identically - a disagreement
 /// between these two lines is a fork in every verification downstream.
-#[must_use]
-pub fn credential_proof(
+fn credential_proof(
     credential: &crate::registry::identity::CredentialCommitment,
     field_index: usize,
 ) -> Option<DisclosureProof> {
@@ -600,13 +569,13 @@ pub fn credential_proof(
 }
 
 /// The most entries `check_receipt` will verify in one receipt.
-pub const MAX_RECEIPT_ENTRIES: usize = 256;
+const MAX_RECEIPT_ENTRIES: usize = 256;
 /// Upper bound on document bytes certified by a single presentation receipt so
 /// disclosed-value support verification stays strictly bounded.
-pub const MAX_RECEIPT_DOCUMENT_BYTES: usize = 4_096;
+const MAX_RECEIPT_DOCUMENT_BYTES: usize = 4_096;
 /// Upper bound on a single disclosed credential field value rendered inside a
 /// verified document.
-pub const MAX_DISCLOSED_VALUE_BYTES: usize = 256;
+const MAX_DISCLOSED_VALUE_BYTES: usize = 256;
 
 /// Reuse the existing `MissingSlot` error shape to reject a receipt with no
 /// credential disclosures without adding a public `FillError` variant (the
@@ -627,7 +596,7 @@ fn empty_receipt_error() -> FillError {
 /// prevents both fabricating unsupported claims and recycling a single rendered
 /// occurrence (or overlapping substring such as `"aa"` inside `"aaa"`) to back
 /// multiple slots claiming the same value.
-fn first_unsupported_entry_slot(document: &str, entries: &[ReceiptEntry]) -> Option<String> {
+fn first_unsupported_entry_slot(document: &str, entries: &[ShownValue]) -> Option<String> {
     let mut needed: std::collections::BTreeMap<[u8; 32], usize> = std::collections::BTreeMap::new();
     for entry in entries {
         let count = needed.entry(entry.value_digest).or_insert(0);
@@ -685,61 +654,78 @@ fn first_unsupported_entry_slot(document: &str, entries: &[ReceiptEntry]) -> Opt
     None
 }
 
-/// Re-verify a receipt the way the receiving side must: bound to this
-/// requester, bound to this document, and - through the registry - backed by
-/// credentials that are still valid at the receipt's epoch. A credential
-/// revoked since then turns yesterday's presentation unverifiable today; that
-/// is the point, not a limitation.
-///
-/// Callers with access to the chain's live epoch should prefer
-/// [`check_receipt_at`] so credentials that expired after `receipt.epoch` (or
-/// receipts stamped with a future epoch) are also refused.
-///
-/// # Errors
-///
-/// [`FillError::MissingSlot`] when the receipt opens no credential fields,
-/// [`FillError::TooManyEntries`], [`FillError::WrongRequester`],
-/// [`FillError::WrongDocument`], [`FillError::DisclosureMismatch`], or the
-/// first entry whose credential no longer stands.
-#[cfg(test)]
-pub fn check_receipt(
-    registry: &IdentityRegistry,
-    receipt: &PresentationReceipt,
-    requester: &Address,
-    document: &str,
-) -> Result<(), FillError> {
-    check_receipt_inner(registry, receipt, requester, document, None)
+/// What one entry of a receipt says the document shows.
+struct ShownValue {
+    slot: String,
+    value_digest: [u8; 32],
 }
 
-/// Re-verify a receipt against both the epoch it was signed at AND the live
-/// chain epoch `current_epoch`, refusing future-dated receipts, credentials
-/// that have since expired or been revoked, and documents whose rendered text
-/// does not contain every opened credential value.
+/// A receipt whose signature, credentials and openings hold, and whose
+/// document has not been read yet: the presentation is good once
+/// [`Self::read`] says so.
+///
+/// The reading hashes every short substring of the document, up to about a
+/// million, and needs nothing of the chain. It is a step of its own so that
+/// the thread that builds blocks does not do it.
+///
+/// exposed for `bud_identityVerifyPresentation`, which receives it from
+/// `check_receipt_at` without naming it.
+#[must_use = "the presentation holds only once the document is read"]
+pub struct UnreadDocument {
+    document: String,
+    shown: Vec<ShownValue>,
+}
+
+impl UnreadDocument {
+    fn new(document: String, entries: &[ReceiptEntry]) -> Self {
+        let shown = entries
+            .iter()
+            .map(|entry| ShownValue {
+                slot: entry.slot.clone(),
+                value_digest: entry.value_digest,
+            })
+            .collect();
+        Self { document, shown }
+    }
+
+    /// Whether the document shows every value the receipt opened.
+    ///
+    /// # Errors
+    ///
+    /// [`FillError::DisclosureMismatch`] with the first slot it does not show.
+    pub fn read(&self) -> Result<(), FillError> {
+        match first_unsupported_entry_slot(&self.document, &self.shown) {
+            Some(slot) => Err(FillError::DisclosureMismatch { slot }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Re-verify a receipt the way the receiving side must: said by the subject,
+/// bound to this requester and this document, and - through the registry -
+/// backed by credentials that are valid at the receipt's epoch and at
+/// `current_epoch`. Whether the document shows the opened values is left to
+/// the answer's [`UnreadDocument::read`]. A credential
+/// revoked since then turns yesterday's presentation unverifiable today; that
+/// is the point, not a limitation.
 ///
 /// # Errors
 ///
 /// [`FillError::MissingSlot`], [`FillError::TooManyEntries`],
+/// [`FillError::DocumentTooLong`], [`FillError::UnsignedReceipt`],
+/// [`FillError::WrongSigner`], [`FillError::BadReceiptSignature`],
 /// [`FillError::WrongRequester`], [`FillError::WrongDocument`],
-/// [`FillError::DisclosureMismatch`], or [`FillError::CredentialNotValid`] when
-/// `receipt.epoch > current_epoch` or a backing credential is no longer live at
-/// `current_epoch`.
+/// [`FillError::DisclosureMismatch`], or [`FillError::CredentialNotValid`]
+/// when `receipt.epoch > current_epoch` or a backing credential is no longer
+/// live at `current_epoch`.
 pub fn check_receipt_at(
+    check: StatementCheck<'_>,
     registry: &IdentityRegistry,
     receipt: &PresentationReceipt,
     requester: &Address,
-    document: &str,
+    document: String,
     current_epoch: u64,
-) -> Result<(), FillError> {
-    check_receipt_inner(registry, receipt, requester, document, Some(current_epoch))
-}
-
-fn check_receipt_inner(
-    registry: &IdentityRegistry,
-    receipt: &PresentationReceipt,
-    requester: &Address,
-    document: &str,
-    current_epoch: Option<u64>,
-) -> Result<(), FillError> {
+) -> Result<UnreadDocument, FillError> {
     if receipt.entries.is_empty() {
         return Err(empty_receipt_error());
     }
@@ -749,36 +735,36 @@ fn check_receipt_inner(
         });
     }
     if document.len() > MAX_RECEIPT_DOCUMENT_BYTES {
-        return Err(FillError::WrongDocument);
+        return Err(FillError::DocumentTooLong {
+            max: MAX_RECEIPT_DOCUMENT_BYTES,
+        });
     }
     // The subject's signature first. Every value read
     // below - requester, document digest, epoch - is inside the signed
     // digest; a receipt whose signature does not hold gets to assert
     // nothing.
-    receipt.verify_binding()?;
+    receipt.verify_binding(check, registry, current_epoch)?;
     if &receipt.requester != requester {
         return Err(FillError::WrongRequester);
     }
     // Through `document_digest_of`, never a second copy of the tag: two
     // spellings of one domain tag is a verifier that silently stops matching
     // the day either one is edited.
-    if document_digest_of(document) != receipt.document_digest {
+    if document_digest_of(&document) != receipt.document_digest {
         return Err(FillError::WrongDocument);
     }
-    if let Some(now) = current_epoch {
-        if receipt.epoch > now {
-            let slot = receipt
-                .entries
-                .first()
-                .map_or_else(String::new, |entry| entry.slot.clone());
-            return Err(FillError::CredentialNotValid {
-                slot,
-                reason: format!(
-                    "receipt epoch {} is ahead of current epoch {now}",
-                    receipt.epoch
-                ),
-            });
-        }
+    if receipt.epoch > current_epoch {
+        let slot = receipt
+            .entries
+            .first()
+            .map_or_else(String::new, |entry| entry.slot.clone());
+        return Err(FillError::CredentialNotValid {
+            slot,
+            reason: format!(
+                "receipt epoch {} is ahead of current epoch {current_epoch}",
+                receipt.epoch
+            ),
+        });
     }
     let mut seen_slots = std::collections::BTreeSet::new();
     for entry in &receipt.entries {
@@ -806,21 +792,13 @@ fn check_receipt_inner(
                 reason: "its subject is someone else".to_string(),
             });
         }
-        registry
-            .is_credential_valid(&entry.credential_id, receipt.epoch)
-            .map_err(|e| FillError::CredentialNotValid {
-                slot: entry.slot.clone(),
-                reason: e.to_string(),
-            })?;
-        if let Some(now) = current_epoch {
-            if now != receipt.epoch {
-                registry
-                    .is_credential_valid(&entry.credential_id, now)
-                    .map_err(|e| FillError::CredentialNotValid {
-                        slot: entry.slot.clone(),
-                        reason: e.to_string(),
-                    })?;
-            }
+        for epoch in [receipt.epoch, current_epoch] {
+            registry
+                .is_credential_valid(&entry.credential_id, epoch)
+                .map_err(|e| FillError::CredentialNotValid {
+                    slot: entry.slot.clone(),
+                    reason: e.to_string(),
+                })?;
         }
         let opens = verify_disclosure(
             &credential.root(),
@@ -836,21 +814,151 @@ fn check_receipt_inner(
             });
         }
     }
-    if let Some(slot) = first_unsupported_entry_slot(document, &receipt.entries) {
-        return Err(FillError::DisclosureMismatch { slot });
-    }
-    Ok(())
+    Ok(UnreadDocument::new(document, &receipt.entries))
 }
 
-/// The digest of a document's *filled* text - exported so a workflow can store
-/// the digest beside the filled copy without re-deriving the tag.
-#[must_use]
-pub fn document_digest_of(filled: &str) -> [u8; 32] {
+/// The digest of a document's *filled* text.
+fn document_digest_of(filled: &str) -> [u8; 32] {
     hash_fields_bytes(&[b"bud-vc-document-digest-v1", filled.as_bytes()])
+}
+
+/// What the tests of this module and of its RPC door share.
+#[cfg(test)]
+pub mod test_support {
+    use super::*;
+    use crate::crypto::key_derivation::{PolicyAccount, RootSecret};
+    use crate::domain::ConsensusKind;
+    use crate::registry::identity::{IdentityOp, IdentityRecord, MethodKind, VerificationMethod};
+
+    /// The chain the tests of this module speak on.
+    pub const CHAIN: u64 = 45_262;
+
+    /// A wallet account that owns a DID.
+    pub struct Holder {
+        account: PolicyAccount,
+        next_leaf: u32,
+    }
+
+    impl Holder {
+        pub fn new(seed: u8) -> Self {
+            let row = crate::crypto::auth_policy::DeviceRow::TestFast;
+            let account = RootSecret::derive(&[seed; 32], "")
+                .and_then(|root| root.policy_account(0, 0, 0, &[0; 32], row, 0))
+                .expect("a policy account");
+            Self {
+                account,
+                next_leaf: 0,
+            }
+        }
+
+        pub fn address(&self) -> Address {
+            Address::from(self.account.address)
+        }
+
+        /// The holder signs `receipt` for the chain `chain_id`.
+        pub fn say(&mut self, receipt: &mut PresentationReceipt, chain_id: u64) {
+            let address = self.account.address;
+            let witness = self
+                .account
+                .signer
+                .sign_full(
+                    crate::crypto::ctx::IDENTITY_V2,
+                    chain_id,
+                    &address,
+                    &receipt.digest(),
+                    self.next_leaf,
+                    true,
+                    &[0; 32],
+                )
+                .expect("a free leaf");
+            self.next_leaf += 1;
+            receipt.said = Some(SubjectConsent {
+                account: Address::from(address),
+                public_key: self.account.signer.keys().encode(),
+                signature: witness,
+            });
+        }
+    }
+
+    /// The digest a receipt holds of `document`.
+    pub fn digest_of(document: &str) -> [u8; 32] {
+        document_digest_of(document)
+    }
+
+    /// The document `template` becomes with `disclosures`.
+    pub fn filled(template: &str, disclosures: &[SlotDisclosure]) -> Result<String, FillError> {
+        fill_template(template, disclosures)
+    }
+
+    /// Register the DID of `subject` with its own account as the method and
+    /// `guardians` who recover it together.
+    pub fn register(
+        registry: &mut IdentityRegistry,
+        subject: Address,
+        guardians: &[Address],
+        epoch: u64,
+    ) {
+        let method = VerificationMethod::new(*subject.as_bytes(), MethodKind::AccountPolicy);
+        let record =
+            IdentityRecord::new(subject, vec![method], guardians.to_vec(), guardians.len())
+                .expect("a record");
+        registry
+            .apply(&ConsensusKind::PoA, IdentityOp::Register { record }, epoch)
+            .expect("registers");
+    }
+
+    /// [`build_presentation`] over the credentials of `registry`.
+    pub fn presentation(
+        registry: &IdentityRegistry,
+        requester: &Address,
+        subject: &Address,
+        template: &str,
+        disclosures: &[SlotDisclosure],
+        epoch: u64,
+    ) -> Result<(String, PresentationReceipt), FillError> {
+        let find = |id: &[u8; 32]| {
+            registry
+                .is_credential_valid(id, epoch)
+                .map_err(|e| e.to_string())?;
+            registry
+                .credential(id)
+                .cloned()
+                .ok_or_else(|| "unknown to the registry".to_string())
+        };
+        build_presentation(find, requester, subject, template, disclosures, epoch)
+    }
+
+    /// [`check_receipt_at`] and [`UnreadDocument::read`] at genesis scheme statuses, with no account
+    /// opened, on [`CHAIN`].
+    pub fn check(
+        registry: &IdentityRegistry,
+        receipt: &PresentationReceipt,
+        requester: &Address,
+        document: &str,
+        now: u64,
+    ) -> Result<(), FillError> {
+        let schemes = crate::crypto::scheme::SchemeStatusRegistry::genesis();
+        let policies = crate::account_abstraction::auth_policy::AuthPolicyRegistry::default();
+        let check = StatementCheck {
+            schemes: &schemes,
+            policies: &policies,
+            chain_id: CHAIN,
+        };
+        check_receipt_at(
+            check,
+            registry,
+            receipt,
+            requester,
+            document.to_owned(),
+            now,
+        )?
+        .read()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{check, presentation, register, Holder, CHAIN};
     use super::*;
 
     #[test]
@@ -895,11 +1003,10 @@ mod tests {
             document_digest: document_digest_of("doc"),
             epoch: 1,
             entries: vec![entry; MAX_RECEIPT_ENTRIES + 1],
-            subject_public_key: Vec::new(),
-            signature: Vec::new(),
+            said: None,
         };
         assert_eq!(
-            check_receipt(&registry, &receipt, &requester, "doc"),
+            check(&registry, &receipt, &requester, "doc", 1),
             Err(FillError::TooManyEntries {
                 max: MAX_RECEIPT_ENTRIES
             })
@@ -908,9 +1015,10 @@ mod tests {
 
     #[test]
     fn a_signed_empty_receipt_is_not_a_credential_presentation() {
-        let subject_key = crate::crypto::primitives::KeyPair::from_seed(&[31; 32])
-            .expect("deterministic subject keypair");
-        let subject = Address::from(subject_key.public_key_bytes());
+        let mut holder = Holder::new(31);
+        let subject = holder.address();
+        let mut registry = IdentityRegistry::new();
+        register(&mut registry, subject, &[], 5);
         let requester = Address([7u8; 32]);
         let document = "No identity fields";
         let mut receipt = PresentationReceipt {
@@ -919,15 +1027,10 @@ mod tests {
             document_digest: document_digest_of(document),
             epoch: 5,
             entries: Vec::new(),
-            subject_public_key: Vec::new(),
-            signature: Vec::new(),
+            said: None,
         };
-        receipt.sign(&subject_key);
-        receipt
-            .verify_binding()
-            .expect("the empty receipt has a valid subject signature");
-
-        let check_error = check_receipt(&IdentityRegistry::new(), &receipt, &requester, document)
+        holder.say(&mut receipt, CHAIN);
+        let check_error = check(&registry, &receipt, &requester, document, 5)
             .expect_err("an empty signed receipt must not count as credential evidence");
         assert!(matches!(
             &check_error,
@@ -938,15 +1041,8 @@ mod tests {
             "presentation receipt opens no credential fields"
         );
 
-        let build_error = build_presentation(
-            &IdentityRegistry::new(),
-            &requester,
-            &subject,
-            document,
-            &[],
-            5,
-        )
-        .expect_err("the builder must not create a receipt the verifier refuses");
+        let build_error = presentation(&registry, &requester, &subject, document, &[], 5)
+            .expect_err("the builder must not create a receipt the verifier refuses");
         assert!(matches!(
             &build_error,
             FillError::MissingSlot { slot } if slot.is_empty()
@@ -980,53 +1076,20 @@ mod tests {
 
     #[test]
     fn a_presentation_is_built_checked_and_unmade_by_revocation() {
-        use crate::core::hash::hash_fields_bytes as hf;
         use crate::registry::identity::{
             credential_id, field_commitment, CredentialCommitment, FieldCommitment, IdentityOp,
-            IdentityRecord, MethodKind, VerificationMethod,
         };
         use crate::registry::IdentityRegistry;
-        // The subject is an account-key holder - the
-        // presentation receipt must be signable and is verified as such.
-        let subject_key = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let subject = Address::from(subject_key.public_key_bytes());
+        let mut holder = Holder::new(9);
+        let subject = holder.address();
         let issuer = Address([9u8; 32]);
         let requester = Address([7u8; 32]);
         let salt = [3u8; 32];
         let value = "Elif Ayaz";
 
         let mut registry = IdentityRegistry::new();
-        let key = hf(&[b"issuer-key"]);
-        registry
-            .apply(
-                &crate::domain::ConsensusKind::PoA,
-                IdentityOp::Register {
-                    record: IdentityRecord::new(
-                        subject,
-                        vec![VerificationMethod::new(key, MethodKind::AccountPolicy)],
-                        vec![],
-                        0,
-                    )
-                    .unwrap(),
-                },
-                50,
-            )
-            .unwrap();
-        registry
-            .apply(
-                &crate::domain::ConsensusKind::PoA,
-                IdentityOp::Register {
-                    record: IdentityRecord::new(
-                        issuer,
-                        vec![VerificationMethod::new(key, MethodKind::AccountPolicy)],
-                        vec![],
-                        0,
-                    )
-                    .unwrap(),
-                },
-                50,
-            )
-            .unwrap();
+        register(&mut registry, subject, &[], 50);
+        register(&mut registry, issuer, &[], 50);
         let credential = CredentialCommitment {
             issuer,
             subject,
@@ -1062,7 +1125,7 @@ mod tests {
             salt,
         };
         let template = "Customer: {{legal_name}}.";
-        let (filled, receipt) = build_presentation(
+        let (filled, receipt) = presentation(
             &registry,
             &requester,
             &subject,
@@ -1074,42 +1137,58 @@ mod tests {
         assert_eq!(filled, "Customer: Elif Ayaz.");
         // An unsigned receipt is refused first; the signed one
         // passes, and the signature covers requester, document and epoch.
+        let answer = |receipt: &PresentationReceipt, requester: &Address, document: &str| {
+            check(&registry, receipt, requester, document, 200)
+        };
         assert_eq!(
-            check_receipt(&registry, &receipt, &requester, &filled),
+            answer(&receipt, &requester, &filled),
             Err(FillError::UnsignedReceipt)
         );
         let mut receipt = receipt;
-        receipt.sign(&subject_key);
-        check_receipt(&registry, &receipt, &requester, &filled).unwrap();
+        // Said for another chain, it says nothing here.
+        holder.say(&mut receipt, CHAIN + 1);
+        assert_eq!(
+            answer(&receipt, &requester, &filled),
+            Err(FillError::BadReceiptSignature)
+        );
+        holder.say(&mut receipt, CHAIN);
+        answer(&receipt, &requester, &filled).unwrap();
         // Rewrite the signed copy: requester, document and epoch are inside
         // the digest, so every rewrite breaks the signature first.
         let mut tampered = receipt.clone();
-        tampered.epoch = 999;
+        tampered.epoch = 199;
         assert_eq!(
-            check_receipt(&registry, &tampered, &requester, &filled),
+            answer(&tampered, &requester, &filled),
             Err(FillError::BadReceiptSignature)
         );
         let mut tampered = receipt.clone();
         tampered.requester = Address([8u8; 32]);
         assert_eq!(
-            check_receipt(&registry, &tampered, &Address([8u8; 32]), &filled),
+            answer(&tampered, &Address([8u8; 32]), &filled),
             Err(FillError::BadReceiptSignature)
+        );
+        // Another account's word, however well signed, is not the subject's.
+        let mut stranger = receipt.clone();
+        Holder::new(10).say(&mut stranger, CHAIN);
+        assert_eq!(
+            answer(&stranger, &requester, &filled),
+            Err(FillError::WrongSigner)
         );
         // A different reader of the same document gets nothing: the receipt
         // is bound to whom it was made for, exactly as promised.
         assert_eq!(
-            check_receipt(&registry, &receipt, &Address([8u8; 32]), &filled),
+            answer(&receipt, &Address([8u8; 32]), &filled),
             Err(FillError::WrongRequester)
         );
         assert_eq!(
-            check_receipt(&registry, &receipt, &requester, "Customer: someone else."),
+            answer(&receipt, &requester, "Customer: someone else."),
             Err(FillError::WrongDocument)
         );
         // A wrong preimage never reaches the fill at all.
-        let mut lying = disclosure.clone();
+        let mut lying = disclosure;
         lying.value = "Impostor".to_string();
         assert!(matches!(
-            build_presentation(&registry, &requester, &subject, template, &[lying], 200),
+            presentation(&registry, &requester, &subject, template, &[lying], 200),
             Err(FillError::DisclosureMismatch { .. })
         ));
         // Revocation unmakes yesterday's presentation: the receipt stands,
@@ -1122,7 +1201,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            check_receipt(&registry, &receipt, &requester, &filled),
+            check(&registry, &receipt, &requester, &filled, 250),
             Err(FillError::CredentialNotValid { .. })
         ));
     }
@@ -1135,39 +1214,21 @@ mod tests {
     /// credential subject, and a relying party cannot resolve it itself.
     #[test]
     fn a_receipt_cannot_open_fields_from_another_subjects_credential() {
-        use crate::core::hash::hash_fields_bytes as hf;
         use crate::registry::identity::{
             credential_id, field_commitment, CredentialCommitment, FieldCommitment, IdentityOp,
-            IdentityRecord, MethodKind, VerificationMethod,
         };
         use crate::registry::IdentityRegistry;
-        let victim_key = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let victim = Address::from(victim_key.public_key_bytes());
-        let attacker_key = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let attacker = Address::from(attacker_key.public_key_bytes());
+        let victim = Holder::new(11).address();
+        let mut holder = Holder::new(12);
+        let attacker = holder.address();
         let issuer = Address([9u8; 32]);
         let requester = Address([7u8; 32]);
         let salt = [5u8; 32];
         let value = "Elif Ayaz";
-        let key = hf(&[b"issuer-key"]);
 
         let mut registry = IdentityRegistry::new();
-        for holder in [victim, issuer] {
-            registry
-                .apply(
-                    &crate::domain::ConsensusKind::PoA,
-                    IdentityOp::Register {
-                        record: IdentityRecord::new(
-                            holder,
-                            vec![VerificationMethod::new(key, MethodKind::AccountPolicy)],
-                            vec![],
-                            0,
-                        )
-                        .unwrap(),
-                    },
-                    50,
-                )
-                .unwrap();
+        for subject in [victim, attacker, issuer] {
+            register(&mut registry, subject, &[], 50);
         }
         let credential = CredentialCommitment {
             issuer,
@@ -1212,15 +1273,11 @@ mod tests {
                 value_digest: value_digest_of(value),
                 proof,
             }],
-            subject_public_key: Vec::new(),
-            signature: Vec::new(),
+            said: None,
         };
-        receipt.sign(&attacker_key);
-        receipt
-            .verify_binding()
-            .expect("the attacker's own signature holds");
+        holder.say(&mut receipt, CHAIN);
         assert!(matches!(
-            check_receipt(&registry, &receipt, &requester, filled),
+            check(&registry, &receipt, &requester, filled, 200),
             Err(FillError::CredentialNotValid { .. })
         ));
     }
@@ -1244,76 +1301,18 @@ mod tests {
     }
 
     #[test]
-    fn check_receipt_refuses_empty_entries() {
-        let registry = IdentityRegistry::new();
-        let key = crate::crypto::primitives::KeyPair::generate().unwrap();
-        let subject = Address::from(key.public_key_bytes());
-        let requester = Address([7u8; 32]);
-        let doc = "Empty presentation";
-        let mut receipt = PresentationReceipt {
-            requester,
-            subject,
-            document_digest: document_digest_of(doc),
-            epoch: 10,
-            entries: Vec::new(),
-            subject_public_key: Vec::new(),
-            signature: Vec::new(),
-        };
-        receipt.sign(&key);
-        assert!(matches!(
-            check_receipt(&registry, &receipt, &requester, doc),
-            Err(FillError::MissingSlot { ref slot }) if slot.is_empty()
-        ));
-    }
-
-    #[test]
     fn check_receipt_refuses_document_unbacked_by_opened_value() {
         use crate::registry::{
             credential_id, field_commitment, CredentialCommitment, FieldCommitment, IdentityOp,
-            IdentityRecord, MethodKind, VerificationMethod,
         };
         let mut registry = IdentityRegistry::new();
-        let subject_key = crate::crypto::primitives::KeyPair::from_seed(&[51u8; 32]).unwrap();
-        let subject = Address::from(subject_key.public_key_bytes());
+        let mut holder = Holder::new(51);
+        let subject = holder.address();
         let issuer = Address([52u8; 32]);
         let requester = Address([53u8; 32]);
         let poa = crate::domain::ConsensusKind::PoA;
-        registry
-            .apply(
-                &poa,
-                IdentityOp::Register {
-                    record: IdentityRecord::new(
-                        subject,
-                        vec![VerificationMethod::new(
-                            [1u8; 32],
-                            MethodKind::AccountPolicy,
-                        )],
-                        vec![],
-                        0,
-                    )
-                    .unwrap(),
-                },
-                0,
-            )
-            .unwrap();
-        registry
-            .apply(
-                &poa,
-                IdentityOp::Register {
-                    record: IdentityRecord::new(
-                        issuer,
-                        vec![VerificationMethod::new(
-                            [2u8; 32],
-                            MethodKind::AccountPolicy,
-                        )],
-                        vec![],
-                        0,
-                    )
-                    .unwrap(),
-                },
-                0,
-            )
-            .unwrap();
+        register(&mut registry, subject, &[], 0);
+        register(&mut registry, issuer, &[], 0);
         let salt = [0x33u8; 32];
         let credential = CredentialCommitment {
             issuer,
@@ -1328,15 +1327,9 @@ mod tests {
         };
         let cid = credential_id(&credential);
         registry
-            .apply(
-                &poa,
-                IdentityOp::Issue {
-                    credential: credential.clone(),
-                },
-                0,
-            )
+            .apply(&poa, IdentityOp::Issue { credential }, 0)
             .unwrap();
-        let (honest_doc, mut honest_receipt) = build_presentation(
+        let (honest_doc, mut honest_receipt) = presentation(
             &registry,
             &requester,
             &subject,
@@ -1351,16 +1344,16 @@ mod tests {
             5,
         )
         .unwrap();
-        honest_receipt.sign(&subject_key);
-        check_receipt_at(&registry, &honest_receipt, &requester, &honest_doc, 9).unwrap();
+        holder.say(&mut honest_receipt, CHAIN);
+        check(&registry, &honest_receipt, &requester, &honest_doc, 9).unwrap();
         // Expired at live epoch 10 even though receipt.epoch == 5 was valid then.
         assert!(matches!(
-            check_receipt_at(&registry, &honest_receipt, &requester, &honest_doc, 10),
+            check(&registry, &honest_receipt, &requester, &honest_doc, 10),
             Err(FillError::CredentialNotValid { .. })
         ));
         // Future-stamped relative to live epoch 4.
         assert!(matches!(
-            check_receipt_at(&registry, &honest_receipt, &requester, &honest_doc, 4),
+            check(&registry, &honest_receipt, &requester, &honest_doc, 4),
             Err(FillError::CredentialNotValid { .. })
         ));
 
@@ -1372,12 +1365,11 @@ mod tests {
             document_digest: document_digest_of(false_doc),
             epoch: 5,
             entries: honest_receipt.entries.clone(),
-            subject_public_key: Vec::new(),
-            signature: Vec::new(),
+            said: None,
         };
-        forged.sign(&subject_key);
+        holder.say(&mut forged, CHAIN);
         assert!(matches!(
-            check_receipt_at(&registry, &forged, &requester, false_doc, 5),
+            check(&registry, &forged, &requester, false_doc, 5),
             Err(FillError::DisclosureMismatch { ref slot }) if slot == "age"
         ));
     }
@@ -1386,31 +1378,15 @@ mod tests {
     fn duplicate_disclosed_values_require_distinct_non_overlapping_document_occurrences() {
         use crate::registry::{
             credential_id, field_commitment, CredentialCommitment, FieldCommitment, IdentityOp,
-            IdentityRecord, MethodKind, VerificationMethod,
         };
         let mut registry = IdentityRegistry::new();
-        let subject_key = crate::crypto::primitives::KeyPair::from_seed(&[61u8; 32]).unwrap();
-        let subject = Address::from(subject_key.public_key_bytes());
+        let mut holder = Holder::new(61);
+        let subject = holder.address();
         let issuer = Address([62u8; 32]);
         let requester = Address([63u8; 32]);
         let poa = crate::domain::ConsensusKind::PoA;
-        for (addr, mk) in [(subject, [11u8; 32]), (issuer, [12u8; 32])] {
-            registry
-                .apply(
-                    &poa,
-                    IdentityOp::Register {
-                        record: IdentityRecord::new(
-                            addr,
-                            vec![VerificationMethod::new(mk, MethodKind::AccountPolicy)],
-                            vec![],
-                            0,
-                        )
-                        .unwrap(),
-                    },
-                    0,
-                )
-                .unwrap();
-        }
+        register(&mut registry, subject, &[], 0);
+        register(&mut registry, issuer, &[], 0);
         let salt1 = [0x11u8; 32];
         let salt2 = [0x22u8; 32];
         let credential = CredentialCommitment {
@@ -1432,15 +1408,9 @@ mod tests {
         };
         let cid = credential_id(&credential);
         registry
-            .apply(
-                &poa,
-                IdentityOp::Issue {
-                    credential: credential.clone(),
-                },
-                0,
-            )
+            .apply(&poa, IdentityOp::Issue { credential }, 0)
             .unwrap();
-        let (two_doc, mut valid_receipt) = build_presentation(
+        let (two_doc, mut valid_receipt) = presentation(
             &registry,
             &requester,
             &subject,
@@ -1465,9 +1435,9 @@ mod tests {
         )
         .unwrap();
         let entries = valid_receipt.entries.clone();
-        valid_receipt.sign(&subject_key);
+        holder.say(&mut valid_receipt, CHAIN);
         // Two genuinely disjoint occurrences of "aa" succeed cleanly.
-        check_receipt_at(&registry, &valid_receipt, &requester, &two_doc, 5).unwrap();
+        check(&registry, &valid_receipt, &requester, &two_doc, 5).unwrap();
 
         // Only one occurrence of "aa" (paired with a false claim on "resident") fails.
         let single_doc = "adult: aa, resident: no";
@@ -1477,12 +1447,11 @@ mod tests {
             document_digest: document_digest_of(single_doc),
             epoch: 5,
             entries: entries.clone(),
-            subject_public_key: Vec::new(),
-            signature: Vec::new(),
+            said: None,
         };
-        single_receipt.sign(&subject_key);
+        holder.say(&mut single_receipt, CHAIN);
         assert!(matches!(
-            check_receipt_at(&registry, &single_receipt, &requester, single_doc, 5),
+            check(&registry, &single_receipt, &requester, single_doc, 5),
             Err(FillError::DisclosureMismatch { ref slot }) if slot == "resident"
         ));
 
@@ -1494,12 +1463,11 @@ mod tests {
             document_digest: document_digest_of(overlap_doc),
             epoch: 5,
             entries,
-            subject_public_key: Vec::new(),
-            signature: Vec::new(),
+            said: None,
         };
-        overlap_receipt.sign(&subject_key);
+        holder.say(&mut overlap_receipt, CHAIN);
         assert!(matches!(
-            check_receipt_at(&registry, &overlap_receipt, &requester, overlap_doc, 5),
+            check(&registry, &overlap_receipt, &requester, overlap_doc, 5),
             Err(FillError::DisclosureMismatch { ref slot }) if slot == "resident"
         ));
     }

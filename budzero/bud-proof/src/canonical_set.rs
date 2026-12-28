@@ -5,8 +5,10 @@
 //! proof side, so the verifier can warn - or refuse - when a proof was
 //! produced for a program that is not part of the canonical set. The two
 //! sides are cross-pinned: the gate checks that this file still lists the
-//! exact values it pins, and `prove_and_verify_canonical_program` proves
-//! that a canonical proof survives the check.
+//! exact values it pins (`the_four_programs_are_pinned_exactly_as_the_gate_pins_them`
+//! and `gate_token_crosscheck` below), and
+//! `Plonky3Adapter::verify_canonical_program` refuses a proof for a program
+//! outside the set.
 //!
 //! The hashes are Keccak-256 over the little-endian instruction words,
 //! matching `adapter.rs::program_hash_of`.
@@ -37,7 +39,7 @@ pub const CANONICAL_PROGRAM_HASHES: [&str; 4] = [
     // Storage challenge: [VerifyMerkle rd=1 rs1=2 rs2=3 imm=256, Halt].
     "3adbf9c8e6afb8ef243e9063ad25ccd2b890d91e2bd88816a1a909ce2c5b15d4",
     // Matmul guest [2,3,2].
-    "4c4e86b4d34230df02acb991eb3111e459fb8bf06dd2b65b78c143b7f8b7e8c7",
+    "f007608b0b149cb2706caeecd263558684495e359dbc70028f5b20a815bd8dd8",
     // Private-transfer check (12 instructions).
     "313a4da25d92952dbd14ce71c2f30fdab7cd47a397a612403f7da1562dabf154",
     // Syscall-context check (7 instructions).
@@ -124,7 +126,7 @@ mod tests {
         );
         assert_eq!(
             CANONICAL_PROGRAM_HASHES[1],
-            "4c4e86b4d34230df02acb991eb3111e459fb8bf06dd2b65b78c143b7f8b7e8c7"
+            "f007608b0b149cb2706caeecd263558684495e359dbc70028f5b20a815bd8dd8"
         );
         assert_eq!(
             CANONICAL_PROGRAM_HASHES[2],
@@ -149,7 +151,7 @@ mod digest_crosscheck {
             .map(|d| d.iter().map(|b| format!("{b:02x}")).collect())
             .unwrap_or_default();
         assert!(
-            hex.starts_with("7068f0e7209ca558"),
+            hex.starts_with("408c221f435aaffd"),
             "canonical-set digest must match the gate token (got {hex})"
         );
     }

@@ -1,0 +1,43 @@
+# budlum-light under systemd: the light client that keeps the gateway's
+# checkpoint file current.
+#
+# It starts from the published genesis file, follows the chain's finality with
+# proofs the node serves and writes the `.bud` registry root of each checkpoint
+# it verified. The node is not trusted: a root both lanes did not certify never
+# reaches the file.
+[Unit]
+Description=Budlum light client for the .bud name gateway
+Documentation=https://github.com/budlum-xyz/budlum
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=budlum-gateway
+Group=budlum-gateway
+ExecStart=/usr/local/bin/budlum-light follow \
+    --rpc http://127.0.0.1:8545 \
+    --genesis /etc/budlum-gateway/genesis.json \
+    --trust /var/lib/budlum-gateway/trust.json \
+    --checkpoints /var/lib/budlum-gateway/checkpoints.toml
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/budlum-gateway
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

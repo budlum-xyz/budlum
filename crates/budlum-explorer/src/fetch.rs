@@ -30,7 +30,7 @@ pub enum Target {
     Bud(ContentId),
     /// An IPFS CID in string form; the fetcher parses it.
     Ipfs(String),
-    /// An Arweave `data_root`, as raw bytes.
+    /// An Arweave `data_root` or transaction id, 32 raw bytes.
     Arweave(Vec<u8>),
     /// An ordinary HTTPS address.
     Https(String),
@@ -201,38 +201,39 @@ pub fn fetch_and_verify<T: Transport>(transport: &T, target: &Target) -> Result<
     Ok(Fetched { bytes, evidence })
 }
 
+/// A 32-byte Arweave value is a `data_root` or a transaction id, and the two
+/// cannot be told apart by looking. Bytes that rebuild it are verified; bytes
+/// that do not may still belong to a transaction of that id, whose header this
+/// version does not verify, so they stay a claim.
 fn verify_arweave_target(root: &[u8], bytes: &[u8]) -> Evidence {
-    if root.len() == 32 {
-        if root.iter().all(|&b| b == 0) {
-            Evidence::new().with(Claim::new(
-                "arweave",
-                Strength::Refused,
-                "an all-zero 32-byte Arweave transaction id cannot name a real object",
-            ))
-        } else {
-            Evidence::new().with(Claim::new(
-                "arweave",
-                Strength::RpcClaimOnly,
-                "arweave-ns carries a 32-byte transaction id rather than a 48-byte \
-                 data_root; without a verified transaction header the content bytes \
-                 cannot be bound to the id",
-            ))
-        }
-    } else {
-        match arweave::verify(root, bytes) {
-            ArweaveVerdict::Verified => Evidence::new().with(Claim::new(
-                "arweave",
-                Strength::Verified,
-                "the data_root derived from the bytes equals the one in the transaction",
-            )),
-            ArweaveVerdict::RootMismatch { expected, produced } => {
-                Evidence::new().with(Claim::new(
-                    "arweave",
-                    Strength::Refused,
-                    &format!("the data_root is {produced}, expected {expected}"),
-                ))
-            }
-        }
+    if root.len() != 32 {
+        return Evidence::new().with(Claim::new(
+            "arweave",
+            Strength::Refused,
+            "an Arweave data_root or transaction id is 32 bytes",
+        ));
+    }
+    if root.iter().all(|&b| b == 0) {
+        return Evidence::new().with(Claim::new(
+            "arweave",
+            Strength::Refused,
+            "an all-zero 32-byte Arweave transaction id cannot name a real object",
+        ));
+    }
+    match arweave::verify(root, bytes) {
+        ArweaveVerdict::Verified => Evidence::new().with(Claim::new(
+            "arweave",
+            Strength::Verified,
+            "the data_root derived from the bytes equals the one named",
+        )),
+        ArweaveVerdict::RootMismatch { produced, .. } => Evidence::new().with(Claim::new(
+            "arweave",
+            Strength::RpcClaimOnly,
+            &format!(
+                "the bytes have the data_root {produced}; without a verified transaction \
+                 header they cannot be bound to the transaction id named"
+            ),
+        )),
     }
 }
 
@@ -334,7 +335,7 @@ mod tests {
         let t = Table::with(s, b"whatever");
         let got = fetch_and_verify(&t, &Target::Ipfs(s.to_string())).unwrap();
         assert_eq!(got.evidence.weakest(), Strength::RpcClaimOnly);
-        assert!(got.is_displayable(), "yasaklamiyoruz, etiketliyoruz");
+        assert!(got.is_displayable(), "it is not forbidden, it is labelled");
     }
 
     #[test]
@@ -344,6 +345,12 @@ mod tests {
         let t = Table::with(&hex::encode(root), bytes);
         let got = fetch_and_verify(&t, &Target::Arweave(root.to_vec())).unwrap();
         assert_eq!(got.evidence.weakest(), Strength::Verified);
+
+        // No Arweave value has another length, so none of them is shown.
+        let long = vec![0x42u8; 48];
+        let t = Table::with(&hex::encode(&long), bytes);
+        let got = fetch_and_verify(&t, &Target::Arweave(long)).unwrap();
+        assert_eq!(got.evidence.weakest(), Strength::Refused);
     }
 
     #[test]

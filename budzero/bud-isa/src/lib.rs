@@ -53,6 +53,22 @@ pub enum Opcode {
     /// Sum-conservation - proves Σinputs == Σoutputs without revealing
     /// Amounts (homomorphic commitment). Mainnet-gated.
     SumConservation = 0x22,
+    /// Start a 256-bit hash: clear the four-lane hash accumulator.
+    ///
+    /// `HashInit`, `HashAbsorb` and `HashSqueeze` together are the wide hash
+    /// of the machine. The accumulator is four field elements of machine
+    /// state, next to the registers. A hash of `n` words is one `HashInit`,
+    /// `HashAbsorb(tag, n)`, one `HashAbsorb` per pair of words, and four
+    /// `HashSqueeze`. Operands are ignored.
+    HashInit = 0x23,
+    /// Absorb two words: `acc = P([rs1, rs2, acc0..3, tag])[0..4]`, one
+    /// Poseidon permutation with four lanes of capacity. `rd` and `imm` are
+    /// ignored.
+    HashAbsorb = 0x24,
+    /// Read one lane: `rd = acc0`, and the accumulator rotates by one lane,
+    /// so four in a row read all of it and leave it as it was. `rs1`, `rs2`
+    /// and `imm` are ignored.
+    HashSqueeze = 0x25,
 }
 
 impl Opcode {
@@ -161,6 +177,7 @@ impl MainnetActivation {
     }
 }
 
+/// This type is exposed for the callers of `Instruction::decode_for_mainnet`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
     InvalidOpcode(u8),
@@ -284,6 +301,9 @@ impl Instruction {
             0x20 => Opcode::PrivacyCommit,
             0x21 => Opcode::NullifierCheck,
             0x22 => Opcode::SumConservation,
+            0x23 => Opcode::HashInit,
+            0x24 => Opcode::HashAbsorb,
+            0x25 => Opcode::HashSqueeze,
             _ => return Err(DecodeError::InvalidOpcode(op_u8)),
         };
         Ok(Self {
@@ -295,6 +315,10 @@ impl Instruction {
         })
     }
 
+    /// Decodes under `profile`.
+    ///
+    /// Convenience: exposed for the tests of the VM, which run the testing
+    /// profile.
     pub fn decode_for_profile(val: u64, profile: IsaProfile) -> Result<Self, DecodeError> {
         let inst = Self::decode_any(val)?;
         if inst.opcode.is_experimental() && profile == IsaProfile::Production {

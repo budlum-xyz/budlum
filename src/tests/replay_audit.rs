@@ -228,3 +228,22 @@ async fn a_bns_name_registered_by_transaction_survives_a_restart() {
         );
     }
 }
+
+/// A start rebuilds the checkpoint subjects from the blocks it holds. It used
+/// to begin with none, so a restarted validator could neither attest nor take
+/// an attestation of the checkpoint the network was still voting on.
+#[test]
+fn a_restart_keeps_the_subjects_of_the_checkpoints() {
+    use crate::tests::block_door_harness::{BlockHarness, CHAIN_ID};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("subjects.db");
+    let mut node = BlockHarness::open(path.to_str().unwrap());
+    let interval = crate::core::chain_config::finality_checkpoint_interval_for_chain_id(CHAIN_ID);
+    for _ in 0..interval * 3 + 1 {
+        node.chain.produce_block(Address::zero()).unwrap();
+    }
+    let held = node.chain.ldf_subjects.clone();
+    let heights: Vec<u64> = held.keys().copied().collect();
+    assert_eq!(heights, [interval, interval * 2, interval * 3]);
+    assert_eq!(node.restart().chain.ldf_subjects, held);
+}

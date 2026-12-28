@@ -5,6 +5,10 @@ name: PKCS#11 3.2 post-quantum token
 # software token with 3.2 support (kryoptic, built against OpenSSL 3.5 with
 # the `pqc` feature). The token is a test fixture only: mainnet refuses a
 # software token (src/crypto/mainnet_policy.rs).
+#
+# The same job also runs the validator signer against SoftHSM2, the token
+# `config/testnet.toml` names: a key provisioned the way
+# `ops/TESTNET_FIRST_RUN.md` describes must open, be announced and sign.
 
 on:
   pull_request:
@@ -102,3 +106,25 @@ jobs:
             exit 1
           fi
           grep -q "test result: ok. 1 passed" /tmp/pkcs11-pq.txt
+      - name: Install SoftHSM2 (the token the testnet profile names)
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y -qq --fix-missing softhsm2
+      - name: Validator signer against SoftHSM2
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/softhsm/tokens"
+          printf 'directories.tokendir = %s\nobjectstore.backend = file\n' \
+            "$RUNNER_TEMP/softhsm/tokens" > "$RUNNER_TEMP/softhsm/softhsm2.conf"
+          export SOFTHSM2_CONF="$RUNNER_TEMP/softhsm/softhsm2.conf"
+          export BUDLUM_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so
+          test -f "$BUDLUM_SOFTHSM_MODULE"
+          cargo test --lib --release softhsm_signer_tests -- --nocapture --test-threads=1 2>&1 | tee /tmp/softhsm.txt
+          # The test returns early when the module variable is unset; the job
+          # must prove it really ran against the token.
+          if grep -q "did not run" /tmp/softhsm.txt; then
+            echo "the SoftHSM2 signer test did not run" >&2
+            exit 1
+          fi
+          grep -q "test result: ok. 1 passed" /tmp/softhsm.txt

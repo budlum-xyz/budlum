@@ -1,6 +1,6 @@
 //! What an AI inference layer model is allowed to read, and in what form.
 //!
-//! AI inference layer already answers "may this operator touch this data" through Pollen.
+//! AI inference layer already answers "may this operator touch this data" through the data market.
 //! This module answers the question underneath it: **what kind of reading is
 //! being asked for.** Text and an image are not the same request even when
 //! the grant is identical, because they cost different amounts, they fail in
@@ -40,37 +40,31 @@
 //! `ai_inference::admit_inference_request` on both executor paths.
 
 use crate::bud::ContentId;
-use crate::core::hash::hash_fields_bytes;
 use crate::data_market::AssetId;
-
-/// Alias for perception data-asset identifiers.
-///
-/// Convenience: exposed for AI perception request construction across callers.
-pub type DataAssetId = AssetId;
 
 /// The largest text input a model may be asked to read, in bytes.
 ///
 /// UTF-8 bytes rather than characters or tokens: bytes are the only unit both
 /// sides can agree on without running a tokeniser, and a tokeniser is a model
 /// choice that must not leak into an admission check.
-pub const MAX_TEXT_INPUT_BYTES: u32 = 1024 * 1024;
+const MAX_TEXT_INPUT_BYTES: u32 = 1024 * 1024;
 
 /// The largest still image a model may be asked to read, in pixels.
 ///
 /// Pixels rather than bytes, because a compressed image can be small on disk
 /// and enormous once decoded, and the cost that matters is the decoded one.
 /// Sixteen megapixels is past any photograph a phone produces.
-pub const MAX_IMAGE_INPUT_PIXELS: u32 = 16 * 1024 * 1024;
+const MAX_IMAGE_INPUT_PIXELS: u32 = 16 * 1024 * 1024;
 
 /// The largest audio input a model may be asked to read, in milliseconds.
-pub const MAX_AUDIO_INPUT_MILLIS: u32 = 60 * 60 * 1000;
+const MAX_AUDIO_INPUT_MILLIS: u32 = 60 * 60 * 1000;
 
 /// The largest number of video frames a model may be asked to read.
 ///
 /// Frames rather than duration, because the work is per frame and a long
 /// still-heavy clip costs less than a short busy one. Bounded low on purpose:
 /// video reading is the most expensive modality here and the least proven.
-pub const MAX_VIDEO_INPUT_FRAMES: u32 = 4096;
+const MAX_VIDEO_INPUT_FRAMES: u32 = 4096;
 
 /// What kind of reading a request is asking for.
 ///
@@ -131,7 +125,7 @@ impl PerceptionKind {
     /// for the name of it. A single shared number would have to be bytes,
     /// and bytes are the wrong unit for three of the four.
     #[must_use]
-    pub const fn max_units(self) -> u32 {
+    const fn max_units(self) -> u32 {
         match self {
             Self::Text => MAX_TEXT_INPUT_BYTES,
             Self::Image => MAX_IMAGE_INPUT_PIXELS,
@@ -143,7 +137,7 @@ impl PerceptionKind {
     /// The name of the unit this modality is measured in, for error messages
     /// and for anything reporting a quota to an operator.
     #[must_use]
-    pub const fn perception_unit(self) -> &'static str {
+    const fn perception_unit(self) -> &'static str {
         match self {
             Self::Text => "bytes",
             Self::Image => "pixels",
@@ -151,22 +145,11 @@ impl PerceptionKind {
             Self::Video => "frames",
         }
     }
-
-    /// Whether reading this modality requires a decoding step the chain does
-    /// not perform.
-    ///
-    /// Text does not; the other three do. This matters because a decoder is
-    /// where a malformed input turns into unbounded work, and because two
-    /// operators running different decoders can disagree about what an image
-    /// contains. Anything built on top of this has to treat a decoded
-    /// modality as an operator-local result, never as a consensus fact.
-    #[must_use]
-    pub const fn needs_decoder(self) -> bool {
-        !matches!(self, Self::Text)
-    }
 }
 
 /// Why a perception request was refused.
+///
+/// This type is exposed for the callers of `check_admissible`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PerceptionError {
     /// The declared size is zero. An empty read has no cost and no meaning,
@@ -263,6 +246,7 @@ impl ModalitySet {
     /// short name made this module report as wired against sentences like
     /// "a node built with the other one".
     #[must_use]
+    #[cfg(test)]
     pub fn with_modality(self, kind: PerceptionKind) -> Self {
         Self(self.0 | Self::bit(kind))
     }
@@ -275,6 +259,7 @@ impl ModalitySet {
 
     /// How many modalities are declared.
     #[must_use]
+    #[cfg(test)]
     pub const fn declared_count(self) -> u32 {
         self.0.count_ones()
     }
@@ -289,7 +274,7 @@ impl ModalitySet {
 /// A declared read: which object, what kind, and how much of it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PerceptionRequest {
-    /// The Pollen asset the content belongs to. Carried so the permission
+    /// The data market asset the content belongs to. Carried so the permission
     /// check and the modality check name the same thing; a request that
     /// passed one for asset A and the other for asset B would be a hole.
     pub asset_id: AssetId,
@@ -297,7 +282,7 @@ pub struct PerceptionRequest {
     pub content_id: ContentId,
     /// What kind of reading this is.
     pub kind: PerceptionKind,
-    /// How much, in the unit of [`PerceptionKind::perception_unit`].
+    /// How much, in the unit of `PerceptionKind::perception_unit`.
     pub declared_units: u32,
 }
 
@@ -334,23 +319,6 @@ impl PerceptionRequest {
             });
         }
         Ok(())
-    }
-
-    /// Domain-tagged commitment to this read.
-    ///
-    /// Every field is hashed, including the asset. Leaving the asset out
-    /// would let one commitment stand for reads of two different assets that
-    /// happen to share a content id, which is exactly what deduplication
-    /// makes possible.
-    #[must_use]
-    pub fn perception_commitment_tag(&self) -> [u8; 32] {
-        hash_fields_bytes(&[
-            b"BDLM_AI_PERCEPTION_V1",
-            &self.asset_id.0,
-            &self.content_id.digest,
-            &[self.kind.perception_tag()],
-            &self.declared_units.to_le_bytes(),
-        ])
     }
 }
 
@@ -447,22 +415,6 @@ mod tests {
     }
 
     #[test]
-    fn only_text_reaches_the_model_without_a_decoder() {
-        // A decoder is where a malformed input becomes unbounded work, and
-        // where two operators can disagree about what an image contains.
-        // Anything built on this must treat a decoded modality as an
-        // operator-local result rather than a consensus fact.
-        assert!(!PerceptionKind::Text.needs_decoder());
-        for kind in [
-            PerceptionKind::Image,
-            PerceptionKind::Audio,
-            PerceptionKind::Video,
-        ] {
-            assert!(kind.needs_decoder(), "{kind:?}");
-        }
-    }
-
-    #[test]
     fn declaring_a_modality_twice_does_not_double_count() {
         let set = ModalitySet::none()
             .with_modality(PerceptionKind::Image)
@@ -490,44 +442,6 @@ mod tests {
         for kind in kinds {
             assert!(set.declares_modality(kind));
         }
-    }
-
-    #[test]
-    fn the_commitment_covers_every_field() {
-        let base = req(PerceptionKind::Text, 100).perception_commitment_tag();
-
-        let mut other_asset = req(PerceptionKind::Text, 100);
-        other_asset.asset_id = AssetId([9; 32]);
-        assert_ne!(other_asset.perception_commitment_tag(), base, "asset_id");
-
-        let mut other_content = req(PerceptionKind::Text, 100);
-        other_content.content_id = ContentId::from_public_digest([9; 32], 0);
-        assert_ne!(
-            other_content.perception_commitment_tag(),
-            base,
-            "content_id"
-        );
-
-        assert_ne!(
-            req(PerceptionKind::Image, 100).perception_commitment_tag(),
-            base,
-            "kind"
-        );
-        assert_ne!(
-            req(PerceptionKind::Text, 101).perception_commitment_tag(),
-            base,
-            "declared_units"
-        );
-    }
-
-    #[test]
-    fn the_commitment_is_stable_across_calls() {
-        // Two nodes hashing the same declaration must agree, or they disagree
-        // about which read was authorised.
-        assert_eq!(
-            req(PerceptionKind::Audio, 5).perception_commitment_tag(),
-            req(PerceptionKind::Audio, 5).perception_commitment_tag()
-        );
     }
 
     #[test]

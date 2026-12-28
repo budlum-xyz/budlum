@@ -94,8 +94,7 @@ fn sign_prevote(sk: &Scalar, epoch: u64, height: u64, hash: &str, voter: Address
 /// The aggregators of different epochs are completely isolated: a voter who
 /// voted in epoch 1 and votes for the same hash in epoch 2 is counted by the new
 /// aggregator in its own window; it does not affect the old aggregator, and the
-/// old one does not affect
-/// Kirletmez).
+/// old one does not pollute the new one.
 #[test]
 fn live_path_epoch_change_isolates_votes() {
     let (snap1, sks1) = make_snapshot(4, 1, 1000);

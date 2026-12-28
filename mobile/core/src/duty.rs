@@ -1,6 +1,6 @@
 //! Duty engine: the production path of the mobile core.
 
-use crate::custody::{Audit, CustodyProofBatch};
+use crate::custody::{custody_proofs_digest, Audit, CustodyProof, CustodyProofBatch};
 use crate::error::CoreError;
 use crate::handover::{fetch_from_holders, fetch_verified_from_holders, Holder, ShareSource};
 use crate::policy::Policy;
@@ -66,8 +66,26 @@ pub enum DutyTx {
         /// Object keys, strictly ascending.
         objects: Vec<[u8; 32]>,
     },
+    /// Custody rule 2: confirm every share placed with the signer in one
+    /// epoch, but those of `except`.
+    CustodyAckEpoch {
+        /// The placement epoch.
+        epoch: u64,
+        /// Objects the phone did not receive, strictly ascending.
+        except: Vec<[u8; 32]>,
+    },
     /// Answer open audits.
     CustodyProofBatch(CustodyProofBatch),
+    /// Custody rule 2: answer open audits. The proofs go in the
+    /// transaction's witness and the body carries their digest.
+    CustodyAnswers {
+        /// The `(object, segment)` of each answer, strictly ascending.
+        answers: Vec<([u8; 32], u64)>,
+        /// [`custody_proofs_digest`] of `proofs`.
+        proofs_digest: [u8; 32],
+        /// One proof an answer, in its order.
+        proofs: Vec<CustodyProof>,
+    },
     /// Presence for one window.
     Presence(PresenceSignal),
     /// Restore a suspended validator one epoch later.
@@ -292,6 +310,75 @@ impl MobileCore {
         }
     }
 
+    /// The one acknowledgement of `epoch`: `placed` are the objects the chain
+    /// placed with this phone in it, and those it holds nothing of are
+    /// excepted.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError`] when more than [`MAX_ACK_BATCH`] objects are missing.
+    pub fn acknowledge_epoch(&self, epoch: u64, placed: &[[u8; 32]]) -> Result<DutyTx, CoreError> {
+        let missing: std::collections::BTreeSet<[u8; 32]> = placed
+            .iter()
+            .filter(|object| !self.store.holds(object))
+            .copied()
+            .collect();
+        if missing.len() > MAX_ACK_BATCH {
+            return Err(CoreError::new(
+                "mobile_ack_too_many_missing",
+                "an epoch acknowledgement excepts at most 1024 objects",
+            ));
+        }
+        Ok(DutyTx::CustodyAckEpoch {
+            epoch,
+            except: missing.into_iter().collect(),
+        })
+    }
+
+    /// Answer open audits under custody rule 2 with one transaction, each
+    /// proof checked against the stored root first. An audit this phone has
+    /// no share for is left out and shows as missed.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError`] when nothing can be answered or a proof fails its check.
+    pub fn answer_audits(&mut self, audits: &[([u8; 32], Audit)]) -> Result<DutyTx, CoreError> {
+        let mut by_answer = std::collections::BTreeMap::new();
+        let mut missed = false;
+        for (object, audit) in audits {
+            let Some(share) = self.store.matching_audit(object, audit) else {
+                missed = true;
+                continue;
+            };
+            let context = share.proof_context();
+            let proof = self.store.answer(object, audit)?;
+            proof.verify(audit, &context).map_err(|_| {
+                CoreError::new(
+                    "mobile_audit_self_check",
+                    "a proof this core built did not verify",
+                )
+            })?;
+            by_answer.insert((*object, audit.segment), proof);
+        }
+        self.last_audit = if missed {
+            LastAudit::Missed
+        } else {
+            LastAudit::Passed
+        };
+        if by_answer.is_empty() {
+            return Err(CoreError::new(
+                "mobile_audit_unknown_share",
+                "no stored share matches these audits",
+            ));
+        }
+        let (answers, proofs): (Vec<_>, Vec<_>) = by_answer.into_iter().unzip();
+        Ok(DutyTx::CustodyAnswers {
+            answers,
+            proofs_digest: custody_proofs_digest(&proofs),
+            proofs,
+        })
+    }
+
     /// Presence signal for `window`, signed by `sign`.
     pub fn presence_signal<F>(&self, window: u64, ipv4: [u8; 4], sign: F) -> DutyTx
     where
@@ -485,6 +572,7 @@ mod tests {
     fn assignment(object: u8, size: usize) -> AssignedShare {
         let symbol = vec![object; size];
         AssignedShare {
+            segment_path: Vec::new(),
             object: [object; 32],
             segment: 0,
             esi: 0,
@@ -519,5 +607,80 @@ mod tests {
             FREE_SPACE_FLOOR_BYTES + 1_000 - first_size
         );
         assert!(core.release_until_quota(first_size).is_empty());
+    }
+
+    #[test]
+    fn a_phone_acknowledges_an_epoch_and_excepts_what_it_lacks() {
+        let mut core = MobileCore::new(
+            [0; 32],
+            ValidatorClass::Mobile,
+            Vec::new(),
+            FREE_SPACE_FLOOR_BYTES + 10_000,
+        );
+        core.accept_share(assignment(2, 100)).expect("held");
+        assert_eq!(
+            core.acknowledge_epoch(7, &[[9; 32], [2; 32], [1; 32]]),
+            Ok(DutyTx::CustodyAckEpoch {
+                epoch: 7,
+                except: vec![[1; 32], [9; 32]],
+            })
+        );
+    }
+
+    #[test]
+    fn a_phone_answers_its_audits_in_one_transaction_and_orders_them() {
+        let mut core = MobileCore::new(
+            [0; 32],
+            ValidatorClass::Mobile,
+            Vec::new(),
+            FREE_SPACE_FLOOR_BYTES + 10_000,
+        );
+        let mut second = assignment(2, 200);
+        second.segment_path = vec![Some([5; 32]), None];
+        core.accept_share(second).expect("held");
+        core.accept_share(assignment(1, 100)).expect("held");
+        let audit = |sub_block| Audit {
+            segment: 0,
+            position: 0,
+            sub_block,
+        };
+        let asked = [
+            ([2; 32], audit(1)),
+            ([1; 32], audit(0)),
+            ([3; 32], audit(0)),
+        ];
+        let Ok(DutyTx::CustodyAnswers {
+            answers,
+            proofs_digest,
+            proofs,
+        }) = core.answer_audits(&asked)
+        else {
+            panic!("the held shares answer");
+        };
+        assert_eq!(answers, vec![([1; 32], 0), ([2; 32], 0)]);
+        assert_eq!(proofs[1].segment_path, vec![Some([5; 32]), None]);
+        assert_eq!(proofs_digest, custody_proofs_digest(&proofs));
+        assert_eq!(core.status().last_audit, LastAudit::Missed);
+        assert!(core.answer_audits(&asked[2..]).is_err());
+    }
+
+    /// The node pins the same bytes in `src/tests/bud_proof_witness.rs`.
+    #[test]
+    fn the_proof_digest_is_the_nodes() {
+        let proof = CustodyProof {
+            segment: 1,
+            esi: 2,
+            position: 3,
+            sub_block: 4,
+            bytes: [5; crate::custody::SUB_BLOCK],
+            symbol_path: vec![Some([6; 32]), None],
+            root_path: vec![Some([7; 32])],
+            segment_root: [8; 32],
+            segment_path: vec![None],
+        };
+        assert_eq!(
+            hex::encode(custody_proofs_digest(&[proof])),
+            "6abc97fef4cabd1cd25366fd5c6aea1839f465955ef4f9b81bd63bbbbfc29d01"
+        );
     }
 }

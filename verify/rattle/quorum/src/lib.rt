@@ -1,0 +1,54 @@
+//! Quorum thresholds for Budlum's BFT checks, as exact arithmetic on u128.
+//!
+//! Each function is the Rattle twin of the one with the same name in
+//! `src/consensus/quorum_math.rs`. The contracts state the mathematical
+//! property over unbounded naturals (ℕ), so no saturating or wrapping step
+//! can make a check pass that the real inequality would refuse.
+
+#![targets("x86_64-linux")]
+
+/// The least weight `w` with `3 * w > 2 * total`: a strict two-thirds quorum.
+#[total]
+pub fn strict_two_thirds_threshold(total: u128) -> u128
+    ensures above { 2 * total < 3 * result }
+    ensures least { 3 * result ≤ 2 * total + 3 }
+{
+    let q = total / 3;
+    let r = total % 3;
+    if r == 2 { 2 * q + 2 } else { 2 * q + 1 }
+}
+
+/// The least weight `w` with `3 * w >= 2 * total`: at least two thirds.
+#[total]
+pub fn two_thirds_threshold(total: u128) -> u128
+    ensures above { 2 * total ≤ 3 * result }
+    ensures least { 3 * result < 2 * total + 3 }
+{
+    let q = total / 3;
+    let r = total % 3;
+    2 * q + r
+}
+
+/// Whether `signed` is strictly more than two thirds of a nonzero `total`.
+#[total]
+pub fn has_strict_two_thirds(signed: u128, total: u128) -> bool
+    ensures { result ≡ (ltb 0 total && ltb (2 * total) (3 * signed)) }
+{
+    total > 0 && signed >= strict_two_thirds_threshold(total)
+}
+
+/// Whether `weight` is at least two thirds of a nonzero `total`.
+#[total]
+pub fn reaches_two_thirds(weight: u128, total: u128) -> bool
+    ensures { result ≡ (ltb 0 total && leb (2 * total) (3 * weight)) }
+{
+    total > 0 && weight >= two_thirds_threshold(total)
+}
+
+/// Whether `weight` is strictly more than one third of a nonzero `total`.
+#[total]
+pub fn exceeds_one_third(weight: u128, total: u128) -> bool
+    ensures { result ≡ (ltb 0 total && ltb total (3 * weight)) }
+{
+    total > 0 && weight > total / 3
+}

@@ -9,6 +9,7 @@
     "tabs"
   ],
   "host_permissions": [
+    "http://*.budlum.xyz/*",
     "https://*.budlum.xyz/*",
     "http://*.bud/*",
     "https://*.bud/*"
@@ -36,16 +37,11 @@
   "web_accessible_resources": [
     {
       "resources": [
-        "resolver.html",
-        "resolver.js",
-        "bns_host.js",
-        "payment_uri.js",
-        "wasm/*"
+        "resolver.html"
       ],
       "matches": [
-        "https://*.budlum.xyz/*",
-        "http://*.bud/*",
-        "https://*.bud/*"
+        "http://*/*",
+        "https://*/*"
       ]
     }
   ]

@@ -126,7 +126,14 @@ paths:
         - $ref: "#/components/parameters/limit"
         - name: before
           in: query
-          description: Only transactions in blocks below this height (paging).
+          description: |
+            Only transactions in blocks below this height. For the next page,
+            pass `blockNumber` and `index` of the last transaction as `before`
+            and `beforeIndex`.
+          schema: { type: integer, minimum: 0 }
+        - name: beforeIndex
+          in: query
+          description: With `before`, also the transactions of that block below this position.
           schema: { type: integer, minimum: 0 }
       responses:
         "200":
@@ -136,6 +143,7 @@ paths:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/IndexedTransaction" }
+        "404": { $ref: "#/components/responses/NotFound" }
   /v1/producers:
     get:
       summary: Every block producer with its recorded production
@@ -222,7 +230,7 @@ components:
     limit:
       name: limit
       in: query
-      description: Page size, 1 to 100 (default 20).
+      description: Page size, 1 to 100 (default 20). A page ends earlier once it holds 4 MiB.
       schema: { type: integer, minimum: 1, maximum: 100 }
   responses:
     NotFound:
@@ -266,6 +274,16 @@ components:
         producer: { type: string, nullable: true }
         stateRoot: { type: string, nullable: true }
         txRoot: { type: string, nullable: true }
+        ldfCertificate:
+          type: object
+          nullable: true
+          description: The finality certificate of both lanes the block carries.
+          properties:
+            digest: { type: string }
+            checkpoint:
+              type: integer
+              nullable: true
+              description: The height it makes final; null once the block body is pruned.
         transactions:
           type: array
           items: { $ref: "#/components/schemas/Transaction" }

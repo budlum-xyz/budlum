@@ -17,6 +17,9 @@
 //! [`DEVNET_GENESIS_HASH`] in the same change. The test
 //! `devnet_genesis_hash_matches_the_docker_smoke_pin` in the main crate fails
 //! first and prints the new value.
+//!
+//! `SMOKE_IMAGE`, optional, names an image that is already built from
+//! `ops/Dockerfile`; it is tested as it is. Without it the tool builds one.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -31,7 +34,7 @@ const DEVNET_CONTAINER: &str = "budlum-smoke-devnet";
 const RPC_PORT: u16 = 8545;
 pub const DEVNET_CHAIN_ID: &str = "0xb0ce";
 pub const DEVNET_GENESIS_HASH: &str =
-    "0xcdd5756fa689ebfb38c4e4112d3032e8681cb3133e4af3e7a87385c52655fb86";
+    "0x9fa9a0860f2a2dfb13444fb4265987987ddb51d4b14930aca94baca139d475f0";
 const WAIT_SECONDS: u32 = 60;
 const REFUSAL_MARKER: &str = "CRITICAL SECURITY FAILURE";
 
@@ -80,19 +83,37 @@ fn cleanup(failed: bool) {
 }
 
 fn steps(root: &Path) -> Result<String, String> {
-    println!("[docker-smoke] Building Docker image: {IMAGE_NAME}");
-    crate::run_checked(
-        "docker",
-        &["build", "-t", IMAGE_NAME, "-f", "ops/Dockerfile", "."],
-        root,
-    )?;
+    let image = if let Some(name) = named_image(std::env::var("SMOKE_IMAGE").ok()) {
+        // `docker run` pulls a name it does not hold from a registry, and a
+        // pulled image is not the one built here.
+        if !docker_ok(&["image", "inspect", &name], root) {
+            return Err(format!(
+                "SMOKE_IMAGE names {name}, which is not built here."
+            ));
+        }
+        println!("[docker-smoke] Testing the image already built: {name}");
+        name
+    } else {
+        println!("[docker-smoke] Building Docker image: {IMAGE_NAME}");
+        crate::run_checked(
+            "docker",
+            &["build", "-t", IMAGE_NAME, "-f", "ops/Dockerfile", "."],
+            root,
+        )?;
+        IMAGE_NAME.to_string()
+    };
 
-    mainnet_refuses(root)?;
-    devnet_boots(root)
+    mainnet_refuses(root, &image)?;
+    devnet_boots(root, &image)
+}
+
+/// The image `SMOKE_IMAGE` names; an unset or empty variable names none.
+fn named_image(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.is_empty())
 }
 
 /// Half one: an unconfigured mainnet must refuse to start.
-fn mainnet_refuses(root: &Path) -> Result<(), String> {
+fn mainnet_refuses(root: &Path, image: &str) -> Result<(), String> {
     println!("[docker-smoke] Starting {MAINNET_CONTAINER} with --network mainnet (must refuse)");
     let port = RPC_PORT.to_string();
     crate::run_checked(
@@ -102,7 +123,7 @@ fn mainnet_refuses(root: &Path) -> Result<(), String> {
             "-d",
             "--name",
             MAINNET_CONTAINER,
-            IMAGE_NAME,
+            image,
             "--network",
             "mainnet",
             "--port",
@@ -193,7 +214,7 @@ pub fn judge_mainnet(exit: &str, log: &str) -> Result<String, String> {
 }
 
 /// Half two: devnet must boot and identify itself.
-fn devnet_boots(root: &Path) -> Result<String, String> {
+fn devnet_boots(root: &Path, image: &str) -> Result<String, String> {
     println!("[docker-smoke] Starting {DEVNET_CONTAINER} with --network devnet");
     let publish = format!("127.0.0.1:{RPC_PORT}:{RPC_PORT}");
     let listener = format!("0.0.0.0:{RPC_PORT}");
@@ -210,7 +231,7 @@ fn devnet_boots(root: &Path) -> Result<String, String> {
             "BUDLUM_RPC_AUTH_REQUIRED=0",
             "-e",
             "BUDLUM_RPC_ALLOWED_IPS=",
-            IMAGE_NAME,
+            image,
             "--network",
             "devnet",
             "--port",
@@ -328,6 +349,16 @@ pub fn check_genesis(number: &str, hash: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_image_name_builds_one() {
+        assert_eq!(named_image(None), None);
+        assert_eq!(named_image(Some(String::new())), None);
+        assert_eq!(
+            named_image(Some("budlum-core:devnet".to_string())).as_deref(),
+            Some("budlum-core:devnet")
+        );
+    }
 
     #[test]
     fn a_running_mainnet_container_fails() {

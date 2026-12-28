@@ -36,20 +36,14 @@ pub mod non_evm;
 pub mod storage_root;
 
 pub use dependencies::{dependency_report, DependencyReport};
-pub use deployment::{create_address, verify_deployment, DeploymentProof, DeploymentProofError};
+pub use deployment::{verify_deployment, DeploymentProof, DeploymentProofError};
 pub use fee::{
     quote_migration_fee, MigrationFeeOverflow, MigrationFeeQuote, MigrationFeeSchedule,
     MigrationUsage,
 };
 pub use non_evm::{
-    compute_ics23_leaf_hash, fold_sha256_merkle, fold_sha3_merkle, move_entries_hash,
-    move_migration_digest, move_state_leaf, svm_account_leaf, svm_migration_digest,
-    verify_ics23_existence, wasm_contract_info_proof_key, wasm_migration_digest,
-    wasm_storage_entries_hash, wasm_storage_proof_key, Ics23ExistenceProof, Ics23InnerOp,
-    MoveMigrationEntryKind, MoveMigrationRequest, MoveStateProofEntry, SvmMigrationRequest,
-    WasmMigrationRequest, MAX_ICS23_KEY_BYTES, MAX_ICS23_PREFIX_BYTES, MAX_ICS23_VALUE_BYTES,
-    MAX_MOVE_IDENT_BYTES, MAX_MOVE_RESOURCE_BYTES, WASM_CONTRACT_INFO_PREFIX,
-    WASM_CONTRACT_STORE_PREFIX,
+    verify_ics23_existence, Ics23ExistenceProof, Ics23InnerOp, MoveMigrationEntryKind,
+    MoveMigrationRequest, MoveStateProofEntry, SvmMigrationRequest, WasmMigrationRequest,
 };
 
 const DOMAIN_NAME: &str = "Budlum Migration";
@@ -60,13 +54,13 @@ const AUTHORIZATION_TYPE: &str = "MigrationAuthorization(address contract,uint25
 /// Maximum proven storage slots carried in one `ImportEvmStorageChunk`.
 pub const MAX_CHUNK_SLOTS: usize = 4096;
 /// Maximum total proven storage slots that may be staged in one pending EVM migration.
-pub const MAX_STAGED_SLOTS: usize = 65_536;
+const MAX_STAGED_SLOTS: usize = 65_536;
 /// Maximum concurrent pending EVM migrations staged in consensus state.
-pub const MAX_PENDING_MIGRATIONS: usize = 256;
+const MAX_PENDING_MIGRATIONS: usize = 256;
 /// Maximum concurrent pending EVM migrations staged by any single migrator.
-pub const MAX_PENDING_MIGRATIONS_PER_MIGRATOR: usize = 8;
+const MAX_PENDING_MIGRATIONS_PER_MIGRATOR: usize = 8;
 /// Epoch TTL for an unfinalized pending EVM migration before automatic eviction.
-pub const PENDING_MIGRATION_TTL_EPOCHS: u64 = 16;
+pub(crate) const PENDING_MIGRATION_TTL_EPOCHS: u64 = 16;
 
 /// EIP-712 `MigrationAuthorization` signed by the account with deployment authority.
 ///
@@ -527,7 +521,7 @@ pub fn begin_import(
 }
 
 impl MigrationPlan {
-    /// Returns `true` when this staged migration has outlived [`PENDING_MIGRATION_TTL_EPOCHS`].
+    /// Returns `true` when this staged migration has outlived `PENDING_MIGRATION_TTL_EPOCHS`.
     #[must_use]
     pub const fn is_expired(&self, current_epoch: u64) -> bool {
         current_epoch
@@ -548,7 +542,7 @@ impl MigrationPlan {
     pub fn commitment(&self) -> [u8; 32] {
         let mut h = sha2::Sha256::new();
         use sha2::Digest;
-        h.update(b"BDLM_UEL_MIGRATIONS_V1");
+        h.update(b"BDLM_UEL_MIGRATIONS_V2");
         h.update((self.source.domain.len() as u64).to_le_bytes());
         h.update(self.source.domain.as_bytes());
         h.update(self.source.block.to_le_bytes());
@@ -557,6 +551,7 @@ impl MigrationPlan {
         h.update(self.source_chain_id.to_le_bytes());
         h.update(self.source_root);
         h.update(self.account.nonce.to_le_bytes());
+        h.update(self.account.balance_be);
         h.update(self.account.storage_root);
         h.update(self.account.code_hash);
         h.update((self.code.len() as u64).to_le_bytes());
@@ -722,7 +717,7 @@ pub(crate) fn is_native_contract_account_occupied(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub fn is_evm_address_occupied(
+fn is_evm_address_occupied(
     account_state: &AccountState,
     exec_state: &ExecutionState,
     addr20: &[u8; 20],
@@ -1342,7 +1337,7 @@ mod tests {
         state
             .settlement
             .domains
-            .register(crate::domain::plugin::default_domain(
+            .register(crate::domain::default_domain(
                 domain,
                 crate::domain::types::ConsensusKind::PoS,
                 chain_id,

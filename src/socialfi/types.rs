@@ -4,8 +4,7 @@ use crate::core::hash::hash_fields_bytes;
 use serde::{Deserialize, Serialize};
 
 /// Domain tag of a public NFT's metadata commitment.
-/// WIRING: exposed for a client recomputing the commitment a record carries.
-pub const NFT_META_DOMAIN: &[u8] = b"BDLM_NFT_META_V1";
+const NFT_META_DOMAIN: &[u8] = b"BDLM_NFT_META_V1";
 
 /// Whether an NFT's metadata is open on chain.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,7 +49,7 @@ pub struct PublicMeta {
 
 impl PublicMeta {
     /// The commitment a public NFT's record carries: its author name and tags,
-    /// each length-prefixed, under [`NFT_META_DOMAIN`]. Luminance is a live
+    /// each length-prefixed, under `NFT_META_DOMAIN`. Luminance is a live
     /// score, not part of what the author published.
     #[must_use]
     pub fn commitment(&self) -> [u8; 32] {

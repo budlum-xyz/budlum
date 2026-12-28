@@ -48,7 +48,7 @@ use crate::cross_domain::external::quorum::{
     DisputeBehavior, LowParticipantsBehavior, QuorumPolicy,
 };
 use crate::cross_domain::external::registry::{ExternalDomainRegistry, RegistryError};
-use crate::cross_domain::external::selftest::{admit, AdmissionReport};
+use crate::cross_domain::external::selftest::{admit, admit_observed, AdmissionReport};
 use crate::cross_domain::external::spec::{
     AdapterDescriptor, DomainKey, ExternalFinalityAdapter, FinalityAttestation,
     RawConsensusEvidence, SecurityBacking, TimeUnit, VerificationPolicy,
@@ -492,6 +492,85 @@ impl AdapterSpec {
         )
     }
 
+    /// The anchors governance has to pin for this spec's network before the
+    /// domain can register, one `PinExternalAnchor` decision each. The spec
+    /// repeats its anchor and the registration compares the two, so the
+    /// decision can be written from the spec alone.
+    ///
+    /// Empty for `BudZKVM` proofs: the program hash in the spec is the anchor,
+    /// and it stands for itself. A Cardano spec names one per epoch.
+    ///
+    /// Public: exposed for the client that drafts the decision.
+    ///
+    /// # Errors
+    ///
+    /// A spec without its anchor, or one that cannot be encoded.
+    pub fn governance_anchors(&self) -> Result<Vec<PinnedExternalAnchor>, String> {
+        use PinnedExternalAnchor as Anchor;
+        if let Some(pin) = self.inline_spec_pin() {
+            return pin.map(|pin| vec![Anchor::InlineSpec(pin)]);
+        }
+        let one = match self {
+            Self::ZkVm { .. } => return Ok(Vec::new()),
+            Self::OuroborosMithril { pinned, .. } => {
+                return pinned
+                    .as_ref()
+                    .map(|pin| {
+                        pin.epochs
+                            .iter()
+                            .cloned()
+                            .map(Anchor::OuroborosEpoch)
+                            .collect()
+                    })
+                    .ok_or_else(|| "the spec carries no anchor".into())
+            }
+            Self::TendermintCommit {
+                chain_id,
+                validator_set_hash,
+                ..
+            } => validator_set_hash.map(|validator_set_hash| {
+                Anchor::Tendermint(
+                    crate::cross_domain::external::tendermint::PinnedTendermintAnchor {
+                        chain_id: chain_id.clone(),
+                        validator_set_hash,
+                    },
+                )
+            }),
+            Self::EthereumSync { committee, .. } => committee.clone().map(Anchor::Ethereum),
+            Self::BitcoinSpv { anchor, .. } => anchor.clone().map(Anchor::Bitcoin),
+            Self::DataAvailability { committee, .. } => committee.clone().map(Anchor::Da),
+            Self::HotStuffQc { committee, .. } => committee.clone().map(Anchor::HotStuff),
+            Self::DagCertificate { committee, .. } => committee.clone().map(Anchor::Dag),
+            Self::CasperFfg { committee, .. } => committee.clone().map(Anchor::CasperFfg),
+            Self::MysticetiDag { committee, .. } => committee.clone().map(Anchor::Mysticeti),
+            Self::BitVmCovenant { anchor, .. } => anchor.clone().map(Anchor::BitVm),
+            Self::BabylonEots { pinned, .. } => pinned.clone().map(Anchor::BabylonEots),
+            Self::NipopowSuperblock { genesis, .. } => genesis.clone().map(Anchor::Nipopow),
+            Self::Ghostdag { anchor, .. } => anchor.clone().map(Anchor::Ghostdag),
+            Self::HoneyBadgerBft { committee, .. } => committee.clone().map(Anchor::HoneyBadger),
+            Self::PolkadotGrandpa { pinned, .. } => pinned.clone().map(Anchor::Grandpa),
+            Self::AvalancheWarp { pinned, .. } => pinned.clone().map(Anchor::AvalancheSubnet),
+            // The inline families were answered above when they carry their
+            // anchor.
+            Self::SolanaTowerBft { .. }
+            | Self::PoSpaceVdf { .. }
+            | Self::AptosJolteonBft { .. }
+            | Self::NearDoomslugBft { .. }
+            | Self::ChainKeyNiDkg { .. }
+            | Self::HeterogeneousMultiProver { .. }
+            | Self::StarkValidityRollup { .. }
+            | Self::AuxPowPop { .. }
+            | Self::BasedPreconf { .. }
+            | Self::MinaSuccinctRecursive { .. }
+            | Self::RestakingAvs { .. }
+            | Self::SimplexBft { .. }
+            | Self::StellarScp { .. }
+            | Self::TonCatchainBft { .. } => None,
+        };
+        one.map(|anchor| vec![anchor])
+            .ok_or_else(|| "the spec carries no anchor".into())
+    }
+
     /// Whether `family` (an `ExternalVerifierFamily` byte) is one whose trust
     /// anchor travels inline in its spec.
     #[must_use]
@@ -915,6 +994,59 @@ impl AdapterSpec {
     }
 }
 
+/// The admission test a registration runs, for an adapter author to run
+/// before bonding anything: the spec is built exactly as
+/// [`IntakeState::register_domain`] builds it, with the node's pairing check
+/// where the family needs one, and judged by [`admit`].
+///
+/// Only the adapter's own test runs here. The registration also requires that
+/// governance pinned the spec's committee or anchor for its network, and it
+/// checks the economics; those are the node's state, not the author's file.
+#[must_use]
+pub fn admit_spec(
+    spec: &AdapterSpec,
+    golden: RawConsensusEvidence,
+    policy: &VerificationPolicy,
+) -> crate::cross_domain::external::AdmissionReport {
+    admit(spec.build(author_bls(spec), Some(golden)).as_ref(), policy)
+}
+
+/// Why `golden` does not verify under `spec`, in the adapter's words; none
+/// when it does. [`admit_spec`] counts, this says what to mend.
+#[must_use]
+pub fn golden_refusal(
+    spec: &AdapterSpec,
+    golden: &RawConsensusEvidence,
+    policy: &VerificationPolicy,
+) -> Option<String> {
+    let adapter = spec.build(author_bls(spec), None);
+    adapter.verify(golden, policy).err().map(|e| e.to_string())
+}
+
+fn author_bls(spec: &AdapterSpec) -> Option<Box<dyn BlsVerifier>> {
+    if matches!(spec, AdapterSpec::EthereumSync { .. }) {
+        Some(Box::new(PairingBls))
+    } else {
+        None
+    }
+}
+
+/// The refusal of a self-test that did not pass, with the reason the golden
+/// sample was refused for.
+fn admission_refused(
+    adapter: &dyn ExternalFinalityAdapter,
+    golden: &RawConsensusEvidence,
+    policy: &VerificationPolicy,
+    report: &AdmissionReport,
+) -> IntakeError {
+    IntakeError::AdmissionRefused {
+        golden_refusal: adapter.verify(golden, policy).err().map(|e| e.to_string()),
+        passed: report.passed(),
+        total: report.total(),
+        failing: report.failing_probe_names(),
+    }
+}
+
 fn box_with_golden<A: ExternalFinalityAdapter + 'static>(
     make: impl FnOnce() -> A,
     golden: Option<RawConsensusEvidence>,
@@ -1158,7 +1290,7 @@ pub enum AnchorFamily {
     BabylonEots,
     /// Sublinear `PoW` superblock (`NIPoPoW`) genesis and KMZ parameters.
     PoWSuccinct,
-    /// BlockDAG `PoW` (`PHANTOM-GHOSTDAG`) pruning-point checkpoint and
+    /// `BlockDAG` `PoW` (`PHANTOM-GHOSTDAG`) pruning-point checkpoint and
     /// `k`-cluster parameters.
     Ghostdag,
     /// Leaderless asynchronous BFT (`HoneyBadgerBFT`) epoch committee.
@@ -1480,32 +1612,61 @@ impl PinnedExternalAnchor {
 /// recent accepted tip in the adapter's [`TimeUnit`], never lower than the
 /// stored registration value (the same high-water-mark rule as the EVM relay's
 /// policy clock).
-#[must_use]
-///
-/// Convenience: crate-visible so the intake policy reads one clock
-/// definition; the policy refresh in this file is its caller today.
-pub(crate) fn live_policy_clock(stored_now: u64, last_accepted_tip: Option<u64>) -> u64 {
+fn live_policy_clock(stored_now: u64, last_accepted_tip: Option<u64>) -> u64 {
     last_accepted_tip.map_or(stored_now, |tip| tip.max(stored_now))
 }
 
-/// The domain's accepted clock tip in `time_unit`: for `TimeUnit::UnixSeconds`
-/// domains (`BitcoinSpv`, `Tendermint`), `VerificationPolicy::now` and
-/// `FinalityAttestation::finalized_at` are Unix-epoch seconds while
-/// `record.last_accepted_height` is a block height, so the accepted clock is
-/// the maximum `finalized_at` across accepted `UnixSeconds` attestations.
+/// The domain's accepted clock tip in `time_unit`: the highest `finalized_at`
+/// an accepted attestation carries in that unit.
+///
+/// `record.last_accepted_height` is a block height. It is not a clock for a
+/// domain that counts time in seconds, epochs or rounds.
 fn accepted_policy_clock_tip(
     reg: &crate::cross_domain::external::registry::DomainRegistration,
     time_unit: TimeUnit,
 ) -> Option<u64> {
-    if time_unit == TimeUnit::UnixSeconds {
-        reg.attestations
-            .values()
-            .filter(|a| a.time_unit == TimeUnit::UnixSeconds)
-            .map(|a| a.finalized_at)
-            .max()
-    } else {
-        reg.record.last_accepted_height
+    reg.attestations
+        .values()
+        .filter(|a| a.time_unit == time_unit)
+        .map(|a| a.finalized_at)
+        .max()
+}
+
+/// The policy one piece of evidence is judged under: the registered policy
+/// with its clock replaced by one the registrant does not choose.
+///
+/// - A domain that counts Unix seconds is read against the block's own time.
+///   A challenge window, a trusting period and a future-drift bound then run
+///   in real time. The registered `now` stands in only when there is no block
+///   (`block_unix_secs` is zero).
+/// - Any other unit has no clock on this chain. The clock is the newest
+///   finality known in that unit, and evidence that verifies is itself such
+///   knowledge: it can be too old, never from the future.
+pub(crate) fn clocked_policy(
+    registered: &VerificationPolicy,
+    reg: Option<&crate::cross_domain::external::registry::DomainRegistration>,
+    adapter: &dyn ExternalFinalityAdapter,
+    evidence: &RawConsensusEvidence,
+    block_unix_secs: u64,
+) -> VerificationPolicy {
+    let time_unit = adapter.descriptor().time_unit;
+    let mut policy = registered.clone();
+    if time_unit == TimeUnit::UnixSeconds && block_unix_secs > 0 {
+        policy.now = block_unix_secs;
+        return policy;
     }
+    policy.now = live_policy_clock(
+        policy.now,
+        reg.and_then(|reg| accepted_policy_clock_tip(reg, time_unit)),
+    );
+    if time_unit != TimeUnit::UnixSeconds && policy.max_age > 0 {
+        let mut ageless = policy.clone();
+        ageless.max_age = 0;
+        if let Ok(own) = adapter.verify(evidence, &ageless) {
+            policy.now = policy.now.max(own.finalized_at);
+        }
+    }
+    policy
 }
 
 /// What went wrong at the intake boundary, as distinct from inside the
@@ -1517,20 +1678,29 @@ pub enum IntakeError {
     UnknownDomain,
     #[error("the ethereum adapter needs a BLS verifier and none is installed")]
     MissingBlsVerifier,
-    #[error("ethereum sync admission is closed: no sync committee is pinned")]
+    #[error(
+        "admission is closed: governance pinned no trust anchor equal to the one named for this network"
+    )]
     CommitteeNotPinned,
     #[error(
-        "admission failed: golden={golden_verified}, {passed}/{total} probes passed, failing: {}",
+        "admission failed: the golden sample {}; {passed}/{total} probes passed, failing: {}",
+        golden_refusal.as_ref().map_or_else(
+            || "verified".to_string(),
+            |why| format!("was refused ({why})"),
+        ),
         failing.join(", ")
     )]
     AdmissionRefused {
-        golden_verified: bool,
+        /// Why the golden sample was refused; none when it verified.
+        golden_refusal: Option<String>,
         passed: usize,
         total: usize,
         /// Names of the probes that did not pass, in run order; a refusal
         /// that only counts its failures cannot be diagnosed from a log line.
         failing: Vec<String>,
     },
+    #[error("this external family is closed: {0}")]
+    FamilyClosed(&'static str),
     #[error("the declared economics reward lying at the routing ceiling")]
     DishonestEconomics,
     #[error(transparent)]
@@ -1583,6 +1753,8 @@ pub enum IntakeError {
     },
     #[error(transparent)]
     Rollup(#[from] crate::cross_domain::external::rollup_l1::RollupVerifyError),
+    #[error("the domain was already frozen for this fault: {fault}")]
+    FaultAlreadyJudged { fault: String },
     #[error("only the poster of a rollup domain may retire it")]
     NotTheRollupPoster,
 }
@@ -1592,7 +1764,7 @@ pub enum IntakeError {
 ///
 /// Public: exposed for the fork-schedule tests in `external_tx`, which wait the
 /// window out before activation.
-pub const FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS: u64 = 64;
+pub(crate) const FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS: u64 = 64;
 
 /// A canonical hard-fork activation an adapter definition pins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1685,15 +1857,8 @@ impl IntakeState {
     /// Pins a consensus/governance-authorized Ethereum sync committee for
     /// `network`. Only consensus bootstrap or governance may call this;
     /// permissionless domain registration must match the pinned committee.
-    ///
-    /// WIRING: closed - the production door is a governance action that
-    /// installs the ceremony's committee (the `BnsSetPrimarySellers` shape:
-    /// an in-block `GovernanceAction` arm in `execution::executor`), and until
-    /// it lands the only callers are the test fixtures of this module,
-    /// `external_tx` and `settlement::domains`. Until then an `EthereumSync`
-    /// registration is refused with `CommitteeNotPinned`, which is the
-    /// fail-closed state and not a silent trust of the registrant's key.
-    pub fn pin_ethereum_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_ethereum_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::ethereum::PinnedCommittee,
@@ -1703,14 +1868,18 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned Bitcoin SPV checkpoint for `network`.
-    /// WIRING: governance/genesis checkpoint installation surface paired with `register_domain`.
-    pub fn pin_bitcoin_anchor(&mut self, network: impl Into<String>, anchor: PinnedBitcoinAnchor) {
+    #[cfg(test)]
+    pub(crate) fn pin_bitcoin_anchor(
+        &mut self,
+        network: impl Into<String>,
+        anchor: PinnedBitcoinAnchor,
+    ) {
         self.pinned_bitcoin_anchors.insert(network.into(), anchor);
     }
 
     /// Installs or updates the consensus-pinned Tendermint commit anchor for `network`.
-    /// WIRING: governance/genesis validator-set anchor surface paired with `register_domain`.
-    pub fn pin_tendermint_anchor(
+    #[cfg(test)]
+    pub(crate) fn pin_tendermint_anchor(
         &mut self,
         network: impl Into<String>,
         anchor: crate::cross_domain::external::tendermint::PinnedTendermintAnchor,
@@ -1726,27 +1895,10 @@ impl IntakeState {
     /// and [`Self::rotate_tendermint_anchor_bisection`].
     pub const MAX_TENDERMINT_TRUSTING_PERIOD_SECS: u64 = 14 * 24 * 60 * 60;
 
-    /// Advance a pinned Tendermint light-client anchor across a validator-set
-    /// rotation using two-phase cryptographic anchor authentication (`>= 2/3 + 1`
-    /// pinned-set commit over `anchor_commit` followed by `ICS-07` skipping or
-    /// adjacent commit verification + atomic domain-entry synchronization).
-    ///
-    /// Because [`crate::cross_domain::external::tendermint::PinnedTendermintAnchor`]
-    /// persists `(chain_id, validator_set_hash)` without `next_validators_hash`
-    /// or anchor timestamps, accepting an unsigned caller-built checkpoint would
-    /// let an attacker supply a forged `next_validators_hash` at `height + 1`
-    /// with zero honest signatures or set `trusting_period_secs = u64::MAX`.
-    /// Every trusted header field (`height`, `commit_time`, `next_validators_hash`)
-    /// is therefore derived exclusively from the verified `anchor_commit`.
-    ///
-    /// # Errors
-    ///
-    /// Refuses unpinned networks, chain-id or validator-set mismatches,
-    /// out-of-range or expired trusting periods, forged `anchor_commit`s,
-    /// insufficient trusted overlap, rollback below finalized domain tips, or
-    /// forged `RFC-6962` header proofs.
-    ///
-    /// WIRING: Light-client Tendermint validator-set rotation advancing `pinned_tendermint_anchors`.
+    /// The staking unbonding of a `CometBFT` chain the trusting window above
+    /// stays under.
+    const TENDERMINT_UNBONDING_PERIOD_SECS: u64 = 21 * 24 * 60 * 60;
+
     /// Permissionlessly advance a pinned Ethereum sync committee to the next
     /// sequential period using an SSZ Merkle branch (`rotate_committee_with_ssz_branch`)
     /// proving the incoming 512-member BLS12-381 G1 roster opens both the
@@ -1796,6 +1948,27 @@ impl IntakeState {
         Ok(updated)
     }
 
+    /// Advance a pinned Tendermint light-client anchor across a validator-set
+    /// rotation using two-phase cryptographic anchor authentication (`>= 2/3 + 1`
+    /// pinned-set commit over `anchor_commit` followed by `ICS-07` skipping or
+    /// adjacent commit verification + atomic domain-entry synchronization).
+    ///
+    /// Because [`crate::cross_domain::external::tendermint::PinnedTendermintAnchor`]
+    /// persists `(chain_id, validator_set_hash)` without `next_validators_hash`
+    /// or anchor timestamps, accepting an unsigned caller-built checkpoint would
+    /// let an attacker supply a forged `next_validators_hash` at `height + 1`
+    /// with zero honest signatures or set `trusting_period_secs = u64::MAX`.
+    /// Every trusted header field (`height`, `commit_time`, `next_validators_hash`)
+    /// is therefore derived exclusively from the verified `anchor_commit`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses unpinned networks, chain-id or validator-set mismatches,
+    /// out-of-range or expired trusting periods, forged `anchor_commit`s,
+    /// insufficient trusted overlap, rollback below finalized domain tips, or
+    /// forged `RFC-6962` header proofs.
+    ///
+    /// WIRING: Light-client Tendermint validator-set rotation advancing `pinned_tendermint_anchors`.
     pub fn rotate_tendermint_anchor(
         &mut self,
         network: &str,
@@ -1809,16 +1982,8 @@ impl IntakeState {
         now_unix_secs: u64,
     ) -> Result<crate::cross_domain::external::tendermint::VerifiedTendermintSkip, IntakeError>
     {
-        let Some(pinned) = self.pinned_tendermint_anchors.get(network).cloned() else {
-            return Err(IntakeError::CommitteeNotPinned);
-        };
-        Self::validate_tendermint_trusting_period(trusting_period_secs)?;
-        if pinned.chain_id != anchor_commit.chain_id {
-            return Err(IntakeError::CommitteeNotPinned);
-        }
-        let derived_trusted = Self::authenticate_tendermint_anchor_commit(
+        let (pinned, derived_trusted) = self.trusted_tendermint_start(
             network,
-            &pinned,
             anchor_commit,
             trusting_period_secs,
             now_unix_secs,
@@ -1840,72 +2005,46 @@ impl IntakeState {
     /// target quorum + `RFC-6962` header binding), accepting validator turnover
     /// no single direct skip would accept.
     ///
+    /// The walk starts where [`Self::rotate_tendermint_anchor`] starts: at a
+    /// commit two thirds of the pinned set signed inside the trusting period.
+    /// A hop asks one third of the set only, which is safe while that set can
+    /// still be punished, so the age of the set is never the submitter's word.
+    ///
     /// # Errors
     ///
     /// Refuses unpinned networks and chain-id or validator-set pin mismatches
-    /// with [`IntakeError::CommitteeNotPinned`]; refuses unauthenticated
-    /// `next_validators_hash` values that diverge from the pinned set; refuses
-    /// out-of-bounds or mismatched light params; refuses rollback below
-    /// finalized domain tips; and refuses empty, oversized, or invalid step
-    /// lists while leaving state bit-identical.
+    /// with [`IntakeError::CommitteeNotPinned`]; refuses an anchor commit
+    /// without the pinned set's quorum or older than the trusting period;
+    /// refuses rollback below finalized domain tips; and refuses empty,
+    /// oversized, or invalid step lists while leaving state bit-identical.
     ///
     /// WIRING: the production door of `tendermint_bisection::verify_bisection`
     /// (the multi-step ICS-07 surface), advancing `pinned_tendermint_anchors`.
     pub fn rotate_tendermint_anchor_bisection(
         &mut self,
         network: &str,
-        trusted: &crate::cross_domain::external::tendermint::TrustedTendermintState,
-        light_params: crate::cross_domain::external::tendermint::TendermintLightParams,
+        anchor_commit: &crate::cross_domain::external::tendermint::TendermintCommitEvidence,
         steps: &[crate::cross_domain::external::tendermint::TendermintCommitEvidence],
+        trusting_period_secs: u64,
         now_unix_secs: u64,
     ) -> Result<crate::cross_domain::external::tendermint::VerifiedTendermintSkip, IntakeError>
     {
-        use subtle::ConstantTimeEq;
-
-        let Some(pinned) = self.pinned_tendermint_anchors.get(network).cloned() else {
-            return Err(IntakeError::CommitteeNotPinned);
-        };
-        if pinned.chain_id != trusted.chain_id {
-            return Err(IntakeError::CommitteeNotPinned);
-        }
-        let trusted_hash = crate::cross_domain::external::tendermint::validator_set_commitment(
-            &trusted.validators,
-        );
-        if !bool::from(trusted_hash.ct_eq(&pinned.validator_set_hash)) {
-            return Err(IntakeError::CommitteeNotPinned);
-        }
-        if trusted.next_validators_hash != [0u8; 32]
-            && !bool::from(
-                trusted
-                    .next_validators_hash
-                    .ct_eq(&pinned.validator_set_hash),
-            )
-        {
-            return Err(IntakeError::Registry(RegistryError::Adapter(
-                crate::cross_domain::external::spec::AdapterError::ConsensusRule {
-                    rule: "unauthenticated checkpoint next_validators_hash diverges from pinned validator set; supply a signed anchor commit via rotate_tendermint_anchor".to_string(),
-                },
-            )));
-        }
-        if light_params.trusting_period_secs != trusted.trusting_period_secs {
-            return Err(IntakeError::Registry(RegistryError::Adapter(
-                crate::cross_domain::external::spec::AdapterError::ConsensusRule {
-                    rule: format!(
-                        "rotation light params must equal the checkpoint trusting period: \
-                         {} != {}",
-                        light_params.trusting_period_secs, trusted.trusting_period_secs
-                    ),
-                },
-            )));
-        }
-        Self::validate_tendermint_trusting_period(light_params.trusting_period_secs)?;
-        let anchor_root =
-            crate::cross_domain::external::tendermint::validator_set_hash(&trusted.validators);
+        let (pinned, trusted) = self.trusted_tendermint_start(
+            network,
+            anchor_commit,
+            trusting_period_secs,
+            now_unix_secs,
+        )?;
         let mut client = crate::cross_domain::external::tendermint::TendermintLightClient::new(
-            trusted.clone(),
-            anchor_root,
-            [0u8; 32],
-            light_params,
+            trusted,
+            anchor_commit.block_hash,
+            anchor_commit.app_hash,
+            crate::cross_domain::external::tendermint::TendermintLightParams {
+                trusting_period_secs,
+                unbonding_period_secs: Self::TENDERMINT_UNBONDING_PERIOD_SECS,
+                max_clock_drift_secs: crate::cross_domain::external::tendermint::MAX_FUTURE_SECONDS,
+                max_height_drift: crate::cross_domain::external::tendermint::MAX_HEIGHT_DRIFT,
+            },
         )
         .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
         let tip = client
@@ -1913,6 +2052,38 @@ impl IntakeState {
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
         self.commit_rotated_tendermint_anchor(network, &pinned.chain_id, &tip, steps.last())?;
         Ok(tip)
+    }
+
+    /// The pin of `network` and the light-client state a rotation starts
+    /// from, read from a commit that pin's set signed and from nothing else.
+    fn trusted_tendermint_start(
+        &self,
+        network: &str,
+        anchor_commit: &crate::cross_domain::external::tendermint::TendermintCommitEvidence,
+        trusting_period_secs: u64,
+        now_unix_secs: u64,
+    ) -> Result<
+        (
+            crate::cross_domain::external::tendermint::PinnedTendermintAnchor,
+            crate::cross_domain::external::tendermint::TrustedTendermintState,
+        ),
+        IntakeError,
+    > {
+        let Some(pinned) = self.pinned_tendermint_anchors.get(network).cloned() else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        Self::validate_tendermint_trusting_period(trusting_period_secs)?;
+        if pinned.chain_id != anchor_commit.chain_id {
+            return Err(IntakeError::CommitteeNotPinned);
+        }
+        let trusted = Self::authenticate_tendermint_anchor_commit(
+            network,
+            &pinned,
+            anchor_commit,
+            trusting_period_secs,
+            now_unix_secs,
+        )?;
+        Ok((pinned, trusted))
     }
 
     fn validate_tendermint_trusting_period(trusting_period_secs: u64) -> Result<(), IntakeError> {
@@ -2088,12 +2259,12 @@ impl IntakeState {
         let rebuilt = new_spec.build(None, Some(new_golden.clone()));
         let new_admission = admit(rebuilt.as_ref(), &new_policy);
         if !new_admission.admitted {
-            return Err(IntakeError::AdmissionRefused {
-                golden_verified: new_admission.golden_verified,
-                passed: new_admission.passed(),
-                total: new_admission.total(),
-                failing: new_admission.failing_probe_names(),
-            });
+            return Err(admission_refused(
+                rebuilt.as_ref(),
+                &new_golden,
+                &new_policy,
+                &new_admission,
+            ));
         }
         Ok((*key, new_spec, new_golden, new_policy, new_admission))
     }
@@ -2169,12 +2340,12 @@ impl IntakeState {
             );
             let new_admission = admit(rebuilt.as_ref(), &new_policy);
             if !new_admission.admitted {
-                return Err(IntakeError::AdmissionRefused {
-                    golden_verified: new_admission.golden_verified,
-                    passed: new_admission.passed(),
-                    total: new_admission.total(),
-                    failing: new_admission.failing_probe_names(),
-                });
+                return Err(admission_refused(
+                    rebuilt.as_ref(),
+                    next_golden,
+                    &new_policy,
+                    &new_admission,
+                ));
             }
             staged.push((*key, new_spec, new_policy, new_admission));
         }
@@ -2257,12 +2428,12 @@ impl IntakeState {
             let rebuilt = new_spec.build(None, Some(next_golden.clone()));
             let new_admission = admit(rebuilt.as_ref(), &entry.policy);
             if !new_admission.admitted {
-                return Err(IntakeError::AdmissionRefused {
-                    golden_verified: new_admission.golden_verified,
-                    passed: new_admission.passed(),
-                    total: new_admission.total(),
-                    failing: new_admission.failing_probe_names(),
-                });
+                return Err(admission_refused(
+                    rebuilt.as_ref(),
+                    next_golden,
+                    &entry.policy,
+                    &new_admission,
+                ));
             }
             staged.push((*key, new_spec, new_admission));
         }
@@ -2329,8 +2500,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned modular DA committee for `network`.
-    /// WIRING: governance/genesis DA committee surface paired with `register_domain`.
-    pub fn pin_da_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_da_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::da_sampling::PinnedDaCommittee,
@@ -2339,8 +2510,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned `HotStuff` epoch committee for `network`.
-    /// WIRING: governance/genesis `HotStuff` validator-set surface paired with `register_domain`.
-    pub fn pin_hotstuff_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_hotstuff_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::hotstuff::PinnedHotStuffCommittee,
@@ -2350,8 +2521,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned Bullshark DAG-BFT committee for `network`.
-    /// WIRING: governance/genesis DAG-BFT validator-set surface paired with `register_domain`.
-    pub fn pin_dag_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_dag_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::dag_bft::PinnedDagCommittee,
@@ -2360,8 +2531,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned `Casper-FFG` epoch committee for `network`.
-    /// WIRING: governance/genesis `Casper-FFG` validator-set surface paired with `register_domain`.
-    pub fn pin_casper_ffg_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_casper_ffg_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::casper_ffg::PinnedFfgCommittee,
@@ -2371,8 +2542,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned `Mysticeti` `DAG` committee for `network`.
-    /// WIRING: governance/genesis `Mysticeti` validator-set surface paired with `register_domain`.
-    pub fn pin_mysticeti_committee(
+    #[cfg(test)]
+    pub(crate) fn pin_mysticeti_committee(
         &mut self,
         network: impl Into<String>,
         committee: crate::cross_domain::external::mysticeti_dag::PinnedMysticetiCommittee,
@@ -2382,8 +2553,8 @@ impl IntakeState {
     }
 
     /// Installs or updates the consensus-pinned `BitVM2` `PoW` covenant anchor for `network`.
-    /// WIRING: governance/genesis `BitVM2` checkpoint & program surface paired with `register_domain`.
-    pub fn pin_bitvm_anchor(
+    #[cfg(test)]
+    pub(crate) fn pin_bitvm_anchor(
         &mut self,
         network: impl Into<String>,
         anchor: crate::cross_domain::external::bitvm_covenant::PinnedBitVmAnchor,
@@ -2394,7 +2565,8 @@ impl IntakeState {
     /// Installs or updates the consensus-pinned Babylon EOTS epoch-key table
     /// for `network`. WIRING: governance/genesis EOTS pin paired with
     /// `register_domain`'s admission and `adjudicate_babylon_eots_equivocation`.
-    pub fn pin_babylon_eots_anchor(
+    #[cfg(test)]
+    pub(crate) fn pin_babylon_eots_anchor(
         &mut self,
         network: impl Into<String>,
         pinned: crate::cross_domain::external::babylon_eots::PinnedBabylonEots,
@@ -2407,7 +2579,8 @@ impl IntakeState {
     /// KMZ parameters for `network`. WIRING: genesis/test initializer; the
     /// production door is `GovernanceAction::PinExternalAnchor` ->
     /// [`Self::install_pinned_anchor`].
-    pub fn pin_nipopow_genesis(
+    #[cfg(test)]
+    pub(crate) fn pin_nipopow_genesis(
         &mut self,
         network: impl Into<String>,
         genesis: crate::cross_domain::external::nipopow::PinnedNipopowGenesis,
@@ -2415,7 +2588,7 @@ impl IntakeState {
         self.pinned_nipopow_genesis.insert(network.into(), genesis);
     }
 
-    /// Installs the NIPoPoW pin for `network` only if it is a real trust root.
+    /// Installs the `NIPoPoW` pin for `network` only if it is a real trust root.
     ///
     /// `pin_nipopow_genesis` is the raw setter a genesis/test initializer uses;
     /// this is the checked door for anything that reaches the pin from a value
@@ -2441,7 +2614,8 @@ impl IntakeState {
     /// and `k`-cluster parameters for `network`. WIRING: genesis/test
     /// initializer; the production door is
     /// `GovernanceAction::PinExternalAnchor` -> [`Self::install_pinned_anchor`].
-    pub fn pin_ghostdag_anchor(
+    #[cfg(test)]
+    pub(crate) fn pin_ghostdag_anchor(
         &mut self,
         network: impl Into<String>,
         anchor: crate::cross_domain::external::ghostdag::PinnedGhostdagAnchor,
@@ -2483,7 +2657,7 @@ impl IntakeState {
     /// Installs the `Ouroboros Praos` stake distribution of `stake.epoch` for
     /// `network`. WIRING: genesis/test initializer; the production door is
     /// `GovernanceAction::PinExternalAnchor` -> [`Self::install_pinned_anchor`].
-    pub fn pin_ouroboros_epoch(
+    pub(crate) fn pin_ouroboros_epoch(
         &mut self,
         network: impl Into<String>,
         stake: crate::cross_domain::external::ouroboros_mithril::EpochStake,
@@ -2525,20 +2699,7 @@ impl IntakeState {
         Ok(())
     }
 
-    /// Installs or updates the consensus-pinned `HoneyBadgerBFT` epoch
-    /// committee for `network`. WIRING: genesis/test initializer; the
-    /// production door is `GovernanceAction::PinExternalAnchor` ->
-    /// [`Self::install_pinned_anchor`].
-    pub fn pin_honeybadger_committee(
-        &mut self,
-        network: impl Into<String>,
-        committee: crate::cross_domain::external::honeybadger_bft::PinnedHoneyBadgerCommittee,
-    ) {
-        self.pinned_honeybadger_committees
-            .insert(network.into(), committee);
-    }
-
-    /// Installs the HoneyBadgerBFT committee for `network` only if it is a
+    /// Installs the `HoneyBadgerBFT` committee for `network` only if it is a
     /// real trust root.
     ///
     /// # Errors
@@ -2845,27 +3006,39 @@ impl IntakeState {
         request: RegistrationRequest,
         bls: Option<Box<dyn BlsVerifier>>,
     ) -> Result<DomainKey, IntakeError> {
+        self.check_registration(&request, bls.as_deref())?;
+        let (admission, _) = Self::examine(&request, bls)?;
+        self.seat_examined(request, admission)
+    }
+
+    /// Everything that refuses a registration without looking at its
+    /// evidence. The exam costs a verification per probe and a refused
+    /// transaction pays nothing, so it is asked first.
+    pub(crate) fn check_registration(
+        &self,
+        request: &RegistrationRequest,
+        bls: Option<&dyn BlsVerifier>,
+    ) -> Result<(), IntakeError> {
         let RegistrationRequest {
             spec,
-            policy,
             economics,
             versions,
             bond_atoms,
-            poster,
             golden,
+            ..
         } = request;
         if matches!(spec, AdapterSpec::EthereumSync { .. }) && bls.is_none() {
             return Err(IntakeError::MissingBlsVerifier);
         }
         if matches!(spec, AdapterSpec::EthereumSync { .. })
-            && bls.as_ref().is_some_and(|v| v.sync_committee_closed())
+            && bls.is_some_and(BlsVerifier::sync_committee_closed)
         {
             return Err(IntakeError::CommitteeNotPinned);
         }
         // EthereumSync admission requires a consensus/governance-pinned sync
         // committee for the target network; a permissionless registrant may not
         // supply its own aggregate key and certify its own Ethereum finality.
-        if let AdapterSpec::EthereumSync { network, committee } = &spec {
+        if let AdapterSpec::EthereumSync { network, committee } = spec {
             let Some(pinned) = self.pinned_ethereum_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -2883,15 +3056,21 @@ impl IntakeState {
             program_hash,
             chain_id,
             ..
-        } = &spec
+        } = spec
         {
             if program_hash.is_none() || chain_id.is_none() {
                 return Err(IntakeError::CommitteeNotPinned);
             }
+            // The adapter refuses its golden sample for the same reason, but
+            // only after it read a proof no transaction can hold.
+            return Err(IntakeError::FamilyClosed(
+                "its proof does not bind the chain it was made for; register the network as a \
+                 zk domain (`SettlementTx::RegisterDomain`) instead",
+            ));
         }
         // BitcoinSpv admission requires a governance-pinned checkpoint for `network`
         // so a permissionless registrant cannot install a low-work regtest anchor.
-        if let AdapterSpec::BitcoinSpv { network, anchor } = &spec {
+        if let AdapterSpec::BitcoinSpv { network, anchor } = spec {
             let Some(pinned) = self.pinned_bitcoin_anchors.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -2906,7 +3085,7 @@ impl IntakeState {
             network,
             chain_id,
             validator_set_hash,
-        } = &spec
+        } = spec
         {
             if chain_id.trim().is_empty() {
                 return Err(IntakeError::CommitteeNotPinned);
@@ -2923,7 +3102,7 @@ impl IntakeState {
         }
         // DataAvailability admission requires a governance-pinned namespace and
         // slashable attestation committee for `network`.
-        if let AdapterSpec::DataAvailability { network, committee } = &spec {
+        if let AdapterSpec::DataAvailability { network, committee } = spec {
             let Some(pinned) = self.pinned_da_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -2932,7 +3111,7 @@ impl IntakeState {
             }
         }
         // HotStuffQc admission requires a governance-pinned epoch validator set.
-        if let AdapterSpec::HotStuffQc { network, committee } = &spec {
+        if let AdapterSpec::HotStuffQc { network, committee } = spec {
             let Some(pinned) = self.pinned_hotstuff_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -2941,7 +3120,7 @@ impl IntakeState {
             }
         }
         // DagCertificate admission requires a governance-pinned round-DAG committee.
-        if let AdapterSpec::DagCertificate { network, committee } = &spec {
+        if let AdapterSpec::DagCertificate { network, committee } = spec {
             let Some(pinned) = self.pinned_dag_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -2950,7 +3129,7 @@ impl IntakeState {
             }
         }
         // CasperFfg admission requires a governance-pinned epoch committee.
-        if let AdapterSpec::CasperFfg { network, committee } = &spec {
+        if let AdapterSpec::CasperFfg { network, committee } = spec {
             let Some(pinned) = self.pinned_casper_ffg_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -2959,7 +3138,7 @@ impl IntakeState {
             }
         }
         // MysticetiDag admission requires a governance-pinned epoch committee.
-        if let AdapterSpec::MysticetiDag { network, committee } = &spec {
+        if let AdapterSpec::MysticetiDag { network, committee } = spec {
             let Some(pinned) = self.pinned_mysticeti_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -2968,7 +3147,7 @@ impl IntakeState {
             }
         }
         // BitVmCovenant admission requires a governance-pinned PoW + program anchor.
-        if let AdapterSpec::BitVmCovenant { network, anchor } = &spec {
+        if let AdapterSpec::BitVmCovenant { network, anchor } = spec {
             let Some(pinned) = self.pinned_bitvm_anchors.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -2979,7 +3158,7 @@ impl IntakeState {
         // BabylonEots admission requires a governance-pinned epoch-key table and
         // Bitcoin weak-subjectivity anchor for `network`; a permissionless
         // registrant cannot announce its own EOTS keys and certify finality.
-        if let AdapterSpec::BabylonEots { network, pinned } = &spec {
+        if let AdapterSpec::BabylonEots { network, pinned } = spec {
             let Some(installed) = self.pinned_babylon_eots_anchors.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -2991,7 +3170,7 @@ impl IntakeState {
         // KMZ `(m, k)` set for `network`, and the spec must carry exactly that
         // pin: a registrant may not bring its own genesis and certify the
         // superblock proof against it.
-        if let AdapterSpec::NipopowSuperblock { network, genesis } = &spec {
+        if let AdapterSpec::NipopowSuperblock { network, genesis } = spec {
             let Some(installed) = self.pinned_nipopow_genesis.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3004,7 +3183,7 @@ impl IntakeState {
         // by the spec: a registrant that could choose its own checkpoint could
         // start the DAG wherever it liked, and one that could widen `k` would
         // be choosing how much parallelism its own coloring must survive.
-        if let AdapterSpec::Ghostdag { network, anchor } = &spec {
+        if let AdapterSpec::Ghostdag { network, anchor } = spec {
             let Some(installed) = self.pinned_ghostdag_anchors.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3017,7 +3196,7 @@ impl IntakeState {
         // ACS certificate is a theorem about whoever signed it, so a
         // registrant that could bring its own validator table would be
         // certifying its own quorum.
-        if let AdapterSpec::HoneyBadgerBft { network, committee } = &spec {
+        if let AdapterSpec::HoneyBadgerBft { network, committee } = spec {
             let Some(installed) = self.pinned_honeybadger_committees.get(network) else {
                 return Err(IntakeError::CommitteeNotPinned);
             };
@@ -3032,7 +3211,7 @@ impl IntakeState {
         if let AdapterSpec::OuroborosMithril {
             network,
             pinned: Some(pin),
-        } = &spec
+        } = spec
         {
             let all_installed = pin
                 .epochs
@@ -3047,7 +3226,7 @@ impl IntakeState {
         if let AdapterSpec::PolkadotGrandpa {
             network,
             pinned: Some(pin),
-        } = &spec
+        } = spec
         {
             if self.pinned_grandpa_sets.get(network) != Some(pin) {
                 return Err(IntakeError::CommitteeNotPinned);
@@ -3057,7 +3236,7 @@ impl IntakeState {
         if let AdapterSpec::AvalancheWarp {
             network,
             pinned: Some(pin),
-        } = &spec
+        } = spec
         {
             if self.pinned_avalanche_subnets.get(network) != Some(pin) {
                 return Err(IntakeError::CommitteeNotPinned);
@@ -3067,7 +3246,7 @@ impl IntakeState {
         // these variants carries its governance anchor in the spec itself, and
         // an omitted anchor is the closed admission state refused at the door.
         if matches!(
-            &spec,
+            spec,
             AdapterSpec::SolanaTowerBft { pinned: None, .. }
                 | AdapterSpec::PoSpaceVdf { pinned: None, .. }
                 | AdapterSpec::AptosJolteonBft { pinned: None, .. }
@@ -3101,20 +3280,56 @@ impl IntakeState {
         // framework checks the bond amount; whether the fee/penalty shape
         // rewards honesty is a question only the intake asks, because the
         // framework cannot know the chain's stance on it.
-        if !honesty_is_cheaper_across_the_range(&economics) {
+        if !honesty_is_cheaper_across_the_range(economics) {
             return Err(IntakeError::DishonestEconomics);
         }
-        let adapter = spec.build(bls, Some(golden.clone()));
-        let admission = admit(adapter.as_ref(), &policy);
+        // A name already taken, a version policy that does not fit, a bond
+        // too small: the registry's own refusals, ahead of the exam.
+        self.registry.check_seat(
+            spec.network(),
+            &spec.build(None, None).descriptor(),
+            economics,
+            versions,
+            golden.evidence_version,
+            *bond_atoms,
+        )?;
+        Ok(())
+    }
+
+    /// The admission exam of `request`, once, with what it observed.
+    pub(crate) fn examine(
+        request: &RegistrationRequest,
+        bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<(AdmissionReport, crate::crypto::facts::CryptoFacts), IntakeError> {
+        let adapter = request.spec.build(bls, Some(request.golden.clone()));
+        let (admission, observed) = admit_observed(adapter.as_ref(), &request.policy);
         if !admission.admitted {
-            return Err(IntakeError::AdmissionRefused {
-                golden_verified: admission.golden_verified,
-                passed: admission.passed(),
-                total: admission.total(),
-                failing: admission.failing_probe_names(),
-            });
+            return Err(admission_refused(
+                adapter.as_ref(),
+                &request.golden,
+                &request.policy,
+                &admission,
+            ));
         }
-        let descriptor = adapter.descriptor();
+        Ok((admission, observed))
+    }
+
+    /// Seat a domain whose exam passed.
+    pub(crate) fn seat_examined(
+        &mut self,
+        request: RegistrationRequest,
+        admission: AdmissionReport,
+    ) -> Result<DomainKey, IntakeError> {
+        let RegistrationRequest {
+            spec,
+            policy,
+            economics,
+            versions,
+            bond_atoms,
+            poster,
+            golden,
+        } = request;
+        let descriptor = spec.build(None, Some(golden.clone())).descriptor();
         // The spec variant, not the adapter's own descriptor, decides which
         // family is admitted: a drifted descriptor naming another family
         // would have the finality policy price the wrong risk.
@@ -3128,6 +3343,8 @@ impl IntakeState {
             bond_atoms,
             poster,
         )?;
+        self.quorum.forget(&key);
+        self.pending_fork_schedules.remove(&key);
         self.entries.insert(
             key,
             IntakeEntry {
@@ -3160,10 +3377,23 @@ impl IntakeState {
     /// round as answers rather than returned - a refusal there is a vote,
     /// not an error - and only round-boundary problems ([`RoundError`])
     /// surface.
+    ///
+    /// Convenience: the door outside a block. A transaction takes the
+    /// crate's own `submit_evidence_at`, which carries the block time.
     pub fn submit_evidence(
         &mut self,
         evidence: &RawConsensusEvidence,
         bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<FinalityAttestation, IntakeError> {
+        self.submit_evidence_at(evidence, bls, 0)
+    }
+
+    /// [`Self::submit_evidence`] inside a block whose time is `block_unix_secs`.
+    pub(crate) fn submit_evidence_at(
+        &mut self,
+        evidence: &RawConsensusEvidence,
+        bls: Option<Box<dyn BlsVerifier>>,
+        block_unix_secs: u64,
     ) -> Result<FinalityAttestation, IntakeError> {
         let key = DomainKey::from_parts(&evidence.adapter, &evidence.network);
         let Some(entry) = self.entries.get(&key) else {
@@ -3180,22 +3410,12 @@ impl IntakeState {
             return Err(IntakeError::CommitteeNotPinned);
         }
         let adapter = entry.spec.build(bls, None);
-        // `now` is the live clock, not the
-        // registration timestamp. A policy stored `now` forever, so
-        // `max_age` was measured against a frozen instant and newer evidence
-        // saturated the age subtraction to 0 - freshness was dead in
-        // practice. The deterministic clock Budlum has is the domain's own
-        // accepted tip: every node replays the same acceptances, so every
-        // node measures age against the same height. Until the domain has an
-        // accepted attestation the stored value stays (registration-time
-        // admission used it deliberately).
-        let mut policy = entry.policy.clone();
-        let time_unit = adapter.descriptor().time_unit;
-        policy.now = live_policy_clock(
-            policy.now,
-            self.registry
-                .domain(&key)
-                .and_then(|reg| accepted_policy_clock_tip(reg, time_unit)),
+        let policy = clocked_policy(
+            &entry.policy,
+            self.registry.domain(&key),
+            adapter.as_ref(),
+            evidence,
+            block_unix_secs,
         );
         if self.quorum.policy_of(&key).is_some() {
             // When the round takes the answer without deciding yet, refuse with a
@@ -3241,8 +3461,9 @@ impl IntakeState {
     /// 1. The contradicting evidence MUST pass full cryptographic adapter
     ///    verification with `max_age = 0` (so historic equivocations remain
     ///    slashable after time advances) and `require_declared_match = true`.
-    /// 2. The evidence format version MUST lie inside the domain's declared
-    ///    version window for `height`.
+    /// 2. The evidence format version MUST be the one the challenged slot was
+    ///    accepted under. The window is not read again: a fork scheduled after
+    ///    the acceptance does not shield the carrier.
     /// 3. Self-challenge (`challenger == carrier`) is unconditionally forbidden
     ///    so a dishonest prover cannot reclaim the challenger reward share.
     /// 4. State-root divergence is evaluated via [`subtle::ConstantTimeEq`].
@@ -3256,11 +3477,28 @@ impl IntakeState {
     /// # Errors
     ///
     /// Returns [`IntakeError`] leaving `self` unchanged if any check fails.
+    ///
+    /// Convenience: the door outside a block. A transaction takes the
+    /// crate's own `slash_on_contradiction_at`, which carries the block time.
     pub fn slash_on_contradiction(
         &mut self,
         contradicting: &RawConsensusEvidence,
         challenger: Address,
         bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<ContradictionSlashOutcome, IntakeError> {
+        self.slash_on_contradiction_at(contradicting, challenger, bls, 0)
+    }
+
+    /// [`Self::slash_on_contradiction`] inside a block whose time is
+    /// `block_unix_secs`. Read against the time of registration, a chain that
+    /// went on past it would look like it came from the future, and a false
+    /// attestation could not be answered.
+    pub(crate) fn slash_on_contradiction_at(
+        &mut self,
+        contradicting: &RawConsensusEvidence,
+        challenger: Address,
+        bls: Option<Box<dyn BlsVerifier>>,
+        block_unix_secs: u64,
     ) -> Result<ContradictionSlashOutcome, IntakeError> {
         if contradicting.submitter != challenger {
             return Err(IntakeError::InvalidContradiction {
@@ -3307,18 +3545,21 @@ impl IntakeState {
         if slashed_prover == challenger {
             return Err(IntakeError::SelfChallengeForbidden);
         }
-        reg.versions
-            .gate(
-                contradicting.evidence_version,
-                contradicting.declared_height,
-            )
-            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        // No version gate: the slot was accepted under this version, and a
+        // fork scheduled since then must not put it beyond a challenge.
         let value_atoms = reg.economics.routing_ceiling_atoms;
 
         let adapter = entry.spec.build(bls, None);
         let mut challenge_policy = entry.policy.clone();
         challenge_policy.max_age = 0;
         challenge_policy.require_declared_match = true;
+        let challenge_policy = clocked_policy(
+            &challenge_policy,
+            Some(reg),
+            adapter.as_ref(),
+            contradicting,
+            block_unix_secs,
+        );
         let verified = adapter
             .verify(contradicting, &challenge_policy)
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
@@ -3333,9 +3574,9 @@ impl IntakeState {
                     .to_string(),
             });
         }
-        if verified.commits_same_roots(&existing) {
+        if !adapter.contradicts(&existing, &verified) {
             return Err(IntakeError::InvalidContradiction {
-                reason: "challenge attestation commits identical state_root and attested sub-roots"
+                reason: "challenge attestation can be true together with the accepted one"
                     .to_string(),
             });
         }
@@ -3386,6 +3627,7 @@ impl IntakeState {
             existing.claim_digest(),
             local_height,
         );
+        self.forget_withdrawn(&key, existing.height);
 
         Ok(ContradictionSlashOutcome {
             domain: key,
@@ -3427,11 +3669,26 @@ impl IntakeState {
     /// [`IntakeError::SelfChallengeForbidden`], [`IntakeError::CommitteeNotPinned`],
     /// [`IntakeError::MissingBlsVerifier`], a registry or adapter refusal, or
     /// [`IntakeError::InvalidContradiction`] naming the rule the witness failed.
+    ///
+    /// Convenience: the door outside a block. A transaction takes the
+    /// crate's own `adjudicate_ancestry_at`, which carries the block time.
     pub fn adjudicate_ancestry(
         &mut self,
         successor: &RawConsensusEvidence,
         challenger: Address,
         bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<ContradictionSlashOutcome, IntakeError> {
+        self.adjudicate_ancestry_at(successor, challenger, bls, 0)
+    }
+
+    /// [`Self::adjudicate_ancestry`] inside a block whose time is
+    /// `block_unix_secs`.
+    pub(crate) fn adjudicate_ancestry_at(
+        &mut self,
+        successor: &RawConsensusEvidence,
+        challenger: Address,
+        bls: Option<Box<dyn BlsVerifier>>,
+        block_unix_secs: u64,
     ) -> Result<ContradictionSlashOutcome, IntakeError> {
         if successor.submitter != challenger {
             return Err(IntakeError::InvalidContradiction {
@@ -3463,6 +3720,13 @@ impl IntakeState {
         let mut challenge_policy = policy;
         challenge_policy.max_age = 0;
         challenge_policy.require_declared_match = true;
+        let challenge_policy = clocked_policy(
+            &challenge_policy,
+            Some(reg),
+            adapter.as_ref(),
+            successor,
+            block_unix_secs,
+        );
         let verified = adapter
             .verify(successor, &challenge_policy)
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
@@ -3501,9 +3765,17 @@ impl IntakeState {
         if slashed_prover == Address::zero() {
             return Err(IntakeError::MissingCarrier);
         }
-        reg.versions
-            .gate(verified.evidence_version, verified.height)
-            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        // A version that has closed over the challenged slot itself closed
+        // after the slot was accepted, and shields nobody.
+        if reg
+            .versions
+            .gate(predecessor.evidence_version, predecessor.height)
+            .is_ok()
+        {
+            reg.versions
+                .gate(verified.evidence_version, verified.height)
+                .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        }
 
         let book_slot = crate::cross_domain::external::falsity::BookSlot {
             domain: predecessor.domain,
@@ -3568,6 +3840,7 @@ impl IntakeState {
             predecessor.claim_digest(),
             local_height,
         );
+        self.forget_withdrawn(&key, predecessor.height);
 
         Ok(ContradictionSlashOutcome {
             domain: key,
@@ -3635,6 +3908,7 @@ impl IntakeState {
         let outcome = match state {
             RoundState::AgreedClaim { attestation, .. } => {
                 let winner = *attestation;
+                let slot = (winner.height, winner.evidence_version);
                 let winner_claim = winner.claim_digest();
                 if let Err(err) = self.guard.check_claim_allowed(
                     &key,
@@ -3657,7 +3931,21 @@ impl IntakeState {
                     return Err(IntakeError::MissingCarrier);
                 };
                 match self.registry.commit_attestation(&winner, carrier) {
-                    Ok(()) => Ok(Some(winner)),
+                    Ok(()) => {
+                        // The vote that closed the round carries the winning
+                        // claim, so its parent is the winner's.
+                        let carries_winner = verdict
+                            .as_ref()
+                            .is_ok_and(|att| att.claim_digest() == winner_claim);
+                        let parent = carries_winner
+                            .then(|| adapter.attested_parent(evidence))
+                            .flatten();
+                        if let (Some(parent), Some(reg)) = (parent, self.registry.domain_mut(&key))
+                        {
+                            reg.attested_parents.insert(slot, parent);
+                        }
+                        Ok(Some(winner))
+                    }
                     Err(err) => {
                         self.quorum = quorum_before;
                         Err(IntakeError::Registry(err))
@@ -3696,23 +3984,10 @@ impl IntakeState {
                     }
                 }
             }
-            RoundState::AgreedRefusal { .. } => {
-                let guard_before = self.guard.clone();
-                if self.guard.record_adverse_round(key, local_height) {
-                    if let Err(err) = self.registry.mark_faulted(
-                        &key,
-                        &format!(
-                            "intake guard tripped after repeated adverse quorum rounds at local block {local_height}"
-                        ),
-                    ) {
-                        self.quorum = quorum_before;
-                        self.guard = guard_before;
-                        return Err(IntakeError::Registry(err));
-                    }
-                }
-                Ok(None)
-            }
-            RoundState::Open => Ok(None),
+            // A refused round says what its provers carried, not what the
+            // domain is: counting it against the domain would let the provers
+            // freeze it with their own bad bytes, bond untouched.
+            RoundState::AgreedRefusal { .. } | RoundState::Open => Ok(None),
         };
         outcome
     }
@@ -3806,27 +4081,13 @@ impl IntakeState {
                 reason: "fewer provers are bonded than the threshold needs",
             });
         }
-        // Attestations accepted before this policy existed were decided by a
-        // single prover rather than a quorum round. Withdraw them so they
-        // neither satisfy the commitment gate nor block honest rounds at those
-        // `(height, version)` slots.
-        if let Some(reg) = self.registry.domain_mut(key) {
-            let withdrawn_digests: Vec<[u8; 32]> = reg
-                .attestations
-                .values()
-                .map(|att| att.evidence_digest)
-                .collect();
-            for digest in withdrawn_digests {
-                let was_slashed = reg
-                    .provers
-                    .values()
-                    .flat_map(|b| &b.slashings)
-                    .any(|s| s.evidence_digest == digest);
-                if !was_slashed {
-                    reg.attestation_provers.remove(&digest);
-                }
-            }
-            reg.attestations.clear();
+        // Attestations accepted before this policy existed stay in the book.
+        // They carry no quorum mark, so they do not satisfy the commitment
+        // gate until a round confirms them; and taking them out would let a
+        // registrant who carried a false one put it beyond every challenge by
+        // changing the rules.
+        if self.quorum.policy_of(key) != Some(&policy) {
+            self.quorum.restart_votes(key);
         }
         self.quorum.set_policy(*key, policy);
         Ok(())
@@ -3857,7 +4118,7 @@ impl IntakeState {
             .map_err(|e| e.to_string())
     }
 
-    /// Queues an evidence-format fork for [`FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS`]
+    /// Queues an evidence-format fork for `FORK_SCHEDULE_CHALLENGE_WINDOW_BLOCKS`
     /// Budlum blocks. The fork is checked now, against the version policy as
     /// it stands and against the spec's pinned fork schedule, but the version
     /// policy does not change until the window has passed unrefuted
@@ -3971,10 +4232,24 @@ impl IntakeState {
     /// No pending fork, a closed window, a challenge by the proposer, evidence
     /// of another domain or version, evidence at or below the sunset height,
     /// or evidence the adapter refuses. A refusal leaves `self` unchanged.
+    ///
+    /// Convenience: the door outside a block. A transaction takes the
+    /// crate's own `challenge_scheduled_fork_at`, which carries the block time.
     pub fn challenge_scheduled_fork(
         &mut self,
         challenge: &ScheduledForkChallenge,
         bls: Option<Box<dyn BlsVerifier>>,
+    ) -> Result<ContradictionSlashOutcome, IntakeError> {
+        self.challenge_scheduled_fork_at(challenge, bls, 0)
+    }
+
+    /// [`Self::challenge_scheduled_fork`] inside a block whose time is
+    /// `block_unix_secs`.
+    pub(crate) fn challenge_scheduled_fork_at(
+        &mut self,
+        challenge: &ScheduledForkChallenge,
+        bls: Option<Box<dyn BlsVerifier>>,
+        block_unix_secs: u64,
     ) -> Result<ContradictionSlashOutcome, IntakeError> {
         let evidence = &challenge.refuting_evidence;
         if evidence.submitter != challenge.challenger {
@@ -4036,6 +4311,13 @@ impl IntakeState {
         let mut challenge_policy = entry.policy.clone();
         challenge_policy.max_age = 0;
         challenge_policy.require_declared_match = true;
+        let challenge_policy = clocked_policy(
+            &challenge_policy,
+            Some(reg),
+            adapter.as_ref(),
+            evidence,
+            block_unix_secs,
+        );
         let verified = adapter
             .verify(evidence, &challenge_policy)
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
@@ -4138,16 +4420,15 @@ impl IntakeState {
         Box::new(PairingBls)
     }
 
-    /// Whether a quorum round of `domain` is open or disputed, which blocks
-    /// a bond exit for that domain: a prover leaving mid-round removes the
-    /// collateral behind its answer. Disputed rounds survive the sweep until
-    /// the challenge resolves them, so waiting does not open the exit.
+    /// Whether a round of `domain` that `prover` answered is still open: its
+    /// answer may yet be the claim the round agrees on, and the bond behind it
+    /// has to be there when it is. A leaving prover answers nothing new and an
+    /// open round is swept, so this ends by itself.
     #[must_use]
-    pub fn rounds_block_bond_exit(&self, domain: &DomainKey) -> bool {
-        self.quorum
-            .rounds_of(domain)
-            .iter()
-            .any(|round| matches!(round.state, RoundState::Open | RoundState::Disputed))
+    pub(crate) fn awaits_decision(&self, domain: &DomainKey, prover: &Address) -> bool {
+        self.quorum.rounds_of(domain).iter().any(|round| {
+            round.state == RoundState::Open && round.entries.iter().any(|e| e.prover == *prover)
+        })
     }
 
     /// Default economics for a newly proposed domain: a conservative ceiling
@@ -4191,6 +4472,36 @@ impl IntakeState {
             }));
         }
         Ok((entry, reg))
+    }
+
+    /// The attestation of `key` at `height` that another domain may stand on:
+    /// the newest format's, live, and decided by a quorum where the domain
+    /// asks for one.
+    fn attestation_to_build_on<'a>(
+        &self,
+        key: &DomainKey,
+        reg: &'a crate::cross_domain::external::registry::DomainRegistration,
+        height: u64,
+    ) -> Option<&'a FinalityAttestation> {
+        let needs_quorum = self.quorum.policy_of(key).is_some();
+        reg.attestations
+            .range((height, 0)..=(height, u32::MAX))
+            .rev()
+            .map(|(_, att)| att)
+            .find(|att| {
+                reg.slot_status(att.height, att.evidence_version).is_live()
+                    && (!needs_quorum
+                        || reg.is_quorum_decided(att.height, att.evidence_version, &att.state_root))
+            })
+    }
+
+    /// What `key` attested at `height` was withdrawn as false: the round that
+    /// agreed on it is forgotten, and so is every rollup row built on it.
+    pub(super) fn forget_withdrawn(&mut self, key: &DomainKey, height: u64) {
+        self.quorum.reopen(key, height);
+        for rollup in self.rollup_domains.values_mut() {
+            rollup.drop_rows_resting_on(key, height);
+        }
     }
 
     /// Register a rollup settling on a serving Ethereum parent domain.
@@ -4302,11 +4613,7 @@ impl IntakeState {
         };
         let parent_key = rollup.spec.parent_domain;
         let (parent_entry, parent_reg) = self.serving_registration(&parent_key)?;
-        let Some(l1_att) = parent_reg
-            .attestations
-            .range((proof.l1_height, 0)..=(proof.l1_height, u32::MAX))
-            .next_back()
-            .map(|(_, att)| att)
+        let Some(l1_att) = self.attestation_to_build_on(&parent_key, parent_reg, proof.l1_height)
         else {
             return Err(IntakeError::UnattestedParentL1Height {
                 parent_domain: parent_key,
@@ -4337,11 +4644,7 @@ impl IntakeState {
                 Some(da_height) => match self.serving_registration(da_domain) {
                     Err(err) => Err(err.to_string()),
                     Ok((da_entry, da_reg)) => {
-                        let att = da_reg
-                            .attestations
-                            .range((da_height, 0)..=(da_height, u32::MAX))
-                            .next_back()
-                            .map(|(_, att)| att);
+                        let att = self.attestation_to_build_on(da_domain, da_reg, da_height);
                         match (&da_entry.spec, att) {
                             (
                                 AdapterSpec::DataAvailability {
@@ -4428,6 +4731,42 @@ impl IntakeState {
         Ok((entry, reg.record.descriptor.name.as_str()))
     }
 
+    /// Freezes `key` on an objectively proven `fault`, once per fault.
+    ///
+    /// `fault` names the offence itself: who, and at which position of the
+    /// external chain. Nothing the submitter can vary around the same offence
+    /// belongs in it; that goes to `detail`. A proof stays valid forever, so
+    /// without this memory anyone could freeze a readmitted domain again with
+    /// the proof its readmission had already answered. The memory is the
+    /// domain's own state history.
+    fn freeze_on_fault(
+        &mut self,
+        key: &DomainKey,
+        fault: &str,
+        detail: &str,
+    ) -> Result<(), IntakeError> {
+        let Some(reg) = self.registry.domain(key) else {
+            return Err(IntakeError::UnknownDomain);
+        };
+        let judged = reg.record.history.iter().any(|event| {
+            event.to == crate::cross_domain::external::DomainState::Faulted
+                && event
+                    .reason
+                    .strip_prefix(fault)
+                    .is_some_and(|rest| rest.starts_with(" ("))
+        });
+        if judged {
+            return Err(IntakeError::FaultAlreadyJudged {
+                fault: fault.to_string(),
+            });
+        }
+        let local_height = self.registry.height();
+        let _ = self.guard.record_adverse_round(*key, local_height);
+        self.registry
+            .mark_faulted(key, &format!("{fault} ({detail})"))
+            .map_err(IntakeError::Registry)
+    }
+
     /// Verify objective `HotStuff` same-view double-vote equivocation against
     /// the domain's pinned committee and freeze the domain.
     ///
@@ -4458,19 +4797,16 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "HotStuff validator {} equivocated at epoch {} view {} (weight={weight})",
-                    hex::encode(offender),
-                    proof.epoch,
-                    proof.view
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "HotStuff validator {} equivocated at epoch {} view {}",
+                hex::encode(offender),
+                proof.epoch,
+                proof.view
+            ),
+            &format!("weight={weight}"),
+        )?;
         Ok((offender, weight))
     }
 
@@ -4511,17 +4847,18 @@ impl IntakeState {
                 network, pinned, evidence,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Casper-FFG validator {} equivocated ({kind:?}, stake={weight})",
-                    hex::encode(evidence.vote_a.signer)
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Casper-FFG validator {} equivocated at target epoch {}",
+                hex::encode(evidence.vote_a.signer),
+                evidence
+                    .vote_a
+                    .target_epoch
+                    .max(evidence.vote_b.target_epoch)
+            ),
+            &format!("{kind:?}, stake={weight}"),
+        )?;
         Ok((kind, weight))
     }
 
@@ -4556,17 +4893,14 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Mysticeti validator {} equivocated at round {round} (stake={weight})",
-                    hex::encode(offender)
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Mysticeti validator {} equivocated at round {round}",
+                hex::encode(offender)
+            ),
+            &format!("stake={weight}"),
+        )?;
         Ok((offender, round, weight))
     }
 
@@ -4601,14 +4935,14 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!("BitVM2 DisproveScript refuted operator claim at chunk {chunk_idx}"),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "BitVM2 DisproveScript refuted the operator claim over trace {}",
+                hex::encode(proof.claim.trace_merkle_root)
+            ),
+            &format!("chunk={chunk_idx}"),
+        )?;
         Ok((chunk_idx, expected_post, claimed_post))
     }
 
@@ -4644,17 +4978,14 @@ impl IntakeState {
             network, pinned, proof,
         )
         .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Bullshark DAG equivocation at epoch {} round {} (slashed_weight={})",
-                    verdict.epoch, verdict.round, verdict.slashed_weight
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Bullshark DAG equivocation at epoch {} round {}",
+                verdict.epoch, verdict.round
+            ),
+            &format!("slashed_weight={}", verdict.slashed_weight),
+        )?;
         Ok(verdict)
     }
 
@@ -4687,26 +5018,25 @@ impl IntakeState {
         let Some(pinned) = pinned else {
             return Err(IntakeError::CommitteeNotPinned);
         };
-        crate::cross_domain::external::babylon_eots::verify_eots_equivocation(pinned, proof)
-            .map_err(|reason| {
-                IntakeError::Registry(RegistryError::Adapter(
-                    crate::cross_domain::external::spec::AdapterError::ConsensusRule {
-                        rule: reason,
-                    },
-                ))
-            })?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Babylon EOTS provider {} equivocated (key={})",
-                    hex::encode(proof.provider),
-                    hex::encode(proof.eots_key)
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        crate::cross_domain::external::babylon_eots::verify_eots_equivocation(
+            entry.spec.network(),
+            pinned,
+            proof,
+        )
+        .map_err(|reason| {
+            IntakeError::Registry(RegistryError::Adapter(
+                crate::cross_domain::external::spec::AdapterError::ConsensusRule { rule: reason },
+            ))
+        })?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Babylon EOTS provider {} equivocated under key {}",
+                hex::encode(proof.provider),
+                hex::encode(proof.eots_key)
+            ),
+            "extractable one-time key",
+        )?;
         Ok((proof.provider, 0))
     }
 
@@ -4740,18 +5070,15 @@ impl IntakeState {
         let (offender, weight) =
             crate::cross_domain::external::honeybadger_bft::verify_rbc_equivocation(pinned, proof)
                 .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "HoneyBadgerBFT validator {} equivocated in ACS epoch {} (weight={weight})",
-                    hex::encode(offender),
-                    proof.acs_epoch
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "HoneyBadgerBFT validator {} equivocated in ACS epoch {}",
+                hex::encode(offender),
+                proof.acs_epoch
+            ),
+            &format!("weight={weight}"),
+        )?;
         Ok((offender, weight))
     }
 
@@ -4786,14 +5113,14 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!("NEAR producer {account_id} equivocated ({kind:?}, stake={stake})"),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "NEAR producer {account_id} equivocated at target height {}",
+                proof.target_a.max(proof.target_b)
+            ),
+            &format!("{kind:?}, stake={stake}"),
+        )?;
         Ok((account_id, stake))
     }
 
@@ -4829,20 +5156,16 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "GRANDPA authority {} double-precommitted at set_id {} round {} (weight={})",
-                    hex::encode(slashed.authority_pubkey),
-                    slashed.set_id,
-                    slashed.round,
-                    slashed.slashed_weight
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "GRANDPA authority {} double-precommitted at set_id {} round {}",
+                hex::encode(slashed.authority_pubkey),
+                slashed.set_id,
+                slashed.round
+            ),
+            &format!("weight={}", slashed.slashed_weight),
+        )?;
         Ok(slashed)
     }
 
@@ -4882,25 +5205,102 @@ impl IntakeState {
                 network, pinned, proof,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Avalanche validator {} signed two Warp block hashes at height {} (weight={})",
-                    hex::encode(offender.node_id),
-                    offender.height,
-                    offender.offending_weight
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Avalanche validator {} signed two Warp block hashes at height {}",
+                hex::encode(offender.node_id),
+                offender.height
+            ),
+            &format!("weight={}", offender.offending_weight),
+        )?;
         Ok(offender)
     }
 
+    /// Convicts a validator of the pinned `Jolteon` epoch of `key` on `proof`
+    /// and freezes the domain (`ExternalDomainTx::SubmitFaultProof`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntakeError`] if `key` is unknown, not serving, not an
+    /// `AptosJolteonBft` domain, unpinned, or `proof` convicts nobody.
+    pub fn adjudicate_jolteon_equivocation(
+        &mut self,
+        key: &DomainKey,
+        proof: &crate::cross_domain::external::aptos_jolteon_bft::JolteonEquivocationProof,
+    ) -> Result<([u8; 32], u64), IntakeError> {
+        use crate::cross_domain::external::aptos_jolteon_bft::{
+            verify_jolteon_equivocation, APTOS_JOLTEON_ADAPTER_NAME,
+        };
+        let (entry, expected_name) = self.serving_entry(key)?;
+        let AdapterSpec::AptosJolteonBft { network, pinned } = &entry.spec else {
+            return Err(IntakeError::Registry(RegistryError::DescriptorMismatch {
+                expected: expected_name.to_string(),
+                found: APTOS_JOLTEON_ADAPTER_NAME.to_string(),
+            }));
+        };
+        let Some(pinned) = pinned else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        let (offender, power) = verify_jolteon_equivocation(network, pinned, proof)
+            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Jolteon validator {} voted twice in epoch {} round {}",
+                hex::encode(offender),
+                proof.epoch,
+                proof.round
+            ),
+            &format!("voting_power={power}"),
+        )?;
+        Ok((offender, power))
+    }
+
+    /// Convicts the pinned data-availability committee of `key` on `proof` and
+    /// freezes the domain (`ExternalDomainTx::SubmitFaultProof`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntakeError`] if `key` is unknown, not serving, not a
+    /// `DataAvailability` domain, unpinned, or `proof` convicts nobody.
+    pub fn adjudicate_da_fault(
+        &mut self,
+        key: &DomainKey,
+        proof: &crate::cross_domain::external::da_sampling::DaFaultProof,
+    ) -> Result<crate::cross_domain::external::da_sampling::DaFault, IntakeError> {
+        use crate::cross_domain::external::da_sampling::{
+            adjudicate_da_fault, DaFaultKind, ADAPTER_NAME,
+        };
+        let (entry, expected_name) = self.serving_entry(key)?;
+        let AdapterSpec::DataAvailability { network, committee } = &entry.spec else {
+            return Err(IntakeError::Registry(RegistryError::DescriptorMismatch {
+                expected: expected_name.to_string(),
+                found: ADAPTER_NAME.to_string(),
+            }));
+        };
+        let Some(pinned) = committee else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        let fault = adjudicate_da_fault(network, pinned, proof)
+            .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        let offence = match proof.kind {
+            DaFaultKind::HeaderEquivocation { .. } => "DA committee signed two data roots",
+            DaFaultKind::AxisCellMismatch { .. } => "DA committee certified a split square",
+        };
+        self.freeze_on_fault(
+            key,
+            &format!("{offence} at height {}", fault.height),
+            &format!("signers={} weight={}", fault.offenders.len(), fault.weight),
+        )?;
+        Ok(fault)
+    }
+
     /// Verify an objective `PoSpace+VDF` double-signage equivocation proof
-    /// against the domain's network and optional pinned attestor key, then
-    /// freeze the domain.
+    /// against the domain's network and its pinned attestor key, then freeze
+    /// the domain. An anchor that pins no attestor has nobody to accuse, and
+    /// no anchor pins one while its signature profile is retired, so today
+    /// the door refuses every proof.
     ///
     /// WIRING: objective `PoSpace+VDF` double-signage door freezing
     /// `AdapterSpec::PoSpaceVdf` domains (wired via
@@ -4909,8 +5309,9 @@ impl IntakeState {
     /// # Errors
     ///
     /// Returns [`IntakeError`] if `key` is unknown, not serving, not a
-    /// `PoSpaceVdf` domain, unpinned, signed by a key other than the pinned
-    /// attestor when one is configured, or fails cryptographic verification.
+    /// `PoSpaceVdf` domain, pins no anchor or no attestor, or if the proof is
+    /// signed by a key other than the pinned attestor or fails cryptographic
+    /// verification.
     pub fn adjudicate_pospace_double_signage(
         &mut self,
         key: &DomainKey,
@@ -4928,40 +5329,41 @@ impl IntakeState {
         let Some(pinned) = pinned else {
             return Err(IntakeError::CommitteeNotPinned);
         };
-        if let Some(expected_pk) = &pinned.pq_attestor_pubkey {
-            if &first.signer_pq_pubkey != expected_pk {
-                return Err(IntakeError::Registry(RegistryError::Adapter(
-                    crate::cross_domain::external::spec::AdapterError::ConsensusRule {
-                        rule: "PoSpace double-signage signer does not match pinned attestor"
-                            .to_string(),
-                    },
-                )));
-            }
+        // Two signatures of one key accuse only that key. Without a pinned
+        // attestor it could be anybody's, and anybody could freeze the domain
+        // with a key made for the purpose.
+        let Some(expected_pk) = &pinned.pq_attestor_pubkey else {
+            return Err(IntakeError::CommitteeNotPinned);
+        };
+        if &first.signer_pq_pubkey != expected_pk {
+            return Err(IntakeError::Registry(RegistryError::Adapter(
+                crate::cross_domain::external::spec::AdapterError::ConsensusRule {
+                    rule: "PoSpace double-signage signer does not match pinned attestor"
+                        .to_string(),
+                },
+            )));
         }
         let verified =
             crate::cross_domain::external::pospace_vdf::verify_double_signage_equivocation(
                 network, first, second,
             )
             .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "PoSpace+VDF attestor {} double-signed sub-slot {} signage {}",
-                    hex::encode(verified.offender_key_digest),
-                    verified.sub_slot,
-                    verified.signage_index
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "PoSpace+VDF attestor {} double-signed sub-slot {} signage {}",
+                hex::encode(verified.offender_key_digest),
+                verified.sub_slot,
+                verified.signage_index
+            ),
+            "pinned attestor",
+        )?;
         Ok(verified.offender_key_digest)
     }
 
     /// Verify an objective ICS-07 `Tendermint`/`CometBFT` misbehaviour proof
-    /// (double-sign equivocation, BFT time violation, or lunatic header)
-    /// against the domain's governance-pinned `chain_id` and
+    /// (double-sign equivocation or BFT time violation) against the domain's
+    /// governance-pinned `chain_id` and
     /// `validator_set_hash`, record an adverse round, and freeze the domain
     /// (`DomainState::Faulted`).
     ///
@@ -5024,21 +5426,22 @@ impl IntakeState {
                 },
             )));
         }
-        let verdict = crate::cross_domain::external::tendermint::verify_tendermint_misbehaviour(
+        let trusted = crate::cross_domain::external::tendermint::trust_from_pin(
             trusted, params, evidence, now_secs,
         )
         .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
-        let local_height = self.registry.height();
-        let _ = self.guard.record_adverse_round(*key, local_height);
-        self.registry
-            .mark_faulted(
-                key,
-                &format!(
-                    "Tendermint/CometBFT {:?} at height {} (culprit_power={})",
-                    verdict.kind, verdict.header_1_height, verdict.culprit_trusted_power
-                ),
-            )
-            .map_err(IntakeError::Registry)?;
+        let verdict = crate::cross_domain::external::tendermint::verify_tendermint_misbehaviour(
+            &trusted, params, evidence, now_secs,
+        )
+        .map_err(|e| IntakeError::Registry(RegistryError::Adapter(e)))?;
+        self.freeze_on_fault(
+            key,
+            &format!(
+                "Tendermint/CometBFT {:?} at height {}",
+                verdict.kind, verdict.header_1_height
+            ),
+            &format!("culprit_power={}", verdict.culprit_trusted_power),
+        )?;
         Ok(verdict)
     }
 }
@@ -5312,6 +5715,7 @@ pub(crate) mod variant_table {
                 network: "chia-mainnet".to_string(),
                 pinned: Some(PinnedPoSpaceAnchor {
                     genesis_challenge: h(3),
+                    genesis_height: 7,
                     min_plot_k: 20,
                     min_iterations_per_block: 1,
                     max_iterations_per_block: 1_000_000,
@@ -5494,6 +5898,8 @@ pub(crate) mod variant_table {
                     key_block_seqno: 1,
                     utime_since: 1_000,
                     utime_until: 2_000,
+                    workchain_id: 0,
+                    account_prefix: 0,
                     validators: vec![TonValidator {
                         ed25519_pubkey: h(0x2c),
                         weight: 10,
@@ -6175,6 +6581,11 @@ mod tests {
             round.state,
             crate::cross_domain::external::RoundState::Open
         ));
+        assert!(state.awaits_decision(&key, &addr(2)));
+        assert!(
+            !state.awaits_decision(&key, &addr(9)),
+            "it answered nothing"
+        );
         let _ = state.submit_evidence(&rival_b, Some(Box::new(StrictTestBls)));
         // 1 vs 1 vs 1 with every seat taken: no group can reach 2.
         let round = state
@@ -6191,6 +6602,20 @@ mod tests {
             crate::cross_domain::external::DomainState::Faulted,
             "an unrecoverable split must freeze the domain"
         );
+        // Nothing ends a disputed round by itself, so it holds nobody's bond.
+        for voter in [2, 3, 9] {
+            assert!(!state.awaits_decision(&key, &addr(voter)));
+        }
+        let height = honest_a.declared_height;
+        state
+            .quorum
+            .sweep(crate::cross_domain::external::ROUND_RETENTION_BLOCKS * 2);
+        assert!(
+            state.quorum.round_of(&key, height).is_some(),
+            "the evidence stays for as long as the domain is faulted"
+        );
+        state.quorum.close_disputes(&key);
+        assert!(state.quorum.round_of(&key, height).is_none());
     }
 
     /// The dispute-to-fault wiring through `IntakeState`
@@ -6276,6 +6701,128 @@ mod tests {
             before, after,
             "a recorded answer is consensus state and must move the digest"
         );
+    }
+
+    /// Provers who carry bad bytes of their own at height after height close
+    /// those rounds negatively, and the domain goes on serving.
+    #[test]
+    fn provers_cannot_freeze_a_domain_with_their_own_bad_evidence() {
+        let (mut state, key) = quorum_state();
+        let spec = eth_spec();
+        for salt in 1..=12u8 {
+            for prover in [addr(2), addr(3)] {
+                let mut bad = quorum_evidence(&spec, prover);
+                bad.declared_height = 64 + 64 * u64::from(salt / 4);
+                bad.payload = crate::cross_domain::external::ethereum::build_deneb_update_payload(
+                    bad.declared_height,
+                    bad.declared_height + 64,
+                    0,
+                    &crate::cross_domain::external::ethereum::PinnedCommittee {
+                        period: 0,
+                        aggregate_pubkey: vec![0x11; 96],
+                        next_committee_root: [0xbb; 32],
+                    },
+                    // The fixture verifier refuses the zero signature.
+                    &[0; 96],
+                    &[0xff; 64],
+                    [salt; 32],
+                );
+                bad.declared_root = [salt; 32];
+                let answer = state.submit_evidence(&bad, Some(Box::new(StrictTestBls)));
+                assert!(
+                    matches!(answer, Err(IntakeError::RoundPending)),
+                    "salt {salt}: {answer:?}"
+                );
+            }
+        }
+        let round = state.quorum.round_of(&key, 64).expect("round");
+        assert!(matches!(round.state, RoundState::AgreedRefusal { .. }));
+        assert!(state.guard.record_of(&key).is_none());
+
+        // The honest claim at a refused height still wins its round.
+        state
+            .submit_evidence(
+                &quorum_evidence(&spec, addr(9)),
+                Some(Box::new(StrictTestBls)),
+            )
+            .expect_err("one of two");
+        state
+            .submit_evidence(
+                &quorum_evidence(&spec, addr(2)),
+                Some(Box::new(StrictTestBls)),
+            )
+            .expect("two of two");
+    }
+
+    /// A registrant cannot put what it carried beyond challenge by changing
+    /// the rules, and a decided height survives a second change.
+    #[test]
+    fn a_new_quorum_rule_keeps_the_book_and_its_carriers() {
+        use crate::cross_domain::external::QuorumPolicy;
+        let submit = |state: &mut IntakeState, prover: Address| {
+            state.submit_evidence(
+                &quorum_evidence(&eth_spec(), prover),
+                Some(Box::new(StrictTestBls)),
+            )
+        };
+        let mut state = IntakeState::new();
+        let key = register(&mut state);
+        for prover in [addr(2), addr(3)] {
+            state
+                .bond_prover(&key, prover, economics_bond())
+                .expect("bond");
+        }
+        let carried = submit(&mut state, addr(9)).expect("one prover's word");
+        state
+            .set_quorum_policy(&key, QuorumPolicy::strict(2, 3))
+            .expect("policy");
+        let decided = |state: &IntakeState| {
+            state
+                .registry
+                .domain(&key)
+                .expect("domain")
+                .is_quorum_decided(
+                    carried.height,
+                    carried.evidence_version,
+                    &carried.state_root,
+                )
+        };
+        assert!(!decided(&state));
+
+        // The carrier still answers for it.
+        let mut liable = state.clone();
+        let (taken, _) = liable
+            .registry
+            .slash(&key, addr(9), carried.evidence_digest, 1_000, addr(7))
+            .expect("the claim is in the book");
+        assert!(taken > 0);
+
+        // A round confirms it; the first carrier stays the one who answers.
+        assert!(matches!(
+            submit(&mut state, addr(9)),
+            Err(IntakeError::RoundPending)
+        ));
+        submit(&mut state, addr(2)).expect("two of three");
+        assert!(decided(&state));
+        let reg = state.registry.domain(&key).expect("domain");
+        assert_eq!(
+            reg.attestation_provers.get(&carried.evidence_digest),
+            Some(&addr(9))
+        );
+        assert_eq!(reg.attestations.len(), 1);
+
+        state
+            .set_quorum_policy(&key, QuorumPolicy::strict(3, 3))
+            .expect("policy");
+        assert!(decided(&state));
+
+        // What is withdrawn later opens its height again.
+        state
+            .registry
+            .slash(&key, addr(9), carried.evidence_digest, 1_000, addr(7))
+            .expect("in the book");
+        state.quorum.reopen(&key, carried.height);
+        assert!(state.quorum.round_of(&key, carried.height).is_none());
     }
 
     #[test]
@@ -6708,6 +7255,52 @@ mod tests {
         assert_tendermint_anchor_rotation_doors();
     }
 
+    /// The decision a spec needs is written from the spec alone, and the
+    /// anchor it carries is the one registration then compares.
+    #[test]
+    fn a_spec_names_the_anchor_governance_has_to_pin() {
+        for spec in variant_table::every_variant_unpinned() {
+            let named = spec.governance_anchors();
+            if matches!(spec, AdapterSpec::ZkVm { .. }) {
+                assert_eq!(named, Ok(Vec::new()), "a program is its own anchor");
+            } else {
+                assert!(named.is_err(), "{}", variant_table::variant_name(&spec));
+            }
+        }
+        for spec in variant_table::inline_pinned_family_specs() {
+            let mut state = IntakeState::new();
+            for anchor in spec.governance_anchors().expect("an anchor") {
+                state.install_pinned_anchor(spec.network(), anchor);
+            }
+            assert_eq!(
+                state.pinned_inline_specs.get(spec.network()).cloned(),
+                spec.inline_spec_pin().and_then(Result::ok),
+                "{}",
+                variant_table::variant_name(&spec)
+            );
+        }
+        let spec = a_bitcoin_spec();
+        let mut state = IntakeState::new();
+        for anchor in spec.governance_anchors().expect("an anchor") {
+            state.install_pinned_anchor(spec.network(), anchor);
+        }
+        let AdapterSpec::BitcoinSpv { network, anchor } = &spec else {
+            panic!("a bitcoin spec");
+        };
+        assert_eq!(state.pinned_bitcoin_anchors.get(network), anchor.as_ref());
+    }
+
+    fn a_bitcoin_spec() -> AdapterSpec {
+        AdapterSpec::BitcoinSpv {
+            network: "mainnet".into(),
+            anchor: Some(PinnedBitcoinAnchor {
+                height: 1,
+                block_hash: [7; 32],
+                bits: 0x1d00_ffff,
+            }),
+        }
+    }
+
     #[test]
     fn a_governance_installed_anchor_is_what_registration_must_match() {
         // The door a vote reaches: `install_pinned_anchor` writes the same map
@@ -6787,7 +7380,7 @@ mod tests {
         );
     }
 
-    /// The committee, round-DAG, FFG, Mysticeti and BitVM anchor maps that
+    /// The committee, round-DAG, FFG, Mysticeti and `BitVM` anchor maps that
     /// `register_domain` reads each have a governance door: a vote's
     /// `PinnedExternalAnchor` installs into the map the registration checks,
     /// reads back under its own family, and a malformed pin is refused at
@@ -7246,6 +7839,7 @@ mod tests {
             declared_root: commit.state_root,
             submitter: addr(2),
         };
+        let first_wave = my_raw.clone();
         let my_spec = AdapterSpec::MysticetiDag {
             network: my_net.to_string(),
             committee: Some(my_comm),
@@ -7264,6 +7858,37 @@ mod tests {
                 None,
             )
             .expect("register mysticeti");
+        // The next anchor descends from this one. That is no refutation of it:
+        // whoever shows the honest successor must not take the carrier's bond.
+        intake
+            .submit_evidence(&first_wave, None)
+            .expect("first wave settles");
+        let next = MysticetiAnchorCommitment {
+            state_root: [0x71; 32],
+            tx_root: [0x72; 32],
+            event_root: [0x73; 32],
+            block_hash: [0x74; 32],
+            parent_anchor_digest: anchor_v.digest(my_net),
+        };
+        let next_anchor = sign_my(11, next.digest(), vec![next.parent_anchor_digest]);
+        let next_vote = sign_my(12, [0x81; 32], vec![next_anchor.digest(my_net)]);
+        let next_decision = sign_my(13, [0x91; 32], vec![next_vote.digest(my_net)]);
+        let successor = RawConsensusEvidence {
+            payload: encode_mysticeti_evidence(&MysticetiWaveEvidence {
+                commitment: next.clone(),
+                anchor: next_anchor,
+                voting_vertices: vec![next_vote],
+                decision_vertices: vec![next_decision],
+            }),
+            declared_height: 11,
+            declared_root: next.state_root,
+            submitter: addr(3),
+            ..first_wave
+        };
+        assert!(matches!(
+            intake.adjudicate_ancestry(&successor, addr(3), None),
+            Err(IntakeError::InvalidContradiction { ref reason }) if reason.contains("descends")
+        ));
         let fork_v = sign_my(10, [0xEE; 32], vec![commit.parent_anchor_digest]);
         let my_proof = MysticetiEquivocationProof {
             vertex_a: anchor_v,
@@ -7462,6 +8087,68 @@ mod tests {
         a_work_challenge_must_carry_strictly_more_difficulty_than_the_accepted_attestation();
     }
 
+    /// A domain that refuses old evidence keeps moving: a new height is never
+    /// "from the future", because the domain's own finality is the only clock
+    /// it has. Evidence older than `max_age` is still refused.
+    #[test]
+    fn a_domain_with_a_freshness_rule_accepts_its_next_height() {
+        use crate::cross_domain::external::hotstuff::{
+            hotstuff_evidence_at_height, hotstuff_fault_test_fixture,
+        };
+        use crate::cross_domain::external::spec::AdapterError;
+
+        let net = "aptos-hotstuff-fresh";
+        let mut intake = IntakeState::new();
+        intake.on_block_committed(50);
+        let (committee, keys, golden) = hotstuff_fault_test_fixture(net, 7, addr(1));
+        intake.pin_hotstuff_committee(net, committee.clone());
+        let spec = AdapterSpec::HotStuffQc {
+            network: net.to_string(),
+            committee: Some(committee),
+        };
+        let mut policy = VerificationPolicy::strict(1_000);
+        policy.max_age = 10;
+        intake
+            .register_domain(
+                RegistrationRequest {
+                    spec: spec.clone(),
+                    policy,
+                    economics: IntakeState::conservative_economics(1_000),
+                    versions: versions_for(&spec),
+                    golden,
+                    bond_atoms: economics_bond(),
+                    poster: addr(1),
+                },
+                None,
+            )
+            .expect("register hotstuff");
+        for height in [1_001, 1_040] {
+            let accepted = intake
+                .submit_evidence(
+                    &hotstuff_evidence_at_height(net, 7, &keys, height, addr(1)),
+                    None,
+                )
+                .expect("the next height is accepted");
+            assert_eq!(accepted.height, height);
+        }
+        let late = intake
+            .submit_evidence(
+                &hotstuff_evidence_at_height(net, 7, &keys, 1_020, addr(1)),
+                None,
+            )
+            .expect_err("twenty heights behind the tip is stale");
+        assert!(
+            matches!(
+                late,
+                IntakeError::Registry(RegistryError::Adapter(AdapterError::Stale {
+                    age: 20,
+                    max_age: 10
+                }))
+            ),
+            "unexpected refusal: {late:?}"
+        );
+    }
+
     #[test]
     fn hotstuff_equivocation_freezes_domain_and_rejects_faulted_replay() {
         use crate::cross_domain::external::hotstuff::{
@@ -7652,8 +8339,7 @@ mod tests {
     fn assert_tendermint_anchor_rotation_doors() {
         use crate::cross_domain::external::spec::AdapterError;
         use crate::cross_domain::external::tendermint::{
-            validator_set_commitment, PinnedTendermintAnchor, TendermintLightParams,
-            TrustedTendermintState,
+            validator_set_commitment, PinnedTendermintAnchor,
         };
         use ed25519_dalek::SigningKey;
 
@@ -7735,32 +8421,17 @@ mod tests {
             Err(IntakeError::CommitteeNotPinned)
         ));
 
-        // 2. Bisection rotation must also refuse an unsigned `next_validators_hash`
-        //    that diverges from the pinned validator set (zero-signature hijack).
-        let forged_trusted = TrustedTendermintState {
-            chain_id: "noble-1".to_string(),
-            height: 100,
-            time_secs: 1_700_000_000,
-            trusting_period_secs: 86_400,
-            validators: honest_vals.clone(),
-            next_validators_hash: attacker_hash,
-        };
-        let bisection_params = TendermintLightParams {
-            trusting_period_secs: 86_400,
-            unbonding_period_secs: 172_800,
-            max_clock_drift_secs: 5,
-            max_height_drift: 100_000,
-        };
+        // 2. The bisection door reads the same signed commit.
         assert!(matches!(
             intake.rotate_tendermint_anchor_bisection(
                 "noble-testnet",
-                &forged_trusted,
-                bisection_params,
+                &tampered_anchor,
                 std::slice::from_ref(&attacker_h101),
+                86_400,
                 1_700_000_020,
             ),
             Err(IntakeError::Registry(RegistryError::Adapter(
-                AdapterError::ConsensusRule { .. }
+                AdapterError::Crypto { .. }
             )))
         ));
 
@@ -8001,7 +8672,7 @@ mod tests {
         );
 
         let err = IntakeError::AdmissionRefused {
-            golden_verified: report.golden_verified,
+            golden_refusal: None,
             passed: report.passed(),
             total: report.total(),
             failing: report.failing_probe_names(),
@@ -8041,6 +8712,39 @@ mod tests {
             poster,
             golden,
         }
+    }
+
+    /// `admit_spec` is the registration's own admission test: the Babylon
+    /// and Cardano fixtures the registration tests admit are admitted, and
+    /// a golden sample of another family is refused by the same spec.
+    #[test]
+    fn admit_spec_runs_the_registration_admission_for_any_family() {
+        let babylon = babylon_request(
+            Some(crate::cross_domain::external::babylon_eots::test_support::pinned()),
+            IntakeState::conservative_economics(1_000),
+            addr(9),
+        );
+        let report = admit_spec(&babylon.spec, babylon.golden.clone(), &babylon.policy);
+        assert!(report.admitted, "{report:?}");
+        assert!(report.golden_verified);
+
+        let cardano = {
+            use crate::cross_domain::external::ouroboros_mithril::tests::{
+                stake_distribution, CHAIN_ID, EPOCH,
+            };
+            cardano_request(
+                crate::cross_domain::external::ouroboros_mithril::PinnedPraosEpochs {
+                    chain_id: CHAIN_ID,
+                    epochs: vec![stake_distribution(EPOCH)],
+                },
+            )
+        };
+        let report = admit_spec(&cardano.spec, cardano.golden.clone(), &cardano.policy);
+        assert!(report.admitted, "{report:?}");
+
+        let crossed = admit_spec(&babylon.spec, cardano.golden, &babylon.policy);
+        assert!(!crossed.admitted);
+        assert!(!crossed.golden_verified);
     }
 
     #[test]
@@ -8110,7 +8814,7 @@ mod tests {
             matches!(
                 intake.register_domain(babylon_request(Some(malformed), economics, addr(9)), None),
                 Err(IntakeError::AdmissionRefused {
-                    golden_verified: false,
+                    golden_refusal: Some(_),
                     ..
                 })
             ),
@@ -8234,8 +8938,8 @@ mod tests {
         ));
     }
 
-    /// The NIPoPoW registration under the fixture genesis pin, with the policy
-    /// and economics the NIPoPoW tests in this module share. Probabilistic-work
+    /// The `NIPoPoW` registration under the fixture genesis pin, with the policy
+    /// and economics the `NIPoPoW` tests in this module share. Probabilistic-work
     /// finality is not slashable by Budlum, so `require_slashable` is off.
     fn nipopow_request(
         genesis: Option<crate::cross_domain::external::nipopow::PinnedNipopowGenesis>,
@@ -8260,7 +8964,7 @@ mod tests {
         }
     }
 
-    /// A pinned NIPoPoW domain takes a bonded prover's proof through the
+    /// A pinned `NIPoPoW` domain takes a bonded prover's proof through the
     /// intake door: the attestation lands in the registry at the proof's
     /// finalized height, and the intake state digest moves with it.
     #[test]
@@ -8300,6 +9004,59 @@ mod tests {
             Some(bundle.suffix[0].height)
         );
         assert_ne!(intake.state_digest().expect("digest"), before);
+    }
+
+    /// Nobody freezes a proof-of-space domain with a key of their own: its
+    /// anchor names no attestor, so two signatures accuse nobody.
+    #[test]
+    fn a_stranger_s_key_cannot_freeze_a_pospace_domain() {
+        use crate::cross_domain::external::pospace_vdf::SignedPoSpaceSignage;
+
+        let (_, pinned, _, golden) =
+            crate::cross_domain::external::pospace_vdf::tests::build_fixture("chia-door", 5, 1);
+        let spec = AdapterSpec::PoSpaceVdf {
+            network: golden.network.clone(),
+            pinned: Some(pinned),
+        };
+        let mut intake = IntakeState::new();
+        intake.on_block_committed(50);
+        intake.install_pinned_anchor(
+            spec.network(),
+            PinnedExternalAnchor::InlineSpec(
+                spec.inline_spec_pin().expect("inline").expect("encodes"),
+            ),
+        );
+        let economics = IntakeState::conservative_economics(1_000);
+        let mut policy = VerificationPolicy::strict(110);
+        policy.require_slashable = false;
+        let key = intake
+            .register_domain(
+                RegistrationRequest {
+                    versions: VersionPolicy::single(golden.adapter, golden.evidence_version, 0),
+                    spec,
+                    policy,
+                    economics,
+                    bond_atoms: economics.required_bond_atoms(),
+                    poster: addr(9),
+                    golden,
+                },
+                None,
+            )
+            .expect("the pinned proof-of-space domain is admitted");
+        let before = intake.clone();
+        let signed = |block: u8| SignedPoSpaceSignage {
+            network: "chia-door".to_string(),
+            sub_slot: 7,
+            signage_index: 3,
+            infusion_block_hash: [block; 32],
+            signer_pq_pubkey: vec![0x42; 2_592],
+            signature: vec![0x24; 4_627],
+        };
+        assert_eq!(
+            intake.adjudicate_pospace_double_signage(&key, &signed(1), &signed(2)),
+            Err(IntakeError::CommitteeNotPinned)
+        );
+        assert_eq!(intake, before, "a refused proof writes nothing");
     }
 
     #[test]
@@ -8472,7 +9229,7 @@ mod tests {
     }
 
     /// The GHOSTDAG registration under the fixture checkpoint pin. Same shape
-    /// as the NIPoPoW door: a blockDAG certificate proves finality inside *one*
+    /// as the `NIPoPoW` door: a blockDAG certificate proves finality inside *one*
     /// DAG, so the DAG's start point and its `k`-cluster parameters have to be
     /// governance values, echoed exactly.
     fn ghostdag_request(
@@ -8509,7 +9266,7 @@ mod tests {
         intake.on_block_committed(50);
         let (pinned, _, golden) =
             crate::cross_domain::external::ghostdag::tests::make_golden_fixture();
-        let network = golden.network.clone();
+        let network = golden.network;
         let econ = DomainEconomics {
             routing_ceiling_atoms: 1_000,
             fee: ProverFee {
@@ -9181,7 +9938,7 @@ mod tests {
 
     /// Every variant names the family its built adapter advertises, so the
     /// binding gate in `register_domain` passes the production adapters. The
-    /// disabled HoneyBadgerBFT profile advertises a kind no family resolves,
+    /// disabled `HoneyBadgerBFT` profile advertises a kind no family resolves,
     /// so the gate refuses it on top of its admission refusal.
     #[test]
     fn every_variant_is_bound_to_the_family_its_adapter_advertises() {
@@ -9377,7 +10134,7 @@ mod tests {
     /// `install_pinned_anchor` and registration reads the pin back by family.
     /// A family whose anchor lands in a map no reader looks at would leave its
     /// door closed on a chain that voted the pin through, while the vote still
-    /// looked accepted. The disabled HoneyBadgerBFT profile is the opposite
+    /// looked accepted. The disabled `HoneyBadgerBFT` profile is the opposite
     /// case: its vote installs nothing.
     #[test]
     fn a_governance_vote_installs_each_proof_of_work_anchor_under_its_own_key() {
@@ -9390,12 +10147,12 @@ mod tests {
         let cases = [
             (
                 AnchorFamily::PoWSuccinct,
-                nipopow_golden.network.clone(),
+                nipopow_golden.network,
                 PinnedExternalAnchor::Nipopow(nipopow),
             ),
             (
                 AnchorFamily::Ghostdag,
-                ghostdag_golden.network.clone(),
+                ghostdag_golden.network,
                 PinnedExternalAnchor::Ghostdag(ghostdag),
             ),
         ];

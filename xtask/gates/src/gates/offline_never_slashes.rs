@@ -6,8 +6,9 @@
 //!    `apply_resume_validator` (1-epoch delay), and 1% presence double-sign slash
 //!    (`PRESENCE_DOUBLE_SIGN_SLASH_PPM = 10_000`), while `advance_epoch` suspends
 //!    offline validators without reducing `stake_atoms`.
-//! 2. `src/registry/liveness.rs` exposes `SuspensionNotice` and
-//!    `record_suspension_epoch` with `stake_slashed_atoms: 0`.
+//! 2. `src/registry/liveness.rs` closes an epoch in `record_epoch`, which
+//!    answers with the suspended addresses and never touches a stake or files a
+//!    slashing report.
 
 use std::fs;
 use std::path::Path;
@@ -22,7 +23,6 @@ pub fn run(root: &Path) -> Result<String, String> {
         .unwrap_or_default();
 
     for token in [
-        "\"/budlum/presence/1\"",
         "BDLM_PRESENCE_V1",
         "PRESENCE_DOUBLE_SIGN_SLASH_PPM: u64 = 10_000",
         "pub fn hours_to_epochs",
@@ -69,14 +69,23 @@ pub fn run(root: &Path) -> Result<String, String> {
         .split("#[cfg(test)]")
         .next()
         .unwrap_or_default();
-    for token in [
-        "pub struct SuspensionNotice",
-        "pub fn record_suspension_epoch",
-        "stake_slashed_atoms: 0",
-    ] {
-        if !liveness_prod.contains(token) {
+    let Some((_, after)) = liveness_prod.split_once("pub fn record_epoch") else {
+        return Err("src/registry/liveness.rs has no `record_epoch`".to_owned());
+    };
+    let body = after.split("\n    }\n").next().unwrap_or_default();
+    if !body.contains("-> Vec<Address>") {
+        return Err(
+            "src/registry/liveness.rs: `record_epoch` answers with more than the suspended addresses"
+                .to_owned(),
+        );
+    }
+    for token in ["stake", "slash"] {
+        if body
+            .lines()
+            .any(|line| !line.trim_start().starts_with("//") && line.contains(token))
+        {
             return Err(format!(
-                "src/registry/liveness.rs missing required non-slashing suspension token `{token}`"
+                "offline suspension violation: `record_epoch` names `{token}`"
             ));
         }
     }
@@ -96,7 +105,6 @@ pub fn self_test() -> Result<String, String> {
     fs::create_dir_all(dir.join("src/registry")).map_err(|e| e.to_string())?;
 
     let valid_presence = r#"
-pub const TOPIC: &str = "/budlum/presence/1";
 pub const TAG: &str = "BDLM_PRESENCE_V1";
 pub const PRESENCE_DOUBLE_SIGN_SLASH_PPM: u64 = 10_000;
 pub fn hours_to_epochs() {}
@@ -111,9 +119,11 @@ impl PresenceTracker {
 }
 "#;
     let valid_liveness = r"
-pub struct SuspensionNotice { pub stake_slashed_atoms: u64 }
-pub fn record_suspension_epoch() -> SuspensionNotice {
-    SuspensionNotice { stake_slashed_atoms: 0 }
+impl LivenessTracker {
+    pub fn record_epoch(&mut self) -> Vec<Address> {
+        // absence suspends, it never slashes
+        Vec::new()
+    }
 }
 ";
     fs::write(dir.join("src/registry/presence.rs"), valid_presence).map_err(|e| e.to_string())?;
@@ -123,10 +133,18 @@ pub fn record_suspension_epoch() -> SuspensionNotice {
     // Negative canary: touching `stake_atoms` inside `advance_epoch` must fail!
     let bad_presence = valid_presence.replace("let _suspended = true;", "let stake_atoms = 0;");
     fs::write(dir.join("src/registry/presence.rs"), bad_presence).map_err(|e| e.to_string())?;
+    if run(&dir).is_ok() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err("offline-never-slashes accepted stake mutation in advance_epoch".to_owned());
+    }
+    fs::write(dir.join("src/registry/presence.rs"), valid_presence).map_err(|e| e.to_string())?;
+
+    let bad_liveness = valid_liveness.replace("Vec::new()", "self.slash(1); Vec::new()");
+    fs::write(dir.join("src/registry/liveness.rs"), bad_liveness).map_err(|e| e.to_string())?;
     let res = run(&dir);
     let _ = fs::remove_dir_all(&dir);
     if res.is_ok() {
-        return Err("offline-never-slashes accepted stake mutation in advance_epoch".to_owned());
+        return Err("offline-never-slashes accepted a slash in record_epoch".to_owned());
     }
     Ok("offline-never-slashes self-test OK".to_owned())
 }

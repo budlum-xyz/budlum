@@ -1,7 +1,6 @@
 package network.budlum.validator.core
 
 import java.security.KeyStoreException
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -50,8 +49,6 @@ internal fun <T> generatePreferStrongBox(
 }
 
 class KeystoreKeyVault(private val provider: AesWrappingKeyProvider) {
-    private val rng = SecureRandom()
-
     /**
      * No bearer string proves biometric/PIN authentication. Refuse every
      * owner-key, stake, rotation and unbond request until a Keystore-backed,
@@ -73,11 +70,14 @@ class KeystoreKeyVault(private val provider: AesWrappingKeyProvider) {
         }
         val alias = "budlum.${purpose.name.lowercase()}"
         val secretKey = provider.getOrCreateAes256Key(alias, purpose.requiresBiometricOrPin)
-        val iv = ByteArray(12).also { rng.nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+        // The Android Keystore draws the IV itself and refuses one from the
+        // caller, so a wrap that brings its own never succeeds on a device.
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
         cipher.updateAAD(purpose.aadLabel.toByteArray(Charsets.UTF_8))
         val sealed = cipher.doFinal(plaintextKeyMaterial)
+        val iv = cipher.iv
+        check(iv != null && iv.size == GCM_IV_BYTES) { "the cipher returned no 12-byte IV" }
 
         return WrappedKeyEnvelope(
             purpose = purpose,
@@ -102,5 +102,9 @@ class KeystoreKeyVault(private val provider: AesWrappingKeyProvider) {
         cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, envelope.iv))
         cipher.updateAAD(envelope.purpose.aadLabel.toByteArray(Charsets.UTF_8))
         return cipher.doFinal(envelope.ciphertextWithTag)
+    }
+
+    private companion object {
+        const val GCM_IV_BYTES = 12
     }
 }

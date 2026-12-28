@@ -7,8 +7,8 @@
 [Unit]
 Description=Budlum .bud name gateway (budlum.xyz)
 Documentation=https://github.com/budlum-xyz/budlum
-After=network-online.target
-Wants=network-online.target
+After=network-online.target budlum-light.service
+Wants=network-online.target budlum-light.service
 
 [Service]
 Type=simple

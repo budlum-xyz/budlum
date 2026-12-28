@@ -102,6 +102,9 @@ object MobileValidatorUnitTest {
         check(!blsEnvelope.userAuthenticationRequired, "presence key has no owner authorization role")
         check(!blsEnvelope.ciphertextWithTag.contentEquals(blsSecret), "ciphertext must not equal plaintext")
         check(vault.unwrapKey(blsEnvelope).contentEquals(blsSecret), "BLS key round-trips")
+        val again = vault.wrapKey(KeyPurpose.PresenceBls12381, blsSecret)
+        check(again.iv.size == 12 && !again.iv.contentEquals(blsEnvelope.iv), "every wrap has an IV of its own")
+        check(vault.unwrapKey(again).contentEquals(blsSecret), "the IV of the envelope opens it")
 
         // Even the old public bearer token, a random string, and an empty
         // string must all fail. No production owner wrapper can be created
@@ -216,6 +219,38 @@ object MobileValidatorUnitTest {
         unknown.delete()
         check(runCatching { store.trimToQuota(-1L) }.isFailure, "negative quota refused")
         check(runCatching { store.putShare(AssignedShare("", 0, byteArrayOf(1)), 100L) }.isFailure, "empty segment id refused")
+    }
+
+    fun android_interrupted_share_write_does_not_lock_the_store() {
+        val root = newTempBudDir()
+        val share = AssignedShare("010aff", 1, byteArrayOf(1, 2, 3, 4))
+        ShareCustodyDirectory(root) { Long.MAX_VALUE }.putShare(share, 100L)
+        // What a process killed between the write and the publication leaves.
+        val leftover = File(root, ".share-8461.tmp")
+        leftover.writeBytes(ByteArray(64))
+
+        val store = ShareCustodyDirectory(root) { Long.MAX_VALUE }
+        check(store.storedBytes() == 4L, "an unpublished write is no stored share")
+        check(!leftover.exists(), "the unpublished write is swept")
+        leftover.writeBytes(ByteArray(64))
+        store.putShare(AssignedShare("020b", 2, byteArrayOf(5)), 100L)
+        leftover.writeBytes(ByteArray(64))
+        check(store.releaseAll() == listOf("010aff", "020b"), "both shares can still be released")
+
+        // Only a regular file is swept; a planted link closes the store.
+        val outside = File(root.parentFile, "kept").apply { writeBytes(byteArrayOf(9)) }
+        Files.createSymbolicLink(leftover.toPath(), outside.toPath())
+        check(store.storedBytes() == Long.MAX_VALUE, "a link under a temporary name is not ours")
+        check(outside.readBytes().contentEquals(byteArrayOf(9)), "what it points at is untouched")
+        leftover.delete()
+
+        check(
+            runCatching {
+                store.putShare(AssignedShare("\u0663\u0663", 3, byteArrayOf(1)), 100L)
+            }.isFailure,
+            "only ASCII digits are hex",
+        )
+        check(store.storedBytes() == 0L, "the refused name left the store readable")
     }
 
     fun android_concurrent_share_admission_respects_quota() {
@@ -474,6 +509,7 @@ object MobileValidatorUnitTest {
         android_unwrap_requires_existing_wrapping_key()
         android_strongbox_fallback_is_narrow()
         android_share_admission_is_atomic_and_fail_closed()
+        android_interrupted_share_write_does_not_lock_the_store()
         android_concurrent_share_admission_respects_quota()
         android_unconnected_policy_and_stake_do_not_create_duties()
         android_unbound_leave_keeps_local_shares()

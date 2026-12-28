@@ -49,7 +49,7 @@ fn make_fixture(owner_byte: u8, chain_id: u64) -> ValFixture {
         bls_pop: bls.generate_pop(chain_id, &owner),
         seat: SeatFields {
             lane_key: keys
-                .lane_key_bytes(chain_id)
+                .test_lane_key_bytes(chain_id)
                 .expect("the fixture has a lane key"),
             leader_commitment: LeaderCommitment {
                 commitment: [9u8; 32],

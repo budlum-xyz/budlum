@@ -73,6 +73,22 @@ class ValidatorSeatStateTests(unittest.TestCase):
             (self.data / "validator5/node.toml").read_bytes(),
         )
 
+    def test_a_seat_takes_its_leaf_rows_and_keeps_the_counter_it_advanced(self):
+        for seat in (1, 5, 15):
+            (self.ceremony / f"work{seat}.key").write_text(f"work{seat} leaf 0", encoding="utf-8")
+            (self.ceremony / f"work{seat}.key.ab.lms-h20.0.leaves").write_text(f"rows{seat}", encoding="utf-8")
+        self.run_seats()
+        for seat in (1, 5):
+            home = self.data / f"validator{seat}"
+            self.assertEqual((home / "work.key").read_text(encoding="utf-8"), f"work{seat} leaf 0")
+            self.assertEqual((home / "work.key.ab.lms-h20.0.leaves").read_text(encoding="utf-8"), f"rows{seat}")
+            self.assertEqual((home / "work.key").stat().st_mode & 0o777, 0o600)
+            self.assertEqual(sorted(path.name for path in home.glob("work*")), ["work.key", "work.key.ab.lms-h20.0.leaves"])
+        advanced = self.data / "validator1/work.key"
+        advanced.write_text("work1 leaf 9", encoding="utf-8")
+        self.run_seats()
+        self.assertEqual(advanced.read_text(encoding="utf-8"), "work1 leaf 9")
+
     def test_legacy_shared_vote_history_fails_closed_before_starting(self):
         legacy = self.data / "testnet/vote-history.json"
         legacy.parent.mkdir()

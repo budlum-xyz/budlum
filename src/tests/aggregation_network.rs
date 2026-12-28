@@ -61,7 +61,7 @@ mod aggregation_network_tests {
     fn policy_account(seed: u8) -> PolicyAccount {
         RootSecret::derive(&[seed; 32], "")
             .expect("root")
-            .policy_account(0, 0, 0, DeviceRow::TestFast, 0)
+            .policy_account(0, 0, 0, &[0; 32], DeviceRow::TestFast, 0)
             .expect("policy account")
     }
 
@@ -99,7 +99,15 @@ mod aggregation_network_tests {
             let mut node = Node::new(chain.clone()).expect("node");
             node.bootstrap_peers = bootstrap;
             let port = free_port();
-            let _ = node.listen(port);
+            // Loopback, which is the only address the peers dial. Listening
+            // on every interface also starts libp2p's netlink interface
+            // watcher, whose fd tokio registers from a worker thread while the
+            // driver turns on another; ThreadSanitizer cannot see the epoll
+            // ordering between them and reported 25 races in tokio's
+            // `RegistrationSet::allocate` (security-hardening run 48925745548),
+            // none in this crate.
+            node.listen_on(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)
+                .expect("listen on loopback");
             let client = node.get_client();
             let peer_id = node.peer_id.to_string();
             let node_task = tokio::spawn(async move {
@@ -177,7 +185,7 @@ mod aggregation_network_tests {
             );
             tx.chain_id = CHAIN;
             tx.claim_refs = vec![reference_digest(number, domain)];
-            tx.sign_v9(&mut account.signer, 0, &[0u8; 32])
+            tx.sign_v10(&mut account.signer, 0, tx.nonce == 0, &[0u8; 32])
                 .expect("policy signature");
             let envelope = reference_envelope(number, domain, tx.signing_hash()).encode();
             let peer = &aggregators[n % AGGREGATORS];

@@ -107,7 +107,9 @@ A person who holds no coin of the origin network asks for a call there:
 - After the award is final, the domain operator mirrors it into the snapshotted
   executor with `authorizeIntent`. That one-use permit binds the awarded
   origin-chain account, its Budlum solver address, target, calldata hash,
-  value, and beneficiary hash. The permit is immutable and only the executor's
+  value, gas limit, and beneficiary hash. The call gets exactly that gas or
+  the whole transaction fails, so a solver is not paid for a call it starved:
+  measure the call and leave a margin. The permit is immutable and only the executor's
   deployment authority may create it. The authority is the domain operator's
   deployer account; it must derive the permit from a finalized `Award`, set
   `target` to the registered `origin_app`, and verify the Budlum solver address

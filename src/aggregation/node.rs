@@ -176,6 +176,11 @@ pub struct AggNode {
     max_pending_bytes: usize,
     /// The same transactions by sender and nonce.
     by_sender: BTreeMap<Address, BTreeMap<u64, Hash32>>,
+    /// Per held transaction, its objects that the pool judged and did not
+    /// keep because the object of another transaction stands for the same
+    /// claim. The pool forgets them with the transaction, so that it can come
+    /// back with them once the other transaction is gone.
+    shared_objects: BTreeMap<Hash32, Vec<Hash32>>,
 }
 
 impl AggNode {
@@ -201,6 +206,7 @@ impl AggNode {
             pending_bytes: 0,
             max_pending_bytes: MAX_PENDING_TRANSACTION_BYTES,
             by_sender: BTreeMap::new(),
+            shared_objects: BTreeMap::new(),
         })
     }
 
@@ -218,6 +224,13 @@ impl AggNode {
         self.transactions.contains_key(tx_hash)
     }
 
+    /// The pending transaction of `sender` with the nonce `nonce`.
+    #[must_use]
+    pub fn waiting(&self, sender: &Address, nonce: u64) -> Option<&Transaction> {
+        self.transactions
+            .get(self.by_sender.get(sender)?.get(&nonce)?)
+    }
+
     /// What the pending transactions of `sender` add to its account, seen
     /// from the nonce `next` of the state: the nonce after the unbroken run
     /// of pending transactions that starts there, and what that run spends.
@@ -226,13 +239,7 @@ impl AggNode {
     pub fn projected(&self, sender: &Address, next: u64) -> (u64, u64) {
         let mut nonce = next;
         let mut spent = 0u64;
-        let Some(pending) = self.by_sender.get(sender) else {
-            return (nonce, spent);
-        };
-        while let Some(tx) = pending
-            .get(&nonce)
-            .and_then(|hash| self.transactions.get(hash))
-        {
+        while let Some(tx) = self.waiting(sender, nonce) {
             spent = spent.saturating_add(tx.amount).saturating_add(tx.fee);
             nonce = nonce.saturating_add(1);
         }
@@ -370,31 +377,43 @@ impl AggNode {
                 return Err(ObjectRefusal::StoreFull);
             }
         }
+        let object_id = envelope.object_id();
         let lookup = Lookup {
             held: &self.transactions,
             incoming: Some((tx_hash, &tx)),
         };
         match self.aggregator.on_object(envelope, &lookup, registry) {
             Ok(Admission::Accepted(_)) => {
-                self.by_sender
-                    .entry(tx.from)
-                    .or_default()
-                    .insert(tx.nonce, tx_hash);
-                self.pending_bytes = self.pending_bytes.saturating_add(tx_bytes);
-                self.transactions.insert(tx_hash, tx);
+                self.hold(tx_hash, tx, tx_bytes);
                 // Reap any transactions whose ready pool objects were just
                 // evicted to make room in `ObjectPool::admit`.
                 self.prune_orphans();
                 Ok(true)
             }
-            // The transaction came with the object, so the pool never waits
-            // for it; a pool that knows the object or the claim already has
-            // nothing new to learn.
-            Ok(Admission::Waiting(_)) | Err(Rejection::Duplicate | Rejection::ClaimKnown) => {
-                Ok(false)
+            // The object is good and the claim is known: the object of
+            // another transaction stands for it. A block may carry both, so
+            // both are held. Turning this one away would let anyone who
+            // copies an opening off the wire keep its first user out.
+            Err(Rejection::ClaimKnown) => {
+                self.hold(tx_hash, tx, tx_bytes);
+                self.shared_objects.insert(tx_hash, vec![object_id]);
+                Ok(true)
             }
+            // The transaction came with the object, so the pool never waits
+            // for it; a pool that knows the object has nothing new to learn.
+            Ok(Admission::Waiting(_)) | Err(Rejection::Duplicate) => Ok(false),
             Err(rejection) => Err(ObjectRefusal::Pool(rejection)),
         }
+    }
+
+    /// Keep a transaction whose form and first object were checked.
+    fn hold(&mut self, tx_hash: Hash32, tx: Transaction, bytes: usize) {
+        self.by_sender
+            .entry(tx.from)
+            .or_default()
+            .insert(tx.nonce, tx_hash);
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        self.transactions.insert(tx_hash, tx);
     }
 
     /// Admits a companion Phase 4/5 object (`StarkProof` / `PcsOpening`) whose
@@ -420,6 +439,8 @@ impl AggNode {
         if tx.claim_refs.is_empty() {
             return Err(ObjectRefusal::NotTheClaimedForm);
         }
+        let (tx_hash, object_id, most) =
+            (envelope.tx_hash, envelope.object_id(), tx.claim_refs.len());
         let lookup = Lookup {
             held: &self.transactions,
             incoming: None,
@@ -429,9 +450,14 @@ impl AggNode {
                 self.prune_orphans();
                 Ok(true)
             }
-            Ok(Admission::Waiting(_)) | Err(Rejection::Duplicate | Rejection::ClaimKnown) => {
+            Err(Rejection::ClaimKnown) => {
+                let shared = self.shared_objects.entry(tx_hash).or_default();
+                if shared.len() < most {
+                    shared.push(object_id);
+                }
                 Ok(false)
             }
+            Ok(Admission::Waiting(_)) | Err(Rejection::Duplicate) => Ok(false),
             Err(rejection) => Err(ObjectRefusal::Pool(rejection)),
         }
     }
@@ -525,6 +551,9 @@ impl AggNode {
                 if pending.is_empty() {
                     self.by_sender.remove(&tx.from);
                 }
+            }
+            for object_id in self.shared_objects.remove(tx_hash).unwrap_or_default() {
+                self.aggregator.forget_object(&object_id);
             }
             for digest in tx_required_claims(&tx) {
                 let still_referenced = self
@@ -648,10 +677,7 @@ mod tests {
 
             node.max_pending_bytes = bytes_a + 10;
             assert_eq!(node.aggregator_address(), key().address());
-            assert_eq!(
-                node.admit_inline(env_a.clone(), tx_a.clone(), &registry),
-                Ok(true)
-            );
+            assert_eq!(node.admit_inline(env_a, tx_a.clone(), &registry), Ok(true));
             assert_eq!(node.pending_bytes, bytes_a);
             assert_eq!(
                 node.admit_inline(env_b.clone(), tx_b.clone(), &registry),
@@ -665,6 +691,45 @@ mod tests {
             assert!(!node.holds(&tx_a.signing_hash()));
             assert!(node.holds(&tx_b.signing_hash()));
             assert_eq!(node.pending_bytes, charged_bytes(&tx_b));
+        }
+
+        /// Two transactions may rest on one claim, and a block carries both.
+        /// Whoever copies the opening of another transaction and gets in
+        /// first must not keep that transaction out, now or later.
+        #[test]
+        fn a_copied_opening_does_not_keep_its_first_user_out() {
+            let registry = SchemeStatusRegistry::genesis();
+            let mut node = sample_node(on());
+            let (copy, copy_env) = referring(1, 100_000, Vec::new(), 0);
+            let (tx, env) = referring(2, 100_000, Vec::new(), 0);
+            assert_eq!(copy.claim_refs, tx.claim_refs);
+
+            assert_eq!(
+                node.admit_inline(copy_env, copy.clone(), &registry),
+                Ok(true)
+            );
+            assert_eq!(
+                node.admit_inline(env.clone(), tx.clone(), &registry),
+                Ok(true)
+            );
+            assert!(node.holds(&copy.signing_hash()) && node.holds(&tx.signing_hash()));
+
+            // One frame proves the claim for both.
+            assert_eq!(node.on_tick(&registry).error, None);
+            let (frame, transactions) = node.block_input().expect("a block");
+            assert_eq!(frame.claims.len(), 1);
+            assert_eq!(transactions, vec![copy.clone(), tx.clone()]);
+
+            // The copy goes first: the claim stays for the other one.
+            node.drop_transaction(&copy.signing_hash());
+            let (_, transactions) = node.block_input().expect("a block");
+            assert_eq!(transactions, vec![tx.clone()]);
+
+            // Once both are gone, the object is not a repeat.
+            node.drop_transaction(&tx.signing_hash());
+            assert_eq!(node.pending_bytes, 0);
+            assert_eq!(node.admit_inline(env, tx.clone(), &registry), Ok(true));
+            assert!(node.holds(&tx.signing_hash()));
         }
 
         #[test]

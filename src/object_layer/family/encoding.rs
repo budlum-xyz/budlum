@@ -461,7 +461,7 @@ mod tests {
         let (hrp, back) = bech32_decode(&text).unwrap();
         assert_eq!(hrp, "wasm");
         assert_eq!(back, data);
-        let mut broken = text.clone();
+        let mut broken = text;
         let last = broken.pop().unwrap();
         broken.push(if last == 'q' { 'p' } else { 'q' });
         assert!(bech32_decode(&broken).is_err());

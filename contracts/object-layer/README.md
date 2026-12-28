@@ -21,6 +21,10 @@ reference verifier (`budlum_types::export`) and pairs with the host's
 BLS12-381 functions (`cosmwasm_2_1`); a host without them cannot store the
 contract. SVM and Move offer no BLS12-381 pairing a profile can use, so
 their verifiers refuse every proof and their endpoints stay undeployable.
+A set is trusted for a window fixed at deployment, counted from the time of
+the block that committed it and shorter than Budlum's unbonding period:
+members that took their bonds out lose nothing by signing a second history.
+A verifier nobody rotated within the window accepts nothing more.
 No verifier has a fixed committee key, an Ed25519 or ML-DSA path, a
 BLS-only mode or an optimistic window.
 
@@ -39,7 +43,7 @@ Common rules, every family:
 - `accept_header` takes a Budlum checkpoint only when the verifier says it is
   final, and restarts the silence clock.
 - `release` and `escape` need an opening of the object-layer root in an
-  accepted Budlum header (global header V9). Until that step
+  accepted Budlum header (global header V12). Until that step
   lands they refuse, and **no endpoint may be deployed**: custody would have
   no exit.
 
