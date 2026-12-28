@@ -78,7 +78,7 @@ const BTC_CHAINWORK: &[(&str, &str, &str)] = &[
 fn u256_from_hex_be(hex: &str) -> U256 {
     let mut acc = U256::ZERO;
     for (i, c) in hex.as_bytes().iter().rev().enumerate() {
-        let nib = (*c as char).to_digit(16).expect("hex basamak");
+        let nib = (*c as char).to_digit(16).expect("hex digit");
         for b in 0..4 {
             if nib & (1u32 << b) != 0 {
                 acc = acc.saturating_add(U256::pow2((u32::try_from(i).unwrap()) * 4 + b));
@@ -202,7 +202,7 @@ fn real_ethereum_verify_chain_accepts_and_refuses() {
     assert_eq!(
         verify_chain(&rows[0], &rows[1..4], 4, None),
         Err(HeaderError::InsufficientConfirmations),
-        "4 onay gerekince red"
+        "refused when 4 confirmations are required"
     );
     let mut broken = rows[1].clone();
     broken.parent_hash = [0u8; 32];

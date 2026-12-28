@@ -52,13 +52,10 @@ browser unusable and sends the user to another browser that verifies nothing.
 Part of this crate is a record of **what cannot be done**. None of it is
 quietly labelled `verified`:
 
-* **BNS resolution cannot be proven per name today.** `BnsRegistry::root()`
-  (`src/bns/registry.rs:299`) writes the whole registry into a single SHA-256
-  stream, not into a Merkle tree. There is no structure that could produce a
-  proof for one name; `AccountState::calculate_state_root` folds it into the
-  state root under the `bns_v1` tag, and verifying it needs the entire
-  registry. Changing the proof format is a **consensus surface change**, and
-  not a decision this browser takes unilaterally (`bns_proof.rs`).
+* **A name proof is worth the root it is checked against.** The chain commits
+  to a sparse Merkle tree of the names, and one name's path is verified against
+  the `bns_v1` root (`bns_proof.rs`). Where that root comes from is the
+  caller's job: this crate does not verify the finality of the header.
 * **Header finality is not verified in the browser.** There are seven
   `DomainFinalityAdapter` shapes (PoW header chain, PoS, PoA, BFT, ZK, storage
   attestation, AI inference) and none is implemented client-side

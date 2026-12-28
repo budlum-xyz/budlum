@@ -1,8 +1,7 @@
 //! Security regression tests for `PoA` membership, onboarding, and `RegistryParams`.
 
-use budlum_core::chain::fee_market::PPM_DENOMINATOR;
 use budlum_core::core::address::Address;
-use budlum_core::registry::params::RegistryParams;
+use budlum_core::registry::params::{RegistryParams, PPM_DENOMINATOR};
 use budlum_core::registry::poa_membership::{PoaMembershipError, PoaMembershipRegistry};
 use budlum_core::registry::poa_onboarding::PoAOnboarding;
 

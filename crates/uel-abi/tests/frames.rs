@@ -280,3 +280,35 @@ fn uel_abi_rejects_traversal_namespaces_non_minimal_version_and_oversized_abi_ta
     })
     .is_err());
 }
+
+/// Hands out one byte per read, and a signal before every one of them.
+struct Interrupting<'a> {
+    bytes: &'a [u8],
+    signal: bool,
+}
+
+impl std::io::Read for Interrupting<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.signal = !self.signal;
+        if self.signal {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let (Some((first, rest)), Some(slot)) = (self.bytes.split_first(), out.first_mut()) else {
+            return Ok(0);
+        };
+        *slot = *first;
+        self.bytes = rest;
+        Ok(1)
+    }
+}
+
+#[test]
+fn a_signal_between_the_bytes_of_a_frame_does_not_end_it() {
+    let sent = hello(ABI_VERSION, 7, 1);
+    let bytes = encode_frame(&sent).expect("a frame");
+    let mut reader = Interrupting {
+        bytes: &bytes,
+        signal: false,
+    };
+    assert_eq!(read_frame(&mut reader), Ok(sent));
+}
