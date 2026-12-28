@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 /// Recent blockhash window length for the Solana foreign lane.
-pub const SOLANA_BLOCKHASH_WINDOW: usize = 150;
+pub(crate) const SOLANA_BLOCKHASH_WINDOW: usize = 150;
 
 /// The 32-byte digest the Solana lane keeps for a 64-byte signature.
 ///
@@ -81,7 +81,7 @@ pub struct LaneEntry {
 impl LaneEntry {
     /// Effective priority tip per BGU at `base_fee_atto`, or `None` if unaffordable.
     #[must_use]
-    pub fn effective_priority_fee(&self, base_fee_atto: u128) -> Option<u128> {
+    fn effective_priority_fee(&self, base_fee_atto: u128) -> Option<u128> {
         let headroom = self.max_fee_per_bgu_atto.checked_sub(base_fee_atto)?;
         Some(headroom.min(self.max_priority_fee_per_bgu_atto))
     }
