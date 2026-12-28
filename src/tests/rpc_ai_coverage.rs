@@ -263,11 +263,6 @@ async fn setup_ai_rpc_fixture() -> AiRpcFixture {
         )
         .expect("submit escrowed agent payment");
 
-    blockchain
-        .state
-        .ai_registry
-        .record_reputation_payment_completed(&honest_verifier, 1);
-
     let (chain_actor, chain) = ChainActor::new(blockchain);
     tokio::spawn(async move {
         chain_actor.run().await;
@@ -582,7 +577,8 @@ async fn rpc_ai_agent_payment_and_reputation_endpoints_succeed_and_refuse_invali
         .ai_agent_reputation(fx.honest_verifier)
         .await
         .unwrap();
-    assert_eq!(rep["payments_completed"], 1);
+    assert_eq!(rep["results_submitted"], 1);
+    assert_eq!(rep["results_finalized"], 1);
 
     let module = fx.server.into_rpc();
     let bad_rep = module

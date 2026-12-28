@@ -61,43 +61,47 @@ use super::spec::{
 /// Canonical adapter identifier registered in [`AdapterDescriptor`].
 pub const POSPACE_VDF_ADAPTER_NAME: &str = "pospace-vdf-v1";
 /// Current adapter implementation version.
-pub const POSPACE_VDF_ADAPTER_VERSION: u32 = 1;
+const POSPACE_VDF_ADAPTER_VERSION: u32 = 1;
 /// Accepted wire evidence schema version.
-pub const POSPACE_VDF_EVIDENCE_VERSION: u32 = 1;
+pub(crate) const POSPACE_VDF_EVIDENCE_VERSION: u32 = 1;
 
 /// Magic header identifying a canonical `PoSpaceVdfEvidence` wire payload.
 const PAYLOAD_MAGIC: &[u8; 8] = b"BDLMPV01";
 /// Hard upper bound on serialized `PoSpaceVdfEvidence` bytes.
 const MAX_POSPACE_PAYLOAD_BYTES: usize = 512 * 1024;
 /// Maximum number of contiguous blocks accepted in one confirmation segment.
-pub const MAX_POSPACE_SEGMENT_BLOCKS: usize = 64;
+const MAX_POSPACE_SEGMENT_BLOCKS: usize = 64;
 /// Hard per-block cap on iterated SHA-256 VDF steps to bound verifier CPU time.
-pub const MAX_VERIFIER_VDF_ITERS: u64 = 65_536;
+const MAX_VERIFIER_VDF_ITERS: u64 = 65_536;
 /// Minimum admissible Proof-of-Space plot parameter `k`.
-pub const MIN_ALLOWED_PLOT_K: u8 = 16;
+const MIN_ALLOWED_PLOT_K: u8 = 16;
 /// Maximum admissible Proof-of-Space plot parameter `k`.
-pub const MAX_ALLOWED_PLOT_K: u8 = 50;
+const MAX_ALLOWED_PLOT_K: u8 = 50;
 /// Signage points per sub-slot (matches Chia's 64 signage points per 10-min sub-slot).
-pub const SIGNAGE_POINTS_PER_SUB_SLOT: u8 = 64;
+const SIGNAGE_POINTS_PER_SUB_SLOT: u8 = 64;
 
 /// Domain tag for signage challenge derivation (external adapter namespace).
-pub const TAG_POSPACE_CHALLENGE: &[u8] = b"BDLM_POSPACE_EXT_CHALLENGE_V1";
+const TAG_POSPACE_CHALLENGE: &[u8] = b"BDLM_POSPACE_EXT_CHALLENGE_V1";
 /// Domain tag for `k`-plot identity commitment (external adapter namespace).
-pub const TAG_POSPACE_PLOT_SEED: &[u8] = b"BDLM_POSPACE_EXT_PLOT_V1";
+const TAG_POSPACE_PLOT_SEED: &[u8] = b"BDLM_POSPACE_EXT_PLOT_V1";
 /// Domain tag for Proof-of-Space quality extraction (external adapter namespace).
-pub const TAG_POSPACE_QUALITY: &[u8] = b"BDLM_POSPACE_EXT_QUALITY_V1";
+const TAG_POSPACE_QUALITY: &[u8] = b"BDLM_POSPACE_EXT_QUALITY_V1";
 /// Domain tag for one sequential SHA-256 VDF step (external adapter namespace).
-pub const TAG_POSPACE_VDF_STEP: &[u8] = b"BDLM_POSPACE_EXT_VDF_V1";
+const TAG_POSPACE_VDF_STEP: &[u8] = b"BDLM_POSPACE_EXT_VDF_V1";
 /// Domain tag for finalized block infusion hash derivation (external adapter namespace).
-pub const TAG_POSPACE_INFUSION: &[u8] = b"BDLM_POSPACE_EXT_INFUSION_V1";
+pub(crate) const TAG_POSPACE_INFUSION: &[u8] = b"BDLM_POSPACE_EXT_INFUSION_V1";
 /// Domain tag for slashable per-signage-point block commitment (external adapter namespace).
-pub const TAG_POSPACE_SIGNAGE: &[u8] = b"BDLM_POSPACE_EXT_SIGNAGE_V1";
+const TAG_POSPACE_SIGNAGE: &[u8] = b"BDLM_POSPACE_EXT_SIGNAGE_V1";
 
 /// Governance-pinned anchor and consensus parameters for a Proof-of-Space + VDF domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedPoSpaceAnchor {
     /// Canonical genesis (or checkpointed sub-slot) challenge digest.
     pub genesis_challenge: Hash32,
+    /// Height of the block that challenge closes. The segment starts one
+    /// above it, so a height is a place in the chain and not a number its
+    /// miner picked.
+    pub genesis_height: u64,
     /// Minimum accepted plot size parameter `k` (`16..=50`).
     pub min_plot_k: u8,
     /// Minimum sequential SHA-256 VDF iterations required per block (`>= 1`).
@@ -160,7 +164,11 @@ pub struct PoSpaceVdfBlock {
 impl PoSpaceVdfBlock {
     /// Computes the canonical `plot_id` from `(farmer_pubkey_hash, plot_k, plot_nonce)`.
     #[must_use]
-    pub fn derive_plot_id(farmer_pubkey_hash: &Hash32, plot_k: u8, plot_nonce: &Hash32) -> Hash32 {
+    pub(crate) fn derive_plot_id(
+        farmer_pubkey_hash: &Hash32,
+        plot_k: u8,
+        plot_nonce: &Hash32,
+    ) -> Hash32 {
         sha256_tagged(
             TAG_POSPACE_PLOT_SEED,
             &[farmer_pubkey_hash, &[plot_k], plot_nonce],
@@ -169,7 +177,11 @@ impl PoSpaceVdfBlock {
 
     /// Derives the signage challenge from the parent infusion hash, sub-slot, and signage index.
     #[must_use]
-    pub fn derive_challenge(parent_infusion: &Hash32, sub_slot: u64, signage_index: u8) -> Hash32 {
+    pub(crate) fn derive_challenge(
+        parent_infusion: &Hash32,
+        sub_slot: u64,
+        signage_index: u8,
+    ) -> Hash32 {
         sha256_tagged(
             TAG_POSPACE_CHALLENGE,
             &[parent_infusion, &sub_slot.to_le_bytes(), &[signage_index]],
@@ -178,7 +190,7 @@ impl PoSpaceVdfBlock {
 
     /// Derives the Proof-of-Space quality digest from `(plot_id, plot_k, challenge_hash, witness)`.
     #[must_use]
-    pub fn derive_quality(
+    pub(crate) fn derive_quality(
         plot_id: &Hash32,
         plot_k: u8,
         challenge_hash: &Hash32,
@@ -193,7 +205,7 @@ impl PoSpaceVdfBlock {
     /// Computes the finalized block infusion digest committing every consensus,
     /// space-proof, VDF, state, transaction, event, and cumulative-weight field.
     #[must_use]
-    pub fn compute_infusion_hash(&self, network: &str) -> Hash32 {
+    pub(crate) fn compute_infusion_hash(&self, network: &str) -> Hash32 {
         sha256_tagged(
             TAG_POSPACE_INFUSION,
             &[
@@ -280,7 +292,7 @@ fn sha256_tagged(tag: &[u8], parts: &[&[u8]]) -> Hash32 {
 /// Evaluates the pure-hash post-quantum sequential VDF (`iterations` chained
 /// domain-separated `SHA-256` compressions over `(challenge_hash, quality_string)`).
 #[must_use]
-pub fn evaluate_hash_vdf(
+pub(crate) fn evaluate_hash_vdf(
     challenge_hash: &Hash32,
     quality_string: &Hash32,
     iterations: u64,
@@ -298,7 +310,7 @@ pub fn evaluate_hash_vdf(
 
 /// Extracts the canonical 64-bit unsigned quality score from `quality_string`.
 #[must_use]
-pub fn quality_score_u64(quality_string: &Hash32) -> u64 {
+pub(crate) fn quality_score_u64(quality_string: &Hash32) -> u64 {
     quality_string
         .get(0..8)
         .and_then(|s| <[u8; 8]>::try_from(s).ok())
@@ -308,7 +320,7 @@ pub fn quality_score_u64(quality_string: &Hash32) -> u64 {
 /// Exact-integer Proof-of-Space target ceiling `floor(u64::MAX / difficulty)`
 /// boosted monotonically by `1 + (plot_k - MIN_ALLOWED_PLOT_K)` with saturation.
 #[must_use]
-pub const fn quality_target_u64(difficulty: u64, plot_k: u8) -> u64 {
+pub(crate) const fn quality_target_u64(difficulty: u64, plot_k: u8) -> u64 {
     if difficulty == 0 || plot_k < MIN_ALLOWED_PLOT_K {
         return 0;
     }
@@ -319,16 +331,31 @@ pub const fn quality_target_u64(difficulty: u64, plot_k: u8) -> u64 {
 
 /// Exact-integer space-time weight contributed by a single valid block.
 #[must_use]
-pub const fn block_space_time_weight(plot_k: u8, difficulty: u64, vdf_iterations: u64) -> u128 {
+pub(crate) const fn block_space_time_weight(
+    plot_k: u8,
+    difficulty: u64,
+    vdf_iterations: u64,
+) -> u128 {
     let k_weight = plot_k as u128;
     let d_weight = difficulty as u128;
     let i_weight = vdf_iterations as u128;
     k_weight.saturating_mul(d_weight).saturating_mul(i_weight)
 }
 
+/// Hashes a single valid block cost whoever made it: the tries its quality
+/// target expects, and the VDF steps. `block_space_time_weight` is the chain's
+/// own fork-choice weight and is far larger, because it multiplies the three;
+/// reporting it as work would price a forgery above what it costs.
+#[must_use]
+fn block_proven_work(plot_k: u8, difficulty: u64, vdf_iterations: u64) -> u128 {
+    let accepted = u128::from(quality_target_u64(difficulty, plot_k)).saturating_add(1);
+    let tries = (1u128 << 64).checked_div(accepted).unwrap_or(0);
+    tries.saturating_add(u128::from(vdf_iterations))
+}
+
 /// Canonical message signed by a farmer/timelord for a single signage point.
 #[must_use]
-pub fn pospace_signage_sign_bytes(
+fn pospace_signage_sign_bytes(
     network: &str,
     sub_slot: u64,
     signage_index: u8,
@@ -593,8 +620,9 @@ impl PoSpaceVdfAdapter {
         policy: &VerificationPolicy,
     ) -> Result<FinalityAttestation, AdapterError> {
         if evidence.adapter != self.descriptor.id {
-            return Err(AdapterError::ConsensusRule {
-                rule: "evidence adapter id does not match pospace-vdf-v1".into(),
+            return Err(AdapterError::WrongAdapter {
+                expected: self.descriptor.name.clone(),
+                found: hex::encode(evidence.adapter.as_bytes()),
             });
         }
         if evidence.evidence_version != POSPACE_VDF_EVIDENCE_VERSION {
@@ -639,16 +667,19 @@ impl PoSpaceVdfAdapter {
             .ok_or_else(|| AdapterError::ConsensusRule {
                 rule: "pospace-vdf target_index out of bounds".into(),
             })?;
-        let confirmations = decoded
-            .blocks
-            .len()
-            .saturating_sub(1)
-            .saturating_sub(target_idx);
-        let required_depth = usize::try_from(pinned.required_depth).unwrap_or(usize::MAX);
+        let confirmations = u64::try_from(
+            decoded
+                .blocks
+                .len()
+                .saturating_sub(1)
+                .saturating_sub(target_idx),
+        )
+        .unwrap_or(u64::MAX);
+        let required_depth = policy.min_depth.max(u64::from(pinned.required_depth));
         if confirmations < required_depth {
             return Err(AdapterError::InsufficientDepth {
-                observed: confirmations as u64,
-                required: u64::from(pinned.required_depth),
+                observed: confirmations,
+                required: required_depth,
             });
         }
 
@@ -684,6 +715,7 @@ impl PoSpaceVdfAdapter {
         // hash VDF output, cumulative space-time weight, and infusion hash.
         let mut parent_infusion = pinned.genesis_challenge;
         let mut running_weight = decoded.base_cumulative_weight;
+        let mut proven_work = 0u128;
         let mut prev_pos: Option<(u64, u64, u8)> = None;
 
         for block in &decoded.blocks {
@@ -705,9 +737,9 @@ impl PoSpaceVdfAdapter {
                             .into(),
                     });
                 }
-            } else if block.height == 0 {
+            } else if Some(block.height) != pinned.genesis_height.checked_add(1) {
                 return Err(AdapterError::ConsensusRule {
-                    rule: "pospace-vdf block height must be >= 1".into(),
+                    rule: "pospace-vdf segment does not start one above the pinned height".into(),
                 });
             }
 
@@ -787,6 +819,11 @@ impl PoSpaceVdfAdapter {
 
             let delta =
                 block_space_time_weight(block.plot_k, block.difficulty, block.vdf_iterations);
+            proven_work = proven_work.saturating_add(block_proven_work(
+                block.plot_k,
+                block.difficulty,
+                block.vdf_iterations,
+            ));
             running_weight =
                 running_weight
                     .checked_add(delta)
@@ -841,9 +878,8 @@ impl PoSpaceVdfAdapter {
             return Err(AdapterError::UnslashableBacking);
         }
 
-        let weight_bits = 128u32.saturating_sub(verified_segment_weight.leading_zeros());
         let security = SecurityBacking::Work {
-            difficulty_bits: weight_bits,
+            difficulty_bits: 128u32.saturating_sub(proven_work.leading_zeros()),
         };
 
         let att = FinalityAttestation {
@@ -947,7 +983,7 @@ impl ExternalFinalityAdapter for PoSpaceVdfAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::address::Address;
     use crate::cross_domain::external::selftest::{admit, admit_observed};
@@ -1014,7 +1050,7 @@ mod tests {
         block
     }
 
-    fn build_fixture(
+    pub(crate) fn build_fixture(
         network: &str,
         block_count: usize,
         target_index: u32,
@@ -1057,6 +1093,7 @@ mod tests {
         };
         let pinned = PinnedPoSpaceAnchor {
             genesis_challenge,
+            genesis_height: 99,
             min_plot_k: 32,
             min_iterations_per_block: 32,
             max_iterations_per_block: 1_024,
@@ -1095,7 +1132,12 @@ mod tests {
         .expect("a verified attestation has a canonical proof shape");
         assert_eq!(att.height, 101);
         assert_eq!(att.finalized_at, 104);
-        assert!(matches!(att.security, SecurityBacking::Work { .. }));
+        // Five blocks of 64 VDF steps, each with a quality one try finds: 325
+        // hashes, whatever the chain's own weight says.
+        assert!(matches!(
+            att.security,
+            SecurityBacking::Work { difficulty_bits: 9 }
+        ));
 
         // An anchor that asks for a farmer attestation, or pins an attestor key,
         // names the retired post-quantum signature profile and is refused.
@@ -1121,6 +1163,27 @@ mod tests {
             adapter.verify(&attested_raw, &policy),
             Err(AdapterError::Crypto { what }) if what.contains("retired")
         ));
+    }
+
+    /// A segment mined at a height nobody else reaches would never meet a
+    /// contradiction. The pin fixes where the segment starts.
+    #[test]
+    fn a_segment_cannot_choose_its_own_height() {
+        let (_, pinned, _, raw) = build_fixture("chia-hash-only", 5, 1);
+        let policy = VerificationPolicy::strict(110);
+        for genesis_height in [0, 98, 100, u64::MAX] {
+            let adapter = PoSpaceVdfAdapter::new(
+                "chia-hash-only",
+                Some(PinnedPoSpaceAnchor {
+                    genesis_height,
+                    ..pinned.clone()
+                }),
+            );
+            assert!(matches!(
+                adapter.verify(&raw, &policy),
+                Err(AdapterError::ConsensusRule { ref rule }) if rule.contains("pinned height")
+            ));
+        }
     }
 
     #[test]
@@ -1306,5 +1369,19 @@ mod tests {
             ),
             "require_slashable=true must fail closed with UnslashableBacking"
         );
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (_, pinned, _, golden) = build_fixture("chia-hash-only", 5, 1);
+        let policy = VerificationPolicy::strict(110);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::PoSpaceVdf {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }
