@@ -127,7 +127,8 @@ pub struct ChainKeyEvidenceBundle {
 
 /// Computes the canonical `NiDKG` transcript digest bound to `(network, subnet_id, dkg_epoch)`.
 ///
-/// WIRING: used by Chain-Key `NiDKG` ceremony builders and [`ChainKeyNiDkgAdapter`].
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 #[must_use]
 pub fn compute_nidkg_transcript_digest(
     network: &str,
@@ -149,10 +150,8 @@ pub fn compute_nidkg_transcript_digest(
 }
 
 /// Computes the domain-separated root-delegation signing digest.
-///
-/// WIRING: verified against `root_bls_pubkey` and `root_pq_pubkey` in [`ChainKeyNiDkgAdapter`].
 #[must_use]
-pub fn delegation_signing_digest(network: &str, del: &ChainKeySubnetDelegation) -> Hash32 {
+pub(crate) fn delegation_signing_digest(network: &str, del: &ChainKeySubnetDelegation) -> Hash32 {
     let epoch_le = del.dkg_epoch.to_le_bytes();
     let reg_le = del.registry_version.to_le_bytes();
     let size_le = del.committee_size.to_le_bytes();
@@ -172,10 +171,8 @@ pub fn delegation_signing_digest(network: &str, del: &ChainKeySubnetDelegation) 
 }
 
 /// Computes the domain-separated Catch-Up Package signing digest.
-///
-/// WIRING: verified against `subnet_bls_pubkey` and `subnet_pq_pubkey` in [`ChainKeyNiDkgAdapter`].
 #[must_use]
-pub fn cup_signing_digest(
+pub(crate) fn cup_signing_digest(
     network: &str,
     subnet_id: &[u8; 32],
     cup: &ChainKeyCatchUpPackage,
@@ -199,11 +196,12 @@ pub fn cup_signing_digest(
 
 /// Encodes a [`ChainKeyEvidenceBundle`] with its 8-byte `BDLMCK01` magic header.
 ///
-/// WIRING: exposed for external domain producers and `selftest` golden sample builders.
-///
 /// # Errors
 ///
 /// Returns an error if serialization fails or exceeds `MAX_CHAIN_KEY_PAYLOAD_BYTES`.
+///
+/// Convenience: the writer half of the evidence format, for a relayer outside
+/// this tree. The chain only reads it.
 pub fn encode_chain_key_evidence(bundle: &ChainKeyEvidenceBundle) -> Result<Vec<u8>, String> {
     let body = bincode::serialize(bundle).map_err(|e| format!("Chain-Key encode failed: {e}"))?;
     let total = PAYLOAD_MAGIC.len().saturating_add(body.len());
@@ -273,8 +271,10 @@ fn verify_delegation_and_cup(
     if del.committee_size == 0
         || del.committee_size > MAX_SUBNET_COMMITTEE_SIZE
         || del.signing_threshold > del.committee_size
-        || u128::from(del.signing_threshold).saturating_mul(3)
-            <= u128::from(del.committee_size).saturating_mul(2)
+        || !crate::consensus::quorum_math::has_strict_two_thirds(
+            u128::from(del.signing_threshold),
+            u128::from(del.committee_size),
+        )
     {
         return Err(AdapterError::ConsensusRule {
             rule: "Chain-Key NiDKG threshold must strictly exceed 2/3 of bounded committee".into(),
@@ -388,8 +388,9 @@ impl ChainKeyNiDkgAdapter {
         policy: &VerificationPolicy,
     ) -> Result<FinalityAttestation, AdapterError> {
         if evidence.adapter != self.descriptor.id {
-            return Err(AdapterError::ConsensusRule {
-                rule: "evidence adapter ID does not match ChainKeyNiDkgAdapter".into(),
+            return Err(AdapterError::WrongAdapter {
+                expected: self.descriptor.name.clone(),
+                found: hex::encode(evidence.adapter.as_bytes()),
             });
         }
         if evidence.evidence_version != EVIDENCE_VERSION {
@@ -572,7 +573,7 @@ impl ExternalFinalityAdapter for ChainKeyNiDkgAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::chain::finality::sign_bls;
     use crate::core::address::Address;
@@ -725,5 +726,20 @@ mod tests {
             adapter.verify(&ev, &VerificationPolicy::strict(0)),
             Err(AdapterError::ConsensusRule { .. })
         ));
+    }
+
+    /// The family's row of the shared adapter card.
+    pub(crate) fn card() -> crate::tests::external_adapter_cards::Card {
+        let (adapter, golden) = sample_adapter_with_golden();
+        let pinned = adapter.pinned.expect("the sample is pinned");
+        let policy = VerificationPolicy::strict(0);
+        crate::tests::external_adapter_cards::Card {
+            spec: crate::cross_domain::external::intake::AdapterSpec::ChainKeyNiDkg {
+                network: golden.network.clone(),
+                pinned: Some(pinned),
+            },
+            policy,
+            golden,
+        }
     }
 }
