@@ -23,37 +23,6 @@ fn write_key_file(path: &Path, bytes: &[u8]) -> Result<(), CryptoError> {
         .map_err(|e| CryptoError::Io(e.to_string()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeyBackend {
-    LocalFile,
-    Hsm {
-        slot: String,
-    },
-    Threshold {
-        shares_required: u8,
-        shares_total: u8,
-    },
-    AirGappedColdStorage,
-}
-
-#[derive(Debug, Clone)]
-pub struct ValidatorKeyPolicy {
-    pub backend: KeyBackend,
-    pub rotation_interval_epochs: u64,
-    pub allow_export: bool,
-}
-
-impl ValidatorKeyPolicy {
-    #[must_use]
-    pub fn devnet_default() -> Self {
-        Self {
-            backend: KeyBackend::LocalFile,
-            rotation_interval_epochs: 0,
-            allow_export: true,
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum CryptoError {
     KeyGeneration(String),
@@ -79,6 +48,7 @@ impl std::fmt::Display for CryptoError {
     }
 }
 impl std::error::Error for CryptoError {}
+
 #[derive(Clone)]
 pub struct KeyPair {
     signing_key: SigningKey,
@@ -274,6 +244,9 @@ pub struct ValidatorKeys {
     /// tree is derived from it on start; the seed is wiped on drop.
     pub lane_seed: Option<Zeroizing<[u8; 32]>>,
     pub bls_key: Option<BlsKeypair>,
+    /// Where the leaves of the lane A trees are kept: beside the key file the
+    /// set came from, nowhere for a set without one.
+    lane_rows: crate::consensus::ldf::leaf_rows::LeafRowCache,
 }
 
 /// Bytes of the lane seed block in a validator key file.
@@ -364,8 +337,27 @@ impl ValidatorKeys {
             sig_key,
             lane_seed: Some(seed),
             bls_key,
+            lane_rows: crate::consensus::ldf::leaf_rows::LeafRowCache::default(),
         })
     }
+
+    /// These keys, with the leaves of their lane A trees kept beside
+    /// `key_file`: the file they are about to be saved to, so that the first
+    /// start of a node reads the tree its key was made from.
+    #[must_use]
+    pub fn with_lane_rows_beside(mut self, key_file: &Path) -> Self {
+        self.lane_rows = crate::consensus::ldf::leaf_rows::LeafRowCache::beside(key_file);
+        self
+    }
+
+    /// These keys for a node that already runs: a lane A tree it has to derive
+    /// takes one core.
+    #[must_use]
+    pub(crate) fn deriving_on_one_core(mut self) -> Self {
+        self.lane_rows = self.lane_rows.on_one_core();
+        self
+    }
+
     /// The validator's account address, derived from its signing key.
     #[must_use]
     pub fn address(&self) -> crate::core::address::Address {
@@ -384,17 +376,7 @@ impl ValidatorKeys {
         &self,
         chain_id: u64,
     ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
-        use crate::consensus::ldf::params::LdfParams;
-        let seed = self
-            .lane_seed
-            .as_ref()
-            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
-        crate::consensus::ldf::sig::LaneSigner::lane_a(
-            LdfParams::lane_a_row(chain_id),
-            **seed,
-            LdfParams::for_chain(chain_id).lane_a_window(),
-        )
-        .map_err(CryptoError::InvalidKey)
+        self.lane_signer_in_era(chain_id, 0, None)
     }
 
     /// The lane A signer of this key set for the era starting at chain
@@ -417,14 +399,15 @@ impl ValidatorKeys {
             .lane_seed
             .as_ref()
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
-        crate::consensus::ldf::sig::LaneSigner::lane_a_from_chain(
-            LdfParams::lane_a_row(chain_id),
-            **seed,
-            LdfParams::for_chain(chain_id).lane_a_window(),
-            era_start,
-            spent_through,
-        )
-        .map_err(CryptoError::InvalidKey)
+        self.lane_rows
+            .lane_a(
+                LdfParams::lane_a_row(chain_id),
+                seed,
+                LdfParams::lane_a_window(chain_id),
+                era_start,
+                spent_through,
+            )
+            .map_err(CryptoError::InvalidKey)
     }
 
     /// The lane A signer of `key`, the key the active lane A set holds for
@@ -441,29 +424,151 @@ impl ValidatorKeys {
         key: &crate::consensus::ldf::sig::LaneKey,
         spent_through: Option<u32>,
     ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
-        use crate::consensus::ldf::sig::{LaneKey, LaneSigner};
-        let LaneKey::Budl {
-            row,
-            window,
+        use crate::consensus::ldf::sig::LaneKey;
+        if let LaneKey::Lms {
+            public_key,
             era_start,
-            ..
         } = key
-        else {
-            return Err(CryptoError::InvalidKey("not a lane A key".into()));
-        };
+        {
+            let public = budlum_budl::lms::LmsPublicKey::from_bytes(public_key)
+                .map_err(|_| CryptoError::InvalidKey("not an LMS public key".into()))?;
+            // Told by the identifier first: the tree of another seed would
+            // hash for minutes to be refused.
+            let seed = self.lane_standby_seed(*era_start)?;
+            if crate::consensus::ldf::work_key::lms_identifier(&self.address().0, *era_start, &seed)
+                == public.identifier
+            {
+                let signer =
+                    self.lane_standby_signer_of(public.height, *era_start, spent_through)?;
+                if signer.key() == *key {
+                    return Ok(signer);
+                }
+            }
+            return Err(CryptoError::InvalidKey(
+                "the lane seed does not derive the registered standby key".into(),
+            ));
+        }
         let seed = self
             .lane_seed
             .as_ref()
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
-        let signer =
-            LaneSigner::lane_a_from_chain(*row, **seed, *window, *era_start, spent_through)
-                .map_err(CryptoError::InvalidKey)?;
-        if signer.key() != *key {
-            return Err(CryptoError::InvalidKey(
-                "the lane seed does not derive the registered lane A key".into(),
-            ));
+        self.lane_rows
+            .signer(key, seed, spent_through)
+            .map_err(CryptoError::InvalidKey)
+    }
+
+    /// The seed of this validator's lane A standby key for the era from slot
+    /// `era_start`, derived from the lane seed under its own domain tag with
+    /// SHA-256: the standby is the SHA-256 family's tree, apart from the
+    /// primary's SHAKE-256 one, and the key file stays the one secret a
+    /// validator keeps. Each era has a tree of its own
+    /// ([`era_seed`](crate::consensus::ldf::work_key::era_seed)).
+    fn lane_standby_seed(&self, era_start: u64) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+        use sha2::Digest as _;
+        let seed = self
+            .lane_seed
+            .as_ref()
+            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"BDLM_LANE_STANDBY_SEED_V1");
+        hasher.update(seed.as_slice());
+        let first = Zeroizing::new(hasher.finalize().into());
+        Ok(Zeroizing::new(crate::consensus::ldf::work_key::era_seed(
+            &first, era_start,
+        )))
+    }
+
+    fn lane_standby_signer_of(
+        &self,
+        height: budlum_budl::lms::LmsHeight,
+        era_start: u64,
+        spent_through: Option<u32>,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
+        let seed = self.lane_standby_seed(era_start)?;
+        self.lane_rows
+            .lms(
+                height,
+                &seed,
+                crate::consensus::ldf::work_key::lms_identifier(
+                    &self.address().0,
+                    era_start,
+                    &seed,
+                ),
+                era_start,
+                spent_through,
+            )
+            .map_err(CryptoError::InvalidKey)
+    }
+
+    /// The lane A standby signer of this key set on `chain_id` for the era
+    /// starting at slot `era_start`: an LMS W8 key (H20 on a public network,
+    /// the H5 test height elsewhere), the key `LaneTx::SetStandby` registers and the lane
+    /// signs with once BUDL-2 is disabled.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidKey`] when the key set holds no lane seed.
+    pub fn lane_standby_signer(
+        &self,
+        chain_id: u64,
+        era_start: u64,
+    ) -> Result<crate::consensus::ldf::sig::LaneSigner, CryptoError> {
+        let public = crate::core::chain_config::Network::from_chain_id(chain_id)
+            .is_some_and(|network| network.is_public_network());
+        let height = if public {
+            budlum_budl::lms::LmsHeight::H20
+        } else {
+            budlum_budl::lms::LmsHeight::H5
+        };
+        self.lane_standby_signer_of(height, era_start, None)
+    }
+
+    /// A lane A key for tests on `chain_id`: on a test chain the canonical
+    /// key; on a public network a well-formed production public key whose
+    /// tree is never derived (a `BUDL2_L5_W8` tree is billions of hashes).
+    /// For tests that only carry a registered key and never sign with it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn test_lane_key_bytes(&self, chain_id: u64) -> Option<Vec<u8>> {
+        use crate::consensus::ldf::params::LdfParams;
+        use crate::consensus::ldf::sig::LaneKey;
+        let public = crate::core::chain_config::Network::from_chain_id(chain_id)
+            .is_some_and(|network| network.is_public_network());
+        if !public {
+            return self.lane_key_bytes(chain_id);
         }
-        Ok(signer)
+        let seed = self.lane_seed.as_ref()?;
+        let digest =
+            crate::core::hash::hash_fields_bytes(&[b"BDLM_TEST_LANE_KEY", seed.as_slice()]);
+        let mut param = [0u8; 16];
+        param.copy_from_slice(&digest[..16]);
+        Some(
+            LaneKey::Budl {
+                row: LdfParams::lane_a_row(chain_id),
+                param,
+                root: crate::core::hash::hash_fields_bytes(&[b"BDLM_TEST_LANE_ROOT", &digest]),
+                window: LdfParams::lane_a_window(chain_id),
+                era_start: 0,
+            }
+            .to_bytes(),
+        )
+    }
+
+    /// [`Self::consensus_key_registration`] with the lane key of
+    /// [`Self::test_lane_key_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::consensus_key_registration`].
+    #[cfg(test)]
+    pub(crate) fn test_consensus_key_registration(
+        &self,
+        chain_id: u64,
+    ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
+        let lane_key = self
+            .test_lane_key_bytes(chain_id)
+            .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
+        self.registration_with_lane_key(chain_id, lane_key)
     }
 
     /// The canonical lane A key of these keys on `chain_id`, or `None` for
@@ -477,7 +582,7 @@ impl ValidatorKeys {
     /// seed under its own domain tag so the key file stays the one secret a
     /// validator keeps. `None` for a key set without a lane seed.
     #[must_use]
-    pub fn hcle_seed(&self) -> Option<Zeroizing<[u8; 32]>> {
+    pub(crate) fn hcle_seed(&self) -> Option<Zeroizing<[u8; 32]>> {
         use sha3::Digest as _;
         let seed = self.lane_seed.as_ref()?;
         // Lane A hashes with the SHAKE/SHA-3 family, so its HCLE seed does too.
@@ -487,27 +592,42 @@ impl ValidatorKeys {
         Some(Zeroizing::new(hasher.finalize().into()))
     }
 
-    /// The lane A HCLE chain of these keys on `chain_id`.
+    /// The first HCLE chain of these keys, whose links a test opens itself.
+    #[cfg(test)]
+    pub(crate) fn hcle_chain(
+        &self,
+        chain_id: u64,
+    ) -> Option<crate::consensus::hash_chain_election::HcleChain> {
+        let seed = self.hcle_seed()?;
+        crate::consensus::hash_chain_election::chain_for_network(self.address().0, *seed, chain_id)
+            .ok()
+    }
+
+    /// The lane A HCLE chains of these keys on `chain_id`.
     ///
     /// # Errors
     ///
     /// [`CryptoError::InvalidKey`] when the key set has no lane seed.
-    pub fn hcle_chain(
+    pub fn hcle_chains(
         &self,
         chain_id: u64,
-    ) -> Result<crate::consensus::hash_chain_election::HcleChain, CryptoError> {
+    ) -> Result<crate::consensus::hash_chain_election::HcleChains, CryptoError> {
         let seed = self
             .hcle_seed()
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no lane seed".into()))?;
-        crate::consensus::hash_chain_election::chain_for_network(self.address().0, *seed, chain_id)
-            .map_err(|e| CryptoError::InvalidKey(format!("{e:?}")))
+        Ok(crate::consensus::hash_chain_election::HcleChains::new(
+            self.address().0,
+            seed,
+            chain_id,
+        ))
     }
 
     /// The public consensus-key registration of these keys on `chain_id`:
     /// the BLS key with its proof of possession bound to the chain and the
-    /// validator's address, the lane A key, and the head of the lane A HCLE
-    /// chain. It is what an operator hands the genesis ceremony and what
-    /// `RegisterConsensusKeys` carries; it holds no secret.
+    /// validator's address, the lane A key of the era from slot `era_start`
+    /// (0 for a genesis), and the head of the lane A HCLE chain. It is what an
+    /// operator hands the genesis ceremony and what `RegisterConsensusKeys`
+    /// carries; it holds no secret.
     ///
     /// # Errors
     ///
@@ -516,21 +636,42 @@ impl ValidatorKeys {
     pub fn consensus_key_registration(
         &self,
         chain_id: u64,
+        era_start: u64,
+    ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
+        // The BLS key is checked before the lane tree, the slow part.
+        if self.bls_key.is_none() {
+            return Err(CryptoError::InvalidKey(
+                "the key set holds no BLS key".into(),
+            ));
+        }
+        let lane_key = self
+            .lane_signer_in_era(chain_id, era_start, None)?
+            .key()
+            .to_bytes();
+        self.registration_with_lane_key(chain_id, lane_key)
+    }
+
+    fn registration_with_lane_key(
+        &self,
+        chain_id: u64,
+        lane_key: Vec<u8>,
     ) -> Result<crate::core::transaction::ConsensusKeyRegistration, CryptoError> {
         let bls = self
             .bls_key
             .as_ref()
             .ok_or_else(|| CryptoError::InvalidKey("the key set holds no BLS key".into()))?;
-        let lane_key = self.lane_signer(chain_id)?.key().to_bytes();
         let address = self.address();
-        let hcle = self.hcle_chain(chain_id)?;
+        let (hcle_commitment, hcle_length) = self
+            .hcle_chains(chain_id)?
+            .registration(0)
+            .ok_or_else(|| CryptoError::InvalidKey("the HCLE chain cannot be built".into()))?;
         Ok(crate::core::transaction::ConsensusKeyRegistration {
             scheme_id: crate::chain::finality::BLS_SCHEME_RFC9380_V1.to_string(),
             bls_public_key: bls.public_key.clone(),
             pop_signature: bls.generate_pop(chain_id, &address),
             lane_key,
-            hcle_commitment: hcle.commitment(),
-            hcle_length: hcle.remaining(),
+            hcle_commitment,
+            hcle_length,
         })
     }
 
@@ -604,23 +745,22 @@ impl ValidatorKeys {
         let bytes = Zeroizing::new(
             std::fs::read(path.as_ref()).map_err(|e| CryptoError::Io(e.to_string()))?,
         );
-        if super::key_file::is_sealed(&bytes) {
+        let keys = if super::key_file::is_sealed(&bytes) {
             let password = super::key_file::node_key_password().map_err(CryptoError::InvalidKey)?;
-            return Self::load_sealed_bytes(&bytes, &password);
-        }
-        Self::from_key_bytes(&bytes)
+            Self::load_sealed_bytes(&bytes, &password)?
+        } else {
+            Self::from_key_bytes(&bytes)?
+        };
+        Ok(keys.with_lane_rows_beside(path.as_ref()))
     }
 
     /// Open the sealed key file bytes `bytes` with `password`.
-    ///
-    /// exposed for: a caller that holds the password itself instead of
-    /// reading it from the environment ([`ValidatorKeys::load`] does that).
     ///
     /// # Errors
     ///
     /// Bytes that are not a sealed file, a wrong password, or a sealed key
     /// set of the wrong shape.
-    pub fn load_sealed_bytes(bytes: &[u8], password: &str) -> Result<Self, CryptoError> {
+    pub(crate) fn load_sealed_bytes(bytes: &[u8], password: &str) -> Result<Self, CryptoError> {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| CryptoError::InvalidKey("the sealed key file is not text".into()))?;
         let secret = super::key_file::open(text, password).map_err(CryptoError::InvalidKey)?;
@@ -663,12 +803,14 @@ impl ValidatorKeys {
             sig_key,
             lane_seed,
             bls_key,
+            lane_rows: crate::consensus::ldf::leaf_rows::LeafRowCache::default(),
         })
     }
 
-    /// (`tur15-pr-6`) Enforce that on `Mainnet`, `ValidatorKeys` loaded from disk
-    /// MUST NOT contain plaintext `bls_key` or lane seed secret key material unless an external HSM
-    /// Backend is explicitly bound or `allow_plaintext_bls_pq_for_testing` is set.
+    /// Enforce that on `Mainnet`, `ValidatorKeys` loaded from disk do not
+    /// contain plaintext `bls_key` or lane seed secret key material. There is
+    /// no override: on mainnet the signer is a PKCS#11 hardware backend and a
+    /// validator key file is refused outright.
     ///
     /// # Errors
     ///
@@ -832,7 +974,7 @@ pub fn wallet_address_from_ml_dsa_87_public_key(
     ))
 }
 
-/// Refuse raw ML-DSA-87 verification outside the AuthPolicy capability.
+/// Refuse raw ML-DSA-87 verification outside the `AuthPolicy` capability.
 #[cfg(test)]
 pub fn verify_ml_dsa_87_signature(
     ctx: &[u8],
@@ -1346,7 +1488,7 @@ fn bls_from_bytes_roundtrip_and_integrity() {
     assert_eq!(loaded.public_key, kp.public_key);
 
     // Corrupt the public key half - must reject.
-    let mut bad = bytes.clone();
+    let mut bad = bytes;
     bad[32] ^= 0xFF;
     assert!(
         BlsKeypair::from_bytes(&bad).is_err(),
@@ -1489,22 +1631,22 @@ mod disabled_signature_profile_tests {
         assert!(!registry.scheme_verifies(scheme));
         assert!(!registry.scheme_signs(scheme));
         assert!(pq::ml_dsa_public_key(scheme, &[7u8; 32]).is_err());
-        assert!(pq::ml_dsa_sign(scheme, &[7u8; 32], b"m", ctx::TX_V9, &[0u8; 32]).is_err());
-        assert!(pq::verify(scheme, &[], b"m", ctx::TX_V9, &[]).is_err());
+        assert!(pq::ml_dsa_sign(scheme, &[7u8; 32], b"m", ctx::TX_V10, &[0u8; 32]).is_err());
+        assert!(pq::verify(scheme, &[], b"m", ctx::TX_V10, &[]).is_err());
     }
 
     #[test]
     fn generic_disabled_profile_fails_closed() {
         let profile = DisabledSignatureProfile;
         assert!(profile.public_key_bytes().is_empty());
-        assert!(profile.sign(ctx::TX_V9, b"m").is_err());
+        assert!(profile.sign(ctx::TX_V10, b"m").is_err());
         assert!(DisabledSignatureProfile::from_bytes(&[], &[]).is_err());
         assert!(DisabledSignatureProfile::validate_public_key(&[]).is_err());
-        assert!(DisabledSignatureProfile::verify(&[], ctx::TX_V9, b"m", &[]).is_err());
+        assert!(DisabledSignatureProfile::verify(&[], ctx::TX_V10, b"m", &[]).is_err());
         assert!(DisabledSignatureProfile::verify_in(
             &crate::crypto::scheme::SchemeStatusRegistry::genesis(),
             &[],
-            ctx::TX_V9,
+            ctx::TX_V10,
             b"m",
             &[],
         )

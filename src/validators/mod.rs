@@ -24,19 +24,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The longest multiaddress or gateway address a registration may carry.
-pub const MAX_OFFER_ADDRESS_BYTES: usize = 256;
+const MAX_OFFER_ADDRESS_BYTES: usize = 256;
 /// The most relay multiaddresses one registration may carry.
-pub const MAX_RELAY_ADDRESSES: usize = 8;
+const MAX_RELAY_ADDRESSES: usize = 8;
 /// The custody quota ceiling of an iOS opportunistic validator: 8 GiB.
 /// Defined in `budlum-types`, where the phone's quota manager reads the
 /// same constant.
 pub use budlum_types::MOBILE_OPPORTUNISTIC_MAX_QUOTA_BYTES;
 /// Epochs between a request and the moment it takes effect.
-pub const ACTIVATION_DELAY_EPOCHS: u64 = 1;
+const ACTIVATION_DELAY_EPOCHS: u64 = 1;
 /// Compressed BLS12-381 G2 public key length.
-pub const BLS_KEY_LEN: usize = 96;
+pub(crate) const BLS_KEY_LEN: usize = 96;
 /// Compressed BLS12-381 G1 proof-of-possession length.
-pub const BLS_POP_LEN: usize = 48;
+pub(crate) const BLS_POP_LEN: usize = 48;
 
 /// The class of a validator. Defined in `budlum-types` so the mobile
 /// core signs the same class tag this node verifies; re-exported here, so every
@@ -141,6 +141,10 @@ pub enum ValidatorTx {
     /// `ResumeValidator`: lift a suspension. Takes effect
     /// one epoch later. The mobile app sends it by itself.
     Resume,
+    /// Leave the directory. For a class without a seat, whose bond stands in
+    /// the record: the bond unbonds like any stake and the owner may register
+    /// again. A Full validator's stake leaves through `Unstake`.
+    Leave,
 }
 
 fn check_operator_key(key: &[u8]) -> Result<(), ValidatorError> {
@@ -310,7 +314,7 @@ impl ValidatorTx {
                 }
                 Ok(())
             }
-            Self::Resume => Ok(()),
+            Self::Resume | Self::Leave => Ok(()),
         }
     }
 }
@@ -383,7 +387,10 @@ pub struct ValidatorRecord {
     pub relay_offer: Option<RelayOffer>,
     pub gateway_offer: Option<GatewayOffer>,
     pub registered_epoch: u64,
-    /// Replay counter of the operator-signed quota update.
+    /// Replay counter of the operator-signed quota update. It starts at the
+    /// registration epoch, not at zero: at most one update is accepted per
+    /// epoch, so no signature given to an earlier record of the owner names a
+    /// number this one will reach again.
     pub quota_seq: u64,
     pub pending_class: Option<Pending<(ValidatorClass, Option<SeatFields>)>>,
     pub pending_operator_key: Option<Pending<Vec<u8>>>,
@@ -492,6 +499,18 @@ impl ValidatorDirectory {
         self.records.remove(&owner.0);
     }
 
+    /// The bonds the directory holds: what each non-seat class bonded at
+    /// registration and has not moved into the consensus set. A Full
+    /// validator's record holds zero, its stake being in the consensus set.
+    /// The supply ledger counts this as committed: a bond that left its
+    /// owner's balance for a record is still issued supply.
+    #[must_use]
+    pub fn total_bonded_stake(&self) -> u128 {
+        self.records
+            .values()
+            .fold(0u128, |acc, r| acc.saturating_add(u128::from(r.stake)))
+    }
+
     /// Insert a registration. The floor for the class and the stake the
     /// transaction bonds are decided by the caller; this method owns the
     /// uniqueness rules.
@@ -579,13 +598,47 @@ impl ValidatorDirectory {
                 relay_offer: registration.relay_offer.clone(),
                 gateway_offer: registration.gateway_offer.clone(),
                 registered_epoch: epoch,
-                quota_seq: 0,
+                quota_seq: epoch,
                 pending_class: None,
                 pending_operator_key: None,
                 pending_quota: None,
             },
         );
         Ok(())
+    }
+
+    /// Whether `owner` may leave the directory now, and the bond it takes.
+    ///
+    /// # Errors
+    ///
+    /// No record, a class whose stake is not here, or a quota change that
+    /// waits: its number would otherwise come back in the same epoch.
+    pub(crate) fn check_leave(&self, owner: &Address) -> Result<u64, ValidatorError> {
+        let record = self.records.get(&owner.0).ok_or_else(no_record)?;
+        if record.class.holds_seat() {
+            return Err(ValidatorError::new(
+                "validator_full_leaves_by_unstake",
+                "the stake of a Full validator is in the consensus set: Unstake takes it out",
+            ));
+        }
+        if record.pending_quota.is_some() {
+            return Err(ValidatorError::new(
+                "validator_quota_pending",
+                "a quota change is pending: leave once it is in force",
+            ));
+        }
+        Ok(record.stake)
+    }
+
+    /// Take `owner` out of the directory and return the bond its record held.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::check_leave`].
+    pub(crate) fn leave(&mut self, owner: &Address) -> Result<u64, ValidatorError> {
+        let bond = self.check_leave(owner)?;
+        self.records.remove(&owner.0);
+        Ok(bond)
     }
 
     /// Queue a class change for `epoch + 1`.
@@ -855,6 +908,7 @@ impl ValidatorRecord {
             "operatorKey": format!("0x{}", hex::encode(&self.operator_key)),
             "peerId": format!("0x{}", hex::encode(self.peer_id)),
             "custodyQuotaBytes": self.custody_quota_bytes,
+            "quotaSeq": self.quota_seq,
             "relayOffer": self.relay_offer.as_ref().map(|r| serde_json::json!({
                 "multiaddrs": r.multiaddrs,
                 "capacityKbps": r.capacity_kbps,
