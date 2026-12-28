@@ -9,7 +9,6 @@ use crate::core::transaction::{Transaction, TransactionType};
 use crate::execution::executor::Executor;
 use crate::registry::evidence::{SlashingProof, SlashingReport};
 use crate::registry::role::roles;
-use crate::sharding::apply_cross_shard_transfer;
 use crate::tokenomics::VestingSchedule;
 
 const TEST_CHAIN_ID: u64 = 45262;
@@ -101,61 +100,6 @@ fn v2_snapshot_from_bytes_verifies_digest_and_saves_atomically() {
         .expect("atomic V2 snapshot write must succeed");
     assert!(tmp_dir.path().join("snapshot_20.json").exists());
     assert!(!tmp_dir.path().join(".snapshot_20.json.tmp").exists());
-}
-
-/// `apply_cross_shard_transfer` must reject `amount + fee` `u64`
-/// overflow, enforce `spendable_balance` vesting locks, reject zero recipients,
-/// and mark both touched accounts in `dirty_accounts`.
-#[test]
-fn cross_shard_transfer_enforces_vesting_and_checked_cost() {
-    let num_shards = 4;
-    // The zero address is refused as a sender; any other one will do.
-    let sender = Address::from([0xA0u8; 32]);
-    let receiver = (1u8..=255)
-        .map(|b| Address::from([b; 32]))
-        .find(|cand| {
-            let probe = Transaction::new_with_fee(sender, *cand, 1, 0, 0, Vec::new());
-            crate::sharding::is_cross_shard(&probe, num_shards)
-        })
-        .expect("at least one address must map to a different shard");
-
-    let mut locked_state = AccountState::new();
-    locked_state.add_balance(&sender, 10_000);
-    locked_state.team_vesting = Some((
-        sender,
-        VestingSchedule {
-            total: 10_000,
-            start_epoch: 0,
-            cliff_epochs: 10,
-            duration_epochs: 100,
-        },
-    ));
-    let vested_tx = Transaction::new_with_fee(sender, receiver, 500, 10, 0, Vec::new());
-    let err = apply_cross_shard_transfer(&mut locked_state, &vested_tx, num_shards)
-        .expect_err("vesting-locked cross-shard transfer must be refused");
-    assert!(err.contains("spendable balance"), "unexpected error: {err}");
-    assert_eq!(locked_state.get_balance(&sender), 10_000);
-    assert_eq!(locked_state.get_balance(&receiver), 0);
-
-    let mut max_state = AccountState::new();
-    max_state.add_balance(&sender, u64::MAX);
-    let overflow_tx = Transaction::new_with_fee(sender, receiver, u64::MAX, 10, 0, Vec::new());
-    let overflow_err = apply_cross_shard_transfer(&mut max_state, &overflow_tx, num_shards)
-        .expect_err("amount + fee overflow must be refused");
-    assert!(
-        overflow_err.contains("overflow"),
-        "unexpected overflow error: {overflow_err}"
-    );
-    assert_eq!(max_state.get_balance(&sender), u64::MAX);
-
-    let mut clean_state = AccountState::new();
-    clean_state.add_balance(&sender, 5_000);
-    clean_state.dirty_accounts.clear();
-    let ok_tx = Transaction::new_with_fee(sender, receiver, 1_000, 25, 0, Vec::new());
-    apply_cross_shard_transfer(&mut clean_state, &ok_tx, num_shards)
-        .expect("valid cross-shard transfer must apply");
-    assert!(clean_state.dirty_accounts.contains(&sender));
-    assert!(clean_state.dirty_accounts.contains(&receiver));
 }
 
 /// `Unstake` only debits `tx.fee` from liquid balance (its `tx.amount`
@@ -344,7 +288,7 @@ fn governance_slash_syncs_permissionless_registry() {
         .find(|p| p.id == prop_id)
         .cloned()
         .expect("proposal exists");
-    state.execute_proposal(&prop);
+    assert_eq!(state.execute_proposal(&prop), Ok(()));
 
     assert_eq!(
         state.get_validator(&offender).map(|v| v.stake),

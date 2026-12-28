@@ -199,7 +199,17 @@ class ShareCustodyDirectory(
     }
 
     private fun validSegmentId(id: String): Boolean =
-        id.isNotEmpty() && id.length % 2 == 0 && id.all { it.isDigit() || it in 'a'..'f' }
+        id.isNotEmpty() && id.length % 2 == 0 && id.all { it in '0'..'9' || it in 'a'..'f' }
+
+    /**
+     * A share write the process did not live to finish. Its bytes were never
+     * published under a segment id, and no other write runs while the caller
+     * holds STORE_LOCK. Left in place it would make the whole directory
+     * unreadable: no share stored, answered for or released ever again.
+     */
+    private fun isInterruptedWrite(file: File): Boolean =
+        file.name.startsWith(TEMP_PREFIX) && file.name.endsWith(TEMP_SUFFIX) &&
+            Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
 
     private fun snapshot(): List<StoredShareFile>? {
         if (!rootDir.exists()) return emptyList()
@@ -207,6 +217,7 @@ class ShareCustodyDirectory(
         val files = rootDir.listFiles() ?: return null
         val result = mutableListOf<StoredShareFile>()
         for (file in files) {
+            if (isInterruptedWrite(file) && file.delete()) continue
             if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) ||
                 !validSegmentId(file.name)
             ) {
@@ -280,7 +291,7 @@ class ShareCustodyDirectory(
             throw IllegalStateException("mobile_store_unavailable: custody directory cannot be created")
         }
 
-        val temporary = File.createTempFile(".share-", ".tmp", rootDir)
+        val temporary = File.createTempFile(TEMP_PREFIX, TEMP_SUFFIX, rootDir)
         try {
             FileOutputStream(temporary).use { output ->
                 output.write(share.symbolBytes)
@@ -334,6 +345,8 @@ class ShareCustodyDirectory(
         // All store instances in this process make admission/deletion decisions
         // against the same directory snapshot.
         private val STORE_LOCK = Any()
+        private const val TEMP_PREFIX = ".share-"
+        private const val TEMP_SUFFIX = ".tmp"
     }
 }
 

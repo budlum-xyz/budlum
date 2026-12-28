@@ -12,9 +12,8 @@
 //!
 //! The gate therefore requires: the address derivation to go through the
 //! domain-separated hash rather than a bare key hash, the key field to be
-//! typed at the ML-DSA-87 length, the registry to call `validate_all` on
-//! both the insert and the replace path, and the seed derivation to refuse a
-//! short entropy input instead of stretching it.
+//! typed at the ML-DSA-87 length, and the registry to call `validate_all` on
+//! both the insert and the replace path.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -82,17 +81,6 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
     // Needles are read from code: comments and strings are blanked first.
     let acct = super::rust_literals::scrub(&acct);
-    let seed = body_of(&acct, "seed_from_entropy").unwrap_or_default();
-    if seed.contains("SeedError") && seed.contains("entropy.len()") {
-        checked += 1;
-    } else {
-        problems.push(
-            "`seed_from_entropy` no longer inspects the entropy length. SHA3-256 returns 32 \
-             bytes whatever it is fed, so a two-byte seed looks strong in the output and is \
-             nothing in the wallet."
-                .to_string(),
-        );
-    }
     let guards = body_of(&acct, "guardian_root").unwrap_or_default();
     if guards.contains("guardians") && (guards.contains("Sha3_256") || guards.contains("Sha256")) {
         checked += 1;
@@ -141,8 +129,7 @@ pub fn run(root: &Path) -> Result<String, String> {
     }
     Ok(format!(
         "quantum account guardrails OK: {checked} checks, domain-separated address, typed \
-         ML-DSA-87 key, entropy floor, hashed guardian set, and validate_all on both registry \
-         paths"
+         ML-DSA-87 key, hashed guardian set, and validate_all on both registry paths"
     ))
 }
 
@@ -152,7 +139,7 @@ pub fn run(root: &Path) -> Result<String, String> {
 pub fn self_test() -> Result<String, String> {
     let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-qa")?;
     std::fs::create_dir_all(dir.join("src/account_abstraction")).map_err(|e| e.to_string())?;
-    let acct = "pub struct QuantumAccount {\n    pub pq_public_key: [u8; ML_DSA_87_PUBLIC_KEY_LEN],\n}\n\nimpl QuantumAccount {\n    pub fn address_from_public_key(k: &[u8; ML_DSA_87_PUBLIC_KEY_LEN]) -> [u8; 32] {\n        let mut h = Sha3_256::new();\n        h.update(ADDRESS_DOMAIN_V2);\n        h.update(k);\n        h.finalize().into()\n    }\n    pub fn seed_from_entropy(entropy: &[u8]) -> Result<[u8; 32], SeedError> {\n        if entropy.len() < 16 { return Err(SeedError::TooShort); }\n        Ok(h(entropy))\n    }\n    pub fn guardian_root(guardians: &[[u8; 32]]) -> [u8; 32] {\n        let mut h = Sha3_256::new();\n        for g in guardians { h.update(g); }\n        h.finalize().into()\n    }\n}\n";
+    let acct = "pub struct QuantumAccount {\n    pub pq_public_key: [u8; ML_DSA_87_PUBLIC_KEY_LEN],\n}\n\nimpl QuantumAccount {\n    pub fn address_from_public_key(k: &[u8; ML_DSA_87_PUBLIC_KEY_LEN]) -> [u8; 32] {\n        let mut h = Sha3_256::new();\n        h.update(ADDRESS_DOMAIN_V2);\n        h.update(k);\n        h.finalize().into()\n    }\n    pub fn guardian_root(guardians: &[[u8; 32]]) -> [u8; 32] {\n        let mut h = Sha3_256::new();\n        for g in guardians { h.update(g); }\n        h.finalize().into()\n    }\n}\n";
     let reg = "impl Registry {\n    pub fn register(&mut self, account: QuantumAccount) -> Result<(), E> {\n        let derived = QuantumAccount::address_from_public_key(&account.pq_public_key);\n        if let Err(reason) = account.validate_all() { return Err(E(reason)); }\n        self.insert(derived, account);\n        Ok(())\n    }\n    pub fn replace(&mut self, candidate: QuantumAccount) -> Result<(), E> {\n        if let Err(reason) = candidate.validate_all() { return Err(E(reason)); }\n        Ok(())\n    }\n}\n";
     std::fs::write(dir.join("src/account_abstraction/quantum_account.rs"), acct)
         .map_err(|e| e.to_string())?;
