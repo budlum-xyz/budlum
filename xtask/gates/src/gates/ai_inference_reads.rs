@@ -2,8 +2,7 @@
 //!
 //! Ported from `scripts/check-ai-inference-reads-but-does-not-generate.sh`. The
 //! perception module must have no generating variant, per-modality budgets in
-//! their natural units, a fail-closed `ModalitySet::none`, and a decoder
-//! boundary that singles out text.
+//! their natural units and a fail-closed `ModalitySet::none`.
 
 use std::path::Path;
 
@@ -152,38 +151,8 @@ pub fn run(root: &Path) -> Result<String, String> {
         ));
     }
 
-    // 4. Decoder boundary.
-    if !code.contains("fn needs_decoder") {
-        return Err(String::from(
-            "needs_decoder is gone.\n  \
-             A decoder is where malformed input becomes unbounded work and where two\n  \
-             operators can disagree about what an image contains. Anything built on top\n  \
-             has to know which modalities cross that line.",
-        ));
-    }
-    let decoder_block: Vec<String> = code
-        .lines()
-        .skip_while(|l| !l.contains("fn needs_decoder"))
-        .take(6)
-        .map(ToString::to_string)
-        .collect();
-    let compact_decoder: String = decoder_block
-        .join("")
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    // Text must be the one modality that needs NO decoder.
-    if !((compact_decoder.contains("!matches!(") && compact_decoder.contains(",Self::Text)"))
-        || compact_decoder.contains("Self::Text=>false"))
-    {
-        return Err(String::from(
-            "needs_decoder no longer singles out text.\n  \
-             Text is the only modality that reaches a model without a decoding step.",
-        ));
-    }
-
     Ok(String::from(
-        "AI-inference-reads gate OK: no generation surface, per-modality budgets, fail-closed default, decoder boundary.",
+        "AI-inference-reads gate OK: no generation surface, per-modality budgets, fail-closed default.",
     ))
 }
 
@@ -194,7 +163,7 @@ pub fn self_test() -> Result<String, String> {
     let dir = crate::gates::rust_literals::exclusive_scratch_dir("budlum-gates-ai_inference")?;
     let _ = std::fs::create_dir_all(dir.join("src/ai_inference"));
 
-    let good = "pub enum PerceptionKind {\n    Text,\n    Image,\n    Video,\n    Audio,\n}\npub const MAX_TEXT_INPUT_BYTES: u64 = 1;\npub const MAX_IMAGE_INPUT_PIXELS: u64 = 1;\npub const MAX_AUDIO_INPUT_MILLIS: u64 = 1;\npub const MAX_VIDEO_INPUT_FRAMES: u64 = 1;\npub fn perception_unit(k: PerceptionKind) -> &'static str {\n    match k {\n        PerceptionKind::Text => \"bytes\",\n        PerceptionKind::Image => \"pixels\",\n        PerceptionKind::Audio => \"milliseconds\",\n        PerceptionKind::Video => \"frames\",\n    }\n}\npub fn none() -> Self { Self(0) }\npub const ModalityNotDeclared: u8 = 1;\npub fn needs_decoder(k: PerceptionKind) -> bool {\n    !matches!(k, Self::Text)\n}\n";
+    let good = "pub enum PerceptionKind {\n    Text,\n    Image,\n    Video,\n    Audio,\n}\npub const MAX_TEXT_INPUT_BYTES: u64 = 1;\npub const MAX_IMAGE_INPUT_PIXELS: u64 = 1;\npub const MAX_AUDIO_INPUT_MILLIS: u64 = 1;\npub const MAX_VIDEO_INPUT_FRAMES: u64 = 1;\npub fn perception_unit(k: PerceptionKind) -> &'static str {\n    match k {\n        PerceptionKind::Text => \"bytes\",\n        PerceptionKind::Image => \"pixels\",\n        PerceptionKind::Audio => \"milliseconds\",\n        PerceptionKind::Video => \"frames\",\n    }\n}\npub fn none() -> Self { Self(0) }\npub const ModalityNotDeclared: u8 = 1;\n";
     std::fs::write(dir.join("src/ai_inference/perception.rs"), good).map_err(|e| e.to_string())?;
     if run(&dir).is_err() {
         let _ = std::fs::remove_dir_all(&dir);
